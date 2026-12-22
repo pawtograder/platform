@@ -20,6 +20,14 @@ import {
   requireConfirmation
 } from "./helpers";
 
+function assertOptionalNonNegativeInt(value: unknown, flagName: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new CLIError(`${flagName} must be a non-negative integer`);
+  }
+  return value;
+}
+
 function parsePolicyFile(filePath: string): unknown {
   if (!fs.existsSync(filePath)) {
     throw new CLIError(`Policy file not found: ${filePath}`);
@@ -94,11 +102,13 @@ export function buildPolicyCommands(yargs: Argv): Argv {
 
           const unknownSlugs = (data.unknown_slugs ?? []) as string[];
           if (unknownSlugs.length > 0) {
-            logger.warning(`Policy references slug(s)/glob(s) matching no columns: ${unknownSlugs.join(", ")}`);
+            process.stderr.write(
+              `⚠️  Policy references slug(s)/glob(s) matching no columns: ${unknownSlugs.join(", ")}\n`
+            );
           }
           if (data.valid === false) {
             for (const err of (data.validation_errors ?? []) as string[]) {
-              logger.warning(`Stored policy validation error: ${err}`);
+              process.stderr.write(`⚠️  Stored policy validation error: ${err}\n`);
             }
           }
         } catch (error) {
@@ -308,6 +318,7 @@ export function buildPolicyCommands(yargs: Argv): Argv {
           }
           const students = parseListArg(args.student);
           const overrides = parseCliOverrides(args.override);
+          const sampleNum = assertOptionalNonNegativeInt(args.sample, "--sample");
 
           const data = await apiCall("gradebook.policy.test", {
             class: args.class as string,
@@ -316,7 +327,7 @@ export function buildPolicyCommands(yargs: Argv): Argv {
             ...(columns ? { columns } : {}),
             ...(topics ? { topics } : {}),
             ...(students.length > 0 ? { students } : {}),
-            ...(args.sample !== undefined ? { sample: args.sample } : {}),
+            ...(sampleNum !== undefined ? { sample: sampleNum } : {}),
             ...(Object.keys(overrides).length > 0 ? { overrides } : {}),
             ...(args.projectionMode ? { projection_mode: args.projectionMode } : {}),
             ...(args.now ? { now: args.now } : {})

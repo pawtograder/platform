@@ -32,6 +32,7 @@ import {
   useIsGradebookDataReady,
   useStudentDetailView
 } from "@/hooks/useGradebook";
+import { usePolicyBindingNow } from "@/hooks/useStudentGradebookValues";
 import {
   columnScaleOrNull,
   isColumnClosed,
@@ -2680,11 +2681,13 @@ function CollapsedRollupColumnHeader({
 function CollapsedGroupRollupCell({
   kind,
   groupColumns,
-  studentId
+  studentId,
+  nowMs
 }: {
   kind: "counts" | "graded";
   groupColumns: GradebookColumn[];
   studentId: string;
+  nowMs: number;
 }) {
   const controller = useGradebookController();
   const canShowGradeFor = useCanShowGradeFor(studentId);
@@ -2712,7 +2715,7 @@ function CollapsedGroupRollupCell({
             score: g?.score_override ?? g?.score ?? null,
             is_excused: g?.is_excused ?? false,
             is_missing: g?.is_missing ?? false,
-            is_closed: isColumnClosed(c)
+            is_closed: isColumnClosed(c, nowMs)
           };
         })
         .filter(({ column, score }) => !(column.optional_for_completeness && score === null))
@@ -3411,6 +3414,8 @@ export default function GradebookTable() {
   });
   const triageRef = useRef(triage);
   triageRef.current = triage;
+  const rollupBindingNow = usePolicyBindingNow(null, true, gradebookColumns);
+  const rollupNowMs = rollupBindingNow.getTime();
 
   const columns: ColumnDef<UserProfile, unknown>[] = useMemo(() => {
     const cols: ColumnDef<UserProfile, unknown>[] = [
@@ -3699,6 +3704,7 @@ export default function GradebookTable() {
                   kind={rollupKind}
                   groupColumns={fullMemberColumns}
                   studentId={row.original.id}
+                  nowMs={rollupNowMs}
                 />
               ),
               enableColumnFilter: false,
@@ -3787,7 +3793,8 @@ export default function GradebookTable() {
     gradingPolicy,
     policySummaryColIds,
     instructorDisplay.cell_style,
-    instructorDisplay.label_style
+    instructorDisplay.label_style,
+    rollupNowMs
     // intentionally NOT depending on `scoreMaps` or `triage`: accessorFn/filterFn read
     // them via scoreMapsRef / triageRef. Row-model invalidation on data ticks is driven by
     // `studentProfiles` getting a fresh array reference per epoch (see memo

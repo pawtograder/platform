@@ -21,13 +21,13 @@ function round2(n: number) {
  * whole card would be too much: KPI cards, collapsed group headers, the topic matrix.
  */
 export function StudentColumnValue({ column, size = "sm" }: { column: GradebookColumn; size?: "sm" | "md" | "lg" }) {
-  const { valueOf } = useStudentGradebook();
+  const { valueOf, bindingNow } = useStudentGradebook();
   const renderer = useGradebookController().getRendererForColumn(column.id);
   const scale = useMemo(() => scaleForColumn(column), [column]);
   const v = valueOf(column.id);
 
   if (v.score === null) {
-    const isClosedMissing = !v.is_excused && (v.is_missing || isColumnClosed(column));
+    const isClosedMissing = !v.is_excused && (v.is_missing || isColumnClosed(column, bindingNow.getTime()));
     const label = v.is_excused ? "Excused" : isClosedMissing ? "Missing" : "Upcoming";
     return (
       <TonePill tone={isClosedMissing ? "danger" : "neutral"} size={size}>
@@ -35,10 +35,20 @@ export function StudentColumnValue({ column, size = "sm" }: { column: GradebookC
       </TonePill>
     );
   }
+  const isMissing = !v.is_excused && v.is_missing;
   const entry = resolveScaleEntry(scale, v.score);
   const showMax = column.show_max_score !== false && column.max_score != null;
   const pointsPhrase = showMax ? `${round2(v.score)} of ${column.max_score} points` : `${round2(v.score)} points`;
   if (entry) {
+    if (isMissing) {
+      return (
+        <ReportBlock>
+          <TonePill tone="danger" size={size}>
+            Missing
+          </TonePill>
+        </ReportBlock>
+      );
+    }
     return (
       <ReportBlock>
         <ScalePill
@@ -57,14 +67,23 @@ export function StudentColumnValue({ column, size = "sm" }: { column: GradebookC
     ? renderer({
         score: v.score,
         score_override: null,
-        is_missing: false,
-        is_excused: false,
+        is_missing: v.is_missing,
+        is_excused: v.is_excused,
         is_droppable: false,
         released: v.released,
         max_score: column.max_score ?? 100
       })
     : null;
   const hasRendered = rendered !== null && rendered !== undefined && rendered !== "";
+  if (!hasRendered && isMissing) {
+    return (
+      <ReportBlock>
+        <TonePill tone="danger" size={size}>
+          Missing
+        </TonePill>
+      </ReportBlock>
+    );
+  }
   const text = hasRendered ? rendered : `${round2(v.score)}${showMax ? `/${column.max_score}` : ""}`;
   const spoken =
     hasRendered && (typeof rendered === "string" || typeof rendered === "number")

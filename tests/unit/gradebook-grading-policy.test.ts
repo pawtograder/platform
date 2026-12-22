@@ -4,6 +4,7 @@ import {
   createCS2100PolicyTemplate,
   createCS4130PolicyTemplate,
   evaluateGradingPolicy,
+  expandSlugPatterns,
   formatMaxBelowTarget,
   inferScaleFromRenderExpression,
   parseColumnScale,
@@ -20,6 +21,11 @@ import {
   type GradingPolicyEvaluation,
   type TierEvaluation
 } from "@/lib/gradebookGradingPolicy";
+import { findUnknownPolicySlugs, slugMatchesPattern } from "@/supabase/functions/cli/utils/gradebookPolicyValidation";
+import {
+  createScoreExpressionEvaluator,
+  expressionCallsGradingPolicy
+} from "@/supabase/functions/gradebook-column-recalculate/expression/rowEvaluation";
 
 // Personas and expected grades come from the two course models the ladder was designed against:
 // sweep-results-cs4130/config.ts and sweep-results-cs4130/unified-gradebook-prototype.html (CS 4130
@@ -4641,5 +4647,381 @@ describe("ADR amendment (closes_at, topic standing from attempts, attempt-column
     const evHidden = evaluateGradingPolicy(directPolicy, colsWithHiddenPlaceholder, {}, { topics });
     expect(evHidden.headlineGrade).toBe("B");
     expect(tier(evHidden, "A").status).toBe("unreachable");
+  });
+
+  test("CodeRabbit #14: best topic standing is derived from selected attempt scores (no inconsistent joint assignment)", () => {
+    const singleAttemptCols: GradingPolicyColumn[] = [
+      { id: 1, slug: "skill-0", name: "Skill 0", max_score: 2, is_locked: false, scale: SKILL_SCALE },
+      {
+        id: 2,
+        slug: "att-a-0",
+        name: "Att A",
+        max_score: 2,
+        is_locked: false,
+        topic_id: 1,
+        attempt_number: 1,
+        scale: SKILL_SCALE
+      }
+    ];
+    const topics = [{ id: 1, standing_column_id: 1, standing_rule: "best" }];
+
+    // Contradictory: single blank 0/1/2 attempt, budget 1, requiring BOTH standing >= 2 AND attempt == 1.
+    const inconsistentPolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "rt", label: "Retake", target_slugs: ["att-a-*"], max_upgrades: 1 }],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "count_at_least",
+              targets: ["skill-0"],
+              threshold: { op: ">=", value: 2 },
+              min_count: 1,
+              retake_budget_id: "rt"
+            },
+            {
+              kind: "count_at_least",
+              targets: ["att-a-0"],
+              threshold: { op: "==", value: 1 },
+              min_count: 1,
+              retake_budget_id: "rt"
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const evInconsistent = evaluateGradingPolicy(inconsistentPolicy, singleAttemptCols, {}, { topics });
+    expect(evInconsistent.headlineGrade).toBe("B");
+    expect(tier(evInconsistent, "A").status).toBe("unreachable");
+    expect(tier(evInconsistent, "A").blockedBy).toBe("requirements");
+
+    // Same contradiction with NO attempt budget at all (free attempt) must also be unreachable.
+    const freeInconsistentPolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["skill-0"], threshold: { op: ">=", value: 2 }, min_count: 1 },
+            { kind: "count_at_least", targets: ["att-a-0"], threshold: { op: "==", value: 1 }, min_count: 1 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const evFreeInconsistent = evaluateGradingPolicy(freeInconsistentPolicy, singleAttemptCols, {}, { topics });
+    expect(evFreeInconsistent.headlineGrade).toBe("B");
+    expect(tier(evFreeInconsistent, "A").status).toBe("unreachable");
+
+    // Explicit score_override on the standing column is respected and allows standing >= 2 + attempt == 1.
+    const evOverride = evaluateGradingPolicy(
+      inconsistentPolicy,
+      singleAttemptCols,
+      { "skill-0": { score: 2, score_override: 2 } },
+      { topics }
+    );
+    expect(evOverride.headlineGrade).toBe("A");
+    expect(tier(evOverride, "A").status).toBe("reachable");
+    expect(tier(evOverride, "A").retakesNeeded.rt).toBe(1);
+
+    // Consistent: standing >= 2 AND attempt == 2 is reachable with a single charge of 1.
+    const consistentPolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "rt", label: "Retake", target_slugs: ["att-a-*"], max_upgrades: 1 }],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "count_at_least",
+              targets: ["skill-0"],
+              threshold: { op: ">=", value: 2 },
+              min_count: 1,
+              retake_budget_id: "rt"
+            },
+            {
+              kind: "count_at_least",
+              targets: ["att-a-0"],
+              threshold: { op: "==", value: 2 },
+              min_count: 1,
+              retake_budget_id: "rt"
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const evConsistent = evaluateGradingPolicy(consistentPolicy, singleAttemptCols, {}, { topics });
+    expect(evConsistent.headlineGrade).toBe("A");
+    expect(tier(evConsistent, "A").status).toBe("reachable");
+    expect(tier(evConsistent, "A").retakesNeeded.rt).toBe(1);
+
+    // With a second budgeted attempt att-b-0, standing >= 2 + att-a-0 == 1 needs 2 attempts:
+    // blocked by retake_budget at capacity 1, reachable at capacity 2.
+    const twoAttemptCols: GradingPolicyColumn[] = [
+      ...singleAttemptCols,
+      {
+        id: 3,
+        slug: "att-b-0",
+        name: "Att B",
+        max_score: 2,
+        is_locked: false,
+        topic_id: 1,
+        attempt_number: 2,
+        scale: SKILL_SCALE
+      }
+    ];
+    const twoAttemptBudget1: GradebookGradingPolicyV1 = {
+      ...inconsistentPolicy,
+      shared_retake_budgets: [{ id: "rt", label: "Retake", target_slugs: ["att-*"], max_upgrades: 1 }]
+    };
+    const evTwoCap1 = evaluateGradingPolicy(twoAttemptBudget1, twoAttemptCols, {}, { topics });
+    expect(evTwoCap1.headlineGrade).toBe("B");
+    expect(tier(evTwoCap1, "A").status).toBe("unreachable");
+    expect(tier(evTwoCap1, "A").blockedBy).toBe("retake_budget");
+
+    const twoAttemptBudget2: GradebookGradingPolicyV1 = {
+      ...inconsistentPolicy,
+      shared_retake_budgets: [{ id: "rt", label: "Retake", target_slugs: ["att-*"], max_upgrades: 2 }]
+    };
+    const evTwoCap2 = evaluateGradingPolicy(twoAttemptBudget2, twoAttemptCols, {}, { topics });
+    expect(evTwoCap2.headlineGrade).toBe("A");
+    expect(tier(evTwoCap2, "A").status).toBe("reachable");
+    expect(tier(evTwoCap2, "A").retakesNeeded.rt).toBe(2);
+  });
+
+  test("CodeRabbit #15: blank budgeted columns retain blank state (score >= 0 is neither guaranteed nor free at capacity 0)", () => {
+    const cols: GradingPolicyColumn[] = [
+      { id: 1, slug: "skill-0", name: "Skill 0", max_score: 2, is_locked: false, scale: SKILL_SCALE },
+      {
+        id: 2,
+        slug: "att-a-0",
+        name: "Att A",
+        max_score: 2,
+        is_locked: false,
+        topic_id: 1,
+        attempt_number: 1,
+        scale: SKILL_SCALE
+      }
+    ];
+    const topics = [{ id: 1, standing_column_id: 1, standing_rule: "best" }];
+
+    // Direct unattempted 0/1/2 attempt column with capacity 0 and score >= 0 (unbudgeted req)
+    const directZeroCapPolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "b0", label: "Zero Cap", target_slugs: ["att-a-*"], max_upgrades: 0 }],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["att-a-0"], threshold: { op: ">=", value: 0 }, min_count: 1 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const evDirectZero = evaluateGradingPolicy(directZeroCapPolicy, cols, {}, { topics });
+    expect(evDirectZero.earnedGrade).toBe("B");
+    expect(evDirectZero.headlineGrade).toBe("B");
+    expect(tier(evDirectZero, "A").status).toBe("unreachable");
+    expect(tier(evDirectZero, "A").requirements[0].worst).toBe(0);
+    expect(tier(evDirectZero, "A").requirements[0].current).toBe(0);
+    expect(tier(evDirectZero, "A").requirements[0].lockedIn).toBe(false);
+
+    // Same with explicit retake_budget_id: blocked by retake_budget and not guaranteed.
+    const directBudgetedZeroPolicy: GradebookGradingPolicyV1 = {
+      ...directZeroCapPolicy,
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "count_at_least",
+              targets: ["att-a-0"],
+              threshold: { op: ">=", value: 0 },
+              min_count: 1,
+              retake_budget_id: "b0"
+            }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const evDirectBudgetedZero = evaluateGradingPolicy(directBudgetedZeroPolicy, cols, {}, { topics });
+    expect(evDirectBudgetedZero.earnedGrade).toBe("B");
+    expect(evDirectBudgetedZero.headlineGrade).toBe("B");
+    expect(tier(evDirectBudgetedZero, "A").status).toBe("unreachable");
+    expect(tier(evDirectBudgetedZero, "A").blockedBy).toBe("retake_budget");
+
+    // Topic standing with only a blank budgeted attempt (capacity 0) and score >= 0 is also unreachable & not guaranteed.
+    const standingZeroCapPolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "b0", label: "Zero Cap", target_slugs: ["att-a-*"], max_upgrades: 0 }],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["skill-0"], threshold: { op: ">=", value: 0 }, min_count: 1 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const evStandingZero = evaluateGradingPolicy(standingZeroCapPolicy, cols, {}, { topics });
+    expect(evStandingZero.earnedGrade).toBe("B");
+    expect(evStandingZero.headlineGrade).toBe("B");
+    expect(tier(evStandingZero, "A").status).toBe("unreachable");
+
+    // With capacity 1, projecting score == 0 on a blank column still spends 1 attempt and is NOT locked in.
+    const oneCapZeroScorePolicy: GradebookGradingPolicyV1 = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      shared_retake_budgets: [{ id: "b1", label: "One Cap", target_slugs: ["att-a-*"], max_upgrades: 1 }],
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            { kind: "count_at_least", targets: ["att-a-0"], threshold: { op: "==", value: 0 }, min_count: 1 }
+          ]
+        },
+        { grade: "B", requirements: [] }
+      ]
+    };
+    const evOneCap = evaluateGradingPolicy(oneCapZeroScorePolicy, cols, {}, { topics });
+    expect(evOneCap.earnedGrade).toBe("B");
+    expect(evOneCap.headlineGrade).toBe("A");
+    expect(tier(evOneCap, "A").status).toBe("reachable");
+    expect(tier(evOneCap, "A").retakesNeeded.b1).toBe(1);
+  });
+
+  test("CodeRabbit #34: linear-time wildcard matcher handles * and ? without ReDoS backtracking", () => {
+    // Exact matching & wildcard semantics
+    expect(slugMatchesPattern("skill-1", "skill-1")).toBe(true);
+    expect(slugMatchesPattern("skill-2", "skill-1")).toBe(false);
+    expect(slugMatchesPattern("skill-12", "skill-*")).toBe(true);
+    expect(slugMatchesPattern("skill-", "skill-*")).toBe(true);
+    expect(slugMatchesPattern("skill-1", "skill-?")).toBe(true);
+    expect(slugMatchesPattern("skill-12", "skill-?")).toBe(false);
+    expect(slugMatchesPattern("a.b+c[0]", "a.b+c[0]")).toBe(true);
+    expect(slugMatchesPattern("axb+c[0]", "a.b+c[0]")).toBe(false);
+    expect(slugMatchesPattern("a-mid-z", "a*mid*z")).toBe(true);
+    expect(slugMatchesPattern("a-mid-y", "a*mid*z")).toBe(false);
+    expect(slugMatchesPattern("", "*")).toBe(true);
+    expect(slugMatchesPattern("", "***")).toBe(true);
+    expect(slugMatchesPattern("", "?")).toBe(false);
+
+    // Adversarial ReDoS pattern completes in well under 10ms across both validator and solver expanders
+    const evilPattern = "*a".repeat(20) + "b";
+    const evilSlug = "a".repeat(80);
+    const t0 = performance.now();
+    expect(slugMatchesPattern(evilSlug, evilPattern)).toBe(false);
+    expect(slugMatchesPattern(evilSlug + "b", evilPattern)).toBe(true);
+    expect(expandSlugPatterns([evilPattern], [evilSlug])).toEqual({ slugs: [], unknown: [evilPattern] });
+    expect(
+      findUnknownPolicySlugs(
+        {
+          tiers: [
+            {
+              grade: "A",
+              requirements: [
+                { kind: "count_at_least", targets: [evilPattern], threshold: { op: ">=", value: 1 }, min_count: 1 }
+              ]
+            }
+          ]
+        },
+        [evilSlug]
+      )
+    ).toEqual([evilPattern]);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(10);
+  });
+
+  test("CodeRabbit #16: trace mode parses combined prefix + expression so cross-boundary continuations match full mode", () => {
+    const evaluator = createScoreExpressionEvaluator({
+      expressionPrefix: "W = 1 +",
+      expression: "2",
+      class_id: 1,
+      columnsForExpansion: [],
+      assignmentsForExpansion: []
+    });
+    const full = evaluator.evaluate({
+      student_id: "s1",
+      is_private_calculation: true,
+      columnValues: [],
+      assignmentValues: [],
+      includeTrace: false
+    });
+    const traced = evaluator.evaluate({
+      student_id: "s1",
+      is_private_calculation: true,
+      columnValues: [],
+      assignmentValues: [],
+      includeTrace: true
+    });
+    expect(full.error).toBeNull();
+    expect(full.score).toBe(3);
+    expect(traced.error).toBeNull();
+    expect(traced.score).toBe(3);
+    expect(traced.line_results).toEqual([{ line: 1, source: "2", kind: "value", display: "3" }]);
+
+    // Multi-line prefix + multi-line expression preserves accurate 1-based body line numbers
+    const multiEval = createScoreExpressionEvaluator({
+      expressionPrefix: "a = 10\nb = 20",
+      expression: "c = a + b\nc * 2",
+      class_id: 1,
+      columnsForExpansion: [],
+      assignmentsForExpansion: []
+    });
+    const multiTraced = multiEval.evaluate({
+      student_id: "s1",
+      is_private_calculation: true,
+      columnValues: [],
+      assignmentValues: [],
+      includeTrace: true
+    });
+    expect(multiTraced.error).toBeNull();
+    expect(multiTraced.score).toBe(60);
+    expect(multiTraced.line_results).toEqual([
+      { line: 1, source: "c = a + b", kind: "value", display: "30" },
+      { line: 2, source: "c * 2", kind: "value", display: "60" }
+    ]);
+  });
+
+  test("CodeRabbit #17: detects grading_policy() calls directly, via reachable prefix helpers, and via eager prefix statements without firing on unused helpers", () => {
+    // Direct call
+    expect(expressionCallsGradingPolicy("grading_policy()", "")).toBe(true);
+    expect(expressionCallsGradingPolicy('grading_policy("highest_reachable")', null)).toBe(true);
+
+    // Prefix helper called by column
+    const helperPrefix = "course_grade() = grading_policy()\nother_helper(x) = x * 2";
+    expect(expressionCallsGradingPolicy("course_grade()", helperPrefix)).toBe(true);
+    expect(expressionCallsGradingPolicy("other_helper(5)", helperPrefix)).toBe(false);
+    expect(expressionCallsGradingPolicy("mean(gradebook_columns('hw-*'))", helperPrefix)).toBe(false);
+
+    // Transitive prefix helpers
+    const transitivePrefix = "base_grade() = grading_policy()\ncourse_grade() = base_grade()";
+    expect(expressionCallsGradingPolicy("course_grade()", transitivePrefix)).toBe(true);
+    expect(expressionCallsGradingPolicy("1 + 2", transitivePrefix)).toBe(false);
+
+    // Eager prefix statement invoking grading_policy
+    expect(expressionCallsGradingPolicy("G", "G = grading_policy()")).toBe(true);
+
+    // Comments, strings, and shadowed parameters must not false-positive
+    expect(expressionCallsGradingPolicy("# grading_policy()\n42", "")).toBe(false);
+    expect(expressionCallsGradingPolicy('"grading_policy()"', "")).toBe(false);
+    expect(expressionCallsGradingPolicy("f(2)", "f(grading_policy) = grading_policy + 1")).toBe(false);
   });
 });

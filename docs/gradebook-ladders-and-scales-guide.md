@@ -56,18 +56,18 @@ Use a categorical scale whenever a column's stored number represents a named mas
 | `entries[].short_label` | No       | Compact label for tight table cells and matrix pills (falls back to `label`).                                                                                                                  |
 | `entries[].tone`        | Yes      | One of `"success"`, `"warning"`, `"danger"`, `"info"`, `"neutral"`. Drives pill styling and automatic triage flags (`danger` → _Has unmet / danger_, `warning` → _Needs follow-up / warning_). |
 
-#### Open vs. Closed Items (`is_locked`)
+#### Open vs. Closed Items (`is_locked` / `closes_at`)
 
-The solver uses `is_locked` together with each student's cell value to classify every column into one of five states:
+A column is effectively closed when `is_locked || closes_at <= now` (either locked manually or past its scheduled close timestamp). The solver uses this effective closed state together with each student's cell value to classify every column into one of five states:
 
-| Column `is_locked` | Student cell        | Solver state   | Meaning in the grade ladder                                                                                                                        |
-| ------------------ | ------------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `false` (open)     | Blank (no score)    | **Upcoming**   | Can still earn up to `max_score` (or highest scale value) in best-case projections; contributes `0` / minimum to the guaranteed floor.             |
-| `false` (open)     | Scored              | **Improvable** | Keeps at least its current score in the guaranteed floor; can improve up to max in best-case projections (subject to any `shared_retake_budgets`). |
-| `true` (closed)    | Scored              | **Locked**     | Final—neither improves nor drops.                                                                                                                  |
-| `true` (closed)    | Blank               | **Missing**    | Treated as `0` / failed and triggers the _Missing / closed blank_ triage flag.                                                                     |
-| Any                | `is_missing = true` | **Missing**    | Treated as `0` / failed even if the column is still open.                                                                                          |
-| Any                | `is_excused = true` | **Excused**    | Excluded from counts and weighted averages.                                                                                                        |
+| Column state (`is_locked \|\| closes_at <= now`) | Student cell        | Solver state   | Meaning in the grade ladder                                                                                                                        |
+| ------------------------------------------------ | ------------------- | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Open (`false`)                                   | Blank (no score)    | **Upcoming**   | Can still earn up to `max_score` (or highest scale value) in best-case projections; contributes `0` / minimum to the guaranteed floor.             |
+| Open (`false`)                                   | Scored              | **Improvable** | Keeps at least its current score in the guaranteed floor; can improve up to max in best-case projections (subject to any `shared_retake_budgets`). |
+| Closed (`true`)                                  | Scored              | **Locked**     | Final—neither improves nor drops.                                                                                                                  |
+| Closed (`true`)                                  | Blank               | **Missing**    | Treated as `0` / failed and triggers the _Missing / closed blank_ triage flag (except on topic attempt or `optional_for_completeness` columns).    |
+| Any                                              | `is_missing = true` | **Missing**    | Treated as `0` / failed even if the column is still open.                                                                                          |
+| Any                                              | `is_excused = true` | **Excused**    | Excluded from counts and weighted averages.                                                                                                        |
 
 > **Tip:** Keep repeatable skills (CS 2000) and multi-attempt exam topics (CS 2100) **open** until their final reassessment closes. Close one-shot assignments, labs, and milestones as soon as grading finishes so students' "best reachable" projections stop assuming 100% on past blank work.
 
@@ -172,7 +172,7 @@ Tiers are evaluated **from top (best) to bottom (worst)**. The highest tier whos
    }
    ```
 
-   Optional `retake_budget_id` charges upgrades of already-scored open (`improvable`) columns against a named entry in `shared_retake_budgets`. Blank open (`upcoming`) columns never consume retakes.
+   Optional `retake_budget_id` charges against a named entry in `shared_retake_budgets`. For plain-column budgets, only upgrades of already-scored open (`improvable`) columns consume retakes—blank open (`upcoming`) columns never consume retakes. For attempt-column budgets (where every `target_slugs` match is a topic attempt column), both already-taken budgeted attempts and blank available budgeted attempts needed by best-case projections consume budget slots.
 
 2. **`count_at_most`** — At most `max_count` matching columns (and/or `shared_groups`) satisfy `threshold`:
 
@@ -238,7 +238,8 @@ Tiers are evaluated **from top (best) to bottom (worst)**. The highest tier whos
 }
 ```
 
-- `binding_from` (optional): ISO date (`"YYYY-MM-DD"`) or offset datetime (`"2026-12-14T00:00:00-05:00"`). Before `binding_from`, regular reassessments are treated as unlimited; from `binding_from` onward (or when omitted), at most `max_upgrades` already-scored open targets can be upgraded.
+- **Plain-column budgets** (targets are regular or standing columns): `binding_from` (optional ISO date `"YYYY-MM-DD"` or offset datetime `"2026-12-14T00:00:00-05:00"`) controls when the limit binds. Before `binding_from`, regular reassessments are treated as unlimited; from `binding_from` onward (or when omitted), at most `max_upgrades` already-scored open (`improvable`) targets can be upgraded, and blank open (`upcoming`) columns do not consume retakes.
+- **Attempt-column budgets** (every column matched by `target_slugs` is a topic attempt column, e.g., `final-skill-*`): the budget **always binds** (even before `binding_from`, which is ignored). It counts both already-taken budgeted attempts and blank available budgeted attempts needed to reach a tier's best case against `max_upgrades` (free open non-budgeted attempts on the same topic are always used before budgeted attempts).
 
 #### Modifiers (`modifiers[]`)
 
@@ -323,16 +324,16 @@ When a gradebook has a grading policy or categorical scales (and **Mask grades**
 
 When `grading_policy.triage_filters` is omitted, chips are derived automatically and modifier-specific chips hide whenever the policy does not define that kind. In addition, whenever a grading policy is active, an inline **Cannot reach tier…** selector appears in the Triage bar so instructors can immediately filter students who cannot reach **any** tier or band on the ladder (e.g., _Cannot reach B (Pass)_ or _Cannot reach C_) with live counts.
 
-| ID                 | Default Label            | Shown automatically when         | Matches students who…                                                          |
-| ------------------ | ------------------------ | -------------------------------- | ------------------------------------------------------------------------------ |
-| `cannot_reach_top` | **Cannot reach `<top>`** | Policy exists                    | Cannot reach `tiers[0]` (even with available bonuses/rescues).                 |
-| `relies_on_bonus`  | **Relies on bonus**      | Policy has `bonus_*` or `rescue` | Rely on an earned or available bonus/rescue for their highest reachable grade. |
-| `capped`           | **Capped**               | Policy has `cap`                 | Currently trigger a grade cap.                                                 |
-| `bonus_missed`     | **Bonus missed**         | Policy has `bonus_*`             | Have missed a bonus requirement.                                               |
-| `rescue_eligible`  | **Eligible for rescue**  | Policy has `rescue`              | Have an open rescue that applies to a failed/at-risk target.                   |
-| `has_unmet`        | **Has unmet item**       | Always                           | Have any scaled item in `tone: "danger"` or a failed policy requirement.       |
-| `needs_followup`   | **Needs follow-up**      | Always                           | Have any scaled item in `tone: "warning"` or an active cap warning.            |
-| `missing_work`     | **Missing work**         | Always                           | Have any column marked missing or left blank after `is_locked = true`.         |
+| ID                 | Default Label            | Shown automatically when         | Matches students who…                                                                           |
+| ------------------ | ------------------------ | -------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `cannot_reach_top` | **Cannot reach `<top>`** | Policy exists                    | Cannot reach `tiers[0]` (even with available bonuses/rescues).                                  |
+| `relies_on_bonus`  | **Relies on bonus**      | Policy has `bonus_*` or `rescue` | Rely on an earned or available bonus/rescue for their highest reachable grade.                  |
+| `capped`           | **Capped**               | Policy has `cap`                 | Currently trigger a grade cap.                                                                  |
+| `bonus_missed`     | **Bonus missed**         | Policy has `bonus_*`             | Have missed a bonus requirement.                                                                |
+| `rescue_eligible`  | **Eligible for rescue**  | Policy has `rescue`              | Have an open rescue that applies to a failed/at-risk target.                                    |
+| `has_unmet`        | **Has unmet item**       | Always                           | Have any scaled item in `tone: "danger"` or a failed policy requirement.                        |
+| `needs_followup`   | **Needs follow-up**      | Always                           | Have any scaled item in `tone: "warning"` or an active cap warning.                             |
+| `missing_work`     | **Missing work**         | Always                           | Have any column marked missing or left blank after closing (`is_locked \|\| closes_at <= now`). |
 
 #### Customizing Triage Chips (`grading_policy.triage_filters`)
 
@@ -381,7 +382,7 @@ Click **Configure** on the Triage bar (or open **Grading Policy → Triage Filte
 Click any student's name (or any standing summary cell) in the instructor table to open the side drawer:
 
 - **Progress tab:** Highest reachable grade (with without-bonuses and earned-so-far subtext), next tier down, bonuses/rescues/caps, items needing attention, and full tier-by-tier prescriptions.
-- **Preview Student View tab:** Renders that student's exact student gradebook view (including their Topic matrix and What-If simulator) so staff can answer office-hours questions without guessing what the student sees.
+- **Preview Student View tab:** Renders the student layout using staff-visible scores (including their Topic matrix and What-If simulator) so staff can explore projections during office hours (note that unreleased or instructor-only scores visible to staff are included in this preview).
 
 ---
 
@@ -417,14 +418,14 @@ Every ladders-and-scales field is also exposed in `pawtograder gradebook` (both 
 
 ### 8. Troubleshooting & Common Pitfalls
 
-| Symptom                                                                                           | Likely cause                                                                                                      | Fix                                                                                                           |
-| ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| Student still sees `A` as reachable even after missing past homeworks                             | Those columns are still open (`is_locked = false`) with blank scores, so the solver treats them as upcoming work. | Mark finished columns **Closed** (`is_locked = true`) or mark blank cells **Missing**.                        |
-| Calculated column shows an _Incomplete_ badge for students who didn't take an optional oral check | The optional column is not marked optional for completeness.                                                      | Enable **Optional for completeness** on that column.                                                          |
-| Validation error: _"Dropping the lowest scores requires equal weights"_                           | `weighted_avg_at_least` has `drop_lowest > 0` with unequal item weights.                                          | Use equal weights in a dropped-lowest group, or split differently weighted items into a separate requirement. |
-| Yellow warning in Grading Policy dialog: _"Not in this gradebook: ..."_                           | Typo in a slug/glob or columns haven't been created yet.                                                          | Match the exact column slugs in **Edit column** (e.g., `skill-*` vs. `skills-*`).                             |
-| Student has `F` and earned a `bonus_step`, yet headline grade stays `F`                           | By design, `bonus_step` only lifts a passing tier and never lifts `fallback_grade`.                               | Expected behavior.                                                                                            |
-| Triage bar is not visible in the instructor table                                                 | **Mask grades** is turned on, or the gradebook has neither a grading policy nor scaled columns.                   | Turn off **Mask grades** (or add a grading policy / column scale).                                            |
+| Symptom                                                                                           | Likely cause                                                                                                                                                                                                        | Fix                                                                                                                        |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Student still sees `A` as reachable even after missing past homeworks                             | Those columns are still open (neither `is_locked = true` nor `closes_at <= now`, i.e., effective closure `is_locked \|\| closes_at <= now` is false) with blank scores, so the solver treats them as upcoming work. | Mark finished columns **Closed** (`is_locked = true`), set a `closes_at` close timestamp, or mark blank cells **Missing**. |
+| Calculated column shows an _Incomplete_ badge for students who didn't take an optional oral check | The optional column is not marked optional for completeness.                                                                                                                                                        | Enable **Optional for completeness** on that column.                                                                       |
+| Validation error: _"Dropping the lowest scores requires equal weights"_                           | `weighted_avg_at_least` has `drop_lowest > 0` with unequal item weights.                                                                                                                                            | Use equal weights in a dropped-lowest group, or split differently weighted items into a separate requirement.              |
+| Yellow warning in Grading Policy dialog: _"Not in this gradebook: ..."_                           | Typo in a slug/glob or columns haven't been created yet.                                                                                                                                                            | Match the exact column slugs in **Edit column** (e.g., `skill-*` vs. `skills-*`).                                          |
+| Student has `F` and earned a `bonus_step`, yet headline grade stays `F`                           | By design, `bonus_step` only lifts a passing tier and never lifts `fallback_grade`.                                                                                                                                 | Expected behavior.                                                                                                         |
+| Triage bar is not visible in the instructor table                                                 | **Mask grades** is turned on, or the gradebook has neither a grading policy nor scaled columns.                                                                                                                     | Turn off **Mask grades** (or add a grading policy / column scale).                                                         |
 
 ### Simulating & Verifying Draft Configurations via CLI (Read-Only)
 

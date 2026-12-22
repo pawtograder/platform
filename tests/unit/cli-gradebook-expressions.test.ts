@@ -5,6 +5,7 @@
 import {
   compileRenderExpression,
   evaluateScoreExpressionForStudent,
+  expressionUsesGradingPolicy,
   extractAndValidateDependencies,
   normalizeExpression,
   validateRenderExpression,
@@ -98,6 +99,87 @@ describe("gradebookExpressions", () => {
       const res = extractAndValidateDependencies('W * gradebook_columns("hw-1")', -1, columns, assignments, "W = 0.5");
       expect(res.valid).toBe(true);
       expect(res.dependencies).toEqual({ gradebook_columns: [1] });
+    });
+
+    it("#13: excludes unused prefix helpers (including grading_policy helpers) from dependencies and cycle checks", () => {
+      const policy = {
+        version: 1 as const,
+        bonus_projection_mode: "assume_available" as const,
+        modifiers: [],
+        tiers: [
+          {
+            grade: "A",
+            requirements: [
+              {
+                kind: "count_at_least" as const,
+                targets: ["hw-1"],
+                threshold: { op: ">=" as const, value: 90 },
+                min_count: 1
+              }
+            ]
+          }
+        ]
+      };
+      const prefix = ["course_grade() = grading_policy()", "indirect_grade() = course_grade()"].join("\n");
+
+      // Independent column `hw-1` (id=1) is referenced by the policy, but its expression `"10"`
+      // never calls `course_grade()`, so it must NOT get a policy dependency or a self-cycle.
+      const independent = extractAndValidateDependencies("10", 1, columns, assignments, prefix, {
+        gradingPolicy: policy
+      });
+      expect(independent.valid).toBe(true);
+      expect(independent.dependencies).toBeNull();
+      expect(independent.dependencyErrors).toEqual([]);
+      expect(expressionUsesGradingPolicy("10", prefix)).toBe(false);
+
+      // Even without a grading policy configured, an unrelated column must not fail due to an unused helper.
+      const independentNoPolicy = extractAndValidateDependencies("10", 1, columns, assignments, prefix, {
+        gradingPolicy: null
+      });
+      expect(independentNoPolicy.valid).toBe(true);
+      expect(independentNoPolicy.dependencies).toBeNull();
+
+      // A column that actually calls `course_grade()` (or calls it transitively via `indirect_grade()`)
+      // MUST retain the policy dependencies and report `expressionUsesGradingPolicy === true`.
+      const directCall = extractAndValidateDependencies("course_grade()", 5, columns, assignments, prefix, {
+        gradingPolicy: policy
+      });
+      expect(directCall.valid).toBe(true);
+      expect(directCall.dependencies).toEqual({ gradebook_columns: [1] });
+      expect(expressionUsesGradingPolicy("course_grade()", prefix)).toBe(true);
+
+      const transitiveCall = extractAndValidateDependencies("indirect_grade()", 5, columns, assignments, prefix, {
+        gradingPolicy: policy
+      });
+      expect(transitiveCall.valid).toBe(true);
+      expect(transitiveCall.dependencies).toEqual({ gradebook_columns: [1] });
+      expect(expressionUsesGradingPolicy("indirect_grade()", prefix)).toBe(true);
+
+      // Local parameter and assignment shadowing must prevent following shadowed prefix helpers.
+      const shadowedPrefix = `${prefix}\nsafe_fn(course_grade) = course_grade + 1`;
+      const paramShadowed = extractAndValidateDependencies("safe_fn(10)", 1, columns, assignments, shadowedPrefix, {
+        gradingPolicy: policy
+      });
+      expect(paramShadowed.valid).toBe(true);
+      expect(paramShadowed.dependencies).toBeNull();
+      expect(expressionUsesGradingPolicy("safe_fn(10)", shadowedPrefix)).toBe(false);
+
+      const localShadowedExpr = "course_grade = 5\ncourse_grade + 1";
+      const localShadowed = extractAndValidateDependencies(localShadowedExpr, 1, columns, assignments, prefix, {
+        gradingPolicy: policy
+      });
+      expect(localShadowed.valid).toBe(true);
+      expect(localShadowed.dependencies).toBeNull();
+      expect(expressionUsesGradingPolicy(localShadowedExpr, prefix)).toBe(false);
+
+      // Eager top-level prefix statements ARE evaluated for every expression and must be followed.
+      const eagerPrefix = "base_grade = grading_policy()";
+      expect(expressionUsesGradingPolicy("base_grade + 1", eagerPrefix)).toBe(true);
+      const eagerRes = extractAndValidateDependencies("base_grade + 1", 5, columns, assignments, eagerPrefix, {
+        gradingPolicy: policy
+      });
+      expect(eagerRes.valid).toBe(true);
+      expect(eagerRes.dependencies).toEqual({ gradebook_columns: [1] });
     });
   });
 

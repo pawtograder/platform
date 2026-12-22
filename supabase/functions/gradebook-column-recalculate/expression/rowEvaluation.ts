@@ -548,6 +548,124 @@ function extractBlocks(ast: MathNode): BlockEntry[] {
 }
 
 /**
+ * Determine whether evaluating `(expressionPrefix ?? "") + "\n" + scoreExpression` can invoke
+ * `grading_policy(...)`, either directly, through an eager prefix statement, or via reachable
+ * helper functions defined in `expressionPrefix` or earlier in `scoreExpression`.
+ * Unused helper definitions in `expressionPrefix` do not trigger a match.
+ */
+export function expressionCallsGradingPolicy(
+  scoreExpression: string | null | undefined,
+  expressionPrefix?: string | null,
+  parseFn?: (expr: string) => MathNode
+): boolean {
+  if (!scoreExpression || !scoreExpression.trim()) return false;
+  const prefix = expressionPrefix ?? "";
+  if (!scoreExpression.includes("grading_policy") && !prefix.includes("grading_policy")) {
+    return false;
+  }
+  const parse = parseFn ?? create(all, {}).parse;
+  const combined = prefix + "\n" + scoreExpression;
+  let ast: MathNode;
+  try {
+    ast = parse(combined);
+  } catch {
+    return /\bgrading_policy\s*\(/.test(scoreExpression);
+  }
+
+  const blocks = extractBlocks(ast);
+  type FnDef = { params: Set<string>; expr: MathNode };
+  const fnDefs = new Map<string, FnDef>();
+  const aliasesToPolicy = new Set<string>();
+  const eagerRoots: Array<{ node: MathNode; defs: Map<string, FnDef>; policyAliases: Set<string> }> = [];
+
+  for (const { node } of blocks) {
+    if (node.type === "FunctionAssignmentNode") {
+      const fnAssign = node as unknown as { name: string; params?: string[]; expr: MathNode };
+      fnDefs.set(fnAssign.name, { params: new Set(fnAssign.params ?? []), expr: fnAssign.expr });
+      aliasesToPolicy.delete(fnAssign.name);
+      continue;
+    }
+    eagerRoots.push({ node, defs: new Map(fnDefs), policyAliases: new Set(aliasesToPolicy) });
+    if (node.type === "AssignmentNode") {
+      const assign = node as unknown as { object?: MathNode; value?: MathNode };
+      const lhsName = assign.object?.type === "SymbolNode" ? (assign.object as unknown as { name: string }).name : null;
+      if (lhsName) {
+        const rhsName = assign.value?.type === "SymbolNode" ? (assign.value as unknown as { name: string }).name : null;
+        if (rhsName === "grading_policy" || (rhsName && aliasesToPolicy.has(rhsName))) {
+          aliasesToPolicy.add(lhsName);
+          fnDefs.delete(lhsName);
+        } else if (rhsName && fnDefs.has(rhsName)) {
+          fnDefs.set(lhsName, fnDefs.get(rhsName)!);
+          aliasesToPolicy.delete(lhsName);
+        } else {
+          fnDefs.delete(lhsName);
+          aliasesToPolicy.delete(lhsName);
+        }
+      }
+    }
+  }
+
+  const reachesPolicy = (
+    root: MathNode,
+    defs: Map<string, FnDef>,
+    policyAliases: Set<string>,
+    shadowed: ReadonlySet<string>,
+    visiting: Set<string>
+  ): boolean => {
+    let found = false;
+    root.traverse((child: MathNode, path: string, parent: MathNode | null) => {
+      if (found) return;
+      if (child.type === "FunctionNode") {
+        const fnNode = child as FunctionNode;
+        const name = fnNode.fn?.name;
+        if (name && !shadowed.has(name)) {
+          if (name === "grading_policy" || policyAliases.has(name)) {
+            found = true;
+            return;
+          }
+          const def = defs.get(name);
+          if (def && !visiting.has(name)) {
+            visiting.add(name);
+            if (reachesPolicy(def.expr, defs, policyAliases, def.params, visiting)) {
+              found = true;
+            }
+            visiting.delete(name);
+          }
+        }
+      } else if (
+        child.type === "SymbolNode" &&
+        !(parent?.type === "AssignmentNode" && path === "object") &&
+        !(parent?.type === "FunctionNode" && path === "fn")
+      ) {
+        const name = (child as unknown as { name?: string }).name;
+        if (name && !shadowed.has(name)) {
+          if (name === "grading_policy" || policyAliases.has(name)) {
+            found = true;
+            return;
+          }
+          const def = defs.get(name);
+          if (def && !visiting.has(name)) {
+            visiting.add(name);
+            if (reachesPolicy(def.expr, defs, policyAliases, def.params, visiting)) {
+              found = true;
+            }
+            visiting.delete(name);
+          }
+        }
+      }
+    });
+    return found;
+  };
+
+  for (const { node, defs, policyAliases } of eagerRoots) {
+    if (reachesPolicy(node, defs, policyAliases, new Set(), new Set())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Compile a score expression once (initializing mathjs and instrumenting ASTs once) so
  * simulations and batch previews can evaluate many students with isolated per-student scopes.
  */
@@ -607,11 +725,7 @@ export function createScoreExpressionEvaluator(
 
   // Lazily compile the fast path and traced path at most once each
   let compiledFull: { evaluate: (scope: Record<string, unknown>) => unknown } | null = null;
-  let compiledPrefixBlocks: Array<{
-    compiled: { evaluate: (scope: Record<string, unknown>) => unknown };
-    visible: boolean;
-  }> | null = null;
-  let compiledBodyBlocks: Array<{
+  let compiledCombinedBlocks: Array<{
     compiled: { evaluate: (scope: Record<string, unknown>) => unknown };
     visible: boolean;
   }> | null = null;
@@ -627,24 +741,19 @@ export function createScoreExpressionEvaluator(
   };
 
   const ensureCompiledTraced = () => {
-    if (!compiledBodyBlocks) {
-      compiledPrefixBlocks =
-        config.expressionPrefix && config.expressionPrefix.trim()
-          ? extractBlocks(parse(config.expressionPrefix)).map((b) => ({
-              compiled: instrumentScoreExpression(math, b.node.clone(), class_id).compile(),
-              visible: b.visible
-            }))
-          : [];
-      compiledBodyBlocks = extractBlocks(parse(config.expression)).map((b) => ({
+    if (!compiledCombinedBlocks) {
+      const prefix = config.expressionPrefix ?? "";
+      const combined = prefix + "\n" + config.expression;
+      const prefixLineCount = prefix.split("\n").length;
+      compiledCombinedBlocks = extractBlocks(parse(combined)).map((b) => ({
         compiled: instrumentScoreExpression(math, b.node.clone(), class_id).compile(),
         visible: b.visible
       }));
       cachedRawLines = config.expression.split("\n");
-      cachedLineMap = mapExpressionLinesToBlocks(config.expression);
+      cachedLineMap = mapExpressionLinesToBlocks(combined).slice(prefixLineCount);
     }
     return {
-      prefixBlocks: compiledPrefixBlocks!,
-      bodyBlocks: compiledBodyBlocks!,
+      combinedBlocks: compiledCombinedBlocks!,
       rawLines: cachedRawLines!,
       lineMap: cachedLineMap!
     };
@@ -668,26 +777,21 @@ export function createScoreExpressionEvaluator(
       activeRow = row;
       try {
         if (row.includeTrace) {
-          const { prefixBlocks, bodyBlocks, rawLines, lineMap } = ensureCompiledTraced();
+          const { combinedBlocks, rawLines, lineMap } = ensureCompiledTraced();
           const scope: Record<string, unknown> = { context };
           let lastVisible: unknown = undefined;
-
-          for (const pb of prefixBlocks) {
-            const val = pb.compiled.evaluate(scope);
-            if (pb.visible) lastVisible = val;
-          }
 
           const blockOutcomes: Array<
             { ok: true; value: unknown; display: string; visible: boolean } | { ok: false; error: string }
           > = [];
           let evalError: string | null = null;
 
-          for (const bb of bodyBlocks) {
+          for (const blk of combinedBlocks) {
             if (evalError !== null) break;
             try {
-              const val = bb.compiled.evaluate(scope);
-              if (bb.visible) lastVisible = val;
-              blockOutcomes.push({ ok: true, value: val, display: formatValueForTrace(val), visible: bb.visible });
+              const val = blk.compiled.evaluate(scope);
+              if (blk.visible) lastVisible = val;
+              blockOutcomes.push({ ok: true, value: val, display: formatValueForTrace(val), visible: blk.visible });
             } catch (err) {
               evalError = err instanceof Error ? err.message : String(err);
               blockOutcomes.push({ ok: false, error: evalError });

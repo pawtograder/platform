@@ -11,7 +11,7 @@ import {
   clearRowOverrideValues
 } from "./expression/DependencySource.ts";
 import { extractFinalScore } from "./expression/commonMathFunctions.ts";
-import { instrumentScoreExpression } from "./expression/rowEvaluation.ts";
+import { expressionCallsGradingPolicy, instrumentScoreExpression } from "./expression/rowEvaluation.ts";
 import {
   collectGradingPolicyPatterns,
   compileGradingPolicy,
@@ -115,10 +115,18 @@ type ColumnWithPrefix = Database["public"]["Tables"]["gradebook_columns"]["Row"]
   gradebooks: { expression_prefix: string | null; grading_policy?: unknown | null };
 };
 
-const GRADING_POLICY_CALL_RE = /\bgrading_policy\s*\(/;
-
-function columnCallsGradingPolicy(column: { score_expression?: string | null }): boolean {
-  return Boolean(column.score_expression && GRADING_POLICY_CALL_RE.test(column.score_expression));
+function findPolicyConsumers(columns: ColumnWithPrefix[]): ColumnWithPrefix[] {
+  const anyMention = columns.some(
+    (c) =>
+      Boolean(c.score_expression?.includes("grading_policy")) ||
+      Boolean(c.gradebooks?.expression_prefix?.includes("grading_policy"))
+  );
+  if (!anyMention) return [];
+  const math = create(all, {});
+  const parse = math.parse.bind(math);
+  return columns.filter((column) =>
+    expressionCallsGradingPolicy(column.score_expression, column.gradebooks?.expression_prefix, parse)
+  );
 }
 
 function selectPolicyGradeForMode(evaluation: GradingPolicyEvaluation, mode: string): string {
@@ -167,7 +175,7 @@ async function prepareGradebookPolicyRuntime(
   columns: ColumnWithPrefix[],
   nowMs: number
 ): Promise<PreparedPolicyRuntime | null> {
-  const policyConsumers = columns.filter(columnCallsGradingPolicy);
+  const policyConsumers = findPolicyConsumers(columns);
   if (policyConsumers.length === 0) return null;
   const rawPolicy = columns[0]?.gradebooks?.grading_policy;
   if (rawPolicy === null || rawPolicy === undefined) return null;

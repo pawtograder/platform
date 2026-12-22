@@ -34,6 +34,7 @@ import {
   compileRenderExpressionWithResult,
   createStudentExpressionEvaluator,
   evaluateScoreExpressionForStudent,
+  expressionUsesGradingPolicy,
   extractAndValidateDependencies,
   normalizeExpression,
   validateRenderExpression,
@@ -47,6 +48,7 @@ import {
   buildGradebookSchemaRpcPlan,
   computeGradebookSchemaDiff,
   GRADEBOOK_SCHEMA_VERSION,
+  parseStrictIsoTimestamp,
   preflightGradebookSchemaPlan,
   rpcPlanHasWork,
   validateGradebookSchema,
@@ -158,11 +160,11 @@ function parseOptionalClosesAt(raw: unknown): string | null | undefined {
   }
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const ms = Date.parse(trimmed);
-  if (!Number.isFinite(ms)) {
+  const parsed = parseStrictIsoTimestamp(trimmed);
+  if (!parsed) {
     throw new CLICommandError(`Invalid closes_at timestamp "${raw}" (expected ISO-8601 string or null)`, 400);
   }
-  return new Date(ms).toISOString();
+  return parsed.toISOString();
 }
 
 function formatPolicyExportFlags(triageFlags: {
@@ -2202,8 +2204,8 @@ async function handleColumnsSetLocked(ctx: MCPAuthContext, params: Record<string
         dry_run: dryRun,
         locked,
         updated_count: 0,
-        would_update: toChange.map((c) => ({ id: c.id, slug: c.slug, name: c.name })),
-        already_in_state: already.map((c) => ({ id: c.id, slug: c.slug, name: c.name }))
+        would_update: toChange.map((c) => ({ id: c.id, slug: c.slug, name: c.name, closes_at: c.closes_at })),
+        already_in_state: already.map((c) => ({ id: c.id, slug: c.slug, name: c.name, closes_at: c.closes_at }))
       }
     };
   }
@@ -2224,8 +2226,8 @@ async function handleColumnsSetLocked(ctx: MCPAuthContext, params: Record<string
       dry_run: false,
       locked,
       updated_count: toChange.length,
-      updated: toChange.map((c) => ({ id: c.id, slug: c.slug, name: c.name })),
-      already_in_state: already.map((c) => ({ id: c.id, slug: c.slug, name: c.name }))
+      updated: toChange.map((c) => ({ id: c.id, slug: c.slug, name: c.name, closes_at: c.closes_at })),
+      already_in_state: already.map((c) => ({ id: c.id, slug: c.slug, name: c.name, closes_at: c.closes_at }))
     }
   };
 }
@@ -3109,7 +3111,8 @@ async function handleColumnsValidateExpression(
           instructor_only: c.instructor_only,
           optional_for_completeness: c.optional_for_completeness,
           topic_id: c.topic_id,
-          attempt_number: c.attempt_number
+          attempt_number: c.attempt_number,
+          scale: c.scale
         })),
         {
           expressionPrefix: effectivePrefix,
@@ -4544,6 +4547,9 @@ async function handleGradebookSchemaSimulate(
           item.cells && typeof item.cells === "object" && !Array.isArray(item.cells)
             ? (item.cells as Record<string, RawCellInput>)
             : {},
+        ...(item.private_cells && typeof item.private_cells === "object" && !Array.isArray(item.private_cells)
+          ? { private_cells: item.private_cells as Record<string, RawCellInput> }
+          : {}),
         assignments:
           item.assignments && typeof item.assignments === "object" && !Array.isArray(item.assignments)
             ? (item.assignments as SimulationScenarioInput["assignments"])
@@ -4598,7 +4604,29 @@ async function handleGradebookSchemaSimulate(
       const studentIds = evalStudents.map((s) => s.student_id);
       const colById = new Map(liveColumns.map((c) => [c.id, c]));
 
-      const [normalCellRows, instructorOnlyCellRows, assignRows] = await Promise.all([
+      const draftSlugs = new Set<string>();
+      let draftHasInstructorOnly = false;
+      if (schemaInput && typeof schemaInput === "object" && !Array.isArray(schemaInput)) {
+        const cols = (schemaInput as Record<string, unknown>).columns;
+        if (Array.isArray(cols)) {
+          for (const c of cols) {
+            if (c && typeof c === "object") {
+              const rec = c as Record<string, unknown>;
+              if (typeof rec.slug === "string") {
+                draftSlugs.add(rec.slug.trim());
+              }
+              if (rec.instructor_only === true) {
+                draftHasInstructorOnly = true;
+              }
+            }
+          }
+        }
+      }
+
+      const needsPrivateCascadeRows =
+        !isPrivate && (liveColumns.some((c) => c.instructor_only) || draftHasInstructorOnly);
+
+      const [normalCellRows, privateCascadeCellRows, assignRows] = await Promise.all([
         liveColumns.length > 0
           ? pageAll<{
               student_id: string;
@@ -4623,7 +4651,7 @@ async function handleGradebookSchemaSimulate(
               "Failed to load student cells for schema simulation"
             )
           : Promise.resolve([]),
-        !isPrivate && liveColumns.some((c) => c.instructor_only)
+        needsPrivateCascadeRows && liveColumns.length > 0
           ? pageAll<{
               student_id: string;
               gradebook_column_id: number;
@@ -4643,12 +4671,8 @@ async function handleGradebookSchemaSimulate(
                   .eq("class_id", classData.id)
                   .eq("is_private", true)
                   .in("student_id", studentIds)
-                  .in(
-                    "gradebook_column_id",
-                    liveColumns.filter((c) => c.instructor_only).map((c) => c.id)
-                  )
                   .order("id", { ascending: true }),
-              "Failed to load instructor-only cells for public schema simulation"
+              "Failed to load private cells for public schema simulation cascade"
             )
           : Promise.resolve([]),
         assignments.length > 0
@@ -4667,23 +4691,9 @@ async function handleGradebookSchemaSimulate(
             ) as unknown as Promise<AssignmentReviewsByRoundRow[]>)
           : Promise.resolve([])
       ]);
-      const cellRows = [...normalCellRows, ...instructorOnlyCellRows];
-
-      // Determine slugs present in the draft schema so we don't emit unknown-column warnings for dropped columns
-      const draftSlugs = new Set<string>();
-      if (schemaInput && typeof schemaInput === "object" && !Array.isArray(schemaInput)) {
-        const cols = (schemaInput as Record<string, unknown>).columns;
-        if (Array.isArray(cols)) {
-          for (const c of cols) {
-            if (c && typeof c === "object" && typeof (c as Record<string, unknown>).slug === "string") {
-              draftSlugs.add(((c as Record<string, unknown>).slug as string).trim());
-            }
-          }
-        }
-      }
 
       const cellsByStudent = new Map<string, Record<string, RawCellInput>>();
-      for (const r of cellRows) {
+      for (const r of normalCellRows) {
         const col = colById.get(r.gradebook_column_id);
         if (!col) continue;
         if (draftSlugs.size > 0 && !draftSlugs.has(col.slug)) continue;
@@ -4699,12 +4709,30 @@ async function handleGradebookSchemaSimulate(
         cellsByStudent.set(r.student_id, rec);
       }
 
+      const privateCellsByStudent = new Map<string, Record<string, RawCellInput>>();
+      for (const r of privateCascadeCellRows) {
+        const col = colById.get(r.gradebook_column_id);
+        if (!col) continue;
+        if (draftSlugs.size > 0 && !draftSlugs.has(col.slug)) continue;
+        const rec = privateCellsByStudent.get(r.student_id) ?? {};
+        rec[col.slug] = {
+          score: r.score,
+          score_override: r.score_override,
+          is_missing: r.is_missing,
+          is_excused: r.is_excused,
+          is_droppable: r.is_droppable,
+          released: r.released
+        };
+        privateCellsByStudent.set(r.student_id, rec);
+      }
+
       for (const student of evalStudents) {
         scenarios.push({
           id: student.student_id,
           name: student.name ?? student.email ?? student.student_id,
           source: "roster",
           cells: cellsByStudent.get(student.student_id) ?? {},
+          ...(needsPrivateCascadeRows ? { private_cells: privateCellsByStudent.get(student.student_id) ?? {} } : {}),
           assignment_rows: assignRows.filter((r) => r.student_private_profile_id === student.student_id)
         });
       }
@@ -5145,10 +5173,11 @@ async function handlePolicySet(ctx: MCPAuthContext, params: Record<string, unkno
     );
   }
 
-  // Re-validate and refresh dependencies for any column that calls `grading_policy(...)` so
-  // updating the policy can neither introduce a cycle nor leave stale DB dependency lists.
+  // Re-validate and refresh dependencies for any column that calls `grading_policy(...)`
+  // (directly or via a reachable `expression_prefix` helper) so updating or clearing the policy
+  // can neither introduce a cycle nor leave stale DB dependency lists.
   const policyExprColumns = columns.filter(
-    (c) => c.score_expression && /\bgrading_policy\s*\(/.test(c.score_expression)
+    (c) => c.score_expression && expressionUsesGradingPolicy(c.score_expression, gradebook.expression_prefix)
   );
   const dependencyUpdates: Array<{ id: number; slug: string; dependencies: Json }> = [];
   if (policyExprColumns.length > 0) {
@@ -5182,7 +5211,8 @@ async function handlePolicySet(ctx: MCPAuthContext, params: Record<string, unkno
     }
   }
 
-  const changed = !canonicalJsonEqual(nextPolicy, gradebook.grading_policy ?? null);
+  const policyChanged = !canonicalJsonEqual(nextPolicy, gradebook.grading_policy ?? null);
+  const changed = policyChanged || dependencyUpdates.length > 0;
   const summary = nextPolicy ? summarizeGradingPolicy(nextPolicy) : null;
 
   if (!changed || dryRun) {
@@ -5192,6 +5222,8 @@ async function handlePolicySet(ctx: MCPAuthContext, params: Record<string, unkno
         dry_run: dryRun,
         updated: false,
         changed,
+        policy_changed: policyChanged,
+        dependencies_refreshed: dependencyUpdates.map((u) => u.slug),
         cleared: nextPolicy === null && gradebook.grading_policy != null,
         summary,
         unknown_slugs: unknownSlugs
@@ -5206,27 +5238,17 @@ async function handlePolicySet(ctx: MCPAuthContext, params: Record<string, unkno
     );
   }
 
-  const { error } = await supabase
-    .from("gradebooks")
-    .update({ grading_policy: nextPolicy as unknown as Json })
-    .eq("id", gradebook.id)
-    .eq("class_id", classData.id);
+  const userClient = await createAuthenticatedSupabaseClient(ctx.userId);
+  const { error } = await userClient.rpc("gradebook_update_policy_with_dependencies", {
+    p_gradebook_id: gradebook.id,
+    p_grading_policy: nextPolicy as unknown as Json,
+    p_column_dependencies: dependencyUpdates.map((u) => ({
+      id: u.id,
+      dependencies: u.dependencies
+    })) as unknown as Json
+  });
   if (error) {
     throw new CLICommandError(`Failed to update grading policy: ${error.message}`, 500);
-  }
-
-  for (const upd of dependencyUpdates) {
-    const { error: depErr } = await supabase
-      .from("gradebook_columns")
-      .update({ dependencies: upd.dependencies })
-      .eq("id", upd.id)
-      .eq("gradebook_id", gradebook.id);
-    if (depErr) {
-      throw new CLICommandError(
-        `Saved grading policy, but failed to refresh dependencies on "${upd.slug}": ${depErr.message}`,
-        500
-      );
-    }
   }
 
   return {
@@ -5235,7 +5257,9 @@ async function handlePolicySet(ctx: MCPAuthContext, params: Record<string, unkno
       dry_run: false,
       updated: true,
       changed: true,
-      cleared: nextPolicy === null,
+      policy_changed: policyChanged,
+      dependencies_refreshed: dependencyUpdates.map((u) => u.slug),
+      cleared: nextPolicy === null && gradebook.grading_policy != null,
       summary,
       unknown_slugs: unknownSlugs
     }

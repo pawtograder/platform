@@ -1315,3 +1315,228 @@ describe("evaluateExpressionTestCases (columns test-expression --cases)", () => 
     expect(sim.students[3].columns["final-grade"].rendered).toBe("A");
   });
 });
+
+describe("CodeRabbit review regressions (#31, #36, #37, #38)", () => {
+  test("#31: public view uses private ordinary inputs for instructor-only cascade while keeping public outputs strictly public", () => {
+    const schema = {
+      schema_version: 1,
+      gradebook: { name: "Two-Row Privacy Cascade" },
+      columns: [
+        { slug: "hw", name: "HW", max_score: 100, released: true },
+        { slug: "unreleased-hw", name: "Unreleased HW", max_score: 100, released: false },
+        {
+          slug: "secret-calc",
+          name: "Secret Calc",
+          max_score: 100,
+          instructor_only: true,
+          released: false,
+          score_expression: 'gradebook_columns("hw") + gradebook_columns("unreleased-hw")'
+        },
+        {
+          slug: "pub-from-secret",
+          name: "Public From Secret",
+          max_score: 200,
+          released: true,
+          score_expression: 'gradebook_columns("secret-calc")'
+        },
+        {
+          slug: "pub-direct",
+          name: "Public Direct",
+          max_score: 100,
+          released: true,
+          score_expression: 'gradebook_columns("hw")'
+        }
+      ]
+    };
+
+    const sim = simulateGradebookSchema(
+      schema,
+      [
+        {
+          name: "Divergent Private/Public Student",
+          source: "roster",
+          view: "public",
+          cells: {
+            hw: { score: 10, released: true },
+            "unreleased-hw": { score: 5, released: false }
+          },
+          private_cells: {
+            hw: { score: 77, released: true },
+            "unreleased-hw": { score: 23, released: false }
+          }
+        }
+      ],
+      { view: "public" }
+    );
+
+    expect(sim.valid).toBe(true);
+    expect(sim.summary.all_passed).toBe(true);
+    const cols = sim.students[0].columns;
+    // Public ordinary outputs must strictly reflect public/released views (never leaking private 77 or unreleased 23)
+    expect(cols["hw"].effective_score).toBe(10);
+    expect(cols["unreleased-hw"].effective_score).toBeNull();
+    // Instructor-only column remains hidden in public output
+    expect(cols["secret-calc"].effective_score).toBeNull();
+    // Public column depending on instructor-only calc receives the private cascade result (77 + 23 = 100)
+    expect(cols["pub-from-secret"].effective_score).toBe(100);
+    // Public column directly reading ordinary `hw` still receives the public score (10)
+    expect(cols["pub-direct"].effective_score).toBe(10);
+  });
+
+  test("#36: expected column evaluation errors pass without failing summary while unexpected errors remain fatal", () => {
+    const schema = {
+      schema_version: 1,
+      gradebook: { name: "Expected Error Suite" },
+      columns: [
+        { slug: "hw", name: "HW", max_score: 100 },
+        { slug: "bad", name: "Bad", max_score: 100, score_expression: "nonexistent_fn()" },
+        { slug: "ok", name: "OK", max_score: 100, score_expression: 'gradebook_columns("hw")' }
+      ]
+    };
+
+    // Explicitly expecting the error on `bad` must NOT increment eval_error_count or fail all_passed
+    const expectedPass = simulateGradebookSchema(schema, [
+      {
+        name: "Expected error passes",
+        cells: { hw: 90 },
+        expect: { columns: { bad: { error: true }, ok: 90 } }
+      }
+    ]);
+    expect(expectedPass.valid).toBe(true);
+    expect(expectedPass.summary.eval_error_count).toBe(0);
+    expect(expectedPass.summary.assertion_failed).toBe(0);
+    expect(expectedPass.summary.all_passed).toBe(true);
+
+    // Unexpected error (no error: true expectation on `bad`) remains fatal
+    const unexpectedFail = simulateGradebookSchema(schema, [
+      {
+        name: "Unexpected error fails",
+        cells: { hw: 90 },
+        expect: { columns: { ok: 90 } }
+      }
+    ]);
+    expect(unexpectedFail.valid).toBe(true);
+    expect(unexpectedFail.summary.eval_error_count).toBe(1);
+    expect(unexpectedFail.summary.all_passed).toBe(false);
+
+    // Expecting an error on a column that succeeds still fails the assertion
+    const unmetExpectedErr = simulateGradebookSchema(schema, [
+      {
+        name: "Missing expected error fails",
+        cells: { hw: 90 },
+        expect: { columns: { bad: { error: true }, ok: { error: true } } }
+      }
+    ]);
+    expect(unmetExpectedErr.summary.eval_error_count).toBe(0);
+    expect(unmetExpectedErr.summary.assertion_failed).toBe(1);
+    expect(unmetExpectedErr.summary.all_passed).toBe(false);
+  });
+
+  test("#37: evaluateExpressionTestCases preserves input-column scale for grading_policy()", () => {
+    const discreteScale = {
+      version: 1 as const,
+      entries: [
+        { value: 2, label: "Meets", tone: "success" as const },
+        { value: 0, label: "Not Yet", tone: "danger" as const }
+      ]
+    };
+
+    // With discrete scale {0, 2} and max_score=2, a score of 1 is impossible so `== 1` is unreachable ("F" -> rank 0).
+    // Without preserving `scale`, the column would be treated as continuous [0, 2] and `== 1` would be reachable ("A" -> rank 1).
+    const policy = {
+      version: 1 as const,
+      bonus_projection_mode: "assume_available" as const,
+      fallback_grade: "F",
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "count_at_least" as const,
+              targets: ["skill-1"],
+              threshold: { op: "==" as const, value: 1 },
+              min_count: 1
+            }
+          ]
+        }
+      ]
+    };
+
+    const withScale = evaluateExpressionTestCases(
+      'grading_policy("highest_reachable")',
+      [{ name: "open discrete skill cannot hit 1", inputs: {}, expect_score: 0, expect_rendered: "F" }],
+      [{ id: 1, slug: "skill-1", max_score: 2, scale: discreteScale }],
+      { gradingPolicy: policy, renderExpression: "grading_policy_label(score)" }
+    );
+    expect(withScale[0].passed).toBe(true);
+    expect(withScale[0].score).toBe(0);
+    expect(withScale[0].rendered).toBe("F");
+
+    // And when max_score is null, the discrete scale's max entry (2) still makes `>= 2` reachable ("A" -> rank 1).
+    const nullMaxPolicy = {
+      ...policy,
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "count_at_least" as const,
+              targets: ["skill-1"],
+              threshold: { op: ">=" as const, value: 2 },
+              min_count: 1
+            }
+          ]
+        }
+      ]
+    };
+    const withNullMaxAndScale = evaluateExpressionTestCases(
+      'grading_policy("highest_reachable")',
+      [
+        {
+          name: "scale supplies max entry when max_score is null",
+          inputs: {},
+          expect_score: 11,
+          expect_rendered: "A"
+        }
+      ],
+      [{ id: 1, slug: "skill-1", max_score: null, scale: discreteScale }],
+      { gradingPolicy: nullMaxPolicy, renderExpression: "grading_policy_label(score)" }
+    );
+    expect(withNullMaxAndScale[0].passed).toBe(true);
+    expect(withNullMaxAndScale[0].score).toBe(11);
+    expect(withNullMaxAndScale[0].rendered).toBe("A");
+  });
+
+  test("#38: evaluateExpressionTestCases derives is_missing consistently with schema simulation when rendering", () => {
+    const cols = [{ id: 1, slug: "hw-1", max_score: 100 }];
+
+    // Dependency-free null expression renders "Missing"
+    const depFreeNull = evaluateExpressionTestCases(
+      "1 > 2 ? 10 : null",
+      [{ name: "dep-free null", inputs: {}, expect_score: null, expect_rendered: "Missing" }],
+      cols,
+      { renderExpression: "letter(score, max_score)", maxScoreForRender: 100 }
+    );
+    expect(depFreeNull[0].passed).toBe(true);
+    expect(depFreeNull[0].rendered).toBe("Missing");
+
+    // Runtime-error expression renders "Missing"
+    const runtimeErr = evaluateExpressionTestCases("unknown_fn()", [{ name: "runtime error", inputs: {} }], cols, {
+      renderExpression: "letter(score, max_score)",
+      maxScoreForRender: 100
+    });
+    expect(runtimeErr[0].error).toBeTruthy();
+    expect(runtimeErr[0].rendered).toBe("Missing");
+
+    // Expression with dependencies returning null renders "-"
+    const depBearingNull = evaluateExpressionTestCases(
+      'gradebook_columns("hw-1")',
+      [{ name: "dep-bearing blank", inputs: {}, expect_score: null, expect_rendered: "-" }],
+      cols,
+      { renderExpression: "letter(score, max_score)", maxScoreForRender: 100 }
+    );
+    expect(depBearingNull[0].passed).toBe(true);
+    expect(depBearingNull[0].rendered).toBe("-");
+  });
+});

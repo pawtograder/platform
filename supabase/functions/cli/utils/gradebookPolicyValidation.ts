@@ -895,10 +895,36 @@ function normalizeValidatedPolicy(raw: Record<string, unknown>): Record<string, 
   return out;
 }
 
-function slugMatchesPattern(slug: string, pattern: string): boolean {
-  if (!pattern.includes("*")) return slug === pattern;
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-  return new RegExp(`^${escaped}$`).test(slug);
+/**
+ * Bounded O(pattern.length * slug.length) wildcard matcher supporting `*` (0+ chars) and `?` (1 char).
+ * Avoids constructing a `RegExp` from variable input so repeated wildcards cannot backtrack catastrophically.
+ */
+export function slugMatchesPattern(slug: string, pattern: string): boolean {
+  if (!pattern.includes("*") && !pattern.includes("?")) return slug === pattern;
+  let si = 0;
+  let pi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (si < slug.length) {
+    if (pi < pattern.length && (pattern[pi] === "?" || pattern[pi] === slug[si])) {
+      si++;
+      pi++;
+    } else if (pi < pattern.length && pattern[pi] === "*") {
+      starIdx = pi;
+      matchIdx = si;
+      pi++;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx++;
+      si = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === "*") {
+    pi++;
+  }
+  return pi === pattern.length;
 }
 
 /** Collect every column slug or glob referenced anywhere in a validated grading policy. */

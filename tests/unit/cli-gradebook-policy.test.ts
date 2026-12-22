@@ -27,6 +27,7 @@ import {
   type GradebookSchemaDocument
 } from "../../supabase/functions/cli/utils/gradebookSchema";
 import {
+  expressionUsesGradingPolicy,
   extractAndValidateDependencies,
   validateRenderExpression
 } from "../../supabase/functions/cli/utils/gradebookExpressions";
@@ -667,5 +668,111 @@ describe("gradebookSchema ladders, scales, and group rollups", () => {
         collapsed_mode: "summary_column"
       }
     ]);
+  });
+
+  test("#13 & #32: prefix grading_policy() helper does not cycle independent columns and blocks clearing policy when called", () => {
+    const policy = {
+      version: 1,
+      bonus_projection_mode: "assume_available",
+      modifiers: [],
+      tiers: [
+        {
+          grade: "A",
+          requirements: [
+            {
+              kind: "count_at_least",
+              targets: ["hw"],
+              threshold: { op: ">=", value: 8 },
+              min_count: 1
+            }
+          ]
+        }
+      ]
+    };
+    const prefix = "course_grade() = grading_policy()";
+
+    expect(expressionUsesGradingPolicy("10", prefix)).toBe(false);
+    expect(expressionUsesGradingPolicy("course_grade()", prefix)).toBe(true);
+
+    const state: CurrentGradebookState = {
+      gradebook: {
+        name: "Prefix Policy Course",
+        description: null,
+        expression_prefix: prefix,
+        final_grade_column_slug: "final",
+        grading_policy: policy
+      },
+      features: { "gradebook-column-groups": true, "gradebook-topics": true },
+      columns: [
+        {
+          id: 1,
+          slug: "hw",
+          name: "HW",
+          description: null,
+          max_score: 10,
+          score_expression: "10",
+          render_expression: null,
+          released: true,
+          instructor_only: false,
+          show_max_score: true,
+          show_calculated_ranges: false,
+          sort_order: 0,
+          group_id: null,
+          topic_id: null,
+          attempt_number: null,
+          assignment_backed: false,
+          dependencies: null
+        },
+        {
+          id: 2,
+          slug: "final",
+          name: "Final",
+          description: null,
+          max_score: 11,
+          score_expression: "course_grade()",
+          render_expression: "grading_policy_label(score)",
+          released: false,
+          instructor_only: false,
+          show_max_score: false,
+          show_calculated_ranges: false,
+          sort_order: 1,
+          group_id: null,
+          topic_id: null,
+          attempt_number: null,
+          assignment_backed: false,
+          dependencies: { gradebook_columns: [1] }
+        }
+      ],
+      groups: [],
+      topics: []
+    };
+
+    // Validating with policy intact succeeds (no false self-cycle on `hw`).
+    const keepDoc = validateGradebookSchema({
+      schema_version: GRADEBOOK_SCHEMA_VERSION,
+      gradebook: { name: "Prefix Policy Course", expression_prefix: prefix, grading_policy: policy },
+      columns: [
+        { slug: "hw", name: "HW", max_score: 10, score_expression: "10" },
+        { slug: "final", name: "Final", max_score: 11, score_expression: "course_grade()" }
+      ]
+    });
+    expect(keepDoc.valid).toBe(true);
+    const keepDiff = computeGradebookSchemaDiff(state, keepDoc.schema!);
+    const keepPreflight = preflightGradebookSchemaPlan(state, keepDoc.schema!, keepDiff, preflightTools);
+    expect(keepPreflight.errors).toEqual([]);
+
+    // Clearing the policy fails preflight because `final` calls `grading_policy()` through `course_grade()`.
+    const clearDoc = validateGradebookSchema({
+      schema_version: GRADEBOOK_SCHEMA_VERSION,
+      gradebook: { name: "Prefix Policy Course", expression_prefix: prefix, grading_policy: null },
+      columns: [
+        { slug: "hw", name: "HW", max_score: 10, score_expression: "10" },
+        { slug: "final", name: "Final", max_score: 11, score_expression: "course_grade()" }
+      ]
+    });
+    expect(clearDoc.valid).toBe(true);
+    const clearDiff = computeGradebookSchemaDiff(state, clearDoc.schema!);
+    const clearPreflight = preflightGradebookSchemaPlan(state, clearDoc.schema!, clearDiff, preflightTools);
+    expect(clearPreflight.errors.join("\n")).toMatch(/final.*grading_policy/i);
   });
 });

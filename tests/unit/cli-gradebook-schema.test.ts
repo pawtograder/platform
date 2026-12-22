@@ -6,6 +6,7 @@ import {
   buildGradebookSchemaRpcPlan,
   computeGradebookSchemaDiff,
   GRADEBOOK_SCHEMA_VERSION,
+  parseStrictIsoTimestamp,
   preflightGradebookSchemaPlan,
   validateGradebookSchema,
   type CurrentGradebookState,
@@ -1204,6 +1205,56 @@ describe("gradebookSchema", () => {
       const diff = computeGradebookSchemaDiff(withPolicy, removingPolicy);
       const preflight = preflightGradebookSchemaPlan(withPolicy, removingPolicy, diff, tools);
       expect(preflight.errors.join("\n")).toMatch(/policy-grade.*grading_policy/i);
+    });
+
+    it("#35: parseStrictIsoTimestamp and closes_at validation reject impossible calendar dates while preserving valid offsets and null", () => {
+      // Valid timestamps with Z and explicit offsets (including leap day 2028-02-29)
+      for (const validTs of [
+        "2027-03-19T12:00:00Z",
+        "2027-03-19T12:00:00.123Z",
+        "2027-03-19T12:00:00+05:00",
+        "2027-03-19T12:00:00-04:00",
+        "2027-03-19T12:00:00.123456+00:00",
+        "2028-02-29T23:59:59Z"
+      ]) {
+        expect(parseStrictIsoTimestamp(validTs)).not.toBeNull();
+        const res = validateGradebookSchema({
+          schema_version: 1,
+          columns: [{ slug: "c-1", name: "C1", max_score: 100, closes_at: validTs }]
+        });
+        expect(res.valid).toBe(true);
+        expect(res.schema?.columns[0]?.closes_at).toBe(validTs);
+      }
+
+      // Explicit null clears closes_at
+      const cleared = validateGradebookSchema({
+        schema_version: 1,
+        columns: [{ slug: "c-1", name: "C1", max_score: 100, closes_at: null }]
+      });
+      expect(cleared.valid).toBe(true);
+      expect(cleared.schema?.columns[0]?.closes_at).toBeNull();
+
+      // Impossible calendar dates (would roll over in JS Date.parse), invalid times/offsets, missing timezone
+      for (const badTs of [
+        "2027-02-30T12:00:00Z",
+        "2027-02-29T12:00:00Z",
+        "2027-04-31T00:00:00+00:00",
+        "2027-13-01T00:00:00Z",
+        "2027-03-19T25:00:00Z",
+        "2027-03-19T12:00:00+25:00",
+        "2027-03-19T12:00:00",
+        "2027-03-19",
+        "not-a-date",
+        ""
+      ]) {
+        expect(parseStrictIsoTimestamp(badTs)).toBeNull();
+        const res = validateGradebookSchema({
+          schema_version: 1,
+          columns: [{ slug: "c-1", name: "C1", max_score: 100, closes_at: badTs }]
+        });
+        expect(res.valid).toBe(false);
+        expect(res.errors.join(" ")).toMatch(/closes_at/);
+      }
     });
   });
 });

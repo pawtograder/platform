@@ -9,7 +9,9 @@ DROP POLICY IF EXISTS "Gradebook managers can edit the grading policy" ON public
 REVOKE UPDATE (grading_policy) ON public.gradebooks FROM authenticated;
 -- Restore the table-level grant from 20250614231720 (with no UPDATE policy it allows nothing).
 GRANT UPDATE ON TABLE public.gradebooks TO authenticated;
+DROP TRIGGER IF EXISTS a_sync_gradebook_policy_binding_queue ON public.gradebooks;
 DROP TRIGGER IF EXISTS trg_sync_gradebook_policy_binding_queue ON public.gradebooks;
+DROP FUNCTION IF EXISTS public.gradebook_update_policy_with_dependencies(bigint, jsonb, jsonb);
 DROP FUNCTION IF EXISTS public.sync_gradebook_policy_binding_queue();
 DROP TABLE IF EXISTS public.gradebook_policy_binding_queue;
 DROP TRIGGER IF EXISTS broadcast_gradebook_policy_change ON public.gradebooks;

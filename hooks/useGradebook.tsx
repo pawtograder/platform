@@ -26,7 +26,10 @@ import { Database } from "@/utils/supabase/SupabaseTypes";
 // Dynamic import of mathjs to reduce build memory usage
 // Types are imported statically for type checking, but actual library is loaded dynamically
 import type { Matrix } from "mathjs";
-import { extractAndValidateExpressionDependencies } from "@/lib/gradebookExpressionDependencies";
+import {
+  expressionUsesGradingPolicy,
+  extractAndValidateExpressionDependencies
+} from "@/lib/gradebookExpressionDependencies";
 import {
   compileGradingPolicy,
   parseGradingPolicy,
@@ -50,7 +53,7 @@ let mathjsCache: {
   Matrix: typeof import("mathjs").Matrix;
 } | null = null;
 
-async function loadMathJS() {
+export async function loadMathJS() {
   if (mathjsCache) {
     return mathjsCache;
   }
@@ -495,7 +498,7 @@ export function useAreAllDependenciesReleased(columnId: number): boolean {
 
   return dependenciesReleased;
 }
-class StudentGradebookController {
+export class StudentGradebookController {
   private _columnsForStudent: GradebookColumnStudent[] = [];
   private _profile_id: string;
   private _columnStudentSubscribers: Map<number, ((item: GradebookColumnStudent | undefined) => void)[]> = new Map();
@@ -531,6 +534,12 @@ class StudentGradebookController {
     this._unsubscribes.push(unsubscribe);
   }
 
+  private _incompleteValuesEqual(a: Json, b: Json): boolean {
+    if (a === b) return true;
+    if (a == null || b == null) return false;
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+
   private _columnStudentSnapshotEqual(a: GradebookColumnStudent, b: GradebookColumnStudent): boolean {
     return (
       a.id === b.id &&
@@ -539,7 +548,11 @@ class StudentGradebookController {
       a.gradebook_column_id === b.gradebook_column_id &&
       a.is_recalculating === b.is_recalculating &&
       a.is_missing === b.is_missing &&
-      a.is_excused === b.is_excused
+      a.is_excused === b.is_excused &&
+      a.released === b.released &&
+      a.is_droppable === b.is_droppable &&
+      a.score_override_note === b.score_override_note &&
+      this._incompleteValuesEqual(a.incomplete_values, b.incomplete_values)
     );
   }
 
@@ -588,16 +601,8 @@ class StudentGradebookController {
   private _arraysEqual(a: GradebookColumnStudent[], b: GradebookColumnStudent[]): boolean {
     if (a.length !== b.length) return false;
 
-    // Simple check - compare by id and basic score fields
     for (let i = 0; i < a.length; i++) {
-      const aItem = a[i];
-      const bItem = b[i];
-      if (
-        aItem.id !== bItem.id ||
-        aItem.score !== bItem.score ||
-        aItem.score_override !== bItem.score_override ||
-        aItem.gradebook_column_id !== bItem.gradebook_column_id
-      ) {
+      if (!this._columnStudentSnapshotEqual(a[i], b[i])) {
         return false;
       }
     }
@@ -1505,10 +1510,14 @@ export class GradebookController {
   public studentSubmissions: Map<string, Database["public"]["Views"]["active_submissions_for_class"]["Row"][]> =
     new Map();
 
+  private _client: SupabaseClient<Database>;
   private _assignments?: Assignment[];
   private _isInstructorOrGrader: boolean;
   /** Full prefix string prepended to every column render expression (from gradebooks.expression_prefix). */
   private _expression_prefix: string = "";
+  private _cachedGradingPolicyRaw: Json | null | undefined = undefined;
+  private _cachedGradingPolicy: GradebookGradingPolicyV1 | null = null;
+  private _cachedGradingPolicyLabelKey: string = "";
   readonly gradebook_id: number;
   readonly class_id: number;
 
@@ -1526,6 +1535,7 @@ export class GradebookController {
     initialGradebookRecords?: GradebookRecordsForStudent[] | null
   ) {
     const client = createClient();
+    this._client = client;
     this._isInstructorOrGrader = isInstructorOrGrader;
     this.gradebook_id = gradebook_id;
     this.class_id = class_id;
@@ -1642,8 +1652,42 @@ export class GradebookController {
     this._expression_prefix = row?.expression_prefix ?? "";
   }
 
+  private _ensureGradingPolicyCache(): {
+    policy: GradebookGradingPolicyV1 | null;
+    labelKey: string;
+  } {
+    const raw = this.gradingPolicyRaw;
+    if (raw !== this._cachedGradingPolicyRaw) {
+      this._cachedGradingPolicyRaw = raw;
+      if (raw === null || raw === undefined) {
+        this._cachedGradingPolicy = null;
+        this._cachedGradingPolicyLabelKey = "";
+      } else {
+        const parsed = parseGradingPolicy(raw);
+        this._cachedGradingPolicy = parsed.ok ? parsed.value : null;
+        this._cachedGradingPolicyLabelKey =
+          parsed.ok && parsed.value
+            ? JSON.stringify({
+                tiers: parsed.value.tiers.map((t) => t.grade),
+                fallback_grade: parsed.value.fallback_grade ?? null
+              })
+            : "";
+      }
+    }
+    return {
+      policy: this._cachedGradingPolicy,
+      labelKey: this._cachedGradingPolicyLabelKey
+    };
+  }
+
+  private _gradingPolicyLabelKey(): string {
+    return this._ensureGradingPolicyCache().labelKey;
+  }
+
   private syncCellRenderersFromColumns(columns: GradebookColumn[]) {
     this._hydrateExpressionPrefixFromGradebookRows(this.gradebook_row.rows);
+    this._cachedGradingPolicyRaw = undefined;
+    const policyLabelKey = this._gradingPolicyLabelKey();
     const idSet = new Set(columns.map((c) => c.id));
     for (const id of this.cellRenderersByColumnId.keys()) {
       if (!idSet.has(id)) {
@@ -1652,7 +1696,7 @@ export class GradebookController {
       }
     }
     for (const col of columns) {
-      const sourceKey = this.fullRenderExpressionForColumn(col);
+      const sourceKey = `${this.fullRenderExpressionForColumn(col)}\0${policyLabelKey}`;
       if (this.cellRendererSourceKeysByColumnId.get(col.id) !== sourceKey) {
         this.cellRendererSourceKeysByColumnId.set(col.id, sourceKey);
         this.cellRenderersByColumnId.set(col.id, this.createRendererForColumn(col));
@@ -1727,10 +1771,7 @@ export class GradebookController {
 
   /** Parsed `gradebooks.grading_policy`, or null when unset or invalid. */
   public get gradingPolicy(): GradebookGradingPolicyV1 | null {
-    const raw = this.gradingPolicyRaw;
-    if (raw === null || raw === undefined) return null;
-    const parsed = parseGradingPolicy(raw);
-    return parsed.ok ? parsed.value : null;
+    return this._ensureGradingPolicyCache().policy;
   }
 
   /**
@@ -1743,9 +1784,17 @@ export class GradebookController {
     if (!parsed.ok) throw new Error(`Invalid grading policy: ${parsed.error}`);
     const nextPolicy = parsed.value;
     // Validate and refresh stored dependencies for any column calling `grading_policy(...)`
-    // so changing or clearing the policy cannot introduce a cycle or leave stale DB deps.
+    // directly or through a reachable expression_prefix helper so changing or clearing the
+    // policy cannot introduce a cycle or leave stale DB deps.
+    const math = this._getSharedMath();
     const policyExprCols = this.gradebook_columns.rows.filter(
-      (c) => c.score_expression && /\bgrading_policy\s*\(/.test(c.score_expression)
+      (c) =>
+        c.score_expression &&
+        expressionUsesGradingPolicy({
+          parse: (source) => math.parse(source),
+          expr: c.score_expression,
+          expressionPrefix: this._expression_prefix
+        })
     );
     const depUpdates: Array<{ id: number; dependencies: Json }> = [];
     for (const col of policyExprCols) {
@@ -1761,10 +1810,19 @@ export class GradebookController {
         depUpdates.push({ id: col.id, dependencies: nextDeps });
       }
     }
-    await this.gradebook_row.update(this.gradebook_id, { grading_policy: (nextPolicy ?? null) as Json | null });
-    for (const upd of depUpdates) {
-      await this.gradebook_columns.update(upd.id, { dependencies: upd.dependencies });
+    const { error } = await this._client.rpc("gradebook_update_policy_with_dependencies", {
+      p_gradebook_id: this.gradebook_id,
+      p_grading_policy: (nextPolicy ?? null) as Json,
+      p_column_dependencies: depUpdates.map((u) => ({ id: u.id, dependencies: u.dependencies })) as unknown as Json
+    });
+    if (error) {
+      throw new Error(getUserFacingErrorMessage(error));
     }
+    await Promise.all([
+      this.gradebook_row.refetchByIds([this.gradebook_id]),
+      depUpdates.length > 0 ? this.gradebook_columns.refetchByIds(depUpdates.map((u) => u.id)) : Promise.resolve()
+    ]);
+    this.syncCellRenderersFromColumns(this.gradebook_columns.rows);
   }
 
   // Removed old subscription methods - use TableController directly
@@ -2043,6 +2101,7 @@ export class GradebookController {
       const expr = math.parse(theRenderExpression);
       const compiled = expr.compile();
       const cache = new Map<string, string>();
+      let cachedPolicyKey = this._gradingPolicyLabelKey();
       const Renderer = (cell: RendererParams) => {
         try {
           if (cell.is_missing) {
@@ -2050,6 +2109,11 @@ export class GradebookController {
           }
           if ((cell.score_override ?? cell.score) === null || (cell.score_override ?? cell.score) === undefined) {
             return "-";
+          }
+          const policyKey = this._gradingPolicyLabelKey();
+          if (policyKey !== cachedPolicyKey) {
+            cache.clear();
+            cachedPolicyKey = policyKey;
           }
           const key = JSON.stringify(cell);
           if (cache.has(key)) {

@@ -3,7 +3,13 @@
 import { Label } from "@/components/ui/label";
 import { useColorMode } from "@/components/ui/color-mode";
 import { useAllStudentRoles } from "@/hooks/useCourseController";
-import { useGradebookColumns, useGradebookController, useGradebookExpressionPrefix } from "@/hooks/useGradebook";
+import {
+  useGradebookColumns,
+  useGradebookController,
+  useGradebookExpressionPrefix,
+  useGradebookGradingPolicy
+} from "@/hooks/useGradebook";
+import type { GradebookGradingPolicyV1 } from "@/lib/gradebookGradingPolicy";
 import {
   evaluateForStudent,
   evaluateRenderExpression,
@@ -89,6 +95,12 @@ function useLoadedMathJS(): { math: MathJSNS | null; loadError: string | null } 
   return { math, loadError };
 }
 
+// Allow partial hook mocks in unit tests that omit `useGradebookGradingPolicy`.
+const useOptionalGradingPolicy =
+  typeof useGradebookGradingPolicy === "function"
+    ? useGradebookGradingPolicy
+    : () => ({ policy: undefined as GradebookGradingPolicyV1 | null | undefined, raw: null, error: null });
+
 /**
  * Expression builder panel. Provides:
  *  - Live parse / dependency validation of the entered score expression.
@@ -147,8 +159,12 @@ export function ExpressionBuilder(props: Props) {
   );
 
   // Subscribe to `gradebooks.expression_prefix` (prepended to score & render
-  // expressions) so validation and preview re-run if another instructor edits it.
+  // expressions) and `gradebooks.grading_policy` so validation and preview
+  // re-run if another instructor edits either in the background.
   const expressionPrefix = useGradebookExpressionPrefix();
+  const { policy: subscribedGradingPolicy } = useOptionalGradingPolicy();
+  const gradingPolicy =
+    subscribedGradingPolicy !== undefined ? subscribedGradingPolicy : gradebookController.gradingPolicy;
 
   // In collapsed mode (or before any student exists in the class), still run a
   // lightweight runtime check so type/return-shape errors (e.g. sum(5) or a bare
@@ -258,7 +274,8 @@ export function ExpressionBuilder(props: Props) {
     hasRealSelectedStudent,
     editingColumnId,
     expressionPrefix,
-    gradebookColumnsKey
+    gradebookColumnsKey,
+    gradingPolicy
   ]);
 
   useEffect(() => {
@@ -284,9 +301,9 @@ export function ExpressionBuilder(props: Props) {
       renderExpression,
       rawScore,
       maxScore ?? undefined,
-      gradebookController.gradingPolicy
+      gradingPolicy
     );
-  }, [math, expressionPrefix, renderExpression, rawScore, maxScore, gradebookController]);
+  }, [math, expressionPrefix, renderExpression, rawScore, maxScore, gradingPolicy]);
 
   if (!isExpanded) {
     return (

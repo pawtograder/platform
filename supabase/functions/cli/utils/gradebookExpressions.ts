@@ -18,7 +18,17 @@
  * and Deno both load it.
  */
 
-import { all, create, isDenseMatrix, type ConstantNode, type FunctionNode, type MathNode, type Matrix } from "mathjs";
+import {
+  all,
+  create,
+  isDenseMatrix,
+  type ConstantNode,
+  type FunctionAssignmentNode,
+  type FunctionNode,
+  type MathNode,
+  type Matrix,
+  type SymbolNode
+} from "mathjs";
 import { minimatch } from "minimatch";
 import {
   assignmentDependencyValues,
@@ -220,10 +230,196 @@ export function normalizeExpression(expr: string | null | undefined): string | n
   return trimmed.length === 0 ? null : expr;
 }
 
+interface ParsedExpressionWithPrefix {
+  exprNode: MathNode;
+  helperDefs: Map<string, MathNode[]>;
+  eagerNodes: MathNode[];
+}
+
+function parseExpressionWithPrefix(
+  normalizedExpr: string,
+  expressionPrefix?: string | null
+): { parsed: ParsedExpressionWithPrefix; parseError: null } | { parsed: null; parseError: string } {
+  const math = createBaseMath();
+  const helperDefs = new Map<string, MathNode[]>();
+  const eagerNodes: MathNode[] = [];
+
+  const trimmedPrefix = (expressionPrefix ?? "").trim();
+  if (trimmedPrefix) {
+    let prefixNode: MathNode;
+    try {
+      prefixNode = math.parse(trimmedPrefix);
+    } catch (err) {
+      return {
+        parsed: null,
+        parseError: `Gradebook expression prefix error: ${err instanceof Error ? err.message : String(err)}`
+      };
+    }
+    const prefixAny = prefixNode as unknown as {
+      type?: string;
+      blocks?: Array<{ node: MathNode }>;
+    };
+    const topLevelNodes =
+      prefixAny.type === "BlockNode" && Array.isArray(prefixAny.blocks)
+        ? prefixAny.blocks.map((b) => b.node)
+        : [prefixNode];
+    for (const stmt of topLevelNodes) {
+      if (stmt.type === "FunctionAssignmentNode") {
+        const fnDef = stmt as FunctionAssignmentNode;
+        const list = helperDefs.get(fnDef.name) ?? [];
+        // Keep the full FunctionAssignmentNode so its parameter names shadow
+        // outer prefix helper names while traversing its body.
+        list.push(fnDef);
+        helperDefs.set(fnDef.name, list);
+      } else {
+        eagerNodes.push(stmt);
+      }
+    }
+  }
+
+  let exprNode: MathNode;
+  try {
+    exprNode = math.parse(normalizedExpr);
+  } catch (err) {
+    return {
+      parsed: null,
+      parseError: err instanceof Error ? err.message : String(err)
+    };
+  }
+
+  return { parsed: { exprNode, helperDefs, eagerNodes }, parseError: null };
+}
+
+/**
+ * Walk the AST of `parsed.exprNode`, all eager prefix statements, and ONLY the prefix
+ * helper definitions reachable (directly or transitively) from them, respecting local
+ * parameter and assignment shadowing (mirroring `lib/gradebookExpressionDependencies.ts`).
+ *
+ * `onFunctionCall` returns `true` when it handles a built-in function call itself (skipping
+ * helper-definition lookup and default argument traversal; it may invoke `walkChild` for any
+ * remaining arguments it wants walked).
+ */
+function walkReachableExpressionAst(
+  parsed: ParsedExpressionWithPrefix,
+  onFunctionCall: (
+    fnNode: FunctionNode,
+    functionName: string,
+    shadowed: ReadonlySet<string>,
+    walkChild: (child: MathNode, childShadowed: ReadonlySet<string>) => void
+  ) => boolean
+): void {
+  const { exprNode, helperDefs, eagerNodes } = parsed;
+  const visitedHelpers = new Set<string>();
+  const queue: MathNode[] = [exprNode, ...eagerNodes];
+
+  const walkNode = (node: MathNode, shadowed: ReadonlySet<string>): void => {
+    if (node.type === "FunctionAssignmentNode") {
+      const fnDef = node as FunctionAssignmentNode;
+      const nextShadowed = new Set(shadowed);
+      const rawParams = (fnDef as unknown as { params?: Array<string | { name?: string }> }).params ?? [];
+      for (const p of rawParams) {
+        const paramName = typeof p === "string" ? p : p?.name;
+        if (paramName) nextShadowed.add(paramName);
+      }
+      walkNode(fnDef.expr, nextShadowed);
+      return;
+    }
+    if (node.type === "BlockNode") {
+      const blocks = (node as unknown as { blocks?: Array<{ node: MathNode }> }).blocks ?? [];
+      const blockShadowed = new Set(shadowed);
+      for (const block of blocks) {
+        const stmt = block.node;
+        walkNode(stmt, blockShadowed);
+        if (stmt.type === "AssignmentNode") {
+          const obj = (stmt as unknown as { object?: MathNode }).object;
+          if (obj?.type === "SymbolNode") {
+            blockShadowed.add((obj as SymbolNode).name);
+          }
+        } else if (stmt.type === "FunctionAssignmentNode") {
+          blockShadowed.add((stmt as FunctionAssignmentNode).name);
+        }
+      }
+      return;
+    }
+    if (node.type === "AssignmentNode") {
+      const assign = node as unknown as { value?: MathNode; index?: MathNode };
+      if (assign.index) walkNode(assign.index, shadowed);
+      if (assign.value) walkNode(assign.value, shadowed);
+      return;
+    }
+    if (node.type === "FunctionNode") {
+      const fnNode = node as FunctionNode;
+      const functionName = fnNode.fn?.name;
+      if (typeof functionName === "string") {
+        if (onFunctionCall(fnNode, functionName, shadowed, walkNode)) {
+          return;
+        }
+        if (!shadowed.has(functionName) && helperDefs.has(functionName) && !visitedHelpers.has(functionName)) {
+          visitedHelpers.add(functionName);
+          queue.push(...helperDefs.get(functionName)!);
+        }
+      } else if (fnNode.fn) {
+        walkNode(fnNode.fn, shadowed);
+      }
+      for (const arg of fnNode.args) {
+        walkNode(arg, shadowed);
+      }
+      return;
+    }
+    // Also follow prefix helpers passed by value as callbacks (e.g. `countif(cols, passes)`),
+    // unless shadowed by a local parameter or assignment binding.
+    if (node.type === "SymbolNode") {
+      const symName = (node as SymbolNode).name;
+      if (!shadowed.has(symName) && helperDefs.has(symName) && !visitedHelpers.has(symName)) {
+        visitedHelpers.add(symName);
+        queue.push(...helperDefs.get(symName)!);
+      }
+      return;
+    }
+    (node as unknown as { forEach?: (cb: (child: MathNode) => void) => void }).forEach?.((child: MathNode) => {
+      walkNode(child, shadowed);
+    });
+  };
+
+  while (queue.length > 0) {
+    walkNode(queue.shift()!, new Set());
+  }
+}
+
+/**
+ * Return true iff `expr` invokes `grading_policy(...)` directly, through an eager statement
+ * in `expressionPrefix`, or transitively through a reachable prefix helper function.
+ */
+export function expressionUsesGradingPolicy(
+  expr: string | null | undefined,
+  expressionPrefix?: string | null
+): boolean {
+  const normalized = normalizeExpression(expr);
+  if (normalized === null) return false;
+  const parsedRes = parseExpressionWithPrefix(normalized, expressionPrefix);
+  if (parsedRes.parseError !== null) {
+    return /\bgrading_policy\s*\(/.test(normalized);
+  }
+  let usesPolicy = false;
+  walkReachableExpressionAst(parsedRes.parsed, (_fnNode, functionName, shadowed) => {
+    if (functionName === "grading_policy" && !shadowed.has("grading_policy")) {
+      usesPolicy = true;
+      return true;
+    }
+    return false;
+  });
+  return usesPolicy;
+}
+
 /**
  * Parse a score expression, resolve all `gradebook_columns("...")` and
  * `assignments("...")` glob dependencies against the class's current columns
  * and assignments, and detect dependency cycles.
+ *
+ * Only prefix helper functions actually invoked (directly or transitively) by the
+ * column's expression or eager prefix statements contribute dependencies, so an
+ * unused prefix helper referencing `grading_policy()` or `gradebook_columns(...)`
+ * does not create false dependencies or self-cycles on unrelated columns.
  *
  * Pass `currentColumnId = -1` when validating a brand-new column.
  */
@@ -247,16 +443,12 @@ export function extractAndValidateDependencies(
     };
   }
 
-  const math = createBaseMath();
-  const fullExpr = expressionPrefix?.trim() ? `${expressionPrefix}\n${normalized}` : normalized;
-  let exprNode: MathNode;
-  try {
-    exprNode = math.parse(fullExpr);
-  } catch (err) {
+  const parsedRes = parseExpressionWithPrefix(normalized, expressionPrefix);
+  if (parsedRes.parseError !== null) {
     return {
       valid: false,
       dependencies: null,
-      parseError: err instanceof Error ? err.message : String(err),
+      parseError: parsedRes.parseError,
       dependencyErrors: [],
       matchedColumnSlugs: [],
       matchedAssignmentSlugs: []
@@ -270,27 +462,24 @@ export function extractAndValidateDependencies(
   const dependencyErrors: string[] = [];
   const columnBySlug = new Map(columns.map((c) => [c.slug, c]));
 
-  exprNode.traverse((node: MathNode) => {
-    if (node.type !== "FunctionNode") return;
-    const fnNode = node as FunctionNode;
-    const functionName = fnNode.fn?.name;
-    if (functionName === "grading_policy") {
+  walkReachableExpressionAst(parsedRes.parsed, (fnNode, functionName, shadowed, walkChild) => {
+    if (functionName === "grading_policy" && !shadowed.has("grading_policy")) {
       if (fnNode.args.length > 1) {
         dependencyErrors.push("grading_policy() accepts at most one optional mode argument");
-        return;
+        return true;
       }
       if (fnNode.args.length === 1) {
         const arg0 = fnNode.args[0];
         const modeVal: unknown = arg0?.type === "ConstantNode" ? (arg0 as ConstantNode).value : undefined;
         if (typeof modeVal !== "string" || !(VALID_GRADING_POLICY_MODES as readonly string[]).includes(modeVal)) {
           dependencyErrors.push(`grading_policy() mode must be one of: ${VALID_GRADING_POLICY_MODES.join(", ")}`);
-          return;
+          return true;
         }
       }
       const policy = options?.gradingPolicy;
       if (!policy) {
         dependencyErrors.push("grading_policy() requires a grading policy to be configured on this gradebook");
-        return;
+        return true;
       }
       const patterns = collectGradingPolicyPatterns(policy);
       const { slugs } = expandSlugPatterns(
@@ -319,9 +508,11 @@ export function extractAndValidateDependencies(
         colDeps.add(col.id);
         matchedColSlugs.add(col.slug);
       }
-      return;
+      return true;
     }
-    if (functionName !== "gradebook_columns" && functionName !== "assignments") return;
+    if ((functionName !== "gradebook_columns" && functionName !== "assignments") || shadowed.has(functionName)) {
+      return false;
+    }
 
     // Dependencies are resolved statically from the first argument, so anything other than a
     // string literal (a variable, a computed string, a number) would record no dependency and
@@ -333,7 +524,7 @@ export function extractAndValidateDependencies(
       dependencyErrors.push(
         `${functionName}(${shown}) must name its dependency with a string literal slug or glob, e.g. ${functionName}("hw-*")`
       );
-      return;
+      return true;
     }
     const pattern = literal;
 
@@ -365,6 +556,12 @@ export function extractAndValidateDependencies(
         }
       }
     }
+    // Walk any remaining arguments (e.g. an optional review-round expression) so nested
+    // dependencies or helper references inside them are not missed.
+    for (const extraArg of fnNode.args.slice(1)) {
+      walkChild(extraArg, shadowed);
+    }
+    return true;
   });
 
   const columnById = new Map<number, ColumnDependencyCandidate>();

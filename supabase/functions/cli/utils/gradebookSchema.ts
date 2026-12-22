@@ -33,6 +33,43 @@ import type { GradebookGradingPolicyV1 } from "./gradebookPolicySolver.ts";
 
 export const GRADEBOOK_SCHEMA_VERSION = 1;
 
+const STRICT_ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+
+/**
+ * Strictly validate an ISO-8601 timestamp with an explicit timezone (`Z` or `±HH:MM`)
+ * and verify calendar validity (rejecting impossible dates like `2027-02-30T12:00:00Z`
+ * that `Date.parse` would silently roll over to March 2).
+ */
+export function parseStrictIsoTimestamp(raw: string): Date | null {
+  const trimmed = raw.trim();
+  const match = STRICT_ISO_TIMESTAMP_RE.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] !== undefined ? Number(match[6]) : 0;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return null;
+  if (match[8] !== undefined && match[9] !== undefined) {
+    const offHour = Number(match[8]);
+    const offMin = Number(match[9]);
+    if (offHour < 0 || offHour > 23 || offMin < 0 || offMin > 59) return null;
+  }
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? new Date(ms) : null;
+}
+
 /** Largest value of a Postgres `integer` column (gradebook_columns.attempt_number). */
 const PG_INT4_MAX = 2147483647;
 /** Largest value of a Postgres `smallint` column (gradebook_columns.pin_order). */
@@ -333,7 +370,7 @@ export function validateGradebookSchema(raw: unknown): {
     if (c.closes_at === null) {
       column.closes_at = null;
     } else if (c.closes_at !== undefined) {
-      if (typeof c.closes_at !== "string" || !c.closes_at.trim() || !Number.isFinite(Date.parse(c.closes_at))) {
+      if (typeof c.closes_at !== "string" || !parseStrictIsoTimestamp(c.closes_at)) {
         errors.push(`${label}: closes_at must be a valid ISO timestamp string or null`);
       } else {
         column.closes_at = c.closes_at.trim();

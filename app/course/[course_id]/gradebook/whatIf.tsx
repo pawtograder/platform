@@ -908,20 +908,32 @@ function CollapsedGroupColumn({
   );
 }
 
-function groupStatusSummary(columns: GradebookColumn[], valueOf: ReturnType<typeof useStudentGradebook>["valueOf"]) {
+function groupStatusSummary(
+  columns: GradebookColumn[],
+  valueOf: ReturnType<typeof useStudentGradebook>["valueOf"],
+  nowMs: number
+) {
   // A blank optional item (an oral check nobody needs) is not "upcoming" work: leave it out.
   return summarizeStatusCounts(
     columns
-      .map((c) => ({ column: c, score: valueOf(c.id).score }))
-      .filter(({ column, score }) => !(column.optional_for_completeness && (score === null || score === undefined)))
-      .map(({ column, score }) => ({ scale: scaleForColumn(column), score }))
+      .map((c) => ({ column: c, val: valueOf(c.id) }))
+      .filter(
+        ({ column, val }) => !(column.optional_for_completeness && (val.score === null || val.score === undefined))
+      )
+      .map(({ column, val }) => ({
+        scale: scaleForColumn(column),
+        score: val.score,
+        is_excused: val.is_excused,
+        is_missing: val.is_missing,
+        is_closed: isColumnClosed(column, nowMs)
+      }))
   );
 }
 
 /** Status counts of a group's scaled columns for the header, such as "4/5 Met". */
 function GroupStatusRollup({ columns }: { columns: GradebookColumn[] }) {
-  const { valueOf } = useStudentGradebook();
-  const summary = groupStatusSummary(columns, valueOf);
+  const { valueOf, bindingNow } = useStudentGradebook();
+  const summary = groupStatusSummary(columns, valueOf, bindingNow.getTime());
   if (!summary) return null;
   return (
     <ReportBlock>
@@ -942,8 +954,8 @@ function CollapsedCountsFallback({
   whatIfEnabled: boolean;
   compact?: boolean;
 }) {
-  const { valueOf } = useStudentGradebook();
-  if (groupStatusSummary(groupColumns, valueOf)) return null;
+  const { valueOf, bindingNow } = useStudentGradebook();
+  if (groupStatusSummary(groupColumns, valueOf, bindingNow.getTime())) return null;
   return (
     <CollapsedGroupColumn
       groupColumns={groupColumns}

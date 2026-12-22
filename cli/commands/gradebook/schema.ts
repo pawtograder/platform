@@ -22,6 +22,14 @@ import {
   waitForRecalc
 } from "./helpers";
 
+function assertOptionalNonNegativeInt(value: unknown, flagName: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new CLIError(`${flagName} must be a non-negative integer`);
+  }
+  return value;
+}
+
 function parseSchemaFile(filePath: string): unknown {
   if (!fs.existsSync(filePath)) {
     throw new CLIError(`Schema file not found: ${filePath}`);
@@ -296,13 +304,14 @@ export function buildSchemaCommands(yargs: Argv): Argv {
           const traceColumns = parseListArg(args.traceColumns);
           const traceOpt: boolean | string[] = traceColumns.length > 0 ? traceColumns : Boolean(args.trace);
           const displayCols = parseListArg(args.columns);
+          const sampleNum = assertOptionalNonNegativeInt(args.sample, "--sample");
 
           const data = await apiCall("gradebook.schema.simulate", {
             class: args.class as string,
             ...(schema !== undefined ? { schema } : {}),
             ...(samples.length > 0 ? { samples } : {}),
             ...(students.length > 0 ? { students } : {}),
-            ...(args.sample !== undefined ? { sample: args.sample } : {}),
+            ...(sampleNum !== undefined ? { sample: sampleNum } : {}),
             view: args.view,
             trace: traceOpt,
             ...(args.projectionMode ? { projection_mode: args.projectionMode } : {}),

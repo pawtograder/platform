@@ -8,6 +8,7 @@ import {
   type StudentEffectiveValue
 } from "@/hooks/useStudentGradebookValues";
 import {
+  collectGradingPolicyPatterns,
   compileGradingPolicy,
   type GradebookGradingPolicyV1,
   type GradingPolicyEvaluation,
@@ -38,6 +39,8 @@ export type StudentGradebookState = {
   valueOf: (columnId: number) => StudentEffectiveValue;
   /** Changes whenever a grade or a hypothetical value changes. */
   version: number;
+  /** Current clock advancing automatically as `closes_at` / `binding_from` deadlines pass. */
+  bindingNow: Date;
   /** Null when the gradebook has no ladder. */
   policy: StudentPolicyState | null;
   /** Some What-If value or modifier simulation is active. */
@@ -60,6 +63,34 @@ export function useStudentGradebook(): StudentGradebookState {
  * can never disagree.
  */
 const EMPTY_OVERRIDES: Record<string, ModifierState> = Object.freeze(Object.create(null));
+
+type HiddenPatternsFetchStatus = "idle" | "loading" | "loaded" | "error";
+type HiddenPatternEntry = { pattern: string; hidden_count: number };
+type HiddenPatternsState = {
+  key: string | null;
+  status: HiddenPatternsFetchStatus;
+  entries: HiddenPatternEntry[];
+};
+
+const HIDDEN_PATTERNS_MAX_AUTO_RETRIES = 3;
+const HIDDEN_PATTERNS_RETRY_BASE_MS = 1000;
+const SINGLE_CHAR_WILDCARD_POOL = "0123456789abcdefghijklmnopqrstuvwxyz_~";
+
+function isWildcardPattern(pattern: string): boolean {
+  return pattern.includes("*") || pattern.includes("?");
+}
+
+function synthesizeHiddenSlug(pattern: string, index: number, existingSlugs: ReadonlySet<string>): string {
+  if (!isWildcardPattern(pattern)) return pattern;
+  const base = pattern.replace(/\*/g, `__hidden_${index}__`);
+  if (!base.includes("?")) return base;
+  for (let offset = 0; offset < SINGLE_CHAR_WILDCARD_POOL.length; offset++) {
+    const ch = SINGLE_CHAR_WILDCARD_POOL[(index + offset) % SINGLE_CHAR_WILDCARD_POOL.length];
+    const candidate = base.replace(/\?/g, ch);
+    if (!existingSlugs.has(candidate)) return candidate;
+  }
+  return base.replace(/\?/g, "_");
+}
 
 export function StudentGradebookProvider({
   policy,
@@ -86,31 +117,81 @@ export function StudentGradebookProvider({
   const columnsById = useMemo(() => new Map(columns.map((c) => [c.id, c])), [columns]);
   const allGradebookColumns = gradebookController?.gradebook_columns?.rows;
   const gradebookId = gradebookController?.gradebook_id;
-  const [hiddenPatternSummary, setHiddenPatternSummary] = useState<Array<{ pattern: string; hidden_count: number }>>(
-    []
+  const wildcardPatterns = useMemo(
+    () => (policy ? collectGradingPolicyPatterns(policy).filter(isWildcardPattern) : []),
+    [policy]
   );
+  const columnsKey = useMemo(() => columns.map((c) => `${c.id}:${c.slug ?? ""}`).join("|"), [columns]);
+  const policyKey = useMemo(() => (policy ? JSON.stringify(policy) : ""), [policy]);
+  const hiddenFetchKey = policy && gradebookId ? `${gradebookId}:${policyKey}:${columnsKey}` : null;
+  const [hiddenPatternsState, setHiddenPatternsState] = useState<HiddenPatternsState>({
+    key: null,
+    status: "idle",
+    entries: []
+  });
 
   // Under student RLS, unreleased instructor_only columns are excluded from gradebook_columns
   // queries. Query the privacy-safe server RPC that returns only policy patterns matching hidden
   // columns (plus count) so partial wildcards mark affected tiers indeterminate without leaking
-  // hidden column names, slugs, or scores.
+  // hidden column names, slugs, or scores. While loading or on transient RPC error, keep wildcard
+  // patterns unresolved and retry automatically with bounded backoff plus focus/online recovery.
   useEffect(() => {
-    if (!policy || !gradebookId) {
-      setHiddenPatternSummary([]);
+    if (!hiddenFetchKey || !gradebookId) {
+      setHiddenPatternsState({ key: null, status: "idle", entries: [] });
       return;
     }
     let cancelled = false;
-    (async () => {
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let autoRetries = 0;
+    let inFlight = false;
+    let loaded = false;
+
+    const clearRetryTimer = () => {
+      if (retryTimer !== null) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+
+    const scheduleAutoRetry = () => {
+      if (cancelled || autoRetries >= HIDDEN_PATTERNS_MAX_AUTO_RETRIES) return;
+      const delay = HIDDEN_PATTERNS_RETRY_BASE_MS * Math.pow(2, autoRetries);
+      autoRetries += 1;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void fetchHiddenPatterns();
+      }, delay);
+    };
+
+    const fetchHiddenPatterns = async () => {
+      if (cancelled || inFlight || loaded) return;
+      inFlight = true;
+      clearRetryTimer();
+      setHiddenPatternsState((prev) =>
+        prev.key === hiddenFetchKey && prev.status === "loading"
+          ? prev
+          : { key: hiddenFetchKey, status: "loading", entries: [] }
+      );
       try {
         const supabase = createClient();
-        if (typeof supabase?.rpc !== "function") return;
+        if (typeof supabase?.rpc !== "function") {
+          if (!cancelled) {
+            setHiddenPatternsState({ key: hiddenFetchKey, status: "error", entries: [] });
+          }
+          return;
+        }
         const { data, error } = await supabase.rpc("gradebook_policy_hidden_patterns", {
           p_gradebook_id: gradebookId
         });
-        if (cancelled || error || !Array.isArray(data)) return;
+        if (cancelled) return;
+        if (error || !Array.isArray(data)) {
+          setHiddenPatternsState({ key: hiddenFetchKey, status: "error", entries: [] });
+          scheduleAutoRetry();
+          return;
+        }
         const parsed = data
           .filter(
-            (row): row is { pattern: string; hidden_count: number } =>
+            (row): row is HiddenPatternEntry =>
               Boolean(row) &&
               typeof row === "object" &&
               typeof (row as { pattern?: unknown }).pattern === "string" &&
@@ -118,15 +199,51 @@ export function StudentGradebookProvider({
               (row as { hidden_count: number }).hidden_count > 0
           )
           .map((row) => ({ pattern: row.pattern, hidden_count: Math.min(row.hidden_count, 100) }));
-        setHiddenPatternSummary(parsed);
+        loaded = true;
+        setHiddenPatternsState({ key: hiddenFetchKey, status: "loaded", entries: parsed });
       } catch {
-        // Ignore in offline/mocked environments
+        if (cancelled) return;
+        setHiddenPatternsState({ key: hiddenFetchKey, status: "error", entries: [] });
+        scheduleAutoRetry();
+      } finally {
+        inFlight = false;
       }
-    })();
+    };
+
+    void fetchHiddenPatterns();
+
+    const onRecoveryEvent = () => {
+      if (cancelled || loaded || inFlight) return;
+      void fetchHiddenPatterns();
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", onRecoveryEvent);
+      window.addEventListener("online", onRecoveryEvent);
+    }
+
     return () => {
       cancelled = true;
+      clearRetryTimer();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", onRecoveryEvent);
+        window.removeEventListener("online", onRecoveryEvent);
+      }
     };
-  }, [policy, gradebookId, columns]);
+  }, [hiddenFetchKey, gradebookId]);
+
+  const hiddenPatternsStatus: HiddenPatternsFetchStatus =
+    hiddenFetchKey === null
+      ? "idle"
+      : hiddenPatternsState.key === hiddenFetchKey
+        ? hiddenPatternsState.status
+        : "loading";
+  const hiddenPatterns = useMemo<HiddenPatternEntry[]>(() => {
+    if (hiddenFetchKey === null) return [];
+    if (hiddenPatternsStatus === "loaded") {
+      return hiddenPatternsState.key === hiddenFetchKey ? hiddenPatternsState.entries : [];
+    }
+    return wildcardPatterns.map((pattern) => ({ pattern, hidden_count: 1 }));
+  }, [hiddenFetchKey, hiddenPatternsStatus, hiddenPatternsState, wildcardPatterns]);
 
   const solverColumns = useMemo(() => {
     const visibleIds = new Set(columns.map((c) => c.id));
@@ -149,11 +266,11 @@ export function StudentGradebookProvider({
     }> = [];
     // Only synthesize placeholders when the local controller cache does not already include hidden
     // columns (student view under RLS). Staff preview already sees hidden columns in cache.
-    if (hiddenFromCache.length === 0 && hiddenPatternSummary.length > 0) {
+    if (hiddenFromCache.length === 0 && hiddenPatterns.length > 0) {
       let synthId = -1;
-      for (const entry of hiddenPatternSummary) {
+      for (const entry of hiddenPatterns) {
         for (let i = 0; i < entry.hidden_count; i++) {
-          const slug = entry.pattern.includes("*") ? entry.pattern.replace(/\*/g, `__hidden_${i}__`) : entry.pattern;
+          const slug = synthesizeHiddenSlug(entry.pattern, i, existingSlugs);
           if (existingSlugs.has(slug)) continue;
           existingSlugs.add(slug);
           syntheticHidden.push({
@@ -173,14 +290,14 @@ export function StudentGradebookProvider({
     }
     const exactHiddenSlugs =
       hiddenFromCache.length === 0
-        ? new Set(hiddenPatternSummary.filter((e) => !e.pattern.includes("*")).map((e) => e.pattern))
+        ? new Set(hiddenPatterns.filter((e) => !isWildcardPattern(e.pattern)).map((e) => e.pattern))
         : new Set<string>();
     const visibleWithUncertainty =
       exactHiddenSlugs.size > 0
         ? columns.map((c) => (exactHiddenSlugs.has(c.slug) ? { ...c, unavailable: true } : c))
         : columns;
     return policyColumnsFrom([...visibleWithUncertainty, ...hiddenFromCache, ...syntheticHidden]);
-  }, [columns, allGradebookColumns, hiddenPatternSummary]);
+  }, [columns, allGradebookColumns, hiddenPatterns]);
   const evaluate = useMemo(
     () => (policy ? compileGradingPolicy(policy, solverColumns, undefined, topics) : null),
     [policy, solverColumns, topics]
@@ -244,6 +361,7 @@ export function StudentGradebookProvider({
       columnsById,
       valueOf,
       version,
+      bindingNow,
       policy:
         policy && evaluation
           ? {
@@ -265,6 +383,7 @@ export function StudentGradebookProvider({
       columnsById,
       valueOf,
       version,
+      bindingNow,
       policy,
       evaluation,
       projectionMode,

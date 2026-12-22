@@ -58,6 +58,39 @@ function sameValues(a: Map<number, StudentCellValue>, b: Map<number, StudentCell
   return true;
 }
 
+/**
+ * Classify columns that are retake attempts on rule-driven ("best" / "latest") topics:
+ * - `attemptColumnIds`: leaving one attempt blank after it closes is not Missing Work when other attempts cover the topic.
+ * - `supersededAttemptColumnIds`: when a standing column exists for a "best" / "latest" topic, triage and
+ *   attention lists read the standing rather than superseded attempts (e.g. a Below Pass or missing earlier
+ *   attempt superseded by a later attempt).
+ * Recurring milestone topics with a custom/manual standing (`standing_rule == null`) stay out of both sets
+ * so each member column remains active.
+ */
+export function topicAttemptColumnSets(
+  columns: ReadonlyArray<Pick<GradebookColumn, "id" | "topic_id">>,
+  topics: ReadonlyArray<{ id: number; standing_rule: string | null; standing_column_id: number | null }>
+): { attemptColumnIds: Set<number>; supersededAttemptColumnIds: Set<number> } {
+  const attemptColumnIds = new Set<number>();
+  const supersededAttemptColumnIds = new Set<number>();
+  const attemptTopicIds = new Set(
+    topics.filter((t) => t.standing_rule === "best" || t.standing_rule === "latest").map((t) => t.id)
+  );
+  const supersededTopicIds = new Set(
+    topics
+      .filter((t) => (t.standing_rule === "best" || t.standing_rule === "latest") && t.standing_column_id != null)
+      .map((t) => t.id)
+  );
+  const standingColumnIds = new Set(topics.map((t) => t.standing_column_id).filter((id): id is number => id != null));
+  for (const column of columns) {
+    if (column.topic_id != null && !standingColumnIds.has(column.id) && attemptTopicIds.has(column.topic_id)) {
+      attemptColumnIds.add(column.id);
+      if (supersededTopicIds.has(column.topic_id)) supersededAttemptColumnIds.add(column.id);
+    }
+  }
+  return { attemptColumnIds, supersededAttemptColumnIds };
+}
+
 /** Prepare once per policy or column change and reuse evaluations for students whose scores did not change. */
 export function useStudentTriage({
   controller,
@@ -85,29 +118,7 @@ export function useStudentTriage({
       .map((column) => ({ ...column, scale: scales.get(column.id) }));
     const parsedScales = new Map(policyColumns.map((column) => [column.slug, column.scale ?? null]));
     const evaluate = policy ? compileGradingPolicy(policy, policyColumns, parsedScales, topics) : null;
-    // Track which columns are retake attempts on a rule-driven ("best" / "latest") topic:
-    // - leaving one attempt blank after it closes is not Missing Work when other attempts cover the topic
-    // - when a standing column exists for a "best" / "latest" topic, triage reads the standing rather than
-    //   superseded attempts (e.g. a Below Pass paper exam superseded by a passing oral check).
-    // Recurring milestone topics with a custom/manual standing (standing_rule == null, e.g. CS 4130 Code walks)
-    // keep each member column active in triage so Needs follow-up / Missing items are still surfaced.
-    const attemptColumnIds = new Set<number>();
-    const supersededAttemptColumnIds = new Set<number>();
-    const attemptTopicIds = new Set(
-      topics.filter((t) => t.standing_rule === "best" || t.standing_rule === "latest").map((t) => t.id)
-    );
-    const supersededTopicIds = new Set(
-      topics
-        .filter((t) => (t.standing_rule === "best" || t.standing_rule === "latest") && t.standing_column_id != null)
-        .map((t) => t.id)
-    );
-    const standingColumnIds = new Set(topics.map((t) => t.standing_column_id).filter((id): id is number => id != null));
-    for (const column of columns) {
-      if (column.topic_id != null && !standingColumnIds.has(column.id) && attemptTopicIds.has(column.topic_id)) {
-        attemptColumnIds.add(column.id);
-        if (supersededTopicIds.has(column.topic_id)) supersededAttemptColumnIds.add(column.id);
-      }
-    }
+    const { attemptColumnIds, supersededAttemptColumnIds } = topicAttemptColumnSets(columns, topics);
     const deadlineDates = [
       ...(policy?.shared_retake_budgets?.flatMap((budget) =>
         budget.binding_from ? [Date.parse(budget.binding_from)] : []
@@ -141,6 +152,7 @@ export function useStudentTriage({
           const value = values.get(column.id);
           if (column.slug && value) valuesBySlug.set(column.slug, value);
           if (value?.is_excused) continue;
+          if (supersededAttemptColumnIds.has(column.id)) continue;
           const closedBlank = isColumnClosed(column, nowMs) && value?.score == null;
           if (
             value?.is_missing ||
@@ -149,7 +161,6 @@ export function useStudentTriage({
             missing = true;
             continue;
           }
-          if (supersededAttemptColumnIds.has(column.id)) continue;
           const tone = resolveScaleEntry(scales.get(column.id), value?.score ?? null)?.tone;
           if (tone === "danger") scaledDanger = true;
           if (tone === "warning") scaledWarning = true;

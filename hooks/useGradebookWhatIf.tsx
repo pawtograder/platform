@@ -28,6 +28,7 @@ import {
 } from "@/lib/gradebookGradingPolicy";
 
 const TRACE_WHAT_IF_CALCULATIONS = false;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export type ExpressionContext = {
   student_id: string;
@@ -72,6 +73,9 @@ export class GradebookWhatIfController {
   private _assignments: AssignmentForStudentDashboard[] = [];
   // Track shown errors to avoid spamming the user with duplicate toasts (scoped per controller instance)
   private _shownExpressionErrors = new Set<string>();
+  private _closesAtTimer: ReturnType<typeof setTimeout> | null = null;
+  private _closedColumnIds = new Set<number>();
+  private _cleanedUp = false;
 
   constructor(
     private gradebookController: GradebookController,
@@ -189,18 +193,84 @@ export class GradebookWhatIfController {
     const stateById = (columns: GradebookColumn[]) =>
       new Map(columns.map((column) => [column.id, columnStateKey(column)]));
     let previousColumnState = stateById(this.gradebookController.columns);
+    const initialNowMs = Date.now();
+    this._syncClosedColumnIds(this.gradebookController.columns, initialNowMs);
+    this._scheduleNextClosesAtTimer(initialNowMs);
     this._unsubscribes.push(
       this.gradebookController.gradebook_columns.list((columns) => {
+        const nowMs = Date.now();
         const next = stateById(columns);
         const changed = [...next.keys()].filter(
           (id) => previousColumnState.has(id) && previousColumnState.get(id) !== next.get(id)
         );
         previousColumnState = next;
+        this._syncClosedColumnIds(columns, nowMs);
+        this._scheduleNextClosesAtTimer(nowMs);
         if (!changed.length) return;
         this.recalculateDependentColumns(changed);
         this.notify();
       }).unsubscribe
     );
+  }
+
+  private _syncClosedColumnIds(columns: readonly GradebookColumn[], nowMs: number = Date.now()) {
+    const nextClosed = new Set<number>();
+    for (const column of columns) {
+      if (isColumnClosed(column, nowMs)) {
+        nextClosed.add(column.id);
+      }
+    }
+    this._closedColumnIds = nextClosed;
+  }
+
+  private _clearClosesAtTimer() {
+    if (this._closesAtTimer !== null) {
+      clearTimeout(this._closesAtTimer);
+      this._closesAtTimer = null;
+    }
+  }
+
+  private _scheduleNextClosesAtTimer(nowMs: number = Date.now()) {
+    this._clearClosesAtTimer();
+    if (this._cleanedUp) return;
+    let earliestMs: number | null = null;
+    for (const column of this.gradebookController.columns) {
+      if (column.is_locked || !column.closes_at) continue;
+      const closesMs = Date.parse(column.closes_at);
+      if (!Number.isFinite(closesMs) || closesMs <= nowMs) continue;
+      if (earliestMs === null || closesMs < earliestMs) {
+        earliestMs = closesMs;
+      }
+    }
+    if (earliestMs === null) return;
+    const remainingMs = earliestMs - nowMs;
+    const delayMs = remainingMs > MAX_TIMEOUT_MS ? MAX_TIMEOUT_MS : Math.max(0, remainingMs);
+    this._closesAtTimer = setTimeout(() => {
+      this._handleClosesAtTick();
+    }, delayMs);
+  }
+
+  private _handleClosesAtTick() {
+    this._closesAtTimer = null;
+    if (this._cleanedUp) return;
+    const nowMs = Date.now();
+    const allColumns = this.gradebookController.columns;
+    const newlyClosedIds: number[] = [];
+    const nextClosedIds = new Set<number>();
+    for (const column of allColumns) {
+      if (isColumnClosed(column, nowMs)) {
+        nextClosedIds.add(column.id);
+        if (!this._closedColumnIds.has(column.id)) {
+          newlyClosedIds.push(column.id);
+        }
+      }
+    }
+    this._closedColumnIds = nextClosedIds;
+    if (newlyClosedIds.length > 0) {
+      this.recalculateDependentColumns(newlyClosedIds);
+      this.notify();
+    }
+    this._scheduleNextClosesAtTimer(nowMs);
   }
 
   private recalculateDependentColumns(startingColumnIds?: number[]) {
@@ -391,16 +461,25 @@ export class GradebookWhatIfController {
               console.log("================================================");
             }
 
+            const isClosed = isColumnClosed(thisColumn);
+            const hasScoreOverride = columnStudent?.score_override != null;
+            const hasExplicitWhatIf = whatIfVal?.what_if !== undefined && whatIfVal.what_if !== null;
+            const hasStoredScore = columnStudent?.score != null;
+            const isClosedBlank = isClosed && !isExcused && !hasScoreOverride && !hasExplicitWhatIf && !hasStoredScore;
+
             if (isExcused) {
               score = columnStudent?.score_override ?? columnStudent?.score ?? undefined;
-            } else if (columnStudent?.score_override != null) {
-              score = columnStudent.score_override;
+            } else if (hasScoreOverride) {
+              score = columnStudent.score_override!;
               is_missing = false;
               released = true;
-            } else if (whatIfVal?.what_if !== undefined && whatIfVal.what_if !== null) {
-              score = whatIfVal.what_if;
+            } else if (hasExplicitWhatIf) {
+              score = whatIfVal!.what_if!;
               is_missing = false;
               released = true;
+            } else if (isClosedBlank) {
+              score = undefined;
+              is_missing = true;
             } else if (!released && context.incomplete_values_policy !== "report_only") {
               if (context.incomplete_values_policy === "assume_max") {
                 is_missing = false;
@@ -419,13 +498,12 @@ export class GradebookWhatIfController {
                   score = 0;
                 }
               }
-            } else if (columnStudent?.score != null) {
-              score = columnStudent.score;
+            } else if (hasStoredScore) {
+              score = columnStudent.score!;
             } else {
               score = undefined;
             }
 
-            const isClosed = isColumnClosed(thisColumn);
             const effectiveMissing = is_missing || (isClosed && (score === undefined || score === null) && !isExcused);
             const existingIncompleteValues = columnStudent?.score_override != null ? null : incompleteValues;
             const ret: GradebookColumnStudentWithMaxScore & { is_closed?: boolean } = {
@@ -599,16 +677,21 @@ export class GradebookWhatIfController {
           const studentValues: Record<string, GradingPolicyStudentValue> = {};
           for (const c of allColumns) {
             const gcs = this.gradebookController.getGradebookColumnStudent(c.id, this.private_profile_id);
-            const wf = this._grades[c.id];
-            const wfScore = wf?.what_if ?? wf?.report_only;
-            const effective =
-              wfScore !== undefined && wfScore !== null ? wfScore : (gcs?.score_override ?? gcs?.score ?? null);
-            const hasWhatIf = wfScore !== undefined && wfScore !== null;
+            const actual = gcs ? (gcs.score_override ?? gcs.score ?? null) : null;
+            const isOverridden = gcs?.score_override != null;
+            const isExcused = Boolean(gcs?.is_excused);
+            const hypothetical = this._grades[c.id]?.what_if;
+            const isWhatIf =
+              !isOverridden &&
+              !isExcused &&
+              hypothetical !== undefined &&
+              hypothetical !== null &&
+              hypothetical !== actual;
             studentValues[c.slug] = {
-              score: effective,
-              score_override: hasWhatIf ? null : (gcs?.score_override ?? null),
-              is_missing: hasWhatIf ? false : Boolean(gcs?.is_missing),
-              is_excused: Boolean(gcs?.is_excused)
+              score: isWhatIf ? hypothetical : actual,
+              score_override: isWhatIf ? null : (gcs?.score_override ?? null),
+              is_missing: isWhatIf ? false : Boolean(gcs?.is_missing),
+              is_excused: isExcused
             };
           }
           const ev = evaluateGradingPolicy(gradingPolicy, allColumns, studentValues, { topics });
@@ -740,6 +823,8 @@ export class GradebookWhatIfController {
 
   // Cleanup method to unsubscribe from gradebook listener
   cleanup() {
+    this._cleanedUp = true;
+    this._clearClosesAtTimer();
     for (const unsubscribe of this._unsubscribes) unsubscribe();
     this._unsubscribes = [];
     // Clear error tracking Set when controller is cleaned up

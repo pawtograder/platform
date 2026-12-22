@@ -235,10 +235,13 @@ cross-check of every tier against the prototype found two differences, both on p
 
 Run by hand in reverse order:
 
-1. `supabase/migrations/20261222140100_gradebook_config_audit.down.sql.txt` (drops the gradebook
+1. `supabase/migrations/20261222140200_cli_gradebook_ladders_and_scales.down.sql.txt` (restores the
+   pre-PR `cli_gradebook_schema_fingerprint_internal` and `cli_gradebook_schema_apply` routines so
+   they no longer reference the columns dropped in step 3).
+2. `supabase/migrations/20261222140100_gradebook_config_audit.down.sql.txt` (drops the gradebook
    config audit triggers and history RPC; retains the shared `public.audit` table and records).
-2. `supabase/migrations/20261222140000_gradebook_ladders_and_scales.down.sql.txt` (drops the new
-   columns, close queue table/triggers/cron hook, and restores the table-level UPDATE grant on
-   `gradebooks`).
+3. `supabase/migrations/20261222140000_gradebook_ladders_and_scales.down.sql.txt` (drops the new
+   columns, close/policy-binding queue tables/triggers/cron hook, policy RPCs, and restores the
+   table-level UPDATE grant on `gradebooks`).
 
 Grades are never touched. Columns marked `optional_for_completeness` count as incomplete again at their next recalculation.

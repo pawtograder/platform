@@ -249,7 +249,9 @@ BEGIN
           OR n.instructor_only IS DISTINCT FROM o.instructor_only AS recalculate_column,
         n.optional_for_completeness IS DISTINCT FROM o.optional_for_completeness
           OR n.is_locked IS DISTINCT FROM o.is_locked
-          OR n.closes_at IS DISTINCT FROM o.closes_at AS recalculate_gradebook
+          OR n.closes_at IS DISTINCT FROM o.closes_at
+          OR n.max_score IS DISTINCT FROM o.max_score
+          OR n.scale IS DISTINCT FROM o.scale AS recalculate_gradebook
       FROM new_table n
       JOIN old_table o ON n.id = o.id
     )
@@ -489,11 +491,115 @@ $$;
 
 REVOKE ALL ON FUNCTION public.sync_gradebook_policy_binding_queue() FROM PUBLIC, anon, authenticated;
 
+-- Named with an "a_" prefix so it sorts alphabetically before broadcast_gradebook_policy_change
+-- and deletes/updates binding queue rows before student advisory locks are taken, matching the
+-- lock order of enqueue_due_closed_gradebook_columns() to prevent deadlocks.
 DROP TRIGGER IF EXISTS trg_sync_gradebook_policy_binding_queue ON public.gradebooks;
-CREATE TRIGGER trg_sync_gradebook_policy_binding_queue
+DROP TRIGGER IF EXISTS a_sync_gradebook_policy_binding_queue ON public.gradebooks;
+CREATE TRIGGER a_sync_gradebook_policy_binding_queue
   AFTER INSERT OR UPDATE OF grading_policy ON public.gradebooks
   FOR EACH ROW
   EXECUTE FUNCTION public.sync_gradebook_policy_binding_queue();
+
+-- Atomically save gradebooks.grading_policy together with any grading_policy() column dependency
+-- updates so a partial failure never leaves the saved policy and column dependencies out of sync.
+CREATE OR REPLACE FUNCTION public.gradebook_update_policy_with_dependencies(
+  p_gradebook_id bigint,
+  p_grading_policy jsonb,
+  p_column_dependencies jsonb DEFAULT '[]'::jsonb
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $$
+DECLARE
+  v_class_id bigint;
+  v_deps jsonb;
+  v_elem jsonb;
+  v_col_id bigint;
+  v_new_deps jsonb;
+BEGIN
+  SELECT g.class_id
+  INTO v_class_id
+  FROM public.gradebooks g
+  WHERE g.id = p_gradebook_id;
+
+  IF v_class_id IS NULL THEN
+    RAISE EXCEPTION 'gradebook % not found', p_gradebook_id USING ERRCODE = 'P0002';
+  END IF;
+
+  IF auth.role() IS DISTINCT FROM 'service_role'
+     AND current_user NOT IN ('postgres', 'supabase_admin')
+     AND v_class_id NOT IN (SELECT public.user_class_ids_with_capability('manage_gradebook')) THEN
+    RAISE EXCEPTION 'insufficient permissions: manage_gradebook required for class %', v_class_id
+      USING ERRCODE = '42501';
+  END IF;
+
+  v_deps := COALESCE(p_column_dependencies, '[]'::jsonb);
+  IF jsonb_typeof(v_deps) <> 'array' THEN
+    RAISE EXCEPTION 'p_column_dependencies must be a JSON array'
+      USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  FOR v_elem IN
+    SELECT elem
+    FROM jsonb_array_elements(v_deps) AS elem
+    ORDER BY (
+      CASE
+        WHEN jsonb_typeof(elem) = 'object' AND (elem ->> 'id') ~ '^[0-9]+$'
+          THEN (elem ->> 'id')::bigint
+        ELSE NULL
+      END
+    ) NULLS FIRST
+  LOOP
+    IF jsonb_typeof(v_elem) <> 'object'
+       OR NOT (v_elem ? 'id')
+       OR jsonb_typeof(v_elem -> 'id') <> 'number' THEN
+      RAISE EXCEPTION 'Each entry in p_column_dependencies must be an object with a numeric id'
+        USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+
+    v_col_id := (v_elem ->> 'id')::bigint;
+    IF v_col_id IS NULL THEN
+      RAISE EXCEPTION 'Each entry in p_column_dependencies must have a non-null id'
+        USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.gradebook_columns gc
+      WHERE gc.id = v_col_id
+        AND gc.gradebook_id = p_gradebook_id
+    ) THEN
+      RAISE EXCEPTION 'Column % does not belong to gradebook %', v_col_id, p_gradebook_id
+        USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+
+    v_new_deps := CASE
+      WHEN v_elem ? 'dependencies' AND jsonb_typeof(v_elem -> 'dependencies') <> 'null'
+        THEN v_elem -> 'dependencies'
+      ELSE NULL
+    END;
+
+    UPDATE public.gradebook_columns
+    SET dependencies = v_new_deps
+    WHERE id = v_col_id
+      AND gradebook_id = p_gradebook_id
+      AND dependencies IS DISTINCT FROM v_new_deps;
+  END LOOP;
+
+  UPDATE public.gradebooks
+  SET grading_policy = CASE
+    WHEN p_grading_policy IS NULL OR jsonb_typeof(p_grading_policy) = 'null' THEN NULL
+    ELSE p_grading_policy
+  END
+  WHERE id = p_gradebook_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.gradebook_update_policy_with_dependencies(bigint, jsonb, jsonb) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.gradebook_update_policy_with_dependencies(bigint, jsonb, jsonb) TO authenticated, service_role;
 
 -- Privacy-safe summary of grading_policy patterns that match at least one unreleased
 -- instructor-only column (or a best-of topic whose attempts include one). Returns ONLY patterns
@@ -601,13 +707,19 @@ BEGIN
     JOIN hidden_cols hc
       ON (
         CASE
-          WHEN position('*' IN p.pattern) > 0 THEN
+          WHEN position('*' IN p.pattern) > 0 OR position('?' IN p.pattern) > 0 THEN
             hc.slug LIKE replace(
               replace(
-                replace(replace(p.pattern, '\', '\\'), '%', '\%'),
-                '_', '\_'
+                replace(
+                  replace(
+                    replace(p.pattern, '\', '\\'),
+                    '%', '\%'
+                  ),
+                  '_', '\_'
+                ),
+                '*', '%'
               ),
-              '*', '%'
+              '?', '_'
             ) ESCAPE '\'
           ELSE
             hc.slug = p.pattern

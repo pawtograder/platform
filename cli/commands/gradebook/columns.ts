@@ -704,7 +704,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
     )
     .command(
       "unlock <columns..>",
-      "Reopen locked gradebook column(s) (blank scores count as upcoming)",
+      "Clear manual lock on gradebook column(s) (blank scores count as upcoming unless closed by a past closes_at deadline)",
       (y) =>
         addJsonOption(
           addClassOption(y)
@@ -726,14 +726,51 @@ export function buildColumnsCommands(yargs: Argv): Argv {
             dry_run: Boolean(args.dryRun)
           });
           if (emitJson(args, data)) return;
-          const already = (data.already_in_state as unknown[])?.length ?? 0;
+
+          type UnlockCol = { slug: string; closes_at?: string | null };
+          const nowMs = Date.now();
+          const isScheduledClosed = (c: UnlockCol): boolean => {
+            if (!c.closes_at) return false;
+            const ms = Date.parse(c.closes_at);
+            return Number.isFinite(ms) && ms <= nowMs;
+          };
+
+          const alreadyList = (data.already_in_state ?? []) as UnlockCol[];
+          const alreadyScheduledClosed = alreadyList.filter(isScheduledClosed);
+          const alreadyOpenCount = alreadyList.length - alreadyScheduledClosed.length;
+
+          const alreadyParts: string[] = [];
+          if (alreadyOpenCount > 0 || alreadyScheduledClosed.length === 0) {
+            alreadyParts.push(`${alreadyOpenCount} already open`);
+          }
+          if (alreadyScheduledClosed.length > 0) {
+            alreadyParts.push(
+              `${alreadyScheduledClosed.length} not manually locked (still closed by scheduled closes_at deadline)`
+            );
+          }
+          const alreadySummary = alreadyParts.join(", ");
+
+          const targetList = (args.dryRun ? (data.would_update ?? []) : (data.updated ?? [])) as UnlockCol[];
+          const unlockedScheduledClosed = targetList.filter(isScheduledClosed);
+
           if (args.dryRun) {
-            const list = (data.would_update ?? []) as Array<{ slug: string }>;
-            logger.step(`Dry run: would unlock ${list.length} column(s) (${already} already open)`);
-            for (const c of list) logger.info(`- ${c.slug}`);
+            logger.step(`Dry run: would clear manual lock on ${targetList.length} column(s) (${alreadySummary})`);
+            for (const c of targetList) logger.info(`- ${c.slug}`);
           } else {
-            const list = (data.updated ?? []) as Array<{ slug: string }>;
-            logger.success(`Unlocked ${list.length} column(s) (${already} already open)`);
+            logger.success(`Cleared manual lock on ${targetList.length} column(s) (${alreadySummary})`);
+          }
+
+          if (alreadyScheduledClosed.length > 0) {
+            const detail = alreadyScheduledClosed.map((c) => `${c.slug} (closes_at=${c.closes_at})`).join(", ");
+            logger.warning(
+              `Not manually locked, but currently closed by scheduled closes_at deadline: ${detail}. Use \`pawtograder gradebook columns update <column> --clear-closes-at\` to remove an expired deadline.`
+            );
+          }
+          if (unlockedScheduledClosed.length > 0) {
+            const detail = unlockedScheduledClosed.map((c) => `${c.slug} (closes_at=${c.closes_at})`).join(", ");
+            logger.warning(
+              `${args.dryRun ? "Would remain" : "Still"} closed by scheduled closes_at deadline even without a manual lock: ${detail}. Use \`pawtograder gradebook columns update <column> --clear-closes-at\` to remove an expired deadline.`
+            );
           }
         } catch (error) {
           handleError(error);

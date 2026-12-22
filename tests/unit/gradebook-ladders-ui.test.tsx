@@ -4,6 +4,10 @@
  * progress inspector. The solver itself is covered by gradebook-grading-policy.test.ts; these
  * tests check that the UI feeds it the right values and shows what it returns.
  */
+import {
+  columnPolicyDraftFrom,
+  columnPolicyValues
+} from "@/app/course/[course_id]/manage/gradebook/ColumnPolicyFields";
 import GradebookCell from "@/app/course/[course_id]/manage/gradebook/gradebookCell";
 import { GradebookPopoverProvider } from "@/app/course/[course_id]/manage/gradebook/GradebookPopoverProvider";
 import {
@@ -13,6 +17,8 @@ import {
 } from "@/app/course/[course_id]/manage/gradebook/InstructorTriageBar";
 import { PolicySummaryCell } from "@/app/course/[course_id]/manage/gradebook/PolicySummaryCell";
 import { StudentProgressPanel } from "@/app/course/[course_id]/manage/gradebook/StudentProgressInspector";
+import { StudentColumnValue } from "@/app/course/[course_id]/gradebook/studentColumnValue";
+import { StudentGradebookProvider } from "@/app/course/[course_id]/gradebook/studentGradebookContext";
 import { WhatIf } from "@/app/course/[course_id]/gradebook/whatIf";
 import type { GradebookController } from "@/hooks/useGradebook";
 import { usePolicyBindingNow } from "@/hooks/useStudentGradebookValues";
@@ -1396,14 +1402,17 @@ describe("useStudentTriage topic standing_rule semantics", () => {
         scale: examScale
       }
     ]);
-    fx.columns = columns;
-    fx.groups = [];
-    fx.topics = [
-      { id: 10, name: "Code walks", standing_column_id: 2, standing_rule: null } as unknown as GradebookTopic,
-      { id: 20, name: "Final exam", standing_column_id: 5, standing_rule: "best" } as unknown as GradebookTopic
-    ];
-    fx.policy = { policy: null, error: null };
-    fx.grades.clear();
+    fx = {
+      columns,
+      groups: [],
+      topics: [
+        { id: 10, name: "Code walks", standing_column_id: 2, standing_rule: null },
+        { id: 20, name: "Final exam", standing_column_id: 5, standing_rule: "best" }
+      ],
+      policy: { policy: null, raw: null, error: null },
+      grades: new Map(),
+      features: true
+    };
     // Noor-like student: walk-d6 = Needs follow-up (warning), exam passed on paper, oral check closed & blank.
     setGrades("noor", columns, {
       "walk-d6": 1,
@@ -1420,12 +1429,20 @@ describe("useStudentTriage topic standing_rule semantics", () => {
       "exam-oral": 1,
       "final-exam": 1
     });
+    // Sam-like student: earlier superseded attempt has is_missing: true, but later attempt passed.
+    setGrades("sam", columns, {
+      "walk-d6": 2,
+      "code-walks": 0,
+      "exam-oral": 1,
+      "final-exam": 1
+    });
+    fx.grades.set(gradeKey(3, "sam"), grade(null, { is_missing: true }));
 
     const { result } = renderHook(() => {
       const scales = useGradebookScales(fx.columns);
       return useStudentTriage({
         controller: controller as unknown as GradebookController,
-        studentIds: ["noor", "jules"],
+        studentIds: ["noor", "jules", "sam"],
         columns: fx.columns,
         scales,
         policy: null,
@@ -1443,5 +1460,169 @@ describe("useStudentTriage topic standing_rule semantics", () => {
     expect(jules.scaledDanger).toBe(false);
     expect(jules.scaledWarning).toBe(false);
     expect(jules.missing).toBe(false);
+
+    const sam = result.current.get("sam")!;
+    expect(sam.scaledDanger).toBe(false);
+    expect(sam.scaledWarning).toBe(false);
+    expect(sam.missing).toBe(false);
+  });
+
+  test("AttentionItems excludes superseded attempts and includes blank columns past closes_at", () => {
+    const examScale = {
+      version: 1 as const,
+      entries: [
+        { value: 1, label: "Pass", tone: "success" as const },
+        { value: 0, label: "Below Pass", tone: "danger" as const }
+      ]
+    };
+    const columns = makeColumns([
+      {
+        id: 1,
+        slug: "exam-paper",
+        name: "Final exam (paper)",
+        max_score: 1,
+        topic_id: 20,
+        is_locked: true,
+        scale: examScale
+      },
+      {
+        id: 2,
+        slug: "exam-oral",
+        name: "Final exam: oral check",
+        max_score: 1,
+        topic_id: 20,
+        is_locked: true,
+        scale: examScale
+      },
+      {
+        id: 3,
+        slug: "final-exam",
+        name: "Final exam result",
+        max_score: 1,
+        topic_id: 20,
+        scale: examScale
+      },
+      {
+        id: 4,
+        slug: "hw-1",
+        name: "Homework 1",
+        max_score: 10,
+        is_locked: false,
+        closes_at: "2020-01-01T00:00:00.000Z"
+      },
+      {
+        id: 5,
+        slug: "opt-check",
+        name: "Optional check",
+        max_score: 1,
+        is_locked: false,
+        optional_for_completeness: true,
+        closes_at: "2020-01-01T00:00:00.000Z"
+      }
+    ]);
+    fx = {
+      columns,
+      groups: [],
+      topics: [{ id: 20, name: "Final exam", standing_column_id: 3, standing_rule: "best" }],
+      policy: { policy: null, raw: null, error: null },
+      grades: new Map(),
+      features: true
+    };
+    // Superseded paper attempt is missing/below-pass, rescued by oral check; hw-1 is blank past closes_at.
+    fx.grades.set(gradeKey(1, STUDENT), grade(0, { is_missing: true }));
+    fx.grades.set(gradeKey(2, STUDENT), grade(1));
+    fx.grades.set(gradeKey(3, STUDENT), grade(1));
+
+    const Panel = () => {
+      const scales = useGradebookScales(fx.columns);
+      return (
+        <StudentProgressPanel
+          studentId={STUDENT}
+          triage={undefined}
+          policy={null}
+          columns={fx.columns}
+          scales={scales}
+        />
+      );
+    };
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <Panel />
+      </ChakraProvider>
+    );
+
+    expect(screen.getByText("Unmet / needs work (0)")).toBeInTheDocument();
+    expect(screen.getByText("Missing (1)")).toBeInTheDocument();
+    expect(screen.getByText("Homework 1")).toBeInTheDocument();
+    expect(screen.queryByText(/Final exam \(paper\)/)).toBeNull();
+    expect(screen.queryByText("Optional check")).toBeNull();
+  });
+});
+
+describe("StudentColumnValue missing state", () => {
+  test("renders Missing for is_missing cells with a retained numeric score and forwards is_missing to renderers", () => {
+    const columns = makeColumns([
+      {
+        id: 1,
+        slug: "scaled-missing",
+        name: "Scaled missing",
+        max_score: 1,
+        scale: PASS_SCALE as unknown as GradebookColumn["scale"]
+      },
+      {
+        id: 2,
+        slug: "rendered-missing",
+        name: "Rendered missing",
+        max_score: 100,
+        render_expression: "letter(score, max_score)"
+      }
+    ]);
+    fx = {
+      columns,
+      groups: [],
+      topics: [],
+      policy: { policy: null, raw: null, error: null },
+      grades: new Map([
+        [gradeKey(1, STUDENT), grade(0, { is_missing: true })],
+        [gradeKey(2, STUDENT), grade(0, { is_missing: true })]
+      ]),
+      features: true
+    };
+    const mockRenderer = jest.fn((arg?: { is_missing?: boolean }) => (arg?.is_missing ? "Missing (expr)" : "F"));
+    const spy = jest.spyOn(controller, "getRendererForColumn").mockReturnValue(mockRenderer);
+    try {
+      render(
+        <ChakraProvider value={defaultSystem}>
+          <StudentGradebookProvider policy={null} columns={columns} private_profile_id={STUDENT} whatIfEnabled={false}>
+            <StudentColumnValue column={columns[0]} />
+            <StudentColumnValue column={columns[1]} />
+          </StudentGradebookProvider>
+        </ChakraProvider>
+      );
+      expect(screen.getByText("Missing")).toBeInTheDocument();
+      expect(screen.queryByText("Not passed")).toBeNull();
+      expect(mockRenderer).toHaveBeenCalledWith(expect.objectContaining({ score: 0, is_missing: true }));
+      expect(screen.getByText("Missing (expr)")).toBeInTheDocument();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe("ColumnPolicyFields closes_at preservation", () => {
+  test("preserves original ISO instant when closes_at is unedited and parses or clears when modified", () => {
+    const originalIso = "2026-05-01T23:59:59.999Z";
+    const draft = columnPolicyDraftFrom({ closes_at: originalIso });
+    const preserved = columnPolicyValues(draft);
+    expect(preserved.ok).toBe(true);
+    if (preserved.ok) expect(preserved.values.closes_at).toBe(originalIso);
+
+    const edited = columnPolicyValues({ ...draft, closesAt: "2026-05-02T14:30", closesAtDirty: true });
+    expect(edited.ok).toBe(true);
+    if (edited.ok) expect(edited.values.closes_at).toBe(new Date("2026-05-02T14:30").toISOString());
+
+    const cleared = columnPolicyValues({ ...draft, closesAt: "", closesAtDirty: true });
+    expect(cleared.ok).toBe(true);
+    if (cleared.ok) expect(cleared.values.closes_at).toBeNull();
   });
 });

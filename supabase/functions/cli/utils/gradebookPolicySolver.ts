@@ -11,6 +11,7 @@ import {
   BUILTIN_TRIAGE_FILTER_IDS,
   INSTRUCTOR_POLICY_COLUMN_IDS,
   SCALE_TONES,
+  slugMatchesPattern,
   validateColumnScale,
   type ScaleTone
 } from "./gradebookPolicyValidation.ts";
@@ -626,30 +627,31 @@ type CompiledBudget = {
   takenCount: number;
 };
 
+type BestTopicInfo = {
+  standingSlug: string;
+  attemptSlugs: string[];
+  availableSlugs: string[];
+  hasOverride: boolean;
+  standingClosed: boolean;
+  standingExcused: boolean;
+};
+
 type Context = {
   policy: GradebookGradingPolicyV1;
   expand: (patterns: string[]) => { slugs: string[]; unknown: string[] };
   baseItems: Map<string, ItemValue>;
   budgets: Map<string, CompiledBudget>;
+  bestTopics: Map<string, BestTopicInfo>;
+  attemptToBestStandings: Map<string, string[]>;
   unknown: Set<string>;
   nowMs: number;
 };
 
 function isGlob(pattern: string) {
-  return /[*?[]/.test(pattern);
+  return pattern.includes("*") || pattern.includes("?");
 }
 
-function globToRegExp(pattern: string): RegExp {
-  let re = "";
-  for (const ch of pattern) {
-    if (ch === "*") re += ".*";
-    else if (ch === "?") re += ".";
-    else re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-  }
-  return new RegExp(`^${re}$`);
-}
-
-/** Expand exact slugs and `*` globs against a list of known column slugs. */
+/** Expand exact slugs and `*`/`?` globs against a list of known column slugs. */
 export function expandSlugPatterns(
   patterns: readonly string[],
   knownSlugs: readonly string[]
@@ -659,7 +661,7 @@ export function expandSlugPatterns(
   const unknown = new Set<string>();
   for (const pattern of patterns) {
     const matching = isGlob(pattern)
-      ? knownSlugs.filter((slug) => globToRegExp(pattern).test(slug))
+      ? knownSlugs.filter((slug) => slugMatchesPattern(slug, pattern))
       : known.has(pattern)
         ? [pattern]
         : [];
@@ -686,10 +688,13 @@ function makeSlugExpander(columns: GradingPolicyColumn[]): Context["expand"] {
       let matching = matches.get(pattern);
       if (!matching) {
         if (isGlob(pattern)) {
-          const re = globToRegExp(pattern);
           matching = {
-            visible: visibleColumns.filter((column) => re.test(column.slug)).map((column) => column.slug),
-            unavailable: unavailableColumns.filter((column) => re.test(column.slug)).map((column) => column.slug)
+            visible: visibleColumns
+              .filter((column) => slugMatchesPattern(column.slug, pattern))
+              .map((column) => column.slug),
+            unavailable: unavailableColumns
+              .filter((column) => slugMatchesPattern(column.slug, pattern))
+              .map((column) => column.slug)
           };
         } else {
           matching = {
@@ -772,6 +777,10 @@ function itemUsesBudget(ctx: Context, item: ItemValue, slug: string, budgetId: s
     return Boolean(item.attemptBudgetIds?.has(budgetId));
   }
   return budget.targets.has(slug);
+}
+
+function hasAttemptBudget(item: ItemValue): boolean {
+  return Boolean(item.attemptBudgetOptions && item.attemptBudgetOptions.length > 0);
 }
 
 /** True when an item's only remaining attempts are exhausted by 0-capacity attempt budgets. */
@@ -1083,10 +1092,13 @@ function effectiveImprovableScores(item: ItemValue, thresholds: number[]): numbe
   return dedupeNumbers(out);
 }
 
-function canRescueApplyToItem(item: ItemValue | undefined, modifier: RescueModifier): boolean {
+function canRescueApplyToItem(ctx: Context, item: ItemValue | undefined, modifier: RescueModifier): boolean {
   if (!item || item.status === "excused" || item.status === "missing") return false;
   if (item.status === "locked") {
     return item.score !== null && compare(item.score, modifier.lifts_from_op, modifier.lifts_from_value);
+  }
+  if (item.status === "upcoming" && isBlockedByExhaustedAttemptBudget(ctx, item)) {
+    return false;
   }
   const candidates = improvableScores(item, [modifier.lifts_from_value]);
   if (candidates.some((score) => compare(score, modifier.lifts_from_op, modifier.lifts_from_value))) {
@@ -1148,7 +1160,16 @@ function evalCountAtLeast(
         if (!item.suppressMissingTriage) missingClosed.push(slug);
         break;
       case "upcoming":
-        if (canMeet()) upcoming++;
+        if (canMeet()) {
+          if (hasAttemptBudget(item)) {
+            if (itemUsesBudget(ctx, item, slug, req.retake_budget_id)) budgetedUpgrades.push(budgetSlotKey(item, slug));
+            else if (isBlockedByExhaustedAttemptBudget(ctx, item)) {
+              // Only budgeted attempt(s) remain and all of them have 0 remaining capacity.
+            } else freeUpgrades++;
+          } else {
+            upcoming++;
+          }
+        }
         break;
       case "locked":
         if (meets) lockedMeets++;
@@ -1159,7 +1180,7 @@ function evalCountAtLeast(
           if (alwaysMeets()) guaranteedImprovableMeets++;
         } else if (canMeet()) {
           if (itemUsesBudget(ctx, item, slug, req.retake_budget_id)) budgetedUpgrades.push(budgetSlotKey(item, slug));
-          else if (!req.retake_budget_id && isBlockedByExhaustedAttemptBudget(ctx, item)) {
+          else if (isBlockedByExhaustedAttemptBudget(ctx, item)) {
             // Only budgeted attempt(s) remain and all of them have 0 remaining capacity.
           } else freeUpgrades++;
         }
@@ -1265,6 +1286,20 @@ function evalCountAtMost(
       }
       const scores = () => effectiveImprovableScores(item, [value]);
       if (item.status === "upcoming") {
+        if (hasAttemptBudget(item)) {
+          // Closing a blank budgeted item makes it missing, which always fails the slot; avoiding
+          // failure requires taking a budgeted attempt and achieving a non-failing score.
+          if (
+            scores().every((score) => compare(score, op, value)) ||
+            (!itemUsesBudget(ctx, item, slug, req.retake_budget_id) && isBlockedByExhaustedAttemptBudget(ctx, item))
+          ) {
+            slot.fixedFail = true;
+          } else {
+            improvableFails++;
+            if (itemUsesBudget(ctx, item, slug, req.retake_budget_id)) slot.upgrades.push(budgetSlotKey(item, slug));
+          }
+          continue;
+        }
         // Closing an upcoming item blank makes it missing, which always fails the slot.
         open++;
         if (scores().every((score) => compare(score, op, value))) slot.fixedFail = true;
@@ -1280,7 +1315,7 @@ function evalCountAtMost(
       if (
         item.status === "locked" ||
         scores().every((score) => compare(score, op, value)) ||
-        (!req.retake_budget_id && isBlockedByExhaustedAttemptBudget(ctx, item))
+        (!itemUsesBudget(ctx, item, slug, req.retake_budget_id) && isBlockedByExhaustedAttemptBudget(ctx, item))
       ) {
         slot.fixedFail = true;
       } else {
@@ -1441,8 +1476,13 @@ function evalWeightedAvg(
   const withFill = (fill: number, forWorst = false) =>
     average(
       entries.map(({ item, weight }) => {
-        const effectiveStatus =
-          item.status === "improvable" && isBlockedByExhaustedAttemptBudget(ctx, item) ? "locked" : item.status;
+        const effectiveStatus = isBlockedByExhaustedAttemptBudget(ctx, item)
+          ? item.status === "upcoming"
+            ? "missing"
+            : item.status === "improvable"
+              ? "locked"
+              : item.status
+          : item.status;
         switch (effectiveStatus) {
           case "upcoming":
             return { pct: forWorst ? upcomingWorstPct(item) : fill, weight };
@@ -1457,7 +1497,7 @@ function evalWeightedAvg(
     ) ?? 0;
   const open = entries.filter(
     (e) =>
-      e.item.status === "upcoming" ||
+      (e.item.status === "upcoming" && !isBlockedByExhaustedAttemptBudget(ctx, e.item)) ||
       (e.item.status === "improvable" && !isBlockedByExhaustedAttemptBudget(ctx, e.item) && pct(e.item) < 100 - EPS)
   ).length;
   const current = average(
@@ -1557,7 +1597,7 @@ function evalWeightedSum(
       }, 0);
     const now = item.status === "missing" || item.score === null ? 0 : valueOf(item.score);
     const open =
-      item.status === "upcoming" || (item.status === "improvable" && !isBlockedByExhaustedAttemptBudget(ctx, item));
+      (item.status === "upcoming" || item.status === "improvable") && !isBlockedByExhaustedAttemptBudget(ctx, item);
     const thresholds = terms.flatMap((term) => (term.when ? [term.when.value] : []));
     let best = now;
     let worst = now;
@@ -2032,16 +2072,54 @@ function checkJointScoreAssignment(
   };
 
   const avoidCapSlugs = new Set(avoidCaps.map((c) => c.source_column_slug));
+  const anyConstrained = (s: string): boolean =>
+    (refCounts.get(s) ?? 0) > 0 ||
+    scenario.sourceConstraints.has(s) ||
+    scenario.sourceExclusions.has(s) ||
+    scenario.rescueEligibilityConstraints.has(s) ||
+    avoidCapSlugs.has(s);
+  const hasConstrainedBestTopicSibling = (slug: string): boolean => {
+    const asStanding = ctx.bestTopics.get(slug);
+    if (asStanding && !asStanding.hasOverride && !asStanding.standingClosed && !asStanding.standingExcused) {
+      if (asStanding.attemptSlugs.some((a) => anyConstrained(a))) return true;
+    }
+    for (const standingSlug of ctx.attemptToBestStandings.get(slug) ?? []) {
+      const t = ctx.bestTopics.get(standingSlug);
+      if (t && !t.hasOverride && !t.standingClosed && !t.standingExcused && anyConstrained(standingSlug)) {
+        return true;
+      }
+    }
+    return false;
+  };
   for (const [slug, modifiers] of scenario.sourceConstraints) {
+    const baseItem = ctx.baseItems.get(slug);
+    if (!baseItem || (baseItem.status !== "upcoming" && baseItem.status !== "improvable")) continue;
+    const hasFiniteAttemptBudget =
+      baseItem.attemptBudgetIds !== undefined &&
+      [...baseItem.attemptBudgetIds].some((bid) => Number.isFinite(ctx.budgets.get(bid)?.capacity ?? Infinity));
     const constrainedElsewhere =
       (refCounts.get(slug) ?? 0) > 0 ||
       scenario.sourceExclusions.has(slug) ||
       scenario.rescueEligibilityConstraints.has(slug) ||
-      avoidCapSlugs.has(slug);
+      avoidCapSlugs.has(slug) ||
+      hasConstrainedBestTopicSibling(slug) ||
+      hasFiniteAttemptBudget;
     if (!constrainedElsewhere) continue;
-    const baseItem = ctx.baseItems.get(slug);
-    if (!baseItem || (baseItem.status !== "upcoming" && baseItem.status !== "improvable")) continue;
+    if (baseItem.attemptBudgetIds) {
+      for (const bid of baseItem.attemptBudgetIds) {
+        if (ctx.budgets.has(bid)) {
+          tierBudgetIds.add(bid);
+          const set = slugBudgets.get(slug) ?? new Set<string>();
+          set.add(bid);
+          slugBudgets.set(slug, set);
+        }
+      }
+    }
     refCounts.set(slug, (refCounts.get(slug) ?? 0) + Math.max(1, modifiers.length));
+    if (hasFiniteAttemptBudget) {
+      refCounts.set(slug, Math.max(refCounts.get(slug) ?? 0, 2));
+      nonMonotone.add(slug);
+    }
     const maxVal = itemMaxScore(baseItem);
     for (const modifier of modifiers) {
       for (const threshold of modifierThresholdsFor(modifier)) addThreshold(slug, threshold);
@@ -2069,7 +2147,10 @@ function checkJointScoreAssignment(
     const relevant = excluded.filter((modifier) => tierAllSlugs.has(modifier.target_slug));
     if (relevant.length === 0) continue;
     const constrainedElsewhere =
-      (refCounts.get(slug) ?? 0) > 0 || scenario.rescueEligibilityConstraints.has(slug) || avoidCapSlugs.has(slug);
+      (refCounts.get(slug) ?? 0) > 0 ||
+      scenario.rescueEligibilityConstraints.has(slug) ||
+      avoidCapSlugs.has(slug) ||
+      hasConstrainedBestTopicSibling(slug);
     if (!constrainedElsewhere) continue;
     const baseItem = ctx.baseItems.get(slug);
     if (!baseItem || (baseItem.status !== "upcoming" && baseItem.status !== "improvable")) continue;
@@ -2123,8 +2204,59 @@ function checkJointScoreAssignment(
     }
     nonMonotone.add(slug);
   }
-  const contested = [...nonMonotone].filter((slug) => (refCounts.get(slug) ?? 0) >= 2);
-  if (contested.length === 0) return { status: "ok" };
+
+  // Whenever a `best` topic standing (without an explicit `score_override`) and at least one of its
+  // attempts are both constrained, derive the projected standing from the selected attempt scores
+  // rather than choosing an independent score for the standing.
+  const derivedStandingInfos: BestTopicInfo[] = [];
+  const derivedStandingSet = new Set<string>();
+  const coupledAttemptSet = new Set<string>();
+  for (const topic of ctx.bestTopics.values()) {
+    if (topic.hasOverride || topic.standingClosed || topic.standingExcused) continue;
+    const standingItem = items.get(topic.standingSlug);
+    if (!standingItem || (standingItem.status !== "upcoming" && standingItem.status !== "improvable")) continue;
+    if ((refCounts.get(topic.standingSlug) ?? 0) === 0) continue;
+    const hasConstrainedAttempt = topic.attemptSlugs.some((aSlug) => (refCounts.get(aSlug) ?? 0) > 0);
+    if (!hasConstrainedAttempt) continue;
+    derivedStandingInfos.push(topic);
+    derivedStandingSet.add(topic.standingSlug);
+    const standingThresholds = [
+      ...(slugThresholds.get(topic.standingSlug) ?? []),
+      ...(scenarioRescuesByTarget.get(topic.standingSlug) ?? []).flatMap((r) => [r.lifts_from_value, r.lifts_to_value])
+    ];
+    const seenUnconstrainedSigs = new Set<string>();
+    for (const aSlug of topic.attemptSlugs) {
+      const aItem = items.get(aSlug);
+      const aBase = ctx.baseItems.get(aSlug);
+      if (!aItem || !aBase || (aItem.status !== "upcoming" && aItem.status !== "improvable")) continue;
+      const directlyConstrained = (refCounts.get(aSlug) ?? 0) > 0;
+      if (!directlyConstrained) {
+        if (!topic.availableSlugs.includes(aSlug)) continue;
+        const budgetSig = aBase.attemptBudgetIds ? [...aBase.attemptBudgetIds].sort().join(",") : "";
+        const scaleSig = aBase.scale ? aBase.scale.entries.map((e) => e.value).join(",") : `num:${aBase.maxScore}`;
+        const sig = `${aBase.status}|${budgetSig}|${scaleSig}`;
+        if (seenUnconstrainedSigs.has(sig)) continue;
+        seenUnconstrainedSigs.add(sig);
+      }
+      coupledAttemptSet.add(aSlug);
+      for (const t of standingThresholds) addThreshold(aSlug, t);
+      if (aBase.attemptBudgetIds) {
+        for (const bid of aBase.attemptBudgetIds) {
+          if (ctx.budgets.has(bid)) {
+            tierBudgetIds.add(bid);
+            const set = slugBudgets.get(aSlug) ?? new Set<string>();
+            set.add(bid);
+            slugBudgets.set(aSlug, set);
+          }
+        }
+      }
+      nonMonotone.add(aSlug);
+      refCounts.set(aSlug, Math.max(refCounts.get(aSlug) ?? 0, 2));
+    }
+  }
+
+  const contested = [...nonMonotone].filter((slug) => !derivedStandingSet.has(slug) && (refCounts.get(slug) ?? 0) >= 2);
+  if (contested.length === 0 && derivedStandingInfos.length === 0) return { status: "ok" };
 
   const pinnedByExactModifier = (slug: string): boolean =>
     (scenario.sourceConstraints.get(slug) ?? []).some(
@@ -2133,6 +2265,7 @@ function checkJointScoreAssignment(
         (m.kind === "rescue" || (m.rounding ?? "none") === "none")
     );
 
+  type CandidateOption = { kind: "score"; rawVal: number; effectiveVal: number } | { kind: "missing" };
   const candidateLists = contested.map((slug) => {
     const item = items.get(slug) ?? ctx.baseItems.get(slug)!;
     const baseItem = ctx.baseItems.get(slug) ?? item;
@@ -2163,7 +2296,19 @@ function checkJointScoreAssignment(
         capsToAvoid.every((cap) => !compare(v, cap.threshold_op, cap.threshold_value))
     );
     const uniqueRaw = [...new Set(filtered)].sort((a, b) => b - a);
-    const options = uniqueRaw.map((rawVal) => ({ rawVal, effectiveVal: effectiveForScenario(slug, rawVal) }));
+    const options: CandidateOption[] = uniqueRaw.map((rawVal) => ({
+      kind: "score",
+      rawVal,
+      effectiveVal: effectiveForScenario(slug, rawVal)
+    }));
+    const canBeMissing =
+      baseItem.status === "upcoming" &&
+      (hasAttemptBudget(baseItem) || coupledAttemptSet.has(slug)) &&
+      sourceMods.length === 0 &&
+      guardFailValues.length === 0;
+    if (canBeMissing) {
+      options.push({ kind: "missing" });
+    }
     return { slug, item, baseItem, options };
   });
   const checkWithoutCapsIfBlocked = (fallbackOutcome: JointAssignmentOutcome): JointAssignmentOutcome => {
@@ -2279,10 +2424,83 @@ function checkJointScoreAssignment(
     }
   };
   const boundedState = { found: false, best: bestTotals, approxSet: bestApprox };
+  const applyDerivedStandings = (
+    assigned: Map<string, ItemValue>,
+    assignedRaw: Map<string, number | null>,
+    usedByBudget: Map<string, number>,
+    enforceBudget: boolean
+  ): { ok: true; usedByBudget: Map<string, number> } | { ok: false } => {
+    if (derivedStandingInfos.length === 0) return { ok: true, usedByBudget };
+    let nextUsed = usedByBudget;
+    let clonedUsed = false;
+    for (const topic of derivedStandingInfos) {
+      const sSlug = topic.standingSlug;
+      const standingItem = items.get(sSlug)!;
+      const baseStanding = ctx.baseItems.get(sSlug) ?? standingItem;
+      const attemptRawScores: number[] = [];
+      for (const aSlug of topic.attemptSlugs) {
+        if (assignedRaw.has(aSlug)) {
+          const raw = assignedRaw.get(aSlug);
+          if (raw !== null && raw !== undefined) attemptRawScores.push(raw);
+        } else {
+          const aBase = ctx.baseItems.get(aSlug);
+          if (!aBase || aBase.status === "excused" || aBase.status === "missing" || aBase.status === "upcoming") {
+            continue;
+          }
+          if (aBase.score !== null) attemptRawScores.push(aBase.score);
+        }
+      }
+      const sourceMods = scenario.sourceConstraints.get(sSlug) ?? [];
+      const excludedMods = activeSourceExclusions.get(sSlug) ?? [];
+      const guardFailValues = activeRescueGuards.get(sSlug) ?? [];
+      const capsToAvoid = activeAvoidCaps.get(sSlug) ?? [];
+      if (attemptRawScores.length === 0) {
+        if (sourceMods.length > 0 || guardFailValues.length > 0) return { ok: false };
+        assigned.set(sSlug, { ...standingItem, status: "missing", score: null });
+        continue;
+      }
+      const rawStanding = Math.max(...attemptRawScores);
+      if (
+        !sourceMods.every((m) => modifierMatchesScore(m, rawStanding)) ||
+        !excludedMods.every((m) => !modifierMatchesScore(m, rawStanding)) ||
+        !guardFailValues.every((fv) => !compare(rawStanding, "==", fv)) ||
+        !capsToAvoid.every((cap) => !compare(rawStanding, cap.threshold_op, cap.threshold_value))
+      ) {
+        return { ok: false };
+      }
+      const effectiveStanding = effectiveForScenario(sSlug, rawStanding);
+      assigned.set(sSlug, { ...standingItem, status: "locked", score: effectiveStanding });
+      if (
+        baseStanding.status === "improvable" &&
+        baseStanding.score !== null &&
+        rawStanding > baseStanding.score + EPS
+      ) {
+        const plainBudgetIds = [...(slugBudgets.get(sSlug) ?? [])].filter(
+          (bid) => !ctx.budgets.get(bid)?.isAttemptBudget
+        );
+        for (const budgetId of plainBudgetIds) {
+          const budget = ctx.budgets.get(budgetId);
+          if (!budget) continue;
+          if (!clonedUsed) {
+            nextUsed = new Map(usedByBudget);
+            clonedUsed = true;
+          }
+          const count = (nextUsed.get(budgetId) ?? 0) + 1;
+          if (enforceBudget && count > budget.capacity) {
+            sawBudgetOverflow = true;
+            return { ok: false };
+          }
+          nextUsed.set(budgetId, count);
+        }
+      }
+    }
+    return { ok: true, usedByBudget: nextUsed };
+  };
+
   const hitsAllLowerBounds = (): boolean => {
     if (!boundedState.found) return false;
     for (const budgetId of tierBudgetIds) {
-      const lb = baseRetakesNeeded[budgetId] ?? 0;
+      const lb = derivedStandingInfos.length > 0 ? 0 : (baseRetakesNeeded[budgetId] ?? 0);
       if ((bestTotals.get(budgetId) ?? Number.POSITIVE_INFINITY) > lb) return false;
       if (bestApprox.has(budgetId) && !baseApproximateBudgets.has(budgetId)) return false;
     }
@@ -2309,25 +2527,51 @@ function checkJointScoreAssignment(
   // slug (e.g. `== 0` and `>= 0` over 12+ items both pass at 0 without exponential search).
   const tryPreferred = (preferNoUpgrade: boolean) => {
     const preferred = new Map(items);
+    const preferredRaw = new Map<string, number | null>();
     const used = new Map<string, number>();
     const usedAttempts = new Set<string>();
     let allHaveShared = true;
     for (const { slug, item, baseItem, options } of candidateLists) {
-      let shared: { rawVal: number; effectiveVal: number } | undefined;
-      if (preferNoUpgrade && baseItem.status === "improvable" && baseItem.score !== null && slugBudgets.has(slug)) {
-        shared = options.find((o) => o.rawVal <= baseItem.score! + EPS && satisfiesAllPredicates(slug, o.effectiveVal));
+      let shared: CandidateOption | undefined;
+      if (preferNoUpgrade && slugBudgets.has(slug)) {
+        if (baseItem.status === "improvable" && baseItem.score !== null) {
+          shared = options.find(
+            (o): o is Extract<CandidateOption, { kind: "score" }> =>
+              o.kind === "score" && o.rawVal <= baseItem.score! + EPS && satisfiesAllPredicates(slug, o.effectiveVal)
+          );
+        } else if (baseItem.status === "upcoming" && (slugReqs.get(slug)?.length ?? 0) === 0) {
+          shared = options.find((o) => o.kind === "missing");
+        }
       }
-      if (shared === undefined) shared = options.find((o) => satisfiesAllPredicates(slug, o.effectiveVal));
+      if (shared === undefined) {
+        shared = options.find(
+          (o): o is Extract<CandidateOption, { kind: "score" }> =>
+            o.kind === "score" && satisfiesAllPredicates(slug, o.effectiveVal)
+        );
+      }
       if (shared !== undefined) {
-        preferred.set(slug, { ...item, status: "locked", score: shared.effectiveVal });
-        if (baseItem.status === "improvable" && baseItem.score !== null && shared.rawVal > baseItem.score + EPS) {
-          const allSlugBudgetIds = [...(slugBudgets.get(slug) ?? [])];
-          const plainBudgetIds = allSlugBudgetIds.filter((bid) => !ctx.budgets.get(bid)?.isAttemptBudget);
-          for (const budgetId of plainBudgetIds) {
-            used.set(budgetId, (used.get(budgetId) ?? 0) + 1);
+        if (shared.kind === "missing") {
+          preferred.set(slug, { ...item, status: "missing", score: null });
+          preferredRaw.set(slug, null);
+        } else {
+          preferred.set(slug, { ...item, status: "locked", score: shared.effectiveVal });
+          preferredRaw.set(slug, shared.rawVal);
+          const isPlainUpgrade =
+            baseItem.status === "improvable" && baseItem.score !== null && shared.rawVal > baseItem.score + EPS;
+          const usesAttempt =
+            hasAttemptBudget(baseItem) &&
+            (baseItem.status === "upcoming" ||
+              (baseItem.status === "improvable" && baseItem.score !== null && shared.rawVal > baseItem.score + EPS));
+          if (isPlainUpgrade) {
+            const plainBudgetIds = [...(slugBudgets.get(slug) ?? [])].filter(
+              (bid) => !ctx.budgets.get(bid)?.isAttemptBudget
+            );
+            for (const budgetId of plainBudgetIds) {
+              used.set(budgetId, (used.get(budgetId) ?? 0) + 1);
+            }
           }
-          const opts = baseItem.attemptBudgetOptions;
-          if (opts && opts.length > 0) {
+          if (usesAttempt) {
+            const opts = baseItem.attemptBudgetOptions!;
             // Prefer an attempt already paid for in this assignment; otherwise pick the first feasible option.
             const chosen =
               opts.find((o) => usedAttempts.has(o.attemptSlug)) ??
@@ -2348,7 +2592,9 @@ function checkJointScoreAssignment(
       }
     }
     if (!allHaveShared) return;
-    const res = evaluateAssignment(preferred, used, true);
+    const derived = applyDerivedStandings(preferred, preferredRaw, used, true);
+    if (!derived.ok) return;
+    const res = evaluateAssignment(preferred, derived.usedByBudget, true);
     if (res.ok) recordFeasible(res.totals, res.approx, boundedState);
   };
 
@@ -2368,39 +2614,59 @@ function checkJointScoreAssignment(
     state: { found: boolean; best: Map<string, number>; approxSet: Set<string> }
   ) => {
     const assigned = new Map(items);
+    const assignedRaw = new Map<string, number | null>();
     let done = false;
     const search = (idx: number, usedByBudget: Map<string, number>, usedAttempts: Set<string>): void => {
       if (done) return;
       if (idx === candidateLists.length) {
-        const res = evaluateAssignment(assigned, usedByBudget, enforceBudget);
-        if (res.ok) {
-          recordFeasible(res.totals, res.approx, state);
-          if (tierBudgetIds.size === 0 || (enforceBudget && hitsAllLowerBounds())) done = true;
+        const derived = applyDerivedStandings(assigned, assignedRaw, usedByBudget, enforceBudget);
+        if (derived.ok) {
+          const res = evaluateAssignment(assigned, derived.usedByBudget, enforceBudget);
+          if (res.ok) {
+            recordFeasible(res.totals, res.approx, state);
+            if (tierBudgetIds.size === 0 || (enforceBudget && hitsAllLowerBounds())) done = true;
+          }
+        }
+        for (const topic of derivedStandingInfos) {
+          assigned.set(topic.standingSlug, items.get(topic.standingSlug)!);
         }
         return;
       }
       const { slug, item, baseItem, options } = candidateLists[idx];
       const allSlugBudgetIds = [...(slugBudgets.get(slug) ?? [])];
       const plainBudgetIds = allSlugBudgetIds.filter((bid) => !ctx.budgets.get(bid)?.isAttemptBudget);
-      const attemptOptions =
-        baseItem.attemptBudgetOptions && baseItem.attemptBudgetOptions.length > 0
-          ? baseItem.attemptBudgetOptions
-          : [{ attemptSlug: null as string | null, budgetIds: [] as string[] }];
-      for (const { rawVal, effectiveVal } of options) {
+      const attemptOptions = hasAttemptBudget(baseItem)
+        ? baseItem.attemptBudgetOptions!
+        : [{ attemptSlug: null as string | null, budgetIds: [] as string[] }];
+      for (const candidate of options) {
         if (done) break;
+        if (candidate.kind === "missing") {
+          assigned.set(slug, { ...item, status: "missing", score: null });
+          assignedRaw.set(slug, null);
+          search(idx + 1, usedByBudget, usedAttempts);
+          continue;
+        }
+        const { rawVal, effectiveVal } = candidate;
         assigned.set(slug, { ...item, status: "locked", score: effectiveVal });
-        const upgraded = baseItem.status === "improvable" && baseItem.score !== null && rawVal > baseItem.score + EPS;
-        const optionChoices = upgraded
+        assignedRaw.set(slug, rawVal);
+        const isPlainUpgrade =
+          baseItem.status === "improvable" && baseItem.score !== null && rawVal > baseItem.score + EPS;
+        const usesAttempt =
+          hasAttemptBudget(baseItem) &&
+          (baseItem.status === "upcoming" ||
+            (baseItem.status === "improvable" && baseItem.score !== null && rawVal > baseItem.score + EPS));
+        const optionChoices = usesAttempt
           ? attemptOptions
           : [{ attemptSlug: null as string | null, budgetIds: [] as string[] }];
         for (const opt of optionChoices) {
           if (done) break;
           const alreadyChargedAttempt = opt.attemptSlug !== null && usedAttempts.has(opt.attemptSlug);
-          const chargeSet = !upgraded
-            ? []
-            : alreadyChargedAttempt
-              ? plainBudgetIds
-              : [...new Set([...plainBudgetIds, ...opt.budgetIds])];
+          const plainToCharge = isPlainUpgrade ? plainBudgetIds : [];
+          const attemptToCharge = usesAttempt && !alreadyChargedAttempt ? opt.budgetIds : [];
+          const chargeSet =
+            plainToCharge.length === 0 && attemptToCharge.length === 0
+              ? []
+              : [...new Set([...plainToCharge, ...attemptToCharge])];
           let budgetOverflow = false;
           const nextUsed = chargeSet.length > 0 ? new Map(usedByBudget) : usedByBudget;
           for (const budgetId of chargeSet) {
@@ -2427,18 +2693,19 @@ function checkJointScoreAssignment(
             if (!canImproveAny) continue;
           }
           const nextAttempts =
-            opt.attemptSlug !== null && !alreadyChargedAttempt
+            usesAttempt && opt.attemptSlug !== null && !alreadyChargedAttempt
               ? new Set([...usedAttempts, opt.attemptSlug])
               : usedAttempts;
           search(idx + 1, nextUsed, nextAttempts);
         }
       }
       assigned.set(slug, item);
+      assignedRaw.delete(slug);
     };
     search(0, new Map(), new Set());
   };
 
-  const hasContinuousAggregate = contested.some(
+  const hasContinuousAggregate = [...contested, ...derivedStandingSet].some(
     (slug) => continuousAggregateSlugs.has(slug) && !pinnedByExactModifier(slug)
   );
   runSearch(true, boundedState);
@@ -2486,10 +2753,11 @@ function evaluateTierInScenario(
   const joint: JointAssignmentOutcome = rawRequirementsOk
     ? checkJointScoreAssignment(ctx, tier, items, scenario, retakesNeeded, approximateBudgets, avoidCaps)
     : { status: "ok" };
+  const jointProvedBudgetOk = joint.status === "ok" && joint.retakesNeeded !== undefined;
   if ((joint.status === "ok" || joint.status === "budget_exceeded") && joint.retakesNeeded) {
     for (const [budgetId, needed] of Object.entries(joint.retakesNeeded)) {
       if (needed > 0 || Object.prototype.hasOwnProperty.call(retakesNeeded, budgetId)) {
-        retakesNeeded[budgetId] = Math.max(retakesNeeded[budgetId] ?? 0, needed);
+        retakesNeeded[budgetId] = jointProvedBudgetOk ? needed : Math.max(retakesNeeded[budgetId] ?? 0, needed);
       }
     }
     for (const budgetId of joint.approximateBudgets ?? []) {
@@ -2497,8 +2765,9 @@ function evaluateTierInScenario(
     }
   }
   const capBlocked = joint.status === "cap_blocked";
-  const budgetOk = rawBudgetOk && joint.status !== "budget_exceeded";
-  const budgetDefinitivelyExceeded = rawBudgetDefinitivelyExceeded || joint.status === "budget_exceeded";
+  const budgetOk = (jointProvedBudgetOk ? true : rawBudgetOk) && joint.status !== "budget_exceeded";
+  const budgetDefinitivelyExceeded =
+    (jointProvedBudgetOk ? false : rawBudgetDefinitivelyExceeded) || joint.status === "budget_exceeded";
   const requirementsOk = rawRequirementsOk && joint.status !== "impossible" && !capBlocked;
   const jointIndeterminate = joint.status === "indeterminate_limit" || joint.status === "indeterminate_sample";
   return {
@@ -2750,11 +3019,42 @@ export function compileGradingPolicy(
     }
 
     const baseItems = new Map<string, ItemValue>();
+    const bestTopics = new Map<string, BestTopicInfo>();
+    const attemptToBestStandings = new Map<string, string[]>();
     for (const { col, ...item } of itemInputs) {
       if (col.unavailable) continue;
       const v = normalizeValue(studentValues[item.slug]);
       const attemptSlugs = topology.bestTopicAttempts.get(item.slug);
       if (attemptSlugs && attemptSlugs.length > 0) {
+        const visibleAttemptSlugs: string[] = [];
+        const takenScores: number[] = [];
+        const availableSlugs: string[] = [];
+        for (const aSlug of attemptSlugs) {
+          const aCol = columnBySlug.get(aSlug);
+          if (!aCol || aCol.unavailable) continue;
+          visibleAttemptSlugs.push(aSlug);
+          const av = normalizeValue(studentValues[aSlug]);
+          if (av.is_excused) continue;
+          if (av.score !== null && !av.is_missing) {
+            takenScores.push(av.score);
+          } else if (!av.is_missing && !isColumnClosed(aCol, nowMs)) {
+            availableSlugs.push(aSlug);
+          }
+        }
+        const standingClosed = isColumnClosed(col, nowMs);
+        bestTopics.set(item.slug, {
+          standingSlug: item.slug,
+          attemptSlugs: visibleAttemptSlugs,
+          availableSlugs,
+          hasOverride: v.score_override !== null,
+          standingClosed,
+          standingExcused: v.is_excused
+        });
+        for (const aSlug of visibleAttemptSlugs) {
+          const list = attemptToBestStandings.get(aSlug) ?? [];
+          if (!list.includes(item.slug)) list.push(item.slug);
+          attemptToBestStandings.set(aSlug, list);
+        }
         if (v.is_excused) {
           baseItems.set(item.slug, {
             ...item,
@@ -2764,22 +3064,8 @@ export function compileGradingPolicy(
           });
           continue;
         }
-        const takenScores: number[] = [];
-        const availableSlugs: string[] = [];
-        for (const aSlug of attemptSlugs) {
-          const aCol = columnBySlug.get(aSlug);
-          if (!aCol || aCol.unavailable) continue;
-          const av = normalizeValue(studentValues[aSlug]);
-          if (av.is_excused) continue;
-          if (av.score !== null && !av.is_missing) {
-            takenScores.push(av.score);
-          } else if (!av.is_missing && !isColumnClosed(aCol, nowMs)) {
-            availableSlugs.push(aSlug);
-          }
-        }
         const bestTaken = takenScores.length > 0 ? Math.max(...takenScores) : null;
         const effectiveScore = v.score_override !== null ? v.score_override : bestTaken;
-        const standingClosed = isColumnClosed(col, nowMs);
         if (standingClosed || availableSlugs.length === 0) {
           baseItems.set(item.slug, {
             ...item,
@@ -2813,8 +3099,8 @@ export function compileGradingPolicy(
             }
             baseItems.set(item.slug, {
               ...item,
-              status: "improvable",
-              score: effectiveScore ?? 0,
+              status: effectiveScore !== null ? "improvable" : "upcoming",
+              score: effectiveScore,
               attemptBudgetOptions,
               attemptBudgetIds: budgetIds,
               suppressMissingTriage: Boolean(col.optional_for_completeness)
@@ -2830,8 +3116,8 @@ export function compileGradingPolicy(
         const opt = [...directAttemptBudgets].sort();
         baseItems.set(item.slug, {
           ...item,
-          status: "improvable",
-          score: 0,
+          status: "upcoming",
+          score: null,
           attemptBudgetOptions: [{ attemptSlug: item.slug, budgetIds: opt }],
           attemptBudgetIds: new Set(opt),
           suppressMissingTriage: Boolean(col.optional_for_completeness) || topology.attemptSlugSet.has(item.slug)
@@ -2846,7 +3132,7 @@ export function compileGradingPolicy(
       }
     }
     return evaluateStudentPolicy(
-      { policy, expand, baseItems, budgets, unknown: new Set(), nowMs },
+      { policy, expand, baseItems, budgets, bestTopics, attemptToBestStandings, unknown: new Set(), nowMs },
       columnBySlug,
       tierIndex,
       options
@@ -2892,6 +3178,7 @@ function evaluateStudentPolicy(
         source &&
         source.status !== "excused" &&
         !isColumnClosed(sourceColumn, ctx.nowMs) &&
+        !isBlockedByExhaustedAttemptBudget(ctx, source) &&
         ((!source.scale && sourceColumn?.max_score == null && modifier.threshold_op.startsWith(">")) ||
           possibleScores(source, [modifier.threshold_value]).some((score) =>
             compare(score, modifier.threshold_op, modifier.threshold_value)
@@ -2918,8 +3205,9 @@ function evaluateStudentPolicy(
       );
       const modifierThresholds = modifierThresholdsFor(modifier);
       const sourceCanReachEarned =
-        !sourceHasBounds ||
-        improvableScores(source!, modifierThresholds).some((s) => modifierMatchesScore(modifier, s));
+        (!source || !isBlockedByExhaustedAttemptBudget(ctx, source)) &&
+        (!sourceHasBounds ||
+          improvableScores(source!, modifierThresholds).some((s) => modifierMatchesScore(modifier, s)));
       if (sourceScore !== null) {
         const effectiveSource = normalizeSource(sourceScore);
         if (compare(effectiveSource, earnedOp, modifier.earned_value)) state = "earned";
@@ -2947,6 +3235,7 @@ function evaluateStudentPolicy(
         state === "earned" &&
         (!source ||
           source.status !== "improvable" ||
+          isBlockedByExhaustedAttemptBudget(ctx, source) ||
           (!sourceHasBounds
             ? earnedOp !== "=="
             : improvableScores(source, modifierThresholds).every((s) => modifierMatchesScore(modifier, s))));
@@ -2959,7 +3248,7 @@ function evaluateStudentPolicy(
           target.status !== "excused" &&
           target.status !== "missing" &&
           compare(target.score, modifier.lifts_from_op, modifier.lifts_from_value);
-        rescuePotentiallyApplicableById.set(modifier.id, applicable || canRescueApplyToItem(target, modifier));
+        rescuePotentiallyApplicableById.set(modifier.id, applicable || canRescueApplyToItem(ctx, target, modifier));
         const watch = modifier.eligible_when?.no_unmet_slugs;
         if (watch && watch.length > 0) {
           const failValue = modifier.eligible_when?.fail_value ?? 0;

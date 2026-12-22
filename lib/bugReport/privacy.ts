@@ -1056,6 +1056,11 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "github_orgs.permission_sync_exempt_users": "handle",
   "github_orgs.updated_at": "none",
   "github_orgs.updated_by": "none",
+  // Internal cron queue for columns with a pending closes_at timestamp; IDs and schedule timestamps only.
+  "gradebook_column_close_queue.class_id": "none",
+  "gradebook_column_close_queue.closes_at": "none",
+  "gradebook_column_close_queue.gradebook_column_id": "none",
+  "gradebook_column_close_queue.gradebook_id": "none",
   "gradebook_column_groups.class_id": "none",
   "gradebook_column_groups.collapsed_mode": "none",
   "gradebook_column_groups.created_at": "none",
@@ -1111,6 +1116,11 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "gradebook_columns.sort_order": "none",
   "gradebook_columns.topic_id": "none",
   "gradebook_columns.updated_at": "none",
+  // Internal cron queue for future grading_policy retake budget binding_from dates; staff config IDs and timestamps only.
+  "gradebook_policy_binding_queue.binding_from": "none",
+  "gradebook_policy_binding_queue.budget_id": "none",
+  "gradebook_policy_binding_queue.class_id": "none",
+  "gradebook_policy_binding_queue.gradebook_id": "none",
   "gradebook_row_recalc_state.class_id": "none",
   "gradebook_row_recalc_state.dirty": "none",
   "gradebook_row_recalc_state.gradebook_id": "none",
@@ -2741,6 +2751,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   enqueue_discord_role_creation: "none",
   enqueue_discord_role_sync: "none",
   enqueue_discord_roles_creation: "none",
+  // Cron helper returning count of gradebooks enqueued for recalculation after closes_at / binding_from deadlines.
+  enqueue_due_closed_gradebook_columns: "none",
   // DRAFT: new entry, review and remove this comment
   enqueue_exam_finalize: "none",
   // DRAFT: new entry, review and remove this comment
@@ -3215,6 +3227,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_topic_standing_expression: "none",
   gradebook_topics_apply_suggestion: "none",
   gradebook_topics_suggest: "none",
+  // void: atomically updates gradebooks.grading_policy and dependent gradebook_columns.dependencies.
+  gradebook_update_policy_with_dependencies: "none",
   help_request_caller_profile: "none",
   help_request_is_private: "none",
   help_request_notification: "none",

@@ -106,6 +106,13 @@ export interface SimulationScenarioInput {
   source?: "synthetic" | "roster";
   /** Column slug -> score, shorthand string ("missing", "excused", "override:90"), or cell object. */
   cells?: Record<string, RawCellInput>;
+  /**
+   * Optional private-view cell inputs (keyed by column slug). When simulating in `public` view,
+   * instructor-only calculations read ordinary column inputs from `private_cells` (falling back
+   * to `cells`), matching production's two-row model while keeping public outputs strictly from
+   * public/released rows.
+   */
+  private_cells?: Record<string, RawCellInput>;
   /** Optional synthetic assignment scores keyed by assignment slug for `assignments("...")` expressions. */
   assignments?: Record<string, RawAssignmentInput>;
   /** Optional preloaded DB assignment rows (used when simulating real roster students). */
@@ -1070,6 +1077,7 @@ export function simulateGradebookSchema(
     const privateCellsBySlug = new Map<string, StudentCellForEval>();
     const publicCellsBySlug = new Map<string, StudentCellForEval>();
     const rawOverridesBySlug = new Map<string, NormalizedCellOverride>();
+    const rawPrivateOverridesBySlug = new Map<string, NormalizedCellOverride>();
     const isUnreleasedInPublicBySlug = new Map<string, boolean>();
 
     for (const [slug, rawInput] of Object.entries(scenario.cells ?? {})) {
@@ -1080,13 +1088,22 @@ export function simulateGradebookSchema(
       rawOverridesBySlug.set(slug, parseRawCellInput(rawInput, `${scenario.name}.${slug}`));
     }
 
+    for (const [slug, rawInput] of Object.entries(scenario.private_cells ?? {})) {
+      if (!colMetaBySlug.has(slug)) {
+        warnings.push(`Scenario "${scenario.name}" sets unknown private column "${slug}" (ignored)`);
+        continue;
+      }
+      rawPrivateOverridesBySlug.set(slug, parseRawCellInput(rawInput, `${scenario.name}.private_cells.${slug}`));
+    }
+
     for (const m of colMeta) {
       const isInstructorOnly = Boolean(m.col.instructor_only);
-      const override = rawOverridesBySlug.get(m.col.slug);
+      const publicOverride = rawOverridesBySlug.get(m.col.slug);
+      const privateOverride = rawPrivateOverridesBySlug.get(m.col.slug) ?? publicOverride;
       // Draft schema `released: false` always keeps a column unreleased in public view
       // (even if a live roster row was previously released); otherwise honor per-cell released flag.
       const cellReleased =
-        m.col.released === false ? false : override?.released !== undefined ? override.released : true;
+        m.col.released === false ? false : publicOverride?.released !== undefined ? publicOverride.released : true;
       const isUnreleasedInPublic = !isPrivate && !isInstructorOnly && !cellReleased;
       isUnreleasedInPublicBySlug.set(m.col.slug, isUnreleasedInPublic);
 
@@ -1106,24 +1123,25 @@ export function simulateGradebookSchema(
         optional_for_completeness: Boolean(m.col.optional_for_completeness),
         incomplete_values: null
       };
-      const seededPrivate = override ? applyOverrideToCell(basePrivate, override) : basePrivate;
+      const seededPrivate = privateOverride ? applyOverrideToCell(basePrivate, privateOverride) : basePrivate;
       privateCellsBySlug.set(m.col.slug, seededPrivate);
 
       if (!isPrivate) {
-        const seededPublic: StudentCellForEval = isUnreleasedInPublic
-          ? {
-              ...seededPrivate,
-              is_private: false,
-              score: null,
-              score_override: null,
-              is_missing: false,
-              is_excused: false
-            }
-          : {
-              ...seededPrivate,
-              is_private: isInstructorOnly ? true : false
-            };
-        publicCellsBySlug.set(m.col.slug, seededPublic);
+        if (isInstructorOnly) {
+          publicCellsBySlug.set(m.col.slug, seededPrivate);
+        } else if (isUnreleasedInPublic) {
+          publicCellsBySlug.set(m.col.slug, {
+            ...basePrivate,
+            is_private: false
+          });
+        } else {
+          const basePublic: StudentCellForEval = {
+            ...basePrivate,
+            is_private: false
+          };
+          const seededPublic = publicOverride ? applyOverrideToCell(basePublic, publicOverride) : basePublic;
+          publicCellsBySlug.set(m.col.slug, seededPublic);
+        }
       }
     }
 
@@ -1210,7 +1228,6 @@ export function simulateGradebookSchema(
       if (isPrivate) {
         if (privRes.error) {
           evalErrors.push({ column: m.col.slug, error: privRes.error });
-          totalEvalErrors++;
         }
         evalMetaBySlug.set(m.col.slug, {
           missing_columns: privRes.missing_columns,
@@ -1223,7 +1240,6 @@ export function simulateGradebookSchema(
         publicCellsBySlug.set(m.col.slug, privateCellsBySlug.get(m.col.slug)!);
         if (privRes.error) {
           evalErrors.push({ column: m.col.slug, error: privRes.error });
-          totalEvalErrors++;
         }
         evalMetaBySlug.set(m.col.slug, {
           missing_columns: privRes.missing_columns,
@@ -1242,7 +1258,6 @@ export function simulateGradebookSchema(
         });
         if (pubRes.error) {
           evalErrors.push({ column: m.col.slug, error: pubRes.error });
-          totalEvalErrors++;
         }
         evalMetaBySlug.set(m.col.slug, {
           missing_columns: pubRes.missing_columns,
@@ -1307,7 +1322,6 @@ export function simulateGradebookSchema(
         rendered = renderOut.rendered;
         if (renderOut.error) {
           evalErrors.push({ column: m.col.slug, error: renderOut.error });
-          totalEvalErrors++;
           cellError = cellError ? `${cellError}; ${renderOut.error}` : renderOut.error;
         }
       } else if (scaleEntry) {
@@ -1360,11 +1374,15 @@ export function simulateGradebookSchema(
     // Check expectations
     let checked = 0;
     const failures: AssertionFailure[] = [];
+    const expectedErrorSlugs = new Set<string>();
     if (scenario.expect?.columns) {
       for (const [slug, exp] of Object.entries(scenario.expect.columns)) {
         const res = checkColumnExpectation(slug, exp, columnsOut[slug]);
         checked += res.checked;
         failures.push(...res.failures);
+        if (isPlainObject(exp) && (exp as ColumnExpectation).error === true && columnsOut[slug]?.error !== null) {
+          expectedErrorSlugs.add(slug);
+        }
       }
     }
     if (scenario.expect?.policy) {
@@ -1373,6 +1391,8 @@ export function simulateGradebookSchema(
       failures.push(...res.failures);
     }
 
+    const unexpectedEvalErrors = evalErrors.filter((e) => !expectedErrorSlugs.has(e.column));
+    totalEvalErrors += unexpectedEvalErrors.length;
     totalChecked += checked;
     totalFailed += failures.length;
 
@@ -1560,6 +1580,7 @@ export function evaluateExpressionTestCases(
     optional_for_completeness?: boolean;
     topic_id?: number | null;
     attempt_number?: number | null;
+    scale?: unknown;
   }>,
   options: {
     expressionPrefix?: string | null;
@@ -1596,6 +1617,18 @@ export function evaluateExpressionTestCases(
       }
     }
   }
+
+  const depCheck = extractAndValidateDependencies(
+    scoreExpression,
+    -1,
+    columns.map((c) => ({ id: c.id, slug: c.slug, topic_id: c.topic_id ?? null, dependencies: null })),
+    allAssignments,
+    options.expressionPrefix,
+    { gradingPolicy: options.gradingPolicy, topics: options.topics }
+  );
+  const exprHasDeps =
+    (depCheck.dependencies?.gradebook_columns?.length ?? 0) > 0 ||
+    (depCheck.dependencies?.assignments?.length ?? 0) > 0;
 
   const evaluator = createStudentExpressionEvaluator(
     scoreExpression,
@@ -1647,7 +1680,8 @@ export function evaluateExpressionTestCases(
             optional_for_completeness: c.optional_for_completeness,
             topic_id: c.topic_id ?? null,
             attempt_number: c.attempt_number ?? null,
-            unavailable: !isPrivate && Boolean(c.instructor_only)
+            unavailable: !isPrivate && Boolean(c.instructor_only),
+            scale: c.scale ?? null
           })),
           undefined,
           options.topics
@@ -1699,7 +1733,7 @@ export function evaluateExpressionTestCases(
       const renderOut = renderer({
         score: evalRes.score,
         score_override: null,
-        is_missing: false,
+        is_missing: evalRes.error !== null || (!exprHasDeps && evalRes.score === null),
         max_score: options.maxScoreForRender ?? 100
       });
       rendered = renderOut.rendered;

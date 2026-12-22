@@ -5,9 +5,11 @@ import { GRADEBOOK_WARNING_COLOR, TonePill } from "@/components/gradebook/TonePi
 import { DialogCloseTrigger } from "@/components/ui/dialog";
 import PersonName from "@/components/ui/person-name";
 import { useCanShowGradeFor } from "@/hooks/useCourseController";
-import { useGradebookController, useStudentDetailView } from "@/hooks/useGradebook";
+import { useGradebookController, useGradebookTopics, useStudentDetailView } from "@/hooks/useGradebook";
 import { GradebookWhatIfProvider } from "@/hooks/useGradebookWhatIf";
+import { usePolicyBindingNow } from "@/hooks/useStudentGradebookValues";
 import {
+  isColumnClosed,
   resolveScaleEntry,
   type GradebookGradingPolicyV1,
   type GradingPolicyEvaluation,
@@ -26,7 +28,12 @@ import { Box, chakra, Dialog, Heading, HStack, Portal, SimpleGrid, Tabs, Text, V
 import type { ReactNode } from "react";
 import { useEffect, useMemo, useState } from "react";
 import { WhatIf } from "../../gradebook/whatIf";
-import { staffStudentValues, useStudentTriage, type GradebookScales } from "./InstructorTriageBar";
+import {
+  staffStudentValues,
+  topicAttemptColumnSets,
+  useStudentTriage,
+  type GradebookScales
+} from "./InstructorTriageBar";
 
 const KIND_COLOR = {
   met: "fg.success",
@@ -184,13 +191,19 @@ function AttentionItems({
   epoch: number;
 }) {
   const controller = useGradebookController();
+  const topics = useGradebookTopics();
+  const bindingNow = usePolicyBindingNow(null, true, columns);
   const { danger, warning, missing } = useMemo(() => {
     const out = { danger: [] as string[], warning: [] as string[], missing: [] as string[] };
     const values = staffStudentValues(controller, studentId);
+    const { attemptColumnIds, supersededAttemptColumnIds } = topicAttemptColumnSets(columns, topics);
+    const nowMs = bindingNow.getTime();
     for (const c of columns) {
       const v = values.get(c.id);
       if (v?.is_excused) continue;
-      if (v?.is_missing || (c.is_locked && (v?.score ?? null) === null && !v?.is_excused)) {
+      if (supersededAttemptColumnIds.has(c.id)) continue;
+      const closedBlank = isColumnClosed(c, nowMs) && (v?.score ?? null) === null;
+      if (v?.is_missing || (closedBlank && !c.optional_for_completeness && !attemptColumnIds.has(c.id))) {
         out.missing.push(c.name);
         continue;
       }
@@ -201,7 +214,7 @@ function AttentionItems({
     return out;
     // The epoch tracks changes to the mutable gradebook controller.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [controller, columns, studentId, scales, epoch]);
+  }, [controller, columns, studentId, scales, epoch, topics, bindingNow]);
   const lists: [string, string[], "danger" | "warning"][] = [
     ["Unmet / needs work", danger, "danger"],
     ["Needs follow-up", warning, "warning"],

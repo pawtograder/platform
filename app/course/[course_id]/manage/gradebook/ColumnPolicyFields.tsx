@@ -25,17 +25,24 @@ export type ColumnPolicyDraft = {
   isLocked: boolean;
   /** Local datetime string (`YYYY-MM-DDTHH:mm`), blank when unset. */
   closesAt: string;
+  /** Original ISO timestamp loaded from the column, preserved verbatim while `closesAt` is unedited. */
+  closesAtInitialIso?: string | null;
+  /** True once the user edits or clears the deadline input. */
+  closesAtDirty?: boolean;
   /** As typed; blank is "not pinned". */
   pinOrder: string;
   scale: ScaleDraftEntry[];
 };
 
 export function columnPolicyDraftFrom(column?: Partial<GradebookColumn> | null): ColumnPolicyDraft {
+  const closesAtInitialIso = column?.closes_at ?? null;
   return {
     showMaxScore: column?.show_max_score ?? true,
     optionalForCompleteness: column?.optional_for_completeness ?? false,
     isLocked: column?.is_locked ?? false,
-    closesAt: isoToDatetimeLocal(column?.closes_at),
+    closesAt: isoToDatetimeLocal(closesAtInitialIso),
+    closesAtInitialIso,
+    closesAtDirty: false,
     pinOrder: column?.pin_order == null ? "" : String(column.pin_order),
     scale: scaleToDraft(columnScaleOrNull(column?.scale))
   };
@@ -64,11 +71,19 @@ export function columnPolicyValues(
   const closesRaw = draft.closesAt.trim();
   let closesAtIso: string | null = null;
   if (closesRaw !== "") {
-    const parsed = new Date(closesRaw);
-    if (!Number.isFinite(parsed.getTime())) {
-      return { ok: false, error: "Closes at must be a valid date/time, or blank" };
+    if (
+      !draft.closesAtDirty &&
+      draft.closesAtInitialIso &&
+      closesRaw === isoToDatetimeLocal(draft.closesAtInitialIso)
+    ) {
+      closesAtIso = draft.closesAtInitialIso;
+    } else {
+      const parsed = new Date(closesRaw);
+      if (!Number.isFinite(parsed.getTime())) {
+        return { ok: false, error: "Closes at must be a valid date/time, or blank" };
+      }
+      closesAtIso = parsed.toISOString();
     }
-    closesAtIso = parsed.toISOString();
   }
   return {
     ok: true,
@@ -174,10 +189,14 @@ export function ColumnPolicyFields({
               type="datetime-local"
               maxW="15rem"
               value={value.closesAt}
-              onChange={(e) => onChange({ ...value, closesAt: e.target.value })}
+              onChange={(e) => onChange({ ...value, closesAt: e.target.value, closesAtDirty: true })}
             />
             {value.closesAt && (
-              <Button size="xs" variant="ghost" onClick={() => onChange({ ...value, closesAt: "" })}>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => onChange({ ...value, closesAt: "", closesAtDirty: true })}
+              >
                 Clear
               </Button>
             )}
