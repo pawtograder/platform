@@ -117,6 +117,31 @@ describe("HelpQueueNotificationOverrides (#1015)", () => {
     expect(mockRpc).toHaveBeenCalledWith("set_help_queue_notification_override", { p_help_queue_id: 11 });
   });
 
+  it("holds every select while a save is in flight, and shows the chosen value meanwhile", async () => {
+    // Overlapping saves could land out of order, leaving an older choice stored for a queue.
+    let finish: (v: { error: null }) => void = () => {};
+    mockRpc.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    renderList();
+    fireEvent.change(screen.getByLabelText("Lab queue"), { target: { value: "all" } });
+
+    expect(screen.getByLabelText("Lab queue")).toHaveValue("all");
+    expect(screen.getByLabelText("Lab queue")).toBeDisabled();
+    expect(screen.getByLabelText("Instructor OH (inactive)")).toBeDisabled();
+
+    finish({ error: null });
+    await waitFor(() => expect(screen.getByLabelText("Instructor OH (inactive)")).toBeEnabled());
+    expect(mockRpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not report Saved when the list cannot be reloaded after the save", async () => {
+    mockRefetch.mockResolvedValue({ isError: true, error: new Error("network") });
+    renderList();
+    fireEvent.change(screen.getByLabelText("Lab queue"), { target: { value: "all" } });
+    await waitFor(() => expect(mockToastError).toHaveBeenCalled());
+    expect(mockToastSuccess).not.toHaveBeenCalled();
+    expect(mockToastError.mock.calls[0][0].description).toMatch(/saved/i);
+  });
+
   it("reports a refused save", async () => {
     mockRpc.mockResolvedValue({ error: { message: "Not authorized", code: "42501" } });
     renderList();

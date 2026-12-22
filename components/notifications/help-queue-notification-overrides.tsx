@@ -27,7 +27,10 @@ const CLASS_WIDE = "";
  */
 export default function HelpQueueNotificationOverrides({ classId, userId }: { classId: number; userId: string }) {
   const errorRole = useViewerErrorRole();
-  const [savingQueueId, setSavingQueueId] = useState<number | null>(null);
+  // The save in flight, if any. Saves run one at a time: every select is disabled until the current
+  // one finishes, so an older choice can never be applied after a newer one. The queue being saved
+  // shows the chosen value meanwhile.
+  const [saving, setSaving] = useState<{ queueId: number; value: string } | null>(null);
 
   const queuesQuery = useList<QueueRow>({
     resource: "help_queues",
@@ -73,7 +76,8 @@ export default function HelpQueueNotificationOverrides({ classId, userId }: { cl
   const loaded = fetched && queues !== undefined && overrideRows !== undefined;
 
   const handleChange = async (queue: QueueRow, value: string) => {
-    setSavingQueueId(queue.id);
+    if (saving) return;
+    setSaving({ queueId: queue.id, value });
     try {
       const { error } = await createClient().rpc("set_help_queue_notification_override", {
         p_help_queue_id: queue.id,
@@ -81,7 +85,16 @@ export default function HelpQueueNotificationOverrides({ classId, userId }: { cl
         ...(value === CLASS_WIDE ? {} : { p_setting: value as HelpRequestCreationNotification })
       });
       if (error) throw error;
-      await overridesQuery.refetch();
+      // Report Saved only next to a list that shows it. If the reload fails the list is replaced by
+      // the load error above, and the toast says the choice was saved but could not be shown.
+      const refreshed = await overridesQuery.refetch();
+      if (refreshed.isError) {
+        toaster.error({
+          title: "Error",
+          description: `The setting for ${queue.name} was saved, but your per-queue settings could not be reloaded. Close and reopen Notification Settings to see them.`
+        });
+        return;
+      }
       toaster.success({
         title: "Saved",
         description:
@@ -95,7 +108,7 @@ export default function HelpQueueNotificationOverrides({ classId, userId }: { cl
         description: `Failed to save the setting for ${queue.name}: ${getUserFacingErrorMessage(error, { role: errorRole })}`
       });
     } finally {
-      setSavingQueueId(null);
+      setSaving(null);
     }
   };
 
@@ -125,10 +138,16 @@ export default function HelpQueueNotificationOverrides({ classId, userId }: { cl
           ) : (
             <Stack gap={3}>
               {queues.map((queue) => (
-                <Field key={queue.id} label={queue.is_active ? queue.name : `${queue.name} (inactive)`}>
-                  <NativeSelect.Root size="sm" disabled={savingQueueId === queue.id}>
+                <Field
+                  key={queue.id}
+                  label={queue.is_active ? queue.name : `${queue.name} (inactive)`}
+                  disabled={saving !== null}
+                >
+                  <NativeSelect.Root size="sm" disabled={saving !== null}>
                     <NativeSelect.Field
-                      value={overrideByQueue.get(queue.id) ?? CLASS_WIDE}
+                      value={
+                        saving?.queueId === queue.id ? saving.value : (overrideByQueue.get(queue.id) ?? CLASS_WIDE)
+                      }
                       onChange={(e) => void handleChange(queue, e.target.value)}
                     >
                       <option value={CLASS_WIDE}>Class-wide setting</option>
