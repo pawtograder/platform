@@ -212,7 +212,7 @@ export function OverrideScoreForm({
             )}
             <Text fontSize="sm" color="fg.warning">
               {showWarning
-                ? "There are very, very few cases where you should override the score. However, you CAN do so here. Note that other instructors and graders, AS WELL AS THE STUDENT will see that it was overriden from the default calculated value. Your override will persist through recalculation."
+                ? `There are very, very few cases where you should override the score. However, you CAN do so here. Note that other instructors and graders, AS WELL AS THE STUDENT${column?.instructor_only && !studentGradebookColumn.released ? " (once this staff-only column is released)" : ""} will see that it was overriden from the default calculated value. Your override will persist through recalculation.`
                 : "This score was imported from an external source and you are overriding it. You and other graders will be able to see that it was overriden from the import, but students will not. Your override will persist through re-imports."}
             </Text>
             {showWarning && (

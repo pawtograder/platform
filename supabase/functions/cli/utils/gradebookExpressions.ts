@@ -96,6 +96,8 @@ export interface StudentCellForEval {
   is_droppable: boolean;
   is_private: boolean;
   instructor_only?: boolean;
+  /** Whether the student can see this cell; is_released(...) reads it. */
+  released?: boolean;
 }
 
 export interface ExpressionEvalResult {
@@ -428,7 +430,8 @@ export function evaluateScoreExpressionForStudent(
         is_missing: c.is_missing,
         is_excused: c.is_excused,
         is_droppable: c.is_droppable,
-        is_private: c.is_private
+        is_private: c.is_private,
+        released: c.released ?? false
       },
       { slug: c.column_slug, max_score: c.max_score }
     )

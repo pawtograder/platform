@@ -2346,12 +2346,13 @@ async function handleColumnsValidateExpression(
               is_excused: boolean;
               is_droppable: boolean;
               is_private: boolean;
+              released: boolean;
             }>(
               () =>
                 supabase
                   .from("gradebook_column_students")
                   .select(
-                    "student_id, gradebook_column_id, score, score_override, is_missing, is_excused, is_droppable, is_private"
+                    "student_id, gradebook_column_id, score, score_override, is_missing, is_excused, is_droppable, is_private, released"
                   )
                   .eq("class_id", classData.id)
                   .eq("is_private", true)
@@ -2401,7 +2402,8 @@ async function handleColumnsValidateExpression(
           is_missing: r.is_missing,
           is_excused: r.is_excused,
           is_droppable: r.is_droppable,
-          is_private: r.is_private
+          is_private: r.is_private,
+          released: r.released
         });
         byStudent.set(r.student_id, list);
       }

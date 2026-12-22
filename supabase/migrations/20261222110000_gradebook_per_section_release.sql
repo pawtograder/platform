@@ -122,7 +122,11 @@ BEGIN
       AND gcs.class_id = v_class_id
       AND (
         gcs.is_private = false
-        OR (gcs.is_private = true AND gc.score_expression ~ '\mis_released\s*\(')
+        OR (gcs.is_private = true AND (
+          gc.score_expression ~ '\mis_released\s*\('
+          OR EXISTS (SELECT 1 FROM public.gradebooks g
+                     WHERE g.id = gc.gradebook_id AND g.expression_prefix ~ '\mis_released\s*\(')
+        ))
       )
     WHERE gc.class_id = v_class_id
       AND gc.dependencies->'gradebook_columns' @> to_jsonb(ARRAY[p_column_id]::bigint[])
@@ -158,8 +162,8 @@ COMMENT ON FUNCTION public.set_gradebook_column_students_released(bigint, jsonb,
 --    a subsequent whole-column UPDATE OF released changes student rows even though
 --    NEW.released IS NOT DISTINCT FROM OLD.released. Key dependent enqueueing off the rows
 --    actually updated rather than NEW.released IS DISTINCT FROM OLD.released.
--- 2. Dependent columns whose score_expression uses is_released(...) also depend on released
---    during private calculation, so enqueue their is_private = true rows alongside public rows.
+-- 2. Dependent columns whose score_expression (or gradebook expression_prefix) uses is_released(...)
+--    also depend on released during private calculation, so enqueue their is_private = true rows alongside public rows.
 CREATE OR REPLACE FUNCTION public.update_gradebook_column_students_released()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -192,7 +196,11 @@ BEGIN
         AND gcs.class_id = NEW.class_id
         AND (
           gcs.is_private = false
-          OR (gcs.is_private = true AND gc.score_expression ~ '\mis_released\s*\(')
+          OR (gcs.is_private = true AND (
+          gc.score_expression ~ '\mis_released\s*\('
+          OR EXISTS (SELECT 1 FROM public.gradebooks g
+                     WHERE g.id = gc.gradebook_id AND g.expression_prefix ~ '\mis_released\s*\(')
+        ))
         )
       WHERE gc.class_id = NEW.class_id
         AND gc.dependencies->'gradebook_columns' @> to_jsonb(ARRAY[NEW.id]::bigint[])
