@@ -7,13 +7,17 @@
 -- member's publish or Copy Groups all stayed invisible until a full page reload.
 --
 -- Both tables now broadcast on the staff channel. Every message is about assignment_groups rows,
--- because that is what the client caches: a change to a membership is sent as an UPDATE of the
--- group(s) the student left and joined, and the client refetches those groups with their members.
--- Messages carry ids only. Students get nothing: their group widgets do not read this cache.
+-- because that is what the client caches, and every message means the same thing: refetch these
+-- group ids. A changed membership names the group the student left and the group they joined. A
+-- deleted group comes back missing from the refetch and the client drops it. Messages carry ids
+-- only. Students get nothing: their group widgets do not read this cache.
 --
--- Statement-level triggers, so a publish or copy that writes many rows sends one message per class
--- per statement rather than one per row. One trigger function serves both tables so that no new
--- callable function appears in the API.
+-- publish_assignment_group_changes writes one statement per group and one per member, so a
+-- publish of 300 groups of two runs 900 statements. Realtime delivers messages after commit, and
+-- one refetch after commit sees the group's final state, so each group id is sent at most once
+-- per transaction. Using a single operation (UPDATE) lets the client merge the messages of one
+-- commit into one batch of refetches. Once a transaction has named more than MAX_IDS groups of a
+-- class, the class gets one requires_refetch message (a full reload) and nothing more.
 
 CREATE OR REPLACE FUNCTION public.broadcast_assignment_groups_statement()
 RETURNS trigger
@@ -22,29 +26,30 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
-  v_operation text;
   v_class_ids bigint[] := '{}';
   v_group_ids bigint[] := '{}';
   v_more_class_ids bigint[];
   v_more_group_ids bigint[];
   v_class record;
   v_payload jsonb;
-  -- Above this many groups in one statement the client refetches the whole table instead.
+  -- Groups already sent in this transaction, as ",<class_id>:<group_id>," tokens, plus
+  -- ",<class_id>:*," once a class has been sent a full reload. A session that used the setting
+  -- in an earlier transaction reads '' rather than NULL, hence the nullif.
+  v_sent text := coalesce(nullif(current_setting('pawtograder.assignment_groups_broadcast_sent', true), ''), ',');
+  v_class_prefix text;
+  v_sent_for_class integer;
   MAX_IDS CONSTANT integer := 500;
 BEGIN
   -- Each branch reads only the transition tables its trigger declares.
   IF TG_TABLE_NAME = 'assignment_groups' THEN
-    v_operation := TG_OP;
     IF TG_OP = 'DELETE' THEN
       SELECT array_agg(o.class_id), array_agg(o.id) INTO v_class_ids, v_group_ids FROM old_rows o;
     ELSE
       SELECT array_agg(n.class_id), array_agg(n.id) INTO v_class_ids, v_group_ids FROM new_rows n;
     END IF;
   ELSE
-    -- assignment_groups_members: the group row did not change, its embedded members did. Send the
-    -- group a member left (UPDATE, DELETE) and the group a member joined (INSERT, UPDATE). A group
-    -- deleted in the same transaction is refetched, comes back missing, and the client drops it.
-    v_operation := 'UPDATE';
+    -- assignment_groups_members: the group a member left (UPDATE, DELETE) and the group a member
+    -- joined (INSERT, UPDATE).
     IF TG_OP IN ('UPDATE', 'DELETE') THEN
       SELECT array_agg(o.class_id), array_agg(o.assignment_group_id)
         INTO v_more_class_ids, v_more_group_ids
@@ -63,28 +68,44 @@ BEGIN
 
   FOR v_class IN
     SELECT t.class_id, array_agg(DISTINCT t.group_id ORDER BY t.group_id) AS group_ids
-    FROM unnest(v_class_ids, v_group_ids) AS t(class_id, group_id)
-    WHERE t.class_id IS NOT NULL AND t.group_id IS NOT NULL
+    FROM unnest(coalesce(v_class_ids, '{}'), coalesce(v_group_ids, '{}')) AS t(class_id, group_id)
+    WHERE t.class_id IS NOT NULL
+      AND t.group_id IS NOT NULL
+      AND strpos(v_sent, ',' || t.class_id || ':' || t.group_id || ',') = 0
+      AND strpos(v_sent, ',' || t.class_id || ':*,') = 0
     GROUP BY t.class_id
   LOOP
+    v_class_prefix := ',' || v_class.class_id || ':';
+    v_sent_for_class := (length(v_sent) - length(replace(v_sent, v_class_prefix, ''))) / length(v_class_prefix);
+
     v_payload := jsonb_build_object(
       'type', 'table_change',
-      'operation', v_operation,
+      'operation', 'UPDATE',
       'table', 'assignment_groups',
       'class_id', v_class.class_id,
-      'affected_count', cardinality(v_class.group_ids),
       'target_audience', 'staff',
       'timestamp', now()
     );
-    IF cardinality(v_class.group_ids) > MAX_IDS THEN
-      v_payload := v_payload || jsonb_build_object('requires_refetch', true);
+    IF v_sent_for_class + cardinality(v_class.group_ids) > MAX_IDS THEN
+      v_payload := v_payload || jsonb_build_object(
+        'requires_refetch', true,
+        'affected_count', v_sent_for_class + cardinality(v_class.group_ids)
+      );
+      v_sent := v_sent || v_class.class_id || ':*,';
     ELSE
-      v_payload := v_payload || jsonb_build_object('row_ids', v_class.group_ids, 'requires_refetch', false);
+      v_payload := v_payload || jsonb_build_object(
+        'row_ids', v_class.group_ids,
+        'affected_count', cardinality(v_class.group_ids),
+        'requires_refetch', false
+      );
+      v_sent := v_sent || v_class.class_id || ':'
+        || array_to_string(v_class.group_ids, ',' || v_class.class_id || ':') || ',';
     END IF;
 
     PERFORM public.safe_broadcast(v_payload, 'broadcast', 'class:' || v_class.class_id || ':staff', true);
   END LOOP;
 
+  PERFORM set_config('pawtograder.assignment_groups_broadcast_sent', v_sent, true);
   RETURN NULL;
 END;
 $$;
