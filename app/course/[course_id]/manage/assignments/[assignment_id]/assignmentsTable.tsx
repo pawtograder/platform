@@ -28,6 +28,7 @@ import {
 import {
   SELF_REVIEW_STATUS_OPTIONS,
   selfReviewStatusColor,
+  selfReviewFilterBlocksBulkActions,
   selfReviewStatusLabel,
   useSelfReviewStatuses
 } from "@/hooks/useSelfReviewStatuses";
@@ -490,6 +491,7 @@ export default function AssignmentsTable({
   const {
     byStudent: selfReviewByStudent,
     loaded: selfReviewLoaded,
+    current: selfReviewCurrent,
     error: selfReviewError,
     retry: retrySelfReview
   } = useSelfReviewStatuses(Number(assignment_id), assignmentHasSelfReviewRubric && columnVisibility.self_review);
@@ -1160,6 +1162,19 @@ export default function AssignmentsTable({
     }
   }, [errorRole, assignment_id, resetRowSelection, selectedCount, selectedSubmissionIds, supabase, tableController]);
 
+  // A Self Review filter over statuses that are not current (a failed refresh, or a reopened
+  // column still refreshing) may no longer pick the right students, so it blocks the bulk
+  // release and unrelease buttons until a refresh succeeds or the filter is cleared. The filter
+  // is not cleared for the user: that would silently widen the bulk action to every student.
+  const selfReviewFilterActive = getState().columnFilters.some(
+    (filter) =>
+      filter.id === "self_review" && (Array.isArray(filter.value) ? filter.value.length > 0 : filter.value != null)
+  );
+  const bulkBlockedBySelfReview = selfReviewFilterBlocksBulkActions({
+    filterActive: selfReviewFilterActive,
+    current: selfReviewCurrent
+  });
+
   const columnFiltersKey = JSON.stringify(getState().columnFilters);
   useEffect(() => {
     setRowSelection({});
@@ -1237,8 +1252,9 @@ export default function AssignmentsTable({
                 colorPalette="green"
                 variant="subtle"
                 loading={isReleasingAll}
-                disabled={isReleasingAll || isUnreleasingAll || selectedCount === 0}
+                disabled={isReleasingAll || isUnreleasingAll || selectedCount === 0 || bulkBlockedBySelfReview}
                 onClick={async () => {
+                  if (bulkBlockedBySelfReview) return;
                   if (selectedIncompleteCount > 0) {
                     setIsReleaseIncompleteWarningOpen(true);
                     return;
@@ -1254,8 +1270,9 @@ export default function AssignmentsTable({
                 variant="ghost"
                 colorPalette="red"
                 loading={isUnreleasingAll}
-                disabled={isReleasingAll || isUnreleasingAll || selectedCount === 0}
+                disabled={isReleasingAll || isUnreleasingAll || selectedCount === 0 || bulkBlockedBySelfReview}
                 onClick={async () => {
+                  if (bulkBlockedBySelfReview) return;
                   setIsUnreleasingAll(true);
                   try {
                     const { data, error } = await supabase.rpc("unrelease_grading_reviews_for_submissions", {
@@ -1294,6 +1311,17 @@ export default function AssignmentsTable({
                   ? "Unrelease selected grading reviews"
                   : `Unrelease ${selectedCount} selected submission${selectedCount === 1 ? "" : "s"}`}
               </Button>
+              {bulkBlockedBySelfReview && (
+                <HStack gap={2} data-testid="self-review-bulk-blocked">
+                  <Text fontSize="sm" color="fg.warning">
+                    Self-review statuses are out of date, so the Self Review filter may not match. Refresh them or clear
+                    that filter to release or unrelease.
+                  </Text>
+                  <Button size="2xs" variant="outline" onClick={retrySelfReview}>
+                    Retry
+                  </Button>
+                </HStack>
+              )}
             </HStack>
           ))}
         <DialogRoot
@@ -1335,7 +1363,9 @@ export default function AssignmentsTable({
                 colorPalette="green"
                 w={{ base: "100%", md: "auto" }}
                 loading={isReleasingAll}
+                disabled={bulkBlockedBySelfReview}
                 onClick={async () => {
+                  if (bulkBlockedBySelfReview) return;
                   await releaseSelectedSubmissionReviews();
                   setIsReleaseIncompleteWarningOpen(false);
                 }}
@@ -1650,20 +1680,30 @@ export default function AssignmentsTable({
                                   header.column.setFilterValue(values.length > 0 ? values : undefined);
                                 }}
                                 options={SELF_REVIEW_STATUS_OPTIONS.map((status) => ({ label: status, value: status }))}
-                                isDisabled={!selfReviewLoaded}
+                                // Statuses that are not current cannot start a filter; one already
+                                // applied stays editable so it can be cleared.
+                                isDisabled={!selfReviewLoaded || (!selfReviewCurrent && !selfReviewFilterActive)}
                                 placeholder={selfReviewLoaded ? "Filter by self review..." : "Loading self reviews..."}
                               />
                             )}
                             {header.id === "self_review" && selfReviewError && (
                               <HStack gap={1} mt={1} data-testid="self-review-status-error">
                                 <Text fontSize="xs" color="fg.error">
-                                  Could not load
+                                  {selfReviewLoaded ? "Out of date" : "Could not load"}
                                 </Text>
                                 <Button size="2xs" variant="outline" onClick={retrySelfReview}>
                                   Retry
                                 </Button>
                               </HStack>
                             )}
+                            {header.id === "self_review" &&
+                              !selfReviewError &&
+                              selfReviewLoaded &&
+                              !selfReviewCurrent && (
+                                <Text fontSize="xs" color="fg.muted" mt={1} data-testid="self-review-status-refreshing">
+                                  Refreshing...
+                                </Text>
+                              )}
                             {header.id === "released" && (
                               <Select
                                 isMulti={true}

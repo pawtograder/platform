@@ -56,7 +56,7 @@ test.describe("Assignment Home: Self Review column", () => {
 
   let course: Course;
   let instructor: TestingUser;
-  /** [0] completed, [1] pending, [2] no submission. */
+  /** [0] completed, [1] pending, [2] no submission, [3] pending (for the stale-status test). */
   let students: TestingUser[];
   let selfReviewAssignmentId: number;
   let plainAssignmentId: number;
@@ -74,7 +74,7 @@ test.describe("Assignment Home: Self Review column", () => {
       }
     ]);
     students = await createUsersInClass(
-      [0, 1, 2].map((i) => ({
+      [0, 1, 2, 3].map((i) => ({
         name: `Self Review Column Student ${i}`,
         email: `sr-column-student-${i}-${stamp}@pawtograder.net`,
         role: "student" as const,
@@ -102,7 +102,7 @@ test.describe("Assignment Home: Self Review column", () => {
       .update({ min_checks_per_submission: null })
       .eq("rubric_id", assignment.self_review_rubric_id);
 
-    for (const [i, student] of students.slice(0, 2).entries()) {
+    for (const [i, student] of [students[0], students[1], students[3]].entries()) {
       const sub = await insertPreBakedSubmission({
         assignment_id: assignment.id,
         class_id: course.id,
@@ -233,6 +233,67 @@ test.describe("Assignment Home: Self Review column", () => {
     for (const name of [completed, pending, nonSubmitter]) {
       await expect(rowFor(page, name)).toBeVisible();
     }
+  });
+
+  test("statuses that fail to refresh keep the filtered rows and block bulk release until a retry", async ({
+    page,
+    browserName
+  }) => {
+    test.skip(browserName !== "chromium", "Chromium only");
+    // Student 1 was completed by the test above; student 3 is the one Pending student left.
+    const [completed, , nonSubmitter, pending] = students.map((s) => s.private_profile_name);
+    const completedEarlier = students[1].private_profile_name;
+    await loginAsUser(page, instructor, course);
+    await page.goto(`/course/${course.id}/manage/assignments/${selfReviewAssignmentId}`);
+    await expect(rowFor(page, pending)).toBeVisible({ timeout: 60_000 });
+    await expect(await cellFor(page, pending, "Self Review")).toHaveText("Pending", { timeout: 15_000 });
+
+    const filter = headers(page)
+      .filter({ hasText: /^Self Review/ })
+      .getByRole("combobox");
+    await filter.fill("Pending");
+    await filter.press("Enter");
+    await expect(rowFor(page, completed)).toHaveCount(0);
+    await expect(rowFor(page, completedEarlier)).toHaveCount(0);
+    await expect(rowFor(page, nonSubmitter)).toHaveCount(0);
+    await expect(rowFor(page, pending)).toBeVisible();
+    await page.getByRole("button", { name: "All in view" }).click();
+    const release = page.getByRole("button", { name: /^Release 1 selected submission$/ });
+    await expect(release).toBeEnabled();
+
+    // Every status refresh now fails. Touch the pending review so a refresh runs (realtime, or the
+    // one-minute refresh at the latest).
+    await page.route("**/rest/v1/rpc/get_self_review_status_for_assignment*", (route) =>
+      route.fulfill({ status: 500, contentType: "application/json", body: '{"message":"status refresh failed"}' })
+    );
+    const { error } = await supabase
+      .from("review_assignments")
+      .update({ due_date: addDays(new Date(), 6).toISOString() })
+      .eq("assignment_id", selfReviewAssignmentId)
+      .eq("assignee_profile_id", students[3].private_profile_id);
+    expect(error).toBeNull();
+
+    await expect(page.getByTestId("self-review-status-error").filter({ visible: true })).toContainText("Out of date", {
+      timeout: 90_000
+    });
+    await expect(page.getByTestId("self-review-bulk-blocked")).toBeVisible();
+    await expect(release).toBeDisabled();
+    // The filter and the rows it picked are unchanged.
+    await expect(rowFor(page, pending)).toBeVisible();
+    await expect(rowFor(page, completed)).toHaveCount(0);
+    await expect(rowFor(page, nonSubmitter)).toHaveCount(0);
+
+    await page.unroute("**/rest/v1/rpc/get_self_review_status_for_assignment*");
+    await page
+      .getByTestId("self-review-status-error")
+      .filter({ visible: true })
+      .getByRole("button", { name: "Retry" })
+      .click();
+    await expect(page.getByTestId("self-review-status-error").filter({ visible: true })).toHaveCount(0);
+    await expect(page.getByTestId("self-review-bulk-blocked")).toHaveCount(0);
+    await expect(await cellFor(page, pending, "Self Review")).toHaveText("Pending");
+    await expect(rowFor(page, completed)).toHaveCount(0);
+    await expect(release).toBeEnabled();
   });
 
   test("an assignment without a self-review has no column and no checkbox", async ({ page, browserName }) => {
