@@ -28,16 +28,16 @@
 --     uses the default. The settings dialog writes it only when the user picks a value. Saving
 --     another setting used to store the default of that moment, and staff viewing the class as a
 --     student (who are not shown the setting) stored 'all'.
---   * One row per (user_id, class_id). Existing duplicates are merged first, field by field, so
---     that what each user gets does not change (details below), and the dialog saves through an
---     upsert that writes only the fields the user changed.
+--   * One row per (user_id, class_id). Existing duplicates are merged first, field by field,
+--     keeping opt-outs (details below), and the dialog saves through an upsert that writes only
+--     the fields the user changed.
 --
 -- Deploys apply each migration file in one transaction (psql --single-transaction in
 -- charts/pawtograder/images/migrations/migrate.sh), so CREATE INDEX CONCURRENTLY is not available.
 -- The constraints below take ACCESS EXCLUSIVE locks on help_queues and notification_preferences
--- (and the merge first blocks writes to notification_preferences); waiting for one would queue
--- every reader behind it (help_requests inserts read help_queues), so give up after 5 seconds and
--- fail the deploy instead. A plain SET, reset at the end of the file: the supabase CLI runs a file
+-- (the second before the duplicates are merged); waiting for one would queue every reader behind
+-- it (help_requests inserts read help_queues), so give up after 5 seconds and fail the deploy
+-- instead. A plain SET, reset at the end of the file: the supabase CLI runs a file
 -- outside a transaction block, where SET LOCAL does nothing.
 SET lock_timeout = '5s';
 
@@ -50,34 +50,45 @@ ALTER TABLE public.help_queues
   ADD CONSTRAINT help_queues_id_class_id_key UNIQUE (id, class_id);
 
 -- One preferences row per user and class. Before this migration the table allowed duplicates,
--- and nothing treated one of them as current, so the duplicates are merged field by field into
--- the newest row (latest updated_at, then highest id) and the others deleted. Each field takes the
--- value that keeps what the user gets today, read from the code that uses it before this
--- migration:
---   * help_request_creation_notification: create_help_request_notification (20260122080057) joins
---     every row, so the in-app notification goes out if ANY row allows it: always if any row says
---     all, else while the user is working the queue if any row says only_active_queue. So: all if
---     any row says all, else only_active_queue if any does, else none. The email is queued only
---     for that notification; the processor then kept or skipped it by whichever row it read last,
---     in no defined order, and the merged value gives one of those outcomes.
---   * regrade_request_notification: notify_regrade_request_participants (20251218220000) joins every
---     row and notifies if ANY row is not 'none', and the email follows that notification. So: all
---     if any row says all, else only_active_queue if any does (it also notifies), else none.
+-- and nothing treated one of them as current: each reader combined them its own way. So each
+-- user's duplicates are merged, field by field, into one row (the newest: latest updated_at, then
+-- highest id), and the others are deleted. The rule is that an opt-out in any row is kept, unless
+-- it never took effect on staging:
+--   * help_request_creation_notification: the quietest explicit value (none, then
+--     only_active_queue, then all). NULL means "not chosen, use the default", so it never
+--     overrides a value someone picked, and a group whose rows are all NULL stays NULL (there
+--     are none before this migration, which drops NOT NULL). On staging,
+--     create_help_request_notification (20260122080057) sent the in-app notification if ANY row
+--     allowed it, and the email processor kept or skipped the email by whichever row it read
+--     last. So a user whose rows disagree may now get fewer in-app notifications than before; they
+--     can change the setting in the dialog. Their opt-out no longer depends on row order.
+--   * regrade_request_notification: notify_regrade_request_participants (20251218220000) notifies,
+--     and the email follows, if ANY row is not 'none'; no reader honoured a 'none' row while
+--     another row allowed. Keeping that means: all if any row says all, else only_active_queue if
+--     any does (it also notifies), else none.
 --   * discussion_notification: discussion_threads_notification (20261128120000) sends nothing if
---     ANY row says 'disabled'. Otherwise the email processor picks digest or immediate by whichever
---     row it read last, so this takes the quieter digest if any row says digest.
---   * discussion_discord_notification: read only by the settings dialog, which shows one row in no
---     defined order; this takes the quietest (none, then followed_only, then all).
--- The settings dialog writes rows, so writes are blocked before the merge: a row inserted after the
--- merge would otherwise make the UNIQUE constraint fail. One DO block, so the lock, the merge and
--- the constraint are one statement even where the file is not run as one transaction.
+--     ANY row says 'disabled', so disabled wins. Otherwise the email processor picked digest or
+--     immediate by whichever row it read last, so the quieter digest wins.
+--   * discussion_discord_notification: read only by the settings dialog, one row in no defined
+--     order; the quietest wins (none, then followed_only, then all).
+-- The merged row gets a new id. A browser tab opened before the deploy runs the old dialog, which
+-- saves every field with UPDATE ... WHERE id = <the row it loaded>. Without a new id, a tab that
+-- loaded the newest duplicate could write its values over the merge (e.g. 'immediate' over a
+-- 'disabled' kept from an older row). With one, that UPDATE matches no row and the dialog shows an
+-- error; after a reload it loads the merged row. A user with a single row keeps its id. Nothing
+-- references notification_preferences.id: no foreign key, function or edge function uses it.
+-- ACCESS EXCLUSIVE up front, the lock ADD CONSTRAINT needs, so the lock is never upgraded while
+-- readers wait, and no row can be written between the merge and the UNIQUE constraint. Lock order
+-- matches the app's (help_queues, locked above, then notification_preferences: help_requests
+-- inserts check the queue, then their trigger reads preferences). One DO block, so the lock, the
+-- merge and the constraint are one statement even where the file is not run as one transaction.
 DO $dedupe$
 DECLARE
   v_pairs integer;
   v_conflicting_pairs integer;
   v_conflicting_users integer;
 BEGIN
-  LOCK TABLE public.notification_preferences IN SHARE ROW EXCLUSIVE MODE;
+  LOCK TABLE public.notification_preferences IN ACCESS EXCLUSIVE MODE;
 
   SELECT count(*),
          count(*) FILTER (WHERE conflicting),
@@ -97,18 +108,20 @@ BEGIN
   RAISE LOG 'notification_preferences dedupe (#1015): % user/class pairs had more than one row; % pairs (% users) had conflicting values',
     v_pairs, v_conflicting_pairs, v_conflicting_users;
 
+  -- One statement, so the delete and the update use the same ranking.
   WITH ranked AS (
     SELECT np.*,
-      row_number() OVER (PARTITION BY np.user_id, np.class_id ORDER BY np.updated_at DESC, np.id DESC) AS rn,
+      row_number() OVER (PARTITION BY np.user_id, np.class_id
+                         ORDER BY np.updated_at DESC NULLS LAST, np.id DESC) AS rn,
       count(*) OVER (PARTITION BY np.user_id, np.class_id) AS n
     FROM public.notification_preferences np
   ),
   merged AS (
     SELECT r.user_id, r.class_id,
       CASE
-        WHEN bool_or(r.help_request_creation_notification = 'all') THEN 'all'
+        WHEN bool_or(r.help_request_creation_notification = 'none') THEN 'none'
         WHEN bool_or(r.help_request_creation_notification = 'only_active_queue') THEN 'only_active_queue'
-        ELSE 'none'
+        WHEN bool_or(r.help_request_creation_notification = 'all') THEN 'all'
       END::public.help_request_creation_notification AS help_request_creation_notification,
       CASE
         WHEN bool_or(r.regrade_request_notification = 'all') THEN 'all'
@@ -128,9 +141,17 @@ BEGIN
     FROM ranked r
     WHERE r.n > 1
     GROUP BY r.user_id, r.class_id
+  ),
+  removed AS (
+    DELETE FROM public.notification_preferences np
+    USING ranked r
+    WHERE np.id = r.id
+      AND r.rn > 1
+    RETURNING np.id
   )
   UPDATE public.notification_preferences np
-  SET help_request_creation_notification = m.help_request_creation_notification,
+  SET id = DEFAULT,
+      help_request_creation_notification = m.help_request_creation_notification,
       regrade_request_notification = m.regrade_request_notification,
       discussion_notification = m.discussion_notification,
       discussion_discord_notification = m.discussion_discord_notification
@@ -138,15 +159,6 @@ BEGIN
   JOIN merged m ON m.user_id = r.user_id AND m.class_id = r.class_id
   WHERE np.id = r.id
     AND r.rn = 1;
-
-  DELETE FROM public.notification_preferences np
-  USING (
-    SELECT id,
-      row_number() OVER (PARTITION BY user_id, class_id ORDER BY updated_at DESC, id DESC) AS rn
-    FROM public.notification_preferences
-  ) ranked
-  WHERE np.id = ranked.id
-    AND ranked.rn > 1;
 
   ALTER TABLE public.notification_preferences
     ADD CONSTRAINT notification_preferences_user_id_class_id_key UNIQUE (user_id, class_id);
