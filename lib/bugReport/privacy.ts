@@ -1206,6 +1206,20 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "grading_conflicts.id": "none",
   "grading_conflicts.reason": "free_text",
   "grading_conflicts.student_profile_id": "none",
+  // service_role only (RLS on, no policies), so the browser should never receive these; classified
+  // for completeness. unresolved lists paths in the student's repository, which students name.
+  "handout_sync_shadow_results.created_at": "none",
+  // Git and GitHub errors can quote repository names, which embed usernames.
+  "handout_sync_shadow_results.error": "free_text",
+  "handout_sync_shadow_results.from_sha": "none",
+  "handout_sync_shadow_results.id": "none",
+  "handout_sync_shadow_results.msg_id": "none",
+  "handout_sync_shadow_results.predicted_commit_parent": "none",
+  "handout_sync_shadow_results.predicted_tree": "none",
+  "handout_sync_shadow_results.repository_id": "none",
+  "handout_sync_shadow_results.synced_repo_sha": "none",
+  "handout_sync_shadow_results.to_sha": "none",
+  "handout_sync_shadow_results.unresolved": "free_text",
   "help_queue_assignments.class_id": "none",
   "help_queue_assignments.ended_at": "none",
   "help_queue_assignments.help_queue_id": "none",

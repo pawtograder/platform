@@ -1167,6 +1167,7 @@
       }
     ]
   },
+  "handout_sync_shadow_results": { "kind": "table", "fks": [] },
   "help_queue_assignments": {
     "kind": "table",
     "fks": [
