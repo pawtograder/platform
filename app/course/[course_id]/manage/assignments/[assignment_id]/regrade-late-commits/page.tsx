@@ -25,12 +25,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 type Busy = Record<number, "staging" | "applying" | "skipping" | undefined>;
 
-// A staged workflow that fails before posting a grader result never leaves
-// "grading". After this long, stop polling for it and offer to grade again.
+// A staged workflow that fails before posting a grader result stays in flight.
+// After this long (the database's reservation expiry), stop polling for it and
+// offer to grade again.
 const STALE_GRADING_MS = 30 * 60 * 1000;
 
+/** A preview run is in flight for this candidate, including a retry of one already graded. */
 function isActivelyGrading(c: DeadlineRegradeCandidate): boolean {
-  if (c.decision !== "pending" || c.staged_status !== "grading") return false;
+  if (c.decision !== "pending" || !c.preview_in_flight) return false;
   if (!c.staged_triggered_at) return true;
   return Date.now() - new Date(c.staged_triggered_at).getTime() < STALE_GRADING_MS;
 }
@@ -65,11 +67,14 @@ export default function RegradeLateCommitsPage() {
   const [confirmLower, setConfirmLower] = useState<DeadlineRegradeCandidate | null>(null);
   const [stagingAll, setStagingAll] = useState(false);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Each refresh takes a number; only the latest one may write state, so a poll
+  // that started before an action's own refresh cannot restore older rows.
+  const refreshSeq = useRef(0);
 
   const batchParam = searchParams.get("batch");
 
   const loadNames = useCallback(
-    async (rows: DeadlineRegradeCandidate[]) => {
+    async (rows: DeadlineRegradeCandidate[], isCurrent: () => boolean) => {
       const profileIds = Array.from(new Set(rows.map((r) => r.profile_id).filter(Boolean))) as string[];
       const groupIds = Array.from(new Set(rows.map((r) => r.assignment_group_id).filter(Boolean))) as number[];
       const map: Record<string, string> = {};
@@ -92,7 +97,7 @@ export default function RegradeLateCommitsPage() {
           map[`g:${g.id}`] = g.name ?? `Group ${g.id}`;
         });
       }
-      setNames(map);
+      if (isCurrent()) setNames(map);
     },
     [supabase]
   );
@@ -100,9 +105,12 @@ export default function RegradeLateCommitsPage() {
   const refresh = useCallback(
     async (b: DeadlineRegradeBatch | null) => {
       if (!b) return;
+      const seq = ++refreshSeq.current;
+      const isCurrent = () => seq === refreshSeq.current;
       const rows = await fetchRegradeCandidates(supabase, b.id);
+      if (!isCurrent()) return;
       setCandidates(rows);
-      await loadNames(rows);
+      await loadNames(rows, isCurrent);
     },
     [supabase, loadNames]
   );
@@ -208,8 +216,8 @@ export default function RegradeLateCommitsPage() {
         const res = await applyDeadlineRegrade(supabase, c);
         if (res.status === "active_changed") {
           toaster.create({
-            title: "Submission changed since this review started",
-            description: `${nameFor(c)} now has a different active submission (score ${scoreText(res.old_score ?? null)}). Nothing was promoted; review the updated comparison and promote again if you still want this commit.`,
+            title: "Scores changed since this page loaded",
+            description: `${nameFor(c)}'s active submission or preview changed (now ${scoreText(res.old_score ?? null)} → ${scoreText(res.new_score ?? null)}). Nothing was promoted. Review the updated comparison and promote again if you still want this commit.`,
             type: "warning"
           });
           await refresh(batch);
@@ -263,9 +271,7 @@ export default function RegradeLateCommitsPage() {
 
   const handleStageAll = useCallback(async () => {
     const pending = candidates.filter(
-      (c) =>
-        c.decision === "pending" &&
-        (c.staged_status === "none" || (c.staged_status === "grading" && !isActivelyGrading(c)))
+      (c) => c.decision === "pending" && c.staged_status !== "graded" && !isActivelyGrading(c)
     );
     setStagingAll(true);
     try {
@@ -331,7 +337,8 @@ export default function RegradeLateCommitsPage() {
           Re-grade late commits
         </Heading>
         <Text color="fg.muted">
-          There is no open review for this assignment. Extend the deadline in the assignment editor to start one.
+          There is no open review for this assignment. Extend the deadline in the assignment editor, or grant a due date
+          exception, to start one.
         </Text>
       </Box>
     );
@@ -340,8 +347,8 @@ export default function RegradeLateCommitsPage() {
   const pendingCount = candidates.filter((c) => c.decision === "pending").length;
   // Closing the batch stops the backfill trigger from attaching results, so a
   // preview that finishes afterwards could never be promoted. That includes a
-  // dispatch still in flight: the candidate stays 'none' until stageCandidate
-  // marks it grading after the workflow is dispatched.
+  // request still on its way: the candidate is not in flight until the edge
+  // function reserves it.
   const anyGrading =
     candidates.some(isActivelyGrading) || stagingAll || Object.values(busy).some((b) => b === "staging");
 
@@ -351,10 +358,16 @@ export default function RegradeLateCommitsPage() {
       <Box>
         <Heading size="md">Re-grade late commits after deadline extension</Heading>
         <Text fontSize="sm" color="fg.muted">
-          Original deadline <TimeZoneAwareDate date={batch.old_due_date} /> → new deadline{" "}
-          <TimeZoneAwareDate date={batch.new_due_date} />. {candidates.length} student
-          {candidates.length === 1 ? "" : "s"}/group(s) pushed a commit in this window. Grading a commit creates a
-          preview score; nothing changes a real grade until you press <b>Promote</b>.
+          {batch.old_due_date !== batch.new_due_date && (
+            <>
+              Class deadline moved from <TimeZoneAwareDate date={batch.old_due_date} /> to{" "}
+              <TimeZoneAwareDate date={batch.new_due_date} />.{" "}
+            </>
+          )}
+          {candidates.length} student
+          {candidates.length === 1 ? "" : "s"}/group(s) pushed a commit after their old deadline and before their
+          extended one. Grading a commit creates a preview score; nothing changes a real grade until you press{" "}
+          <b>Promote</b>.
         </Text>
       </Box>
 
@@ -406,6 +419,7 @@ export default function RegradeLateCommitsPage() {
             const isSkipped = c.decision === "skipped";
             const graded = c.staged_status === "graded" && c.staged_submission_id !== null;
             const grading = isActivelyGrading(c);
+            const failed = c.staged_status === "error" && !grading;
             return (
               <Table.Row key={c.id} opacity={isSkipped ? 0.5 : 1}>
                 <Table.Cell>{nameFor(c)}</Table.Cell>
@@ -435,13 +449,17 @@ export default function RegradeLateCommitsPage() {
                   )}
                 </Table.Cell>
                 <Table.Cell>
-                  {grading ? (
+                  {grading && !graded ? (
                     <HStack gap={1}>
                       <Spinner size="xs" />
                       <Text fontSize="xs" color="fg.muted">
                         grading…
                       </Text>
                     </HStack>
+                  ) : failed ? (
+                    <Text fontSize="xs" color="fg.error">
+                      grading failed
+                    </Text>
                   ) : graded ? (
                     <ReportBlock>
                       <Link href={`${submissionsBase}/${c.staged_submission_id}/files`}>
@@ -478,7 +496,7 @@ export default function RegradeLateCommitsPage() {
                           disabled={stagingAll}
                           onClick={() => handleStage(c)}
                         >
-                          {c.staged_status === "grading" ? "Retry grading" : "Grade"}
+                          {c.staged_status === "none" ? "Grade" : "Retry grading"}
                         </Button>
                       )}
                       {graded && (
@@ -486,6 +504,8 @@ export default function RegradeLateCommitsPage() {
                           size="xs"
                           colorPalette="green"
                           loading={rowBusy === "applying"}
+                          // A retry is running; its result will replace this one.
+                          disabled={grading}
                           onClick={() => handleApply(c)}
                         >
                           Promote

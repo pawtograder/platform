@@ -513,6 +513,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "deadline_regrade_candidates.current_submission_id": "none",
   "deadline_regrade_candidates.decision": "none",
   "deadline_regrade_candidates.id": "none",
+  "deadline_regrade_candidates.preview_in_flight": "none",
   "deadline_regrade_candidates.profile_id": "none",
   "deadline_regrade_candidates.pushed_at": "none",
   "deadline_regrade_candidates.repository": "handle",
@@ -524,6 +525,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "deadline_regrade_candidates.staged_submission_id": "none",
   "deadline_regrade_candidates.staged_triggered_at": "none",
   "deadline_regrade_candidates.updated_at": "none",
+  // The student's deadline before the extension, so it reveals an accommodation, like exception hours.
+  "deadline_regrade_candidates.window_start": "grade",
   "discord_async_errors.created_at": "none",
   // UNCERTAIN: error or sync message; free_text assumes upstream errors can echo usernames or emails
   "discord_async_errors.error_data": "free_text",
@@ -2443,6 +2446,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].bare_regrade_requests[*].assignee_name": "name",
     "$[*].bare_regrade_requests[*].assignee_email": "email"
   },
+  _deadline_regrade_enumerate: "none",
   // DRAFT: new entry, review and remove this comment
   // boolean: whether this transaction already ran a deferred recompute for the key
   _deferred_recompute_claim: "none",
@@ -2796,6 +2800,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   enqueue_repo_analytics_fetch: "none",
   enqueue_sync_repo_permissions_for_repo: "none",
   enumerate_deadline_regrade_candidates: "none",
+  enumerate_exception_regrade_candidates: "none",
   escalate_help_request: "none",
   evaluate_error_pin_rule: "none",
   // DRAFT: new entry, review and remove this comment
@@ -3243,6 +3248,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_topic_standing_expression: "none",
   gradebook_topics_apply_suggestion: "none",
   gradebook_topics_suggest: "none",
+  grader_result_is_staged_preview: "none",
   help_request_caller_profile: "none",
   help_request_is_private: "none",
   help_request_notification: "none",
@@ -3385,6 +3391,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   recount_discussion_thread_children: "none",
   refresh_realtime_subscription: "none",
   register_realtime_subscription: "none",
+  regrade_claim_preview_run: "none",
+  regrade_fail_preview_run: "none",
   regrade_release_preview_run: "none",
   regrade_reserve_preview_run: "none",
   release_all_grading_reviews_for_assignment: "none",
@@ -3428,6 +3436,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   soft_delete_survey: "none",
   store_discord_channel_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
   store_discord_role_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
+  submission_is_staged_preview: "none",
   // Service-role only. Returns a status word: "promoted", "already_active", "superseded", or "not_promotable".
   submission_promote_to_active: "none",
   submission_review_rubric_id_for_released_comment: "none",

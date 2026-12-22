@@ -49,6 +49,26 @@ export async function enumerateDeadlineRegradeCandidates(
 }
 
 /**
+ * After an instructor grants due date exceptions, look for commits the
+ * student or group pushed between their old and new deadlines. Returns the
+ * batch id, or null when there is nothing to look for (no autograder, or no
+ * exception that moves a deadline later). The batch is already dismissed when
+ * nothing was found; check the candidates before prompting.
+ */
+export async function enumerateExceptionRegradeCandidates(
+  supabase: AnyClient,
+  exceptionIds: number[]
+): Promise<number | null> {
+  const { data, error } = await supabase.rpc("enumerate_exception_regrade_candidates", {
+    p_exception_ids: exceptionIds
+  });
+  if (error) {
+    throw new Error(error.message);
+  }
+  return data ?? null;
+}
+
+/**
  * Trigger staged grading for a candidate commit: dispatch the grading workflow
  * with stage_only=true. The edge function reserves a preview slot on the
  * candidate (marking it grading) before dispatching, so the resulting
@@ -77,7 +97,10 @@ export async function stageCandidate(
  */
 export async function applyDeadlineRegrade(
   supabase: AnyClient,
-  candidate: Pick<DeadlineRegradeCandidate, "id" | "current_submission_id" | "current_score" | "staged_score">
+  candidate: Pick<
+    DeadlineRegradeCandidate,
+    "id" | "current_submission_id" | "current_score" | "staged_submission_id" | "staged_score"
+  >
 ): Promise<{
   status: string;
   old_submission_id?: number;
@@ -90,6 +113,7 @@ export async function applyDeadlineRegrade(
     // The generated Args type marks every parameter non-null; SQL NULL is a valid expectation here.
     p_expected_current_submission_id: candidate.current_submission_id as number,
     p_expected_current_score: candidate.current_score as number,
+    p_expected_staged_submission_id: candidate.staged_submission_id as number,
     p_expected_staged_score: candidate.staged_score as number
   });
   if (error) {
@@ -134,19 +158,23 @@ const CANDIDATE_PAGE_SIZE = 1000;
 /**
  * Fetch all candidate rows for a batch, ordered stably by id.
  * Paginated because PostgREST caps single responses at 1,000 rows (`supabase/config.toml`).
+ * Pages by id rather than offset, so a row deleted between requests (repository
+ * cleanup) cannot shift a later candidate out of the result.
  */
 export async function fetchRegradeCandidates(
   supabase: AnyClient,
   batchId: number
 ): Promise<DeadlineRegradeCandidate[]> {
   const all: DeadlineRegradeCandidate[] = [];
-  for (let offset = 0; ; offset += CANDIDATE_PAGE_SIZE) {
+  let afterId = 0;
+  for (;;) {
     const { data, error } = await supabase
       .from("deadline_regrade_candidates")
       .select("*")
       .eq("batch_id", batchId)
+      .gt("id", afterId)
       .order("id", { ascending: true })
-      .range(offset, offset + CANDIDATE_PAGE_SIZE - 1);
+      .limit(CANDIDATE_PAGE_SIZE);
     if (error) {
       throw new Error(error.message);
     }
@@ -155,6 +183,7 @@ export async function fetchRegradeCandidates(
     if (page.length < CANDIDATE_PAGE_SIZE) {
       break;
     }
+    afterId = page[page.length - 1].id;
   }
   return all;
 }

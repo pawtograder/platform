@@ -85,6 +85,16 @@ async function insertGraderResult(submissionId: number, score: number): Promise<
   if (error) throw new Error(`insert grader_results failed: ${error.message}`);
 }
 
+/** Reserve a preview for a commit as autograder-trigger-grading-workflow does; returns its generation. */
+async function reservePreview(sha: string, repositoryId = repoId): Promise<number> {
+  const { data, error } = await ADMIN().rpc("regrade_reserve_preview_run", {
+    p_repository_id: repositoryId,
+    p_sha: sha
+  });
+  if (error) throw new Error(`reserve failed: ${error.message}`);
+  return (data as { generation: number }).generation;
+}
+
 async function candidatesForBatch(batchId: number) {
   const { data, error } = await ADMIN().from("deadline_regrade_candidates").select("*").eq("batch_id", batchId);
   if (error) throw new Error(error.message);
@@ -146,7 +156,8 @@ async function stagedCandidate(): Promise<{ batchId: number; candidateId: number
   });
   if (error) throw new Error(error.message);
   const candidateId = (await candidatesForBatch(batchId!)).find((c) => c.profile_id === student.private_profile_id)!.id;
-  const stagedSubId = await insertSubmission(`late${repoId}`, true);
+  const generation = await reservePreview(`late${repoId}`);
+  const stagedSubId = await insertSubmission(`late${repoId}`, true, generation);
   await insertGraderResult(stagedSubId, 80);
   return { batchId: batchId!, candidateId, stagedSubId };
 }
@@ -161,12 +172,13 @@ async function applyCandidate(
   expected: Partial<{
     current_submission_id: number | null;
     current_score: number | null;
+    staged_submission_id: number | null;
     staged_score: number | null;
   }> = {}
 ) {
   const { data: c } = await ADMIN()
     .from("deadline_regrade_candidates")
-    .select("current_submission_id, current_score, staged_score")
+    .select("current_submission_id, current_score, staged_submission_id, staged_score")
     .eq("id", candidateId)
     .single();
   const snap = { ...c!, ...expected };
@@ -174,6 +186,7 @@ async function applyCandidate(
     p_candidate_id: candidateId,
     p_expected_current_submission_id: snap.current_submission_id as number,
     p_expected_current_score: snap.current_score as number,
+    p_expected_staged_submission_id: snap.staged_submission_id as number,
     p_expected_staged_score: snap.staged_score as number
   });
 }
@@ -230,8 +243,9 @@ test.describe("Deadline-extension regrade", () => {
     expect(candidate.current_submission_id).toBe(currentSubId);
     expect(Number(candidate.current_score)).toBe(50);
 
-    // Simulate the staged grading run: a staged submission + its grader_result.
-    const stagedSubId = await insertSubmission("latesha80", true);
+    // Simulate the staged grading run: a reservation, then a staged submission + its grader_result.
+    const generation = await reservePreview("latesha80");
+    const stagedSubId = await insertSubmission("latesha80", true, generation);
 
     // Staging trigger: staged must NOT be active; baseline stays active.
     const { data: stagedRow } = await ADMIN()
@@ -615,7 +629,8 @@ test.describe("Deadline-extension regrade", () => {
   test("a newer preview result replaces the one attached earlier", async () => {
     const { candidateId, stagedSubId } = await stagedCandidate();
     // A retry of the same commit posts its own staged submission afterwards.
-    const retrySubId = await insertSubmission(`late${repoId}`, true);
+    const retryGeneration = await reservePreview(`late${repoId}`);
+    const retrySubId = await insertSubmission(`late${repoId}`, true, retryGeneration);
     await insertGraderResult(retrySubId, 70);
     const { data } = await ADMIN()
       .from("deadline_regrade_candidates")
@@ -662,6 +677,146 @@ test.describe("Deadline-extension regrade", () => {
     expect(afterGen2.staged_status).toBe("graded");
     expect(afterGen2.staged_submission_id).toBe(gen2SubId);
     expect(Number(afterGen2.staged_score)).toBe(92);
+  });
+
+  test("a staged row without a reservation attaches to no candidate", async () => {
+    const sha = `unres${repoId}`;
+    await insertCheckRun(sha, "late", 1);
+    const batch = await enumerate(subDays(new Date(), 2));
+    const subId = await insertSubmission(sha, true);
+    await insertGraderResult(subId, 99);
+    const cand = (await mine(batch))[0];
+    expect(cand.staged_status).toBe("none");
+    expect(cand.staged_submission_id).toBeNull();
+  });
+
+  test("promotion refuses a preview other than the one the page showed", async () => {
+    const { candidateId, stagedSubId } = await stagedCandidate();
+    // A retry finishes with the same score after the page loaded the first preview.
+    const retryGeneration = await reservePreview(`late${repoId}`);
+    const retrySubId = await insertSubmission(`late${repoId}`, true, retryGeneration);
+    await insertGraderResult(retrySubId, 80);
+    const stale = await applyCandidate(candidateId, { staged_submission_id: stagedSubId });
+    expect((stale.data as { status: string }).status).toBe("active_changed");
+    const { data: still } = await ADMIN().from("submissions").select("is_staged").eq("id", retrySubId).single();
+    expect(still!.is_staged).toBe(true);
+  });
+
+  test("a granted per-student extension opens a review of that student's late push", async () => {
+    // Its own assignment, so no other test's open review widens the class-wide window.
+    const due = subDays(new Date(), 1);
+    due.setMilliseconds(0);
+    const isolated = await insertAssignment({
+      due_date: due.toUTCString(),
+      class_id: course.id,
+      name: `${getTestRunPrefix("exception")} Assignment`
+    });
+    const repoFor = async (who: TestingUser) => {
+      const name = `${getTestRunPrefix(Math.random().toString(36).slice(2, 8))}/repo`;
+      const { data, error } = await ADMIN()
+        .from("repositories")
+        .insert({
+          assignment_id: isolated.id,
+          class_id: course.id,
+          repository: name,
+          profile_id: who.private_profile_id,
+          is_github_ready: true
+        } as Database["public"]["Tables"]["repositories"]["Insert"])
+        .select("id")
+        .single();
+      if (error) throw new Error(error.message);
+      return { id: data!.id, name };
+    };
+    const pushAt = async (repositoryId: number, profileId: string, sha: string, at: Date) => {
+      const { error } = await ADMIN()
+        .from("repository_check_runs")
+        .insert({
+          class_id: course.id,
+          repository_id: repositoryId,
+          check_run_id: Math.floor(Math.random() * 1_000_000),
+          sha,
+          commit_message: "late work",
+          profile_id: profileId,
+          created_at: at.toISOString(),
+          status: { commit_date: at.toISOString() }
+        } as Database["public"]["Tables"]["repository_check_runs"]["Insert"]);
+      if (error) throw new Error(error.message);
+    };
+    const extended = student;
+    const extendedRepo = await repoFor(extended);
+    await setUpStudent();
+    const other = student;
+    const otherRepo = await repoFor(other);
+    // Both pushed 30 minutes after the deadline; only `extended` is granted an extension.
+    const late = new Date(due.getTime() + 30 * 60 * 1000);
+    const sha = `ext${extendedRepo.id}`;
+    await pushAt(extendedRepo.id, extended.private_profile_id, sha, late);
+    await pushAt(otherRepo.id, other.private_profile_id, `oth${otherRepo.id}`, late);
+
+    const { data: exception, error: exceptionError } = await ADMIN()
+      .from("assignment_due_date_exceptions")
+      .insert({
+        class_id: course.id,
+        assignment_id: isolated.id,
+        student_id: extended.private_profile_id,
+        hours: 2,
+        minutes: 0,
+        tokens_consumed: 0,
+        creator_id: instructor.private_profile_id
+      })
+      .select("id")
+      .single();
+    expect(exceptionError).toBeNull();
+
+    // Only instructors can open the review.
+    const refused = await ADMIN().rpc("enumerate_exception_regrade_candidates", { p_exception_ids: [exception!.id] });
+    expect(refused.error).not.toBeNull();
+
+    const { data: batchId, error } = await instructorClient.rpc("enumerate_exception_regrade_candidates", {
+      p_exception_ids: [exception!.id]
+    });
+    expect(error).toBeNull();
+    const cands = await candidatesForBatch(batchId!);
+    expect(cands.map((c) => c.sha)).toEqual([sha]);
+    // The window starts at the student's deadline without the new extension.
+    expect(new Date(cands[0].window_start!).getTime()).toBe(due.getTime());
+
+    // The same preview -> Promote flow as a class-wide extension.
+    const generation = await reservePreview(sha, extendedRepo.id);
+    const { data: staged, error: stagedError } = await ADMIN()
+      .from("submissions")
+      .insert({
+        assignment_id: isolated.id,
+        class_id: course.id,
+        profile_id: extended.private_profile_id,
+        repository: extendedRepo.name,
+        sha,
+        run_number: Math.floor(Math.random() * 1_000_000),
+        run_attempt: 1,
+        is_staged: true,
+        staged_generation: generation
+      } as Database["public"]["Tables"]["submissions"]["Insert"])
+      .select("id")
+      .single();
+    expect(stagedError).toBeNull();
+    const { error: resultError } = await ADMIN()
+      .from("grader_results")
+      .insert({
+        submission_id: staged!.id,
+        class_id: course.id,
+        profile_id: extended.private_profile_id,
+        score: 90,
+        max_score: 100,
+        lint_output: "",
+        lint_output_format: "text",
+        lint_passed: true
+      } as Database["public"]["Tables"]["grader_results"]["Insert"]);
+    expect(resultError).toBeNull();
+    const applied = await applyCandidate(cands[0].id);
+    expect(applied.error).toBeNull();
+    expect((applied.data as { status: string }).status).toBe("applied");
+    const { data: active } = await ADMIN().from("submissions").select("is_active").eq("id", staged!.id).single();
+    expect(active!.is_active).toBe(true);
   });
 
   test("submission_promote_to_active refuses staged previews", async () => {

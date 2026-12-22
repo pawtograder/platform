@@ -212,11 +212,14 @@ Deno.test(
     assertEquals(inserts.length, 1);
     assertEquals(updates.length, 1);
     assertEquals(typeof (updates[0].status as Record<string, unknown>).workflow_triggered_at, "string");
+    // An ordinary manual trigger carries the staff exemption to its run.
+    assertEquals(inserts[0].triggered_by, "staff-profile-1");
+    assertEquals(updates[0].triggered_by, "staff-profile-1");
   }
 );
 
 Deno.test("stageOnly reserves preview candidate and dispatches on preview tagRef", async () => {
-  const { client, rpcs } = fakeAdminSupabase(null, (fn) => {
+  const { client, rpcs, inserts, updates } = fakeAdminSupabase(null, (fn) => {
     if (fn === "regrade_reserve_preview_run") {
       return Promise.resolve({ data: { candidate_id: 99, generation: 3 }, error: null });
     }
@@ -244,6 +247,45 @@ Deno.test("stageOnly reserves preview candidate and dispatches on preview tagRef
   assertEquals(res, { message: "Workflow triggered", repository_check_run_id: 42 });
   assertEquals(rpcs, [{ fn: "regrade_reserve_preview_run", args: { p_repository_id: 7, p_sha: FULL_SHA } }]);
   assertEquals(dispatched, [{ repo: "cs101/hw1-alex", sha: FULL_SHA, tagRef: { kind: "preview", generation: 3 } }]);
+  // A preview never writes the commit-wide staff marker: its run is exempted by
+  // its reservation (regrade_claim_preview_run), not by triggered_by.
+  assertEquals(inserts[0].triggered_by, null);
+  assertEquals(
+    updates.some((u) => "triggered_by" in u),
+    false
+  );
+});
+
+Deno.test("stageOnly on an existing check run leaves its triggered_by untouched", async () => {
+  const { client, updates } = fakeAdminSupabase(
+    { id: 42, repository_id: 7, sha: FULL_SHA, triggered_by: null, status: { created_by: "github push by alex" } },
+    (fn) =>
+      Promise.resolve(
+        fn === "regrade_reserve_preview_run"
+          ? { data: { candidate_id: 99, generation: 5 }, error: null }
+          : { data: null, error: null }
+      )
+  );
+  await triggerGradingWorkflowForRepository({
+    adminSupabase: client,
+    repoData: repositoryRow({ id: 7, repository: "cs101/hw1-alex", git_provider: "forgejo" }),
+    repository: "cs101/hw1-alex",
+    sha: FULL_SHA,
+    triggeredBy: "staff-profile-1",
+    stageOnly: true,
+    scope: new Sentry.Scope(),
+    deps: {
+      getForgejoConfig: () => FORGEJO_CONFIG,
+      getForgejoCommit: () => Promise.resolve({ sha: FULL_SHA, commit: { message: "Late commit" } }),
+      readForgejoFile: () => Promise.resolve("name: Grade\non:\n  workflow_dispatch:\n"),
+      startForgejoGrading: () => Promise.resolve()
+    }
+  });
+  assertEquals(updates.length, 2);
+  assertEquals(
+    updates.some((u) => "triggered_by" in u),
+    false
+  );
 });
 
 Deno.test(

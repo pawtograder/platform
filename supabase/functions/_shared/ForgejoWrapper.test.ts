@@ -1039,6 +1039,22 @@ Deno.test("startGrading: preview tag encodes generation and classifies dispatch 
     assertEquals(isPreDispatchError(err), false);
     assertEquals(isDefiniteDispatchRejection(err), false);
   });
+  // A 422 whose body cannot be read is still a definite rejection.
+  const unreadable = new Response(
+    new ReadableStream({
+      pull(controller) {
+        controller.error(new TypeError("connection reset"));
+      }
+    }),
+    { status: 422 }
+  );
+  await withForgejo([status(201), unreadable], async () => {
+    const err = await assertRejects(() =>
+      startGrading(config, "cs4535/hw1-alex.kim", sha, { kind: "preview", generation: 3 })
+    );
+    assertEquals((err as { status?: number }).status, 422);
+    assertEquals(isDefiniteDispatchRejection(err), true);
+  });
 });
 
 Deno.test("startGrading: reuses an existing tag at the commit, and replaces one at another commit", async () => {

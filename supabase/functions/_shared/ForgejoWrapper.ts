@@ -717,7 +717,15 @@ export class ForgejoStatusError extends Error {
 }
 
 async function statusFailure(res: Response, what: string): Promise<ForgejoStatusError> {
-  return new ForgejoStatusError(`Forgejo ${what} failed: ${res.status} ${reason(await res.text())}`, res.status);
+  // The status is the evidence callers act on (a definite 4xx rejection vs. an ambiguous failure),
+  // so an unreadable body must not replace it with a status-less error.
+  let detail: string;
+  try {
+    detail = reason(await res.text());
+  } catch {
+    detail = "(response body unreadable)";
+  }
+  return new ForgejoStatusError(`Forgejo ${what} failed: ${res.status} ${detail}`, res.status);
 }
 
 /** A path inside a repo, for the contents API. A "." or ".." segment, or an empty one, never reaches the URL. */

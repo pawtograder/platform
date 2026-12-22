@@ -677,6 +677,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
 
   // Begin code where we might report an error to the user.
   let submission_id: number | undefined;
+  // Set once this run is confirmed as an in-flight regrade preview; a failure
+  // after that ends the reservation (see the catch below).
+  let claimedPreview: { repositoryId: number; sha: string; generation: number } | null = null;
   async function recordWorkflowRunError({ name, data, is_private }: { name: string; data: Json; is_private: boolean }) {
     if (!repoData) {
       throw new SecurityError(
@@ -1048,7 +1051,6 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
       const rerunTargetSubmissionId = hasRealCheckRun ? (checkRun.target_submission_id ?? null) : null;
       const actorIsStaff = checkRun.user_roles?.role ? STAFF_ROLES.has(checkRun.user_roles.role) : false;
       const staffTriggeredBy = hasRealCheckRun ? (checkRun.triggered_by ?? null) : null;
-      const isStaffTriggeredSubmission = actorIsStaff || staffTriggeredBy !== null;
 
       // Check if this is a NOT-GRADED submission (only when we have a real check run with commit message)
       const isNotGradedSubmission =
@@ -1058,16 +1060,43 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
       // A deadline-regrade preview is graded but never auto-activated. It is
       // dispatched on its own tag (refs/tags/pawtograder-preview/<generation>/<sha>)
       // by autograder-trigger-grading-workflow after an instructor reserved the
-      // pending candidate, and the run's OIDC token carries that ref. So both
-      // the preview status and its reservation generation belong to the run: an
-      // ordinary regrade of the same sha (pawtograder-submit/) or a student push
-      // is never staged, and a stale earlier generation cannot overwrite a retry.
+      // pending candidate, and the run's OIDC token carries that ref. The tag is
+      // only a claim: a repository writer could create one. The run is a
+      // preview, and exempt from the student checks below, only if the
+      // reservation it names is still in flight for this commit. That binds the
+      // exemption to this run and to staging, instead of to a marker on the
+      // commit's shared check run that any other run of the commit would read.
       const previewRef =
         decoded.event_name === "workflow_dispatch"
           ? parsePreviewTagRef(decoded.ref)
           : { isPreview: false, generation: null };
-      const isStagedSubmission = previewRef.isPreview;
-      const stagedGeneration = previewRef.generation;
+      if (previewRef.isPreview) {
+        const claimedCandidate =
+          previewRef.generation === null
+            ? null
+            : await adminSupabase.rpc("regrade_claim_preview_run", {
+                p_repository_id: repoData.id,
+                p_sha: sha,
+                p_generation: previewRef.generation
+              });
+        if (claimedCandidate?.error) {
+          Sentry.captureException(claimedCandidate.error, scope);
+          throw new UserVisibleError(`Failed to look up the regrade preview: ${claimedCandidate.error.message}`);
+        }
+        if (!claimedCandidate?.data) {
+          scope?.setTag("skipped_reason", "unreserved_preview_run");
+          // 400: terminal, so the action does not retry.
+          throw new UserVisibleError(
+            "This preview run does not match a regrade preview an instructor started, or that preview has ended. " +
+              "Start it again from the regrade review.",
+            400
+          );
+        }
+        claimedPreview = { repositoryId: repoData.id, sha, generation: previewRef.generation! };
+      }
+      const isStagedSubmission = claimedPreview !== null;
+      const stagedGeneration = claimedPreview?.generation ?? null;
+      const isStaffTriggeredSubmission = actorIsStaff || staffTriggeredBy !== null || isStagedSubmission;
       scope?.setTag("is_staged", isStagedSubmission.toString());
       if (stagedGeneration !== null) {
         scope?.setTag("staged_generation", stagedGeneration.toString());
@@ -1526,7 +1555,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         // `staffTriggeredBy !== null`. An instructor re-trigger re-sets
         // `triggered_by` via the manual trigger function, so retry still works.
         try {
-          await startCheckRun(adminSupabase, checkRun.id, staffTriggeredBy !== null);
+          // A preview did not set triggered_by, so it must not consume one that
+          // an ordinary staff trigger of the same commit set for its own run.
+          await startCheckRun(adminSupabase, checkRun.id, staffTriggeredBy !== null && !isStagedSubmission);
         } catch (error) {
           scope?.setTag("check_run_start_failed", "true");
           Sentry.captureException(error, scope);
@@ -1991,6 +2022,20 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
       throw new SecurityError(`Repository not found: ${repository}`);
     }
   } catch (err) {
+    if (claimedPreview) {
+      // The preview failed (no matching files, an oversized archive, ...).
+      // End its reservation now so the instructor can retry or finish the
+      // review, instead of waiting out the 30-minute expiry. A later result
+      // for the same generation still attaches.
+      const { error: failError } = await adminSupabase.rpc("regrade_fail_preview_run", {
+        p_repository_id: claimedPreview.repositoryId,
+        p_sha: claimedPreview.sha,
+        p_generation: claimedPreview.generation
+      });
+      if (failError) {
+        Sentry.captureException(failError, scope);
+      }
+    }
     if (err instanceof UserVisibleError) {
       await recordWorkflowRunError({
         name: err.details,

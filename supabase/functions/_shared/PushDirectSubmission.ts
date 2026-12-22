@@ -1399,13 +1399,21 @@ async function findActiveSubmissionId(
   return data?.id ?? null;
 }
 
-/** The submitter's most recently inserted submission for this assignment, if any. */
+/**
+ * The submitter's most recently inserted submission for this assignment, if any. A staged
+ * deadline-regrade preview is not counted: it never becomes active on its own, so it is not a newer
+ * delivery that should stop a promotion (promote_push_direct_submission skips it too).
+ */
 async function findNewestSubmissionId(
   adminSupabase: SupabaseClient<Database>,
   studentRepo: RepositoryRow
 ): Promise<number | null> {
   const { data, error } = await forSubmitter(
-    adminSupabase.from("submissions").select("id").eq("assignment_id", studentRepo.assignment_id),
+    adminSupabase
+      .from("submissions")
+      .select("id")
+      .eq("assignment_id", studentRepo.assignment_id)
+      .eq("is_staged", false),
     studentRepo
   )
     .order("id", { ascending: false })

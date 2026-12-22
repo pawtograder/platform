@@ -39,18 +39,19 @@ export function extractHttpStatus(err: unknown): number | null {
 async function markCheckRunRequested({
   adminSupabase,
   checkRun,
-  triggeredBy,
+  staffMarker,
   requestedAt
 }: {
   adminSupabase: SupabaseClient<Database>;
   checkRun: RepositoryCheckRunRow;
-  triggeredBy: string;
+  /** Written to `triggered_by` (the staff exemption); null leaves the column as it is. */
+  staffMarker: string | null;
   requestedAt: string;
 }): Promise<RepositoryCheckRunRow> {
   const { data: updated, error: updateError } = await adminSupabase
     .from("repository_check_runs")
     .update({
-      triggered_by: triggeredBy,
+      ...(staffMarker !== null ? { triggered_by: staffMarker } : {}),
       status: {
         ...statusObject(checkRun.status),
         requested_at: requestedAt
@@ -69,12 +70,15 @@ async function upsertManualCheckRun({
   adminSupabase,
   repoData,
   commit,
-  triggeredBy
+  triggeredBy,
+  staffMarker
 }: {
   adminSupabase: SupabaseClient<Database>;
   repoData: RepositoryRow;
   commit: GetCommitResponse["data"] | ForgejoCommit;
   triggeredBy: string;
+  /** See markCheckRunRequested. */
+  staffMarker: string | null;
 }): Promise<RepositoryCheckRunRow> {
   // `commit.sha` is the canonical full lowercase sha returned by the host's API.
   // Always key DB lookups off it so short / mixed-case input from callers does
@@ -92,7 +96,7 @@ async function upsertManualCheckRun({
   }
   const now = new Date().toISOString();
   if (existing) {
-    return await markCheckRunRequested({ adminSupabase, checkRun: existing, triggeredBy, requestedAt: now });
+    return await markCheckRunRequested({ adminSupabase, checkRun: existing, staffMarker, requestedAt: now });
   }
 
   const commitDate = commit.commit.author?.date ?? commit.commit.committer?.date ?? null;
@@ -107,7 +111,7 @@ async function upsertManualCheckRun({
       commit_message: commit.commit.message || "No commit message",
       sha: canonicalSha,
       profile_id: repoData.profile_id,
-      triggered_by: triggeredBy,
+      triggered_by: staffMarker,
       status: {
         created_at: now,
         commit_author: commitAuthor,
@@ -136,7 +140,7 @@ async function upsertManualCheckRun({
       `Failed to recover raced repository check run insert: ${racedError?.message ?? "not found"}`
     );
   }
-  return await markCheckRunRequested({ adminSupabase, checkRun: raced, triggeredBy, requestedAt: now });
+  return await markCheckRunRequested({ adminSupabase, checkRun: raced, staffMarker, requestedAt: now });
 }
 
 export type TriggerGradingWorkflowDeps = {
@@ -218,12 +222,14 @@ export async function triggerGradingWorkflowForRepository({
 
   // Reserve the pending candidate FIRST, before anything is written for this
   // request: the reservation authorizes the preview (it rejects a stage_only
-  // request with no pending candidate in an open review) and marks the
-  // candidate grading. Reserving before upsertManualCheckRun means a rejected
-  // preview never leaves the sha-wide triggered_by set with no dispatched run
-  // to consume it. The run itself is dispatched on
-  // refs/tags/pawtograder-preview/<generation>/<sha>, which is how
-  // autograder-create-submission stages it and binds it to this reservation.
+  // request with no pending candidate in an open review) and marks it in
+  // flight. The run is dispatched on
+  // refs/tags/pawtograder-preview/<generation>/<sha>, and
+  // autograder-create-submission stages it and exempts it from the student
+  // checks only after regrade_claim_preview_run finds that generation still in
+  // flight. So a preview never writes the commit-wide `triggered_by` staff
+  // marker: any other run of the commit that read it would skip the student
+  // checks and could become the active submission without Promote.
   let reservation: { candidate_id: number; generation: number } | null = null;
   if (stageOnly) {
     const { data: reserved, error: reserveError } = await adminSupabase.rpc("regrade_reserve_preview_run", {
@@ -247,7 +253,8 @@ export async function triggerGradingWorkflowForRepository({
       adminSupabase,
       repoData,
       commit,
-      triggeredBy
+      triggeredBy,
+      staffMarker: reservation ? null : triggeredBy
     });
     dispatchAttempted = true;
     if (forgejo) {
@@ -304,7 +311,7 @@ export async function triggerGradingWorkflowForRepository({
   const { error: triggerStatusUpdateError } = await adminSupabase
     .from("repository_check_runs")
     .update({
-      triggered_by: triggeredBy,
+      ...(reservation ? {} : { triggered_by: triggeredBy }),
       status: {
         ...latestStatus,
         requested_at: latestStatus.requested_at ?? triggeredAt,
