@@ -1604,3 +1604,30 @@ describe("shared dependency extraction", () => {
     ]);
   });
 });
+
+// Review on #809, item 8: the expression tester previews assignment_released per student.
+describe("Expression Builder — assignment_released preview", () => {
+  const controller = createFakeController({
+    columns: [],
+    assignments: [{ id: 10, slug: "lab-1", total_points: 10 }],
+    entries: {}
+  });
+  const run = (assignmentRelease?: Map<string, Record<string, number | undefined>>) =>
+    evaluateForStudent({
+      math: mathjs,
+      gradebookController: controller as unknown as Parameters<typeof evaluateForStudent>[0]["gradebookController"],
+      expression: 'assignment_released("lab-1") ? 1 : 0',
+      studentId: "s1",
+      editingColumnId: null,
+      assignmentRelease
+    }).evaluation;
+
+  it("is false for a student whose review is unreleased, and before the release data loads", () => {
+    expect(run(new Map([["lab-1", {}]]))?.rawResult).toBe(0);
+    expect(run(undefined)?.rawResult).toBe(0);
+  });
+
+  it("is true once the student's grading review is released", () => {
+    expect(run(new Map([["lab-1", { "grading-review": 7 }]]))?.rawResult).toBe(1);
+  });
+});

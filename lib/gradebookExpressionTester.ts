@@ -18,7 +18,9 @@ import {
   COMMON_CONTEXT_FUNCTIONS,
   extractFinalScore
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
+import type { AssignmentPublicScoresBySlug } from "@/lib/gradebookReleaseStatus";
 import {
+  assignmentRoundReleased,
   cellReleasedToStudent,
   dedupeIncompleteValues,
   pushMissingDependenciesToContext,
@@ -375,7 +377,12 @@ type ColumnWithEntries = GradebookColumnWithEntries;
  * All functions receive a leading `context` argument that the AST transform
  * injects before evaluation.
  */
-function buildImports(math: MathJSInstance, gradebookController: GradebookController, studentId: string) {
+function buildImports(
+  math: MathJSInstance,
+  gradebookController: GradebookController,
+  studentId: string,
+  assignmentRelease: AssignmentPublicScoresBySlug | undefined
+) {
   type ImportFunction = (...args: never[]) => unknown;
   const imports: Record<string, ImportFunction> = {};
   const allColumns = gradebookController.columns as ColumnWithEntries[];
@@ -510,18 +517,12 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
     return findOne(slugInput);
   }) as ImportFunction;
 
-  // assignment_released(slug): the static preview tester has no per-student release data, so it
-  // optimistically reports any existing assignment as released. Real release is enforced by the
-  // recalc edge function (AssignmentsDependencySource) and reflected in the live what-if.
-  imports["assignment_released"] = ((_context: unknown, slugInput: string | string[]) => {
-    const assignments = (() => {
-      try {
-        return gradebookController.assignments ?? [];
-      } catch {
-        return [];
-      }
-    })();
-    const releasedFor = (slug: string) => assignments.some((a) => a.slug === slug);
+  // assignment_released(slug, round?): true when the previewed student can see that round's score,
+  // read from their per-round public scores like the recalculation and the what-if do. Until those
+  // are loaded (or for a placeholder student) nothing reads as released.
+  imports["assignment_released"] = ((_context: unknown, slugInput: string | string[], reviewRound?: unknown) => {
+    const round = typeof reviewRound === "string" ? reviewRound : "grading-review";
+    const releasedFor = (slug: string) => assignmentRoundReleased(assignmentRelease?.get(slug), round);
     if (Array.isArray(slugInput)) return slugInput.map(releasedFor);
     return releasedFor(slugInput);
   }) as ImportFunction;
@@ -669,6 +670,8 @@ export function evaluateForStudent(params: {
   editingColumnId: number | null;
   captureIntermediates?: boolean;
   expressionPrefix?: string;
+  /** The previewed student's per-round public assignment scores, for assignment_released(...). */
+  assignmentRelease?: AssignmentPublicScoresBySlug;
 }): ValidationResult {
   const { math, gradebookController, expression, studentId, editingColumnId, expressionPrefix } = params;
   const trimmed = expression.trim();
@@ -709,7 +712,7 @@ export function evaluateForStudent(params: {
   // Build a fresh math instance to avoid polluting the shared one used by
   // render expressions.
   const localMath: MathJSInstance = math.create(math.all, {});
-  buildImports(localMath, gradebookController, studentId);
+  buildImports(localMath, gradebookController, studentId, params.assignmentRelease);
 
   const parsed = localMath.parse(trimmed);
   // For every context-aware function call, prepend the `context` symbol to

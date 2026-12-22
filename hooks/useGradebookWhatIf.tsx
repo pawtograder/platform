@@ -21,6 +21,11 @@ import {
   extractFinalScore
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
 import type { IncompleteValuesAdvice } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
+import {
+  assignmentPublicScoresBySlug,
+  expressionsCallFunction,
+  type AssignmentPublicScoresBySlug
+} from "@/lib/gradebookReleaseStatus";
 
 const TRACE_WHAT_IF_CALCULATIONS = false;
 
@@ -72,7 +77,11 @@ class GradebookWhatIfController {
   private _assignments: AssignmentForStudentDashboard[] = [];
   // Per-assignment slug → review round → public (released) score, loaded from
   // submissions_with_reviews_by_round_for_assignment when any column uses assignment_released().
-  private _assignmentPublicScoresBySlug: Map<string, Record<string, number | undefined>> = new Map();
+  private _assignmentPublicScoresBySlug: AssignmentPublicScoresBySlug = new Map();
+  // Latest release-map request; older responses are dropped.
+  private _assignmentReleaseSeq = 0;
+  // Pending throttled refresh of the release map (see scheduleAssignmentReleaseRefresh).
+  private _assignmentReleaseTimer: ReturnType<typeof setTimeout> | null = null;
   // Track shown errors to avoid spamming the user with duplicate toasts (scoped per controller instance)
   private _shownExpressionErrors = new Set<string>();
 
@@ -117,36 +126,8 @@ class GradebookWhatIfController {
       });
     // Initialize with current grades from the gradebook
     const allColumns = this.gradebookController.columns as GradebookColumnWithEntries[];
-    const needsAssignmentRelease = allColumns.some((c) => c.score_expression?.includes("assignment_released"));
-    if (needsAssignmentRelease) {
-      client
-        .from("submissions_with_reviews_by_round_for_assignment")
-        .select("assignment_slug, scores_by_round_public")
-        .eq("class_id", this.gradebookController.class_id)
-        .eq("student_private_profile_id", this.private_profile_id)
-        .then(({ data, error }) => {
-          if (error) {
-            // eslint-disable-next-line no-console
-            console.error("Failed to load per-round assignment release state for what-if:", error);
-            this._assignmentPublicScoresBySlug = new Map();
-          } else {
-            const bySlug = new Map<string, Record<string, number | undefined>>();
-            for (const row of data ?? []) {
-              if (!row.assignment_slug) continue;
-              const raw = row.scores_by_round_public as Record<string, number | null> | null;
-              const publicByRound: Record<string, number | undefined> = {};
-              if (raw && typeof raw === "object") {
-                for (const [round, score] of Object.entries(raw)) {
-                  publicByRound[round] = score === null ? undefined : Number(score);
-                }
-              }
-              bySlug.set(row.assignment_slug, publicByRound);
-            }
-            this._assignmentPublicScoresBySlug = bySlug;
-          }
-          this.recalculateDependentColumns();
-          this.notify();
-        });
+    if (this.usesAssignmentReleased()) {
+      this.loadAssignmentRelease();
     }
     for (const column of allColumns) {
       const columnStudent = this.gradebookController.getGradebookColumnStudent(column.id, this.private_profile_id);
@@ -201,9 +182,52 @@ class GradebookWhatIfController {
         // If there were changes, recalculate any what-if grades that depend on these columns
         if (hasChanges) {
           this.recalculateDependentColumns(changedColumnIds);
+          // A review release reaches the student as a change to an assignment column's cell, so
+          // reload what assignment_released(...) reads too.
+          if (this.usesAssignmentReleased()) this.scheduleAssignmentReleaseRefresh();
         }
       }
     );
+  }
+
+  /** Whether a score expression or the gradebook expression_prefix calls assignment_released(...). */
+  private usesAssignmentReleased(): boolean {
+    const allColumns = this.gradebookController.columns as GradebookColumnWithEntries[];
+    return expressionsCallFunction("assignment_released", [
+      this.gradebookController.expressionPrefix,
+      ...allColumns.map((c) => c.score_expression)
+    ]);
+  }
+
+  /** Load the student's per-round public assignment scores, which assignment_released(...) reads. */
+  private loadAssignmentRelease() {
+    const seq = ++this._assignmentReleaseSeq;
+    createClient()
+      .from("submissions_with_reviews_by_round_for_assignment")
+      .select("assignment_slug, scores_by_round_public")
+      .eq("class_id", this.gradebookController.class_id)
+      .eq("student_private_profile_id", this.private_profile_id)
+      .then(({ data, error }) => {
+        if (seq !== this._assignmentReleaseSeq) return;
+        if (error) {
+          // eslint-disable-next-line no-console
+          console.error("Failed to load per-round assignment release state for what-if:", error);
+          this._assignmentPublicScoresBySlug = new Map();
+        } else {
+          this._assignmentPublicScoresBySlug = assignmentPublicScoresBySlug(data ?? []);
+        }
+        this.recalculateDependentColumns();
+        this.notify();
+      });
+  }
+
+  /** Reload the release map at most once per second while cell changes keep arriving. */
+  private scheduleAssignmentReleaseRefresh() {
+    if (this._assignmentReleaseTimer) return;
+    this._assignmentReleaseTimer = setTimeout(() => {
+      this._assignmentReleaseTimer = null;
+      this.loadAssignmentRelease();
+    }, 1000);
   }
 
   private recalculateDependentColumns(startingColumnIds?: number[]) {
@@ -703,6 +727,12 @@ class GradebookWhatIfController {
       this._gradebookUnsubscribe();
       this._gradebookUnsubscribe = null;
     }
+    if (this._assignmentReleaseTimer) {
+      clearTimeout(this._assignmentReleaseTimer);
+      this._assignmentReleaseTimer = null;
+    }
+    // Drop any release-map response still in flight.
+    this._assignmentReleaseSeq++;
     // Clear error tracking Set when controller is cleaned up
     this._shownExpressionErrors.clear();
     this._userSetWhatIfColumns.clear();

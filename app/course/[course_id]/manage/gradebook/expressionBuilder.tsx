@@ -29,6 +29,13 @@ import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import {
+  assignmentPublicScoresBySlug,
+  expressionsCallFunction,
+  type AssignmentPublicScoresBySlug
+} from "@/lib/gradebookReleaseStatus";
+import { createClient } from "@/utils/supabase/client";
+import * as Sentry from "@sentry/nextjs";
 
 const ExpressionMonacoEditor = dynamic(() => import("@monaco-editor/react").then((mod) => mod.default), {
   ssr: false,
@@ -159,6 +166,37 @@ export function ExpressionBuilder(props: Props) {
       : selectedStudentId || sortedStudents[0]?.private_profile_id || "__validation_preview__";
   const hasRealSelectedStudent = isExpanded && Boolean(selectedStudentId);
 
+  // assignment_released(...) previews against the student's per-round public scores, loaded only
+  // when the expression or the prefix calls it. Keyed by student so a stale response never applies
+  // to another student.
+  const usesAssignmentReleased = expressionsCallFunction("assignment_released", [expression, expressionPrefix]);
+  const [assignmentRelease, setAssignmentRelease] = useState<{
+    studentId: string;
+    bySlug: AssignmentPublicScoresBySlug;
+  } | null>(null);
+  useEffect(() => {
+    if (!usesAssignmentReleased || !selectedStudentId) return;
+    let cancelled = false;
+    createClient()
+      .from("submissions_with_reviews_by_round_for_assignment")
+      .select("assignment_slug, scores_by_round_public")
+      .eq("class_id", gradebookController.class_id)
+      .eq("student_private_profile_id", selectedStudentId)
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error) {
+          Sentry.captureException(error, { tags: { operation: "expression_builder_assignment_release" } });
+          return;
+        }
+        setAssignmentRelease({ studentId: selectedStudentId, bySlug: assignmentPublicScoresBySlug(data ?? []) });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [usesAssignmentReleased, selectedStudentId, gradebookController]);
+  const assignmentReleaseForPreview =
+    assignmentRelease && assignmentRelease.studentId === validationStudentId ? assignmentRelease.bySlug : undefined;
+
   /**
    * When expanded, intermediates + hover spans are recomputed only after this
    * catches up to `expression` (debounced). The evaluator always runs on the
@@ -234,7 +272,8 @@ export function ExpressionBuilder(props: Props) {
         studentId: validationStudentId,
         editingColumnId,
         captureIntermediates: hasRealSelectedStudent && intermediatesCatchUp,
-        expressionPrefix
+        expressionPrefix,
+        assignmentRelease: assignmentReleaseForPreview
       });
     } catch (e) {
       return {
@@ -258,7 +297,8 @@ export function ExpressionBuilder(props: Props) {
     hasRealSelectedStudent,
     editingColumnId,
     expressionPrefix,
-    gradebookColumnsKey
+    gradebookColumnsKey,
+    assignmentReleaseForPreview
   ]);
 
   useEffect(() => {
