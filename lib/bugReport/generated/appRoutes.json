@@ -80,6 +80,7 @@
   "/course/[course_id]/manage/course/flashcard-decks/analytics",
   "/course/[course_id]/manage/course/gemini-api-key",
   "/course/[course_id]/manage/course/github",
+  "/course/[course_id]/manage/course/grading-automation",
   "/course/[course_id]/manage/course/grading-conflicts",
   "/course/[course_id]/manage/course/lab-roster",
   "/course/[course_id]/manage/course/lab-sections",

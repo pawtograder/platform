@@ -40,6 +40,7 @@ import BulkEditReviewDueDatesDialog from "./BulkEditReviewDueDatesDialog";
 import EditReviewAssignmentModal from "./EditReviewAssignmentModal";
 import ReviewsTable, { PopulatedReviewAssignment } from "./ReviewsTable";
 import GradingProgressDashboard from "./GradingProgressDashboard";
+import AutoAssignmentTab from "./AutoAssignmentTab";
 
 type ReviewAssignmentRow = Database["public"]["Tables"]["review_assignments"]["Row"];
 
@@ -391,6 +392,7 @@ export default function ReviewAssignmentsPage() {
         <Tabs.List>
           {isInstructor && <Tabs.Trigger value="grading-progress">Grading Progress Dashboard</Tabs.Trigger>}
           <Tabs.Trigger value="all-assignments">All Assignments</Tabs.Trigger>
+          {canManageReviews && <Tabs.Trigger value="auto-assignment">Auto-Assignment</Tabs.Trigger>}
         </Tabs.List>
         {isInstructor && (
           <Tabs.Content value="grading-progress">
@@ -425,6 +427,15 @@ export default function ReviewAssignmentsPage() {
             </Tabs.Root>
           </VStack>
         </Tabs.Content>
+        {canManageReviews && (
+          <Tabs.Content value="auto-assignment">
+            <AutoAssignmentTab
+              courseId={Number(course_id)}
+              assignmentId={Number(assignment_id)}
+              onAssignmentsUpdated={handleReviewAssignmentChange}
+            />
+          </Tabs.Content>
+        )}
       </Tabs.Root>
       {isAssignModalOpen &&
         (assignModalData ? (

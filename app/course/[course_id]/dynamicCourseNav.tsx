@@ -215,6 +215,12 @@ const LinkItems = (courseID: number) => [
       },
       { name: "Grading Conflicts", icon: FiAlertCircle, target: `/course/${courseID}/manage/course/grading-conflicts` },
       {
+        name: "Grading Automation",
+        capability: "manage_review_assignments",
+        icon: FiSliders,
+        target: `/course/${courseID}/manage/course/grading-automation`
+      },
+      {
         name: "Due Date Extensions",
         // Shown from the capability tables (#1010): graders hold grant_extensions by default.
         capability: "grant_extensions",

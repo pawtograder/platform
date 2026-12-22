@@ -1,0 +1,173 @@
+import type { Database } from "@/utils/supabase/SupabaseTypes";
+
+export type CourseGradingProfileRow = Database["public"]["Tables"]["course_grading_profiles"]["Row"];
+export type AssignmentGradingPolicyRow = Database["public"]["Tables"]["assignment_grading_policies"]["Row"];
+export type CourseGradingReminderSettingsRow = Database["public"]["Tables"]["course_grading_reminder_settings"]["Row"];
+
+export type AssigneePool = "graders" | "instructors" | "instructors_and_graders" | "lab_leaders" | "group_mentors";
+
+export type ReminderCcMode = "none" | "instructors" | "selected_staff";
+
+export const ASSIGNEE_POOL_OPTIONS: ReadonlyArray<{
+  value: AssigneePool;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "graders",
+    label: "Graders (TAs)",
+    description: "Distribute evenly across active course graders with grade_submissions capability."
+  },
+  {
+    value: "instructors",
+    label: "Instructors",
+    description: "Distribute evenly across active course instructors."
+  },
+  {
+    value: "instructors_and_graders",
+    label: "Instructors and graders",
+    description: "Distribute evenly across all active instructors and graders."
+  },
+  {
+    value: "lab_leaders",
+    label: "Lab leaders",
+    description: "Assign each submission to an active lab leader of the student's lab section."
+  },
+  {
+    value: "group_mentors",
+    label: "Group mentors",
+    description: "Assign each group submission to the group's mentor."
+  }
+];
+
+export const REMINDER_CC_MODE_OPTIONS: ReadonlyArray<{
+  value: ReminderCcMode;
+  label: string;
+  description: string;
+}> = [
+  {
+    value: "none",
+    label: "None",
+    description: "Send only to the assigned grader."
+  },
+  {
+    value: "instructors",
+    label: "All active course instructors",
+    description: "CC every active instructor in this course (excluding the recipient)."
+  },
+  {
+    value: "selected_staff",
+    label: "Selected course staff",
+    description: "CC specific active instructors or graders selected below."
+  }
+];
+
+export const MAX_REVIEW_DUE_HOURS = 8760;
+export const MIN_UPCOMING_HOURS = 1;
+export const MAX_UPCOMING_HOURS = 336;
+export const MIN_OVERDUE_INTERVAL_HOURS = 1;
+export const MAX_OVERDUE_INTERVAL_HOURS = 672;
+export const MAX_OVERDUE_GRACE_HOURS = 168;
+
+export function poolLabel(pool: string): string {
+  return ASSIGNEE_POOL_OPTIONS.find((opt) => opt.value === pool)?.label ?? pool;
+}
+
+export function formatHoursDuration(hours: number): string {
+  if (!Number.isFinite(hours) || hours < 0) return "—";
+  if (hours === 0) return "0h (at deadline)";
+  if (hours % 24 === 0) {
+    const days = hours / 24;
+    return `${hours}h (${days} ${days === 1 ? "day" : "days"})`;
+  }
+  if (hours > 24) {
+    const days = Math.floor(hours / 24);
+    const rem = hours % 24;
+    return `${hours}h (${days}d ${rem}h)`;
+  }
+  return `${hours}h`;
+}
+
+export interface GradingProfileDraft {
+  name: string;
+  description: string;
+  is_default: boolean;
+  assignee_pool: AssigneePool;
+  grader_subset_profile_ids: string[];
+  review_due_hours: number;
+}
+
+export function validateGradingProfileDraft(draft: GradingProfileDraft): string | null {
+  if (draft.name.trim().length === 0) {
+    return "Profile name is required.";
+  }
+  if (!ASSIGNEE_POOL_OPTIONS.some((o) => o.value === draft.assignee_pool)) {
+    return "Select a valid assignee pool.";
+  }
+  if (
+    !Number.isInteger(draft.review_due_hours) ||
+    draft.review_due_hours < 0 ||
+    draft.review_due_hours > MAX_REVIEW_DUE_HOURS
+  ) {
+    return `Review due offset must be an integer between 0 and ${MAX_REVIEW_DUE_HOURS} hours.`;
+  }
+  return null;
+}
+
+export interface ReminderSettingsDraft {
+  upcoming_enabled: boolean;
+  upcoming_hours_before: number;
+  upcoming_cc_mode: ReminderCcMode;
+  overdue_enabled: boolean;
+  overdue_interval_hours: number;
+  overdue_grace_hours: number;
+  overdue_cc_mode: ReminderCcMode;
+  cc_staff_profile_ids: string[];
+  reply_to_profile_id: string | null;
+}
+
+export function validateReminderSettingsDraft(draft: ReminderSettingsDraft): string | null {
+  if (
+    !Number.isInteger(draft.upcoming_hours_before) ||
+    draft.upcoming_hours_before < MIN_UPCOMING_HOURS ||
+    draft.upcoming_hours_before > MAX_UPCOMING_HOURS
+  ) {
+    return `Before-due reminder lead time must be an integer between ${MIN_UPCOMING_HOURS} and ${MAX_UPCOMING_HOURS} hours (up to 14 days).`;
+  }
+  if (
+    !Number.isInteger(draft.overdue_interval_hours) ||
+    draft.overdue_interval_hours < MIN_OVERDUE_INTERVAL_HOURS ||
+    draft.overdue_interval_hours > MAX_OVERDUE_INTERVAL_HOURS
+  ) {
+    return `Overdue reminder repeat interval must be an integer between ${MIN_OVERDUE_INTERVAL_HOURS} and ${MAX_OVERDUE_INTERVAL_HOURS} hours (up to 28 days).`;
+  }
+  if (
+    !Number.isInteger(draft.overdue_grace_hours) ||
+    draft.overdue_grace_hours < 0 ||
+    draft.overdue_grace_hours > MAX_OVERDUE_GRACE_HOURS
+  ) {
+    return `Overdue grace period must be an integer between 0 and ${MAX_OVERDUE_GRACE_HOURS} hours (up to 7 days).`;
+  }
+  const needsSelectedStaff =
+    (draft.upcoming_enabled && draft.upcoming_cc_mode === "selected_staff") ||
+    (draft.overdue_enabled && draft.overdue_cc_mode === "selected_staff");
+  if (needsSelectedStaff && draft.cc_staff_profile_ids.length === 0) {
+    return "Select at least one course staff member to CC, or choose a different CC mode.";
+  }
+  return null;
+}
+
+export interface CourseReminderSummary {
+  upcoming_grader_count: number;
+  upcoming_review_count: number;
+  upcoming_assignment_count: number;
+  overdue_grader_count: number;
+  overdue_review_count: number;
+  overdue_assignment_count: number;
+}
+
+export interface StaffMemberOption {
+  private_profile_id: string;
+  role: string;
+  name: string;
+}

@@ -76,6 +76,18 @@
       }
     ]
   },
+  "assignment_grading_policies": {
+    "kind": "table",
+    "fks": [
+      { "name": "assignment_grading_policies_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignments" },
+      { "name": "assignment_grading_policies_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "assignment_grading_policies_profile_fkey",
+        "columns": ["profile_id", "class_id"],
+        "ref": "course_grading_profiles"
+      }
+    ]
+  },
   "assignment_group_invitations": {
     "kind": "table",
     "fks": [
@@ -515,6 +527,32 @@
         "ref": "submissions_with_grades_for_assignment_nice"
       },
       { "name": "coder_workspaces_user_id_fkey", "columns": ["user_id"], "ref": "users" }
+    ]
+  },
+  "course_grading_profiles": {
+    "kind": "table",
+    "fks": [{ "name": "course_grading_profiles_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
+  },
+  "course_grading_reminder_settings": {
+    "kind": "table",
+    "fks": [
+      { "name": "course_grading_reminder_settings_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "course_grading_reminder_settings_reply_to_profile_id_fkey",
+        "columns": ["reply_to_profile_id"],
+        "ref": "profiles"
+      }
+    ]
+  },
+  "course_grading_reminder_throttle": {
+    "kind": "table",
+    "fks": [
+      { "name": "course_grading_reminder_throttle_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "course_grading_reminder_throttle_recipient_profile_id_fkey",
+        "columns": ["recipient_profile_id"],
+        "ref": "profiles"
+      }
     ]
   },
   "discord_async_errors": { "kind": "table", "fks": [] },
@@ -1896,6 +1934,17 @@
         "name": "review_assignment_rubric_parts_rubric_part_id_fkey",
         "columns": ["rubric_part_id"],
         "ref": "rubric_parts"
+      }
+    ]
+  },
+  "review_assignment_upcoming_reminders": {
+    "kind": "table",
+    "fks": [
+      { "name": "review_assignment_upcoming_reminders_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "review_assignment_upcoming_reminders_review_assignment_id_fkey",
+        "columns": ["review_assignment_id"],
+        "ref": "review_assignments"
       }
     ]
   },

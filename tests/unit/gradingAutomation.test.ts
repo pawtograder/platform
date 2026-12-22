@@ -1,0 +1,176 @@
+import {
+  ASSIGNEE_POOL_OPTIONS,
+  formatHoursDuration,
+  MAX_OVERDUE_GRACE_HOURS,
+  MAX_OVERDUE_INTERVAL_HOURS,
+  MAX_REVIEW_DUE_HOURS,
+  MAX_UPCOMING_HOURS,
+  MIN_OVERDUE_INTERVAL_HOURS,
+  MIN_UPCOMING_HOURS,
+  poolLabel,
+  validateGradingProfileDraft,
+  validateReminderSettingsDraft,
+  type GradingProfileDraft,
+  type ReminderSettingsDraft
+} from "@/lib/gradingAutomation";
+
+describe("gradingAutomation helpers", () => {
+  describe("formatHoursDuration", () => {
+    it("formats 0, sub-day, exact day, and mixed durations", () => {
+      expect(formatHoursDuration(0)).toBe("0h (at deadline)");
+      expect(formatHoursDuration(12)).toBe("12h");
+      expect(formatHoursDuration(24)).toBe("24h (1 day)");
+      expect(formatHoursDuration(72)).toBe("72h (3 days)");
+      expect(formatHoursDuration(36)).toBe("36h (1d 12h)");
+    });
+
+    it("returns em-dash for negative or non-finite values", () => {
+      expect(formatHoursDuration(-1)).toBe("—");
+      expect(formatHoursDuration(Number.NaN)).toBe("—");
+      expect(formatHoursDuration(Number.POSITIVE_INFINITY)).toBe("—");
+    });
+  });
+
+  describe("poolLabel", () => {
+    it("returns human labels for all known pools and falls back to raw value", () => {
+      for (const opt of ASSIGNEE_POOL_OPTIONS) {
+        expect(poolLabel(opt.value)).toBe(opt.label);
+      }
+      expect(poolLabel("unknown_pool")).toBe("unknown_pool");
+    });
+  });
+
+  describe("validateGradingProfileDraft", () => {
+    const validDraft: GradingProfileDraft = {
+      name: "Homework",
+      description: "Standard weekly homework grading",
+      is_default: true,
+      assignee_pool: "graders",
+      grader_subset_profile_ids: [],
+      review_due_hours: 72
+    };
+
+    it("accepts a valid draft", () => {
+      expect(validateGradingProfileDraft(validDraft)).toBeNull();
+      expect(validateGradingProfileDraft({ ...validDraft, review_due_hours: 0 })).toBeNull();
+      expect(validateGradingProfileDraft({ ...validDraft, review_due_hours: MAX_REVIEW_DUE_HOURS })).toBeNull();
+    });
+
+    it("rejects empty or whitespace-only profile names", () => {
+      expect(validateGradingProfileDraft({ ...validDraft, name: "" })).toMatch(/name is required/i);
+      expect(validateGradingProfileDraft({ ...validDraft, name: "   " })).toMatch(/name is required/i);
+    });
+
+    it("rejects invalid pools", () => {
+      expect(
+        validateGradingProfileDraft({
+          ...validDraft,
+          assignee_pool: "students" as unknown as GradingProfileDraft["assignee_pool"]
+        })
+      ).toMatch(/valid assignee pool/i);
+    });
+
+    it("rejects out-of-range or non-integer review_due_hours", () => {
+      expect(validateGradingProfileDraft({ ...validDraft, review_due_hours: -1 })).toMatch(/integer between 0/i);
+      expect(validateGradingProfileDraft({ ...validDraft, review_due_hours: 1.5 })).toMatch(/integer between 0/i);
+      expect(validateGradingProfileDraft({ ...validDraft, review_due_hours: MAX_REVIEW_DUE_HOURS + 1 })).toMatch(
+        /integer between 0/i
+      );
+    });
+  });
+
+  describe("validateReminderSettingsDraft", () => {
+    const validDraft: ReminderSettingsDraft = {
+      upcoming_enabled: true,
+      upcoming_hours_before: 24,
+      upcoming_cc_mode: "none",
+      overdue_enabled: true,
+      overdue_interval_hours: 24,
+      overdue_grace_hours: 0,
+      overdue_cc_mode: "instructors",
+      cc_staff_profile_ids: [],
+      reply_to_profile_id: null
+    };
+
+    it("accepts valid before-due and overdue reminder settings", () => {
+      expect(validateReminderSettingsDraft(validDraft)).toBeNull();
+      expect(
+        validateReminderSettingsDraft({
+          ...validDraft,
+          upcoming_hours_before: MIN_UPCOMING_HOURS,
+          overdue_interval_hours: MIN_OVERDUE_INTERVAL_HOURS,
+          overdue_grace_hours: 0
+        })
+      ).toBeNull();
+      expect(
+        validateReminderSettingsDraft({
+          ...validDraft,
+          upcoming_hours_before: MAX_UPCOMING_HOURS,
+          overdue_interval_hours: MAX_OVERDUE_INTERVAL_HOURS,
+          overdue_grace_hours: MAX_OVERDUE_GRACE_HOURS
+        })
+      ).toBeNull();
+    });
+
+    it("enforces before-due lead time bounds", () => {
+      expect(validateReminderSettingsDraft({ ...validDraft, upcoming_hours_before: 0 })).toMatch(/before-due/i);
+      expect(validateReminderSettingsDraft({ ...validDraft, upcoming_hours_before: 2.5 })).toMatch(/before-due/i);
+      expect(validateReminderSettingsDraft({ ...validDraft, upcoming_hours_before: MAX_UPCOMING_HOURS + 1 })).toMatch(
+        /before-due/i
+      );
+    });
+
+    it("enforces overdue interval and grace period bounds", () => {
+      expect(validateReminderSettingsDraft({ ...validDraft, overdue_interval_hours: 0 })).toMatch(/repeat interval/i);
+      expect(
+        validateReminderSettingsDraft({ ...validDraft, overdue_interval_hours: MAX_OVERDUE_INTERVAL_HOURS + 1 })
+      ).toMatch(/repeat interval/i);
+      expect(validateReminderSettingsDraft({ ...validDraft, overdue_grace_hours: -1 })).toMatch(/grace period/i);
+      expect(
+        validateReminderSettingsDraft({ ...validDraft, overdue_grace_hours: MAX_OVERDUE_GRACE_HOURS + 1 })
+      ).toMatch(/grace period/i);
+    });
+
+    it("requires selected staff when selected_staff CC mode is active", () => {
+      expect(
+        validateReminderSettingsDraft({
+          ...validDraft,
+          upcoming_enabled: true,
+          upcoming_cc_mode: "selected_staff",
+          cc_staff_profile_ids: []
+        })
+      ).toMatch(/select at least one course staff/i);
+
+      expect(
+        validateReminderSettingsDraft({
+          ...validDraft,
+          overdue_enabled: true,
+          overdue_cc_mode: "selected_staff",
+          cc_staff_profile_ids: []
+        })
+      ).toMatch(/select at least one course staff/i);
+
+      // Allowed when that reminder type is disabled
+      expect(
+        validateReminderSettingsDraft({
+          ...validDraft,
+          upcoming_enabled: false,
+          upcoming_cc_mode: "selected_staff",
+          overdue_enabled: false,
+          overdue_cc_mode: "selected_staff",
+          cc_staff_profile_ids: []
+        })
+      ).toBeNull();
+
+      // Allowed once at least one staff member is selected
+      expect(
+        validateReminderSettingsDraft({
+          ...validDraft,
+          overdue_enabled: true,
+          overdue_cc_mode: "selected_staff",
+          cc_staff_profile_ids: ["11111111-1111-1111-1111-111111111111"]
+        })
+      ).toBeNull();
+    });
+  });
+});
