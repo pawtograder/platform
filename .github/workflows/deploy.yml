@@ -451,6 +451,14 @@ jobs:
           # pull_request_target a PR runs the base branch's workflow, so a copy on a feature
           # branch never takes effect. Real providers live in exam-vision-e2e.yml.
           EXAM_VISION_PROVIDER=fake
+          # The CBTF check-in desk's Khoury Admin card lookup and PrairieTest providers also fail
+          # closed when unset (proctor-* functions answer 503). The fakes serve the fixture cards
+          # and reservations that tests/e2e/cbtf-proctoring.spec.ts taps; nothing leaves the runner.
+          # Same default-branch caveat as EXAM_VISION_PROVIDER above; until these lines reach the
+          # default branch, the factories fall back to the fakes on their own when the variables
+          # are unset and E2E_ENABLE=true with END_TO_END_SECRET (never in staging or production).
+          KHOURY_CARD_PROVIDER=fake
+          PRAIRIETEST_PROVIDER=fake
           # E2E_ENABLE only opens the edge functions' auth bypass. The GitHub
           # bypass is a separate flag: without it, isE2ERun still falls through
           # to cloneRepository -> getOctoKit and issues a real GitHub request,

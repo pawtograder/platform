@@ -13,11 +13,25 @@
 import type { Argv } from "yargs";
 import { apiCall } from "@/cli/utils/api";
 import { logger, handleError } from "@/cli/utils/logger";
-import { addJsonOption, emitJson, printTable } from "@/cli/utils/output";
+import { addJsonOption, emitJson, printTable, type TableCell } from "@/cli/utils/output";
 import { buildScansCommands } from "./scans";
 
 export const command = "exams <action>";
 export const describe = "Paper exams: list exams and questions, upload and process scan batches";
+
+// exams.status is never moved off 'draft' (nothing writes 'ready'), so it is omitted (#1269).
+export const EXAMS_LIST_COLUMNS = ["Exam", "Assignment", "Slug", "Pages", "Mode", "Batches"];
+
+export function formatExamListRows(exams: Array<Record<string, unknown>>): TableCell[][] {
+  return exams.map((e) => [
+    e.id as number,
+    e.assignment_title as string,
+    e.assignment_slug as string,
+    e.num_pages as number,
+    e.delivery_mode as string,
+    e.batches as number
+  ]);
+}
 
 export const builder = (yargs: Argv) => {
   return yargs
@@ -41,18 +55,7 @@ export const builder = (yargs: Argv) => {
             logger.info("No exams found.");
             return;
           }
-          printTable(
-            ["Exam", "Assignment", "Slug", "Pages", "Status", "Mode", "Batches"],
-            data.exams.map((e: Record<string, unknown>) => [
-              e.id as number,
-              e.assignment_title as string,
-              e.assignment_slug as string,
-              e.num_pages as number,
-              e.status as string,
-              e.delivery_mode as string,
-              e.batches as number
-            ])
-          );
+          printTable(EXAMS_LIST_COLUMNS, formatExamListRows(data.exams as Array<Record<string, unknown>>));
         } catch (error) {
           handleError(error);
         }

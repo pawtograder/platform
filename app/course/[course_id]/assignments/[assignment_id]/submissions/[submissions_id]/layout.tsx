@@ -71,7 +71,13 @@ import { useTableControllerTableValues } from "@/lib/TableController";
 import { StaffCommitHistory } from "@/components/submissions/staff-commit-history";
 import { formatGradingReviewScoreLines } from "@/lib/formatGradingReviewForMarkdown";
 import { isPerStudentLineCapped } from "@/lib/rubric/perStudentGradingView";
-import { getNoAutograderOutputGuidance, submissionExpectsAutograder } from "@/lib/assignmentAutograder";
+import {
+  assignmentSupportsStudentResubmission,
+  getNoAutograderOutputGuidance,
+  submissionExpectsAutograder,
+  submissionHasGitCommit,
+  submissionHidesAutograderChrome
+} from "@/lib/assignmentAutograder";
 import { graderResultsHasAutograderTestsOrOutput, submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
 import { createClient } from "@/utils/supabase/client";
 import { GraderResultTestExtraData } from "@/utils/supabase/DatabaseTypes";
@@ -749,7 +755,8 @@ function generateSubmissionMarkdown(
   assignmentTitle: string,
   studentName: string,
   groupName?: string,
-  repoHost?: string
+  repoHost?: string,
+  assignmentType?: string | null
 ): string {
   const lines: string[] = [];
 
@@ -790,15 +797,26 @@ function generateSubmissionMarkdown(
     lines.push(
       `- **Submitted:** ${sub.created_at ? format(new Date(sub.created_at), "MMMM d, yyyy 'at' h:mm:ss a") : "Unknown"}`
     );
-    // No-repo (upload / manual) submissions have null sha/repository — emit the
-    // submission origin instead of bogus `null` commit/link fields.
-    if (sub.sha && sub.repository) {
+    // Non-git (upload / manual / exam / quiz / survey) submissions either have null
+    // sha/repository or synthetic placeholders (e.g. sha='exam', repository='exam-scan/<id>') —
+    // emit the submission origin instead of bogus commit/link fields (#1272).
+    if (sub.sha && sub.repository && submissionHasGitCommit(sub, { assignment_type: assignmentType })) {
       lines.push(`- **Commit:** \`${sub.sha}\``);
       lines.push(`- **Commit Message:** ${sub.repository_check_runs?.commit_message || "No message"}`);
       const commitUrl = repoWebUrl(repoHost, sub.repository, `/commit/${sub.sha}`);
       if (commitUrl) lines.push(`- **Repository Link:** [View Commit](${commitUrl})`);
     } else {
-      lines.push(`- **Submitted via:** ${sub.submitted_via === "manual" ? "Manual (instructor)" : "File upload"}`);
+      const originLabel =
+        assignmentType === "exam"
+          ? "Scanned paper exam"
+          : assignmentType === "quiz"
+            ? "Quiz"
+            : assignmentType === "survey"
+              ? "Survey"
+              : sub.submitted_via === "manual"
+                ? "Manual (instructor)"
+                : "File upload";
+      lines.push(`- **Submitted via:** ${originLabel}`);
     }
     lines.push(
       `- **Status:** ${sub.is_active ? "Active (will be graded)" : sub.is_not_graded ? "Not for grading" : "Historical"}`
@@ -1086,7 +1104,8 @@ function ExportSubmissionMetadataButton({ submission }: { submission: Submission
         assignment.title || "Untitled Assignment",
         studentName,
         groupName,
-        repoHost
+        repoHost,
+        assignment.assignment_type
       );
 
       // Create and download the file
@@ -1146,7 +1165,10 @@ function SubmissionHistory({ submission }: { submission: SubmissionWithGraderRes
   const { assignment } = useAssignmentController();
   const { course_id } = useParams();
   const courseId = Number(course_id);
-  const noRepo = assignment?.repo_mode === "none" || assignment?.repo_mode === "no_submission";
+  const noRepo =
+    assignment?.repo_mode === "none" ||
+    assignment?.repo_mode === "no_submission" ||
+    (assignment?.assignment_type ?? "code") !== "code";
   if (!isStaff || noRepo) return null;
   return (
     <Dialog.Root
@@ -1237,6 +1259,9 @@ function TestResults({
   const hasRealAutograderOutput = graderResultsHasAutograderTestsOrOutput(submission.grader_results);
 
   if (!hasRealAutograderOutput) {
+    if (submissionHidesAutograderChrome(assignment, hasRealAutograderOutput)) {
+      return null;
+    }
     const expectsAutograder = submissionExpectsAutograder(submission, assignment);
     const isOnResultsTab = getSubmissionFilesOrResultsTab(pathname) === "results";
     const guidance = getNoAutograderOutputGuidance({
@@ -1688,25 +1713,27 @@ function UnGradedGradingSummary({
               {assignment.total_points - (assignment.autograder_points ?? 0)} points. This has not been graded yet.
             </List.Item>
           )}
-        <List.Item>
-          <Text as="span" fontWeight="bold">
-            Automated Checks:
-          </Text>{" "}
-          {hasRealAutograderOutput ? (
-            <>{graderResultsMaxScore} points, results shown below.</>
-          ) : (
-            <>
-              {guidance.gradingSummaryText}
-              {guidance.directToGradeTab && (
-                <>
-                  {" "}
-                  See the {gradeTabHref ? <Link href={gradeTabHref}>Grade tab</Link> : "Grade tab"} for rubric scores
-                  and comments.
-                </>
-              )}
-            </>
-          )}
-        </List.Item>
+        {!submissionHidesAutograderChrome(assignment, hasRealAutograderOutput) && (
+          <List.Item>
+            <Text as="span" fontWeight="bold">
+              Automated Checks:
+            </Text>{" "}
+            {hasRealAutograderOutput ? (
+              <>{graderResultsMaxScore} points, results shown below.</>
+            ) : (
+              <>
+                {guidance.gradingSummaryText}
+                {guidance.directToGradeTab && (
+                  <>
+                    {" "}
+                    See the {gradeTabHref ? <Link href={gradeTabHref}>Grade tab</Link> : "Grade tab"} for rubric scores
+                    and comments.
+                  </>
+                )}
+              </>
+            )}
+          </List.Item>
+        )}
         {hasRealAutograderOutput &&
           !isCapped &&
           graderResultsMaxScore !== undefined &&
@@ -2228,7 +2255,9 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   });
   const safeTimeZone = time_zone || "UTC";
   const hasExtension = hoursExtended && hoursExtended > 0;
-  const canStillSubmit = dueDate && isAfter(dueDate, new TZDate(new Date(), safeTimeZone));
+  const canStillSubmit =
+    assignmentSupportsStudentResubmission(assignment) &&
+    Boolean(dueDate && isAfter(dueDate, new TZDate(new Date(), safeTimeZone)));
   const isDroppedStudent = useIsDroppedStudent(submission.profile_id);
   useEffect(() => {
     if (isGraderOrInstructor) {
@@ -2493,7 +2522,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             </HStack>
             <SubmissionNoticeChips notices={headerNotices.filter((notice) => !notice.prominent)} />
             <HStack gap={2} fontSize="sm" color="fg.muted" flexWrap="wrap">
-              {submission.sha && submission.repository && (
+              {submission.sha && submission.repository && submissionHasGitCommit(submission, assignment) && (
                 <HStack gap={1}>
                   <Link href={repoWebUrl(repoHost, submission.repository, `/commit/${submission.sha}`)} target="_blank">
                     {isGraderOrInstructor ? submission.sha.substring(0, 7) : `Commit ${submission.sha.substring(0, 7)}`}
@@ -2619,15 +2648,17 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             full screen (see #944). */}
           {!isNoSubmissionAssignment && (
             <>
-              <Button asChild variant={activeSubPage === "results" ? "solid" : "ghost"}>
-                <NextLink
-                  href={linkToSubPage(pathname, "results", searchParams)}
-                  aria-current={activeSubPage === "results" ? "page" : undefined}
-                >
-                  <Icon as={FaRobot} />
-                  Autograder Detail
-                </NextLink>
-              </Button>
+              {!submissionHidesAutograderChrome(assignment, hasGraderOutput) && (
+                <Button asChild variant={activeSubPage === "results" ? "solid" : "ghost"}>
+                  <NextLink
+                    href={linkToSubPage(pathname, "results", searchParams)}
+                    aria-current={activeSubPage === "results" ? "page" : undefined}
+                  >
+                    <Icon as={FaRobot} />
+                    Autograder Detail
+                  </NextLink>
+                </Button>
+              )}
               <Button asChild variant={activeSubPage === "files" ? "solid" : "ghost"}>
                 <NextLink
                   href={linkToSubPage(pathname, "files", searchParams)}

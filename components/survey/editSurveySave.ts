@@ -47,6 +47,33 @@ export type SaveEditedSurveyParams = {
   executeUpdate: SurveyUpdateExecutor;
 };
 
+/**
+ * Due dates on surveys are soft deadlines (students may still submit late). Only a draft
+ * being published for the first time is rejected for a past due date; editing an already-
+ * published (or closed) survey past its due date must be allowed without advising the
+ * instructor to unpublish it as a draft.
+ */
+export function shouldRejectPastDueDateOnEdit({
+  currentStatus,
+  requestedStatus,
+  dueDateISO,
+  now = new Date()
+}: {
+  currentStatus: SurveyStatus | undefined;
+  requestedStatus: "draft" | "published";
+  dueDateISO: string | null;
+  now?: Date;
+}): boolean {
+  if (currentStatus === "published") {
+    return false;
+  }
+  if (requestedStatus !== "published" || !dueDateISO) {
+    return false;
+  }
+  const dueDate = new Date(dueDateISO);
+  return !Number.isNaN(dueDate.getTime()) && dueDate < now;
+}
+
 export type SaveEditedSurveyOutcome =
   | { kind: "updated"; data: SurveyUpdateResultRow; savedAsDraftDueToValidation: boolean }
   | { kind: "saved_as_draft_fallback"; data: SurveyUpdateResultRow }

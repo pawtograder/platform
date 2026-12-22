@@ -25,22 +25,20 @@ import type { Json } from "@/utils/supabase/SupabaseTypes";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 // Dynamic import of mathjs to reduce build memory usage
 // Types are imported statically for type checking, but actual library is loaded dynamically
-import type { ConstantNode, FunctionNode, MathNode, Matrix } from "mathjs";
-import { minimatch } from "minimatch";
+import type { Matrix } from "mathjs";
+import { extractAndValidateExpressionDependencies } from "@/lib/gradebookExpressionDependencies";
 import {
-  collectGradingPolicyPatterns,
   compileGradingPolicy,
-  expandSlugPatterns,
   parseGradingPolicy,
   policyNumericRankToGrade,
   type GradebookGradingPolicyV1
 } from "@/lib/gradebookGradingPolicy";
-import { VALID_GRADING_POLICY_MODES } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
 import {
   filterGradebookColumnsForStudentView,
   filterGradebookEntriesForCaller,
   pickGradebookEntryForCaller
 } from "@/lib/viewAsStudentDataMask";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useClassProfiles } from "./useClassProfiles";
 
 // Lazy-loaded MathJS instance cache
@@ -1753,9 +1751,9 @@ export class GradebookController {
     for (const col of policyExprCols) {
       let extracted: Record<string, number[]> | null;
       try {
-        extracted = this.extractAndValidateDependencies(col.score_expression!, col.id, nextPolicy);
+        extracted = this.extractAndValidateDependencies(col.score_expression!, col.id, undefined, nextPolicy);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = getUserFacingErrorMessage(err);
         throw new Error(`Grading policy conflicts with column "${col.slug}": ${msg}`);
       }
       const nextDeps = (extracted ?? {}) as Json;
@@ -2022,120 +2020,20 @@ export class GradebookController {
   public extractAndValidateDependencies(
     expr: string,
     column_id: number,
+    expressionPrefix?: string,
     policyOverride?: GradebookGradingPolicyV1 | null
   ) {
     const math = this._getSharedMath();
-    const exprNode = math.parse(expr);
-    const dependencies: Record<string, Set<number>> = {};
-    const errors: string[] = [];
-    const availableDependencies = {
+    return extractAndValidateExpressionDependencies({
+      parse: (source) => math.parse(source),
+      expr,
+      columnId: column_id,
+      columns: this.gradebook_columns.rows,
       assignments: this._assignments || [],
-      gradebook_columns: this.gradebook_columns.rows
-    };
-    exprNode.traverse((node: MathNode) => {
-      if (node.type === "FunctionNode") {
-        const fnNode = node as FunctionNode;
-        const functionName = fnNode.fn.name;
-        if (functionName === "grading_policy") {
-          if (fnNode.args.length > 1) {
-            errors.push("grading_policy() accepts at most one optional mode argument");
-            return;
-          }
-          if (fnNode.args.length === 1) {
-            const arg0 = fnNode.args[0];
-            const modeVal = arg0?.type === "ConstantNode" ? (arg0 as ConstantNode).value : undefined;
-            if (typeof modeVal !== "string" || !(VALID_GRADING_POLICY_MODES as readonly string[]).includes(modeVal)) {
-              errors.push(`grading_policy() mode must be one of: ${VALID_GRADING_POLICY_MODES.join(", ")}`);
-              return;
-            }
-          }
-          const policy = policyOverride !== undefined ? policyOverride : this.gradingPolicy;
-          if (!policy) {
-            errors.push("grading_policy() requires a grading policy to be configured on this gradebook");
-            return;
-          }
-          const allCols = this.gradebook_columns.rows;
-          const patterns = collectGradingPolicyPatterns(policy);
-          const matchedSlugs = new Set(
-            expandSlugPatterns(
-              patterns,
-              allCols.map((c) => c.slug)
-            ).slugs
-          );
-          for (const topic of this.gradebook_topics.rows) {
-            if (topic.standing_column_id != null) {
-              const standing = allCols.find((c) => c.id === topic.standing_column_id);
-              if (standing && matchedSlugs.has(standing.slug)) {
-                for (const col of allCols) {
-                  if (col.topic_id === topic.id) matchedSlugs.add(col.slug);
-                }
-              }
-            }
-          }
-          if (!("gradebook_columns" in dependencies)) {
-            dependencies["gradebook_columns"] = new Set();
-          }
-          for (const col of allCols) {
-            if (matchedSlugs.has(col.slug)) dependencies["gradebook_columns"].add(col.id);
-          }
-          return;
-        }
-        if (functionName in availableDependencies) {
-          const args = (node as FunctionNode).args;
-          const argType = args[0].type;
-          if (argType === "ConstantNode") {
-            const argName = (args[0] as ConstantNode).value;
-            if (typeof argName === "string") {
-              const matching = availableDependencies[functionName as keyof typeof availableDependencies].filter((d) =>
-                minimatch(d.slug!, argName)
-              );
-              if (matching.length > 0) {
-                if (!(functionName in dependencies)) {
-                  dependencies[functionName] = new Set();
-                }
-                matching.forEach((d) => dependencies[functionName].add(d.id));
-              } else {
-                errors.push(`Invalid dependency: ${argName} for function ${functionName}`);
-              }
-            }
-          }
-        }
-      }
+      expressionPrefix: expressionPrefix ?? this._expression_prefix,
+      policy: policyOverride !== undefined ? policyOverride : this.gradingPolicy,
+      topics: this.gradebook_topics.rows
     });
-    //Flatten the dependencies
-    const flattenedDependencies: Record<string, number[]> = {};
-    for (const [functionName, ids] of Object.entries(dependencies)) {
-      flattenedDependencies[functionName] = Array.from(ids);
-    }
-    if (flattenedDependencies.gradebook_columns) {
-      //Check for cycles between the columns
-      const checkForCycles = (visited_column_id: number) => {
-        if (errors.length > 0) return;
-        if (column_id === visited_column_id) {
-          errors.push(`Cycle detected in score expression`);
-          return;
-        }
-        const column = this.getGradebookColumn(visited_column_id);
-        if (column) {
-          const deps = column.dependencies as { gradebook_columns?: number[] };
-          if (deps && deps.gradebook_columns) {
-            for (const dependency of deps.gradebook_columns) {
-              checkForCycles(dependency);
-            }
-          }
-        }
-      };
-      for (const dependentColumn of flattenedDependencies.gradebook_columns) {
-        checkForCycles(dependentColumn);
-      }
-    }
-    if (errors.length > 0) {
-      throw new Error(errors.join("\n"));
-    }
-    if (Object.keys(flattenedDependencies).length === 0) {
-      return null;
-    }
-    return flattenedDependencies;
   }
 
   createRendererForColumn(column: GradebookColumn): (cell: RendererParams) => React.ReactNode {

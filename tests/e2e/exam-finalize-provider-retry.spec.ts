@@ -32,6 +32,12 @@ async function runExamWorker(): Promise<void> {
 /** A finalizing batch with two confirmed one-page exams; only the faulty one's page carries the marker. */
 async function arrange() {
   const course = await createClass({ name: "Exam finalize provider retry E2E" });
+  const { error: flagErr } = await supabase.rpc("merge_class_feature_as_service_role", {
+    p_class_id: course.id,
+    p_name: "exams",
+    p_enabled: true
+  });
+  expect(flagErr).toBeNull();
   const assignment = await insertAssignment({
     class_id: course.id,
     name: "Numeric Exam",

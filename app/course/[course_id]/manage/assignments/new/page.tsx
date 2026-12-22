@@ -1,11 +1,17 @@
 "use client";
 import { toaster } from "@/components/ui/toaster";
 import { useCourse } from "@/hooks/useCourseController";
-import { assignmentCreateHandoutRepo, assignmentCreateSolutionRepo } from "@/lib/edgeFunctions";
+import { assignmentCreateHandoutRepo } from "@/lib/edgeFunctions";
+import {
+  buildAssignmentCreatePayload,
+  getCreateAssignmentIntroCopy,
+  resolveAssignmentFormCapabilities
+} from "@/lib/assignmentFormMatrix";
 import { cloudWorkspacesEnabled, defaultGitProviderForCourse } from "@/lib/gitProviderOptions";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
+import type { Database } from "@/utils/supabase/SupabaseTypes";
 import { useCreate } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
 import { useParams } from "next/navigation";
@@ -26,6 +32,7 @@ export default function NewAssignmentPage() {
   const form = useForm<Assignment>({
     refineCoreProps: { resource: "assignments", action: "create" },
     defaultValues: {
+      assignment_type: "code",
       allow_not_graded_submissions: true,
       permit_empty_submissions: false,
       require_tokens_before_due_date: true,
@@ -55,24 +62,16 @@ export default function NewAssignmentPage() {
   const onSubmit = useCallback(
     async (values: FieldValues) => {
       async function create() {
-        // 'code' = the GitHub/autograder flow. quiz/exam/survey have no git repository at
-        // all, so they are pinned to repo_mode 'none' rather than left at the form's
-        // default: the AFTER INSERT trigger on `assignments` enqueues student repo
-        // creation straight from repo_mode, so a quiz saved as 'template_only_staff'
-        // would get repos from the database no matter what this handler skips.
-        const assignmentType = ((getValues("assignment_type") as string) || "code") as
-          | "code"
-          | "quiz"
-          | "exam"
-          | "survey";
-        const isCode = assignmentType === "code";
-        const repoMode = isCode ? getValues("repo_mode") || "template_only_staff" : "none";
-        const isNoRepo = repoMode === "none" || repoMode === "no_submission";
-        const isPr = isCode && getValues("submission_mode") === "pr";
-        // The Repository host picker only sets this in a course with Cloud workspaces on. Without
-        // it the insert leaves git_provider to its database default, as before #1091.
-        const isForgejo = isCode && cloudWorkspacesOn && getValues("git_provider") === "forgejo";
-        const willCreateRepos = !isNoRepo;
+        const classId = Number.parseInt(course_id as string);
+        const formValues = getValues() as unknown as Record<string, unknown>;
+        const { capabilities, selfReviewPayload, assignmentPayload, willCreateRepos, isForgejo } =
+          buildAssignmentCreatePayload({
+            values: values as Record<string, unknown>,
+            formValues,
+            classId,
+            cloudWorkspacesOn
+          });
+        const { assignmentType, isCode, effectiveRepoMode: repoMode, isNoRepo, isPrMode: isPr } = capabilities;
         const createsGraderRepo = !isForgejo || !!course?.github_org;
 
         // Validate the fork/source autograder agreement BEFORE inserting anything.
@@ -102,7 +101,7 @@ export default function NewAssignmentPage() {
               });
               return;
             }
-            const wantsAutograder = !isNoRepo && !isPr && getValues("has_autograder") !== false;
+            const wantsAutograder = capabilities.effectiveHasAutograder;
             if ((source.has_autograder !== false) !== wantsAutograder) {
               // Say WHY when the mode, not the checkbox, forces the mismatch. PR mode and
               // the no-repo modes pin wantsAutograder to false, so against an autograded
@@ -133,13 +132,10 @@ export default function NewAssignmentPage() {
         // Show loading toast before starting the process
         const loadingToast = toaster.create({
           title: "Creating Assignment",
-          description: willCreateRepos
-            ? isForgejo
-              ? createsGraderRepo
-                ? "Creating the handout repository on Forgejo and the grader repository on GitHub... This may take a few moments."
-                : "Creating the handout repository on Forgejo... This may take a few moments."
-              : "Creating GitHub repositories for handout and grader... This may take a few moments."
-            : "Setting up assignment...",
+          description:
+            willCreateRepos && isForgejo
+              ? "Creating the handout repository on Forgejo... This may take a few moments."
+              : "Setting up assignment...",
           type: "loading"
         });
 
@@ -157,17 +153,10 @@ export default function NewAssignmentPage() {
         try {
           const supabase = createClient();
           // create the self eval configuration first
-          const isEnabled = getValues("eval_config") === "use_eval";
           const settings = await mutateAsync(
             {
               resource: "assignment_self_review_settings",
-              values: {
-                enabled: isEnabled,
-                deadline_offset: isEnabled ? getValues("deadline_offset") : null,
-                allow_early: isEnabled ? getValues("allow_early") : null,
-                release_at: isEnabled && values.self_review_release_at ? values.self_review_release_at : null,
-                class_id: course_id
-              }
+              values: selfReviewPayload
             },
             {
               onError: (error) => {
@@ -193,101 +182,11 @@ export default function NewAssignmentPage() {
             return;
           }
 
-          const isFork = repoMode === "fork_from_prior_assignment";
-          // PR-mode identification: "branch_convention" is only meaningful with a non-empty
-          // regex. If the convention is blank, fall back to "base_branch" so we never persist an
-          // internally inconsistent config (branch_convention with no rule to match the PR).
-          const prBranchConvention = isPr ? (getValues("pr_branch_convention") || "").trim() || null : null;
-          const prIdentification = isPr
-            ? getValues("pr_identification") === "branch_convention" && !prBranchConvention
-              ? "base_branch"
-              : getValues("pr_identification") || "base_branch"
-            : "base_branch";
-          const { data, error } = await supabase
-            .from("assignments")
-            .insert({
-              title: getValues("title"),
-              slug: getValues("slug"),
-              // `|| null`, not `?? null`: a cleared `datetime-local` reports "", which
-              // `appendTimezoneOffset` passes straight through, and "" is not nullish — so `??`
-              // would send an empty string to a timestamptz column and Postgres would reject the
-              // whole insert with "invalid input syntax for type timestamp with time zone".
-              release_date: values.release_date || "",
-              due_date: values.due_date || "",
-              suggested_due_date: values.suggested_due_date || null,
-              allow_late: getValues("allow_late"),
-              description: getValues("description"),
-              max_late_tokens: getValues("max_late_tokens") || null,
-              require_tokens_before_due_date: getValues("require_tokens_before_due_date") !== false,
-              allow_not_graded_submissions: getValues("allow_not_graded_submissions"),
-              permit_empty_submissions: false,
-              total_points: getValues("total_points"),
-              template_repo: isNoRepo ? null : getValues("template_repo"),
-              submission_files: getValues("submission_files"),
-              assignment_type: assignmentType,
-              // has_autograder must reflect reality (it gates the webhook's autograder run and the
-              // results-page empty state). No-repo modes ('none'/'no_submission') can never have one
-              // — the autograder runs as a GitHub Actions workflow inside the student repo. PR mode
-              // cannot either: those submissions are ingested by the PR webhook and never produce
-              // grader_results, which is why the backfill migration excludes them too. Otherwise
-              // it's the instructor's choice: unchecking it gives a "repo only" assignment (#895),
-              // where the handout is created without grade.yml so no Actions ever run. Instructors
-              // can still toggle this later on the autograder config page.
-              has_autograder: !isNoRepo && !isPr && getValues("has_autograder") !== false,
-              has_handgrader: true,
-              class_id: Number.parseInt(course_id as string),
-              // Pinned to individual for quiz/exam/survey, for the same reason repo_mode is
-              // pinned to 'none' above: every submission path for these types inserts an
-              // individual row with assignment_group_id NULL (quiz_submit,
-              // exam_create_submission, the survey completion trigger), and
-              // submissions_insert_hook_optimized REJECTS that insert for a student who belongs
-              // to an assignment group. Persisting a group config would therefore break quiz
-              // submission, scanned-exam finalization and survey credit for exactly the
-              // students in groups, with no group-aware path to fall back on.
-              group_config: isCode ? getValues("group_config") : "individual",
-              min_group_size: isCode ? getValues("min_group_size") || null : null,
-              max_group_size: isCode ? getValues("max_group_size") || null : null,
-              allow_student_formed_groups: isCode ? getValues("allow_student_formed_groups") : false,
-              enable_repo_analytics: !isForgejo && (getValues("enable_repo_analytics") || false),
-              grader_pseudonymous_mode: getValues("grader_pseudonymous_mode") || false,
-              show_leaderboard: getValues("show_leaderboard") || false,
-              minutes_due_after_lab:
-                getValues("minutes_due_after_lab") === null ||
-                getValues("minutes_due_after_lab") === undefined ||
-                (getValues("minutes_due_after_lab") as unknown as string) === ""
-                  ? null
-                  : getValues("minutes_due_after_lab"),
-              regrade_deadline: values.regrade_deadline || null,
-              self_review_setting_id: selfReviewSettingId as number,
-              group_formation_deadline: isCode ? values.group_formation_deadline || null : null,
-              repo_mode: repoMode,
-              source_assignment_id: isFork ? getValues("source_assignment_id") || null : null,
-              // DB constraint `assignments_no_protection_when_no_repo` rejects non-default
-              // protect_* when repo_mode is none/no_submission, so coerce here rather than
-              // surfacing a constraint error from the disabled-but-still-set checkboxes.
-              // Forgejo shows these off and disabled, so write what it shows.
-              protect_block_force_push: isNoRepo || isForgejo ? false : getValues("protect_block_force_push") !== false,
-              protect_require_pull_request:
-                isNoRepo || isForgejo ? false : getValues("protect_require_pull_request") === true,
-              protect_required_reviewers:
-                isNoRepo || isForgejo ? 0 : Number(getValues("protect_required_reviewers") || 0),
-              // Submission-mode axis. Only persist the upstream/PR config when the
-              // instructor actually selected PR mode; otherwise leave the columns at
-              // their push-mode defaults.
-              submission_mode: isPr ? "pr" : "push",
-              // Option A: the upstream repo IS the handout (template_repo). At
-              // create time template_repo is usually null (the handout is created
-              // afterwards, where the edge function points upstream_repo at it);
-              // for inherited/fork modes it may already be set, so carry it here.
-              upstream_repo: isPr ? getValues("template_repo") || null : null,
-              upstream_base_branch: isPr ? getValues("upstream_base_branch") || "main" : "main",
-              pr_identification: prIdentification,
-              pr_branch_convention: prBranchConvention,
-              require_pr_open: isPr ? getValues("require_pr_open") === true : false,
-              ...(isForgejo ? { git_provider: "forgejo" } : {})
-            })
-            .select("id")
-            .single();
+          const insertPayload = {
+            ...assignmentPayload,
+            self_review_setting_id: selfReviewSettingId as number
+          } as Database["public"]["Tables"]["assignments"]["Insert"];
+          const { data, error } = await supabase.from("assignments").insert(insertPayload).select("id").single();
           if (error || !data) {
             // Same cleanup as the success and catch paths: without it the loading toast never goes
             // away and the 5-second timer still rewrites it to "Finishing up..." for an insert that
@@ -300,19 +199,16 @@ export default function NewAssignmentPage() {
               description: error?.message ?? "The assignment was not created. Please try again."
             });
           } else {
-            if (willCreateRepos) {
+            // GitHub handout and solution repositories (and a Forgejo assignment's GitHub grader
+            // repo when the course has a GitHub org) are NOT created here. The insert above queued
+            // them as server-side jobs (public.enqueue_assignment_repo_setup, run by
+            // github-async-worker), which retry on failure and report to public.assignment_repo_setup.
+            // Forgejo handouts live on Forgejo and are still created directly here.
+            if (willCreateRepos && isForgejo) {
               await assignmentCreateHandoutRepo(
                 { assignment_id: data.id, class_id: Number.parseInt(course_id as string) },
                 supabase
               );
-              // A Forgejo assignment's grader repo is on GitHub (D6), in the course's GitHub org. A course with no
-              // GitHub org has nowhere to create it, so the instructor picks one on the Autograder page instead.
-              if (createsGraderRepo) {
-                await assignmentCreateSolutionRepo(
-                  { assignment_id: data.id, class_id: Number.parseInt(course_id as string) },
-                  supabase
-                );
-              }
             }
 
             // Clear the timer and dismiss the loading toast
@@ -323,9 +219,9 @@ export default function NewAssignmentPage() {
               description: willCreateRepos
                 ? isForgejo
                   ? createsGraderRepo
-                    ? "The handout repository has been created on Forgejo and the grader repository on GitHub. Student repositories are created on release."
+                    ? "The handout repository has been created on Forgejo. The grader repository is being created on GitHub in the background; the assignment page shows its progress."
                     : "The handout repository has been created on Forgejo. Student repositories are created on release."
-                  : "GitHub repositories have been created and the assignment is ready."
+                  : "The handout and solution repositories are being created on GitHub. The assignment page shows their progress."
                 : isCode
                   ? "The assignment is ready."
                   : "The assignment is ready to configure.",
@@ -365,19 +261,22 @@ export default function NewAssignmentPage() {
     [cloudWorkspacesOn, course?.github_org, errorRole, course_id, getValues, mutateAsync, revalidateServerCaches]
   );
   const selectedGitProvider = useSelectedGitProvider(form);
-  const isForgejoSelected = cloudWorkspacesOn && selectedGitProvider === "forgejo";
+  const introCapabilities = resolveAssignmentFormCapabilities({
+    mode: "create",
+    assignmentType: form.watch("assignment_type") as string | undefined,
+    repoMode: form.watch("repo_mode") as string | undefined,
+    gitProvider: selectedGitProvider
+  });
+  const introCopy = getCreateAssignmentIntroCopy({
+    capabilities: introCapabilities,
+    cloudWorkspacesOn,
+    courseGitHubOrg: course?.github_org
+  });
   return (
     <Box p={4}>
       <Heading size="lg">Create New Assignment</Heading>
       <Text fontSize="sm" color="fg.muted" maxW="4xl">
-        Create a new programming assignment for your course. Each student will automatically have a{" "}
-        {isForgejoSelected ? "Forgejo" : "GitHub"} repository created for them to submit their work, and a new gradebook
-        column will be created to track grades. After creating the assignment, you will be able to customize the grading
-        configuration further and edit the handout and grader repositories.
-        {isForgejoSelected &&
-          (course?.github_org
-            ? ` The grader repository stays on GitHub and is created in ${course.github_org}.`
-            : " The grader repository stays on GitHub, and you choose it on the Autograder page.")}
+        {introCopy}
       </Text>
       <CreateAssignment form={form} onSubmit={onSubmit} />
     </Box>
