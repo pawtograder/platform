@@ -153,7 +153,13 @@ begin
     v_repo_id_text := p_message->'args'->>'repository_id';
     v_to_sha := p_message->'args'->>'to_sha';
     if v_repo_id_text ~ '^[0-9]+$' and v_to_sha is not null then
-      v_repo_id := v_repo_id_text::bigint;
+      begin
+        v_repo_id := v_repo_id_text::bigint;
+      exception when numeric_value_out_of_range or invalid_text_representation then
+        v_repo_id := null;
+      end;
+    end if;
+    if v_repo_id is not null then
       v_now := now();
       v_reason := format(
         'Handout sync message %s moved to handout_sync_dlq after %s read(s)',

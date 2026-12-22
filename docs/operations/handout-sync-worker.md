@@ -101,21 +101,32 @@ Planned rollback keeps the same strict engine separation so REST and git never e
 
 For an emergency rollback when the worker is broken:
 
-1. Switch `engine` to `"rest"` immediately and scale `handout-sync-worker` to `0` so no git jobs can run.
-2. Before clearing any unprocessed non-shadow messages in `pgmq.q_handout_sync`, mark their repositories retryable (clearing the queue alone leaves `desired_handout_sha = latest_template_sha` with `sync_blocked_at IS NULL`, which causes non-forced syncs to skip them):
+1. Scale `handout-sync-worker` to `0` (`kubectl scale deploy/pawtograder-handout-sync-worker --replicas=0`) and wait until every worker pod has terminated (shutdown drain can take up to 240s, so confirm `kubectl get pods -l app.kubernetes.io/component=handout-sync-worker` shows zero pods before allowing REST retries to run concurrently with an exiting git job).
+2. Switch `engine` to `"rest"` (`{"engine": "rest", "shadow": false}`).
+3. Before clearing any unprocessed non-shadow messages in `pgmq.q_handout_sync`, mark only non-superseded, unsynced repositories retryable while preserving any existing terminal block reason (clearing the queue alone leaves `desired_handout_sha = latest_template_sha` with `sync_blocked_at IS NULL`, which causes non-forced syncs to skip them):
    ```sql
-   UPDATE public.repositories
-   SET sync_blocked_at = now(),
-       sync_block_reason = 'Emergency rollback from git handout-sync worker; retry via REST'
-   WHERE id IN (
-     SELECT (message->'args'->>'repository_id')::bigint
+   WITH queued AS (
+     SELECT DISTINCT
+       (message->'args'->>'repository_id')::bigint AS repo_id,
+       message->'args'->>'to_sha' AS to_sha
      FROM pgmq.q_handout_sync
      WHERE message->>'method' = 'sync_repo_to_handout'
        AND message->'shadow' IS DISTINCT FROM 'true'::jsonb
-       AND (message->'args'->>'repository_id') ~ '^[0-9]+$'
-   );
+       AND (message->'args'->>'repository_id') ~ '^[0-9]{1,18}$'
+       AND message->'args'->>'to_sha' IS NOT NULL
+   )
+   UPDATE public.repositories r
+   SET sync_blocked_at = coalesce(r.sync_blocked_at, now()),
+       sync_block_reason = coalesce(
+         r.sync_block_reason,
+         'Emergency rollback from git handout-sync worker; retry via REST'
+       )
+   FROM queued q
+   WHERE r.id = q.repo_id
+     AND r.desired_handout_sha = q.to_sha
+     AND r.synced_handout_sha IS DISTINCT FROM q.to_sha;
    ```
-3. Purge or archive the remaining `pgmq.q_handout_sync` messages, then trigger a handout sync (or call `queue_repository_syncs` with `p_force => true`) so REST picks up every affected repository.
+4. Purge or archive the remaining `pgmq.q_handout_sync` messages, then trigger a handout sync (or call `queue_repository_syncs` with `p_force => true`) so REST picks up every affected repository.
 
 ## Monitoring, Alerts & Triage
 
