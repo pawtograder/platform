@@ -73,8 +73,9 @@ export default function FlashcardDeckCard({ deck, courseId }: FlashcardDeckCardP
         role="group"
       >
         <Card.Header>
-          <Card.Title fontWeight="semibold" fontSize="lg" textAlign="center" lineHeight="1.4">
-            {deck.name}
+          {/* Card.Title defaults to h3, which skips a level under the page's h1. */}
+          <Card.Title asChild fontWeight="semibold" fontSize="lg" textAlign="center" lineHeight="1.4">
+            <h2>{deck.name}</h2>
           </Card.Title>
           <Card.Description fontSize="sm" textAlign="center">
             {deck.description}
