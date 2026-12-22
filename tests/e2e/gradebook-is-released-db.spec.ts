@@ -138,6 +138,17 @@ test.describe("is_released on staff-only calculated columns", () => {
     };
   }
 
+  async function rowsIdle() {
+    const { data, error } = await supabase
+      .from("gradebook_row_recalc_state")
+      .select("is_private, dirty, is_recalculating")
+      .eq("class_id", classId)
+      .eq("gradebook_id", gradebookId)
+      .eq("student_id", student.private_profile_id);
+    if (error) throw new Error(`Failed to load recalculation state: ${error.message}`);
+    return (data ?? []).every((r) => !r.dirty && !r.is_recalculating);
+  }
+
   test("an unreleased staff-only calculated column takes the fallback branch for staff and student", async () => {
     // Precondition: hidden's private cell holds the unreleased score with released=true. This is
     // the state the old is_released read as "released".
@@ -149,13 +160,25 @@ test.describe("is_released on staff-only calculated columns", () => {
       expect(priv?.released).toBe(true);
     }).toPass({ timeout: 90_000 });
 
+    // Wait until both chain cells are calculated, then check each one by name, so a failure says
+    // whether the student (public) or the staff (private) cell took the hidden branch.
+    let chain: Awaited<ReturnType<typeof cells>> = { priv: undefined, pub: undefined };
     await expect(async () => {
       await kickGradebookWorker();
-      const { priv, pub } = await cells(chainColumnId);
-      expect(priv?.is_recalculating).toBe(false);
-      expect(pub?.is_recalculating).toBe(false);
-      expect(pub?.score_override ?? pub?.score).toBe(100);
-      expect(priv?.score_override ?? priv?.score).toBe(100);
+      chain = await cells(chainColumnId);
+      expect(chain.priv?.is_recalculating, "staff (private) chain cell is calculated").toBe(false);
+      expect(chain.pub?.is_recalculating, "student (public) chain cell is calculated").toBe(false);
+      expect(chain.priv?.score_override ?? chain.priv?.score, "staff (private) chain cell has a score").not.toBeNull();
+      expect(chain.pub?.score_override ?? chain.pub?.score, "student (public) chain cell has a score").not.toBeNull();
+      // Both rows idle, so neither cell is a value from before hidden's score landed.
+      expect(await rowsIdle(), "the student's private and public rows are not queued").toBe(true);
     }).toPass({ timeout: 90_000 });
+    expect(
+      chain.pub?.score_override ?? chain.pub?.score,
+      `student (public) chain cell must not show the hidden score ${HIDDEN_SCORE}`
+    ).toBe(100);
+    expect(chain.priv?.score_override ?? chain.priv?.score, "staff (private) chain cell takes the same branch").toBe(
+      100
+    );
   });
 });
