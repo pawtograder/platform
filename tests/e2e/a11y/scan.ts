@@ -249,12 +249,16 @@ async function decideUndecidedPopupControls(page: Page, results: AxeResults): Pr
  * gives up on also depends on scroll position, so ledger counts would drift.
  *
  * Decide those nodes by compositing what is actually painted behind the text.
- * Only the overlap reasons are handled, and a node is dropped only when the
+ * For one-character text, such as a single-digit score, it reports the same
+ * situation as `shortTextContent`. That reason also covers text it measured and
+ * found too faint, so it is decided only when axe found no background color.
+ *
+ * Only those reasons are handled, and a node is dropped only when the
  * answer is certain: it must reach 4.5:1 at every sample point, with no image,
  * filter, blend mode, text shadow or visible overlay involved. Anything else
  * stays a finding.
  */
-const DECIDABLE_OVERLAPS = new Set(["bgOverlap", "elmPartiallyObscured", "elmPartiallyObscuring"]);
+const DECIDABLE_REASONS = new Set(["bgOverlap", "elmPartiallyObscured", "elmPartiallyObscuring", "shortTextContent"]);
 const MIN_CONTRAST = 4.5;
 
 /** In-page: lowest contrast across sample points, or null when it cannot be known. */
@@ -344,11 +348,13 @@ export async function decideUndecidedContrast(page: Page, results: AxeResults): 
   const kept: AxeNode[] = [];
   for (const node of target.nodes) {
     const check = (node.any ?? []).find((c) => c.id === "color-contrast");
-    const reason = (check?.data as { messageKey?: string } | undefined)?.messageKey ?? "";
+    const data = check?.data as { messageKey?: string; bgColor?: string } | undefined;
+    const reason = data?.messageKey ?? "";
+    const axeMeasuredFailure = reason === "shortTextContent" && data?.bgColor !== undefined;
     const selector = node.target?.[0];
     const single = node.target?.length === 1 && typeof selector === "string";
     const ratio =
-      single && DECIDABLE_OVERLAPS.has(reason)
+      single && !axeMeasuredFailure && DECIDABLE_REASONS.has(reason)
         ? await page.evaluate(measurePaintedContrast, selector as string).catch(() => null)
         : null;
     if (ratio === null || ratio < MIN_CONTRAST) kept.push(node);

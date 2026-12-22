@@ -9,7 +9,7 @@ import type { Page as PlaywrightCorePage } from "playwright-core";
 import { decideUndecidedContrast } from "./a11y/scan";
 
 const OVERLAY = "position:absolute;inset:0;";
-const CASES: { name: string; text: string; overlay: string; wrap?: string; kept: boolean }[] = [
+const CASES: { name: string; text: string; overlay: string; wrap?: string; content?: string; kept: boolean }[] = [
   { name: "dark text under a transparent overlay is dropped", text: "color:#111", overlay: OVERLAY, kept: false },
   { name: "faint text under a transparent overlay is kept", text: "color:#999", overlay: OVERLAY, kept: true },
   { name: "text faded by a parent is kept", text: "color:#111", overlay: OVERLAY, wrap: "opacity:0.4", kept: true },
@@ -31,14 +31,24 @@ const CASES: { name: string; text: string; overlay: string; wrap?: string; kept:
     overlay: OVERLAY,
     wrap: "background-image:linear-gradient(#fff,#000)",
     kept: true
-  }
+  },
+  // axe labels these "too short to judge", which hides the overlap underneath.
+  {
+    name: "a covered dark single character is dropped",
+    text: "color:#111",
+    overlay: OVERLAY,
+    content: "9",
+    kept: false
+  },
+  { name: "a covered faint single character is kept", text: "color:#999", overlay: OVERLAY, content: "9", kept: true },
+  { name: "an uncovered faint single character is kept", text: "color:#999", overlay: "", content: "9", kept: true }
 ];
 
 for (const c of CASES) {
   test(`undecided contrast: ${c.name}`, async ({ page }) => {
     await page.setContent(
       `<!doctype html><html lang="en"><title>t</title><body style="background:#fff"><main>
-        <div style="position:relative;width:300px;${c.wrap ?? ""}"><p id="t" style="margin:0;${c.text}">Sample text</p>
+        <div style="position:relative;width:300px;${c.wrap ?? ""}"><p id="t" style="margin:0;${c.text}">${c.content ?? "Sample text"}</p>
         <div style="${c.overlay}"></div></div></main></body></html>`
     );
     const raw = await new AxeBuilder({ page: page as unknown as PlaywrightCorePage })
