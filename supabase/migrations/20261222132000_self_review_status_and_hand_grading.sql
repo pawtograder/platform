@@ -147,16 +147,40 @@ revoke all on function public.get_assignment_ids_with_hand_grading(bigint) from 
 grant execute on function public.get_assignment_ids_with_hand_grading(bigint) to authenticated, service_role;
 
 -- ---------------------------------------------------------------------------------------------
--- 3. get_assignments_for_student_dashboard (#1201): also return grader_results.errors.
+-- 3. get_assignments_for_student_dashboard (#1201): also return grader_run_failed.
 -- ---------------------------------------------------------------------------------------------
 -- The student Assignments tab labels the latest submission with its autograder score until the
 -- grade is released. A workflow that ends without a grader run gets a placeholder row with score
 -- 0, the default max_score of 100 and a failure in `errors` (missingGraderResult.ts), and the tab
--- showed it as a real 0/100 because the RPC returned no errors. With `grader_result_errors` the
--- tab applies the same rule as the Grade tab (hasRecordedAutograderScore, which reads errors
--- through graderResultIndicatesFailure: a failure hides the score, the `is_warning: true` marker
--- on a preserved result does not). Students can already read their own grader_results.errors.
+-- showed it as a real 0/100 because the RPC said nothing about errors.
 --
+-- grader_run_failed is _grader_result_errors_indicate_failure(errors): the Grade tab's rule,
+-- graderResultIndicatesFailure in lib/graderResultStatus.ts, in SQL. Any non-null payload is a
+-- failure except an object whose is_warning is exactly true (the preserved-result warning).
+-- The RPC returns only this boolean, never the errors payload: it is SECURITY DEFINER and joins
+-- grader_results by the submission, while grader_results' own SELECT policy checks the row's
+-- ownership fields, so for an inconsistent legacy row the two can disagree.
+-- tests/sql/self-review-status-and-hand-grading.sql and tests/unit/graderRunFailedRule.test.ts
+-- check the SQL and TypeScript rules against one shared list of cases.
+
+create function public._grader_result_errors_indicate_failure(p_errors json)
+returns boolean
+language sql
+immutable
+set search_path = ''
+as $$
+  select case
+    when p_errors is null or json_typeof(p_errors) = 'null' then false
+    when json_typeof(p_errors) = 'object'
+         and json_typeof(p_errors -> 'is_warning') = 'boolean'
+         and (p_errors ->> 'is_warning') = 'true' then false
+    else true
+  end
+$$;
+
+revoke all on function public._grader_result_errors_indicate_failure(json) from public, anon, authenticated;
+grant execute on function public._grader_result_errors_indicate_failure(json) to service_role;
+
 -- Return type changes, so the function is dropped and recreated. Everything else is copied
 -- verbatim from its latest definition, 20261220031500_dashboard_self_review_due_date_and_status.sql,
 -- including the authorization gate, the `sr.released = true` release gate, the active-submission
@@ -228,7 +252,7 @@ CREATE FUNCTION public.get_assignments_for_student_dashboard(
   grading_total_score numeric,
   review_assignment_due_date timestamptz,
   review_assignment_completed_at timestamptz,
-  grader_result_errors jsonb
+  grader_run_failed boolean
 )
 LANGUAGE plpgsql
 STABLE
@@ -340,8 +364,10 @@ BEGIN
            gr.id AS grader_result_id,
            gr.score AS grader_result_score,
            gr.max_score AS grader_result_max_score,
-           -- grader_results.errors is json; return it as jsonb.
-           gr.errors::jsonb AS grader_result_errors
+           -- No grader result, no failure. Never the errors payload itself (see above).
+           CASE WHEN gr.id IS NULL THEN false
+                ELSE public._grader_result_errors_indicate_failure(gr.errors)
+           END AS grader_run_failed
     FROM chosen_submission cs
     LEFT JOIN public.grader_results gr ON gr.submission_id = cs.submission_id
   ), grading_review_for_submission AS (
@@ -530,7 +556,7 @@ BEGIN
          gv.grading_total_score,
          ri.review_assignment_due_date,
          ri.review_assignment_completed_at,
-         gr.grader_result_errors
+         gr.grader_run_failed
   FROM public.assignments a
   JOIN ur_students ur ON ur.class_id = a.class_id
   LEFT JOIN chosen_submission cs

@@ -29,8 +29,13 @@ export type RecordedAutograderScoreInput = {
   id?: number | null;
   score: number | null | undefined;
   max_score: number | null | undefined;
-  /** grader_results.errors; the dashboard RPC returns it as `grader_result_errors`. */
+  /** grader_results.errors, as the Grade tab loads it. */
   errors?: unknown;
+  /**
+   * Whether the run failed, already decided from `errors` by the same rule in SQL: the dashboard
+   * RPC's `grader_run_failed`, which returns no errors payload. Takes precedence over `errors`.
+   */
+  run_failed?: boolean | null;
 };
 
 /**
@@ -52,7 +57,7 @@ export function hasRecordedAutograderScore(
   if (!result || result.id === null || result.score == null || result.max_score == null) {
     return false;
   }
-  if (graderResultIndicatesFailure(result.errors)) {
+  if (result.run_failed ?? graderResultIndicatesFailure(result.errors)) {
     return false;
   }
   if (
@@ -158,8 +163,8 @@ export type LatestSubmissionLabelInput = {
   grader_result_id?: number | null;
   grader_result_score: number | null;
   grader_result_max_score: number | null;
-  /** grader_results.errors, read by hasRecordedAutograderScore as on the Grade tab. */
-  grader_result_errors?: unknown;
+  /** From the RPC: graderResultIndicatesFailure on grader_results.errors, computed in SQL. */
+  grader_run_failed?: boolean | null;
   /** From useAssignmentIdsWithHandGrading; omitted means unknown, and the label adds no note. */
   has_hand_grading?: boolean;
   has_autograder?: boolean | null;
@@ -203,7 +208,7 @@ export function formatLatestSubmissionLabel(assignment: LatestSubmissionLabelInp
         id: assignment.grader_result_id,
         score: assignment.grader_result_score,
         max_score: assignment.grader_result_max_score,
-        errors: assignment.grader_result_errors
+        run_failed: assignment.grader_run_failed
       },
       assignment
     )

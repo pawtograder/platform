@@ -13884,6 +13884,10 @@ export type Database = {
         Args: { p_submission_id: number };
         Returns: string[];
       };
+      _grader_result_errors_indicate_failure: {
+        Args: { p_errors: Json };
+        Returns: boolean;
+      };
       _help_request_public_payload: {
         Args: {
           new_row: Database["public"]["Tables"]["help_requests"]["Row"];
@@ -15561,10 +15565,10 @@ export type Database = {
           exception_note: string;
           exception_tokens_consumed: number;
           gradebook_column_id: number;
-          grader_result_errors: Json;
           grader_result_id: number;
           grader_result_max_score: number;
           grader_result_score: number;
+          grader_run_failed: boolean;
           grading_rubric_id: number;
           grading_submission_review_completed_at: string;
           grading_submission_review_id: number;

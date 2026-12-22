@@ -2,7 +2,7 @@
 --   get_self_review_status_for_assignment, the per-student self-review status behind Assignment
 --   Home's "Self Review" column (#1052); get_assignment_ids_with_hand_grading, which decides
 --   where students see "manual grading pending" (#1201); and get_assignments_for_student_dashboard's
---   new grader_result_errors column (#1201).
+--   new grader_run_failed column (#1201).
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i supabase_db_pawtograder-platform psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 --     < tests/sql/self-review-status-and-hand-grading.sql
@@ -309,24 +309,68 @@ SELECT pg_temp.expect_state('SELECT public.get_assignment_ids_with_hand_grading(
 RESET ROLE;
 
 -- ---------------------------------------------------------------------------------------------
--- get_assignments_for_student_dashboard returns grader_results.errors as grader_result_errors,
--- so the Assignments tab can tell a failed run's placeholder 0/100 from a real score.
+-- get_assignments_for_student_dashboard returns grader_run_failed, a boolean, never the errors
+-- payload itself, so the Assignments tab can tell a failed run's placeholder 0/100 from a real
+-- score with the same rule as the Grade tab.
 -- ---------------------------------------------------------------------------------------------
+-- The shared cases. tests/unit/graderRunFailedRule.test.ts reads this JSON block from this file
+-- and checks graderResultIndicatesFailure (the Grade tab's rule) against the same list, so the
+-- SQL and TypeScript rules are tested on identical inputs. Keep the markers.
+CREATE TEMP TABLE grader_run_failed_cases AS SELECT
+-- BEGIN grader-run-failed cases
+$cases$
+[
+  {"name": "no errors (json null)", "errors": null, "failed": false},
+  {"name": "a failure message", "errors": {"error": "The autograder did not finish."}, "failed": true},
+  {"name": "the preserved-result warning", "errors": {"is_warning": true, "user_visible_message": "kept"}, "failed": false},
+  {"name": "warning marker false", "errors": {"is_warning": false}, "failed": true},
+  {"name": "warning marker as a string", "errors": {"is_warning": "true"}, "failed": true},
+  {"name": "warning marker as a number", "errors": {"is_warning": 1}, "failed": true},
+  {"name": "a warning inside an array", "errors": [{"is_warning": true}], "failed": true},
+  {"name": "an empty object", "errors": {}, "failed": true},
+  {"name": "an empty string", "errors": "", "failed": true},
+  {"name": "false", "errors": false, "failed": true},
+  {"name": "zero", "errors": 0, "failed": true}
+]
+$cases$
+-- END grader-run-failed cases
+::jsonb AS cases;
+
+DO $$
+DECLARE
+  c jsonb;
+BEGIN
+  FOR c IN SELECT jsonb_array_elements(t.cases) FROM grader_run_failed_cases t LOOP
+    PERFORM pg_temp.ok(
+      public._grader_result_errors_indicate_failure((c -> 'errors')::json) = (c ->> 'failed')::boolean,
+      'grader run failed rule: ' || (c ->> 'name'));
+  END LOOP;
+  PERFORM pg_temp.ok(public._grader_result_errors_indicate_failure(NULL) = false,
+    'grader run failed rule: SQL NULL errors');
+END $$;
+
+SELECT pg_temp.ok(
+  NOT has_function_privilege('authenticated', 'public._grader_result_errors_indicate_failure(json)', 'execute')
+  AND NOT has_function_privilege('anon', 'public._grader_result_errors_indicate_failure(json)', 'execute'),
+  'the rule helper is internal');
+
 -- Student 3: the placeholder missingGraderResult.ts writes. Student 4: a preserved result whose
--- errors carry only the warning marker.
+-- errors carry only the warning marker. Student 6: a result whose profile_id names someone else
+-- (an inconsistent legacy row), with error details direct SELECT would not show student 6.
 INSERT INTO public.grader_results (submission_id, class_id, score, max_score, lint_passed, lint_output,
   lint_output_format, profile_id, errors)
 VALUES
   (991053, 991052, 0, 100, false, '', 'text', pg_temp.p(3), '{"error": "The autograder did not finish."}'),
-  (991054, 991052, 25, 50, true, '', 'text', pg_temp.p(4), '{"is_warning": true, "user_visible_message": "kept"}');
+  (991054, 991052, 25, 50, true, '', 'text', pg_temp.p(4), '{"is_warning": true, "user_visible_message": "kept"}'),
+  (991056, 991052, 0, 100, false, '', 'text', pg_temp.p(5), '{"error": "srstatus-secret-detail"}');
 
 SELECT pg_temp.as_user(pg_temp.u(3));
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.ok(
-  (SELECT d.grader_result_errors ->> 'error' = 'The autograder did not finish.' AND d.grader_result_score = 0
-     AND d.grader_result_max_score = 100 AND d.submission_is_active
+  (SELECT d.grader_run_failed AND d.grader_result_score = 0 AND d.grader_result_max_score = 100
+     AND d.submission_is_active
    FROM public.get_assignments_for_student_dashboard(991052, pg_temp.p(3)) d WHERE d.id = 991052),
-  'the dashboard returns the failed run''s errors with its placeholder score');
+  'the dashboard flags the failed run behind its placeholder score');
 SELECT pg_temp.ok(
   (SELECT d.grading_total_score IS NULL
    FROM public.get_assignments_for_student_dashboard(991052, pg_temp.p(3)) d WHERE d.id = 991052),
@@ -336,13 +380,28 @@ RESET ROLE;
 SELECT pg_temp.as_user(pg_temp.u(4));
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.ok(
-  (SELECT (d.grader_result_errors -> 'is_warning')::boolean AND d.grader_result_score = 25
+  (SELECT d.grader_run_failed = false AND d.grader_result_score = 25
    FROM public.get_assignments_for_student_dashboard(991052, pg_temp.p(4)) d WHERE d.id = 991052),
-  'the dashboard returns the warning marker with the preserved score');
+  'the preserved-result warning is not a failure');
 SELECT pg_temp.ok(
-  (SELECT d.grader_result_errors IS NULL
+  (SELECT d.grader_run_failed = false
    FROM public.get_assignments_for_student_dashboard(991052, pg_temp.p(4)) d WHERE d.id = 991053),
-  'no grader result, no errors');
+  'no grader result, no failure');
+RESET ROLE;
+
+SELECT pg_temp.as_user(pg_temp.u(6));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.ok(
+  (SELECT count(*) FROM public.grader_results gr WHERE gr.submission_id = 991056) = 0,
+  'precondition: direct SELECT withholds the mismatched result from student 6');
+SELECT pg_temp.ok(
+  (SELECT d.grader_run_failed
+   FROM public.get_assignments_for_student_dashboard(991052, pg_temp.p(6)) d WHERE d.id = 991052),
+  'the dashboard still flags the mismatched result as failed');
+SELECT pg_temp.ok(
+  (SELECT bool_and(to_jsonb(d)::text NOT LIKE '%srstatus-secret-detail%')
+   FROM public.get_assignments_for_student_dashboard(991052, pg_temp.p(6)) d),
+  'the dashboard returns none of the error details');
 RESET ROLE;
 
 UPDATE public.submission_reviews SET released = true

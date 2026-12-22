@@ -1,3 +1,4 @@
+import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
 import {
   type LatestSubmissionLabelInput,
   type RecordedAutograderScoreInput,
@@ -457,8 +458,8 @@ describe("hasRecordedAutograderScore", () => {
 
 /**
  * The student dashboard and the Grade tab decide whether an autograder score is real with the same
- * rule on the same input, grader_results.errors (the dashboard RPC returns it as
- * grader_result_errors).
+ * rule. The Grade tab reads grader_results.errors; the dashboard RPC returns grader_run_failed,
+ * computed from errors in SQL (graderRunFailedRule.test.ts checks both rules on shared cases).
  */
 describe("dashboard and Grade tab agree on the autograder score", () => {
   // missingGraderResult.ts: a workflow that ended without a grader run.
@@ -474,7 +475,7 @@ describe("dashboard and Grade tab agree on the autograder score", () => {
         grader_result_id: 7,
         grader_result_score: result.score,
         grader_result_max_score: result.max_score,
-        grader_result_errors: result.errors
+        grader_run_failed: graderResultIndicatesFailure(result.errors)
       })
     );
   }
