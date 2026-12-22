@@ -76,6 +76,7 @@ export default function GradingRemindersTab({
 }: GradingRemindersTabProps) {
   const supabase = useMemo(() => createClient(), []);
   const [loading, setLoading] = useState(true);
+  const [hydrated, setHydrated] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -132,6 +133,7 @@ export default function GradingRemindersTab({
       }
 
       setSummary((summaryRes.data as unknown as CourseReminderSummary | null) ?? null);
+      setHydrated(true);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to load reminder settings.");
     } finally {
@@ -246,6 +248,21 @@ export default function GradingRemindersTab({
         <Text fontSize="sm" color="fg.muted">
           Loading reminder settings…
         </Text>
+      </Box>
+    );
+  }
+
+  if (loadError && !hydrated) {
+    return (
+      <Box py={4}>
+        <Alert status="error" title="Could not load reminder settings">
+          <HStack justify="space-between" w="100%">
+            <Text fontSize="sm">{loadError}</Text>
+            <Button size="xs" variant="outline" onClick={() => void loadData()}>
+              Retry
+            </Button>
+          </HStack>
+        </Alert>
       </Box>
     );
   }

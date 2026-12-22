@@ -780,7 +780,11 @@ BEGIN
       AND s.class_id = v_assignment.class_id
       AND s.is_active = true
       AND COALESCE(s.ingestion_pending, false) = false
-      AND (v_assignment.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
+      AND (
+        v_assignment.assignment_type::text <> 'code'
+        OR v_assignment.repo_mode::text = 'no_submission'
+        OR s.submitted_via IS DISTINCT FROM 'manual'
+      )
       AND (
         (
           s.assignment_group_id IS NOT NULL
@@ -1259,9 +1263,6 @@ BEGIN
          AND ur.class_id = ra.class_id
          AND ur.disabled = false
          AND ur.role IN ('grader', 'instructor')
-        JOIN public.role_capabilities rc
-          ON rc.role_id = ur.class_role_id
-         AND rc.capability = 'grade_submissions'
         LEFT JOIN public.submission_reviews sr
           ON sr.id = ra.submission_review_id
         LEFT JOIN public.assignment_grading_policies gp
@@ -1290,7 +1291,9 @@ BEGIN
           COUNT(*)::integer AS remaining_count,
           MIN(u.due_date) AS earliest_due
         FROM graders_to_notify g
-        JOIN upcoming_ras u ON u.assignee_profile_id = g.assignee_profile_id
+        JOIN upcoming_ras u
+          ON u.assignee_profile_id = g.assignee_profile_id
+         AND u.needs_reminder = true
         GROUP BY g.assignee_profile_id, g.user_id, u.assignment_id, u.assignment_title
       ),
       included_per_grader AS (
@@ -1304,7 +1307,9 @@ BEGIN
             ORDER BY u.review_assignment_id
           ) AS included_reviews
         FROM graders_to_notify g
-        JOIN upcoming_ras u ON u.assignee_profile_id = g.assignee_profile_id
+        JOIN upcoming_ras u
+          ON u.assignee_profile_id = g.assignee_profile_id
+         AND u.needs_reminder = true
         GROUP BY g.assignee_profile_id
       )
       SELECT
@@ -1410,9 +1415,6 @@ BEGIN
          AND ur.class_id = ra.class_id
          AND ur.disabled = false
          AND ur.role IN ('grader', 'instructor')
-        JOIN public.role_capabilities rc
-          ON rc.role_id = ur.class_role_id
-         AND rc.capability = 'grade_submissions'
         LEFT JOIN public.submission_reviews sr
           ON sr.id = ra.submission_review_id
         LEFT JOIN public.assignment_grading_policies gp
@@ -1575,9 +1577,6 @@ BEGIN
    AND ur.class_id = ra.class_id
    AND ur.disabled = false
    AND ur.role IN ('grader', 'instructor')
-  JOIN public.role_capabilities rc
-    ON rc.role_id = ur.class_role_id
-   AND rc.capability = 'grade_submissions'
   LEFT JOIN public.submission_reviews sr ON sr.id = ra.submission_review_id
   LEFT JOIN public.assignment_grading_policies gp ON gp.assignment_id = a.id
   WHERE ra.class_id = p_class_id
@@ -1606,9 +1605,6 @@ BEGIN
    AND ur.class_id = ra.class_id
    AND ur.disabled = false
    AND ur.role IN ('grader', 'instructor')
-  JOIN public.role_capabilities rc
-    ON rc.role_id = ur.class_role_id
-   AND rc.capability = 'grade_submissions'
   LEFT JOIN public.submission_reviews sr ON sr.id = ra.submission_review_id
   LEFT JOIN public.assignment_grading_policies gp ON gp.assignment_id = a.id
   WHERE ra.class_id = p_class_id
@@ -1686,7 +1682,7 @@ BEGIN
                 AND s.class_id = a.class_id
                 AND s.is_active = true
                 AND COALESCE(s.ingestion_pending, false) = false
-                AND (a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
+                AND (a.assignment_type::text <> 'code' OR a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
                 AND (
                   (
                     s.assignment_group_id IS NOT NULL
@@ -1756,7 +1752,7 @@ BEGIN
               AND s.class_id = a.class_id
               AND s.is_active = true
               AND COALESCE(s.ingestion_pending, false) = false
-              AND (a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
+              AND (a.assignment_type::text <> 'code' OR a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
               AND (
                 (
                   s.assignment_group_id IS NOT NULL

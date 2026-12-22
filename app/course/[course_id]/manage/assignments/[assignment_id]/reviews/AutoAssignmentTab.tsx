@@ -74,6 +74,7 @@ function formatTimestamp(ts: string | null | undefined): string {
 export default function AutoAssignmentTab({ courseId, assignmentId, onAssignmentsUpdated }: AutoAssignmentTabProps) {
   const supabase = useMemo(() => createClient(), []);
   const [loading, setLoading] = useState(true);
+  const [hydrated, setHydrated] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [runningNow, setRunningNow] = useState(false);
@@ -221,6 +222,7 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
       if (!rubricChecksRes.error) {
         setRubricChecksCount(rubricChecksRes.count ?? 0);
       }
+      setHydrated(true);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to load auto-assignment settings.");
     } finally {
@@ -408,6 +410,21 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
         <Text fontSize="sm" color="fg.muted">
           Loading auto-assignment settings…
         </Text>
+      </Box>
+    );
+  }
+
+  if (loadError && !hydrated) {
+    return (
+      <Box py={4}>
+        <Alert status="error" title="Could not load auto-assignment settings">
+          <HStack justify="space-between" w="100%">
+            <Text fontSize="sm">{loadError}</Text>
+            <Button size="xs" variant="outline" onClick={() => void loadData()}>
+              Retry
+            </Button>
+          </HStack>
+        </Alert>
       </Box>
     );
   }
