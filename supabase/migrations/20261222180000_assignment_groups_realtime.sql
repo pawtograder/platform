@@ -112,6 +112,11 @@ $$;
 
 REVOKE ALL ON FUNCTION public.broadcast_assignment_groups_statement() FROM PUBLIC, anon, authenticated;
 
+-- Creating a trigger locks its table against writes. Each migration file runs in one transaction
+-- (psql --single-transaction in the deploy image, and the supabase CLI), so a wait on the second
+-- table would hold the lock on the first. Wait at most 5 seconds for each, then fail.
+SET LOCAL lock_timeout = '5s';
+
 DROP TRIGGER IF EXISTS broadcast_assignment_groups_insert ON public.assignment_groups;
 CREATE TRIGGER broadcast_assignment_groups_insert
   AFTER INSERT ON public.assignment_groups
