@@ -1,14 +1,19 @@
 /**
  * @jest-environment node
  */
+import * as mathjs from "mathjs";
 import {
+  ASSIGNMENT_RELEASE_SUMMARY_REFRESH_TABLES,
   assignmentDependencyReleaseFor,
   assignmentPublicScoresBySlug,
+  assignmentRoundsReadByColumns,
   calculatedColumnVisibility,
   calculatedColumnVisibilityNote,
   expressionsCallFunction,
   leafDependencyColumnsReleased,
-  normalCellHiddenFromStudent
+  normalCellHiddenFromStudent,
+  whatIfCellInputs,
+  whatIfCellInputsChanged
 } from "@/lib/gradebookReleaseStatus";
 
 // #524: a calculated column's header says whether students see what staff see.
@@ -208,5 +213,63 @@ describe("expressionsCallFunction / assignmentPublicScoresBySlug", () => {
     ]);
     expect(map.get("hw")).toEqual({ "grading-review": 7, "self-review": undefined });
     expect(map.size).toBe(1);
+  });
+});
+
+// CodeRabbit on #809: a release-only change must reach the what-if view's is_released(...).
+describe("whatIfCellInputsChanged", () => {
+  const cell = (score: number | null, released: boolean, score_override: number | null = null) =>
+    whatIfCellInputs({ score, score_override, released });
+
+  it("counts a release of a cell with no score as a change", () => {
+    expect(whatIfCellInputsChanged(cell(null, false), cell(null, true))).toBe(true);
+    expect(whatIfCellInputsChanged(cell(5, true), cell(5, false))).toBe(true);
+  });
+
+  it("counts a score change, and a first sighting, as a change", () => {
+    expect(whatIfCellInputsChanged(cell(5, true), cell(6, true))).toBe(true);
+    expect(whatIfCellInputsChanged(undefined, cell(null, false))).toBe(true);
+  });
+
+  it("ignores an update that changes neither the score nor the release", () => {
+    expect(whatIfCellInputsChanged(cell(5, true), cell(5, true))).toBe(false);
+    expect(whatIfCellInputsChanged(cell(5, true, 8), cell(4, true, 8))).toBe(false);
+  });
+});
+
+// CodeRabbit on #809: the header reads rounds against the assignments it is given, so it must be
+// given the live list (an empty list, before assignments load, finds nothing).
+describe("assignmentRoundsReadByColumns", () => {
+  const parse = (source: string) => mathjs.parse(source);
+  const columns = [
+    { id: 1, slug: "total", score_expression: 'assignments("hw-1") + assignments("hw-1", "self-review")' },
+    { id: 2, slug: "broken", score_expression: "(", dependencies: { assignments: [9] } }
+  ];
+  const assignments = [{ id: 7, slug: "hw-1" }];
+
+  it("reads each referenced round of a known assignment", () => {
+    expect(assignmentRoundsReadByColumns({ parse, columnIds: [1], columns, assignments })).toEqual([
+      { assignment_id: 7, round: "grading-review" },
+      { assignment_id: 7, round: "self-review" }
+    ]);
+  });
+
+  it("finds nothing before the assignments are known", () => {
+    expect(assignmentRoundsReadByColumns({ parse, columnIds: [1], columns, assignments: [] })).toEqual([]);
+  });
+
+  it("falls back to the stored assignment ids, round unknown, when the expression doesn't parse", () => {
+    expect(assignmentRoundsReadByColumns({ parse, columnIds: [2], columns, assignments })).toEqual([
+      { assignment_id: 9, round: null }
+    ]);
+  });
+});
+
+// CodeRabbit on #809: the summary counts only enrolled students, so enrollment changes refresh it.
+describe("ASSIGNMENT_RELEASE_SUMMARY_REFRESH_TABLES", () => {
+  it("includes reviews, recalculation state and enrollments", () => {
+    expect([...ASSIGNMENT_RELEASE_SUMMARY_REFRESH_TABLES].sort()).toEqual(
+      ["gradebook_row_recalc_state", "submission_reviews", "user_roles"].sort()
+    );
   });
 });

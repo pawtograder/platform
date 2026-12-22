@@ -2,6 +2,7 @@
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import TableController, {
   fetchPostgrestAllPages,
+  useTableControllerTableValues,
   type BroadcastMessage,
   type PossiblyTentativeResult
 } from "@/lib/TableController";
@@ -29,11 +30,13 @@ import type { Matrix } from "mathjs";
 import { extractAndValidateExpressionDependencies } from "@/lib/gradebookExpressionDependencies";
 import { debounceWithMaxWait } from "@/lib/debounceWithMaxWait";
 import {
+  ASSIGNMENT_RELEASE_SUMMARY_REFRESH_TABLES,
   assignmentDependencyReleaseFor,
+  assignmentRoundsReadByColumns,
   leafDependencyColumnsReleased,
   type AssignmentRoundReleaseSummary
 } from "@/lib/gradebookReleaseStatus";
-import { collectExpressionDependencies } from "@/supabase/functions/gradebook-column-recalculate/expression/dependencies";
+import type { ExpressionDependencyCandidate } from "@/supabase/functions/gradebook-column-recalculate/expression/dependencies";
 import {
   filterGradebookColumnsForStudentView,
   filterGradebookEntriesForCaller,
@@ -443,15 +446,17 @@ export function useAssignmentDependencyRelease(columnId: number): AssignmentDepe
   const columns = gradebookController.gradebook_columns.rows;
   const summary = useAssignmentReleaseSummary();
   const expressionPrefix = useGradebookExpressionPrefix();
+  // The header can render before the assignments load; recompute when they arrive or change.
+  const assignments = useTableControllerTableValues(gradebookController.assignments_table);
   // The (assignment, review round) pairs read by this column and every column it depends on.
   const rounds = useMemo(
     () =>
-      gradebookController.assignmentRoundsReadBy([
-        columnId,
-        ...collectColumnDependencyGraph(columnId, gradebookController).columnIds
-      ]),
+      gradebookController.assignmentRoundsReadBy(
+        [columnId, ...collectColumnDependencyGraph(columnId, gradebookController).columnIds],
+        assignments
+      ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [columnId, gradebookController, columns, expressionPrefix]
+    [columnId, gradebookController, columns, expressionPrefix, assignments]
   );
   return useMemo(() => assignmentDependencyReleaseFor(rounds, summary), [rounds, summary]);
 }
@@ -1518,8 +1523,9 @@ export class GradebookController {
   private _assignmentReleaseSummary: AssignmentRoundReleaseSummary | null = null;
   private _assignmentReleaseListeners = new Set<() => void>();
   private _assignmentReleaseUnsubscribes: (() => void)[] = [];
-  // Refetches the summary 3 s after the last review or recalc-state change, and at least every
-  // 15 s while they keep coming (a bulk recalculation would otherwise hold a plain debounce off).
+  // Refetches the summary 3 s after the last review, recalc-state or enrollment change, and at
+  // least every 15 s while they keep coming (a bulk recalculation would otherwise hold a plain
+  // debounce off).
   private _assignmentReleaseRefresh = debounceWithMaxWait(
     () => void this._fetchAssignmentReleaseSummary(),
     3000,
@@ -1748,10 +1754,9 @@ export class GradebookController {
     if (!this._isInstructorOrGrader) return;
     void this._fetchAssignmentReleaseSummary();
     const schedule = () => this._assignmentReleaseRefresh.schedule();
-    this._assignmentReleaseUnsubscribes = [
-      this._classRealTimeController.subscribeToTable("submission_reviews", schedule),
-      this._classRealTimeController.subscribeToTable("gradebook_row_recalc_state", schedule)
-    ];
+    this._assignmentReleaseUnsubscribes = ASSIGNMENT_RELEASE_SUMMARY_REFRESH_TABLES.map((table) =>
+      this._classRealTimeController.subscribeToTable(table, schedule)
+    );
   }
 
   private _stopAssignmentReleaseSummary() {
@@ -2068,38 +2073,22 @@ export class GradebookController {
   }
 
   /**
-   * The (assignment, review round) pairs the score expressions of `columnIds` read, with the
-   * gradebook prefix. A column whose expression doesn't parse reads its stored assignment
-   * dependencies in an unknown round.
+   * The (assignment, review round) pairs the score expressions of `columnIds` read; see
+   * assignmentRoundsReadByColumns. Pass `assignments` from a subscription to assignments_table so
+   * the result follows the assignments as they load and change.
    */
-  public assignmentRoundsReadBy(columnIds: readonly number[]): { assignment_id: number; round: string | null }[] {
+  public assignmentRoundsReadBy(
+    columnIds: readonly number[],
+    assignments: readonly ExpressionDependencyCandidate[] = this.assignments_table.rows
+  ): { assignment_id: number; round: string | null }[] {
     const math = this._getSharedMath();
-    const seen = new Set<string>();
-    const rounds: { assignment_id: number; round: string | null }[] = [];
-    const add = (assignment_id: number, round: string | null) => {
-      const key = `${assignment_id}:${round ?? "\u0000"}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      rounds.push({ assignment_id, round });
-    };
-    for (const id of new Set(columnIds)) {
-      const column = this.getGradebookColumn(id);
-      if (!column?.score_expression) continue;
-      try {
-        const collected = collectExpressionDependencies({
-          parse: (source) => math.parse(source),
-          expr: column.score_expression,
-          columns: this.gradebook_columns.rows,
-          assignments: this._assignments || [],
-          expressionPrefix: this._expression_prefix
-        });
-        for (const r of collected.assignmentRounds) add(r.assignment_id, r.round);
-      } catch {
-        const stored = (column.dependencies as GradebookColumnDependencies | null)?.assignments ?? [];
-        for (const assignmentId of stored) add(assignmentId, null);
-      }
-    }
-    return rounds;
+    return assignmentRoundsReadByColumns({
+      parse: (source) => math.parse(source),
+      columnIds,
+      columns: this.gradebook_columns.rows,
+      assignments,
+      expressionPrefix: this._expression_prefix
+    });
   }
 
   public extractAndValidateDependencies(expr: string, column_id: number, expressionPrefix?: string) {

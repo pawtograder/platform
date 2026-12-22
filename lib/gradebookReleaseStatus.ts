@@ -1,4 +1,9 @@
 import type { AssignmentDependencyRelease, AssignmentReleaseCounts } from "@/hooks/useGradebook";
+import {
+  collectExpressionDependencies,
+  type ExpressionDependencyCandidate
+} from "@/lib/gradebookExpressionDependencies";
+import type { MathNode } from "mathjs";
 
 /** Per assignment id, per review round: the release counts from gradebook_assignment_release_summary. */
 export type AssignmentRoundReleaseSummary = ReadonlyMap<number, ReadonlyMap<string, AssignmentReleaseCounts>>;
@@ -158,3 +163,75 @@ export function expressionsCallFunction(
   const call = new RegExp(`\\b${functionName}\\s*\\(`);
   return sources.some((src) => Boolean(src && call.test(src)));
 }
+
+/** The inputs the what-if view reads from a gradebook cell: its score and the release flag is_released(...) reads. */
+export type WhatIfCellInputs = { score: number | undefined; released: boolean };
+
+export function whatIfCellInputs(cell: {
+  score: number | null;
+  score_override: number | null;
+  released: boolean | null;
+}): WhatIfCellInputs {
+  return {
+    score: cell.score_override !== null ? cell.score_override : (cell.score ?? undefined),
+    released: cell.released === true
+  };
+}
+
+/** Whether a cell update changes what the what-if view computes from it. A release with no score still counts. */
+export function whatIfCellInputsChanged(previous: WhatIfCellInputs | undefined, next: WhatIfCellInputs): boolean {
+  return !previous || previous.score !== next.score || previous.released !== next.released;
+}
+
+/**
+ * The (assignment, review round) pairs the score expressions of `columnIds` read, with the
+ * gradebook prefix. A column whose expression doesn't parse reads its stored assignment
+ * dependencies in an unknown round. Pass the class's current assignments: an assignment slug that
+ * isn't in the list yet resolves to nothing, so the header would miss an unreleased assignment.
+ */
+export function assignmentRoundsReadByColumns(params: {
+  parse: (source: string) => MathNode;
+  columnIds: readonly number[];
+  columns: readonly (ExpressionDependencyCandidate & { score_expression: string | null })[];
+  assignments: readonly ExpressionDependencyCandidate[];
+  expressionPrefix?: string | null;
+}): { assignment_id: number; round: string | null }[] {
+  const columnById = new Map(params.columns.map((c) => [c.id, c]));
+  const seen = new Set<string>();
+  const rounds: { assignment_id: number; round: string | null }[] = [];
+  const add = (assignment_id: number, round: string | null) => {
+    const key = `${assignment_id}:${round ?? "\u0000"}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    rounds.push({ assignment_id, round });
+  };
+  for (const id of new Set(params.columnIds)) {
+    const column = columnById.get(id);
+    if (!column?.score_expression) continue;
+    try {
+      const collected = collectExpressionDependencies({
+        parse: params.parse,
+        expr: column.score_expression,
+        columns: params.columns,
+        assignments: params.assignments,
+        expressionPrefix: params.expressionPrefix
+      });
+      for (const r of collected.assignmentRounds) add(r.assignment_id, r.round);
+    } catch {
+      const stored = (column.dependencies as { assignments?: number[] } | null | undefined)?.assignments ?? [];
+      for (const assignmentId of stored) add(assignmentId, null);
+    }
+  }
+  return rounds;
+}
+
+/**
+ * Broadcast tables whose changes can change gradebook_assignment_release_summary: reviews (a
+ * release), recalculation state (what a release triggers), and enrollments (the summary counts
+ * only enrolled students, so disabling or re-enabling one changes the counts).
+ */
+export const ASSIGNMENT_RELEASE_SUMMARY_REFRESH_TABLES = [
+  "submission_reviews",
+  "gradebook_row_recalc_state",
+  "user_roles"
+] as const;

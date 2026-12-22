@@ -24,6 +24,8 @@ import type { IncompleteValuesAdvice } from "@/supabase/functions/gradebook-colu
 import {
   assignmentPublicScoresBySlug,
   expressionsCallFunction,
+  whatIfCellInputs,
+  whatIfCellInputsChanged,
   type AssignmentPublicScoresBySlug
 } from "@/lib/gradebookReleaseStatus";
 
@@ -82,6 +84,8 @@ class GradebookWhatIfController {
   private _assignmentReleaseSeq = 0;
   // Pending throttled refresh of the release map (see scheduleAssignmentReleaseRefresh).
   private _assignmentReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+  // Per column, the cell's released flag last seen, which is_released(...) reads.
+  private _releasedByColumn = new Map<number, boolean>();
   // Track shown errors to avoid spamming the user with duplicate toasts (scoped per controller instance)
   private _shownExpressionErrors = new Set<string>();
 
@@ -132,11 +136,8 @@ class GradebookWhatIfController {
     for (const column of allColumns) {
       const columnStudent = this.gradebookController.getGradebookColumnStudent(column.id, this.private_profile_id);
       // Initialize grade entry for all columns, even if student doesn't have an existing entry
-      const gradebookScore = columnStudent
-        ? columnStudent.score_override !== null
-          ? columnStudent.score_override
-          : (columnStudent.score ?? undefined)
-        : undefined;
+      const gradebookScore = columnStudent ? whatIfCellInputs(columnStudent).score : undefined;
+      this._releasedByColumn.set(column.id, columnStudent?.released === true);
 
       this._grades[column.id] = {
         what_if: undefined,
@@ -159,10 +160,19 @@ class GradebookWhatIfController {
         const changedColumnIds: number[] = [];
 
         for (const student of students) {
-          const gradebookScore =
-            student.score_override !== null ? student.score_override : (student.score ?? undefined);
+          const inputs = whatIfCellInputs(student);
+          const gradebookScore = inputs.score;
           const existingGrade = this._grades[student.gradebook_column_id];
-          if (!existingGrade || existingGrade.gradebook_score !== gradebookScore) {
+          const previous = existingGrade
+            ? {
+                score: existingGrade.gradebook_score,
+                released: this._releasedByColumn.get(student.gradebook_column_id) ?? false
+              }
+            : undefined;
+          // A release-only change (for example of a cell with no score) still changes what
+          // is_released(...) returns to the columns that depend on it.
+          if (whatIfCellInputsChanged(previous, inputs)) {
+            this._releasedByColumn.set(student.gradebook_column_id, inputs.released);
             if (!existingGrade) {
               this._grades[student.gradebook_column_id] = {
                 what_if: undefined,
