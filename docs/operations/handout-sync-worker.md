@@ -84,6 +84,8 @@ Because dedupe is per revision, an older REST job still in `async_calls` could o
 
 ### 3. Rollback to `rest`
 
+Helm rollbacks do not change this routing. Rolling the release back to one without the worker while routing is `git` strands queued syncs, so do this section first; see [rollback.md](./rollback.md#before-any-rollback-handout-sync-routed-to-git).
+
 Planned rollback keeps strict engine separation using the same `FOR SHARE` lock guarantee so REST and git never mutate the same repository concurrently:
 
 1. Pause/quiesce new handout sync triggers (or pick a quiet window) and wait for `pgmq.q_handout_sync` to drain to `0`:
