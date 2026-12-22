@@ -632,6 +632,34 @@ BEGIN
       AND s.is_active = true
       AND COALESCE(s.ingestion_pending, false) = false
       AND (v_assignment.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
+      AND (
+        (
+          s.assignment_group_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1
+            FROM public.assignment_groups_members agm
+            JOIN public.user_roles ur_stu
+              ON ur_stu.private_profile_id = agm.profile_id
+             AND ur_stu.class_id = v_assignment.class_id
+             AND ur_stu.role = 'student'
+             AND ur_stu.disabled = false
+            WHERE agm.assignment_group_id = s.assignment_group_id
+              AND agm.assignment_id = v_assignment.id
+          )
+        )
+        OR (
+          s.assignment_group_id IS NULL
+          AND s.profile_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1
+            FROM public.user_roles ur_stu
+            WHERE ur_stu.private_profile_id = s.profile_id
+              AND ur_stu.class_id = v_assignment.class_id
+              AND ur_stu.role = 'student'
+              AND ur_stu.disabled = false
+          )
+        )
+      )
       AND NOT EXISTS (
         SELECT 1
         FROM public.review_assignments ra
@@ -810,6 +838,12 @@ BEGIN
     ON CONFLICT (submission_id, rubric_id) DO UPDATE
       SET tweak = public.submission_reviews.tweak
     RETURNING id INTO v_submission_review_id;
+
+    -- Ensure the submission points to this grading review (covers rubrics added after submission).
+    UPDATE public.submissions
+    SET grading_review_id = v_submission_review_id
+    WHERE id = v_sub.id
+      AND grading_review_id IS NULL;
 
     INSERT INTO public.review_assignments (
       assignee_profile_id,
@@ -1434,7 +1468,6 @@ BEGIN
       ON c.id = a.class_id
      AND COALESCE(c.archived, false) = false
     WHERE gp.enabled = true
-      AND a.due_date >= now() - make_interval(days => 45)
       AND (
         gp.last_error IS NULL
         OR gp.last_run_at IS NULL
@@ -1453,6 +1486,34 @@ BEGIN
                 AND s.is_active = true
                 AND COALESCE(s.ingestion_pending, false) = false
                 AND (a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
+                AND (
+                  (
+                    s.assignment_group_id IS NOT NULL
+                    AND EXISTS (
+                      SELECT 1
+                      FROM public.assignment_groups_members agm
+                      JOIN public.user_roles ur_stu
+                        ON ur_stu.private_profile_id = agm.profile_id
+                       AND ur_stu.class_id = a.class_id
+                       AND ur_stu.role = 'student'
+                       AND ur_stu.disabled = false
+                      WHERE agm.assignment_group_id = s.assignment_group_id
+                        AND agm.assignment_id = a.id
+                    )
+                  )
+                  OR (
+                    s.assignment_group_id IS NULL
+                    AND s.profile_id IS NOT NULL
+                    AND EXISTS (
+                      SELECT 1
+                      FROM public.user_roles ur_stu
+                      WHERE ur_stu.private_profile_id = s.profile_id
+                        AND ur_stu.class_id = a.class_id
+                        AND ur_stu.role = 'student'
+                        AND ur_stu.disabled = false
+                    )
+                  )
+                )
                 AND (
                   a.grading_rubric_id IS NULL
                   OR (
@@ -1477,6 +1538,7 @@ BEGIN
         OR (
           -- Lab-section deadlines can fall earlier than the assignment's base due_date.
           a.minutes_due_after_lab IS NOT NULL
+          AND a.due_date > now()
           AND a.due_date <= now() + make_interval(days => 14)
           AND EXISTS (
             SELECT 1
@@ -1486,6 +1548,34 @@ BEGIN
               AND s.is_active = true
               AND COALESCE(s.ingestion_pending, false) = false
               AND (a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
+              AND (
+                (
+                  s.assignment_group_id IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1
+                    FROM public.assignment_groups_members agm
+                    JOIN public.user_roles ur_stu
+                      ON ur_stu.private_profile_id = agm.profile_id
+                     AND ur_stu.class_id = a.class_id
+                     AND ur_stu.role = 'student'
+                     AND ur_stu.disabled = false
+                    WHERE agm.assignment_group_id = s.assignment_group_id
+                      AND agm.assignment_id = a.id
+                  )
+                )
+                OR (
+                  s.assignment_group_id IS NULL
+                  AND s.profile_id IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1
+                    FROM public.user_roles ur_stu
+                    WHERE ur_stu.private_profile_id = s.profile_id
+                      AND ur_stu.class_id = a.class_id
+                      AND ur_stu.role = 'student'
+                      AND ur_stu.disabled = false
+                  )
+                )
+              )
               AND (
                 a.grading_rubric_id IS NULL
                 OR (

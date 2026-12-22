@@ -40,6 +40,7 @@ interface GradingRemindersTabProps {
   courseId: number;
   courseName: string;
   staffOptions: StaffMemberOption[];
+  staffLoaded: boolean;
   onSettingsChanged?: (settings: CourseGradingReminderSettingsRow | null) => void;
 }
 
@@ -70,6 +71,7 @@ export default function GradingRemindersTab({
   courseId,
   courseName,
   staffOptions,
+  staffLoaded,
   onSettingsChanged
 }: GradingRemindersTabProps) {
   const supabase = useMemo(() => createClient(), []);
@@ -141,6 +143,18 @@ export default function GradingRemindersTab({
     void loadData();
   }, [loadData]);
 
+  const activeStaffIds = useMemo(() => new Set(staffOptions.map((s) => s.private_profile_id)), [staffOptions]);
+
+  const inactiveCcCount = useMemo(
+    () => (staffLoaded ? ccStaffIds.filter((id) => !activeStaffIds.has(id)).length : 0),
+    [staffLoaded, ccStaffIds, activeStaffIds]
+  );
+
+  const hasInactiveReplyTo = useMemo(
+    () => Boolean(staffLoaded && replyToProfileId && !activeStaffIds.has(replyToProfileId)),
+    [staffLoaded, replyToProfileId, activeStaffIds]
+  );
+
   const staffSelectOptions: SelectOption[] = useMemo(
     () =>
       staffOptions.map((s) => ({
@@ -159,6 +173,11 @@ export default function GradingRemindersTab({
     (upcomingEnabled && upcomingCcMode === "selected_staff") || (overdueEnabled && overdueCcMode === "selected_staff");
 
   const handleSave = async () => {
+    // Drop any staff IDs that have since been disabled or removed so saving is never blocked.
+    const sanitizedCcIds = staffLoaded ? ccStaffIds.filter((id) => activeStaffIds.has(id)) : ccStaffIds;
+    const sanitizedReplyTo =
+      replyToProfileId && (!staffLoaded || activeStaffIds.has(replyToProfileId)) ? replyToProfileId : null;
+
     const draft = {
       upcoming_enabled: upcomingEnabled,
       upcoming_hours_before: Number(upcomingHoursInput),
@@ -167,8 +186,8 @@ export default function GradingRemindersTab({
       overdue_interval_hours: Number(overdueIntervalInput),
       overdue_grace_hours: Number(overdueGraceInput),
       overdue_cc_mode: overdueCcMode,
-      cc_staff_profile_ids: ccStaffIds,
-      reply_to_profile_id: replyToProfileId || null
+      cc_staff_profile_ids: sanitizedCcIds,
+      reply_to_profile_id: sanitizedReplyTo
     };
     const validationError = validateReminderSettingsDraft(draft);
     if (validationError) {
@@ -178,19 +197,20 @@ export default function GradingRemindersTab({
 
     setSaving(true);
     try {
-      const { data, error } = await supabase
-        .from("course_grading_reminder_settings")
-        .upsert(
-          {
-            class_id: courseId,
-            ...draft
-          },
-          { onConflict: "class_id" }
-        )
-        .select("class_id")
-        .maybeSingle();
-      if (error) throw error;
-      if (!data) {
+      const result = savedRow
+        ? await supabase
+            .from("course_grading_reminder_settings")
+            .update(draft)
+            .eq("class_id", courseId)
+            .select("class_id")
+            .maybeSingle()
+        : await supabase
+            .from("course_grading_reminder_settings")
+            .insert({ class_id: courseId, ...draft })
+            .select("class_id")
+            .maybeSingle();
+      if (result.error) throw result.error;
+      if (!result.data) {
         throw new Error("Reminder settings could not be saved. Check that you have permission to manage reviews.");
       }
       toaster.success({ title: "Grading reminder settings saved" });
@@ -238,6 +258,17 @@ export default function GradingRemindersTab({
               Retry
             </Button>
           </HStack>
+        </Alert>
+      )}
+
+      {(inactiveCcCount > 0 || hasInactiveReplyTo) && (
+        <Alert status="warning" title="Inactive staff removed on next save">
+          <Text fontSize="sm">
+            {inactiveCcCount > 0 &&
+              `${inactiveCcCount} previously selected CC staff member${inactiveCcCount === 1 ? " is" : "s are"} no longer active. `}
+            {hasInactiveReplyTo && "The previously selected Reply-To staff member is no longer active. "}
+            Inactive staff are already skipped during delivery and will be cleared when you save.
+          </Text>
         </Alert>
       )}
 

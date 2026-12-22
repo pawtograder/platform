@@ -16,30 +16,44 @@ export default function GradingAutomationPage() {
   const supabase = useMemo(() => createClient(), []);
 
   const [staffOptions, setStaffOptions] = useState<StaffMemberOption[]>([]);
+  const [staffLoaded, setStaffLoaded] = useState(false);
   const [reminderSettings, setReminderSettings] = useState<CourseGradingReminderSettingsRow | null>(null);
+  const [reminderStatusLoaded, setReminderStatusLoaded] = useState(false);
 
   useEffect(() => {
     if (!Number.isFinite(courseId)) return;
     let cancelled = false;
+    setStaffLoaded(false);
+    setReminderStatusLoaded(false);
     (async () => {
-      const { data } = await supabase
-        .from("user_roles")
-        .select("private_profile_id, role, profiles!user_roles_private_profile_id_fkey(name)")
-        .eq("class_id", courseId)
-        .eq("disabled", false)
-        .in("role", ["instructor", "grader"]);
-      if (cancelled || !data) return;
-      const mapped: StaffMemberOption[] = data
-        .map((row) => {
-          const profile = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
-          return {
-            private_profile_id: row.private_profile_id,
-            role: row.role,
-            name: (profile?.name as string | null)?.trim() || row.private_profile_id.slice(0, 8)
-          };
-        })
-        .sort((a, b) => a.name.localeCompare(b.name));
-      setStaffOptions(mapped);
+      const [staffRes, reminderRes] = await Promise.all([
+        supabase
+          .from("user_roles")
+          .select("private_profile_id, role, profiles!user_roles_private_profile_id_fkey(name)")
+          .eq("class_id", courseId)
+          .eq("disabled", false)
+          .in("role", ["instructor", "grader"]),
+        supabase.from("course_grading_reminder_settings").select("*").eq("class_id", courseId).maybeSingle()
+      ]);
+      if (cancelled) return;
+      if (staffRes.data) {
+        const mapped: StaffMemberOption[] = staffRes.data
+          .map((row) => {
+            const profile = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
+            return {
+              private_profile_id: row.private_profile_id,
+              role: row.role,
+              name: (profile?.name as string | null)?.trim() || row.private_profile_id.slice(0, 8)
+            };
+          })
+          .sort((a, b) => a.name.localeCompare(b.name));
+        setStaffOptions(mapped);
+        setStaffLoaded(true);
+      }
+      if (!reminderRes.error) {
+        setReminderSettings(reminderRes.data);
+        setReminderStatusLoaded(true);
+      }
     })();
     return () => {
       cancelled = true;
@@ -48,6 +62,7 @@ export default function GradingAutomationPage() {
 
   const handleSettingsChanged = useCallback((settings: CourseGradingReminderSettingsRow | null) => {
     setReminderSettings(settings);
+    setReminderStatusLoaded(true);
   }, []);
 
   if (!Number.isFinite(courseId)) {
@@ -80,9 +95,11 @@ export default function GradingAutomationPage() {
             <Tabs.Trigger value="reminders">
               <HStack gap={2}>
                 <Text>Grading Reminders</Text>
-                <Badge size="xs" colorPalette={remindersActive ? "green" : "gray"}>
-                  {remindersActive ? "On" : "Off"}
-                </Badge>
+                {reminderStatusLoaded && (
+                  <Badge size="xs" colorPalette={remindersActive ? "green" : "gray"}>
+                    {remindersActive ? "On" : "Off"}
+                  </Badge>
+                )}
               </HStack>
             </Tabs.Trigger>
           </Tabs.List>
@@ -96,6 +113,7 @@ export default function GradingAutomationPage() {
               courseId={courseId}
               courseName={courseName}
               staffOptions={staffOptions}
+              staffLoaded={staffLoaded}
               onSettingsChanged={handleSettingsChanged}
             />
           </Tabs.Content>
