@@ -18,7 +18,10 @@ import {
 import { PolicySummaryCell } from "@/app/course/[course_id]/manage/gradebook/PolicySummaryCell";
 import { StudentProgressPanel } from "@/app/course/[course_id]/manage/gradebook/StudentProgressInspector";
 import { StudentColumnValue } from "@/app/course/[course_id]/gradebook/studentColumnValue";
-import { StudentGradebookProvider } from "@/app/course/[course_id]/gradebook/studentGradebookContext";
+import {
+  StudentGradebookProvider,
+  synthesizeHiddenSlug
+} from "@/app/course/[course_id]/gradebook/studentGradebookContext";
 import { WhatIf } from "@/app/course/[course_id]/gradebook/whatIf";
 import type { GradebookController } from "@/hooks/useGradebook";
 import { usePolicyBindingNow } from "@/hooks/useStudentGradebookValues";
@@ -1624,5 +1627,18 @@ describe("ColumnPolicyFields closes_at preservation", () => {
     const cleared = columnPolicyValues({ ...draft, closesAt: "", closesAtDirty: true });
     expect(cleared.ok).toBe(true);
     if (cleared.ok) expect(cleared.values.closes_at).toBeNull();
+  });
+});
+
+describe("synthesizeHiddenSlug collision safety", () => {
+  test("never collides with an existing visible column slug for * or ? wildcards", () => {
+    const existing = new Set(["quiz-__hidden_0__", "quiz-__hidden_1__", "quiz-0", "quiz-1"]);
+    const starSlug = synthesizeHiddenSlug("quiz-*", 0, existing);
+    expect(existing.has(starSlug)).toBe(false);
+    expect(starSlug).toBe("quiz-__hidden_2__");
+
+    const qSlug = synthesizeHiddenSlug("quiz-?", 0, existing);
+    expect(existing.has(qSlug)).toBe(false);
+    expect(qSlug).toMatch(/^quiz-.$/);
   });
 });

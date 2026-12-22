@@ -323,3 +323,65 @@ test("What-If grading_policy() respects instructor score_override and is_excused
 
   controller.cleanup();
 });
+
+test("recalculates and notifies when a column-list update arrives after closes_at before the timer fires", async () => {
+  jest.useFakeTimers();
+  try {
+    jest.setSystemTime(new Date("2027-03-01T11:59:50Z"));
+    const columns = [
+      {
+        id: 1,
+        slug: "q1",
+        max_score: 100,
+        optional_for_completeness: false,
+        is_locked: false,
+        closes_at: "2027-03-01T12:00:00Z"
+      },
+      {
+        id: 2,
+        slug: "closed-flag",
+        max_score: 1,
+        score_expression: 'is_closed(gradebook_columns("q1")) ? 1 : 0',
+        dependencies: { gradebook_columns: [1] }
+      }
+    ] as unknown as GradebookColumn[];
+    const rows: Pick<GradebookColumnStudent, "gradebook_column_id" | "score" | "released" | "is_missing">[] = [
+      { gradebook_column_id: 1, score: null, released: false, is_missing: false }
+    ];
+    let notifyColumns: (cols: GradebookColumn[]) => void = () => {};
+    const gradebook = {
+      columns,
+      getGradebookColumn: (id: number) => columns.find((column) => column.id === id),
+      getGradebookColumnStudent: (id: number) => rows.find((row) => row.gradebook_column_id === id),
+      subscribeColumnsForStudent: (_student: string, cb: (r: GradebookColumnStudent[]) => void) => {
+        cb(rows as GradebookColumnStudent[]);
+        return jest.fn();
+      },
+      gradebook_columns: {
+        list: (cb: typeof notifyColumns) => {
+          notifyColumns = cb;
+          return { unsubscribe: jest.fn() };
+        }
+      }
+    } as unknown as GradebookController;
+
+    const controller = new GradebookWhatIfController(gradebook, "student", {} as CourseController);
+    await Promise.resolve();
+    expect(controller.getGrade(2)?.report_only).toBe(0);
+
+    const listener = jest.fn();
+    controller.subscribe(listener);
+
+    // Move system clock past closes_at WITHOUT firing pending timers yet, then emit an unrelated
+    // column-list update (no column state key changed).
+    jest.setSystemTime(new Date("2027-03-01T12:00:05Z"));
+    notifyColumns(columns);
+
+    expect(controller.getGrade(2)?.report_only).toBe(1);
+    expect(listener).toHaveBeenCalled();
+
+    controller.cleanup();
+  } finally {
+    jest.useRealTimers();
+  }
+});

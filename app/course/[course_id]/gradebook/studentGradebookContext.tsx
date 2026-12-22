@@ -80,16 +80,35 @@ function isWildcardPattern(pattern: string): boolean {
   return pattern.includes("*") || pattern.includes("?");
 }
 
-function synthesizeHiddenSlug(pattern: string, index: number, existingSlugs: ReadonlySet<string>): string {
+export function synthesizeHiddenSlug(pattern: string, index: number, existingSlugs: ReadonlySet<string>): string {
   if (!isWildcardPattern(pattern)) return pattern;
-  const base = pattern.replace(/\*/g, `__hidden_${index}__`);
-  if (!base.includes("?")) return base;
+  if (pattern.includes("*")) {
+    let nonce = index;
+    while (true) {
+      const base = pattern.replace(/\*/g, `__hidden_${nonce}__`);
+      if (!base.includes("?")) {
+        if (!existingSlugs.has(base)) return base;
+      } else {
+        for (let offset = 0; offset < SINGLE_CHAR_WILDCARD_POOL.length; offset++) {
+          const ch = SINGLE_CHAR_WILDCARD_POOL[(nonce + offset) % SINGLE_CHAR_WILDCARD_POOL.length];
+          const candidate = base.replace(/\?/g, ch);
+          if (!existingSlugs.has(candidate)) return candidate;
+        }
+      }
+      nonce++;
+    }
+  }
   for (let offset = 0; offset < SINGLE_CHAR_WILDCARD_POOL.length; offset++) {
     const ch = SINGLE_CHAR_WILDCARD_POOL[(index + offset) % SINGLE_CHAR_WILDCARD_POOL.length];
-    const candidate = base.replace(/\?/g, ch);
+    const candidate = pattern.replace(/\?/g, ch);
     if (!existingSlugs.has(candidate)) return candidate;
   }
-  return base.replace(/\?/g, "_");
+  // Fallback beyond the ASCII slug pool: any single Unicode code unit matches `?` in glob matching.
+  for (let code = 0xe000; code <= 0xf8ff; code++) {
+    const candidate = pattern.replace(/\?/g, String.fromCharCode(code));
+    if (!existingSlugs.has(candidate)) return candidate;
+  }
+  return pattern.replace(/\?/g, "_");
 }
 
 export function StudentGradebookProvider({

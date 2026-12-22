@@ -204,23 +204,29 @@ export class GradebookWhatIfController {
           (id) => previousColumnState.has(id) && previousColumnState.get(id) !== next.get(id)
         );
         previousColumnState = next;
-        this._syncClosedColumnIds(columns, nowMs);
+        const newlyClosed = this._syncClosedColumnIds(columns, nowMs);
         this._scheduleNextClosesAtTimer(nowMs);
-        if (!changed.length) return;
-        this.recalculateDependentColumns(changed);
+        const toRecalc = newlyClosed.length > 0 ? Array.from(new Set([...changed, ...newlyClosed])) : changed;
+        if (!toRecalc.length) return;
+        this.recalculateDependentColumns(toRecalc);
         this.notify();
       }).unsubscribe
     );
   }
 
-  private _syncClosedColumnIds(columns: readonly GradebookColumn[], nowMs: number = Date.now()) {
+  private _syncClosedColumnIds(columns: readonly GradebookColumn[], nowMs: number = Date.now()): number[] {
     const nextClosed = new Set<number>();
+    const newlyClosed: number[] = [];
     for (const column of columns) {
       if (isColumnClosed(column, nowMs)) {
         nextClosed.add(column.id);
+        if (!this._closedColumnIds.has(column.id)) {
+          newlyClosed.push(column.id);
+        }
       }
     }
     this._closedColumnIds = nextClosed;
+    return newlyClosed;
   }
 
   private _clearClosesAtTimer() {
