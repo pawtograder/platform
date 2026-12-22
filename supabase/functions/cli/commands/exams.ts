@@ -132,7 +132,8 @@ async function handleExamsList(ctx: MCPAuthContext, params: Record<string, unkno
   const [{ data: exams, error }, batches] = await Promise.all([
     supabase
       .from("exams")
-      .select("id, assignment_id, num_pages, status, delivery_mode")
+      // exams.status is never moved off 'draft' (nothing writes 'ready'), so it is omitted (#1269).
+      .select("id, assignment_id, num_pages, delivery_mode")
       .eq("class_id", classData.id)
       .order("id", { ascending: true }),
     pageAll<{ exam_id: number }>(
@@ -162,7 +163,6 @@ async function handleExamsList(ctx: MCPAuthContext, params: Record<string, unkno
         assignment_slug: assignmentById.get(e.assignment_id)?.slug ?? null,
         assignment_title: assignmentById.get(e.assignment_id)?.title ?? null,
         num_pages: e.num_pages,
-        status: e.status,
         delivery_mode: e.delivery_mode,
         batches: batchCount.get(e.id) ?? 0
       }))

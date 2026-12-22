@@ -1,6 +1,6 @@
 "use client";
 
-import { AssignmentsForStudentDashboard } from "@/app/course/[course_id]/assignments/studentAssignmentsList";
+import type { AssignmentsForStudentDashboard } from "@/lib/studentGradeLabels";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import {
@@ -296,31 +296,54 @@ export function AssignmentDueDate({
   );
 }
 
+/**
+ * Resolves the due date for a student's self-review row on the Assignments dashboard.
+ *
+ * Uses the authoritative `review_assignments.due_date` returned by the dashboard RPC
+ * (`review_assignment_due_date`), which already accounts for `release_at`, extensions,
+ * early finalization, and instructor overrides (#1051). Falls back to `due_date + offset`
+ * only if `review_assignment_due_date` is absent — without re-running `useAssignmentDueDate`,
+ * since `assignment.due_date` from the RPC already reflects `calculate_final_due_date`.
+ */
+export function resolveSelfReviewDashboardDueDate(
+  assignment: Pick<
+    AssignmentsForStudentDashboard,
+    "review_assignment_due_date" | "due_date" | "self_review_deadline_offset"
+  >
+): Date | undefined {
+  if (assignment.review_assignment_due_date) {
+    return new Date(assignment.review_assignment_due_date);
+  }
+  if (assignment.due_date) {
+    return addHours(new Date(assignment.due_date), assignment.self_review_deadline_offset ?? 0);
+  }
+  return undefined;
+}
+
+/**
+ * Whether a student's self-review row on the Assignments dashboard should show as submitted (#527).
+ * Prefers `review_assignments.completed_at` and falls back to `submission_reviews.completed_at`.
+ */
+export function isSelfReviewDashboardSubmitted(
+  assignment: Pick<AssignmentsForStudentDashboard, "review_assignment_completed_at" | "submission_review_completed_at">
+): boolean {
+  return Boolean(assignment.review_assignment_completed_at || assignment.submission_review_completed_at);
+}
+
 export function SelfReviewDueDate({
   assignment
 }: {
   assignment: AssignmentsForStudentDashboard;
   showTimeZone?: boolean;
 }) {
-  const { private_profile_id } = useClassProfiles();
-  const ourAssignmentGroup = useAssignmentGroupForUser({ assignment_id: assignment.id });
-  const { dueDate, originalDueDate } = useAssignmentDueDate(
-    { id: assignment.id, due_date: assignment.due_date!, minutes_due_after_lab: assignment.minutes_due_after_lab },
-    {
-      studentPrivateProfileId: private_profile_id,
-      assignmentGroupId: ourAssignmentGroup?.id
-    }
-  );
-  if (!dueDate || !originalDueDate) {
+  const selfReviewDueDate = resolveSelfReviewDashboardDueDate(assignment);
+  if (!selfReviewDueDate) {
     return <Skeleton height="20px" width="80px" />;
   }
   return (
     <HStack gap={1}>
       <Text>
-        <TimeZoneAwareDate
-          date={addHours(dueDate, assignment.self_review_deadline_offset ?? 0)}
-          format="MMM d, h:mm a"
-        />
+        <TimeZoneAwareDate date={selfReviewDueDate} format="MMM d, h:mm a" />
       </Text>
     </HStack>
   );

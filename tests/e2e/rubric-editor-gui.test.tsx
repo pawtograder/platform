@@ -162,7 +162,7 @@ async function setMonacoValue(page: Page, text: string) {
 }
 
 async function getMonacoValue(page: Page): Promise<string> {
-  await waitForMonaco(page);
+  await waitForRubricModel(page);
   return await page.evaluate(() => {
     const monaco = (window as { monaco?: typeof import("monaco-editor") }).monaco;
     if (!monaco) throw new Error("monaco is not exposed on window");

@@ -56,6 +56,31 @@ real data for metrics.
 
 ---
 
+## Before any rollback: handout sync routed to `git`
+
+The handout-sync engine is chosen by a database row
+(`public.system_settings`, key `handout_sync_engine`), and a Helm rollback
+never touches it. If that row says `"engine": "git"` and the release you are
+rolling back to has no `handout-sync-worker` (any release before the git sync
+engine shipped, or one with `handoutSyncWorker` disabled), handout syncs keep
+being queued on `handout_sync` with nothing to consume them: instructors see
+syncs stuck as queued, and students stay on the old handout.
+
+So **before** a rollback (§A–§C), or right after Helm rolls back on its own,
+check the route:
+
+```sql
+SELECT value FROM public.system_settings WHERE key = 'handout_sync_engine';
+```
+
+If it says `git` and the target release has no worker, first follow
+[handout-sync-worker.md §3 "Rollback to `rest`"](./handout-sync-worker.md#3-rollback-to-rest)
+— switch routing to `rest` and replay what the worker had not delivered (its
+emergency procedure covers a worker that is already gone). With routing on
+`rest`, which is the default, there is nothing to do.
+
+---
+
 ## A. Plain app rollback (no schema change)
 
 Re-pin the previous known-good image tags and re-apply the chart. Images are

@@ -31,6 +31,83 @@ export function computeGradingCounts(rows: readonly GradingStatusRow[]): Grading
 
 export type HistogramBin = { name: string; value: number };
 
+export type AutograderScoreRow = {
+  activesubmissionid?: number | null;
+  autograder_score?: number | null;
+  is_placeholder?: boolean | null;
+  grader_sha?: string | null;
+  grader_action_sha?: string | null;
+  sha?: string | null;
+};
+
+export type EffectiveAutograderScoreOptions = {
+  noAutograder: boolean;
+  assignmentType?: string | null;
+  /**
+   * Optional per-submission `grader_results.max_score` lookup for in-app quizzes
+   * (`assignmentType === "quiz"`). `quiz_autograde` inserts a 0/0 `grader_results` row even
+   * on free-response-only quizzes; `max_score > 0` distinguishes objective quizzes (including
+   * genuine 0/N scores) from free-response-only ones without requiring a schema change.
+   */
+  graderMaxScoreBySubmissionId?: ReadonlyMap<number, number | null>;
+};
+
+/**
+ * Resolve a roster row's autograder score for statistics, histograms, and table display.
+ *
+ * Returns `null` (excluded from `computeScoreStats` / `buildScoreHistogram` and displayed as
+ * absent/N/A) when:
+ * - the student has no active submission (`activesubmissionid == null`),
+ * - the active submission is a "Grade anyway" manual placeholder (`is_placeholder === true`),
+ *   whose `submission_reviews.total_autograde_score` defaults to numeric `0` despite no
+ *   autograder ever running (#1057), or
+ * - the assignment has no autograder (`noAutograder === true`) and the row has no historical
+ *   Actions autograder metadata (`grader_sha` / `grader_action_sha`).
+ *
+ * Real autograded results are preserved, including:
+ * - In-app objective quiz submissions (`assignmentType === "quiz"` and `sha === "quiz"` with
+ *   confirmed `grader_results.max_score > 0`): `quiz_submit` writes `submitted_via = 'manual'`
+ *   (setting `is_placeholder = true` in the view) and runs `quiz_autograde` without Git SHAs,
+ *   while free-response-only quizzes (`max_score === 0`), unavailable/failed lookups, and
+ *   "Grade anyway" placeholders (`sha = null`) remain excluded so stats are never biased.
+ * - Genuine numeric zero scores on autograded submissions.
+ */
+export function effectiveAutograderScore(
+  row: AutograderScoreRow,
+  options: boolean | EffectiveAutograderScoreOptions
+): number | null {
+  const { noAutograder, assignmentType, graderMaxScoreBySubmissionId } =
+    typeof options === "boolean"
+      ? { noAutograder: options, assignmentType: undefined, graderMaxScoreBySubmissionId: undefined }
+      : options;
+  if (row.activesubmissionid == null) return null;
+  const isSubmittedQuizAttempt = assignmentType === "quiz" && row.sha === "quiz";
+  if (isSubmittedQuizAttempt) {
+    const score =
+      typeof row.autograder_score === "number" && Number.isFinite(row.autograder_score) ? row.autograder_score : null;
+    if (score === null) return null;
+    const maxScore = graderMaxScoreBySubmissionId?.get(row.activesubmissionid);
+    // Require confirmed max_score > 0: if the lookup is pending or failed, returning
+    // `score > 0 ? score : null` would drop genuine zeros and silently bias the mean upward.
+    return maxScore != null && maxScore > 0 ? score : null;
+  }
+  if (row.is_placeholder) return null;
+  if (noAutograder) {
+    // Prefer explicit grader_results presence from the dashboard lookup when provided;
+    // autograder-submit-feedback allows null grader_sha / grader_action_sha, so Git SHA
+    // metadata is only a fallback when no lookup map was supplied.
+    const hasRecordedGraderResult =
+      graderMaxScoreBySubmissionId !== undefined
+        ? graderMaxScoreBySubmissionId.has(row.activesubmissionid)
+        : Boolean(row.grader_sha && row.grader_sha.trim().length > 0) ||
+          Boolean(row.grader_action_sha && row.grader_action_sha.trim().length > 0);
+    if (!hasRecordedGraderResult) return null;
+  }
+  return typeof row.autograder_score === "number" && Number.isFinite(row.autograder_score)
+    ? row.autograder_score
+    : null;
+}
+
 /** Bucket scores into rounded-integer bins, sorted ascending. Ignores missing values. */
 export function buildScoreHistogram(values: readonly (number | null | undefined)[]): HistogramBin[] {
   const buckets = new Map<number, number>();

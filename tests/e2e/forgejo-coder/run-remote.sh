@@ -42,7 +42,7 @@ LOGIN_REDIRECT="$(kubectl -n "$NS" get configmap pawtograder-forgejo-templates -
 jq -n --arg app "$APP" --arg fj "$FJ" --arg coder "$CODER" --arg iss "$API/auth/v1" --argjson sid "$SOURCE_ID" \
   --argjson afj "$(case ",$AUTO_APPROVE," in *",$FJ/user/oauth2/pawtograder/callback,"*) echo true ;; *) echo false ;; esac)" \
   --argjson acd "$(case ",$AUTO_APPROVE," in *",$CODER/api/v2/users/oidc/callback,"*) echo true ;; *) echo false ;; esac)" \
-  --argjson lr "$([ -n "$LOGIN_REDIRECT" ] && echo true || echo false)" \
+  --argjson lr "$(case "$LOGIN_REDIRECT" in *"__pawtograderSignInRedirect = false"*) echo false ;; *"user/oauth2/"*) echo true ;; *) echo false ;; esac)" \
   --arg fjcid "$(secret pawtograder-forgejo-oauth key)" \
   --arg fju "$(secret pawtograder-forgejo-admin username)" --arg fjp "$(secret pawtograder-forgejo-admin password)" \
   --arg ccid "$(secret pawtograder-coder-oidc CODER_OIDC_CLIENT_ID)" \

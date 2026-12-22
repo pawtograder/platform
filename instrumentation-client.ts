@@ -8,6 +8,12 @@ import posthog from "posthog-js";
 // (silently taking Sentry + PostHog init down with it). The `beforeSend` filter
 // below stays here because it needs no extra imports.
 
+// The CBTF check-in desk (/proctor, /proctor/*) shows student photos, NUIDs and accommodations.
+// A tab that opens there never starts session recording or autocapture. A tab that navigates there
+// from another page is covered by <ProctorPostHogGuard /> (stops recording) and the `ph-no-capture`
+// wrapper in app/proctor/layout.tsx (blocks recording and autocapture of everything inside it).
+const onProctorDesk = typeof window !== "undefined" && /^\/proctor(?:\/|$)/.test(window.location.pathname);
+
 if (process.env.NEXT_PUBLIC_POSTHOG_KEY) {
   posthog.init(process.env.NEXT_PUBLIC_POSTHOG_KEY, {
     api_host: process.env.NEXT_PUBLIC_POSTHOG_HOST,
@@ -27,7 +33,8 @@ if (process.env.NEXT_PUBLIC_POSTHOG_KEY) {
     persistence: "localStorage",
     // Belt and braces: if persistence ever goes back to a cookie mode, keep it
     // scoped to this host rather than letting the probe pick .northeastern.edu.
-    cross_subdomain_cookie: false
+    cross_subdomain_cookie: false,
+    ...(onProctorDesk ? { disable_session_recording: true, autocapture: false } : {})
   });
 } else {
   console.error("NEXT_PUBLIC_POSTHOG_KEY is not set, posthog will not be initialized");
@@ -126,7 +133,12 @@ Sentry.init({
   // variables this used to list are not NEXT_PUBLIC_, so they were always undefined in the browser.)
   release:
     (globalThis as { SENTRY_RELEASE?: { id?: string } }).SENTRY_RELEASE?.id ?? process.env.NEXT_PUBLIC_GIT_COMMIT_SHA,
-  environment: process.env.SENTRY_ENVIRONMENT ?? process.env.VERCEL_ENV ?? process.env.NODE_ENV,
+  // Only NEXT_PUBLIC_* reaches the browser bundle; SENTRY_ENVIRONMENT is kept for local builds that set it.
+  environment:
+    process.env.NEXT_PUBLIC_SENTRY_ENVIRONMENT ||
+    process.env.SENTRY_ENVIRONMENT ||
+    process.env.VERCEL_ENV ||
+    process.env.NODE_ENV,
   // An array adds to the SDK's default integrations rather than replacing them, and none of the
   // defaults records a replay. Nothing replay-related may be added: the bug reporter records with
   // its own rrweb buffer and uploads only when the user submits a report, while Sentry's

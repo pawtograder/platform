@@ -101,7 +101,7 @@ function visibleText(page: Page, text: string | RegExp) {
 }
 
 async function openPage(page: Page, user: TestingUser = instructor) {
-  await loginAsUser(page, user, course);
+  await loginAsUser(page, user, course, true, { navigateTo: false });
   await page.goto(`/course/${course.id}/manage/assignments/${assignment.id}/due-date-exceptions`);
   await expect(visibleText(page, "3 Students")).toBeVisible({ timeout: 30_000 });
 }

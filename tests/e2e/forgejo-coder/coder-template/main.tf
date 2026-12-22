@@ -109,7 +109,8 @@ resource "coder_agent" "main" {
   }
   startup_script = <<-EOT
     set -e
-    git config --global user.name "$OWNER_GIT_NAME"
+    NAME="$(head -n 1 /home/coder/.git-name 2>/dev/null || true)"
+    git config --global user.name "$${NAME:-$OWNER_GIT_NAME}"
     EMAIL="$(head -n 1 /home/coder/.git-email 2>/dev/null || true)"
     git config --global user.email "$${EMAIL:-$OWNER_GIT_EMAIL}"
     V="${var.code_server_version}"

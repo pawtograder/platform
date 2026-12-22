@@ -25,8 +25,8 @@ import type { Json } from "@/utils/supabase/SupabaseTypes";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 // Dynamic import of mathjs to reduce build memory usage
 // Types are imported statically for type checking, but actual library is loaded dynamically
-import type { ConstantNode, FunctionNode, MathNode, Matrix } from "mathjs";
-import { minimatch } from "minimatch";
+import type { Matrix } from "mathjs";
+import { extractAndValidateExpressionDependencies } from "@/lib/gradebookExpressionDependencies";
 import {
   filterGradebookColumnsForStudentView,
   filterGradebookEntriesForCaller,
@@ -1920,74 +1920,16 @@ export class GradebookController {
     return this._sharedMath;
   }
 
-  public extractAndValidateDependencies(expr: string, column_id: number) {
+  public extractAndValidateDependencies(expr: string, column_id: number, expressionPrefix?: string) {
     const math = this._getSharedMath();
-    const exprNode = math.parse(expr);
-    const dependencies: Record<string, Set<number>> = {};
-    const errors: string[] = [];
-    const availableDependencies = {
+    return extractAndValidateExpressionDependencies({
+      parse: (source) => math.parse(source),
+      expr,
+      columnId: column_id,
+      columns: this.gradebook_columns.rows,
       assignments: this._assignments || [],
-      gradebook_columns: this.gradebook_columns.rows
-    };
-    exprNode.traverse((node: MathNode) => {
-      if (node.type === "FunctionNode") {
-        const functionName = (node as FunctionNode).fn.name;
-        if (functionName in availableDependencies) {
-          const args = (node as FunctionNode).args;
-          const argType = args[0].type;
-          if (argType === "ConstantNode") {
-            const argName = (args[0] as ConstantNode).value;
-            if (typeof argName === "string") {
-              const matching = availableDependencies[functionName as keyof typeof availableDependencies].filter((d) =>
-                minimatch(d.slug!, argName)
-              );
-              if (matching.length > 0) {
-                if (!(functionName in dependencies)) {
-                  dependencies[functionName] = new Set();
-                }
-                matching.forEach((d) => dependencies[functionName].add(d.id));
-              } else {
-                errors.push(`Invalid dependency: ${argName} for function ${functionName}`);
-              }
-            }
-          }
-        }
-      }
+      expressionPrefix: expressionPrefix ?? this._expression_prefix
     });
-    //Flatten the dependencies
-    const flattenedDependencies: Record<string, number[]> = {};
-    for (const [functionName, ids] of Object.entries(dependencies)) {
-      flattenedDependencies[functionName] = Array.from(ids);
-    }
-    if (flattenedDependencies.gradebook_columns) {
-      //Check for cycles between the columns
-      const checkForCycles = (visited_column_id: number) => {
-        if (errors.length > 0) return;
-        if (column_id === visited_column_id) {
-          errors.push(`Cycle detected in score expression`);
-          return;
-        }
-        const column = this.getGradebookColumn(visited_column_id);
-        if (column) {
-          const deps = column.dependencies as { gradebook_columns?: number[] };
-          if (deps && deps.gradebook_columns) {
-            for (const dependency of deps.gradebook_columns) {
-              checkForCycles(dependency);
-            }
-          }
-        }
-      };
-      for (const dependentColumn of flattenedDependencies.gradebook_columns) {
-        checkForCycles(dependentColumn);
-      }
-    }
-    if (errors.length > 0) {
-      throw new Error(errors.join("\n"));
-    }
-    if (Object.keys(flattenedDependencies).length === 0) {
-      return null;
-    }
-    return flattenedDependencies;
   }
 
   createRendererForColumn(column: GradebookColumn): (cell: RendererParams) => React.ReactNode {

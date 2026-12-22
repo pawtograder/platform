@@ -138,6 +138,9 @@ test.describe("Discussion Thread Page", () => {
     const navRegion = await page.locator("#course-nav");
     await navRegion.getByRole("link").filter({ hasText: "Discussion" }).click();
     await page.waitForURL("**/discussion");
+    // Wait for the Discussion feed to finish rendering and streaming metadata (<title>)
+    // before checking negative assertions and running the axe document-title check.
+    await expect(page.getByRole("heading", { name: "Pinned Posts" })).toBeVisible();
     await expect(page.getByText("Is my answer for HW1 Q1 correct?")).not.toBeVisible();
     await expect(page.getByText("Viewable by poster and staff only")).not.toBeVisible();
     await expect(page.getByRole("button").filter({ hasText: "Unfollow" })).not.toBeVisible();
@@ -244,6 +247,9 @@ test.describe("Discussion Thread Page", () => {
     await expect(page.getByText("Reply")).toBeVisible();
     await expect(page.getByText("Edit")).toBeVisible();
     await expect(page.getByRole("button").filter({ hasText: "Unfollow" })).toBeVisible();
+    // The "More in <topic>" sidebar's reply count arrives by realtime after the reply renders; a
+    // capture taken first shows "0 replies".
+    await expect(page.getByText(/^1 replies/)).toBeVisible();
     await visualScreenshot(page, "After Instructor Replied to Public Thread");
   });
 });

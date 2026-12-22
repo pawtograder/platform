@@ -350,6 +350,32 @@ Internal service hostnames.
 {{- end -}}
 {{- end -}}
 
+{{/* Trusted Pawtograder web origins (primary host, extraHosts, and enabled web channels) for SSO sign-out returns. */}}
+{{- define "pawtograder.sso.allowedReturnOriginsList" -}}
+{{- $origins := list (include "pawtograder.web.url" .) -}}
+{{- range (.Values.ingress.extraHosts | default list) -}}
+{{- if . -}}
+{{- $origins = append $origins (printf "https://%s" .) -}}
+{{- end -}}
+{{- end -}}
+{{- range $c := (.Values.channels | default list) -}}
+{{- if $c.web -}}
+{{- $origins = append $origins (printf "https://%s" (include "pawtograder.channel.host" (dict "ctx" $ "channel" $c))) -}}
+{{- end -}}
+{{- end -}}
+{{- uniq $origins | toJson -}}
+{{- end -}}
+
+{{- define "pawtograder.sso.allowedReturnOrigins" -}}
+{{- join "," (include "pawtograder.sso.allowedReturnOriginsList" . | fromJsonArray) -}}
+{{- end -}}
+
+{{- define "pawtograder.coder.signOutIngressEnabled" -}}
+{{- if and .Values.coder.enabled .Values.coder.oidc.enabled .Values.web.enabled .Values.coder.coder.ingress.enable .Values.coder.coder.ingress.host -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{/* Coder's public URL, CODER_ACCESS_URL from coder.coder.env (forgejo-coder-validations requires it). */}}
 {{- define "pawtograder.coder.url" -}}
 {{- $url := "" -}}
@@ -805,4 +831,13 @@ fails at render time regardless of whether monitoring is on.
     {{- if $allowed -}}true{{- end -}}
   {{- end -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+Effective handoutSyncWorkUsageRatio after applying the 0.85 default when unset
+or empty. Preserves an explicit "0" so validations.yaml can still reject it.
+*/}}
+{{- define "pawtograder.handoutSyncWorkUsageRatio" -}}
+{{- $v := index .Values.monitoring.prometheusRules "handoutSyncWorkUsageRatio" -}}
+{{- if or (kindIs "invalid" $v) (eq (toString $v) "") -}}0.85{{- else -}}{{ $v }}{{- end -}}
 {{- end -}}

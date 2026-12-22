@@ -30,9 +30,10 @@ env:
 # ref). Under pull_request_target, github.ref resolves to the repository's
 # DEFAULT branch, so keying on it alone would make every PR collide — not just
 # those against staging; prefer pull_request.number when present so each PR has
-# its own group.
+# its own group. Manual workflow_dispatch runs key on github.run_id so multiple
+# stress/soak dispatches on the same branch can run concurrently.
 concurrency:
-  group: e2e-local-${{ github.event.pull_request.number || github.ref }}
+  group: e2e-local-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -82,59 +83,32 @@ jobs:
     secrets:
       trust_token: ${{ secrets.CI_TRUST_TOKEN }}
 
-  # Local-Supabase E2E. Spins up a clean dev environment on the runner and runs
-  # the Playwright suite against it. The Coolify branch-preview job that used to
-  # run alongside this one is gone — it'll come back once the deployment target
-  # moves into the same k8s cluster as this runner.
-  e2e-local:
+  # Build the production Next.js bundle ONCE per run on a self-hosted runner and
+  # hand the compiled `.next` output (without `.next/cache`, ~123 MB) to the
+  # parallel `e2e-shard` jobs. Untrusted refs never reach this job; `e2e-local`
+  # below is the required status check that turns red when `gate` refuses a ref.
+  e2e-build:
     needs: gate
-    # NOT `if: needs.gate.outputs.trusted == 'true'`. `e2e-local` is a
-    # REQUIRED status context in both rulesets and GitHub reports a SKIPPED
-    # job as Success, so gating the job let an untrusted PR satisfy it having
-    # run nothing. The job runs either way now and fails on its first step —
-    # before any checkout — which is a red required check. `!cancelled()` so
-    # that a gate which FAILED (an API it could not resolve) is red too.
-    if: ${{ !cancelled() }}
-    # Untrusted refs get a throwaway GitHub-hosted VM, fail immediately, and
-    # never reach the self-hosted E2E pool or a checkout of the PR.
-    runs-on: ${{ needs.gate.outputs.trusted == 'true' && 'pawtograder-e2e' || 'ubuntu-latest' }}
-    # A green run takes 63-67 min as of Dec 2026 (about 3,100 tests on 6 workers),
-    # so 75 left too little headroom for a slow node. Revisit with sharding.
-    timeout-minutes: 90
+    if: ${{ needs.gate.result == 'success' && needs.gate.outputs.trusted == 'true' }}
+    runs-on: pawtograder-build
+    timeout-minutes: 25
     permissions:
       contents: read
     outputs:
-      # Read straight off the restore action's own output — not written by a
-      # `run:` step — so no value produced by PR code passes through here.
-      # save-next-cache needs it because the artifact upload below is skipped
-      # on an exact hit, and a download of an artifact that was never uploaded
-      # is a hard failure.
+      # Read straight off the restore action's own output / GitHub context — not written by
+      # a `run:` step — so no value produced by PR code passes through here.
+      # save-next-cache needs `next_cache_hit` because the artifact upload below is skipped
+      # on an exact hit (and downloading an unuploaded artifact is a hard failure), and
+      # `build_attempt` so partial "Re-run failed jobs" runs still download the cache
+      # artifact from the attempt in which e2e-build actually ran.
       next_cache_hit: ${{ steps.next-cache.outputs.cache-hit }}
+      build_attempt: ${{ github.run_attempt }}
     env:
-      # Per-run project name so that two e2e-local jobs running on different
-      # refs (or different runners in the same pool) don't clobber each
-      # other's Supabase containers / Docker volumes. The Supabase CLI takes
-      # this from `supabase/config.toml` `project_id`, so we sed-edit the
-      # checkout copy below before any `supabase` invocation.
-      SUPABASE_PROJECT: pawtograder-platform-${{ github.run_id }}-${{ github.run_attempt }}
-      # Supabase local-dev keys are deterministic (signed with the public
-      # "supabase-demo" JWT secret). Hardcoding lets us write .env.local — and
-      # therefore start `next build` — before `supabase start` finishes.
       LOCAL_SUPABASE_URL: http://127.0.0.1:54321
       LOCAL_SUPABASE_ANON_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNni43kdQwgnWNReilDMblYTn_I0
       LOCAL_SUPABASE_SERVICE_ROLE_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM96RAZx35lJzdJsyH-qQwv8Hdp7fsn3W0YpN81IU
-      # Per-run scratch dir for PID / log files. /tmp persists across jobs on
-      # self-hosted runners, so namespacing on run_id+attempt prevents the
-      # cleanup `kill $(cat ...pid)` from targeting a stale PID that the OS
-      # has since recycled to an unrelated process.
-      RUN_TMP: /tmp/e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      RUN_TMP: /tmp/e2e-build-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      # First, before any checkout: an untrusted ref must not reach the code.
-      - name: Require a trusted ref
-        if: ${{ needs.gate.result != 'success' || needs.gate.outputs.trusted != 'true' }}
-        run: |
-          echo "::error title=Untrusted ref::E2E cannot run for this PR. ${{ needs.gate.result != 'success' && 'The trust gate could not resolve a verdict — see the gate job.' || 'Add the contributor to the pawtograder-contributors team, or have a ci-approval reviewer approve the run (Review deployments on the PR).' }}"
-          exit 1
       - uses: actions/checkout@v4
         with:
           # Explicit: under pull_request_target a bare checkout is the BASE
@@ -174,10 +148,10 @@ jobs:
             npm-${{ runner.os }}-${{ env.CACHE_SCOPE }}-node-22-
             npm-${{ runner.os }}-trunk-node-22-
 
-      # Restore-only, with a separate conditional save below, so that no PR
-      # run writes a cache a later trusted build would restore — CodeQL
-      # actions/cache-poisoning. Under the old `pull_request` trigger a fork's
-      # cache was isolated to the `refs/pull/N/merge` scope; under
+      # Restore-only, with a separate conditional save in `save-next-cache` below,
+      # so that no PR run writes a cache a later trusted build would restore —
+      # CodeQL actions/cache-poisoning. Under the old `pull_request` trigger a
+      # fork's cache was isolated to the `refs/pull/N/merge` scope; under
       # pull_request_target a run resolves to the DEFAULT branch instead, which
       # is where the concern comes from.
       #
@@ -208,12 +182,6 @@ jobs:
         with:
           node-version: 22
 
-      - uses: supabase/setup-cli@v1
-        with:
-          # Pin to a known-good version. `latest` makes runs non-reproducible —
-          # bump deliberately when we want a new CLI.
-          version: 2.105.0
-
       - name: Install dependencies
         run: npm ci
       # Two conditions, both load-bearing.
@@ -235,6 +203,207 @@ jobs:
         with:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ env.CACHE_SCOPE }}-node-22-${{ hashFiles('package-lock.json') }}
+
+      - name: Write .env.local (build-time NEXT_PUBLIC_* values)
+        run: |
+          set -euo pipefail
+          cat > .env.local <<EOF
+          NEXT_PUBLIC_SUPABASE_URL=${LOCAL_SUPABASE_URL}
+          NEXT_PUBLIC_SUPABASE_ANON_KEY=${LOCAL_SUPABASE_ANON_KEY}
+          NEXT_PUBLIC_PAWTOGRADER_WEB_URL=http://localhost:3001
+          E2E_ENABLE=true
+          EOF
+
+      - name: Build Next.js (prod, port 3001)
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+          NEXT_PUBLIC_PAWTOGRADER_WEB_URL: http://localhost:3001
+          # A DSN for a Sentry that isn't there: tests/e2e/bugReport/identity.spec.ts (G1) starts
+          # a stub ingest on this port and checks the envelopes the browser and server send.
+          # Outside that test nothing listens, so reports fail to send and are dropped. Must match
+          # STUB_SENTRY_DSN in tests/e2e/bugReport/stubSentry.ts.
+          NEXT_PUBLIC_SENTRY_DSN: http://e2epublickey@127.0.0.1:54399/1
+          # The bug reporter's PR tier (spec §7.1) runs here with every other spec. Its test hooks
+          # and harness pages exist only in a build made with E2E_ENABLE=true (next.config.ts
+          # inlines it as BUG_REPORT_E2E). .env.local already sets it; this makes the build not
+          # depend on Next loading that file before next.config.ts. ci-fast disables component
+          # annotation, route manifest injection, and source maps (no SENTRY_AUTH_TOKEN is set).
+          E2E_ENABLE: "true"
+          SENTRY_BUILD_PROFILE: ci-fast
+          SENTRY_DISABLE_SOURCEMAPS: "1"
+        # ESLint already runs as a required check in lint.yml; --no-lint skips the duplicate
+        # lint pass during next build while keeping TypeScript validation.
+        run: npm run build -- --no-lint
+
+      # prom-client is Node-only and lib/metrics.ts imports it dynamically, so
+      # webpack will happily split it into a CLIENT chunk if anything under a
+      # "use client" boundary ever imports the metrics helpers — the isNode()
+      # guard is a runtime check and does not prevent the split. This is the
+      # only place in CI a production build already exists, so the grep costs
+      # nothing here. tests/unit/prom-client-bundle.test.ts is the fast static
+      # counterpart that runs without a build.
+      - name: Assert prom-client is not in the client bundle
+        run: scripts/check-prom-client-bundle.sh
+
+      # Hand the compiled `.next` output (excluding `.next/cache`, ~123 MB) to
+      # the parallel `e2e-shard` jobs so each shard skips `next build`.
+      - name: Upload compiled Next.js build for shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: next-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .next
+            !.next/cache
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+      # This job does NOT write the .next/cache entry, and that is structural
+      # rather than a condition anyone has to keep correct. It checks out the
+      # PR head and runs `npm ci` and `next build` on it, so a cache write
+      # anywhere in it is a cache-poisoning primitive the moment the guard
+      # protecting it is wrong — and CodeQL's actions/cache-poisoning query
+      # agrees: it pairs a PR-head checkout with any cache write into the
+      # workspace and never reads the write step's `if:`, so no condition here
+      # could have satisfied it either. `.next/cache` lands in the workspace;
+      # `~/.npm` (saved above) does not, which is why only this one moved.
+      #
+      # The build output is handed to `save-next-cache` below, which has no
+      # PR content on disk. Push only — a PR run restores and never writes,
+      # because under pull_request_target a write goes to the default
+      # branch's cache scope anyway.
+      #
+      # Hidden files are included explicitly: upload-artifact v4 drops
+      # dot-prefixed paths by default, and every file here is under `.next/`.
+      - name: Upload the Next.js build cache for the save job
+        if: github.event_name == 'push' && steps.next-cache.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: next-cache-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .next/cache
+          include-hidden-files: true
+          # Consumed by the very next job; it is a transport, not a record.
+          retention-days: 1
+          if-no-files-found: error
+
+  # Sharded local-Supabase E2E. Each shard spins up a clean local Supabase stack
+  # + Next.js prod server (using the `.next` artifact built once above) and runs
+  # one balanced slice (2 chromium shards + 3 webkit shards, because WebKit runs
+  # only browser UI specs and naive cross-project sharding would pile all of
+  # WebKit onto the last shard). WebKit has ~half the tests but each costs far
+  # more CPU, so it gets more shards AND fewer workers per shard: at 6 WebKit
+  # workers on a 9-core runner, unrelated specs time out (screenshot stabilization,
+  # networkidle waits) — the failures moved between specs run to run.
+  # `workers` feeds PLAYWRIGHT_WORKERS. Argos merges all 5 shards into a single
+  # build via ARGOS_PARALLEL_NONCE / ARGOS_PARALLEL_TOTAL / ARGOS_PARALLEL_INDEX;
+  # if you add or remove a matrix entry, update ARGOS_PARALLEL_TOTAL to match.
+  #
+  # Shards do NOT `needs: e2e-build`. They start as soon as the gate passes and
+  # do their own setup (npm ci, Supabase, Playwright browsers, schema, edge
+  # functions) while e2e-build compiles, then block on the `.next` artifact just
+  # before starting the Next.js server ("Wait for the e2e-build artifact"). That
+  # overlap takes ~5 min off the wall clock. If e2e-build fails, every shard
+  # fails at the wait step, and e2e-local still requires e2e-build == success.
+  e2e-shard:
+    needs: [gate]
+    if: ${{ needs.gate.result == 'success' && needs.gate.outputs.trusted == 'true' }}
+    runs-on: pawtograder-e2e-shard
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: chromium-1
+            project: chromium
+            shard: 1
+            shard_total: 2
+            workers: 6
+            argos_index: 1
+          - id: chromium-2
+            project: chromium
+            shard: 2
+            shard_total: 2
+            workers: 6
+            argos_index: 2
+          - id: webkit-1
+            project: webkit
+            shard: 1
+            shard_total: 3
+            workers: 4
+            argos_index: 3
+          - id: webkit-2
+            project: webkit
+            shard: 2
+            shard_total: 3
+            workers: 4
+            argos_index: 4
+          - id: webkit-3
+            project: webkit
+            shard: 3
+            shard_total: 3
+            workers: 4
+            argos_index: 5
+    permissions:
+      contents: read
+      # Read-only: lets the wait step poll this run's jobs/artifacts for e2e-build.
+      actions: read
+    env:
+      # Per-run, per-shard project name so that concurrent jobs or shards running
+      # on different refs (or different runners in the same pool) don't clobber
+      # each other's Supabase containers / Docker volumes. The Supabase CLI takes
+      # this from `supabase/config.toml` `project_id`, so we sed-edit the
+      # checkout copy below before any `supabase` invocation.
+      # Keep <= 40 chars: Supabase CLI auto-truncates longer project_id values,
+      # which breaks `docker exec supabase_db_${SUPABASE_PROJECT}`.
+      SUPABASE_PROJECT: ptg-${{ github.run_id }}-${{ github.run_attempt }}-s${{ matrix.argos_index }}
+      # Supabase local-dev keys are deterministic (signed with the public
+      # "supabase-demo" JWT secret). Hardcoding lets us write .env.local before
+      # `supabase start` finishes.
+      LOCAL_SUPABASE_URL: http://127.0.0.1:54321
+      LOCAL_SUPABASE_ANON_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNni43kdQwgnWNReilDMblYTn_I0
+      LOCAL_SUPABASE_SERVICE_ROLE_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1vIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImV4cCI6MTk4MzgxMjk5Nn0.EGIM96RAZx35lJzdJsyH-qQwv8Hdp7fsn3W0YpN81IU
+      # Per-run, per-shard scratch dir for PID / log files. /tmp persists across
+      # jobs on self-hosted runners, so namespacing on run_id+attempt+shard
+      # prevents the cleanup `kill $(cat ...pid)` from targeting a stale PID that
+      # the OS has since recycled to an unrelated process.
+      RUN_TMP: /tmp/e2e-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Explicit: under pull_request_target a bare checkout is the BASE
+          # branch, which would test the wrong code and pass silently.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Fork code under pull_request_target is admitted by the trust gate
+          # (_trust-gate.yml: write access or a ci-approval reviewer), which every
+          # job doing this depends on. actions/checkout refuses it without this flag.
+          allow-unsafe-pr-checkout: true
+          persist-credentials: false
+
+      # Restore-only (populated by `e2e-build` on push): never write caches from
+      # a shard job that checks out PR code — CodeQL actions/cache-poisoning.
+      - name: Restore npm dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ env.CACHE_SCOPE }}-node-22-${{ hashFiles('package-lock.json') }}
+          # Own namespace first, then trunk. A push run's CACHE_SCOPE is
+          # `trunk`, so its list is trunk-only and cannot reach a `pr-*` entry.
+          restore-keys: |
+            npm-${{ runner.os }}-${{ env.CACHE_SCOPE }}-node-22-
+            npm-${{ runner.os }}-trunk-node-22-
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: supabase/setup-cli@v1
+        with:
+          # Pin to a known-good version. `latest` makes runs non-reproducible —
+          # bump deliberately when we want a new CLI.
+          version: 2.105.0
+
+      - name: Install dependencies
+        run: npm ci
 
       # No repo secrets go into .env.local — every value below is a literal or
       # is generated on the runner. The suite does not need the real ones:
@@ -282,6 +451,14 @@ jobs:
           # pull_request_target a PR runs the base branch's workflow, so a copy on a feature
           # branch never takes effect. Real providers live in exam-vision-e2e.yml.
           EXAM_VISION_PROVIDER=fake
+          # The CBTF check-in desk's Khoury Admin card lookup and PrairieTest providers also fail
+          # closed when unset (proctor-* functions answer 503). The fakes serve the fixture cards
+          # and reservations that tests/e2e/cbtf-proctoring.spec.ts taps; nothing leaves the runner.
+          # Same default-branch caveat as EXAM_VISION_PROVIDER above; until these lines reach the
+          # default branch, the factories fall back to the fakes on their own when the variables
+          # are unset and E2E_ENABLE=true with END_TO_END_SECRET (never in staging or production).
+          KHOURY_CARD_PROVIDER=fake
+          PRAIRIETEST_PROVIDER=fake
           # E2E_ENABLE only opens the edge functions' auth bypass. The GitHub
           # bypass is a separate flag: without it, isE2ERun still falls through
           # to cloneRepository -> getOctoKit and issues a real GitHub request,
@@ -306,7 +483,7 @@ jobs:
           DEPLOY_RUN_ATTEMPT=${GITHUB_RUN_ATTEMPT}
           GIT_COMMIT_SHA=${GITHUB_SHA}
           # Discord. Every REST call is redirected at the mock started below, so
-          # nothing in this job can reach discord.com. `discord-mock` is a
+          # nothing in this job can reach discord.com. discord-mock is a
           # container on the Supabase Docker network, so this hostname resolves
           # via Docker DNS from inside the Edge Functions runtime -- which is the
           # only consumer that has to resolve it. Host-side test code uses the
@@ -350,7 +527,7 @@ jobs:
           grep "^project_id" supabase/config.toml
 
       # Kick Supabase off in the background so its container pulls + migration
-      # run overlap with `next build` and `playwright install`.
+      # run overlap with `playwright install` (and with e2e-build, see e2e-shard).
       - name: Start local Supabase (background, fresh)
         run: |
           set -euo pipefail
@@ -362,8 +539,7 @@ jobs:
           # in use" — a container from the in-progress attempt hasn't released the
           # fixed port before the next bind. Reset this run's containers/volumes and
           # retry. The reset is scoped to SUPABASE_PROJECT (unique per run_id +
-          # attempt), so concurrent jobs sharing the runner pool are never touched.
-          # Backgrounded so the container pulls + migrations overlap with the build.
+          # attempt + shard), so concurrent jobs sharing the runner pool are never touched.
           nohup bash -c '
             set -uo pipefail
             reset_supabase() {
@@ -376,12 +552,11 @@ jobs:
             reset_supabase
             for attempt in $(seq 1 5); do
               echo "=== supabase start attempt ${attempt}/5 ==="
-              # Exclude analytics (Logflare) + vector: the tests do not use the
-              # logs UI, and these two containers are flaky to bring up healthy on
-              # CI runners — they intermittently report "unhealthy" and fail the
-              # whole start (and thus every retry). Skipping them keeps the schema,
-              # auth, storage, realtime, and edge-runtime services the suite needs.
-              if npx supabase start -x analytics,vector; then
+              # Exclude logflare, vector, studio, postgres-meta, and imgproxy:
+              # the tests do not use logs/Studio/imgproxy, and Supabase CLI 2.105.0
+              # expects `logflare` (not `analytics`) as the container name to exclude.
+              # Skipping these avoids logflare health-check flakes and trims ~450 MB of images.
+              if npx supabase start -x logflare,vector,studio,postgres-meta,imgproxy; then
                 echo 0 > "${RUN_TMP}/supabase-start.exitcode"
                 exit 0
               fi
@@ -394,69 +569,69 @@ jobs:
           ' > "$RUN_TMP/supabase-start.log" 2>&1 &
           echo $! > "$RUN_TMP/supabase-start.pid"
 
-      # Background the browser install (~30-90s, mostly downloads + apt-get).
+      # Background the browser install, overlapped with `supabase start`.
+      # Intentionally uncached: never write caches from a job that checked out
+      # PR code (CodeQL actions/cache-poisoning).
+      #
+      # System deps: the pawtograder-e2e-shard runner image
+      # (ghcr.io/pawtograder/actions-runner:e2e, k8s repo
+      # apps/arc/runner-images/e2e) bakes in Playwright's apt deps for chromium
+      # and webkit, plus that Playwright version's browsers under
+      # PLAYWRIGHT_BROWSERS_PATH. `--with-deps` on every run meant `apt-get
+      # update` + ~250 packages from the Ubuntu mirrors per shard; webkit shards
+      # timed out mid-download (PR #1467) and runs died on "Mirror sync in
+      # progress". So: ask THIS repo's Playwright which apt packages it needs
+      # (`install-deps --dry-run`) and check them with dpkg. All present -> plain
+      # `playwright install` (a no-op when the image's browsers match, a CDN
+      # download otherwise). Anything missing, or the check can't run (any other
+      # runner image, a Playwright bump that adds a package) -> the old
+      # `--with-deps` path, with retries for mirror syncs. Nothing here depends
+      # on the image existing.
       - name: Install Playwright Browsers (background)
+        env:
+          PW_BROWSER: ${{ matrix.project }}
         run: |
           set -euo pipefail
-          rm -f $RUN_TMP/playwright-install.exitcode
-          nohup bash -c 'npx playwright install --with-deps \
-            > $RUN_TMP/playwright-install.log 2>&1; \
-            echo $? > $RUN_TMP/playwright-install.exitcode' &
-
-      - name: Build Next.js (prod, port 3001)
-        env:
-          NEXT_PUBLIC_PAWTOGRADER_WEB_URL: http://localhost:3001
-          # A DSN for a Sentry that isn't there: tests/e2e/bugReport/identity.spec.ts (G1) starts
-          # a stub ingest on this port and checks the envelopes the browser and server send.
-          # Outside that test nothing listens, so reports fail to send and are dropped. Must match
-          # STUB_SENTRY_DSN in tests/e2e/bugReport/stubSentry.ts.
-          NEXT_PUBLIC_SENTRY_DSN: http://e2epublickey@127.0.0.1:54399/1
-          # The bug reporter's PR tier (spec §7.1) runs here with every other spec. Its test hooks
-          # and harness pages exist only in a build made with E2E_ENABLE=true (next.config.ts
-          # inlines it as BUG_REPORT_E2E). .env.local already sets it; this makes the build not
-          # depend on Next loading that file before next.config.ts. ci-fast is what CI=true picks
-          # anyway; the nightly and release tiers build with `full` instead.
-          E2E_ENABLE: "true"
-          SENTRY_BUILD_PROFILE: ci-fast
-        run: npm run build
-
-      # This job does NOT write the .next/cache entry, and that is structural
-      # rather than a condition anyone has to keep correct. It checks out the
-      # PR head and runs `npm ci` and `next build` on it, so a cache write
-      # anywhere in it is a cache-poisoning primitive the moment the guard
-      # protecting it is wrong — and CodeQL's actions/cache-poisoning query
-      # agrees: it pairs a PR-head checkout with any cache write into the
-      # workspace and never reads the write step's `if:`, so no condition here
-      # could have satisfied it either. `.next/cache` lands in the workspace;
-      # `~/.npm` (saved above) does not, which is why only this one moved.
-      #
-      # The build output is handed to `save-next-cache` below, which has no
-      # PR content on disk. Push only — a PR run restores and never writes,
-      # because under pull_request_target a write goes to the default
-      # branch's cache scope anyway.
-      #
-      # Hidden files are included explicitly: upload-artifact v4 drops
-      # dot-prefixed paths by default, and every file here is under `.next/`.
-      - name: Upload the Next.js build cache for the save job
-        if: github.event_name == 'push' && steps.next-cache.outputs.cache-hit != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: next-cache-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .next/cache
-          include-hidden-files: true
-          # Consumed by the very next job; it is a transport, not a record.
-          retention-days: 1
-          if-no-files-found: error
-
-      # prom-client is Node-only and lib/metrics.ts imports it dynamically, so
-      # webpack will happily split it into a CLIENT chunk if anything under a
-      # "use client" boundary ever imports the metrics helpers — the isNode()
-      # guard is a runtime check and does not prevent the split. This is the
-      # only place in CI a production build already exists, so the grep costs
-      # nothing here. tests/unit/prom-client-bundle.test.ts is the fast static
-      # counterpart that runs without a build.
-      - name: Assert prom-client is not in the client bundle
-        run: scripts/check-prom-client-bundle.sh
+          rm -f "$RUN_TMP/playwright-install.exitcode"
+          nohup bash -c '
+            set -uo pipefail
+            deps_present() {
+              local cmd pkgs missing
+              cmd="$(npx playwright install-deps --dry-run "$PW_BROWSER" 2>/dev/null)" || return 1
+              pkgs="$(printf "%s\n" "$cmd" | sed -n "s/.*--no-install-recommends \([^\"]*\).*/\1/p")"
+              if [ -z "$pkgs" ]; then
+                echo "could not parse install-deps --dry-run output: $cmd"
+                return 1
+              fi
+              # shellcheck disable=SC2086 # word-split the package list on purpose
+              missing="$(dpkg-query -W -f="\${Package} \${db:Status-Status}\n" $pkgs 2>&1 | grep -v " installed\$" || true)"
+              if [ -n "$missing" ]; then
+                echo "system deps missing:"
+                printf "%s\n" "$missing"
+                return 1
+              fi
+            }
+            echo "runner image marker: $(cat /etc/playwright-deps-installed 2>/dev/null || echo none)" \
+              "PLAYWRIGHT_BROWSERS_PATH=${PLAYWRIGHT_BROWSERS_PATH:-unset}"
+            if deps_present; then
+              echo "=== system deps preinstalled; playwright install $PW_BROWSER (no --with-deps) ==="
+              install_args=("$PW_BROWSER")
+            else
+              echo "=== system deps not all present; falling back to --with-deps ==="
+              install_args=(--with-deps "$PW_BROWSER")
+            fi
+            for attempt in 1 2 3; do
+              echo "=== playwright install attempt ${attempt}/3 (${install_args[*]}) ==="
+              if npx playwright install "${install_args[@]}"; then
+                echo 0 > "${RUN_TMP}/playwright-install.exitcode"
+                exit 0
+              fi
+              echo "playwright install failed on attempt ${attempt}; retrying in $((attempt * 5))s"
+              sleep $((attempt * 5))
+            done
+            echo 1 > "${RUN_TMP}/playwright-install.exitcode"
+            exit 1
+          ' > "$RUN_TMP/playwright-install.log" 2>&1 &
 
       - name: Wait for Playwright install
         run: |
@@ -547,7 +722,9 @@ jobs:
       # (no Next.js / edge-functions needed). Convention: files named
       # tests/unit/issue*.test.ts gate on RUN_SUPABASE_INTEGRATION_TESTS=true
       # and self-skip otherwise — set the env var here so they actually run.
+      # Run once on chromium-1.
       - name: Run Jest integration tests
+        if: matrix.argos_index == 1
         env:
           SUPABASE_URL: ${{ env.LOCAL_SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ env.LOCAL_SUPABASE_ANON_KEY }}
@@ -560,14 +737,18 @@ jobs:
       # column default or CHECK constraint uses a function the roles reaching
       # it cannot execute, or service_role loses a pgmq_public function; warns (annotation only)
       # on .rpc() calls from user clients to functions authenticated cannot execute.
+      # Run once on chromium-1.
       - name: Check function grants
+        if: matrix.argos_index == 1
         run: npm run check:function-grants
 
       # Foreign keys into repositories and submissions are NO ACTION, not CASCADE, so a delete
       # path that misses a child table fails with 23503 instead of destroying graded work. Fails
       # when a foreign key into either table is new or changed, when a registered SQL delete path
       # does not clear a NO ACTION child table, or when anything else deletes those rows directly.
+      # Run once on chromium-1.
       - name: Check delete paths
+        if: matrix.argos_index == 1
         run: npm run check:delete-paths
 
       # The course credential specs (tests/e2e/course-gemini-key-*.spec.ts) connect as postgres to
@@ -608,6 +789,72 @@ jobs:
             exit 1
           fi
 
+      # e2e-build runs concurrently with this job's setup (see the comment on
+      # e2e-shard). Block here until its artifact exists; fail fast if it failed.
+      #
+      # Partial "Re-run failed jobs" subtlety (verified on run 49901227471): GitHub
+      # clones the earlier successful `e2e-build` job into the new `run_attempt`
+      # (preserving its original `started_at` and `completed_at`) without rerunning it,
+      # so the artifact on the run is still named `next-build-<run_id>-<earlier_attempt>`,
+      # NOT `next-build-<run_id>-<current_attempt>`. Once `e2e-build` in
+      # `$GITHUB_RUN_ATTEMPT` is `completed success`, we pick the newest non-expired
+      # `next-build-<run_id>-*` artifact with `created_at >= build_started_at`:
+      #   - Fresh run / "Re-run all jobs": `build_started_at` is the new build's start
+      #     time, so earlier-attempt artifacts (`created_at < build_started_at`) are
+      #     excluded and we wait until the new attempt's upload lands.
+      #   - "Re-run failed jobs": the cloned job keeps attempt 1's `started_at`, so
+      #     attempt 1's artifact satisfies `created_at >= build_started_at` immediately.
+      - name: Wait for the e2e-build artifact
+        id: wait-build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          auth=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
+          for i in $(seq 1 180); do
+            build_info=$(
+              curl -sf "${auth[@]}" "$api/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+                | jq -r '[.jobs[] | select(.name == "e2e-build")][0] | select(. != null) | "\(.status)\t\(.conclusion // "none")\t\(.started_at // "")"'
+            ) || build_info=""
+            IFS=$'\t' read -r build_status build_conclusion build_started_at <<< "$build_info"
+            case "$build_status $build_conclusion" in
+              "completed success")
+                artifact=$(
+                  page=1
+                  matches=""
+                  while :; do
+                    resp=$(curl -sf "${auth[@]}" "$api/artifacts?per_page=100&page=$page") || exit 1
+                    matches+=$'\n'$(echo "$resp" | jq -c --arg prefix "next-build-${GITHUB_RUN_ID}-" --arg since "$build_started_at" \
+                      '.artifacts[] | select(.expired == false and (.name | startswith($prefix)) and ($since == "" or .created_at >= $since))')
+                    count=$(echo "$resp" | jq '.artifacts | length')
+                    [ "$count" -lt 100 ] && break
+                    page=$((page + 1))
+                  done
+                  printf '%s\n' "$matches" | jq -s -r 'sort_by(.created_at) | last | .name // ""'
+                ) || artifact=""
+                if [ -n "$artifact" ]; then
+                  echo "artifact $artifact is ready after ~$((i * 10))s (e2e-build started_at=$build_started_at)"
+                  echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+                ;;
+              completed*)
+                echo "::error::e2e-build finished without success ($build_status $build_conclusion)"
+                exit 1
+                ;;
+            esac
+            sleep 10
+          done
+          echo "::error::timed out after 30 min waiting for e2e-build artifact"
+          exit 1
+
+      - name: Download compiled Next.js build
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ steps.wait-build.outputs.artifact }}
+          path: .next
+
       - name: Start Next.js prod server
         run: |
           set -euo pipefail
@@ -628,6 +875,31 @@ jobs:
             tail -n 200 $RUN_TMP/next-server.log || true
             exit 1
           fi
+          # Warm the Next.js image optimizer cache for BOTH `image/webp` (what Chromium and
+          # WebKit negotiate) and `*/*` (`image/png`) across every width `<Logo>` renders
+          # (`width={30}` -> 32/64, `width={100}` -> 128/256).
+          #
+          # Root cause (reproduced locally on Next.js 15.3.6): `fetchInternalImage` passes
+          # the calling request's TCP socket into `MockedResponse` inside
+          # `ResponseCache.batcher`. If the first browser request for an uncached
+          # `(url, w, q, mimeType)` key aborts mid-navigation, `send` destroys the stream
+          # without ending `MockedResponse`, `hasStreamed` never resolves, and every future
+          # request for that key deadlocks forever (while `curl` with `Accept: */*` hits the
+          # separate `image/png` key and still answers in <10ms). Combined with
+          # `images.minimumCacheTTL: 86400` in next.config.ts, warming all browser keys
+          # serially here ensures no test request ever enters `fetchInternalImage`.
+          for logo in Logo-Light.png Logo-Dark.png; do
+            for w in 32 64 128 256; do
+              for accept in "image/webp" "*/*"; do
+                url="http://localhost:3001/_next/image?url=%2F${logo}&w=${w}&q=75"
+                if ! curl -sf -o /dev/null --max-time 30 -H "Accept: ${accept}" "$url"; then
+                  echo "::error::image optimizer did not answer $url (Accept: ${accept}) within 30s"
+                  tail -n 200 $RUN_TMP/next-server.log || true
+                  exit 1
+                fi
+              done
+            done
+          done
 
       # Must come after `supabase start`: the mock joins the Supabase Docker
       # network so the Edge Functions runtime can resolve `discord-mock`, and
@@ -646,7 +918,22 @@ jobs:
           # the mock rather than surfacing as 136 skipped tests.
           curl -sf http://127.0.0.1:8788/__mock/health
 
-      - name: Run Playwright tests
+      # Cheap CPU evidence for sizing PLAYWRIGHT_WORKERS: samples this container's
+      # cgroup usage/throttling every 15s while Playwright runs. Printed by the
+      # stop step and uploaded with server-logs. Also probes the header logo through
+      # the image optimizer and as a static file (5s cap each): some chromium-1/webkit-1
+      # runs have had /_next/image?url=/Logo-Light.png stop answering mid-run.
+      - name: Start CPU sampler
+        run: |
+          nohup bash -c 'while :; do
+            img=$(curl -s -o /dev/null --max-time 5 -H "Accept: image/webp" -w "%{http_code}/%{time_total}" "http://localhost:3001/_next/image?url=%2FLogo-Light.png&w=32&q=75")
+            png=$(curl -s -o /dev/null --max-time 5 -w "%{http_code}/%{time_total}" "http://localhost:3001/Logo-Light.png")
+            echo "$(date -u +%H:%M:%S) $(tr "\n" " " < /sys/fs/cgroup/cpu.stat 2>/dev/null) load=$(cut -d" " -f1-3 /proc/loadavg) img=$img png=$png"
+            sleep 15
+          done' > $RUN_TMP/cpu.log 2>&1 &
+          echo $! > $RUN_TMP/cpu-sampler.pid
+
+      - name: Run Playwright tests (${{ matrix.id }})
         env:
           BASE_URL: http://localhost:3001
           # A skipped Discord spec here would report coverage that never ran, which is exactly how
@@ -709,7 +996,18 @@ jobs:
           #
           # OIDC is the third option and would need `id-token: write` plus
           # enabling it in the Argos project settings.
-        run: npx playwright test
+          #
+          # @argos-ci/playwright auto-detects Playwright's --shard=i/N (N > 1) and uses
+          # ARGOS_PARALLEL_TOTAL / ARGOS_PARALLEL_INDEX to merge all 5 project-split shards
+          # into a single `argos/platform` visual build keyed by ARGOS_PARALLEL_NONCE.
+          # `${{ github.run_id }}-${{ github.run_attempt }}` matches @argos-ci/core's GitHub
+          # Actions default so Argos's GitHub App partial-rerun backfill reuses prior-attempt
+          # shards on "Re-run failed jobs" once the workflow run completes.
+          ARGOS_PARALLEL_NONCE: ${{ github.run_id }}-${{ github.run_attempt }}
+          ARGOS_PARALLEL_TOTAL: "5"
+          ARGOS_PARALLEL_INDEX: ${{ matrix.argos_index }}
+          PLAYWRIGHT_WORKERS: ${{ matrix.workers }}
+        run: npx playwright test --project=${{ matrix.project }} --shard=${{ matrix.shard }}/${{ matrix.shard_total }}
 
       - name: Tail server logs on failure
         if: failure()
@@ -723,18 +1021,22 @@ jobs:
         run: |
           kill "$(cat $RUN_TMP/edge-functions.pid 2>/dev/null)" 2>/dev/null || true
           kill "$(cat $RUN_TMP/next-server.pid 2>/dev/null)" 2>/dev/null || true
-          # Capture full Supabase container logs while the stack is still up.
+          kill "$(cat $RUN_TMP/cpu-sampler.pid 2>/dev/null)" 2>/dev/null || true
+          # Capture full Supabase container logs in parallel while the stack is still up.
           mkdir -p server-logs
           for c in $(docker ps --filter "label=com.supabase.cli.project=${SUPABASE_PROJECT}" --format '{{.Names}}'); do
-            docker logs "$c" > "server-logs/${c}.log" 2>&1 || true
+            docker logs "$c" > "server-logs/${c}.log" 2>&1 &
           done
-          docker logs discord-mock > server-logs/discord-mock.log 2>&1 || true
+          docker logs discord-mock > server-logs/discord-mock.log 2>&1 &
+          wait || true
           # This runner is self-hosted and /tmp persists, so a leaked container
           # would hold port 8788 and stay joined to a Supabase network that the
           # `supabase stop` below is about to delete.
           ./scripts/start-discord-mock.sh --stop || true
           cp -f $RUN_TMP/edge-functions.log server-logs/edge-functions.log 2>/dev/null || true
           cp -f $RUN_TMP/next-server.log    server-logs/next-server.log    2>/dev/null || true
+          cp -f $RUN_TMP/cpu.log            server-logs/cpu.log            2>/dev/null || true
+          echo '--- cpu.log (cgroup cpu.stat every 15s) ---'; cat $RUN_TMP/cpu.log 2>/dev/null || true
           npx supabase stop --no-backup || true
 
       - name: Upload server logs
@@ -743,44 +1045,69 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: server-logs
+          name: server-logs-${{ matrix.id }}
           path: server-logs/
           retention-days: 14
 
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.id }}
           path: playwright-report/
           retention-days: 30
+
+  # NOT `if: needs.gate.outputs.trusted == 'true'`. `e2e-local` is a REQUIRED
+  # status context in both rulesets and GitHub reports a SKIPPED job as Success,
+  # so gating the job let an untrusted PR satisfy it having run nothing. The job
+  # runs either way on a throwaway GitHub-hosted VM (never touches the
+  # self-hosted E2E pool) and fails immediately if the trust gate failed/refused
+  # the ref OR if `e2e-build` / any `e2e-shard` failed. `!cancelled()` so that a
+  # gate which FAILED (an API it could not resolve) is red too.
+  e2e-local:
+    needs: [gate, e2e-build, e2e-shard]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Require a trusted ref
+        if: ${{ needs.gate.result != 'success' || needs.gate.outputs.trusted != 'true' }}
+        run: |
+          echo "::error title=Untrusted ref::E2E cannot run for this PR. ${{ needs.gate.result != 'success' && 'The trust gate could not resolve a verdict — see the gate job.' || 'Add the contributor to the pawtograder-contributors team, or have a ci-approval reviewer approve the run (Review deployments on the PR).' }}"
+          exit 1
+      - name: Verify build and all E2E shards succeeded
+        if: ${{ needs.e2e-build.result != 'success' || needs.e2e-shard.result != 'success' }}
+        run: |
+          echo "::error title=E2E failed::e2e-build=${{ needs.e2e-build.result }}, e2e-shard=${{ needs.e2e-shard.result }}"
+          exit 1
 
   # --------------------------------------------------------------------------
   # save-next-cache — the ONLY writer of the nextjs-* cache entry.
   #
   # Exists so that the cache write and PR-supplied code are never in the same
-  # job. e2e-local builds the PR's code and hands the result over as an
+  # job. e2e-build builds the PR's code and hands the result over as an
   # artifact; this job has no PR content on disk at all — its checkout is
   # `github.sha`, and it only runs on `push`, where that is the pushed commit
   # on main or staging.
   #
   # The key is recomputed here rather than passed as a job output from
-  # e2e-local, deliberately: an output produced by a job that ran PR code is
+  # e2e-build, deliberately: an output produced by a job that ran PR code is
   # the output-clobbering pattern, and recomputing it from a FRESH checkout is
   # also strictly more robust than computing it after a build. That is what
   # the exclusions below were working around — `next build` writes
   # .next/server/**/*.js and creates next-env.d.ts at the repo root, both of
   # which match `**/*.[jt]s`, so a key computed post-build could never equal
   # the pre-build restore key without them. They stay because the key must
-  # remain byte-identical to e2e-local's restore key, which still carries
+  # remain byte-identical to e2e-build's restore key, which still carries
   # them; change one and you must change both, and the symptom of getting it
   # wrong is silent (every run falls back to a restore-keys prefix match).
   # --------------------------------------------------------------------------
   save-next-cache:
-    needs: e2e-local
+    needs: [e2e-build, e2e-local]
     # `push` only, and gated on e2e-local actually succeeding: a cache
     # populated from a build whose test suite failed is not one later runs
     # should start from.
-    if: ${{ github.event_name == 'push' && needs.e2e-local.result == 'success' && needs.e2e-local.outputs.next_cache_hit != 'true' }}
+    if: ${{ github.event_name == 'push' && needs.e2e-local.result == 'success' && needs.e2e-build.outputs.next_cache_hit != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -794,12 +1121,12 @@ jobs:
       - name: Download the Next.js build cache
         uses: actions/download-artifact@v4
         with:
-          name: next-cache-${{ github.run_id }}-${{ github.run_attempt }}
+          name: next-cache-${{ github.run_id }}-${{ needs.e2e-build.outputs.build_attempt }}
           path: .next/cache
       - name: Save next.js build
         uses: actions/cache/save@v4
         with:
           path: .next/cache
-          # Byte-identical to e2e-local's restore key. This job only runs on
+          # Byte-identical to e2e-build's restore key. This job only runs on
           # `push`, so CACHE_SCOPE is `trunk` on both sides.
           key: nextjs-${{ runner.os }}-${{ env.CACHE_SCOPE }}-${{ hashFiles('package-lock.json') }}-${{ hashFiles('**/*.[jt]s', '**/*.[jt]sx', '!**/node_modules/**', '!**/.next/**', '!**/next-env.d.ts') }}

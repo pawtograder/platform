@@ -20,6 +20,7 @@ import {
 } from "@/lib/gradebookExpressionMonaco";
 import { Badge, Box, Button, Flex, HStack, Icon, Input, Text, Textarea, VStack } from "@chakra-ui/react";
 import type { Monaco } from "@monaco-editor/react";
+import { accessibleMonacoTheme, registerAccessibleMonacoThemes } from "@/components/ui/monaco-a11y-theme";
 import dynamic from "next/dynamic";
 import type * as MathJSType from "mathjs";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -145,6 +146,19 @@ export function ExpressionBuilder(props: Props) {
     [gradebookColumns]
   );
 
+  // Subscribe to `gradebooks.expression_prefix` (prepended to score & render
+  // expressions) so validation and preview re-run if another instructor edits it.
+  const expressionPrefix = useGradebookExpressionPrefix();
+
+  // In collapsed mode (or before any student exists in the class), still run a
+  // lightweight runtime check so type/return-shape errors (e.g. sum(5) or a bare
+  // multi-column glob) surface and block saving in the normal modal too (#841).
+  const validationStudentId =
+    isExpanded && selectedStudentId
+      ? selectedStudentId
+      : selectedStudentId || sortedStudents[0]?.private_profile_id || "__validation_preview__";
+  const hasRealSelectedStudent = isExpanded && Boolean(selectedStudentId);
+
   /**
    * When expanded, intermediates + hover spans are recomputed only after this
    * catches up to `expression` (debounced). The evaluator always runs on the
@@ -191,7 +205,7 @@ export function ExpressionBuilder(props: Props) {
     }
     const trimmed = expression.trim();
     if (trimmed) {
-      const quick = validateExpressionString(math, gradebookController, trimmed, editingColumnId);
+      const quick = validateExpressionString(math, gradebookController, trimmed, editingColumnId, expressionPrefix);
       if (quick.parseError) {
         return {
           isValid: false,
@@ -217,9 +231,10 @@ export function ExpressionBuilder(props: Props) {
         math,
         gradebookController,
         expression,
-        studentId: isExpanded ? selectedStudentId : "",
+        studentId: validationStudentId,
         editingColumnId,
-        captureIntermediates: isExpanded && intermediatesCatchUp
+        captureIntermediates: hasRealSelectedStudent && intermediatesCatchUp,
+        expressionPrefix
       });
     } catch (e) {
       return {
@@ -239,9 +254,10 @@ export function ExpressionBuilder(props: Props) {
     gradebookController,
     expression,
     debouncedExpression,
-    selectedStudentId,
+    validationStudentId,
+    hasRealSelectedStudent,
     editingColumnId,
-    isExpanded,
+    expressionPrefix,
     gradebookColumnsKey
   ]);
 
@@ -252,12 +268,12 @@ export function ExpressionBuilder(props: Props) {
   const selectedStudent = students.find((s) => s.private_profile_id === selectedStudentId);
 
   // Evaluate the render expression against the current final score so the
-  // preview can show both forms side-by-side. Subscribe to
-  // `gradebooks.expression_prefix` (prepended to every render expression) so
-  // the preview re-renders if another instructor edits the prefix.
-  const expressionPrefix = useGradebookExpressionPrefix();
+  // preview can show both forms side-by-side.
   const rawScore =
-    validation.evaluation && !validation.evaluation.error && typeof validation.evaluation.rawResult === "number"
+    hasRealSelectedStudent &&
+    validation.evaluation &&
+    !validation.evaluation.error &&
+    typeof validation.evaluation.rawResult === "number"
       ? (validation.evaluation.rawResult as number)
       : undefined;
   const renderExpressionResult: RenderExpressionResult | null = useMemo(() => {
@@ -296,7 +312,11 @@ export function ExpressionBuilder(props: Props) {
                 : undefined
           }
         />
-        <ValidationStatus validation={validation} expression={expression} />
+        <ValidationStatus
+          validation={validation}
+          expression={expression}
+          showEvaluationResult={hasRealSelectedStudent}
+        />
       </VStack>
     );
   }
@@ -386,6 +406,7 @@ export function ExpressionBuilder(props: Props) {
             validation={validation}
             renderExpressionResult={renderExpressionResult}
             renderExpression={renderExpression}
+            hasStudent={hasRealSelectedStudent}
           />
 
           <InlineLineAnnotatedEditor
@@ -396,7 +417,11 @@ export function ExpressionBuilder(props: Props) {
             gradebookColumns={gradebookColumns}
           />
 
-          <ValidationStatus validation={validation} expression={expression} />
+          <ValidationStatus
+            validation={validation}
+            expression={expression}
+            showEvaluationResult={hasRealSelectedStudent}
+          />
 
           {validation.evaluation?.incompleteValues && (
             <Box borderWidth="1px" borderColor="orange.300" rounded="sm" p={2} bg="orange.50">
@@ -428,13 +453,15 @@ export function ExpressionBuilder(props: Props) {
 function FinalResultBadges({
   validation,
   renderExpressionResult,
-  renderExpression
+  renderExpression,
+  hasStudent
 }: {
   validation: ValidationResult;
   renderExpressionResult: RenderExpressionResult | null;
   renderExpression?: string | null;
+  hasStudent: boolean;
 }) {
-  const hasScore = !!validation.evaluation && !validation.evaluation.error;
+  const hasScore = hasStudent && !!validation.evaluation && !validation.evaluation.error;
   const scoreText = hasScore ? validation.evaluation!.result : "—";
   const hasRender = Boolean((renderExpression ?? "").trim());
   return (
@@ -494,7 +521,7 @@ function InlineLineAnnotatedEditor({
   gradebookColumns: GradebookColumn[];
 }) {
   const { colorMode } = useColorMode();
-  const monacoTheme = colorMode === "dark" ? "vs-dark" : "vs";
+  const monacoTheme = accessibleMonacoTheme(colorMode);
   const evaluation = validation.evaluation;
   const lines = useMemo(() => expression.split("\n"), [expression]);
   const lineCount = Math.max(6, Math.min(24, lines.length + 2));
@@ -550,6 +577,7 @@ function InlineLineAnnotatedEditor({
   }, []);
 
   const handleBeforeMount = useCallback((monaco: Monaco) => {
+    registerAccessibleMonacoThemes(monaco);
     monacoRef.current = monaco;
     // Expose the Monaco namespace globally so E2E tests (and devtools) can
     // reach the editor models without us having to plumb a custom helper
@@ -703,7 +731,15 @@ function InlineLineAnnotatedEditor({
   );
 }
 
-function ValidationStatus({ validation, expression }: { validation: ValidationResult; expression: string }) {
+function ValidationStatus({
+  validation,
+  expression,
+  showEvaluationResult
+}: {
+  validation: ValidationResult;
+  expression: string;
+  showEvaluationResult: boolean;
+}) {
   if (validation.isEmpty) {
     return (
       <Text fontSize="xs" color="fg.muted">
@@ -743,7 +779,7 @@ function ValidationStatus({ validation, expression }: { validation: ValidationRe
         <Icon as={LuCircleAlert} mt="2px" />
         <VStack align="stretch" gap={0}>
           <Text fontSize="xs" fontWeight="semibold">
-            Evaluation error for selected student:
+            {showEvaluationResult ? "Evaluation error for selected student:" : "Expression error:"}
           </Text>
           <Text fontSize="xs" whiteSpace="pre-wrap">
             {validation.evaluation.error}
@@ -752,7 +788,7 @@ function ValidationStatus({ validation, expression }: { validation: ValidationRe
       </HStack>
     );
   }
-  if (validation.evaluation && !validation.evaluation.error) {
+  if (showEvaluationResult && validation.evaluation && !validation.evaluation.error) {
     return (
       <HStack gap={1} color="green.600" data-testid="expression-ok">
         <Icon as={LuCheck} />

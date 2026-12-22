@@ -1,5 +1,6 @@
 "use client";
 
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import AutograderConfiguration from "@/components/ui/autograder-configuration";
 import { Alert } from "@/components/ui/alert";
 import RepoFileEditor from "@/components/github/RepoFileEditor";
@@ -22,17 +23,20 @@ import {
   Button,
   Fieldset,
   Heading,
+  HStack,
   Input,
   Link,
   NativeSelectField,
   NativeSelectRoot,
-  RadioGroup
+  RadioGroup,
+  Text
 } from "@chakra-ui/react";
 import { useUpdate } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Controller, FieldValues } from "react-hook-form";
+import { RepoSetupStateBadge, useAssignmentRepoSetup } from "../RepoSetupStatus";
 
 export default function AutograderPage() {
   const { assignment_id, course_id } = useParams();
@@ -50,7 +54,9 @@ export default function AutograderPage() {
     watch,
     reset,
     setValue,
-    formState: { errors }
+    getValues,
+    getFieldState,
+    formState: { errors, dirtyFields }
   } = useForm<AutograderWithAssignment>({
     refineCoreProps: {
       action: "edit",
@@ -74,6 +80,30 @@ export default function AutograderPage() {
   // this, opening assignment A and then B would leave B's rollback baseline holding A's
   // value.
   const savedForAssignmentId = useRef<string | undefined>(undefined);
+  // Last non-empty recordedGraderRepo already synchronized with this form, so a clean form refreshes
+  // when setup replaces an existing grader pointer (e.g. after a course org change) without reverting
+  // a freshly saved custom pointer before refreshChecks() lands.
+  const lastSyncedRecordedGraderRepo = useRef<string | null | undefined>(undefined);
+  // Preserve user-edited dirty field values across query refetches. @refinedev/react-hook-form
+  // 4.10.1 registers its own useEffect before ours that copies refreshed query data into every
+  // registered field via `setValue`, overwriting dirty fields BEFORE our `reset(..., { keepDirtyValues: true })`
+  // can run. Tracking user-driven `type === "change"` edits in a ref lets us restore them after
+  // synchronizing the refreshed query baseline (which the rollback snapshot still needs).
+  const dirtyEditsRef = useRef<Record<string, unknown>>({});
+
+  useEffect(() => {
+    const subscription = watch((_values, { name, type }) => {
+      if (type !== "change" || !name) return;
+      if (getFieldState(name as keyof AutograderWithAssignment).isDirty) {
+        dirtyEditsRef.current[name] = getValues(name as keyof AutograderWithAssignment);
+      } else {
+        delete dirtyEditsRef.current[name];
+      }
+    });
+    return () => subscription.unsubscribe();
+  }, [watch, getValues, getFieldState]);
+
+  const { checks: repoSetupChecks, rows: repoSetupRows, refreshChecks } = useAssignmentRepoSetup();
 
   useEffect(() => {
     const data = query?.data?.data;
@@ -85,6 +115,8 @@ export default function AutograderPage() {
     if (reseed) {
       savedForAssignmentId.current = currentId;
       savedHasAutograder.current = data.assignments?.has_autograder;
+      lastSyncedRecordedGraderRepo.current = undefined;
+      dirtyEditsRef.current = {};
       reset(data);
       return;
     }
@@ -95,8 +127,13 @@ export default function AutograderPage() {
     // Letting `reset` apply it snapped the radio back to the old setting after a
     // successful save, and the next save then wrote that stale value back to the DB
     // and pushed grade.yml into the handout again.
+    // Re-apply any dirty user edits captured before @refinedev/react-hook-form's effect ran.
+    const preservedEdits = { ...dirtyEditsRef.current };
     reset({ ...data, assignments: { ...data.assignments, has_autograder: savedHasAutograder.current } });
-  }, [query?.data?.data, reset, assignment_id]);
+    for (const [fieldName, fieldValue] of Object.entries(preservedEdits)) {
+      setValue(fieldName as keyof AutograderWithAssignment, fieldValue as never, { shouldDirty: true });
+    }
+  }, [query?.data?.data, reset, setValue, assignment_id]);
 
   const onSubmit = useCallback(
     async (values: FieldValues) => {
@@ -201,6 +238,8 @@ export default function AutograderPage() {
         rowUpdatedAt = flagRow?.updated_at ?? null;
         if (!autograderFlagChanged) {
           savedHasAutograder.current = nextHasAutograder;
+          dirtyEditsRef.current = {};
+          refreshChecks();
           return;
         }
         const syncResult = await assignmentSyncAutograderWorkflow(
@@ -217,6 +256,8 @@ export default function AutograderPage() {
         // showed Enabled or rolled back to the wrong value.
         const persistedHasAutograder = syncResult?.has_autograder ?? nextHasAutograder;
         savedHasAutograder.current = persistedHasAutograder;
+        dirtyEditsRef.current = {};
+        refreshChecks();
         // ALWAYS reapply, not only when the sync coerced the request. `refineCore.onFinish`
         // has already kicked off the autograder refetch while the assignment row still held
         // the PRIOR flag, so the effect above can reset the radio to that old value mid-save.
@@ -424,7 +465,7 @@ export default function AutograderPage() {
         throw syncError;
       }
     },
-    [refineCore, assignment_id, course_id, mutateAssignment, setValue, query?.data?.data]
+    [refineCore, assignment_id, course_id, mutateAssignment, setValue, query?.data?.data, refreshChecks]
   );
   const currentGraderRepo = watch("grader_repo");
   const currentAssignment = watch("assignments");
@@ -435,6 +476,42 @@ export default function AutograderPage() {
   const [graderOrg, graderRepoName, ...graderRepoExtra] =
     typeof currentGraderRepo === "string" ? currentGraderRepo.split("/") : [];
   const graderRepoIsValid = !!graderOrg && !!graderRepoName && graderRepoExtra.length === 0;
+
+  // The solution repo is created in the background after the assignment is inserted, so this page
+  // can open before it exists and the form loads grader_repo = null. When the setup job records
+  // it (the setup provider re-reads the pointer on every setup-row broadcast), refetch the row
+  // rather than only patching the field: the save handler's rollback snapshot is built from the
+  // query data, and a stale snapshot would write the null grader_repo and config back on a failed
+  // workflow sync, undoing the setup. The field is also filled at once so the page updates without
+  // waiting on the refetch; only an empty value is ever filled, never one the instructor typed.
+  const recordedGraderRepo = repoSetupChecks?.grader_repo;
+  const graderRepoDirty = !!dirtyFields.grader_repo;
+  useEffect(() => {
+    if (!recordedGraderRepo) return;
+    if (currentGraderRepo === recordedGraderRepo) {
+      lastSyncedRecordedGraderRepo.current = recordedGraderRepo;
+      return;
+    }
+    // Preserve instructor edits, and ignore an older recordedGraderRepo we already synced
+    // (e.g. immediately after saving a new grader_repo before refreshChecks() returns it).
+    if (graderRepoDirty || lastSyncedRecordedGraderRepo.current === recordedGraderRepo) return;
+    lastSyncedRecordedGraderRepo.current = recordedGraderRepo;
+    // Snapshot any currently dirty fields before triggering query.refetch() so
+    // @refinedev/react-hook-form's internal setValue effect cannot clobber them.
+    const captureDirty = (fields: Record<string, unknown>, prefix = "") => {
+      for (const [key, val] of Object.entries(fields)) {
+        const path = prefix ? `${prefix}.${key}` : key;
+        if (val === true) {
+          dirtyEditsRef.current[path] = getValues(path as keyof AutograderWithAssignment);
+        } else if (val && typeof val === "object") {
+          captureDirty(val as Record<string, unknown>, path);
+        }
+      }
+    };
+    captureDirty(dirtyFields as Record<string, unknown>);
+    setValue("grader_repo", recordedGraderRepo, { shouldDirty: false });
+    void query?.refetch();
+  }, [currentGraderRepo, graderRepoDirty, recordedGraderRepo, dirtyFields, getValues, setValue, query]);
 
   if (query?.isLoading || formLoading) {
     return <div>Loading...</div>;
@@ -480,7 +557,7 @@ export default function AutograderPage() {
               label="Autograder configuration for this assignment"
               helperText={
                 currentAssignment?.git_provider === "forgejo"
-                  ? "Disabling the autograder removes the grading workflow from the handout repository, and each push to the default branch creates a submission for you to grade by hand. Student repositories created after that start no grading runs. Student repositories that already exist keep their own copy of grade.yml, because Forgejo cannot sync handout changes into them yet: their pushes still start a grading run, which Pawtograder ignores but students see fail in Forgejo Actions."
+                  ? "Toggling the autograder updates the grading workflow (grade.yml) in the handout repository for newly created student repositories. Because Forgejo cannot yet sync handout changes into student repositories that already exist, turning the autograder off leaves any existing repositories that already have grade.yml with it (their pushes create submissions directly, though Forgejo Actions runs will fail), and turning it on leaves any existing repositories created without grade.yml lacking it (their pushes still create submissions for manual grading instead of running the autograder)."
                   : "Disabling the autograder removes the grading workflow from the handout repository, so no grading runs start and every push creates a submission for you to grade by hand. Student repositories that already exist keep their copy of the workflow until they are next synced with the handout."
               }
               errorText={errors.enabled?.message?.toString()}
@@ -528,16 +605,25 @@ export default function AutograderPage() {
           </Fieldset.Content>
           <Fieldset.Content>
             {currentAssignment?.git_provider === "forgejo" ? (
-              // Nothing creates a Forgejo assignment's grader repo, so the instructor names an existing one.
+              // A Forgejo assignment's grader stays on GitHub (D6); the instructor can point it
+              // at any existing GitHub grader repo (or wait for the background setup if the course
+              // has a GitHub organization).
               <Field
                 label="Grader repository"
                 helperText="The GitHub repository (owner/name) with the grader and its pawtograder.yml. A Forgejo assignment's grader stays on GitHub."
               >
                 <Input placeholder="owner/name" {...register("grader_repo")} />
+                {!currentGraderRepo && repoSetupRows.solution && repoSetupRows.solution.state !== "ready" && (
+                  <SolutionRepoSetupState />
+                )}
               </Field>
             ) : (
               <Field label="Solution Repository">
-                <Link href={`https://github.com/${currentGraderRepo}`}>{currentGraderRepo}</Link>
+                {currentGraderRepo ? (
+                  <Link href={`https://github.com/${currentGraderRepo}`}>{currentGraderRepo}</Link>
+                ) : (
+                  <SolutionRepoSetupState />
+                )}
               </Field>
             )}
           </Fieldset.Content>
@@ -571,5 +657,38 @@ export default function AutograderPage() {
         </Fieldset.Root>
       )}
     </div>
+  );
+}
+
+/** Shown in place of the link while no solution repository is recorded: why, and what is happening. */
+function SolutionRepoSetupState() {
+  const { rows, checks } = useAssignmentRepoSetup();
+  const row = rows.solution;
+  if (checks && (checks.repo_mode === "none" || checks.repo_mode === "no_submission")) {
+    return (
+      <Text fontSize="sm" color="fg.muted">
+        Not applicable: this assignment does not use GitHub repositories.
+      </Text>
+    );
+  }
+  return (
+    <HStack>
+      <RepoSetupStateBadge row={row} />
+      {row?.state === "skipped" && row.last_error ? (
+        <ReportBlock>
+          <Text fontSize="sm" color="fg.muted">
+            {row.last_error}
+          </Text>
+        </ReportBlock>
+      ) : (
+        <Text fontSize="sm" color="fg.muted">
+          {row?.state === "failed"
+            ? "Creation failed. See Repository setup on the assignment overview to retry."
+            : row?.state === "skipped"
+              ? "Not created automatically."
+              : "Not created yet. It is set up in the background after the assignment is created."}
+        </Text>
+      )}
+    </HStack>
   );
 }

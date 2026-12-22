@@ -151,9 +151,9 @@ export function unevenPagesError(totalPages: number, pagesPerExam: number): stri
 }
 
 /**
- * Why a batch in `status` can't be processed, or null if it can. The Scans page only offers
- * Process for these two states; the RPC has no status guard, so re-processing a completed batch
- * would send it back to review.
+ * Why a batch in `status` can't be processed, or null if it can. Matches the Scans page and
+ * enqueue_exam_process_batch: only uploaded or errored batches can be processed (review, busy,
+ * and completed batches are refused).
  */
 export function processBatchError(status: string): string | null {
   if (status === "uploaded" || status === "error") return null;

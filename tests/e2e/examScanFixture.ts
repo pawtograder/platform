@@ -164,7 +164,7 @@ export async function processToReview(batchId: number) {
         await runExamWorker();
         return batchStatus(batchId);
       },
-      { timeout: 60_000, intervals: [1000, 2000, 3000] }
+      { timeout: 60_000, intervals: [200, 500, 1000] }
     )
     .toBe("review");
 }

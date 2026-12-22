@@ -1,3 +1,4 @@
+import SessionUserRecovery from "@/components/SessionUserRecovery";
 import { BugReportIdentity } from "@/components/bugReport/BugReportProvider";
 import { createClient } from "@/utils/supabase/server";
 import { Link, Box, Flex, VStack, HStack, Heading, Text } from "@chakra-ui/react";
@@ -53,6 +54,11 @@ export default async function AdminLayout({ children }: AdminLayoutProps) {
 
   return (
     <TimeZoneProvider courseTimeZone={ADMIN_DISPLAY_TIME_ZONE}>
+      {/* Same self-healing the course layout installs: without it, an admin tab
+          whose session was signed out or swapped in another tab keeps showing
+          this dashboard — the most sensitive surface in the app — until someone
+          reloads by hand (issue #911). */}
+      <SessionUserRecovery userId={user.id} />
       <BugReportIdentity role="admin" userId={user.id} />
       <Box minH="100vh" bg="bg.canvas">
         <Box as="header" bg="bg" shadow="sm" borderBottom="1px" borderColor="border.muted">
@@ -150,6 +156,18 @@ export default async function AdminLayout({ children }: AdminLayoutProps) {
                   fontWeight="medium"
                 >
                   LTI Contexts
+                </Link>
+                <Link
+                  href="/admin/testing-centers"
+                  color="blue.600"
+                  _hover={{ color: "blue.800" }}
+                  px={3}
+                  py={2}
+                  rounded="md"
+                  fontSize="sm"
+                  fontWeight="medium"
+                >
+                  Testing Centers
                 </Link>
                 <Link
                   href="/admin/notifications"

@@ -11,8 +11,11 @@ const DEFAULT_EXCLUDES = [
   // and axe scans it like first-party UI. If a scan surfaces a violation inside
   // Monaco internals we cannot configure away, re-add the *narrowest* selector
   // here with the axe rule id and reason.
-  // SurveyJS emits its own tree with unlabeled buttons and low-contrast palette.
-  // Cover both legacy (sv-) and modern (sd-) class prefixes plus its action surfaces.
+  // SurveyJS emits its own third-party tree (e.g. unlabeled buttons and matrix /
+  // read-only heading markup in multi-page survey and poll specs). Primary button
+  // and validation error contrast is fixed via `components/survey/surveyThemes.ts`
+  // (#905); keep the subtree exclude here until non-contrast SurveyJS rules are
+  // resolved or scoped per-rule across `survey-assignment-grading` / `polls`.
   "[data-surveyjs]",
   ".sv-root",
   ".sv_main",
@@ -24,15 +27,9 @@ const DEFAULT_EXCLUDES = [
   // and focusable scroll region that axe flags.
   '[id^="pyret-repl-region-"]',
   // `.w-md-editor` is scanned, not excluded: excluding it hid #908.
-  // `chakra-react-select` multi-value chips render `<span aria-label="Remove
-  // …"><span role="button"><svg/></span></span>`, which axe flags as
-  // aria-prohibited-attr (aria-label on a plain span) AND aria-command-name
-  // (role=button with no name). The library renders emotion class hashes only
-  // — no stable class to exclude — so match the structural pattern instead.
-  // Scoped narrowly so it can't mask first-party Remove buttons that already
-  // have proper roles. Requires `:has()`, supported by every browser axe runs
-  // under in our suite.
-  'span[aria-label^="Remove "]:has(> span[role="button"])',
+  // `chakra-react-select` multi-value chips are also scanned, not excluded:
+  // student multi-selects use `accessibleSelectComponents()` (#909) so remove
+  // controls render as named `<button>` elements rather than roleless spans.
   // `Finalize Submission Early` is a PopConfirm trigger that renders `loading`/
   // `disabled` states via Chakra's built-in opacity overlay. The faded colors
   // (fg #86b296 on bg #ebfbf1, 2.22:1) trip color-contrast even though WCAG

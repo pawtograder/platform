@@ -24,8 +24,11 @@ const SAVED_STATUS = "Saved";
 const exactly = (text: string) => new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
 const UNSAVABLE_STATUS = "Your saved answers didn't load, so changes can't be saved. Reload the page to try again.";
 const REFUSED_STATUS = "This survey no longer accepts changes, so your latest answers aren't saved.";
+const CLOSED_UNSAVED_STATUS =
+  "This survey is closed and no longer accepts responses. Your latest edits were not saved.";
 
 test.describe("Survey answers survive leaving the page and losing the network", () => {
+  test.describe.configure({ mode: "parallel" });
   let course: Course;
   let student: User;
   let instructor: User;
@@ -250,7 +253,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
 
   test("an answer typed right before a reload is stored and shown after the reload", async ({ page }) => {
     const survey = await seedSurvey("Fast Reload Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     const { writes: storageWrites, drainStorageWrites } = await recordBrowserStorageWrites(page);
     await page.clock.install();
 
@@ -280,7 +283,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
 
   test("an answer given offline is saved after reconnecting, and the page says which", async ({ page }) => {
     const survey = await seedSurvey("Offline Answer Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     const { writes: storageWrites, drainStorageWrites } = await recordBrowserStorageWrites(page);
 
     await page.goto(`/course/${course.id}/surveys/${survey.id}`);
@@ -312,7 +315,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
 
   test("a Complete that fails offline keeps the form, and succeeds once back online", async ({ page }) => {
     const survey = await seedSurvey("Offline Complete Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
 
     await page.goto(`/course/${course.id}/surveys/${survey.id}`);
     const input = page.getByRole("textbox", { name: "Question 1" });
@@ -349,7 +352,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
 
   test("a Complete the server refuses keeps the form, and can be pressed again", async ({ page }) => {
     const survey = await seedSurvey("Server Error Complete Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     // The first submit gets a 500 from the server; everything else goes through.
     let refusedSubmit = false;
     await page.route("**/rest/v1/survey_responses*", async (route) => {
@@ -394,7 +397,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
       is_submitted: false
     });
     if (seedError) throw new Error(`Failed to seed the response: ${seedError.message}`);
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     let releaseSubmit = () => {};
     const submitReleased = new Promise<void>((resolve) => {
       releaseSubmit = () => resolve();
@@ -451,7 +454,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     // The stuck request is only given up on after the page's 10 s save time limit.
     test.setTimeout(90_000);
     const survey = await seedSurvey("Stuck Save Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     const writesSent = await neverAnswerFirstWrite(page);
 
     await page.goto(`/course/${course.id}/surveys/${survey.id}`);
@@ -468,7 +471,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
   test("a save that never gets a response does not hold up Complete", async ({ page }) => {
     test.setTimeout(90_000);
     const survey = await seedSurvey("Stuck Save Complete Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     const writesSent = await neverAnswerFirstWrite(page);
 
     await page.goto(`/course/${course.id}/surveys/${survey.id}`);
@@ -488,7 +491,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
   }) => {
     test.skip(browserName !== "chromium", "Holds the first save with the Chrome DevTools Protocol");
     const survey = await seedSurvey("Reload Behind Slow Save Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     // The first save has to stay unanswered through the reload. A page.route would also hold up
     // the keepalive request sent while the page unloads (see the fast-reload test), and removing
     // it releases the held request. So hold that one request with the DevTools Protocol and let
@@ -531,7 +534,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     // The page gives up on the submit after its 10 s limit, then has to find out what happened.
     test.setTimeout(90_000);
     const survey = await seedSurvey("Lost Answer Complete Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     await loseTheSubmitResponse(page);
 
     await page.goto(`/course/${course.id}/surveys/${survey.id}`);
@@ -548,7 +551,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
   test("a Complete whose answer is lost counts as submitted when the student's clock runs ahead", async ({ page }) => {
     test.setTimeout(90_000);
     const survey = await seedSurvey("Fast Clock Complete Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     // The student's computer clock is two minutes ahead of the server's. The database stamps
     // submitted_at itself on the first submit, so the two clocks disagree about when it happened.
     await page.clock.install({ time: new Date(Date.now() + 2 * 60_000) });
@@ -567,7 +570,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
 
   test("a Complete whose reply is lost to a dropped connection is reported as submitted", async ({ page }) => {
     const survey = await seedSurvey("Dropped Connection Complete Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     // The submit reaches the database, then the connection is reset before the reply gets back.
     await page.route("**/rest/v1/survey_responses*", async (route) => {
       const body = route.request().postDataJSON() as { is_submitted?: boolean } | null;
@@ -594,7 +597,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     page
   }) => {
     const survey = await seedSurvey("Network Drop Complete Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     // The submit reaches the database, then the network goes down before the reply gets back.
     await page.route("**/rest/v1/survey_responses*", async (route) => {
       const body = route.request().postDataJSON() as { is_submitted?: boolean } | null;
@@ -648,7 +651,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
       is_submitted: false
     });
     if (seedError) throw new Error(`Failed to seed the response: ${seedError.message}`);
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
 
     await page.goto(`/course/${course.id}/surveys/${survey.id}`);
     const input = page.getByRole("textbox", { name: "Question 1" });
@@ -669,7 +672,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     page
   }) => {
     const survey = await seedSurvey("Editable Submitted In Another Tab Survey", { allowResponseEditing: true });
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
 
     await page.goto(`/course/${course.id}/surveys/${survey.id}`);
     const input = page.getByRole("textbox", { name: "Question 1" });
@@ -699,7 +702,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
       is_submitted: true
     });
     if (seedError) throw new Error(`Failed to seed the response: ${seedError.message}`);
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     let responseWrites = 0;
     page.on("request", (request) => {
       if (request.method() === "POST" && request.url().includes("/rest/v1/survey_responses")) responseWrites += 1;
@@ -711,6 +714,86 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     await expect(input).toHaveValue("Submitted answer");
     await expect(input).toBeEditable();
     // Every text the save status shows, in order, and every toast, as a screen reader would hear them.
+    await page.evaluate(
+      ({ statusTexts, closedUnsavedStatus }) => {
+        const seen = { statuses: [] as string[], toasts: [] as string[] };
+        (window as unknown as { __seen: typeof seen }).__seen = seen;
+        const toastsSeen = new WeakSet<Element>();
+        new MutationObserver(() => {
+          const shown = Array.from(document.querySelectorAll('[role="status"]'))
+            .map((element) => element.textContent ?? "")
+            .map(
+              (text) =>
+                statusTexts.find((candidate) => text === candidate) ??
+                (text.includes(closedUnsavedStatus) ? closedUnsavedStatus : undefined)
+            )
+            .find((match): match is string => Boolean(match));
+          if (shown && seen.statuses[seen.statuses.length - 1] !== shown) seen.statuses.push(shown);
+          for (const toast of document.querySelectorAll('[data-scope="toast"][data-part="root"]')) {
+            if (toastsSeen.has(toast) || !toast.textContent) continue;
+            toastsSeen.add(toast);
+            seen.toasts.push(toast.textContent);
+          }
+        }).observe(document.body, { subtree: true, childList: true, characterData: true });
+      },
+      {
+        statusTexts: [
+          "Saving…",
+          SAVED_STATUS,
+          OFFLINE_STATUS,
+          "Not saved yet. Retrying…",
+          "Your latest answers aren't saved.",
+          REFUSED_STATUS
+        ],
+        closedUnsavedStatus: CLOSED_UNSAVED_STATUS
+      }
+    );
+    const seenSoFar = () =>
+      page.evaluate(() => (window as unknown as { __seen: { statuses: string[]; toasts: string[] } }).__seen);
+
+    // The instructor closes the survey while the student has it open. The page still shows it and
+    // lets the student type, but the database refuses any change to the response now; on 42501 the
+    // page confirms the survey is closed, locks the form read-only, and shows the closed warning.
+    const { error: closeError } = await supabase.from("surveys").update({ status: "closed" }).eq("id", survey.id);
+    if (closeError) throw new Error(`Failed to close the survey: ${closeError.message}`);
+    await input.fill("Edited after the survey closed");
+
+    await expect(page.getByRole("status").filter({ hasText: CLOSED_UNSAVED_STATUS })).toBeVisible({
+      timeout: 30_000
+    });
+    await expect(input).not.toBeEditable();
+    expect(await seenSoFar()).toEqual({ statuses: ["Saving…", CLOSED_UNSAVED_STATUS], toasts: [] });
+    // Sending the same answers again would only be refused again, so nothing more goes out, even
+    // past the 1 s delay before a first retry.
+    await page.clock.runFor(1_100);
+    expect(await seenSoFar()).toEqual({ statuses: ["Saving…", CLOSED_UNSAVED_STATUS], toasts: [] });
+    await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+    expect(await storedResponse(survey.id)).toEqual({ q1: "Submitted answer", is_submitted: true });
+    expect(responseWrites).toBe(1);
+  });
+
+  test("an edit to a submitted response when response editing is disabled since the page loaded says the survey no longer accepts changes", async ({
+    page
+  }) => {
+    const survey = await seedSurvey("Editing Disabled After Submit Survey", { allowResponseEditing: true });
+    const { error: seedError } = await supabase.from("survey_responses").insert({
+      survey_id: survey.id,
+      profile_id: student.private_profile_id,
+      response: { q1: "Submitted answer" },
+      is_submitted: true
+    });
+    if (seedError) throw new Error(`Failed to seed the response: ${seedError.message}`);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
+    let responseWrites = 0;
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().includes("/rest/v1/survey_responses")) responseWrites += 1;
+    });
+    await page.clock.install();
+
+    await page.goto(`/course/${course.id}/surveys/${survey.id}`);
+    const input = page.getByRole("textbox", { name: "Question 1" });
+    await expect(input).toHaveValue("Submitted answer");
+    await expect(input).toBeEditable();
     await page.evaluate(
       (statusTexts) => {
         const seen = { statuses: [] as string[], toasts: [] as string[] };
@@ -740,19 +823,17 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     const seenSoFar = () =>
       page.evaluate(() => (window as unknown as { __seen: { statuses: string[]; toasts: string[] } }).__seen);
 
-    // The instructor closes the survey while the student has it open. The page still shows it and
-    // lets the student type, but the database refuses any change to the response now.
-    const { error: closeError } = await supabase.from("surveys").update({ status: "closed" }).eq("id", survey.id);
-    if (closeError) throw new Error(`Failed to close the survey: ${closeError.message}`);
-    await input.fill("Edited after the survey closed");
+    const { error: disableEditError } = await supabase
+      .from("surveys")
+      .update({ allow_response_editing: false })
+      .eq("id", survey.id);
+    if (disableEditError) throw new Error(`Failed to disable editing: ${disableEditError.message}`);
+    await input.fill("Edited after editing disabled");
 
-    // A refusal and running out of retries both end with the answers not saved.
     await expect(page.getByRole("status").filter({ hasText: "answers aren't saved." })).toBeVisible({
       timeout: 30_000
     });
     expect(await seenSoFar()).toEqual({ statuses: ["Saving…", REFUSED_STATUS], toasts: [] });
-    // Sending the same answers again would only be refused again, so nothing more goes out, even
-    // past the 1 s delay before a first retry.
     await page.clock.runFor(1_100);
     expect(await seenSoFar()).toEqual({ statuses: ["Saving…", REFUSED_STATUS], toasts: [] });
     await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
@@ -764,7 +845,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     // The retries have to run out first: about 15 s.
     test.setTimeout(90_000);
     const survey = await seedSurvey("Try Again Focus Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     let serverDown = true;
     await page.route("**/rest/v1/survey_responses*", async (route) => {
       if (route.request().method() !== "POST" || !serverDown) return route.fallback();
@@ -789,7 +870,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
   test("a Complete that never gets an answer and never reached the database keeps the form", async ({ page }) => {
     test.setTimeout(90_000);
     const survey = await seedSurvey("Unanswered Complete Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     // The submit is held and never sent on, so only the draft row with the same answer exists.
     await page.route("**/rest/v1/survey_responses*", async (route) => {
       const body = route.request().postDataJSON() as { is_submitted?: boolean } | null;
@@ -814,7 +895,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
 
   test("when the saved answers can't be loaded, the page says new answers can't be saved", async ({ page }) => {
     const survey = await seedSurvey("Unreadable Response Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     // Loading the student's response fails. The page can't tell a draft from a submitted response
     // then, so it saves nothing, and the student has to be told.
     await page.route("**/rest/v1/survey_responses*", async (route) => {
@@ -838,7 +919,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
 
   test("the save status changes when a save starts and when it lands, not on every keystroke", async ({ page }) => {
     const survey = await seedSurvey("Status Per Save Survey");
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
 
     await page.goto(`/course/${course.id}/surveys/${survey.id}`);
     const input = page.getByRole("textbox", { name: "Question 1" });
@@ -868,7 +949,7 @@ test.describe("Survey answers survive leaving the page and losing the network", 
     test(`the save status meets text contrast in ${colorScheme} mode`, async ({ page }) => {
       test.setTimeout(90_000);
       const survey = await seedSurvey(`Status Contrast Survey (${colorScheme})`);
-      await loginAsUser(page, student, course);
+      await loginAsUser(page, student, course, true, { navigateTo: false });
       await page.emulateMedia({ colorScheme });
 
       await page.goto(`/course/${course.id}/surveys/${survey.id}`);

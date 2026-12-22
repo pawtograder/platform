@@ -49,12 +49,20 @@ const savedQuestion = {
   grading_tolerance: null
 };
 
+const templatePage = {
+  id: 101,
+  page_number: 1,
+  image_path: "classes/1/exams/3/template/page-1.png",
+  width: 850,
+  height: 1100
+};
+
 jest.mock("@/utils/supabase/client", () => ({
   createClient: () => ({
     storage: { from: () => ({ createSignedUrl: async () => ({ data: null, error: null }) }) },
     rpc: async () => ({ data: null, error: null }),
     from: (table: string) => {
-      const rows = table === "exam_questions" ? [savedQuestion] : [];
+      const rows = table === "exam_questions" ? [savedQuestion] : table === "exam_template_pages" ? [templatePage] : [];
       const result: Record<string, unknown> = { data: rows, error: null, count: 0 };
       const builder: Record<string, unknown> = {};
       for (const m of ["select", "eq", "order", "in", "limit"]) builder[m] = () => builder;
@@ -89,7 +97,8 @@ const job = () => ({
   error: null,
   created_at: new Date().toISOString(),
   started_at: new Date().toISOString(),
-  finished_at: null
+  finished_at: null,
+  template_page_ids: [101]
 });
 
 jest.mock("@/lib/exam/examExtraction", () => {
