@@ -84,6 +84,7 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
   const [savedPolicy, setSavedPolicy] = useState<AssignmentGradingPolicyRow | null>(null);
   const [activeSubmissionsCount, setActiveSubmissionsCount] = useState<number>(0);
   const [assignedReviewsCount, setAssignedReviewsCount] = useState<number>(0);
+  const [rubricChecksCount, setRubricChecksCount] = useState<number>(0);
 
   // Editable form state
   const [enabled, setEnabled] = useState(false);
@@ -198,12 +199,27 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
             .eq("rubric_id", loadedAssignment.grading_rubric_id)
         : Promise.resolve({ count: 0, error: null });
 
-      const [subCountRes, raCountRes] = await Promise.all([subCountQuery, raCountPromise]);
+      const rubricChecksPromise = loadedAssignment.grading_rubric_id
+        ? supabase
+            .from("rubric_checks")
+            .select("id", { count: "exact", head: true })
+            .eq("rubric_id", loadedAssignment.grading_rubric_id)
+            .eq("class_id", courseId)
+        : Promise.resolve({ count: 0, error: null });
+
+      const [subCountRes, raCountRes, rubricChecksRes] = await Promise.all([
+        subCountQuery,
+        raCountPromise,
+        rubricChecksPromise
+      ]);
       if (!subCountRes.error) {
         setActiveSubmissionsCount(subCountRes.count ?? 0);
       }
       if (!raCountRes.error) {
         setAssignedReviewsCount(raCountRes.count ?? 0);
+      }
+      if (!rubricChecksRes.error) {
+        setRubricChecksCount(rubricChecksRes.count ?? 0);
       }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to load auto-assignment settings.");
@@ -638,8 +654,15 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
 
                 <HStack justify="space-between">
                   <Text color="fg.muted">Grading rubric</Text>
-                  <Badge size="xs" colorPalette={assignment?.grading_rubric_id ? "green" : "orange"}>
-                    {assignment?.grading_rubric_id ? "Configured" : "Not set"}
+                  <Badge
+                    size="xs"
+                    colorPalette={assignment?.grading_rubric_id && rubricChecksCount > 0 ? "green" : "orange"}
+                  >
+                    {!assignment?.grading_rubric_id
+                      ? "Not set"
+                      : rubricChecksCount > 0
+                        ? `Ready (${rubricChecksCount} check${rubricChecksCount === 1 ? "" : "s"})`
+                        : "Empty (0 checks)"}
                   </Badge>
                 </HStack>
 
@@ -674,11 +697,11 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
                   </Alert>
                 )}
 
-                {!assignment?.grading_rubric_id && (
-                  <Alert status="info" title="No grading rubric">
+                {(!assignment?.grading_rubric_id || rubricChecksCount === 0) && (
+                  <Alert status="info" title="No grading rubric checks yet">
                     <Text fontSize="xs">
-                      Add a grading rubric to this assignment before running auto-assignment. Once added, scheduled runs
-                      will retry automatically.
+                      Add at least one check to this assignment&rsquo;s grading rubric before auto-assignment runs.
+                      Autograder-only assignments with empty placeholder rubrics are skipped automatically.
                     </Text>
                   </Alert>
                 )}
@@ -689,7 +712,12 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
                   variant="outline"
                   colorPalette="blue"
                   loading={runningNow}
-                  disabled={!savedPolicy?.enabled || hasUnsavedChanges || !assignment?.grading_rubric_id}
+                  disabled={
+                    !savedPolicy?.enabled ||
+                    hasUnsavedChanges ||
+                    !assignment?.grading_rubric_id ||
+                    rubricChecksCount === 0
+                  }
                   onClick={() => void handleRunNow()}
                 >
                   <FiPlay /> Run Auto-Assign Now

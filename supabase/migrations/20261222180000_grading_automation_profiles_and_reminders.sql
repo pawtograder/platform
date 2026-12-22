@@ -716,6 +716,25 @@ BEGIN
     RETURN jsonb_build_object('status', 'waiting_config', 'error', v_last_error);
   END IF;
 
+  -- Every newly created assignment gets an empty placeholder grading rubric; only auto-assign
+  -- once the grading rubric has at least one check configured so autograder-only assignments
+  -- are never distributed for hand grading.
+  IF NOT EXISTS (
+    SELECT 1
+    FROM public.rubric_checks rchk
+    WHERE rchk.rubric_id = v_assignment.grading_rubric_id
+  ) THEN
+    v_last_error := 'Grading rubric has no rubric checks configured yet. Will retry automatically once rubric checks are added.';
+    UPDATE public.assignment_grading_policies
+    SET last_run_at = v_now,
+        last_assigned_count = 0,
+        last_unassigned_count = 0,
+        last_error = v_last_error,
+        updated_at = v_now
+    WHERE assignment_id = p_assignment_id;
+    RETURN jsonb_build_object('status', 'waiting_config', 'error', v_last_error);
+  END IF;
+
   -- Check whether the class has at least one active eligible staff member in the configured pool.
   SELECT EXISTS (
     SELECT 1
@@ -1644,6 +1663,12 @@ BEGIN
       ON c.id = a.class_id
      AND COALESCE(c.archived, false) = false
     WHERE gp.enabled = true
+      AND a.grading_rubric_id IS NOT NULL
+      AND EXISTS (
+        SELECT 1
+        FROM public.rubric_checks rchk
+        WHERE rchk.rubric_id = a.grading_rubric_id
+      )
       AND (
         gp.last_error IS NULL
         OR gp.last_run_at IS NULL
@@ -1716,7 +1741,7 @@ BEGIN
           -- can become due before the assignment's base due_date.
           a.due_date > now()
           AND (
-            (a.minutes_due_after_lab IS NOT NULL AND a.due_date <= now() + make_interval(days => 14))
+            a.minutes_due_after_lab IS NOT NULL
             OR EXISTS (
               SELECT 1
               FROM public.assignment_due_date_exceptions e
@@ -1790,6 +1815,11 @@ BEGIN
       v_reviews_assigned := v_reviews_assigned + COALESCE((v_res->>'assigned_count')::integer, 0);
     EXCEPTION WHEN OTHERS THEN
       RAISE WARNING 'run_grading_automation_cron: assignment % failed: %', v_row.assignment_id, SQLERRM;
+      UPDATE public.assignment_grading_policies
+      SET last_run_at = now(),
+          last_error = left('Cron error: ' || SQLERRM, 500),
+          updated_at = now()
+      WHERE assignment_id = v_row.assignment_id;
     END;
   END LOOP;
 
@@ -1811,6 +1841,10 @@ BEGIN
       v_overdue_sent := v_overdue_sent + COALESCE((v_res->>'overdue_sent')::integer, 0);
     EXCEPTION WHEN OTHERS THEN
       RAISE WARNING 'run_grading_automation_cron: class % reminders failed: %', v_row.class_id, SQLERRM;
+      UPDATE public.course_grading_reminder_settings
+      SET last_checked_at = now(),
+          updated_at = now()
+      WHERE class_id = v_row.class_id;
     END;
   END LOOP;
 
@@ -1830,18 +1864,14 @@ GRANT EXECUTE ON FUNCTION public.run_grading_automation_cron() TO service_role;
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
-    BEGIN
-      IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'run-grading-automation-every-5-minutes') THEN
-        PERFORM cron.unschedule('run-grading-automation-every-5-minutes');
-      END IF;
-      PERFORM cron.schedule(
-        'run-grading-automation-every-5-minutes',
-        '*/5 * * * *',
-        $cron$SELECT public.run_grading_automation_cron();$cron$
-      );
-    EXCEPTION WHEN OTHERS THEN
-      RAISE NOTICE 'Unable to schedule grading automation cron job: %', SQLERRM;
-    END;
+    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'run-grading-automation-every-5-minutes') THEN
+      PERFORM cron.unschedule('run-grading-automation-every-5-minutes');
+    END IF;
+    PERFORM cron.schedule(
+      'run-grading-automation-every-5-minutes',
+      '*/5 * * * *',
+      $cron$SELECT public.run_grading_automation_cron();$cron$
+    );
   ELSE
     RAISE NOTICE 'pg_cron extension not available - grading automation schedule not created';
   END IF;
