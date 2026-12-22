@@ -862,23 +862,12 @@ export default class TableController<
   private _pendingOperations: BroadcastMessage[] = [];
   private _debounceTimeout: NodeJS.Timeout | null = null;
   private _isProcessingBatch: boolean = false;
+  /** Settles when the batch of realtime operations being processed now has been applied. */
+  private _batchProcessing: Promise<void> | null = null;
   /** A full refresh queued behind the refetch in flight; see {@link _refetchAllDataAfterInFlight}. */
   private _followUpRefetch: Promise<void> | null = null;
   /** See the `trailingReconnectRefetch` constructor option. */
   private _trailingReconnectRefetch: boolean = false;
-  /**
-   * Read ordering. Every read (full, incremental, id batch, single row) takes a sequence number
-   * when it starts, and so does every local change (a broadcast that carries its row, a delete,
-   * an optimistic write). While reads are in flight, `_rowVersions` holds, per row id, the number
-   * of the latest read or change that wrote or removed it. A read may not touch a row that a later
-   * one has written, so responses can land in any order. A full snapshot covers every row, also
-   * those it found gone, so it raises `_versionFloor` instead of recording each row. Once no read
-   * is in flight both are reset: every later read starts after all of them. See {@link _claimRow}.
-   */
-  private _readSeq: number = 0;
-  private _openReads: number = 0;
-  private _rowVersions: Map<IDType, number> = new Map();
-  private _versionFloor: number = 0;
   /** Tracks the maximum updated_at timestamp (ms) of rows currently loaded. Used for incremental refetches. */
   private _maxUpdatedAtMs: number | null = null;
   /**
@@ -1029,52 +1018,6 @@ export default class TableController<
     return this._keyedRow(data) as unknown as ResultOne | undefined;
   }
 
-  /** Starts a read and returns its sequence number. Pair it with {@link _endRead} in a finally. */
-  private _beginRead(): number {
-    this._openReads++;
-    return ++this._readSeq;
-  }
-
-  private _endRead(): void {
-    this._openReads = Math.max(0, this._openReads - 1);
-    if (this._openReads === 0) {
-      this._rowVersions.clear();
-      this._versionFloor = 0;
-    }
-  }
-
-  /** True when a read or local change that started after `seq` has written or removed `id`. */
-  private _isNewerThan(id: IDType, seq: number): boolean {
-    return Math.max(this._versionFloor, this._rowVersions.get(id) ?? 0) > seq;
-  }
-
-  /**
-   * Call before writing or removing a row. `seq` is the number of the read whose response is being
-   * applied; leave it out for a local change, which counts as starting now. Returns false, and the
-   * caller must leave the row alone, when a later read or change has already written or removed it.
-   */
-  private _claimRow(id: IDType, seq?: number): boolean {
-    if (seq === undefined) {
-      if (this._openReads > 0) this._rowVersions.set(id, ++this._readSeq);
-      return true;
-    }
-    if (this._isNewerThan(id, seq)) return false;
-    // With only this read open there is no other read to overtake, so skip the bookkeeping.
-    if (this._openReads > 1) this._rowVersions.set(id, seq);
-    return true;
-  }
-
-  /** Runs `read`, then applies its result while the read still counts as open. */
-  private async _readThenApply<T>(read: () => Promise<T>, apply: (result: T, seq: number) => void): Promise<void> {
-    const seq = this._beginRead();
-    try {
-      const result = await read();
-      if (!this._closed) apply(result, seq);
-    } finally {
-      this._endRead();
-    }
-  }
-
   /**
    * Allow subclasses to enqueue a broadcast message for debounced processing.
    * Performs basic validation and table-name matching before queueing.
@@ -1156,6 +1099,10 @@ export default class TableController<
 
     // Set processing flag and take snapshot of pending operations
     this._isProcessingBatch = true;
+    let finishBatch!: () => void;
+    this._batchProcessing = new Promise<void>((resolve) => {
+      finishBatch = resolve;
+    });
     const operations = [...this._pendingOperations];
     this._pendingOperations = [];
     this._debounceTimeout = null;
@@ -1193,27 +1140,31 @@ export default class TableController<
 
     // Process batches in chronological order, awaiting each batch to complete
     // before moving to the next to prevent race conditions
-    for (const batch of batches) {
-      try {
-        switch (batch.type) {
-          case "INSERT":
-            await this._handleInsertBatch(batch.messages);
-            break;
-          case "UPDATE":
-            await this._handleUpdateBatch(batch.messages);
-            break;
-          case "DELETE":
-            await this._handleDeleteBatch(batch.messages);
-            break;
+    try {
+      for (const batch of batches) {
+        try {
+          switch (batch.type) {
+            case "INSERT":
+              await this._handleInsertBatch(batch.messages);
+              break;
+            case "UPDATE":
+              await this._handleUpdateBatch(batch.messages);
+              break;
+            case "DELETE":
+              await this._handleDeleteBatch(batch.messages);
+              break;
+          }
+        } catch (error) {
+          // Log error but continue processing remaining batches
+          Sentry.captureException(error);
         }
-      } catch (error) {
-        // Log error but continue processing remaining batches
-        Sentry.captureException(error);
       }
+    } finally {
+      // Clear processing flag
+      this._isProcessingBatch = false;
+      this._batchProcessing = null;
+      finishBatch();
     }
-
-    // Clear processing flag
-    this._isProcessingBatch = false;
 
     // If more operations arrived while we were processing, schedule another batch
     if (this._pendingOperations.length > 0) {
@@ -1315,7 +1266,6 @@ export default class TableController<
 
     this._isRefetching = true;
     this._refetchListeners.forEach((listener) => listener(true));
-    const seq = this._beginRead();
 
     const sinceIso = new Date(this._maxUpdatedAtMs).toISOString();
 
@@ -1372,24 +1322,20 @@ export default class TableController<
         // Advance watermark as we see rows; ensures subsequent calls continue where we left off
         this._bumpMaxUpdatedAtFrom(row as unknown as Record<string, unknown>);
 
-        // Rows a later read or change has written are left as they are (see _claimRow).
         if (existing && !matchesFilter) {
           // No longer matches → remove
-          if (this._removeRow(id, seq)) {
-            left.push(existing as unknown as ResultOne);
-            currentById.delete(id);
-          }
+          this._removeRow(id);
+          left.push(existing as unknown as ResultOne);
+          currentById.delete(id);
         } else if (existing && matchesFilter) {
           // Update in place
-          if (this._updateRow(id, row as ResultOne & { id: IDType }, false, seq)) {
-            currentById.set(id, row as unknown as PossiblyTentativeResult<ResultOne>);
-          }
+          this._updateRow(id, row as ResultOne & { id: IDType }, false);
+          currentById.set(id, row as unknown as PossiblyTentativeResult<ResultOne>);
         } else if (!existing && matchesFilter) {
           // Newly matching / newly created
-          if (this._addRow({ ...(row as ResultOne), __db_pending: false } as PossiblyTentativeResult<ResultOne>, seq)) {
-            entered.push(row);
-            currentById.set(id, row as unknown as PossiblyTentativeResult<ResultOne>);
-          }
+          this._addRow({ ...(row as ResultOne), __db_pending: false } as PossiblyTentativeResult<ResultOne>);
+          entered.push(row);
+          currentById.set(id, row as unknown as PossiblyTentativeResult<ResultOne>);
         }
         // else (!existing && !matchesFilter) → ignore
       }
@@ -1405,7 +1351,6 @@ export default class TableController<
       Sentry.captureException(error);
       this._maxUpdatedAtMs = null;
     } finally {
-      this._endRead();
       this._isRefetching = false;
       this._refetchListeners.forEach((listener) => listener(false));
     }
@@ -1477,21 +1422,16 @@ export default class TableController<
     // Set refetch state to true and notify listeners
     this._isRefetching = true;
     this._refetchListeners.forEach((listener) => listener(true));
-    const seq = this._beginRead();
 
     try {
-      const newData = await this._fetchInitialData(true);
-      // Taken after the fetch: realtime and other reads may have changed rows meanwhile.
       const oldRows = [...this._rows];
+      const newData = await this._fetchInitialData(true);
 
       // Convert new data to our internal format
-      const newRows = this._mergeSnapshot(
-        newData.map((row) => ({
-          ...row,
-          __db_pending: false
-        })) as PossiblyTentativeResult<ResultOne>[],
-        seq
-      );
+      const newRows = newData.map((row) => ({
+        ...row,
+        __db_pending: false
+      })) as PossiblyTentativeResult<ResultOne>[];
 
       // Calculate changes for list listeners
       const oldIds = new Set(oldRows.map((r) => (r as ResultOne & { id: IDType }).id));
@@ -1573,46 +1513,10 @@ export default class TableController<
       this._onError?.(error);
       if (throwOnError) throw error;
     } finally {
-      this._endRead();
       // Set refetch state to false and notify listeners
       this._isRefetching = false;
       this._refetchListeners.forEach((listener) => listener(false));
     }
-  }
-
-  /**
-   * The rows a full snapshot read at `seq` leaves in the cache. A row that a later read or change
-   * has written keeps its cached version, or stays out if that later one removed it. A cached row
-   * the snapshot lacks is dropped, unless a later read or change put it there. Afterwards no read
-   * that started before `seq` may write any row, cached or not.
-   *
-   * That includes a row outside this controller's query that `getById` fetched while the snapshot
-   * was in flight; the snapshot would have dropped it on landing later anyway.
-   */
-  private _mergeSnapshot(
-    snapshot: PossiblyTentativeResult<ResultOne>[],
-    seq: number
-  ): PossiblyTentativeResult<ResultOne>[] {
-    // With only this read open, nothing can be newer and nothing needs recording.
-    if (this._openReads <= 1 && this._rowVersions.size === 0 && this._versionFloor === 0) return snapshot;
-    const idOf = (row: PossiblyTentativeResult<ResultOne>) => (row as ResultOne & { id: IDType }).id;
-    const merged: PossiblyTentativeResult<ResultOne>[] = [];
-    const inSnapshot = new Set<IDType>();
-    for (const row of snapshot) {
-      const id = idOf(row);
-      inSnapshot.add(id);
-      if (this._isNewerThan(id, seq)) {
-        const kept = this._rowsById.get(id);
-        if (kept) merged.push(kept);
-      } else {
-        merged.push(row);
-      }
-    }
-    for (const row of this._rows) {
-      if (!inSnapshot.has(idOf(row)) && this._isNewerThan(idOf(row), seq)) merged.push(row);
-    }
-    if (this._openReads > 1) this._versionFloor = Math.max(this._versionFloor, seq);
-    return merged;
   }
 
   /**
@@ -1693,9 +1597,10 @@ export default class TableController<
    * Differs from {@link refetchAll} in four ways. It is not rate-limited, so a second publish a
    * few seconds after the first still refreshes. It never settles for a refetch that was already
    * in flight, because that one may have read before the write committed: it waits for it and
-   * then fetches again. It always fetches every row, never only rows newer than the `updated_at`
-   * watermark, because a write to a joined table does not touch this table's `updated_at`. And it
-   * rejects if the fetch fails, so the caller can tell the user that the page may be out of date.
+   * then fetches again; the same goes for a batch of realtime row refetches. It always fetches
+   * every row, never only rows newer than the `updated_at` watermark, because a write to a joined
+   * table does not touch this table's `updated_at`. And it rejects if the fetch fails, so the
+   * caller can tell the user that the page may be out of date.
    */
   async refetchAllAfterWrite(): Promise<void> {
     if (this._closed) {
@@ -1705,10 +1610,11 @@ export default class TableController<
     }
     // An initial load still in flight may also have read before the write.
     await this.readyPromise;
-    // So may a refetch in flight. Let it finish rather than run two at once; reads that finish
-    // out of order cannot overwrite newer rows (see _claimRow).
-    while (this._isRefetching) {
-      await this.waitForRefetchToComplete();
+    // So may a refetch or a batch of realtime row refetches in flight. Let them land first so
+    // that their rows cannot overwrite ours afterwards.
+    while (this._isRefetching || this._batchProcessing) {
+      if (this._isRefetching) await this.waitForRefetchToComplete();
+      else await this._batchProcessing;
     }
     if (this._closed) return;
     this._lastRefetchAllTime = Date.now();
@@ -1763,21 +1669,30 @@ export default class TableController<
       return;
     }
 
-    const seq = this._beginRead();
-    try {
-      const queriedIds = new Set<IDType>();
-      const refetchedRows = await this._refetchRowsByIds(ids, queriedIds);
-      for (const id of queriedIds) {
-        if (!refetchedRows.has(id)) this._removeRow(id, seq);
-      }
+    const queriedIds = new Set<IDType>();
+    const refetchedRows = await this._refetchRowsByIds(ids, queriedIds);
+    for (const id of queriedIds) {
+      if (!refetchedRows.has(id)) this._removeRow(id);
+    }
 
-      // Mirror the matchesFilter handling in _handleUpdate so that a row whose
-      // refetched state no longer matches the realtime filter is evicted from
-      // the cache (e.g. a discussion_thread whose root_class_id was nulled out
-      // after a duplicate-merge no longer belongs in the teaser list).
-      this._applyRefetchedRows(refetchedRows, seq, false);
-    } finally {
-      this._endRead();
+    // Mirror the matchesFilter handling in _handleUpdate so that a row whose
+    // refetched state no longer matches the realtime filter is evicted from
+    // the cache (e.g. a discussion_thread whose root_class_id was nulled out
+    // after a duplicate-merge no longer belongs in the teaser list).
+    for (const [id, row] of refetchedRows) {
+      const existingRow = this._rows.find((r) => (r as ResultOne & { id: IDType }).id === id);
+      const matchesFilter = this._matchesRealtimeFilter(row as unknown as Record<string, unknown>);
+
+      if (existingRow && !matchesFilter) {
+        this._removeRow(id);
+      } else if (existingRow && matchesFilter) {
+        this._updateRow(id, row as ResultOne & { id: IDType }, false);
+      } else if (!existingRow && matchesFilter) {
+        this._addRow({
+          ...row,
+          __db_pending: false
+        });
+      }
     }
   }
 
@@ -1945,11 +1860,8 @@ export default class TableController<
             }
             return;
           }
-          // Only refetch if relevant channels are still connected after the debounce period.
-          // _refetchAllData skips when a refetch is in flight, and that one may have read before
-          // the changes missed while disconnected. Controllers that opt in queue one behind it.
-          if (this._trailingReconnectRefetch) void this._refetchAllDataAfterInFlight();
-          else this._refetchAllData();
+          // Only refetch if relevant channels are still connected after the debounce period
+          this._refetchAllData();
         }
       }, 1000); // 1 second debounce for connection status
     }
@@ -2368,13 +2280,10 @@ export default class TableController<
 
     // Batch refetch for messages without data and await completion
     if (idsToRefetch.length > 0) {
-      const seq = this._beginRead();
       try {
         // A burst of messages often names the same row several times; fetch it once.
         const refetchedRows = await this._refetchRowsByIds([...new Set(idsToRefetch)]);
         for (const [id, row] of refetchedRows) {
-          // A later read or change already wrote this row (see _claimRow).
-          if (this._isNewerThan(id, seq)) continue;
           if (!this._rows.find((r) => (r as ResultOne & { id: IDType }).id === id)) {
             // Check if the fetched row matches our realtime filter
             if (this._matchesRealtimeFilter(row as unknown as Record<string, unknown>)) {
@@ -2391,23 +2300,18 @@ export default class TableController<
                 // Update the pending row with the real data instead of adding a duplicate
                 const pendingRowWithId = pendingRow as ResultOne & { id: IDType };
                 pendingRowWithId.id = id;
-                this._updateRow(id, row as ResultOne & { id: IDType }, false, seq);
+                this._updateRow(id, row as ResultOne & { id: IDType }, false);
               } else {
-                this._addRow(
-                  {
-                    ...row,
-                    __db_pending: false
-                  },
-                  seq
-                );
+                this._addRow({
+                  ...row,
+                  __db_pending: false
+                });
               }
             }
           }
         }
       } catch (error) {
         Sentry.captureException(error);
-      } finally {
-        this._endRead();
       }
     }
   }
@@ -2449,49 +2353,38 @@ export default class TableController<
 
     // Batch refetch for messages without data and await completion
     if (idsToRefetch.length > 0) {
-      const seq = this._beginRead();
       try {
         const queriedIds = new Set<IDType>();
         // A burst of messages often names the same row several times; fetch it once.
         const refetchedRows = await this._refetchRowsByIds([...new Set(idsToRefetch)], queriedIds);
         // A successful refetch that returns nothing means the row is no longer visible to this
         // user (e.g. a public help request made private, which non-participants receive as an
-        // ID-only payload). Failed batches are not in queriedIds, so errors never evict. Also
-        // claim ids this cache does not hold, so an older read in flight cannot add them back.
+        // ID-only payload). Failed batches are not in queriedIds, so errors never evict.
         for (const id of queriedIds) {
-          if (!refetchedRows.has(id)) this._removeRow(id, seq);
+          if (!refetchedRows.has(id) && this._rows.some((r) => (r as ResultOne & { id: IDType }).id === id)) {
+            this._removeRow(id);
+          }
         }
-        this._applyRefetchedRows(refetchedRows, seq);
+        for (const [id, row] of refetchedRows) {
+          const existingRow = this._rows.find((r) => (r as ResultOne & { id: IDType }).id === id);
+          const matchesFilter = this._matchesRealtimeFilter(row as unknown as Record<string, unknown>);
+
+          if (existingRow && !matchesFilter) {
+            // Row was updated but no longer matches our filter - remove it
+            this._removeRow(id);
+          } else if (existingRow && matchesFilter) {
+            this._bumpMaxUpdatedAtFrom(row as unknown as Record<string, unknown>);
+            this._updateRow(id, row as ResultOne & { id: IDType }, false);
+          } else if (!existingRow && matchesFilter) {
+            this._bumpMaxUpdatedAtFrom(row as unknown as Record<string, unknown>);
+            this._addRow({
+              ...row,
+              __db_pending: false
+            });
+          }
+        }
       } catch (error) {
         Sentry.captureException(error);
-      } finally {
-        this._endRead();
-      }
-    }
-  }
-
-  /**
-   * Applies rows refetched by id by a read that started at `seq`: updates or adds each one, and
-   * drops one that no longer matches the realtime filter. Rows that a later read or change has
-   * written are left alone (see {@link _claimRow}). `bumpWatermark` advances the updated_at
-   * watermark past the rows applied.
-   */
-  private _applyRefetchedRows(refetchedRows: Map<IDType, ResultOne>, seq: number, bumpWatermark = true): void {
-    for (const [id, row] of refetchedRows) {
-      const existingRow = this._rowsById.get(id);
-      const matchesFilter = this._matchesRealtimeFilter(row as unknown as Record<string, unknown>);
-
-      if (existingRow && !matchesFilter) {
-        // Row was updated but no longer matches our filter - remove it
-        this._removeRow(id, seq);
-      } else if (existingRow && matchesFilter) {
-        if (this._updateRow(id, row as ResultOne & { id: IDType }, false, seq) && bumpWatermark) {
-          this._bumpMaxUpdatedAtFrom(row as unknown as Record<string, unknown>);
-        }
-      } else if (!existingRow && matchesFilter) {
-        if (this._addRow({ ...row, __db_pending: false }, seq) && bumpWatermark) {
-          this._bumpMaxUpdatedAtFrom(row as unknown as Record<string, unknown>);
-        }
       }
     }
   }
@@ -2543,14 +2436,11 @@ export default class TableController<
       if (existingRowById) {
         // If we have a custom select for single row (joins), refresh the full row to keep joins in sync
         if (this._selectForSingleRow && (this._selectForSingleRow as string) !== "*") {
-          void this._readThenApply(
-            () => this._fetchRow(data.id as IDType),
-            (fullRow, seq) => {
-              if (fullRow && this._rowsById.has(data.id as IDType)) {
-                this._updateRow(data.id as IDType, fullRow as ResultOne & { id: IDType }, false, seq);
-              }
+          this._fetchRow(data.id as IDType).then((fullRow) => {
+            if (fullRow) {
+              this._updateRow(data.id as IDType, fullRow as ResultOne & { id: IDType }, false);
             }
-          );
+          });
         }
         return;
       }
@@ -2571,25 +2461,21 @@ export default class TableController<
         pendingRowWithId.id = data.id as IDType;
         // If we have a custom select (joins), refetch to get full joined row; otherwise use the payload
         if (this._selectForSingleRow && (this._selectForSingleRow as string) !== "*") {
-          void this._readThenApply(
-            () => this._fetchRow(data.id as IDType),
-            (fullRow, seq) => {
-              if (fullRow) {
-                this._bumpMaxUpdatedAtFrom(fullRow as unknown as Record<string, unknown>);
-                this._updateRow(data.id as IDType, fullRow as ResultOne & { id: IDType }, false, seq);
-              } else {
-                this._updateRow(
-                  data.id as IDType,
-                  {
-                    ...(data as ResultOne),
-                    id: data.id
-                  } as ResultOne & { id: IDType },
-                  false,
-                  seq
-                );
-              }
+          this._fetchRow(data.id as IDType).then((fullRow) => {
+            if (fullRow) {
+              this._bumpMaxUpdatedAtFrom(fullRow as unknown as Record<string, unknown>);
+              this._updateRow(data.id as IDType, fullRow as ResultOne & { id: IDType }, false);
+            } else {
+              this._updateRow(
+                data.id as IDType,
+                {
+                  ...(data as ResultOne),
+                  id: data.id
+                } as ResultOne & { id: IDType },
+                false
+              );
             }
-          );
+          });
         } else {
           this._updateRow(
             data.id as IDType,
@@ -2605,34 +2491,25 @@ export default class TableController<
         const isDuplicate = this._rows.find((r) => (r as ResultOne & { id: IDType }).id === (data.id as IDType));
         // If we have a custom select (joins), refetch to get full joined row; otherwise use the payload
         if (this._selectForSingleRow && (this._selectForSingleRow as string) !== "*") {
-          void this._readThenApply(
-            () => this._fetchRow(data.id as IDType),
-            (fullRow, seq) => {
-              // Re-check to avoid duplicates if another concurrent event already added this row
-              if (isDuplicate) {
-                return;
-              }
-              if (fullRow) {
-                this._bumpMaxUpdatedAtFrom(fullRow as unknown as Record<string, unknown>);
-                this._addRow(
-                  {
-                    ...(fullRow as ResultOne),
-                    __db_pending: false
-                  } as PossiblyTentativeResult<ResultOne>,
-                  seq
-                );
-              } else {
-                this._bumpMaxUpdatedAtFrom(data);
-                this._addRow(
-                  {
-                    ...(data as ResultOne),
-                    __db_pending: false
-                  } as PossiblyTentativeResult<ResultOne>,
-                  seq
-                );
-              }
+          this._fetchRow(data.id as IDType).then((fullRow) => {
+            // Re-check to avoid duplicates if another concurrent event already added this row
+            if (isDuplicate) {
+              return;
             }
-          );
+            if (fullRow) {
+              this._bumpMaxUpdatedAtFrom(fullRow as unknown as Record<string, unknown>);
+              this._addRow({
+                ...(fullRow as ResultOne),
+                __db_pending: false
+              } as PossiblyTentativeResult<ResultOne>);
+            } else {
+              this._bumpMaxUpdatedAtFrom(data);
+              this._addRow({
+                ...(data as ResultOne),
+                __db_pending: false
+              } as PossiblyTentativeResult<ResultOne>);
+            }
+          });
         } else {
           // Re-check to avoid duplicates if another concurrent event already added this row
           if (isDuplicate) {
@@ -2648,51 +2525,44 @@ export default class TableController<
     } else if (message.row_id) {
       // Handle ID-only broadcasts - fetch the data
       if (!this._rows.find((r) => (r as ResultOne & { id: IDType }).id === message.row_id)) {
-        void this._readThenApply(
-          () => this._fetchRow(message.row_id as IDType),
-          (row, seq) => {
-            if (!row) {
-              return;
-            }
-            this._bumpMaxUpdatedAtFrom(row as unknown as Record<string, unknown>);
+        this._fetchRow(message.row_id as IDType).then((row) => {
+          if (!row) {
+            return;
+          }
+          this._bumpMaxUpdatedAtFrom(row as unknown as Record<string, unknown>);
 
-            // Check if the fetched row matches our realtime filter
-            if (!this._matchesRealtimeFilter(row as Record<string, unknown>)) {
-              return; // Skip rows that don't match our filter
-            }
+          // Check if the fetched row matches our realtime filter
+          if (!this._matchesRealtimeFilter(row as Record<string, unknown>)) {
+            return; // Skip rows that don't match our filter
+          }
 
-            // One last check to see if we already have it, or a later read or change removed it
-            if (this._rows.find((r) => (r as ResultOne & { id: IDType }).id === message.row_id)) {
-              return;
-            }
-            if (this._isNewerThan(message.row_id as IDType, seq)) return;
+          // One last check to see if we already have it
+          if (this._rows.find((r) => (r as ResultOne & { id: IDType }).id === message.row_id)) {
+            return;
+          }
 
-            // Check for pending tentative rows that might represent the same data
-            const pendingRow = this._rows.find((r) => {
-              const rowData = r as PossiblyTentativeResult<ResultOne>;
-              return rowData.__db_pending && this._isPotentialMatch(rowData, row);
-            });
+          // Check for pending tentative rows that might represent the same data
+          const pendingRow = this._rows.find((r) => {
+            const rowData = r as PossiblyTentativeResult<ResultOne>;
+            return rowData.__db_pending && this._isPotentialMatch(rowData, row);
+          });
 
-            if (pendingRow) {
-              // Update the pending row with the real data instead of adding a duplicate
-              const pendingRowWithId = pendingRow as ResultOne & { id: IDType };
-              pendingRowWithId.id = message.row_id as IDType;
+          if (pendingRow) {
+            // Update the pending row with the real data instead of adding a duplicate
+            const pendingRowWithId = pendingRow as ResultOne & { id: IDType };
+            pendingRowWithId.id = message.row_id as IDType;
 
-              this._updateRow(message.row_id as IDType, row as ResultOne & { id: IDType }, false, seq);
-            } else {
-              // Re-check before add in case another event already inserted it
-              if (!this._rows.find((r) => (r as ResultOne & { id: IDType }).id === (message.row_id as IDType))) {
-                this._addRow(
-                  {
-                    ...row,
-                    __db_pending: false
-                  },
-                  seq
-                );
-              }
+            this._updateRow(message.row_id as IDType, row as ResultOne & { id: IDType }, false);
+          } else {
+            // Re-check before add in case another event already inserted it
+            if (!this._rows.find((r) => (r as ResultOne & { id: IDType }).id === (message.row_id as IDType))) {
+              this._addRow({
+                ...row,
+                __db_pending: false
+              });
             }
           }
-        );
+        });
       }
     }
   }
@@ -2888,69 +2758,62 @@ export default class TableController<
         // Row doesn't exist and doesn't match filter - ignore
         return;
       }
-      // `seq` is the read that fetched rowLike; none when applying the broadcast's own data.
-      const applyUpdate = (rowLike: Record<string, unknown>, seq?: number) => {
+      const applyUpdate = (rowLike: Record<string, unknown>) => {
         this._bumpMaxUpdatedAtFrom(rowLike);
-        // _addRow updates the row if it is cached by now.
-        this._addRow(
-          {
+        if (existingRow) {
+          this._updateRow(
+            data.id as IDType,
+            { ...(rowLike as ResultOne), id: data.id } as ResultOne & { id: IDType },
+            false
+          );
+        } else {
+          this._addRow({
             ...(rowLike as ResultOne),
-            id: data.id,
             __db_pending: false
-          } as PossiblyTentativeResult<ResultOne>,
-          seq
-        );
+          } as PossiblyTentativeResult<ResultOne>);
+        }
       };
 
       if (this._selectForSingleRow && (this._selectForSingleRow as string) !== "*") {
-        void this._readThenApply(
-          () => this._fetchRow(data.id as IDType),
-          (fullRow, seq) => {
-            if (fullRow) {
-              applyUpdate(fullRow as unknown as Record<string, unknown>, seq);
-            } else {
-              applyUpdate(data, seq);
-            }
+        this._fetchRow(data.id as IDType).then((fullRow) => {
+          if (fullRow) {
+            applyUpdate(fullRow as unknown as Record<string, unknown>);
+          } else {
+            applyUpdate(data);
           }
-        );
+        });
       } else {
         applyUpdate(data);
       }
     } else if (message.row_id) {
       // Handle ID-only broadcasts - fetch the data
-      void this._readThenApply(
-        () => this._fetchRow(message.row_id as IDType),
-        (row, seq) => {
-          if (!row) {
-            return;
-          }
-          this._bumpMaxUpdatedAtFrom(row as unknown as Record<string, unknown>);
-
-          const existingRow = this._rows.find((r) => (r as ResultOne & { id: IDType }).id === message.row_id);
-          const matchesFilter = this._matchesRealtimeFilter(row as Record<string, unknown>);
-
-          if (existingRow && !matchesFilter) {
-            // Row was updated but no longer matches our filter - remove it
-            this._removeRow(message.row_id as IDType, seq);
-            return;
-          } else if (!existingRow && !matchesFilter) {
-            // Row doesn't exist and doesn't match filter - ignore
-            return;
-          }
-
-          if (existingRow) {
-            this._updateRow(message.row_id as IDType, row as ResultOne & { id: IDType }, false, seq);
-          } else {
-            this._addRow(
-              {
-                ...row,
-                __db_pending: false
-              },
-              seq
-            );
-          }
+      this._fetchRow(message.row_id as IDType).then((row) => {
+        if (!row) {
+          return;
         }
-      );
+        this._bumpMaxUpdatedAtFrom(row as unknown as Record<string, unknown>);
+
+        const existingRow = this._rows.find((r) => (r as ResultOne & { id: IDType }).id === message.row_id);
+        const matchesFilter = this._matchesRealtimeFilter(row as Record<string, unknown>);
+
+        if (existingRow && !matchesFilter) {
+          // Row was updated but no longer matches our filter - remove it
+          this._removeRow(message.row_id as IDType);
+          return;
+        } else if (!existingRow && !matchesFilter) {
+          // Row doesn't exist and doesn't match filter - ignore
+          return;
+        }
+
+        if (existingRow) {
+          this._updateRow(message.row_id as IDType, row as ResultOne & { id: IDType }, false);
+        } else {
+          this._addRow({
+            ...row,
+            __db_pending: false
+          });
+        }
+      });
     }
   }
 
@@ -3003,19 +2866,30 @@ export default class TableController<
       message.row_ids.length > 0
     ) {
       const idsToRefetch = message.row_ids.map((id) => id as IDType);
-      const seq = this._beginRead();
-      let failed = false;
       try {
         const refetchedRows = await this._refetchRowsByIds(idsToRefetch);
+
         // Update existing rows and add new ones
-        this._applyRefetchedRows(refetchedRows, seq);
+        for (const [id, row] of refetchedRows) {
+          const existingRow = this._rows.find((r) => (r as ResultOne & { id: IDType }).id === id);
+          const matchesFilter = this._matchesRealtimeFilter(row as unknown as Record<string, unknown>);
+
+          if (existingRow && !matchesFilter) {
+            // Row was updated but no longer matches our filter - remove it
+            this._removeRow(id);
+          } else if (existingRow && matchesFilter) {
+            this._bumpMaxUpdatedAtFrom(row as unknown as Record<string, unknown>);
+            this._updateRow(id, row as ResultOne & { id: IDType }, false);
+          } else if (!existingRow && matchesFilter) {
+            this._bumpMaxUpdatedAtFrom(row as unknown as Record<string, unknown>);
+            this._addRow({
+              ...row,
+              __db_pending: false
+            });
+          }
+        }
       } catch (error) {
         Sentry.captureException(error);
-        failed = true;
-      } finally {
-        this._endRead();
-      }
-      if (failed) {
         // Fallback to full refetch on error
         await this._refetchAllData();
       }
@@ -3059,23 +2933,15 @@ export default class TableController<
 
     this._nonExistantKeys.add(id);
 
-    let row: ResultOne | undefined;
-    await this._readThenApply(
-      () => this._fetchRow(id),
-      (fetched, seq) => {
-        row = fetched;
-        if (fetched) {
-          this._addRow(
-            {
-              ...fetched,
-              __db_pending: false
-            },
-            seq
-          );
-          this._nonExistantKeys.delete(id);
-        }
-      }
-    );
+    const row = await this._fetchRow(id);
+
+    if (row) {
+      this._addRow({
+        ...row,
+        __db_pending: false
+      });
+      this._nonExistantKeys.delete(id);
+    }
     return row;
   }
 
@@ -3099,26 +2965,18 @@ export default class TableController<
     for (const filter of filters) {
       query = query.filter(filter.column as string, filter.operator, filter.value);
     }
-    const seq = this._beginRead();
-    try {
-      const { data, error } = await query.maybeSingle();
-      if (error) {
-        throw error;
-      }
-      if (!data) {
-        return null;
-      }
-      this._addRow(
-        {
-          ...data,
-          __db_pending: false
-        } as PossiblyTentativeResult<ResultOne>,
-        seq
-      );
-      return data;
-    } finally {
-      this._endRead();
+    const { data, error } = await query.maybeSingle();
+    if (error) {
+      throw error;
     }
+    if (!data) {
+      return null;
+    }
+    this._addRow({
+      ...data,
+      __db_pending: false
+    } as PossiblyTentativeResult<ResultOne>);
+    return data;
   }
 
   async getByIdAsync(id: IDType) {
@@ -3525,35 +3383,29 @@ export default class TableController<
         `TableController for table '${this._table}' is closed. Cannot call invalidate(${id}). This indicates a stale reference is being used.`
       );
     }
-    await this._readThenApply(
-      () => this._fetchRow(id),
-      (row, seq) => {
-        if (!row || !this._matchesRealtimeFilter(row as unknown as Record<string, unknown>)) {
-          this._removeRow(id, seq);
-        } else if (this._rowsById.has(id)) {
-          this._updateRow(id, row as ResultOne & { id: IDType }, false, seq);
-        } else {
-          this._addRow({ ...row, __db_pending: false }, seq);
-        }
-      }
-    );
+    const row = await this._fetchRow(id);
+    if (!row || !this._matchesRealtimeFilter(row as unknown as Record<string, unknown>)) {
+      this._removeRow(id);
+    } else if (this._rowsById.has(id)) {
+      this._updateRow(id, row as ResultOne & { id: IDType }, false);
+    } else {
+      this._addRow({ ...row, __db_pending: false });
+    }
   }
 
-  /** `seq`: see {@link _claimRow}. Returns false if a later read or change had the row. */
-  private _addRow(row: PossiblyTentativeResult<ResultOne>, seq?: number): boolean {
+  private _addRow(row: PossiblyTentativeResult<ResultOne>) {
     row = this._keyedRow(row);
     // Enforce uniqueness by ID. If a row with the same ID already exists, treat this as an update.
     if ("id" in row) {
       const id = (row as { id: IDType }).id;
       if (this._rowsById.has(id)) {
-        return this._updateRow(
+        this._updateRow(
           id,
           row as unknown as ResultOne & { id: IDType },
-          !!(row as { __db_pending?: boolean }).__db_pending,
-          seq
+          !!(row as { __db_pending?: boolean }).__db_pending
         );
+        return;
       }
-      if (!this._claimRow(id, seq)) return false;
     }
 
     // Bug reporter taint ingest; null unless a recorder is running.
@@ -3578,16 +3430,9 @@ export default class TableController<
         listeners.forEach((listener) => listener(row));
       }
     }
-    return true;
   }
 
-  /** `seq`: see {@link _claimRow}. Returns false if a later read or change had the row. */
-  private _updateRow(
-    id: IDType,
-    newRow: ResultOne & { id: IDType },
-    is_pending: boolean = false,
-    seq?: number
-  ): boolean {
+  private _updateRow(id: IDType, newRow: ResultOne & { id: IDType }, is_pending: boolean = false) {
     const oldRow = this._rowsById.get(id);
     if (oldRow === undefined) {
       throw new Error("Row not found");
@@ -3596,7 +3441,6 @@ export default class TableController<
     if (index === -1) {
       throw new Error("Row not found");
     }
-    if (!this._claimRow(id, seq)) return false;
     // Bug reporter taint ingest; null unless a recorder is running.
     const ingest = bugReportIngest.sink;
     if (ingest) ingest.rows(this._table, newRow, this._bugReportSelect());
@@ -3629,18 +3473,12 @@ export default class TableController<
         this._listDataListeners.forEach((listener) => listener(newRowsArrayDeleted, { entered: [], left: [] }));
       }
     }
-    return true;
   }
 
-  /**
-   * `seq`: see {@link _claimRow}. The claim is recorded even when the row is not cached, so that a
-   * read that started earlier cannot add it back. Returns false if a later read or change had it.
-   */
-  private _removeRow(id: IDType, seq?: number): boolean {
-    if (!this._claimRow(id, seq)) return false;
+  private _removeRow(id: IDType) {
     const rowToRemove = this._rowsById.get(id);
     if (!rowToRemove) {
-      return true;
+      return;
     }
     this._rowsById.delete(id);
     this._rows = this._rows.filter((r) => (r as ResultOne & { id: IDType }).id !== id);
@@ -3654,7 +3492,6 @@ export default class TableController<
     if (listeners) {
       listeners.forEach((listener) => listener(undefined));
     }
-    return true;
   }
 
   async create(row: Database["public"]["Tables"][RelationName]["Insert"]): Promise<ResultOne> {
@@ -3675,36 +3512,17 @@ export default class TableController<
       __db_pending: true
     };
     this._addRow(tentativeRow);
-    // As in update(): the response counts as a read that started now.
-    const seq = this._beginRead();
-    try {
-      return await this._applyCreated(tentativeRow, newRow.id as IDType, row, seq);
-    } finally {
-      this._endRead();
-    }
-  }
-
-  private async _applyCreated(
-    tentativeRow: PossiblyTentativeResult<ResultOne>,
-    temporaryId: IDType,
-    row: Database["public"]["Tables"][RelationName]["Insert"],
-    seq: number
-  ): Promise<ResultOne> {
     const { data, error } = await this._client.from(this._table).insert(row).select("*").single();
     if (error) {
       this._rows = this._rows.filter((r) => r !== tentativeRow);
-      this._removeRow(temporaryId);
+      this._removeRow(newRow.id as IDType);
       throw error;
     }
 
     // Check if the real-time broadcast has already updated this row
     const currentRow = this._rowsById.get(data.id as IDType);
     if (currentRow && !(currentRow as PossiblyTentativeResult<ResultOne>).__db_pending) {
-      // Row was already updated by real-time broadcast, just return the data. A refetch may have
-      // brought the real row while the tentative one was kept; drop the tentative copy.
-      if (currentRow !== tentativeRow && this._rows.includes(tentativeRow)) {
-        this._removeRow((tentativeRow as ResultOne & { id: IDType }).id);
-      }
+      // Row was already updated by real-time broadcast, just return the data
       return data;
     }
 
@@ -3714,9 +3532,9 @@ export default class TableController<
     if (tentativeRowStillExists) {
       // Same temp→real id swap as the realtime-dedup path: keep the index
       // forward map in sync before mutating the row's id in place.
-      this._swapIdInIndexes((tentativeRow as ResultOne & { id: IDType }).id, data.id as IDType);
-      (tentativeRow as ResultOne & { id: IDType }).id = data.id;
-      this._updateRow(data.id, data, false, seq);
+      this._swapIdInIndexes(tentativeRow.id as IDType, data.id as IDType);
+      tentativeRow.id = data.id;
+      this._updateRow(data.id, data, false);
     }
 
     return data;
@@ -3853,25 +3671,18 @@ export default class TableController<
       throw new Error("Row not found");
     }
     this._updateRow(id, { ...oldRow, ...row, id, __db_pending: true }, true);
-    // The response is the row as the server had it when the request arrived, so it counts as a
-    // read that started now: a read that started later and has landed already is newer.
-    const seq = this._beginRead();
-    try {
-      const { data, error } = await this._client.from(this._table).update(row).eq("id", id).select("*").single();
-      if (error) {
-        this._updateRow(id, oldRow as ResultOne & { id: IDType }, false, seq);
-        // `.single()` on an update that changed 0 rows: RLS refused it (it doesn't raise an error,
-        // the UPDATE just matches nothing), or the row is gone. Same error as the refine provider.
-        if (error.code === "PGRST116") {
-          throw refusedWriteError("update");
-        }
-        throw error;
+    const { data, error } = await this._client.from(this._table).update(row).eq("id", id).select("*").single();
+    if (error) {
+      this._updateRow(id, oldRow as ResultOne & { id: IDType }, false);
+      // `.single()` on an update that changed 0 rows: RLS refused it (it doesn't raise an error,
+      // the UPDATE just matches nothing), or the row is gone. Same error as the refine provider.
+      if (error.code === "PGRST116") {
+        throw refusedWriteError("update");
       }
-      this._updateRow(id, data, false, seq);
-      return data;
-    } finally {
-      this._endRead();
+      throw error;
     }
+    this._updateRow(id, data, false);
+    return data;
   }
 
   get rows() {
