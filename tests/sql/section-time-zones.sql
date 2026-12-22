@@ -2,11 +2,13 @@
 --
 -- Run against a disposable, fully migrated Supabase database (never production), from the repo root:
 --   docker exec -i supabase_db_pawtograder-platform psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
---     -v cases="$(cat tests/sql/section-time-zones.cases.json)" < tests/sql/section-time-zones.sql
+--     -v cases="$(cat tests/sql/section-time-zones.cases.json)" -v zones="$(cat lib/sectionTimeZones.json)" \
+--     < tests/sql/section-time-zones.sql
 --
 -- The lab due-date cases come from section-time-zones.cases.json, which
 -- tests/unit/lab-due-date-section-time-zone.test.ts also reads, so the database and lib/labDueDate.ts
--- are held to the same expected instants. Everything runs in one transaction that is rolled back.
+-- are held to the same expected instants. The time zone allowlist comes from
+-- lib/sectionTimeZones.json, the list the client's picker offers. Everything runs in one transaction that is rolled back.
 -- Prints "section-time-zones: all checks passed" at the end; any failed check raises and stops.
 \set QUIET on
 SET client_min_messages = error;
@@ -43,6 +45,9 @@ GRANT EXECUTE ON FUNCTION pg_temp.as_user(uuid) TO authenticated;
 
 CREATE TEMP TABLE fixture_cases (doc jsonb) ON COMMIT DROP;
 INSERT INTO fixture_cases VALUES (:'cases'::jsonb);
+CREATE TEMP TABLE allowed_zones (name text PRIMARY KEY) ON COMMIT DROP;
+INSERT INTO allowed_zones SELECT jsonb_array_elements_text(:'zones'::jsonb);
+GRANT SELECT ON allowed_zones TO authenticated;
 
 -- ---------------------------------------------------------------------------------------------
 -- 1. _calculate_effective_due_date reads lab times in COALESCE(lab_sections.time_zone,
@@ -105,11 +110,12 @@ BEGIN
              to_char(v_expected AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
              to_char(v_actual AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')));
   END LOOP;
-  PERFORM pg_temp.ok(n >= 8, format('expected the shared case file to hold at least 8 cases, read %s', n));
+  PERFORM pg_temp.ok(n >= 15, format('expected the shared case file to hold at least 15 cases, read %s', n));
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
--- 2. time_zone accepts NULL and IANA names, and rejects anything else on both tables.
+-- 2. time_zone accepts NULL and the allowlist, and rejects anything else on both tables, including
+--    names Postgres knows but the client cannot use (Factory, localtime, posix/..., right/...).
 -- ---------------------------------------------------------------------------------------------
 CREATE TEMP TABLE fx (k text PRIMARY KEY, id bigint, u uuid, priv uuid, pub uuid) ON COMMIT DROP;
 GRANT SELECT ON fx TO authenticated;
@@ -127,6 +133,7 @@ DECLARE
   v_class bigint := (SELECT id FROM fx WHERE k = 'class');
   v_lab bigint;
   v_section bigint;
+  v_bad text;
 BEGIN
   INSERT INTO public.lab_sections (class_id, name, day_of_week, start_time, end_time)
   VALUES (v_class, 'Boston lab', 'monday', '14:00', '15:40') RETURNING id INTO v_lab;
@@ -147,6 +154,47 @@ BEGIN
               VALUES (%s, 'x', 'monday', '10:00', 'Pacific Time')$q$, v_class),
     '22023', 'lab rejects an unknown time zone on insert');
 
+  -- Every allowed zone exists in Postgres and is accepted; every other Postgres zone is rejected.
+  -- Together: the trigger's list is exactly lib/sectionTimeZones.json.
+  PERFORM pg_temp.ok((SELECT count(*) FROM allowed_zones) >= 50, 'the allowlist was read');
+  PERFORM pg_temp.ok(NOT EXISTS (SELECT 1 FROM allowed_zones a
+                                 WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_timezone_names p WHERE p.name = a.name)),
+                     format('allowed zones missing from pg_timezone_names: %s',
+                            (SELECT string_agg(a.name, ', ') FROM allowed_zones a
+                             WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_timezone_names p WHERE p.name = a.name))));
+  DECLARE
+    z text;
+    v_accepted text[] := '{}';
+    v_rejected_allowed text[] := '{}';
+  BEGIN
+    FOR z IN SELECT DISTINCT name FROM pg_catalog.pg_timezone_names LOOP
+      BEGIN
+        UPDATE public.lab_sections SET time_zone = z WHERE id = v_lab;
+        IF NOT EXISTS (SELECT 1 FROM allowed_zones WHERE name = z) THEN
+          v_accepted := v_accepted || z;
+        END IF;
+      EXCEPTION WHEN SQLSTATE '22023' THEN
+        IF EXISTS (SELECT 1 FROM allowed_zones WHERE name = z) THEN
+          v_rejected_allowed := v_rejected_allowed || z;
+        END IF;
+      END;
+    END LOOP;
+    PERFORM pg_temp.ok(cardinality(v_rejected_allowed) = 0,
+                       format('allowed zones the trigger rejects: %s', array_to_string(v_rejected_allowed, ', ')));
+    PERFORM pg_temp.ok(cardinality(v_accepted) = 0,
+                       format('zones off the allowlist the trigger accepts: %s', array_to_string(v_accepted, ', ')));
+  END;
+  -- Factory and the posix/ copies are Postgres zone names, so only the allowlist keeps them out.
+  PERFORM pg_temp.ok((SELECT count(*) FROM pg_catalog.pg_timezone_names
+                      WHERE name IN ('Factory', 'posix/America/New_York')) = 2,
+                     'Factory and posix/America/New_York are in pg_timezone_names');
+  FOREACH v_bad IN ARRAY ARRAY['Factory', 'posix/America/New_York', 'localtime', 'right/UTC'] LOOP
+    PERFORM pg_temp.expect_state(format('UPDATE public.lab_sections SET time_zone = %L WHERE id = %s', v_bad, v_lab),
+                                 '22023', format('lab rejects %s', v_bad));
+  END LOOP;
+  UPDATE public.lab_sections SET time_zone = NULL WHERE id = v_lab;
+  INSERT INTO fx (k, id) VALUES ('lab', v_lab);
+
   INSERT INTO public.class_sections (class_id, name) VALUES (v_class, 'Lecture') RETURNING id INTO v_section;
   INSERT INTO fx (k, id) VALUES ('section', v_section);
   PERFORM pg_temp.ok((SELECT time_zone IS NULL FROM public.class_sections WHERE id = v_section),
@@ -156,10 +204,14 @@ BEGIN
   PERFORM pg_temp.expect_state(
     format($q$INSERT INTO public.class_sections (class_id, name, time_zone) VALUES (%s, 'x', 'EST-ish')$q$, v_class),
     '22023', 'class section rejects an unknown time zone on insert');
+  PERFORM pg_temp.expect_state(format('UPDATE public.class_sections SET time_zone = %L WHERE id = %s', 'Factory', v_section),
+                               '22023', 'class section rejects Factory');
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
--- 3. update_class_section_time_zone: manage_roster only, blank clears, unknown names rejected.
+-- 3. As users: update_class_section_time_zone is manage_roster only, blank clears, names off the
+--    allowlist are rejected, and its search_path does not leak; a roster manager's direct
+--    lab_sections write is held to the allowlist too.
 -- ---------------------------------------------------------------------------------------------
 INSERT INTO fx (k, u, priv, pub)
 VALUES ('instructor', gen_random_uuid(), gen_random_uuid(), gen_random_uuid()),
@@ -193,12 +245,50 @@ BEGIN
                                '22023', 'the RPC rejects an unknown time zone');
   PERFORM pg_temp.ok((SELECT time_zone FROM public.class_sections WHERE id = v_section) = 'America/Los_Angeles',
                      'a rejected update leaves the stored time zone alone');
+  PERFORM pg_temp.expect_state(format('SELECT public.update_class_section_time_zone(%s, %L)', v_section, 'Factory'),
+                               '22023', 'the RPC rejects Factory, a Postgres zone off the allowlist');
   PERFORM pg_temp.ok(public.update_class_section_time_zone(v_section, '  '), 'blank clears the time zone');
   PERFORM pg_temp.ok((SELECT time_zone IS NULL FROM public.class_sections WHERE id = v_section),
                      'blank stored as NULL (course time zone)');
 END $$;
 
+-- The search_path is a function attribute, so it is restored on return.
+DO $$
+DECLARE
+  v_before text := current_setting('search_path');
+BEGIN
+  PERFORM pg_temp.as_user((SELECT u FROM fx WHERE k = 'instructor'));
+  PERFORM public.update_class_section_time_zone((SELECT id FROM fx WHERE k = 'section'), 'Europe/London');
+  PERFORM pg_temp.ok(current_setting('search_path') = v_before,
+                     format('search_path leaked: was %s, now %s', v_before, current_setting('search_path')));
+END $$;
+
+-- A roster manager writing lab_sections directly (RLS "Roster managers can update lab_sections").
+DO $$
+DECLARE
+  v_lab bigint := (SELECT id FROM fx WHERE k = 'lab');
+BEGIN
+  PERFORM pg_temp.as_user((SELECT u FROM fx WHERE k = 'instructor'));
+  UPDATE public.lab_sections SET time_zone = 'Europe/London' WHERE id = v_lab;
+  PERFORM pg_temp.ok((SELECT time_zone FROM public.lab_sections WHERE id = v_lab) = 'Europe/London',
+                     'an instructor can set an allowed lab time zone directly');
+  PERFORM pg_temp.expect_state(format('UPDATE public.lab_sections SET time_zone = %L WHERE id = %s', 'Factory', v_lab),
+                               '22023', 'a direct lab_sections write of Factory is rejected');
+  PERFORM pg_temp.expect_state(format('UPDATE public.lab_sections SET time_zone = %L WHERE id = %s', 'posix/America/New_York', v_lab),
+                               '22023', 'a direct lab_sections write of a posix/ zone is rejected');
+END $$;
+
 RESET ROLE;
+
+DO $$ BEGIN
+  PERFORM pg_temp.ok((SELECT proconfig @> ARRAY['search_path=pg_catalog, public']
+                      FROM pg_proc WHERE oid = 'public.update_class_section_time_zone(bigint, text)'::regprocedure),
+                     'update_class_section_time_zone sets search_path as a function attribute');
+  PERFORM pg_temp.ok(NOT EXISTS (SELECT 1 FROM pg_proc
+                                 WHERE oid = 'public.update_class_section_time_zone(bigint, text)'::regprocedure
+                                   AND prosrc ILIKE '%SET LOCAL search_path%'),
+                     'update_class_section_time_zone no longer sets search_path in its body');
+END $$;
 
 \echo section-time-zones: all checks passed
 ROLLBACK;

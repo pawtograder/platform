@@ -751,6 +751,18 @@ jobs:
         if: matrix.argos_index == 1
         run: npm run check:delete-paths
 
+      # Section time zones (#986): _calculate_effective_due_date against the cases
+      # lib/labDueDate.ts is tested with, the time zone allowlist, and the
+      # class-section time zone RPC. Self-contained: it creates its own rows in one
+      # transaction and rolls back. Run once on chromium-1.
+      - name: Run section time zone SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            -v cases="$(cat tests/sql/section-time-zones.cases.json)" \
+            -v zones="$(cat lib/sectionTimeZones.json)" \
+            < tests/sql/section-time-zones.sql
+
       # The course credential specs (tests/e2e/course-gemini-key-*.spec.ts) connect as postgres to
       # compare stored Vault values and inject faults, and refuse any database that does not carry a
       # disposable-database marker. Mark this job's fresh database and export its identity; only the

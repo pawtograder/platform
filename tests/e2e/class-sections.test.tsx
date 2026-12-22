@@ -144,12 +144,14 @@ test.describe("Class Sections Page", () => {
 
     const row = page.getByRole("row").filter({ hasText: untouchedName });
     await expect(row.getByText("Course (America/New_York)")).toBeVisible();
+    // The dialog by role: getByText would also match the "Class section time zone saved" toast.
+    const dialog = page.getByRole("dialog", { name: "Class Section Time Zone" });
     await row.getByRole("button", { name: `Set time zone for ${untouchedName}` }).click();
-    await expect(page.getByText("Class Section Time Zone")).toBeVisible();
-    await page.getByLabel("Time Zone", { exact: true }).selectOption("America/Los_Angeles");
-    await page.getByRole("button", { name: "Save" }).click();
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel("Time Zone", { exact: true }).selectOption("America/Los_Angeles");
+    await dialog.getByRole("button", { name: "Save" }).click();
 
-    await expect(page.getByText("Class Section Time Zone")).toBeHidden();
+    await expect(dialog).toBeHidden();
     await expect(row.getByText("America/Los_Angeles (PT)")).toBeVisible();
     await expect
       .poll(async () => {
@@ -164,8 +166,10 @@ test.describe("Class Sections Page", () => {
 
     // Back to the course default, which is stored as NULL.
     await row.getByRole("button", { name: `Set time zone for ${untouchedName}` }).click();
-    await page.getByLabel("Time Zone", { exact: true }).selectOption("");
-    await page.getByRole("button", { name: "Save" }).click();
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel("Time Zone", { exact: true }).selectOption("");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(dialog).toBeHidden();
     await expect(row.getByText("Course (America/New_York)")).toBeVisible();
     await expect
       .poll(async () => {

@@ -16,6 +16,12 @@
 --   class_sections: app/api/calendar/[course_id]/route.ts, which is the only place that turns
 --                   meeting_times into instants. Nothing computes deadlines from class sections.
 
+-- Each migration file runs in one transaction (psql --single-transaction in the deploy image, and
+-- the supabase CLI). The ADD COLUMNs below are metadata-only but take ACCESS EXCLUSIVE on
+-- lab_sections and class_sections, which can queue behind the hourly SIS sync and then block
+-- every reader behind them. Wait at most 5 seconds for a lock, then fail and retry the deploy.
+SET LOCAL lock_timeout = '5s';
+
 ALTER TABLE public.lab_sections ADD COLUMN time_zone text;
 ALTER TABLE public.class_sections ADD COLUMN time_zone text;
 
@@ -24,9 +30,14 @@ COMMENT ON COLUMN public.lab_sections.time_zone IS
 COMMENT ON COLUMN public.class_sections.time_zone IS
   'IANA time zone that meeting_times is in. NULL means the course time zone (classes.time_zone).';
 
--- time_zone must be an IANA name Postgres knows (a CHECK cannot read pg_timezone_names). Same
--- pattern as testing_centers_validate_time_zone in 20261220120000_cbtf_proctoring.sql, except that
--- NULL is allowed and short-circuits before the catalog scan.
+-- time_zone must be on the section time zone allowlist, lib/sectionTimeZones.json, which the
+-- section time zone picker offers. Postgres knows names the client cannot compute with: `Factory`
+-- and the `posix/` copies of every zone are in pg_timezone_names, and each turns TZDate into NaN,
+-- so checking pg_timezone_names alone let a roster manager (any role with manage_roster can write
+-- lab_sections directly) break every subscriber's calendar feed.
+-- tests/unit/section-time-zone-allowlist.test.tsx fails unless this array matches the JSON file,
+-- and tests/sql/section-time-zones.sql checks every entry exists in pg_timezone_names and that
+-- nothing else is accepted. NULL (the course time zone) is allowed. To add a zone, change both.
 CREATE FUNCTION public.sections_validate_time_zone()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -36,8 +47,24 @@ BEGIN
   IF NEW.time_zone IS NULL THEN
     RETURN NEW;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_timezone_names WHERE name = NEW.time_zone) THEN
-    RAISE EXCEPTION 'Unknown time zone: %', NEW.time_zone USING ERRCODE = '22023';
+  IF NOT NEW.time_zone = ANY (ARRAY[
+    'America/New_York', 'America/Chicago', 'America/Denver', 'America/Phoenix',
+    'America/Los_Angeles', 'America/Anchorage', 'Pacific/Honolulu', 'America/Puerto_Rico',
+    'America/St_Johns', 'America/Halifax', 'America/Toronto', 'America/Winnipeg',
+    'America/Regina', 'America/Edmonton', 'America/Vancouver', 'America/Mexico_City',
+    'America/Bogota', 'America/Lima', 'America/Santiago', 'America/Sao_Paulo',
+    'America/Argentina/Buenos_Aires', 'Europe/London', 'Europe/Dublin', 'Europe/Lisbon',
+    'Europe/Madrid', 'Europe/Paris', 'Europe/Amsterdam', 'Europe/Berlin',
+    'Europe/Zurich', 'Europe/Rome', 'Europe/Stockholm', 'Europe/Athens',
+    'Europe/Helsinki', 'Europe/Istanbul', 'Africa/Lagos', 'Africa/Cairo',
+    'Africa/Johannesburg', 'Africa/Nairobi', 'Asia/Jerusalem', 'Asia/Dubai',
+    'Asia/Karachi', 'Asia/Kolkata', 'Asia/Dhaka', 'Asia/Bangkok',
+    'Asia/Singapore', 'Asia/Hong_Kong', 'Asia/Shanghai', 'Asia/Manila',
+    'Asia/Seoul', 'Asia/Tokyo', 'Australia/Perth', 'Australia/Adelaide',
+    'Australia/Brisbane', 'Australia/Sydney', 'Pacific/Auckland', 'UTC'
+  ]::text[]) THEN
+    RAISE EXCEPTION 'Unsupported time zone: %', NEW.time_zone
+      USING ERRCODE = '22023', HINT = 'Pick one of the time zones the section time zone picker offers.';
   END IF;
   RETURN NEW;
 END;
@@ -65,14 +92,18 @@ CREATE OR REPLACE FUNCTION public.update_class_section_time_zone(
     p_class_section_id bigint,
     p_time_zone text
 )
-RETURNS boolean AS $$
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+-- A function attribute, not SET LOCAL in the body, so the setting is restored when the function
+-- returns instead of lasting for the rest of the caller's transaction.
+SET search_path = pg_catalog, public
+AS $$
 DECLARE
     v_class_id bigint;
     -- Blank means "use the course time zone".
     v_time_zone text := NULLIF(trim(p_time_zone), '');
 BEGIN
-    SET LOCAL search_path = pg_catalog, public;
-
     SELECT class_id INTO v_class_id
     FROM public.class_sections
     WHERE id = p_class_section_id;
@@ -86,8 +117,8 @@ BEGIN
         RAISE EXCEPTION 'Access denied: manage_roster is required for this course';
     END IF;
 
-    -- class_sections_validate_time_zone rejects unknown names. IS DISTINCT FROM keeps a no-op save
-    -- from bumping updated_at and broadcasting, as in update_class_section_name.
+    -- class_sections_validate_time_zone rejects names off the allowlist. IS DISTINCT FROM keeps a
+    -- no-op save from bumping updated_at and broadcasting, as in update_class_section_name.
     UPDATE public.class_sections
     SET time_zone = v_time_zone,
         updated_at = now()
@@ -96,7 +127,7 @@ BEGIN
 
     RETURN true;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$;
 
 REVOKE ALL ON FUNCTION public.update_class_section_time_zone(bigint, text) FROM public;
 REVOKE ALL ON FUNCTION public.update_class_section_time_zone(bigint, text) FROM anon;

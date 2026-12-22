@@ -338,8 +338,10 @@ export function CreateLabSectionModal({
                     </NativeSelect.Root>
                     <Field.HelperText>
                       The start and end times above are in this time zone. Change it only for a section that meets
-                      somewhere else, such as on another campus. If you entered this section&apos;s times converted to
-                      the course time zone, re-enter them in local time when you change this.
+                      somewhere else, such as on another campus. When you change it, lab-based assignment deadlines for
+                      this section are recalculated from the new time zone, including deadlines that have already
+                      passed. If you entered this section&apos;s times converted to the course time zone, re-enter them
+                      in local time when you change this.
                     </Field.HelperText>
                   </Field.Root>
 

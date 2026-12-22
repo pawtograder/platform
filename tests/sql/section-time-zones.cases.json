@@ -1,5 +1,5 @@
 {
-  "description": "Lab-based due dates for lab sections with their own time zone (#986). Read by tests/sql/section-time-zones.sql (public._calculate_effective_due_date) and tests/unit/lab-due-date-section-time-zone.test.ts (lib/labDueDate.ts). Both assert the same expected instant, so server and client agree on every case. expected null means no meeting qualifies and the assignment's own due date applies.",
+  "description": "Lab-based due dates for lab sections with their own time zone (#986). Read by tests/sql/section-time-zones.sql (public._calculate_effective_due_date) and tests/unit/lab-due-date-section-time-zone.test.ts (lib/labDueDate.ts). Both assert the same expected instant, so server and client agree on every case. expected null means no meeting qualifies and the assignment's own due date applies. startTime, where present, is used only by the calendar tests (the SQL test starts every lab at 00:00).",
   "cases": [
     {
       "name": "Oakland lab in a Boston course: 17:00 is read in Pacific time",
@@ -90,6 +90,39 @@
       "dueDate": "2026-10-26T00:00:00Z",
       "minutesDueAfterLab": 0,
       "expected": "2026-10-25T01:30:00Z"
+    },
+    {
+      "name": "Spring gap in Los Angeles: a lab ending 02:30, which does not exist, ends at 03:30 PDT (10:30Z), as Postgres reads it",
+      "courseTimeZone": "America/New_York",
+      "labTimeZone": "America/Los_Angeles",
+      "startTime": "02:00:00",
+      "endTime": "02:30:00",
+      "meetings": ["2026-03-01", "2026-03-08", "2026-03-15"],
+      "dueDate": "2026-03-09T00:00:00Z",
+      "minutesDueAfterLab": 0,
+      "expected": "2026-03-08T10:30:00Z"
+    },
+    {
+      "name": "Spring gap in Los Angeles: a 02:45-03:15 lab starts in the gap and ends at 03:15 PDT (10:15Z)",
+      "courseTimeZone": "America/New_York",
+      "labTimeZone": "America/Los_Angeles",
+      "startTime": "02:45:00",
+      "endTime": "03:15:00",
+      "meetings": ["2026-03-01", "2026-03-08", "2026-03-15"],
+      "dueDate": "2026-03-09T00:00:00Z",
+      "minutesDueAfterLab": 0,
+      "expected": "2026-03-08T10:15:00Z"
+    },
+    {
+      "name": "Spring gap in Berlin, east of UTC: a lab ending 02:30, which does not exist, ends at 03:30 CEST (01:30Z)",
+      "courseTimeZone": "America/New_York",
+      "labTimeZone": "Europe/Berlin",
+      "startTime": "02:00:00",
+      "endTime": "02:30:00",
+      "meetings": ["2026-03-22", "2026-03-29", "2026-04-05"],
+      "dueDate": "2026-03-30T00:00:00Z",
+      "minutesDueAfterLab": 0,
+      "expected": "2026-03-29T01:30:00Z"
     },
     {
       "name": "No Oakland meeting has ended by the deadline: fall back to the assignment due date",

@@ -84,6 +84,8 @@ test("changing only the time zone keeps the section's campus and meeting times",
   );
 
   const zone = (await screen.findByLabelText("Time Zone")) as HTMLSelectElement;
+  // Changing the zone moves this section's lab-based deadlines (#1529 review, item 1).
+  expect(screen.getByText(/lab-based assignment deadlines for this section are recalculated/i)).toBeInTheDocument();
   await waitFor(() => expect(zone.value).toBe(""));
   fireEvent.change(zone, { target: { value: "America/Los_Angeles" } });
   fireEvent.click(screen.getByRole("button", { name: "Update" }));
