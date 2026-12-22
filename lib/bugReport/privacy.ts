@@ -3400,6 +3400,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   should_notify_help_request_creation: "none",
   should_notify_help_request_creation_batch: {
     "$[*].user_id": "none",
+    "$[*].class_id": "none",
     "$[*].help_queue_id": "none",
     "$[*].notify": "none"
   },

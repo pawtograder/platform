@@ -1,21 +1,24 @@
 /**
  * @jest-environment jsdom
  *
- * #1015: the notification settings dialog must not write a stale help request setting over a change
- * made in another tab. These tests use the real Refine query cache with an in-memory data provider
- * that plays the server:
+ * #1015: the notification settings dialog must not write a stale or guessed help request setting.
+ * These tests use the real Refine query cache with an in-memory "server": Refine's data provider
+ * serves the reads, and the Supabase client's upsert on (user_id, class_id) serves the writes, with
+ * the merge PostgREST does (only the columns sent are written; a new row takes the column defaults,
+ * and help_request_creation_notification has none, so an unsent one stays NULL and follows the
+ * database default).
  *
  * - Reopening the dialog shows cached preferences at first while the refetch runs. The form must
  *   start from the refetched row, not the cached one.
- * - A change made in another tab while the dialog is open must survive a save of a different
- *   field: Save sends only the fields the user changed.
- * - With no saved row, another tab may create one while the dialog is open; Save then updates that
- *   row with the changed fields instead of inserting a second row.
+ * - Save sends only the fields the user changed, so a change made in another tab survives, and two
+ *   tabs' first saves merge into one row.
+ * - The help request setting is never written unless the user chose it: not by a first save while
+ *   viewing as a student, and not by the deep-link auto-save.
  * - The per-queue override list must not show a cached override while its refetch runs.
  *
  * Named tests/unit/issue* so deploy.yml's `--testPathPatterns "tests/unit/issue"` lane runs it.
  */
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import { Refine, type DataProvider } from "@refinedev/core";
 import NotificationPreferencesPanel from "@/components/notifications/notification-preferences";
@@ -24,7 +27,7 @@ type Row = Record<string, unknown> & { id: number };
 
 // ---- The "server" ---------------------------------------------------------------------------
 const server: Record<string, Row[]> = {};
-const writes: { kind: "create" | "update"; resource: string; id?: number; values: Record<string, unknown> }[] = [];
+const writes: { resource: string; values: Record<string, unknown> }[] = [];
 let nextId = 100;
 // When set, list reads wait for it: lets a test act while a refetch is in flight.
 let listGate: Promise<void> | null = null;
@@ -35,43 +38,66 @@ function matches(row: Row, filters: { field: string; operator: string; value: un
 
 const dataProvider = {
   getApiUrl: () => "",
-  getList: async ({ resource, filters, sorters }) => {
+  getList: async ({ resource, filters }) => {
     if (listGate) await listGate;
-    let rows = (server[resource] ?? []).filter((r) => matches(r, filters as never)).map((r) => ({ ...r }));
-    if (sorters?.[0]?.field === "updated_at") {
-      rows = rows.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)) || b.id - a.id);
-    }
+    const rows = (server[resource] ?? []).filter((r) => matches(r, filters as never)).map((r) => ({ ...r }));
     return { data: rows as never, total: rows.length };
   },
-  getOne: async ({ resource, id }) => ({ data: { ...(server[resource] ?? []).find((r) => r.id === id) } as never }),
-  create: async ({ resource, variables }) => {
-    const row = { id: nextId++, updated_at: new Date().toISOString(), ...(variables as object) } as Row;
-    (server[resource] ??= []).push(row);
-    writes.push({ kind: "create", resource, values: { ...(variables as object) } });
-    return { data: { ...row } as never };
+  getOne: async () => {
+    throw new Error("not used");
   },
-  update: async ({ resource, id, variables }) => {
-    const row = (server[resource] ?? []).find((r) => r.id === id)!;
-    Object.assign(row, variables);
-    writes.push({ kind: "update", resource, id: Number(id), values: { ...(variables as object) } });
-    return { data: { ...row } as never };
+  create: async () => {
+    throw new Error("the settings form writes through upsert");
+  },
+  update: async () => {
+    throw new Error("the settings form writes through upsert");
   },
   deleteOne: async () => {
     throw new Error("not used");
   }
 } as DataProvider;
 
+/** PostgREST upsert with on_conflict=user_id,class_id and merge-duplicates. */
+async function upsertPreferences(values: Record<string, unknown>, options?: { onConflict?: string }) {
+  if (options?.onConflict !== "user_id,class_id") throw new Error(`unexpected onConflict ${options?.onConflict}`);
+  writes.push({ resource: PREFS, values: { ...values } });
+  const rows = (server[PREFS] ??= []);
+  const existing = rows.find((r) => r.user_id === values.user_id && r.class_id === values.class_id);
+  if (existing) {
+    Object.assign(existing, values);
+  } else {
+    rows.push({
+      id: nextId++,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      help_request_creation_notification: null,
+      regrade_request_notification: "all",
+      discussion_notification: "immediate",
+      discussion_discord_notification: "all",
+      ...values
+    });
+  }
+  return { data: null, error: null };
+}
+
 // ---- Everything else the dialog uses --------------------------------------------------------
 const mockRpc = jest.fn();
-const mockFrom = jest.fn();
+let mockIsStaff = true;
 
 jest.mock("@/utils/supabase/client", () => ({
-  createClient: () => ({ rpc: mockRpc, from: (...a: unknown[]) => mockFrom(...a) })
+  createClient: () => ({
+    rpc: mockRpc,
+    from: (table: string) => {
+      if (table !== "notification_preferences") throw new Error(`unexpected table ${table}`);
+      return { upsert: upsertPreferences };
+    }
+  })
 }));
 jest.mock("next/navigation", () => ({ useParams: () => ({ course_id: "7" }) }));
 jest.mock("@/hooks/useAuthState", () => ({ __esModule: true, default: () => ({ user: { id: "user-1" } }) }));
-jest.mock("@/hooks/useIdentities", () => ({ useIdentity: () => ({ identities: [] }) }));
-jest.mock("@/hooks/useClassProfiles", () => ({ useIsGraderOrInstructor: () => true }));
+jest.mock("@/hooks/useIdentities", () => ({ useIdentity: () => ({ identities: [{ provider: "discord" }] }) }));
+// The effective role: false for a real student and for staff viewing the class as a student.
+jest.mock("@/hooks/useClassProfiles", () => ({ useIsGraderOrInstructor: () => mockIsStaff }));
 jest.mock("@/hooks/useStaffErrorRole", () => ({ useViewerErrorRole: () => "instructor" }));
 jest.mock("@/lib/notifications", () => ({
   getNotificationManager: () => ({
@@ -109,8 +135,8 @@ beforeEach(() => {
   for (const k of Object.keys(server)) delete server[k];
   writes.length = 0;
   listGate = null;
+  mockIsStaff = true;
   mockRpc.mockReset().mockResolvedValue({ data: "all", error: null });
-  mockFrom.mockReset();
 });
 
 function deferred() {
@@ -133,25 +159,30 @@ const savedRow = (overrides: Partial<Row> = {}): Row => ({
   ...overrides
 });
 
-/** One Refine (one query cache) for the whole test; `open` mounts or unmounts the dialog body. */
-function App({ open, overrides }: { open: boolean; overrides?: boolean }) {
+type PanelProps = { initialDiscussionNotification?: "immediate" | "digest" | "disabled" };
+
+/** One Refine (one query cache) per tab; `open` mounts or unmounts the dialog body. */
+function App({ open, overrides, panel }: { open: boolean; overrides?: boolean; panel?: PanelProps }) {
   return (
     <ChakraProvider value={defaultSystem}>
       <Refine dataProvider={dataProvider} options={{ disableTelemetry: true }}>
-        {open && (overrides ? <RealOverrides classId={7} userId="user-1" /> : <NotificationPreferencesPanel />)}
+        {open &&
+          (overrides ? <RealOverrides classId={7} userId="user-1" /> : <NotificationPreferencesPanel {...panel} />)}
       </Refine>
     </ChakraProvider>
   );
 }
 
-const discussionSelect = () => screen.queryByLabelText("Discussion Board Notifications");
-const helpSelect = () => screen.queryByLabelText("Help Request Creation Notifications");
-const saveButton = () => screen.queryByRole("button", { name: "Save Preferences" });
+type Scope = Pick<typeof screen, "queryByLabelText" | "queryByRole">;
+const discussionSelect = (s: Scope = screen) => s.queryByLabelText("Discussion Board Notifications");
+const helpSelect = (s: Scope = screen) => s.queryByLabelText("Help Request Creation Notifications");
+const saveButton = (s: Scope = screen) => s.queryByRole("button", { name: "Save Preferences" });
 
-async function changeDiscussionAndSave() {
-  fireEvent.change(discussionSelect()!, { target: { value: "digest" } });
-  fireEvent.click(saveButton()!);
-  await waitFor(() => expect(writes.length).toBeGreaterThan(0));
+async function changeAndSave(select: HTMLElement | null, value: string, s: Scope = screen) {
+  const before = writes.length;
+  fireEvent.change(select!, { target: { value } });
+  fireEvent.click(saveButton(s)!);
+  await waitFor(() => expect(writes.length).toBeGreaterThan(before));
 }
 
 describe("notification settings never save a stale help request setting (#1015)", () => {
@@ -173,7 +204,7 @@ describe("notification settings never save a stale help request setting (#1015)"
     expect(helpSelect()).not.toBeInTheDocument();
     await act(async () => gate.resolve());
     await waitFor(() => expect(helpSelect()).toHaveValue("none"));
-    await changeDiscussionAndSave();
+    await changeAndSave(discussionSelect(), "digest");
 
     expect(server[PREFS]).toHaveLength(1);
     expect(server[PREFS][0]).toMatchObject({
@@ -188,10 +219,10 @@ describe("notification settings never save a stale help request setting (#1015)"
     await waitFor(() => expect(helpSelect()).toHaveValue("all"));
 
     server[PREFS][0].help_request_creation_notification = "none";
-    await changeDiscussionAndSave();
+    await changeAndSave(discussionSelect(), "digest");
 
     expect(writes).toHaveLength(1);
-    expect(writes[0].kind).toBe("update");
+    expect(writes[0].values).toMatchObject({ user_id: "user-1", class_id: 7, discussion_notification: "digest" });
     expect(writes[0].values).not.toHaveProperty("help_request_creation_notification");
     expect(server[PREFS][0]).toMatchObject({
       help_request_creation_notification: "none",
@@ -199,30 +230,66 @@ describe("notification settings never save a stale help request setting (#1015)"
     });
   });
 
-  it("with no saved row, a row another tab created meanwhile is updated, not duplicated", async () => {
+  it("two tabs' first saves merge into one row instead of the later one replacing the earlier", async () => {
     server[PREFS] = [];
-    render(<App open />);
-    await waitFor(() => expect(helpSelect()).toHaveValue("all"));
+    mockRpc.mockResolvedValue({ data: "none", error: null });
+    const tabA = render(<App open />);
+    const tabB = render(<App open />);
+    const a = within(tabA.container);
+    const b = within(tabB.container);
+    await waitFor(() => expect(helpSelect(a)).toHaveValue("none"));
+    await waitFor(() => expect(helpSelect(b)).toHaveValue("none"));
 
-    // Another tab saves its settings first.
-    server[PREFS].push(savedRow({ id: 9, help_request_creation_notification: "only_active_queue" }));
-    mockFrom.mockImplementation(() => {
-      const q = {
-        select: () => q,
-        eq: () => q,
-        order: () => q,
-        limit: async () => ({ data: [{ id: 9 }], error: null })
-      };
-      return q;
-    });
-    await changeDiscussionAndSave();
+    // Both found no row. A chooses a help request setting; B then changes only the discussion setting.
+    await changeAndSave(helpSelect(a), "only_active_queue", a);
+    await changeAndSave(discussionSelect(b), "digest", b);
 
     expect(server[PREFS]).toHaveLength(1);
     expect(server[PREFS][0]).toMatchObject({
-      id: 9,
       help_request_creation_notification: "only_active_queue",
       discussion_notification: "digest"
     });
+  });
+
+  it("a first save made while viewing the class as a student does not write a help request setting", async () => {
+    // A Discord-linked TA with no saved row, previewing as a student: the help request select is
+    // hidden, and saving another setting must not store 'all' for the real user.
+    server[PREFS] = [];
+    mockIsStaff = false;
+    render(<App open />);
+    await waitFor(() => expect(discussionSelect()).toBeInTheDocument());
+    expect(helpSelect()).not.toBeInTheDocument();
+
+    await changeAndSave(discussionSelect(), "digest");
+
+    expect(writes[0].values).not.toHaveProperty("help_request_creation_notification");
+    expect(server[PREFS][0].help_request_creation_notification).toBeNull();
+  });
+
+  it("the deep-link auto-save writes only the discussion setting", async () => {
+    server[PREFS] = [];
+    mockRpc.mockResolvedValue({ data: "none", error: null });
+    render(<App open panel={{ initialDiscussionNotification: "digest" }} />);
+    await waitFor(() => expect(writes).toHaveLength(1));
+
+    expect(writes[0].values).toMatchObject({ user_id: "user-1", class_id: 7, discussion_notification: "digest" });
+    expect(writes[0].values).not.toHaveProperty("help_request_creation_notification");
+    expect(server[PREFS][0].help_request_creation_notification).toBeNull();
+  });
+
+  it("a saved row with no help request choice shows the database default for it", async () => {
+    server[PREFS] = [savedRow({ help_request_creation_notification: null })];
+    mockRpc.mockResolvedValue({ data: "none", error: null });
+    render(<App open />);
+    await waitFor(() => expect(helpSelect()).toHaveValue("none"));
+    expect(mockRpc).toHaveBeenCalledWith("get_my_help_request_creation_notification_setting", { p_class_id: 7 });
+  });
+
+  it("says the Discord default depends on this class having a Discord server", async () => {
+    server[PREFS] = [];
+    render(<App open />);
+    await waitFor(() => expect(helpSelect()).toBeInTheDocument());
+    expect(screen.getByText(/this class has a Discord server/)).toBeInTheDocument();
   });
 
   it("the per-queue override list does not show a cached override while it refetches", async () => {

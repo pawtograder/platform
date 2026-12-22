@@ -1,8 +1,9 @@
 -- Per-queue help request creation notification overrides (#1015,
 -- 20261222145000_help_queue_notification_overrides.sql): the effective-setting rule for every
 -- combination of override and class-wide preference, the only_active_queue check, who
--- create_help_request_notification() notifies, the digest's batch function, the write RPC's
--- authorization, RLS, and the cascade when a queue is deleted.
+-- create_help_request_notification() notifies (on creation, and which watchers get later updates),
+-- the digest's batch function, the write RPC's authorization, RLS, one preferences row per user and
+-- class, and the cascade when a queue is deleted.
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i supabase_db_pawtograder-platform psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 --     < tests/sql/help-queue-notification-overrides.sql
@@ -35,7 +36,7 @@ CREATE FUNCTION pg_temp.as_user(p_user uuid) RETURNS void LANGUAGE sql AS $$
 $$;
 
 -- Users: 1 instructor, 2 grader (Discord linked), 3 student, 4 instructor of another class,
--- 5 instructor with no preferences row at all.
+-- 5 instructor with no preferences row at all, 6 and 7 students.
 CREATE FUNCTION pg_temp.u(n int) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
   SELECT ('00000000-0000-4000-8000-0000009951' || lpad(n::text, 2, '0'))::uuid
 $$;
@@ -64,25 +65,28 @@ GRANT EXECUTE ON FUNCTION pg_temp.u(int) TO authenticated, anon;
 -- Fixtures
 -- ---------------------------------------------------------------------------------------------
 INSERT INTO auth.users (id, email)
-SELECT pg_temp.u(n), 'hqno-' || n || '@example.test' FROM generate_series(1, 5) n;
+SELECT pg_temp.u(n), 'hqno-' || n || '@example.test' FROM generate_series(1, 7) n;
 UPDATE public.users SET discord_id = 'discord-hqno-2' WHERE user_id = pg_temp.u(2);
 
-INSERT INTO public.classes (id, name, slug) VALUES
-  (995101, 'HQNO', 'hqno-995101'),
-  (995102, 'HQNO other', 'hqno-995102');
+-- 995101 has a Discord server; 995102 does not.
+INSERT INTO public.classes (id, name, slug, discord_server_id) VALUES
+  (995101, 'HQNO', 'hqno-995101', 'guild-hqno-995101'),
+  (995102, 'HQNO other', 'hqno-995102', NULL);
 
 -- Private profile p(n), public profile p(n + 50).
 INSERT INTO public.profiles (id, class_id, is_private_profile, name)
-SELECT pg_temp.p(n), CASE WHEN n = 4 THEN 995102 ELSE 995101 END, true, 'priv' || n FROM generate_series(1, 5) n
+SELECT pg_temp.p(n), CASE WHEN n = 4 THEN 995102 ELSE 995101 END, true, 'priv' || n FROM generate_series(1, 7) n
 UNION ALL
-SELECT pg_temp.p(n + 50), CASE WHEN n = 4 THEN 995102 ELSE 995101 END, false, 'pub' || n FROM generate_series(1, 5) n;
+SELECT pg_temp.p(n + 50), CASE WHEN n = 4 THEN 995102 ELSE 995101 END, false, 'pub' || n FROM generate_series(1, 7) n;
 
 INSERT INTO public.user_roles (user_id, class_id, role, private_profile_id, public_profile_id) VALUES
   (pg_temp.u(1), 995101, 'instructor', pg_temp.p(1), pg_temp.p(51)),
   (pg_temp.u(2), 995101, 'grader', pg_temp.p(2), pg_temp.p(52)),
   (pg_temp.u(3), 995101, 'student', pg_temp.p(3), pg_temp.p(53)),
   (pg_temp.u(4), 995102, 'instructor', pg_temp.p(4), pg_temp.p(54)),
-  (pg_temp.u(5), 995101, 'instructor', pg_temp.p(5), pg_temp.p(55));
+  (pg_temp.u(5), 995101, 'instructor', pg_temp.p(5), pg_temp.p(55)),
+  (pg_temp.u(6), 995101, 'student', pg_temp.p(6), pg_temp.p(56)),
+  (pg_temp.u(7), 995101, 'student', pg_temp.p(7), pg_temp.p(57));
 
 INSERT INTO public.help_queues (id, class_id, name, description, depth, ordinal) VALUES
   (995111, 995101, 'Lab queue', '', 0, 0),
@@ -96,10 +100,47 @@ DO $$ BEGIN
   PERFORM pg_temp.ok(public.help_request_creation_notification_setting(pg_temp.u(1), 995101, 995111) = 'all',
                      'default without Discord is all');
   PERFORM pg_temp.ok(public.help_request_creation_notification_setting(pg_temp.u(2), 995101, 995111) = 'none',
-                     'default with Discord linked is none');
+                     'default with Discord linked, in a class with a Discord server, is none');
   PERFORM pg_temp.ok(pg_temp.recipients(995111) = ARRAY[pg_temp.u(1), pg_temp.u(5)],
                      'defaults: the two instructors without Discord are notified, the Discord grader and the student are not');
 END $$;
+
+-- users.discord_id is global: grader 2 may have linked Discord for another course. In a class with
+-- no Discord server, Discord carries nothing, so the default is all.
+UPDATE public.classes SET discord_server_id = NULL WHERE id = 995101;
+DO $$ BEGIN
+  PERFORM pg_temp.ok(public.help_request_creation_notification_setting(pg_temp.u(2), 995101, 995111) = 'all',
+                     'Discord linked, but the class has no Discord server: default is all');
+  PERFORM pg_temp.ok(pg_temp.u(2) = ANY (pg_temp.recipients(995111)),
+                     'Discord linked, class without a Discord server: notified on creation');
+  PERFORM pg_temp.ok((SELECT b.notify FROM public.should_notify_help_request_creation_batch(
+                        ARRAY[pg_temp.u(2)], ARRAY[995101::bigint], ARRAY[995111::bigint]) b),
+                     'Discord linked, class without a Discord server: the digest keeps the item');
+END $$;
+SET LOCAL ROLE authenticated;
+DO $$ BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u(2));
+  PERFORM pg_temp.ok(public.get_my_help_request_creation_notification_setting(995101) = 'all',
+                     'Discord linked, class without a Discord server: the dialog shows all');
+END $$;
+RESET ROLE;
+UPDATE public.classes SET discord_server_id = 'guild-hqno-995101' WHERE id = 995101;
+
+-- A preferences row without a help request choice (NULL) follows the default too.
+INSERT INTO public.notification_preferences (user_id, class_id, discussion_notification)
+VALUES (pg_temp.u(2), 995101, 'digest');
+DO $$ BEGIN
+  PERFORM pg_temp.ok((SELECT help_request_creation_notification FROM public.notification_preferences
+                      WHERE user_id = pg_temp.u(2) AND class_id = 995101) IS NULL,
+                     'a row saved without a help request choice stores NULL');
+  PERFORM pg_temp.ok(public.help_request_creation_notification_setting(pg_temp.u(2), 995101, 995111) = 'none',
+                     'NULL follows the default (Discord linked, class with a Discord server: none)');
+  UPDATE public.classes SET discord_server_id = NULL WHERE id = 995101;
+  PERFORM pg_temp.ok(public.help_request_creation_notification_setting(pg_temp.u(2), 995101, 995111) = 'all',
+                     'NULL keeps following the default when it changes (no Discord server: all)');
+  UPDATE public.classes SET discord_server_id = 'guild-hqno-995101' WHERE id = 995101;
+END $$;
+DELETE FROM public.notification_preferences WHERE user_id = pg_temp.u(2) AND class_id = 995101;
 
 -- ---------------------------------------------------------------------------------------------
 -- The write RPC: authorization
@@ -123,7 +164,7 @@ DO $$ BEGIN
                                '42501', 'no direct INSERT');
   PERFORM pg_temp.expect_state($q$SELECT public.help_request_creation_notification_setting(pg_temp.u(1), 995101, 995111)$q$,
                                '42501', 'authenticated cannot call the setting function');
-  PERFORM pg_temp.expect_state($q$SELECT * FROM public.should_notify_help_request_creation_batch(ARRAY[pg_temp.u(1)], ARRAY[995111::bigint])$q$,
+  PERFORM pg_temp.expect_state($q$SELECT * FROM public.should_notify_help_request_creation_batch(ARRAY[pg_temp.u(1)], ARRAY[995101::bigint], ARRAY[995111::bigint])$q$,
                                '42501', 'authenticated cannot call the batch function');
 END $$;
 
@@ -208,7 +249,7 @@ UPDATE public.user_roles SET disabled = true WHERE user_id = pg_temp.u(2) AND cl
 DO $$ BEGIN
   PERFORM pg_temp.ok(NOT (pg_temp.u(2) = ANY (pg_temp.recipients(995112))), 'disabled grader with override all: not notified');
   PERFORM pg_temp.ok(NOT (SELECT b.notify FROM public.should_notify_help_request_creation_batch(
-                            ARRAY[pg_temp.u(2)], ARRAY[995112::bigint]) b),
+                            ARRAY[pg_temp.u(2)], ARRAY[995101::bigint], ARRAY[995112::bigint]) b),
                      'disabled grader with override all: the digest drops the item');
 END $$;
 UPDATE public.user_roles SET disabled = false WHERE user_id = pg_temp.u(2) AND class_id = 995101;
@@ -235,15 +276,17 @@ END $$;
 DO $$
 DECLARE v jsonb;
 BEGIN
-  SELECT jsonb_object_agg(b.user_id::text || '|' || b.help_queue_id, b.notify) INTO v
+  SELECT jsonb_object_agg(b.user_id::text || '|' || b.class_id || '|' || b.help_queue_id, b.notify) INTO v
   FROM public.should_notify_help_request_creation_batch(
-    ARRAY[pg_temp.u(1), pg_temp.u(1), pg_temp.u(2), pg_temp.u(2), pg_temp.u(5), pg_temp.u(5), pg_temp.u(5)],
-    ARRAY[995111, 995112, 995111, 995112, 995111, 995112, -1]::bigint[]) b;
+    ARRAY[pg_temp.u(1), pg_temp.u(1), pg_temp.u(2), pg_temp.u(2), pg_temp.u(5), pg_temp.u(5), pg_temp.u(5), pg_temp.u(5)],
+    ARRAY[995101, 995101, 995101, 995101, 995101, 995101, 995101, 995102]::bigint[],
+    ARRAY[995111, 995112, 995111, 995112, 995111, 995112, -1, 995112]::bigint[]) b;
   PERFORM pg_temp.ok(v = jsonb_build_object(
-    pg_temp.u(1) || '|995111', false, pg_temp.u(1) || '|995112', false,
-    pg_temp.u(2) || '|995111', false, pg_temp.u(2) || '|995112', true,
-    pg_temp.u(5) || '|995111', true, pg_temp.u(5) || '|995112', true),
-    'batch decisions match create_help_request_notification, and a missing queue is left out: ' || v::text);
+    pg_temp.u(1) || '|995101|995111', false, pg_temp.u(1) || '|995101|995112', false,
+    pg_temp.u(2) || '|995101|995111', false, pg_temp.u(2) || '|995101|995112', true,
+    pg_temp.u(5) || '|995101|995111', true, pg_temp.u(5) || '|995101|995112', true),
+    'batch decisions match create_help_request_notification; a missing queue, and a queue that is not in '
+    'the notification''s class, are left out: ' || v::text);
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
@@ -266,18 +309,75 @@ DO $$ BEGIN
 END $$;
 RESET ROLE;
 
--- Duplicate preference rows: the latest-saved one wins, as in the dialog's read.
-INSERT INTO public.notification_preferences (user_id, class_id, help_request_creation_notification, updated_at)
-VALUES (pg_temp.u(1), 995101, 'only_active_queue', now() - interval '1 day');
+-- One preferences row per user and class, saved as the dialog saves it: an upsert on
+-- (user_id, class_id) that writes only the changed columns.
 DO $$ BEGIN
-  PERFORM pg_temp.ok(public.help_request_creation_notification_setting(pg_temp.u(1), 995101, NULL) = 'none',
-                     'an older duplicate row does not win');
+  PERFORM pg_temp.expect_state($q$INSERT INTO public.notification_preferences (user_id, class_id, help_request_creation_notification) VALUES (pg_temp.u(1), 995101, 'only_active_queue')$q$,
+                               '23505', 'a second row for the same user and class is refused');
 END $$;
-UPDATE public.notification_preferences SET updated_at = now() + interval '1 minute'
-WHERE user_id = pg_temp.u(1) AND class_id = 995101 AND help_request_creation_notification = 'only_active_queue';
+SET LOCAL ROLE authenticated;
 DO $$ BEGIN
-  PERFORM pg_temp.ok(public.help_request_creation_notification_setting(pg_temp.u(1), 995101, NULL) = 'only_active_queue',
-                     'the newer duplicate row wins');
+  PERFORM pg_temp.as_user(pg_temp.u(1));
+  INSERT INTO public.notification_preferences (user_id, class_id, discussion_notification)
+  VALUES (pg_temp.u(1), 995101, 'digest')
+  ON CONFLICT (user_id, class_id) DO UPDATE SET discussion_notification = EXCLUDED.discussion_notification;
+  PERFORM pg_temp.ok((SELECT help_request_creation_notification::text || '/' || discussion_notification::text
+                      FROM public.notification_preferences WHERE user_id = pg_temp.u(1) AND class_id = 995101) = 'none/digest',
+                     'the upsert merged the changed field and kept the help request setting another save stored');
+END $$;
+RESET ROLE;
+
+-- ---------------------------------------------------------------------------------------------
+-- Watchers of a private request get later updates only while they can still see it
+-- ---------------------------------------------------------------------------------------------
+-- A private request created by student 3 with student 7 as a member. Watchers: instructor 1 and
+-- grader 2 (staff), students 3 and 7 (on the request), student 6 (not on it).
+CREATE FUNCTION pg_temp.watcher_recipients(p_request bigint) RETURNS uuid[] LANGUAGE plpgsql AS $$
+DECLARE v_before bigint; v_out uuid[];
+BEGIN
+  SELECT coalesce(max(id), 0) INTO v_before FROM public.notifications;
+  PERFORM public.create_help_request_notification(
+    995101, 'help_request', p_request, 995112, 'Instructor OH', pg_temp.p(3), 'Student', p_status => 'in_progress',
+    p_is_private => true, p_action => 'status_changed');
+  SELECT coalesce(array_agg(user_id ORDER BY user_id), '{}') INTO v_out
+  FROM public.notifications WHERE id > v_before AND class_id = 995101;
+  RETURN v_out;
+END $$;
+
+DO $$
+DECLARE v_request bigint; v_got uuid[];
+BEGIN
+  INSERT INTO public.help_requests (class_id, help_queue, request, is_private, created_by)
+  VALUES (995101, 995112, 'private question', true, pg_temp.p(3))
+  RETURNING id INTO v_request;
+  INSERT INTO public.help_request_students (help_request_id, profile_id, class_id)
+  VALUES (v_request, pg_temp.p(3), 995101), (v_request, pg_temp.p(7), 995101)
+  ON CONFLICT DO NOTHING;
+  INSERT INTO public.help_request_watchers (user_id, help_request_id, class_id, enabled)
+  SELECT pg_temp.u(n), v_request, 995101, true FROM unnest(ARRAY[1, 2, 3, 6, 7]) n
+  ON CONFLICT (user_id, help_request_id) DO UPDATE SET enabled = true;
+
+  v_got := pg_temp.watcher_recipients(v_request);
+  PERFORM pg_temp.ok(v_got = ARRAY[pg_temp.u(1), pg_temp.u(2), pg_temp.u(3), pg_temp.u(7)],
+                     'staff watchers and the students on the request are notified; a student not on it is not: '
+                     || v_got::text);
+
+  UPDATE public.user_roles SET disabled = true WHERE user_id = pg_temp.u(2) AND class_id = 995101;
+  PERFORM pg_temp.ok(NOT (pg_temp.u(2) = ANY (pg_temp.watcher_recipients(v_request))),
+                     'a disabled grader watching the private request is not notified');
+  UPDATE public.user_roles SET disabled = false, role = 'student' WHERE user_id = pg_temp.u(2) AND class_id = 995101;
+  PERFORM pg_temp.ok(NOT (pg_temp.u(2) = ANY (pg_temp.watcher_recipients(v_request))),
+                     'a grader demoted to student, not on the private request, is not notified');
+  UPDATE public.user_roles SET role = 'grader' WHERE user_id = pg_temp.u(2) AND class_id = 995101;
+
+  UPDATE public.user_roles SET disabled = true WHERE user_id = pg_temp.u(7) AND class_id = 995101;
+  PERFORM pg_temp.ok(NOT (pg_temp.u(7) = ANY (pg_temp.watcher_recipients(v_request))),
+                     'a disabled student member is not notified');
+  UPDATE public.user_roles SET disabled = false WHERE user_id = pg_temp.u(7) AND class_id = 995101;
+
+  UPDATE public.help_requests SET is_private = false WHERE id = v_request;
+  PERFORM pg_temp.ok(pg_temp.u(6) = ANY (pg_temp.watcher_recipients(v_request)),
+                     'once the request is public, a student of the class watching it is notified');
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
@@ -310,7 +410,7 @@ RESET ROLE;
 DO $$ BEGIN
   PERFORM pg_temp.ok(NOT (pg_temp.u(2) = ANY (pg_temp.recipients(995112))), 'a demoted grader with override all: not notified');
   PERFORM pg_temp.ok(NOT (SELECT b.notify FROM public.should_notify_help_request_creation_batch(
-                            ARRAY[pg_temp.u(2)], ARRAY[995112::bigint]) b),
+                            ARRAY[pg_temp.u(2)], ARRAY[995101::bigint], ARRAY[995112::bigint]) b),
                      'a demoted grader with override all: the digest drops the item');
 END $$;
 

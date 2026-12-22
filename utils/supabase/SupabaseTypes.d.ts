@@ -8050,7 +8050,7 @@ export type Database = {
           created_at: string;
           discussion_discord_notification: Database["public"]["Enums"]["discussion_discord_notification_type"];
           discussion_notification: Database["public"]["Enums"]["discussion_notification_type"];
-          help_request_creation_notification: Database["public"]["Enums"]["help_request_creation_notification"];
+          help_request_creation_notification: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           id: number;
           regrade_request_notification: Database["public"]["Enums"]["help_request_creation_notification"];
           updated_at: string;
@@ -8061,7 +8061,7 @@ export type Database = {
           created_at?: string;
           discussion_discord_notification?: Database["public"]["Enums"]["discussion_discord_notification_type"];
           discussion_notification?: Database["public"]["Enums"]["discussion_notification_type"];
-          help_request_creation_notification: Database["public"]["Enums"]["help_request_creation_notification"];
+          help_request_creation_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           id?: number;
           regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"];
           updated_at?: string;
@@ -8072,7 +8072,7 @@ export type Database = {
           created_at?: string;
           discussion_discord_notification?: Database["public"]["Enums"]["discussion_discord_notification_type"];
           discussion_notification?: Database["public"]["Enums"]["discussion_notification_type"];
-          help_request_creation_notification?: Database["public"]["Enums"]["help_request_creation_notification"];
+          help_request_creation_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           id?: number;
           regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"];
           updated_at?: string;
@@ -17043,8 +17043,13 @@ export type Database = {
         Returns: boolean;
       };
       should_notify_help_request_creation_batch: {
-        Args: { p_help_queue_ids: number[]; p_user_ids: string[] };
+        Args: {
+          p_class_ids: number[];
+          p_help_queue_ids: number[];
+          p_user_ids: string[];
+        };
         Returns: {
+          class_id: number;
           help_queue_id: number;
           notify: boolean;
           user_id: string;

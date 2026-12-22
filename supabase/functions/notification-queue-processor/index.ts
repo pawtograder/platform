@@ -4,9 +4,10 @@ import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import { emailTemplates } from "./emailTemplates.ts";
 import {
   allowedDigestPairs,
+  decisionFailureKind,
   digestDecisionPairs,
   filterDigestItems,
-  partitionAfterDecisionFailure
+  isHelpRequestEmailExpired
 } from "./helpRequestDigestFilter.ts";
 import type { DiscussionThreadNotification, Notification, NotificationEnvelope } from "../_shared/FunctionTypes.d.ts";
 import nodemailer from "npm:nodemailer";
@@ -1149,8 +1150,23 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
       request_body?: string;
       help_request_url?: string;
     };
+    // A help request email is worth sending for a short while only (HELP_REQUEST_EMAIL_MAX_AGE_MS).
+    // Older messages, whatever kept them in the queue, are archived unsent.
+    const nowMs = Date.now();
+    const expiredHelp = helpCreated.filter((n) => isHelpRequestEmailExpired(n.enqueued_at, nowMs));
+    const freshHelp = helpCreated.filter((n) => !isHelpRequestEmailExpired(n.enqueued_at, nowMs));
+    if (expiredHelp.length > 0) {
+      const archived = await Promise.all(expiredHelp.map((n) => archiveMessage(adminSupabase, n.msg_id, scope)));
+      const archivedCount = archived.filter(Boolean).length;
+      if (archivedCount > 0) {
+        console.warn(
+          `Archived ${archivedCount} help request email(s) unsent: older than the help request email expiry`
+        );
+      }
+    }
+
     const digests = new Map<string, { user_id: string; class_id: number; items: DigestItem[]; msg_ids: number[] }>();
-    for (const n of helpCreated) {
+    for (const n of freshHelp) {
       const body = n.message.body as unknown as NotificationEnvelope & {
         action: string;
         help_request_id: number;
@@ -1204,31 +1220,48 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
     let decisionsFailed = false;
     const decisionPairs = digestDecisionPairs(digests.values());
     if (decisionPairs.p_user_ids.length > 0) {
-      const { data: decisions, error: decisionsError } = await adminSupabase
-        .schema("public")
-        .rpc("should_notify_help_request_creation_batch", decisionPairs);
+      const askForDecisions = () =>
+        adminSupabase.schema("public").rpc("should_notify_help_request_creation_batch", decisionPairs);
+      let { data: decisions, error: decisionsError } = await askForDecisions();
+      // A transient failure gets one immediate second try. A missing function (PGRST202) does not:
+      // it stays missing until the migration runs.
+      if (decisionsError && decisionFailureKind(decisionsError) === "transient") {
+        ({ data: decisions, error: decisionsError } = await askForDecisions());
+      }
       if (decisionsError) {
         decisionsFailed = true;
         // Fail closed: without the decisions a muted queue, or a recipient who is no longer staff,
-        // cannot be told apart, so nothing is sent. The messages stay in the queue and come back
-        // when the read's visibility timeout (one hour) runs out. A message that has already been
-        // read DIGEST_DECISION_MAX_READS times is archived unsent instead, so a decision function
-        // that keeps failing cannot hold messages in the queue forever.
-        const { archive, retry } = partitionAfterDecisionFailure(
-          helpCreated.map((n) => ({ msg_id: n.msg_id, read_ct: n.read_ct }))
-        );
+        // cannot be told apart, so nothing is sent. The messages are not archived: they come back
+        // when the read's visibility timeout (one hour) runs out, until they pass the help request
+        // email expiry above. Retries are bounded by age, not by read_ct, which also counts failed
+        // sends and context fetches.
+        const kind = decisionFailureKind(decisionsError);
+        const freshMessageCount = freshHelp.length;
+        scope.setTag("help_request_digest_decisions_failure", kind);
         scope.setContext("help_request_digest_decisions_error", {
           error: decisionsError.message,
-          pairs_count: decisionPairs.p_user_ids.length,
-          left_for_retry: retry.length,
-          archived_unsent: archive.length
+          code: decisionsError.code,
+          kind,
+          triples_count: decisionPairs.p_user_ids.length,
+          left_for_retry: freshMessageCount
         });
-        Sentry.captureException(decisionsError, scope);
-        console.error(
-          `Error fetching help request notification decisions: ${decisionsError.message}; ` +
-            `${retry.length} message(s) left for retry, ${archive.length} archived unsent after too many reads`
-        );
-        await Promise.all(archive.map((id) => archiveMessage(adminSupabase, id, scope)));
+        if (kind === "not_deployed") {
+          // Functions deployed ahead of the migration that defines the batch function (#1015).
+          Sentry.captureMessage(
+            "should_notify_help_request_creation_batch is missing: the notification migration has not been applied",
+            scope
+          );
+          console.error(
+            `Help request notification decisions unavailable: should_notify_help_request_creation_batch is not deployed (PGRST202); ` +
+              `${freshMessageCount} message(s) held until it is, or until they expire`
+          );
+        } else {
+          Sentry.captureException(decisionsError, scope);
+          console.error(
+            `Error fetching help request notification decisions after a retry: ${decisionsError.message}; ` +
+              `${freshMessageCount} message(s) left for the next read`
+          );
+        }
       } else {
         allowedPairs = allowedDigestPairs(decisions ?? []);
       }
@@ -1255,7 +1288,7 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
       }
 
       // Keep only the items whose queue this recipient still wants notifications for.
-      const filteredItems = filterDigestItems(user_id, items, allowedPairs);
+      const filteredItems = filterDigestItems(user_id, class_id, items, allowedPairs);
       if (filteredItems.length === 0) {
         emailScope.setContext("skip_reason", {
           reason: "help_request_notifications_off_for_queues",

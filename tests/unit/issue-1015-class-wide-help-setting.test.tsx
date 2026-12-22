@@ -2,10 +2,11 @@
  * @jest-environment jsdom
  *
  * #1015: per-queue overrides fall back to the class-wide help request setting, so the dialog has to
- * show and save that setting as the database resolves it. The email preferences form is not shown,
- * so nothing can be edited or saved, until everything it starts from has loaded: the saved
- * preferences row (the latest-saved one, the row SQL picks) and, for staff with no row, the
- * database default (none with Discord linked, otherwise all). If either lookup fails, the dialog
+ * show that setting as the database resolves it. The email preferences form is not shown, so
+ * nothing can be edited or saved, until everything it starts from has loaded: the saved preferences
+ * row (at most one per user and class) and, for staff with no help request choice saved, the
+ * database default (none with Discord linked in a class with a Discord server, otherwise all),
+ * which Save leaves unset unless the user changes it. If either lookup fails, the dialog
  * says so and offers no Save. Earlier versions let an edit made during loading block the saved row,
  * or fell back to "all" when the default lookup failed, and Save then wrote "all" over a muted
  * setting.
@@ -17,18 +18,9 @@ import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import NotificationPreferencesPanel from "@/components/notifications/notification-preferences";
 
 const mockRpc = jest.fn();
-const mockCreate = jest.fn();
-const mockUpdate = jest.fn();
-// Save looks up a row saved in another tab before inserting one; here there is none.
-const mockFrom = jest.fn(() => {
-  const query = {
-    select: () => query,
-    eq: () => query,
-    order: () => query,
-    limit: async () => ({ data: [], error: null })
-  };
-  return query;
-});
+// Save upserts the changed fields on (user_id, class_id).
+const mockUpsert = jest.fn();
+const mockFrom = jest.fn(() => ({ upsert: mockUpsert }));
 const listArgs: { resource: string; sorters?: unknown }[] = [];
 
 type ListState = "loading" | "loaded" | "error";
@@ -56,9 +48,7 @@ jest.mock("@refinedev/core", () => ({
       };
     }
     return mockListResult.value;
-  },
-  useCreate: () => ({ mutateAsync: mockCreate }),
-  useUpdate: () => ({ mutateAsync: mockUpdate })
+  }
 }));
 
 jest.mock("@/utils/supabase/client", () => ({
@@ -148,8 +138,7 @@ beforeAll(() => {
 
 beforeEach(() => {
   mockRpc.mockReset();
-  mockCreate.mockReset().mockResolvedValue({});
-  mockUpdate.mockReset().mockResolvedValue({});
+  mockUpsert.mockReset().mockResolvedValue({ data: null, error: null });
   listArgs.length = 0;
   mockListState = "loaded";
   mockPreferenceRows = [];
@@ -169,12 +158,31 @@ describe("class-wide help request setting (#1015)", () => {
     await waitFor(() => expect(helpSelect()).toHaveValue("none"));
     expect(saveButton()).toBeEnabled();
 
+    // Saving another setting leaves the help request setting unset, so it keeps following the
+    // database default rather than storing today's value of it.
+    fireEvent.change(discussionSelect()!, { target: { value: "digest" } });
     fireEvent.click(saveButton()!);
-    await waitFor(() => expect(mockCreate).toHaveBeenCalled());
-    expect(mockCreate.mock.calls[0][0].values.help_request_creation_notification).toBe("none");
+    await waitFor(() => expect(mockUpsert).toHaveBeenCalled());
+    expect(mockUpsert.mock.calls[0][0]).toMatchObject({
+      user_id: "user-1",
+      class_id: 7,
+      discussion_notification: "digest"
+    });
+    expect(mockUpsert.mock.calls[0][0]).not.toHaveProperty("help_request_creation_notification");
+    expect(mockUpsert.mock.calls[0][1]).toEqual({ onConflict: "user_id,class_id" });
   });
 
-  it("an edit attempted while the saved row is loading cannot make Save write a duplicate 'all' row", async () => {
+  it("saves a help request setting the user chooses", async () => {
+    mockRpc.mockResolvedValue({ data: "none", error: null });
+    render(panel());
+    await waitFor(() => expect(helpSelect()).toHaveValue("none"));
+    fireEvent.change(helpSelect(), { target: { value: "only_active_queue" } });
+    fireEvent.click(saveButton()!);
+    await waitFor(() => expect(mockUpsert).toHaveBeenCalled());
+    expect(mockUpsert.mock.calls[0][0]).toMatchObject({ help_request_creation_notification: "only_active_queue" });
+  });
+
+  it("an edit attempted while the saved row is loading cannot make Save write 'all' over a muted setting", async () => {
     mockListState = "loading";
     const { rerender } = render(panel());
     // Codex's reproduction: change the discussion setting before the saved row arrives.
@@ -189,11 +197,10 @@ describe("class-wide help request setting (#1015)", () => {
 
     fireEvent.change(discussionSelect()!, { target: { value: "digest" } });
     fireEvent.click(saveButton()!);
-    await waitFor(() => expect(mockUpdate).toHaveBeenCalled());
-    expect(mockCreate).not.toHaveBeenCalled();
+    await waitFor(() => expect(mockUpsert).toHaveBeenCalled());
     // Only the changed field is written; the muted help request setting is left alone.
-    expect(mockUpdate.mock.calls[0][0]).toMatchObject({ id: 3, values: { discussion_notification: "digest" } });
-    expect(mockUpdate.mock.calls[0][0].values).not.toHaveProperty("help_request_creation_notification");
+    expect(mockUpsert.mock.calls[0][0]).toMatchObject({ discussion_notification: "digest" });
+    expect(mockUpsert.mock.calls[0][0]).not.toHaveProperty("help_request_creation_notification");
   });
 
   it("reports a failed default lookup and offers no Save, even when Discord identities arrive later", async () => {
@@ -206,7 +213,7 @@ describe("class-wide help request setting (#1015)", () => {
     mockIdentities = [{ provider: "discord" }];
     rerender(panel());
     expectNothingEditable();
-    expect(mockCreate).not.toHaveBeenCalled();
+    expect(mockUpsert).not.toHaveBeenCalled();
   });
 
   it("reports a failed preferences load and offers no Save", () => {
@@ -217,15 +224,11 @@ describe("class-wide help request setting (#1015)", () => {
     expect(mockRpc).not.toHaveBeenCalled();
   });
 
-  it("shows a saved row as is and reads the latest-saved row", async () => {
+  it("shows a saved row as is", async () => {
     mockPreferenceRows = [{ ...SAVED_ROW, help_request_creation_notification: "only_active_queue" }];
     render(panel());
     await waitFor(() => expect(helpSelect()).toHaveValue("only_active_queue"));
     expect(mockRpc).not.toHaveBeenCalled();
     expect(saveButton()).toBeEnabled();
-    expect(listArgs.find((a) => a.resource === "notification_preferences")?.sorters).toEqual([
-      { field: "updated_at", order: "desc" },
-      { field: "id", order: "desc" }
-    ]);
   });
 });

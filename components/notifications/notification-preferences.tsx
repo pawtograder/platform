@@ -9,7 +9,7 @@ import { useIdentity } from "@/hooks/useIdentities";
 import { getNotificationManager, type ChatNotificationPreferences } from "@/lib/notifications";
 import type { NotificationPreferences } from "@/utils/supabase/DatabaseTypes";
 import { Box, Fieldset, Heading, HStack, NativeSelect, Slider, Stack, Switch, Text } from "@chakra-ui/react";
-import { useCreate, useList, useUpdate } from "@refinedev/core";
+import { useList } from "@refinedev/core";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BsBell, BsVolumeUp } from "react-icons/bs";
@@ -17,37 +17,41 @@ import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import HelpQueueNotificationOverrides from "./help-queue-notification-overrides";
 import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 import { createClient } from "@/utils/supabase/client";
+import type { Database } from "@/utils/supabase/SupabaseTypes";
 
-/** The email settings this form edits. Save writes only the ones the user changed. */
+type HelpSetting = Database["public"]["Enums"]["help_request_creation_notification"];
+
+/** The email settings this form edits. */
+type EmailSettings = {
+  help_request_creation_notification: HelpSetting;
+  regrade_request_notification: HelpSetting;
+  discussion_notification: "immediate" | "digest" | "disabled";
+  discussion_discord_notification: "all" | "followed_only" | "none";
+};
 const EMAIL_FIELDS = [
   "help_request_creation_notification",
   "regrade_request_notification",
   "discussion_notification",
   "discussion_discord_notification"
-] as const;
-type EmailSettings = Pick<
-  NotificationPreferences & {
-    discussion_notification?: "immediate" | "digest" | "disabled";
-    discussion_discord_notification?: "all" | "followed_only" | "none";
-  },
-  (typeof EMAIL_FIELDS)[number]
->;
+] as const satisfies readonly (keyof EmailSettings)[];
 
-function emailSettingsOf(prefs: EmailSettings): EmailSettings {
-  return {
-    help_request_creation_notification: prefs.help_request_creation_notification,
-    regrade_request_notification: prefs.regrade_request_notification || "all",
-    discussion_notification: prefs.discussion_notification || "immediate",
-    discussion_discord_notification: prefs.discussion_discord_notification || "all"
-  };
-}
-
-/** What the form shows when there is no saved row (staff also get the database's help request default). */
+/**
+ * The column defaults, which is what the form shows without a saved row. Staff see the help request
+ * default the database actually applies instead, fetched by the seed effect below.
+ */
 const DEFAULT_EMAIL_SETTINGS: EmailSettings = {
   help_request_creation_notification: "all",
   regrade_request_notification: "all",
   discussion_notification: "immediate",
   discussion_discord_notification: "all"
+};
+
+/** A notification_preferences row as read. help_request_creation_notification is NULL until chosen. */
+type StoredPreferences = {
+  help_request_creation_notification: HelpSetting | null;
+  regrade_request_notification: HelpSetting | null;
+  discussion_notification: EmailSettings["discussion_notification"] | null;
+  discussion_discord_notification: EmailSettings["discussion_discord_notification"] | null;
 };
 
 /**
@@ -67,41 +71,24 @@ export default function NotificationPreferencesPanel({
   const discordIdentity = identities?.find((identity) => identity.provider === "discord");
   const hasDiscordLinked = !!discordIdentity;
 
-  const [preferences, setPreferences] = useState<
-    NotificationPreferences & {
-      discussion_notification?: "immediate" | "digest" | "disabled";
-      discussion_discord_notification?: "all" | "followed_only" | "none";
-    }
-  >({
-    /*
-     * The table definition requires these fields, so we provide harmless defaults
-     * that will be overwritten as soon as real data is loaded.
-     */
-    id: 0,
-    created_at: new Date().toISOString(),
-    user_id: user?.id || "",
-    class_id: classId,
-    ...DEFAULT_EMAIL_SETTINGS,
-    updated_at: new Date().toISOString()
-  });
+  const [preferences, setPreferences] = useState<EmailSettings>(DEFAULT_EMAIL_SETTINGS);
 
   const [isLoading, setIsLoading] = useState(false);
   const hasAutoSaved = useRef(false);
-  // The email form starts from the saved preferences row and, for staff with no row, the class-wide
-  // help request default the database uses (none with Discord linked, otherwise all). It is not
-  // shown, so nothing can be edited or saved, until those have loaded ("ready"); if either lookup
-  // fails it stays hidden ("error"). Editing during loading, or guessing the default, let Save
-  // write "all" over a muted setting (#1015). The row must come from a fetch made since the form
-  // mounted: on reopening the dialog the query cache holds the row from last time, which may
-  // predate a change made in another tab. Once ready, the form is not re-seeded by refetches.
+  // The email form starts from the saved preferences row and, for staff with no help request
+  // choice saved, the default the database applies (#1015). It is not shown, so nothing can be
+  // edited or saved, until those have loaded ("ready"); if either lookup fails it stays hidden
+  // ("error"). The row must come from a fetch made since the form mounted: on reopening the dialog
+  // the query cache holds the row from last time, which may predate a change made in another tab.
+  // Once ready, the form is not re-seeded by refetches.
   const [formState, setFormState] = useState<"loading" | "ready" | "error">("loading");
   // The settings the form was seeded with, or last saved. Save sends only the fields that differ
-  // from these, so a setting the user did not touch here never overwrites one changed in another
-  // tab while this form was open.
+  // from these, so a setting the user did not touch here is never written: it cannot overwrite a
+  // change made in another tab, and a help request setting the user never chose stays unset (NULL)
+  // and keeps following the database default.
   const savedSettings = useRef<EmailSettings | null>(null);
 
-  // Fetch existing preferences. The table allows more than one row per user and class; take the
-  // latest-saved one, as help_request_creation_notification_setting() does in SQL.
+  // notification_preferences holds at most one row per user and class.
   const {
     data: existingPreferences,
     isError: preferencesLoadFailed,
@@ -112,19 +99,12 @@ export default function NotificationPreferencesPanel({
       { field: "user_id", operator: "eq", value: user?.id },
       { field: "class_id", operator: "eq", value: classId }
     ],
-    sorters: [
-      { field: "updated_at", order: "desc" },
-      { field: "id", order: "desc" }
-    ],
     pagination: { pageSize: 1 },
     queryOptions: {
       enabled: Boolean(user?.id) && Number.isFinite(classId),
       refetchOnMount: "always"
     }
   });
-
-  const { mutateAsync: createPreferences } = useCreate();
-  const { mutateAsync: updatePreferences } = useUpdate();
 
   const handleSave = useCallback(async () => {
     if (!user?.id) {
@@ -138,50 +118,30 @@ export default function NotificationPreferencesPanel({
     setIsLoading(true);
 
     try {
-      const current = emailSettingsOf(preferences);
-      const changed: Partial<EmailSettings> = {};
+      const current = preferences;
+      const changed: Partial<Record<(typeof EMAIL_FIELDS)[number], string>> = {};
       for (const field of EMAIL_FIELDS) {
-        if (current[field] !== savedSettings.current?.[field]) {
-          Object.assign(changed, { [field]: current[field] });
-        }
+        if (current[field] !== savedSettings.current?.[field]) changed[field] = current[field];
       }
 
-      let rowId = preferences.id;
-      if (!rowId) {
-        // No row when the form loaded; another tab may have saved one since. Update that one
-        // rather than inserting a second row.
-        const { data: latest, error: lookupError } = await createClient()
+      if (Object.keys(changed).length > 0) {
+        // Upsert on (user_id, class_id) writes only the columns sent. An existing row keeps every
+        // setting not changed here, and a new row takes the column defaults for the rest, so two
+        // tabs' first saves merge instead of the later one replacing the earlier.
+        const { error } = await createClient()
           .from("notification_preferences")
-          .select("id")
-          .eq("user_id", user.id)
-          .eq("class_id", classId)
-          .order("updated_at", { ascending: false })
-          .order("id", { ascending: false })
-          .limit(1);
-        if (lookupError) throw lookupError;
-        rowId = latest?.[0]?.id ?? 0;
-      }
-
-      if (rowId) {
-        if (Object.keys(changed).length > 0) {
-          await updatePreferences({
-            resource: "notification_preferences",
-            id: rowId,
-            values: { ...changed, updated_at: new Date().toISOString() }
-          });
-        }
-      } else {
-        // A new row stores every setting, as shown in the form.
-        const created = await createPreferences({
-          resource: "notification_preferences",
-          values: { user_id: user.id, class_id: classId, ...current }
-        });
-        rowId = (created?.data as { id?: number } | undefined)?.id ?? 0;
+          .upsert(
+            {
+              user_id: user.id,
+              class_id: classId,
+              ...(changed as Partial<EmailSettings>),
+              updated_at: new Date().toISOString()
+            },
+            { onConflict: "user_id,class_id" }
+          );
+        if (error) throw error;
       }
       savedSettings.current = current;
-      // The form is not re-seeded from later fetches, so keep the row's id: the next save then
-      // updates it instead of looking it up again.
-      if (rowId && rowId !== preferences.id) setPreferences((prev) => ({ ...prev, id: rowId }));
 
       toaster.success({
         title: "Success",
@@ -195,11 +155,14 @@ export default function NotificationPreferencesPanel({
     } finally {
       setIsLoading(false);
     }
-  }, [user?.id, preferences, classId, updatePreferences, createPreferences, errorRole]);
+  }, [user?.id, preferences, classId, errorRole]);
 
+  // The effective role: false for staff viewing the class as a student, who do not see the help
+  // request setting. It is then never changed, so never sent.
   const isInstructorOrGrader = useIsGraderOrInstructor();
 
-  // Seed the form once, from the latest saved row or, without one, from the database default.
+  // Seed the form once, from the saved row and, for a help request setting not chosen yet, from the
+  // database default.
   useEffect(() => {
     if (formState !== "loading" || !preferencesFetched) return;
     if (preferencesLoadFailed) {
@@ -209,33 +172,28 @@ export default function NotificationPreferencesPanel({
     const rows = existingPreferences?.data;
     if (rows === undefined) return;
 
-    const row = rows[0] as
-      | (NotificationPreferences & {
-          discussion_notification?: "immediate" | "digest" | "disabled";
-          discussion_discord_notification?: "all" | "followed_only" | "none";
-        })
-      | undefined;
-    if (row) {
-      savedSettings.current = emailSettingsOf(row);
-      setPreferences({
-        ...row,
-        regrade_request_notification: row.regrade_request_notification || "all",
-        // A deep link's discussion setting replaces the stored one (and is auto-saved below).
-        discussion_notification: initialDiscussionNotification || row.discussion_notification || "immediate",
-        discussion_discord_notification: row.discussion_discord_notification || "all"
-      });
+    const row = rows[0] as StoredPreferences | undefined;
+    const seed = (help: HelpSetting) => {
+      const saved: EmailSettings = {
+        help_request_creation_notification: help,
+        regrade_request_notification:
+          row?.regrade_request_notification || DEFAULT_EMAIL_SETTINGS.regrade_request_notification,
+        discussion_notification: row?.discussion_notification || DEFAULT_EMAIL_SETTINGS.discussion_notification,
+        discussion_discord_notification:
+          row?.discussion_discord_notification || DEFAULT_EMAIL_SETTINGS.discussion_discord_notification
+      };
+      savedSettings.current = saved;
+      // A deep link's discussion setting replaces the stored one (and is auto-saved below).
+      setPreferences(
+        initialDiscussionNotification ? { ...saved, discussion_notification: initialDiscussionNotification } : saved
+      );
       setFormState("ready");
-      return;
-    }
+    };
 
-    const withDeepLink = <T extends object>(prev: T) =>
-      initialDiscussionNotification ? { ...prev, discussion_notification: initialDiscussionNotification } : prev;
-
-    if (!isInstructorOrGrader || !Number.isFinite(classId)) {
-      // Students have no help request setting.
-      savedSettings.current = DEFAULT_EMAIL_SETTINGS;
-      setPreferences(withDeepLink);
-      setFormState("ready");
+    const storedHelp = row?.help_request_creation_notification ?? null;
+    if (storedHelp !== null || !isInstructorOrGrader || !Number.isFinite(classId)) {
+      // A chosen setting, or a viewer who is not shown it (students, and staff viewing as a student).
+      seed(storedHelp ?? DEFAULT_EMAIL_SETTINGS.help_request_creation_notification);
       return;
     }
 
@@ -249,9 +207,7 @@ export default function NotificationPreferencesPanel({
         setFormState("error");
         return;
       }
-      savedSettings.current = { ...DEFAULT_EMAIL_SETTINGS, help_request_creation_notification: data };
-      setPreferences((prev) => ({ ...withDeepLink(prev), help_request_creation_notification: data }));
-      setFormState("ready");
+      seed(data);
     })();
     return () => {
       cancelled = true;
@@ -266,7 +222,7 @@ export default function NotificationPreferencesPanel({
     classId
   ]);
 
-  // Auto-save if initialDiscussionNotification is provided via deep link
+  // Auto-save if initialDiscussionNotification is provided via deep link and differs from the stored value
   useEffect(() => {
     if (
       initialDiscussionNotification &&
@@ -275,21 +231,17 @@ export default function NotificationPreferencesPanel({
       !hasAutoSaved.current &&
       preferences.discussion_notification === initialDiscussionNotification
     ) {
-      // Only auto-save if the value differs from the stored one or if no preferences exist
-      if (!preferences.id || savedSettings.current?.discussion_notification !== initialDiscussionNotification) {
-        hasAutoSaved.current = true;
+      hasAutoSaved.current = true;
+      if (savedSettings.current?.discussion_notification !== initialDiscussionNotification) {
         handleSave();
       }
     }
-  }, [
-    initialDiscussionNotification,
-    user?.id,
-    formState,
-    preferences.id,
-    preferences.discussion_notification,
-    handleSave
-  ]);
+  }, [initialDiscussionNotification, user?.id, formState, preferences.discussion_notification, handleSave]);
 
+  // help_request_creation_notification_setting() in SQL: Discord replaces these emails only where
+  // the class has a Discord server to post them in.
+  const helpDefaultText =
+    "Until you choose, the default is None if you have linked Discord and this class has a Discord server, and All otherwise.";
   const discordHelperText = hasDiscordLinked
     ? "You have Discord linked. Default is NO email notifications (you'll receive Discord notifications instead)."
     : "If you link Discord, the default will be NO email notifications.";
@@ -546,7 +498,7 @@ export default function NotificationPreferencesPanel({
                 <>
                   <Field
                     label="Help Request Creation Notifications"
-                    helperText={`Choose how you want to be notified when new help requests are created in your class. ${discordHelperText}`}
+                    helperText={`Choose how you want to be notified when new help requests are created in your class. ${helpDefaultText}`}
                   >
                     <NativeSelect.Root>
                       <NativeSelect.Field
