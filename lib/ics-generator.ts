@@ -56,6 +56,31 @@ function formatICSDateTime(date: Date | string, timezone: string, allDay: boolea
 }
 
 /**
+ * A timed DTSTART or DTEND line. Normally the local time with a TZID, so clients show it in the
+ * event's own zone. RFC 5545 reads a local time that occurs twice (the hour repeated when DST
+ * ends) as its first occurrence, so an instant in the second occurrence would be shown an hour
+ * early; such an instant is written in UTC instead. A lab ending at 01:30 Pacific on the night
+ * DST ends ends at 09:30Z (as the database computes the deadline), not 08:30Z.
+ */
+function timedICSProperty(name: "DTSTART" | "DTEND", instant: Date | string, timezone: string): string {
+  const date = typeof instant === "string" ? new Date(instant) : instant;
+  const local = new TZDate(date, timezone);
+  const firstOccurrence = new TZDate(
+    local.getFullYear(),
+    local.getMonth(),
+    local.getDate(),
+    local.getHours(),
+    local.getMinutes(),
+    local.getSeconds(),
+    timezone
+  );
+  if (firstOccurrence.getTime() !== Math.floor(date.getTime() / 1000) * 1000) {
+    return `${name}:${formatICSDateTime(date, "UTC", false)}Z`;
+  }
+  return `${name};TZID=${timezone}:${formatICSDateTime(date, timezone, false)}`;
+}
+
+/**
  * Generate a VEVENT entry for ICS format
  */
 function generateVEVENT(event: ICSEvent): string {
@@ -76,9 +101,7 @@ function generateVEVENT(event: ICSEvent): string {
     const dtstart = formatICSDateTime(event.startTime, event.timezone, true);
     lines.push(`DTSTART;VALUE=DATE:${dtstart}`);
   } else {
-    const dtstart = formatICSDateTime(event.startTime, event.timezone, false);
-    // Use TZID parameter for timezone-aware events
-    lines.push(`DTSTART;TZID=${event.timezone}:${dtstart}`);
+    lines.push(timedICSProperty("DTSTART", event.startTime, event.timezone));
   }
 
   // DTEND
@@ -90,8 +113,7 @@ function generateVEVENT(event: ICSEvent): string {
     const dtend = formatICSDateTime(nextDay, event.timezone, true);
     lines.push(`DTEND;VALUE=DATE:${dtend}`);
   } else {
-    const dtend = formatICSDateTime(event.endTime, event.timezone, false);
-    lines.push(`DTEND;TZID=${event.timezone}:${dtend}`);
+    lines.push(timedICSProperty("DTEND", event.endTime, event.timezone));
   }
 
   // SUMMARY (title)

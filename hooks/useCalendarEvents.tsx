@@ -1,8 +1,7 @@
 "use client";
 
 import { useMemo, useEffect, useState } from "react";
-import { TZDate } from "@date-fns/tz";
-import { sectionTimeZone } from "@/lib/labDueDate";
+import { labMeetingWindow } from "@/lib/labDueDate";
 import { useCourseController } from "./useCourseController";
 import { useCourse } from "./useCourseController";
 import { useTableControllerTableValues } from "@/lib/TableController";
@@ -152,46 +151,12 @@ function useLabSectionMeetingsAsEvents(): CalendarEvent[] {
       if (meeting.cancelled) continue;
 
       const section = sectionMap.get(meeting.lab_section_id);
-      if (!section || !section.start_time) continue;
+      if (!section) continue;
 
-      // Combine meeting_date with start_time and end_time from lab section
-      // meeting_date is a date string (YYYY-MM-DD), start_time/end_time are time strings (HH:MM:SS or HH:MM)
-      // Parse the date/time components and create TZDate objects in the section's time zone, which
-      // falls back to the course's (#986)
-      const sectionZone = sectionTimeZone(section, timeZone);
-      const startTimeStr = section.start_time.length === 5 ? `${section.start_time}:00` : section.start_time; // Ensure HH:MM:SS format
-      const endTimeStr = section.end_time
-        ? section.end_time.length === 5
-          ? `${section.end_time}:00`
-          : section.end_time
-        : startTimeStr;
-
-      // Parse date components from meeting_date
-      const [year, month, day] = meeting.meeting_date.split("-").map(Number);
-
-      // Parse time components from start_time and end_time
-      const [startHour, startMinute] = startTimeStr.split(":").map(Number);
-      const [endHour, endMinute] = endTimeStr.split(":").map(Number);
-
-      // Create TZDate objects using individual components (month is 0-indexed in Date constructor)
-      // TZDate constructor: new TZDate(year, month, day, hour, minute, timezone)
-      const startTime = new TZDate(
-        year,
-        month - 1, // TZDate uses 0-indexed months like Date
-        day,
-        startHour,
-        startMinute,
-        sectionZone
-      );
-
-      const endTime = new TZDate(
-        year,
-        month - 1, // TZDate uses 0-indexed months like Date
-        day,
-        endHour,
-        endMinute,
-        sectionZone
-      );
+      // The meeting's wall-clock times in the section's time zone, falling back to the course's
+      // (#986), converted the way the lab-based deadline is so the two agree at DST edges.
+      const meetingWindow = labMeetingWindow(meeting.meeting_date, section, timeZone);
+      if (!meetingWindow) continue;
 
       // Get lab leaders for this section
       const labLeaders = labLeadersMap.get(section.id) || [];
@@ -214,8 +179,8 @@ function useLabSectionMeetingsAsEvents(): CalendarEvent[] {
         uid: `lab-meeting-${meeting.id}`,
         title: section.name,
         description,
-        start_time: startTime.toISOString(),
-        end_time: endTime.toISOString(),
+        start_time: meetingWindow.start.toISOString(),
+        end_time: meetingWindow.end.toISOString(),
         location: section.meeting_location || null,
         queue_name: null,
         organizer_name: labLeaderNames, // Lab leader names
