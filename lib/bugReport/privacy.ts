@@ -1229,6 +1229,13 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "help_queue_assignments.started_at": "none",
   "help_queue_assignments.ta_profile_id": "none",
   "help_queue_assignments.updated_at": "none",
+  "help_queue_notification_overrides.class_id": "none",
+  "help_queue_notification_overrides.created_at": "none",
+  "help_queue_notification_overrides.help_queue_id": "none",
+  "help_queue_notification_overrides.id": "none",
+  "help_queue_notification_overrides.setting": "none",
+  "help_queue_notification_overrides.updated_at": "none",
+  "help_queue_notification_overrides.user_id": "none",
   "help_queues.available": "none",
   "help_queues.class_id": "none",
   "help_queues.closing_at": "none",
@@ -3207,6 +3214,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_topics_apply_suggestion: "none",
   gradebook_topics_suggest: "none",
   help_request_caller_profile: "none",
+  // Service-role only. An enum value: "all", "only_active_queue" or "none".
+  help_request_creation_notification_setting: "none",
   help_request_is_private: "none",
   help_request_notification: "none",
   import_gradebook_scores: "none",
@@ -3383,7 +3392,15 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   set_course_gemini_key: "none",
   set_discussion_thread_topic: "none",
   set_discussion_thread_visibility: "none",
+  set_help_queue_notification_override: "none",
   set_pr_state: "none",
+  // Service-role only, like the batch form below: booleans and ids.
+  should_notify_help_request_creation: "none",
+  should_notify_help_request_creation_batch: {
+    "$[*].user_id": "none",
+    "$[*].help_queue_id": "none",
+    "$[*].notify": "none"
+  },
   sis_sync_enrollment: "none",
   soft_delete_survey: "none",
   store_discord_channel_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },

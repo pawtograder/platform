@@ -14,6 +14,7 @@ import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BsBell, BsVolumeUp } from "react-icons/bs";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import HelpQueueNotificationOverrides from "./help-queue-notification-overrides";
 import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 
 /**
@@ -460,6 +461,7 @@ export default function NotificationPreferencesPanel({
                     </NativeSelect.Field>
                   </NativeSelect.Root>
                 </Field>
+                {user?.id && <HelpQueueNotificationOverrides classId={classId} userId={user.id} />}
                 <Field
                   label="Regrade Request Notifications"
                   helperText={`Choose how you want to be notified about regrade requests. ${discordHelperText}`}

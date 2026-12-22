@@ -1,0 +1,135 @@
+"use client";
+
+import { Field } from "@/components/ui/field";
+import { toaster } from "@/components/ui/toaster";
+import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { createClient } from "@/utils/supabase/client";
+import type { Database } from "@/utils/supabase/SupabaseTypes";
+import { Box, Fieldset, NativeSelect, Stack, Text } from "@chakra-ui/react";
+import { useList } from "@refinedev/core";
+import { useMemo, useState } from "react";
+
+type HelpRequestCreationNotification = Database["public"]["Enums"]["help_request_creation_notification"];
+
+type QueueRow = { id: number; name: string; is_active: boolean; ordinal: number };
+type OverrideRow = { help_queue_id: number; setting: HelpRequestCreationNotification };
+
+/** Value of the "no override" option; the RPC removes the override when it gets no setting. */
+const CLASS_WIDE = "";
+
+/**
+ * Per-queue help request creation notification overrides (#1015), listed under the class-wide
+ * "Help Request Creation Notifications" setting. Each queue's select either follows the class-wide
+ * setting or replaces it for that queue. Saved immediately through set_help_queue_notification_override;
+ * the database applies the result in create_help_request_notification and the email digest.
+ * Demo queues are left out because they never send notifications.
+ */
+export default function HelpQueueNotificationOverrides({ classId, userId }: { classId: number; userId: string }) {
+  const errorRole = useViewerErrorRole();
+  const [savingQueueId, setSavingQueueId] = useState<number | null>(null);
+
+  const { data: queuesData, isLoading: queuesLoading } = useList<QueueRow>({
+    resource: "help_queues",
+    meta: { select: "id, name, is_active, ordinal" },
+    filters: [
+      { field: "class_id", operator: "eq", value: classId },
+      { field: "is_demo", operator: "eq", value: false }
+    ],
+    sorters: [
+      { field: "ordinal", order: "asc" },
+      { field: "name", order: "asc" }
+    ],
+    pagination: { mode: "off" },
+    queryOptions: { enabled: Number.isFinite(classId) }
+  });
+
+  const { data: overridesData, refetch: refetchOverrides } = useList<OverrideRow>({
+    resource: "help_queue_notification_overrides",
+    meta: { select: "help_queue_id, setting" },
+    filters: [
+      { field: "user_id", operator: "eq", value: userId },
+      { field: "class_id", operator: "eq", value: classId }
+    ],
+    pagination: { mode: "off" },
+    queryOptions: { enabled: Boolean(userId) && Number.isFinite(classId) }
+  });
+
+  const overrideByQueue = useMemo(() => {
+    const map = new Map<number, HelpRequestCreationNotification>();
+    for (const row of overridesData?.data ?? []) map.set(row.help_queue_id, row.setting);
+    return map;
+  }, [overridesData?.data]);
+
+  const queues = queuesData?.data ?? [];
+
+  const handleChange = async (queue: QueueRow, value: string) => {
+    setSavingQueueId(queue.id);
+    try {
+      const { error } = await createClient().rpc("set_help_queue_notification_override", {
+        p_help_queue_id: queue.id,
+        // Omitted for "Class-wide setting", which removes the override.
+        ...(value === CLASS_WIDE ? {} : { p_setting: value as HelpRequestCreationNotification })
+      });
+      if (error) throw error;
+      await refetchOverrides();
+      toaster.success({
+        title: "Saved",
+        description:
+          value === CLASS_WIDE
+            ? `${queue.name} now follows your class-wide setting.`
+            : `Notification setting for ${queue.name} saved.`
+      });
+    } catch (error) {
+      toaster.error({
+        title: "Error",
+        description: `Failed to save the setting for ${queue.name}: ${getUserFacingErrorMessage(error, { role: errorRole })}`
+      });
+    } finally {
+      setSavingQueueId(null);
+    }
+  };
+
+  return (
+    <Box data-testid="help-queue-notification-overrides">
+      <Fieldset.Root>
+        <Fieldset.Legend fontWeight="medium" fontSize="sm">
+          Per-queue overrides
+        </Fieldset.Legend>
+        <Fieldset.HelperText fontSize="sm" color="fg.muted">
+          Choose a different help request notification setting for individual queues. A queue set to Class-wide setting
+          follows the setting above. Changes here are saved as soon as you choose them.
+        </Fieldset.HelperText>
+        <Fieldset.Content>
+          {queuesLoading ? (
+            <Text fontSize="sm" color="fg.muted">
+              Loading queues...
+            </Text>
+          ) : queues.length === 0 ? (
+            <Text fontSize="sm" color="fg.muted">
+              This class has no office hours queues.
+            </Text>
+          ) : (
+            <Stack gap={3}>
+              {queues.map((queue) => (
+                <Field key={queue.id} label={queue.is_active ? queue.name : `${queue.name} (inactive)`}>
+                  <NativeSelect.Root size="sm" disabled={savingQueueId === queue.id}>
+                    <NativeSelect.Field
+                      value={overrideByQueue.get(queue.id) ?? CLASS_WIDE}
+                      onChange={(e) => void handleChange(queue, e.target.value)}
+                    >
+                      <option value={CLASS_WIDE}>Class-wide setting</option>
+                      <option value="all">All help requests in this queue</option>
+                      <option value="only_active_queue">Only while I am working this queue</option>
+                      <option value="none">None for this queue</option>
+                    </NativeSelect.Field>
+                  </NativeSelect.Root>
+                </Field>
+              ))}
+            </Stack>
+          )}
+        </Fieldset.Content>
+      </Fieldset.Root>
+    </Box>
+  );
+}
