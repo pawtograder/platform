@@ -862,6 +862,12 @@ export default class TableController<
   private _pendingOperations: BroadcastMessage[] = [];
   private _debounceTimeout: NodeJS.Timeout | null = null;
   private _isProcessingBatch: boolean = false;
+  /** Settles when the batch of realtime operations being processed now has been applied. */
+  private _batchProcessing: Promise<void> | null = null;
+  /** A full refresh queued behind the refetch in flight; see {@link _refetchAllDataAfterInFlight}. */
+  private _followUpRefetch: Promise<void> | null = null;
+  /** See the `trailingReconnectRefetch` constructor option. */
+  private _trailingReconnectRefetch: boolean = false;
   /** Tracks the maximum updated_at timestamp (ms) of rows currently loaded. Used for incremental refetches. */
   private _maxUpdatedAtMs: number | null = null;
   /**
@@ -1093,6 +1099,10 @@ export default class TableController<
 
     // Set processing flag and take snapshot of pending operations
     this._isProcessingBatch = true;
+    let finishBatch!: () => void;
+    this._batchProcessing = new Promise<void>((resolve) => {
+      finishBatch = resolve;
+    });
     const operations = [...this._pendingOperations];
     this._pendingOperations = [];
     this._debounceTimeout = null;
@@ -1130,27 +1140,31 @@ export default class TableController<
 
     // Process batches in chronological order, awaiting each batch to complete
     // before moving to the next to prevent race conditions
-    for (const batch of batches) {
-      try {
-        switch (batch.type) {
-          case "INSERT":
-            await this._handleInsertBatch(batch.messages);
-            break;
-          case "UPDATE":
-            await this._handleUpdateBatch(batch.messages);
-            break;
-          case "DELETE":
-            await this._handleDeleteBatch(batch.messages);
-            break;
+    try {
+      for (const batch of batches) {
+        try {
+          switch (batch.type) {
+            case "INSERT":
+              await this._handleInsertBatch(batch.messages);
+              break;
+            case "UPDATE":
+              await this._handleUpdateBatch(batch.messages);
+              break;
+            case "DELETE":
+              await this._handleDeleteBatch(batch.messages);
+              break;
+          }
+        } catch (error) {
+          // Log error but continue processing remaining batches
+          Sentry.captureException(error);
         }
-      } catch (error) {
-        // Log error but continue processing remaining batches
-        Sentry.captureException(error);
       }
+    } finally {
+      // Clear processing flag
+      this._isProcessingBatch = false;
+      this._batchProcessing = null;
+      finishBatch();
     }
-
-    // Clear processing flag
-    this._isProcessingBatch = false;
 
     // If more operations arrived while we were processing, schedule another batch
     if (this._pendingOperations.length > 0) {
@@ -1404,7 +1418,7 @@ export default class TableController<
   /**
    * Refetch all data and notify subscribers of changes (full refresh)
    */
-  private async _refetchAllDataFull(): Promise<void> {
+  private async _refetchAllDataFull({ throwOnError = false }: { throwOnError?: boolean } = {}): Promise<void> {
     // Set refetch state to true and notify listeners
     this._isRefetching = true;
     this._refetchListeners.forEach((listener) => listener(true));
@@ -1497,11 +1511,36 @@ export default class TableController<
     } catch (error) {
       Sentry.captureException(error);
       this._onError?.(error);
+      if (throwOnError) throw error;
     } finally {
       // Set refetch state to false and notify listeners
       this._isRefetching = false;
       this._refetchListeners.forEach((listener) => listener(false));
     }
+  }
+
+  /**
+   * Run {@link _refetchAllData} after the refetch in flight, instead of skipping it as
+   * `_refetchAllData` does. For a signal that rows changed after the in-flight refetch may have
+   * read them, such as a bulk broadcast that asks for a full refresh. Callers that arrive while one
+   * is already queued share it.
+   */
+  private _refetchAllDataAfterInFlight(): Promise<void> {
+    if (!this._isRefetching) return this._refetchAllData();
+    if (!this._followUpRefetch) {
+      this._followUpRefetch = (async () => {
+        try {
+          while (this._isRefetching) {
+            await this.waitForRefetchToComplete();
+          }
+        } finally {
+          this._followUpRefetch = null;
+        }
+        if (this._closed) return;
+        await this._refetchAllData();
+      })();
+    }
+    return this._followUpRefetch;
   }
 
   /**
@@ -1555,12 +1594,13 @@ export default class TableController<
    * Full refetch for a caller that has just committed a write and needs the cache to show it,
    * such as Manage Groups after Publish Changes or Copy Groups.
    *
-   * Differs from {@link refetchAll} in three ways. It is not rate-limited, so a second publish a
+   * Differs from {@link refetchAll} in four ways. It is not rate-limited, so a second publish a
    * few seconds after the first still refreshes. It never settles for a refetch that was already
    * in flight, because that one may have read before the write committed: it waits for it and
-   * then fetches again. And it always fetches every row, never only rows newer than the
-   * `updated_at` watermark, because a write to a joined table does not touch this table's
-   * `updated_at`.
+   * then fetches again; the same goes for a batch of realtime row refetches. It always fetches
+   * every row, never only rows newer than the `updated_at` watermark, because a write to a joined
+   * table does not touch this table's `updated_at`. And it rejects if the fetch fails, so the
+   * caller can tell the user that the page may be out of date.
    */
   async refetchAllAfterWrite(): Promise<void> {
     if (this._closed) {
@@ -1570,13 +1610,16 @@ export default class TableController<
     }
     // An initial load still in flight may also have read before the write.
     await this.readyPromise;
-    while (this._isRefetching) {
-      await this.waitForRefetchToComplete();
+    // So may a refetch or a batch of realtime row refetches in flight. Let them land first so
+    // that their rows cannot overwrite ours afterwards.
+    while (this._isRefetching || this._batchProcessing) {
+      if (this._isRefetching) await this.waitForRefetchToComplete();
+      else await this._batchProcessing;
     }
     if (this._closed) return;
     this._lastRefetchAllTime = Date.now();
     this._lastFetchTimestamp = Date.now();
-    await this._refetchAllDataFull();
+    await this._refetchAllDataFull({ throwOnError: true });
   }
 
   /**
@@ -1805,6 +1848,16 @@ export default class TableController<
           // Skip refetch if we just fetched within the last 3 seconds (e.g., initial load)
           const timeSinceLastFetch = Date.now() - this._lastFetchTimestamp;
           if (timeSinceLastFetch < 3000) {
+            // That fetch may have read before changes missed while disconnected. Controllers that
+            // opt in refetch once the window has passed instead of skipping.
+            if (this._trailingReconnectRefetch) {
+              this._connectionStatusDebounceTimer = setTimeout(() => {
+                this._connectionStatusDebounceTimer = null;
+                if (!this._closed && this._areRelevantChannelsConnected()) {
+                  void this._refetchAllDataAfterInFlight();
+                }
+              }, 3000 - timeSinceLastFetch);
+            }
             return;
           }
           // Only refetch if relevant channels are still connected after the debounce period
@@ -1852,7 +1905,8 @@ export default class TableController<
     autoFetchMissingRows,
     debounceJitter,
     shouldRefetchUncachedIdOnly,
-    fullRefetchOnReconnect
+    fullRefetchOnReconnect,
+    trailingReconnectRefetch
   }: {
     query: PostgrestFilterBuilder<
       Database["public"],
@@ -1909,6 +1963,12 @@ export default class TableController<
     shouldRefetchUncachedIdOnly?: (id: IDType) => boolean;
     /** When true, reconnect refetches replace the full row set instead of using updated_at watermark so hard deletes while offline are reconciled. */
     fullRefetchOnReconnect?: boolean;
+    /**
+     * A reconnect within 3 s of the last fetch normally refetches nothing, on the assumption that
+     * the fetch is recent enough. It may have read before changes broadcast while disconnected,
+     * so with this set the controller refetches once the 3 s have passed instead.
+     */
+    trailingReconnectRefetch?: boolean;
   }) {
     this._onError = onError;
     this._keyColumns = keyColumns;
@@ -1923,6 +1983,7 @@ export default class TableController<
     this._realtimeFilter = realtimeFilter || null;
     this._shouldRefetchUncachedIdOnly = shouldRefetchUncachedIdOnly ?? null;
     this._fullRefetchOnReconnect = fullRefetchOnReconnect ?? false;
+    this._trailingReconnectRefetch = trailingReconnectRefetch ?? false;
     this._debounceInterval = debounceInterval || 500;
     // Default jitter reduced from 5000ms to 500ms to improve perceived responsiveness
     // while still providing some thundering herd protection
@@ -2220,7 +2281,8 @@ export default class TableController<
     // Batch refetch for messages without data and await completion
     if (idsToRefetch.length > 0) {
       try {
-        const refetchedRows = await this._refetchRowsByIds(idsToRefetch);
+        // A burst of messages often names the same row several times; fetch it once.
+        const refetchedRows = await this._refetchRowsByIds([...new Set(idsToRefetch)]);
         for (const [id, row] of refetchedRows) {
           if (!this._rows.find((r) => (r as ResultOne & { id: IDType }).id === id)) {
             // Check if the fetched row matches our realtime filter
@@ -2293,7 +2355,8 @@ export default class TableController<
     if (idsToRefetch.length > 0) {
       try {
         const queriedIds = new Set<IDType>();
-        const refetchedRows = await this._refetchRowsByIds(idsToRefetch, queriedIds);
+        // A burst of messages often names the same row several times; fetch it once.
+        const refetchedRows = await this._refetchRowsByIds([...new Set(idsToRefetch)], queriedIds);
         // A successful refetch that returns nothing means the row is no longer visible to this
         // user (e.g. a public help request made private, which non-participants receive as an
         // ID-only payload). Failed batches are not in queriedIds, so errors never evict.
@@ -2775,8 +2838,14 @@ export default class TableController<
 
     // If refetch is required (large bulk operation), trigger full refetch
     if ("requires_refetch" in message && message.requires_refetch) {
-      // Use incremental refetch if available, otherwise full refetch
-      await this._refetchAllData();
+      // Every subscribed tab gets this message at the same moment; spread their refetches out.
+      if (this._debounceJitter > 0) {
+        await new Promise((resolve) => setTimeout(resolve, Math.random() * this._debounceJitter));
+      }
+      if (this._closed) return;
+      // Use incremental refetch if available, otherwise full refetch. A refetch already in flight
+      // may have read before this change, so queue one behind it rather than skipping.
+      await this._refetchAllDataAfterInFlight();
       return;
     }
 

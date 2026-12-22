@@ -98,6 +98,29 @@ function downloadCSV(csvContent: string, filename: string) {
 
 export type RolesWithProfilesAndGroupMemberships = UserRoleWithPrivateProfileGroupMembershipsAndUser;
 
+/**
+ * Reload the course's groups after Publish Changes or Copy Groups, whether or not the write
+ * succeeded. A failed reload gets its own warning, separate from the write's result, because the
+ * write may have succeeded while the page still shows the old groups.
+ *
+ * Not refetchAll(): it refuses a second call within 3 s and can return a fetch that read before
+ * the write committed, which left moved students in their old group (#1279). Only the groups are
+ * reloaded: this page reads membership from them, not from the members embedded in
+ * userRolesWithProfiles.
+ */
+async function refreshGroupsAfterWrite(courseController: ReturnType<typeof useCourseController>) {
+  try {
+    await courseController.assignmentGroupsWithMembers.refetchAllAfterWrite();
+  } catch (error) {
+    Sentry.captureException(error);
+    toaster.create({
+      title: "Groups may be out of date",
+      description: "This page could not reload the groups. Reload the page to see the current groups.",
+      type: "warning"
+    });
+  }
+}
+
 type CopyGroupsResult = {
   groups_processed?: number;
   members_copied?: number;
@@ -144,8 +167,6 @@ function CopyGroupsFromAssignmentDialog({
         supabase
       )) as CopyGroupsResult;
 
-      await courseController.assignmentGroupsWithMembers.refetchAllAfterWrite();
-
       const parts = [
         `${result.groups_processed ?? 0} group(s) copied`,
         `${result.members_copied ?? 0} member(s) assigned`
@@ -167,6 +188,7 @@ function CopyGroupsFromAssignmentDialog({
       });
       setOpen(false);
       setSourceAssignmentId("");
+      await refreshGroupsAfterWrite(courseController);
     } catch (error) {
       Sentry.captureException(error);
       toaster.create({
@@ -406,15 +428,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
         type: "error"
       });
     } finally {
-      try {
-        // Not refetchAll(): it refuses a second call within 3 s and can return a fetch that read
-        // before this publish committed, which left moved students in their old group (#1279).
-        // Only the groups are refetched: this page reads membership from them, not from the
-        // members embedded in userRolesWithProfiles.
-        await courseController.assignmentGroupsWithMembers.refetchAllAfterWrite();
-      } catch (refetchErr) {
-        Sentry.captureException(refetchErr);
-      }
+      await refreshGroupsAfterWrite(courseController);
       setLoading(false);
     }
   };

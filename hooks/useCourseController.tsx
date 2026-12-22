@@ -1122,7 +1122,8 @@ export class CourseController {
         // Staff receive group and membership broadcasts. assignment_groups has no updated_at, so
         // without this a staff channel reconnect would not refetch and changes broadcast while
         // disconnected would be lost.
-        enableAutoRefetch: this.isStaff
+        enableAutoRefetch: this.isStaff,
+        trailingReconnectRefetch: this.isStaff
       });
     }
     return this._assignmentGroupsWithMembers;

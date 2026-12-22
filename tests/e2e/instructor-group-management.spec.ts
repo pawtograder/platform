@@ -32,6 +32,7 @@ test.describe("Instructor group management", () => {
   let instructorUserId: string;
   let studentAName: string;
   let studentBName: string;
+  let studentCName: string;
   let studentAProfileId: string;
   let studentBProfileId: string;
   let studentCProfileId: string;
@@ -75,6 +76,7 @@ test.describe("Instructor group management", () => {
       email: `e2e-stu-c-${suffix}@pawtograder.net`
     });
     studentCProfileId = studentC.private_profile_id;
+    studentCName = studentC.private_profile_name;
 
     const assignment = await insertAssignment({
       class_id: classId,
@@ -577,11 +579,14 @@ test.describe("Instructor group management", () => {
   test("a publish in one tab shows in another without a reload", async ({ browser, browserName }) => {
     test.skip(browserName !== "chromium", "Chromium only, like the rest of this serial file");
 
-    const assignment = await createGroupsAssignment("Two Tabs", 1, 4);
+    // Groups of exactly two. Student A leaves a group that keeps a member, so the old group must be
+    // refreshed too: a stale copy would still hold A (and sort first), and would not show C's group
+    // as too small.
+    const assignment = await createGroupsAssignment("Two Tabs", 2, 2);
     const suffix = Math.random().toString(36).slice(2, 8);
     const groupOne = `tabone${suffix}`;
     const groupTwo = `tabtwo${suffix}`;
-    await insertGroup(assignment.id, groupOne, [studentAProfileId]);
+    await insertGroup(assignment.id, groupOne, [studentAProfileId, studentCProfileId]);
     const groupTwoId = await insertGroup(assignment.id, groupTwo, [studentBProfileId]);
     const url = `/course/${classId}/manage/assignments/${assignment.id}/groups`;
 
@@ -602,7 +607,10 @@ test.describe("Instructor group management", () => {
       await publish(pageOne);
 
       await expect(studentRow(pageTwo, studentAName)).toContainText(groupTwo, { timeout: 30_000 });
-      await expect(studentRow(pageTwo, studentBName)).toContainText(groupTwo);
+      await expect(studentRow(pageTwo, studentAName)).toContainText("OK");
+      await expect(studentRow(pageTwo, studentBName)).toContainText("OK");
+      await expect(studentRow(pageTwo, studentCName)).toContainText(groupOne);
+      await expect(studentRow(pageTwo, studentCName)).toContainText("Group is too small (min: 2, current: 1)");
     } finally {
       await contextOne.close();
       await contextTwo.close();
