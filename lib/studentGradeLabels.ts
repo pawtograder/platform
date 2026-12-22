@@ -1,6 +1,6 @@
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import { type AssignmentAutograderShape, assignmentHasNoAutograder } from "@/lib/assignmentAutograder";
-import { graderResultsHasAutograderTestsOrOutput } from "@/lib/submissionHasGraderOutput";
+import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
 
 export type AssignmentsForStudentDashboard =
   Database["public"]["Functions"]["get_assignments_for_student_dashboard"]["Returns"][number];
@@ -29,21 +29,21 @@ export type RecordedAutograderScoreInput = {
   id?: number | null;
   score: number | null | undefined;
   max_score: number | null | undefined;
-  /** The next four are known only when the caller loaded the full grader_results row. */
+  /** grader_results.errors; the dashboard RPC returns it as `grader_result_errors`. */
   errors?: unknown;
-  grader_result_tests?: unknown[] | null;
-  lint_output?: string | null;
-  grader_result_output?: unknown[] | null;
 };
 
 /**
  * Whether a grader_results row holds a real autograder score that student pages may show, for
- * example 25/50 or a genuine 0/10. Not a score:
+ * example 25/50 or a genuine 0/10. The student dashboard and the Grade tab both call this, with
+ * the same `errors` value. Not a score:
  * - a row without both a score and a max score;
- * - a placeholder that sets only `errors` when a workflow ended without a grader run (it still
- *   gets the default max_score), per graderResultsHasAutograderTestsOrOutput;
+ * - a failed run: `errors` holds a failure (graderResultIndicatesFailure), as on the placeholder
+ *   that missingGraderResult.ts writes with score 0 and the default max_score of 100. The
+ *   assignment page shows such a run as "Error";
  * - the empty 0/0 shell that quiz_autograde creates on a no-autograder assignment or a quiz.
- * A score-only row, with no tests or output, still counts.
+ * A score-only row, with no tests or output, still counts, and so does a preserved result whose
+ * `errors` carries only the `is_warning: true` marker.
  */
 export function hasRecordedAutograderScore(
   result: RecordedAutograderScoreInput | null | undefined,
@@ -52,7 +52,7 @@ export function hasRecordedAutograderScore(
   if (!result || result.id === null || result.score == null || result.max_score == null) {
     return false;
   }
-  if (result.errors != null && !graderResultsHasAutograderTestsOrOutput(result)) {
+  if (graderResultIndicatesFailure(result.errors)) {
     return false;
   }
   if (
@@ -65,9 +65,37 @@ export function hasRecordedAutograderScore(
   return true;
 }
 
+/** The submission fields that say whether it is the one being graded. */
+export type SubmissionGradingState = {
+  is_active?: boolean | null;
+  is_not_graded?: boolean | null;
+};
+
+/**
+ * Whether this submission is the one hand grading applies to: the active submission. A
+ * #NOT-GRADED submission is never graded, and an older submission is no longer graded.
+ */
+function isSubmissionBeingGraded(submission: SubmissionGradingState | null | undefined): boolean {
+  return submission?.is_active === true && submission.is_not_graded !== true;
+}
+
+/**
+ * Whether the Grade tab says "manual grading pending": the assignment has hand grading, the grade
+ * is not released, and this is the active submission (#1201).
+ */
+export function showsManualGradingPending(params: {
+  released: boolean;
+  /** From useAssignmentIdsWithHandGrading; `undefined` while loading. */
+  hasHandGrading: boolean | undefined;
+  submission: SubmissionGradingState | null | undefined;
+}): boolean {
+  return !params.released && params.hasHandGrading === true && isSubmissionBeingGraded(params.submission);
+}
+
 /**
  * Whether a hand-grading total is provisional: the assignment has hand grading (a grading rubric
- * with checks, from useAssignmentIdsWithHandGrading) and its grading review is not released.
+ * with checks, from useAssignmentIdsWithHandGrading), the submission is the active one, and its
+ * grading review is not released.
  * Students never see such a total (RLS and the dashboard RPC withhold unreleased reviews); staff
  * see it marked as provisional.
  *
@@ -77,9 +105,10 @@ export function hasRecordedAutograderScore(
  */
 export function isGradingTotalProvisional(
   review: { released?: boolean | null } | null | undefined,
-  hasHandGrading: boolean | undefined
+  hasHandGrading: boolean | undefined,
+  submission: SubmissionGradingState | null | undefined
 ): boolean {
-  return hasHandGrading === true && !review?.released;
+  return hasHandGrading === true && !review?.released && isSubmissionBeingGraded(submission);
 }
 
 /**
@@ -103,7 +132,10 @@ export function formatSubmissionTotalCell(params: {
   const showTotal = viewerIsStaff ? shouldShowGradingTotal(review) : Boolean(review?.released);
   if (showTotal) {
     const label = `${displayedTotal ?? "—"}/${formatPointsMaximum(totalPoints)}`;
-    return viewerIsStaff && isGradingTotalProvisional(review, hasHandGrading) ? `${label} (provisional)` : label;
+    return viewerIsStaff &&
+      isGradingTotalProvisional(review, hasHandGrading, { is_active: isActive, is_not_graded: isNotGraded })
+      ? `${label} (provisional)`
+      : label;
   }
   if (isActive) {
     return hasHandGrading ? MANUAL_GRADING_PENDING : "Pending";
@@ -119,11 +151,15 @@ export function formatSubmissionTotalCell(params: {
 export type LatestSubmissionLabelInput = {
   submission_id: number | null;
   submission_ordinal: number | null;
+  /** The RPC falls back to the newest submission when none is active (e.g. only #NOT-GRADED ones). */
+  submission_is_active: boolean | null;
   total_points: number | null;
   grading_total_score: number | null;
   grader_result_id?: number | null;
   grader_result_score: number | null;
   grader_result_max_score: number | null;
+  /** grader_results.errors, read by hasRecordedAutograderScore as on the Grade tab. */
+  grader_result_errors?: unknown;
   /** From useAssignmentIdsWithHandGrading; omitted means unknown, and the label adds no note. */
   has_hand_grading?: boolean;
   has_autograder?: boolean | null;
@@ -146,16 +182,18 @@ export function formatPointsMaximum(totalPoints: number | null | undefined): str
  * 3. Recorded autograder result (including a genuine 0/max) -> `#n (score/max)`.
  * 4. Otherwise (ungraded manual submission or absent autograder result) -> `#n (Pending)`.
  *
- * When the assignment has hand grading (`has_hand_grading`), cases 3 and 4 say so: `#n (score/max autograder, manual grading pending)` and `#n (Manual grading pending)`. The
- * RPC withholds an unreleased review, so no rubric points reach this label before release, in any
- * rubric mode (#1201).
+ * When the assignment has hand grading (`has_hand_grading`) and the submission is the active one,
+ * cases 3 and 4 say so: `#n (score/max autograder, manual grading pending)` and
+ * `#n (Manual grading pending)`. The RPC withholds an unreleased review, so no rubric points reach
+ * this label before release, in any rubric mode (#1201).
  */
 export function formatLatestSubmissionLabel(assignment: LatestSubmissionLabelInput): string {
   if (assignment.submission_id == null) {
     return "Have not submitted yet";
   }
   const ordinal = assignment.submission_ordinal ?? 0;
-  const pendingLabel = assignment.has_hand_grading ? MANUAL_GRADING_PENDING : "Pending";
+  const manualGradingPending = assignment.has_hand_grading === true && assignment.submission_is_active === true;
+  const pendingLabel = manualGradingPending ? MANUAL_GRADING_PENDING : "Pending";
   if (assignment.grading_total_score != null) {
     return `#${ordinal} (${assignment.grading_total_score}/${formatPointsMaximum(assignment.total_points)})`;
   }
@@ -164,13 +202,14 @@ export function formatLatestSubmissionLabel(assignment: LatestSubmissionLabelInp
       {
         id: assignment.grader_result_id,
         score: assignment.grader_result_score,
-        max_score: assignment.grader_result_max_score
+        max_score: assignment.grader_result_max_score,
+        errors: assignment.grader_result_errors
       },
       assignment
     )
   ) {
     const autograderLabel = `${assignment.grader_result_score}/${assignment.grader_result_max_score}`;
-    return assignment.has_hand_grading
+    return manualGradingPending
       ? `#${ordinal} (${autograderLabel} autograder, ${MANUAL_GRADING_PENDING.toLowerCase()})`
       : `#${ordinal} (${autograderLabel})`;
   }

@@ -11,7 +11,7 @@ import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfi
 import { useErrorPinMatches } from "@/hooks/useErrorPinMatches";
 import { gradeLedgerBreakdownFromReview, resolveHandGradingTarget } from "@/lib/rubric/perStudentGradingView";
 import { submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
-import { hasRecordedAutograderScore } from "@/lib/studentGradeLabels";
+import { hasRecordedAutograderScore, showsManualGradingPending } from "@/lib/studentGradeLabels";
 import { useAssignmentHasHandGrading } from "@/hooks/useAssignmentIdsWithHandGrading";
 
 import GradeLedgerHeader from "@/components/grade/GradeLedgerHeader";
@@ -107,7 +107,11 @@ export default function GradePage() {
           individualTweak={individualTweak}
           hasAutograder={hasAutograder}
           hasHandGrading={hasHandGrading}
-          manualGradingPending={!released && assignmentHasHandGrading === true}
+          manualGradingPending={showsManualGradingPending({
+            released,
+            hasHandGrading: assignmentHasHandGrading,
+            submission
+          })}
         />
 
         {hasAutograder && (

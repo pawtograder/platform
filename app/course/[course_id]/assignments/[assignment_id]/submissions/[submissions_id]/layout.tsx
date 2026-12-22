@@ -2005,7 +2005,7 @@ function RubricView({
   const rubricFirst = assignment.assignment_type === "exam";
   // Staff see the live total before release; mark it so it isn't read as the student's grade (#1201).
   const hasHandGrading = useAssignmentHasHandGrading(submission.class_id, submission.assignment_id);
-  const showProvisional = isGraderOrInstructor && isGradingTotalProvisional(gradingReview, hasHandGrading);
+  const showProvisional = isGraderOrInstructor && isGradingTotalProvisional(gradingReview, hasHandGrading, submission);
 
   return (
     <Box

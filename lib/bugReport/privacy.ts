@@ -2869,6 +2869,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].exception_note": "none",
     "$[*].exception_tokens_consumed": "none",
     "$[*].gradebook_column_id": "none",
+    "$[*].grader_result_errors": "free_text",
     "$[*].grader_result_id": "none",
     "$[*].grader_result_max_score": "none",
     "$[*].grader_result_score": "grade",

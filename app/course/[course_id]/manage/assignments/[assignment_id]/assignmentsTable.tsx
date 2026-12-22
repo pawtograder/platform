@@ -312,7 +312,9 @@ function TotalScoreCellUnknownStudent({
   const individualScores = row.original.individual_scores as IndividualScores | null | undefined;
   const hasIndividual = individualScores && Object.keys(individualScores).length > 0;
   const displayScore = getDisplayedTotalScore(row.original);
-  const provisional = displayScore != null && isGradingTotalProvisional(row.original, hasHandGrading);
+  const provisional =
+    displayScore != null &&
+    isGradingTotalProvisional(row.original, hasHandGrading, { is_active: row.original.activesubmissionid != null });
   if (isObfuscated) {
     return <Skeleton w="50px" h="1em" />;
   }
@@ -367,7 +369,7 @@ function TotalScoreCellWithStudent({
   // Hidden with the score itself in obfuscated mode, so it doesn't reveal who has a grade.
   const provisional =
     displayScore != null &&
-    isGradingTotalProvisional(row.original, hasHandGrading) &&
+    isGradingTotalProvisional(row.original, hasHandGrading, { is_active: row.original.activesubmissionid != null }) &&
     (!isObfuscated || canShowGradeFor);
 
   const tooltipContent =

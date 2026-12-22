@@ -1,7 +1,8 @@
 -- 20261222132000_self_review_status_and_hand_grading.sql:
 --   get_self_review_status_for_assignment, the per-student self-review status behind Assignment
---   Home's "Self Review" column (#1052), and get_assignment_ids_with_hand_grading, which decides
---   where students see "manual grading pending" (#1201).
+--   Home's "Self Review" column (#1052); get_assignment_ids_with_hand_grading, which decides
+--   where students see "manual grading pending" (#1201); and get_assignments_for_student_dashboard's
+--   new grader_result_errors column (#1201).
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i supabase_db_pawtograder-platform psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 --     < tests/sql/self-review-status-and-hand-grading.sql
@@ -306,6 +307,60 @@ SET LOCAL ROLE anon;
 SELECT pg_temp.expect_state('SELECT public.get_assignment_ids_with_hand_grading(991052)', '42501',
   'anon cannot execute it');
 RESET ROLE;
+
+-- ---------------------------------------------------------------------------------------------
+-- get_assignments_for_student_dashboard returns grader_results.errors as grader_result_errors,
+-- so the Assignments tab can tell a failed run's placeholder 0/100 from a real score.
+-- ---------------------------------------------------------------------------------------------
+-- Student 3: the placeholder missingGraderResult.ts writes. Student 4: a preserved result whose
+-- errors carry only the warning marker.
+INSERT INTO public.grader_results (submission_id, class_id, score, max_score, lint_passed, lint_output,
+  lint_output_format, profile_id, errors)
+VALUES
+  (991053, 991052, 0, 100, false, '', 'text', pg_temp.p(3), '{"error": "The autograder did not finish."}'),
+  (991054, 991052, 25, 50, true, '', 'text', pg_temp.p(4), '{"is_warning": true, "user_visible_message": "kept"}');
+
+SELECT pg_temp.as_user(pg_temp.u(3));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.ok(
+  (SELECT d.grader_result_errors ->> 'error' = 'The autograder did not finish.' AND d.grader_result_score = 0
+     AND d.grader_result_max_score = 100 AND d.submission_is_active
+   FROM public.get_assignments_for_student_dashboard(991052, pg_temp.p(3)) d WHERE d.id = 991052),
+  'the dashboard returns the failed run''s errors with its placeholder score');
+SELECT pg_temp.ok(
+  (SELECT d.grading_total_score IS NULL
+   FROM public.get_assignments_for_student_dashboard(991052, pg_temp.p(3)) d WHERE d.id = 991052),
+  'an unreleased grading review still yields no total');
+RESET ROLE;
+
+SELECT pg_temp.as_user(pg_temp.u(4));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.ok(
+  (SELECT (d.grader_result_errors -> 'is_warning')::boolean AND d.grader_result_score = 25
+   FROM public.get_assignments_for_student_dashboard(991052, pg_temp.p(4)) d WHERE d.id = 991052),
+  'the dashboard returns the warning marker with the preserved score');
+SELECT pg_temp.ok(
+  (SELECT d.grader_result_errors IS NULL
+   FROM public.get_assignments_for_student_dashboard(991052, pg_temp.p(4)) d WHERE d.id = 991053),
+  'no grader result, no errors');
+RESET ROLE;
+
+UPDATE public.submission_reviews SET released = true
+WHERE id = (SELECT grading_review_id FROM public.submissions WHERE id = 991053);
+
+SELECT pg_temp.as_user(pg_temp.u(3));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.ok(
+  (SELECT d.grading_total_score IS NOT NULL
+   FROM public.get_assignments_for_student_dashboard(991052, pg_temp.p(3)) d WHERE d.id = 991052),
+  'a released grading review yields its total');
+RESET ROLE;
+
+SELECT pg_temp.ok(
+  NOT has_function_privilege('anon', 'public.get_assignments_for_student_dashboard(bigint, uuid)', 'execute')
+  AND has_function_privilege('authenticated', 'public.get_assignments_for_student_dashboard(bigint, uuid)', 'execute')
+  AND has_function_privilege('service_role', 'public.get_assignments_for_student_dashboard(bigint, uuid)', 'execute'),
+  'the recreated dashboard RPC keeps its grants: authenticated and service_role, not anon');
 
 \echo 'self-review-status-and-hand-grading: all checks passed'
 ROLLBACK;

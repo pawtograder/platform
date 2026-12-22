@@ -114,6 +114,7 @@ function makeDashboardRow(overrides: Partial<AssignmentsForStudentDashboard>): A
     submission_created_at: "2026-01-09T12:00:00Z",
     submission_is_active: true,
     submission_ordinal: 1,
+    grader_result_errors: null,
     grader_result_id: 1,
     grader_result_score: 50,
     grader_result_max_score: 50,

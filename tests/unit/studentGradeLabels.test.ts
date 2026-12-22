@@ -1,11 +1,13 @@
 import {
   type LatestSubmissionLabelInput,
+  type RecordedAutograderScoreInput,
   MANUAL_GRADING_PENDING,
   formatLatestSubmissionLabel,
   formatPointsMaximum,
   formatSubmissionTotalCell,
   hasRecordedAutograderScore,
   isGradingTotalProvisional,
+  showsManualGradingPending,
   shouldShowGradingTotal
 } from "@/lib/studentGradeLabels";
 
@@ -13,6 +15,7 @@ function row(overrides: Partial<LatestSubmissionLabelInput>): LatestSubmissionLa
   return {
     submission_id: 1,
     submission_ordinal: 1,
+    submission_is_active: true,
     total_points: 100,
     grading_total_score: null,
     grader_result_score: null,
@@ -313,8 +316,8 @@ describe.each(MODES)("rubric mode %s", (mode) => {
       expect(formatSubmissionTotalCell({ ...base, review: { released: true, completed_at: null } })).toBe(
         `${totals.graded}/${setup.totalPoints}`
       );
-      expect(isGradingTotalProvisional({ released: false }, true)).toBe(true);
-      expect(isGradingTotalProvisional({ released: true }, true)).toBe(false);
+      expect(isGradingTotalProvisional({ released: false }, true, { is_active: true })).toBe(true);
+      expect(isGradingTotalProvisional({ released: true }, true, { is_active: true })).toBe(false);
     });
   });
 });
@@ -344,7 +347,7 @@ describe("an assignment without hand grading", () => {
       )
     ).toBe("#1 (25/50)");
     expect(formatLatestSubmissionLabel(row({ has_hand_grading: false }))).toBe("#1 (Pending)");
-    expect(isGradingTotalProvisional({ released: false }, false)).toBe(false);
+    expect(isGradingTotalProvisional({ released: false }, false, { is_active: true })).toBe(false);
     expect(
       formatSubmissionTotalCell({
         review: null,
@@ -373,18 +376,20 @@ describe("an assignment without hand grading", () => {
     expect(formatLatestSubmissionLabel(row({ grader_result_score: 25, grader_result_max_score: 50 }))).toBe(
       "#1 (25/50)"
     );
-    expect(isGradingTotalProvisional({ released: false }, undefined)).toBe(false);
+    expect(isGradingTotalProvisional({ released: false }, undefined, { is_active: true })).toBe(false);
   });
 });
 
 describe("hasRecordedAutograderScore", () => {
   const autograded = { has_autograder: true };
+  // A full grader_results row, with tests and output the rule does not read.
+  const fullRow = (r: RecordedAutograderScoreInput & Record<string, unknown>): RecordedAutograderScoreInput => r;
 
   it("counts a score-only row with no tests or output", () => {
     expect(hasRecordedAutograderScore({ id: 1, score: 25, max_score: 50 }, autograded)).toBe(true);
     expect(
       hasRecordedAutograderScore(
-        { id: 1, score: 25, max_score: 50, errors: null, grader_result_tests: [], grader_result_output: [] },
+        fullRow({ id: 1, score: 25, max_score: 50, errors: null, grader_result_tests: [], grader_result_output: [] }),
         autograded
       )
     ).toBe(true);
@@ -398,22 +403,40 @@ describe("hasRecordedAutograderScore", () => {
   it("does not count an errors-only placeholder", () => {
     expect(
       hasRecordedAutograderScore(
-        { id: 1, score: 0, max_score: 100, errors: { error: "workflow ended" }, grader_result_tests: [] },
+        fullRow({ id: 1, score: 0, max_score: 100, errors: { error: "workflow ended" }, grader_result_tests: [] }),
         autograded
       )
     ).toBe(false);
   });
 
-  it("counts a failed run that still has tests or output", () => {
+  it("does not count any failed run, with or without tests, as the assignment page reads it as Error", () => {
     expect(
       hasRecordedAutograderScore(
-        { id: 1, score: 0, max_score: 100, errors: { error: "x" }, grader_result_tests: [{}] },
+        fullRow({ id: 1, score: 3, max_score: 100, errors: { error: "x" }, grader_result_tests: [{}] }),
         autograded
       )
-    ).toBe(true);
+    ).toBe(false);
     expect(
       hasRecordedAutograderScore(
-        { id: 1, score: 0, max_score: 100, errors: { error: "x" }, lint_output: "boom" },
+        fullRow({ id: 1, score: 0, max_score: 100, errors: { error: "x" }, lint_output: "boom" }),
+        autograded
+      )
+    ).toBe(false);
+  });
+
+  it("counts a preserved result whose errors carry only the is_warning marker, even with no tests", () => {
+    const warning = { is_warning: true, user_visible_message: "Your previous results for this submission were kept." };
+    expect(hasRecordedAutograderScore({ id: 1, score: 25, max_score: 50, errors: warning }, autograded)).toBe(true);
+    expect(
+      hasRecordedAutograderScore(
+        fullRow({
+          id: 1,
+          score: 25,
+          max_score: 50,
+          errors: warning,
+          grader_result_tests: [],
+          grader_result_output: []
+        }),
         autograded
       )
     ).toBe(true);
@@ -429,6 +452,111 @@ describe("hasRecordedAutograderScore", () => {
     expect(hasRecordedAutograderScore({ id: null, score: 5, max_score: 10 }, autograded)).toBe(false);
     expect(hasRecordedAutograderScore({ score: null, max_score: 10 }, autograded)).toBe(false);
     expect(hasRecordedAutograderScore({ score: 5, max_score: null }, autograded)).toBe(false);
+  });
+});
+
+/**
+ * The student dashboard and the Grade tab decide whether an autograder score is real with the same
+ * rule on the same input, grader_results.errors (the dashboard RPC returns it as
+ * grader_result_errors).
+ */
+describe("dashboard and Grade tab agree on the autograder score", () => {
+  // missingGraderResult.ts: a workflow that ended without a grader run.
+  const placeholder = { score: 0, max_score: 100, errors: { error: "The autograder did not produce a result." } };
+  const preserved = { score: 25, max_score: 50, errors: { is_warning: true, user_visible_message: "kept" } };
+  const genuineZero = { score: 0, max_score: 10, errors: null };
+
+  function dashboard(result: { score: number; max_score: number; errors: unknown }, hasHandGrading: boolean) {
+    return formatLatestSubmissionLabel(
+      row({
+        has_autograder: true,
+        has_hand_grading: hasHandGrading,
+        grader_result_id: 7,
+        grader_result_score: result.score,
+        grader_result_max_score: result.max_score,
+        grader_result_errors: result.errors
+      })
+    );
+  }
+
+  it.each([
+    ["a failed-workflow placeholder", placeholder, false, "#1 (Pending)", "#1 (Manual grading pending)"],
+    [
+      "a preserved result with the warning marker",
+      preserved,
+      true,
+      "#1 (25/50)",
+      "#1 (25/50 autograder, manual grading pending)"
+    ],
+    ["a genuine zero", genuineZero, true, "#1 (0/10)", "#1 (0/10 autograder, manual grading pending)"]
+  ])("%s", (_name, result, recorded, withoutHandGrading, withHandGrading) => {
+    expect(hasRecordedAutograderScore({ id: 7, ...result }, { has_autograder: true })).toBe(recorded);
+    expect(dashboard(result, false)).toBe(withoutHandGrading);
+    expect(dashboard(result, true)).toBe(withHandGrading);
+  });
+});
+
+/**
+ * "Manual grading pending" and the staff "Provisional" badge belong to the submission that will be
+ * graded: the active one. A #NOT-GRADED submission is never graded, and an older submission is
+ * no longer the one being graded.
+ */
+describe("only the active submission is pending manual grading", () => {
+  const active = { is_active: true, is_not_graded: false };
+  const inactive = { is_active: false, is_not_graded: false };
+  const notGraded = { is_active: false, is_not_graded: true };
+
+  it("Grade tab: the note shows for the active, unreleased submission only", () => {
+    expect(showsManualGradingPending({ released: false, hasHandGrading: true, submission: active })).toBe(true);
+    expect(showsManualGradingPending({ released: false, hasHandGrading: true, submission: inactive })).toBe(false);
+    expect(showsManualGradingPending({ released: false, hasHandGrading: true, submission: notGraded })).toBe(false);
+    expect(showsManualGradingPending({ released: true, hasHandGrading: true, submission: active })).toBe(false);
+    expect(showsManualGradingPending({ released: false, hasHandGrading: false, submission: active })).toBe(false);
+    expect(showsManualGradingPending({ released: false, hasHandGrading: undefined, submission: active })).toBe(false);
+    expect(showsManualGradingPending({ released: false, hasHandGrading: true, submission: null })).toBe(false);
+  });
+
+  it("staff: only the active submission's unreleased total is provisional", () => {
+    expect(isGradingTotalProvisional({ released: false }, true, active)).toBe(true);
+    expect(isGradingTotalProvisional({ released: false }, true, inactive)).toBe(false);
+    expect(isGradingTotalProvisional({ released: false }, true, notGraded)).toBe(false);
+    expect(
+      formatSubmissionTotalCell({
+        review: { released: false, completed_at: "2026-12-20T10:00:00Z" },
+        displayedTotal: 40,
+        totalPoints: 100,
+        viewerIsStaff: true,
+        isActive: false,
+        isNotGraded: false,
+        hasHandGrading: true
+      })
+    ).toBe("40/100");
+  });
+
+  it("dashboard: no note when the fallback submission is inactive, e.g. only #NOT-GRADED history", () => {
+    expect(
+      formatLatestSubmissionLabel(
+        row({
+          submission_is_active: false,
+          has_hand_grading: true,
+          grader_result_id: 7,
+          grader_result_score: 5,
+          grader_result_max_score: 10
+        })
+      )
+    ).toBe("#1 (5/10)");
+    expect(formatLatestSubmissionLabel(row({ submission_is_active: false, has_hand_grading: true }))).toBe(
+      "#1 (Pending)"
+    );
+  });
+
+  it("dashboard: a released total still shows when the student switches the active submission away", () => {
+    expect(
+      formatLatestSubmissionLabel(row({ submission_is_active: false, has_hand_grading: true, grading_total_score: 88 }))
+    ).toBe("#1 (88/100)");
+    expect(
+      formatLatestSubmissionLabel(row({ submission_is_active: true, has_hand_grading: true, grading_total_score: 88 }))
+    ).toBe("#1 (88/100)");
   });
 });
 

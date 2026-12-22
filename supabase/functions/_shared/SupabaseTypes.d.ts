@@ -15561,6 +15561,7 @@ export type Database = {
           exception_note: string;
           exception_tokens_consumed: number;
           gradebook_column_id: number;
+          grader_result_errors: Json;
           grader_result_id: number;
           grader_result_max_score: number;
           grader_result_score: number;
