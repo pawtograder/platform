@@ -1,5 +1,6 @@
 "use client";
 
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -158,7 +159,8 @@ export default function GradingProfilesTab({ courseId, staffOptions, onProfilesC
   };
 
   const handleSave = async () => {
-    const parsedHours = Number(dueHoursInput);
+    const trimmedHours = dueHoursInput.trim();
+    const parsedHours = trimmedHours === "" ? Number.NaN : Number(trimmedHours);
     const nextDraft = {
       ...draft,
       review_due_hours: Number.isFinite(parsedHours) ? parsedHours : -1
@@ -316,7 +318,9 @@ export default function GradingProfilesTab({ courseId, staffOptions, onProfilesC
                       <Table.Cell>
                         <VStack align="flex-start" gap={0.5}>
                           <HStack gap={2}>
-                            <Text fontWeight="semibold">{profile.name}</Text>
+                            <ReportBlock>
+                              <Text fontWeight="semibold">{profile.name}</Text>
+                            </ReportBlock>
                             {profile.is_default && (
                               <Badge colorPalette="green" size="sm">
                                 Course Default
@@ -324,9 +328,11 @@ export default function GradingProfilesTab({ courseId, staffOptions, onProfilesC
                             )}
                           </HStack>
                           {profile.description && (
-                            <Text fontSize="xs" color="fg.muted">
-                              {profile.description}
-                            </Text>
+                            <ReportBlock>
+                              <Text fontSize="xs" color="fg.muted">
+                                {profile.description}
+                              </Text>
+                            </ReportBlock>
                           )}
                         </VStack>
                       </Table.Cell>
@@ -510,7 +516,11 @@ export default function GradingProfilesTab({ courseId, staffOptions, onProfilesC
           <DialogBody>
             <VStack align="stretch" gap={3}>
               <Text>
-                Delete profile <strong>{deleteTarget?.name}</strong>?
+                Delete profile{" "}
+                <ReportBlock>
+                  <strong>{deleteTarget?.name}</strong>
+                </ReportBlock>
+                ?
               </Text>
               {linkedCountForDelete > 0 && (
                 <Alert status="warning" title="Assignments linked to this profile">

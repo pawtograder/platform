@@ -409,6 +409,17 @@
     "kind": "table",
     "fks": [{ "name": "audit_user_id_fkey", "columns": ["user_id"], "ref": "users" }]
   },
+  "auto_assigned_review_assignments": {
+    "kind": "table",
+    "fks": [
+      { "name": "auto_assigned_review_assignments_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "auto_assigned_review_assignments_review_assignment_id_fkey",
+        "columns": ["review_assignment_id"],
+        "ref": "review_assignments"
+      }
+    ]
+  },
   "autograder": {
     "kind": "table",
     "fks": [

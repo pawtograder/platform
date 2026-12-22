@@ -478,6 +478,134 @@ CREATE INDEX IF NOT EXISTS idx_review_assignments_incomplete_class_due
   ON public.review_assignments (class_id, due_date)
   WHERE completed_at IS NULL;
 
+-- Internal tracking of review assignments created by grading automation (service_role only).
+-- Used to refresh review due dates when a student resubmits after an extension without ever
+-- overwriting manually created review assignments.
+CREATE TABLE IF NOT EXISTS public.auto_assigned_review_assignments (
+  review_assignment_id bigint PRIMARY KEY REFERENCES public.review_assignments(id) ON DELETE CASCADE,
+  class_id bigint NOT NULL REFERENCES public.classes(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_auto_assigned_review_assignments_class_id
+  ON public.auto_assigned_review_assignments (class_id);
+
+ALTER TABLE public.auto_assigned_review_assignments ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.auto_assigned_review_assignments FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE public.auto_assigned_review_assignments TO service_role;
+
+CREATE POLICY "Service role manages auto assigned review assignments"
+ON public.auto_assigned_review_assignments
+AS PERMISSIVE
+FOR ALL
+TO service_role
+USING (true)
+WITH CHECK (true);
+
+-- When an auto-assigned review assignment is moved to a new active submission on resubmission,
+-- extend its due_date (never shorten it) so graders still receive the configured review_due_hours
+-- from the new submission or updated effective deadline.
+CREATE OR REPLACE FUNCTION public._refresh_auto_assigned_review_due_date()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_policy public.assignment_grading_policies%ROWTYPE;
+  v_due_hours integer;
+  v_sub record;
+  v_effective_due timestamptz;
+  v_new_due timestamptz;
+BEGIN
+  IF NEW.submission_id IS NOT DISTINCT FROM OLD.submission_id THEN
+    RETURN NEW;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM public.auto_assigned_review_assignments aara
+    WHERE aara.review_assignment_id = OLD.id
+  ) THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT * INTO v_policy
+  FROM public.assignment_grading_policies gp
+  WHERE gp.assignment_id = NEW.assignment_id
+    AND gp.enabled = true;
+
+  IF NOT FOUND THEN
+    RETURN NEW;
+  END IF;
+
+  IF v_policy.profile_id IS NOT NULL THEN
+    SELECT p.review_due_hours INTO v_due_hours
+    FROM public.course_grading_profiles p
+    WHERE p.id = v_policy.profile_id
+      AND p.class_id = NEW.class_id;
+    IF NOT FOUND THEN
+      RETURN NEW;
+    END IF;
+  ELSE
+    v_due_hours := v_policy.review_due_hours;
+  END IF;
+
+  SELECT s.id, s.profile_id, s.assignment_group_id, s.created_at, a.due_date AS assignment_due_date
+  INTO v_sub
+  FROM public.submissions s
+  JOIN public.assignments a ON a.id = s.assignment_id
+  WHERE s.id = NEW.submission_id;
+
+  IF NOT FOUND THEN
+    RETURN NEW;
+  END IF;
+
+  IF v_sub.assignment_group_id IS NOT NULL THEN
+    SELECT COALESCE(
+      MAX(
+        public._calculate_effective_due_date(NEW.assignment_id, agm.profile_id)
+        + COALESCE((
+            SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
+            FROM public.assignment_due_date_exceptions e
+            WHERE e.assignment_id = NEW.assignment_id
+              AND (e.student_id = agm.profile_id OR e.assignment_group_id = v_sub.assignment_group_id)
+          ), interval '0')
+      ),
+      v_sub.assignment_due_date
+    )
+    INTO v_effective_due
+    FROM public.assignment_groups_members agm
+    WHERE agm.assignment_group_id = v_sub.assignment_group_id
+      AND agm.assignment_id = NEW.assignment_id;
+  ELSIF v_sub.profile_id IS NOT NULL THEN
+    v_effective_due :=
+      public._calculate_effective_due_date(NEW.assignment_id, v_sub.profile_id)
+      + COALESCE((
+          SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.assignment_id = NEW.assignment_id
+            AND e.student_id = v_sub.profile_id
+        ), interval '0');
+  ELSE
+    v_effective_due := v_sub.assignment_due_date;
+  END IF;
+
+  v_new_due := GREATEST(v_effective_due, v_sub.created_at) + make_interval(hours => v_due_hours);
+  NEW.due_date := GREATEST(OLD.due_date, v_new_due);
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._refresh_auto_assigned_review_due_date() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_refresh_auto_assigned_review_due_date ON public.review_assignments;
+CREATE TRIGGER trg_refresh_auto_assigned_review_due_date
+BEFORE UPDATE OF submission_id ON public.review_assignments
+FOR EACH ROW
+WHEN (NEW.submission_id IS DISTINCT FROM OLD.submission_id)
+EXECUTE FUNCTION public._refresh_auto_assigned_review_due_date();
+
 -- ---------------------------------------------------------------------------------------------
 -- 4. Unified auto-assignment engine (initial sweep + retries + late/extended submissions)
 -- ---------------------------------------------------------------------------------------------
@@ -505,6 +633,7 @@ DECLARE
   v_unassigned_count integer := 0;
   v_skipped_not_due integer := 0;
   v_submission_review_id bigint;
+  v_review_assignment_id bigint;
   v_sub_still_eligible boolean;
   v_last_error text := NULL;
   v_has_any_graders boolean := false;
@@ -850,7 +979,8 @@ BEGIN
     -- Give graders at least `v_due_hours` from when the submission became eligible/arrived.
     v_review_due := GREATEST(v_effective_due, v_sub.created_at) + make_interval(hours => v_due_hours);
 
-    -- Ensure submission_review exists (idempotent).
+    -- Ensure submission_review exists without firing UPDATE triggers on existing reviews.
+    v_submission_review_id := NULL;
     INSERT INTO public.submission_reviews (
       submission_id,
       rubric_id,
@@ -868,9 +998,15 @@ BEGIN
       0,
       0
     )
-    ON CONFLICT (submission_id, rubric_id) DO UPDATE
-      SET tweak = public.submission_reviews.tweak
+    ON CONFLICT (submission_id, rubric_id) DO NOTHING
     RETURNING id INTO v_submission_review_id;
+
+    IF v_submission_review_id IS NULL THEN
+      SELECT sr.id INTO v_submission_review_id
+      FROM public.submission_reviews sr
+      WHERE sr.submission_id = v_sub.id
+        AND sr.rubric_id = v_assignment.grading_rubric_id;
+    END IF;
 
     -- Ensure the submission points to this grading review (covers rubrics added after submission).
     UPDATE public.submissions
@@ -878,6 +1014,7 @@ BEGIN
     WHERE id = v_sub.id
       AND grading_review_id IS NULL;
 
+    v_review_assignment_id := NULL;
     INSERT INTO public.review_assignments (
       assignee_profile_id,
       submission_id,
@@ -897,9 +1034,13 @@ BEGIN
       v_review_due,
       NULL
     )
-    ON CONFLICT DO NOTHING;
+    ON CONFLICT DO NOTHING
+    RETURNING id INTO v_review_assignment_id;
 
-    IF FOUND THEN
+    IF v_review_assignment_id IS NOT NULL THEN
+      INSERT INTO public.auto_assigned_review_assignments (review_assignment_id, class_id)
+      VALUES (v_review_assignment_id, v_assignment.class_id)
+      ON CONFLICT (review_assignment_id) DO NOTHING;
       v_assigned_count := v_assigned_count + 1;
     END IF;
   END LOOP;
@@ -1111,6 +1252,7 @@ BEGIN
         WHERE ra.class_id = p_class_id
           AND COALESCE(gp.exclude_from_reminders, false) = false
           AND ra.completed_at IS NULL
+          AND (ra.release_date IS NULL OR ra.release_date <= v_now)
           AND (sr.completed_at IS NULL OR sr.grader IS DISTINCT FROM ra.assignee_profile_id)
           AND ra.due_date > v_now
           AND ra.due_date <= v_now + make_interval(hours => v_settings.upcoming_hours_before)
@@ -1262,6 +1404,7 @@ BEGIN
         WHERE ra.class_id = p_class_id
           AND COALESCE(gp.exclude_from_reminders, false) = false
           AND ra.completed_at IS NULL
+          AND (ra.release_date IS NULL OR ra.release_date <= v_now)
           AND (sr.completed_at IS NULL OR sr.grader IS DISTINCT FROM ra.assignee_profile_id)
           AND ra.due_date + make_interval(hours => v_settings.overdue_grace_hours) <= v_now
           AND ra.due_date >= v_now - make_interval(days => 30)
@@ -1421,6 +1564,7 @@ BEGIN
   WHERE ra.class_id = p_class_id
     AND COALESCE(gp.exclude_from_reminders, false) = false
     AND ra.completed_at IS NULL
+    AND (ra.release_date IS NULL OR ra.release_date <= v_now)
     AND (sr.completed_at IS NULL OR sr.grader IS DISTINCT FROM ra.assignee_profile_id)
     AND ra.due_date > v_now
     AND ra.due_date <= v_now + make_interval(hours => v_upcoming_hours);
@@ -1451,6 +1595,7 @@ BEGIN
   WHERE ra.class_id = p_class_id
     AND COALESCE(gp.exclude_from_reminders, false) = false
     AND ra.completed_at IS NULL
+    AND (ra.release_date IS NULL OR ra.release_date <= v_now)
     AND (sr.completed_at IS NULL OR sr.grader IS DISTINCT FROM ra.assignee_profile_id)
     AND ra.due_date + make_interval(hours => v_overdue_grace) <= v_now
     AND ra.due_date >= v_now - make_interval(days => 30);

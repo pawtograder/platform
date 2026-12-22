@@ -178,13 +178,15 @@ export default function GradingRemindersTab({
     const sanitizedReplyTo =
       replyToProfileId && (!staffLoaded || activeStaffIds.has(replyToProfileId)) ? replyToProfileId : null;
 
+    const parseStrictNumber = (raw: string) => (raw.trim() === "" ? Number.NaN : Number(raw.trim()));
+
     const draft = {
       upcoming_enabled: upcomingEnabled,
-      upcoming_hours_before: Number(upcomingHoursInput),
+      upcoming_hours_before: parseStrictNumber(upcomingHoursInput),
       upcoming_cc_mode: upcomingCcMode,
       overdue_enabled: overdueEnabled,
-      overdue_interval_hours: Number(overdueIntervalInput),
-      overdue_grace_hours: Number(overdueGraceInput),
+      overdue_interval_hours: parseStrictNumber(overdueIntervalInput),
+      overdue_grace_hours: parseStrictNumber(overdueGraceInput),
       overdue_cc_mode: overdueCcMode,
       cc_staff_profile_ids: sanitizedCcIds,
       reply_to_profile_id: sanitizedReplyTo

@@ -654,7 +654,7 @@ export type Database = {
           exclude_from_reminders: boolean;
           grader_subset_profile_ids: string[];
           last_assigned_count: number;
-          last_error: string | null;
+          last_error: Pii<"free_text", string> | null;
           last_run_at: string | null;
           last_unassigned_count: number;
           profile_id: number | null;
@@ -1652,6 +1652,39 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "users";
             referencedColumns: ["user_id"];
+          }
+        ];
+      };
+      auto_assigned_review_assignments: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          review_assignment_id: number;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          review_assignment_id: number;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          review_assignment_id?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "auto_assigned_review_assignments_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "auto_assigned_review_assignments_review_assignment_id_fkey";
+            columns: ["review_assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "review_assignments";
+            referencedColumns: ["id"];
           }
         ];
       };
@@ -2686,11 +2719,11 @@ export type Database = {
           assignee_pool: string;
           class_id: number;
           created_at: string;
-          description: string | null;
+          description: Pii<"free_text", string> | null;
           grader_subset_profile_ids: string[];
           id: number;
           is_default: boolean;
-          name: string;
+          name: Pii<"free_text", string>;
           review_due_hours: number;
           updated_at: string;
         };

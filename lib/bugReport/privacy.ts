@@ -96,7 +96,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "assignment_grading_policies.exclude_from_reminders": "none",
   "assignment_grading_policies.grader_subset_profile_ids": "none",
   "assignment_grading_policies.last_assigned_count": "none",
-  "assignment_grading_policies.last_error": "none",
+  // May embed deleted grading profile name (staff-authored free text)
+  "assignment_grading_policies.last_error": "free_text",
   "assignment_grading_policies.last_run_at": "none",
   "assignment_grading_policies.last_unassigned_count": "none",
   "assignment_grading_policies.profile_id": "none",
@@ -300,6 +301,10 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "audit_legacy.old": "free_text",
   "audit_legacy.table": "none",
   "audit_legacy.user_id": "none",
+  // service_role only tracking of review assignments created by automation
+  "auto_assigned_review_assignments.class_id": "none",
+  "auto_assigned_review_assignments.created_at": "none",
+  "auto_assigned_review_assignments.review_assignment_id": "none",
   "autograder.class_id": "none",
   "autograder.config": "none",
   "autograder.config_revision": "none",
@@ -532,11 +537,13 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "course_grading_profiles.assignee_pool": "none",
   "course_grading_profiles.class_id": "none",
   "course_grading_profiles.created_at": "none",
-  "course_grading_profiles.description": "none",
+  // Arbitrary staff-authored profile note; treat as free_text
+  "course_grading_profiles.description": "free_text",
   "course_grading_profiles.grader_subset_profile_ids": "none",
   "course_grading_profiles.id": "none",
   "course_grading_profiles.is_default": "none",
-  "course_grading_profiles.name": "none",
+  // Arbitrary staff-authored profile label; treat as free_text
+  "course_grading_profiles.name": "free_text",
   "course_grading_profiles.review_due_hours": "none",
   "course_grading_profiles.updated_at": "none",
   "course_grading_reminder_settings.cc_staff_profile_ids": "none",

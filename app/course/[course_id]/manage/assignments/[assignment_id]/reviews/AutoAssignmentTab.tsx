@@ -1,5 +1,6 @@
 "use client";
 
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -283,7 +284,8 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
       return;
     }
 
-    const parsedDueHours = Number(customDueHoursInput);
+    const trimmedDueHours = customDueHoursInput.trim();
+    const parsedDueHours = trimmedDueHours === "" ? Number.NaN : Number(trimmedDueHours);
     if (
       !useProfile &&
       (!Number.isInteger(parsedDueHours) || parsedDueHours < 0 || parsedDueHours > MAX_REVIEW_DUE_HOURS)
@@ -478,20 +480,22 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
                     <>
                       <Field.Root>
                         <Field.Label>Course grading profile</Field.Label>
-                        <NativeSelect.Root disabled={saving}>
-                          <NativeSelect.Field
-                            value={selectedProfileId}
-                            onChange={(e) => setSelectedProfileId(e.target.value)}
-                          >
-                            {profiles.map((p) => (
-                              <option key={p.id} value={String(p.id)}>
-                                {p.name}
-                                {p.is_default ? " (Course Default)" : ""}
-                              </option>
-                            ))}
-                          </NativeSelect.Field>
-                          <NativeSelect.Indicator />
-                        </NativeSelect.Root>
+                        <ReportBlock>
+                          <NativeSelect.Root disabled={saving}>
+                            <NativeSelect.Field
+                              value={selectedProfileId}
+                              onChange={(e) => setSelectedProfileId(e.target.value)}
+                            >
+                              {profiles.map((p) => (
+                                <option key={p.id} value={String(p.id)}>
+                                  {p.name}
+                                  {p.is_default ? " (Course Default)" : ""}
+                                </option>
+                              ))}
+                            </NativeSelect.Field>
+                            <NativeSelect.Indicator />
+                          </NativeSelect.Root>
+                        </ReportBlock>
                       </Field.Root>
 
                       {selectedProfile && (
@@ -664,7 +668,9 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
 
                 {savedPolicy?.last_error && (
                   <Alert status="warning" title="Attention needed">
-                    <Text fontSize="xs">{savedPolicy.last_error}</Text>
+                    <ReportBlock>
+                      <Text fontSize="xs">{savedPolicy.last_error}</Text>
+                    </ReportBlock>
                   </Alert>
                 )}
 
