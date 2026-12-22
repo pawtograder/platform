@@ -5,11 +5,14 @@
 # Commits a small fixture in class 990891 and deletes it on exit. The class row itself stays and is
 # reused by the next run.
 #
-# Session A turns a normal column staff-only and holds its transaction open for 2 s. Session B calls
-# the per-student release RPC meanwhile. The RPC locks the column row (FOR UPDATE) before its checks,
-# so it waits for A, then sees instructor_only = true and refuses with 0A000. Without the lock it
-# read the old row, released the cell, and the sync trigger copied the staff-only score to the
-# student's public row.
+# 1. Session A turns a normal column staff-only and keeps its transaction open until session B, which
+#    calls the per-student release RPC, is seen waiting on a lock (pg_stat_activity, bounded). Only
+#    then does A commit. The RPC locks the column row (FOR UPDATE) before its checks, so it waits for
+#    A, then sees instructor_only = true and refuses with 0A000. Without the lock it read the old
+#    row, released the cell, and the sync trigger copied the staff-only score to the student's
+#    public row; and if B never waits at all, A gives up and the test fails.
+# 2. Release, then switch: the student is released per student first, then the column is made
+#    staff-only the way the CLI does it (instructor_only alone). The public cell must be emptied.
 set -euo pipefail
 : "${DB_URL:?set DB_URL to a disposable database}"
 
@@ -66,12 +69,45 @@ cell() {
 }
 [[ "$(cell true)" == "false|7" && "$(cell false)" == "false|null" ]] || fail "fixture: private $(cell true), public $(cell false)"
 
-# Session A: switch to staff-only and hold the transaction open.
-"${PSQL[@]}" -c "BEGIN; UPDATE public.gradebook_columns SET instructor_only = true WHERE id = $COL; SELECT pg_sleep(2); COMMIT;" >/dev/null &
-sleep 0.5
+# Session A: switch to staff-only, then hold the transaction open until session B waits on a lock
+# (at most 10 s). pg_stat_clear_snapshot() makes each check read current activity.
+TMP=$(mktemp -d)
+trap 'cleanup; rm -rf "$TMP"' EXIT
+(
+  "${PSQL[@]}" >/dev/null 2>"$TMP/a.err" <<SQL && echo 0 >"$TMP/a.rc" || echo 1 >"$TMP/a.rc"
+SET application_name = 'psr-race-a';
+BEGIN;
+UPDATE public.gradebook_columns SET instructor_only = true WHERE id = $COL;
+DO \$\$
+DECLARE i int := 0;
+BEGIN
+  LOOP
+    PERFORM pg_stat_clear_snapshot();
+    EXIT WHEN EXISTS (SELECT 1 FROM pg_stat_activity
+                      WHERE application_name = 'psr-race-b' AND wait_event_type = 'Lock');
+    i := i + 1;
+    IF i > 200 THEN
+      RAISE EXCEPTION 'session B never waited on a lock held by session A';
+    END IF;
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+END \$\$;
+COMMIT;
+SQL
+) &
+A_PID=$!
+
+# Start B only once A has written (it has a transaction id), at most 10 s.
+for _ in $(seq 1 200); do
+  [[ "$(sql "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'psr-race-a' AND backend_xid IS NOT NULL")" == "1" ]] && break
+  sleep 0.05
+done
+[[ "$(sql "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'psr-race-a' AND backend_xid IS NOT NULL")" == "1" ]] \
+  || fail "session A never started its update"
 
 # Session B: per-student release as service_role; report the SQLSTATE.
 state=$("${PSQL[@]}" 2>&1 <<SQL | sed -n 's/.*state:\([0-9A-Z]*\).*/\1/p'
+SET application_name = 'psr-race-b';
 SET client_min_messages = notice;
 SELECT set_config('request.jwt.claims', '{"role":"service_role"}', false) \g /dev/null
 DO \$\$
@@ -83,9 +119,20 @@ EXCEPTION WHEN OTHERS THEN
 END \$\$;
 SQL
 )
-wait
+wait "$A_PID"
 
+[[ "$(cat "$TMP/a.rc")" == "0" ]] || fail "session A: $(cat "$TMP/a.err")"
 [[ "$state" == "0A000" ]] || fail "release during the switch returned '$state', expected 0A000 (feature_not_supported)"
 [[ "$(cell true)" == "false|7" ]] || fail "private cell changed: $(cell true)"
 [[ "$(cell false)" == "false|null" ]] || fail "staff-only score reached the public row: $(cell false)"
 echo "ok 1 - a release that waits on a switch to staff-only is refused and nothing reaches the public row"
+
+# 2. Release, then switch the way the CLI does (instructor_only alone).
+sql "UPDATE public.gradebook_columns SET instructor_only = false WHERE id = $COL" >/dev/null
+sql "SELECT set_config('request.jwt.claims', '{\"role\":\"service_role\"}', false);
+     SELECT public.set_gradebook_column_students_released($COL, '[\"$STU\"]'::jsonb, true)" >/dev/null
+[[ "$(cell true)" == "true|7" && "$(cell false)" == "true|7" ]] || fail "release: private $(cell true), public $(cell false)"
+sql "UPDATE public.gradebook_columns SET instructor_only = true WHERE id = $COL" >/dev/null
+[[ "$(cell true)" == "false|7" ]] || fail "switch left the private cell released: $(cell true)"
+[[ "$(cell false)" == "false|null" ]] || fail "switch left the score on the public row: $(cell false)"
+echo "ok 2 - making a per-student released column staff-only empties the public cell"

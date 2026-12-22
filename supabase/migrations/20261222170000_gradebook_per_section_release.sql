@@ -339,3 +339,85 @@ $$;
 
 COMMENT ON TRIGGER trigger_enqueue_recalc_on_released_change ON public.gradebook_column_students
   IS 'Statement-level trigger: when released changes on any cell, enqueues the student''s public row; when it changes on a normal column''s cell with an is_released(...) dependent, also enqueues the private row.';
+
+-- Making a normal column staff-only unreleases it for every student, whichever client does it.
+--
+-- The web edit dialog sends released = false with instructor_only = true, which fires
+-- trigger_update_column_students_released (AFTER UPDATE OF released) and unreleases every cell.
+-- The CLI and a direct UPDATE send instructor_only alone, so that trigger never fired: cells
+-- released per student (set_gradebook_column_students_released, a cell edit or a CLI bulk edit)
+-- stayed released, their public rows kept the score, and a later release of the staff-only column
+-- skipped those cells (already released), so their students kept the old score.
+--
+-- BEFORE: clear the column flag, as the web dialog does.
+-- AFTER: for a normal column (no score_expression), unrelease every private cell, so
+-- sync_private_gradebook_column_student clears the public rows the usual way, then clear any public
+-- row still holding a value. Nothing more to queue: an instructor_only change already queues every
+-- student's private and public row (recalculate_gradebook_column_for_all_students_statement), which
+-- recalculates the dependents, is_released(...) ones included. Calculated columns are left alone:
+-- their private `released` is bookkeeping.
+CREATE OR REPLACE FUNCTION public.gradebook_column_staff_only_clear_release_flag()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path TO public, pg_temp
+AS $$
+BEGIN
+  NEW.released := false;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.gradebook_column_staff_only_clear_release_flag() FROM PUBLIC, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.gradebook_column_staff_only_unrelease_cells()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO public, pg_temp
+AS $$
+BEGIN
+  IF NEW.score_expression IS NOT NULL THEN
+    RETURN NULL;
+  END IF;
+
+  UPDATE public.gradebook_column_students gcs
+  SET released = false
+  WHERE gcs.gradebook_column_id = NEW.id
+    AND gcs.class_id = NEW.class_id
+    AND gcs.is_private = true
+    AND gcs.released = true;
+
+  -- Students see nothing of a staff-only column until it is released.
+  UPDATE public.gradebook_column_students gcs
+  SET score = NULL,
+      is_missing = false,
+      is_droppable = false,
+      is_excused = false,
+      released = false
+  WHERE gcs.gradebook_column_id = NEW.id
+    AND gcs.class_id = NEW.class_id
+    AND gcs.is_private = false
+    AND (gcs.released OR gcs.score IS NOT NULL OR gcs.is_missing OR gcs.is_droppable OR gcs.is_excused);
+
+  RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.gradebook_column_staff_only_unrelease_cells() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trigger_gradebook_column_staff_only_clear_release_flag ON public.gradebook_columns;
+CREATE TRIGGER trigger_gradebook_column_staff_only_clear_release_flag
+  BEFORE UPDATE OF instructor_only ON public.gradebook_columns
+  FOR EACH ROW
+  WHEN (NEW.instructor_only IS TRUE AND OLD.instructor_only IS NOT TRUE)
+  EXECUTE FUNCTION public.gradebook_column_staff_only_clear_release_flag();
+
+DROP TRIGGER IF EXISTS trigger_gradebook_column_staff_only_unrelease_cells ON public.gradebook_columns;
+CREATE TRIGGER trigger_gradebook_column_staff_only_unrelease_cells
+  AFTER UPDATE OF instructor_only ON public.gradebook_columns
+  FOR EACH ROW
+  WHEN (NEW.instructor_only IS TRUE AND OLD.instructor_only IS NOT TRUE)
+  EXECUTE FUNCTION public.gradebook_column_staff_only_unrelease_cells();
+
+COMMENT ON TRIGGER trigger_gradebook_column_staff_only_unrelease_cells ON public.gradebook_columns IS
+  'When a normal column becomes staff-only (any client), unreleases every private cell and clears the public rows. The BEFORE trigger trigger_gradebook_column_staff_only_clear_release_flag clears the column flag.';

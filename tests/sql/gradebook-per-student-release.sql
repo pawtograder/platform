@@ -291,6 +291,72 @@ SELECT pg_temp.ok(
   'worker result written');
 SELECT pg_temp.ok(NOT pg_temp.private_dirty(11), 'worker-written release flag does not re-queue the private row (no loop)');
 
+-- Review of 55e8b61d: making a column staff-only unreleases it for every student, whichever client
+-- does it (trigger_gradebook_column_staff_only_unrelease_cells). Students 11 and 12 are released
+-- per student here (a, b above) while the column flag is false.
+RESET ROLE;
+CREATE FUNCTION pg_temp.student_reads_score(p_student int) RETURNS numeric LANGUAGE sql AS $$
+  SELECT score FROM public.gradebook_column_students
+  WHERE gradebook_column_id = 990801 AND student_id = pg_temp.p(p_student) AND NOT is_private
+$$;
+GRANT EXECUTE ON FUNCTION pg_temp.student_reads_score(int) TO authenticated;
+SELECT pg_temp.ok(pg_temp.public_score(990801, 11) = 7 AND pg_temp.public_score(990801, 12) = 7,
+  'switch fixture: students 11 and 12 released per student');
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(11));
+SELECT pg_temp.ok(pg_temp.student_reads_score(11) = 7, 'switch fixture: student 11 reads the score');
+
+-- e. What `columns update --instructor-only` sends: instructor_only alone, as the instructor.
+RESET ROLE;
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+UPDATE public.gradebook_columns SET instructor_only = true WHERE id = 990801;
+RESET ROLE;
+SELECT pg_temp.ok(NOT pg_temp.released(990801, 11, true) AND NOT pg_temp.released(990801, 12, true),
+  'staff-only switch (CLI path) unreleases the per-student releases');
+SELECT pg_temp.ok(
+  NOT EXISTS (SELECT 1 FROM public.gradebook_column_students
+              WHERE gradebook_column_id = 990801 AND NOT is_private AND (released OR score IS NOT NULL)),
+  'staff-only switch (CLI path) empties every public cell');
+SELECT pg_temp.ok((SELECT NOT released FROM public.gradebook_columns WHERE id = 990801),
+  'staff-only switch leaves the column flag false');
+SELECT pg_temp.ok(pg_temp.private_dirty(11) AND pg_temp.private_dirty(12),
+  'staff-only switch queues the private rows, so the is_released dependent is recalculated');
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(11));
+SELECT pg_temp.ok(pg_temp.student_reads_score(11) IS NULL, 'student 11 reads nothing after the switch');
+
+-- The reverse switch shows nothing old: every cell stays unreleased and empty.
+RESET ROLE;
+UPDATE public.gradebook_columns SET instructor_only = false WHERE id = 990801;
+SELECT pg_temp.ok(
+  NOT EXISTS (SELECT 1 FROM public.gradebook_column_students
+              WHERE gradebook_column_id = 990801 AND (released OR (NOT is_private AND score IS NOT NULL))),
+  'switching back to normal shows nothing until a release');
+
+-- f. A direct UPDATE that also sets the column flag: the flag is cleared and the cells unreleased.
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(11)], true) = '00000', 'student 11 released again');
+RESET ROLE;
+SELECT pg_temp.ok(pg_temp.public_score(990801, 11) = 7, 'student 11 public cell has the score again');
+UPDATE public.gradebook_columns SET instructor_only = true, released = true WHERE id = 990801;
+SELECT pg_temp.ok((SELECT NOT released FROM public.gradebook_columns WHERE id = 990801),
+  'direct staff-only switch clears the column flag');
+SELECT pg_temp.ok(NOT pg_temp.released(990801, 11, true) AND pg_temp.public_score(990801, 11) IS NULL,
+  'direct staff-only switch unreleases student 11 and empties the public cell');
+
+-- A later release of the staff-only column publishes the current score, not the old one.
+UPDATE public.gradebook_column_students SET score = 9
+WHERE gradebook_column_id = 990801 AND student_id = pg_temp.p(11) AND is_private;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT public.release_instructor_only_gradebook_column(990801);
+RESET ROLE;
+SELECT pg_temp.ok(pg_temp.public_score(990801, 11) = 9 AND pg_temp.public_score(990801, 12) = 7,
+  'releasing the staff-only column publishes the current scores');
+
 RESET ROLE;
 \echo 'gradebook-per-student-release: all checks passed'
 ROLLBACK;
