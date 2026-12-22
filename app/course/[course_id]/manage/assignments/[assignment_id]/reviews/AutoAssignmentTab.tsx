@@ -51,6 +51,17 @@ type AssignmentSummary = {
   grading_rubric_id: number | null;
   minutes_due_after_lab: number | null;
   repo_mode: string;
+  assignment_type: string;
+};
+
+type FormSnapshot = {
+  enabled: boolean;
+  sourceMode: "profile" | "custom";
+  selectedProfileId: string;
+  customPool: AssigneePool;
+  customSubsetIds: string[];
+  customDueHoursInput: string;
+  excludeFromReminders: boolean;
 };
 
 type RunAutoAssignResult = {
@@ -95,15 +106,16 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
   const [customSubsetIds, setCustomSubsetIds] = useState<string[]>([]);
   const [customDueHoursInput, setCustomDueHoursInput] = useState("72");
   const [excludeFromReminders, setExcludeFromReminders] = useState(false);
+  const [initialSnapshot, setInitialSnapshot] = useState<FormSnapshot | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const [assignmentRes, policyRes, profilesRes, staffRes] = await Promise.all([
+      const [assignmentRes, policyRes, profilesRes, staffRes, studentRolesRes] = await Promise.all([
         supabase
           .from("assignments")
-          .select("id, title, due_date, grading_rubric_id, minutes_due_after_lab, repo_mode")
+          .select("id, title, due_date, grading_rubric_id, minutes_due_after_lab, repo_mode, assignment_type")
           .eq("id", assignmentId)
           .eq("class_id", courseId)
           .single(),
@@ -124,13 +136,21 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
           .select("private_profile_id, role, profiles!user_roles_private_profile_id_fkey(name)")
           .eq("class_id", courseId)
           .eq("disabled", false)
-          .in("role", ["instructor", "grader"])
+          .in("role", ["instructor", "grader"]),
+        supabase
+          .from("user_roles")
+          .select("private_profile_id")
+          .eq("class_id", courseId)
+          .eq("disabled", false)
+          .eq("role", "student")
+          .limit(5000)
       ]);
 
       if (assignmentRes.error) throw assignmentRes.error;
       if (policyRes.error) throw policyRes.error;
       if (profilesRes.error) throw profilesRes.error;
       if (staffRes.error) throw staffRes.error;
+      if (studentRolesRes.error) throw studentRolesRes.error;
 
       const loadedAssignment = assignmentRes.data as AssignmentSummary;
       const loadedPolicy = policyRes.data;
@@ -153,52 +173,68 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
       setStaffOptions(mappedStaff);
 
       // Hydrate form state from saved policy or sensible defaults
+      let hydratedSnapshot: FormSnapshot;
       if (loadedPolicy) {
-        setEnabled(loadedPolicy.enabled);
-        setExcludeFromReminders(loadedPolicy.exclude_from_reminders);
-        if (loadedPolicy.profile_id != null) {
-          setSourceMode("profile");
-          setSelectedProfileId(String(loadedPolicy.profile_id));
-        } else {
-          setSourceMode("custom");
-          setSelectedProfileId(loadedProfiles[0] ? String(loadedProfiles[0].id) : "");
-        }
-        setCustomPool(loadedPolicy.assignee_pool as AssigneePool);
-        setCustomSubsetIds(loadedPolicy.grader_subset_profile_ids ?? []);
-        setCustomDueHoursInput(String(loadedPolicy.review_due_hours));
+        const nextSourceMode: "profile" | "custom" = loadedPolicy.profile_id != null ? "profile" : "custom";
+        const nextSelectedProfileId =
+          loadedPolicy.profile_id != null
+            ? String(loadedPolicy.profile_id)
+            : loadedProfiles[0]
+              ? String(loadedProfiles[0].id)
+              : "";
+        hydratedSnapshot = {
+          enabled: loadedPolicy.enabled,
+          sourceMode: nextSourceMode,
+          selectedProfileId: nextSelectedProfileId,
+          customPool: loadedPolicy.assignee_pool as AssigneePool,
+          customSubsetIds: loadedPolicy.grader_subset_profile_ids ?? [],
+          customDueHoursInput: String(loadedPolicy.review_due_hours),
+          excludeFromReminders: loadedPolicy.exclude_from_reminders
+        };
       } else {
-        setEnabled(false);
-        setExcludeFromReminders(false);
         const defaultProf = loadedProfiles.find((p) => p.is_default) ?? loadedProfiles[0] ?? null;
-        if (defaultProf) {
-          setSourceMode("profile");
-          setSelectedProfileId(String(defaultProf.id));
-        } else {
-          setSourceMode("custom");
-          setSelectedProfileId("");
-        }
-        setCustomPool("graders");
-        setCustomSubsetIds([]);
-        setCustomDueHoursInput("72");
+        hydratedSnapshot = {
+          enabled: false,
+          sourceMode: defaultProf ? "profile" : "custom",
+          selectedProfileId: defaultProf ? String(defaultProf.id) : "",
+          customPool: "graders",
+          customSubsetIds: [],
+          customDueHoursInput: "72",
+          excludeFromReminders: false
+        };
       }
+      setEnabled(hydratedSnapshot.enabled);
+      setSourceMode(hydratedSnapshot.sourceMode);
+      setSelectedProfileId(hydratedSnapshot.selectedProfileId);
+      setCustomPool(hydratedSnapshot.customPool);
+      setCustomSubsetIds(hydratedSnapshot.customSubsetIds);
+      setCustomDueHoursInput(hydratedSnapshot.customDueHoursInput);
+      setExcludeFromReminders(hydratedSnapshot.excludeFromReminders);
+      setInitialSnapshot(hydratedSnapshot);
 
-      // Fetch live active submission and grading review assignment counts
-      const subCountQuery = supabase
+      // Compute distinct eligible active student submissions and distinct assigned coverage
+      const activeStudentIds = new Set((studentRolesRes.data ?? []).map((r) => r.private_profile_id));
+
+      const subsQuery = supabase
         .from("submissions")
-        .select("id", { count: "exact", head: true })
+        .select(
+          "id, profile_id, assignment_group_id, submitted_via, assignment_groups(assignment_groups_members(profile_id))"
+        )
         .eq("assignment_id", assignmentId)
         .eq("class_id", courseId)
         .eq("is_active", true)
-        .eq("ingestion_pending", false);
+        .eq("ingestion_pending", false)
+        .limit(5000);
 
-      const raCountPromise = loadedAssignment.grading_rubric_id
+      const raRowsPromise = loadedAssignment.grading_rubric_id
         ? supabase
             .from("review_assignments")
-            .select("id", { count: "exact", head: true })
+            .select("submission_id")
             .eq("assignment_id", assignmentId)
             .eq("class_id", courseId)
             .eq("rubric_id", loadedAssignment.grading_rubric_id)
-        : Promise.resolve({ count: 0, error: null });
+            .limit(10000)
+        : Promise.resolve({ data: [] as { submission_id: number }[], error: null });
 
       const rubricChecksPromise = loadedAssignment.grading_rubric_id
         ? supabase
@@ -208,16 +244,33 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
             .eq("class_id", courseId)
         : Promise.resolve({ count: 0, error: null });
 
-      const [subCountRes, raCountRes, rubricChecksRes] = await Promise.all([
-        subCountQuery,
-        raCountPromise,
-        rubricChecksPromise
-      ]);
-      if (!subCountRes.error) {
-        setActiveSubmissionsCount(subCountRes.count ?? 0);
-      }
-      if (!raCountRes.error) {
-        setAssignedReviewsCount(raCountRes.count ?? 0);
+      const [subsRes, raRowsRes, rubricChecksRes] = await Promise.all([subsQuery, raRowsPromise, rubricChecksPromise]);
+      if (!subsRes.error) {
+        const allowManual =
+          loadedAssignment.assignment_type !== "code" || loadedAssignment.repo_mode === "no_submission";
+        const eligibleSubmissionIds = new Set<number>();
+        for (const sub of subsRes.data ?? []) {
+          if (!allowManual && sub.submitted_via === "manual") continue;
+          if (sub.assignment_group_id != null) {
+            const ag = Array.isArray(sub.assignment_groups) ? sub.assignment_groups[0] : sub.assignment_groups;
+            const members = ag?.assignment_groups_members ?? [];
+            if (members.some((m) => activeStudentIds.has(m.profile_id))) {
+              eligibleSubmissionIds.add(sub.id);
+            }
+          } else if (sub.profile_id && activeStudentIds.has(sub.profile_id)) {
+            eligibleSubmissionIds.add(sub.id);
+          }
+        }
+        setActiveSubmissionsCount(eligibleSubmissionIds.size);
+        if (!raRowsRes.error) {
+          const assignedEligible = new Set<number>();
+          for (const ra of raRowsRes.data ?? []) {
+            if (eligibleSubmissionIds.has(ra.submission_id)) {
+              assignedEligible.add(ra.submission_id);
+            }
+          }
+          setAssignedReviewsCount(assignedEligible.size);
+        }
       }
       if (!rubricChecksRes.error) {
         setRubricChecksCount(rubricChecksRes.count ?? 0);
@@ -259,30 +312,24 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
   );
 
   const hasUnsavedChanges = useMemo(() => {
-    const savedEnabled = savedPolicy?.enabled ?? false;
-    const savedExclude = savedPolicy?.exclude_from_reminders ?? false;
-    const savedProfileId = savedPolicy?.profile_id != null ? String(savedPolicy.profile_id) : "";
-    const savedPool = (savedPolicy?.assignee_pool as AssigneePool | undefined) ?? "graders";
-    const savedSubset = savedPolicy?.grader_subset_profile_ids ?? [];
-    const savedDueHours = savedPolicy?.review_due_hours ?? 72;
+    if (!initialSnapshot) return false;
+    if (enabled !== initialSnapshot.enabled) return true;
+    if (excludeFromReminders !== initialSnapshot.excludeFromReminders) return true;
+    if (sourceMode !== initialSnapshot.sourceMode) return true;
 
-    if (enabled !== savedEnabled) return true;
-    if (excludeFromReminders !== savedExclude) return true;
-
-    const effectiveProfileId = sourceMode === "profile" ? selectedProfileId : "";
-    if (effectiveProfileId !== savedProfileId) return true;
-
-    if (sourceMode === "custom") {
-      if (customPool !== savedPool) return true;
-      if (Number(customDueHoursInput) !== savedDueHours) return true;
-      if (customSubsetIds.length !== savedSubset.length) return true;
+    if (sourceMode === "profile") {
+      if (selectedProfileId !== initialSnapshot.selectedProfileId) return true;
+    } else {
+      if (customPool !== initialSnapshot.customPool) return true;
+      if (customDueHoursInput !== initialSnapshot.customDueHoursInput) return true;
+      if (customSubsetIds.length !== initialSnapshot.customSubsetIds.length) return true;
       const a = [...customSubsetIds].sort();
-      const b = [...savedSubset].sort();
+      const b = [...initialSnapshot.customSubsetIds].sort();
       if (a.some((v, idx) => v !== b[idx])) return true;
     }
     return false;
   }, [
-    savedPolicy,
+    initialSnapshot,
     enabled,
     excludeFromReminders,
     sourceMode,
@@ -338,6 +385,15 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
 
       if (error) throw error;
       setSavedPolicy(data);
+      setInitialSnapshot({
+        enabled,
+        sourceMode,
+        selectedProfileId,
+        customPool,
+        customSubsetIds: [...customSubsetIds],
+        customDueHoursInput,
+        excludeFromReminders
+      });
       toaster.success({ title: "Auto-assignment policy saved" });
     } catch (err) {
       toaster.error({

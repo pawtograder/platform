@@ -606,6 +606,138 @@ FOR EACH ROW
 WHEN (NEW.submission_id IS DISTINCT FROM OLD.submission_id)
 EXECUTE FUNCTION public._refresh_auto_assigned_review_due_date();
 
+-- When a student/group receives a positive due-date extension after an automated review was
+-- already assigned, push the grader's review due_date forward (never shorten it) so graders
+-- aren't flagged overdue while the student still has time to submit.
+CREATE OR REPLACE FUNCTION public._refresh_auto_assigned_review_due_date_on_extension()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_policy public.assignment_grading_policies%ROWTYPE;
+  v_due_hours integer;
+  v_assignment_due timestamptz;
+  v_ra record;
+  v_effective_due timestamptz;
+  v_new_due timestamptz;
+BEGIN
+  IF COALESCE(NEW.hours, 0) <= 0 AND COALESCE(NEW.minutes, 0) <= 0 THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT * INTO v_policy
+  FROM public.assignment_grading_policies gp
+  WHERE gp.assignment_id = NEW.assignment_id
+    AND gp.enabled = true;
+
+  IF NOT FOUND THEN
+    RETURN NEW;
+  END IF;
+
+  IF v_policy.profile_id IS NOT NULL THEN
+    SELECT p.review_due_hours INTO v_due_hours
+    FROM public.course_grading_profiles p
+    WHERE p.id = v_policy.profile_id
+      AND p.class_id = v_policy.class_id;
+    IF NOT FOUND THEN
+      RETURN NEW;
+    END IF;
+  ELSE
+    v_due_hours := v_policy.review_due_hours;
+  END IF;
+
+  SELECT a.due_date INTO v_assignment_due
+  FROM public.assignments a
+  WHERE a.id = NEW.assignment_id;
+
+  IF NOT FOUND THEN
+    RETURN NEW;
+  END IF;
+
+  FOR v_ra IN
+    SELECT
+      ra.id AS review_assignment_id,
+      ra.due_date AS current_due_date,
+      s.profile_id,
+      s.assignment_group_id,
+      s.created_at AS submission_created_at
+    FROM public.review_assignments ra
+    JOIN public.auto_assigned_review_assignments aara
+      ON aara.review_assignment_id = ra.id
+    JOIN public.submissions s
+      ON s.id = ra.submission_id
+     AND s.is_active = true
+    WHERE ra.assignment_id = NEW.assignment_id
+      AND ra.completed_at IS NULL
+      AND (
+        (NEW.student_id IS NOT NULL AND s.profile_id = NEW.student_id)
+        OR (NEW.assignment_group_id IS NOT NULL AND s.assignment_group_id = NEW.assignment_group_id)
+        OR (
+          NEW.student_id IS NOT NULL
+          AND s.assignment_group_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1
+            FROM public.assignment_groups_members agm
+            WHERE agm.assignment_group_id = s.assignment_group_id
+              AND agm.assignment_id = NEW.assignment_id
+              AND agm.profile_id = NEW.student_id
+          )
+        )
+      )
+  LOOP
+    IF v_ra.assignment_group_id IS NOT NULL THEN
+      SELECT COALESCE(
+        MAX(
+          public._calculate_effective_due_date(NEW.assignment_id, agm.profile_id)
+          + COALESCE((
+              SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
+              FROM public.assignment_due_date_exceptions e
+              WHERE e.assignment_id = NEW.assignment_id
+                AND (e.student_id = agm.profile_id OR e.assignment_group_id = v_ra.assignment_group_id)
+            ), interval '0')
+        ),
+        v_assignment_due
+      )
+      INTO v_effective_due
+      FROM public.assignment_groups_members agm
+      WHERE agm.assignment_group_id = v_ra.assignment_group_id
+        AND agm.assignment_id = NEW.assignment_id;
+    ELSIF v_ra.profile_id IS NOT NULL THEN
+      v_effective_due :=
+        public._calculate_effective_due_date(NEW.assignment_id, v_ra.profile_id)
+        + COALESCE((
+            SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
+            FROM public.assignment_due_date_exceptions e
+            WHERE e.assignment_id = NEW.assignment_id
+              AND e.student_id = v_ra.profile_id
+          ), interval '0');
+    ELSE
+      v_effective_due := v_assignment_due;
+    END IF;
+
+    v_new_due := GREATEST(v_effective_due, v_ra.submission_created_at) + make_interval(hours => v_due_hours);
+
+    IF v_new_due > v_ra.current_due_date THEN
+      UPDATE public.review_assignments
+      SET due_date = v_new_due
+      WHERE id = v_ra.review_assignment_id;
+    END IF;
+  END LOOP;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._refresh_auto_assigned_review_due_date_on_extension() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_refresh_auto_assigned_review_due_date_on_extension ON public.assignment_due_date_exceptions;
+CREATE TRIGGER trg_refresh_auto_assigned_review_due_date_on_extension
+AFTER INSERT OR UPDATE OF hours, minutes ON public.assignment_due_date_exceptions
+FOR EACH ROW
+EXECUTE FUNCTION public._refresh_auto_assigned_review_due_date_on_extension();
+
 -- ---------------------------------------------------------------------------------------------
 -- 4. Unified auto-assignment engine (initial sweep + retries + late/extended submissions)
 -- ---------------------------------------------------------------------------------------------
@@ -1251,6 +1383,10 @@ BEGIN
             OR ur_mark.reminded_assignee_profile_id IS DISTINCT FROM ra.assignee_profile_id
           ) AS needs_reminder
         FROM public.review_assignments ra
+        JOIN public.submissions s
+          ON s.id = ra.submission_id
+         AND s.is_active = true
+         AND COALESCE(s.ingestion_pending, false) = false
         JOIN public.assignments a
           ON a.id = ra.assignment_id
          AND a.class_id = ra.class_id
@@ -1403,6 +1539,10 @@ BEGIN
           ur.user_id,
           ra.due_date
         FROM public.review_assignments ra
+        JOIN public.submissions s
+          ON s.id = ra.submission_id
+         AND s.is_active = true
+         AND COALESCE(s.ingestion_pending, false) = false
         JOIN public.assignments a
           ON a.id = ra.assignment_id
          AND a.class_id = ra.class_id
@@ -1565,6 +1705,10 @@ BEGIN
     COUNT(DISTINCT ra.assignment_id)::integer
   INTO v_upcoming_graders, v_upcoming_reviews, v_upcoming_assignments
   FROM public.review_assignments ra
+  JOIN public.submissions s
+    ON s.id = ra.submission_id
+   AND s.is_active = true
+   AND COALESCE(s.ingestion_pending, false) = false
   JOIN public.assignments a
     ON a.id = ra.assignment_id
    AND a.class_id = ra.class_id
@@ -1593,6 +1737,10 @@ BEGIN
     COUNT(DISTINCT ra.assignment_id)::integer
   INTO v_overdue_graders, v_overdue_reviews, v_overdue_assignments
   FROM public.review_assignments ra
+  JOIN public.submissions s
+    ON s.id = ra.submission_id
+   AND s.is_active = true
+   AND COALESCE(s.ingestion_pending, false) = false
   JOIN public.assignments a
     ON a.id = ra.assignment_id
    AND a.class_id = ra.class_id
