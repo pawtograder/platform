@@ -1,6 +1,6 @@
 -- Extend `cli_gradebook_schema_fingerprint_internal` and `cli_gradebook_schema_apply`
 -- (from 20261217080100_cli_gradebook_schema_apply.sql) to support the ladders, scales,
--- and group rollup fields introduced in 20261220130000_gradebook_ladders_and_scales.sql:
+-- and group rollup fields introduced in 20261222140000_gradebook_ladders_and_scales.sql:
 --   - gradebooks.grading_policy
 --   - gradebook_columns: scale, optional_for_completeness, pin_order, is_locked, closes_at
 --   - gradebook_column_groups: summary_column_id, collapsed_mode

@@ -1,4 +1,4 @@
--- Down path for 20261220130000_gradebook_ladders_and_scales.sql. Not applied by the Supabase CLI
+-- Down path for 20261222140000_gradebook_ladders_and_scales.sql. Not applied by the Supabase CLI
 -- (wrong extension); run by hand with psql --single-transaction.
 --
 -- Grades are never touched by the up migration. What is lost: every column scale, pin and lock

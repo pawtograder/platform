@@ -1348,3 +1348,100 @@ describe("PolicySummaryCell", () => {
     }
   });
 });
+
+describe("useStudentTriage topic standing_rule semantics", () => {
+  test("preserves member warnings on custom-standing topics (standing_rule: null) while superseding attempts on best-standing topics", () => {
+    const walkScale = {
+      version: 1 as const,
+      entries: [
+        { value: 2, label: "Verified", tone: "success" as const },
+        { value: 1, label: "Needs follow-up", tone: "warning" as const },
+        { value: 0, label: "Unmet", tone: "danger" as const }
+      ]
+    };
+    const examScale = {
+      version: 1 as const,
+      entries: [
+        { value: 1, label: "Pass", tone: "success" as const },
+        { value: 0, label: "Below Pass", tone: "danger" as const }
+      ]
+    };
+    const columns = makeColumns([
+      { id: 1, slug: "walk-d6", name: "D6: Code walk", max_score: 2, topic_id: 10, scale: walkScale },
+      { id: 2, slug: "code-walks", name: "Code walks: unmet", max_score: 5, topic_id: 10 },
+      {
+        id: 3,
+        slug: "exam-paper",
+        name: "Final exam (paper)",
+        max_score: 1,
+        topic_id: 20,
+        is_locked: true,
+        scale: examScale
+      },
+      {
+        id: 4,
+        slug: "exam-oral",
+        name: "Final exam: oral check",
+        max_score: 1,
+        topic_id: 20,
+        is_locked: true,
+        scale: examScale
+      },
+      {
+        id: 5,
+        slug: "final-exam",
+        name: "Final exam result",
+        max_score: 1,
+        topic_id: 20,
+        scale: examScale
+      }
+    ]);
+    fx.columns = columns;
+    fx.groups = [];
+    fx.topics = [
+      { id: 10, name: "Code walks", standing_column_id: 2, standing_rule: null } as unknown as GradebookTopic,
+      { id: 20, name: "Final exam", standing_column_id: 5, standing_rule: "best" } as unknown as GradebookTopic
+    ];
+    fx.policy = { policy: null, error: null };
+    fx.grades.clear();
+    // Noor-like student: walk-d6 = Needs follow-up (warning), exam passed on paper, oral check closed & blank.
+    setGrades("noor", columns, {
+      "walk-d6": 1,
+      "code-walks": 0,
+      "exam-paper": 1,
+      "exam-oral": null,
+      "final-exam": 1
+    });
+    // Jules-like student: exam-paper = Below Pass (danger), rescued by exam-oral = Pass -> final-exam = Pass.
+    setGrades("jules", columns, {
+      "walk-d6": 2,
+      "code-walks": 0,
+      "exam-paper": 0,
+      "exam-oral": 1,
+      "final-exam": 1
+    });
+
+    const { result } = renderHook(() => {
+      const scales = useGradebookScales(fx.columns);
+      return useStudentTriage({
+        controller: controller as unknown as GradebookController,
+        studentIds: ["noor", "jules"],
+        columns: fx.columns,
+        scales,
+        policy: null,
+        epoch: 0,
+        enabled: true
+      });
+    });
+
+    const noor = result.current.get("noor")!;
+    expect(noor.scaledWarning).toBe(true);
+    expect(noor.scaledDanger).toBe(false);
+    expect(noor.missing).toBe(false);
+
+    const jules = result.current.get("jules")!;
+    expect(jules.scaledDanger).toBe(false);
+    expect(jules.scaledWarning).toBe(false);
+    expect(jules.missing).toBe(false);
+  });
+});

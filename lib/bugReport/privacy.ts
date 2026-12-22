@@ -1084,6 +1084,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "gradebook_column_students.updated_at": "none",
   "gradebook_columns.attempt_number": "none",
   "gradebook_columns.class_id": "none",
+  "gradebook_columns.closes_at": "none",
   "gradebook_columns.created_at": "none",
   "gradebook_columns.dependencies": "none",
   "gradebook_columns.description": "none",
@@ -2845,6 +2846,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // UNCERTAIN: Returns a vault secret (hashing pepper), not personal data; no 'secret' kind exists, so marked free_text so it is always redacted
   get_assessment_export_pepper: "free_text",
   get_assignment_llm_metrics: "none",
+  // Staff-only readiness metadata (staff repo names, SHAs, booleans, graded-parts count); no personal data.
+  get_assignment_repo_setup_checks: "none",
   // UNCERTAIN: grader_result_score: score-like name; grade or configuration?; grading_total_score: score-like name; grade or configuration?
   get_assignments_for_student_dashboard: {
     "$[*].allow_not_graded_submissions": "none",
@@ -2908,8 +2911,6 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].title": "none",
     "$[*].total_points": "none"
   },
-  // Staff-only readiness metadata (staff repo names, SHAs, booleans, graded-parts count); no personal data.
-  get_assignment_repo_setup_checks: "none",
   get_async_github_metrics: {
     "$[*].avg_latency_ms": "none",
     "$[*].calls_total": "none",
@@ -3205,6 +3206,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   gradebook_enable_column_groups: "none",
   gradebook_pluralize: "none",
+  // Course-level grading policy glob patterns matching staff-only/unreleased columns; no personal data.
+  gradebook_policy_hidden_patterns: "none",
   gradebook_require_instructor: "none",
   gradebook_topic_create: "none",
   gradebook_topic_regenerate_standing: "none",

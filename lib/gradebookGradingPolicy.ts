@@ -1,7 +1,7 @@
 /**
  * Gradebook ladders, modifiers and categorical scales.
  *
- * Two versioned JSON documents, stored by 20261220130000_gradebook_ladders_and_scales.sql:
+ * Two versioned JSON documents, stored by 20261222140000_gradebook_ladders_and_scales.sql:
  *
  * - `gradebook_columns.scale` (GradebookColumnScaleV1): what a column's scores mean, such as
  *   2 = "Verified", 1 = "Needs follow-up", 0 = "Unmet".

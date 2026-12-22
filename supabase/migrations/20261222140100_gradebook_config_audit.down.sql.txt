@@ -1,4 +1,4 @@
--- Down path for 20261220130100_gradebook_config_audit.sql (manual reference only; not applied by CLI).
+-- Down path for 20261222140100_gradebook_config_audit.sql (manual reference only; not applied by CLI).
 
 DROP FUNCTION IF EXISTS public.gradebook_config_audit_history(bigint, integer, timestamptz, bigint);
 DROP INDEX IF EXISTS public.idx_audit_class_table_created;

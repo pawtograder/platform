@@ -32,7 +32,7 @@
 -- Nothing existing changes: every new column is NULL or false, which is today's behavior.
 --
 -- Design record: docs/adr/gradebook-ladders-and-scales.md.
--- Down path: 20261220130000_gradebook_ladders_and_scales.down.sql.txt (not applied by the CLI).
+-- Down path: 20261222140000_gradebook_ladders_and_scales.down.sql.txt (not applied by the CLI).
 
 -- ---------------------------------------------------------------------------------------------
 -- 1. gradebook_columns
