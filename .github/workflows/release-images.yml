@@ -414,17 +414,17 @@ jobs:
   # and the Dockerfile refuses to build without it. On a commit that predates it,
   # every step after the check is skipped and the job succeeds.
   #
-  # Deliberately NOT in deploy-staging's or publish-chart's `needs` while
-  # handoutSyncWorker.enabled is false in values-staging.yaml. This build
-  # fetches from the Alpine mirror and from esm.sh/jsr/npm, and a flaky fetch
-  # here must not block an unrelated deploy or chart release. When flipping
-  # handoutSyncWorker.enabled: true in values-staging.yaml, add
-  # `build-handout-sync-worker` to `deploy-staging.needs` so a failed worker
-  # image build blocks the rollout instead of timing out `helm upgrade --wait`
-  # on an unavailable tag.
+  # Included in `deploy-staging.needs` with a conditional gate in `deploy-staging`:
+  # while `handoutSyncWorker.enabled` is false in values-staging.yaml, a flaky
+  # Alpine/Deno fetch here does NOT block staging deploys or chart releases. Once
+  # `handoutSyncWorker.enabled` is flipped to true in values-staging.yaml,
+  # `deploy-staging` automatically refuses to roll out unless this job succeeded
+  # for the same tag. Not in `publish-chart`'s `needs`.
   build-handout-sync-worker:
     needs: meta
     runs-on: pawtograder-ci
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
     steps:
       - uses: actions/checkout@v5
 
@@ -490,6 +490,7 @@ jobs:
           no-cache-filters: git
 
       - name: Tag additional refs
+        id: publish
         if: steps.entry.outputs.present == 'true'
         run: |
           set -euo pipefail
@@ -499,6 +500,7 @@ jobs:
               --tag ${{ env.REGISTRY }}/${{ env.REPO_OWNER }}/handout-sync-worker:${t} \
               ${{ env.REGISTRY }}/${{ env.REPO_OWNER }}/handout-sync-worker:${{ needs.meta.outputs.version }}
           done
+          echo "published=true" >> "$GITHUB_OUTPUT"
 
   build-migrations:
     needs: meta
@@ -759,9 +761,21 @@ jobs:
         build-maintenance,
         build-backup,
         build-forgejo-runner,
-        build-coder-workspace
+        build-coder-workspace,
+        build-handout-sync-worker
       ]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/staging'
+    if: >-
+      always() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/staging' &&
+      needs.meta.result == 'success' &&
+      needs.build-web.result == 'success' &&
+      needs.build-edge-functions.result == 'success' &&
+      needs.build-migrations.result == 'success' &&
+      needs.build-maintenance.result == 'success' &&
+      needs.build-backup.result == 'success' &&
+      needs.build-forgejo-runner.result == 'success' &&
+      needs.build-coder-workspace.result == 'success'
     # MUST run on the self-hosted, in-network runner. The cluster API
     # (talos.ripley.cloud:6443) is a private 10.201.2.x address, unreachable
     # from GitHub-hosted runners — `helm upgrade` there fails instantly with
@@ -790,6 +804,24 @@ jobs:
 
       - name: Fetch chart dependencies
         run: charts/pawtograder/scripts/build-deps.sh
+
+      - name: Gate enabled handout-sync-worker rollout on image build
+        env:
+          WORKER_BUILD_RESULT: ${{ needs.build-handout-sync-worker.result }}
+          WORKER_IMAGE_PUBLISHED: ${{ needs.build-handout-sync-worker.outputs.published }}
+        run: |
+          set -euo pipefail
+          # Only require build-handout-sync-worker to have succeeded and published its tag when
+          # values-staging.yaml renders the worker Deployment. When disabled, a flaky Alpine/Deno
+          # fetch in build-handout-sync-worker must not block unrelated staging deploys.
+          rendered=$(helm template pawtograder charts/pawtograder \
+            -f charts/pawtograder/examples/values-staging.yaml)
+          worker_resources=$(printf '%s\n' "$rendered" \
+            | grep -c 'app.kubernetes.io/component: handout-sync-worker' || true)
+          if [ "$worker_resources" -gt 0 ] && { [ "$WORKER_BUILD_RESULT" != "success" ] || [ "$WORKER_IMAGE_PUBLISHED" != "true" ]; }; then
+            echo "::error::handoutSyncWorker is enabled in values-staging.yaml, but build-handout-sync-worker ended with result='$WORKER_BUILD_RESULT' published='$WORKER_IMAGE_PUBLISHED'; refusing to roll out an unavailable tag."
+            exit 1
+          fi
 
       - name: Write kubeconfig
         env:

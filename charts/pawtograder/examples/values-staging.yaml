@@ -401,9 +401,10 @@ supavisor:
 
 # ----- Handout sync worker (docs/operations/handout-sync-worker.md) ---------
 # Keep off until the first worker image is published, clusterCIDRs below are
-# confirmed (or Cilium FQDN policy is enabled), and `build-handout-sync-worker`
-# is added to `deploy-staging.needs` in `.github/workflows/release-images.yml`
-# so a failed worker build cannot roll out an unavailable tag and time out
+# confirmed (or Cilium FQDN policy is enabled), and `allowNet.sentry` is set.
+# Once `enabled: true` is flipped here, `deploy-staging` in
+# `.github/workflows/release-images.yml` automatically requires
+# `build-handout-sync-worker` to succeed for the same tag before running
 # `helm upgrade --wait`. The tag follows edgeFunctions.image.tag, which
 # deploy-staging pins per build.
 handoutSyncWorker:

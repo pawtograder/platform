@@ -325,9 +325,16 @@ begin
     -- row, a non-object value or a mistyped field all leave both flags false, which is the REST
     -- path this function took before the switch existed. `->` on a jsonb scalar or array yields
     -- NULL rather than raising, so no shape of the value can make this statement fail.
+    --
+    -- FOR SHARE lets concurrent queue_repository_syncs() calls run in parallel without blocking
+    -- each other, while making an operator's UPDATE to `handout_sync_engine` (FOR NO KEY UPDATE)
+    -- wait until every in-flight enqueue transaction that read the outgoing engine has committed
+    -- or rolled back. Once the UPDATE commits, no uncommitted transaction can still materialize
+    -- messages on the outgoing queue, so the subsequent zero-depth drain check is exact.
     select s.value into v_engine_setting
     from public.system_settings s
-    where s.key = 'handout_sync_engine';
+    where s.key = 'handout_sync_engine'
+    for share;
 
     v_route_git := coalesce(v_engine_setting -> 'engine' = '"git"'::jsonb, false);
     v_send_shadow := coalesce(v_engine_setting -> 'engine' = '"rest"'::jsonb, false)
