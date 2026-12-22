@@ -414,12 +414,14 @@ jobs:
   # and the Dockerfile refuses to build without it. On a commit that predates it,
   # every step after the check is skipped and the job succeeds.
   #
-  # Deliberately NOT in deploy-staging's or publish-chart's `needs`. This build
+  # Deliberately NOT in deploy-staging's or publish-chart's `needs` while
+  # handoutSyncWorker.enabled is false in values-staging.yaml. This build
   # fetches from the Alpine mirror and from esm.sh/jsr/npm, and a flaky fetch
-  # here must not block an unrelated deploy or chart release. The price is that
-  # a deploy can reference a handout-sync-worker tag that was never pushed; with
-  # handoutSyncWorker.enabled that shows up as an ImagePullBackOff on the worker
-  # alone (values.yaml says so).
+  # here must not block an unrelated deploy or chart release. When flipping
+  # handoutSyncWorker.enabled: true in values-staging.yaml, add
+  # `build-handout-sync-worker` to `deploy-staging.needs` so a failed worker
+  # image build blocks the rollout instead of timing out `helm upgrade --wait`
+  # on an unavailable tag.
   build-handout-sync-worker:
     needs: meta
     runs-on: pawtograder-ci

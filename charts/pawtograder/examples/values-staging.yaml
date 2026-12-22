@@ -400,10 +400,12 @@ supavisor:
   enabled: false
 
 # ----- Handout sync worker (docs/operations/handout-sync-worker.md) ---------
-# Keep off until the first worker image is published and clusterCIDRs below are
-# confirmed (or Cilium FQDN policy is enabled); enabling before the tag exists
-# would ImagePullBackOff and fail the deploy's --wait. The tag follows
-# edgeFunctions.image.tag, which deploy-staging pins per build.
+# Keep off until the first worker image is published, clusterCIDRs below are
+# confirmed (or Cilium FQDN policy is enabled), and `build-handout-sync-worker`
+# is added to `deploy-staging.needs` in `.github/workflows/release-images.yml`
+# so a failed worker build cannot roll out an unavailable tag and time out
+# `helm upgrade --wait`. The tag follows edgeFunctions.image.tag, which
+# deploy-staging pins per build.
 handoutSyncWorker:
   enabled: false
   replicas: 2
@@ -412,6 +414,12 @@ handoutSyncWorker:
   secretSources:
     github: pawtograder-github-app
     sentry: pawtograder-sentry
+  # Before enabling, set `allowNet.sentry` to the staging Sentry DSN ingest
+  # host:port (e.g. "o123.ingest.us.sentry.io:443") so Deno's --allow-net
+  # permits worker error reporting (and add the same host to
+  # `networkPolicy.cilium.extraFQDNs` if Cilium FQDN policy is enabled).
+  # allowNet:
+  #   sentry: ""
   networkPolicy:
     enabled: true
     # PLACEHOLDERS: Talos' default pod and service subnets. Confirm the

@@ -1384,10 +1384,15 @@ async function deliverPullRequest(args: {
         });
         // This commit is in main's history, so it is the commit that delivered the update and the
         // baseline to record with it. Not the head of main, which may hold later student commits
-        // that must stay outside the baseline (§6.2). The branch goes only while it is still at
+        // that must stay outside the baseline (§6.2). When files were left unresolved for the
+        // student, report a partial merged delivery rather than `no_changes` so the handler keeps
+        // `unresolved_paths` on the repository row. The branch goes only while it is still at
         // that commit; the caller deletes it.
         return {
-          result: { success: true, no_changes: true, repo_head_sha: commit },
+          result:
+            unresolvedPaths !== undefined
+              ? { success: true, merged: true, merge_sha: commit, unresolved_paths: unresolvedPaths }
+              : { success: true, no_changes: true, repo_head_sha: commit },
           deleteBranch: { branch, expect: commit }
         };
       }

@@ -879,13 +879,22 @@ gitTest("§8.3 isolation: nothing that exists only in student B reaches student 
     const a = students["org/student-a"].repo;
     const b = students["org/student-b"].repo;
     const aObjects = await a.allObjects();
+    const aReachable = await a.reachableObjects();
     const templateObjects = await template.allObjects();
-    const aBefore = await a.reachableObjects();
+    // Direct isolation check: B's private file and B's edited a.ts must never reach A's repo
+    // (reachable OR unreachable).
+    const bTree = await b.lsTree(students["org/student-b"].S);
+    const bSecretOid = bTree["student-b-secret.txt"].split(" ")[2];
+    const bEditOid = bTree["a.ts"].split(" ")[2];
+    assert(!aReachable.has(bSecretOid), `student B's private blob ${bSecretOid} is reachable from student A`);
+    assert(!aObjects.has(bSecretOid), `student B's private blob ${bSecretOid} reached student A's object store`);
+    assert(!aReachable.has(bEditOid), `student B's edited a.ts ${bEditOid} is reachable from student A`);
+    assert(!aObjects.has(bEditOid), `student B's edited a.ts ${bEditOid} reached student A's object store`);
     let bOnly = 0;
     for (const oid of await b.allObjects()) {
       if (templateObjects.has(oid)) continue;
-      // Objects A also produced on its own (same bytes) are not B's.
-      if (aBefore.has(oid)) continue;
+      // Objects A also produced on its own (same bytes, e.g. big.bin) are not B's.
+      if (aReachable.has(oid)) continue;
       bOnly++;
       assert(!aObjects.has(oid), `object ${oid} from student B reached student A`);
     }
@@ -1176,10 +1185,18 @@ type RssRunner = (argv: string[]) => { command: string; args: string[] };
 
 async function findRssRunner(): Promise<{ name: string; wrap: RssRunner } | null> {
   try {
-    await Deno.stat(TIME);
-    return { name: "time -v", wrap: (argv) => ({ command: TIME, args: ["-v", ...argv] }) };
+    // Probe `-v` support rather than mere file existence: macOS ships BSD `/usr/bin/time`,
+    // which rejects `-v`, so probing lets macOS fall through to the python3 rusage wrapper.
+    const probe = await new Deno.Command(TIME, {
+      args: ["-v", "true"],
+      stdout: "null",
+      stderr: "null"
+    }).output();
+    if (probe.success) {
+      return { name: "time -v", wrap: (argv) => ({ command: TIME, args: ["-v", ...argv] }) };
+    }
   } catch {
-    // Not installed; try python3.
+    // Not installed or unsupported; try python3.
   }
   try {
     const probe = await new Deno.Command("python3", {

@@ -1126,6 +1126,115 @@ gitTest("attemptAutoMerge returns a retryable per-job error when the PR was reta
 });
 
 gitTest(
+  "'No commits between' after our partial commit reached main preserves unresolved_paths instead of no_changes",
+  async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await world(fx, {
+        before: { "a.txt": "one\n", "b.txt": "bee\n" },
+        after: { "a.txt": "two\n", "b.txt": "bee2\n" },
+        student: (b) => ({ ...b, "a.txt": "mine\n" })
+      });
+      const h = harness(w);
+      h.gh.noCommitsBetween = true;
+      let commit: string | null = null;
+      h.gh.onCreatePull = async () => {
+        commit = await w.student.ref(`refs/heads/${branchFor(w)}`);
+        // Fast-forward main to the commit we just pushed so GitHub sees no commits between main and branch.
+        await w.student.setRef("refs/heads/main", commit);
+      };
+      const result = await h.run({ autoMerge: true });
+      assert(commit && commit !== w.S);
+      assertEquals(result.success, true);
+      assertEquals(result.no_changes, undefined, "partial delivery must not collapse into no_changes");
+      assertEquals(result.merged, true);
+      assertEquals(result.merge_sha, commit);
+      assertEquals(result.unresolved_paths, ["a.txt"]);
+    });
+  }
+);
+
+Deno.test(
+  "TemplateCache: withLock wait is abortable without letting later waiters bypass the active holder",
+  async () => {
+    const root = await Deno.makeTempDir({ prefix: "tc-abort-" });
+    try {
+      const cache = new TemplateCache(root);
+      let releaseA!: () => void;
+      const aHeld = new Promise<void>((resolve) => (releaseA = resolve));
+      let aEntered!: () => void;
+      const aStarted = new Promise<void>((resolve) => (aEntered = resolve));
+      const order: string[] = [];
+
+      const taskA = cache.withLock("org/handout", async () => {
+        order.push("A-start");
+        aEntered();
+        await aHeld;
+        order.push("A-end");
+      });
+      await aStarted;
+
+      const controllerB = new AbortController();
+      const taskB = cache.withLock(
+        "org/handout",
+        async () => {
+          order.push("B-ran");
+        },
+        controllerB.signal
+      );
+      const taskC = cache.withLock("org/handout", async () => {
+        order.push("C-start");
+      });
+
+      controllerB.abort(new Error("deadline"));
+      await assertRejects(() => taskB, Error, "template cache lock wait aborted");
+      // A is still holding the lock, so C must NOT have started yet.
+      assertEquals(order, ["A-start"]);
+
+      releaseA();
+      await Promise.all([taskA, taskC]);
+      assertEquals(order, ["A-start", "A-end", "C-start"]);
+    } finally {
+      await Deno.remove(root, { recursive: true });
+    }
+  }
+);
+
+Deno.test("TemplateCache: evictAllIdle skips a leased cache without waiting for its mutex", async () => {
+  const root = await Deno.makeTempDir({ prefix: "tc-evict-" });
+  try {
+    const cache = new TemplateCache(root);
+    const busyDir = cache.dirFor("org/busy");
+    const idleDir = cache.dirFor("org/idle");
+    await Deno.mkdir(busyDir, { recursive: true });
+    await Deno.mkdir(idleDir, { recursive: true });
+    // Ensure busyDir looks older than idleDir so LRU visits it first.
+    const oldTime = new Date(Date.now() - 60_000);
+    await Deno.utime(busyDir, oldTime, oldTime);
+
+    const releaseLease = cache.acquire("org/busy");
+    let releaseLock!: () => void;
+    const lockHeld = new Promise<void>((resolve) => (releaseLock = resolve));
+    let lockEntered!: () => void;
+    const lockStarted = new Promise<void>((resolve) => (lockEntered = resolve));
+    const holder = cache.withLock("org/busy", async () => {
+      lockEntered();
+      await lockHeld;
+    });
+    await lockStarted;
+
+    // Must return immediately with idleDir evicted, without blocking on org/busy's mutex.
+    const evicted = await cache.evictAllIdle();
+    assertEquals(evicted, [idleDir]);
+
+    releaseLock();
+    await holder;
+    releaseLease();
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+gitTest(
   "§5.8: confirmResetSafe compares base...head for the ls-remote head and never re-reads the branch",
   async () => {
     await GitFixture.with(async (fx) => {

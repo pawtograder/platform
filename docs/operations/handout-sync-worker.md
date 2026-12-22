@@ -24,9 +24,9 @@ queue_repository_syncs() ──pgmq.send──▶ handout_sync     ──▶ han
 
 Before enabling `handoutSyncWorker.enabled: true` in a cluster:
 
-1. **Image availability:** Confirm the `handout-sync-worker` image tag exists in the target registry. `release-images.yml` pushes to GHCR; production overlays using Harbor must mirror the image and set `handoutSyncWorker.image.repository`.
+1. **Image availability & CI gating:** Confirm the `handout-sync-worker` image tag exists in the target registry. `release-images.yml` pushes to GHCR; production overlays using Harbor must mirror the image and set `handoutSyncWorker.image.repository`. When flipping `handoutSyncWorker.enabled: true` in `values-staging.yaml`, also add `build-handout-sync-worker` to `deploy-staging.needs` in `.github/workflows/release-images.yml` so subsequent commits cannot roll out an unavailable worker tag.
 2. **Egress policy:** Set real cluster pod/service CIDRs in `handoutSyncWorker.networkPolicy.clusterCIDRs`, or enable `handoutSyncWorker.networkPolicy.cilium.enabled: true` (add any extra public HTTPS hosts such as Sentry/Upstash to `cilium.extraFQDNs`).
-3. **Secrets:** Confirm `handoutSyncWorker.secretSources.github` and `secretSources.sentry` point to the Secrets holding GitHub App credentials and Sentry DSN if they live outside `pawtograder-edge-functions`.
+3. **Secrets & Sentry `--allow-net`:** Confirm `handoutSyncWorker.secretSources.github` and `secretSources.sentry` point to the Secrets holding GitHub App credentials and Sentry DSN if they live outside `pawtograder-edge-functions`. Whenever `SENTRY_DSN` is supplied, also set `handoutSyncWorker.allowNet.sentry` (`host:443`, plus `networkPolicy.cilium.extraFQDNs` if Cilium FQDN policy is enabled) so Deno's `--allow-net` permits Sentry uploads.
 4. **GitHub App permissions:** Verify via `GET /app/installations` that every student-repo installation has approved `contents: write`, `pull_requests: write`, and `workflows: write`, and every template-repo installation has approved at least `contents: read`.
 5. **Post-deploy smoke checks:**
    - Run `NOTIFY pgrst;` after migrations apply.
@@ -83,17 +83,39 @@ Because dedupe is per revision, an older REST job still in `async_calls` could o
 
 ### 3. Rollback to `rest`
 
-Planned rollback uses the same drain sequence in reverse:
+Planned rollback keeps the same strict engine separation so REST and git never execute syncs concurrently for the same repository:
 
-1. Switch routing back to REST:
+1. Pause/quiesce new handout sync triggers (or wait for a quiet window) and let `pgmq.q_handout_sync` drain completely to `0` while `handout-sync-worker` finishes all in-flight jobs:
+   ```sql
+   SELECT count(*) FROM pgmq.q_handout_sync
+     WHERE message->>'method' = 'sync_repo_to_handout'
+       AND message->'shadow' IS DISTINCT FROM 'true'::jsonb;
+   ```
+2. Scale the worker to `0` (`kubectl scale deploy/pawtograder-handout-sync-worker --replicas=0`).
+3. Switch routing back to REST:
    ```sql
    UPDATE public.system_settings
    SET value = '{"engine": "rest", "shadow": false}'::jsonb
    WHERE key = 'handout_sync_engine';
    ```
-2. Wait for `pgmq.q_handout_sync` to drain to `0` (or scale the worker down once empty).
 
-For an emergency rollback when the worker is broken, switch `engine` to `"rest"` immediately, scale the worker to `0`, and inspect/clear remaining `pgmq.q_handout_sync` messages before re-enabling.
+For an emergency rollback when the worker is broken:
+
+1. Switch `engine` to `"rest"` immediately and scale `handout-sync-worker` to `0` so no git jobs can run.
+2. Before clearing any unprocessed non-shadow messages in `pgmq.q_handout_sync`, mark their repositories retryable (clearing the queue alone leaves `desired_handout_sha = latest_template_sha` with `sync_blocked_at IS NULL`, which causes non-forced syncs to skip them):
+   ```sql
+   UPDATE public.repositories
+   SET sync_blocked_at = now(),
+       sync_block_reason = 'Emergency rollback from git handout-sync worker; retry via REST'
+   WHERE id IN (
+     SELECT (message->'args'->>'repository_id')::bigint
+     FROM pgmq.q_handout_sync
+     WHERE message->>'method' = 'sync_repo_to_handout'
+       AND message->'shadow' IS DISTINCT FROM 'true'::jsonb
+       AND (message->'args'->>'repository_id') ~ '^[0-9]+$'
+   );
+   ```
+3. Purge or archive the remaining `pgmq.q_handout_sync` messages, then trigger a handout sync (or call `queue_repository_syncs` with `p_force => true`) so REST picks up every affected repository.
 
 ## Monitoring, Alerts & Triage
 

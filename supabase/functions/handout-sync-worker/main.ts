@@ -230,6 +230,8 @@ export interface WorkerTestHooks {
   remote?: RemoteConfig;
   /** The fetch under every Supabase client the worker builds. A test makes it hang. */
   fetch?: typeof fetch;
+  /** Replaces the startup `assertGitRuntime` check in unit tests that do not spawn git. */
+  assertGitRuntime?: () => Promise<[number, number, number]>;
 }
 
 class RunningJob {
@@ -396,7 +398,9 @@ export class HandoutSyncWorker {
   async start(): Promise<void> {
     await Deno.mkdir(this.#jobsDir, { recursive: true });
     await Deno.mkdir(`${this.#config.workDir}/templates`, { recursive: true });
-    const version = await assertGitRuntime({ home: this.#jobsDir });
+    const version = this.testOnly.assertGitRuntime
+      ? await this.testOnly.assertGitRuntime()
+      : await assertGitRuntime({ home: this.#jobsDir });
     const swept = await sweepStaleJobDirs(this.#jobsDir);
     configureHandoutSyncGit(
       {

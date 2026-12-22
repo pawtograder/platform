@@ -122,12 +122,21 @@ end;
 $function$;
 
 -- Dead-letter: send the message to handout_sync_dlq and archive it in one transaction, only while
--- the caller holds it.
+-- the caller holds it. For `sync_repo_to_handout` messages, also durably mark the repository row
+-- retryable (`sync_blocked_at` / `sync_block_reason`) in the same transaction under the same
+-- superseded-row guards so a failed post-DLQ worker write cannot leave the repo permanently
+-- skipped by non-forced assignment-wide syncs.
 create or replace function pgmq_public.handout_worker_dead_letter(p_msg_id bigint, p_read_ct integer, p_message jsonb)
 returns text
 language plpgsql
 set search_path to ''
 as $function$
+declare
+  v_repo_id_text text;
+  v_repo_id bigint;
+  v_to_sha text;
+  v_now timestamptz;
+  v_reason text;
 begin
   if p_message is null then
     raise exception 'handout_worker_dead_letter: a message is required';
@@ -138,6 +147,33 @@ begin
   end if;
   perform pgmq.send('handout_sync_dlq', p_message, 0);
   perform pgmq.archive('handout_sync', p_msg_id);
+
+  if p_message->>'method' = 'sync_repo_to_handout'
+     and p_message->'shadow' is distinct from 'true'::jsonb then
+    v_repo_id_text := p_message->'args'->>'repository_id';
+    v_to_sha := p_message->'args'->>'to_sha';
+    if v_repo_id_text ~ '^[0-9]+$' and v_to_sha is not null then
+      v_repo_id := v_repo_id_text::bigint;
+      v_now := now();
+      v_reason := format(
+        'Handout sync message %s moved to handout_sync_dlq after %s read(s)',
+        p_msg_id,
+        p_read_ct
+      );
+      -- Preserve an existing sync_blocked_at/sync_block_reason (e.g. written by the
+      -- TerminalSyncError path before dead-lettering) and guard against overwriting a row
+      -- whose desired revision or msg_id has already moved on.
+      update public.repositories r
+      set sync_blocked_at = coalesce(r.sync_blocked_at, v_now),
+          sync_block_reason = coalesce(r.sync_block_reason, v_reason),
+          sync_data = coalesce(r.sync_data, '{}'::jsonb) || jsonb_build_object('dead_letter_queue', 'handout_sync_dlq')
+      where r.id = v_repo_id
+        and r.desired_handout_sha = v_to_sha
+        and r.synced_handout_sha is distinct from v_to_sha
+        and (r.sync_data->>'msg_id' is null or r.sync_data->>'msg_id' = p_msg_id::text);
+    end if;
+  end if;
+
   return 'dead_lettered';
 end;
 $function$;

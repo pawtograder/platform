@@ -18,6 +18,8 @@ const MSG_ID = 42;
 const READ_CT = 3;
 const VT_SECONDS = 5;
 const HEARTBEAT_SECONDS = 1;
+/** Stubs the startup git check so these unit tests stay runnable even without host git (e.g. snap Deno). */
+const STUB_GIT_RUNTIME = () => Promise.resolve<[number, number, number]>([2, 45, 0]);
 
 interface Call {
   path: string;
@@ -108,6 +110,7 @@ async function runOneJob(answers: Answer[], releaseAfterBeats: number, ackAnswer
 
   const worker = new HandoutSyncWorker(config(workDir), {
     fetch: fetchStub,
+    assertGitRuntime: STUB_GIT_RUNTIME,
     gitDeps: {
       loadSolutionRepos: async () => {
         await Promise.race([released, new Promise((resolve) => setTimeout(resolve, 10_000))]);
@@ -259,6 +262,7 @@ Deno.test("concurrency: a same-worker redelivery of a fenced msg_id keeps both s
     },
     {
       fetch: fetchStub,
+      assertGitRuntime: STUB_GIT_RUNTIME,
       gitDeps: {
         loadSolutionRepos: async () => {
           const idx = ++planCalls;
@@ -362,6 +366,7 @@ Deno.test("heartbeat: a slow read counts against initial VT expiry when the firs
     },
     {
       fetch: fetchStub,
+      assertGitRuntime: STUB_GIT_RUNTIME,
       gitDeps: {
         loadSolutionRepos: async () => {
           await Promise.race([released, new Promise((resolve) => setTimeout(resolve, 10_000))]);
@@ -444,7 +449,10 @@ async function runOneSyncAck(ackAnswer: string) {
     if (path.endsWith("/rpc/set_vt_if_claimed")) return json(200, true);
     return json(200, []);
   };
-  const worker = new HandoutSyncWorker(config(workDir), { fetch: fetchStub });
+  const worker = new HandoutSyncWorker(config(workDir), {
+    fetch: fetchStub,
+    assertGitRuntime: STUB_GIT_RUNTIME
+  });
   try {
     await worker.start();
     const running = worker.run();
@@ -557,6 +565,7 @@ for (const shadow of [false, true]) {
         { ...config(workDir), concurrency: 2 },
         {
           fetch: fetchStub,
+          assertGitRuntime: STUB_GIT_RUNTIME,
           gitDeps: {
             loadSolutionRepos: async () => ({ graderRepos: [], solutionTemplateRepo: null }),
             getScopedToken: async () => {
@@ -672,6 +681,7 @@ for (const concurrency of [1, 2]) {
       { ...config(workDir), concurrency, jobDeadlineSeconds: 0.1, deadlineSettleMs: 100 },
       {
         fetch: fetchStub,
+        assertGitRuntime: STUB_GIT_RUNTIME,
         gitDeps: {
           loadSolutionRepos: async () => {
             started++;
@@ -747,6 +757,7 @@ Deno.test("healthz: a partly fenced pod with a free slot stays healthy", async (
     { ...config(workDir), concurrency: 2, jobDeadlineSeconds: 0.1, deadlineSettleMs: 100 },
     {
       fetch: fetchStub,
+      assertGitRuntime: STUB_GIT_RUNTIME,
       gitDeps: {
         loadSolutionRepos: async () => {
           started++;

@@ -5110,10 +5110,12 @@ export async function mergeForkUpstream(
     });
     // The response doesn't include the resulting SHA directly. Fetch the branch
     // tip so callers can persist synced_repo_sha / synced_handout_sha.
+    checkAborted("before branch tip lookup");
     const branchRes = await octokit.request("GET /repos/{owner}/{repo}/branches/{branch}", {
       owner: org,
       repo,
-      branch: targetBranch
+      branch: targetBranch,
+      ...reqOpts
     });
     const tipSha = branchRes.data.commit.sha;
     const merge_type = (res.data as { merge_type?: string }).merge_type;

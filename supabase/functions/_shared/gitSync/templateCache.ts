@@ -9,7 +9,7 @@
  * remote and nothing else, so a student's objects cannot reach another student's push through it
  * (§8.3).
  */
-import { GitUnfetchableError } from "./errors.ts";
+import { GitSyncRetryableError, GitUnfetchableError } from "./errors.ts";
 import { type GitContext, runGit, runGitChecked } from "./runGit.ts";
 import { validateLocalPath, validateRepoFullName, validateSha } from "./validate.ts";
 
@@ -46,24 +46,69 @@ export class TemplateCache {
    * Runs `fn` while holding the in-process mutex for this template (§5.1). Fetches into one cache
    * dir must not overlap: two `fetch --depth=1` calls both take `shallow.lock`, and the loser
    * fails. Across pods nothing is shared, so in-process is enough.
+   *
+   * If `signal` aborts while waiting for an earlier holder, this caller stops waiting immediately
+   * without allowing subsequent waiters to bypass the active holder.
    */
-  async withLock<T>(templateRepo: string, fn: () => Promise<T>): Promise<T> {
-    return await this.#withDirLock(this.dirFor(templateRepo), fn);
+  async withLock<T>(templateRepo: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return await this.#withDirLock(this.dirFor(templateRepo), fn, signal);
   }
 
-  async #withDirLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  async #withDirLock<T>(key: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) {
+      throw new GitSyncRetryableError(
+        `template cache lock wait aborted: ${signal.reason instanceof Error ? signal.reason.message : String(signal.reason ?? "aborted")}`,
+        "deadline_exceeded"
+      );
+    }
     const previous = this.#locks.get(key) ?? Promise.resolve();
     let release!: () => void;
     const mine = new Promise<void>((resolve) => (release = resolve));
     const tail = previous.then(() => mine);
     this.#locks.set(key, tail);
-    await previous;
+    let acquired = false;
     try {
+      if (signal) {
+        await new Promise<void>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(
+              new GitSyncRetryableError(
+                `template cache lock wait aborted: ${signal.reason instanceof Error ? signal.reason.message : String(signal.reason ?? "aborted")}`,
+                "deadline_exceeded"
+              )
+            );
+            return;
+          }
+          const onAbort = () => {
+            reject(
+              new GitSyncRetryableError(
+                `template cache lock wait aborted: ${signal.reason instanceof Error ? signal.reason.message : String(signal.reason ?? "aborted")}`,
+                "deadline_exceeded"
+              )
+            );
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          previous.then(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      } else {
+        await previous;
+      }
+      acquired = true;
       return await fn();
     } finally {
       release();
-      // Drop the entry once nobody is queued behind us, so the map does not grow per template.
-      if (this.#locks.get(key) === tail) this.#locks.delete(key);
+      // Drop the entry once `tail` settles and nobody is queued behind us, so the map does not
+      // grow per template and an aborted waiter never clears the map while `previous` still runs.
+      if (acquired) {
+        if (this.#locks.get(key) === tail) this.#locks.delete(key);
+      } else {
+        void tail.then(() => {
+          if (this.#locks.get(key) === tail) this.#locks.delete(key);
+        });
+      }
     }
   }
 
@@ -100,50 +145,57 @@ export class TemplateCache {
   async ensureCommits(templateRepo: string, shas: readonly string[], ctx: GitContext): Promise<EnsureCommitsResult> {
     const gitDir = this.dirFor(templateRepo);
     for (const sha of shas) validateSha(sha, "template sha");
-    return await this.withLock(templateRepo, async () => {
-      this.#lastUsed.set(gitDir, Date.now());
-      const outcomes = new Map<string, CacheFetchOutcome>();
-      const staleLocksRemoved: string[] = [];
-      if (!(await isInitialized(gitDir))) {
-        await Deno.mkdir(gitDir, { recursive: true });
-        // Re-running init over a half-made directory from a killed init is harmless.
-        await runGitChecked({ op: "init", gitDir }, ctx);
-      }
-      let cleaned = false;
-      for (const sha of shas) {
-        if (outcomes.has(sha)) continue;
-        // Treat a cached revision as complete only when BOTH the atomic completion marker written
-        // after a successful fetch AND the commit object exist. A fetch killed while unpacking
-        // loose objects can leave the commit object on disk without all of its trees or blobs.
-        if (await isCommitComplete(gitDir, sha)) {
-          const exists = await runGit({ op: "cat-file", gitDir, object: sha, mode: "exists", peel: "commit" }, ctx);
-          if (exists.code === 0 && exists.signal === null) {
-            outcomes.set(sha, "present");
-            continue;
+    return await this.withLock(
+      templateRepo,
+      async () => {
+        this.#lastUsed.set(gitDir, Date.now());
+        const outcomes = new Map<string, CacheFetchOutcome>();
+        const staleLocksRemoved: string[] = [];
+        if (!(await isInitialized(gitDir))) {
+          await Deno.mkdir(gitDir, { recursive: true });
+          // Re-running init over a half-made directory from a killed init is harmless.
+          await runGitChecked({ op: "init", gitDir }, ctx);
+        }
+        let cleaned = false;
+        for (const sha of shas) {
+          if (outcomes.has(sha)) continue;
+          // Treat a cached revision as complete only when BOTH the atomic completion marker written
+          // after a successful fetch AND the commit object exist. A fetch killed while unpacking
+          // loose objects can leave the commit object on disk without all of its trees or blobs.
+          if (await isCommitComplete(gitDir, sha)) {
+            const exists = await runGit({ op: "cat-file", gitDir, object: sha, mode: "exists", peel: "commit" }, ctx);
+            if (exists.code === 0 && exists.signal === null) {
+              outcomes.set(sha, "present");
+              continue;
+            }
+          }
+          // This mutex is the only writer of the cache, and we hold it, so any lock file in the
+          // directory now was left by a git that was killed mid-fetch (a SIGKILL at the job
+          // deadline gives git no chance to remove `shallow.lock`). Left in place, every later
+          // fetch into this template fails until the pod restarts.
+          if (!cleaned) {
+            staleLocksRemoved.push(...(await removeStaleLocks(gitDir)));
+            cleaned = true;
+          }
+          try {
+            await runGitChecked(
+              { op: "fetch", gitDir, repo: templateRepo, target: { kind: "sha", sha }, depth: 1 },
+              ctx
+            );
+            await markCommitComplete(gitDir, sha);
+            outcomes.set(sha, "fetched");
+          } catch (e) {
+            if (e instanceof GitUnfetchableError) {
+              outcomes.set(sha, "unfetchable");
+              continue;
+            }
+            throw e;
           }
         }
-        // This mutex is the only writer of the cache, and we hold it, so any lock file in the
-        // directory now was left by a git that was killed mid-fetch (a SIGKILL at the job
-        // deadline gives git no chance to remove `shallow.lock`). Left in place, every later
-        // fetch into this template fails until the pod restarts.
-        if (!cleaned) {
-          staleLocksRemoved.push(...(await removeStaleLocks(gitDir)));
-          cleaned = true;
-        }
-        try {
-          await runGitChecked({ op: "fetch", gitDir, repo: templateRepo, target: { kind: "sha", sha }, depth: 1 }, ctx);
-          await markCommitComplete(gitDir, sha);
-          outcomes.set(sha, "fetched");
-        } catch (e) {
-          if (e instanceof GitUnfetchableError) {
-            outcomes.set(sha, "unfetchable");
-            continue;
-          }
-          throw e;
-        }
-      }
-      return { outcomes, staleLocksRemoved };
-    });
+        return { outcomes, staleLocksRemoved };
+      },
+      ctx.signal
+    );
   }
 
   /**
@@ -186,6 +238,7 @@ export class TemplateCache {
   }
 
   async #evictIfIdle(dir: string): Promise<boolean> {
+    if (this.#leases.has(dir)) return false;
     return await this.#withDirLock(dir, async () => {
       if (this.#leases.has(dir)) return false;
       await Deno.remove(dir, { recursive: true }).catch((e) => {
