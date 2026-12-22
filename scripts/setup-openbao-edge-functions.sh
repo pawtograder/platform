@@ -54,7 +54,9 @@
 #   apps/pawtograder/canvas-<env>        CANVAS_API_KEY, CANVAS_API_URL
 #   apps/pawtograder/sis-<env>           SIS_API_URL, SIS_AUTH_TOKEN, KHOURY_CARD_PROVIDER,
 #                                        KHOURY_CARD_API_URL, KHOURY_CARD_AUTH_TOKEN,
-#                                        KHOURY_CARD_ALLOW_STATIC, KHOURY_CARD_STATIC_CARDS
+#                                        KHOURY_CARD_ALLOW_STATIC,
+#                                        KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION,
+#                                        KHOURY_CARD_STATIC_CARDS
 #                                        (KHOURY_CARD_PROVIDER is "http", "fake" or "static" and is
 #                                        REQUIRED where the CBTF check-in desk is used: the
 #                                        card lookup fails closed when it is unset. "http"
@@ -62,10 +64,11 @@
 #                                        /student-lookup/ with SIS_API_URL and SIS_AUTH_TOKEN
 #                                        unless the KHOURY_CARD_* overrides are set.
 #                                        "static" answers from the JSON card list in
-#                                        KHOURY_CARD_STATIC_CARDS (optional; staging
-#                                        integration tests only), needs
+#                                        KHOURY_CARD_STATIC_CARDS (optional; integration
+#                                        tests before the card API exists), needs
 #                                        KHOURY_CARD_ALLOW_STATIC=true, and is refused when
-#                                        global.environment is production. See
+#                                        global.environment is production unless
+#                                        KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION=true. See
 #                                        docs/operations/cbtf-proctoring.md.)
 #   apps/pawtograder/prairietest-<env>   PRAIRIETEST_PROVIDER, PRAIRIETEST_API_BASE_URL,
 #                                        PRAIRIETEST_API_TOKEN, PRAIRIETEST_ALLOWED_HOSTS
@@ -150,8 +153,9 @@ declare -A BUNDLE_KEYS=(
   # Khoury Admin. KHOURY_CARD_* serve the CBTF check-in desk's card and student lookups;
   # KHOURY_CARD_PROVIDER ("http" | "fake" | "static") is required there and fails closed when unset.
   # KHOURY_CARD_ALLOW_STATIC and KHOURY_CARD_STATIC_CARDS are optional: they serve a fixed list of
-  # test cards on staging (never production) until the real card API exists.
-  [sis]="SIS_API_URL SIS_AUTH_TOKEN KHOURY_CARD_PROVIDER KHOURY_CARD_API_URL KHOURY_CARD_AUTH_TOKEN KHOURY_CARD_ALLOW_STATIC KHOURY_CARD_STATIC_CARDS"
+  # test cards on staging (production only with KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION=true) until
+  # the real card API exists.
+  [sis]="SIS_API_URL SIS_AUTH_TOKEN KHOURY_CARD_PROVIDER KHOURY_CARD_API_URL KHOURY_CARD_AUTH_TOKEN KHOURY_CARD_ALLOW_STATIC KHOURY_CARD_ALLOW_STATIC_IN_PRODUCTION KHOURY_CARD_STATIC_CARDS"
   # PrairieTest check-in API for the CBTF desk. PRAIRIETEST_PROVIDER ("http" | "fake") fails
   # closed when unset.
   [prairietest]="PRAIRIETEST_PROVIDER PRAIRIETEST_API_BASE_URL PRAIRIETEST_API_TOKEN PRAIRIETEST_ALLOWED_HOSTS"
