@@ -17358,6 +17358,10 @@ export type Database = {
         };
         Returns: number;
       };
+      user_can_see_help_request: {
+        Args: { p_help_request_id: number; p_user_id: string };
+        Returns: boolean;
+      };
       user_class_capabilities: {
         Args: never;
         Returns: {

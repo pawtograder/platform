@@ -28,16 +28,18 @@
 --     uses the default. The settings dialog writes it only when the user picks a value. Saving
 --     another setting used to store the default of that moment, and staff viewing the class as a
 --     student (who are not shown the setting) stored 'all'.
---   * One row per (user_id, class_id). Duplicates are removed first, keeping the row the rule
---     treated as current (latest updated_at, then highest id), and the dialog saves through an
+--   * One row per (user_id, class_id). Existing duplicates are merged first, field by field, so
+--     that what each user gets does not change (details below), and the dialog saves through an
 --     upsert that writes only the fields the user changed.
 --
--- Each migration file is applied in one transaction (psql --single-transaction in
--- charts/pawtograder/images/migrations/migrate.sh, and the supabase CLI), so CREATE INDEX
--- CONCURRENTLY is not available. The constraints below take ACCESS EXCLUSIVE locks on help_queues
--- and notification_preferences; waiting for one would queue every reader behind it (help_requests
--- inserts read help_queues), so give up after 5 seconds and fail the deploy instead.
-SET LOCAL lock_timeout = '5s';
+-- Deploys apply each migration file in one transaction (psql --single-transaction in
+-- charts/pawtograder/images/migrations/migrate.sh), so CREATE INDEX CONCURRENTLY is not available.
+-- The constraints below take ACCESS EXCLUSIVE locks on help_queues and notification_preferences
+-- (and the merge first blocks writes to notification_preferences); waiting for one would queue
+-- every reader behind it (help_requests inserts read help_queues), so give up after 5 seconds and
+-- fail the deploy instead. A plain SET, reset at the end of the file: the supabase CLI runs a file
+-- outside a transaction block, where SET LOCAL does nothing.
+SET lock_timeout = '5s';
 
 -- ---------------------------------------------------------------------------------------------
 -- 1. Table
@@ -47,18 +49,109 @@ SET LOCAL lock_timeout = '5s';
 ALTER TABLE public.help_queues
   ADD CONSTRAINT help_queues_id_class_id_key UNIQUE (id, class_id);
 
--- One preferences row per user and class: drop the older duplicates, then enforce it.
-DELETE FROM public.notification_preferences np
-USING (
-  SELECT id,
-    row_number() OVER (PARTITION BY user_id, class_id ORDER BY updated_at DESC, id DESC) AS rn
-  FROM public.notification_preferences
-) ranked
-WHERE np.id = ranked.id
-  AND ranked.rn > 1;
+-- One preferences row per user and class. Before this migration the table allowed duplicates,
+-- and nothing treated one of them as current, so the duplicates are merged field by field into
+-- the newest row (latest updated_at, then highest id) and the others deleted. Each field takes the
+-- value that keeps what the user gets today, read from the code that uses it before this
+-- migration:
+--   * help_request_creation_notification: create_help_request_notification (20260122080057) joins
+--     every row, so the in-app notification goes out if ANY row allows it: always if any row says
+--     all, else while the user is working the queue if any row says only_active_queue. So: all if
+--     any row says all, else only_active_queue if any does, else none. The email is queued only
+--     for that notification; the processor then kept or skipped it by whichever row it read last,
+--     in no defined order, and the merged value gives one of those outcomes.
+--   * regrade_request_notification: notify_regrade_request_participants (20251218220000) joins every
+--     row and notifies if ANY row is not 'none', and the email follows that notification. So: all
+--     if any row says all, else only_active_queue if any does (it also notifies), else none.
+--   * discussion_notification: discussion_threads_notification (20261128120000) sends nothing if
+--     ANY row says 'disabled'. Otherwise the email processor picks digest or immediate by whichever
+--     row it read last, so this takes the quieter digest if any row says digest.
+--   * discussion_discord_notification: read only by the settings dialog, which shows one row in no
+--     defined order; this takes the quietest (none, then followed_only, then all).
+-- The settings dialog writes rows, so writes are blocked before the merge: a row inserted after the
+-- merge would otherwise make the UNIQUE constraint fail. One DO block, so the lock, the merge and
+-- the constraint are one statement even where the file is not run as one transaction.
+DO $dedupe$
+DECLARE
+  v_pairs integer;
+  v_conflicting_pairs integer;
+  v_conflicting_users integer;
+BEGIN
+  LOCK TABLE public.notification_preferences IN SHARE ROW EXCLUSIVE MODE;
 
-ALTER TABLE public.notification_preferences
-  ADD CONSTRAINT notification_preferences_user_id_class_id_key UNIQUE (user_id, class_id);
+  SELECT count(*),
+         count(*) FILTER (WHERE conflicting),
+         count(DISTINCT user_id) FILTER (WHERE conflicting)
+    INTO v_pairs, v_conflicting_pairs, v_conflicting_users
+  FROM (
+    SELECT np.user_id,
+           count(DISTINCT np.help_request_creation_notification) > 1
+             OR count(DISTINCT np.regrade_request_notification) > 1
+             OR count(DISTINCT np.discussion_notification) > 1
+             OR count(DISTINCT np.discussion_discord_notification) > 1 AS conflicting
+    FROM public.notification_preferences np
+    GROUP BY np.user_id, np.class_id
+    HAVING count(*) > 1
+  ) duplicated;
+  -- Counts only: no ids or values.
+  RAISE LOG 'notification_preferences dedupe (#1015): % user/class pairs had more than one row; % pairs (% users) had conflicting values',
+    v_pairs, v_conflicting_pairs, v_conflicting_users;
+
+  WITH ranked AS (
+    SELECT np.*,
+      row_number() OVER (PARTITION BY np.user_id, np.class_id ORDER BY np.updated_at DESC, np.id DESC) AS rn,
+      count(*) OVER (PARTITION BY np.user_id, np.class_id) AS n
+    FROM public.notification_preferences np
+  ),
+  merged AS (
+    SELECT r.user_id, r.class_id,
+      CASE
+        WHEN bool_or(r.help_request_creation_notification = 'all') THEN 'all'
+        WHEN bool_or(r.help_request_creation_notification = 'only_active_queue') THEN 'only_active_queue'
+        ELSE 'none'
+      END::public.help_request_creation_notification AS help_request_creation_notification,
+      CASE
+        WHEN bool_or(r.regrade_request_notification = 'all') THEN 'all'
+        WHEN bool_or(r.regrade_request_notification = 'only_active_queue') THEN 'only_active_queue'
+        ELSE 'none'
+      END::public.help_request_creation_notification AS regrade_request_notification,
+      CASE
+        WHEN bool_or(r.discussion_notification = 'disabled') THEN 'disabled'
+        WHEN bool_or(r.discussion_notification = 'digest') THEN 'digest'
+        ELSE 'immediate'
+      END::public.discussion_notification_type AS discussion_notification,
+      CASE
+        WHEN bool_or(r.discussion_discord_notification = 'none') THEN 'none'
+        WHEN bool_or(r.discussion_discord_notification = 'followed_only') THEN 'followed_only'
+        ELSE 'all'
+      END::public.discussion_discord_notification_type AS discussion_discord_notification
+    FROM ranked r
+    WHERE r.n > 1
+    GROUP BY r.user_id, r.class_id
+  )
+  UPDATE public.notification_preferences np
+  SET help_request_creation_notification = m.help_request_creation_notification,
+      regrade_request_notification = m.regrade_request_notification,
+      discussion_notification = m.discussion_notification,
+      discussion_discord_notification = m.discussion_discord_notification
+  FROM ranked r
+  JOIN merged m ON m.user_id = r.user_id AND m.class_id = r.class_id
+  WHERE np.id = r.id
+    AND r.rn = 1;
+
+  DELETE FROM public.notification_preferences np
+  USING (
+    SELECT id,
+      row_number() OVER (PARTITION BY user_id, class_id ORDER BY updated_at DESC, id DESC) AS rn
+    FROM public.notification_preferences
+  ) ranked
+  WHERE np.id = ranked.id
+    AND ranked.rn > 1;
+
+  ALTER TABLE public.notification_preferences
+    ADD CONSTRAINT notification_preferences_user_id_class_id_key UNIQUE (user_id, class_id);
+END
+$dedupe$;
 
 -- NULL: not chosen, so help_request_creation_notification_setting() applies the default.
 ALTER TABLE public.notification_preferences
@@ -291,11 +384,59 @@ REVOKE ALL ON FUNCTION public.set_help_queue_notification_override(bigint, publi
 GRANT EXECUTE ON FUNCTION public.set_help_queue_notification_override(bigint, public.help_request_creation_notification) TO authenticated, service_role;
 
 -- ---------------------------------------------------------------------------------------------
--- 4. create_help_request_notification: recipients through should_notify_help_request_creation()
+-- 4. Who may receive a help request's content: user_can_see_help_request()
+-- ---------------------------------------------------------------------------------------------
+-- Watcher rows outlive a demotion or a disabled role, and notifications for later changes and new
+-- messages carry the request and message text. Those recipients are therefore checked against the
+-- help_requests SELECT policy ("Students can view help requests in their class with creator acc",
+-- 20251026154250_grader-result-tests-submission-recalculate-bulk.sql), evaluated for the recipient
+-- instead of auth.uid(): an enabled role in the request's class (user_privileges holds only
+-- enabled roles) that is instructor, grader or admin; or student, for a public request, or for a
+-- private one they created (private profile) or are a member of (private profile). Keep this in
+-- step with that policy.
+CREATE OR REPLACE FUNCTION public.user_can_see_help_request(p_user_id uuid, p_help_request_id bigint)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SET search_path TO ''
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.help_requests hr
+    JOIN public.user_privileges up
+      ON up.user_id = p_user_id
+     AND up.class_id = hr.class_id
+    WHERE hr.id = p_help_request_id
+      AND (
+        up.role IN ('instructor', 'grader', 'admin')
+        OR (up.role = 'student' AND NOT hr.is_private)
+        OR (up.role = 'student' AND hr.is_private AND hr.created_by = up.private_profile_id)
+        OR (
+          up.role = 'student'
+          AND hr.is_private
+          AND EXISTS (
+            SELECT 1
+            FROM public.help_request_students hrs
+            WHERE hrs.help_request_id = hr.id
+              AND hrs.profile_id = up.private_profile_id
+          )
+        )
+      )
+  );
+$$;
+
+COMMENT ON FUNCTION public.user_can_see_help_request(uuid, bigint) IS
+  'Whether p_user_id can SELECT the help request under the help_requests SELECT policy; used to filter notification recipients (#1015).';
+
+REVOKE ALL ON FUNCTION public.user_can_see_help_request(uuid, bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.user_can_see_help_request(uuid, bigint) TO service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 5. create_help_request_notification: recipients through should_notify_help_request_creation()
 -- ---------------------------------------------------------------------------------------------
 -- Unchanged from 20260122080057_office_hours_queue_enhancements.sql except the recipient filters:
 -- the 'created' branch inlined the class-wide rule three times, and the watcher branch checked only
--- the watcher row.
+-- the watcher row, so disabled or demoted watchers kept getting a private request's text.
 
 CREATE OR REPLACE FUNCTION public.create_help_request_notification(
   p_class_id bigint,
@@ -390,11 +531,8 @@ begin
     on conflict (user_id, help_request_id) do nothing;
 
   else
-    -- For assignment/status changes: notify watchers who can still see the request. The body
-    -- carries the request text, and a watcher row outlives a demotion or a disabled role, so each
-    -- watcher's access is checked now, as the help_requests SELECT policy grants it: enabled staff
-    -- of the class, or an enabled student of the class for a public request, or for a private one
-    -- its creator, assignee or a member.
+    -- For assignment/status changes: notify watchers who can still see the request (the body
+    -- carries its text; see user_can_see_help_request above).
     insert into public.notifications (user_id, class_id, subject, body)
     select
       hrw.user_id,
@@ -402,36 +540,82 @@ begin
       jsonb_build_object('text', 'Help Request ' || p_action),
       notification_body
     from public.help_request_watchers hrw
-    join public.help_requests hr on hr.id = hrw.help_request_id
     where hrw.help_request_id = p_help_request_id
       and hrw.enabled = true
-      and exists (
-        select 1
-        from public.user_roles ur
-        where ur.user_id = hrw.user_id
-          and ur.class_id = hr.class_id
-          and ur.disabled = false
-          and (
-            ur.role in ('instructor', 'grader', 'admin')
-            or (
-              ur.role = 'student'
-              and (
-                hr.is_private = false
-                or hr.created_by in (ur.private_profile_id, ur.public_profile_id)
-                or hr.assignee in (ur.private_profile_id, ur.public_profile_id)
-                or exists (
-                  select 1
-                  from public.help_request_students hrs
-                  where hrs.help_request_id = hr.id
-                    and hrs.profile_id in (ur.private_profile_id, ur.public_profile_id)
-                )
-              )
-            )
-          )
-      );
+      and public.user_can_see_help_request(hrw.user_id, p_help_request_id);
   end if;
 end;
 $function$;
 
 REVOKE ALL ON FUNCTION public.create_help_request_notification(bigint, text, bigint, bigint, text, uuid, text, uuid, text, public.help_request_status, text, boolean, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.create_help_request_notification(bigint, text, bigint, bigint, text, uuid, text, uuid, text, public.help_request_status, text, boolean, text) TO service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 6. create_help_request_message_notification: watchers who can still see the request
+-- ---------------------------------------------------------------------------------------------
+-- Unchanged from 20250813234857_office-hours-and-notifications.sql (its latest definition; grants
+-- from 20261015120000_lock_down_security_definer_functions.sql) except the last condition of the
+-- recipient filter. Its role test read user_roles without checking disabled, so a disabled or
+-- demoted watcher of a private request kept getting message previews.
+
+CREATE OR REPLACE FUNCTION public.create_help_request_message_notification(p_class_id bigint, p_help_request_id bigint, p_help_queue_id bigint, p_help_queue_name text, p_message_id bigint, p_author_profile_id uuid, p_author_name text, p_message_preview text, p_help_request_creator_profile_id uuid, p_help_request_creator_name text, p_is_private boolean DEFAULT false)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare
+  notification_body jsonb;
+  target_user_id uuid;
+  user_role text;
+begin
+  -- Build notification body
+  notification_body := jsonb_build_object(
+    'type', 'help_request_message',
+    'help_request_id', p_help_request_id,
+    'help_queue_id', p_help_queue_id,
+    'help_queue_name', p_help_queue_name,
+    'message_id', p_message_id,
+    'author_profile_id', p_author_profile_id,
+    'author_name', p_author_name,
+    'message_preview', p_message_preview,
+    'help_request_creator_profile_id', p_help_request_creator_profile_id,
+    'help_request_creator_name', p_help_request_creator_name,
+    'is_private', p_is_private
+  );
+
+  -- Send notifications only to users who are watching this help request
+  insert into public.notifications (user_id, class_id, subject, body)
+  select
+    hrw.user_id,
+    p_class_id,
+    jsonb_build_object('text', 'New message in help request'),
+    notification_body
+  from public.help_request_watchers hrw
+  join public.user_roles ur on ur.user_id = hrw.user_id and ur.class_id = p_class_id
+  left join public.help_queue_assignments hqa on hqa.ta_profile_id = ur.private_profile_id
+    and hqa.help_queue_id = p_help_queue_id
+    and hqa.is_active = true
+  where hrw.help_request_id = p_help_request_id
+    and hrw.enabled = true
+    and hrw.user_id != p_author_profile_id -- Don't notify the message author
+    and (
+      -- Always notify instructors and graders who are watching
+      ur.role in ('instructor', 'grader')
+      -- Always notify the help request creator if they're watching
+      or ur.private_profile_id = p_help_request_creator_profile_id
+      -- For public requests, notify students who are watching (unless private)
+      or (not p_is_private and ur.role = 'student')
+      -- Notify TAs who are actively working this queue and watching
+      or hqa.id is not null
+    )
+    -- Only watchers who can still see the request (#1015)
+    and public.user_can_see_help_request(hrw.user_id, p_help_request_id);
+end;
+$function$
+;
+
+REVOKE ALL ON FUNCTION public.create_help_request_message_notification(p_class_id bigint, p_help_request_id bigint, p_help_queue_id bigint, p_help_queue_name text, p_message_id bigint, p_author_profile_id uuid, p_author_name text, p_message_preview text, p_help_request_creator_profile_id uuid, p_help_request_creator_name text, p_is_private boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_help_request_message_notification(p_class_id bigint, p_help_request_id bigint, p_help_queue_id bigint, p_help_queue_name text, p_message_id bigint, p_author_profile_id uuid, p_author_name text, p_message_preview text, p_help_request_creator_profile_id uuid, p_help_request_creator_name text, p_is_private boolean) TO service_role;
+
+RESET lock_timeout;

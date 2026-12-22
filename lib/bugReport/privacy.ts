@@ -3476,6 +3476,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   update_testing_center_desk_settings: { $table: "testing_centers" },
   upsert_assignment_leaderboard_entry: "none",
   upsert_github_deployment: "none",
+  // Service-role only: a boolean.
+  user_can_see_help_request: "none",
   // DRAFT: new entry, review and remove this comment
   user_class_capabilities: { "$[*].capability": "none", "$[*].class_id": "none" },
   // DRAFT: new entry, review and remove this comment

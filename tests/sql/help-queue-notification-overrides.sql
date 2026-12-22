@@ -1,7 +1,8 @@
 -- Per-queue help request creation notification overrides (#1015,
 -- 20261222145000_help_queue_notification_overrides.sql): the effective-setting rule for every
 -- combination of override and class-wide preference, the only_active_queue check, who
--- create_help_request_notification() notifies (on creation, and which watchers get later updates),
+-- create_help_request_notification() notifies (on creation, and which watchers get later updates and
+-- message previews),
 -- the digest's batch function, the write RPC's authorization, RLS, one preferences row per user and
 -- class, and the cascade when a queue is deleted.
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
@@ -328,27 +329,24 @@ END $$;
 RESET ROLE;
 
 -- ---------------------------------------------------------------------------------------------
--- Watchers of a private request get later updates only while they can still see it
+-- Watchers get a request's later updates and message previews only while they can SELECT it
 -- ---------------------------------------------------------------------------------------------
--- A private request created by student 3 with student 7 as a member. Watchers: instructor 1 and
--- grader 2 (staff), students 3 and 7 (on the request), student 6 (not on it).
-CREATE FUNCTION pg_temp.watcher_recipients(p_request bigint) RETURNS uuid[] LANGUAGE plpgsql AS $$
-DECLARE v_before bigint; v_out uuid[];
-BEGIN
-  SELECT coalesce(max(id), 0) INTO v_before FROM public.notifications;
-  PERFORM public.create_help_request_notification(
-    995101, 'help_request', p_request, 995112, 'Instructor OH', pg_temp.p(3), 'Student', p_status => 'in_progress',
-    p_is_private => true, p_action => 'status_changed');
-  SELECT coalesce(array_agg(user_id ORDER BY user_id), '{}') INTO v_out
-  FROM public.notifications WHERE id > v_before AND class_id = 995101;
-  RETURN v_out;
-END $$;
+-- A private request created by student 3, with student 7 as a member and grader 2 as its assignee.
+-- Watchers: instructor 1, grader 2, students 3, 6 (not on the request) and 7. For each scenario
+-- the recipients of a status change and of a new message are recorded as postgres, then every
+-- fixture user's own SELECT of the request is recorded as authenticated, and the two compared:
+-- the status change reaches exactly the watchers who can SELECT the request, the message reaches
+-- no watcher who cannot, and user_can_see_help_request() agrees with SELECT for every user.
+CREATE TEMP TABLE hqno_request (id bigint);
+CREATE TEMP TABLE hqno_got (scenario text, kind text, user_id uuid);
+CREATE TEMP TABLE hqno_sees (scenario text, user_id uuid, sees boolean);
+GRANT ALL ON hqno_request, hqno_got, hqno_sees TO authenticated;
 
 DO $$
-DECLARE v_request bigint; v_got uuid[];
+DECLARE v_request bigint;
 BEGIN
-  INSERT INTO public.help_requests (class_id, help_queue, request, is_private, created_by)
-  VALUES (995101, 995112, 'private question', true, pg_temp.p(3))
+  INSERT INTO public.help_requests (class_id, help_queue, request, is_private, created_by, assignee)
+  VALUES (995101, 995112, 'private question', true, pg_temp.p(3), pg_temp.p(2))
   RETURNING id INTO v_request;
   INSERT INTO public.help_request_students (help_request_id, profile_id, class_id)
   VALUES (v_request, pg_temp.p(3), 995101), (v_request, pg_temp.p(7), 995101)
@@ -356,28 +354,112 @@ BEGIN
   INSERT INTO public.help_request_watchers (user_id, help_request_id, class_id, enabled)
   SELECT pg_temp.u(n), v_request, 995101, true FROM unnest(ARRAY[1, 2, 3, 6, 7]) n
   ON CONFLICT (user_id, help_request_id) DO UPDATE SET enabled = true;
+  INSERT INTO hqno_request VALUES (v_request);
+END $$;
 
-  v_got := pg_temp.watcher_recipients(v_request);
-  PERFORM pg_temp.ok(v_got = ARRAY[pg_temp.u(1), pg_temp.u(2), pg_temp.u(3), pg_temp.u(7)],
-                     'staff watchers and the students on the request are notified; a student not on it is not: '
-                     || v_got::text);
+-- As postgres: who the status change and a new message (by instructor 1) notify.
+CREATE FUNCTION pg_temp.record_recipients(p_scenario text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_request bigint := (SELECT id FROM hqno_request); v_before bigint; v_private boolean;
+BEGIN
+  SELECT is_private INTO v_private FROM public.help_requests WHERE id = v_request;
+  SELECT coalesce(max(id), 0) INTO v_before FROM public.notifications;
+  PERFORM public.create_help_request_notification(
+    995101, 'help_request', v_request, 995112, 'Instructor OH', pg_temp.p(3), 'Student', p_status => 'in_progress',
+    p_is_private => v_private, p_action => 'status_changed');
+  INSERT INTO hqno_got SELECT p_scenario, 'status', user_id FROM public.notifications WHERE id > v_before;
+  SELECT coalesce(max(id), 0) INTO v_before FROM public.notifications;
+  PERFORM public.create_help_request_message_notification(
+    995101, v_request, 995112, 'Instructor OH', 0, pg_temp.p(1), 'Instructor', 'message text', pg_temp.p(3), 'Student',
+    v_private);
+  INSERT INTO hqno_got SELECT p_scenario, 'message', user_id FROM public.notifications WHERE id > v_before;
+  -- The helper's answer for every fixture user, to compare with their own SELECT.
+  INSERT INTO hqno_got SELECT p_scenario, 'helper', pg_temp.u(n) FROM generate_series(1, 7) n
+  WHERE public.user_can_see_help_request(pg_temp.u(n), v_request);
+END $$;
 
-  UPDATE public.user_roles SET disabled = true WHERE user_id = pg_temp.u(2) AND class_id = 995101;
-  PERFORM pg_temp.ok(NOT (pg_temp.u(2) = ANY (pg_temp.watcher_recipients(v_request))),
-                     'a disabled grader watching the private request is not notified');
-  UPDATE public.user_roles SET disabled = false, role = 'student' WHERE user_id = pg_temp.u(2) AND class_id = 995101;
-  PERFORM pg_temp.ok(NOT (pg_temp.u(2) = ANY (pg_temp.watcher_recipients(v_request))),
-                     'a grader demoted to student, not on the private request, is not notified');
-  UPDATE public.user_roles SET role = 'grader' WHERE user_id = pg_temp.u(2) AND class_id = 995101;
+-- As authenticated: whether each fixture user's own SELECT returns the request.
+CREATE FUNCTION pg_temp.record_selects(p_scenario text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_request bigint := (SELECT id FROM hqno_request); n int;
+BEGIN
+  FOR n IN 1..7 LOOP
+    PERFORM pg_temp.as_user(pg_temp.u(n));
+    INSERT INTO hqno_sees VALUES (p_scenario, pg_temp.u(n), EXISTS (SELECT 1 FROM public.help_requests WHERE id = v_request));
+  END LOOP;
+END $$;
+GRANT EXECUTE ON FUNCTION pg_temp.record_selects(text) TO authenticated;
 
-  UPDATE public.user_roles SET disabled = true WHERE user_id = pg_temp.u(7) AND class_id = 995101;
-  PERFORM pg_temp.ok(NOT (pg_temp.u(7) = ANY (pg_temp.watcher_recipients(v_request))),
-                     'a disabled student member is not notified');
-  UPDATE public.user_roles SET disabled = false WHERE user_id = pg_temp.u(7) AND class_id = 995101;
+CREATE FUNCTION pg_temp.check_scenario(p_scenario text, p_must_miss uuid[]) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_status uuid[]; v_message uuid[]; v_helper uuid[]; v_sees uuid[]; v_watching_sees uuid[];
+BEGIN
+  SELECT coalesce(array_agg(user_id ORDER BY user_id), '{}') INTO v_status FROM hqno_got WHERE scenario = p_scenario AND kind = 'status';
+  SELECT coalesce(array_agg(user_id ORDER BY user_id), '{}') INTO v_message FROM hqno_got WHERE scenario = p_scenario AND kind = 'message';
+  SELECT coalesce(array_agg(user_id ORDER BY user_id), '{}') INTO v_helper FROM hqno_got WHERE scenario = p_scenario AND kind = 'helper';
+  SELECT coalesce(array_agg(user_id ORDER BY user_id), '{}') INTO v_sees FROM hqno_sees WHERE scenario = p_scenario AND sees;
+  SELECT coalesce(array_agg(s.user_id ORDER BY s.user_id), '{}') INTO v_watching_sees
+  FROM hqno_sees s JOIN public.help_request_watchers w
+    ON w.user_id = s.user_id AND w.help_request_id = (SELECT id FROM hqno_request) AND w.enabled
+  WHERE s.scenario = p_scenario AND s.sees;
+  PERFORM pg_temp.ok(v_helper = v_sees,
+    p_scenario || ': user_can_see_help_request agrees with each user''s SELECT: ' || v_helper::text || ' vs ' || v_sees::text);
+  PERFORM pg_temp.ok(v_status = v_watching_sees,
+    p_scenario || ': the status change reaches exactly the watchers who can SELECT the request: ' || v_status::text);
+  PERFORM pg_temp.ok(v_message <@ v_sees,
+    p_scenario || ': no message preview reaches a watcher who cannot SELECT the request: ' || v_message::text);
+  PERFORM pg_temp.ok(NOT (v_status && p_must_miss) AND NOT (v_message && p_must_miss),
+    p_scenario || ': not notified: ' || p_must_miss::text);
+END $$;
 
-  UPDATE public.help_requests SET is_private = false WHERE id = v_request;
-  PERFORM pg_temp.ok(pg_temp.u(6) = ANY (pg_temp.watcher_recipients(v_request)),
-                     'once the request is public, a student of the class watching it is notified');
+-- a. As set up: instructor 1, assignee grader 2, creator 3 and member 7; not student 6.
+DO $$ BEGIN PERFORM pg_temp.record_recipients('a'); END $$;
+SET LOCAL ROLE authenticated;
+DO $$ BEGIN PERFORM pg_temp.record_selects('a'); END $$;
+RESET ROLE;
+DO $$ BEGIN
+  PERFORM pg_temp.check_scenario('a', ARRAY[pg_temp.u(6)]);
+  PERFORM pg_temp.ok((SELECT array_agg(user_id ORDER BY user_id) FROM hqno_got WHERE scenario = 'a' AND kind = 'status')
+                     = ARRAY[pg_temp.u(1), pg_temp.u(2), pg_temp.u(3), pg_temp.u(7)], 'a: the expected four watchers');
+  PERFORM pg_temp.ok(pg_temp.u(2) = ANY (SELECT user_id FROM hqno_got WHERE scenario = 'a' AND kind = 'message'),
+                     'a: the grader watching gets the message preview');
+END $$;
+
+-- b. Grader 2 disabled.
+UPDATE public.user_roles SET disabled = true WHERE user_id = pg_temp.u(2) AND class_id = 995101;
+DO $$ BEGIN PERFORM pg_temp.record_recipients('b'); END $$;
+SET LOCAL ROLE authenticated;
+DO $$ BEGIN PERFORM pg_temp.record_selects('b'); END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM pg_temp.check_scenario('b', ARRAY[pg_temp.u(2)]); END $$;
+
+-- c. Grader 2 demoted to student while still the request's assignee.
+UPDATE public.user_roles SET disabled = false, role = 'student' WHERE user_id = pg_temp.u(2) AND class_id = 995101;
+DO $$ BEGIN PERFORM pg_temp.record_recipients('c'); END $$;
+SET LOCAL ROLE authenticated;
+DO $$ BEGIN PERFORM pg_temp.record_selects('c'); END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM pg_temp.check_scenario('c', ARRAY[pg_temp.u(2)]); END $$;
+UPDATE public.user_roles SET role = 'grader' WHERE user_id = pg_temp.u(2) AND class_id = 995101;
+
+-- d. Student member 7 disabled.
+UPDATE public.user_roles SET disabled = true WHERE user_id = pg_temp.u(7) AND class_id = 995101;
+DO $$ BEGIN PERFORM pg_temp.record_recipients('d'); END $$;
+SET LOCAL ROLE authenticated;
+DO $$ BEGIN PERFORM pg_temp.record_selects('d'); END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM pg_temp.check_scenario('d', ARRAY[pg_temp.u(7)]); END $$;
+UPDATE public.user_roles SET disabled = false WHERE user_id = pg_temp.u(7) AND class_id = 995101;
+
+-- e. The request made public: student 6, watching, can now see it and gets the status change.
+-- forbid_help_request_privacy_downgrade lets only course staff do this: act as instructor 1.
+DO $$ BEGIN PERFORM pg_temp.as_user(pg_temp.u(1)); END $$;
+UPDATE public.help_requests SET is_private = false WHERE id = (SELECT id FROM hqno_request);
+DO $$ BEGIN PERFORM pg_temp.record_recipients('e'); END $$;
+SET LOCAL ROLE authenticated;
+DO $$ BEGIN PERFORM pg_temp.record_selects('e'); END $$;
+RESET ROLE;
+DO $$ BEGIN
+  PERFORM pg_temp.check_scenario('e', '{}');
+  PERFORM pg_temp.ok(pg_temp.u(6) = ANY (SELECT user_id FROM hqno_got WHERE scenario = 'e' AND kind = 'status'),
+                     'e: a student watching a public request is notified');
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
