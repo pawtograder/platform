@@ -35,6 +35,7 @@ import {
   FiFileText,
   FiHash,
   FiKey,
+  FiLink,
   FiMenu,
   FiMessageSquare,
   FiSettings,
@@ -138,8 +139,10 @@ const LinkItems = (courseID: number) => [
     target: `/course/${courseID}/manage/course/`,
     submenu: [
       {
-        name: "Discord",
-        icon: FiMessageSquare,
+        // Discord and the office hours / events calendars (#745). The route keeps its old name so
+        // the Discord install and disconnect redirects, and existing bookmarks, still land here.
+        name: "Integrations",
+        icon: FiLink,
         instructors_or_graders_only: true,
         target: `/course/${courseID}/manage/discord`
       },
