@@ -392,6 +392,81 @@ describe("refetchAfterOverlappingReads: limits", () => {
     }
   });
 
+  it("a read that stalled and then lands late is followed by a refetch", async () => {
+    const server = fakeGroupsServer([groupA(["s1", "s2"]), groupB([])]);
+    const { realtime, send } = fakeRealtime();
+    const controller = optedIn(server, realtime);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (controller as any)._stalledReadMs = 100;
+    try {
+      await controller.readyPromise;
+      const gate = server.gateResponses();
+      // A row refetch reads the old membership and then hangs past the stall limit.
+      send(groupsMessage([1, 2]));
+      await waitFor(() => expect(gate.queue.some(isIdFetch)).toBe(true));
+      await sleep(150);
+
+      // A newer full reload, which no longer counts the stalled read as an overlap, lands first.
+      server.commit([groupA(["s2"]), groupB(["s1"])]);
+      send(fullReloadMessage());
+      await releaseWhere(gate.queue, isFullFetch);
+      await waitFor(() => expect(membersOf(controller, 2)).toEqual(["s1"]));
+
+      await releaseWhere(gate.queue, isIdFetch);
+      openGate(gate);
+      await waitFor(() => expect(membersOf(controller, 2)).toEqual(["s1"]));
+      expect(membersOf(controller, 1)).toEqual(["s2"]);
+    } finally {
+      controller.close();
+    }
+  });
+
+  it("a getById lookup for a missing group that lands after a newer broadcast is refetched", async () => {
+    const created = (members: string[]): Group => ({ ...groupB(members), id: 3, name: "gamma" });
+    const server = fakeGroupsServer([groupA(["s1"])]);
+    const { realtime, send } = fakeRealtime();
+    const controller = optedIn(server, realtime);
+    try {
+      await controller.readyPromise;
+      // A group is created after the load; a widget asks for it before its broadcast arrives.
+      server.commit([groupA(["s1"]), created(["s2"])]);
+      const gate = server.gateResponses();
+      controller.getById(3);
+      await waitFor(() => expect(gate.queue.some(isIdFetch)).toBe(true));
+
+      // Another member joins; the broadcast's refetch lands first, the older lookup last.
+      server.commit([groupA(["s1"]), created(["s2", "s3"])]);
+      send(groupsMessage([3]));
+      await waitFor(() => expect(gate.queue.filter(isIdFetch)).toHaveLength(2));
+      const [lookup, refetch] = gate.queue.splice(0, 2);
+      refetch.release();
+      await waitFor(() => expect(membersOf(controller, 3)).toEqual(["s2", "s3"]));
+      lookup.release();
+      await sleep(20);
+      openGate(gate);
+      await waitFor(() => expect(membersOf(controller, 3)).toEqual(["s2", "s3"]));
+    } finally {
+      controller.close();
+    }
+  });
+
+  it("getById lookups on page load, with nothing else in flight, cost one request each", async () => {
+    const server = fakeGroupsServer([groupA(["s1"]), groupB([])]);
+    const { realtime } = fakeRealtime();
+    const controller = optedIn(server, realtime);
+    try {
+      await controller.readyPromise;
+      expect(server.requests).toHaveLength(1);
+      // Widgets ask for groups this cache does not hold, all at once.
+      await Promise.all([7, 8, 9].map((id) => controller.getByIdAsync(id)));
+      await sleep(100);
+      expect(server.requests).toHaveLength(4);
+      expect(fullFetches(server)).toBe(1);
+    } finally {
+      controller.close();
+    }
+  });
+
   it("closing settles callers waiting on a refetch and cancels a pending one", async () => {
     const server = fakeGroupsServer([groupA(["s1"])]);
     const { realtime, send } = fakeRealtime();
@@ -461,6 +536,42 @@ describe("refetchAfterOverlappingReads: limits", () => {
     } finally {
       controller.close();
     }
+  });
+});
+
+describe("closing any controller", () => {
+  it("settles a post-write reload waiting on a batch of row refetches", async () => {
+    const server = fakeGroupsServer([groupA(["s1"])]);
+    const { realtime, send } = fakeRealtime();
+    const controller = makeGroupsController(server, realtime);
+    await controller.readyPromise;
+    const gate = server.gateResponses();
+    send(groupsMessage([1]));
+    await waitFor(() => expect(gate.queue.some(isIdFetch)).toBe(true));
+    const afterWrite = controller.refetchAllAfterWrite();
+    // Let it start waiting on the batch.
+    await sleep(20);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    expect((controller as any)._batchProcessing).not.toBeNull();
+    controller.close();
+    const outcome = await Promise.race([afterWrite.then(() => "settled"), sleep(500).then(() => "waiting")]);
+    expect(outcome).toBe("settled");
+    openGate(gate);
+  });
+
+  it("drops a row refetch that lands after close", async () => {
+    const server = fakeGroupsServer([groupA(["s1"])]);
+    const { realtime, send } = fakeRealtime();
+    const controller = makeGroupsController(server, realtime);
+    await controller.readyPromise;
+    const gate = server.gateResponses();
+    server.commit([groupA(["s1", "s2"])]);
+    send(groupsMessage([1]));
+    await waitFor(() => expect(gate.queue.some(isIdFetch)).toBe(true));
+    controller.close();
+    openGate(gate);
+    await sleep(50);
+    expect(membersOf(controller, 1)).toEqual(["s1"]);
   });
 });
 

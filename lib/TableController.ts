@@ -870,8 +870,10 @@ export default class TableController<
   private _trailingReconnectRefetch: boolean = false;
   /** See the `refetchAfterOverlappingReads` constructor option and {@link _trackRead}. */
   private _refetchAfterOverlappingReads: boolean = false;
-  /** Reads in flight on an opted-in controller: token to start time (ms). */
-  private _trackedReads: Map<number, number> = new Map();
+  /** Reads in flight on an opted-in controller: token to start time (ms) and kind. */
+  private _trackedReads: Map<number, { startedAt: number; lookup: boolean }> = new Map();
+  /** Reads that stalled (see _stalledReadMs) and have not landed yet. */
+  private _stalledReads: Set<number> = new Set();
   private _trackedReadCounter: number = 0;
   /** When reads first overlapped since the last settling refetch started; null if they have not. */
   private _overlapSince: number | null = null;
@@ -879,8 +881,8 @@ export default class TableController<
   private _settling: boolean = false;
   /** Set just before the settling refetch starts its read, which is exempt from overlap. */
   private _settleReadStarting: boolean = false;
-  /** Reads in flight when the last settling refetch started; one landing later needs another. */
-  private _readsBeforeSettle: Set<number> = new Set();
+  /** The last token issued before the latest settling refetch started; see _trackOptedInRead. */
+  private _tokenAtLastSettle: number = 0;
   private _lastSettleAt: number = 0;
   /** Waits longest this long after an overlap for in-flight reads to finish before refetching. */
   private _settleMaxWaitMs: number = 5000;
@@ -968,8 +970,8 @@ export default class TableController<
     return Promise.resolve();
   }
 
-  /** Like {@link waitForRefetchToComplete}, but also settles when the controller is closed. */
-  private _waitForRefetchOrClose(): Promise<void> {
+  /** Settles when `wait` does or when the controller is closed, whichever comes first. */
+  private _untilClosed(wait: Promise<unknown>): Promise<void> {
     if (this._closed) return Promise.resolve();
     return new Promise((resolve) => {
       const done = () => {
@@ -977,7 +979,7 @@ export default class TableController<
         resolve();
       };
       this._closeWaiters.push(done);
-      this.waitForRefetchToComplete().then(done, done);
+      wait.then(done, done);
     });
   }
 
@@ -987,36 +989,44 @@ export default class TableController<
    * have finished (see {@link _scheduleSettle}). Overlapping reads can land in any order, so the
    * last to land may hold older rows; the settling refetch starts after both and replaces them.
    * Other controllers get `read()` itself back.
+   *
+   * `lookup` marks a fetch of one row missing from the cache (getById). Lookups do not count as
+   * overlapping each other, so a page that asks for several missing rows at once costs no refetch.
    */
-  private _trackRead<T>(read: () => PromiseLike<T>): PromiseLike<T> {
+  private _trackRead<T>(read: () => PromiseLike<T>, lookup = false): PromiseLike<T> {
     if (!this._refetchAfterOverlappingReads) return read();
-    return this._trackOptedInRead(read);
+    return this._trackOptedInRead(read, lookup);
   }
 
-  private async _trackOptedInRead<T>(read: () => PromiseLike<T>): Promise<T> {
+  private async _trackOptedInRead<T>(read: () => PromiseLike<T>, lookup: boolean): Promise<T> {
     const isSettle = this._settleReadStarting;
     this._settleReadStarting = false;
-    if (!isSettle && this._liveReadCount() > 0) this._noteOverlap();
+    if (!isSettle && this._liveReadCount(lookup) > 0) this._noteOverlap();
     const token = ++this._trackedReadCounter;
-    this._trackedReads.set(token, Date.now());
+    this._trackedReads.set(token, { startedAt: Date.now(), lookup });
     try {
       return await read();
     } finally {
       this._trackedReads.delete(token);
-      // A read older than the last settling refetch may land over its rows.
-      if (this._readsBeforeSettle.delete(token)) this._noteOverlap();
+      // A read that stalled, or that started before the latest settling refetch, may land over
+      // newer rows: refetch once more.
+      if (this._stalledReads.delete(token) || token <= this._tokenAtLastSettle) this._noteOverlap();
       // The caller applies the rows after this returns; the refetch starts on a later timer.
       else if (this._overlapSince !== null) this._scheduleSettle();
     }
   }
 
-  /** Reads in flight that have not stalled. */
-  private _liveReadCount(): number {
+  /** Reads in flight that have not stalled, leaving out lookups if `ignoreLookups`. */
+  private _liveReadCount(ignoreLookups = false): number {
     const now = Date.now();
     let live = 0;
-    for (const [token, startedAt] of this._trackedReads) {
-      if (now - startedAt < this._stalledReadMs) live++;
-      else this._trackedReads.delete(token);
+    for (const [token, read] of this._trackedReads) {
+      if (now - read.startedAt >= this._stalledReadMs) {
+        this._trackedReads.delete(token);
+        this._stalledReads.add(token);
+      } else if (!(ignoreLookups && read.lookup)) {
+        live++;
+      }
     }
     return live;
   }
@@ -1054,11 +1064,9 @@ export default class TableController<
     this._overlapSince = null;
     this._lastSettleAt = Date.now();
     this._settling = true;
-    // Only possible when the wait was capped: reads still in flight, which may land after this one.
-    // They do not make this read an overlap (that would repeat it at every cap while one hangs);
-    // the one that lands later asks for another.
-    this._liveReadCount(); // drops stalled reads from _trackedReads
-    this._readsBeforeSettle = new Set(this._trackedReads.keys());
+    // Reads still in flight (only when the wait was capped) do not make this read an overlap,
+    // which would repeat it at every cap while one hangs; one that lands later asks for another.
+    this._tokenAtLastSettle = this._trackedReadCounter;
     this._settleReadStarting = true;
     try {
       // Not _refetchAllData: it skips while a refetch is in flight, and may refetch incrementally.
@@ -1551,6 +1559,7 @@ export default class TableController<
     try {
       const oldRows = [...this._rows];
       const newData = await this._trackRead(() => this._fetchInitialData(true));
+      if (this._closed) return;
 
       // Convert new data to our internal format
       const newRows = newData.map((row) => ({
@@ -1656,7 +1665,7 @@ export default class TableController<
       this._followUpRefetch = (async () => {
         try {
           while (this._isRefetching && !this._closed) {
-            await this._waitForRefetchOrClose();
+            await this._untilClosed(this.waitForRefetchToComplete());
           }
         } finally {
           this._followUpRefetch = null;
@@ -1738,8 +1747,8 @@ export default class TableController<
     // So may a refetch or a batch of realtime row refetches in flight. Let them land first so
     // that their rows cannot overwrite ours afterwards.
     while ((this._isRefetching || this._batchProcessing) && !this._closed) {
-      if (this._isRefetching) await this._waitForRefetchOrClose();
-      else await this._batchProcessing;
+      if (this._isRefetching) await this._untilClosed(this.waitForRefetchToComplete());
+      else if (this._batchProcessing) await this._untilClosed(this._batchProcessing);
     }
     if (this._closed) return;
     this._lastRefetchAllTime = Date.now();
@@ -1796,6 +1805,7 @@ export default class TableController<
 
     const queriedIds = new Set<IDType>();
     const refetchedRows = await this._trackRead(() => this._refetchRowsByIds(ids, queriedIds));
+    if (this._closed) return;
     for (const id of queriedIds) {
       if (!refetchedRows.has(id)) this._removeRow(id);
     }
@@ -2382,7 +2392,7 @@ export default class TableController<
     }
     this._overlapSince = null;
     this._trackedReads.clear();
-    this._readsBeforeSettle.clear();
+    this._stalledReads.clear();
     // Settle callers waiting for a refetch; the listeners they wait on are cleared below.
     this._closeWaiters.splice(0).forEach((settle) => settle());
     // Clear all listeners and pending operations
@@ -2431,6 +2441,7 @@ export default class TableController<
       try {
         // A burst of messages often names the same row several times; fetch it once.
         const refetchedRows = await this._trackRead(() => this._refetchRowsByIds([...new Set(idsToRefetch)]));
+        if (this._closed) return;
         for (const [id, row] of refetchedRows) {
           if (!this._rows.find((r) => (r as ResultOne & { id: IDType }).id === id)) {
             // Check if the fetched row matches our realtime filter
@@ -2507,6 +2518,7 @@ export default class TableController<
         const refetchedRows = await this._trackRead(() =>
           this._refetchRowsByIds([...new Set(idsToRefetch)], queriedIds)
         );
+        if (this._closed) return;
         // A successful refetch that returns nothing means the row is no longer visible to this
         // user (e.g. a public help request made private, which non-participants receive as an
         // ID-only payload). Failed batches are not in queriedIds, so errors never evict.
@@ -3018,6 +3030,7 @@ export default class TableController<
       const idsToRefetch = message.row_ids.map((id) => id as IDType);
       try {
         const refetchedRows = await this._trackRead(() => this._refetchRowsByIds(idsToRefetch));
+        if (this._closed) return;
 
         // Update existing rows and add new ones
         for (const [id, row] of refetchedRows) {
@@ -3083,7 +3096,8 @@ export default class TableController<
 
     this._nonExistantKeys.add(id);
 
-    const row = await this._fetchRow(id);
+    const row = await this._trackRead(() => this._fetchRow(id), true);
+    if (this._closed) return row;
 
     if (row) {
       this._addRow({
