@@ -291,9 +291,9 @@ export function calculateSectionLabDueDate({
 }
 
 /**
- * When one lab meeting starts and ends, for calendars and the ICS feed, or null when it cannot be
- * placed: the section has no start time, its zone is one TZDate does not know (callers skip the
- * meeting rather than fail the whole calendar), or it ends before it starts.
+ * When one lab meeting (or class-section meeting) starts and ends, for calendars and the ICS feed,
+ * or null when it cannot be placed: the section has no start time, its zone is one TZDate does not
+ * know (callers skip the meeting rather than fail the whole calendar), or it ends before it starts.
  *
  * The end goes through the same conversion as the deadline, so when the section has an end time,
  * a lab due 0 minutes after it ends is due exactly when its calendar event ends, DST edges
@@ -301,11 +301,14 @@ export function calculateSectionLabDueDate({
  * calendars have always shown it, while its deadline is measured from 23:59:59
  * (`DEFAULT_LAB_END_TIME`); there the event's end and the deadline differ.
  *
- * Spring-forward gap: a time that does not exist is read as Postgres reads it, with the offset in
- * force before the change (02:45 in Los Angeles on 2026-03-08 is 03:45 PDT), for the start and the
- * end alike, so the end still agrees with the deadline. If that puts the start after the end,
- * which happens only when the start is in the gap and the end is not (02:45-03:15), the start
- * moves to the end of the gap (03:00 PDT), the first moment that exists.
+ * Spring-forward gap (02:00-03:00 in Los Angeles on 2026-03-08):
+ *   - The end is read as Postgres reads it, with the offset in force before the change (an end of
+ *     02:30 is 03:30 PDT), so it stays exactly where the deadline is measured from.
+ *   - A start in the gap is the end of the gap, 03:00 PDT, the first moment that exists. So
+ *     02:45-03:15 and 02:15-03:15 are both 03:00-03:15, 02:15-03:45 is 03:00-03:45, and 02:00-02:30
+ *     is 03:00-03:30.
+ *   - When that leaves no length (02:15-03:00 is 03:00-03:00), start and end are the same instant;
+ *     the ICS feed writes such an event without DTEND.
  */
 export function labMeetingWindow(
   meetingDate: string,
@@ -321,12 +324,9 @@ export function labMeetingWindow(
   if (Number.isNaN(start.instant) || Number.isNaN(end.instant)) {
     return null;
   }
-  let startInstant = start.instant;
+  const startInstant = start.gapEnd ?? start.instant;
   if (startInstant > end.instant) {
-    if (start.gapEnd === null || start.gapEnd > end.instant) {
-      return null;
-    }
-    startInstant = start.gapEnd;
+    return null; // ends before it starts (end_time before start_time)
   }
   return { start: new TZDate(startInstant, timeZone), end: new TZDate(end.instant, timeZone), timeZone };
 }

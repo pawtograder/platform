@@ -1,58 +1,314 @@
 [
-  "America/New_York",
-  "America/Chicago",
-  "America/Denver",
-  "America/Phoenix",
-  "America/Los_Angeles",
-  "America/Anchorage",
-  "Pacific/Honolulu",
-  "America/Puerto_Rico",
-  "America/St_Johns",
-  "America/Halifax",
-  "America/Toronto",
-  "America/Winnipeg",
-  "America/Regina",
-  "America/Edmonton",
-  "America/Vancouver",
-  "America/Mexico_City",
-  "America/Bogota",
-  "America/Lima",
-  "America/Santiago",
-  "America/Sao_Paulo",
-  "America/Argentina/Buenos_Aires",
-  "Europe/London",
-  "Europe/Dublin",
-  "Europe/Lisbon",
-  "Europe/Madrid",
-  "Europe/Paris",
-  "Europe/Amsterdam",
-  "Europe/Berlin",
-  "Europe/Zurich",
-  "Europe/Rome",
-  "Europe/Stockholm",
-  "Europe/Athens",
-  "Europe/Helsinki",
-  "Europe/Istanbul",
-  "Africa/Lagos",
-  "Africa/Cairo",
-  "Africa/Johannesburg",
-  "Africa/Nairobi",
-  "Asia/Jerusalem",
-  "Asia/Dubai",
-  "Asia/Karachi",
-  "Asia/Kolkata",
-  "Asia/Dhaka",
-  "Asia/Bangkok",
-  "Asia/Singapore",
-  "Asia/Hong_Kong",
-  "Asia/Shanghai",
-  "Asia/Manila",
-  "Asia/Seoul",
-  "Asia/Tokyo",
-  "Australia/Perth",
-  "Australia/Adelaide",
-  "Australia/Brisbane",
-  "Australia/Sydney",
-  "Pacific/Auckland",
-  "UTC"
+  {
+    "zone": "America/New_York",
+    "label": "US Eastern (most areas)"
+  },
+  {
+    "zone": "America/Detroit",
+    "label": "US Eastern: Michigan (most areas)"
+  },
+  {
+    "zone": "America/Kentucky/Louisville",
+    "label": "US Eastern: Kentucky (Louisville area)"
+  },
+  {
+    "zone": "America/Kentucky/Monticello",
+    "label": "US Eastern: Kentucky (Wayne County)"
+  },
+  {
+    "zone": "America/Indiana/Indianapolis",
+    "label": "US Eastern: Indiana (most areas)"
+  },
+  {
+    "zone": "America/Indiana/Vincennes",
+    "label": "US Eastern: Indiana (Daviess, Dubois, Knox and Martin Counties)"
+  },
+  {
+    "zone": "America/Indiana/Winamac",
+    "label": "US Eastern: Indiana (Pulaski County)"
+  },
+  {
+    "zone": "America/Indiana/Marengo",
+    "label": "US Eastern: Indiana (Crawford County)"
+  },
+  {
+    "zone": "America/Indiana/Petersburg",
+    "label": "US Eastern: Indiana (Pike County)"
+  },
+  {
+    "zone": "America/Indiana/Vevay",
+    "label": "US Eastern: Indiana (Switzerland County)"
+  },
+  {
+    "zone": "America/Chicago",
+    "label": "US Central (most areas)"
+  },
+  {
+    "zone": "America/Indiana/Tell_City",
+    "label": "US Central: Indiana (Perry County)"
+  },
+  {
+    "zone": "America/Indiana/Knox",
+    "label": "US Central: Indiana (Starke County)"
+  },
+  {
+    "zone": "America/Menominee",
+    "label": "US Central: Michigan (Wisconsin border)"
+  },
+  {
+    "zone": "America/North_Dakota/Center",
+    "label": "US Central: North Dakota (Oliver County)"
+  },
+  {
+    "zone": "America/North_Dakota/New_Salem",
+    "label": "US Central: North Dakota (rural Morton County)"
+  },
+  {
+    "zone": "America/North_Dakota/Beulah",
+    "label": "US Central: North Dakota (Mercer County)"
+  },
+  {
+    "zone": "America/Denver",
+    "label": "US Mountain (most areas)"
+  },
+  {
+    "zone": "America/Boise",
+    "label": "US Mountain: southern Idaho and eastern Oregon"
+  },
+  {
+    "zone": "America/Phoenix",
+    "label": "US Mountain Standard: Arizona (no daylight saving time)"
+  },
+  {
+    "zone": "America/Los_Angeles",
+    "label": "US Pacific"
+  },
+  {
+    "zone": "America/Anchorage",
+    "label": "US Alaska (most areas)"
+  },
+  {
+    "zone": "America/Juneau",
+    "label": "US Alaska: Juneau area"
+  },
+  {
+    "zone": "America/Sitka",
+    "label": "US Alaska: Sitka area"
+  },
+  {
+    "zone": "America/Metlakatla",
+    "label": "US Alaska: Annette Island"
+  },
+  {
+    "zone": "America/Yakutat",
+    "label": "US Alaska: Yakutat"
+  },
+  {
+    "zone": "America/Nome",
+    "label": "US Alaska: western Alaska"
+  },
+  {
+    "zone": "America/Adak",
+    "label": "US Hawaii-Aleutian: western Aleutian Islands"
+  },
+  {
+    "zone": "Pacific/Honolulu",
+    "label": "US Hawaii"
+  },
+  {
+    "zone": "America/Puerto_Rico",
+    "label": "Puerto Rico"
+  },
+  {
+    "zone": "America/St_Johns",
+    "label": "Canada: Newfoundland"
+  },
+  {
+    "zone": "America/Halifax",
+    "label": "Canada Atlantic: Halifax"
+  },
+  {
+    "zone": "America/Toronto",
+    "label": "Canada Eastern: Toronto"
+  },
+  {
+    "zone": "America/Winnipeg",
+    "label": "Canada Central: Winnipeg"
+  },
+  {
+    "zone": "America/Regina",
+    "label": "Canada: Saskatchewan (no daylight saving time)"
+  },
+  {
+    "zone": "America/Edmonton",
+    "label": "Canada Mountain: Edmonton"
+  },
+  {
+    "zone": "America/Vancouver",
+    "label": "Canada Pacific: Vancouver"
+  },
+  {
+    "zone": "America/Mexico_City",
+    "label": "Mexico City, Mexico"
+  },
+  {
+    "zone": "America/Bogota",
+    "label": "Bogotá, Colombia"
+  },
+  {
+    "zone": "America/Lima",
+    "label": "Lima, Peru"
+  },
+  {
+    "zone": "America/Santiago",
+    "label": "Santiago, Chile"
+  },
+  {
+    "zone": "America/Sao_Paulo",
+    "label": "São Paulo, Brazil"
+  },
+  {
+    "zone": "America/Argentina/Buenos_Aires",
+    "label": "Buenos Aires, Argentina"
+  },
+  {
+    "zone": "Europe/London",
+    "label": "London, United Kingdom"
+  },
+  {
+    "zone": "Europe/Dublin",
+    "label": "Dublin, Ireland"
+  },
+  {
+    "zone": "Europe/Lisbon",
+    "label": "Lisbon, Portugal"
+  },
+  {
+    "zone": "Europe/Madrid",
+    "label": "Madrid, Spain"
+  },
+  {
+    "zone": "Europe/Paris",
+    "label": "Paris, France"
+  },
+  {
+    "zone": "Europe/Amsterdam",
+    "label": "Amsterdam, Netherlands"
+  },
+  {
+    "zone": "Europe/Berlin",
+    "label": "Berlin, Germany"
+  },
+  {
+    "zone": "Europe/Zurich",
+    "label": "Zurich, Switzerland"
+  },
+  {
+    "zone": "Europe/Rome",
+    "label": "Rome, Italy"
+  },
+  {
+    "zone": "Europe/Stockholm",
+    "label": "Stockholm, Sweden"
+  },
+  {
+    "zone": "Europe/Athens",
+    "label": "Athens, Greece"
+  },
+  {
+    "zone": "Europe/Helsinki",
+    "label": "Helsinki, Finland"
+  },
+  {
+    "zone": "Europe/Istanbul",
+    "label": "Istanbul, Türkiye"
+  },
+  {
+    "zone": "Africa/Lagos",
+    "label": "Lagos, Nigeria"
+  },
+  {
+    "zone": "Africa/Cairo",
+    "label": "Cairo, Egypt"
+  },
+  {
+    "zone": "Africa/Johannesburg",
+    "label": "Johannesburg, South Africa"
+  },
+  {
+    "zone": "Africa/Nairobi",
+    "label": "Nairobi, Kenya"
+  },
+  {
+    "zone": "Asia/Jerusalem",
+    "label": "Jerusalem"
+  },
+  {
+    "zone": "Asia/Dubai",
+    "label": "Dubai, United Arab Emirates"
+  },
+  {
+    "zone": "Asia/Karachi",
+    "label": "Karachi, Pakistan"
+  },
+  {
+    "zone": "Asia/Kolkata",
+    "label": "Kolkata, India"
+  },
+  {
+    "zone": "Asia/Dhaka",
+    "label": "Dhaka, Bangladesh"
+  },
+  {
+    "zone": "Asia/Bangkok",
+    "label": "Bangkok, Thailand"
+  },
+  {
+    "zone": "Asia/Singapore",
+    "label": "Singapore"
+  },
+  {
+    "zone": "Asia/Hong_Kong",
+    "label": "Hong Kong"
+  },
+  {
+    "zone": "Asia/Shanghai",
+    "label": "Shanghai, China"
+  },
+  {
+    "zone": "Asia/Manila",
+    "label": "Manila, Philippines"
+  },
+  {
+    "zone": "Asia/Seoul",
+    "label": "Seoul, South Korea"
+  },
+  {
+    "zone": "Asia/Tokyo",
+    "label": "Tokyo, Japan"
+  },
+  {
+    "zone": "Australia/Perth",
+    "label": "Perth, Australia"
+  },
+  {
+    "zone": "Australia/Adelaide",
+    "label": "Adelaide, Australia"
+  },
+  {
+    "zone": "Australia/Brisbane",
+    "label": "Brisbane, Australia"
+  },
+  {
+    "zone": "Australia/Sydney",
+    "label": "Sydney, Australia"
+  },
+  {
+    "zone": "Pacific/Auckland",
+    "label": "Auckland, New Zealand"
+  },
+  {
+    "zone": "UTC",
+    "label": "UTC (Coordinated Universal Time)"
+  }
 ]

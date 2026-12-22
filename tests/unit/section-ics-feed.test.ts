@@ -183,11 +183,21 @@ const vtimezone = (ics: string, zone: string) => {
   const start = all.findIndex((l, i) => l === "BEGIN:VTIMEZONE" && all[i + 1] === `TZID:${zone}`);
   return start < 0 ? [] : all.slice(start, all.indexOf("END:VTIMEZONE", start) + 1);
 };
-/** The instant of a DTSTART/DTEND line: UTC as written, or TZID local time read as its first occurrence. */
-const instantOf = (ics: string, name: "DTSTART" | "DTEND", uid: string) => {
+/** The lines of the VEVENT with `uid`. */
+const eventLines = (ics: string, uid: string) => {
   const all = lines(ics);
   const from = all.indexOf(`UID:${uid}`);
-  const line = all.slice(from).find((l) => l.startsWith(`${name}:`) || l.startsWith(`${name};`))!;
+  return all.slice(from, all.indexOf("END:VEVENT", from));
+};
+/**
+ * The instant of an event's DTSTART/DTEND line, or null when the event has none: UTC as written,
+ * or TZID local time read as its first occurrence, as RFC 5545 reads it.
+ */
+const instantOf = (ics: string, name: "DTSTART" | "DTEND", uid: string) => {
+  const line = eventLines(ics, uid).find((l) => l.startsWith(`${name}:`) || l.startsWith(`${name};`));
+  if (!line) {
+    return null;
+  }
   const [, zone, y, mo, d, h, mi, s, z] = line.match(
     /^DT(?:START|END)(?:;TZID=([^:]+))?:(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/
   )!;
@@ -257,7 +267,7 @@ describe("calendar-level time zone and VTIMEZONE blocks (review item 3)", () => 
 });
 
 describe("a stored zone the client cannot use (review item 2)", () => {
-  test.each(["Factory", "posix/America/New_York", "right/UTC", "localtime"])(
+  test.each(fixture.unusableTimeZones)(
     "a lab section in %s is skipped, and the rest of the feed is served",
     async (zone) => {
       rows.assignments = [ASSIGNMENT];
@@ -284,11 +294,15 @@ describe("a stored zone the client cannot use (review item 2)", () => {
 const springGapCases = fixture.cases.filter((c) => c.name.startsWith("Spring gap"));
 
 describe("lab meetings in the spring-forward gap (review item 4)", () => {
-  test("the fixture covers zones west and east of UTC", () => {
-    expect(springGapCases.map((c) => c.labTimeZone)).toEqual([
-      "America/Los_Angeles",
-      "America/Los_Angeles",
-      "Europe/Berlin"
+  test("the fixture covers zones west and east of UTC, and starts that land on, before and after the end", () => {
+    expect(new Set(springGapCases.map((c) => c.labTimeZone))).toEqual(
+      new Set(["America/Los_Angeles", "Europe/Berlin"])
+    );
+    expect(springGapCases.some((c) => c.expectedStart === c.expected)).toBe(true);
+    expect(springGapCases.filter((c) => c.startTime === "02:15:00").map((c) => c.endTime)).toEqual([
+      "03:15:00",
+      "03:45:00",
+      "03:00:00"
     ]);
   });
 
@@ -304,25 +318,39 @@ describe("lab meetings in the spring-forward gap (review item 4)", () => {
       assignmentDueDate: new Date(c.dueDate),
       minutesDueAfterLab: 0
     })!;
+    // The deadline never moves: it is where Postgres puts the end.
     expect(deadline.getTime()).toBe(new Date(c.expected!).getTime());
 
     const { ics } = await feed("labSection=7");
     const start = instantOf(ics, "DTSTART", "lab-meeting-70");
     const end = instantOf(ics, "DTEND", "lab-meeting-70");
-    // The end is where the deadline is measured from, and the event never ends before it starts.
-    expect(end).toBe(deadline.getTime());
-    expect(start).toBeLessThanOrEqual(end);
+    // A start in the gap is the end of the gap.
+    expect(start).toBe(new Date(c.expectedStart!).getTime());
+    if (c.expectedStart === c.expected) {
+      // No positive length is possible: an instant, written without DTEND (RFC 5545 3.8.2.2
+      // requires DTEND to be later than DTSTART).
+      expect(end).toBeNull();
+    } else {
+      // The end is where the deadline is measured from, and it is after the start.
+      expect(end).toBe(deadline.getTime());
+      expect(start!).toBeLessThan(end!);
+    }
   });
 
-  test("a start in the gap that would fall after the end moves to the end of the gap", async () => {
-    const c = springGapCases.find((sc) => sc.startTime === "02:45:00")!;
+  test("02:15-03:15 starts at 03:00 PDT, not at its own end", async () => {
+    const c = springGapCases.find((sc) => sc.startTime === "02:15:00" && sc.endTime === "03:15:00")!;
     rows.lab_sections = { ...labSection(c), start_time: c.startTime!, end_time: c.endTime! };
     rows.lab_section_meetings = [{ ...meetingFor(c), meeting_date: "2026-03-08" }];
     const { ics } = await feed("labSection=7");
-    // 02:45 does not exist; read as Postgres reads it, it is 03:45 PDT, after the 03:15 end. The
-    // start becomes 03:00 PDT, the first moment after the gap.
     expect(ics).toContain("DTSTART;TZID=America/Los_Angeles:20260308T030000");
     expect(ics).toContain("DTEND;TZID=America/Los_Angeles:20260308T031500");
+  });
+
+  test("a timed event with no length is written without DTEND", async () => {
+    rows.assignments = [ASSIGNMENT];
+    const { ics } = await feed("");
+    expect(eventLines(ics, "assignment-due-3").filter((l) => l.startsWith("DTEND"))).toEqual([]);
+    expect(eventLines(ics, "assignment-due-3").filter((l) => l.startsWith("DTSTART"))).toHaveLength(1);
   });
 });
 

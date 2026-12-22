@@ -46,7 +46,7 @@ GRANT EXECUTE ON FUNCTION pg_temp.as_user(uuid) TO authenticated;
 CREATE TEMP TABLE fixture_cases (doc jsonb) ON COMMIT DROP;
 INSERT INTO fixture_cases VALUES (:'cases'::jsonb);
 CREATE TEMP TABLE allowed_zones (name text PRIMARY KEY) ON COMMIT DROP;
-INSERT INTO allowed_zones SELECT jsonb_array_elements_text(:'zones'::jsonb);
+INSERT INTO allowed_zones SELECT e ->> 'zone' FROM jsonb_array_elements(:'zones'::jsonb) e;
 GRANT SELECT ON allowed_zones TO authenticated;
 
 -- ---------------------------------------------------------------------------------------------
@@ -156,7 +156,7 @@ BEGIN
 
   -- Every allowed zone exists in Postgres and is accepted; every other Postgres zone is rejected.
   -- Together: the trigger's list is exactly lib/sectionTimeZones.json.
-  PERFORM pg_temp.ok((SELECT count(*) FROM allowed_zones) >= 50, 'the allowlist was read');
+  PERFORM pg_temp.ok((SELECT count(*) FROM allowed_zones) >= 78, 'the allowlist was read');
   PERFORM pg_temp.ok(NOT EXISTS (SELECT 1 FROM allowed_zones a
                                  WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_timezone_names p WHERE p.name = a.name)),
                      format('allowed zones missing from pg_timezone_names: %s',
@@ -184,11 +184,8 @@ BEGIN
     PERFORM pg_temp.ok(cardinality(v_accepted) = 0,
                        format('zones off the allowlist the trigger accepts: %s', array_to_string(v_accepted, ', ')));
   END;
-  -- Factory and the posix/ copies are Postgres zone names, so only the allowlist keeps them out.
-  PERFORM pg_temp.ok((SELECT count(*) FROM pg_catalog.pg_timezone_names
-                      WHERE name IN ('Factory', 'posix/America/New_York')) = 2,
-                     'Factory and posix/America/New_York are in pg_timezone_names');
-  FOREACH v_bad IN ARRAY ARRAY['Factory', 'posix/America/New_York', 'localtime', 'right/UTC'] LOOP
+  -- Names TZDate cannot use, whether or not this Postgres installs them.
+  FOR v_bad IN SELECT jsonb_array_elements_text(doc -> 'unusableTimeZones') FROM fixture_cases LOOP
     PERFORM pg_temp.expect_state(format('UPDATE public.lab_sections SET time_zone = %L WHERE id = %s', v_bad, v_lab),
                                  '22023', format('lab rejects %s', v_bad));
   END LOOP;

@@ -31,7 +31,8 @@ COMMENT ON COLUMN public.class_sections.time_zone IS
   'IANA time zone that meeting_times is in. NULL means the course time zone (classes.time_zone).';
 
 -- time_zone must be on the section time zone allowlist, lib/sectionTimeZones.json, which the
--- section time zone picker offers. Postgres knows names the client cannot compute with: `Factory`
+-- section time zone picker offers: every US zone in the IANA country table and a curated set of
+-- others. A NULL zone inherits classes.time_zone, which this does not restrict. Postgres knows names the client cannot compute with: `Factory`
 -- and the `posix/` copies of every zone are in pg_timezone_names, and each turns TZDate into NaN,
 -- so checking pg_timezone_names alone let a roster manager (any role with manage_roster can write
 -- lab_sections directly) break every subscriber's calendar feed.
@@ -48,20 +49,25 @@ BEGIN
     RETURN NEW;
   END IF;
   IF NOT NEW.time_zone = ANY (ARRAY[
-    'America/New_York', 'America/Chicago', 'America/Denver', 'America/Phoenix',
-    'America/Los_Angeles', 'America/Anchorage', 'Pacific/Honolulu', 'America/Puerto_Rico',
-    'America/St_Johns', 'America/Halifax', 'America/Toronto', 'America/Winnipeg',
-    'America/Regina', 'America/Edmonton', 'America/Vancouver', 'America/Mexico_City',
-    'America/Bogota', 'America/Lima', 'America/Santiago', 'America/Sao_Paulo',
-    'America/Argentina/Buenos_Aires', 'Europe/London', 'Europe/Dublin', 'Europe/Lisbon',
-    'Europe/Madrid', 'Europe/Paris', 'Europe/Amsterdam', 'Europe/Berlin',
-    'Europe/Zurich', 'Europe/Rome', 'Europe/Stockholm', 'Europe/Athens',
-    'Europe/Helsinki', 'Europe/Istanbul', 'Africa/Lagos', 'Africa/Cairo',
-    'Africa/Johannesburg', 'Africa/Nairobi', 'Asia/Jerusalem', 'Asia/Dubai',
-    'Asia/Karachi', 'Asia/Kolkata', 'Asia/Dhaka', 'Asia/Bangkok',
-    'Asia/Singapore', 'Asia/Hong_Kong', 'Asia/Shanghai', 'Asia/Manila',
-    'Asia/Seoul', 'Asia/Tokyo', 'Australia/Perth', 'Australia/Adelaide',
-    'Australia/Brisbane', 'Australia/Sydney', 'Pacific/Auckland', 'UTC'
+    'America/New_York', 'America/Detroit', 'America/Kentucky/Louisville',
+    'America/Kentucky/Monticello', 'America/Indiana/Indianapolis', 'America/Indiana/Vincennes',
+    'America/Indiana/Winamac', 'America/Indiana/Marengo', 'America/Indiana/Petersburg',
+    'America/Indiana/Vevay', 'America/Chicago', 'America/Indiana/Tell_City', 'America/Indiana/Knox',
+    'America/Menominee', 'America/North_Dakota/Center', 'America/North_Dakota/New_Salem',
+    'America/North_Dakota/Beulah', 'America/Denver', 'America/Boise', 'America/Phoenix',
+    'America/Los_Angeles', 'America/Anchorage', 'America/Juneau', 'America/Sitka',
+    'America/Metlakatla', 'America/Yakutat', 'America/Nome', 'America/Adak', 'Pacific/Honolulu',
+    'America/Puerto_Rico', 'America/St_Johns', 'America/Halifax', 'America/Toronto',
+    'America/Winnipeg', 'America/Regina', 'America/Edmonton', 'America/Vancouver',
+    'America/Mexico_City', 'America/Bogota', 'America/Lima', 'America/Santiago',
+    'America/Sao_Paulo', 'America/Argentina/Buenos_Aires', 'Europe/London', 'Europe/Dublin',
+    'Europe/Lisbon', 'Europe/Madrid', 'Europe/Paris', 'Europe/Amsterdam', 'Europe/Berlin',
+    'Europe/Zurich', 'Europe/Rome', 'Europe/Stockholm', 'Europe/Athens', 'Europe/Helsinki',
+    'Europe/Istanbul', 'Africa/Lagos', 'Africa/Cairo', 'Africa/Johannesburg', 'Africa/Nairobi',
+    'Asia/Jerusalem', 'Asia/Dubai', 'Asia/Karachi', 'Asia/Kolkata', 'Asia/Dhaka', 'Asia/Bangkok',
+    'Asia/Singapore', 'Asia/Hong_Kong', 'Asia/Shanghai', 'Asia/Manila', 'Asia/Seoul', 'Asia/Tokyo',
+    'Australia/Perth', 'Australia/Adelaide', 'Australia/Brisbane', 'Australia/Sydney',
+    'Pacific/Auckland', 'UTC'
   ]::text[]) THEN
     RAISE EXCEPTION 'Unsupported time zone: %', NEW.time_zone
       USING ERRCODE = '22023', HINT = 'Pick one of the time zones the section time zone picker offers.';

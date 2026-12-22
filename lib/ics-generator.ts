@@ -104,7 +104,9 @@ function generateVEVENT(event: ICSEvent, usedTimeZones: Set<string>): string {
     lines.push(timedICSProperty("DTSTART", event.startTime, event.timezone, usedTimeZones));
   }
 
-  // DTEND
+  // DTEND. A timed event with no length is written without one: RFC 5545 3.8.2.2 requires DTEND
+  // to be later than DTSTART, and a DTSTART alone is an event that takes no time.
+  const hasLength = new Date(event.endTime).getTime() > new Date(event.startTime).getTime();
   if (event.allDay) {
     // For all-day events, DTEND is exclusive (day after)
     const endDate = typeof event.endTime === "string" ? new Date(event.endTime) : event.endTime;
@@ -112,7 +114,7 @@ function generateVEVENT(event: ICSEvent, usedTimeZones: Set<string>): string {
     nextDay.setUTCDate(nextDay.getUTCDate() + 1);
     const dtend = formatICSDateTime(nextDay, event.timezone, true);
     lines.push(`DTEND;VALUE=DATE:${dtend}`);
-  } else {
+  } else if (hasLength) {
     lines.push(timedICSProperty("DTEND", event.endTime, event.timezone, usedTimeZones));
   }
 

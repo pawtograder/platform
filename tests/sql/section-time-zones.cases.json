@@ -1,5 +1,6 @@
 {
-  "description": "Lab-based due dates for lab sections with their own time zone (#986). Read by tests/sql/section-time-zones.sql (public._calculate_effective_due_date) and tests/unit/lab-due-date-section-time-zone.test.ts (lib/labDueDate.ts). Both assert the same expected instant, so server and client agree on every case. expected null means no meeting qualifies and the assignment's own due date applies. startTime, where present, is used only by the calendar tests (the SQL test starts every lab at 00:00).",
+  "description": "Lab-based due dates for lab sections with their own time zone (#986). Read by tests/sql/section-time-zones.sql (public._calculate_effective_due_date) and tests/unit/lab-due-date-section-time-zone.test.ts (lib/labDueDate.ts). Both assert the same expected instant, so server and client agree on every case. expected null means no meeting qualifies and the assignment's own due date applies. startTime and expectedStart, where present, are used only by the calendar tests (the SQL test starts every lab at 00:00): expectedStart is where the calendar event starts, and an event whose expectedStart equals expected is an instant with no DTEND. unusableTimeZones are names TZDate cannot use; the database must reject each, and the calendars must skip a meeting stored with one.",
+  "unusableTimeZones": ["Factory", "posix/America/New_York", "right/UTC", "localtime"],
   "cases": [
     {
       "name": "Oakland lab in a Boston course: 17:00 is read in Pacific time",
@@ -100,7 +101,8 @@
       "meetings": ["2026-03-01", "2026-03-08", "2026-03-15"],
       "dueDate": "2026-03-09T00:00:00Z",
       "minutesDueAfterLab": 0,
-      "expected": "2026-03-08T10:30:00Z"
+      "expected": "2026-03-08T10:30:00Z",
+      "expectedStart": "2026-03-08T10:00:00Z"
     },
     {
       "name": "Spring gap in Los Angeles: a 02:45-03:15 lab starts in the gap and ends at 03:15 PDT (10:15Z)",
@@ -111,7 +113,44 @@
       "meetings": ["2026-03-01", "2026-03-08", "2026-03-15"],
       "dueDate": "2026-03-09T00:00:00Z",
       "minutesDueAfterLab": 0,
-      "expected": "2026-03-08T10:15:00Z"
+      "expected": "2026-03-08T10:15:00Z",
+      "expectedStart": "2026-03-08T10:00:00Z"
+    },
+    {
+      "name": "Spring gap in Los Angeles: a 02:15-03:15 lab starts at 03:00 PDT, the end of the gap, and ends at 03:15 PDT (10:15Z)",
+      "courseTimeZone": "America/New_York",
+      "labTimeZone": "America/Los_Angeles",
+      "startTime": "02:15:00",
+      "endTime": "03:15:00",
+      "meetings": ["2026-03-01", "2026-03-08", "2026-03-15"],
+      "dueDate": "2026-03-09T00:00:00Z",
+      "minutesDueAfterLab": 0,
+      "expected": "2026-03-08T10:15:00Z",
+      "expectedStart": "2026-03-08T10:00:00Z"
+    },
+    {
+      "name": "Spring gap in Los Angeles: a 02:15-03:45 lab starts at 03:00 PDT and ends at 03:45 PDT (10:45Z)",
+      "courseTimeZone": "America/New_York",
+      "labTimeZone": "America/Los_Angeles",
+      "startTime": "02:15:00",
+      "endTime": "03:45:00",
+      "meetings": ["2026-03-01", "2026-03-08", "2026-03-15"],
+      "dueDate": "2026-03-09T00:00:00Z",
+      "minutesDueAfterLab": 0,
+      "expected": "2026-03-08T10:45:00Z",
+      "expectedStart": "2026-03-08T10:00:00Z"
+    },
+    {
+      "name": "Spring gap in Los Angeles: a 02:15-03:00 lab has no length left; it is an instant at 03:00 PDT (10:00Z)",
+      "courseTimeZone": "America/New_York",
+      "labTimeZone": "America/Los_Angeles",
+      "startTime": "02:15:00",
+      "endTime": "03:00:00",
+      "meetings": ["2026-03-01", "2026-03-08", "2026-03-15"],
+      "dueDate": "2026-03-09T00:00:00Z",
+      "minutesDueAfterLab": 0,
+      "expected": "2026-03-08T10:00:00Z",
+      "expectedStart": "2026-03-08T10:00:00Z"
     },
     {
       "name": "Spring gap in Berlin, east of UTC: a lab ending 02:30, which does not exist, ends at 03:30 CEST (01:30Z)",
@@ -122,7 +161,8 @@
       "meetings": ["2026-03-22", "2026-03-29", "2026-04-05"],
       "dueDate": "2026-03-30T00:00:00Z",
       "minutesDueAfterLab": 0,
-      "expected": "2026-03-29T01:30:00Z"
+      "expected": "2026-03-29T01:30:00Z",
+      "expectedStart": "2026-03-29T01:00:00Z"
     },
     {
       "name": "No Oakland meeting has ended by the deadline: fall back to the assignment due date",
