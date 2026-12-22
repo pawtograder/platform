@@ -369,16 +369,16 @@ export function useReferencedContent(
 }
 
 /**
- * Hook to check if all dependencies of a column have been released
- * Sets up subscriptions to watch for changes in grades and release status
+ * The gradebook columns a column depends on (transitively), and every assignment it or those
+ * columns read through assignments(...) or assignment_released(...).
  */
 function collectColumnDependencyGraph(
   columnId: number,
   gradebookController: GradebookController
-): { columnIds: number[]; hasAssignmentDependencies: boolean } {
+): { columnIds: number[]; assignmentIds: number[] } {
   const visited = new Set<number>();
   const dependencies: number[] = [];
-  let hasAssignmentDependencies = false;
+  const assignmentIds = new Set<number>();
 
   const collectDependencies = (colId: number) => {
     if (visited.has(colId)) return;
@@ -388,8 +388,8 @@ function collectColumnDependencyGraph(
     if (!col?.dependencies) return;
 
     const deps = col.dependencies as GradebookColumnDependencies;
-    if (deps.assignments && deps.assignments.length > 0) {
-      hasAssignmentDependencies = true;
+    for (const assignmentId of deps.assignments ?? []) {
+      assignmentIds.add(assignmentId);
     }
     if (deps.gradebook_columns) {
       for (const depId of deps.gradebook_columns) {
@@ -400,26 +400,74 @@ function collectColumnDependencyGraph(
   };
 
   collectDependencies(columnId);
-  return { columnIds: [...new Set(dependencies)], hasAssignmentDependencies };
+  return { columnIds: [...new Set(dependencies)], assignmentIds: [...assignmentIds] };
 }
 
-export function useHasAssignmentDependencies(columnId: number): boolean {
+/** Active submissions with a grading review, and how many of those reviews are released. */
+export type AssignmentReleaseCounts = { graded: number; released: number };
+
+/**
+ * Whether students can see the assignment grades a calculated column reads (#524), summed over
+ * every assignment it depends on, directly or through other columns. Assignments with no graded
+ * submission don't count. `unknown` means the summary hasn't loaded (or failed to).
+ */
+export type AssignmentDependencyRelease =
+  | { state: "none" }
+  | { state: "unknown" }
+  | { state: "released" | "not_released" | "mixed"; released: number; graded: number };
+
+/** Per-assignment release counts for the class, refreshed as reviews are released (staff only). */
+export function useAssignmentReleaseSummary(): ReadonlyMap<number, AssignmentReleaseCounts> | null {
+  const gradebookController = useGradebookController();
+  const [summary, setSummary] = useState(gradebookController.assignmentReleaseSummary);
+  useEffect(() => {
+    const unsubscribe = gradebookController.subscribeToAssignmentReleaseSummary(() =>
+      setSummary(gradebookController.assignmentReleaseSummary)
+    );
+    setSummary(gradebookController.assignmentReleaseSummary);
+    return unsubscribe;
+  }, [gradebookController]);
+  return summary;
+}
+
+export function useAssignmentDependencyRelease(columnId: number): AssignmentDependencyRelease {
   const gradebookController = useGradebookController();
   const columns = gradebookController.gradebook_columns.rows;
-  return useMemo(
-    () => collectColumnDependencyGraph(columnId, gradebookController).hasAssignmentDependencies,
+  const summary = useAssignmentReleaseSummary();
+  const assignmentIds = useMemo(
+    () => collectColumnDependencyGraph(columnId, gradebookController).assignmentIds,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [columnId, gradebookController, columns]
   );
+  return useMemo((): AssignmentDependencyRelease => {
+    if (assignmentIds.length === 0) return { state: "none" };
+    if (!summary) return { state: "unknown" };
+    let graded = 0;
+    let released = 0;
+    for (const id of assignmentIds) {
+      const counts = summary.get(id);
+      if (!counts) continue;
+      graded += counts.graded;
+      released += counts.released;
+    }
+    // Nothing graded yet: students and staff both see no score, so nothing is hidden.
+    if (graded === 0 || released === graded) return { state: "released", released, graded };
+    if (released === 0) return { state: "not_released", released, graded };
+    return { state: "mixed", released, graded };
+  }, [assignmentIds, summary]);
 }
 
+/**
+ * Whether every gradebook column a column depends on (transitively) is released to every student.
+ * Assignment dependencies are reported separately by useAssignmentDependencyRelease.
+ */
 export function useAreAllDependenciesReleased(columnId: number): boolean {
   const gradebookController = useGradebookController();
   const column = gradebookController.gradebook_columns.rows.find((col) => col.id === columnId);
   const [dependenciesReleased, setDependenciesReleased] = useState(false);
 
-  // Get all dependency column IDs recursively, plus whether any assignment dependencies exist.
-  const { columnIds: allDependencyColumnIds, hasAssignmentDependencies } = useMemo(
+  // Get all dependency column IDs recursively.
+  const { columnIds: allDependencyColumnIds } = useMemo(
     () => collectColumnDependencyGraph(columnId, gradebookController),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [columnId, gradebookController, column?.dependencies]
@@ -429,13 +477,6 @@ export function useAreAllDependenciesReleased(columnId: number): boolean {
   const checkDependencies = useCallback(() => {
     if (!column?.dependencies) {
       setDependenciesReleased(true);
-      return;
-    }
-
-    // Assignment review release is per-student on submission_reviews, not derivable solely from
-    // gradebook_columns; avoid asserting full release when any assignment dependency is present.
-    if (hasAssignmentDependencies) {
-      setDependenciesReleased(false);
       return;
     }
 
@@ -453,7 +494,7 @@ export function useAreAllDependenciesReleased(columnId: number): boolean {
     });
 
     setDependenciesReleased(allReleased);
-  }, [column, allDependencyColumnIds, hasAssignmentDependencies, gradebookController]);
+  }, [column, allDependencyColumnIds, gradebookController]);
 
   // Initial check
   useEffect(() => {
@@ -1479,6 +1520,12 @@ export class GradebookController {
 
   // Refetch tracking
   private _isAnyTableRefetching: boolean = false;
+  /** Per-assignment release counts (#524); null until the first fetch succeeds. */
+  private _assignmentReleaseSummary: Map<number, AssignmentReleaseCounts> | null = null;
+  private _assignmentReleaseListeners = new Set<() => void>();
+  private _assignmentReleaseUnsubscribes: (() => void)[] = [];
+  private _assignmentReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+  private _assignmentReleaseFetchSeq = 0;
   private _refetchStatusListeners: ((isRefetching: boolean) => void)[] = [];
   private _tableRefetchUnsubscribes: (() => void)[] = [];
 
@@ -1675,7 +1722,77 @@ export class GradebookController {
     }
   }
 
+  public get assignmentReleaseSummary(): ReadonlyMap<number, AssignmentReleaseCounts> | null {
+    return this._assignmentReleaseSummary;
+  }
+
+  /**
+   * Listen for changes to the per-assignment release counts. The first listener starts loading
+   * them (staff only), and they are refetched a few seconds after reviews change or gradebook rows
+   * are recalculated, which is what releasing a grading review does. The last listener stops it.
+   */
+  public subscribeToAssignmentReleaseSummary(listener: () => void): () => void {
+    this._assignmentReleaseListeners.add(listener);
+    if (this._assignmentReleaseListeners.size === 1) {
+      this._startAssignmentReleaseSummary();
+    }
+    return () => {
+      this._assignmentReleaseListeners.delete(listener);
+      if (this._assignmentReleaseListeners.size === 0) {
+        this._stopAssignmentReleaseSummary();
+      }
+    };
+  }
+
+  private _startAssignmentReleaseSummary() {
+    if (!this._isInstructorOrGrader) return;
+    void this._fetchAssignmentReleaseSummary();
+    const schedule = () => {
+      if (this._assignmentReleaseTimer) clearTimeout(this._assignmentReleaseTimer);
+      this._assignmentReleaseTimer = setTimeout(() => {
+        this._assignmentReleaseTimer = null;
+        void this._fetchAssignmentReleaseSummary();
+      }, 3000);
+    };
+    this._assignmentReleaseUnsubscribes = [
+      this._classRealTimeController.subscribeToTable("submission_reviews", schedule),
+      this._classRealTimeController.subscribeToTable("gradebook_row_recalc_state", schedule)
+    ];
+  }
+
+  private _stopAssignmentReleaseSummary() {
+    this._assignmentReleaseUnsubscribes.forEach((unsubscribe) => unsubscribe());
+    this._assignmentReleaseUnsubscribes = [];
+    if (this._assignmentReleaseTimer) {
+      clearTimeout(this._assignmentReleaseTimer);
+      this._assignmentReleaseTimer = null;
+    }
+    // A response still in flight is dropped.
+    this._assignmentReleaseFetchSeq++;
+  }
+
+  private async _fetchAssignmentReleaseSummary() {
+    const seq = ++this._assignmentReleaseFetchSeq;
+    const { data, error } = await createClient().rpc("gradebook_assignment_release_summary", {
+      p_class_id: this.class_id
+    });
+    if (seq !== this._assignmentReleaseFetchSeq) return;
+    if (error) {
+      // Keep the last good summary; the header falls back to its generic note while it is null.
+      Sentry.captureException(error);
+      return;
+    }
+    const summary = new Map<number, AssignmentReleaseCounts>();
+    for (const row of data ?? []) {
+      summary.set(row.assignment_id, { graded: row.graded_count, released: row.released_count });
+    }
+    this._assignmentReleaseSummary = summary;
+    this._assignmentReleaseListeners.forEach((listener) => listener());
+  }
+
   close() {
+    this._stopAssignmentReleaseSummary();
+    this._assignmentReleaseListeners.clear();
     this.gradebook_row.close();
     this.gradebook_columns.close();
     this.gradebook_column_groups.close();

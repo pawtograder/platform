@@ -16057,6 +16057,14 @@ export type Database = {
         Returns: boolean;
       };
       github_team_slugify: { Args: { p_value: string }; Returns: string };
+      gradebook_assignment_release_summary: {
+        Args: { p_class_id: number };
+        Returns: {
+          assignment_id: number;
+          graded_count: number;
+          released_count: number;
+        }[];
+      };
       gradebook_auto_layout: {
         Args: { p_gradebook_id: number };
         Returns: undefined;

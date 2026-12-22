@@ -3166,6 +3166,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   github_org_invite_window_open: "none",
   // UNCERTAIN: Pure slug helper; output is only PII when the input is built from usernames (team names), marked handle to be safe
   github_team_slugify: "handle",
+  gradebook_assignment_release_summary: "none",
   gradebook_auto_layout: "none",
   gradebook_auto_layout_inner: "none",
   gradebook_column_family_display_name: "none",

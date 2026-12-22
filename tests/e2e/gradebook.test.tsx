@@ -1430,6 +1430,62 @@ test.describe("Gradebook Page - Comprehensive", () => {
       }
     }).toPass({ timeout: 60_000 });
   });
+
+  test("Assignment column headers show whether students can see the grades (#524)", async ({ page }) => {
+    // Assignment 1's grading review is released (beforeAll). Give assignment 3 a graded but
+    // unreleased submission; its header must stop claiming students see what staff see.
+    const { data: classAssignments, error: assignmentsError } = await supabase
+      .from("assignments")
+      .select("id, slug")
+      .eq("class_id", course.id)
+      .order("id", { ascending: true });
+    if (assignmentsError) throw new Error(`Failed to read assignments: ${assignmentsError.message}`);
+    const [released, , unreleased] = classAssignments ?? [];
+    expect(unreleased, "a third assignment").toBeDefined();
+    await insertPreBakedSubmission({
+      student_profile_id: students[2].private_profile_id,
+      assignment_id: unreleased.id,
+      class_id: course.id
+    });
+
+    // The summary the header reads, as the instructor sees it.
+    const instructorClient = await createAuthenticatedClient(instructor!);
+    const { data: summary, error: summaryError } = await instructorClient.rpc("gradebook_assignment_release_summary", {
+      p_class_id: course.id
+    });
+    expect(summaryError).toBeNull();
+    const countsFor = (assignmentId: number) => summary?.find((r) => r.assignment_id === assignmentId);
+    expect(countsFor(released.id)).toMatchObject({ graded_count: 1, released_count: 1 });
+    expect(countsFor(unreleased.id)).toMatchObject({ graded_count: 1, released_count: 0 });
+
+    const columnNameFor = async (slug: string | null) => {
+      const { data, error } = await supabase
+        .from("gradebook_columns")
+        .select("name")
+        .eq("class_id", course.id)
+        .eq("score_expression", `assignments("${slug}")`)
+        .single();
+      if (error) throw new Error(`Failed to read the assignment column: ${error.message}`);
+      return data.name;
+    };
+
+    await page.reload();
+    const tableRegion = page.getByRole("region", { name: "Instructor Gradebook Table" });
+    await tableRegion.getByRole("button", { name: "Expand all groups" }).click();
+    await waitForVirtualizerIdle(page);
+    const visibilityOf = async (slug: string | null) =>
+      tableRegion
+        .locator('[role="columnheader"]')
+        .filter({ hasText: new RegExp(`^${escapeRegExp(await columnNameFor(slug))}`) })
+        .locator("[data-release-visibility]")
+        .first();
+    await expect(await visibilityOf(released.slug)).toHaveAttribute("data-release-visibility", "released", {
+      timeout: 30_000
+    });
+    await expect(await visibilityOf(unreleased.slug)).toHaveAttribute("data-release-visibility", "not_released", {
+      timeout: 30_000
+    });
+  });
 });
 
 test.describe("Gradebook Page - CSV Render Export", () => {

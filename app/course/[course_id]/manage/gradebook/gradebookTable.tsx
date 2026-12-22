@@ -19,7 +19,7 @@ import {
 } from "@/hooks/useCourseController";
 import {
   useAreAllDependenciesReleased,
-  useHasAssignmentDependencies,
+  useAssignmentDependencyRelease,
   useGradebookColumn,
   useGradebookColumnGrades,
   useGradebookColumnGroups,
@@ -120,6 +120,11 @@ import { TbEye, TbEyeOff, TbFilter } from "react-icons/tb";
 import { WhatIf } from "../../gradebook/whatIf";
 import { ExpressionBuilder, shouldBlockSave } from "@/app/course/[course_id]/manage/gradebook/expressionBuilder";
 import type { ValidationResult } from "@/lib/gradebookExpressionTester";
+import {
+  calculatedColumnVisibility,
+  calculatedColumnVisibilityNote,
+  type CalculatedColumnVisibility
+} from "@/lib/gradebookReleaseStatus";
 import GradebookCell from "./gradebookCell";
 import {
   applyGroupChoice,
@@ -1783,7 +1788,7 @@ type ReleaseSectionGroup = { id: number | null; name: string; studentIds: string
 // Unified header release-badge status for a single gradebook column (see GradebookColumnHeader).
 type ReleaseStatus =
   | { kind: "staff_only" }
-  | { kind: "calculated"; allReleased: boolean | null }
+  | { kind: "calculated"; visibility: CalculatedColumnVisibility; note: string }
   | { kind: "released" }
   | { kind: "not_released" }
   | { kind: "mixed"; released: number; total: number };
@@ -2122,7 +2127,7 @@ function GradebookColumnHeader({
   const column = useGradebookColumn(column_id);
   const gradebookController = useGradebookController();
   const areAllDependenciesReleased = useAreAllDependenciesReleased(column_id);
-  const hasAssignmentDependencies = useHasAssignmentDependencies(column_id);
+  const assignmentDependencyRelease = useAssignmentDependencyRelease(column_id);
   const allGrades = useGradebookColumnGrades(column_id);
 
   // Check for mixed release status (some students have released grades, others don't)
@@ -2147,9 +2152,17 @@ function GradebookColumnHeader({
   const liveReleaseStatus = useMemo((): ReleaseStatus => {
     if (column.instructor_only) return { kind: "staff_only" };
     if (column.score_expression) {
+      const visibility = calculatedColumnVisibility({
+        hasColumnDependencies: Boolean(
+          (column.dependencies as { gradebook_columns?: number[] } | null)?.gradebook_columns?.length
+        ),
+        columnDependenciesReleased: areAllDependenciesReleased,
+        assignments: assignmentDependencyRelease
+      });
       return {
         kind: "calculated",
-        allReleased: hasAssignmentDependencies ? null : areAllDependenciesReleased
+        visibility,
+        note: calculatedColumnVisibilityNote(visibility, assignmentDependencyRelease)
       };
     }
     const total = releasedByStudent.size;
@@ -2162,8 +2175,9 @@ function GradebookColumnHeader({
     column.instructor_only,
     column.score_expression,
     column.released,
+    column.dependencies,
     areAllDependenciesReleased,
-    hasAssignmentDependencies,
+    assignmentDependencyRelease,
     releasedByStudent
   ]);
   // During a refetch, useGradebookColumnGrades blanks to [] to avoid showing partial data. For a
@@ -2416,12 +2430,8 @@ function GradebookColumnHeader({
     }
     if (column.score_expression) {
       ret.push(`Auto-calculated using: ${column.score_expression}`);
-      if (hasAssignmentDependencies) {
-        ret.push("Students see this value calculated based on released dependencies");
-      } else if (areAllDependenciesReleased) {
-        ret.push("Students see the same calculation as you");
-      } else {
-        ret.push("Some dependencies are not released - students cannot see the same calculation that you see");
+      if (releaseStatus.kind === "calculated") {
+        ret.push(releaseStatus.note);
       }
 
       // Add mixed release status information
@@ -2453,7 +2463,7 @@ function GradebookColumnHeader({
         ))}
       </VStack>
     );
-  }, [column, areAllDependenciesReleased, hasAssignmentDependencies, hasMixedReleaseStatus, allGrades, releaseStatus]);
+  }, [column, hasMixedReleaseStatus, allGrades, releaseStatus]);
 
   return (
     <VStack gap={0} alignItems="stretch" w="100%" minH="48px" height="100%">
@@ -2733,26 +2743,26 @@ function GradebookColumnHeader({
                 </Box>
               ) : releaseStatus.kind === "calculated" ? (
                 <Box position="relative" zIndex={10000}>
-                  <WrappedTooltip
-                    portalled
-                    content={
-                      releaseStatus.allReleased === null
-                        ? "Visibility: Students see this value calculated based on released dependencies"
-                        : releaseStatus.allReleased
-                          ? "Calculated: students see the same value (all dependencies are released)"
-                          : "Calculated: partially visible — some dependencies are not released, so students see a different value than you"
-                    }
-                  >
+                  <WrappedTooltip portalled content={`Calculated. ${releaseStatus.note}`}>
                     <Icon
-                      as={releaseStatus.allReleased === true ? FaLockOpen : LucideInfo}
+                      as={
+                        releaseStatus.visibility === "released"
+                          ? FaLockOpen
+                          : releaseStatus.visibility === "not_released"
+                            ? FaLock
+                            : LucideInfo
+                      }
                       size="sm"
                       color={
-                        releaseStatus.allReleased === null
-                          ? "blue.500"
-                          : releaseStatus.allReleased
-                            ? "green.500"
-                            : "yellow.600"
+                        releaseStatus.visibility === "released"
+                          ? "green.500"
+                          : releaseStatus.visibility === "not_released"
+                            ? "orange.500"
+                            : releaseStatus.visibility === "mixed"
+                              ? "yellow.600"
+                              : "blue.500"
                       }
+                      data-release-visibility={releaseStatus.visibility}
                     />
                   </WrappedTooltip>
                 </Box>
