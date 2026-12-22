@@ -9,6 +9,7 @@ import {
   filterDigestItems,
   isHelpRequestEmailExpired
 } from "./helpRequestDigestFilter.ts";
+import { classifyArchiveResult, type ArchiveOutcome } from "./queueArchive.ts";
 import type { DiscussionThreadNotification, Notification, NotificationEnvelope } from "../_shared/FunctionTypes.d.ts";
 import nodemailer from "npm:nodemailer";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
@@ -572,21 +573,23 @@ async function archiveMessage(
   adminSupabase: SupabaseClient<Database>,
   msgId: number,
   scope: Sentry.Scope
-): Promise<boolean> {
+): Promise<ArchiveOutcome> {
   try {
     // The `error` FIELD, not just a throw. supabase-js resolves RPC failures rather than rejecting,
     // so the try/catch alone never saw them: every archive "succeeded", the disabled-email path
     // logged that it had archived the whole batch and returned work-done, and the messages were
-    // still in the queue with vt pushed out an hour. Returning a boolean rather than swallowing it
-    // is what lets the caller tell a real suppression from a failed one.
-    const { error } = await adminSupabase.schema("pgmq_public").rpc("archive", {
+    // still in the queue with vt pushed out an hour. Returning the outcome rather than swallowing it
+    // is what lets the caller tell a real suppression from a failed one. The RPC's own result
+    // matters too: false means the message was no longer in the queue, so this call archived
+    // nothing ("absent", not a failure).
+    const { data, error } = await adminSupabase.schema("pgmq_public").rpc("archive", {
       queue_name: "notification_emails",
       message_id: msgId
     });
     if (error) {
       throw error;
     }
-    return true;
+    return classifyArchiveResult({ data, error });
   } catch (error) {
     // Clone before annotating. Callers pass long-lived scopes -- runBatchHandler's `scope` lives
     // for the isolate, and `emailScope` spans a whole batch -- so setting `archive_error` on the
@@ -603,7 +606,7 @@ async function archiveMessage(
     });
     Sentry.captureException(error, archiveScope);
     console.error(`Failed to archive message ${msgId}: ${error}`);
-    return false;
+    return "failed";
   }
 }
 
@@ -841,7 +844,7 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
     const archiveResults = await Promise.all(
       pendingNotifications.map((n) => archiveMessage(adminSupabase, n.msg_id, scope))
     );
-    const archiveFailures = archiveResults.filter((ok) => !ok).length;
+    const archiveFailures = archiveResults.filter((outcome) => outcome === "failed").length;
     if (archiveFailures > 0) {
       // Reported as a failure, not folded into the success log. These messages are still in the
       // queue with vt pushed an hour out, so claiming the batch was suppressed hides a backlog
@@ -1156,8 +1159,9 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
     const expiredHelp = helpCreated.filter((n) => isHelpRequestEmailExpired(n.enqueued_at, nowMs));
     const freshHelp = helpCreated.filter((n) => !isHelpRequestEmailExpired(n.enqueued_at, nowMs));
     if (expiredHelp.length > 0) {
-      const archived = await Promise.all(expiredHelp.map((n) => archiveMessage(adminSupabase, n.msg_id, scope)));
-      const archivedCount = archived.filter(Boolean).length;
+      const outcomes = await Promise.all(expiredHelp.map((n) => archiveMessage(adminSupabase, n.msg_id, scope)));
+      // Only archives this call made: "absent" means another worker already took the message.
+      const archivedCount = outcomes.filter((outcome) => outcome === "archived").length;
       if (archivedCount > 0) {
         console.warn(
           `Archived ${archivedCount} help request email(s) unsent: older than the help request email expiry`

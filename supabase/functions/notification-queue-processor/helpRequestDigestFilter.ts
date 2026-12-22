@@ -16,9 +16,11 @@ export type NotifyDecisionRow = { user_id: string; class_id: number; help_queue_
 /**
  * How long a help request creation email is worth sending: two hours after it was enqueued. Its
  * point is "a student is waiting now"; most requests are picked up or closed well within that, so a
- * later email is noise. It also bounds retries without counting reads: read_ct goes up for every
- * failed attempt (SMTP, context fetches, decisions), and the queue read hides a message for an
- * hour, so a message held after a failure gets one more attempt before it expires.
+ * later email is noise. The cutoff is absolute, from enqueue time, whether or not delivery was ever
+ * attempted: a backlog or outage longer than two hours drops those emails, and nothing guarantees
+ * a retry inside the window (a read hides a message for an hour). The in-app notification is not
+ * affected. It also bounds retries without counting reads, since read_ct goes up for every failed
+ * attempt (SMTP, context fetches, decisions).
  */
 export const HELP_REQUEST_EMAIL_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 

@@ -15,6 +15,7 @@ import {
   HELP_REQUEST_EMAIL_MAX_AGE_MS,
   isHelpRequestEmailExpired
 } from "@/supabase/functions/notification-queue-processor/helpRequestDigestFilter";
+import { classifyArchiveResult } from "@/supabase/functions/notification-queue-processor/queueArchive";
 
 type Item = { help_request_id: number; help_queue_id: number };
 
@@ -112,6 +113,12 @@ describe("help request email expiry", () => {
     expect(isHelpRequestEmailExpired("2026-12-22T16:30:00Z", now)).toBe(false);
     expect(isHelpRequestEmailExpired("2026-12-22T15:59:59Z", now)).toBe(true);
   });
+  it("is measured from when the email was queued, not from the first read", () => {
+    // A backlog delays the first read past the cutoff: the email is dropped on that first read,
+    // without any delivery attempt. (The in-app notification is unaffected.)
+    const firstRead = Date.parse("2026-12-22T18:15:00Z");
+    expect(isHelpRequestEmailExpired("2026-12-22T16:10:00Z", firstRead)).toBe(true);
+  });
   it("treats an unreadable timestamp as expired rather than keeping it forever", () => {
     expect(isHelpRequestEmailExpired("not a date", now)).toBe(true);
   });
@@ -126,5 +133,17 @@ describe("decisionFailureKind", () => {
       "transient"
     );
     expect(decisionFailureKind({ message: "fetch failed" })).toBe("transient");
+  });
+});
+
+describe("classifyArchiveResult", () => {
+  it("counts a message as archived only when pgmq returns true", () => {
+    expect(classifyArchiveResult({ data: true, error: null })).toBe("archived");
+  });
+  it("reads false as a message that was no longer in the queue (archived or deleted elsewhere)", () => {
+    expect(classifyArchiveResult({ data: false, error: null })).toBe("absent");
+  });
+  it("reads an error as a failed archive", () => {
+    expect(classifyArchiveResult({ data: null, error: { message: "boom" } })).toBe("failed");
   });
 });
