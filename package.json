@@ -56,6 +56,8 @@
     "a11y:agent": "cross-env A11Y_AGENT=1 playwright test tests/e2e/a11y-agent.spec.ts --project=chromium",
     "a11y:agent:report": "npx tsx tools/a11y-judge/agent/report.ts --trajectories a11y-trajectories/latest",
     "a11y:generate-specs": "npx tsx tools/a11y-judge/agent/generateSpec.ts --trajectories a11y-trajectories/latest",
+    "a11y:coverage": "cross-env A11Y_COVERAGE=1 playwright test tests/e2e/a11y-coverage.test.tsx --project=chromium --workers=4",
+    "a11y:coverage:update": "cross-env A11Y_COVERAGE=1 A11Y_BASELINE_UPDATE=1 playwright test tests/e2e/a11y-coverage.test.tsx --project=chromium --workers=1",
     "a11y:tasks": "cross-env A11Y_TASKS=1 playwright test tests/e2e/a11y-tasks --project=chromium --workers=1",
     "a11y:tasks:video": "npx tsx tools/a11y-judge/videos/run.ts",
     "a11y:agent:eval": "npx tsx tools/a11y-judge/agent/evalReport.ts",
