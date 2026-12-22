@@ -560,9 +560,7 @@ async function buildCurrentGradebookState(
       topic_id: c.topic_id,
       attempt_number: c.attempt_number,
       assignment_backed: assignmentBackedIds.has(c.id),
-      dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null,
-      score_expression: c.score_expression,
-      instructor_only: c.instructor_only
+      dependencies: c.dependencies as { gradebook_columns?: number[]; assignments?: number[] } | null
     })),
     groups: groups.map((g) => ({
       id: g.id,
@@ -1853,13 +1851,16 @@ async function handleColumnsUpdate(ctx: MCPAuthContext, params: Record<string, u
       );
     }
     if (params.instructor_only === true) {
-      // A per-student release leaves the column flag false, so count the released cells too.
-      const { count, error: releasedError } = await supabase
-        .from("gradebook_column_students")
-        .select("id", { count: "exact", head: true })
-        .eq("gradebook_column_id", col.id)
-        .eq("is_private", true)
-        .eq("released", true);
+      // A per-student release leaves the column flag false, so count a normal column's released
+      // cells too (a calculated column's cell flags are bookkeeping; see staffOnlySwitchProblem).
+      const { count, error: releasedError } = col.score_expression
+        ? { count: 0, error: null }
+        : await supabase
+            .from("gradebook_column_students")
+            .select("id", { count: "exact", head: true })
+            .eq("gradebook_column_id", col.id)
+            .eq("is_private", true)
+            .eq("released", true);
       if (releasedError) {
         throw new CLICommandError(
           `Failed to read the release state of column "${col.slug}": ${releasedError.message}`,
@@ -2056,15 +2057,27 @@ async function handleColumnsRelease(ctx: MCPAuthContext, params: Record<string, 
       }
       changed.push({ id: col.id, slug: col.slug, name: col.name, converted_from_instructor_only: true });
     } else {
-      const { error } = await supabase
+      let update = supabase
         .from("gradebook_columns")
         .update({ released })
         .eq("id", col.id)
         .eq("gradebook_id", gradebook.id);
+      // A column made staff-only since it was read must not be released this way: that would show
+      // every cell to students. Staff-only columns go through release_instructor_only_gradebook_column.
+      if (released) update = update.eq("instructor_only", false);
+      const { data: updatedRows, error } = await update.select("id");
       if (error) {
         throw new CLICommandError(
           `Failed to ${released ? "release" : "unrelease"} column "${col.slug}": ${error.message}`,
           500
+        );
+      }
+      if (!updatedRows || updatedRows.length === 0) {
+        throw new CLICommandError(
+          released
+            ? `Column "${col.slug}" was not released: it was made instructor-only or removed since it was read. Re-run the command; to release an instructor-only column, pass --release-instructor-only.`
+            : `Column "${col.slug}" was not unreleased: it no longer exists in this gradebook.`,
+          409
         );
       }
       changed.push({ id: col.id, slug: col.slug, name: col.name, converted_from_instructor_only: false });

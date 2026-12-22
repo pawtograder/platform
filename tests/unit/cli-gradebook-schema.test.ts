@@ -508,17 +508,15 @@ describe("gradebookSchema", () => {
       ]
     });
 
-    it("warns when the prefix reads a column a rule-managed standing column cannot load", () => {
+    it("does not warn when the prefix reads a column: the recalculation loads it for every column", () => {
+      // Review of ace3cbf4: prefix values are dependencies only of the columns that read them, and
+      // prefixReadDependencies loads what the prefix reads for rule-managed standings as well.
       const current = makeCurrentState();
       const desired = docWithPrefix(current, 'x = gradebook_columns("assignment-hw1")');
       const diff = computeGradebookSchemaDiff(current, desired, { prune: false });
       const preflight = preflightGradebookSchemaPlan(current, desired, diff, tools);
       expect(preflight.errors).toEqual([]);
-      expect(preflight.warnings).toContainEqual(
-        expect.stringContaining(
-          'expression_prefix reads "assignment-hw1", but rule-managed standing column(s) "topic-coupling"'
-        )
-      );
+      expect(preflight.warnings.filter((w) => w.includes("expression_prefix"))).toEqual([]);
     });
 
     it("does not warn for a prefix that reads no columns", () => {
@@ -1151,17 +1149,31 @@ describe("planColumnRelease", () => {
 // still false) left those students' public cells holding the score.
 describe("staffOnlySwitchProblem", () => {
   it("refuses a column released to some students while the column flag is false", () => {
-    expect(staffOnlySwitchProblem({ slug: "quiz", released: false }, 3)).toBe(
+    expect(staffOnlySwitchProblem({ slug: "quiz", released: false, score_expression: null }, 3)).toBe(
       'Column "quiz" is released to 3 students and cannot be marked instructor-only. Unrelease it first ("gradebook columns unrelease").'
     );
-    expect(staffOnlySwitchProblem({ slug: "quiz", released: false }, 1)).toContain("released to 1 student and");
+    expect(staffOnlySwitchProblem({ slug: "quiz", released: false, score_expression: null }, 1)).toContain(
+      "released to 1 student and"
+    );
   });
 
   it("refuses a column released as a whole, as before", () => {
-    expect(staffOnlySwitchProblem({ slug: "quiz", released: true }, 0)).toContain("is currently released");
+    expect(staffOnlySwitchProblem({ slug: "quiz", released: true, score_expression: null }, 0)).toContain(
+      "is currently released"
+    );
+  });
+
+  it("ignores a calculated column's cell flags, which only record whether a score exists", () => {
+    // CodeRabbit on #809: `gradebook columns unrelease` can't clear them, so refusing would block for good.
+    expect(
+      staffOnlySwitchProblem({ slug: "total", released: false, score_expression: 'assignments("hw")' }, 12)
+    ).toBeNull();
+    expect(
+      staffOnlySwitchProblem({ slug: "total", released: true, score_expression: 'assignments("hw")' }, 12)
+    ).toContain("is currently released");
   });
 
   it("allows a column released to nobody", () => {
-    expect(staffOnlySwitchProblem({ slug: "quiz", released: false }, 0)).toBeNull();
+    expect(staffOnlySwitchProblem({ slug: "quiz", released: false, score_expression: null }, 0)).toBeNull();
   });
 });

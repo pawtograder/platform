@@ -125,9 +125,20 @@ Deno.serve(async (req) => {
   );
 
   let updated = 0;
+  const rowsToRecalculate = new Map<
+    string,
+    {
+      class_id: number;
+      gradebook_id: number;
+      student_id: string;
+      is_private: boolean;
+      source: string;
+      source_column_id: null;
+    }
+  >();
   for (const col of targetColumns) {
     const expr = col.score_expression as string;
-    const deps = extractDependenciesFromExpression(expr, expressionPrefix, validAssignments, validColumns, col.id);
+    const deps = extractDependenciesFromExpression(expr, expressionPrefix, validAssignments, validColumns);
     if (deps === undefined) continue;
     const current = normalized(col.dependencies);
     const next = normalized(deps);
@@ -148,10 +159,11 @@ Deno.serve(async (req) => {
       }
       updated++;
 
-      // After updating dependencies, enqueue recalculation for all student rows
-      // of this column. This handles the race where scores were set on the new
-      // dependent column BEFORE the dependencies were updated — those scores
-      // would have been excluded from the calculation.
+      // Recalculate every student row of this column once the dependencies are stored. This
+      // handles the race where scores were set on the new dependent column BEFORE the
+      // dependencies were updated: those scores would have been left out of the calculation.
+      // Every column has the same student rows, so the rows are collected here and queued once
+      // after the loop rather than once per changed column.
       const { data: studentRows, error: studentRowsError } = await admin
         .from("gradebook_column_students")
         .select("class_id, gradebook_id, student_id, is_private")
@@ -162,24 +174,28 @@ Deno.serve(async (req) => {
           status: 500
         });
       }
-
-      const { error: enqueueError } = await admin.rpc("enqueue_gradebook_row_recalculation_batch", {
-        p_rows:
-          studentRows?.map((r) => ({
-            class_id: r.class_id,
-            gradebook_id: r.gradebook_id,
-            student_id: r.student_id,
-            is_private: r.is_private,
-            source: "deps_update",
-            source_column_id: null
-          })) ?? []
-      });
-      if (enqueueError) {
-        return new Response(JSON.stringify({ error: `Failed to enqueue recalculation for column ${col.id}` }), {
-          headers: { "Content-Type": "application/json" },
-          status: 500
+      for (const r of studentRows ?? []) {
+        rowsToRecalculate.set(`${r.class_id}:${r.gradebook_id}:${r.student_id}:${r.is_private}`, {
+          class_id: r.class_id,
+          gradebook_id: r.gradebook_id,
+          student_id: r.student_id,
+          is_private: r.is_private,
+          source: "deps_update",
+          source_column_id: null
         });
       }
+    }
+  }
+
+  if (rowsToRecalculate.size > 0) {
+    const { error: enqueueError } = await admin.rpc("enqueue_gradebook_row_recalculation_batch", {
+      p_rows: [...rowsToRecalculate.values()]
+    });
+    if (enqueueError) {
+      return new Response(JSON.stringify({ error: "Failed to enqueue recalculation for the updated columns" }), {
+        headers: { "Content-Type": "application/json" },
+        status: 500
+      });
     }
   }
 

@@ -433,6 +433,11 @@ describe("gradebookExpressions", () => {
       // Through a prefix helper too.
       expect(check("ok() ? 1 : 0", 'ok() = is_released(gradebook_columns("secret"))').warnings).toHaveLength(1);
       expect(check('is_released(gradebook_columns("hw-1")) ? 1 : 0').warnings).toEqual([]);
+      // Through a prefix value bound to the lookup.
+      expect(check("is_released(totals) ? 1 : 0", 'totals = gradebook_columns("hw-total")').warnings[0]).toContain(
+        "hw-total is calculated"
+      );
+      expect(check("is_released(manual) ? 1 : 0", 'manual = gradebook_columns("hw-1")').warnings).toEqual([]);
     });
 
     it("is_released is false for staff-only and calculated cells even when their flag is set", () => {

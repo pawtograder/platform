@@ -87,6 +87,18 @@ LANGUAGE sql AS $$
   SELECT score FROM public.gradebook_column_students
   WHERE gradebook_column_id = p_column AND student_id = pg_temp.p(p_student) AND NOT is_private
 $$;
+-- Messages sent to the recalculation queue since pg_temp.mark_queue(), per student and row.
+CREATE TEMP TABLE queue_mark (msg_id bigint);
+CREATE FUNCTION pg_temp.mark_queue() RETURNS void LANGUAGE sql AS $$
+  DELETE FROM queue_mark;
+  INSERT INTO queue_mark SELECT COALESCE(max(msg_id), 0) FROM pgmq.q_gradebook_row_recalculate;
+$$;
+CREATE FUNCTION pg_temp.queued(p_student int, p_private boolean) RETURNS bigint LANGUAGE sql AS $$
+  SELECT count(*) FROM pgmq.q_gradebook_row_recalculate
+  WHERE msg_id > (SELECT msg_id FROM queue_mark)
+    AND message->>'student_id' = pg_temp.p(p_student)::text
+    AND (message->>'is_private')::boolean = p_private
+$$;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_temp TO authenticated, anon;
 
 SELECT pg_temp.ok(
@@ -123,6 +135,7 @@ SELECT pg_temp.ok(
 -- The instructor releases students 11 and 12. Only their cells change; the public cells get the
 -- score; the column-level flag stays false.
 DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SELECT pg_temp.mark_queue();
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.as_user(pg_temp.u(1));
 
@@ -142,6 +155,15 @@ SELECT pg_temp.ok(
   AND NOT EXISTS (SELECT 1 FROM public.gradebook_row_recalc_state
                   WHERE class_id = 990801 AND student_id = pg_temp.p(13)),
   'dependent rows of released students (private and public) enqueued, no others'
+);
+-- Review of ace3cbf4 (N3): one message per row, not one from the RPC and one from each statement
+-- of the release trigger.
+SELECT pg_temp.ok(
+  pg_temp.queued(11, true) = 1 AND pg_temp.queued(11, false) = 1
+  AND pg_temp.queued(12, true) = 1 AND pg_temp.queued(12, false) = 1
+  AND pg_temp.queued(13, true) = 0 AND pg_temp.queued(13, false) = 0,
+  format('per-student release sends one private and one public message per student (student 11: %s private, %s public)',
+         pg_temp.queued(11, true), pg_temp.queued(11, false))
 );
 
 -- The Gradebook TA (manage_gradebook on a custom role) may unrelease.
@@ -200,6 +222,7 @@ END $$;
 -- cells differ, and enqueues dependents for exactly those cells.
 RESET ROLE;
 DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SELECT pg_temp.mark_queue();
 UPDATE public.gradebook_columns SET released = true WHERE id = 990801;
 SELECT pg_temp.ok(
   NOT EXISTS (SELECT 1 FROM public.gradebook_column_students WHERE gradebook_column_id = 990801 AND NOT released),
@@ -210,6 +233,13 @@ SELECT pg_temp.ok(
   AND NOT EXISTS (SELECT 1 FROM public.gradebook_row_recalc_state
                   WHERE class_id = 990801 AND student_id = pg_temp.p(11)),
   'whole-column release enqueues only the students whose cells changed'
+);
+SELECT pg_temp.ok(
+  pg_temp.queued(12, true) = 1 AND pg_temp.queued(12, false) = 1
+  AND pg_temp.queued(13, true) = 1 AND pg_temp.queued(13, false) = 1
+  AND pg_temp.queued(11, true) = 0 AND pg_temp.queued(11, false) = 0,
+  format('whole-column release sends one private and one public message per changed student (student 12: %s private, %s public)',
+         pg_temp.queued(12, true), pg_temp.queued(12, false))
 );
 
 -- Unreleasing the whole column while its flag is already true and some cells are released
@@ -307,7 +337,12 @@ SELECT pg_temp.as_user(pg_temp.u(11));
 SELECT pg_temp.ok(pg_temp.student_reads_score(11) = 7, 'switch fixture: student 11 reads the score');
 
 -- e. What `columns update --instructor-only` sends: instructor_only alone, as the instructor.
+--    Student 13's public row also holds an override and incomplete values, as a public row can
+--    when the column used to be calculated (review of ace3cbf4, N4).
 RESET ROLE;
+UPDATE public.gradebook_column_students
+SET score_override = 5, score_override_note = 'old note', incomplete_values = '{"missing": {}}'::jsonb
+WHERE gradebook_column_id = 990801 AND student_id = pg_temp.p(13) AND NOT is_private;
 DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.as_user(pg_temp.u(1));
@@ -317,8 +352,10 @@ SELECT pg_temp.ok(NOT pg_temp.released(990801, 11, true) AND NOT pg_temp.release
   'staff-only switch (CLI path) unreleases the per-student releases');
 SELECT pg_temp.ok(
   NOT EXISTS (SELECT 1 FROM public.gradebook_column_students
-              WHERE gradebook_column_id = 990801 AND NOT is_private AND (released OR score IS NOT NULL)),
-  'staff-only switch (CLI path) empties every public cell');
+              WHERE gradebook_column_id = 990801 AND NOT is_private
+                AND (released OR score IS NOT NULL OR score_override IS NOT NULL
+                     OR score_override_note IS NOT NULL OR incomplete_values IS NOT NULL)),
+  'staff-only switch (CLI path) empties every public cell, overrides and incomplete values included');
 SELECT pg_temp.ok((SELECT NOT released FROM public.gradebook_columns WHERE id = 990801),
   'staff-only switch leaves the column flag false');
 SELECT pg_temp.ok(pg_temp.private_dirty(11) AND pg_temp.private_dirty(12),

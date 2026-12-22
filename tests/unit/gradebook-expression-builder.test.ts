@@ -1633,9 +1633,11 @@ describe("Expression Builder — assignment_released preview", () => {
   });
 });
 
-// Review on #809: a top-level prefix statement runs for every column, so a glob in it must not make
-// the column it matches depend on itself; and a prefix name rebound to a value is not its helper.
-describe("prefix statements and the column's own id", () => {
+// Review of #809: a prefix value binding (`labs = gradebook_columns("lab-*")`) is a dependency
+// only of the columns whose expression reads it, directly or through helpers and other values.
+// Walking it for every column made calculated labs depend on each other (a false cycle, and the
+// worker fell back to sort order). A name the prefix rebinds to a value is not its helper.
+describe("prefix value bindings", () => {
   const cols = [
     { id: 1, slug: "lab-1", dependencies: null },
     { id: 2, slug: "lab-2", dependencies: null },
@@ -1644,60 +1646,104 @@ describe("prefix statements and the column's own id", () => {
   ];
   const parse = (src: string) => mathjs.parse(src);
   const labsPrefix = 'labs = gradebook_columns("lab-*")';
+  const validate = (expr: string, columnId: number, expressionPrefix: string, columns = cols) =>
+    extractAndValidateExpressionDependencies({ parse, expr, columnId, columns, assignments: [], expressionPrefix });
 
-  it("drops a self-dependency that comes from a top-level prefix statement", () => {
-    expect(extractDependenciesFromExpression("10", labsPrefix, [], cols, 1)).toEqual({ gradebook_columns: [2] });
+  it("adds nothing to a column that doesn't read the value", () => {
+    expect(
+      extractDependenciesFromExpression('assignments("lab-1")', labsPrefix, [{ id: 9, slug: "lab-1" }], cols)
+    ).toEqual({
+      assignments: [9]
+    });
+    expect(validate("10", 1, labsPrefix)).toBeNull();
+    expect(extractAndValidateDependencies("10", 1, cols, [], labsPrefix).dependencies).toBeNull();
+  });
+
+  it("makes a column that reads it depend on every match, directly, through a helper or another value", () => {
+    expect(extractDependenciesFromExpression("sum(labs)", labsPrefix, [], cols)).toEqual({ gradebook_columns: [1, 2] });
+    expect(validate("total()", 4, `${labsPrefix}\ntotal() = sum(labs)`)).toEqual({ gradebook_columns: [1, 2] });
+    expect(validate("half", 4, `${labsPrefix}\nhalf = sum(labs) / 2`)).toEqual({ gradebook_columns: [1, 2] });
+  });
+
+  it("two calculated labs and a total: no cycle between the labs", () => {
+    // lab-1 and lab-2 are assignment-backed; the stored dependencies are what the hook writes.
+    const stored = [
+      { id: 4, slug: "total", dependencies: extractDependenciesFromExpression("sum(labs)", labsPrefix, [], cols) },
+      {
+        id: 1,
+        slug: "lab-1",
+        dependencies: extractDependenciesFromExpression('assignments("a1")', labsPrefix, [{ id: 7, slug: "a1" }], cols)
+      },
+      {
+        id: 2,
+        slug: "lab-2",
+        dependencies: extractDependenciesFromExpression('assignments("a2")', labsPrefix, [{ id: 8, slug: "a2" }], cols)
+      }
+    ];
+    expect(stored.map((c) => c.dependencies)).toEqual([
+      { gradebook_columns: [1, 2] },
+      { assignments: [7] },
+      { assignments: [8] }
+    ]);
+    // Saving lab-1 no longer reports a cycle through lab-2.
     expect(
       extractAndValidateExpressionDependencies({
         parse,
-        expr: "10",
+        expr: 'assignments("a1")',
         columnId: 1,
-        columns: cols,
-        assignments: [],
+        columns: stored,
+        assignments: [{ id: 7, slug: "a1" }],
         expressionPrefix: labsPrefix
       })
-    ).toEqual({ gradebook_columns: [2] });
-    // Another column still depends on every lab.
-    expect(extractDependenciesFromExpression("10", labsPrefix, [], cols, 4)).toEqual({ gradebook_columns: [1, 2] });
+    ).toEqual({ assignments: [7] });
   });
 
-  it("drops it in the CLI too", () => {
-    const result = extractAndValidateDependencies("10", 1, cols, [], labsPrefix);
-    expect(result.valid).toBe(true);
-    expect(result.dependencies).toEqual({ gradebook_columns: [2] });
-  });
-
-  it("still reports a self reference from the expression or a helper it calls as a cycle", () => {
-    const self = (expr: string, expressionPrefix?: string) => () =>
-      extractAndValidateExpressionDependencies({
-        parse,
-        expr,
-        columnId: 1,
-        columns: cols,
-        assignments: [],
-        expressionPrefix
-      });
-    expect(self('gradebook_columns("lab-1")')).toThrow("Cycle detected in score expression");
-    expect(self("all_labs()", 'all_labs() = sum(gradebook_columns("lab-*"))')).toThrow(
+  it("still reports a self reference the expression reaches through the prefix as a cycle", () => {
+    expect(() => validate("own + 1", 1, 'own = gradebook_columns("lab-1")')).toThrow(
       "Cycle detected in score expression"
+    );
+    expect(() => validate("sum(labs)", 1, labsPrefix)).toThrow("Cycle detected in score expression");
+    expect(() => validate("total()", 1, `${labsPrefix}\ntotal() = sum(labs)`)).toThrow(
+      "Cycle detected in score expression"
+    );
+    expect(
+      extractAndValidateDependencies("own + 1", 1, cols, [], 'own = gradebook_columns("lab-1")').dependencyErrors
+    ).toEqual(["Cycle detected in score expression"]);
+    // Unused, it passes.
+    expect(validate("1", 1, 'own = gradebook_columns("lab-1")')).toBeNull();
+  });
+
+  it("returns what unused prefix statements read separately, and still reports one that names nothing", () => {
+    // Every column evaluates the whole prefix, so the recalculation loads these values
+    // (prefixReadDependencies) without making them dependencies.
+    const prefix = `${labsPrefix}\nhw = gradebook_columns("hw-1").score\nf() = gradebook_columns("total")`;
+    const collected = collectExpressionDependencies({
+      parse,
+      expr: "sum(labs)",
+      columns: cols,
+      assignments: [],
+      expressionPrefix: prefix
+    });
+    expect(collected.dependencies).toEqual({ gradebook_columns: [1, 2] });
+    // The helper f is never called, so it is not read at all.
+    expect(collected.prefixOnlyDependencies).toEqual({ gradebook_columns: [3] });
+    expect(collected.problems).toEqual([]);
+    expect(
+      collectExpressionDependencies({ parse, expr: "0", columns: cols, assignments: [], expressionPrefix: prefix })
+        .prefixOnlyDependencies
+    ).toEqual({ gradebook_columns: [1, 2, 3] });
+    // A value naming no column would fail every column at evaluation, used or not.
+    expect(() => validate("1", 4, 'x = gradebook_columns("absent").score')).toThrow(
+      "Invalid dependency: absent for function gradebook_columns"
     );
   });
 
   it("does not follow a helper whose name the prefix later binds to a value", () => {
     const prefix = 'x(t) = gradebook_columns("hw-1")\nx = 4';
-    expect(extractDependenciesFromExpression("x + 1", prefix, [], cols, 3)).toBeNull();
-    expect(
-      extractAndValidateExpressionDependencies({
-        parse,
-        expr: "x + 1",
-        columnId: 3,
-        columns: cols,
-        assignments: [],
-        expressionPrefix: prefix
-      })
-    ).toBeNull();
+    expect(extractDependenciesFromExpression("x + 1", prefix, [], cols)).toBeNull();
+    expect(validate("x + 1", 3, prefix)).toBeNull();
     // The helper still counts when the prefix binds the name to a function last.
-    expect(extractDependenciesFromExpression("x(1)", 'x = 4\nx(t) = gradebook_columns("hw-1")', [], cols, 4)).toEqual({
+    expect(extractDependenciesFromExpression("x(1)", 'x = 4\nx(t) = gradebook_columns("hw-1")', [], cols)).toEqual({
       gradebook_columns: [3]
     });
   });

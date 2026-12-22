@@ -43,6 +43,12 @@ export type CollectedExpressionDependencies = {
    * none, and null when it is computed (so the round can't be known statically).
    */
   assignmentRounds: { assignment_id: number; round: string | null }[];
+  /**
+   * What the prefix's other top-level statements read: value bindings the expression does not use
+   * and bare statements. They run with every column, so the recalculation loads them
+   * (prefixReadDependencies), but the column's result does not depend on them.
+   */
+  prefixOnlyDependencies: { assignments?: number[]; gradebook_columns?: number[] };
   problems: ExpressionDependencyProblem[];
 };
 
@@ -51,18 +57,17 @@ export type CollectedExpressionDependencies = {
  * statements from the gradebook's `expression_prefix`) and resolve all `gradebook_columns(...)`,
  * `assignments(...)` and `assignment_released(...)` dependencies.
  *
- * Only prefix helper functions actually invoked (directly or transitively) by the column's
- * expression or eager prefix statements contribute dependencies, so a prefix helper referencing
- * `gradebook_columns("hw-*")` does not create false dependencies or self-cycles on unrelated
- * columns like `hw-1`.
+ * Only prefix definitions the column's expression uses, directly or transitively, contribute
+ * dependencies: helper functions it calls or passes as callbacks, and top-level value bindings
+ * (`labs = gradebook_columns("lab-*")`) it reads. A prefix statement runs for every column, but its
+ * result only matters to a column that reads it, so `labs` makes `total = sum(labs)` depend on
+ * every lab without making each lab depend on the others (or on itself). A self reference the
+ * expression does reach, through the prefix or not, is kept, so the cycle check sees it.
  *
- * A top-level prefix statement runs for every column, so a glob in it (`labs =
- * gradebook_columns("lab-*")`) also matches the column being evaluated. Pass `columnId` and that
- * match is dropped: it reads the column's own stored value and is not a dependency. A self
- * reference from the expression, or from a helper it calls, is kept, so the cycle check sees it.
- *
- * A name the prefix last binds to a value (`x(t) = ...; x = 4`) is a value in the expression, not
- * the helper of the same name.
+ * A name the prefix last binds to a value (`x(t) = ...; x = 4`) is that value in the expression,
+ * not the helper of the same name. The prefix's other top-level statements still run with every
+ * column: what they read is returned separately as `prefixOnlyDependencies`, and a call in them
+ * that resolves to nothing is still reported in `problems`.
  *
  * Throws only when the expression or the prefix fails to parse (the prefix error is prefixed with
  * "Gradebook expression prefix error: ").
@@ -73,14 +78,13 @@ export function collectExpressionDependencies(params: {
   columns: readonly ExpressionDependencyCandidate[];
   assignments: readonly ExpressionDependencyCandidate[];
   expressionPrefix?: string | null;
-  /** The column whose expression this is, if it exists yet. */
-  columnId?: number;
 }): CollectedExpressionDependencies {
-  const { parse, expr, columns, assignments, expressionPrefix, columnId } = params;
+  const { parse, expr, columns, assignments, expressionPrefix } = params;
   const result: CollectedExpressionDependencies = {
     dependencies: {},
     matchedSlugs: { assignments: [], gradebook_columns: [] },
     assignmentRounds: [],
+    prefixOnlyDependencies: {},
     problems: []
   };
   const seenRounds = new Set<string>();
@@ -90,8 +94,11 @@ export function collectExpressionDependencies(params: {
   }
 
   const exprNode = parse(trimmedExpr);
+  // Top-level prefix statements that are not helper definitions, in order.
+  const eagerStatements: MathNode[] = [];
   const helperDefs = new Map<string, MathNode[]>();
-  const eagerNodes: MathNode[] = [];
+  // Top-level prefix value assignments (`labs = ...`) by the name they bind.
+  const valueDefs = new Map<string, MathNode[]>();
   // How the prefix last binds each top-level name: a helper function or a value.
   const prefixBindings = new Map<string, "function" | "value">();
 
@@ -121,19 +128,31 @@ export function collectExpressionDependencies(params: {
         helperDefs.set(fnDef.name, list);
         prefixBindings.set(fnDef.name, "function");
       } else {
-        eagerNodes.push(stmt);
+        eagerStatements.push(stmt);
         if (stmt.type === "AssignmentNode") {
           const obj = (stmt as unknown as { object?: MathNode }).object;
-          if (obj?.type === "SymbolNode") prefixBindings.set((obj as SymbolNode).name, "value");
+          if (obj?.type === "SymbolNode") {
+            const name = (obj as SymbolNode).name;
+            prefixBindings.set(name, "value");
+            valueDefs.set(name, [...(valueDefs.get(name) ?? []), stmt]);
+          }
         }
       }
     }
   }
 
-  const dependencies = {
+  const usedDependencies = {
     assignments: new Set<number>(),
     gradebook_columns: new Set<number>()
   };
+  const prefixOnlyDependencies = {
+    assignments: new Set<number>(),
+    gradebook_columns: new Set<number>()
+  };
+  // Where the walk records what it resolves: the expression's own dependencies first, then (once
+  // the expression is done) what the unused prefix statements read.
+  let dependencies = usedDependencies;
+  let recordingUsed = true;
   const matchedSlugs = {
     assignments: new Set<string>(),
     gradebook_columns: new Set<string>()
@@ -143,24 +162,16 @@ export function collectExpressionDependencies(params: {
     gradebook_columns: columns
   };
 
-  // "expr": the expression and the helpers it reaches. "prefix": top-level prefix statements and
-  // the helpers they reach, which run for every column.
-  type Origin = "expr" | "prefix";
-  const valueBoundByPrefix = new Set(
-    [...prefixBindings].filter(([, binding]) => binding === "value").map(([name]) => name)
-  );
-  const visitedHelpers = new Set<string>();
-  const queue: { node: MathNode; origin: Origin; shadowed: ReadonlySet<string> }[] = [
-    { node: exprNode, origin: "expr", shadowed: valueBoundByPrefix },
-    ...eagerNodes.map((node) => ({ node, origin: "prefix" as const, shadowed: new Set<string>() }))
-  ];
-  const queueHelper = (name: string, origin: Origin) => {
-    const key = `${origin}:${name}`;
-    if (visitedHelpers.has(key)) return;
-    visitedHelpers.add(key);
-    for (const node of helperDefs.get(name)!) queue.push({ node, origin, shadowed: new Set() });
+  const visited = new Set<string>();
+  const queue: MathNode[] = [exprNode];
+  // Follow a prefix name the walk reaches: the helper or the value statement it was last bound to.
+  const followPrefixName = (name: string, asCall: boolean) => {
+    const binding = prefixBindings.get(name);
+    const defs = binding === "function" ? helperDefs.get(name) : asCall ? undefined : valueDefs.get(name);
+    if (!defs || visited.has(name)) return;
+    visited.add(name);
+    queue.push(...defs);
   };
-  let origin: Origin = "expr";
   const walkNode = (node: MathNode, shadowed: ReadonlySet<string>): void => {
     if (node.type === "FunctionAssignmentNode") {
       const fnDef = node as FunctionAssignmentNode;
@@ -234,8 +245,8 @@ export function collectExpressionDependencies(params: {
                   ? roundLiteral
                   : null;
           for (const d of matching) {
-            if (origin === "prefix" && dependencyKey === "gradebook_columns" && d.id === columnId) continue;
             dependencies[dependencyKey].add(d.id);
+            if (!recordingUsed) continue;
             if (d.slug !== null) matchedSlugs[dependencyKey].add(d.slug);
             if (round !== undefined) {
               const key = `${d.id}:${round ?? ""}:${round === null}`;
@@ -255,21 +266,17 @@ export function collectExpressionDependencies(params: {
         }
         return;
       }
-      if (!shadowed.has(functionName) && helperDefs.has(functionName)) {
-        queueHelper(functionName, origin);
-      }
+      if (!shadowed.has(functionName)) followPrefixName(functionName, true);
       for (const arg of fnNode.args) {
         walkNode(arg, shadowed);
       }
       return;
     }
-    // Also follow prefix helpers passed by value as callbacks (e.g. `countif(cols, passes)`),
-    // unless shadowed by a local parameter or assignment binding.
+    // Also follow prefix helpers passed by value as callbacks (e.g. `countif(cols, passes)`) and
+    // prefix values (`labs`), unless shadowed by a local parameter or assignment binding.
     if (node.type === "SymbolNode") {
       const symName = (node as SymbolNode).name;
-      if (!shadowed.has(symName) && helperDefs.has(symName)) {
-        queueHelper(symName, origin);
-      }
+      if (!shadowed.has(symName)) followPrefixName(symName, false);
       return;
     }
     (node as unknown as { forEach?: (cb: (child: MathNode) => void) => void }).forEach?.((child: MathNode) => {
@@ -277,14 +284,31 @@ export function collectExpressionDependencies(params: {
     });
   };
   while (queue.length > 0) {
-    const next = queue.shift()!;
-    origin = next.origin;
-    walkNode(next.node, next.shadowed);
+    walkNode(queue.shift()!, new Set());
   }
 
-  if (dependencies.assignments.size > 0) result.dependencies.assignments = Array.from(dependencies.assignments);
-  if (dependencies.gradebook_columns.size > 0) {
-    result.dependencies.gradebook_columns = Array.from(dependencies.gradebook_columns);
+  // The prefix statements the expression did not reach, and whatever they reach in turn.
+  dependencies = prefixOnlyDependencies;
+  recordingUsed = false;
+  for (const stmt of eagerStatements) {
+    const obj = (stmt as unknown as { object?: MathNode }).object;
+    if (stmt.type === "AssignmentNode" && obj?.type === "SymbolNode") {
+      const name = (obj as SymbolNode).name;
+      if (visited.has(name)) continue;
+      visited.add(name);
+      queue.push(...(valueDefs.get(name) ?? []));
+    } else {
+      queue.push(stmt);
+    }
+    while (queue.length > 0) {
+      walkNode(queue.shift()!, new Set());
+    }
+  }
+
+  for (const key of ["assignments", "gradebook_columns"] as const) {
+    if (usedDependencies[key].size > 0) result.dependencies[key] = Array.from(usedDependencies[key]);
+    const prefixOnly = [...prefixOnlyDependencies[key]].filter((id) => !usedDependencies[key].has(id));
+    if (prefixOnly.length > 0) result.prefixOnlyDependencies[key] = prefixOnly;
   }
   result.matchedSlugs.assignments = Array.from(matchedSlugs.assignments).sort();
   result.matchedSlugs.gradebook_columns = Array.from(matchedSlugs.gradebook_columns).sort();
@@ -312,17 +336,35 @@ export function isReleasedArgumentWarnings(params: {
 }): string[] {
   const warnings: string[] = [];
   const seen = new Set<string>();
-  const sources = [params.expressionPrefix, params.expr].filter((s): s is string => Boolean(s && s.trim()));
-  for (const source of sources) {
-    let root: MathNode;
+  // Prefix values bound to a lookup (`labs = gradebook_columns("lab-*")`), so is_released(labs) is
+  // checked like is_released(gradebook_columns("lab-*")). The last binding of a name wins.
+  const prefixLookups = new Map<string, MathNode>();
+  const roots: MathNode[] = [];
+  for (const source of [params.expressionPrefix, params.expr]) {
+    if (!source || !source.trim()) continue;
     try {
-      root = params.parse(source);
+      roots.push(params.parse(source));
     } catch {
       continue;
     }
+    if (source !== params.expressionPrefix) continue;
+    const prefixRoot = roots[roots.length - 1] as unknown as { type?: string; blocks?: Array<{ node: MathNode }> };
+    const statements =
+      prefixRoot.type === "BlockNode" && prefixRoot.blocks ? prefixRoot.blocks.map((b) => b.node) : [roots[0]];
+    for (const stmt of statements) {
+      const assign = stmt as unknown as { type: string; object?: MathNode; value?: MathNode; name?: string };
+      if (assign.type === "AssignmentNode" && assign.object?.type === "SymbolNode" && assign.value) {
+        prefixLookups.set((assign.object as SymbolNode).name, assign.value);
+      } else if (assign.type === "FunctionAssignmentNode" && assign.name) {
+        prefixLookups.delete(assign.name);
+      }
+    }
+  }
+  for (const root of roots) {
     root.traverse((node) => {
       if (node.type !== "FunctionNode" || (node as FunctionNode).fn.name !== "is_released") return;
-      const arg = (node as FunctionNode).args[0];
+      let arg = (node as FunctionNode).args[0];
+      if (arg?.type === "SymbolNode") arg = prefixLookups.get((arg as SymbolNode).name) ?? arg;
       if (arg?.type !== "FunctionNode" || (arg as FunctionNode).fn.name !== "gradebook_columns") return;
       const keyNode = (arg as FunctionNode).args[0];
       const key: unknown = keyNode?.type === "ConstantNode" ? (keyNode as ConstantNode).value : undefined;
@@ -387,10 +429,7 @@ export function extractAndValidateExpressionDependencies(params: {
   assignments: readonly ExpressionDependencyCandidate[];
   expressionPrefix?: string | null;
 }): Record<string, number[]> | null {
-  const collected = collectExpressionDependencies({
-    ...params,
-    columnId: params.columnId >= 0 ? params.columnId : undefined
-  });
+  const collected = collectExpressionDependencies(params);
   const errors = collected.problems.map((p) =>
     p.kind === "non_literal"
       ? p.releaseCheck

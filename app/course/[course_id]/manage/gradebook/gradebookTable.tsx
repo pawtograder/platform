@@ -2351,8 +2351,21 @@ function GradebookColumnHeader({
         });
         if (error) throw error;
       } else {
-        const { error } = await supabase.from("gradebook_columns").update({ released: true }).eq("id", column_id);
+        // Only while the column is still not staff-only: if someone made it staff-only since this
+        // page loaded, releasing it would show every cell to students.
+        const { data: releasedRows, error } = await supabase
+          .from("gradebook_columns")
+          .update({ released: true })
+          .eq("id", column_id)
+          .eq("instructor_only", false)
+          .select("id");
         if (error) throw error;
+        if (!releasedRows || releasedRows.length === 0) {
+          await gradebookController.gradebook_columns.refetchByIds([column_id]);
+          throw new Error(
+            `"${column.name}" was made staff-only since this page loaded, so it was not released. Reload and try again.`
+          );
+        }
       }
 
       await gradebookController.gradebook_columns.refetchByIds([column_id]);

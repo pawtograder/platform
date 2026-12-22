@@ -13,6 +13,11 @@
 #    public row; and if B never waits at all, A gives up and the test fails.
 # 2. Release, then switch: the student is released per student first, then the column is made
 #    staff-only the way the CLI does it (instructor_only alone). The public cell must be emptied.
+# 3. A whole-column release racing a switch to staff-only, written the way the gradebook page and
+#    `gradebook columns release` write it (UPDATE ... WHERE id = ? AND instructor_only = false).
+#    Session A switches and holds as in 1; the release waits on the row lock, re-checks its WHERE
+#    on the committed row, and updates nothing. Filtered by id alone it set released = true on the
+#    staff-only column, which shows every cell to students.
 set -euo pipefail
 : "${DB_URL:?set DB_URL to a disposable database}"
 
@@ -136,3 +141,51 @@ sql "UPDATE public.gradebook_columns SET instructor_only = true WHERE id = $COL"
 [[ "$(cell true)" == "false|7" ]] || fail "switch left the private cell released: $(cell true)"
 [[ "$(cell false)" == "false|null" ]] || fail "switch left the score on the public row: $(cell false)"
 echo "ok 2 - making a per-student released column staff-only empties the public cell"
+
+# 3. Whole-column release vs a concurrent switch to staff-only.
+sql "UPDATE public.gradebook_columns SET instructor_only = false, released = false WHERE id = $COL" >/dev/null
+(
+  "${PSQL[@]}" >/dev/null 2>"$TMP/a3.err" <<SQL && echo 0 >"$TMP/a3.rc" || echo 1 >"$TMP/a3.rc"
+SET application_name = 'psr-race-a3';
+BEGIN;
+UPDATE public.gradebook_columns SET instructor_only = true WHERE id = $COL;
+DO \$\$
+DECLARE i int := 0;
+BEGIN
+  LOOP
+    PERFORM pg_stat_clear_snapshot();
+    EXIT WHEN EXISTS (SELECT 1 FROM pg_stat_activity
+                      WHERE application_name = 'psr-race-b3' AND wait_event_type = 'Lock');
+    i := i + 1;
+    IF i > 200 THEN
+      RAISE EXCEPTION 'session B never waited on a lock held by session A';
+    END IF;
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+END \$\$;
+COMMIT;
+SQL
+) &
+A_PID=$!
+for _ in $(seq 1 200); do
+  [[ "$(sql "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'psr-race-a3' AND backend_xid IS NOT NULL")" == "1" ]] && break
+  sleep 0.05
+done
+[[ "$(sql "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'psr-race-a3' AND backend_xid IS NOT NULL")" == "1" ]] \
+  || fail "session A never started its update (case 3)"
+released_rows=$("${PSQL[@]}" <<SQL
+SET application_name = 'psr-race-b3';
+WITH u AS (
+  UPDATE public.gradebook_columns SET released = true
+  WHERE id = $COL AND instructor_only = false
+  RETURNING id
+) SELECT count(*) FROM u;
+SQL
+)
+wait "$A_PID"
+[[ "$(cat "$TMP/a3.rc")" == "0" ]] || fail "session A (case 3): $(cat "$TMP/a3.err")"
+[[ "$released_rows" == "0" ]] || fail "whole-column release during the switch updated $released_rows row(s), expected 0"
+[[ "$(sql "SELECT instructor_only || '|' || released FROM public.gradebook_columns WHERE id = $COL")" == "true|false" ]] \
+  || fail "column after the race: $(sql "SELECT instructor_only || '|' || released FROM public.gradebook_columns WHERE id = $COL")"
+[[ "$(cell false)" == "false|null" ]] || fail "staff-only score reached the public row (case 3): $(cell false)"
+echo "ok 3 - a whole-column release that waits on a switch to staff-only updates nothing"

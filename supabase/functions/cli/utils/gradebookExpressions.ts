@@ -243,8 +243,7 @@ export function extractAndValidateDependencies(
       expr: normalized,
       columns,
       assignments,
-      expressionPrefix,
-      columnId: currentColumnId >= 0 ? currentColumnId : undefined
+      expressionPrefix
     });
   } catch (err) {
     return {

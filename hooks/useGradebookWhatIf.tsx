@@ -68,7 +68,8 @@ export type GradebookColumnStudentWithMaxScore = Omit<GradebookColumnStudent, "s
 
 type AssignmentForStudentDashboard =
   Database["public"]["Functions"]["get_assignments_for_student_dashboard"]["Returns"][number];
-class GradebookWhatIfController {
+/** Exported for tests; components use GradebookWhatIfProvider and the hooks below. */
+export class GradebookWhatIfController {
   private _grades: GradebookWhatIfGradeMap = {};
   public debugID: string = crypto.randomUUID();
   private _incompleteValues: GradebookWhatIfIncompleteValuesMap = {};
@@ -192,6 +193,8 @@ class GradebookWhatIfController {
         // If there were changes, recalculate any what-if grades that depend on these columns
         if (hasChanges) {
           this.recalculateDependentColumns(changedColumnIds);
+          // recalculate() replaces grade objects; useWhatIfGrade only sees them once notified.
+          this.notify();
           // A review release reaches the student as a change to an assignment column's cell, so
           // reload what assignment_released(...) reads too.
           if (this.usesAssignmentReleased()) this.scheduleAssignmentReleaseRefresh();
