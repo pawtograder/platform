@@ -3,7 +3,8 @@
 import { Button } from "@/components/ui/button";
 import { toaster } from "@/components/ui/toaster";
 import { useCapability, useClassProfiles, useIsInstructor } from "@/hooks/useClassProfiles";
-import { useAssignments, useCourseController, useUserRolesWithProfiles } from "@/hooks/useCourseController";
+import { useAssignments, useCourse, useCourseController, useUserRolesWithProfiles } from "@/hooks/useCourseController";
+import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
 import { useIsTableControllerReady, useTableControllerTableValues } from "@/lib/TableController";
 import { Assignment, LabSection, UserRoleWithPrivateProfileAndUser } from "@/utils/supabase/DatabaseTypes";
 import { createClient } from "@/utils/supabase/client";
@@ -97,6 +98,7 @@ export default function LabRosterPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const controller = useCourseController();
+  const { time_zone: courseTimeZone } = useCourse();
   const { private_profile_id } = useClassProfiles();
   // Managing lab sections follows manage_roster (#1010), the same check as the page it links to.
   // Instructors hold every capability; isInstructor keeps their link if the lookup fails.
@@ -644,7 +646,8 @@ export default function LabRosterPage() {
       : "";
 
     if (day && startTime) {
-      return `${day} ${startTime}${endTime ? ` - ${endTime}` : ""}`;
+      const zone = sectionTimeZoneLabel(section.time_zone, courseTimeZone);
+      return `${day} ${startTime}${endTime ? ` - ${endTime}` : ""}${zone ? ` ${zone}` : ""}`;
     }
     return "";
   };
@@ -867,6 +870,7 @@ function SectionTable({
   showAllLabs: boolean;
   onToggleShowAllLabs: () => void;
 }) {
+  const { time_zone: courseTimeZone } = useCourse();
   const section = labSections.find((s) => s.name === sectionName);
 
   const table = useReactTable({
@@ -898,7 +902,8 @@ function SectionTable({
       : "";
 
     if (day && startTime) {
-      return `${day} ${startTime}${endTime ? ` - ${endTime}` : ""}`;
+      const zone = sectionTimeZoneLabel(sec.time_zone, courseTimeZone);
+      return `${day} ${startTime}${endTime ? ` - ${endTime}` : ""}${zone ? ` ${zone}` : ""}`;
     }
     return "";
   };

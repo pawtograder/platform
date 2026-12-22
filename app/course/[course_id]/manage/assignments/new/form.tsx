@@ -32,7 +32,8 @@ import {
   type AssignmentFormCapabilities,
   type SubmissionLockStatus
 } from "@/lib/assignmentFormMatrix";
-import { calculateLabBasedDueDate } from "@/lib/labDueDate";
+import { calculateLabBasedDueDate, sectionTimeZone } from "@/lib/labDueDate";
+import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
 import { appendTimezoneOffset, toDateTimeLocalValue } from "@/lib/utils";
 import { Assignment } from "@/utils/supabase/DatabaseTypes";
 import { TZDate } from "@date-fns/tz";
@@ -116,7 +117,7 @@ function calculateLabSectionDueDate(
   return calculateLabBasedDueDate({
     meetings: labSectionMeetings.filter((meeting) => meeting.lab_section_id === labSection.id),
     endTime: labSection.end_time,
-    timeZone: timezone,
+    timeZone: sectionTimeZone(labSection, timezone),
     assignmentDueDate: originalDueDate,
     minutesDueAfterLab
   });
@@ -186,10 +187,15 @@ function LabDueDatePreview({ form, timezone }: { form: UseFormReturnType<Assignm
                 timezone
               );
 
+              // Effective due dates are shown in the course time zone, but a section that meets in
+              // another zone has its lab end read in that zone; name the zone so the preview explains
+              // why that section's deadline is offset.
+              const zoneLabel = sectionTimeZoneLabel(labSection.time_zone, timezone);
               return (
                 <Table.Row key={labSection.id}>
                   <Table.Cell py="1.5" fontSize="sm" fontWeight="medium">
                     {labSection.name}
+                    {zoneLabel && ` (${zoneLabel})`}
                   </Table.Cell>
                   <Table.Cell
                     py="1.5"

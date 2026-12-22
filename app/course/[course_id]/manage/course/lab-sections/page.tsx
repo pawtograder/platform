@@ -33,7 +33,9 @@ import { useParams, useSearchParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { FaCalendar, FaEdit, FaPlus, FaTrash } from "react-icons/fa";
-import { useCourseController } from "@/hooks/useCourseController";
+import { useCourse, useCourseController } from "@/hooks/useCourseController";
+import { SectionTimeZoneOptions } from "@/components/ui/section-time-zone-options";
+import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
 import {
   useIsTableControllerReady,
   useTableControllerTableValues,
@@ -58,6 +60,9 @@ interface CreateLabSectionData {
   // Load-bearing, not cosmetic: lab-based assignment deadlines are measured from this time
   // (calculate_effective_due_date), so it is required rather than optional.
   end_time: string;
+  // IANA name, or "" for the course time zone (stored as NULL). start_time and end_time are read in
+  // this zone, including by calculate_effective_due_date (#986).
+  time_zone: string;
   lab_leader_ids: string[];
   meeting_location?: string;
   description?: string;
@@ -91,6 +96,7 @@ function CreateLabSectionModal({
 }) {
   const { course_id } = useParams();
   const controller = useCourseController();
+  const { time_zone: courseTimeZone } = useCourse();
   const supabase = createClient();
   const [isLoading, setIsLoading] = useState(false);
   const [selectedLeaders, setSelectedLeaders] = useState<MultiValue<{ value: string; label: string }>>([]);
@@ -100,13 +106,15 @@ function CreateLabSectionModal({
     handleSubmit,
     formState: { errors },
     reset,
-    setValue
+    setValue,
+    watch
   } = useForm<CreateLabSectionData>({
     defaultValues: {
       name: "",
       day_of_week: "monday",
       start_time: "10:00",
       end_time: "11:00",
+      time_zone: "",
       lab_leader_ids: [],
       meeting_location: "",
       description: ""
@@ -157,6 +165,7 @@ function CreateLabSectionModal({
         // Legacy and SIS-imported sections can have no end time; surface it as empty so the
         // now-required field forces the instructor to supply one before saving.
         end_time: initialData.end_time ?? "",
+        time_zone: initialData.time_zone ?? "",
         lab_leader_ids: initialData.lab_leader_ids || [],
         meeting_location: initialData.meeting_location,
         description: initialData.description
@@ -167,6 +176,7 @@ function CreateLabSectionModal({
         day_of_week: "monday",
         start_time: "10:00",
         end_time: "11:00",
+        time_zone: "",
         lab_leader_ids: [],
         meeting_location: "",
         description: ""
@@ -193,6 +203,7 @@ function CreateLabSectionModal({
           day_of_week: data.day_of_week,
           start_time: data.start_time,
           end_time: data.end_time,
+          time_zone: data.time_zone || null,
           meeting_location: data.meeting_location || null,
           description: data.description || null,
           class_id: Number(course_id),
@@ -350,6 +361,20 @@ function CreateLabSectionModal({
                       <Field.ErrorText>{errors.end_time?.message}</Field.ErrorText>
                     </Field.Root>
                   </HStack>
+
+                  <Field.Root>
+                    <Field.Label>Time Zone</Field.Label>
+                    <NativeSelect.Root>
+                      <NativeSelect.Field aria-label="Time Zone" {...register("time_zone")}>
+                        <SectionTimeZoneOptions courseTimeZone={courseTimeZone} currentValue={watch("time_zone")} />
+                      </NativeSelect.Field>
+                    </NativeSelect.Root>
+                    <Field.HelperText>
+                      The start and end times above are in this time zone. Change it only for a section that meets
+                      somewhere else, such as on another campus. If you entered this section&apos;s times converted to
+                      the course time zone, re-enter them in local time when you change this.
+                    </Field.HelperText>
+                  </Field.Root>
 
                   <Field.Root invalid={!!errors.lab_leader_ids}>
                     <Field.Label>Lab Facilitators</Field.Label>
@@ -549,6 +574,7 @@ function CreateMeetingModal({
   labSection: LabSection | null;
 }) {
   const controller = useCourseController();
+  const { time_zone: courseTimeZone } = useCourse();
   const [isLoading, setIsLoading] = useState(false);
 
   const {
@@ -631,6 +657,8 @@ function CreateMeetingModal({
                       {labSection.end_time
                         ? format(new Date(`2000-01-01T${labSection.end_time}`), "h:mm a")
                         : "Not set"}
+                      {sectionTimeZoneLabel(labSection.time_zone, courseTimeZone) &&
+                        ` ${sectionTimeZoneLabel(labSection.time_zone, courseTimeZone)}`}
                     </Field.HelperText>
                   </Field.Root>
 
@@ -761,6 +789,12 @@ function LabSectionsTable() {
     return format(new Date(`2000-01-01T${time}`), "h:mm a");
   }, []);
 
+  const { time_zone: courseTimeZone } = useCourse();
+  const sectionZoneLabel = useCallback(
+    (sectionZone: string | null) => sectionTimeZoneLabel(sectionZone, courseTimeZone),
+    [courseTimeZone]
+  );
+
   const getDayDisplayName = useCallback((day: string) => {
     return DAYS_OF_WEEK.find((d) => d.value === day)?.label || day;
   }, []);
@@ -810,6 +844,7 @@ function LabSectionsTable() {
         day_of_week: labSection.day_of_week as DayOfWeek,
         start_time: labSection.start_time || "",
         end_time: labSection.end_time || "",
+        time_zone: labSection.time_zone ?? "",
         lab_leader_ids: leaders?.map((l) => l.profile_id) || [],
         meeting_location: labSection.meeting_location || undefined,
         description: labSection.description || undefined,
@@ -884,6 +919,9 @@ function LabSectionsTable() {
             <Text fontSize="sm" color="fg.muted">
               {row.original.start_time ? formatTime(row.original.start_time) : "N/A"}
               {row.original.end_time && ` - ${formatTime(row.original.end_time)}`}
+              {row.original.start_time && sectionZoneLabel(row.original.time_zone) && (
+                <> {sectionZoneLabel(row.original.time_zone)}</>
+              )}
             </Text>
           </VStack>
         ),
@@ -1006,7 +1044,16 @@ function LabSectionsTable() {
         )
       }
     ],
-    [getDayDisplayName, formatTime, getUpcomingMeetings, isDeleting, handleDelete, handleEdit, openMeetingsModal]
+    [
+      getDayDisplayName,
+      formatTime,
+      sectionZoneLabel,
+      getUpcomingMeetings,
+      isDeleting,
+      handleDelete,
+      handleEdit,
+      openMeetingsModal
+    ]
   );
 
   // Create table instance

@@ -138,6 +138,47 @@ test.describe("Class Sections Page", () => {
     expect(data?.name).toBe(untouchedName);
   });
 
+  test("Instructors can set and clear a section's time zone (#986)", async ({ page }) => {
+    await loginAsUser(page, instructor!, course);
+    await page.goto(`/course/${course.id}/manage/course/class-sections`);
+
+    const row = page.getByRole("row").filter({ hasText: untouchedName });
+    await expect(row.getByText("Course (America/New_York)")).toBeVisible();
+    await row.getByRole("button", { name: `Set time zone for ${untouchedName}` }).click();
+    await expect(page.getByText("Class Section Time Zone")).toBeVisible();
+    await page.getByLabel("Time Zone", { exact: true }).selectOption("America/Los_Angeles");
+    await page.getByRole("button", { name: "Save" }).click();
+
+    await expect(page.getByText("Class Section Time Zone")).toBeHidden();
+    await expect(row.getByText("America/Los_Angeles (PT)")).toBeVisible();
+    await expect
+      .poll(async () => {
+        const { data } = await supabase
+          .from("class_sections")
+          .select("time_zone")
+          .eq("id", classSectionIds[1])
+          .single();
+        return data?.time_zone;
+      })
+      .toBe("America/Los_Angeles");
+
+    // Back to the course default, which is stored as NULL.
+    await row.getByRole("button", { name: `Set time zone for ${untouchedName}` }).click();
+    await page.getByLabel("Time Zone", { exact: true }).selectOption("");
+    await page.getByRole("button", { name: "Save" }).click();
+    await expect(row.getByText("Course (America/New_York)")).toBeVisible();
+    await expect
+      .poll(async () => {
+        const { data } = await supabase
+          .from("class_sections")
+          .select("time_zone")
+          .eq("id", classSectionIds[1])
+          .single();
+        return data?.time_zone ?? null;
+      })
+      .toBeNull();
+  });
+
   test("Sortable column headers are operable from the keyboard (WCAG 2.1.1)", async ({ page }) => {
     await loginAsUser(page, instructor!, course);
     await page.goto(`/course/${course.id}/manage/course/class-sections`);
@@ -170,5 +211,6 @@ test.describe("Class Sections Page", () => {
     const row = page.getByRole("row").filter({ hasText: renamedName });
     await expect(row).toBeVisible();
     await expect(row.getByRole("button", { name: `Rename ${renamedName}` })).toBeDisabled();
+    await expect(row.getByRole("button", { name: `Set time zone for ${renamedName}` })).toBeDisabled();
   });
 });
