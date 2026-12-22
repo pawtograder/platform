@@ -11,6 +11,7 @@ import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfi
 import { useErrorPinMatches } from "@/hooks/useErrorPinMatches";
 import { gradeLedgerBreakdownFromReview, resolveHandGradingTarget } from "@/lib/rubric/perStudentGradingView";
 import { submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
+import { assignmentHasManualGrading } from "@/lib/studentGradeLabels";
 
 import GradeLedgerHeader from "@/components/grade/GradeLedgerHeader";
 import AutograderSection from "@/components/grade/AutograderSection";
@@ -70,7 +71,14 @@ export default function GradePage() {
   const ledger = gradeLedgerBreakdownFromReview(gradingReview, target, rawAutoEarned ?? 0);
   const total = ledger?.total ?? null;
   // A legacy individual_scores slice holds hand grading only: no autograder or adjustment term.
-  const autoEarned = released && ledger ? ledger.auto : rawAutoEarned;
+  // Before release only the autograder score is shown, as its own subtotal (#1201).
+  const autoEarned = released
+    ? ledger
+      ? ledger.auto
+      : rawAutoEarned
+    : hasAutograder
+      ? (graderResults?.score ?? null)
+      : null;
   const autoMax = graderResults?.max_score ?? null;
   const tweak = ledger?.tweak ?? gradingReview?.tweak ?? 0;
   const individualTweak = ledger?.individualTweak ?? 0;
@@ -94,6 +102,7 @@ export default function GradePage() {
           individualTweak={individualTweak}
           hasAutograder={hasAutograder}
           hasHandGrading={hasHandGrading}
+          manualGradingPending={!released && assignmentHasManualGrading(assignment)}
         />
 
         {hasAutograder && (

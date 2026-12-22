@@ -4,6 +4,7 @@ import { Alert } from "@/components/ui/alert";
 import { Box, Heading, HStack, Progress, Text, VStack } from "@chakra-ui/react";
 import { formatRelative } from "date-fns";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { MANUAL_GRADING_PENDING } from "@/lib/studentGradeLabels";
 
 export type GradeLedgerHeaderProps = {
   assignmentTitle: string;
@@ -23,6 +24,11 @@ export type GradeLedgerHeaderProps = {
   individualTweak?: number;
   hasAutograder: boolean;
   hasHandGrading: boolean;
+  /**
+   * The assignment has hand-grading points and the grade is not released: say manual grading is
+   * pending, and leave every rubric contribution out (#1201).
+   */
+  manualGradingPending?: boolean;
 };
 
 /** Renders the small "Submission #N · submitted X" meta line, omitting parts that are absent. */
@@ -66,11 +72,13 @@ export default function GradeLedgerHeader({
   total,
   totalPossible,
   autoEarned,
+  autoMax,
   handContribution,
   tweak,
   individualTweak = 0,
   hasAutograder,
-  hasHandGrading
+  hasHandGrading,
+  manualGradingPending = false
 }: GradeLedgerHeaderProps) {
   const isGraded = released && total !== null;
 
@@ -177,8 +185,14 @@ export default function GradeLedgerHeader({
                 <ReportBlock>
                   <Text as="span" fontWeight="semibold" color="fg.default">
                     {autoEarned}
+                    {autoMax !== null ? ` / ${autoMax}` : ""}
                   </Text>
                 </ReportBlock>
+              </Text>
+            )}
+            {manualGradingPending && (
+              <Text fontSize="sm" color="fg.muted" data-testid="manual-grading-pending">
+                {MANUAL_GRADING_PENDING}. Hand-grading points are not counted until your grade is released.
               </Text>
             )}
           </VStack>

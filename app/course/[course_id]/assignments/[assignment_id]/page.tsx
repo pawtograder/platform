@@ -17,7 +17,7 @@ import { isOwnRepositoryForAssignment } from "@/lib/ownRepositoryForAssignment";
 import { useCourse, useCourseController } from "@/hooks/useCourseController";
 import { assignmentHasNoAutograder, submissionExpectsAutograder } from "@/lib/assignmentAutograder";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
-import { formatPointsMaximum, shouldShowGradingTotal } from "@/lib/studentGradeLabels";
+import { formatSubmissionTotalCell } from "@/lib/studentGradeLabels";
 import { useFindTableControllerValue, useListTableControllerValues } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import {
@@ -434,13 +434,20 @@ export default function AssignmentPage() {
                           isReadOnly && submission.submission_reviews && !submission.submission_reviews.released
                             ? null
                             : submission.submission_reviews;
-                        const gradeLabel = shouldShowGradingTotal(review)
-                          ? `${getDisplayedGradingTotalForStudent(review, private_profile_id) ?? review.total_score ?? "—"}/${formatPointsMaximum(assignment.total_points)}`
-                          : submission.is_active
-                            ? "Pending"
-                            : submission.is_not_graded
-                              ? "Not for grading"
-                              : "—";
+                        // Students see a hand-grading total only once it is released; before that the
+                        // cell says manual grading is pending (#1201).
+                        const gradeLabel = formatSubmissionTotalCell({
+                          review,
+                          displayedTotal: review
+                            ? (getDisplayedGradingTotalForStudent(review, private_profile_id) ?? review.total_score)
+                            : null,
+                          totalPoints: assignment.total_points,
+                          viewerIsStaff:
+                            !isReadOnly && (enrollment?.role === "instructor" || enrollment?.role === "grader"),
+                          isActive: Boolean(submission.is_active),
+                          isNotGraded: Boolean(submission.is_not_graded),
+                          assignment
+                        });
                         return (
                           <Link
                             href={`/course/${course_id}/assignments/${assignment_id}/submissions/${submission.id}`}

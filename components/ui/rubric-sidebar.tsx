@@ -1464,7 +1464,12 @@ export function RubricCriteria({
   const isAdditive = criteria.is_additive;
   const [selectedCheck, setSelectedCheck] = useState<HydratedRubricCheck>();
   let pointsText = "";
-  if (criteria.total_points) {
+  if (criteria.total_points && !reviewForThisRubric) {
+    // No review to tally: a student before their grade is released, or a rubric preview. Show what
+    // the criterion is worth. A tally here read as full credit on every deduct-from-total criterion
+    // before anyone had graded (#1201).
+    pointsText = criteria.is_deduction_only ? `up to -${criteria.total_points} pts` : `${criteria.total_points} pts`;
+  } else if (criteria.total_points) {
     // Grader-facing running tally. Additive shows the raw applied sum *uncapped* on purpose, so
     // a grader sees over-cap adjustments (e.g. a +100 regrade tweak → "120.5/20"); the cap is
     // applied only when the score is computed, not in this tally.
