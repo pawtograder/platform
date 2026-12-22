@@ -480,7 +480,8 @@ export class AssignmentController {
       // Refetch after a staff channel reconnect, as the course groups controller does. Students
       // have no channel these broadcasts use, so this never fires for them.
       enableAutoRefetch: true,
-      trailingReconnectRefetch: true
+      trailingReconnectRefetch: true,
+      refetchAfterOverlappingReads: true
     });
     this.reviewAssignments = new TableController({
       query: client

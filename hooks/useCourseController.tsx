@@ -1123,7 +1123,10 @@ export class CourseController {
         // without this a staff channel reconnect would not refetch and changes broadcast while
         // disconnected would be lost.
         enableAutoRefetch: this.isStaff,
-        trailingReconnectRefetch: this.isStaff
+        trailingReconnectRefetch: this.isStaff,
+        // A publish's own reload overlaps the broadcasts it causes; refetch once after both so
+        // neither can leave older membership on screen. Groups are few, so this is cheap.
+        refetchAfterOverlappingReads: this.isStaff
       });
     }
     return this._assignmentGroupsWithMembers;
