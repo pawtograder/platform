@@ -9,7 +9,7 @@
  *
  * Named tests/unit/issue* so deploy.yml's `--testPathPatterns "tests/unit/issue"` lane runs it.
  */
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import CreateHelpQueueModal from "@/app/course/[course_id]/manage/office-hours/modals/createHelpQueueModal";
 import EditHelpQueueModal from "@/app/course/[course_id]/manage/office-hours/modals/editHelpQueueModal";
@@ -37,17 +37,23 @@ jest.mock("@/components/ui/toaster", () => ({
   toaster: { success: jest.fn(), error: jest.fn() }
 }));
 
+let mockOfficeHoursIcsUrl: string | null = null;
 jest.mock("@/hooks/useCourseController", () => ({
   useCourseController: () => ({
     course: {
       id: 42,
       discord_server_id: null,
       discord_channel_group_id: null,
-      office_hours_ics_url: null,
+      office_hours_ics_url: mockOfficeHoursIcsUrl,
       events_ics_url: null
     }
   })
 }));
+
+beforeEach(() => {
+  mockOfficeHoursIcsUrl = null;
+  window.location.hash = "";
+});
 
 jest.mock("@/hooks/useClassProfiles", () => ({
   useIsGraderOrInstructor: () => true,
@@ -109,5 +115,18 @@ describe("queue schedule help (#745)", () => {
     expect(calendar).not.toBeNull();
     expect(calendar).toHaveTextContent("Calendar");
     expect(calendar).toHaveTextContent("Office Hours Calendar ICS URL");
+  });
+
+  it("starts a configured Calendar section collapsed on a plain visit", () => {
+    mockOfficeHoursIcsUrl = "https://calendar.example.edu/oh.ics";
+    withChakra(<IntegrationsPage />);
+    expect(screen.getByLabelText("Office Hours Calendar ICS URL")).not.toBeVisible();
+  });
+
+  it("expands a configured Calendar section when opened from the dialogs' #calendar link", async () => {
+    mockOfficeHoursIcsUrl = "https://calendar.example.edu/oh.ics";
+    window.location.hash = "#calendar";
+    withChakra(<IntegrationsPage />);
+    await waitFor(() => expect(screen.getByLabelText("Office Hours Calendar ICS URL")).toBeVisible());
   });
 });

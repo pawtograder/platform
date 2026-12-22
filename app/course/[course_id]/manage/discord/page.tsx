@@ -95,6 +95,18 @@ export default function DiscordManagementPage() {
   const isServerConfigured = !!course?.discord_server_id;
   const isCalendarConfigured = !!(course?.office_hours_ics_url || course?.events_ics_url);
 
+  // The Calendar section starts collapsed once a calendar is set. The create and edit queue dialogs
+  // link to #calendar, so opening the page through that link expands it. null: not toggled yet.
+  const [calendarOpen, setCalendarOpen] = useState<boolean | null>(null);
+  useEffect(() => {
+    const openForHash = () => {
+      if (window.location.hash === "#calendar") setCalendarOpen(true);
+    };
+    openForHash();
+    window.addEventListener("hashchange", openForHash);
+    return () => window.removeEventListener("hashchange", openForHash);
+  }, []);
+
   if (!isStaff) {
     return (
       <Box p={4}>
@@ -378,7 +390,10 @@ export default function DiscordManagementPage() {
 
       {/* Calendar. id="calendar" is the target of the link in the create / edit queue dialogs. */}
       <Box id="calendar" borderWidth="1px" borderRadius="md" p={4} scrollMarginTop="80px">
-        <Collapsible.Root defaultOpen={!isCalendarConfigured}>
+        <Collapsible.Root
+          open={calendarOpen ?? !isCalendarConfigured}
+          onOpenChange={(details) => setCalendarOpen(details.open)}
+        >
           <Collapsible.Trigger asChild>
             <HStack
               justify="space-between"
