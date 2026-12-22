@@ -27,6 +27,7 @@ import {
 } from "@/hooks/useCourseController";
 import {
   SELF_REVIEW_STATUS_OPTIONS,
+  selfReviewBulkActionAllowed,
   selfReviewStatusColor,
   selfReviewFilterBlocksBulkActions,
   selfReviewStatusLabel,
@@ -492,6 +493,7 @@ export default function AssignmentsTable({
     byStudent: selfReviewByStudent,
     loaded: selfReviewLoaded,
     current: selfReviewCurrent,
+    ensureCurrent: ensureSelfReviewCurrent,
     error: selfReviewError,
     retry: retrySelfReview
   } = useSelfReviewStatuses(Number(assignment_id), assignmentHasSelfReviewRubric && columnVisibility.self_review);
@@ -1162,10 +1164,10 @@ export default function AssignmentsTable({
     }
   }, [errorRole, assignment_id, resetRowSelection, selectedCount, selectedSubmissionIds, supabase, tableController]);
 
-  // A Self Review filter over statuses that are not current (a failed refresh, or a reopened
-  // column still refreshing) may no longer pick the right students, so it blocks the bulk
-  // release and unrelease buttons until a refresh succeeds or the filter is cleared. The filter
-  // is not cleared for the user: that would silently widen the bulk action to every student.
+  // A Self Review filter over statuses that are not current (no successful load in the last 90 s,
+  // for whatever reason) may no longer pick the right students, so it blocks the bulk release and
+  // unrelease buttons until a refresh succeeds or the filter is cleared. The filter is not cleared
+  // for the user: that would silently widen the bulk action to every student.
   const selfReviewFilterActive = getState().columnFilters.some(
     (filter) =>
       filter.id === "self_review" && (Array.isArray(filter.value) ? filter.value.length > 0 : filter.value != null)
@@ -1174,6 +1176,19 @@ export default function AssignmentsTable({
     filterActive: selfReviewFilterActive,
     current: selfReviewCurrent
   });
+  // The disabled state above is from the last render, which a background tab can leave minutes
+  // behind, so each click checks the statuses' age again. Too old: refresh and do nothing, and the
+  // user clicks again once the filtered rows have updated.
+  const selfReviewAllowsBulkActionNow = useCallback(() => {
+    if (selfReviewBulkActionAllowed({ filterActive: selfReviewFilterActive, ensureCurrent: ensureSelfReviewCurrent })) {
+      return true;
+    }
+    toaster.info({
+      title: "Self-review statuses were out of date",
+      description: "They are refreshing. Check the filtered rows, then try again."
+    });
+    return false;
+  }, [ensureSelfReviewCurrent, selfReviewFilterActive]);
 
   const columnFiltersKey = JSON.stringify(getState().columnFilters);
   useEffect(() => {
@@ -1254,7 +1269,7 @@ export default function AssignmentsTable({
                 loading={isReleasingAll}
                 disabled={isReleasingAll || isUnreleasingAll || selectedCount === 0 || bulkBlockedBySelfReview}
                 onClick={async () => {
-                  if (bulkBlockedBySelfReview) return;
+                  if (bulkBlockedBySelfReview || !selfReviewAllowsBulkActionNow()) return;
                   if (selectedIncompleteCount > 0) {
                     setIsReleaseIncompleteWarningOpen(true);
                     return;
@@ -1272,7 +1287,7 @@ export default function AssignmentsTable({
                 loading={isUnreleasingAll}
                 disabled={isReleasingAll || isUnreleasingAll || selectedCount === 0 || bulkBlockedBySelfReview}
                 onClick={async () => {
-                  if (bulkBlockedBySelfReview) return;
+                  if (bulkBlockedBySelfReview || !selfReviewAllowsBulkActionNow()) return;
                   setIsUnreleasingAll(true);
                   try {
                     const { data, error } = await supabase.rpc("unrelease_grading_reviews_for_submissions", {
@@ -1366,6 +1381,10 @@ export default function AssignmentsTable({
                 disabled={bulkBlockedBySelfReview}
                 onClick={async () => {
                   if (bulkBlockedBySelfReview) return;
+                  if (!selfReviewAllowsBulkActionNow()) {
+                    setIsReleaseIncompleteWarningOpen(false);
+                    return;
+                  }
                   await releaseSelectedSubmissionReviews();
                   setIsReleaseIncompleteWarningOpen(false);
                 }}

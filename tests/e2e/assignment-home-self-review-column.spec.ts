@@ -240,6 +240,8 @@ test.describe("Assignment Home: Self Review column", () => {
     browserName
   }) => {
     test.skip(browserName !== "chromium", "Chromium only");
+    // The block starts once the last successful load is 90 s old.
+    test.setTimeout(300_000);
     // Student 1 was completed by the test above; student 3 is the one Pending student left.
     const [completed, , nonSubmitter, pending] = students.map((s) => s.private_profile_name);
     const completedEarlier = students[1].private_profile_name;
@@ -276,7 +278,8 @@ test.describe("Assignment Home: Self Review column", () => {
     await expect(page.getByTestId("self-review-status-error").filter({ visible: true })).toContainText("Out of date", {
       timeout: 90_000
     });
-    await expect(page.getByTestId("self-review-bulk-blocked")).toBeVisible();
+    // Blocked once the last successful load is older than 90 s.
+    await expect(page.getByTestId("self-review-bulk-blocked")).toBeVisible({ timeout: 120_000 });
     await expect(release).toBeDisabled();
     // The filter and the rows it picked are unchanged.
     await expect(rowFor(page, pending)).toBeVisible();
