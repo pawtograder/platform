@@ -1,6 +1,7 @@
 "use client";
 import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import ProvisionalTotalBadge from "@/components/grade/ProvisionalTotalBadge";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Checkbox } from "@/components/ui/checkbox";
 import Link from "@/components/ui/link";
@@ -41,6 +42,7 @@ import {
   fetchCodeWalkReviewStates
 } from "@/lib/codeWalkExportStatus";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
+import { isGradingTotalProvisional } from "@/lib/studentGradeLabels";
 import TableController from "@/lib/TableController";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { useTimeZone } from "@/lib/TimeZoneProvider";
@@ -303,9 +305,11 @@ function TotalScoreCellUnknownStudent({
   assignment_id: string;
 }) {
   const isObfuscated = useObfuscatedGradesMode();
+  const { assignment } = useAssignmentController();
   const individualScores = row.original.individual_scores as IndividualScores | null | undefined;
   const hasIndividual = individualScores && Object.keys(individualScores).length > 0;
   const displayScore = getDisplayedTotalScore(row.original);
+  const provisional = displayScore != null && isGradingTotalProvisional(row.original, assignment);
   if (isObfuscated) {
     return <Skeleton w="50px" h="1em" />;
   }
@@ -324,6 +328,7 @@ function TotalScoreCellUnknownStudent({
         course_id={course_id}
         assignment_id={assignment_id}
       />
+      {provisional && <ProvisionalTotalBadge size="xs" />}
       {hasIndividual && tooltipContent !== "" && (
         <Tooltip content={<ReportBlock>{`Individual portion(s): ${tooltipContent}`}</ReportBlock>}>
           <Text fontSize="xs" color="fg.info" cursor="help">
@@ -354,6 +359,10 @@ function TotalScoreCellWithStudent({
   const showTooltip = (perStudentCombined != null || hasIndividual) && (!isObfuscated || canShowGradeFor);
 
   const displayScore = getDisplayedTotalScore(row.original);
+  const { assignment } = useAssignmentController();
+  // Hidden with the score itself in obfuscated mode, so it doesn't reveal who has a grade.
+  const provisional =
+    displayScore != null && isGradingTotalProvisional(row.original, assignment) && (!isObfuscated || canShowGradeFor);
 
   const tooltipContent =
     individualScores && individualScores[studentId] !== undefined
@@ -376,6 +385,7 @@ function TotalScoreCellWithStudent({
         course_id={course_id}
         assignment_id={assignment_id}
       />
+      {provisional && <ProvisionalTotalBadge size="xs" />}
       {showTooltip && (
         <Tooltip content={<ReportBlock>{tooltipContent}</ReportBlock>}>
           <Text fontSize="xs" color="fg.info" cursor="help">

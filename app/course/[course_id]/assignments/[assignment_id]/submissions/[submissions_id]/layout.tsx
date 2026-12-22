@@ -104,6 +104,8 @@ import { SubmissionLandingContext } from "@/components/submissions/submission-la
 import { useStudentSubmissionFeedback } from "@/hooks/useStudentSubmissionFeedback";
 import { clickReplacesLanding, isSubmissionIndexPath, submissionLandingTab } from "@/lib/submissionLanding";
 import { submissionHref } from "@/lib/studentSubmissionFeedback";
+import { isGradingTotalProvisional } from "@/lib/studentGradeLabels";
+import ProvisionalTotalBadge from "@/components/grade/ProvisionalTotalBadge";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import { ElementType as ReactElementType, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BsFileEarmarkCodeFill, BsThreeDots } from "react-icons/bs";
@@ -2000,6 +2002,8 @@ function RubricView({
   // instead of after the tweak, release and automated check blocks, where it started below the
   // fold and a grader scrolled for every answer (#1268). Other assignments keep the order they had.
   const rubricFirst = assignment.assignment_type === "exam";
+  // Staff see the live total before release; mark it so it isn't read as the student's grade (#1201).
+  const showProvisional = isGraderOrInstructor && isGradingTotalProvisional(gradingReview, assignment);
 
   return (
     <Box
@@ -2063,14 +2067,18 @@ function RubricView({
           gradingReview &&
           gradingReview.total_score !== null &&
           gradingReview.total_score !== undefined && (
-            <Heading as="h2" size="xl">
-              Overall Score (
-              <ReportBlock>
-                {gradingReview.total_score}/{assignment.total_points}
-              </ReportBlock>
-              )
-            </Heading>
+            <HStack gap={2} align="center">
+              <Heading as="h2" size="xl">
+                Overall Score (
+                <ReportBlock>
+                  {gradingReview.total_score}/{assignment.total_points}
+                </ReportBlock>
+                )
+              </Heading>
+              {showProvisional && <ProvisionalTotalBadge />}
+            </HStack>
           )}
+        {showPerStudentGradingTotals && showProvisional && <ProvisionalTotalBadge />}
         {showPerStudentGradingTotals && (
           <PerStudentGradingTotalsDisplay
             totals={gradingReview.per_student_grading_totals as IndividualScores}
