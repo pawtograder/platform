@@ -399,6 +399,37 @@ migrations:
 supavisor:
   enabled: false
 
+# ----- Handout sync worker (docs/operations/handout-sync-worker.md) ---------
+# Keep off until the first worker image is published, clusterCIDRs below are
+# confirmed (or Cilium FQDN policy is enabled), and `allowNet.sentry` is set.
+# Once `enabled: true` is flipped here, `deploy-staging` in
+# `.github/workflows/release-images.yml` automatically requires
+# `build-handout-sync-worker` to succeed for the same tag before running
+# `helm upgrade --wait`. The tag follows edgeFunctions.image.tag, which
+# deploy-staging pins per build.
+handoutSyncWorker:
+  enabled: false
+  replicas: 2
+  # Staging keeps the GitHub App and Sentry DSN in their own Secrets (see
+  # edgeFunctions.envFromSecrets above), not in pawtograder-edge-functions.
+  secretSources:
+    github: pawtograder-github-app
+    sentry: pawtograder-sentry
+  # Before enabling, set `allowNet.sentry` to the staging Sentry DSN ingest
+  # host:port (e.g. "o123.ingest.us.sentry.io:443") so Deno's --allow-net
+  # permits worker error reporting (and add the same host to
+  # `networkPolicy.cilium.extraFQDNs` if Cilium FQDN policy is enabled).
+  # allowNet:
+  #   sentry: ""
+  networkPolicy:
+    enabled: true
+    # PLACEHOLDERS: Talos' default pod and service subnets. Confirm the
+    # cluster's real ranges before enabling (see
+    # docs/operations/handout-sync-worker.md); if this cluster's Cilium permits
+    # namespace-scoped toFQDNs policies, set cilium.enabled instead and these
+    # stop mattering.
+    clusterCIDRs: ["10.244.0.0/16", "10.96.0.0/12"]
+
 # ----- Shared in-cluster Redis (same instance previews use) -----------------
 # Staging deliberately uses `shared`, NOT the chart's `internal` Redis: staging
 # and PR previews share one cluster-wide Redis so Bottleneck rate-limiter state

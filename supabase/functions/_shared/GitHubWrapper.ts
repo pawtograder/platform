@@ -500,6 +500,162 @@ export async function getOctoKit(repoOrOrgName: string, scope?: Sentry.Scope) {
   }
   return undefined;
 }
+/** Permissions a scoped installation token may ask for, as `POST .../access_tokens` names them. */
+export type InstallationTokenPermissions = {
+  contents?: "read" | "write";
+  pull_requests?: "read" | "write";
+  /** GitHub offers only "write" for this one. */
+  workflows?: "write";
+};
+
+/** A scoped installation token and when GitHub expires it (at most an hour after minting). */
+export interface ScopedInstallationToken {
+  token: string;
+  expiresAt: string;
+}
+
+/**
+ * The request behind `getScopedInstallationToken`, with the App client passed in so a test can
+ * read exactly what is asked for.
+ *
+ * `repositories` takes repository NAMES, not `owner/name`: the installation already fixes the
+ * owner, and GitHub refuses the whole request with a 422 if any name is not granted to it.
+ */
+export async function requestScopedInstallationToken(
+  appOctokit: Pick<Octokit, "request">,
+  installationId: number,
+  repositories: readonly string[],
+  permissions: InstallationTokenPermissions
+): Promise<ScopedInstallationToken> {
+  const { data } = await appOctokit.request("POST /app/installations/{installation_id}/access_tokens", {
+    installation_id: installationId,
+    repositories: [...repositories],
+    permissions
+  });
+  return { token: data.token, expiresAt: data.expires_at };
+}
+
+const scopedInstallationIdCache = new Map<string, number>();
+
+function statusOfError(error: unknown): number | undefined {
+  if (
+    error &&
+    typeof error === "object" &&
+    "status" in error &&
+    typeof (error as { status: unknown }).status === "number"
+  ) {
+    return (error as { status: number }).status;
+  }
+  return undefined;
+}
+
+async function fetchInstallationIdForOrg(
+  appOctokit: Pick<Octokit, "request">,
+  org: string
+): Promise<number | undefined> {
+  try {
+    const { data } = await appOctokit.request("GET /orgs/{org}/installation", { org });
+    return data.id;
+  } catch (error) {
+    if (statusOfError(error) !== 404) throw error;
+  }
+  try {
+    const { data } = await appOctokit.request("GET /users/{username}/installation", { username: org });
+    return data.id;
+  } catch (error) {
+    if (statusOfError(error) !== 404) throw error;
+    return undefined;
+  }
+}
+
+/**
+ * Resolves `org`'s GitHub App installation ID directly (avoiding the unpaginated, never-refreshed
+ * `GET /app/installations` startup cache), caches it per org, and mints a scoped installation
+ * token. If a cached installation ID returns 404 on token creation (e.g. after the App is
+ * uninstalled and reinstalled on a long-lived worker), refreshes the ID once and retries.
+ */
+export async function resolveScopedInstallationToken(
+  appOctokit: Pick<Octokit, "request">,
+  org: string,
+  repositories: readonly string[],
+  permissions: InstallationTokenPermissions,
+  cache: Map<string, number> = scopedInstallationIdCache
+): Promise<ScopedInstallationToken> {
+  const key = org.toLowerCase();
+  let installationId = cache.get(key);
+  const fromCache = installationId !== undefined;
+  if (installationId === undefined) {
+    installationId = await fetchInstallationIdForOrg(appOctokit, org);
+    if (installationId === undefined) {
+      throw new MissingInstallationError(`No GitHub installation found for organization ${org}`, org);
+    }
+    cache.set(key, installationId);
+  }
+  try {
+    return await requestScopedInstallationToken(appOctokit, installationId, repositories, permissions);
+  } catch (error) {
+    if (!fromCache || statusOfError(error) !== 404) throw error;
+    cache.delete(key);
+    const freshId = await fetchInstallationIdForOrg(appOctokit, org);
+    if (freshId === undefined) {
+      throw new MissingInstallationError(`No GitHub installation found for organization ${org}`, org);
+    }
+    cache.set(key, freshId);
+    if (freshId === installationId) throw error;
+    return await requestScopedInstallationToken(appOctokit, freshId, repositories, permissions);
+  }
+}
+
+/**
+ * Mints an installation token limited to `repositories` (names within `org`) and `permissions`
+ * (docs/operations/handout-sync-worker.md). The handout sync gives each job one of these, so a
+ * leaked token reaches two repositories for at most an hour instead of the whole org.
+ *
+ * Never cached: a token is per job by design. Installation IDs are resolved per org directly via
+ * `GET /orgs/{org}/installation` and refreshed on 404 so long-lived workers stay current across
+ * new installs, reinstalls, and >100-org deployments.
+ */
+export async function getScopedInstallationToken(
+  org: string,
+  repositories: readonly string[],
+  permissions: InstallationTokenPermissions,
+  scope?: Sentry.Scope
+): Promise<ScopedInstallationToken> {
+  scope?.setTag("github_operation", "create_scoped_installation_token");
+  for (const name of repositories) {
+    if (!name || name.includes("/")) {
+      throw new Error(
+        `getScopedInstallationToken takes repository names without an owner, got ${JSON.stringify(name)}`
+      );
+    }
+  }
+  return await resolveScopedInstallationToken(app.octokit, org, repositories, permissions);
+}
+
+/**
+ * An Octokit authenticated with a token minted by `getScopedInstallationToken`, throttled the
+ * same way as the per-installation clients `getOctoKit` builds: a rate limit fails the request
+ * instead of sleeping in it, so the worker backs off.
+ */
+export function octokitForInstallationToken(token: string, scope?: Sentry.Scope): Octokit {
+  return new MyOctokit({
+    auth: token,
+    throttle: {
+      connection: getBottleneckConnection() ?? undefined,
+      id: "pawtograder-production",
+      Bottleneck,
+      onRateLimit: () => {
+        Sentry.captureMessage("PrimaryRateLimit detected for request, not retrying (worker will backoff)", scope);
+        return false;
+      },
+      onSecondaryRateLimit: () => {
+        Sentry.captureMessage("SecondaryRateLimit detected for request, not retrying", scope);
+        return false;
+      }
+    }
+  });
+}
+
 /**
  * List the GitHub orgs the App is currently installed on, plus the URL an admin
  * can use to install it on a new org. Authenticated as the App itself (not an
@@ -4872,13 +5028,20 @@ export async function mergeForkUpstream(
   repoFullName: string,
   branch: string,
   expectedUpstreamFullName: string | null,
-  scope?: Sentry.Scope
+  scope?: Sentry.Scope,
+  signal?: AbortSignal
 ): Promise<
   | { kind: "synced"; mergedSha: string; message: string }
   | { kind: "already_up_to_date"; mergedSha: string; message: string }
   | { kind: "dirty"; message: string }
   | { kind: "not_a_fork"; reason: string }
 > {
+  const checkAborted = (stage: string) => {
+    if (signal?.aborted) {
+      throw new Error(`mergeForkUpstream aborted (${stage}): ${String(signal.reason ?? "cancelled")}`);
+    }
+  };
+  checkAborted("before start");
   scope?.setTag("github_operation", "merge_fork_upstream");
   scope?.setTag("repository", repoFullName);
   scope?.setTag("branch", branch);
@@ -4914,9 +5077,11 @@ export async function mergeForkUpstream(
     throw new Error("No octokit found for organization " + org);
   }
 
+  checkAborted("before preflight");
+  const reqOpts = signal ? { request: { signal } } : {};
   // Pre-flight: confirm GitHub still considers this a fork of the expected upstream.
   // If not, abort so the caller can fall back to the PR-based sync.
-  const repoMeta = await octokit.request("GET /repos/{owner}/{repo}", { owner: org, repo });
+  const repoMeta = await octokit.request("GET /repos/{owner}/{repo}", { owner: org, repo, ...reqOpts });
   if (!repoMeta.data.fork) {
     return { kind: "not_a_fork", reason: `${repoFullName} is not a fork` };
   }
@@ -4935,18 +5100,22 @@ export async function mergeForkUpstream(
   const targetBranch = repoMeta.data.default_branch || branch;
   scope?.setTag("merge_target_branch", targetBranch);
 
+  checkAborted("before merge-upstream");
   try {
     const res = await octokit.request("POST /repos/{owner}/{repo}/merge-upstream", {
       owner: org,
       repo,
-      branch: targetBranch
+      branch: targetBranch,
+      ...reqOpts
     });
     // The response doesn't include the resulting SHA directly. Fetch the branch
     // tip so callers can persist synced_repo_sha / synced_handout_sha.
+    checkAborted("before branch tip lookup");
     const branchRes = await octokit.request("GET /repos/{owner}/{repo}/branches/{branch}", {
       owner: org,
       repo,
-      branch: targetBranch
+      branch: targetBranch,
+      ...reqOpts
     });
     const tipSha = branchRes.data.commit.sha;
     const merge_type = (res.data as { merge_type?: string }).merge_type;
