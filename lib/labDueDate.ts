@@ -107,8 +107,18 @@ export function labMeetingEndTimestamp(
   endTime: string | null | undefined,
   timeZone: string
 ): Date {
-  const [year, month, day] = meetingDate.split("-").map(Number);
-  const [hours = 0, minutes = 0, seconds = 0] = (endTime || DEFAULT_LAB_END_TIME).split(":").map(Number);
+  return wallClockInstant(meetingDate, endTime || DEFAULT_LAB_END_TIME, timeZone);
+}
+
+/**
+ * The instant of a wall clock (`date` "YYYY-MM-DD", `time` "HH:MM" or "HH:MM:SS") in `timeZone`,
+ * resolved at DST edges the way `timestamp AT TIME ZONE` resolves it; see `labMeetingEndTimestamp`.
+ * Use this, not `new TZDate(y, m, d, h, mi, tz)`, for any section time that has to agree with a
+ * deadline the database computes, such as a calendar event's end.
+ */
+export function wallClockInstant(date: string, time: string, timeZone: string): Date {
+  const [year, month, day] = date.split("-").map(Number);
+  const [hours = 0, minutes = 0, seconds = 0] = time.split(":").map(Number);
 
   // Treat the wall clock as if it were UTC, then subtract the offset actually in force. Both
   // candidate offsets are sampled (a day either side, which brackets any single transition
@@ -179,4 +189,60 @@ export function calculateLabBasedDueDate({
     return null;
   }
   return addMinutes(labMeetingEndTimestamp(meeting.meeting_date, endTime, timeZone), minutesDueAfterLab);
+}
+
+export type LabSectionTimes = {
+  start_time?: string | null;
+  end_time: string | null;
+  time_zone?: string | null;
+};
+
+/**
+ * `calculateLabBasedDueDate` for a lab section row: resolves the section's time zone itself, so a
+ * caller cannot read an Oakland lab in the course's zone by passing the wrong one. The assignment
+ * form preview, `CourseController.calculateEffectiveDueDate` and `useAssignmentDueDate` all go
+ * through this.
+ */
+export function calculateSectionLabDueDate({
+  labSection,
+  courseTimeZone,
+  meetings,
+  assignmentDueDate,
+  minutesDueAfterLab
+}: {
+  labSection: LabSectionTimes;
+  courseTimeZone: string;
+  meetings: LabMeetingLike[];
+  assignmentDueDate: Date;
+  minutesDueAfterLab: number;
+}): Date | null {
+  return calculateLabBasedDueDate({
+    meetings,
+    endTime: labSection.end_time,
+    timeZone: sectionTimeZone(labSection, courseTimeZone),
+    assignmentDueDate,
+    minutesDueAfterLab
+  });
+}
+
+/**
+ * When one lab meeting starts and ends, for calendars and the ICS feed. Null when the section has
+ * no start time. A section with no end time gets a zero-length event at its start, as the
+ * calendars have always shown it. The end goes through the same conversion as the deadline, so a
+ * lab due 0 minutes after it ends is due exactly when its calendar event ends, DST edges included.
+ */
+export function labMeetingWindow(
+  meetingDate: string,
+  labSection: LabSectionTimes,
+  courseTimeZone: string
+): { start: Date; end: Date; timeZone: string } | null {
+  if (!labSection.start_time) {
+    return null;
+  }
+  const timeZone = sectionTimeZone(labSection, courseTimeZone);
+  return {
+    start: wallClockInstant(meetingDate, labSection.start_time, timeZone),
+    end: wallClockInstant(meetingDate, labSection.end_time || labSection.start_time, timeZone),
+    timeZone
+  };
 }
