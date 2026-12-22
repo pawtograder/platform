@@ -42,6 +42,8 @@ import {
   buildGradebookSchemaRpcPlan,
   computeGradebookSchemaDiff,
   GRADEBOOK_SCHEMA_VERSION,
+  isNormalGradebookColumn,
+  planColumnRelease,
   preflightGradebookSchemaPlan,
   rpcPlanHasWork,
   validateGradebookSchema,
@@ -1981,8 +1983,21 @@ async function handleColumnsRelease(ctx: MCPAuthContext, params: Record<string, 
     );
   }
 
-  const toChange = targets.filter((c) => c.released !== released || (released && c.instructor_only));
-  const unchanged = targets.filter((c) => !toChange.includes(c));
+  // Normal columns can be partly released per student, so their private cells decide what changes.
+  const cellsToChange = new Map<number, number>();
+  for (const c of targets.filter((t) => isNormalGradebookColumn(t))) {
+    const { count, error } = await supabase
+      .from("gradebook_column_students")
+      .select("id", { count: "exact", head: true })
+      .eq("gradebook_column_id", c.id)
+      .eq("is_private", true)
+      .neq("released", released);
+    if (error) {
+      throw new CLICommandError(`Failed to read the release state of column "${c.slug}": ${error.message}`, 500);
+    }
+    if ((count ?? 0) > 0) cellsToChange.set(c.id, count ?? 0);
+  }
+  const { toChange, unchanged } = planColumnRelease(targets, released, new Set(cellsToChange.keys()));
 
   if (dryRun) {
     return {
@@ -1994,7 +2009,8 @@ async function handleColumnsRelease(ctx: MCPAuthContext, params: Record<string, 
           id: c.id,
           slug: c.slug,
           name: c.name,
-          was_instructor_only: c.instructor_only
+          was_instructor_only: c.instructor_only,
+          ...(isNormalGradebookColumn(c) ? { cells_to_change: cellsToChange.get(c.id) ?? 0 } : {})
         })),
         unchanged: unchanged.map((c) => ({ id: c.id, slug: c.slug }))
       }

@@ -3,6 +3,7 @@
  */
 
 import {
+  planColumnRelease,
   buildGradebookSchemaRpcPlan,
   computeGradebookSchemaDiff,
   GRADEBOOK_SCHEMA_VERSION,
@@ -1098,5 +1099,49 @@ describe("gradebookSchema", () => {
         { id: 1, slug: "assignment-hw1", set: {}, visibility: { released: false, instructor_only: true } }
       ]);
     });
+  });
+});
+
+// Review on #809, item 2: `gradebook columns release` decides by the private cells for normal columns.
+describe("planColumnRelease", () => {
+  const col = (
+    id: number,
+    extra: { released?: boolean; instructor_only?: boolean; score_expression?: string } = {}
+  ) => ({
+    id,
+    released: extra.released ?? false,
+    instructor_only: extra.instructor_only ?? false,
+    score_expression: extra.score_expression ?? null
+  });
+  const ids = (cols: { id: number }[]) => cols.map((c) => c.id);
+
+  it("unreleases a partly released normal column whose flag is already false", () => {
+    // Section A was released per student; the column flag stayed false.
+    const plan = planColumnRelease([col(1)], false, new Set([1]));
+    expect(ids(plan.toChange)).toEqual([1]);
+  });
+
+  it("releases a partly unreleased normal column whose flag is already true", () => {
+    const plan = planColumnRelease([col(1, { released: true })], true, new Set([1]));
+    expect(ids(plan.toChange)).toEqual([1]);
+  });
+
+  it("leaves a normal column whose cells all match", () => {
+    const plan = planColumnRelease([col(1, { released: true })], true, new Set());
+    expect(ids(plan.unchanged)).toEqual([1]);
+  });
+
+  it("goes by the column flag for calculated columns and always releases staff-only ones", () => {
+    const plan = planColumnRelease(
+      [
+        col(2, { score_expression: "1" }),
+        col(3, { score_expression: "1", released: true }),
+        col(4, { instructor_only: true })
+      ],
+      true,
+      new Set([2, 3, 4])
+    );
+    expect(ids(plan.toChange)).toEqual([2, 4]);
+    expect(ids(plan.unchanged)).toEqual([3]);
   });
 });

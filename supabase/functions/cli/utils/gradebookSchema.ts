@@ -1615,3 +1615,42 @@ export function buildGradebookSchemaRpcPlan(
     column_order: plan.reorder_needed ? plan.desired_column_order : null
   };
 }
+
+/** A column as `gradebook columns release` sees it. */
+export interface ReleaseTargetColumn {
+  id: number;
+  released: boolean;
+  instructor_only: boolean;
+  score_expression: string | null;
+}
+
+/** True for a normal (manual or imported) column, the only kind with per-student release. */
+export function isNormalGradebookColumn(column: Pick<ReleaseTargetColumn, "instructor_only" | "score_expression">) {
+  return !column.score_expression && !column.instructor_only;
+}
+
+/**
+ * Which columns `gradebook columns release` must write. A normal column can be partly released
+ * (set_gradebook_column_students_released changes only some private cells and leaves the column
+ * flag alone), so for normal columns the private cells decide: the column is written when any of its
+ * private cells differs from the requested state, even if the column flag already matches.
+ * `differingNormalColumnIds` holds the normal columns with at least one such cell. Calculated
+ * columns go by the column flag (their cells' flags are set by the recalculation), and a release of
+ * a staff-only column always goes through release_instructor_only_gradebook_column.
+ */
+export function planColumnRelease<T extends ReleaseTargetColumn>(
+  targets: readonly T[],
+  released: boolean,
+  differingNormalColumnIds: ReadonlySet<number>
+): { toChange: T[]; unchanged: T[] } {
+  const toChange: T[] = [];
+  const unchanged: T[] = [];
+  for (const c of targets) {
+    const write =
+      c.released !== released ||
+      (released && c.instructor_only) ||
+      (isNormalGradebookColumn(c) && differingNormalColumnIds.has(c.id));
+    (write ? toChange : unchanged).push(c);
+  }
+  return { toChange, unchanged };
+}
