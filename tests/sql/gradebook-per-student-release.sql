@@ -1,4 +1,4 @@
--- set_gradebook_column_students_released (20261222140000_gradebook_per_section_release.sql):
+-- set_gradebook_column_students_released (20261222170000_gradebook_per_section_release.sql):
 -- who may call it, which columns it accepts, what it writes, and what it enqueues.
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   psql "$DB_URL" -v ON_ERROR_STOP=1 -f tests/sql/gradebook-per-student-release.sql
