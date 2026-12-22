@@ -322,6 +322,12 @@ edgeFunctions:
     # edge-function Deployments once the Secret first exists. Not coder-staging, which holds Coder's
     # own passwords.
     - pawtograder-coder-api
+    # KHOURY_CARD_* for the CBTF card lookups (proctor-lookup-student, prairietest-card-lookup).
+    # Synced by the pawtograder-sis ExternalSecret from kv/apps/pawtograder/sis-staging (written by
+    # scripts/setup-openbao-edge-functions.sh --bundle sis). Staging uses the static test-card
+    # provider (KHOURY_CARD_PROVIDER=static) for PrairieTest integration testing. Skipped like any
+    # absent envFromSecrets name until the Secret exists.
+    - pawtograder-sis
   email:
     # Explicit, so missing SMTP config is a reported failure rather than a silent deferral.
     enabled: "true"

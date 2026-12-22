@@ -34,17 +34,36 @@ export function isLocalE2EStack(): boolean {
 }
 
 /**
- * Which provider `<envName>` selects. An explicit "http" or "fake" is honored and any other value
- * throws. When it is unset, a local E2E stack (`isLocalE2EStack`) gets "fake", since under
- * `pull_request_target` a PR runs the default branch's workflow env. Everywhere else, including
- * staging and previews, an unset provider fails closed.
+ * Which provider `<envName>` selects. An explicit "http" or "fake" (or one of `extraKinds`, which
+ * only `KHOURY_CARD_PROVIDER` passes) is honored and any other value throws. When it is unset, a
+ * local E2E stack (`isLocalE2EStack`) gets "fake", since under `pull_request_target` a PR runs the
+ * default branch's workflow env. Everywhere else, including staging and previews, an unset provider
+ * fails closed.
  */
-export function resolveCbtfProviderKind(envName: string): "http" | "fake" {
+export function resolveCbtfProviderKind(envName: string): "http" | "fake";
+export function resolveCbtfProviderKind<E extends string>(
+  envName: string,
+  extraKinds: readonly E[]
+): "http" | "fake" | E;
+export function resolveCbtfProviderKind(envName: string, extraKinds: readonly string[] = []): string {
   const which = Deno.env.get(envName)?.trim().toLowerCase();
-  if (which === "http" || which === "fake") return which;
-  if (which) throw new Error(`${envName}='${which}' is not supported. Use 'http' or 'fake'.`);
+  if (which === "http" || which === "fake" || (which && extraKinds.includes(which))) return which;
+  if (which) {
+    const allowed = ["http", "fake", ...extraKinds].map((k) => `'${k}'`).join(", ");
+    throw new Error(`${envName}='${which}' is not supported. Use one of ${allowed}.`);
+  }
   if (isLocalE2EStack()) return "fake";
   throw new Error(
     `${envName} is not set. Set it to 'http' for a real deployment, or explicitly to 'fake' for tests and local development.`
   );
+}
+
+/**
+ * True when the edge runtime says it is a production deployment. The chart sets both `ENVIRONMENT`
+ * and `DEPLOY_KIND` from `global.environment` (dev | preview | staging | production;
+ * `_edge-functions-workload.tpl`), and `SentryContext.ts` reads the same pair. Either one saying
+ * "production" counts.
+ */
+export function isProductionDeployment(): boolean {
+  return ["ENVIRONMENT", "DEPLOY_KIND"].some((k) => Deno.env.get(k)?.trim().toLowerCase() === "production");
 }

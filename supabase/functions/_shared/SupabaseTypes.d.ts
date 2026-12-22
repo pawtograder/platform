@@ -12254,6 +12254,7 @@ export type Database = {
           id: number;
           outcome: string;
           outcome_code: string;
+          photo_returned: boolean;
           request_ip: Pii<"handle", unknown>;
           student_sis_user_id: Pii<"handle", number> | null;
           student_uid: Pii<"handle", string> | null;
@@ -12266,6 +12267,7 @@ export type Database = {
           id?: number;
           outcome: string;
           outcome_code: string;
+          photo_returned?: boolean;
           request_ip?: unknown;
           student_sis_user_id?: number | null;
           student_uid?: string | null;
@@ -12278,6 +12280,7 @@ export type Database = {
           id?: number;
           outcome?: string;
           outcome_code?: string;
+          photo_returned?: boolean;
           request_ip?: unknown;
           student_sis_user_id?: number | null;
           student_uid?: string | null;
@@ -12303,6 +12306,7 @@ export type Database = {
       };
       testing_center_api_tokens: {
         Row: {
+          allow_photo: boolean;
           allowed_cidrs: unknown[] | null;
           created_at: string;
           created_by: string | null;
@@ -12316,6 +12320,7 @@ export type Database = {
           token_prefix: string;
         };
         Insert: {
+          allow_photo?: boolean;
           allowed_cidrs?: unknown[] | null;
           created_at?: string;
           created_by?: string | null;
@@ -12329,6 +12334,7 @@ export type Database = {
           token_prefix: string;
         };
         Update: {
+          allow_photo?: boolean;
           allowed_cidrs?: unknown[] | null;
           created_at?: string;
           created_by?: string | null;
@@ -14332,6 +14338,7 @@ export type Database = {
       authenticate_testing_center_api_token: {
         Args: { p_request_ip?: string; p_token_hash: string };
         Returns: {
+          allow_photo: boolean;
           center_enabled: boolean;
           hid_config: Json;
           ip_allowed: boolean;
@@ -15014,6 +15021,7 @@ export type Database = {
       };
       create_testing_center_api_token: {
         Args: {
+          p_allow_photo?: boolean;
           p_allowed_cidrs?: unknown[];
           p_label: string;
           p_testing_center_id: number;

@@ -22,14 +22,14 @@ Proctors run **two windows side by side** (split-screen on one monitor or across
 
 ## Document index
 
-| Document                                                               | Audience                                     | Purpose                                                                                                                                    |
-| ---------------------------------------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| [`README.md`](./README.md) (this file)                                 | All stakeholders                             | Two-window operational model, PrairieTest baseline audit, and system architecture diagram.                                                 |
-| [`prd.md`](./prd.md)                                                   | Product, CBTF ops, proctors, reviewers       | Goals, non-goals, facility roles, split-screen check-in UX, window-focus & HID safeguards, edge cases, privacy/FERPA, acceptance criteria. |
-| [`adr-architecture.md`](./adr-architecture.md)                         | Pawtograder engineers & reviewers            | Postgres schema, facility-scoped RBAC & RLS, `privacy.ts` classification, 4 Edge Functions, `http`/`fake` providers, HID wedge, Realtime.  |
-| [`api-contracts.md`](./api-contracts.md)                               | **Khoury Admin team** & **PrairieTest team** | Hand-off-ready HTTP/JSON specifications for both external APIs (2 Khoury Admin endpoints, 3 PrairieTest endpoints) with defensive parsing. |
-| [`prairietest-card-lookup-api.md`](./prairietest-card-lookup-api.md)   | **PrairieTest team** & Pawtograder engineers | The card-lookup API PrairieTest calls: bearer token, card data in, `uid`/`uin`/`name` out; plus tokens, audit log and operations.          |
-| [`../operations/cbtf-proctoring.md`](../operations/cbtf-proctoring.md) | Operators                                    | Provider modes, OpenBao secrets, Helm bundles, retention, and rollout checklist.                                                           |
+| Document                                                               | Audience                                     | Purpose                                                                                                                                                   |
+| ---------------------------------------------------------------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`README.md`](./README.md) (this file)                                 | All stakeholders                             | Two-window operational model, PrairieTest baseline audit, and system architecture diagram.                                                                |
+| [`prd.md`](./prd.md)                                                   | Product, CBTF ops, proctors, reviewers       | Goals, non-goals, facility roles, split-screen check-in UX, window-focus & HID safeguards, edge cases, privacy/FERPA, acceptance criteria.                |
+| [`adr-architecture.md`](./adr-architecture.md)                         | Pawtograder engineers & reviewers            | Postgres schema, facility-scoped RBAC & RLS, `privacy.ts` classification, 4 Edge Functions, `http`/`fake` providers, HID wedge, Realtime.                 |
+| [`api-contracts.md`](./api-contracts.md)                               | **Khoury Admin team** & **PrairieTest team** | Hand-off-ready HTTP/JSON specifications for both external APIs (2 Khoury Admin endpoints, 3 PrairieTest endpoints) with defensive parsing.                |
+| [`prairietest-card-lookup-api.md`](./prairietest-card-lookup-api.md)   | **PrairieTest team** & Pawtograder engineers | The card-lookup API PrairieTest calls: bearer token, card data in, `uid`/`uin`/`name` (and an optional photo) out; plus tokens, audit log and operations. |
+| [`../operations/cbtf-proctoring.md`](../operations/cbtf-proctoring.md) | Operators                                    | Provider modes, OpenBao secrets, Helm bundles, retention, and rollout checklist.                                                                          |
 
 ---
 

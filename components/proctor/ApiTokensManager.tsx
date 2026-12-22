@@ -9,8 +9,12 @@
  * `revoke_testing_center_api_token`; RLS lets center admins and platform admins read the list,
  * without the token hash. The plaintext token is shown once, right after it is created, and kept
  * only in this component's state until the admin dismisses it.
+ *
+ * "Allow photos in responses" sets the token's `allow_photo`, which lets PrairieTest ask for the
+ * student's photo (`include_photo`). It is chosen at creation and cannot be changed later.
  */
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { toaster } from "@/components/ui/toaster";
 import { formatTimeInZone } from "@/lib/cbtf/display";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
@@ -19,13 +23,15 @@ import { Badge, Box, Code, Flex, HStack, Input, Table, Text, VStack } from "@cha
 import { Check, Copy, KeyRound, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
-const TOKEN_COLUMNS = "id, label, token_prefix, allowed_cidrs, created_at, last_used_at, revoked_at" as const;
+const TOKEN_COLUMNS =
+  "id, label, token_prefix, allowed_cidrs, allow_photo, created_at, last_used_at, revoked_at" as const;
 
 type ApiTokenRow = {
   id: string;
   label: string;
   token_prefix: string;
   allowed_cidrs: unknown[] | null;
+  allow_photo: boolean;
   created_at: string;
   last_used_at: string | null;
   revoked_at: string | null;
@@ -44,12 +50,23 @@ export function looksLikeCidr(value: string): boolean {
   return /^[0-9A-Fa-f:.]+(\/\d{1,3})?$/.test(value);
 }
 
+/** Arguments for `create_testing_center_api_token`. Photo access is off unless asked for. */
+export function createTokenArgs(centerId: number, label: string, cidrList: string[], allowPhoto: boolean) {
+  return {
+    p_testing_center_id: centerId,
+    p_label: label.trim(),
+    p_allowed_cidrs: cidrList.length > 0 ? cidrList : undefined,
+    p_allow_photo: allowPhoto
+  };
+}
+
 const DATE_PATTERN = "MMM d, yyyy h:mm a";
 
 export function ApiTokensManager({ centerId, timeZone }: { centerId: number; timeZone: string }) {
   const [tokens, setTokens] = useState<ApiTokenRow[] | null>(null);
   const [label, setLabel] = useState("");
   const [cidrs, setCidrs] = useState("");
+  const [allowPhoto, setAllowPhoto] = useState(false);
   const [creating, setCreating] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [newToken, setNewToken] = useState<string | null>(null);
@@ -91,11 +108,10 @@ export function ApiTokensManager({ centerId, timeZone }: { centerId: number; tim
     if (!label.trim() || formError) return;
     setCreating(true);
     try {
-      const { data, error } = await createClient().rpc("create_testing_center_api_token", {
-        p_testing_center_id: centerId,
-        p_label: label.trim(),
-        p_allowed_cidrs: cidrList.length > 0 ? cidrList : undefined
-      });
+      const { data, error } = await createClient().rpc(
+        "create_testing_center_api_token",
+        createTokenArgs(centerId, label, cidrList, allowPhoto)
+      );
       if (error) throw error;
       const token = (data as { token?: unknown } | null)?.token;
       if (typeof token !== "string") throw new Error("The server did not return a token.");
@@ -103,6 +119,7 @@ export function ApiTokensManager({ centerId, timeZone }: { centerId: number; tim
       setCopied(false);
       setLabel("");
       setCidrs("");
+      setAllowPhoto(false);
       await load();
     } catch (e) {
       toaster.create({ title: "Could not create API token", description: getUserFacingErrorMessage(e), type: "error" });
@@ -214,6 +231,20 @@ export function ApiTokensManager({ centerId, timeZone }: { centerId: number; tim
             <KeyRound size={14} /> Create token
           </Button>
         </Flex>
+        <Box mt={2}>
+          <Checkbox
+            size="sm"
+            checked={allowPhoto}
+            onCheckedChange={(e) => setAllowPhoto(e.checked === true)}
+            data-testid="cbtf-api-token-allow-photo"
+          >
+            Allow photos in responses
+          </Checkbox>
+          <Text fontSize="xs" color={allowPhoto ? "orange.fg" : "fg.muted"} mt={1}>
+            Student photos are sensitive: allow them only for a caller that shows them at check-in and does not store
+            them.
+          </Text>
+        </Box>
         {formError && (
           <Text fontSize="sm" color="red.fg" mt={1}>
             {formError}
@@ -237,6 +268,7 @@ export function ApiTokensManager({ centerId, timeZone }: { centerId: number; tim
                 <Table.ColumnHeader>Label</Table.ColumnHeader>
                 <Table.ColumnHeader>Token</Table.ColumnHeader>
                 <Table.ColumnHeader>Allowed networks</Table.ColumnHeader>
+                <Table.ColumnHeader>Photos</Table.ColumnHeader>
                 <Table.ColumnHeader>Created</Table.ColumnHeader>
                 <Table.ColumnHeader>Last used</Table.ColumnHeader>
                 <Table.ColumnHeader>Status</Table.ColumnHeader>
@@ -254,6 +286,15 @@ export function ApiTokensManager({ centerId, timeZone }: { centerId: number; tim
                     <Text fontSize="xs">
                       {t.allowed_cidrs?.length ? t.allowed_cidrs.map(String).join(", ") : "Any"}
                     </Text>
+                  </Table.Cell>
+                  <Table.Cell>
+                    {t.allow_photo ? (
+                      <Badge colorPalette="orange">Allowed</Badge>
+                    ) : (
+                      <Text fontSize="xs" color="fg.muted">
+                        No
+                      </Text>
+                    )}
                   </Table.Cell>
                   <Table.Cell>
                     <Text fontSize="xs">{formatTimeInZone(t.created_at, timeZone, DATE_PATTERN)}</Text>

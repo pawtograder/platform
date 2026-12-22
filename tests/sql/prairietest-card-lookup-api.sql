@@ -1,5 +1,6 @@
 -- PrairieTest card-lookup API: token RLS, RPC authorization, the token check, and the audit log
--- (20261221030000_prairietest_card_lookup_api.sql).
+-- (20261221030000_prairietest_card_lookup_api.sql), and per-token photo access
+-- (20261221050000_prairietest_card_lookup_photos.sql).
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i supabase_db_pawtograder-platform psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 --     < tests/sql/prairietest-card-lookup-api.sql
@@ -94,6 +95,9 @@ BEGIN
   r := public.create_testing_center_api_token(990911, 'Office only', ARRAY['203.0.113.0/24', '2001:db8::/48']::cidr[]);
   INSERT INTO pg_temp.minted VALUES ('a_cidr', (r ->> 'id')::uuid, r ->> 'token');
 
+  r := public.create_testing_center_api_token(990911, 'With photos', NULL, p_allow_photo => true);
+  INSERT INTO pg_temp.minted VALUES ('a_photo', (r ->> 'id')::uuid, r ->> 'token');
+
   PERFORM pg_temp.expect_state($q$SELECT public.create_testing_center_api_token(990912, 'x', NULL)$q$, '42501',
                                'a center admin cannot mint for another center');
   PERFORM pg_temp.expect_state($q$SELECT public.create_testing_center_api_token(990911, '   ', NULL)$q$, '22023',
@@ -116,7 +120,10 @@ END $$;
 -- ---------------------------------------------------------------------------------------------
 DO $$ BEGIN
   PERFORM pg_temp.as_user(pg_temp.u('ca_a'));
-  PERFORM pg_temp.ok((SELECT count(*) FROM public.testing_center_api_tokens) = 2, 'center admin A sees only A''s two tokens');
+  PERFORM pg_temp.ok((SELECT count(*) FROM public.testing_center_api_tokens) = 3, 'center admin A sees only A''s three tokens');
+  PERFORM pg_temp.ok((SELECT array_agg(name ORDER BY name) FROM pg_temp.minted m
+                      JOIN public.testing_center_api_tokens t ON t.id = m.id WHERE t.allow_photo) = ARRAY['a_photo'],
+                     'allow_photo is readable by authenticated, false by default, true only when asked for');
   PERFORM pg_temp.ok((SELECT label FROM public.testing_center_api_tokens WHERE id = (SELECT id FROM pg_temp.minted WHERE name = 'a_open')) = 'PrairieTest prod',
                      'label is trimmed');
   PERFORM pg_temp.ok((SELECT created_by FROM public.testing_center_api_tokens WHERE id = (SELECT id FROM pg_temp.minted WHERE name = 'a_open')) = pg_temp.u('ca_a'),
@@ -134,7 +141,7 @@ DO $$ BEGIN
   PERFORM pg_temp.as_user(pg_temp.u('student'));
   PERFORM pg_temp.ok((SELECT count(*) FROM public.testing_center_api_tokens) = 0, 'a student sees no tokens');
   PERFORM pg_temp.as_user(pg_temp.u('admin'));
-  PERFORM pg_temp.ok((SELECT count(*) FROM public.testing_center_api_tokens) = 3, 'a platform admin sees every token');
+  PERFORM pg_temp.ok((SELECT count(*) FROM public.testing_center_api_tokens) = 4, 'a platform admin sees every token');
 END $$;
 
 -- The service-role-only token check is not callable by clients.
@@ -159,6 +166,10 @@ BEGIN
   PERFORM pg_temp.ok(rec.testing_center_id = 990911 AND rec.ip_allowed AND rec.center_enabled,
                      'open token: allowed from anywhere');
   PERFORM pg_temp.ok((rec.hid_config ->> 'version') = '1', 'hid_config is returned');
+  PERFORM pg_temp.ok(rec.allow_photo IS FALSE, 'a token minted without p_allow_photo may not ask for photos');
+  PERFORM pg_temp.ok((SELECT allow_photo FROM public.authenticate_testing_center_api_token(
+                        pg_temp.hash((SELECT token FROM pg_temp.minted WHERE name = 'a_photo')), NULL)),
+                     'a token minted with p_allow_photo => true may ask for photos');
   PERFORM pg_temp.ok((SELECT last_used_at IS NOT NULL FROM public.testing_center_api_tokens WHERE id = rec.token_id),
                      'last_used_at is set on an accepted call');
 
@@ -221,6 +232,20 @@ VALUES
   (990921, 990911, (SELECT id FROM pg_temp.minted WHERE name = 'a_cidr'), 'success', 'found', 'fp_0123456789ab',
    1234567, 'husky.j@northeastern.edu', '203.0.113.77'),
   (990922, 990912, (SELECT id FROM pg_temp.minted WHERE name = 'b_admin'), 'rejected', 'card_not_found', NULL, NULL, NULL, NULL);
+-- photo_returned is insertable despite the immutability triggers, and defaults to false.
+INSERT INTO public.testing_center_api_lookup_events
+  (id, testing_center_id, token_id, outcome, outcome_code, student_uid, photo_returned)
+VALUES
+  (990923, 990911, (SELECT id FROM pg_temp.minted WHERE name = 'a_photo'), 'success', 'found',
+   'husky.j@northeastern.edu', true),
+  (990924, 990911, (SELECT id FROM pg_temp.minted WHERE name = 'a_cidr'), 'rejected', 'photo_not_permitted', NULL, false);
+
+DO $$ BEGIN
+  PERFORM pg_temp.ok((SELECT NOT photo_returned FROM public.testing_center_api_lookup_events WHERE id = 990921),
+                     'photo_returned defaults to false');
+  PERFORM pg_temp.ok((SELECT photo_returned FROM public.testing_center_api_lookup_events WHERE id = 990923),
+                     'photo_returned can be recorded');
+END $$;
 
 DO $$ BEGIN
   PERFORM pg_temp.expect_state($q$INSERT INTO public.testing_center_api_lookup_events (testing_center_id, token_id, outcome, outcome_code) VALUES (990911, (SELECT id FROM pg_temp.minted WHERE name = 'a_cidr'), 'success', 'Not A Code')$q$,
@@ -233,24 +258,33 @@ DO $$ BEGIN
                                '42501', 'events cannot be truncated');
   PERFORM pg_temp.ok(NOT has_table_privilege('service_role', 'public.testing_center_api_lookup_events', 'UPDATE'),
                      'service_role has no UPDATE on events');
-  PERFORM pg_temp.ok(NOT has_function_privilege('anon', 'public.create_testing_center_api_token(bigint, text, cidr[])', 'EXECUTE')
+  PERFORM pg_temp.ok(NOT has_function_privilege('anon', 'public.create_testing_center_api_token(bigint, text, cidr[], boolean)', 'EXECUTE')
                      AND NOT has_function_privilege('anon', 'public.revoke_testing_center_api_token(uuid)', 'EXECUTE')
                      AND NOT has_function_privilege('anon', 'public.authenticate_testing_center_api_token(text, text)', 'EXECUTE')
                      AND NOT has_function_privilege('authenticated', 'public.authenticate_testing_center_api_token(text, text)', 'EXECUTE'),
                      'catalog: anon cannot call the RPCs; authenticated cannot call the token check');
+  PERFORM pg_temp.ok(has_function_privilege('authenticated', 'public.create_testing_center_api_token(bigint, text, cidr[], boolean)', 'EXECUTE'),
+                     'catalog: authenticated can call create_testing_center_api_token');
+  PERFORM pg_temp.ok((SELECT count(*) FROM pg_proc p JOIN pg_namespace ns ON ns.oid = p.pronamespace
+                      WHERE ns.nspname = 'public' AND p.proname = 'create_testing_center_api_token') = 1,
+                     'catalog: exactly one create_testing_center_api_token (the old signature is gone)');
+  PERFORM pg_temp.ok(has_column_privilege('authenticated', 'public.testing_center_api_tokens', 'allow_photo', 'SELECT')
+                     AND NOT has_column_privilege('authenticated', 'public.testing_center_api_tokens', 'token_hash', 'SELECT'),
+                     'catalog: authenticated reads allow_photo but not token_hash');
 END $$;
 
 SET LOCAL ROLE authenticated;
 DO $$ BEGIN
   PERFORM pg_temp.as_user(pg_temp.u('ca_a'));
-  PERFORM pg_temp.ok((SELECT array_agg(id ORDER BY id) FROM public.testing_center_api_lookup_events) = ARRAY[990921::bigint],
+  PERFORM pg_temp.ok((SELECT array_agg(id ORDER BY id) FROM public.testing_center_api_lookup_events)
+                     = ARRAY[990921::bigint, 990923, 990924],
                      'center admin A sees only A''s events');
   PERFORM pg_temp.expect_state($q$INSERT INTO public.testing_center_api_lookup_events (testing_center_id, token_id, outcome, outcome_code) VALUES (990911, (SELECT id FROM pg_temp.minted WHERE name = 'a_cidr'), 'success', 'found')$q$,
                                '42501', 'clients cannot write events');
   PERFORM pg_temp.as_user(pg_temp.u('proc_a'));
   PERFORM pg_temp.ok((SELECT count(*) FROM public.testing_center_api_lookup_events) = 0, 'a proctor sees no API events');
   PERFORM pg_temp.as_user(pg_temp.u('admin'));
-  PERFORM pg_temp.ok((SELECT count(*) FROM public.testing_center_api_lookup_events WHERE id IN (990921, 990922)) = 2,
+  PERFORM pg_temp.ok((SELECT count(*) FROM public.testing_center_api_lookup_events WHERE id IN (990921, 990922, 990923, 990924)) = 4,
                      'a platform admin sees every center''s events');
 END $$;
 RESET ROLE;
