@@ -683,7 +683,7 @@ function SolutionRepoSetupState() {
       ) : (
         <Text fontSize="sm" color="fg.muted">
           {row?.state === "failed"
-            ? "Creation failed. See Repository setup on the assignment overview to retry."
+            ? "Creation failed. Open Repository setup on Assignment Home to retry."
             : row?.state === "skipped"
               ? "Not created automatically."
               : "Not created yet. It is set up in the background after the assignment is created."}

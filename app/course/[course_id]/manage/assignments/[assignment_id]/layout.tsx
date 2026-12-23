@@ -70,7 +70,8 @@ export default async function ManageAssignmentLayout({
   return (
     <AssignmentProvider assignment_id={assignmentId} initialData={initialData}>
       {/* Repository setup runs server-side after the assignment is created; the alert keeps a
-          missing handout or solution repo in front of staff on every tab until it is fixed. */}
+          missing handout or solution repo visible on sub-tabs while Assignment Home renders status
+          inline in its summary card. */}
       <AssignmentRepoSetupProvider assignmentId={assignmentId}>
         <ManageAssignmentNav assignmentTitle={assignment.title} assignmentType={assignment.assignment_type ?? "code"}>
           <AssignmentRepoSetupAlert />
