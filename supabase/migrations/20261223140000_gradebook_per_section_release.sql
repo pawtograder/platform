@@ -18,6 +18,13 @@
 -- partially-released column simply reads as "mixed" in the UI (derived from the
 -- student rows). Mutating it here would re-trigger the column-wide clobber.
 
+-- Each migration file runs in one transaction (psql --single-transaction in the deploy image, and
+-- the supabase CLI). In order, this one takes locks on gradebook_column_students (COMMENT ON
+-- TRIGGER), on gradebook_columns (DROP and CREATE TRIGGER), and on gradebook_column_students again
+-- (the one-time cleanup UPDATEs). Wait at most 5 seconds for each lock, then fail instead of
+-- queueing every gradebook reader behind it. The timeout bounds each wait, not the total time.
+SET LOCAL lock_timeout = '5s';
+
 -- Clears the public (student) rows of a normal column, for the given students or all of them
 -- (p_student_ids NULL), that still hold anything a student could read, and returns the students
 -- whose row it cleared. is_missing, is_droppable and is_excused are left out of the test:
