@@ -60,6 +60,7 @@ import {
   useRubrics
 } from "@/hooks/useAssignment";
 import { useClassProfiles, useIsGraderOrInstructor, useIsReadOnly, useIsStudent } from "@/hooks/useClassProfiles";
+import { criterionPointsText } from "@/lib/rubric/criterionPointsText";
 import { useAssignmentGroupWithMembers, useCourseController } from "@/hooks/useCourseController";
 import { useGradingPermissions } from "@/hooks/useGradingPermissions";
 import { useShouldShowRubricCheck } from "@/hooks/useRubricVisibility";
@@ -75,6 +76,7 @@ import {
   useSubmissionMaybe,
   useSubmissionReviewForRubric,
   useSubmissionReviewOrGradingReview,
+  useSubmissionReviewsLoaded,
   useWritableSubmissionReviews
 } from "@/hooks/useSubmission";
 import {
@@ -1464,27 +1466,16 @@ export function RubricCriteria({
   const isAdditive = criteria.is_additive;
   const [selectedCheck, setSelectedCheck] = useState<HydratedRubricCheck>();
   const isGrader = useIsGraderOrInstructor();
-  let pointsText = "";
-  if (criteria.total_points && !reviewForThisRubric && !isGrader) {
-    // A student (or staff viewing as one) with no review to tally: the grade is not released yet.
-    // Show what the criterion is worth, because a tally read as full credit on every
-    // deduct-from-total criterion before anyone had graded (#1201). Staff keep the tally, including
-    // in the rubric editor's preview.
-    pointsText = criteria.is_deduction_only ? `up to -${criteria.total_points} pts` : `${criteria.total_points} pts`;
-  } else if (criteria.total_points) {
-    // Grader-facing running tally. Additive shows the raw applied sum *uncapped* on purpose, so
-    // a grader sees over-cap adjustments (e.g. a +100 regrade tweak → "120.5/20"); the cap is
-    // applied only when the score is computed, not in this tally.
-    if (criteria.is_deduction_only) {
-      pointsText = `-${totalPoints}/${criteria.total_points}`;
-    } else if (isAdditive) {
-      pointsText = `${totalPoints}/${criteria.total_points}`;
-    } else {
-      // Floor the earned tally at 0 so an over-deduction doesn't render a spurious negative
-      // (mirrors the non-additive floor in _submission_review_recompute_scores).
-      pointsText = `${Math.max(criteria.total_points - totalPoints, 0)}/${criteria.total_points}`;
-    }
-  }
+  const reviewsLoaded = useSubmissionReviewsLoaded();
+  const pointsText = criterionPointsText({
+    totalPoints: criteria.total_points,
+    isAdditive,
+    isDeductionOnly: criteria.is_deduction_only,
+    appliedPoints: totalPoints,
+    hasReview: reviewForThisRubric !== undefined,
+    viewerIsStaff: isGrader,
+    reviewsLoaded
+  });
   const { isLockedByRelease } = useGradingPermissions();
   const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(criteria.rubric_id);
   const gradingIsRequired =
