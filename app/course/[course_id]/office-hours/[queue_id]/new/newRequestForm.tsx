@@ -1011,7 +1011,10 @@ export default function HelpRequestForm({
                         {...field}
                         placeholder="Describe your question or issue in detail..."
                         minHeight="200px"
-                        width="800px"
+                        // A fixed 800px set the fieldset's min-content, so the whole form
+                        // scrolled horizontally at 320px (WCAG 1.4.10). Cap it instead.
+                        width="100%"
+                        maxWidth="800px"
                       />
                     </ReportBlock>
                   );

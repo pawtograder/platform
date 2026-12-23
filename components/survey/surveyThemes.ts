@@ -17,6 +17,11 @@
  *    below 4.5:1. Shifting lightness (preserving hue/saturation) to #C50935 in
  *    light (5.06:1) and #FE8EA2 in dark (5.05:1) clears AA with 5:1 headroom
  *    and also improves the required asterisk and danger button pairings.
+ *
+ * 3. Secondary text (`--sjs-general-forecolor-light`, both modes):
+ *    the unselected side of a true/false toggle, descriptions and placeholders use
+ *    a 42-45% translucent black or white, which measures 3.3:1 to 3.9:1 on the
+ *    backgrounds SurveyJS pairs it with. 60% clears 5.5:1 on all of them.
  */
 import { DefaultDark, DefaultLight } from "survey-core/themes";
 
@@ -32,6 +37,10 @@ const RED_LIGHT_MODE = "rgba(197, 9, 53, 1)";
 /** #FE8EA2 — 5.05:1 on its 10% tint over #303030. Base was #FE4C6C at 3.63:1. */
 const RED_DARK_MODE = "rgba(254, 142, 162, 1)";
 
+/** 60% black / white: at least 5.5:1 on every SurveyJS general background. */
+const SECONDARY_TEXT_LIGHT_MODE = "rgba(0, 0, 0, 0.6)";
+const SECONDARY_TEXT_DARK_MODE = "rgba(255, 255, 255, 0.6)";
+
 export const AccessibleLight = {
   ...DefaultLight,
   cssVariables: {
@@ -40,7 +49,9 @@ export const AccessibleLight = {
     "--sjs-primary-backcolor-dark": PRIMARY_HOVER,
     "--sjs-primary-backcolor-light": PRIMARY_TINT,
     "--sjs-special-red": RED_LIGHT_MODE,
-    "--sjs-special-red-light": "rgba(197, 9, 53, 0.1)"
+    "--sjs-special-red-light": "rgba(197, 9, 53, 0.1)",
+    "--sjs-general-forecolor-light": SECONDARY_TEXT_LIGHT_MODE,
+    "--sjs-general-dim-forecolor-light": SECONDARY_TEXT_LIGHT_MODE
   }
 };
 
@@ -49,6 +60,8 @@ export const AccessibleDark = {
   cssVariables: {
     ...DefaultDark.cssVariables,
     "--sjs-special-red": RED_DARK_MODE,
-    "--sjs-special-red-light": "rgba(254, 142, 162, 0.1)"
+    "--sjs-special-red-light": "rgba(254, 142, 162, 0.1)",
+    "--sjs-general-forecolor-light": SECONDARY_TEXT_DARK_MODE,
+    "--sjs-general-dim-forecolor-light": SECONDARY_TEXT_DARK_MODE
   }
 };
