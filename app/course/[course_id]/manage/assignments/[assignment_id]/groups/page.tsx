@@ -99,16 +99,6 @@ function downloadCSV(csvContent: string, filename: string) {
 
 export type RolesWithProfilesAndGroupMemberships = UserRoleWithPrivateProfileGroupMembershipsAndUser;
 
-/**
- * Reload the course's groups after Publish Changes or Copy Groups, whether or not the write
- * succeeded. A failed reload gets its own warning, separate from the write's result, because the
- * write may have succeeded while the page still shows the old groups.
- *
- * Not refetchAll(): it refuses a second call within 3 s and can return a fetch that read before
- * the write committed, which left moved students in their old group (#1279). Only the groups are
- * reloaded: this page reads membership from them, not from the members embedded in
- * userRolesWithProfiles.
- */
 type CopyGroupsResult = {
   groups_processed?: number;
   members_copied?: number;

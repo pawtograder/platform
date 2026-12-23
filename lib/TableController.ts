@@ -129,7 +129,9 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
   // Static tables with no realtime broadcasts - future work might add that!
   submissions: [],
   assignments: [],
-  assignment_groups: [],
+  // Membership changes are broadcast as assignment_groups updates (staff only), so controllers
+  // that embed members refetch the affected groups. See 20261223180000_assignment_groups_realtime.
+  assignment_groups: ["staff"],
   assignment_groups_members: [],
   classes: [],
   notifications: [], // Only triggers email queue, no realtime broadcasts
@@ -805,6 +807,9 @@ export default class TableController<
    */
   private _postSsrCatchUpDone: boolean = false;
   private _closed: boolean = false;
+  /** Resolves when {@link close} runs; lets {@link refetchAllAfterWrite} stop waiting. */
+  private _resolveClosed: () => void = () => {};
+  private _whenClosed: Promise<void> = new Promise<void>((resolve) => (this._resolveClosed = resolve));
   private _realtimeFilter: RealtimeFilter<RelationName> | null = null;
   private _shouldRefetchUncachedIdOnly: ((id: IDType) => boolean) | null = null;
   private _fullRefetchOnReconnect: boolean = false;
@@ -1400,7 +1405,7 @@ export default class TableController<
   /**
    * Refetch all data and notify subscribers of changes (full refresh)
    */
-  private async _refetchAllDataFull(): Promise<void> {
+  private async _refetchAllDataFull({ throwOnError = false }: { throwOnError?: boolean } = {}): Promise<void> {
     // Set refetch state to true and notify listeners
     this._isRefetching = true;
     this._refetchListeners.forEach((listener) => listener(true));
@@ -1493,6 +1498,7 @@ export default class TableController<
     } catch (error) {
       Sentry.captureException(error);
       this._onError?.(error);
+      if (throwOnError) throw error;
     } finally {
       // Set refetch state to false and notify listeners
       this._isRefetching = false;
@@ -1545,6 +1551,47 @@ export default class TableController<
     this._lastRefetchAllTime = Date.now();
 
     await this._refetchAllData();
+  }
+
+  /**
+   * Full refetch for a caller that has just committed a write and needs the cache to show it,
+   * such as Manage Groups after Publish Changes or Copy Groups.
+   *
+   * Unlike {@link refetchAll}, it is not rate-limited, and it never settles for a refetch already
+   * in flight, which may have read before the write committed: it waits for that one (and for the
+   * initial load) and then fetches every row, never only rows newer than the `updated_at`
+   * watermark. It rejects if the fetch fails or if waiting and fetching take longer than
+   * `timeoutMs`, so the caller can warn that the page may be out of date; a fetch still pending
+   * then lands later. It resolves without fetching if the controller closes first.
+   */
+  async refetchAllAfterWrite(timeoutMs = 30_000): Promise<void> {
+    if (this._closed) {
+      throw new Error(
+        `TableController for table '${this._table}' is closed. Cannot call refetchAllAfterWrite(). This indicates a stale reference is being used.`
+      );
+    }
+    const run = (async () => {
+      await this.readyPromise;
+      while (this._isRefetching && !this._closed) {
+        await this.waitForRefetchToComplete();
+      }
+      if (this._closed) return;
+      await this._refetchAllDataFull({ throwOnError: true });
+    })();
+    // After a timeout or close nobody awaits `run`; keep its failure from going unhandled.
+    run.catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), timeoutMs);
+    });
+    try {
+      const outcome = await Promise.race([run.then(() => "done" as const), timedOut, this._whenClosed]);
+      if (outcome === "timeout") {
+        throw new Error(`Reloading '${this._table}' after a write took longer than ${timeoutMs} ms`);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**
@@ -2105,6 +2152,7 @@ export default class TableController<
       return;
     }
     this._closed = true;
+    this._resolveClosed();
     unregisterRowSource(this._bugReportRef);
     this._bugReportRef = undefined;
 
