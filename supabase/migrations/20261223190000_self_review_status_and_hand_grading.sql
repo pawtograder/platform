@@ -28,8 +28,19 @@
 --
 -- The result is one jsonb object, {"<student private profile id>": "<status>", ...}, rather than
 -- a set of rows, so PostgREST's max_rows limit (1000) cannot truncate a large roster.
+--
+-- When the assignment's self-review setting is not enabled the result is '{}', even if review
+-- assignments exist, so the column and its data follow the setting the instructor controls.
+--
+-- p_student_profile_ids (optional) narrows the result to those students. Assignment Home uses it
+-- to re-check the selected rows when a release or unrelease is clicked under a Self Review
+-- filter. It is a filter on the full call, so it never returns an entry the full call would not.
+-- At most 5000 ids are accepted (SQLSTATE 22023 beyond that); an empty array returns '{}'.
 
-create function public.get_self_review_status_for_assignment(p_assignment_id bigint)
+create function public.get_self_review_status_for_assignment(
+  p_assignment_id bigint,
+  p_student_profile_ids uuid[] default null
+)
 returns jsonb
 language plpgsql
 stable
@@ -39,11 +50,13 @@ as $$
 declare
   v_class_id bigint;
   v_self_review_rubric_id bigint;
+  v_self_review_enabled boolean;
   v_result jsonb;
 begin
-  select a.class_id, a.self_review_rubric_id
-    into v_class_id, v_self_review_rubric_id
+  select a.class_id, a.self_review_rubric_id, coalesce(srs.enabled, false)
+    into v_class_id, v_self_review_rubric_id, v_self_review_enabled
     from public.assignments a
+    left join public.assignment_self_review_settings srs on srs.id = a.self_review_setting_id
    where a.id = p_assignment_id;
 
   if v_class_id is null or not public.authorizeforclassgrader(v_class_id) then
@@ -51,7 +64,13 @@ begin
       using errcode = '42501';
   end if;
 
-  if v_self_review_rubric_id is null then
+  if p_student_profile_ids is not null and cardinality(p_student_profile_ids) > 5000 then
+    raise exception 'at most 5000 student ids per call'
+      using errcode = '22023';
+  end if;
+
+  if v_self_review_rubric_id is null or not v_self_review_enabled
+     or cardinality(p_student_profile_ids) = 0 then
     return '{}'::jsonb;
   end if;
 
@@ -79,6 +98,7 @@ begin
         ) sr on true
        where ra.assignment_id = p_assignment_id
          and ra.rubric_id = v_self_review_rubric_id
+         and (p_student_profile_ids is null or ra.assignee_profile_id = any (p_student_profile_ids))
        -- A student can hold more than one self-review row after resubmitting; report the one on
        -- the active submission, then the newest.
        order by ra.assignee_profile_id,
@@ -91,8 +111,8 @@ begin
 end;
 $$;
 
-revoke all on function public.get_self_review_status_for_assignment(bigint) from public, anon;
-grant execute on function public.get_self_review_status_for_assignment(bigint) to authenticated, service_role;
+revoke all on function public.get_self_review_status_for_assignment(bigint, uuid[]) from public, anon;
+grant execute on function public.get_self_review_status_for_assignment(bigint, uuid[]) to authenticated, service_role;
 
 -- ---------------------------------------------------------------------------------------------
 -- 2. get_assignment_ids_with_hand_grading (#1201): which assignments in a class have hand

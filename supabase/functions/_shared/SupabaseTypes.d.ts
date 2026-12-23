@@ -15864,7 +15864,7 @@ export type Database = {
         Returns: number[];
       };
       get_self_review_status_for_assignment: {
-        Args: { p_assignment_id: number };
+        Args: { p_assignment_id: number; p_student_profile_ids?: string[] };
         Returns: Json;
       };
       get_stuck_discord_membership_alerts: {

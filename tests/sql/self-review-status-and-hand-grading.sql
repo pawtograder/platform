@@ -219,6 +219,63 @@ END $$;
 RESET ROLE;
 
 -- ---------------------------------------------------------------------------------------------
+-- The optional student id list narrows the full result and never adds to it.
+-- ---------------------------------------------------------------------------------------------
+SELECT pg_temp.as_user(pg_temp.u(2));
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE v_full jsonb := public.get_self_review_status_for_assignment(991052);
+BEGIN
+  PERFORM pg_temp.ok(
+    public.get_self_review_status_for_assignment(991052, ARRAY[pg_temp.p(3), pg_temp.p(6)])
+      = jsonb_build_object(pg_temp.p(3)::text, 'Completed', pg_temp.p(6)::text, 'In Progress'),
+    'a subset returns only those students, with the same statuses as the full call');
+  PERFORM pg_temp.ok(
+    public.get_self_review_status_for_assignment(991052, ARRAY[pg_temp.p(3), pg_temp.p(7), pg_temp.p(8),
+      '00000000-0000-4000-8000-0000ffffffff'::uuid])
+      = jsonb_build_object(pg_temp.p(3)::text, 'Completed'),
+    'ids without a self-review here (grading review only, another class, unknown) get no entry');
+  PERFORM pg_temp.ok(
+    (SELECT bool_and(v_full -> k = v)
+       FROM jsonb_each(public.get_self_review_status_for_assignment(991052,
+         ARRAY[pg_temp.p(3), pg_temp.p(4), pg_temp.p(5), pg_temp.p(6), pg_temp.p(7)])) e(k, v)),
+    'every subset entry equals the full call''s entry');
+  PERFORM pg_temp.ok(public.get_self_review_status_for_assignment(991052, ARRAY[]::uuid[]) = '{}'::jsonb,
+    'an empty id list returns an empty object');
+  PERFORM pg_temp.ok(public.get_self_review_status_for_assignment(991052, NULL) = v_full,
+    'a null id list is the full call');
+  PERFORM pg_temp.ok(
+    (SELECT count(*) FROM jsonb_object_keys(public.get_self_review_status_for_assignment(991052,
+       (SELECT array_agg(gen_random_uuid()) FROM generate_series(1, 4999)) || pg_temp.p(4)))) = 1,
+    '5000 ids are accepted');
+END $$;
+SELECT pg_temp.expect_state(
+  'SELECT public.get_self_review_status_for_assignment(991052, (SELECT array_agg(gen_random_uuid()) FROM generate_series(1, 5001)))',
+  '22023', 'more than 5000 ids are refused');
+RESET ROLE;
+
+SELECT pg_temp.as_user(pg_temp.u(3));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.expect_state(
+  format('SELECT public.get_self_review_status_for_assignment(991052, ARRAY[%L]::uuid[])', pg_temp.p(3)),
+  '42501', 'a student is refused even when asking only about themselves');
+RESET ROLE;
+
+-- Turning the self-review setting off empties the result, even with review assignments in place.
+UPDATE public.assignment_self_review_settings SET enabled = false WHERE id = 991052;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+DO $$
+BEGIN
+  PERFORM pg_temp.ok(public.get_self_review_status_for_assignment(991052) = '{}'::jsonb,
+    'a disabled self-review setting returns an empty object');
+  PERFORM pg_temp.ok(public.get_self_review_status_for_assignment(991052, ARRAY[pg_temp.p(3)]) = '{}'::jsonb,
+    'a disabled self-review setting returns an empty object for a subset too');
+END $$;
+RESET ROLE;
+UPDATE public.assignment_self_review_settings SET enabled = true WHERE id = 991052;
+
+-- ---------------------------------------------------------------------------------------------
 -- Everyone else is refused.
 -- ---------------------------------------------------------------------------------------------
 SELECT pg_temp.as_user(pg_temp.u(3));

@@ -27,11 +27,12 @@ import {
 } from "@/hooks/useCourseController";
 import {
   SELF_REVIEW_STATUS_OPTIONS,
-  selfReviewBulkActionAllowed,
   selfReviewStatusColor,
-  selfReviewFilterBlocksBulkActions,
-  selfReviewStatusLabel,
-  useSelfReviewStatuses
+  SelfReviewStatusStore,
+  useSelfReviewMeta,
+  useSelfReviewStatus,
+  useSelfReviewStatuses,
+  useSelfReviewVersion
 } from "@/hooks/useSelfReviewStatuses";
 import { useTableControllerTable } from "@/hooks/useTableControllerTable";
 import { assignmentHasNoAutograder } from "@/lib/assignmentAutograder";
@@ -416,6 +417,36 @@ function TotalScoreCellWithStudent({
   );
 }
 
+/**
+ * One student's Self Review cell. It reads the store itself, so a reload re-renders only the cells
+ * whose status changed.
+ */
+function SelfReviewStatusCell({ store, studentId }: { store: SelfReviewStatusStore; studentId: string | null }) {
+  const { loaded, error } = useSelfReviewMeta(store);
+  const status = useSelfReviewStatus(store, studentId);
+  if (!loaded) {
+    return error ? (
+      <Text color="fg.muted" title={`Could not load self-review status: ${error}`}>
+        Unavailable
+      </Text>
+    ) : (
+      <Skeleton w="60px" h="1em" data-testid="self-review-status-loading" />
+    );
+  }
+  if (!status) {
+    return (
+      <Text color="fg.muted" title="No self-review assigned to this student">
+        —
+      </Text>
+    );
+  }
+  return (
+    <Badge colorPalette={selfReviewStatusColor(status)} data-testid="self-review-status">
+      {status}
+    </Badge>
+  );
+}
+
 function TotalScoreCell({
   row,
   course_id,
@@ -494,31 +525,18 @@ export default function AssignmentsTable({
     };
   });
 
-  // Self-review status per student (#1052). The column exists only when the assignment has a
-  // self-review: enabled in its settings, or rows left from when it was enabled.
+  // Self-review status per student (#1052). The column exists only while the assignment's
+  // self-review setting is enabled, and the statuses load only while the column is shown. They
+  // live in a store outside React: each cell subscribes to its own student, so a reload re-renders
+  // only the cells whose status changed, and the table itself re-renders only while a Self Review
+  // filter or sort needs re-running (see selfReviewVersion below).
   const selfReviewSettings = useSelfReviewSettings();
-  const assignmentHasSelfReviewRubric = assignment?.self_review_rubric_id != null;
-  const {
-    byStudent: selfReviewByStudent,
-    loaded: selfReviewLoaded,
-    current: selfReviewCurrent,
-    ensureCurrent: ensureSelfReviewCurrent,
-    error: selfReviewError,
-    retry: retrySelfReview
-  } = useSelfReviewStatuses(Number(assignment_id), assignmentHasSelfReviewRubric && columnVisibility.self_review);
-  const hasSelfReview =
-    assignmentHasSelfReviewRubric && (selfReviewSettings?.enabled === true || selfReviewByStudent.size > 0);
-  // Until the statuses load, a student missing from the map is unknown, not "Not assigned": the
-  // label is empty and the filter is off.
-  const selfReviewLabelFor = useCallback(
-    (row: ActiveSubmissionsWithGradesForAssignment) =>
-      selfReviewLoaded
-        ? selfReviewStatusLabel(
-            row.student_private_profile_id ? selfReviewByStudent.get(row.student_private_profile_id) : undefined
-          )
-        : "",
-    [selfReviewByStudent, selfReviewLoaded]
+  const hasSelfReview = assignment?.self_review_rubric_id != null && selfReviewSettings?.enabled === true;
+  const { store: selfReviewStore, retry: retrySelfReview } = useSelfReviewStatuses(
+    Number(assignment_id),
+    hasSelfReview && columnVisibility.self_review
   );
+  const { loaded: selfReviewLoaded, error: selfReviewError } = useSelfReviewMeta(selfReviewStore);
 
   // Update column visibility when data loads
   useEffect(() => {
@@ -898,44 +916,28 @@ export default function AssignmentsTable({
               // One row per student, and every student has their own self-review assignment, so a
               // group member shows their own status (completing the group's shared self-review
               // completes every member's).
-              // Display, sorting and filtering read the status map directly rather than TanStack's
-              // cached getValue(), which would keep the value from before the statuses loaded.
+              // Sorting and filtering read the store directly rather than TanStack's cached
+              // getValue(), which would keep the value from before the last reload. The column
+              // definition itself never changes when statuses do.
               id: "self_review",
-              accessorFn: (row) => selfReviewLabelFor(row),
+              accessorFn: (row) => selfReviewStore.labelFor(row.student_private_profile_id),
               header: "Self Review",
               enableColumnFilter: true,
               sortingFn: (rowA, rowB) =>
-                selfReviewLabelFor(rowA.original).localeCompare(selfReviewLabelFor(rowB.original)),
-              cell: (props) => {
-                if (!selfReviewLoaded) {
-                  return selfReviewError ? (
-                    <Text color="fg.muted" title={`Could not load self-review status: ${selfReviewError}`}>
-                      Unavailable
-                    </Text>
-                  ) : (
-                    <Skeleton w="60px" h="1em" data-testid="self-review-status-loading" />
-                  );
-                }
-                const studentId = props.row.original.student_private_profile_id;
-                const status = studentId ? selfReviewByStudent.get(studentId) : undefined;
-                if (!status) {
-                  return (
-                    <Text color="fg.muted" title="No self-review assigned to this student">
-                      —
-                    </Text>
-                  );
-                }
-                return (
-                  <Badge colorPalette={selfReviewStatusColor(status)} data-testid="self-review-status">
-                    {status}
-                  </Badge>
-                );
-              },
+                selfReviewStore
+                  .labelFor(rowA.original.student_private_profile_id)
+                  .localeCompare(selfReviewStore.labelFor(rowB.original.student_private_profile_id)),
+              cell: (props) => (
+                <SelfReviewStatusCell
+                  store={selfReviewStore}
+                  studentId={props.row.original.student_private_profile_id}
+                />
+              ),
               filterFn: (row, id, filterValue) => {
-                if (!selfReviewLoaded) return true;
+                if (!selfReviewStore.getMeta().loaded) return true;
                 if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
                 const values = Array.isArray(filterValue) ? filterValue : [filterValue];
-                return values.includes(selfReviewLabelFor(row.original));
+                return values.includes(selfReviewStore.labelFor(row.original.student_private_profile_id));
               }
             }
           ] satisfies ColumnDef<ActiveSubmissionsWithGradesForAssignment>[])
@@ -1027,10 +1029,7 @@ export default function AssignmentsTable({
       showGroupMentorColumn,
       hasCodeWalk,
       hasSelfReview,
-      selfReviewByStudent,
-      selfReviewLabelFor,
-      selfReviewLoaded,
-      selfReviewError
+      selfReviewStore
     ]
   );
 
@@ -1073,9 +1072,13 @@ export default function AssignmentsTable({
 
   // The table rows come from the table controller, but the autograder max scores and the
   // self-review statuses load on their own; a change in either must re-run filters and sorting.
+  // Self-review changes count only while a Self Review filter or sort is on (set from the table
+  // state below); otherwise the changed cells update themselves and the table does not re-render.
+  const [selfReviewOrdersRows, setSelfReviewOrdersRows] = useState(false);
+  const selfReviewVersion = useSelfReviewVersion(selfReviewStore, selfReviewOrdersRows);
   const tableDataRevision = useMemo(
-    () => ({ graderMaxScoreBySubmissionId, selfReviewByStudent, selfReviewLoaded }),
-    [graderMaxScoreBySubmissionId, selfReviewByStudent, selfReviewLoaded]
+    () => ({ graderMaxScoreBySubmissionId, selfReviewVersion }),
+    [graderMaxScoreBySubmissionId, selfReviewVersion]
   );
 
   const {
@@ -1173,31 +1176,55 @@ export default function AssignmentsTable({
     }
   }, [errorRole, assignment_id, resetRowSelection, selectedCount, selectedSubmissionIds, supabase, tableController]);
 
-  // A Self Review filter over statuses that are not current (no successful load in the last 90 s,
-  // for whatever reason) may no longer pick the right students, so it blocks the bulk release and
-  // unrelease buttons until a refresh succeeds or the filter is cleared. The filter is not cleared
-  // for the user: that would silently widen the bulk action to every student.
-  const selfReviewFilterActive = getState().columnFilters.some(
-    (filter) =>
-      filter.id === "self_review" && (Array.isArray(filter.value) ? filter.value.length > 0 : filter.value != null)
-  );
-  const bulkBlockedBySelfReview = selfReviewFilterBlocksBulkActions({
-    filterActive: selfReviewFilterActive,
-    current: selfReviewCurrent
-  });
-  // The disabled state above is from the last render, which a background tab can leave minutes
-  // behind, so each click checks the statuses' age again. Too old: refresh and do nothing, and the
-  // user clicks again once the filtered rows have updated.
-  const selfReviewAllowsBulkActionNow = useCallback(() => {
-    if (selfReviewBulkActionAllowed({ filterActive: selfReviewFilterActive, ensureCurrent: ensureSelfReviewCurrent })) {
-      return true;
+  const selfReviewFilter = getState().columnFilters.find((filter) => filter.id === "self_review");
+  const selfReviewFilterValues: string[] =
+    selfReviewFilter == null || selfReviewFilter.value == null
+      ? []
+      : Array.isArray(selfReviewFilter.value)
+        ? (selfReviewFilter.value as string[])
+        : [String(selfReviewFilter.value)];
+  const selfReviewFilterActive = selfReviewFilterValues.length > 0;
+  const selfReviewSortActive = getState().sorting.some((sort) => sort.id === "self_review");
+  useEffect(() => {
+    setSelfReviewOrdersRows(selfReviewFilterActive || selfReviewSortActive);
+  }, [selfReviewFilterActive, selfReviewSortActive]);
+
+  // With a Self Review filter on, the selection came from statuses up to one poll old. Before a
+  // release or unrelease, re-read the selected students' statuses. If any no longer match the
+  // filter, nothing runs: the fresh statuses go into the store, those rows leave the filtered
+  // table and so the selection, and the user checks what is left and clicks again. The filter is
+  // not cleared for the user: that would silently widen the bulk action to every student.
+  // Known limit: the check and the release are two requests, so a status that changes in the one
+  // round trip between them is not caught.
+  const [isCheckingSelfReview, setIsCheckingSelfReview] = useState(false);
+  const selfReviewFilterStillMatches = async (action: "released" | "unreleased"): Promise<boolean> => {
+    if (!selfReviewFilterActive) return true;
+    const studentIds = getFilteredRowModel()
+      .rows.filter((row) => row.getIsSelected() && row.original.activesubmissionid != null)
+      .map((row) => row.original.student_private_profile_id)
+      .filter((id): id is string => id != null);
+    setIsCheckingSelfReview(true);
+    let result;
+    try {
+      result = await selfReviewStore.verify(studentIds, selfReviewFilterValues);
+    } finally {
+      setIsCheckingSelfReview(false);
     }
-    toaster.info({
-      title: "Self-review statuses were out of date",
-      description: "They are refreshing. Check the filtered rows, then try again."
-    });
+    if (result.status === "ok") return true;
+    if (result.status === "changed") {
+      const n = result.changedStudentIds.length;
+      toaster.warning({
+        title: "Self-review status changed",
+        description: `${n} selected student${n === 1 ? "" : "s"} no longer match${n === 1 ? "es" : ""} the Self Review filter, so nothing was ${action}. The table now shows their current status. Check the selection and try again.`
+      });
+    } else {
+      toaster.error({
+        title: "Could not check self-review status",
+        description: `Nothing was ${action}. Try again.`
+      });
+    }
     return false;
-  }, [ensureSelfReviewCurrent, selfReviewFilterActive]);
+  };
 
   const columnFiltersKey = JSON.stringify(getState().columnFilters);
   useEffect(() => {
@@ -1276,9 +1303,9 @@ export default function AssignmentsTable({
                 colorPalette="green"
                 variant="subtle"
                 loading={isReleasingAll}
-                disabled={isReleasingAll || isUnreleasingAll || selectedCount === 0 || bulkBlockedBySelfReview}
+                disabled={isReleasingAll || isUnreleasingAll || isCheckingSelfReview || selectedCount === 0}
                 onClick={async () => {
-                  if (bulkBlockedBySelfReview || !selfReviewAllowsBulkActionNow()) return;
+                  if (!(await selfReviewFilterStillMatches("released"))) return;
                   if (selectedIncompleteCount > 0) {
                     setIsReleaseIncompleteWarningOpen(true);
                     return;
@@ -1294,9 +1321,9 @@ export default function AssignmentsTable({
                 variant="ghost"
                 colorPalette="red"
                 loading={isUnreleasingAll}
-                disabled={isReleasingAll || isUnreleasingAll || selectedCount === 0 || bulkBlockedBySelfReview}
+                disabled={isReleasingAll || isUnreleasingAll || isCheckingSelfReview || selectedCount === 0}
                 onClick={async () => {
-                  if (bulkBlockedBySelfReview || !selfReviewAllowsBulkActionNow()) return;
+                  if (!(await selfReviewFilterStillMatches("unreleased"))) return;
                   setIsUnreleasingAll(true);
                   try {
                     const { data, error } = await supabase.rpc("unrelease_grading_reviews_for_submissions", {
@@ -1335,17 +1362,6 @@ export default function AssignmentsTable({
                   ? "Unrelease selected grading reviews"
                   : `Unrelease ${selectedCount} selected submission${selectedCount === 1 ? "" : "s"}`}
               </Button>
-              {bulkBlockedBySelfReview && (
-                <HStack gap={2} data-testid="self-review-bulk-blocked">
-                  <Text fontSize="sm" color="fg.warning">
-                    Self-review statuses are out of date, so the Self Review filter may not match. Refresh them or clear
-                    that filter to release or unrelease.
-                  </Text>
-                  <Button size="2xs" variant="outline" onClick={retrySelfReview}>
-                    Retry
-                  </Button>
-                </HStack>
-              )}
             </HStack>
           ))}
         <DialogRoot
@@ -1386,11 +1402,11 @@ export default function AssignmentsTable({
               <Button
                 colorPalette="green"
                 w={{ base: "100%", md: "auto" }}
-                loading={isReleasingAll}
-                disabled={bulkBlockedBySelfReview}
+                loading={isReleasingAll || isCheckingSelfReview}
+                disabled={isCheckingSelfReview}
                 onClick={async () => {
-                  if (bulkBlockedBySelfReview) return;
-                  if (!selfReviewAllowsBulkActionNow()) {
+                  // Time may have passed with the dialog open, so check again.
+                  if (!(await selfReviewFilterStillMatches("released"))) {
                     setIsReleaseIncompleteWarningOpen(false);
                     return;
                   }
@@ -1708,9 +1724,7 @@ export default function AssignmentsTable({
                                   header.column.setFilterValue(values.length > 0 ? values : undefined);
                                 }}
                                 options={SELF_REVIEW_STATUS_OPTIONS.map((status) => ({ label: status, value: status }))}
-                                // Statuses that are not current cannot start a filter; one already
-                                // applied stays editable so it can be cleared.
-                                isDisabled={!selfReviewLoaded || (!selfReviewCurrent && !selfReviewFilterActive)}
+                                isDisabled={!selfReviewLoaded}
                                 placeholder={selfReviewLoaded ? "Filter by self review..." : "Loading self reviews..."}
                               />
                             )}
@@ -1724,14 +1738,6 @@ export default function AssignmentsTable({
                                 </Button>
                               </HStack>
                             )}
-                            {header.id === "self_review" &&
-                              !selfReviewError &&
-                              selfReviewLoaded &&
-                              !selfReviewCurrent && (
-                                <Text fontSize="xs" color="fg.muted" mt={1} data-testid="self-review-status-refreshing">
-                                  Refreshing...
-                                </Text>
-                              )}
                             {header.id === "released" && (
                               <Select
                                 isMulti={true}

@@ -256,10 +256,11 @@ test.describe("Assignment Home: Self Review column", () => {
 });
 
 /**
- * On its own class and assignment, so it does not depend on the tests above. A fake clock moves the
- * statuses past the 90 s limit instead of waiting for it.
+ * On its own class and assignment, so it does not depend on the tests above. Statuses reload every
+ * two minutes, so a self-review completed meanwhile still shows Pending; the click-time check must
+ * catch it before anything is released.
  */
-test.describe("Assignment Home: a Self Review filter over out-of-date statuses", () => {
+test.describe("Assignment Home: a release under a Self Review filter re-checks the selected statuses", () => {
   test.describe.configure({ timeout: 180_000 });
 
   let course: Course;
@@ -269,12 +270,12 @@ test.describe("Assignment Home: a Self Review filter over out-of-date statuses",
   let assignmentId: number;
 
   test.beforeAll(async () => {
-    course = await createClass({ name: "Self review stale statuses e2e" });
+    course = await createClass({ name: "Self review click-time check e2e" });
     const stamp = Date.now();
     [instructor] = await createUsersInClass([
       {
-        name: "Stale Statuses Instructor",
-        email: `sr-stale-instructor-${stamp}@pawtograder.net`,
+        name: "Click Check Instructor",
+        email: `sr-check-instructor-${stamp}@pawtograder.net`,
         role: "instructor",
         class_id: course.id,
         useMagicLink: true
@@ -282,8 +283,8 @@ test.describe("Assignment Home: a Self Review filter over out-of-date statuses",
     ]);
     [completed, pending] = await createUsersInClass(
       ["Completed", "Pending"].map((label) => ({
-        name: `Stale Statuses ${label} Student`,
-        email: `sr-stale-${label.toLowerCase()}-${stamp}@pawtograder.net`,
+        name: `Click Check ${label} Student`,
+        email: `sr-check-${label.toLowerCase()}-${stamp}@pawtograder.net`,
         role: "student" as const,
         class_id: course.id,
         useMagicLink: true
@@ -295,12 +296,29 @@ test.describe("Assignment Home: a Self Review filter over out-of-date statuses",
     ]);
   });
 
-  test("statuses that fail to refresh keep the filtered rows and block bulk release until a retry", async ({
+  async function pendingGradingReviewReleased(): Promise<boolean> {
+    const { data, error } = await supabase
+      .from("submissions")
+      .select("grading_review_id")
+      .eq("assignment_id", assignmentId)
+      .eq("profile_id", pending.private_profile_id)
+      .eq("is_active", true)
+      .single();
+    if (error || !data?.grading_review_id) throw new Error(`no grading review: ${error?.message}`);
+    const review = await supabase
+      .from("submission_reviews")
+      .select("released")
+      .eq("id", data.grading_review_id)
+      .single();
+    if (review.error) throw new Error(review.error.message);
+    return review.data.released;
+  }
+
+  test("a failed check or a changed status releases nothing; a changed row leaves the filter", async ({
     page,
     browserName
   }) => {
     test.skip(browserName !== "chromium", "Chromium only");
-    await page.clock.install();
     const completedName = completed.private_profile_name;
     const pendingName = pending.private_profile_name;
     await loginAsUser(page, instructor, course);
@@ -319,32 +337,36 @@ test.describe("Assignment Home: a Self Review filter over out-of-date statuses",
     const release = page.getByRole("button", { name: /^Release 1 selected submission$/ });
     await expect(release).toBeEnabled();
 
-    // Every status refresh now fails. Jumping 100 s runs the one-minute refresh, which fails, and
-    // takes the last successful load past the 90 s limit.
-    await page.route("**/rest/v1/rpc/get_self_review_status_for_assignment*", (route) =>
-      route.fulfill({ status: 500, contentType: "application/json", body: '{"message":"status refresh failed"}' })
+    // The check fails: nothing is released and the filtered rows stay as they were.
+    const statusRpc = "**/rest/v1/rpc/get_self_review_status_for_assignment*";
+    await page.route(statusRpc, (route) =>
+      route.request().postData()?.includes("p_student_profile_ids")
+        ? route.fulfill({ status: 500, contentType: "application/json", body: '{"message":"check failed"}' })
+        : route.continue()
     );
-    await page.clock.fastForward("01:40");
-
-    await expect(page.getByTestId("self-review-status-error").filter({ visible: true })).toContainText("Out of date", {
-      timeout: 30_000
-    });
-    await expect(page.getByTestId("self-review-bulk-blocked")).toBeVisible();
-    await expect(release).toBeDisabled();
-    // The filter and the rows it picked are unchanged.
+    await release.click();
+    await expect(page.getByText("Could not check self-review status")).toBeVisible({ timeout: 15_000 });
     await expect(rowFor(page, pendingName)).toBeVisible();
-    await expect(rowFor(page, completedName)).toHaveCount(0);
-
-    await page.unroute("**/rest/v1/rpc/get_self_review_status_for_assignment*");
-    await page
-      .getByTestId("self-review-status-error")
-      .filter({ visible: true })
-      .getByRole("button", { name: "Retry" })
-      .click();
-    await expect(page.getByTestId("self-review-status-error").filter({ visible: true })).toHaveCount(0);
-    await expect(page.getByTestId("self-review-bulk-blocked")).toHaveCount(0);
-    await expect(await cellFor(page, pendingName, "Self Review")).toHaveText("Pending");
-    await expect(rowFor(page, completedName)).toHaveCount(0);
     await expect(release).toBeEnabled();
+    expect(await pendingGradingReviewReleased()).toBe(false);
+    await page.unroute(statusRpc);
+
+    // The student completes their self-review. No reload has run, so the row still reads Pending.
+    const { data: ra, error } = await supabase
+      .from("review_assignments")
+      .update({ completed_at: new Date().toISOString(), completed_by: pending.private_profile_id })
+      .eq("assignment_id", assignmentId)
+      .eq("assignee_profile_id", pending.private_profile_id)
+      .select("id");
+    expect(error).toBeNull();
+    expect(ra).toHaveLength(1);
+    await expect(await cellFor(page, pendingName, "Self Review")).toHaveText("Pending");
+
+    await release.click();
+    await expect(page.getByText("Self-review status changed")).toBeVisible({ timeout: 15_000 });
+    // The fresh status takes the row out of the Pending filter, and so out of the selection.
+    await expect(rowFor(page, pendingName)).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /^Release \d+ selected submission/ })).toHaveCount(0);
+    expect(await pendingGradingReviewReleased()).toBe(false);
   });
 });
