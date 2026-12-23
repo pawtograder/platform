@@ -1,5 +1,5 @@
 -- Per-queue help request creation notification overrides (#1015,
--- 20261223131000_help_queue_notification_overrides.sql): the effective-setting rule for every
+-- 20261223160000_help_queue_notification_overrides.sql): the effective-setting rule for every
 -- combination of override and class-wide preference, the only_active_queue check, who
 -- create_help_request_notification() notifies (on creation, and which watchers get later updates and
 -- message previews),
