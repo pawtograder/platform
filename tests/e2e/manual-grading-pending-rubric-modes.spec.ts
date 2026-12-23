@@ -283,7 +283,11 @@ for (const config of MODES) {
       await expectReleased(studentPage, ids, finalTotal, config.releasedTally);
       await expectReleased(viewAsPage, ids, finalTotal, config.releasedTally);
 
-      await staffPage.reload(GOTO);
+      // Back to the files page: the staff page is on the Grade tab after step 2.
+      await staffPage.goto(
+        `/course/${ids.course}/assignments/${ids.assignment}/submissions/${ids.submission}/files`,
+        GOTO
+      );
       await expect(staffPage.getByRole("heading", { name: /Overall Score/ })).toBeVisible({ timeout: 60_000 });
       await expect(staffPage.getByTestId("provisional-total-badge")).toHaveCount(0);
 
