@@ -1,4 +1,4 @@
--- 20261222132000_self_review_status_and_hand_grading.sql:
+-- 20261223130000_self_review_status_and_hand_grading.sql:
 --   get_self_review_status_for_assignment, the per-student self-review status behind Assignment
 --   Home's "Self Review" column (#1052); get_assignment_ids_with_hand_grading, which decides
 --   where students see "manual grading pending" (#1201); and get_assignments_for_student_dashboard's
