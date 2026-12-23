@@ -493,6 +493,8 @@ export function announcesEditField(said: string, milestone: string): boolean {
 /** How long typed or pasted text may take to reach the field, and how often to look. */
 const TYPED_TEXT_LAND_MS = 3_000;
 const TYPED_TEXT_POLL_MS = 100;
+/** How long Enter on an edit field may take to move DOM focus into it. */
+const EDIT_FIELD_FOCUS_MS = 2_000;
 
 /** Per-gesture ceiling for the internal focus-routing rungs. Small on purpose:
  *  these sit inside the type command's own budget (see the deadline in
@@ -2292,8 +2294,16 @@ export class NvdaHarness implements AtDriver {
         this.nvda.press("Enter", { capture: false }),
         FOCUS_RUNG_TIMEOUT_MS
       ).catch((e) => this.debug("type: focus rung threw", { rung: "0b.0", error: String(e) }));
+      // Focus reaches the field about 450ms after Enter, on a plain page too
+      // (probe, run 51422638580). NVDA also has to switch to focus mode: that run
+      // typed as soon as the field had focus and lost the first letter all three
+      // times. The probe settled after focus arrived and lost none.
+      const giveUpAt = Date.now() + EDIT_FIELD_FOCUS_MS;
+      do {
+        await settle(TYPED_TEXT_POLL_MS);
+        probe = await this.hostFocusCanTakeText(true);
+      } while (probe.verdict === "no" && Date.now() < giveUpAt);
       await settle(NVDA_FOCUS_SETTLE_MS);
-      probe = await this.hostFocusCanTakeText(true);
       this.debug("type: focus rung result", { rung: "0b.0", verdict: probe.verdict, activeElement: probe.detail });
       if (probe.verdict === "yes") return { ok: true, rung: "0b.0 edit field quick-nav", detail: probe.detail };
     }

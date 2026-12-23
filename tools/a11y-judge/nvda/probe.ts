@@ -54,7 +54,7 @@ const INSTRUMENT_JS = `(() => {
 const readJs = (selector: string) => `(() => {
   const el = document.querySelector(${JSON.stringify(selector)});
   const a = document.activeElement;
-  return JSON.stringify({ value: el ? el.value : null, focused: a === el, active: a ? a.tagName + "[" + (a.getAttribute("aria-label") || "") + "]" : "none", ...window.__probe });
+  return JSON.stringify({ value: el ? el.value : null, focused: a === el, pageHasKeyboard: document.hasFocus(), active: a ? a.tagName + "[" + (a.getAttribute("aria-label") || "") + "]" : "none", ...window.__probe });
 })()`;
 
 const clearJs = (selector: string) => `(() => {
@@ -150,6 +150,15 @@ export async function main(): Promise<void> {
           row.valueOnReturn = (await read(selector)).value;
           row.landedMsAfterReturn = await until(async () => (await read(selector)).value === TEXT);
           Object.assign(row, await read(selector));
+          // No keydown reached the page, so another window or the browser's own
+          // controls had the keyboard. Name it, then recover for the next trial.
+          if (row.keys === 0) {
+            await nvda.perform(kc.reportTitle, { capture: true });
+            row.windowTitle = await nvda.lastSpokenPhrase();
+            await nvda.perform(kc.reportCurrentFocus, { capture: true });
+            row.nvdaFocus = await nvda.lastSpokenPhrase();
+            await harness.focusWebArea(focusMainContent(chrome));
+          }
         } catch (e) {
           row.error = e instanceof Error ? e.message : String(e);
         }
