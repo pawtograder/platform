@@ -29,7 +29,8 @@ CREATE FUNCTION pg_temp.u(p_name text) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
     CASE p_name
       WHEN 'instructor' THEN '11' WHEN 'grace' THEN '12' WHEN 'alice' THEN '13' WHEN 'bob' THEN '14'
       WHEN 'carol' THEN '15' WHEN 'dan' THEN '16' WHEN 'erin' THEN '17' WHEN 'frank' THEN '18'
-      WHEN 'gina' THEN '19' WHEN 'hal' THEN '20'
+      WHEN 'gina' THEN '19' WHEN 'hal' THEN '20' WHEN 'ivy' THEN '21' WHEN 'jay' THEN '22' WHEN 'kim' THEN '23'
+      WHEN 'lee' THEN '24'
     END, 12, '0'))::uuid
 $$;
 CREATE FUNCTION pg_temp.p(p_name text) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
@@ -39,29 +40,32 @@ CREATE TEMP TABLE fx (k text PRIMARY KEY, t timestamptz) ON COMMIT DROP;
 INSERT INTO fx VALUES ('d0', date_trunc('minute', now()) - interval '2 days');
 CREATE FUNCTION pg_temp.d0() RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT t FROM fx WHERE k = 'd0' $$;
 CREATE TEMP TABLE ids (k text PRIMARY KEY, v bigint) ON COMMIT DROP;
-GRANT SELECT, INSERT ON fx, ids TO authenticated;
+-- What the review page showed at some point (deadline_regrade_comparisons rows).
+CREATE TEMP TABLE seen (k text PRIMARY KEY, v jsonb) ON COMMIT DROP;
+GRANT SELECT, INSERT ON fx, ids, seen TO authenticated;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_temp TO authenticated;
 
 -- ---------------------------------------------------------------------------------------------
--- Fixtures: an instructor, a grader (grace), students alice, bob, erin, frank, gina, hal with their
--- own repositories, and group cd (carol + dan). Repository ids: alice 993101, bob 993102,
--- erin 993105, frank 993106, gina 993107, hal 993108, group 993110.
+-- Fixtures: an instructor, a grader (grace), students alice, bob, erin, frank, gina, hal, ivy, lee
+-- with their own repositories, and groups cd (carol + dan) and jk (jay + kim). Repository ids:
+-- alice 993101, bob 993102, erin 993105, frank 993106, gina 993107, hal 993108, ivy 993109,
+-- lee 993112, group cd 993110, group jk 993111.
 -- ---------------------------------------------------------------------------------------------
+CREATE TEMP TABLE people (n text PRIMARY KEY) ON COMMIT DROP;
+INSERT INTO people VALUES ('instructor'), ('grace'), ('alice'), ('bob'), ('carol'), ('dan'), ('erin'), ('frank'),
+  ('gina'), ('hal'), ('ivy'), ('jay'), ('kim'), ('lee');
 INSERT INTO auth.users (id, email)
-SELECT pg_temp.u(n), 'guards-' || n || '@example.test'
-FROM unnest(ARRAY['instructor', 'grace', 'alice', 'bob', 'carol', 'dan', 'erin', 'frank', 'gina', 'hal']) n;
+SELECT pg_temp.u(n), 'guards-' || n || '@example.test' FROM people;
 INSERT INTO public.classes (id, name, slug, time_zone) VALUES (993001, 'Regrade guards', 'regrade-993001', 'UTC');
 INSERT INTO public.profiles (id, class_id, is_private_profile, name)
-SELECT pg_temp.p(n), 993001, true, n
-FROM unnest(ARRAY['instructor', 'grace', 'alice', 'bob', 'carol', 'dan', 'erin', 'frank', 'gina', 'hal']) n
+SELECT pg_temp.p(n), 993001, true, n FROM people
 UNION ALL
-SELECT ('00000000-0000-4000-a000-' || right(pg_temp.u(n)::text, 12))::uuid, 993001, false, 'pub ' || n
-FROM unnest(ARRAY['instructor', 'grace', 'alice', 'bob', 'carol', 'dan', 'erin', 'frank', 'gina', 'hal']) n;
+SELECT ('00000000-0000-4000-a000-' || right(pg_temp.u(n)::text, 12))::uuid, 993001, false, 'pub ' || n FROM people;
 INSERT INTO public.user_roles (user_id, class_id, role, private_profile_id, public_profile_id)
 SELECT pg_temp.u(n), 993001,
        (CASE n WHEN 'instructor' THEN 'instructor' WHEN 'grace' THEN 'grader' ELSE 'student' END)::public.app_role,
        pg_temp.p(n), ('00000000-0000-4000-a000-' || right(pg_temp.u(n)::text, 12))::uuid
-FROM unnest(ARRAY['instructor', 'grace', 'alice', 'bob', 'carol', 'dan', 'erin', 'frank', 'gina', 'hal']) n;
+FROM people;
 
 INSERT INTO public.assignment_self_review_settings (id, class_id, enabled, deadline_offset, allow_early)
 VALUES (993001, 993001, false, 0, false);
@@ -75,12 +79,24 @@ INSERT INTO public.rubric_criteria (id, rubric_id, name, total_points, is_additi
 SELECT 993202, grading_rubric_id, 'Style', 10, true, 993001, 993201, 993001 FROM public.assignments WHERE id = 993001;
 INSERT INTO public.rubric_checks (id, rubric_criteria_id, name, ordinal, is_annotation, points, class_id, assignment_id, rubric_id)
 SELECT 993203, 993202, 'Clean code', 1, false, 10, 993001, 993001, grading_rubric_id FROM public.assignments WHERE id = 993001;
+-- An individual-grading part, so each group member gets a line in per_student_grading_totals. Its
+-- additive criterion has no comments here and adds 0 to every total.
+INSERT INTO public.rubric_parts (id, class_id, rubric_id, name, ordinal, assignment_id, is_individual_grading)
+SELECT 993204, 993001, grading_rubric_id, 'Individual', 2, 993001, true FROM public.assignments WHERE id = 993001;
+INSERT INTO public.rubric_criteria (id, rubric_id, name, total_points, is_additive, class_id, rubric_part_id, assignment_id)
+SELECT 993205, grading_rubric_id, 'Participation', 10, true, 993001, 993204, 993001 FROM public.assignments WHERE id = 993001;
+INSERT INTO public.rubric_checks (id, rubric_criteria_id, name, ordinal, is_annotation, points, class_id, assignment_id, rubric_id)
+SELECT 993206, 993205, 'Took part', 1, false, 10, 993001, 993001, grading_rubric_id FROM public.assignments WHERE id = 993001;
 
 INSERT INTO public.assignment_groups (id, class_id, assignment_id, name) VALUES (993010, 993001, 993001, 'cd');
 INSERT INTO public.assignment_groups_members (assignment_group_id, assignment_id, class_id, profile_id, added_by)
 VALUES (993010, 993001, 993001, pg_temp.p('dan'), pg_temp.p('instructor'));
 INSERT INTO public.assignment_groups_members (assignment_group_id, assignment_id, class_id, profile_id, added_by)
 VALUES (993010, 993001, 993001, pg_temp.p('carol'), pg_temp.p('instructor'));
+INSERT INTO public.assignment_groups (id, class_id, assignment_id, name) VALUES (993011, 993001, 993001, 'jk');
+INSERT INTO public.assignment_groups_members (assignment_group_id, assignment_id, class_id, profile_id, added_by)
+VALUES (993011, 993001, 993001, pg_temp.p('jay'), pg_temp.p('instructor')),
+       (993011, 993001, 993001, pg_temp.p('kim'), pg_temp.p('instructor'));
 
 INSERT INTO public.repositories (id, class_id, assignment_id, profile_id, assignment_group_id, repository)
 VALUES (993101, 993001, 993001, pg_temp.p('alice'), NULL, 'org/g-alice'),
@@ -89,7 +105,10 @@ VALUES (993101, 993001, 993001, pg_temp.p('alice'), NULL, 'org/g-alice'),
        (993106, 993001, 993001, pg_temp.p('frank'), NULL, 'org/g-frank'),
        (993107, 993001, 993001, pg_temp.p('gina'), NULL, 'org/g-gina'),
        (993108, 993001, 993001, pg_temp.p('hal'), NULL, 'org/g-hal'),
-       (993110, 993001, 993001, NULL, 993010, 'org/g-cd');
+       (993109, 993001, 993001, pg_temp.p('ivy'), NULL, 'org/g-ivy'),
+       (993112, 993001, 993001, pg_temp.p('lee'), NULL, 'org/g-lee'),
+       (993110, 993001, 993001, NULL, 993010, 'org/g-cd'),
+       (993111, 993001, 993001, NULL, 993011, 'org/g-jk');
 
 -- A webhook-recorded push p_after past the class deadline; returns the check run id.
 CREATE FUNCTION pg_temp.push(p_repo bigint, p_sha text, p_after interval) RETURNS bigint LANGUAGE sql AS $$
@@ -99,10 +118,12 @@ CREATE FUNCTION pg_temp.push(p_repo bigint, p_sha text, p_after interval) RETURN
   RETURNING id;
 $$;
 -- A graded submission of p_sha, created at p_created, with autograder score p_score (one test
--- carrying the whole score, so the grading review's autograde total matches).
+-- carrying the whole score, so the grading review's autograde total matches). p_hidden adds a test
+-- hidden until release: it counts in the review total but not in grader_results.score, which is
+-- what autograder-submit-feedback stores for students.
 CREATE FUNCTION pg_temp.graded_submission(
   p_repo bigint, p_sha text, p_created timestamptz, p_score numeric,
-  p_staged boolean DEFAULT false, p_generation integer DEFAULT NULL
+  p_staged boolean DEFAULT false, p_generation integer DEFAULT NULL, p_hidden numeric DEFAULT 0
 ) RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE v_sub bigint; v_gr bigint; r record;
 BEGIN
@@ -119,6 +140,11 @@ BEGIN
   INSERT INTO public.grader_result_tests (grader_result_id, class_id, student_id, assignment_group_id, submission_id,
                                           name, score, max_score, is_released)
   VALUES (v_gr, 993001, r.profile_id, r.assignment_group_id, v_sub, 'all', p_score, 100, true);
+  IF p_hidden <> 0 THEN
+    INSERT INTO public.grader_result_tests (grader_result_id, class_id, student_id, assignment_group_id, submission_id,
+                                            name, score, max_score, is_released)
+    VALUES (v_gr, 993001, r.profile_id, r.assignment_group_id, v_sub, 'hidden', p_hidden, 100, false);
+  END IF;
   PERFORM public._submission_review_recompute_scores(s.grading_review_id)
   FROM public.submissions s WHERE s.id = v_sub AND s.grading_review_id IS NOT NULL;
   RETURN v_sub;
@@ -130,13 +156,19 @@ LANGUAGE sql AS $$
           pg_temp.p('instructor'))
   RETURNING id;
 $$;
--- Reserve the repository's candidate, insert its staged preview with autograder score p_score.
-CREATE FUNCTION pg_temp.preview(p_repo bigint, p_sha text, p_score numeric) RETURNS bigint LANGUAGE plpgsql AS $$
+-- Reserve the repository's candidate, insert its staged preview with autograder score p_score
+-- (plus p_hidden in hidden tests) and, unless p_finish is false, finish it the way
+-- autograder-submit-feedback does once every part of the feedback is written.
+CREATE FUNCTION pg_temp.preview(p_repo bigint, p_sha text, p_score numeric, p_hidden numeric DEFAULT 0,
+                                p_finish boolean DEFAULT true) RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE v_res jsonb; v_sub bigint;
 BEGIN
   PERFORM pg_temp.as_service();
   v_res := public.regrade_reserve_preview_run(p_repo, p_sha);
-  v_sub := pg_temp.graded_submission(p_repo, p_sha, now(), p_score, true, (v_res->>'generation')::integer);
+  v_sub := pg_temp.graded_submission(p_repo, p_sha, now(), p_score, true, (v_res->>'generation')::integer, p_hidden);
+  IF p_finish THEN
+    PERFORM public.regrade_finalize_preview_result((SELECT gr.id FROM public.grader_results gr WHERE gr.submission_id = v_sub));
+  END IF;
   RETURN (v_res->>'candidate_id')::bigint;
 END $$;
 -- The page's snapshot for one candidate.
@@ -145,11 +177,12 @@ CREATE FUNCTION pg_temp.cmp(p_cand bigint) RETURNS jsonb LANGUAGE sql AS $$
     (SELECT batch_id FROM public.deadline_regrade_candidates WHERE id = p_cand)) x
   WHERE x.candidate_id = p_cand
 $$;
--- Promote with whatever the page currently shows.
-CREATE FUNCTION pg_temp.promote(p_cand bigint, p_ack boolean DEFAULT false) RETURNS jsonb LANGUAGE plpgsql AS $$
+-- Promote with what the page showed: p_seen, or what it currently shows.
+CREATE FUNCTION pg_temp.promote(p_cand bigint, p_ack boolean DEFAULT false, p_seen jsonb DEFAULT NULL)
+RETURNS jsonb LANGUAGE plpgsql AS $$
 DECLARE v jsonb; c record;
 BEGIN
-  v := pg_temp.cmp(p_cand);
+  v := coalesce(p_seen, pg_temp.cmp(p_cand));
   SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = p_cand;
   RETURN public.apply_deadline_regrade(
     p_candidate_id => p_cand,
@@ -157,7 +190,8 @@ BEGIN
     p_expected_current_score => (v->>'current_score')::numeric,
     p_expected_staged_submission_id => c.staged_submission_id,
     p_expected_staged_score => (v->>'staged_score')::numeric,
-    p_acknowledge_hand_grading => p_ack);
+    p_acknowledge_hand_grading => p_ack,
+    p_expected_current_state => v->>'current_state');
 END $$;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_temp TO authenticated;
 
@@ -213,7 +247,8 @@ BEGIN
 
   -- The compare-and-swap is on the review total, not the autograder score.
   SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = (SELECT ids.v FROM ids WHERE k = 'alice_cand');
-  v_res := public.apply_deadline_regrade(c.id, (SELECT ids.v FROM ids WHERE k = 'alice_s1'), 85, c.staged_submission_id, 90, true);
+  v_res := public.apply_deadline_regrade(c.id, (SELECT ids.v FROM ids WHERE k = 'alice_s1'), 85, c.staged_submission_id, 90,
+                                         true, v->>'current_state');
   PERFORM pg_temp.ok(v_res->>'status' = 'active_changed', 'an autograder-only expected score does not match the total');
 
   v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'alice_cand'), true);
@@ -394,7 +429,7 @@ BEGIN
 END $$;
 RESET ROLE;
 DO $$
-DECLARE v_res jsonb; v_gen integer; v_cand bigint; c record; v_err text;
+DECLARE v_res jsonb; v_gen integer; v_cand bigint; c record; v_err text; v_sub bigint;
 BEGIN
   PERFORM pg_temp.as_service();
   v_res := public.regrade_reserve_preview_run(993107, 'gina-late');
@@ -412,8 +447,25 @@ BEGIN
   EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
   END;
   PERFORM pg_temp.ok(v_err LIKE '%already being graded%', 'a run that just started cannot be replaced by a retry');
-  -- Started 31 minutes ago and never finished: a retry may replace it, and the old run is refused.
+  -- create-submission retrying the same run claims it again; that does not restart its clock.
+  UPDATE public.deadline_regrade_candidates SET staged_started_at = now() - interval '10 minutes' WHERE id = v_cand;
+  PERFORM pg_temp.ok(public.regrade_claim_preview_run(993107, 'gina-late', v_gen) = v_cand,
+    'the same run can be claimed again while it has time left');
+  PERFORM pg_temp.ok((SELECT staged_started_at < now() - interval '9 minutes' FROM public.deadline_regrade_candidates
+                      WHERE id = v_cand), 'a repeated claim keeps the first start time');
+  -- Started 31 minutes ago and never finished: the run is no longer claimed, an unmarked run of the
+  -- commit is not staged as the preview, and a retry may replace it.
   UPDATE public.deadline_regrade_candidates SET staged_started_at = now() - interval '31 minutes' WHERE id = v_cand;
+  PERFORM pg_temp.ok(public.regrade_claim_preview_run(993107, 'gina-late', v_gen) IS NULL,
+    'a run past its 30 minutes is no longer claimed');
+  PERFORM pg_temp.ok((SELECT staged_started_at < now() - interval '30 minutes' FROM public.deadline_regrade_candidates
+                      WHERE id = v_cand), 'a refused claim does not restart the clock either');
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, repository_id, sha, run_number,
+                                  run_attempt)
+  VALUES (993001, 993001, pg_temp.p('gina'), 'org/g-gina', 993107, 'gina-late', 3, 1)
+  RETURNING id INTO v_sub;
+  PERFORM pg_temp.ok((SELECT NOT is_staged FROM public.submissions WHERE id = v_sub),
+    'the insert hook applies the same 30 minutes: an expired run is not staged');
   PERFORM pg_temp.ok((public.regrade_reserve_preview_run(993107, 'gina-late')->>'generation')::integer > v_gen,
     'after 30 minutes of running a retry gets a new generation');
   PERFORM pg_temp.ok(public.regrade_claim_preview_run(993107, 'gina-late', v_gen) IS NULL,
@@ -436,6 +488,17 @@ BEGIN
                      AND c.staged_run_url = 'https://github.com/org/g-hal/actions/runs/1',
     'the failure keeps its reason and run link');
   INSERT INTO ids VALUES ('hal_cand', c.id);
+
+  -- A page still showing a replaced review cannot start previews in the review that replaced it.
+  v_err := NULL;
+  BEGIN
+    PERFORM public.regrade_reserve_preview_run(993106, 'frank-late', (SELECT ids.v FROM ids WHERE k = 'batch1'));
+  EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
+  END;
+  PERFORM pg_temp.ok(v_err LIKE 'This regrade review was replaced or closed%',
+    'a reservation for a replaced review is refused');
+  PERFORM pg_temp.ok((public.regrade_reserve_preview_run(993106, 'frank-late', (SELECT ids.v FROM ids WHERE k = 'batch5'))
+                      ->>'generation') IS NOT NULL, 'a reservation for the open review goes ahead');
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
@@ -458,7 +521,194 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
--- 7. The staged-preview helpers used by student RLS answer only signed-in callers: anon cannot
+-- 7. Group jk (jay + kim). Their on-time submission scored 70 on the autograder, and jay has an
+--    individual adjustment of +5: the review is not completed, released or commented, yet Promote
+--    would drop the adjustment. The late push previews at 80 visible plus 10 in hidden tests.
+-- ---------------------------------------------------------------------------------------------
+RESET ROLE;
+DO $$
+DECLARE v_s1 bigint; v_rev bigint;
+BEGIN
+  PERFORM pg_temp.push(993111, 'jk-ontime', interval '-1 hour');
+  v_s1 := pg_temp.graded_submission(993111, 'jk-ontime', pg_temp.d0() - interval '1 hour', 70);
+  SELECT grading_review_id INTO v_rev FROM public.submissions WHERE id = v_s1;
+  UPDATE public.submission_reviews
+  SET per_student_tweaks = jsonb_build_object(pg_temp.p('jay')::text, 5, pg_temp.p('kim')::text, '0')
+  WHERE id = v_rev;
+  PERFORM public._submission_review_recompute_scores(v_rev);
+  PERFORM pg_temp.ok((SELECT total_score = 75
+                             AND (per_student_grading_totals ->> pg_temp.p('jay')::text)::numeric = 75
+                             AND (per_student_grading_totals ->> pg_temp.p('kim')::text)::numeric = 70
+                      FROM public.submission_reviews WHERE id = v_rev),
+    'fixture: the group''s review totals 75, jay''s line 75 and kim''s 70');
+  PERFORM pg_temp.push(993111, 'jk-late', interval '1 hour');
+  INSERT INTO ids VALUES ('jk_s1', v_s1), ('jk_rev', v_rev), ('jk_exc', pg_temp.grant_exception(NULL, 993011, 24));
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  INSERT INTO ids VALUES ('batch6', public.enumerate_exception_regrade_candidates(ARRAY[(SELECT ids.v FROM ids WHERE k = 'jk_exc')]));
+END $$;
+RESET ROLE;
+DO $$ BEGIN INSERT INTO ids VALUES ('jk_cand', pg_temp.preview(993111, 'jk-late', 80, 10)); END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v jsonb; v_res jsonb;
+BEGIN
+  v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'jk_cand'));
+  PERFORM pg_temp.ok((v->>'current_score')::numeric = 75 AND NOT (v->>'current_released')::boolean
+                     AND NOT (v->>'current_completed')::boolean AND (v->>'current_comment_count')::integer = 0,
+    'fixture: the page shows 75, not released, not completed, no comments');
+  PERFORM pg_temp.ok((v->>'current_student_tweak_count')::integer = 1,
+    'the page counts the one non-zero individual adjustment');
+  PERFORM pg_temp.ok((v->>'needs_acknowledgement')::boolean, 'an individual adjustment needs the acknowledgement');
+  PERFORM pg_temp.ok((v->>'staged_score')::numeric = 90, 'the instructor sees the preview''s review total, hidden tests included');
+  v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'jk_cand'));
+  PERFORM pg_temp.ok(v_res->>'status' = 'needs_acknowledgement' AND (v_res->>'old_student_tweak_count')::integer = 1,
+    'Promote without acknowledgement is refused and names the adjustment');
+  -- The instructor opens the confirmation with this comparison.
+  INSERT INTO seen VALUES ('jk', v);
+END $$;
+-- Meanwhile another instructor completes and releases the review. The total stays 75.
+RESET ROLE;
+DO $$
+BEGIN
+  UPDATE public.submission_reviews SET completed_at = now(), completed_by = pg_temp.p('grace'), released = true
+  WHERE id = (SELECT ids.v FROM ids WHERE k = 'jk_rev');
+  PERFORM pg_temp.ok((SELECT total_score = 75 AND released FROM public.submission_reviews
+                      WHERE id = (SELECT ids.v FROM ids WHERE k = 'jk_rev')), 'fixture: released with the same total');
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v_res jsonb;
+BEGIN
+  v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'jk_cand'), true, (SELECT seen.v FROM seen WHERE k = 'jk'));
+  PERFORM pg_temp.ok(v_res->>'status' = 'active_changed',
+    'an acknowledgement given for the unreleased grade does not cover the release');
+  PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = (SELECT ids.v FROM ids WHERE k = 'jk_s1')),
+    'the released submission stays active');
+  v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'jk_cand'), true);
+  PERFORM pg_temp.ok(v_res->>'status' = 'applied', 'confirmed against the released grade, it is promoted');
+  PERFORM pg_temp.ok((v_res->>'new_score')::numeric = 90 AND (v_res->>'old_score')::numeric = 75,
+    'the instructor''s result keeps the review totals');
+END $$;
+RESET ROLE;
+DO $$
+BEGIN
+  PERFORM pg_temp.ok((SELECT n.body->>'old_score_text' FROM public.notifications n
+                      WHERE n.user_id = pg_temp.u('jay') AND n.body->>'type' = 'submission_regraded') = '75',
+    'jay is told his own released line, 75');
+  PERFORM pg_temp.ok((SELECT n.body->>'old_score_text' FROM public.notifications n
+                      WHERE n.user_id = pg_temp.u('kim') AND n.body->>'type' = 'submission_regraded') = '70',
+    'kim is told her own released line, 70, not the group''s 75');
+  PERFORM pg_temp.ok((SELECT bool_and(n.body->>'new_score_text' = '80' AND (n.body->>'new_score')::numeric = 80)
+                      FROM public.notifications n
+                      WHERE n.user_id IN (pg_temp.u('jay'), pg_temp.u('kim')) AND n.body->>'type' = 'submission_regraded'),
+    'the new score is the autograder score students see, 80, without the 10 hidden points');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 8. A preview is promotable only after autograder-submit-feedback finishes it
+--    (regrade_finalize_preview_result). A failure keeps its most specific reason.
+-- ---------------------------------------------------------------------------------------------
+RESET ROLE;
+DO $$
+BEGIN
+  PERFORM pg_temp.push(993109, 'ivy-late', interval '1 hour');
+  PERFORM pg_temp.push(993112, 'lee-late', interval '1 hour');
+  INSERT INTO ids VALUES ('ivy_exc', pg_temp.grant_exception('ivy', NULL, 24)),
+                         ('lee_exc', pg_temp.grant_exception('lee', NULL, 24));
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  INSERT INTO ids VALUES ('batch7', public.enumerate_exception_regrade_candidates(ARRAY[
+    (SELECT ids.v FROM ids WHERE k = 'ivy_exc'), (SELECT ids.v FROM ids WHERE k = 'lee_exc')]));
+END $$;
+RESET ROLE;
+DO $$
+DECLARE c record;
+BEGIN
+  -- The result row and its tests are written, but the function has not finished.
+  INSERT INTO ids VALUES ('ivy_cand', pg_temp.preview(993109, 'ivy-late', 88, 0, false));
+  SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = (SELECT ids.v FROM ids WHERE k = 'ivy_cand');
+  PERFORM pg_temp.ok(c.staged_status = 'grading' AND c.preview_in_flight AND c.staged_submission_id IS NOT NULL,
+    'a result that is not finished leaves the preview grading and in flight');
+  INSERT INTO ids VALUES ('ivy_sub', c.staged_submission_id);
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v_err text;
+BEGIN
+  BEGIN
+    PERFORM pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'ivy_cand'));
+  EXCEPTION WHEN OTHERS THEN v_err := SQLERRM;
+  END;
+  PERFORM pg_temp.ok(v_err LIKE '%has no graded staged submission to promote yet%',
+    'Promote refuses a preview whose feedback is not finished');
+END $$;
+RESET ROLE;
+DO $$
+DECLARE c record; v_gr bigint;
+BEGIN
+  PERFORM pg_temp.as_service();
+  SELECT id INTO v_gr FROM public.grader_results WHERE submission_id = (SELECT ids.v FROM ids WHERE k = 'ivy_sub');
+  PERFORM pg_temp.ok(public.regrade_finalize_preview_result(v_gr), 'finalize marks the preview graded');
+  SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = (SELECT ids.v FROM ids WHERE k = 'ivy_cand');
+  PERFORM pg_temp.ok(c.staged_status = 'graded' AND NOT c.preview_in_flight, 'the finished preview is graded');
+  PERFORM pg_temp.ok(NOT public.regrade_finalize_preview_result(v_gr), 'a second finalize changes nothing');
+
+  -- A staff rerun of the preview rewrites its result: grading again until that run finishes.
+  UPDATE public.grader_results SET score = 89 WHERE id = v_gr;
+  SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = (SELECT ids.v FROM ids WHERE k = 'ivy_cand');
+  PERFORM pg_temp.ok(c.staged_status = 'grading' AND c.preview_in_flight AND c.staged_started_at > now() - interval '1 minute',
+    'a rerun''s result starts a new 30 minutes');
+  PERFORM pg_temp.ok(public.regrade_finalize_preview_result(v_gr), 'the rerun finishes');
+  SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = (SELECT ids.v FROM ids WHERE k = 'ivy_cand');
+  PERFORM pg_temp.ok(c.staged_status = 'graded' AND NOT c.preview_in_flight AND c.staged_score = 89,
+    'and the preview settles on its score');
+
+  -- A failure recorded while writing the feedback ends the preview with that failure.
+  UPDATE public.grader_results SET errors = '{"user_visible_message": "Failed to insert test results"}' WHERE id = v_gr;
+  SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = (SELECT ids.v FROM ids WHERE k = 'ivy_cand');
+  PERFORM pg_temp.ok(c.staged_status = 'error' AND NOT c.preview_in_flight AND c.staged_error = 'Failed to insert test results',
+    'a feedback failure ends the preview with its message');
+  PERFORM pg_temp.ok(NOT public.regrade_finalize_preview_result(v_gr), 'a failed result is not finished');
+END $$;
+DO $$
+DECLARE v_res jsonb; v_gen integer; v_sub bigint; c record;
+BEGIN
+  -- lee's run failed after create-submission: the workflow_run webhook records why, then the
+  -- missing-result handler inserts its synthetic error row, which names no reason of its own.
+  PERFORM pg_temp.as_service();
+  v_res := public.regrade_reserve_preview_run(993112, 'lee-late');
+  v_gen := (v_res->>'generation')::integer;
+  PERFORM public.regrade_claim_preview_run(993112, 'lee-late', v_gen);
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, repository_id, sha, run_number,
+                                  run_attempt, is_staged, staged_generation)
+  VALUES (993001, 993001, pg_temp.p('lee'), 'org/g-lee', 993112, 'lee-late', 1, 1, true, v_gen)
+  RETURNING id INTO v_sub;
+  PERFORM public.regrade_fail_preview_run(993112, 'lee-late', v_gen,
+    'The preview''s grading workflow ended with "failure" before it reported a result.',
+    'https://github.com/org/g-lee/actions/runs/9');
+  INSERT INTO public.grader_results (submission_id, class_id, profile_id, score, max_score, lint_output,
+                                     lint_output_format, lint_passed, ret_code, errors)
+  VALUES (v_sub, 993001, pg_temp.p('lee'), 0, 100, '', 'text', false, 137,
+          '{"error": "The grading container failed to terminate cleanly."}');
+  SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = (v_res->>'candidate_id')::bigint;
+  PERFORM pg_temp.ok(c.staged_status = 'error' AND NOT c.preview_in_flight, 'the missing result leaves the preview failed');
+  PERFORM pg_temp.ok(c.staged_error = 'The preview''s grading workflow ended with "failure" before it reported a result.'
+                     AND c.staged_run_url = 'https://github.com/org/g-lee/actions/runs/9',
+    'the synthetic result keeps the workflow''s reason and link');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 9. The staged-preview helpers used by student RLS answer only signed-in callers: anon cannot
 --    probe which submissions are previews. (anon keeps EXECUTE: the policies apply to it too.)
 -- ---------------------------------------------------------------------------------------------
 RESET ROLE;

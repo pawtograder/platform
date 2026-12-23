@@ -17,7 +17,9 @@ import {
   fetchRegradeBatchById,
   fetchRegradeCandidates,
   fetchRegradeComparisons,
+  isReviewReplacedError,
   previewProgress,
+  REVIEW_REPLACED_MESSAGE,
   RegradeComparison,
   skipDeadlineRegrade,
   stageAll,
@@ -228,9 +230,13 @@ export default function RegradeLateCommitsPage() {
         });
         await refresh(batch, { names: false });
       } catch (e) {
+        const message = getUserFacingErrorMessage(e, { role: errorRole });
         toaster.error({
           title: "Could not start grading",
-          description: getUserFacingErrorMessage(e, { role: errorRole })
+          description:
+            isReviewReplacedError(e instanceof Error ? e.message : "") || isReviewReplacedError(message)
+              ? REVIEW_REPLACED_MESSAGE
+              : message
         });
         // The dispatch may still have gone out (a later step failed, or the
         // response was lost) with the candidate reserved as grading, so reload
@@ -351,15 +357,21 @@ export default function RegradeLateCommitsPage() {
           .join("; ");
         parts.push(`${summary.failed.length} could not start (${examples}${summary.failed.length > 3 ? "; …" : ""}).`);
       }
-      if (summary.stoppedBecause) {
+      if (summary.reviewReplaced) {
+        parts.push(`Stopped with ${summary.notAttempted.length} not tried. ${summary.stoppedBecause}`);
+      } else if (summary.stoppedBecause) {
         parts.push(
           `Stopped with ${summary.notAttempted.length} not tried, because this error would repeat for every row: ${summary.stoppedBecause}`
         );
       }
       toaster.create({
-        title: summary.failed.length === 0 ? "Grading started" : "Some previews did not start",
+        title: summary.reviewReplaced
+          ? "Grading stopped"
+          : summary.failed.length === 0
+            ? "Grading started"
+            : "Some previews did not start",
         description: parts.join(" "),
-        type: summary.failed.length === 0 ? "info" : "warning"
+        type: summary.failed.length === 0 && !summary.reviewReplaced ? "info" : "warning"
       });
     } finally {
       setStagingAll(false);
@@ -606,9 +618,29 @@ export default function RegradeLateCommitsPage() {
                       )}
                     </VStack>
                   ) : graded ? (
-                    <ReportBlock>
-                      <Link href={`${submissionsBase}/${stagedId}/files`}>{scoreText(newScore)}</Link>
-                    </ReportBlock>
+                    <VStack align="start" gap={0}>
+                      <ReportBlock>
+                        <Link href={`${submissionsBase}/${stagedId}/files`}>{scoreText(newScore)}</Link>
+                      </ReportBlock>
+                      {/* A retry of a graded preview failed; the earlier result above is still the one Promote uses. */}
+                      {c.staged_error && !grading && (
+                        <>
+                          <Text fontSize="xs" color="fg.error">
+                            grading again failed
+                          </Text>
+                          <ReportBlock>
+                            <Text fontSize="xs" color="fg.muted" maxW="260px">
+                              {c.staged_error}
+                            </Text>
+                          </ReportBlock>
+                          {c.staged_run_url && (
+                            <Link href={c.staged_run_url} target="_blank" rel="noopener noreferrer" fontSize="xs">
+                              Open the workflow run
+                            </Link>
+                          )}
+                        </>
+                      )}
+                    </VStack>
                   ) : (
                     <Text color="fg.muted">—</Text>
                   )}
@@ -697,7 +729,8 @@ export default function RegradeLateCommitsPage() {
                     {confirming.needs_acknowledgement && (
                       <Text>
                         Promoting makes this commit the graded submission. Its grading review starts empty and
-                        unreleased. The hand grading and comments stay on the old submission and are not copied over.
+                        unreleased. The hand grading, comments and adjustments stay on the old submission and are not
+                        copied over.
                       </Text>
                     )}
                     {confirmingLowers && <Text>The score goes down.</Text>}

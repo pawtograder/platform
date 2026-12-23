@@ -117,6 +117,8 @@ function comparison(candidateId: number, overrides: Partial<RegradeComparison> =
     current_hand_points: 10,
     current_comment_count: 1,
     current_pushed_at: "2026-12-18T23:00:00Z",
+    current_student_tweak_count: 0,
+    current_state: `state-${candidateId}`,
     staged_submission_id: 600 + candidateId,
     staged_score: 90,
     needs_acknowledgement: true,
@@ -162,6 +164,20 @@ describe("deadline regrade helpers", () => {
         })
       )
     ).toBe("40, not released, 2 grading comments, becomes no score, unreleased");
+    expect(
+      lib.describeReplacedGrade(
+        comparison(1, {
+          current_score: 75,
+          current_released: false,
+          current_completed: false,
+          current_hand_points: 5,
+          current_comment_count: 0,
+          current_student_tweak_count: 1
+        })
+      )
+    ).toBe(
+      "75, not released, includes 5 hand-graded points, 1 individual adjustment for group members, becomes 90, unreleased"
+    );
   });
 
   it("tells a queued preview from a running one by the database's limits", () => {
@@ -205,6 +221,23 @@ describe("deadline regrade helpers", () => {
     expect(summary.notAttempted).toEqual([3, 4]);
   });
 
+  it("stops at once, without counting a failure, when the review was replaced", async () => {
+    const stage = jest.fn(async (n: number) => {
+      if (n === 2) {
+        throw new Error(
+          "Could not start a regrade preview: This regrade review was replaced or closed; open the current review to grade previews"
+        );
+      }
+    });
+    const summary = await lib.stageAll([1, 2, 3], stage, () => "Something went wrong");
+    expect(stage).toHaveBeenCalledTimes(2);
+    expect(summary.started).toEqual([1]);
+    expect(summary.failed).toEqual([]);
+    expect(summary.reviewReplaced).toBe(true);
+    expect(summary.stoppedBecause).toBe(lib.REVIEW_REPLACED_MESSAGE);
+    expect(summary.notAttempted).toEqual([2, 3]);
+  });
+
   it("stops after three identical failures in a row, and keeps going past a one-off", async () => {
     const stage = jest.fn(async (n: number) => {
       if (n === 1) throw new Error("Commit has no grade.yml");
@@ -242,6 +275,7 @@ describe("regrade-late-commits page", () => {
     expect(mockApply.mock.calls[0][2]).toMatchObject({
       current_submission_id: 501,
       current_score: 95,
+      current_state: "state-1",
       staged_score: 90
     });
     expect(mockApply.mock.calls[0][3]).toEqual({ acknowledgeHandGrading: true });
@@ -305,6 +339,45 @@ describe("regrade-late-commits page", () => {
     );
   });
 
+  it("keeps a graded preview's score and shows that grading it again failed", async () => {
+    setRows(
+      [
+        candidate(1, {
+          staged_error: 'The preview\'s grading workflow ended with "failure" before it reported a result.',
+          staged_run_url: "https://github.com/org/repo-1/actions/runs/56"
+        })
+      ],
+      [comparison(1)]
+    );
+    renderPage();
+    expect(await screen.findByText("grading again failed")).toBeTruthy();
+    expect(screen.getByText(/ended with "failure"/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "90" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Open the workflow run" }).getAttribute("href")).toBe(
+      "https://github.com/org/repo-1/actions/runs/56"
+    );
+  });
+
+  it("names a group member's individual adjustment in the confirmation", async () => {
+    setRows(
+      [candidate(1)],
+      [
+        comparison(1, {
+          current_score: 75,
+          current_released: false,
+          current_completed: false,
+          current_hand_points: 5,
+          current_comment_count: 0,
+          current_student_tweak_count: 1
+        })
+      ]
+    );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Promote" }));
+    expect(await screen.findByText(/1 individual adjustment for group members/)).toBeTruthy();
+    expect(mockApply).not.toHaveBeenCalled();
+  });
+
   it("says a queued preview is waiting for a runner", async () => {
     setRows(
       [
@@ -358,5 +431,26 @@ describe("regrade-late-commits page", () => {
     expect(toast.description).toContain("Started 1 of 3.");
     expect(toast.description).toContain("Stopped with 1 not tried");
     expect(mockToasterError).not.toHaveBeenCalled();
+  });
+
+  it("Grade all ungraded stops at once when the review was replaced, and says so", async () => {
+    const ungraded = { staged_status: "none" as const, staged_submission_id: null, staged_score: null };
+    setRows(
+      [candidate(1, ungraded), candidate(2, ungraded), candidate(3, ungraded)],
+      [1, 2, 3].map((id) => comparison(id, { staged_submission_id: null, staged_score: null }))
+    );
+    mockStage.mockRejectedValueOnce(
+      new Error("This regrade review was replaced or closed; open the current review to grade previews")
+    );
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Grade all ungraded" }));
+    await waitFor(() => expect(mockToasterCreate).toHaveBeenCalledTimes(1));
+    expect(mockStage).toHaveBeenCalledTimes(1);
+    expect(mockStage.mock.calls[0][1]).toMatchObject({ batch_id: 7 });
+    const toast = mockToasterCreate.mock.calls[0][0] as { title: string; description: string };
+    expect(toast.title).toBe("Grading stopped");
+    expect(toast.description).toContain("Started 0 of 3.");
+    expect(toast.description).toContain("Stopped with 3 not tried.");
+    expect(toast.description).toContain(lib.REVIEW_REPLACED_MESSAGE);
   });
 });

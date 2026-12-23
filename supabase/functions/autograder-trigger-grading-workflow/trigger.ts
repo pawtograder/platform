@@ -160,6 +160,7 @@ export async function triggerGradingWorkflowForRepository({
   sha,
   triggeredBy,
   stageOnly = false,
+  regradeBatchId = null,
   scope,
   deps = {}
 }: {
@@ -169,6 +170,8 @@ export async function triggerGradingWorkflowForRepository({
   sha: string;
   triggeredBy: string;
   stageOnly?: boolean;
+  /** With stageOnly: the review the request was made from (regrade_reserve_preview_run's p_batch_id). */
+  regradeBatchId?: number | null;
   scope?: Sentry.Scope;
   deps?: TriggerGradingWorkflowDeps;
 }): Promise<{ message: string; repository_check_run_id: number }> {
@@ -234,7 +237,8 @@ export async function triggerGradingWorkflowForRepository({
   if (stageOnly) {
     const { data: reserved, error: reserveError } = await adminSupabase.rpc("regrade_reserve_preview_run", {
       p_repository_id: repoData.id,
-      p_sha: commit.sha
+      p_sha: commit.sha,
+      ...(regradeBatchId !== null ? { p_batch_id: regradeBatchId } : {})
     });
     if (reserveError) {
       throw new UserVisibleError(`Could not start a regrade preview: ${reserveError.message}`);

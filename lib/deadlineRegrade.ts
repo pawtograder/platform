@@ -72,18 +72,20 @@ export async function enumerateExceptionRegradeCandidates(
  * Trigger staged grading for a candidate commit: dispatch the grading workflow
  * with stage_only=true. The edge function reserves a preview slot on the
  * candidate (marking it grading) before dispatching, so the resulting
- * submission is graded but not active.
+ * submission is graded but not active. The reservation is refused when the
+ * candidate's review was replaced or closed (see isReviewReplacedError).
  */
 export async function stageCandidate(
   supabase: AnyClient,
-  candidate: Pick<DeadlineRegradeCandidate, "repository" | "sha" | "class_id">
+  candidate: Pick<DeadlineRegradeCandidate, "repository" | "sha" | "class_id" | "batch_id">
 ): Promise<void> {
   await triggerWorkflow(
     {
       repository: candidate.repository,
       sha: candidate.sha,
       class_id: candidate.class_id,
-      stage_only: true
+      stage_only: true,
+      regrade_batch_id: candidate.batch_id
     },
     supabase
   );
@@ -154,6 +156,7 @@ export type ApplyDeadlineRegradeResult =
       old_completed: boolean;
       old_hand_points: number | null;
       old_comment_count: number;
+      old_student_tweak_count: number;
       new_submission_id: number;
       new_score: number | null;
     };
@@ -161,7 +164,8 @@ export type ApplyDeadlineRegradeResult =
 /**
  * Promote a candidate's staged submission to active and notify the student(s).
  * Compare-and-swap on the comparison the page showed: if either submission or
- * score changed since, nothing is promoted and the result is `active_changed`.
+ * score changed since, or the active submission's review or grading comments
+ * changed (`current_state`), nothing is promoted and the result is `active_changed`.
  * The database also refuses (`newer_submission`) when the active submission's
  * commit was pushed after the candidate's, and asks for `acknowledgeHandGrading`
  * (`needs_acknowledgement`) when the active submission's review is completed,
@@ -172,7 +176,7 @@ export async function applyDeadlineRegrade(
   candidateId: number,
   comparison: Pick<
     RegradeComparison,
-    "current_submission_id" | "current_score" | "staged_submission_id" | "staged_score"
+    "current_submission_id" | "current_score" | "current_state" | "staged_submission_id" | "staged_score"
   >,
   options: { acknowledgeHandGrading?: boolean } = {}
 ): Promise<ApplyDeadlineRegradeResult> {
@@ -183,7 +187,8 @@ export async function applyDeadlineRegrade(
     p_expected_current_score: comparison.current_score as number,
     p_expected_staged_submission_id: comparison.staged_submission_id as number,
     p_expected_staged_score: comparison.staged_score as number,
-    p_acknowledge_hand_grading: options.acknowledgeHandGrading ?? false
+    p_acknowledge_hand_grading: options.acknowledgeHandGrading ?? false,
+    p_expected_current_state: comparison.current_state as string
   });
   if (error) {
     throw new Error(error.message);
@@ -217,7 +222,7 @@ export function previewProgress(
 
 /**
  * The grade Promote replaces and what it becomes, in one line, for example
- * "95, released, includes 10 hand-graded points, becomes 90, unreleased".
+ * "95, released, includes 10 hand-graded points, 2 grading comments, becomes 90, unreleased".
  */
 export function describeReplacedGrade(
   c: Pick<
@@ -227,6 +232,7 @@ export function describeReplacedGrade(
     | "current_completed"
     | "current_hand_points"
     | "current_comment_count"
+    | "current_student_tweak_count"
     | "staged_score"
   >
 ): string {
@@ -240,6 +246,10 @@ export function describeReplacedGrade(
   if (hand !== 0) parts.push(`includes ${hand} hand-graded ${Math.abs(hand) === 1 ? "point" : "points"}`);
   const comments = Number(c.current_comment_count ?? 0);
   if (comments > 0) parts.push(`${comments} grading ${comments === 1 ? "comment" : "comments"}`);
+  const adjustments = Number(c.current_student_tweak_count ?? 0);
+  if (adjustments > 0) {
+    parts.push(`${adjustments} individual ${adjustments === 1 ? "adjustment" : "adjustments"} for group members`);
+  }
   const next = c.staged_score === null || c.staged_score === undefined ? "no score" : `${c.staged_score}`;
   return `${parts.join(", ")}, becomes ${next}, unreleased`;
 }
@@ -263,25 +273,42 @@ export function isRepeatingStageError(message: string): boolean {
   return REPEATING_ERROR_PATTERNS.some((p) => p.test(message));
 }
 
+/** regrade_reserve_preview_run refused because the page's review was replaced or closed. */
+export function isReviewReplacedError(message: string): boolean {
+  return /regrade review was replaced or closed/i.test(message);
+}
+
+export const REVIEW_REPLACED_MESSAGE =
+  "This review was replaced by a newer one or closed, so no more previews were started. Open the current review to continue.";
+
 export type StageAllSummary<T> = {
   started: T[];
   failed: Array<{ item: T; message: string }>;
   /** Set when the run stopped early because the error would repeat for every remaining row. */
   stoppedBecause: string | null;
+  /** The review was replaced or closed during the run; stoppedBecause says so. */
+  reviewReplaced: boolean;
   notAttempted: T[];
 };
 
 /**
- * Start a preview for each item in order, one at a time. Stops at the first error that will repeat
- * for every row (see isRepeatingStageError), or after three consecutive failures with the same
- * message, and reports what happened in one summary instead of a message per row.
+ * Start a preview for each item in order, one at a time. Stops at once when the review was replaced
+ * or closed (isReviewReplacedError), at the first error that will repeat for every row (see
+ * isRepeatingStageError), or after three consecutive failures with the same message, and reports
+ * what happened in one summary instead of a message per row.
  */
 export async function stageAll<T>(
   items: T[],
   stage: (item: T) => Promise<void>,
   describeError: (e: unknown) => string
 ): Promise<StageAllSummary<T>> {
-  const summary: StageAllSummary<T> = { started: [], failed: [], stoppedBecause: null, notAttempted: [] };
+  const summary: StageAllSummary<T> = {
+    started: [],
+    failed: [],
+    stoppedBecause: null,
+    reviewReplaced: false,
+    notAttempted: []
+  };
   let lastMessage: string | null = null;
   let sameInARow = 0;
   for (let i = 0; i < items.length; i++) {
@@ -295,6 +322,13 @@ export async function stageAll<T>(
       const message = describeError(e);
       // Classify on the raw error too: the message shown to the instructor may be reworded.
       const raw = e instanceof Error ? `${e.message} ${String((e as { details?: unknown }).details ?? "")}` : String(e);
+      if (isReviewReplacedError(raw) || isReviewReplacedError(message)) {
+        // Not this row's failure: nothing more may start from this page, this row included.
+        summary.reviewReplaced = true;
+        summary.stoppedBecause = REVIEW_REPLACED_MESSAGE;
+        summary.notAttempted = items.slice(i);
+        break;
+      }
       summary.failed.push({ item, message });
       sameInARow = message === lastMessage ? sameInARow + 1 : 1;
       lastMessage = message;

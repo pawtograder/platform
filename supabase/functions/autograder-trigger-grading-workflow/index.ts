@@ -11,8 +11,14 @@ export async function handleRequest(
   req: Request,
   scope: Sentry.Scope
 ): Promise<{ message: string; repository_check_run_id: number }> {
-  const { repository, sha, class_id, stage_only } = (await req.json()) as AutograderTriggerGradingWorkflowRequest;
+  const { repository, sha, class_id, stage_only, regrade_batch_id } =
+    (await req.json()) as AutograderTriggerGradingWorkflowRequest;
   const stageOnly = stage_only === true;
+  if (regrade_batch_id !== undefined && regrade_batch_id !== null) {
+    if (!stageOnly || !Number.isSafeInteger(regrade_batch_id) || regrade_batch_id <= 0) {
+      throw new SecurityError("Invalid regrade_batch_id");
+    }
+  }
   if (!repository || typeof repository !== "string" || !repository.includes("/")) {
     throw new SecurityError("Invalid repository");
   }
@@ -63,6 +69,7 @@ export async function handleRequest(
     sha,
     triggeredBy: enrollment.private_profile_id,
     stageOnly,
+    regradeBatchId: regrade_batch_id ?? null,
     scope
   });
 }

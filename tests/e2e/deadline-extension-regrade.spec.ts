@@ -85,9 +85,11 @@ async function insertSubmission(
 
 /**
  * A grader result with one test carrying the whole score, as autograder-submit-feedback writes it,
- * so the submission's grading review totals `score` (Promote compares review totals).
+ * so the submission's grading review totals `score` (Promote compares review totals). Unless
+ * `finish` is false, it then finishes a preview the way that function does once all feedback is
+ * written (regrade_finalize_preview_result, a no-op for other submissions).
  */
-async function insertGraderResult(submissionId: number, score: number): Promise<void> {
+async function insertGraderResult(submissionId: number, score: number, finish = true): Promise<void> {
   const { data, error } = await ADMIN()
     .from("grader_results")
     .insert({
@@ -116,6 +118,12 @@ async function insertGraderResult(submissionId: number, score: number): Promise<
       is_released: true
     } as Database["public"]["Tables"]["grader_result_tests"]["Insert"]);
   if (testError) throw new Error(`insert grader_result_tests failed: ${testError.message}`);
+  if (finish) await finishPreview(data!.id);
+}
+
+async function finishPreview(graderResultId: number): Promise<void> {
+  const { error } = await ADMIN().rpc("regrade_finalize_preview_result", { p_grader_result_id: graderResultId });
+  if (error) throw new Error(`finalize failed: ${error.message}`);
 }
 
 /** Re-score a submission's grader result and its test, as a retried workflow run does. */
@@ -127,6 +135,8 @@ async function rescore(submissionId: number, score: number): Promise<void> {
     .update({ score })
     .eq("submission_id", submissionId);
   if (testError) throw new Error(`rescore tests failed: ${testError.message}`);
+  const { data: gr } = await ADMIN().from("grader_results").select("id").eq("submission_id", submissionId).single();
+  await finishPreview(gr!.id);
 }
 
 /** Reserve a preview for a commit as autograder-trigger-grading-workflow does; returns its generation. */
@@ -216,6 +226,7 @@ async function applyCandidate(
   expected: Partial<{
     current_submission_id: number | null;
     current_score: number | null;
+    current_state: string | null;
     staged_submission_id: number | null;
     staged_score: number | null;
   }> = {},
@@ -238,7 +249,8 @@ async function applyCandidate(
     p_expected_current_score: snap.current_score as number,
     p_expected_staged_submission_id: snap.staged_submission_id as number,
     p_expected_staged_score: snap.staged_score as number,
-    p_acknowledge_hand_grading: acknowledgeHandGrading
+    p_acknowledge_hand_grading: acknowledgeHandGrading,
+    p_expected_current_state: snap.current_state as string
   });
 }
 
@@ -468,9 +480,10 @@ test.describe("Deadline-extension regrade", () => {
     const newerSubId = await insertSubmission(`newer${repoId}`, false, undefined, 0.25);
     await insertGraderResult(newerSubId, 95);
 
-    const stale = await applyCandidate(candidateId);
-    expect(stale.error).toBeNull();
-    expect((stale.data as { status: string }).status).toBe("newer_submission");
+    // With the comparison the page shows now, which already lists the newer submission.
+    const refused = await applyCandidate(candidateId);
+    expect(refused.error).toBeNull();
+    expect((refused.data as { status: string }).status).toBe("newer_submission");
     const { data: stillActive } = await ADMIN().from("submissions").select("is_active").eq("id", newerSubId).single();
     expect(stillActive!.is_active).toBe(true);
     expect(await regradeNotificationCount()).toBe(0);
@@ -863,7 +876,7 @@ test.describe("Deadline-extension regrade", () => {
       .select("id")
       .single();
     expect(stagedError).toBeNull();
-    const { error: resultError } = await ADMIN()
+    const { data: result, error: resultError } = await ADMIN()
       .from("grader_results")
       .insert({
         submission_id: staged!.id,
@@ -874,8 +887,11 @@ test.describe("Deadline-extension regrade", () => {
         lint_output: "",
         lint_output_format: "text",
         lint_passed: true
-      } as Database["public"]["Tables"]["grader_results"]["Insert"]);
+      } as Database["public"]["Tables"]["grader_results"]["Insert"])
+      .select("id")
+      .single();
     expect(resultError).toBeNull();
+    await finishPreview(result!.id);
     const applied = await applyCandidate(cands[0].id);
     expect(applied.error).toBeNull();
     expect((applied.data as { status: string }).status).toBe("applied");
@@ -903,6 +919,30 @@ test.describe("Deadline-extension regrade", () => {
 
     const applied = await applyCandidate(candidateId, {}, true);
     expect(applied.data).toMatchObject({ status: "applied", notified: 1 });
+  });
+
+  test("a preview is not promotable until its feedback is finished", async () => {
+    await insertCheckRun(`part${repoId}`, "late work", 1);
+    const batch = await enumerate(subDays(new Date(), 2));
+    const cand = (await mine(batch))[0];
+    const generation = await reservePreview(`part${repoId}`);
+    const stagedSubId = await insertSubmission(`part${repoId}`, true, generation);
+    // The result row and its test are written; autograder-submit-feedback has not finished.
+    await insertGraderResult(stagedSubId, 80, false);
+    const partial = (await mine(batch))[0];
+    expect(partial).toMatchObject({
+      staged_status: "grading",
+      preview_in_flight: true,
+      staged_submission_id: stagedSubId
+    });
+    const refused = await applyCandidate(cand.id);
+    expect(refused.error?.message).toContain("has no graded staged submission to promote yet");
+
+    const { data: gr } = await ADMIN().from("grader_results").select("id").eq("submission_id", stagedSubId).single();
+    await finishPreview(gr!.id);
+    expect((await mine(batch))[0]).toMatchObject({ staged_status: "graded", preview_in_flight: false });
+    const applied = await applyCandidate(cand.id);
+    expect((applied.data as { status: string }).status).toBe("applied");
   });
 
   test("submission_promote_to_active refuses staged previews", async () => {

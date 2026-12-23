@@ -437,6 +437,9 @@ export type AutograderTriggerGradingWorkflowRequest = {
   // When true, a submission created from this trigger is marked is_staged=true
   // (deadline-extension regrade preview) instead of becoming the active submission.
   stage_only?: boolean;
+  // With stage_only: the regrade review the instructor's page shows. The preview is refused when
+  // that review was replaced or closed, so a page left open cannot grade into a newer review.
+  regrade_batch_id?: number;
 };
 export type AutograderTriggerGradingWorkflowResponse = {
   message: string;

@@ -14203,9 +14203,12 @@ export type Database = {
           completed: boolean;
           hand_graded: boolean;
           hand_points: number;
+          per_student_totals: Json;
           pushed_at: string;
           released: boolean;
           score: number;
+          state_token: string;
+          student_tweak_count: number;
           submission_id: number;
         }[];
       };
@@ -14231,9 +14234,9 @@ export type Database = {
         };
         Returns: boolean;
       };
-      _deadline_regrade_preview_claimable: {
-        Args: { p_in_flight: boolean; p_triggered_at: string };
-        Returns: boolean;
+      _deadline_regrade_settle_lock: {
+        Args: { p_assignment_id: number };
+        Returns: undefined;
       };
       _deadline_regrade_submission_pushed_at: {
         Args: { p_submission_id: number };
@@ -14682,6 +14685,7 @@ export type Database = {
           p_acknowledge_hand_grading?: boolean;
           p_candidate_id: number;
           p_expected_current_score: number;
+          p_expected_current_state?: string;
           p_expected_current_submission_id: number;
           p_expected_staged_score: number;
           p_expected_staged_submission_id: number;
@@ -15467,6 +15471,8 @@ export type Database = {
           current_pushed_at: string | null;
           current_released: boolean | null;
           current_score: number | null;
+          current_state: string | null;
+          current_student_tweak_count: number | null;
           current_submission_id: number | null;
           needs_acknowledgement: boolean;
           newer_than_candidate: boolean;
@@ -17262,12 +17268,16 @@ export type Database = {
         };
         Returns: undefined;
       };
+      regrade_finalize_preview_result: {
+        Args: { p_grader_result_id: number };
+        Returns: boolean;
+      };
       regrade_release_preview_run: {
         Args: { p_candidate_id: number; p_generation: number };
         Returns: undefined;
       };
       regrade_reserve_preview_run: {
-        Args: { p_repository_id: number; p_sha: string };
+        Args: { p_batch_id?: number; p_repository_id: number; p_sha: string };
         Returns: Json;
       };
       release_all_grading_reviews_for_assignment: {

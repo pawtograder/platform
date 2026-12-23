@@ -505,6 +505,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope): Promise<
   let isRegressionRerun = false;
   let rerunTargetSubmissionId: number | null = null;
   let autoPromoteResult = false;
+  // A deadline-regrade preview (submissions.is_staged): promotable only after every part of its
+  // feedback is written, which regrade_finalize_preview_result records at the end.
+  let isStagedPreview = false;
   async function recordWorkflowRunError({ name, data, is_private }: { name: string; data: Json; is_private: boolean }) {
     if (!class_id) {
       throw new SecurityError(
@@ -703,6 +706,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope): Promise<
 
       class_id = targetSubmission.class_id;
       submission_id = autoPromoteResult ? targetSubmission.id : null;
+      isStagedPreview = autoPromoteResult && targetSubmission.is_staged === true;
       profile_id = targetSubmission.profile_id;
       assignment_group_id = targetSubmission.assignment_group_id;
       grading_review_id = targetSubmission.grading_review_id;
@@ -712,6 +716,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope): Promise<
     } else {
       class_id = submission.class_id;
       submission_id = submission.id;
+      isStagedPreview = submission.is_staged === true;
       profile_id = submission.profile_id;
       assignment_group_id = submission.assignment_group_id;
       grading_review_id = submission.grading_review_id;
@@ -1151,6 +1156,17 @@ export async function handleRequest(req: Request, scope: Sentry.Scope): Promise<
       throw new UserVisibleError(`Internal error: Failed to insert feedback: ${(e as Error).message}`);
     }
 
+    if (submission_id && isStagedPreview) {
+      // Not thrown: the feedback is written. Without this call the review page keeps the preview
+      // "grading" until the run's 30 minutes are up, and the instructor can then grade it again.
+      const { error: finalizeError } = await adminSupabase.rpc("regrade_finalize_preview_result", {
+        p_grader_result_id: resultID.id
+      });
+      if (finalizeError) {
+        console.error(finalizeError);
+        Sentry.captureException(finalizeError, scope);
+      }
+    }
     await completeCheckRunIfNeeded();
     if (submission_id) {
       return {

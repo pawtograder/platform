@@ -95,6 +95,8 @@ const NULLABLE_FUNCTION_RETURN_COLUMNS: Record<string, string[]> = {
     "current_hand_points",
     "current_comment_count",
     "current_pushed_at",
+    "current_student_tweak_count",
+    "current_state",
     "staged_submission_id",
     "staged_score"
   ],

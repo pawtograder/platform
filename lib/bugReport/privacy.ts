@@ -2457,12 +2457,13 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     $: "none",
     "$[*].score": "grade",
     "$[*].autograder_score": "grade",
-    "$[*].hand_points": "grade"
+    "$[*].hand_points": "grade",
+    "$[*].per_student_totals": "grade"
   },
   _deadline_regrade_enumerate: "none",
   _deadline_regrade_group_member: "none",
   _deadline_regrade_preview_busy: "none",
-  _deadline_regrade_preview_claimable: "none",
+  _deadline_regrade_settle_lock: "none",
   _deadline_regrade_submission_pushed_at: "none",
   _deadline_regrade_submission_score: "grade",
   // DRAFT: new entry, review and remove this comment
@@ -3423,6 +3424,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   register_realtime_subscription: "none",
   regrade_claim_preview_run: "none",
   regrade_fail_preview_run: "none",
+  regrade_finalize_preview_result: "none",
   regrade_release_preview_run: "none",
   regrade_reserve_preview_run: "none",
   release_all_grading_reviews_for_assignment: "none",

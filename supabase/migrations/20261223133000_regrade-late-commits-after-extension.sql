@@ -32,9 +32,10 @@
 -- Take the locks first, in the order writers take them: a row insert locks its
 -- own table and then, for the foreign-key check, its parent (grader_result_tests
 -- -> grader_results -> submissions). Locking children before parents means this
--- migration never holds a parent while it waits for a child that a writer
--- holding the parent is inserting into, so it cannot deadlock with feedback
--- ingestion.
+-- migration does not hold a parent while it waits for a child that such a
+-- writer is inserting into, which avoids the deadlock with feedback ingestion.
+-- A transaction that takes these tables in another order can still deadlock
+-- with it; the deploy then fails and is retried.
 -- Inside a DO block because the supabase CLI (local resets) runs each statement
 -- on its own, where a bare LOCK TABLE is an error. There the locks end with the
 -- block, which is harmless; in the deploy transaction they last to COMMIT.
@@ -142,7 +143,7 @@ BEGIN
       WHERE c.repository_id = NEW.repository_id
         AND c.sha = NEW.sha
         AND c.decision = 'pending'
-        AND public._deadline_regrade_preview_claimable(c.preview_in_flight, c.staged_triggered_at)
+        AND public._deadline_regrade_preview_busy(c.preview_in_flight, c.staged_triggered_at, c.staged_started_at)
       ORDER BY c.id DESC
       LIMIT 1;
       IF v_live_generation IS NOT NULL THEN
@@ -1132,6 +1133,14 @@ begin
   update public.deadline_regrade_batches
   set status = 'superseded', updated_at = now()
   where id = any(coalesce(v_superseded, '{}'::bigint[]));
+  -- Hold the replaced review's candidates while they are copied below, batch
+  -- first and then candidates in id order, as the other regrade RPCs lock.
+  -- The advisory lock above keeps claim, fail, the result backfill and apply
+  -- (_deadline_regrade_settle_lock) from changing them until this commits.
+  perform 1 from public.deadline_regrade_candidates c
+  where c.batch_id = any(coalesce(v_superseded, '{}'::bigint[]))
+  order by c.id
+  for update;
 
   insert into public.deadline_regrade_batches
     (class_id, assignment_id, created_by, old_due_date, old_minutes_due_after_lab, new_due_date, status)
@@ -1424,8 +1433,8 @@ $$;
 -- (staged_started_at), not at dispatch: 30 minutes of running. A run that
 -- never starts holds its reservation for a day; a cancelled or failed run is
 -- reported by the workflow_run webhook (regrade_fail_preview_run) long before.
--- busy: a retry or Finish must wait. claimable: the run may still be claimed
--- (and the insert hook still stages it).
+-- While this holds, a retry or Finish must wait, the run may still be claimed,
+-- and the insert hook still stages it; afterwards none of these.
 create or replace function public._deadline_regrade_preview_busy(
   p_in_flight boolean, p_triggered_at timestamptz, p_started_at timestamptz
 ) returns boolean
@@ -1439,25 +1448,36 @@ as $$
   end;
 $$;
 
-create or replace function public._deadline_regrade_preview_claimable(
-  p_in_flight boolean, p_triggered_at timestamptz
-) returns boolean
+revoke all on function public._deadline_regrade_preview_busy(boolean, timestamptz, timestamptz) from public, anon;
+-- The review page applies the same rule client-side; this grants nothing.
+grant execute on function public._deadline_regrade_preview_busy(boolean, timestamptz, timestamptz) to authenticated, service_role;
+
+-- Opening a review copies the open review's candidates, preview state
+-- included, under an exclusive per-assignment advisory lock
+-- (_deadline_regrade_enumerate). Everything that settles a preview (claim,
+-- fail, the result backfill, apply) takes the same lock shared first, so it
+-- either finishes before the copy is made or runs after the copy commits and
+-- then finds the copy. Without it, a result could land on the replaced
+-- review's candidate after the copy and leave the copy in flight.
+create or replace function public._deadline_regrade_settle_lock(p_assignment_id bigint)
+returns void
 language sql
-stable
+volatile
 set search_path = public, pg_temp
 as $$
-  select coalesce(p_in_flight, false) and p_triggered_at > now() - interval '24 hours';
+  select pg_advisory_xact_lock_shared(hashtextextended('deadline_regrade_batches:' || p_assignment_id::text, 0));
 $$;
 
-revoke all on function public._deadline_regrade_preview_busy(boolean, timestamptz, timestamptz) from public, anon;
-revoke all on function public._deadline_regrade_preview_claimable(boolean, timestamptz) from public, anon;
--- The review page applies the same rule client-side; these grant nothing.
-grant execute on function public._deadline_regrade_preview_busy(boolean, timestamptz, timestamptz) to authenticated, service_role;
-grant execute on function public._deadline_regrade_preview_claimable(boolean, timestamptz) to authenticated, service_role;
+revoke all on function public._deadline_regrade_settle_lock(bigint) from public, anon, authenticated;
 
 create or replace function public.regrade_reserve_preview_run(
   p_repository_id bigint,
-  p_sha text
+  p_sha text,
+  -- The review the instructor's page shows. When it is no longer the open
+  -- review for this commit (a newer one replaced it, or it was closed), the
+  -- preview is refused, so a "Grade all" started on the old page cannot
+  -- dispatch into the new one.
+  p_batch_id bigint default null
 ) returns jsonb
 language plpgsql
 security definer
@@ -1471,12 +1491,16 @@ begin
   -- Total lock order across regrade RPCs: lock deadline_regrade_batches FIRST,
   -- then deadline_regrade_candidates, so concurrent reserve / apply / finish
   -- calls serialize without deadlocking.
-  select b.id into v_batch_id
-  from public.deadline_regrade_candidates c
-  join public.deadline_regrade_batches b on b.id = c.batch_id and b.status = 'open'
-  where c.repository_id = p_repository_id and c.sha = p_sha and c.decision = 'pending'
-  order by c.id desc
-  limit 1;
+  if p_batch_id is not null then
+    v_batch_id := p_batch_id;
+  else
+    select b.id into v_batch_id
+    from public.deadline_regrade_candidates c
+    join public.deadline_regrade_batches b on b.id = c.batch_id and b.status = 'open'
+    where c.repository_id = p_repository_id and c.sha = p_sha and c.decision = 'pending'
+    order by c.id desc
+    limit 1;
+  end if;
   if v_batch_id is null then
     raise exception 'No pending deadline regrade candidate for this commit in an open review';
   end if;
@@ -1486,6 +1510,9 @@ begin
   where b.id = v_batch_id and b.status = 'open'
   for update;
   if not found then
+    if p_batch_id is not null then
+      raise exception 'This regrade review was replaced or closed; open the current review to grade previews';
+    end if;
     raise exception 'No pending deadline regrade candidate for this commit in an open review';
   end if;
 
@@ -1574,17 +1601,14 @@ begin
   if p_generation is null or p_generation <= 0 then
     return null;
   end if;
-  -- The generation identifies one reservation, carried copies included.
-  update public.deadline_regrade_candidates c
-  set staged_started_at = now(), updated_at = now()
-  from public.deadline_regrade_batches b
-  where b.id = c.batch_id
-    and b.status = 'open'
-    and c.repository_id = p_repository_id
-    and c.sha = p_sha
-    and c.reservation_generation = p_generation
-    and c.decision = 'pending'
-    and public._deadline_regrade_preview_claimable(c.preview_in_flight, c.staged_triggered_at);
+  -- Waits for a review that is replacing this one to finish copying it (see
+  -- _deadline_regrade_enumerate), so the copy sees this update.
+  perform public._deadline_regrade_settle_lock(
+    (select r.assignment_id from public.repositories r where r.id = p_repository_id));
+  -- The generation identifies one reservation, carried copies included. The
+  -- run's clock starts at its first claim; a later claim (create-submission
+  -- retrying the same run) does not restart it, and once the run has had its
+  -- 30 minutes it can no longer be claimed.
   select c.id into v_id
   from public.deadline_regrade_candidates c
   join public.deadline_regrade_batches b on b.id = c.batch_id and b.status = 'open'
@@ -1592,9 +1616,16 @@ begin
     and c.sha = p_sha
     and c.reservation_generation = p_generation
     and c.decision = 'pending'
-    and public._deadline_regrade_preview_claimable(c.preview_in_flight, c.staged_triggered_at)
+    and public._deadline_regrade_preview_busy(c.preview_in_flight, c.staged_triggered_at, c.staged_started_at)
   order by c.id desc
   limit 1;
+  if v_id is not null then
+    update public.deadline_regrade_candidates c
+    set staged_started_at = coalesce(c.staged_started_at, now()), updated_at = now()
+    where c.reservation_generation = p_generation
+      and c.repository_id = p_repository_id
+      and c.sha = p_sha;
+  end if;
   return v_id;
 end;
 $$;
@@ -1616,6 +1647,8 @@ security definer
 set search_path = public, pg_temp
 as $$
 begin
+  perform public._deadline_regrade_settle_lock(
+    (select r.assignment_id from public.repositories r where r.id = p_repository_id));
   update public.deadline_regrade_candidates
   set staged_status = case when staged_status = 'graded' then 'graded' else 'error' end,
       preview_in_flight = false,
@@ -1630,11 +1663,11 @@ begin
 end;
 $$;
 
-revoke all on function public.regrade_reserve_preview_run(bigint, text) from public, anon, authenticated;
+revoke all on function public.regrade_reserve_preview_run(bigint, text, bigint) from public, anon, authenticated;
 revoke all on function public.regrade_release_preview_run(bigint, integer) from public, anon, authenticated;
 revoke all on function public.regrade_claim_preview_run(bigint, text, integer) from public, anon, authenticated;
 revoke all on function public.regrade_fail_preview_run(bigint, text, integer, text, text) from public, anon, authenticated;
-grant execute on function public.regrade_reserve_preview_run(bigint, text) to service_role;
+grant execute on function public.regrade_reserve_preview_run(bigint, text, bigint) to service_role;
 grant execute on function public.regrade_release_preview_run(bigint, integer) to service_role;
 grant execute on function public.regrade_claim_preview_run(bigint, text, integer) to service_role;
 grant execute on function public.regrade_fail_preview_run(bigint, text, integer, text, text) to service_role;
@@ -1669,6 +1702,8 @@ begin
     return v_row;
   end if;
 
+  perform public._deadline_regrade_settle_lock(v_sub.assignment_id);
+
   if TG_OP = 'DELETE' then
     -- autograder-create-submission deletes a reused preview's result before it
     -- re-ingests the same run. Until the run posts again the candidate has no
@@ -1677,9 +1712,11 @@ begin
     set staged_submission_id = null,
         staged_score = null,
         staged_status = 'grading',
+        -- A run already in flight keeps its clock; otherwise (a staff rerun of
+        -- the preview) this is a new run and its 30 minutes start now.
+        staged_triggered_at = case when c.preview_in_flight then c.staged_triggered_at else now() end,
+        staged_started_at = case when c.preview_in_flight then coalesce(c.staged_started_at, now()) else now() end,
         preview_in_flight = true,
-        staged_triggered_at = now(),
-        staged_started_at = now(),
         updated_at = now()
     where c.staged_submission_id = v_sub.id
       and c.decision = 'pending';
@@ -1690,17 +1727,35 @@ begin
   -- are unique across candidates and batches, so a stale run cannot complete a
   -- retry or a later review's reservation of the same commit. A staged row
   -- without a generation belongs to no reservation and attaches nowhere.
+  -- autograder-submit-feedback writes the result row first and its test rows,
+  -- output and artifacts in later requests, so a result without errors is not
+  -- complete yet: the candidate stays 'grading' and in flight until
+  -- regrade_finalize_preview_result marks it graded at the end of that
+  -- function. A failure it records in grader_results.errors ends the preview
+  -- here. If the finalize call never comes, the run's 30 minutes run out
+  -- (_deadline_regrade_preview_busy) and the instructor can grade it again.
   update public.deadline_regrade_candidates c
   set staged_submission_id = v_sub.id,
       staged_score = NEW.score,
-      -- autograder-submit-feedback records a failure while writing the output
-      -- and test rows in grader_results.errors; such a result is not promotable.
-      staged_status = case when NEW.errors is null then 'graded' else 'error' end,
+      staged_status = case when NEW.errors is null then 'grading' else 'error' end,
       staged_error = case
         when NEW.errors is null then null
-        else coalesce(left(NEW.errors->>'user_visible_message', 2000), 'The preview''s feedback could not be recorded')
+        -- The synthetic row recordMissingGraderResult inserts carries no
+        -- user_visible_message; keep the reason regrade_fail_preview_run
+        -- stored from the workflow run instead of replacing it.
+        else coalesce(
+          left(NEW.errors->>'user_visible_message', 2000),
+          c.staged_error,
+          'The preview''s feedback could not be recorded')
       end,
-      preview_in_flight = false,
+      staged_triggered_at = case
+        when NEW.errors is null and not c.preview_in_flight then now() else c.staged_triggered_at end,
+      staged_started_at = case
+        when NEW.errors is not null then c.staged_started_at
+        when c.preview_in_flight then coalesce(c.staged_started_at, now())
+        else now()
+      end,
+      preview_in_flight = NEW.errors is null,
       updated_at = now()
   from public.deadline_regrade_batches b
   where c.batch_id = b.id
@@ -1727,6 +1782,58 @@ drop trigger if exists trg_regrade_backfill_staged_result on public.grader_resul
 create trigger trg_regrade_backfill_staged_result
   after insert or update of score, errors or delete on public.grader_results
   for each row execute function public.regrade_backfill_staged_result();
+
+-- autograder-submit-feedback, after it has written every part of a preview's
+-- feedback without error: the preview becomes promotable. Returns whether a
+-- candidate was marked graded. Bound like the backfill: the result's
+-- submission must be a staged preview whose generation is the candidate's
+-- reservation, in an open review.
+create or replace function public.regrade_finalize_preview_result(p_grader_result_id bigint)
+returns boolean
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_gr record;
+  v_sub record;
+  v_count integer;
+begin
+  select gr.submission_id, gr.score, gr.errors, gr.rerun_for_submission_id into v_gr
+  from public.grader_results gr
+  where gr.id = p_grader_result_id;
+  if not found or v_gr.submission_id is null or v_gr.rerun_for_submission_id is not null
+     or v_gr.errors is not null then
+    return false;
+  end if;
+  select s.id, s.assignment_id, s.is_staged, s.staged_generation into v_sub
+  from public.submissions s
+  where s.id = v_gr.submission_id;
+  if not found or not v_sub.is_staged or v_sub.staged_generation is null then
+    return false;
+  end if;
+
+  perform public._deadline_regrade_settle_lock(v_sub.assignment_id);
+  update public.deadline_regrade_candidates c
+  set staged_status = 'graded',
+      staged_score = v_gr.score,
+      staged_error = null,
+      preview_in_flight = false,
+      updated_at = now()
+  from public.deadline_regrade_batches b
+  where c.batch_id = b.id
+    and b.status = 'open'
+    and c.staged_submission_id = v_sub.id
+    and c.reservation_generation = v_sub.staged_generation
+    and c.decision = 'pending'
+    and c.staged_status = 'grading';
+  get diagnostics v_count = row_count;
+  return v_count > 0;
+end;
+$$;
+
+revoke all on function public.regrade_finalize_preview_result(bigint) from public, anon, authenticated;
+grant execute on function public.regrade_finalize_preview_result(bigint) to service_role;
 
 -- =====================================================================
 -- 6b. Students cannot read a preview's results until it is promoted
@@ -1874,7 +1981,8 @@ USING (
 --     review's hand-graded comments stay on that submission and the promoted
 --     row starts with a fresh, unreleased review, so the comparison has to be
 --     on the review totals (hand points included), and a completed, released
---     or commented review needs the instructor's explicit acknowledgement.
+--     or commented review, or one with a tweak or an individual adjustment,
+--     needs the instructor's explicit acknowledgement.
 --     A submission that is newer than the candidate commit is never replaced.
 --     The review page (deadline_regrade_comparisons) and apply_deadline_regrade
 --     read the same helpers, so what the page shows is what apply checks.
@@ -1946,7 +2054,15 @@ create or replace function public._deadline_regrade_active_state(
   hand_points numeric,
   comment_count integer,
   pushed_at timestamptz,
-  hand_graded boolean
+  hand_graded boolean,
+  -- Individual adjustments (per_student_tweaks) that are numbers other than 0.
+  student_tweak_count integer,
+  -- What the instructor confirms: changes whenever the review, its release or
+  -- completion, its total or adjustments, or any grading comment changes.
+  -- apply_deadline_regrade compares it with the one the page showed.
+  state_token text,
+  -- Each group member's released line (per_student_grading_totals).
+  per_student_totals jsonb
 )
 language sql
 stable
@@ -1964,15 +2080,39 @@ as $$
     cm.n,
     public._deadline_regrade_submission_pushed_at(s.id),
     coalesce(sr.released, false) or sr.completed_at is not null or cm.n > 0 or coalesce(sr.tweak, 0) <> 0
+      or tw.n > 0,
+    tw.n,
+    md5(format('%s|%s|%s|%s|%s|%s|%s|%s|%s',
+      s.id, sr.id, coalesce(sr.released, false), sr.completed_at, sr.total_score, sr.tweak,
+      sr.per_student_tweaks, cm.n, cm.last_change)),
+    sr.per_student_grading_totals
   from public.submissions s
   left join public.submission_reviews sr on sr.id = s.grading_review_id
   cross join lateral (
-    select (
-      (select count(*) from public.submission_comments c where c.submission_id = s.id and c.deleted_at is null)
-      + (select count(*) from public.submission_file_comments c where c.submission_id = s.id and c.deleted_at is null)
-      + (select count(*) from public.submission_artifact_comments c where c.submission_id = s.id and c.deleted_at is null)
-    )::integer as n
+    select sum(x.n)::integer as n, max(x.last_change) as last_change
+    from (
+      select count(*) filter (where c.deleted_at is null) as n,
+             max(greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at)) as last_change
+      from public.submission_comments c where c.submission_id = s.id
+      union all
+      select count(*) filter (where c.deleted_at is null),
+             max(greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at))
+      from public.submission_file_comments c where c.submission_id = s.id
+      union all
+      select count(*) filter (where c.deleted_at is null),
+             max(greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at))
+      from public.submission_artifact_comments c where c.submission_id = s.id
+    ) x
   ) cm
+  -- The recompute adds every map entry that casts to a finite number; count
+  -- the ones that change a score (not empty, not zero, not junk).
+  cross join lateral (
+    select count(*)::integer as n
+    from jsonb_each(case when jsonb_typeof(sr.per_student_tweaks) = 'object'
+                         then sr.per_student_tweaks else '{}'::jsonb end) e
+    where trim(e.value #>> '{}') ~ '^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$'
+      and trim(e.value #>> '{}') !~ '^[+-]?0*[.]?0*([eE][+-]?[0-9]+)?$'
+  ) tw
   where s.assignment_id = p_assignment_id
     and s.is_active
     and (
@@ -2000,6 +2140,8 @@ returns table (
   current_hand_points numeric,
   current_comment_count integer,
   current_pushed_at timestamptz,
+  current_student_tweak_count integer,
+  current_state text,
   staged_submission_id bigint,
   staged_score numeric,
   needs_acknowledgement boolean,
@@ -2031,6 +2173,8 @@ begin
     a.hand_points,
     a.comment_count,
     a.pushed_at,
+    a.student_tweak_count,
+    a.state_token,
     c.staged_submission_id,
     case when c.staged_submission_id is not null
       then public._deadline_regrade_submission_score(c.staged_submission_id) end,
@@ -2067,7 +2211,12 @@ create or replace function public.apply_deadline_regrade(
   -- The instructor confirmed that the active submission's hand grading,
   -- completion or release is replaced (the page names what is lost).
   -- Without it, Promote refuses with status 'needs_acknowledgement'.
-  p_acknowledge_hand_grading boolean default false
+  p_acknowledge_hand_grading boolean default false,
+  -- deadline_regrade_comparisons.current_state as the page showed it. Any
+  -- change to the active submission's review or grading comments since then
+  -- (a release with the same total, say) returns 'active_changed', so an
+  -- acknowledgement only covers the grading the instructor saw.
+  p_expected_current_state text default null
 ) returns jsonb
 language plpgsql
 security definer
@@ -2092,16 +2241,27 @@ declare
   v_state record;
   v_assignment_title text;
   v_notified integer;
-  v_old_visible_score numeric;
+  v_new_visible_score numeric;
+  v_class_id bigint;
+  v_assignment_id bigint;
   r RECORD;
 begin
-  -- Total lock order across regrade RPCs: lock deadline_regrade_batches FIRST,
-  -- then deadline_regrade_candidates. batch_id is immutable on a candidate row.
-  select batch_id into v_batch_id from public.deadline_regrade_candidates where id = p_candidate_id;
+  -- Authorize before taking any lock, so a caller from another class cannot
+  -- hold this class's rows. class_id, batch_id and assignment_id never change
+  -- on a candidate row, so an unlocked read is enough.
+  select c.batch_id, c.class_id, c.assignment_id into v_batch_id, v_class_id, v_assignment_id
+  from public.deadline_regrade_candidates c where c.id = p_candidate_id;
   if v_batch_id is null then
     raise exception 'Regrade candidate % not found', p_candidate_id;
   end if;
+  if not public.authorizeforclassinstructor(v_class_id) then
+    raise exception 'Only instructors can apply regrades' using errcode = 'insufficient_privilege';
+  end if;
 
+  -- Total lock order across regrade RPCs: the per-assignment settle lock
+  -- (shared; see _deadline_regrade_settle_lock), then deadline_regrade_batches,
+  -- then deadline_regrade_candidates.
+  perform public._deadline_regrade_settle_lock(v_assignment_id);
   perform 1 from public.deadline_regrade_batches b
   where b.id = v_batch_id
   for update;
@@ -2126,9 +2286,6 @@ begin
   select * into v_cand from public.deadline_regrade_candidates where id = p_candidate_id for update;
   if v_cand.id is null then
     raise exception 'Regrade candidate % not found', p_candidate_id;
-  end if;
-  if not public.authorizeforclassinstructor(v_cand.class_id) then
-    raise exception 'Only instructors can apply regrades' using errcode = 'insufficient_privilege';
   end if;
   if v_cand.decision = 'applied' then
     return jsonb_build_object('status', 'already_applied');
@@ -2158,8 +2315,13 @@ begin
       'new_score', v_cand.staged_score
     );
   end if;
-  -- Only a complete result is promotable: one exists (a re-ingested run
-  -- deletes the earlier one first) and feedback was written without errors.
+  -- Only a complete result is promotable: autograder-submit-feedback has
+  -- written all of it (regrade_finalize_preview_result marked it graded), one
+  -- exists (a re-ingested run deletes the earlier one first) and feedback was
+  -- written without errors.
+  if v_cand.staged_status <> 'graded' then
+    raise exception 'Candidate % has no graded staged submission to promote yet', p_candidate_id;
+  end if;
   select true, gr.errors into v_staged_has_result, v_staged_errors
   from public.grader_results gr
   where gr.submission_id = v_staged_id and gr.rerun_for_submission_id is null
@@ -2241,22 +2403,23 @@ begin
     end if;
   end if;
 
-  -- Lock the active submission(s) in scope and the preview. Besides fixing the
-  -- rows this promotion updates, FOR UPDATE conflicts with the FOR KEY SHARE
-  -- lock that a new grader_results row's foreign-key check takes on its
-  -- submission, so autograder-submit-feedback cannot insert a FIRST result for
-  -- either one between the comparison below and the promotion.
-  perform 1 from public.submissions s
-  where s.assignment_id = v_cand.assignment_id
-    and (s.is_active or s.id = v_staged_id)
-    and (
-      (v_cand.assignment_group_id is not null and s.assignment_group_id = v_cand.assignment_group_id)
-      or (v_cand.assignment_group_id is null and s.profile_id = v_cand.profile_id and s.assignment_group_id is null)
-    )
-  for update of s;
-
-  -- And lock their existing grader results, so neither score can be rewritten
-  -- in that window either.
+  -- Lock the active submission's grader result, then its grading review, then
+  -- the active submission(s) and the preview, and only then read the
+  -- comparison. In this order:
+  --   * grader result before review: feedback ingestion holds the result (its
+  --     own row, or the key-share lock of a test row's foreign key) when the
+  --     review recompute asks for the review.
+  --   * review before submissions: a grading comment's insert holds the review
+  --     (lock_submission_review_for_comment) when its foreign-key check asks
+  --     for a key-share lock on the submission, which FOR UPDATE below blocks.
+  -- Holding the review keeps a release, completion, tweak or comment change
+  -- from landing between the comparison and the promotion.
+  -- FOR UPDATE on the submissions conflicts with the FOR KEY SHARE lock that a
+  -- new grader_results row's foreign-key check takes on its submission, so
+  -- autograder-submit-feedback cannot insert a FIRST result for either one
+  -- between the comparison below and the promotion. (A first result arriving
+  -- in the same instant can still deadlock with this; PostgreSQL then aborts
+  -- one of the two and the instructor presses Promote again.)
   perform 1 from public.grader_results gr
   where gr.rerun_for_submission_id is null
     and gr.submission_id in (
@@ -2268,7 +2431,32 @@ begin
           or (v_cand.assignment_group_id is null and s.profile_id = v_cand.profile_id and s.assignment_group_id is null)
         )
     )
+  order by gr.id
   for update of gr;
+
+  perform 1 from public.submission_reviews sr
+  where sr.id in (
+    select s.grading_review_id from public.submissions s
+    where s.assignment_id = v_cand.assignment_id
+      and s.is_active
+      and s.id <> v_staged_id
+      and (
+        (v_cand.assignment_group_id is not null and s.assignment_group_id = v_cand.assignment_group_id)
+        or (v_cand.assignment_group_id is null and s.profile_id = v_cand.profile_id and s.assignment_group_id is null)
+      )
+  )
+  order by sr.id
+  for update of sr;
+
+  perform 1 from public.submissions s
+  where s.assignment_id = v_cand.assignment_id
+    and (s.is_active or s.id = v_staged_id)
+    and (
+      (v_cand.assignment_group_id is not null and s.assignment_group_id = v_cand.assignment_group_id)
+      or (v_cand.assignment_group_id is null and s.profile_id = v_cand.profile_id and s.assignment_group_id is null)
+    )
+  order by s.id
+  for update of s;
 
   -- The currently-active submission and its score (the "before"), and the
   -- preview's score, both as the page shows them (6c).
@@ -2303,6 +2491,7 @@ begin
   -- grader result), which changes the comparison just as much.
   if v_old_sub_id is distinct from p_expected_current_submission_id
      or v_old_score is distinct from p_expected_current_score
+     or v_state.state_token is distinct from p_expected_current_state
      or v_new_score is distinct from p_expected_staged_score then
     update public.deadline_regrade_candidates
     set current_submission_id = v_old_sub_id, current_score = v_old_score, updated_at = now()
@@ -2328,6 +2517,7 @@ begin
       'old_completed', v_state.completed,
       'old_hand_points', v_state.hand_points,
       'old_comment_count', v_state.comment_count,
+      'old_student_tweak_count', v_state.student_tweak_count,
       'new_submission_id', v_staged_id,
       'new_score', v_new_score
     );
@@ -2421,7 +2611,18 @@ begin
   from public.user_roles where user_id = auth.uid() and class_id = v_cand.class_id limit 1;
   select name into v_creator_name from public.profiles where id = v_creator;
   select title into v_assignment_title from public.assignments where id = v_cand.assignment_id;
-  v_old_visible_score := case when v_state.released then v_old_score else v_state.autograder_score end;
+  -- The student is told only what they could already see. The promoted
+  -- submission's review is new and unreleased, so its score is the
+  -- autograder score students see (grader_results.score, which leaves out
+  -- tests hidden until release), never the review total. The old score is
+  -- the recipient's own released line (a group member's total can differ
+  -- from the group's) or, when the old review is unreleased, its autograder
+  -- score. The instructor's result below keeps the review totals.
+  select gr.score into v_new_visible_score
+  from public.grader_results gr
+  where gr.submission_id = v_staged_id and gr.rerun_for_submission_id is null
+  order by gr.id desc
+  limit 1;
 
   insert into public.notifications (class_id, subject, body, style, user_id)
   select
@@ -2434,19 +2635,24 @@ begin
       'old_submission_id', v_old_sub_id,
       'assignment_id', v_cand.assignment_id,
       'assignment_name', coalesce(v_assignment_title, 'an assignment'),
-      -- The student sees the old submission's hand grading only once it was
-      -- released, so an unreleased review reports its autograder score.
-      'old_score', v_old_visible_score,
-      'new_score', v_new_score,
+      'old_score', o.score,
+      'new_score', v_new_visible_score,
       -- For the email: a promotion can replace no earlier submission.
-      'old_score_text', coalesce(v_old_visible_score::text, 'no score'),
-      'new_score_text', coalesce(v_new_score::text, 'no score'),
+      'old_score_text', coalesce(o.score::text, 'no score'),
+      'new_score_text', coalesce(v_new_visible_score::text, 'no score'),
       'regraded_by', v_creator,
       'regraded_by_name', coalesce(v_creator_name, 'An instructor')
     ),
     'info',
     ur.user_id
   from public.user_roles ur
+  cross join lateral (
+    select case
+      when v_state.released then coalesce(
+        (v_state.per_student_totals ->> ur.private_profile_id::text)::numeric, v_old_score)
+      else v_state.autograder_score
+    end as score
+  ) o
   where ur.class_id = v_cand.class_id
     and ur.role = 'student'
     and not ur.disabled
@@ -2652,8 +2858,9 @@ $$;
 -- 8c. submission_set_active must not activate a staged preview
 --     (verbatim copy of the current body from
 --     20250918192649_instructors-can-set-active-submissions.sql with the
---     is_staged check added after the NOT-GRADED one, and the per-student
---     submission_ordinal_counters lock taken before any is_active change).
+--     is_staged check added after the NOT-GRADED one, the per-student
+--     submission_ordinal_counters lock taken before any is_active change, and
+--     the deactivation limited to active rows that are not staged previews).
 -- =====================================================================
 CREATE OR REPLACE FUNCTION public.submission_set_active(_submission_id bigint)
  RETURNS boolean
@@ -2732,13 +2939,20 @@ BEGIN
 
     -- Set all other submissions for this assignment/student to inactive
     -- Handle individual vs group submissions separately to avoid cross-contamination
+    -- Only rows that are active, and never a staged preview: lock order here is
+    -- counter, then the active rows, then the target. apply_deadline_regrade
+    -- locks the preview before the counter, so touching the preview here
+    -- (after the counter) could deadlock with it, and an inactive row has
+    -- nothing to change.
     IF submission_record.assignment_group_id IS NOT NULL THEN
         -- Group submission: deactivate other submissions for the same group
         UPDATE submissions 
         SET is_active = false 
         WHERE assignment_id = submission_record.assignment_id 
         AND assignment_group_id = submission_record.assignment_group_id
-        AND id != _submission_id;
+        AND id != _submission_id
+        AND is_active
+        AND NOT is_staged;
     ELSE
         -- Individual submission: deactivate other submissions for the same student
         UPDATE submissions 
@@ -2746,7 +2960,9 @@ BEGIN
         WHERE assignment_id = submission_record.assignment_id 
         AND profile_id = submission_record.profile_id
         AND assignment_group_id IS NULL  -- Ensure we only match individual submissions
-        AND id != _submission_id;
+        AND id != _submission_id
+        AND is_active
+        AND NOT is_staged;
     END IF;
     
     -- Set this submission as active
@@ -3703,8 +3919,8 @@ GRANT EXECUTE ON FUNCTION public.delete_assignment_with_all_data(bigint, bigint,
 revoke all on function public.enumerate_deadline_regrade_candidates(bigint, timestamptz, integer) from public, anon;
 grant execute on function public.enumerate_deadline_regrade_candidates(bigint, timestamptz, integer) to authenticated, service_role;
 
-revoke all on function public.apply_deadline_regrade(bigint, bigint, numeric, bigint, numeric, boolean) from public, anon;
-grant execute on function public.apply_deadline_regrade(bigint, bigint, numeric, bigint, numeric, boolean) to authenticated, service_role;
+revoke all on function public.apply_deadline_regrade(bigint, bigint, numeric, bigint, numeric, boolean, text) from public, anon;
+grant execute on function public.apply_deadline_regrade(bigint, bigint, numeric, bigint, numeric, boolean, text) to authenticated, service_role;
 
 revoke all on function public.enumerate_exception_regrade_candidates(bigint[]) from public, anon;
 grant execute on function public.enumerate_exception_regrade_candidates(bigint[]) to authenticated, service_role;

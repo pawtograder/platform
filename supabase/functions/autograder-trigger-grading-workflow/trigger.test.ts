@@ -360,8 +360,13 @@ Deno.test("stageOnly keeps preview reservation on ambiguous 5xx dispatch failure
   assertEquals(rpcs, [{ fn: "regrade_reserve_preview_run", args: { p_repository_id: 7, p_sha: FULL_SHA } }]);
 });
 
-Deno.test("a 404/422 while creating the grading tag returns UserVisibleError 422, not the raw error", async () => {
-  for (const stageOnly of [false, true]) {
+Deno.test("a 404 or 422 while creating the grading tag returns UserVisibleError 422, not the raw error", async () => {
+  for (const [stageOnly, status] of [
+    [false, 404],
+    [false, 422],
+    [true, 404],
+    [true, 422]
+  ] as const) {
     const { client, rpcs } = fakeAdminSupabase(null, (fn) =>
       Promise.resolve(
         fn === "regrade_reserve_preview_run"
@@ -385,7 +390,7 @@ Deno.test("a 404/422 while creating the grading tag returns UserVisibleError 422
             readForgejoFile: () => Promise.resolve("name: Grade\non:\n  workflow_dispatch:\n"),
             startForgejoGrading: () =>
               Promise.reject(
-                markPreDispatchError(Object.assign(new Error("Validation Failed: tag object"), { status: 422 }))
+                markPreDispatchError(Object.assign(new Error("Validation Failed: tag object"), { status }))
               )
           }
         }),
@@ -393,8 +398,51 @@ Deno.test("a 404/422 while creating the grading tag returns UserVisibleError 422
     );
     assertEquals(err.status, 422);
     assertEquals(err.details.includes("grading tag"), true);
+    assertEquals(err.details.includes(`HTTP ${status}`), true);
     if (stageOnly) {
       assertEquals(rpcs[1], { fn: "regrade_release_preview_run", args: { p_candidate_id: 99, p_generation: 6 } });
     }
   }
+});
+
+Deno.test("stageOnly sends the page's review to the reservation, and refuses when it was replaced", async () => {
+  const { client, rpcs } = fakeAdminSupabase(null, (fn) =>
+    Promise.resolve(
+      fn === "regrade_reserve_preview_run"
+        ? {
+            data: null,
+            error: { message: "This regrade review was replaced or closed; open the current review to grade previews" }
+          }
+        : { data: null, error: null }
+    )
+  );
+  let dispatched = false;
+  const err = await assertRejects(
+    () =>
+      triggerGradingWorkflowForRepository({
+        adminSupabase: client,
+        repoData: repositoryRow({ id: 7, repository: "cs101/hw1-alex", git_provider: "forgejo" }),
+        repository: "cs101/hw1-alex",
+        sha: FULL_SHA,
+        triggeredBy: "staff-profile-1",
+        stageOnly: true,
+        regradeBatchId: 31,
+        scope: new Sentry.Scope(),
+        deps: {
+          getForgejoConfig: () => FORGEJO_CONFIG,
+          getForgejoCommit: () => Promise.resolve({ sha: FULL_SHA, commit: { message: "Late commit" } }),
+          readForgejoFile: () => Promise.resolve("name: Grade\non:\n  workflow_dispatch:\n"),
+          startForgejoGrading: () => {
+            dispatched = true;
+            return Promise.resolve();
+          }
+        }
+      }),
+    UserVisibleError
+  );
+  assertEquals(err.details.includes("replaced or closed"), true);
+  assertEquals(rpcs, [
+    { fn: "regrade_reserve_preview_run", args: { p_repository_id: 7, p_sha: FULL_SHA, p_batch_id: 31 } }
+  ]);
+  assertEquals(dispatched, false);
 });

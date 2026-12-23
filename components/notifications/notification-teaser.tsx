@@ -267,9 +267,11 @@ export type SubmissionRegradedNotification = NotificationEnvelope & {
   old_submission_id: number | null;
   assignment_id: number;
   assignment_name?: string;
-  // The replaced submission's score as the student could see it: its grading
-  // review's total once released, otherwise its autograder score.
+  // The replaced submission's score as this student could see it: their line of
+  // its grading review once released, otherwise its autograder score.
   old_score: number | null;
+  // The promoted submission's autograder score as students see it (tests hidden
+  // until release left out). Its grading review starts unreleased.
   new_score: number | null;
   old_score_text?: string;
   new_score_text?: string;
@@ -546,12 +548,7 @@ function SubmissionRegradedNotificationTeaser({ notification }: { notification: 
   const body = notification.body as SubmissionRegradedNotification;
   const regrader = useUserProfile(body.regraded_by);
 
-  const formatScore = (s: number | null) => (s === null || s === undefined ? "?" : `${s}`);
-  const delta =
-    body.old_score !== null && body.old_score !== undefined && body.new_score !== null && body.new_score !== undefined
-      ? body.new_score - body.old_score
-      : null;
-  const direction = delta === null ? "" : delta > 0 ? " (↑)" : delta < 0 ? " (↓)" : " (no change)";
+  const formatScore = (s: number | null) => (s === null || s === undefined ? "no score" : `${s}`);
 
   // The message carries regraded_by_name, so render without waiting for the
   // instructor's profile: it may never load in a student's course controller.
@@ -564,7 +561,7 @@ function SubmissionRegradedNotificationTeaser({ notification }: { notification: 
       <VStack align="flex-start" gap="1" flex="1">
         <ReportBlock>
           <Markdown style={NOTIFICATION_BODY_STYLE}>
-            {`**${body.regraded_by_name}** accepted a later commit for grading after extending the deadline. Your score changed from **${formatScore(body.old_score)}** to **${formatScore(body.new_score)}**${direction}.`}
+            {`**${body.regraded_by_name}** accepted a later commit for grading after extending the deadline. Its autograder score is **${formatScore(body.new_score)}**; your earlier submission's score was **${formatScore(body.old_score)}**.`}
           </Markdown>
         </ReportBlock>
       </VStack>

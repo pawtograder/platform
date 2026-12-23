@@ -291,8 +291,13 @@ BEGIN
   INSERT INTO public.grader_results (submission_id, class_id, profile_id, score, max_score, lint_output, lint_output_format, lint_passed)
   VALUES (v_sub, 991001, pg_temp.p('frank'), 77, 100, '', 'text', true);
   SELECT * INTO v_cand FROM public.deadline_regrade_candidates WHERE id = (v_res->>'candidate_id')::bigint;
+  PERFORM pg_temp.ok(v_cand.staged_status = 'grading' AND v_cand.staged_submission_id = v_sub AND v_cand.preview_in_flight,
+    'the result attaches, and the preview stays in flight until its feedback is finished');
+  PERFORM pg_temp.ok(public.regrade_finalize_preview_result(
+    (SELECT id FROM public.grader_results WHERE submission_id = v_sub)), 'finalizing marks the preview graded');
+  SELECT * INTO v_cand FROM public.deadline_regrade_candidates WHERE id = (v_res->>'candidate_id')::bigint;
   PERFORM pg_temp.ok(v_cand.staged_status = 'graded' AND v_cand.staged_submission_id = v_sub AND NOT v_cand.preview_in_flight,
-    'the result attaches and ends the reservation');
+    'the finished result ends the reservation');
   PERFORM pg_temp.ok(public.regrade_claim_preview_run(991106, 'frank-late', v_gen) IS NULL,
     'a finished reservation cannot be claimed again');
 
@@ -352,10 +357,10 @@ BEGIN
   -- Promote with what the page shows (deadline_regrade_comparisons).
   SELECT * INTO v_cmp FROM public.deadline_regrade_comparisons(v_c.batch_id) x WHERE x.candidate_id = v_c.id;
   v_res := public.apply_deadline_regrade(v_c.id, v_cmp.current_submission_id, v_cmp.current_score,
-                                         v_cmp.staged_submission_id + 1, v_cmp.staged_score);
+                                         v_cmp.staged_submission_id + 1, v_cmp.staged_score, false, v_cmp.current_state);
   PERFORM pg_temp.ok(v_res->>'status' = 'active_changed', 'a different staged submission than the page showed is not promoted');
   v_res := public.apply_deadline_regrade(v_c.id, v_cmp.current_submission_id, v_cmp.current_score,
-                                         v_cmp.staged_submission_id, v_cmp.staged_score);
+                                         v_cmp.staged_submission_id, v_cmp.staged_score, false, v_cmp.current_state);
   PERFORM pg_temp.ok(v_res->>'status' = 'applied', 'the reviewed preview is promoted');
 END $$;
 SELECT pg_temp.as_user(pg_temp.u('frank'));
