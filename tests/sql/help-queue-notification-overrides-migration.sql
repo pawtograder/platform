@@ -1,4 +1,4 @@
--- 20261222145000_help_queue_notification_overrides.sql against a database that still has duplicate
+-- 20261223131000_help_queue_notification_overrides.sql against a database that still has duplicate
 -- notification_preferences rows (#1015). Before the migration nothing treated one duplicate as
 -- current: each reader combined them in its own way. The migration merges each user's rows field
 -- by field into one row with a new id. This checks:
@@ -86,7 +86,7 @@ SELECT np.* FROM public.notification_preferences np
 WHERE (SELECT count(*) FROM public.notification_preferences o
        WHERE o.user_id = np.user_id AND o.class_id = np.class_id) = 1;
 
-\ir ../../supabase/migrations/20261222145000_help_queue_notification_overrides.sql
+\ir ../../supabase/migrations/20261223131000_help_queue_notification_overrides.sql
 
 DO $$
 DECLARE r record;
