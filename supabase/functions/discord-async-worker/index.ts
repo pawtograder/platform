@@ -960,8 +960,9 @@ async function discussionEnvelopeDropped(
  * A terminal failure (the bot has lost access to the channel: 403 / 50001) is recorded on the
  * tracking row before it is rethrown. The row stays, as the record that the message may still be on
  * Discord, and the delete is dead-lettered once as before. The hourly sweep in
- * queue_discussion_discord_deletes skips marked rows: without the mark it re-queued the same doomed
- * deletes every hour, and PawtograderDiscordDLQGrowing never cleared.
+ * queue_discussion_discord_deletes skips a marked row for a staggered week before retrying it:
+ * without the mark it re-queued the same doomed deletes every hour, and PawtograderDiscordDLQGrowing
+ * never cleared.
  */
 async function deleteTrackedMessage(
   adminSupabase: SupabaseClient<Database>,
