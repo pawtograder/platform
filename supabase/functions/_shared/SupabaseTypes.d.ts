@@ -2143,6 +2143,7 @@ export type Database = {
           meeting_times: string | null;
           name: string;
           sis_crn: number | null;
+          time_zone: string | null;
           updated_at: string;
         };
         Insert: {
@@ -2157,6 +2158,7 @@ export type Database = {
           meeting_times?: string | null;
           name: string;
           sis_crn?: number | null;
+          time_zone?: string | null;
           updated_at?: string;
         };
         Update: {
@@ -2171,6 +2173,7 @@ export type Database = {
           meeting_times?: string | null;
           name?: string;
           sis_crn?: number | null;
+          time_zone?: string | null;
           updated_at?: string;
         };
         Relationships: [
@@ -7233,6 +7236,7 @@ export type Database = {
           name: string;
           sis_crn: number | null;
           start_time: string | null;
+          time_zone: string | null;
           updated_at: string;
         };
         Insert: {
@@ -7248,6 +7252,7 @@ export type Database = {
           name: string;
           sis_crn?: number | null;
           start_time?: string | null;
+          time_zone?: string | null;
           updated_at?: string;
         };
         Update: {
@@ -7263,6 +7268,7 @@ export type Database = {
           name?: string;
           sis_crn?: number | null;
           start_time?: string | null;
+          time_zone?: string | null;
           updated_at?: string;
         };
         Relationships: [
@@ -17230,6 +17236,10 @@ export type Database = {
       };
       update_class_section_name: {
         Args: { p_class_section_id: number; p_name: string };
+        Returns: boolean;
+      };
+      update_class_section_time_zone: {
+        Args: { p_class_section_id: number; p_time_zone: string };
         Returns: boolean;
       };
       update_gradebook_column_student_with_recalc: {

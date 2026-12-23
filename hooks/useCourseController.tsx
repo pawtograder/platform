@@ -3,7 +3,7 @@
 import { toaster } from "@/components/ui/toaster";
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import { isDiscussionTeaserVisibleToStudent } from "@/lib/viewAsStudentDataMask";
-import { calculateLabBasedDueDate } from "@/lib/labDueDate";
+import { calculateSectionLabDueDate } from "@/lib/labDueDate";
 import { useViewAsStudentDataMask } from "@/hooks/useViewAsStudentDataMask";
 import TableController, {
   useFindTableControllerValue,
@@ -46,7 +46,8 @@ import useAuthState from "./useAuthState";
 import { useClassProfiles, useIsReadOnly } from "./useClassProfiles";
 import { useCourseNotificationsQuery } from "./useCourseNotificationsQuery";
 
-const CourseContext = createContext<Course | null>(null);
+// Exported so unit tests can supply a course and controller without the realtime stack.
+export const CourseContext = createContext<Course | null>(null);
 import { DiscussionThreadReadWithAllDescendants } from "./useDiscussionThreadRootController";
 
 export function useAssignmentGroupWithMembers({
@@ -1698,10 +1699,10 @@ export class CourseController {
     // comparison this used to do dropped a meeting that ended before a late-in-the-day deadline.
     const assignmentDueDate = new Date(assignment.due_date);
     const labMeetingResult = this.labSectionMeetings.list();
-    const effectiveDueDate = calculateLabBasedDueDate({
+    const effectiveDueDate = calculateSectionLabDueDate({
       meetings: labMeetingResult.data.filter((meeting) => meeting.lab_section_id === labSectionId),
-      endTime: labSection.end_time,
-      timeZone: this.course.time_zone ?? "America/New_York",
+      labSection,
+      courseTimeZone: this.course.time_zone ?? "America/New_York",
       assignmentDueDate,
       minutesDueAfterLab: assignment.minutes_due_after_lab
     });
@@ -1901,7 +1902,7 @@ function CourseControllerProviderImpl({ controller }: { controller: CourseContro
 
   return <></>;
 }
-const CourseControllerContext = createContext<CourseController | null>(null);
+export const CourseControllerContext = createContext<CourseController | null>(null);
 
 export function CourseControllerProvider({
   course_id,
@@ -2082,10 +2083,10 @@ export function useAssignmentDueDate(
           // end timestamp used to select a lab that had not finished yet, showing a deadline a
           // whole meeting cycle later than the one submission enforcement applies.
           const assignmentDueDate = new Date(assignment.due_date);
-          const labBasedDueDate = calculateLabBasedDueDate({
+          const labBasedDueDate = calculateSectionLabDueDate({
             meetings: labSectionMeetings.filter((meeting) => meeting.lab_section_id === labSectionId),
-            endTime: labSection.end_time,
-            timeZone: time_zone,
+            labSection,
+            courseTimeZone: time_zone,
             assignmentDueDate,
             minutesDueAfterLab: assignment.minutes_due_after_lab
           });

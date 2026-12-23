@@ -520,6 +520,15 @@ const VISUAL_TEST_BOOTSTRAP = (visualTestCss: string) => {
 
 type E2EFixtures = {
   logMagicLinksOnFailure: (users: (TestingUser | undefined)[]) => Promise<void>;
+  /**
+   * Install the screenshot-stabilizing scripts (visual-test CSS, date masker,
+   * rubric-sidebar expander). On by default. Accessibility measurement turns it
+   * off with `test.use({ visualTestMasking: false })`: those scripts make dates
+   * transparent, hide icons and un-scroll the rubric sidebar, so axe would scan
+   * test-only rendering instead of the real UI. Removing the attribute for the
+   * scan is not enough, because the expander writes inline styles that persist.
+   */
+  visualTestMasking: boolean;
 };
 
 // Extend the base test to include visual test setup
@@ -535,7 +544,8 @@ export const test = base.extend<E2EFixtures>({
       await logMagicLink(users);
     });
   },
-  page: async ({ page }, use, testInfo) => {
+  visualTestMasking: [true, { option: true }],
+  page: async ({ page, visualTestMasking }, use, testInfo) => {
     await page.route(DICEBEAR_AVATAR_ROUTE, async (route) => {
       await route.fulfill({
         status: 200,
@@ -547,10 +557,12 @@ export const test = base.extend<E2EFixtures>({
     // Inject visual-test CSS, catch-all date masker, and rubric-sidebar expander at document start
     // on every fresh load. Running these via addInitScript (instead of a domcontentloaded handler
     // calling page.evaluate) keeps everything in-browser with zero per-navigation IPC overhead.
-    await page.addInitScript(CAPTURE_LAYOUT_FREEZE_INIT);
-    await page.addInitScript(VISUAL_TEST_BOOTSTRAP, VISUAL_TEST_CSS);
-    await page.addInitScript(DATE_MASKER_INIT);
-    await page.addInitScript(RUBRIC_EXPANDER_INIT);
+    if (visualTestMasking) {
+      await page.addInitScript(CAPTURE_LAYOUT_FREEZE_INIT);
+      await page.addInitScript(VISUAL_TEST_BOOTSTRAP, VISUAL_TEST_CSS);
+      await page.addInitScript(DATE_MASKER_INIT);
+      await page.addInitScript(RUBRIC_EXPANDER_INIT);
+    }
 
     // Not a hook!
     // eslint-disable-next-line react-hooks/rules-of-hooks

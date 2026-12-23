@@ -135,7 +135,7 @@ export default function UnsubscribeTopicPage() {
         </Text>
         <Text color="green.800">You will no longer receive email notifications for new posts in this topic.</Text>
       </Box>
-      <Stack direction="row" gap="3" mb="6">
+      <Stack direction="row" gap="3" mb="6" wrap="wrap">
         <Button asChild>
           <Link href={`/course/${courseId}/discussion`}>View Discussion Board</Link>
         </Button>
