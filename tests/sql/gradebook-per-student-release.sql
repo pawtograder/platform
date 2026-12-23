@@ -1,4 +1,4 @@
--- set_gradebook_column_students_released (20261222170000_gradebook_per_section_release.sql):
+-- set_gradebook_column_students_released (20261223140000_gradebook_per_section_release.sql):
 -- who may call it, which columns it accepts, what it writes, and what it enqueues.
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   psql "$DB_URL" -v ON_ERROR_STOP=1 -f tests/sql/gradebook-per-student-release.sql
@@ -291,10 +291,16 @@ CREATE FUNCTION pg_temp.plant_override(p_student int) RETURNS void LANGUAGE sql 
 $$;
 GRANT EXECUTE ON FUNCTION pg_temp.public_override(int), pg_temp.plant_override(int) TO authenticated;
 SELECT pg_temp.plant_override(13);
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SELECT pg_temp.mark_queue();
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.as_user(pg_temp.u(1));
 SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(13)], false) = '00000', 'repeated unrelease of student 13');
 RESET ROLE;
+-- Review of 7b867e02: the cleared value fed the dependent's public calculation, so it is queued.
+SELECT pg_temp.ok(pg_temp.queued(13, false) = 1 AND pg_temp.queued(13, true) = 0,
+  format('a repeated unrelease queues the student''s public row once (%s public, %s private)',
+         pg_temp.queued(13, false), pg_temp.queued(13, true)));
 SELECT pg_temp.ok(pg_temp.public_override(13) IS NULL
   AND (SELECT incomplete_values IS NULL FROM public.gradebook_column_students
        WHERE gradebook_column_id = 990801 AND student_id = pg_temp.p(13) AND NOT is_private),
@@ -313,12 +319,50 @@ SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(13)], false) = '00000', '
 RESET ROLE;
 SELECT pg_temp.ok(pg_temp.public_score(990801, 13) IS NULL AND pg_temp.public_override(13) IS NULL,
   'an unrelease clears the public score and override');
+-- Review of 7b867e02, the reviewer's scenario: students 12 and 13 still hold a public value from
+-- when the column was calculated, student 11 is released per student, then the whole column is
+-- unreleased. 11 is queued by the release trigger, 12 and 13 by the cleanup, each once.
 SELECT pg_temp.plant_override(12);
+SELECT pg_temp.plant_override(13);
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(11)], true) = '00000', 'release student 11 (section A)');
+RESET ROLE;
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SELECT pg_temp.mark_queue();
 UPDATE public.gradebook_columns SET released = false WHERE id = 990801;
-SELECT pg_temp.ok(pg_temp.public_override(12) IS NULL, 'a repeated whole-column unrelease clears a public override');
+SELECT pg_temp.ok(pg_temp.public_override(12) IS NULL AND pg_temp.public_override(13) IS NULL,
+  'a whole-column unrelease clears the public values of students it did not unrelease');
+SELECT pg_temp.ok(
+  pg_temp.queued(11, true) = 1 AND pg_temp.queued(11, false) = 1
+  AND pg_temp.queued(12, false) = 1 AND pg_temp.queued(12, true) = 0
+  AND pg_temp.queued(13, false) = 1 AND pg_temp.queued(13, true) = 0,
+  format('whole-column unrelease queues each student once (11: %s/%s, 12: %s/%s, 13: %s/%s private/public)',
+         pg_temp.queued(11, true), pg_temp.queued(11, false), pg_temp.queued(12, true),
+         pg_temp.queued(12, false), pg_temp.queued(13, true), pg_temp.queued(13, false)));
 SELECT pg_temp.ok(
   NOT EXISTS (SELECT 1 FROM public.gradebook_column_students WHERE gradebook_column_id = 990801 AND released),
   'override checks leave every cell unreleased');
+-- A public cell still released while its private cell is not (data from before this migration):
+-- the cleanup flips it, and the release trigger queues it unless the row is already recalculating.
+-- A worker that read the old score would then write a stale total, so the cleanup queues it.
+UPDATE public.gradebook_column_students SET released = true, score = 8
+WHERE gradebook_column_id = 990801 AND student_id IN (pg_temp.p(12), pg_temp.p(13)) AND NOT is_private;
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+INSERT INTO public.gradebook_row_recalc_state (class_id, gradebook_id, student_id, is_private, dirty, is_recalculating, version)
+SELECT 990801, gradebook_id, pg_temp.p(13), false, true, true, 1 FROM public.classes WHERE id = 990801;
+SELECT pg_temp.mark_queue();
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(12), pg_temp.p(13)], false) = '00000',
+  'unrelease students 12 and 13 with stale released public cells');
+RESET ROLE;
+SELECT pg_temp.ok(
+  pg_temp.queued(12, false) = 1 AND pg_temp.queued(13, false) = 1
+  AND pg_temp.queued(12, true) = 0 AND pg_temp.queued(13, true) = 0,
+  format('a flipped public cell is queued once, also while recalculating (12: %s, 13: %s public)',
+         pg_temp.queued(12, false), pg_temp.queued(13, false)));
+
 
 -- Review item 3: release-only edits through the other write paths also queue the private row of a
 -- dependent that uses is_released(...) (trigger_enqueue_recalc_on_released_change), and a release
@@ -459,6 +503,23 @@ SELECT public.release_instructor_only_gradebook_column(990801);
 RESET ROLE;
 SELECT pg_temp.ok(pg_temp.public_score(990801, 11) = 9 AND pg_temp.public_score(990801, 12) = 7,
   'releasing the staff-only column publishes the current scores');
+
+-- Review of 7b867e02: enqueue_gradebook_row_recalculation_batch looks a private row's public row
+-- up in a set instead of scanning the input. A public row already in the input (here with an
+-- upper-case id) is not added again; a private row without one still gets it.
+RESET ROLE;
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SELECT pg_temp.mark_queue();
+SELECT public.enqueue_gradebook_row_recalculation_batch(ARRAY[
+  jsonb_build_object('class_id', 990801, 'gradebook_id', g.gradebook_id, 'student_id', pg_temp.p(11), 'is_private', true, 'source', 'deps_update'),
+  jsonb_build_object('class_id', 990801, 'gradebook_id', g.gradebook_id, 'student_id', upper(pg_temp.p(11)::text), 'is_private', false, 'source', 'deps_update'),
+  jsonb_build_object('class_id', 990801, 'gradebook_id', g.gradebook_id, 'student_id', pg_temp.p(12), 'is_private', true, 'source', 'deps_update')])
+FROM public.classes g WHERE g.id = 990801;
+SELECT pg_temp.ok(
+  pg_temp.queued(11, true) = 1 AND pg_temp.queued(11, false) = 1
+  AND pg_temp.queued(12, true) = 1 AND pg_temp.queued(12, false) = 1,
+  format('the batch adds a public row only when the input lacks it (11: %s/%s, 12: %s/%s private/public)',
+         pg_temp.queued(11, true), pg_temp.queued(11, false), pg_temp.queued(12, true), pg_temp.queued(12, false)));
 
 -- Review of 881deece: gradebook-column-inserted stores changed dependencies and queues the rows
 -- in one transaction (gradebook_columns_set_dependencies_and_recalculate). A failure while

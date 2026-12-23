@@ -11,7 +11,7 @@ import {
 import type { TestingUser } from "@/tests/e2e/TestingUtils";
 
 /**
- * gradebook_assignment_release_summary (20261222170100), review on #809 items 9 and 10: counts are
+ * gradebook_assignment_release_summary (20261223140100), review on #809 items 9 and 10: counts are
  * per review round, and only enrolled students count (not staff test submissions, not disabled
  * students).
  */

@@ -16147,9 +16147,10 @@ export type Database = {
         Args: {
           p_class_id: number;
           p_column_id: number;
+          p_queue_dependents: boolean;
           p_student_ids: string[];
         };
-        Returns: undefined;
+        Returns: string[];
       };
       gradebook_column_family_display_name: {
         Args: { p_family: string };

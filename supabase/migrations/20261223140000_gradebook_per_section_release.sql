@@ -19,36 +19,101 @@
 -- student rows). Mutating it here would re-trigger the column-wide clobber.
 
 -- Clears the public (student) rows of a normal column, for the given students or all of them
--- (p_student_ids NULL), that still hold anything a student could read. is_missing, is_droppable and
--- is_excused are left out of the test: is_droppable defaults to true on every row, and a release
--- copies all three from the private row anyway.
+-- (p_student_ids NULL), that still hold anything a student could read, and returns the students
+-- whose row it cleared. is_missing, is_droppable and is_excused are left out of the test:
+-- is_droppable defaults to true on every row, and a release copies all three from the private row.
+--
+-- A cleared score or override changes what the column's dependents compute for those students, so
+-- with p_queue_dependents their public rows are queued (source 'deps_update') when the column has
+-- dependents. A row whose `released` this flips is left to trigger_enqueue_recalc_on_released_change,
+-- which fires for it, so no student is queued twice, except when that row's recalculation is already
+-- queued or running: the trigger skips such a row, and a worker that read the old score before this
+-- commits would write a stale total, so this queues it instead. Private rows are not queued: the
+-- private calculation reads private cells, and these rows' release flags were already false.
 CREATE OR REPLACE FUNCTION public.gradebook_column_clear_public_cells(
   p_column_id bigint,
   p_class_id bigint,
-  p_student_ids uuid[]
-) RETURNS void
-LANGUAGE sql
+  p_student_ids uuid[],
+  p_queue_dependents boolean
+) RETURNS uuid[]
+LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path TO public, pg_temp
 AS $$
-  UPDATE public.gradebook_column_students gcs
-  SET score = NULL,
-      score_override = NULL,
-      score_override_note = NULL,
-      incomplete_values = NULL,
-      is_missing = false,
-      is_droppable = false,
-      is_excused = false,
-      released = false
-  WHERE gcs.gradebook_column_id = p_column_id
-    AND gcs.class_id = p_class_id
-    AND gcs.is_private = false
-    AND (p_student_ids IS NULL OR gcs.student_id = ANY(p_student_ids))
-    AND (gcs.released OR gcs.score IS NOT NULL OR gcs.score_override IS NOT NULL
-         OR gcs.score_override_note IS NOT NULL OR gcs.incomplete_values IS NOT NULL);
+DECLARE
+  v_cleared uuid[];
+  v_to_queue uuid[];
+  v_rows jsonb[];
+BEGIN
+  WITH targets AS (
+    SELECT gcs.id, gcs.student_id, gcs.released,
+           EXISTS (
+             SELECT 1 FROM public.gradebook_row_recalc_state rs
+             WHERE rs.class_id = gcs.class_id
+               AND rs.gradebook_id = gcs.gradebook_id
+               AND rs.student_id = gcs.student_id
+               AND rs.is_private = false
+               AND rs.is_recalculating
+           ) AS recalculating
+    FROM public.gradebook_column_students gcs
+    WHERE gcs.gradebook_column_id = p_column_id
+      AND gcs.class_id = p_class_id
+      AND gcs.is_private = false
+      AND (p_student_ids IS NULL OR gcs.student_id = ANY(p_student_ids))
+      AND (gcs.released OR gcs.score IS NOT NULL OR gcs.score_override IS NOT NULL
+           OR gcs.score_override_note IS NOT NULL OR gcs.incomplete_values IS NOT NULL)
+  ),
+  cleared AS (
+    UPDATE public.gradebook_column_students gcs
+    SET score = NULL,
+        score_override = NULL,
+        score_override_note = NULL,
+        incomplete_values = NULL,
+        is_missing = false,
+        is_droppable = false,
+        is_excused = false,
+        released = false
+    FROM targets t
+    WHERE gcs.id = t.id
+    RETURNING t.student_id, t.released AS was_released, t.recalculating AS was_recalculating
+  )
+  SELECT array_agg(DISTINCT student_id),
+         array_agg(DISTINCT student_id) FILTER (WHERE NOT was_released OR was_recalculating)
+    INTO v_cleared, v_to_queue
+  FROM cleared;
+
+  IF p_queue_dependents AND v_to_queue IS NOT NULL AND EXISTS (
+    SELECT 1
+    FROM public.gradebook_columns c
+    JOIN public.gradebook_columns dep ON dep.gradebook_id = c.gradebook_id
+    WHERE c.id = p_column_id
+      AND dep.dependencies->'gradebook_columns' @> to_jsonb(ARRAY[p_column_id]::bigint[])
+  ) THEN
+    SELECT array_agg(jsonb_build_object(
+      'class_id', r.class_id,
+      'gradebook_id', r.gradebook_id,
+      'student_id', r.student_id,
+      'is_private', false,
+      'source', 'deps_update'
+    ))
+    INTO v_rows
+    FROM (
+      SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id
+      FROM public.gradebook_column_students gcs
+      WHERE gcs.gradebook_column_id = p_column_id
+        AND gcs.is_private = false
+        AND gcs.student_id = ANY(v_to_queue)
+    ) r;
+    IF v_rows IS NOT NULL THEN
+      PERFORM public.enqueue_gradebook_row_recalculation_batch(v_rows);
+    END IF;
+  END IF;
+
+  RETURN COALESCE(v_cleared, ARRAY[]::uuid[]);
+END;
 $$;
 
-REVOKE ALL ON FUNCTION public.gradebook_column_clear_public_cells(bigint, bigint, uuid[]) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.gradebook_column_clear_public_cells(bigint, bigint, uuid[], boolean) FROM PUBLIC, anon, authenticated;
 
 CREATE OR REPLACE FUNCTION public.set_gradebook_column_students_released(
   p_column_id bigint,
@@ -140,7 +205,7 @@ BEGIN
   -- (for example an override copied there while the column was calculated), so repeating the
   -- unrelease cleans up.
   IF NOT p_released THEN
-    PERFORM public.gradebook_column_clear_public_cells(p_column_id, v_class_id, v_student_ids);
+    PERFORM public.gradebook_column_clear_public_cells(p_column_id, v_class_id, v_student_ids, true);
   END IF;
 
   -- No enqueue here: trigger_enqueue_recalc_on_released_change fires on the UPDATE above and
@@ -191,7 +256,7 @@ BEGIN
   -- As in set_gradebook_column_students_released: an unrelease of a normal column also clears
   -- public rows still holding a value, even when no private cell changed.
   IF NOT NEW.released AND NEW.score_expression IS NULL THEN
-    PERFORM public.gradebook_column_clear_public_cells(NEW.id, NEW.class_id, NULL);
+    PERFORM public.gradebook_column_clear_public_cells(NEW.id, NEW.class_id, NULL, NOT COALESCE(NEW.instructor_only, false));
   END IF;
 
   IF (NEW.score_expression IS NOT NULL OR COALESCE(NEW.instructor_only, false))
@@ -227,6 +292,229 @@ BEGIN
   RETURN NEW;
 END;
 $$;
+
+-- enqueue_gradebook_row_recalculation_batch, from 20261217080000_cli_gradebook_bulk_rpcs.sql, with
+-- one change: a private row's public row is looked up in a set built once from p_rows, instead of
+-- scanning p_rows for every private row. The release trigger below sends one private row per
+-- student when a dependent uses is_released(...), so a whole-column release took time quadratic in
+-- the class size: on a local database the call took 683 ms for 1,500 private rows and 2,482 ms for
+-- 3,000, and 122 ms and 306 ms with the set. Gating, locks, messages and state writes are unchanged;
+-- the keys use the same casts as the scan did. Security attributes and grants are unchanged by
+-- CREATE OR REPLACE.
+CREATE OR REPLACE FUNCTION public.enqueue_gradebook_row_recalculation_batch(p_rows jsonb[])
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+DECLARE
+  row_rec jsonb;
+  row_message jsonb;
+  messages jsonb[];
+  rows_to_insert jsonb[];
+  class_id_val bigint;
+  gradebook_id_val bigint;
+  student_id_val uuid;
+  is_private_val boolean;
+  source_val text;
+  skipped_count integer := 0;
+  opposite_privacy_rows jsonb[] := ARRAY[]::jsonb[];
+  lock_key bigint;
+  public_keys jsonb;
+BEGIN
+  -- Take every per-row advisory lock this call needs up front, in one sorted order: each input
+  -- row, plus the public row that a private row also enqueues. The loops below lock row by row in
+  -- input order, private rows before their public rows; two concurrent callers whose inputs list
+  -- the same students differently (a private-only batch against a release trigger's public rows,
+  -- say) could then each hold a lock the other needs. Sorted, the later acquisitions are re-entrant.
+  -- cli_bulk_update_gradebook_cells pre-locks in this same order.
+  FOR lock_key IN
+    SELECT hashtextextended(
+             k.class_id::text || ':' || k.gradebook_id::text || ':' || k.student_id::text || ':' || k.is_private::text,
+             42)::bigint
+    FROM (
+      SELECT DISTINCT
+        (r->>'class_id')::bigint AS class_id,
+        (r->>'gradebook_id')::bigint AS gradebook_id,
+        (r->>'student_id')::uuid AS student_id,
+        p.is_private
+      FROM unnest(p_rows) AS r
+      CROSS JOIN LATERAL (
+        SELECT (r->>'is_private')::boolean
+        UNION
+        SELECT false WHERE (r->>'is_private')::boolean
+      ) AS p(is_private)
+    ) k
+    ORDER BY k.class_id, k.gradebook_id, k.student_id, k.is_private
+  LOOP
+    PERFORM pg_advisory_xact_lock(lock_key);
+  END LOOP;
+
+  -- The public rows already in p_rows, as a set: a private row adds its public row only when that
+  -- row is not among them. Looking each one up in p_rows took time quadratic in the batch size.
+  SELECT COALESCE(jsonb_object_agg(k.key, true), '{}'::jsonb)
+  INTO public_keys
+  FROM (
+    SELECT DISTINCT
+      (r->>'class_id')::bigint::text || ':' || (r->>'gradebook_id')::bigint::text || ':' || (r->>'student_id')::uuid::text AS key
+    FROM unnest(p_rows) AS r
+    WHERE (r->>'is_private')::boolean = false
+  ) k;
+
+  messages := ARRAY[]::jsonb[];
+  rows_to_insert := ARRAY[]::jsonb[];
+
+  FOREACH row_rec IN ARRAY p_rows
+  LOOP
+    class_id_val := (row_rec->>'class_id')::bigint;
+    gradebook_id_val := (row_rec->>'gradebook_id')::bigint;
+    student_id_val := (row_rec->>'student_id')::uuid;
+    is_private_val := (row_rec->>'is_private')::boolean;
+    source_val := COALESCE(row_rec->>'source', '');
+
+    -- Per-row advisory lock to avoid duplicate enqueues under concurrency
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended(
+        class_id_val::text || ':' || gradebook_id_val::text || ':' || student_id_val::text || ':' || is_private_val::text,
+        42
+      )::bigint
+    );
+
+    -- Gating rules:
+    -- - If row is currently recalculating, allow re-enqueue
+    -- - If source is 'deps_update', always enqueue (deps changed, stale calc must be redone)
+    -- - Else if row is already dirty (and not recalculating), skip enqueue
+    IF source_val != 'deps_update' THEN
+      IF NOT EXISTS (
+        SELECT 1 FROM public.gradebook_row_recalc_state s
+        WHERE s.class_id = class_id_val
+          AND s.gradebook_id = gradebook_id_val
+          AND s.student_id = student_id_val
+          AND s.is_private = is_private_val
+          AND s.is_recalculating = true
+      ) THEN
+        IF EXISTS (
+          SELECT 1 FROM public.gradebook_row_recalc_state s
+          WHERE s.class_id = class_id_val
+            AND s.gradebook_id = gradebook_id_val
+            AND s.student_id = student_id_val
+            AND s.is_private = is_private_val
+            AND s.dirty = true
+            AND s.is_recalculating = false
+        ) THEN
+          skipped_count := skipped_count + 1;
+          CONTINUE;
+        END IF;
+      END IF;
+    END IF;
+
+    -- Build message for queue
+    row_message := jsonb_build_object(
+      'class_id', class_id_val,
+      'gradebook_id', gradebook_id_val,
+      'student_id', student_id_val,
+      'is_private', is_private_val
+    );
+    messages := array_append(messages, row_message);
+    rows_to_insert := array_append(rows_to_insert, row_rec);
+
+    -- If is_private=true, also enqueue is_private=false
+    IF is_private_val = true THEN
+      IF NOT public_keys ? (class_id_val::text || ':' || gradebook_id_val::text || ':' || student_id_val::text) THEN
+        opposite_privacy_rows := array_append(opposite_privacy_rows,
+          jsonb_build_object(
+            'class_id', class_id_val,
+            'gradebook_id', gradebook_id_val,
+            'student_id', student_id_val,
+            'is_private', false,
+            'source', source_val
+          )
+        );
+      END IF;
+    END IF;
+  END LOOP;
+
+  -- Process opposite privacy rows with same gating logic
+  IF array_length(opposite_privacy_rows, 1) > 0 THEN
+    FOREACH row_rec IN ARRAY opposite_privacy_rows
+    LOOP
+      class_id_val := (row_rec->>'class_id')::bigint;
+      gradebook_id_val := (row_rec->>'gradebook_id')::bigint;
+      student_id_val := (row_rec->>'student_id')::uuid;
+      is_private_val := false;
+      source_val := COALESCE(row_rec->>'source', '');
+
+      PERFORM pg_advisory_xact_lock(
+        hashtextextended(
+          class_id_val::text || ':' || gradebook_id_val::text || ':' || student_id_val::text || ':false',
+          42
+        )::bigint
+      );
+
+      IF source_val != 'deps_update' THEN
+        IF NOT EXISTS (
+          SELECT 1 FROM public.gradebook_row_recalc_state s
+          WHERE s.class_id = class_id_val
+            AND s.gradebook_id = gradebook_id_val
+            AND s.student_id = student_id_val
+            AND s.is_private = false
+            AND s.is_recalculating = true
+        ) THEN
+          IF EXISTS (
+            SELECT 1 FROM public.gradebook_row_recalc_state s
+            WHERE s.class_id = class_id_val
+              AND s.gradebook_id = gradebook_id_val
+              AND s.student_id = student_id_val
+              AND s.is_private = false
+              AND s.dirty = true
+              AND s.is_recalculating = false
+          ) THEN
+            CONTINUE;
+          END IF;
+        END IF;
+      END IF;
+
+      row_message := jsonb_build_object(
+        'class_id', class_id_val,
+        'gradebook_id', gradebook_id_val,
+        'student_id', student_id_val,
+        'is_private', false
+      );
+      messages := array_append(messages, row_message);
+      rows_to_insert := array_append(rows_to_insert, row_rec);
+    END LOOP;
+  END IF;
+
+  IF array_length(messages, 1) > 0 THEN
+    PERFORM pgmq_public.send_batch(
+      queue_name := 'gradebook_row_recalculate',
+      messages := messages
+    );
+  END IF;
+
+  IF array_length(rows_to_insert, 1) > 0 THEN
+    INSERT INTO public.gradebook_row_recalc_state (
+      class_id, gradebook_id, student_id, is_private, dirty, is_recalculating, version
+    )
+    SELECT DISTINCT ON (class_id, gradebook_id, student_id, is_private)
+      (r->>'class_id')::bigint AS class_id,
+      (r->>'gradebook_id')::bigint AS gradebook_id,
+      (r->>'student_id')::uuid AS student_id,
+      (r->>'is_private')::boolean AS is_private,
+      true,
+      true,
+      1
+    FROM unnest(rows_to_insert) AS r
+    ORDER BY class_id, gradebook_id, student_id, is_private
+    ON CONFLICT (class_id, gradebook_id, student_id, is_private)
+    DO UPDATE SET
+      dirty = true,
+      is_recalculating = true,
+      version = public.gradebook_row_recalc_state.version + 1,
+      updated_at = now();
+  END IF;
+END;
+$function$;
 
 -- A release change on a normal column's cell can change what is_released(...) returns, so the
 -- private (staff) rows of dependents that use is_released must be recalculated too, whatever path
@@ -537,8 +825,9 @@ BEGIN
     AND gcs.is_private = true
     AND gcs.released = true;
 
-  -- Students see nothing of a staff-only column until it is released.
-  PERFORM public.gradebook_column_clear_public_cells(NEW.id, NEW.class_id, NULL);
+  -- Students see nothing of a staff-only column until it is released. Nothing to queue here (see
+  -- above), and calculations read a staff-only column's private cells anyway.
+  PERFORM public.gradebook_column_clear_public_cells(NEW.id, NEW.class_id, NULL, false);
 
   RETURN NULL;
 END;
@@ -570,7 +859,9 @@ COMMENT ON TRIGGER trigger_gradebook_column_staff_only_unrelease_cells ON public
 -- students kept the old score. This touches only release flags on private rows and public rows;
 -- private scores are left alone. Both statements touch only rows that need it (a release copies
 -- is_missing, is_droppable and is_excused from the private row, so those don't count), and the
--- join goes through the gradebook_column_id index on gradebook_column_students.
+-- join goes through the gradebook_column_id index on gradebook_column_students. Nothing is queued
+-- for the public rows: calculations read a staff-only column's private cells. The private flags it
+-- changes fire trigger_enqueue_recalc_on_released_change as usual.
 UPDATE public.gradebook_column_students gcs
 SET released = false
 FROM public.gradebook_columns gc
