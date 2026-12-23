@@ -3066,6 +3066,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   get_llm_tags_breakdown: "none",
   // The caller's own class-wide setting: an enum value.
   get_my_help_request_creation_notification_setting: "none",
+  // The caller's own regrade request setting: an enum value.
+  get_my_regrade_request_notification_setting: "none",
   get_rubric_check_application_stats: "none",
   get_rubric_report_cohort_members: "none",
   // UNCERTAIN: detail: error or sync message; free_text assumes upstream errors can echo usernames or emails
@@ -3287,6 +3289,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   metrics_workflow_run_percentiles: { "$[*].class_id": "none", "$[*].p50": "none", "$[*].p95": "none" },
   metrics_workflow_runs_by_conclusion: { "$[*].class_id": "none", "$[*].conclusion": "none", "$[*].count": "none" },
+  // Service-role only. An enum value: "all" or "none".
+  notification_setting_default: "none",
   // Queue names are course content (see the decision in PRIVACY_REVIEW.md); the rest are counts and times.
   office_hours_queue_health: {
     "$[*].helping": "none",
@@ -3360,6 +3364,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   record_rejected_push_submission: "none",
   recount_discussion_thread_children: "none",
   refresh_realtime_subscription: "none",
+  // Service-role only. An enum value: "all", "only_active_queue" or "none".
+  regrade_request_notification_setting: "none",
   register_realtime_subscription: "none",
   release_all_grading_reviews_for_assignment: "none",
   // DRAFT: new entry, review and remove this comment
@@ -3481,6 +3487,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   upsert_github_deployment: "none",
   // Service-role only: a boolean.
   user_can_see_help_request: "none",
+  // Service-role only: a boolean.
+  user_can_see_regrade_request: "none",
   // DRAFT: new entry, review and remove this comment
   user_class_capabilities: { "$[*].capability": "none", "$[*].class_id": "none" },
   // DRAFT: new entry, review and remove this comment

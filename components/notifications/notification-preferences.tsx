@@ -36,8 +36,8 @@ const EMAIL_FIELDS = [
 ] as const satisfies readonly (keyof EmailSettings)[];
 
 /**
- * The column defaults, which is what the form shows without a saved row. Staff see the help request
- * default the database actually applies instead, fetched by the seed effect below.
+ * What the form shows without a saved value. Staff see the help request and regrade request
+ * defaults the database actually applies instead, fetched by the seed effect below.
  */
 const DEFAULT_EMAIL_SETTINGS: EmailSettings = {
   help_request_creation_notification: "all",
@@ -46,7 +46,10 @@ const DEFAULT_EMAIL_SETTINGS: EmailSettings = {
   discussion_discord_notification: "all"
 };
 
-/** A notification_preferences row as read. help_request_creation_notification is NULL until chosen. */
+/**
+ * A notification_preferences row as read. help_request_creation_notification and
+ * regrade_request_notification are NULL until chosen.
+ */
 type StoredPreferences = {
   help_request_creation_notification: HelpSetting | null;
   regrade_request_notification: HelpSetting | null;
@@ -75,17 +78,17 @@ export default function NotificationPreferencesPanel({
 
   const [isLoading, setIsLoading] = useState(false);
   const hasAutoSaved = useRef(false);
-  // The email form starts from the saved preferences row and, for staff with no help request
-  // choice saved, the default the database applies (#1015). It is not shown, so nothing can be
-  // edited or saved, until those have loaded ("ready"); if either lookup fails it stays hidden
-  // ("error"). The row must come from a fetch made since the form mounted: on reopening the dialog
+  // The email form starts from the saved preferences row and, for staff with no help request or
+  // regrade request choice saved, the default the database applies (#1015). It is not shown, so
+  // nothing can be edited or saved, until those have loaded ("ready"); if any lookup fails it stays
+  // hidden ("error"). The row must come from a fetch made since the form mounted: on reopening the dialog
   // the query cache holds the row from last time, which may predate a change made in another tab.
   // Once ready, the form is not re-seeded by refetches.
   const [formState, setFormState] = useState<"loading" | "ready" | "error">("loading");
   // The settings the form was seeded with, or last saved. Save sends only the fields that differ
   // from these, so a setting the user did not touch here is never written: it cannot overwrite a
-  // change made in another tab, and a help request setting the user never chose stays unset (NULL)
-  // and keeps following the database default.
+  // change made in another tab, and a help request or regrade request setting the user never chose
+  // stays unset (NULL) and keeps following the database default.
   const savedSettings = useRef<EmailSettings | null>(null);
 
   // notification_preferences holds at most one row per user and class.
@@ -158,11 +161,11 @@ export default function NotificationPreferencesPanel({
   }, [user?.id, preferences, classId, errorRole]);
 
   // The effective role: false for staff viewing the class as a student, who do not see the help
-  // request setting. It is then never changed, so never sent.
+  // request and regrade request settings. They are then never changed, so never sent.
   const isInstructorOrGrader = useIsGraderOrInstructor();
 
-  // Seed the form once, from the saved row and, for a help request setting not chosen yet, from the
-  // database default.
+  // Seed the form once, from the saved row and, for a help request or regrade request setting not
+  // chosen yet, from the database default.
   useEffect(() => {
     if (formState !== "loading" || !preferencesFetched) return;
     if (preferencesLoadFailed) {
@@ -173,11 +176,10 @@ export default function NotificationPreferencesPanel({
     if (rows === undefined) return;
 
     const row = rows[0] as StoredPreferences | undefined;
-    const seed = (help: HelpSetting) => {
+    const seed = (help: HelpSetting, regrade: HelpSetting) => {
       const saved: EmailSettings = {
         help_request_creation_notification: help,
-        regrade_request_notification:
-          row?.regrade_request_notification || DEFAULT_EMAIL_SETTINGS.regrade_request_notification,
+        regrade_request_notification: regrade,
         discussion_notification: row?.discussion_notification || DEFAULT_EMAIL_SETTINGS.discussion_notification,
         discussion_discord_notification:
           row?.discussion_discord_notification || DEFAULT_EMAIL_SETTINGS.discussion_discord_notification
@@ -191,23 +193,34 @@ export default function NotificationPreferencesPanel({
     };
 
     const storedHelp = row?.help_request_creation_notification ?? null;
-    if (storedHelp !== null || !isInstructorOrGrader || !Number.isFinite(classId)) {
-      // A chosen setting, or a viewer who is not shown it (students, and staff viewing as a student).
-      seed(storedHelp ?? DEFAULT_EMAIL_SETTINGS.help_request_creation_notification);
+    const storedRegrade = row?.regrade_request_notification ?? null;
+    if ((storedHelp !== null && storedRegrade !== null) || !isInstructorOrGrader || !Number.isFinite(classId)) {
+      // Chosen settings, or a viewer who is not shown them (students, and staff viewing as a student).
+      seed(
+        storedHelp ?? DEFAULT_EMAIL_SETTINGS.help_request_creation_notification,
+        storedRegrade ?? DEFAULT_EMAIL_SETTINGS.regrade_request_notification
+      );
       return;
     }
 
     let cancelled = false;
     void (async () => {
-      const { data, error } = await createClient().rpc("get_my_help_request_creation_notification_setting", {
-        p_class_id: classId
-      });
+      const supabase = createClient();
+      // Each setting not chosen yet is shown as the database resolves it.
+      const [help, regrade] = await Promise.all([
+        storedHelp !== null
+          ? { data: storedHelp, error: null }
+          : supabase.rpc("get_my_help_request_creation_notification_setting", { p_class_id: classId }),
+        storedRegrade !== null
+          ? { data: storedRegrade, error: null }
+          : supabase.rpc("get_my_regrade_request_notification_setting", { p_class_id: classId })
+      ]);
       if (cancelled) return;
-      if (error || !data) {
+      if (help.error || !help.data || regrade.error || !regrade.data) {
         setFormState("error");
         return;
       }
-      seed(data);
+      seed(help.data, regrade.data);
     })();
     return () => {
       cancelled = true;
@@ -238,13 +251,10 @@ export default function NotificationPreferencesPanel({
     }
   }, [initialDiscussionNotification, user?.id, formState, preferences.discussion_notification, handleSave]);
 
-  // help_request_creation_notification_setting() in SQL: Discord replaces these emails only where
-  // the class has a Discord server to post them in.
-  const helpDefaultText =
+  // notification_setting_default() in SQL, for both settings: Discord replaces these emails only
+  // where the class has a Discord server to post them in.
+  const notChosenDefaultText =
     "Until you choose, the default is None if you have linked Discord and this class has a Discord server, and All otherwise.";
-  const discordHelperText = hasDiscordLinked
-    ? "You have Discord linked. Default is NO email notifications (you'll receive Discord notifications instead)."
-    : "If you link Discord, the default will be NO email notifications.";
 
   // Chat notification preferences (localStorage-based)
   const [chatPrefs, setChatPrefs] = useState<ChatNotificationPreferences>(() => {
@@ -498,7 +508,7 @@ export default function NotificationPreferencesPanel({
                 <>
                   <Field
                     label="Help Request Creation Notifications"
-                    helperText={`Choose how you want to be notified when new help requests are created in your class. ${helpDefaultText}`}
+                    helperText={`Choose how you want to be notified when new help requests are created in your class. ${notChosenDefaultText}`}
                   >
                     <NativeSelect.Root>
                       <NativeSelect.Field
@@ -521,7 +531,7 @@ export default function NotificationPreferencesPanel({
                   {user?.id && <HelpQueueNotificationOverrides classId={classId} userId={user.id} />}
                   <Field
                     label="Regrade Request Notifications"
-                    helperText={`Choose how you want to be notified about regrade requests. ${discordHelperText}`}
+                    helperText={`Choose how you want to be notified about regrade requests. ${notChosenDefaultText}`}
                   >
                     <NativeSelect.Root>
                       <NativeSelect.Field

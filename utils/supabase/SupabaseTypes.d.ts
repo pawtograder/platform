@@ -8058,7 +8058,7 @@ export type Database = {
           discussion_notification: Database["public"]["Enums"]["discussion_notification_type"];
           help_request_creation_notification: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           id: number;
-          regrade_request_notification: Database["public"]["Enums"]["help_request_creation_notification"];
+          regrade_request_notification: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           updated_at: string;
           user_id: string;
         };
@@ -8069,7 +8069,7 @@ export type Database = {
           discussion_notification?: Database["public"]["Enums"]["discussion_notification_type"];
           help_request_creation_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           id?: number;
-          regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"];
+          regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           updated_at?: string;
           user_id: string;
         };
@@ -8080,7 +8080,7 @@ export type Database = {
           discussion_notification?: Database["public"]["Enums"]["discussion_notification_type"];
           help_request_creation_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           id?: number;
-          regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"];
+          regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           updated_at?: string;
           user_id?: string;
         };
@@ -15894,6 +15894,10 @@ export type Database = {
         Args: { p_class_id: number };
         Returns: Database["public"]["Enums"]["help_request_creation_notification"];
       };
+      get_my_regrade_request_notification_setting: {
+        Args: { p_class_id: number };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
+      };
       get_rubric_check_application_stats: {
         Args: {
           p_assignment_id: number;
@@ -16609,6 +16613,10 @@ export type Database = {
           count: number;
         }[];
       };
+      notification_setting_default: {
+        Args: { p_class_id: number; p_user_id: string };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
+      };
       office_hours_queue_health: {
         Args: { p_class_id: number };
         Returns: {
@@ -16881,6 +16889,10 @@ export type Database = {
           p_profile_id?: string;
         };
         Returns: undefined;
+      };
+      regrade_request_notification_setting: {
+        Args: { p_class_id: number; p_user_id: string };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
       };
       release_all_grading_reviews_for_assignment: {
         Args: { assignment_id: number };
@@ -17370,6 +17382,10 @@ export type Database = {
       };
       user_can_see_help_request: {
         Args: { p_help_request_id: number; p_user_id: string };
+        Returns: boolean;
+      };
+      user_can_see_regrade_request: {
+        Args: { p_regrade_request_id: number; p_user_id: string };
         Returns: boolean;
       };
       user_class_capabilities: {

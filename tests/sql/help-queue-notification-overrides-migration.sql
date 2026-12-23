@@ -41,8 +41,9 @@ CREATE FUNCTION pg_temp.prefs(n int) RETURNS text LANGUAGE sql STABLE AS $$
   FROM public.notification_preferences WHERE user_id = pg_temp.u(n) AND class_id = 995301
 $$;
 
--- Undo what the migration added that cannot be applied twice. help_request_creation_notification
--- stays nullable, so the merge's handling of NULL ("not chosen") can be checked.
+-- Undo what the migration added that cannot be applied twice. help_request_creation_notification and
+-- regrade_request_notification stay nullable, so the merge's handling of NULL ("not chosen") can be
+-- checked; before the migration neither column held NULL.
 DROP TABLE public.help_queue_notification_overrides;
 ALTER TABLE public.help_queues DROP CONSTRAINT help_queues_id_class_id_key;
 ALTER TABLE public.notification_preferences DROP CONSTRAINT notification_preferences_user_id_class_id_key;
@@ -53,7 +54,7 @@ INSERT INTO public.classes (id, name, slug) VALUES (995301, 'HQNOM', 'hqnom-9953
 -- User 1: an older row with every opt-out, a newer one with the old form's defaults (help all+none).
 -- User 2: values that differ, two rows saved at the same moment (help all+only_active_queue).
 -- User 3: a single row, left as it is. User 4: two identical rows.
--- User 5: help explicit+NULL. User 6: help NULL+NULL.
+-- User 5: help and regrade explicit+NULL. User 6: help and regrade NULL+NULL.
 INSERT INTO public.notification_preferences
   (id, user_id, class_id, help_request_creation_notification, regrade_request_notification,
    discussion_notification, discussion_discord_notification, updated_at)
@@ -65,13 +66,14 @@ OVERRIDING SYSTEM VALUE VALUES
   (99530301, pg_temp.u(3), 995301, 'all', 'none', 'digest', 'followed_only', '2026-12-05T00:00:00Z'),
   (99530401, pg_temp.u(4), 995301, 'none', 'all', 'immediate', 'all', '2026-12-01T00:00:00Z'),
   (99530402, pg_temp.u(4), 995301, 'none', 'all', 'immediate', 'all', '2026-12-02T00:00:00Z'),
-  (99530501, pg_temp.u(5), 995301, 'only_active_queue', 'all', 'immediate', 'all', '2026-12-01T00:00:00Z'),
-  (99530502, pg_temp.u(5), 995301, NULL, 'all', 'immediate', 'all', '2026-12-02T00:00:00Z'),
-  (99530601, pg_temp.u(6), 995301, NULL, 'all', 'immediate', 'all', '2026-12-01T00:00:00Z'),
-  (99530602, pg_temp.u(6), 995301, NULL, 'all', 'immediate', 'all', '2026-12-02T00:00:00Z');
+  (99530501, pg_temp.u(5), 995301, 'only_active_queue', 'none', 'immediate', 'all', '2026-12-01T00:00:00Z'),
+  (99530502, pg_temp.u(5), 995301, NULL, NULL, 'immediate', 'all', '2026-12-02T00:00:00Z'),
+  (99530601, pg_temp.u(6), 995301, NULL, NULL, 'immediate', 'all', '2026-12-01T00:00:00Z'),
+  (99530602, pg_temp.u(6), 995301, NULL, NULL, 'immediate', 'all', '2026-12-02T00:00:00Z');
 
 -- Before the migration: what the ordered readers did for each user and class, every id, and the
--- rows of users with a single row.
+-- rows of users with a single row. A NULL regrade value (possible only in this test) counts as no
+-- row, so a group with only NULLs has no answer (NULL) and must merge to NULL.
 CREATE TEMP TABLE before_readers AS
 SELECT user_id, class_id,
   bool_or(regrade_request_notification <> 'none') AS regrade_notified,
@@ -103,7 +105,7 @@ BEGIN
     FROM before_readers b
     JOIN public.notification_preferences np ON np.user_id = b.user_id AND np.class_id = b.class_id
   LOOP
-    PERFORM pg_temp.ok(r.regrade_notified = r.regrade_now,
+    PERFORM pg_temp.ok(r.regrade_notified IS NOT DISTINCT FROM r.regrade_now,
                        'regrade notifications unchanged for ' || r.user_id || ' in ' || r.class_id);
     PERFORM pg_temp.ok(r.discussion_suppressed = r.suppressed_now,
                        'discussion suppression unchanged for ' || r.user_id || ' in ' || r.class_id);
@@ -116,7 +118,7 @@ BEGIN
                          SELECT 1 FROM public.notification_preferences np
                          WHERE np.id = b.id AND np.user_id = b.user_id AND np.class_id = b.class_id
                            AND np.help_request_creation_notification IS NOT DISTINCT FROM b.help_request_creation_notification
-                           AND np.regrade_request_notification = b.regrade_request_notification
+                           AND np.regrade_request_notification IS NOT DISTINCT FROM b.regrade_request_notification
                            AND np.discussion_notification = b.discussion_notification
                            AND np.discussion_discord_notification = b.discussion_discord_notification)),
                      'rows of users with a single row keep their id and values');
@@ -139,9 +141,9 @@ BEGIN
                      'user 3: a single row is not changed');
   PERFORM pg_temp.ok(pg_temp.prefs(4) = '(none,all,immediate,all)',
                      'user 4: identical rows merge to the same values');
-  PERFORM pg_temp.ok(pg_temp.prefs(5) = '(only_active_queue,all,immediate,all)',
-                     'user 5: NULL (not chosen) does not override an explicit help value');
-  PERFORM pg_temp.ok(pg_temp.prefs(6) = '(,all,immediate,all)',
+  PERFORM pg_temp.ok(pg_temp.prefs(5) = '(only_active_queue,none,immediate,all)',
+                     'user 5: NULL (not chosen) does not override an explicit help or regrade value');
+  PERFORM pg_temp.ok(pg_temp.prefs(6) = '(,,immediate,all)',
                      'user 6: rows that are all NULL stay NULL, so the default applies');
 
   PERFORM pg_temp.ok(EXISTS (SELECT 1 FROM pg_constraint
@@ -151,6 +153,10 @@ BEGIN
                       WHERE attrelid = 'public.notification_preferences'::regclass
                         AND attname = 'help_request_creation_notification') = false,
                      'help_request_creation_notification accepts NULL');
+  PERFORM pg_temp.ok((SELECT NOT a.attnotnull AND NOT a.atthasdef FROM pg_attribute a
+                      WHERE a.attrelid = 'public.notification_preferences'::regclass
+                        AND a.attname = 'regrade_request_notification'),
+                     'regrade_request_notification accepts NULL and has no default');
 END $$;
 
 -- A tab opened before the deploy saves the way the old dialog does, every field by the id it

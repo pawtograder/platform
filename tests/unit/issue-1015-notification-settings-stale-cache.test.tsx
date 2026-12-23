@@ -289,7 +289,8 @@ describe("notification settings never save a stale help request setting (#1015)"
     server[PREFS] = [];
     render(<App open />);
     await waitFor(() => expect(helpSelect()).toBeInTheDocument());
-    expect(screen.getByText(/this class has a Discord server/)).toBeInTheDocument();
+    // Under the help request and the regrade request settings, which share the default.
+    expect(screen.getAllByText(/this class has a Discord server/)).toHaveLength(2);
   });
 
   it("the per-queue override list does not show a cached override while it refetches", async () => {
