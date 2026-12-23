@@ -253,7 +253,9 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
           if (!allowManual && sub.submitted_via === "manual") continue;
           if (sub.assignment_group_id != null) {
             const ag = Array.isArray(sub.assignment_groups) ? sub.assignment_groups[0] : sub.assignment_groups;
-            const members = ag?.assignment_groups_members ?? [];
+            const members: { profile_id: string }[] = Array.isArray(ag?.assignment_groups_members)
+              ? ag.assignment_groups_members
+              : [];
             if (members.some((m) => activeStudentIds.has(m.profile_id))) {
               eligibleSubmissionIds.add(sub.id);
             }
