@@ -477,6 +477,10 @@ const CURSOR_ORACLE_MAX_MILESTONE_WORDS = 8;
  */
 const NVDA_FOCUS_SETTLE_MS = 400;
 
+/** How long typed or pasted text may take to reach the field, and how often to look. */
+const TYPED_TEXT_LAND_MS = 3_000;
+const TYPED_TEXT_POLL_MS = 100;
+
 /** Per-gesture ceiling for the internal focus-routing rungs. Small on purpose:
  *  these sit inside the type command's own budget (see the deadline in
  *  `case "type"`), and guidepup's client queue is serial, so a gesture that
@@ -1975,6 +1979,22 @@ export class NvdaHarness implements AtDriver {
    * of P, `P + text + text` has a whole extra `text` left over once P is out.
    */
   private async typedTextLanded(text: string, expectRoutedTarget = false, allowedPrefill = ""): Promise<LandedCheck> {
+    // nvda.type() and nvda.press() resolve once the keys are SENT, not once the
+    // page has them. Run 51195189498 read an empty field right after Control+V,
+    // moved on to rung 4, and then the paste arrived: "Ada LovelaceAda Lovelace".
+    // So give the text time to land before calling it missing. A match returns
+    // immediately, which keeps a healthy step as fast as it was.
+    const started = Date.now();
+    let check = await this.readTypedText(text, expectRoutedTarget, allowedPrefill);
+    while (!check.landed && Date.now() - started < TYPED_TEXT_LAND_MS) {
+      await settle(TYPED_TEXT_POLL_MS);
+      check = await this.readTypedText(text, expectRoutedTarget, allowedPrefill);
+    }
+    this.debug("type: landed check", { landed: check.landed, reason: check.reason, waitedMs: Date.now() - started });
+    return check;
+  }
+
+  private async readTypedText(text: string, expectRoutedTarget: boolean, allowedPrefill: string): Promise<LandedCheck> {
     if (!this.hostEval) return { landed: true, reason: "no-host-channel", detail: "" };
     const raw = await this.hostEval(
       `(() => {
