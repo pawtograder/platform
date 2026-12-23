@@ -104,6 +104,8 @@ describe("buildRepoReadinessItems", () => {
 });
 
 describe("summarizeRepoReadiness", () => {
+  const now = new Date("2026-05-10T12:00:00Z").getTime();
+
   it("returns applicable=false for no-repo assignment modes", () => {
     const summary = summarizeRepoReadiness({
       rows: {},
@@ -111,24 +113,28 @@ describe("summarizeRepoReadiness", () => {
       repoMode: "none",
       hasAutograder: false,
       isForgejo: false,
-      hasTemplateRepo: false
+      hasTemplateRepo: false,
+      nowMs: now
     });
     expect(summary.applicable).toBe(false);
   });
 
-  it("reports Ready for students with zero issueMessage when all checks pass", () => {
+  it("reports Ready for students with zero inline banner when all checks pass", () => {
     const summary = summarizeRepoReadiness({
       rows: { handout: makeRow("handout"), solution: makeRow("solution") },
       checks: makeChecks(),
       repoMode: "new_template",
       hasAutograder: true,
       isForgejo: false,
-      hasTemplateRepo: true
+      hasTemplateRepo: true,
+      releaseDate: "2026-05-01T00:00:00Z",
+      nowMs: now
     });
     expect(summary.tone).toBe("ready");
     expect(summary.label).toBe("Ready for students");
     expect(summary.passedCount).toBe(7);
     expect(summary.totalCount).toBe(7);
+    expect(summary.showInlineBanner).toBe(false);
     expect(summary.issueMessage).toBeNull();
     expect(summary.retryableKinds).toEqual([]);
   });
@@ -140,12 +146,110 @@ describe("summarizeRepoReadiness", () => {
       repoMode: "new_template",
       hasAutograder: true,
       isForgejo: true,
-      hasTemplateRepo: true
+      hasTemplateRepo: true,
+      releaseDate: "2026-05-01T00:00:00Z",
+      nowMs: now
     });
     expect(summary.tone).toBe("ready");
     expect(summary.passedCount).toBe(5);
     expect(summary.totalCount).toBe(5);
-    expect(summary.issueMessage).toBeNull();
+    expect(summary.showInlineBanner).toBe(false);
+  });
+
+  it("escalates pending/in_progress repos to error with consequences once released", () => {
+    const summary = summarizeRepoReadiness({
+      rows: {
+        handout: makeRow("handout", { state: "in_progress", repo_full_name: null }),
+        solution: makeRow("solution", { state: "queued", repo_full_name: null })
+      },
+      checks: null,
+      repoMode: "new_template",
+      hasAutograder: true,
+      isForgejo: false,
+      hasTemplateRepo: false,
+      releaseDate: "2026-05-09T00:00:00Z",
+      nowMs: now
+    });
+    expect(summary.tone).toBe("error");
+    expect(summary.label).toBe("Setup not ready");
+    expect(summary.showInlineBanner).toBe(true);
+    expect(summary.issueTitle).toContain("student repositories have not been created");
+    expect(summary.issueTitle).toContain("student submissions cannot be graded");
+  });
+
+  it("escalates queued/retrying repos to error once released", () => {
+    const summary = summarizeRepoReadiness({
+      rows: {
+        handout: makeRow("handout"),
+        solution: makeRow("solution", { state: "queued", repo_full_name: null, last_error: "rate limit" })
+      },
+      checks: null,
+      repoMode: "new_template",
+      hasAutograder: true,
+      isForgejo: false,
+      hasTemplateRepo: true,
+      releaseDate: "2026-05-09T00:00:00Z",
+      nowMs: now
+    });
+    expect(summary.tone).toBe("error");
+    expect(summary.label).toBe("Retrying setup");
+    expect(summary.issueTitle).toContain("student submissions cannot be graded");
+  });
+
+  it("escalates pending repos to warning when release is within 24 hours", () => {
+    const summary = summarizeRepoReadiness({
+      rows: {
+        handout: makeRow("handout", { state: "in_progress", repo_full_name: null }),
+        solution: makeRow("solution")
+      },
+      checks: null,
+      repoMode: "new_template",
+      hasAutograder: true,
+      isForgejo: false,
+      hasTemplateRepo: false,
+      releaseDate: "2026-05-11T06:00:00Z",
+      nowMs: now
+    });
+    expect(summary.tone).toBe("warning");
+    expect(summary.showInlineBanner).toBe(true);
+    expect(summary.issueTitle).toContain("student repositories cannot be created at release");
+  });
+
+  it("reports info when pending repos are more than 24 hours ahead of release", () => {
+    const summary = summarizeRepoReadiness({
+      rows: {
+        handout: makeRow("handout", { state: "in_progress", repo_full_name: null }),
+        solution: makeRow("solution", { state: "queued", repo_full_name: null })
+      },
+      checks: null,
+      repoMode: "new_template",
+      hasAutograder: true,
+      isForgejo: false,
+      hasTemplateRepo: false,
+      releaseDate: "2026-05-15T00:00:00Z",
+      nowMs: now
+    });
+    expect(summary.tone).toBe("info");
+    expect(summary.label).toBe("Setting up…");
+    expect(summary.showInlineBanner).toBe(true);
+  });
+
+  it("reports warning when retrying after an error ahead of release", () => {
+    const summary = summarizeRepoReadiness({
+      rows: {
+        handout: makeRow("handout", { state: "queued", repo_full_name: null, last_error: "rate limit" }),
+        solution: makeRow("solution")
+      },
+      checks: null,
+      repoMode: "new_template",
+      hasAutograder: true,
+      isForgejo: false,
+      hasTemplateRepo: false,
+      releaseDate: "2026-05-15T00:00:00Z",
+      nowMs: now
+    });
+    expect(summary.tone).toBe("warning");
+    expect(summary.label).toBe("Retrying setup");
   });
 
   it("reports error and retryable kind when a blocking repository failed", () => {
@@ -158,12 +262,49 @@ describe("summarizeRepoReadiness", () => {
       repoMode: "new_template",
       hasAutograder: true,
       isForgejo: false,
-      hasTemplateRepo: true
+      hasTemplateRepo: true,
+      releaseDate: "2026-05-01T00:00:00Z",
+      nowMs: now
     });
     expect(summary.tone).toBe("error");
     expect(summary.label).toBe("Setup failed");
     expect(summary.retryableKinds).toEqual(["solution"]);
-    expect(summary.issueMessage).toContain("solution");
+    expect(summary.issueTitle).toContain("solution repository");
+  });
+
+  it("treats skipped Forgejo assignments without template_repo as Setup skipped, not Setup failed", () => {
+    const summary = summarizeRepoReadiness({
+      rows: {
+        handout: makeRow("handout", { state: "skipped", repo_full_name: null, last_error: "Skipped by --skip-repos" }),
+        solution: makeRow("solution", { state: "skipped", repo_full_name: null, last_error: "Skipped by --skip-repos" })
+      },
+      checks: makeChecks({ git_provider: "forgejo", template_repo: null, grader_repo: null }),
+      repoMode: "new_template",
+      hasAutograder: true,
+      isForgejo: true,
+      hasTemplateRepo: false,
+      releaseDate: "2026-05-15T00:00:00Z",
+      nowMs: now
+    });
+    expect(summary.tone).toBe("warning");
+    expect(summary.label).toBe("Setup skipped");
+    expect(summary.retryableKinds).toEqual(["handout", "solution"]);
+  });
+
+  it("marks missing non-skipped Forgejo handout as error and retryable", () => {
+    const summary = summarizeRepoReadiness({
+      rows: { solution: makeRow("solution") },
+      checks: makeChecks({ git_provider: "forgejo", template_repo: null, latest_template_sha: null }),
+      repoMode: "new_template",
+      hasAutograder: true,
+      isForgejo: true,
+      hasTemplateRepo: false,
+      releaseDate: "2026-05-01T00:00:00Z",
+      nowMs: now
+    });
+    expect(summary.tone).toBe("error");
+    expect(summary.retryableKinds).toEqual(["handout"]);
+    expect(isRepoSetupRetryable({ kind: "handout", row: undefined, missingForgejoHandout: true })).toBe(true);
   });
 
   it("ignores failed solution row when hasAutograder is false", () => {
@@ -176,71 +317,66 @@ describe("summarizeRepoReadiness", () => {
       repoMode: "new_template",
       hasAutograder: false,
       isForgejo: false,
-      hasTemplateRepo: true
+      hasTemplateRepo: true,
+      releaseDate: "2026-05-01T00:00:00Z",
+      nowMs: now
     });
     expect(summary.tone).toBe("ready");
     expect(summary.passedCount).toBe(2);
     expect(summary.totalCount).toBe(2);
   });
 
-  it("reports warning when pawtograder.yml has zero graded parts", () => {
+  it("resolves out of loading into Readiness unavailable when checks RPC errors", () => {
+    const summary = summarizeRepoReadiness({
+      rows: { handout: makeRow("handout"), solution: makeRow("solution") },
+      checks: null,
+      checksError: "RPC timeout",
+      repoMode: "new_template",
+      hasAutograder: true,
+      isForgejo: false,
+      hasTemplateRepo: true,
+      releaseDate: "2026-05-01T00:00:00Z",
+      nowMs: now
+    });
+    expect(summary.tone).toBe("warning");
+    expect(summary.label).toBe("Readiness unavailable");
+    expect(summary.checksLoadFailed).toBe(true);
+    expect(summary.showInlineBanner).toBe(true);
+  });
+
+  it("keeps historical missing checks (e.g. handout_hashes_seeded=false) on the pill without a permanent Home banner", () => {
+    const summary = summarizeRepoReadiness({
+      rows: { handout: makeRow("handout"), solution: makeRow("solution") },
+      checks: makeChecks({ handout_hashes_seeded: false }),
+      repoMode: "new_template",
+      hasAutograder: true,
+      isForgejo: false,
+      hasTemplateRepo: true,
+      releaseDate: "2026-05-01T00:00:00Z",
+      nowMs: now
+    });
+    expect(summary.tone).toBe("warning");
+    expect(summary.label).toBe("Setup incomplete");
+    expect(summary.showInlineBanner).toBe(false);
+    expect(summary.issueMessage).toContain("not complete");
+    expect(summary.issueMessage).not.toContain("still pending");
+  });
+
+  it("reports warning banner when pawtograder.yml has zero graded parts", () => {
     const summary = summarizeRepoReadiness({
       rows: { handout: makeRow("handout"), solution: makeRow("solution") },
       checks: makeChecks({ graded_parts_count: 0 }),
       repoMode: "new_template",
       hasAutograder: true,
       isForgejo: false,
-      hasTemplateRepo: true
+      hasTemplateRepo: true,
+      releaseDate: "2026-05-01T00:00:00Z",
+      nowMs: now
     });
     expect(summary.tone).toBe("warning");
     expect(summary.label).toBe("No graded parts");
     expect(summary.missingGradedParts).toBe(true);
+    expect(summary.showInlineBanner).toBe(true);
     expect(summary.issueMessage).toContain("no graded parts");
-  });
-
-  it("reports info while repositories are actively queued or creating", () => {
-    const summary = summarizeRepoReadiness({
-      rows: {
-        handout: makeRow("handout", { state: "in_progress", repo_full_name: null }),
-        solution: makeRow("solution", { state: "queued", repo_full_name: null })
-      },
-      checks: null,
-      repoMode: "new_template",
-      hasAutograder: true,
-      isForgejo: false,
-      hasTemplateRepo: false
-    });
-    expect(summary.tone).toBe("info");
-    expect(summary.label).toBe("Setting up…");
-  });
-
-  it("reports warning when retrying after an error", () => {
-    const summary = summarizeRepoReadiness({
-      rows: {
-        handout: makeRow("handout", { state: "queued", repo_full_name: null, last_error: "rate limit" }),
-        solution: makeRow("solution")
-      },
-      checks: null,
-      repoMode: "new_template",
-      hasAutograder: true,
-      isForgejo: false,
-      hasTemplateRepo: false
-    });
-    expect(summary.tone).toBe("warning");
-    expect(summary.label).toBe("Retrying setup");
-  });
-
-  it("marks missing Forgejo handout as error and retryable", () => {
-    const summary = summarizeRepoReadiness({
-      rows: { solution: makeRow("solution") },
-      checks: makeChecks({ git_provider: "forgejo", template_repo: null, latest_template_sha: null }),
-      repoMode: "new_template",
-      hasAutograder: true,
-      isForgejo: true,
-      hasTemplateRepo: false
-    });
-    expect(summary.tone).toBe("error");
-    expect(summary.retryableKinds).toEqual(["handout"]);
-    expect(isRepoSetupRetryable({ kind: "handout", row: undefined, missingForgejoHandout: true })).toBe(true);
   });
 });

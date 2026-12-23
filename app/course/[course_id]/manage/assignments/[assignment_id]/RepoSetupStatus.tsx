@@ -10,7 +10,7 @@
  *
  * - AssignmentRepoSetupAlert shows on assignment sub-tabs (Edit, Autograder, Rubric, …) with a
  *   direct link back to Assignment Home; it is suppressed on Assignment Home itself where the
- *   compact summary card + drawer already surface status directly.
+ *   compact summary card + drawer already surface escalated status and retry controls directly.
  * - AssignmentReposAndReadinessBar sits inside the Assignment Home summary card, showing both
  *   staff repository links alongside a compact readiness pill that opens the setup details drawer.
  */
@@ -48,7 +48,20 @@ import { assignmentCreateHandoutRepo } from "@/lib/edgeFunctions";
 import TableController, { useTableControllerTableValues } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
-import { Badge, Box, Button, HStack, Icon, Link, Separator, Spinner, Text, VStack } from "@chakra-ui/react";
+import {
+  Alert as ChakraAlert,
+  Badge,
+  Box,
+  Button,
+  Heading,
+  HStack,
+  Icon,
+  Link,
+  Separator,
+  Spinner,
+  Text,
+  VStack
+} from "@chakra-ui/react";
 import * as Sentry from "@sentry/nextjs";
 import {
   AlertTriangle,
@@ -73,6 +86,7 @@ type RepoSetupContextValue = {
   controller: TableController<"assignment_repo_setup"> | undefined;
   rows: Partial<Record<SetupKind, SetupRow>>;
   checks: RepoSetupChecks | null;
+  checksError: string | null;
   refreshChecks: () => void;
 };
 
@@ -121,18 +135,21 @@ export function AssignmentRepoSetupProvider({
   // Autograder tab or returning to the Overview panel).
   const rowsVersion = values.map((r) => `${r.kind}:${r.state}:${r.updated_at}`).join("|");
   const [checks, setChecks] = useState<RepoSetupChecks | null>(null);
+  const [checksError, setChecksError] = useState<string | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
   const refreshChecks = useCallback(() => {
     setRefreshToken((n) => n + 1);
   }, []);
   useEffect(() => {
     let cancelled = false;
+    setChecksError(null);
     const client = createClient();
     client.rpc("get_assignment_repo_setup_checks", { p_assignment_id: assignmentId }).then(({ data, error }) => {
       if (cancelled) return;
       if (error) {
-        // The panel still shows the job state without the checklist; worth knowing, not worth a toast.
+        // Record the error so the readiness trigger resolves out of its loading spinner and offers Refresh.
         Sentry.captureException(error);
+        setChecksError(error.message || "Could not load readiness checks");
         return;
       }
       setChecks(data as unknown as RepoSetupChecks);
@@ -142,7 +159,10 @@ export function AssignmentRepoSetupProvider({
     };
   }, [assignmentId, rowsVersion, refreshToken]);
 
-  const value = useMemo(() => ({ controller, rows, checks, refreshChecks }), [controller, rows, checks, refreshChecks]);
+  const value = useMemo(
+    () => ({ controller, rows, checks, checksError, refreshChecks }),
+    [controller, rows, checks, checksError, refreshChecks]
+  );
   return <RepoSetupContext.Provider value={value}>{children}</RepoSetupContext.Provider>;
 }
 
@@ -237,8 +257,8 @@ function RetrySetupButton({
 
 /**
  * Shown above assignment sub-tabs while a repository that students depend on is missing.
- * Suppressed on Assignment Home itself, where the summary card already surfaces repository status
- * and actionable retry controls directly.
+ * Suppressed on Assignment Home itself, where the summary card already surfaces release-escalated
+ * repository status and actionable retry controls directly.
  */
 export function AssignmentRepoSetupAlert() {
   const { assignment } = useAssignmentController();
@@ -473,6 +493,8 @@ function InlineRepoLink({
               href={`${repoHost}/${repoFullName}`}
               target="_blank"
               rel="noopener noreferrer"
+              title={repoFullName}
+              aria-label={`${label} repository ${repoFullName}`}
               fontSize="sm"
               fontWeight="medium"
               display="inline-flex"
@@ -486,7 +508,16 @@ function InlineRepoLink({
               <Icon as={ExternalLink} boxSize={3} flexShrink={0} color="fg.muted" aria-hidden="true" />
             </Link>
           ) : (
-            <Text fontSize="sm" fontWeight="medium" truncate maxW="240px">
+            <Text
+              as="span"
+              tabIndex={0}
+              title={repoFullName}
+              aria-label={`${label} repository ${repoFullName}`}
+              fontSize="sm"
+              fontWeight="medium"
+              truncate
+              maxW="240px"
+            >
               {shortRepoName(repoFullName)}
             </Text>
           )}
@@ -537,11 +568,17 @@ function ReadinessToneIcon({ tone }: { tone: ReadinessTone }) {
  */
 export function AssignmentReposAndReadinessBar() {
   const { assignment } = useAssignmentController();
-  const { controller, rows, checks, refreshChecks } = useAssignmentRepoSetup();
+  const { controller, rows, checks, checksError, refreshChecks } = useAssignmentRepoSetup();
   const canManageAssignments = useCapability("manage_assignments");
   const handoutHost = useRepoWebHost(assignment?.git_provider);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const t = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(t);
+  }, []);
 
   // Refresh the checklist whenever Assignment Home mounts (the provider lives in the shared
   // assignment layout, so switching from the Autograder tab back here does not remount it) or
@@ -570,24 +607,33 @@ export function AssignmentReposAndReadinessBar() {
   const hasAutograder = assignment.has_autograder !== false;
   const graderRepo = checks?.grader_repo ?? null;
   const isForkFromPrior = assignment.repo_mode === "fork_from_prior_assignment";
-  const missingForgejoHandout = isForgejo && !assignment.template_repo;
+  const missingForgejoHandout =
+    isForgejo &&
+    !assignment.template_repo &&
+    rows.handout?.state !== "skipped" &&
+    !isRepoSetupPending(rows.handout?.state);
 
   const summary = summarizeRepoReadiness({
     rows,
     checks,
+    checksError,
     repoMode: assignment.repo_mode,
     hasAutograder,
     isForgejo,
-    hasTemplateRepo: !!assignment.template_repo
+    hasTemplateRepo: !!assignment.template_repo,
+    releaseDate: assignment.release_date,
+    nowMs
   });
 
   const palette = toneColorPalette(summary.tone);
   const handoutItems = summary.items.filter((i) => i.group === "handout");
   const solutionItems = summary.items.filter((i) => i.group === "solution");
   const showSolutionInline = hasAutograder || !!graderRepo || !!rows.solution?.last_error;
+  const showCount = summary.totalCount > 0 && !summary.missingGradedParts;
+  const visiblePillText = `${summary.label}${showCount ? ` ${summary.passedCount}/${summary.totalCount}` : ""}`;
 
-  const issueBannerBg = summary.tone === "error" ? "bg.error" : summary.tone === "warning" ? "bg.warning" : "bg.info";
-  const issueBannerColor = summary.tone === "error" ? "red.fg" : summary.tone === "warning" ? "orange.fg" : "blue.fg";
+  const alertStatus: "error" | "warning" | "info" =
+    summary.tone === "error" ? "error" : summary.tone === "warning" ? "warning" : "info";
 
   return (
     <Box>
@@ -637,42 +683,50 @@ export function AssignmentReposAndReadinessBar() {
           variant={summary.tone === "ready" ? "subtle" : "surface"}
           colorPalette={palette}
           onClick={() => setDrawerOpen(true)}
-          aria-label={`Repository setup and student readiness: ${summary.label}${summary.totalCount > 0 && !summary.missingGradedParts ? `, ${summary.passedCount} of ${summary.totalCount} checks passed` : ""}`}
+          aria-label={`${visiblePillText} — open repository setup and readiness details`}
         >
           <ReadinessToneIcon tone={summary.tone} />
           <Text as="span" fontWeight="medium">
             {summary.label}
           </Text>
-          {summary.totalCount > 0 && !summary.missingGradedParts && (
-            <Text as="span" opacity={0.8} fontVariantNumeric="tabular-nums">
+          {showCount && (
+            <Text as="span" fontVariantNumeric="tabular-nums">
               {summary.passedCount}/{summary.totalCount}
             </Text>
           )}
-          <Icon as={ChevronRight} boxSize={3.5} opacity={0.75} aria-hidden="true" />
+          <Icon as={ChevronRight} boxSize={3.5} aria-hidden="true" />
         </Button>
       </HStack>
 
-      {summary.issueMessage && summary.tone !== "ready" && summary.tone !== "loading" && (
-        <HStack
+      {summary.showInlineBanner && (summary.issueTitle || summary.issueMessage) && (
+        <ChakraAlert.Root
+          status={alertStatus}
+          role={alertStatus === "error" || alertStatus === "warning" ? "alert" : "status"}
+          aria-live={alertStatus === "error" ? "assertive" : "polite"}
           mt={2.5}
           px={3}
           py={2}
           borderRadius="md"
-          bg={issueBannerBg}
-          justify="space-between"
-          align="center"
-          wrap="wrap"
-          gap={2}
+          alignItems="center"
         >
-          <HStack gap={2} minW={0} flex="1">
-            <Box color={issueBannerColor} display="inline-flex" flexShrink={0}>
-              <ReadinessToneIcon tone={summary.tone} />
-            </Box>
-            <Text fontSize="xs" color={issueBannerColor} fontWeight="medium">
-              {summary.issueMessage}
-            </Text>
-          </HStack>
-          <HStack gap={2} flexShrink={0}>
+          <ChakraAlert.Indicator />
+          <ChakraAlert.Content flex="1" minW={0}>
+            {summary.issueTitle && (
+              <ChakraAlert.Title fontSize="xs" fontWeight="semibold">
+                {summary.issueTitle}
+              </ChakraAlert.Title>
+            )}
+            {summary.issueMessage && (
+              <ChakraAlert.Description fontSize="xs">{summary.issueMessage}</ChakraAlert.Description>
+            )}
+          </ChakraAlert.Content>
+          <HStack gap={2} flexShrink={0} wrap="wrap">
+            {summary.checksLoadFailed && (
+              <Button size="xs" variant="outline" onClick={handleRefresh} loading={refreshing}>
+                <Icon as={RefreshCw} aria-hidden="true" />
+                Refresh
+              </Button>
+            )}
             {canManageAssignments &&
               summary.retryableKinds.map((kind) => (
                 <RetrySetupButton
@@ -688,7 +742,7 @@ export function AssignmentReposAndReadinessBar() {
               View details
             </Button>
           </HStack>
-        </HStack>
+        </ChakraAlert.Root>
       )}
 
       <DrawerRoot open={drawerOpen} onOpenChange={(e) => setDrawerOpen(e.open)} placement="end" size="md">
@@ -699,7 +753,7 @@ export function AssignmentReposAndReadinessBar() {
               <DrawerTitle>Repository setup &amp; readiness</DrawerTitle>
               <Badge colorPalette={palette} variant="subtle">
                 {summary.label}
-                {summary.totalCount > 0 ? ` (${summary.passedCount}/${summary.totalCount})` : ""}
+                {showCount ? ` (${summary.passedCount}/${summary.totalCount})` : ""}
               </Badge>
             </HStack>
             <DrawerCloseTrigger />
@@ -707,7 +761,8 @@ export function AssignmentReposAndReadinessBar() {
           <DrawerBody py={4}>
             <VStack align="stretch" gap={5}>
               <Box>
-                <Text
+                <Heading
+                  as="h3"
                   fontSize="xs"
                   fontWeight="semibold"
                   textTransform="uppercase"
@@ -716,7 +771,7 @@ export function AssignmentReposAndReadinessBar() {
                   mb={2.5}
                 >
                   Staff repositories
-                </Text>
+                </Heading>
                 <VStack align="stretch" gap={3}>
                   <DrawerRepoCard
                     assignmentId={assignment.id}
@@ -744,7 +799,8 @@ export function AssignmentReposAndReadinessBar() {
 
               <Box>
                 <HStack justify="space-between" mb={2.5}>
-                  <Text
+                  <Heading
+                    as="h3"
                     fontSize="xs"
                     fontWeight="semibold"
                     textTransform="uppercase"
@@ -752,7 +808,7 @@ export function AssignmentReposAndReadinessBar() {
                     color="fg.muted"
                   >
                     Ready for students
-                  </Text>
+                  </Heading>
                   {summary.totalCount > 0 && (
                     <Text fontSize="xs" color="fg.muted" fontVariantNumeric="tabular-nums">
                       {summary.passedCount} of {summary.totalCount} required checks
@@ -761,18 +817,24 @@ export function AssignmentReposAndReadinessBar() {
                 </HStack>
 
                 {!checks ? (
-                  <HStack gap={2} py={2}>
-                    <Spinner size="xs" />
-                    <Text fontSize="sm" color="fg.muted">
-                      Loading readiness checks…
-                    </Text>
-                  </HStack>
+                  checksError ? (
+                    <Alert status="warning" title="Could not load readiness checks">
+                      <Text fontSize="sm">{checksError}</Text>
+                    </Alert>
+                  ) : (
+                    <HStack gap={2} py={2}>
+                      <Spinner size="xs" />
+                      <Text fontSize="sm" color="fg.muted">
+                        Loading readiness checks…
+                      </Text>
+                    </HStack>
+                  )
                 ) : (
                   <VStack align="stretch" gap={3}>
                     <Box>
-                      <Text fontSize="xs" fontWeight="semibold" color="fg.muted" mb={1}>
+                      <Heading as="h4" fontSize="xs" fontWeight="semibold" color="fg.muted" mb={1}>
                         Handout
-                      </Text>
+                      </Heading>
                       <VStack align="stretch" gap={0.5}>
                         {handoutItems.map((item) => (
                           <CheckItem key={item.id} item={item} />
@@ -782,9 +844,9 @@ export function AssignmentReposAndReadinessBar() {
 
                     {solutionItems.length > 0 && (
                       <Box>
-                        <Text fontSize="xs" fontWeight="semibold" color="fg.muted" mb={1}>
+                        <Heading as="h4" fontSize="xs" fontWeight="semibold" color="fg.muted" mb={1}>
                           Solution &amp; autograder
-                        </Text>
+                        </Heading>
                         <VStack align="stretch" gap={0.5}>
                           {solutionItems.map((item) => (
                             <CheckItem key={item.id} item={item} />

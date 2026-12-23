@@ -65,6 +65,27 @@ function AssignmentHomeTabs({
   );
 }
 
+/** Isolated leaf so its 60-second clock tick only re-renders the badge, not AssignmentHome or AssignmentsTable. */
+function AssignmentLifecycleBadge({
+  releaseDate,
+  dueDate
+}: {
+  releaseDate: string | null | undefined;
+  dueDate: string | null | undefined;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  const lifecycle = getAssignmentLifecycleStatus({ release_date: releaseDate, due_date: dueDate }, nowMs);
+  return (
+    <Badge colorPalette={lifecycle.colorPalette} variant="subtle">
+      {lifecycle.label}
+    </Badge>
+  );
+}
+
 function ScheduleItem({ label, date }: { label: string; date: string | null | undefined }) {
   return (
     <HStack gap={1.5} align="baseline">
@@ -93,12 +114,6 @@ export default function AssignmentHome() {
   const { assignment_id } = useParams();
   const isInstructor = useIsInstructor();
   const supabase = useMemo(() => createClient(), []);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    const timer = setInterval(() => setNowMs(Date.now()), 60_000);
-    return () => clearInterval(timer);
-  }, []);
 
   const [tableController, setTableController] = useState<TableController<"submissions"> | null>(null);
 
@@ -135,7 +150,6 @@ export default function AssignmentHome() {
     return <div>Assignment not found</div>;
   }
 
-  const lifecycle = getAssignmentLifecycleStatus(assignment, nowMs);
   const hasRepoSection = !NO_REPO_MODES.has(assignment.repo_mode ?? "");
 
   return (
@@ -145,9 +159,7 @@ export default function AssignmentHome() {
           <VStack align="stretch" gap={3}>
             <HStack justify="space-between" align="center" wrap="wrap" gap={3}>
               <HStack gap={3} wrap="wrap" align="center">
-                <Badge colorPalette={lifecycle.colorPalette} variant="subtle">
-                  {lifecycle.label}
-                </Badge>
+                <AssignmentLifecycleBadge releaseDate={assignment.release_date} dueDate={assignment.due_date} />
                 {assignment.git_provider === "forgejo" && (
                   <Badge colorPalette="orange" variant="subtle">
                     Forgejo

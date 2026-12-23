@@ -52,10 +52,15 @@ export type RepoReadinessSummary = {
   applicable: boolean;
   tone: ReadinessTone;
   label: string;
+  /** Optional headline for escalated release-impact alerts. */
+  issueTitle: string | null;
   issueMessage: string | null;
+  /** Whether to render the inline alert bar on Assignment Home (false for historical missing checks that belong in the pill/drawer). */
+  showInlineBanner: boolean;
   passedCount: number;
   totalCount: number;
   missingGradedParts: boolean;
+  checksLoadFailed: boolean;
   items: ReadinessCheckItem[];
   retryableKinds: RepoSetupKind[];
 };
@@ -67,6 +72,10 @@ export type AssignmentLifecycleStatus = {
 };
 
 export const NO_REPO_MODES = new Set(["none", "no_submission"]);
+const KIND_PHRASE: Record<RepoSetupKind, string> = {
+  handout: "handout repository",
+  solution: "solution repository"
+};
 
 /** Whether a missing repository of this kind stops students from working or being graded. */
 export function repoKindMatters(kind: RepoSetupKind, hasAutograder: boolean): boolean {
@@ -197,36 +206,62 @@ export function buildRepoReadinessItems({
   return items;
 }
 
+function buildNotReadyTitle(kinds: RepoSetupKind[], released: boolean): string {
+  const what = kinds.map((k) => KIND_PHRASE[k]).join(" and ");
+  const consequences = kinds.map((k) =>
+    k === "handout"
+      ? released
+        ? "student repositories have not been created"
+        : "student repositories cannot be created at release"
+      : released
+        ? "student submissions cannot be graded"
+        : "student submissions will not be graded"
+  );
+  return `The ${what} ${kinds.length > 1 ? "are" : "is"} not ready: ${consequences.join(", and ")}.`;
+}
+
 export function summarizeRepoReadiness({
   rows,
   checks,
+  checksError = null,
   repoMode,
   hasAutograder,
   isForgejo,
-  hasTemplateRepo
+  hasTemplateRepo,
+  releaseDate,
+  nowMs = Date.now()
 }: {
   rows: Partial<Record<RepoSetupKind, RepoSetupRowLike>>;
   checks: RepoSetupChecks | null;
+  checksError?: string | null;
   repoMode: string | null | undefined;
   hasAutograder: boolean;
   isForgejo: boolean;
   hasTemplateRepo: boolean;
+  releaseDate?: string | null;
+  nowMs?: number;
 }): RepoReadinessSummary {
   if (NO_REPO_MODES.has(repoMode ?? "")) {
     return {
       applicable: false,
       tone: "ready",
       label: "No repositories",
+      issueTitle: null,
       issueMessage: null,
+      showInlineBanner: false,
       passedCount: 0,
       totalCount: 0,
       missingGradedParts: false,
+      checksLoadFailed: false,
       items: [],
       retryableKinds: []
     };
   }
 
-  const missingForgejoHandout = isForgejo && !hasTemplateRepo;
+  // Respect explicit skip_repo_setup rows (state === "skipped") on Forgejo instead of treating them as failures.
+  const missingForgejoHandout =
+    isForgejo && !hasTemplateRepo && rows.handout?.state !== "skipped" && !isRepoSetupPending(rows.handout?.state);
+
   const relevantKinds: RepoSetupKind[] = hasAutograder ? ["handout", "solution"] : ["handout"];
   const retryableKinds = relevantKinds.filter((kind) =>
     isRepoSetupRetryable({
@@ -242,69 +277,128 @@ export function summarizeRepoReadiness({
   const totalCount = requiredItems.length;
   const missingGradedParts = !!(hasAutograder && checks?.config_present && checks.graded_parts_count === 0);
 
-  const failedKinds = relevantKinds.filter((k) => rows[k]?.state === "failed");
+  const effectiveRelease = releaseDate !== undefined ? releaseDate : (checks?.release_date ?? null);
+  const releaseMs = effectiveRelease ? new Date(effectiveRelease).getTime() : null;
+  const released = releaseMs === null || (Number.isFinite(releaseMs) && releaseMs <= nowMs);
+  const releasingSoon =
+    releaseMs !== null && Number.isFinite(releaseMs) && releaseMs > nowMs && releaseMs - nowMs <= 24 * 60 * 60 * 1000;
+
+  const failedKinds = relevantKinds.filter(
+    (k) => rows[k]?.state === "failed" || (k === "handout" && missingForgejoHandout)
+  );
   const retryingKinds = relevantKinds.filter((k) => rows[k]?.state === "queued" && !!rows[k]?.last_error);
   const pendingKinds = relevantKinds.filter((k) => isRepoSetupPending(rows[k]?.state));
+  const blockingKinds = relevantKinds.filter((k) => {
+    if (k === "handout" && missingForgejoHandout) return true;
+    const row = rows[k];
+    return row && row.state !== "ready" && row.state !== "skipped";
+  });
   const skippedWithoutRepoKinds = relevantKinds.filter((k) => rows[k]?.state === "skipped" && !rows[k]?.repo_full_name);
 
-  if (failedKinds.length > 0 || missingForgejoHandout) {
-    const failedNames = [
-      ...(failedKinds.includes("handout") || missingForgejoHandout ? ["handout"] : []),
-      ...(failedKinds.includes("solution") ? ["solution"] : [])
-    ];
+  if (failedKinds.length > 0) {
     return {
       applicable: true,
       tone: "error",
       label: "Setup failed",
-      issueMessage: `The ${failedNames.join(" and ")} repository setup needs attention. Open details to inspect the error or retry.`,
+      issueTitle: buildNotReadyTitle(blockingKinds.length > 0 ? blockingKinds : failedKinds, released),
+      issueMessage: "Automatic retries have stopped. Open details to inspect the error or retry.",
+      showInlineBanner: true,
       passedCount,
       totalCount,
       missingGradedParts,
-      items,
-      retryableKinds
-    };
-  }
-
-  if (retryingKinds.length > 0) {
-    return {
-      applicable: true,
-      tone: "warning",
-      label: "Retrying setup",
-      issueMessage:
-        "A previous repository setup attempt failed and is being retried automatically. Open details for the error.",
-      passedCount,
-      totalCount,
-      missingGradedParts,
+      checksLoadFailed: false,
       items,
       retryableKinds
     };
   }
 
   if (pendingKinds.length > 0) {
+    const anyRetrying = retryingKinds.length > 0;
+    // Escalate with the release date so instructors immediately see student-impacting setup delays.
+    if (released) {
+      return {
+        applicable: true,
+        tone: "error",
+        label: anyRetrying ? "Retrying setup" : "Setup not ready",
+        issueTitle: buildNotReadyTitle(blockingKinds.length > 0 ? blockingKinds : pendingKinds, true),
+        issueMessage: anyRetrying
+          ? "A previous attempt failed and setup is being retried automatically. Open details for progress."
+          : "Setup is still running in the background. Open details for progress.",
+        showInlineBanner: true,
+        passedCount,
+        totalCount,
+        missingGradedParts,
+        checksLoadFailed: false,
+        items,
+        retryableKinds
+      };
+    }
+
+    if (anyRetrying || releasingSoon) {
+      return {
+        applicable: true,
+        tone: "warning",
+        label: anyRetrying ? "Retrying setup" : "Setting up…",
+        issueTitle: buildNotReadyTitle(blockingKinds.length > 0 ? blockingKinds : pendingKinds, false),
+        issueMessage: anyRetrying
+          ? "A previous attempt failed and setup is being retried automatically. Open details for the error."
+          : "Release is within 24 hours and repository setup is still running in the background.",
+        showInlineBanner: true,
+        passedCount,
+        totalCount,
+        missingGradedParts,
+        checksLoadFailed: false,
+        items,
+        retryableKinds
+      };
+    }
+
     return {
       applicable: true,
       tone: "info",
       label: "Setting up…",
+      issueTitle: null,
       issueMessage: isForgejo
-        ? "The solution repository is being created on GitHub in the background."
+        ? "The solution repository is being created on GitHub in the background. Status updates automatically."
         : "Repositories are being created in the background. Status updates automatically.",
+      showInlineBanner: true,
       passedCount,
       totalCount,
       missingGradedParts,
+      checksLoadFailed: false,
       items,
       retryableKinds
     };
   }
 
   if (!checks) {
+    if (checksError) {
+      return {
+        applicable: true,
+        tone: "warning",
+        label: "Readiness unavailable",
+        issueTitle: null,
+        issueMessage: "Could not load student readiness checks. Refresh to try again.",
+        showInlineBanner: true,
+        passedCount: 0,
+        totalCount: 0,
+        missingGradedParts: false,
+        checksLoadFailed: true,
+        items: [],
+        retryableKinds
+      };
+    }
     return {
       applicable: true,
       tone: "loading",
       label: "Checking readiness…",
+      issueTitle: null,
       issueMessage: null,
+      showInlineBanner: false,
       passedCount: 0,
       totalCount: 0,
       missingGradedParts: false,
+      checksLoadFailed: false,
       items: [],
       retryableKinds
     };
@@ -316,10 +410,13 @@ export function summarizeRepoReadiness({
       applicable: true,
       tone: "warning",
       label: "Setup skipped",
+      issueTitle: null,
       issueMessage: `The ${skippedNames} repository was skipped at creation. Retry from setup details when ready.`,
+      showInlineBanner: true,
       passedCount,
       totalCount,
       missingGradedParts,
+      checksLoadFailed: false,
       items,
       retryableKinds
     };
@@ -331,10 +428,15 @@ export function summarizeRepoReadiness({
       applicable: true,
       tone: "warning",
       label: "Setup incomplete",
-      issueMessage: `${remaining} readiness check${remaining === 1 ? "" : "s"} still pending before students can be graded.`,
+      issueTitle: null,
+      issueMessage: `${remaining} readiness check${remaining === 1 ? "" : "s"} not complete. Open details to inspect.`,
+      // Keep historical / derived-check gaps on the readiness pill + drawer rather than pinning a
+      // permanent banner on Assignment Home when the repositories themselves are ready.
+      showInlineBanner: false,
       passedCount,
       totalCount,
       missingGradedParts,
+      checksLoadFailed: false,
       items,
       retryableKinds
     };
@@ -345,10 +447,13 @@ export function summarizeRepoReadiness({
       applicable: true,
       tone: "warning",
       label: "No graded parts",
+      issueTitle: null,
       issueMessage: `pawtograder.yml has no graded parts yet. Push the grader to ${checks.grader_repo ?? "the solution repository"} before students submit.`,
+      showInlineBanner: true,
       passedCount,
       totalCount,
-      missingGradedParts,
+      missingGradedParts: true,
+      checksLoadFailed: false,
       items,
       retryableKinds
     };
@@ -358,10 +463,13 @@ export function summarizeRepoReadiness({
     applicable: true,
     tone: "ready",
     label: "Ready for students",
+    issueTitle: null,
     issueMessage: null,
+    showInlineBanner: false,
     passedCount,
     totalCount,
     missingGradedParts: false,
+    checksLoadFailed: false,
     items,
     retryableKinds
   };

@@ -11,6 +11,7 @@ let mockPathname = "/course/1/manage/assignments/10";
 let mockAssignment: Record<string, unknown>;
 let mockSetupRows: Record<string, unknown>[] = [];
 let mockChecks: RepoSetupChecks | null = null;
+let mockChecksError: { message: string } | null = null;
 let mockCanManage = true;
 
 jest.mock("next/navigation", () => ({
@@ -46,7 +47,7 @@ jest.mock("@/lib/TableController", () => ({
 jest.mock("@/utils/supabase/client", () => ({
   createClient: () => ({
     from: () => ({ select: () => ({ eq: () => ({}) }) }),
-    rpc: async () => ({ data: mockChecks, error: null })
+    rpc: async () => (mockChecksError ? { data: null, error: mockChecksError } : { data: mockChecks, error: null })
   })
 }));
 
@@ -65,6 +66,7 @@ describe("AssignmentReposAndReadinessBar & AssignmentRepoSetupAlert", () => {
   beforeEach(() => {
     mockPathname = "/course/1/manage/assignments/10";
     mockCanManage = true;
+    mockChecksError = null;
     mockAssignment = {
       id: 10,
       class_id: 1,
@@ -112,34 +114,34 @@ describe("AssignmentReposAndReadinessBar & AssignmentRepoSetupAlert", () => {
     };
   });
 
-  it("shows compact repo links and a collapsed Ready for students trigger when healthy, and opens details in a drawer", async () => {
+  it("shows compact repo links with full org/repo accessibility and opens semantic drawer headings", async () => {
     renderBar();
 
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Ready for students/i })).toBeInTheDocument();
-    });
+    const pill = await screen.findByRole("button", { name: /^Ready for students 7\/7/ });
+    expect(pill).toBeInTheDocument();
 
-    expect(screen.getByRole("link", { name: /cs101-hw1-handout/i })).toHaveAttribute(
-      "href",
-      "https://github.com/pawtograder-org/cs101-hw1-handout"
-    );
-    expect(screen.getByRole("link", { name: /cs101-hw1-solution/i })).toHaveAttribute(
-      "href",
-      "https://github.com/pawtograder-org/cs101-hw1-solution"
-    );
+    const handoutLink = screen.getByRole("link", { name: /pawtograder-org\/cs101-hw1-handout/i });
+    expect(handoutLink).toHaveAttribute("href", "https://github.com/pawtograder-org/cs101-hw1-handout");
+    expect(handoutLink).toHaveAttribute("title", "pawtograder-org/cs101-hw1-handout");
+
+    const solutionLink = screen.getByRole("link", { name: /pawtograder-org\/cs101-hw1-solution/i });
+    expect(solutionLink).toHaveAttribute("href", "https://github.com/pawtograder-org/cs101-hw1-solution");
+
     // Checklist details stay out of the main view until the drawer is opened.
     expect(screen.queryByText("Starter-code fingerprints recorded")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Ready for students/i }));
+    fireEvent.click(pill);
 
     await waitFor(() => {
       expect(screen.getByText("Repository setup & readiness")).toBeInTheDocument();
     });
+    expect(screen.getByRole("heading", { name: "Staff repositories" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Ready for students" })).toBeInTheDocument();
     expect(screen.getByText("Starter-code fingerprints recorded")).toBeInTheDocument();
     expect(screen.getByText("pawtograder.yml read (3 graded parts)")).toBeInTheDocument();
   });
 
-  it("suppresses the duplicate top layout alert on Assignment Home and surfaces inline Retry + drawer details on failure", async () => {
+  it("suppresses the duplicate top layout alert on Assignment Home and surfaces an accessible live alert + Retry on failure", async () => {
     mockSetupRows = [
       mockSetupRows[0],
       {
@@ -163,18 +165,35 @@ describe("AssignmentReposAndReadinessBar & AssignmentRepoSetupAlert", () => {
     renderBar();
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Setup failed/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Setup failed/i })).toBeInTheDocument();
     });
 
-    // Layout alert should not double-render on Assignment Home.
-    expect(screen.queryByText(/Automatic retries have stopped/i)).not.toBeInTheDocument();
-    // Inline bar provides direct Retry + View details controls.
+    // Layout alert should not double-render on Assignment Home (its copy points to Assignment Home).
+    expect(screen.queryByRole("link", { name: "Assignment Home" })).not.toBeInTheDocument();
+
+    // Inline banner is an accessible alert with student-impact consequences and Retry.
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(/student submissions cannot be graded/i);
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+
     fireEvent.click(screen.getByRole("button", { name: "View details" }));
 
     await waitFor(() => {
       expect(screen.getByText("GitHub API 500")).toBeInTheDocument();
     });
+  });
+
+  it("shows Readiness unavailable with a Refresh button if the checks RPC fails", async () => {
+    mockChecks = null;
+    mockChecksError = { message: "Database timeout" };
+
+    renderBar();
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /^Readiness unavailable/i })).toBeInTheDocument();
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent(/Could not load student readiness checks/i);
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeInTheDocument();
   });
 
   it("shows the layout alert with a link back to Assignment Home on sub-pages", async () => {
@@ -192,7 +211,13 @@ describe("AssignmentReposAndReadinessBar & AssignmentRepoSetupAlert", () => {
       }
     ];
 
-    renderBar();
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <AssignmentRepoSetupProvider assignmentId={10}>
+          <AssignmentRepoSetupAlert />
+        </AssignmentRepoSetupProvider>
+      </ChakraProvider>
+    );
 
     await waitFor(() => {
       expect(screen.getByText(/Automatic retries have stopped/i)).toBeInTheDocument();
