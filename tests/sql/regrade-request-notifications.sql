@@ -1,6 +1,7 @@
 -- Regrade request notification settings (#1015, 20261223160000_help_queue_notification_overrides.sql):
--- regrade_request_notification_setting() for every combination of Discord on the user and the class,
--- explicit choices and NULL ("not chosen"); the dialog RPC; and who
+-- regrade_request_notification_setting() is 'all' when not chosen for every combination of Discord
+-- on the user and the class, with no row or a NULL one, and a stored choice wins; the dialog RPC
+-- (including the default for a linked grader in a class with a Discord server); and who
 -- notify_regrade_request_participants() notifies when a comment is added, checked against who can
 -- SELECT the regrade request (disabled and demoted staff, a custom staff role and a group
 -- submission included).
@@ -146,41 +147,63 @@ END $$;
 GRANT EXECUTE ON FUNCTION pg_temp.record_selects(text) TO authenticated;
 
 -- ---------------------------------------------------------------------------------------------
--- The setting: Discord on neither side, the user only, the class only, both
+-- The setting: 'all' when not chosen, for every Discord combination (user linked or not, class
+-- server or not, no row or a row with NULL); a stored 'none' wins in each. Discord never posts
+-- regrade request comments, so the help request rule (none when both have Discord) does not apply.
 -- ---------------------------------------------------------------------------------------------
-DO $$ BEGIN
-  PERFORM pg_temp.ok(pg_temp.setting(2) = 'all', 'no Discord anywhere: all');
+CREATE TEMP TABLE combos (user_linked boolean, class_server boolean, has_row boolean, got text, stored_none text, help text);
+DO $$
+DECLARE v_linked boolean; v_server boolean; v_row boolean;
+BEGIN
+  FOREACH v_linked IN ARRAY ARRAY[false, true] LOOP
+    FOREACH v_server IN ARRAY ARRAY[false, true] LOOP
+      FOREACH v_row IN ARRAY ARRAY[false, true] LOOP
+        UPDATE public.users SET discord_id = CASE WHEN v_linked THEN 'discord-rrn-2' END WHERE user_id = pg_temp.u(2);
+        UPDATE public.classes SET discord_server_id = CASE WHEN v_server THEN 'guild-rrn' END WHERE id = 995401;
+        DELETE FROM public.notification_preferences WHERE class_id = 995401;
+        IF v_row THEN
+          -- A row saved for another setting: no regrade choice, so NULL.
+          INSERT INTO public.notification_preferences (user_id, class_id, discussion_notification)
+          VALUES (pg_temp.u(2), 995401, 'digest');
+          PERFORM pg_temp.ok((SELECT regrade_request_notification FROM public.notification_preferences
+                              WHERE user_id = pg_temp.u(2) AND class_id = 995401) IS NULL,
+                             'a new row without a regrade choice stores NULL, not the old column default');
+        END IF;
+        INSERT INTO combos (user_linked, class_server, has_row, got, help)
+        VALUES (v_linked, v_server, v_row, pg_temp.setting(2),
+                public.help_request_creation_notification_setting(pg_temp.u(2), 995401, NULL)::text);
+        -- A stored none wins.
+        INSERT INTO public.notification_preferences (user_id, class_id, regrade_request_notification)
+        VALUES (pg_temp.u(2), 995401, 'none')
+        ON CONFLICT (user_id, class_id) DO UPDATE SET regrade_request_notification = 'none';
+        UPDATE combos SET stored_none = pg_temp.setting(2)
+        WHERE user_linked = v_linked AND class_server = v_server AND has_row = v_row;
+      END LOOP;
+    END LOOP;
+  END LOOP;
+  PERFORM pg_temp.ok((SELECT count(*) FROM combos) = 8, 'all 8 combinations ran');
+  PERFORM pg_temp.ok(NOT EXISTS (SELECT 1 FROM combos WHERE got IS DISTINCT FROM 'all'),
+                     'not chosen: all for every combination, got ' ||
+                     (SELECT string_agg(format('(linked %s, server %s, row %s) = %s', user_linked, class_server, has_row, got), '; ')
+                      FROM combos WHERE got IS DISTINCT FROM 'all'));
+  PERFORM pg_temp.ok(NOT EXISTS (SELECT 1 FROM combos WHERE stored_none IS DISTINCT FROM 'none'),
+                     'a stored none wins for every combination');
+  -- Help requests keep the Discord rule: none only when the user linked Discord and the class has a server.
+  PERFORM pg_temp.ok(NOT EXISTS (SELECT 1 FROM combos
+                                 WHERE help IS DISTINCT FROM CASE WHEN user_linked AND class_server THEN 'none' ELSE 'all' END),
+                     'help request creation keeps the Discord default');
 END $$;
+-- Leave grader 2 linked, the class with a server and no rows: the case the old default muted.
 UPDATE public.users SET discord_id = 'discord-rrn-2' WHERE user_id = pg_temp.u(2);
-DO $$ BEGIN
-  PERFORM pg_temp.ok(pg_temp.setting(2) = 'all', 'user linked Discord, class has no Discord server: all');
-  PERFORM pg_temp.ok(pg_temp.setting(1) = 'all', 'user without Discord: all');
-END $$;
 UPDATE public.classes SET discord_server_id = 'guild-rrn' WHERE id = 995401;
+DELETE FROM public.notification_preferences WHERE class_id = 995401;
 DO $$ BEGIN
-  PERFORM pg_temp.ok(pg_temp.setting(2) = 'none', 'user linked Discord and class has a Discord server: none');
-  PERFORM pg_temp.ok(pg_temp.setting(1) = 'all', 'class has a Discord server, user has not linked Discord: all');
-  -- One default for both settings.
-  PERFORM pg_temp.ok(public.help_request_creation_notification_setting(pg_temp.u(2), 995401, NULL) = 'none'
-                     AND public.notification_setting_default(pg_temp.u(2), 995401) = 'none'
-                     AND public.notification_setting_default(pg_temp.u(1), 995401) = 'all',
-                     'help and regrade settings share notification_setting_default()');
+  PERFORM pg_temp.ok(pg_temp.setting(2) = 'all' AND pg_temp.setting(1) = 'all', 'no row: all, Discord linked or not');
 END $$;
-
--- A row with no regrade choice (NULL) follows the default; an explicit choice wins either way.
-INSERT INTO public.notification_preferences (user_id, class_id, discussion_notification)
-VALUES (pg_temp.u(2), 995401, 'digest'), (pg_temp.u(1), 995401, 'digest');
+INSERT INTO public.notification_preferences (user_id, class_id, regrade_request_notification)
+VALUES (pg_temp.u(2), 995401, 'all'), (pg_temp.u(1), 995401, 'none');
 DO $$ BEGIN
-  PERFORM pg_temp.ok((SELECT regrade_request_notification FROM public.notification_preferences
-                      WHERE user_id = pg_temp.u(2) AND class_id = 995401) IS NULL,
-                     'a new row without a regrade choice stores NULL, not the old column default');
-  PERFORM pg_temp.ok(pg_temp.setting(2) = 'none', 'NULL follows the default (both sides Discord): none');
-  PERFORM pg_temp.ok(pg_temp.setting(1) = 'all', 'NULL follows the default (no Discord on the user): all');
-END $$;
-UPDATE public.notification_preferences SET regrade_request_notification = 'all' WHERE user_id = pg_temp.u(2);
-UPDATE public.notification_preferences SET regrade_request_notification = 'none' WHERE user_id = pg_temp.u(1);
-DO $$ BEGIN
-  PERFORM pg_temp.ok(pg_temp.setting(2) = 'all', 'explicit all beats the Discord default');
+  PERFORM pg_temp.ok(pg_temp.setting(2) = 'all', 'explicit all');
   PERFORM pg_temp.ok(pg_temp.setting(1) = 'none', 'explicit none beats the all default');
 END $$;
 
@@ -201,6 +224,15 @@ BEGIN
   PERFORM pg_temp.ok(public.get_my_regrade_request_notification_setting(995401) = 'all', 'the dialog shows grader 4''s default');
 END $$;
 RESET ROLE;
+-- A grader who linked Discord, in a class with a Discord server, with no row: the dialog shows all.
+DELETE FROM public.notification_preferences WHERE user_id = pg_temp.u(2) AND class_id = 995401;
+SET LOCAL ROLE authenticated;
+DO $$ BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u(2));
+  PERFORM pg_temp.ok(public.get_my_regrade_request_notification_setting(995401) = 'all',
+                     'the dialog shows all for a Discord-linked grader in a class with a Discord server');
+END $$;
+RESET ROLE;
 DO $$ BEGIN
   PERFORM pg_temp.ok(NOT has_function_privilege('authenticated', 'public.regrade_request_notification_setting(uuid, bigint)', 'EXECUTE')
                      AND NOT has_function_privilege('authenticated', 'public.notification_setting_default(uuid, bigint)', 'EXECUTE')
@@ -212,15 +244,16 @@ DELETE FROM public.notification_preferences WHERE class_id = 995401;
 -- ---------------------------------------------------------------------------------------------
 -- Who a comment notifies
 -- ---------------------------------------------------------------------------------------------
--- a. Class with a Discord server; grader 2 (the assignee) linked Discord and has not chosen: muted.
+-- a. Class with a Discord server; grader 2 (the assignee) linked Discord and has not chosen: notified
+-- (the old default muted them, and Discord does not post the comment).
 DO $$ BEGIN PERFORM pg_temp.comment_recipients('a'); END $$;
 SET LOCAL ROLE authenticated;
 DO $$ BEGIN PERFORM pg_temp.record_selects('a'); END $$;
 RESET ROLE;
 -- The custom-role grader and the group member are notified like the default grader and the owner.
-DO $$ BEGIN PERFORM pg_temp.check_scenario('a', ARRAY[pg_temp.u(1), pg_temp.u(4), pg_temp.u(6), pg_temp.u(7)]); END $$;
+DO $$ BEGIN PERFORM pg_temp.check_scenario('a', ARRAY[pg_temp.u(1), pg_temp.u(2), pg_temp.u(4), pg_temp.u(6), pg_temp.u(7)]); END $$;
 
--- b. The class has no Discord server: grader 2's default is all.
+-- b. The class has no Discord server: the same recipients.
 UPDATE public.classes SET discord_server_id = NULL WHERE id = 995401;
 DO $$ BEGIN PERFORM pg_temp.comment_recipients('b'); END $$;
 SET LOCAL ROLE authenticated;

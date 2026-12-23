@@ -1,12 +1,12 @@
 /**
  * @jest-environment jsdom
  *
- * #1015: the regrade request setting follows the same default as the help request setting (None if
- * the user has linked Discord and the class has a Discord server, All otherwise). Until the user
- * chooses, the stored value is NULL and the dialog shows the default the database applies, fetched
- * with get_my_regrade_request_notification_setting. Save leaves it unset unless the user changes
- * it, so it keeps following the default. The helper text explains the default the same way for
- * both settings.
+ * #1015: the regrade request setting defaults to All whatever the Discord status. Discord never
+ * posts regrade request comments, so the help request rule (None if the user has linked Discord and
+ * the class has a Discord server) does not apply to it. Until the user chooses, the stored value is
+ * NULL and the dialog shows the value the database resolves, fetched with
+ * get_my_regrade_request_notification_setting. Save leaves it unset unless the user changes it. The
+ * helper text says All with no Discord condition; the help request text keeps the Discord rule.
  *
  * Named tests/unit/issue* so deploy.yml's `--testPathPatterns "tests/unit/issue"` lane runs it.
  */
@@ -49,8 +49,9 @@ jest.mock("@/hooks/useAuthState", () => ({
   default: () => ({ user: { id: "user-1" } })
 }));
 
+let mockIdentities: { provider: string }[] = [];
 jest.mock("@/hooks/useIdentities", () => ({
-  useIdentity: () => ({ identities: [{ provider: "discord" }] })
+  useIdentity: () => ({ identities: mockIdentities })
 }));
 
 jest.mock("@/hooks/useClassProfiles", () => ({
@@ -100,8 +101,10 @@ const ROW = {
   discussion_discord_notification: "all"
 };
 
-const DEFAULT_TEXT =
+const HELP_DEFAULT_TEXT =
   "Until you choose, the default is None if you have linked Discord and this class has a Discord server, and All otherwise.";
+const REGRADE_HELPER_TEXT =
+  "Choose whether you are notified about new comments on regrade requests you are assigned to or have commented on. Until you choose, the default is All.";
 
 const regradeSelect = () => screen.getByLabelText("Regrade Request Notifications");
 const discussionSelect = () => screen.getByLabelText("Discussion Board Notifications");
@@ -121,32 +124,54 @@ beforeEach(() => {
   mockUpsert.mockReset().mockResolvedValue({ data: null, error: null });
   mockRpcResults = {
     get_my_help_request_creation_notification_setting: { data: "all", error: null },
-    get_my_regrade_request_notification_setting: { data: "none", error: null }
+    // What the database now returns for a staff member who has not chosen.
+    get_my_regrade_request_notification_setting: { data: "all", error: null }
   };
   mockPreferenceRows = [];
   mockIsStaff = true;
+  mockIdentities = [{ provider: "discord" }];
 });
 
 describe("regrade request setting (#1015)", () => {
-  it("with no saved row, shows the database default and explains it like the help request setting", async () => {
-    render(panel());
-    await waitFor(() => expect(regradeSelect()).toHaveValue("none"));
-    expect(rpcNames()).toEqual(
-      expect.arrayContaining([
-        "get_my_help_request_creation_notification_setting",
-        "get_my_regrade_request_notification_setting"
-      ])
-    );
-    expect(mockRpc).toHaveBeenCalledWith("get_my_regrade_request_notification_setting", { p_class_id: 7 });
-    // The same default text under both settings, and no longer the Discord-only wording.
-    // A plain substring match (exact: false): the helper text starts with the setting's own sentence.
-    expect(screen.getAllByText(DEFAULT_TEXT, { exact: false })).toHaveLength(2);
-    expect(screen.queryByText(/Default is NO email notifications/)).not.toBeInTheDocument();
+  // Every Discord combination the form can see: Discord linked or not, a saved row (with the regrade
+  // setting unchosen) or none. Whether the class has a Discord server is not known to the form; the
+  // SQL test covers it.
+  describe.each([
+    { discord: true, row: false },
+    { discord: true, row: true },
+    { discord: false, row: false },
+    { discord: false, row: true }
+  ])("Discord linked: $discord, saved row: $row", ({ discord, row }) => {
+    it("shows All for an unchosen regrade setting, says the default is All, and keeps the help request rule", async () => {
+      mockIdentities = discord ? [{ provider: "discord" }] : [];
+      mockPreferenceRows = row ? [ROW] : [];
+      render(panel());
+      await waitFor(() => expect(regradeSelect()).toHaveValue("all"));
+      expect(mockRpc).toHaveBeenCalledWith("get_my_regrade_request_notification_setting", { p_class_id: 7 });
+      // The regrade helper text is exactly this, with no Discord condition.
+      expect(screen.getByText(REGRADE_HELPER_TEXT)).toBeInTheDocument();
+      // The Discord rule appears once, under the help request setting only.
+      // A plain substring match (exact: false): the helper text starts with the setting's own sentence.
+      expect(screen.getAllByText(HELP_DEFAULT_TEXT, { exact: false })).toHaveLength(1);
+      expect(screen.queryByText(/Default is NO email notifications/)).not.toBeInTheDocument();
+    });
+  });
+
+  it("a stored None still wins, Discord linked or not", async () => {
+    for (const identities of [[{ provider: "discord" }], []]) {
+      mockIdentities = identities;
+      mockRpc.mockClear();
+      mockPreferenceRows = [{ ...ROW, regrade_request_notification: "none" }];
+      const { unmount } = render(panel());
+      await waitFor(() => expect(regradeSelect()).toHaveValue("none"));
+      expect(mockRpc).not.toHaveBeenCalled();
+      unmount();
+    }
   });
 
   it("says what each option does: the setting covers new comments only", async () => {
     render(panel());
-    await waitFor(() => expect(regradeSelect()).toHaveValue("none"));
+    await waitFor(() => expect(regradeSelect()).toHaveValue("all"));
     const options = Array.from(regradeSelect().querySelectorAll("option")).map((o) =>
       o.textContent?.replace(/\s+/g, " ")
     );
@@ -164,7 +189,7 @@ describe("regrade request setting (#1015)", () => {
   it("an unchosen regrade setting is not saved when another setting changes", async () => {
     mockPreferenceRows = [ROW];
     render(panel());
-    await waitFor(() => expect(regradeSelect()).toHaveValue("none"));
+    await waitFor(() => expect(regradeSelect()).toHaveValue("all"));
     // The help request setting is stored, so only the regrade default is looked up.
     expect(rpcNames()).toEqual(["get_my_regrade_request_notification_setting"]);
 
@@ -176,22 +201,22 @@ describe("regrade request setting (#1015)", () => {
     expect(mockUpsert.mock.calls[0][0]).not.toHaveProperty("help_request_creation_notification");
   });
 
-  it("saves a regrade setting the user chooses, even when it equals nothing stored", async () => {
+  it("saves a regrade setting the user chooses", async () => {
     mockPreferenceRows = [ROW];
     render(panel());
-    await waitFor(() => expect(regradeSelect()).toHaveValue("none"));
-    fireEvent.change(regradeSelect(), { target: { value: "all" } });
+    await waitFor(() => expect(regradeSelect()).toHaveValue("all"));
+    fireEvent.change(regradeSelect(), { target: { value: "none" } });
     fireEvent.click(saveButton());
     await waitFor(() => expect(mockUpsert).toHaveBeenCalled());
-    expect(mockUpsert.mock.calls[0][0]).toMatchObject({ regrade_request_notification: "all" });
+    expect(mockUpsert.mock.calls[0][0]).toMatchObject({ regrade_request_notification: "none" });
     expect(mockUpsert.mock.calls[0][0]).not.toHaveProperty("discussion_notification");
   });
 
   it("shows a stored regrade choice without looking up the default", async () => {
-    mockPreferenceRows = [{ ...ROW, regrade_request_notification: "all" }];
-    mockRpcResults.get_my_regrade_request_notification_setting = { data: "none", error: null };
+    mockPreferenceRows = [{ ...ROW, regrade_request_notification: "none" }];
+    mockRpcResults.get_my_regrade_request_notification_setting = { data: "all", error: null };
     render(panel());
-    await waitFor(() => expect(regradeSelect()).toHaveValue("all"));
+    await waitFor(() => expect(regradeSelect()).toHaveValue("none"));
     expect(mockRpc).not.toHaveBeenCalled();
   });
 

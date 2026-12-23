@@ -251,10 +251,13 @@ export default function NotificationPreferencesPanel({
     }
   }, [initialDiscussionNotification, user?.id, formState, preferences.discussion_notification, handleSave]);
 
-  // notification_setting_default() in SQL, for both settings: Discord replaces these emails only
-  // where the class has a Discord server to post them in.
-  const notChosenDefaultText =
+  // notification_setting_default() in SQL, for help requests only: Discord replaces these emails
+  // only where the class has a Discord server to post them in.
+  const helpNotChosenDefaultText =
     "Until you choose, the default is None if you have linked Discord and this class has a Discord server, and All otherwise.";
+  // regrade_request_notification_setting() in SQL: Discord never posts regrade request comments, so
+  // the default is All whatever the Discord status.
+  const regradeNotChosenDefaultText = "Until you choose, the default is All.";
 
   // Chat notification preferences (localStorage-based)
   const [chatPrefs, setChatPrefs] = useState<ChatNotificationPreferences>(() => {
@@ -508,7 +511,7 @@ export default function NotificationPreferencesPanel({
                 <>
                   <Field
                     label="Help Request Creation Notifications"
-                    helperText={`Choose how you want to be notified when new help requests are created in your class. ${notChosenDefaultText}`}
+                    helperText={`Choose how you want to be notified when new help requests are created in your class. ${helpNotChosenDefaultText}`}
                   >
                     <NativeSelect.Root>
                       <NativeSelect.Field
@@ -531,7 +534,7 @@ export default function NotificationPreferencesPanel({
                   {user?.id && <HelpQueueNotificationOverrides classId={classId} userId={user.id} />}
                   <Field
                     label="Regrade Request Notifications"
-                    helperText={`Choose whether you are notified about new comments on regrade requests you are assigned to or have commented on. ${notChosenDefaultText}`}
+                    helperText={`Choose whether you are notified about new comments on regrade requests you are assigned to or have commented on. ${regradeNotChosenDefaultText}`}
                   >
                     <NativeSelect.Root>
                       <NativeSelect.Field
