@@ -543,15 +543,15 @@ export default function NotificationPreferencesPanel({
                           }));
                         }}
                       >
-                        {/* notify_regrade_request_participants() reads this setting. The notifications
-                            from update_regrade_request_status() (a request opened on your grading, and
-                            escalation to instructors) do not, so None leaves them on. */}
+                        {/* Only notify_regrade_request_participants() reads this setting. The
+                            notifications update_regrade_request_status() sends when a request is
+                            opened or escalated do not, so the options say nothing about them. */}
                         <option value="all">
-                          All: Get a notification and an email for each new comment on these regrade requests.
+                          All: Get a notification and an email when someone else comments on these regrade requests.
                         </option>
                         <option value="none">
-                          None: No notifications or emails about new comments. You are still notified when a regrade
-                          request is opened on your grading, and instructors when one is escalated.
+                          None: No notifications or emails about new comments. This setting does not affect
+                          notifications about opened or escalated requests.
                         </option>
                       </NativeSelect.Field>
                     </NativeSelect.Root>

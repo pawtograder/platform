@@ -150,8 +150,8 @@ describe("regrade request setting (#1015)", () => {
       o.textContent?.replace(/\s+/g, " ")
     );
     expect(options).toEqual([
-      "All: Get a notification and an email for each new comment on these regrade requests.",
-      "None: No notifications or emails about new comments. You are still notified when a regrade request is opened on your grading, and instructors when one is escalated."
+      "All: Get a notification and an email when someone else comments on these regrade requests.",
+      "None: No notifications or emails about new comments. This setting does not affect notifications about opened or escalated requests."
     ]);
     expect(
       screen.getByText(/Choose whether you are notified about new comments on regrade requests you are assigned to/)
