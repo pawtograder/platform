@@ -87,11 +87,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaCheck, FaSort, FaSortDown, FaSortUp, FaTimes } from "react-icons/fa";
 import { TbEye, TbEyeOff } from "react-icons/tb";
 import { describeBulkReleaseResult } from "@/lib/bulkReleaseMessage";
-import {
-  describeSelfReviewMismatches,
-  parseFilteredReleaseResult,
-  type SelectedBulkRow
-} from "@/lib/selfReviewFilteredRelease";
+import { runBulkReleaseCall } from "@/lib/bulkReleaseCall";
+import { describeSelfReviewMismatches, type SelectedBulkRow } from "@/lib/selfReviewFilteredRelease";
 import { groupBySubmissionId } from "@/lib/groupBySubmissionId";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
@@ -1176,6 +1173,7 @@ export default function AssignmentsTable({
   type BulkSnapshot = {
     submissionIds: number[];
     selectedCount: number;
+    incompleteCount: number;
     selfReviewFilterValues: string[] | null;
     selectedRows: SelectedBulkRow[];
   };
@@ -1186,6 +1184,7 @@ export default function AssignmentsTable({
     return {
       submissionIds: [...selectedSubmissionIds],
       selectedCount,
+      incompleteCount: selectedIncompleteCount,
       selfReviewFilterValues: selfReviewFilterActive ? [...selfReviewFilterValues] : null,
       selectedRows: rows.map((row) => ({
         submissionId: row.original.activesubmissionid as number,
@@ -1195,78 +1194,104 @@ export default function AssignmentsTable({
     };
   };
   const [pendingReleaseSnapshot, setPendingReleaseSnapshot] = useState<BulkSnapshot | null>(null);
+  // The dialog explains the selection it was opened for, which a poll can no longer change.
+  const dialogIncompleteCount = pendingReleaseSnapshot?.incompleteCount ?? selectedIncompleteCount;
 
   // Release or unrelease the snapshot's submissions. With a Self Review filter on, the database
   // checks every member of each submission (group partners included) against the filter and acts
   // only if all match, in the same transaction as the release; otherwise nothing changes and the
-  // toast names who did not match. The filter is never cleared for the user: that would silently
-  // widen the action to every student. Without the filter, the existing RPCs run as before.
+  // toast names who did not match. A refused release leaves the filter as it is: clearing it
+  // would silently widen the next click to every student. Without the filter, the existing RPCs
+  // run as before. runBulkReleaseCall keeps the RPC's outcome apart from the table refresh, so a
+  // committed release is never reported as "nothing was released".
   const runBulkAction = async (action: "released" | "unreleased", snapshot: BulkSnapshot) => {
     if (bulkActionLock.current) return;
     bulkActionLock.current = true;
     setBulkAction(action);
-    const filtered = snapshot.selfReviewFilterValues !== null;
+    const verb = action === "released" ? "release" : "unrelease";
+    const filterValues = snapshot.selfReviewFilterValues;
     try {
-      let affected: number;
-      if (snapshot.selfReviewFilterValues !== null) {
-        const { data, error } = await supabase.rpc(
-          action === "released"
-            ? "release_grading_reviews_if_self_review_matches"
-            : "unrelease_grading_reviews_if_self_review_matches",
-          {
-            p_assignment_id: Number(assignment_id),
-            p_submission_ids: snapshot.submissionIds,
-            p_allowed_statuses: snapshot.selfReviewFilterValues
+      const outcome = await runBulkReleaseCall({
+        filtered: filterValues !== null,
+        call: () =>
+          filterValues !== null
+            ? supabase.rpc(
+                action === "released"
+                  ? "release_grading_reviews_if_self_review_matches"
+                  : "unrelease_grading_reviews_if_self_review_matches",
+                {
+                  p_assignment_id: Number(assignment_id),
+                  p_submission_ids: snapshot.submissionIds,
+                  p_allowed_statuses: filterValues
+                }
+              )
+            : supabase.rpc(
+                action === "released"
+                  ? "release_grading_reviews_for_submissions"
+                  : "unrelease_grading_reviews_for_submissions",
+                { p_assignment_id: Number(assignment_id), p_submission_ids: snapshot.submissionIds }
+              ),
+        refresh: () => tableController?.refetchAll()
+      });
+
+      switch (outcome.kind) {
+        case "done": {
+          resetRowSelection();
+          // Report what the RPC actually changed. It touches only each submission's grading
+          // review (never the self-review or meta-grading rounds) and filters on `s.is_active` and
+          // on the review not already being in the target state, so selecting 40 can change 12.
+          const message = describeBulkReleaseResult({
+            affected: outcome.affected,
+            selectedCount: snapshot.selectedCount,
+            action
+          });
+          toaster[message.status]({ title: message.title, description: message.description });
+          if (outcome.refreshError !== undefined) {
+            // eslint-disable-next-line no-console
+            console.error(`Table refresh after bulk ${action} failed:`, outcome.refreshError);
+            toaster.warning({
+              title: "The table did not refresh",
+              description: `The ${verb} was saved. Reload the page to see the current state.`
+            });
           }
-        );
-        if (error)
-          throw new Error(`Failed to ${action === "released" ? "release" : "unrelease"} reviews: ${error.message}`);
-        const result = parseFilteredReleaseResult(data);
-        if (result.mismatches.length > 0) {
+          break;
+        }
+        case "refused": {
           // Show current statuses, so rows that changed since the last poll move now.
           void selfReviewStore.load();
-          const nameFor = (studentProfileId: string) =>
-            getCoreRowModel().rows.find((row) => row.original.student_private_profile_id === studentProfileId)?.original
-              .name;
+          const nameById = new Map<string, string | null>();
+          for (const row of getCoreRowModel().rows) {
+            if (row.original.student_private_profile_id) {
+              nameById.set(row.original.student_private_profile_id, row.original.name);
+            }
+          }
           const message = describeSelfReviewMismatches({
-            mismatches: result.mismatches,
+            mismatches: outcome.mismatches,
             selectedRows: snapshot.selectedRows,
-            nameFor,
+            nameFor: (studentProfileId) => nameById.get(studentProfileId),
             action
           });
           toaster.warning({ title: message.title, description: message.description });
-          return;
+          break;
         }
-        affected = result.affected;
-      } else {
-        const { data, error } = await supabase.rpc(
-          action === "released"
-            ? "release_grading_reviews_for_submissions"
-            : "unrelease_grading_reviews_for_submissions",
-          { p_assignment_id: Number(assignment_id), p_submission_ids: snapshot.submissionIds }
-        );
-        if (error)
-          throw new Error(`Failed to ${action === "released" ? "release" : "unrelease"} reviews: ${error.message}`);
-        affected = typeof data === "number" ? data : 0;
+        case "rejected":
+          // eslint-disable-next-line no-console
+          console.error(`Bulk ${action} refused by the database:`, outcome.error);
+          toaster.error({
+            title: `Nothing was ${action}`,
+            description: getUserFacingErrorMessage(outcome.error, { role: errorRole })
+          });
+          break;
+        case "unknown":
+          // eslint-disable-next-line no-console
+          console.error(`Bulk ${action} gave no readable answer:`, outcome.error);
+          toaster.error({
+            title: `Could not confirm the ${verb}`,
+            description:
+              "No readable answer came back, so the grades may or may not have changed. Reload the page and check them before trying again."
+          });
+          break;
       }
-
-      await tableController?.refetchAll();
-      resetRowSelection();
-      // Report what the RPC actually changed. It touches only each submission's grading review
-      // (never the self-review or meta-grading rounds) and filters on `s.is_active` and on the
-      // review not already being in the target state, so selecting 40 can legitimately change 12.
-      const message = describeBulkReleaseResult({ affected, selectedCount: snapshot.selectedCount, action });
-      toaster[message.status]({ title: message.title, description: message.description });
-    } catch (error) {
-      // eslint-disable-next-line no-console
-      console.error(`Error during bulk ${action} for selection:`, error);
-      // A failed filtered call changed nothing (one transaction), but reload anyway so the table
-      // shows the database's state.
-      if (filtered) void tableController?.refetchAll();
-      toaster.error({
-        title: "Error",
-        description: `Nothing was ${action}. ${getUserFacingErrorMessage(error, { role: errorRole })}`
-      });
     } finally {
       bulkActionLock.current = false;
       setBulkAction(null);
@@ -1353,7 +1378,7 @@ export default function AssignmentsTable({
                 disabled={bulkActionRunning || selectedCount === 0}
                 onClick={async () => {
                   const snapshot = captureBulkSnapshot();
-                  if (selectedIncompleteCount > 0) {
+                  if (snapshot.incompleteCount > 0) {
                     setPendingReleaseSnapshot(snapshot);
                     setIsReleaseIncompleteWarningOpen(true);
                     return;
@@ -1394,9 +1419,8 @@ export default function AssignmentsTable({
             </DialogHeader>
             <DialogBody>
               <Text>
-                {selectedIncompleteCount} selected grading review{selectedIncompleteCount === 1 ? "" : "s"}{" "}
-                {selectedIncompleteCount === 1 ? "is" : "are"} incomplete. Releasing now will publish those grades
-                anyway.
+                {dialogIncompleteCount} selected grading review{dialogIncompleteCount === 1 ? "" : "s"}{" "}
+                {dialogIncompleteCount === 1 ? "is" : "are"} incomplete. Releasing now will publish those grades anyway.
               </Text>
             </DialogBody>
             <DialogFooter flexDirection={{ base: "column", md: "row" }} alignItems="stretch">
@@ -1501,6 +1525,8 @@ export default function AssignmentsTable({
             {hasSelfReview && (
               <Checkbox
                 checked={columnVisibility.self_review}
+                // Hiding the column clears its filter; not while an action that used it is running.
+                disabled={bulkActionRunning}
                 onCheckedChange={() => toggleColumnVisibility("self_review")}
               >
                 Self Review

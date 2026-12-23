@@ -56,17 +56,23 @@ export function describeSelfReviewMismatches(params: {
   action: "released" | "unreleased";
 }): { title: string; description: string } {
   const { mismatches, selectedRows, nameFor, action } = params;
-  const someone = (id: string) => nameFor(id) || "A student";
-  const sentences = mismatches.map((m) => {
-    const selectedHere = selectedRows.filter((r) => r.submissionId === m.submissionId);
-    if (selectedHere.some((r) => r.studentProfileId === m.studentProfileId) || selectedHere.length === 0) {
-      return `${someone(m.studentProfileId)} is ${m.status}.`;
+  // One pass over the selection, and names only for the mismatches that are shown, so a refusal
+  // naming hundreds of students stays linear.
+  const selectedBySubmission = new Map<number, SelectedBulkRow[]>();
+  for (const row of selectedRows) {
+    const rows = selectedBySubmission.get(row.submissionId);
+    if (rows) rows.push(row);
+    else selectedBySubmission.set(row.submissionId, [row]);
+  }
+  const shown = mismatches.slice(0, MAX_NAMED).map((m) => {
+    const selectedHere = selectedBySubmission.get(m.submissionId) ?? [];
+    if (selectedHere.length === 0 || selectedHere.some((r) => r.studentProfileId === m.studentProfileId)) {
+      return `${nameFor(m.studentProfileId) || "A student"} is ${m.status}.`;
     }
     const selectedName = selectedHere.find((r) => r.name)?.name ?? "A selected student";
     return `${selectedName}'s partner ${nameFor(m.studentProfileId) || "(another group member)"} is ${m.status}.`;
   });
-  const shown = sentences.slice(0, MAX_NAMED);
-  const more = sentences.length - MAX_NAMED;
+  const more = mismatches.length - MAX_NAMED;
   if (more > 0) shown.push(`${more} more ${more === 1 ? "does" : "do"} not match either.`);
   const statuses = Array.from(new Set(mismatches.map((m) => m.status)));
   const statusList =

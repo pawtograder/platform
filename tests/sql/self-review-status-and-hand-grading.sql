@@ -292,6 +292,33 @@ RESET ROLE;
 UPDATE public.user_roles SET disabled = false WHERE private_profile_id = pg_temp.p(4);
 UPDATE public.submission_reviews SET grader = NULL WHERE id = pg_temp.self_sr(991059);
 
+-- The check reports which submissions it verified, and only those can be released: inactive ones,
+-- other classes' and memberless ones are left out.
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.ok(
+  public.check_self_review_filter_for_submissions(991052, ARRAY[991053, 991054, 991050, 991059]::bigint[],
+    ARRAY['Completed', 'Pending'])
+    = '{"submission_ids": [991053, 991054], "mismatches": []}'::jsonb,
+  'the check names the submissions it verified: active ones of this assignment');
+RESET ROLE;
+
+-- A dropped individual submitter, and a group whose members are all dropped, have no current
+-- members: their submissions are not verified, so they are not released.
+UPDATE public.user_roles SET disabled = true WHERE private_profile_id IN (pg_temp.p(3), pg_temp.p(4));
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.ok(
+  public.release_grading_reviews_if_self_review_matches(991053, ARRAY[991059]::bigint[], ARRAY['Pending'])
+    = '{"affected": 0, "mismatches": []}'::jsonb AND NOT pg_temp.grading_released(991059),
+  'a group submission with no current members is skipped, not released unchecked');
+SELECT pg_temp.ok(
+  public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991053]::bigint[], ARRAY['Completed'])
+    = '{"affected": 0, "mismatches": []}'::jsonb AND NOT pg_temp.grading_released(991053),
+  'a dropped individual submitter''s submission is skipped');
+RESET ROLE;
+UPDATE public.user_roles SET disabled = false WHERE private_profile_id IN (pg_temp.p(3), pg_temp.p(4));
+
 -- Bad filters, a disabled setting and callers without access release nothing.
 SELECT pg_temp.as_user(pg_temp.u(1));
 SET LOCAL ROLE authenticated;
@@ -592,6 +619,38 @@ SELECT pg_temp.ok(
   AND has_function_privilege('authenticated', 'public.get_assignments_for_student_dashboard(bigint, uuid)', 'execute')
   AND has_function_privilege('service_role', 'public.get_assignments_for_student_dashboard(bigint, uuid)', 'execute'),
   'the recreated dashboard RPC keeps its grants: authenticated and service_role, not anon');
+
+-- ---------------------------------------------------------------------------------------------
+-- Race: a submission that is inactive when the check runs and becomes active before the release
+-- must not be released. To land a change inside that window, this replaces the shared status
+-- function, which the check calls after choosing the submissions, with one that first activates
+-- student 5's older submission 991050. Last in the file: the ROLLBACK below restores everything.
+-- ---------------------------------------------------------------------------------------------
+SELECT pg_temp.ok((SELECT grading_review_id IS NOT NULL FROM public.submissions WHERE id = 991050),
+  'precondition: the inactive submission has a grading review');
+CREATE OR REPLACE FUNCTION public.self_review_statuses(p_assignment_id bigint, p_self_review_rubric_id bigint)
+RETURNS TABLE (student_profile_id uuid, status text)
+LANGUAGE plpgsql VOLATILE SET search_path = '' AS $$
+BEGIN
+  UPDATE public.submissions SET is_active = (id = 991050) WHERE id IN (991050, 991055);
+  RETURN QUERY SELECT ra.assignee_profile_id, 'Pending'::text FROM public.review_assignments ra
+    WHERE ra.assignment_id = p_assignment_id AND ra.rubric_id = p_self_review_rubric_id;
+END $$;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE v jsonb;
+BEGIN
+  v := public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991050, 991054]::bigint[], ARRAY['Pending']);
+  PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = 991050),
+    'precondition: 991050 became active during the call');
+  PERFORM pg_temp.ok(pg_temp.grading_released(991054), 'the verified submission is released');
+  PERFORM pg_temp.ok(v = '{"affected": 1, "mismatches": []}'::jsonb
+                     AND NOT (SELECT sr.released FROM public.submission_reviews sr
+                                JOIN public.submissions s ON s.grading_review_id = sr.id WHERE s.id = 991050),
+    'the submission activated after the check is not released unchecked');
+END $$;
+RESET ROLE;
 
 \echo 'self-review-status-and-hand-grading: all checks passed'
 ROLLBACK;

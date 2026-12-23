@@ -2625,8 +2625,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   check_no_submission_release_dates: "none",
   check_required_check_satisfied_for_uncovered: "none",
-  // Members outside a Self Review filter (#1052): [{ submission_id, student_profile_id, status }].
-  // Ids and status labels only.
+  // Self Review filter check (#1052): { submission_ids: [...], mismatches: [{ submission_id,
+  // student_profile_id, status }] }. Ids and status labels only.
   check_self_review_filter_for_submissions: "none",
   check_unified_realtime_authorization: "none",
   claim_assignment_repo_setup: "none",

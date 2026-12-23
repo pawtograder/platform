@@ -300,7 +300,7 @@ test.describe("Assignment Home: a release under a Self Review filter checks stat
     return gradingReviewReleased(assignmentId, { profileId: pending.private_profile_id });
   }
 
-  test("a failed call or a changed status releases nothing; a changed row leaves the filter", async ({
+  test("a refused, unclear or mismatched call releases nothing and says which it was", async ({
     page,
     browserName
   }) => {
@@ -319,16 +319,37 @@ test.describe("Assignment Home: a release under a Self Review filter checks stat
     const release = page.getByRole("button", { name: /^Release 1 selected submission$/ });
     await expect(release).toBeEnabled();
 
-    // The call fails: nothing is released, the controls unlock and the rows stay.
+    // The database refuses the call (a lock conflict): the toast says nothing was released, the
+    // controls unlock and the rows stay.
     const filteredRelease = "**/rest/v1/rpc/release_grading_reviews_if_self_review_matches*";
+    const toastWith = (text: string) =>
+      page.locator('[data-scope="toast"][data-part="root"]').filter({ hasText: text });
     await page.route(filteredRelease, (route) =>
-      route.fulfill({ status: 500, contentType: "application/json", body: '{"message":"release failed"}' })
+      route.fulfill({
+        status: 409,
+        contentType: "application/json",
+        body: '{"code":"55P03","message":"could not obtain lock on row in relation \\"review_assignments\\""}'
+      })
     );
     await releaseThroughIncompleteDialog(page, release);
-    await expect(page.getByText(/^Nothing was released\./)).toBeVisible({ timeout: 15_000 });
+    await expect(toastWith("Nothing was released")).toBeVisible({ timeout: 15_000 });
     await expect(rowFor(page, pendingName)).toBeVisible();
     await expect(release).toBeEnabled();
     expect(await pendingGradingReviewReleased()).toBe(false);
+    await expect(toastWith("Nothing was released")).toHaveCount(0, { timeout: 30_000 });
+
+    // A gateway error with no database code does not say whether the call committed, so the
+    // toast says the result is unknown rather than that nothing was released.
+    await page.unroute(filteredRelease);
+    await page.route(filteredRelease, (route) =>
+      route.fulfill({ status: 502, contentType: "text/plain", body: "Bad gateway" })
+    );
+    await releaseThroughIncompleteDialog(page, release);
+    await expect(toastWith("Could not confirm the release")).toBeVisible({ timeout: 15_000 });
+    await expect(toastWith("Nothing was released")).toHaveCount(0);
+    await expect(release).toBeEnabled();
+    expect(await pendingGradingReviewReleased()).toBe(false);
+    await expect(toastWith("Could not confirm the release")).toHaveCount(0, { timeout: 30_000 });
     await page.unroute(filteredRelease);
 
     // The student completes their self-review. No reload has run, so the row still reads Pending.

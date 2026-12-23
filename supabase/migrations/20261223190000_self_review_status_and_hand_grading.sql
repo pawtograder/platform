@@ -30,8 +30,9 @@
 -- dates or completion times.
 
 -- self_review_statuses: the one status calculation, shared by the status RPC and the filtered
--- release check so the two cannot disagree. Internal: no guard of its own, so no one but the
--- owner may execute it; the SECURITY DEFINER callers below check access first.
+-- release check so the two cannot disagree. Internal: it has no guard of its own, so execute is
+-- revoked from public, anon and authenticated (service_role keeps the project's default grant);
+-- the SECURITY DEFINER callers below check access first.
 create function public.self_review_statuses(p_assignment_id bigint, p_self_review_rubric_id bigint)
 returns table (student_profile_id uuid, status text)
 language sql
@@ -111,17 +112,20 @@ grant execute on function public.get_self_review_status_for_assignment(bigint) t
 -- check_self_review_filter_for_submissions: before a bulk release or unrelease chosen under a
 -- Self Review filter, find every current member of the selected submissions whose status is not
 -- one the filter allows. A group submission is released for all its members, so a partner who is
--- outside the filter blocks it just as the selected student would. Members are the submitter of
--- an individual submission, or the enrolled (not disabled) student members of the group, the
--- same people Assignment Home lists for the submission.
+-- outside the filter blocks it just as the selected student would. Members are the enrolled (not
+-- disabled) students among the submitter of an individual submission or the members of the group,
+-- the same people Assignment Home lists for the submission.
 --
 -- p_allowed_statuses are the filter's values: 'Completed', 'In Progress', 'Late', 'Pending' and
 -- 'Not assigned' (no self-review). Anything else, an empty list, or an assignment whose
 -- self-review setting is off raises 22023 / 55000, so a bad filter never releases anything.
 --
--- Returns [{"submission_id", "student_profile_id", "status"}] for the members that do not match;
--- [] means every member matches. Submission ids that are not active submissions of this
--- assignment are ignored, as release_grading_reviews_for_submissions ignores them.
+-- Returns {"submission_ids": [...], "mismatches": [{"submission_id", "student_profile_id",
+-- "status"}]}. submission_ids are the submissions that were checked: active submissions of this
+-- assignment and class, with at least one current member. Only these may be released, so a
+-- submission that was inactive, or had no members, when checked is never released by the call
+-- even if it changes before the release runs. An empty mismatch list means every checked member
+-- matches.
 --
 -- Locking. It takes FOR SHARE locks, with NOWAIT, on the members' self-review review_assignments
 -- rows and on the self-review submission_reviews rows of their submissions, then reads the
@@ -137,9 +141,14 @@ grant execute on function public.get_self_review_status_for_assignment(bigint) t
 --     must not wait. FOR SHARE does not conflict with another check's FOR SHARE, and the release
 --     UPDATE that follows touches only the grading review, submissions and comment rows, not
 --     these.
+--   * NOWAIT applies to these two lock statements. The release UPDATE and its cascade triggers that
+--     run afterwards take their own locks and can wait, as they do when the release functions are
+--     called directly.
 --   Not covered: rows inserted during the call (a new review assignment turning "Not assigned"
---   into "Pending", or a first matching submission review) are not locked, and the due date
---   passing during the call is not a row change. Both windows are the length of one call.
+--   into "Pending", or a first matching submission review) are not locked; the due date passing
+--   during the call is not a row change; and enrollment and group membership are read once, not
+--   locked, so a partner added or reinstated during the call is not checked. Each window is the
+--   length of one call.
 create function public.check_self_review_filter_for_submissions(
   p_assignment_id bigint,
   p_submission_ids bigint[],
@@ -157,7 +166,7 @@ declare
   v_self_review_enabled boolean;
   v_members uuid[];
   v_member_submissions bigint[];
-  v_result jsonb;
+  v_mismatches jsonb;
 begin
   select a.class_id, a.self_review_rubric_id, coalesce(srs.enabled, false)
     into v_class_id, v_self_review_rubric_id, v_self_review_enabled
@@ -185,37 +194,37 @@ begin
   end if;
 
   if p_submission_ids is null or cardinality(p_submission_ids) = 0 then
-    return '[]'::jsonb;
+    return jsonb_build_object('submission_ids', '[]'::jsonb, 'mismatches', '[]'::jsonb);
   end if;
 
-  with members as (
-    select s.id as submission_id, s.profile_id as student_profile_id
+  with candidates as (
+    select s.id, s.profile_id, s.assignment_group_id
       from public.submissions s
      where s.id = any (p_submission_ids)
        and s.assignment_id = p_assignment_id
+       and s.class_id = v_class_id
        and s.is_active
-       and s.assignment_group_id is null
-       and s.profile_id is not null
+  ), members as (
+    select c.id as submission_id, c.profile_id as student_profile_id
+      from candidates c
+     where c.assignment_group_id is null and c.profile_id is not null
     union
-    select s.id, agm.profile_id
-      from public.submissions s
-      join public.assignment_groups_members agm on agm.assignment_group_id = s.assignment_group_id
-      join public.user_roles ur
-        on ur.private_profile_id = agm.profile_id
-       and ur.class_id = s.class_id
-       and ur.role = 'student'::public.app_role
-       and ur.disabled = false
-     where s.id = any (p_submission_ids)
-       and s.assignment_id = p_assignment_id
-       and s.is_active
-       and s.assignment_group_id is not null
+    select c.id, agm.profile_id
+      from candidates c
+      join public.assignment_groups_members agm on agm.assignment_group_id = c.assignment_group_id
+     where c.assignment_group_id is not null
   )
   select array_agg(m.submission_id order by m.submission_id, m.student_profile_id),
          array_agg(m.student_profile_id order by m.submission_id, m.student_profile_id)
     into v_member_submissions, v_members
-    from members m;
+    from members m
+    join public.user_roles ur
+      on ur.private_profile_id = m.student_profile_id
+     and ur.class_id = v_class_id
+     and ur.role = 'student'::public.app_role
+     and ur.disabled = false;
   if v_members is null then
-    return '[]'::jsonb;
+    return jsonb_build_object('submission_ids', '[]'::jsonb, 'mismatches', '[]'::jsonb);
   end if;
 
   begin
@@ -254,13 +263,16 @@ begin
            ),
            '[]'::jsonb
          )
-    into v_result
+    into v_mismatches
     from unnest(v_member_submissions, v_members) as m(submission_id, student_profile_id)
     left join public.self_review_statuses(p_assignment_id, v_self_review_rubric_id) st
       on st.student_profile_id = m.student_profile_id
    where coalesce(st.status, 'Not assigned') <> all (p_allowed_statuses);
 
-  return v_result;
+  return jsonb_build_object(
+    'submission_ids', (select jsonb_agg(distinct x) from unnest(v_member_submissions) x),
+    'mismatches', v_mismatches
+  );
 end;
 $$;
 
@@ -271,7 +283,8 @@ grant execute on function public.check_self_review_filter_for_submissions(bigint
 -- release_ / unrelease_grading_reviews_if_self_review_matches: the bulk
 -- actions Assignment Home calls while a Self Review filter is on. One call checks and acts in one
 -- transaction: if any member of the selected submissions is outside the filter, nothing changes
--- and the mismatches come back; otherwise the existing release or unrelease function runs.
+-- and the mismatches come back; otherwise the existing release or unrelease function runs on the
+-- submissions the check verified, never on the raw input list.
 -- SECURITY INVOKER, so that function's checks (RLS on submission_reviews) apply to the caller
 -- exactly as when it is called directly. They set no search_path, so the release cascade
 -- triggers run with the caller's usual one, as they do today.
@@ -287,14 +300,18 @@ volatile
 security invoker
 as $$
 declare
-  v_mismatches jsonb;
+  v_check jsonb;
+  v_verified bigint[];
 begin
-  v_mismatches := public.check_self_review_filter_for_submissions(p_assignment_id, p_submission_ids, p_allowed_statuses);
-  if jsonb_array_length(v_mismatches) > 0 then
-    return jsonb_build_object('affected', 0, 'mismatches', v_mismatches);
+  v_check := public.check_self_review_filter_for_submissions(p_assignment_id, p_submission_ids, p_allowed_statuses);
+  if jsonb_array_length(v_check -> 'mismatches') > 0 then
+    return jsonb_build_object('affected', 0, 'mismatches', v_check -> 'mismatches');
   end if;
+  select coalesce(array_agg(x::bigint), array[]::bigint[])
+    into v_verified
+    from jsonb_array_elements_text(v_check -> 'submission_ids') x;
   return jsonb_build_object(
-    'affected', public.release_grading_reviews_for_submissions(p_assignment_id, p_submission_ids),
+    'affected', public.release_grading_reviews_for_submissions(p_assignment_id, v_verified),
     'mismatches', '[]'::jsonb
   );
 end;
@@ -311,14 +328,18 @@ volatile
 security invoker
 as $$
 declare
-  v_mismatches jsonb;
+  v_check jsonb;
+  v_verified bigint[];
 begin
-  v_mismatches := public.check_self_review_filter_for_submissions(p_assignment_id, p_submission_ids, p_allowed_statuses);
-  if jsonb_array_length(v_mismatches) > 0 then
-    return jsonb_build_object('affected', 0, 'mismatches', v_mismatches);
+  v_check := public.check_self_review_filter_for_submissions(p_assignment_id, p_submission_ids, p_allowed_statuses);
+  if jsonb_array_length(v_check -> 'mismatches') > 0 then
+    return jsonb_build_object('affected', 0, 'mismatches', v_check -> 'mismatches');
   end if;
+  select coalesce(array_agg(x::bigint), array[]::bigint[])
+    into v_verified
+    from jsonb_array_elements_text(v_check -> 'submission_ids') x;
   return jsonb_build_object(
-    'affected', public.unrelease_grading_reviews_for_submissions(p_assignment_id, p_submission_ids),
+    'affected', public.unrelease_grading_reviews_for_submissions(p_assignment_id, v_verified),
     'mismatches', '[]'::jsonb
   );
 end;
