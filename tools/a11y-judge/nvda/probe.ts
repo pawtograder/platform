@@ -102,19 +102,6 @@ export async function main(): Promise<void> {
     return null;
   };
 
-  /** Everything NVDA says in the next `ms`, with the time each phrase arrived. */
-  const listen = async (ms: number): Promise<string[]> => {
-    const from = (await nvda.spokenPhraseLog()).length;
-    const heard: string[] = [];
-    const started = Date.now();
-    while (Date.now() - started < ms) {
-      const phrases = (await nvda.spokenPhraseLog()).slice(from + heard.length);
-      for (const p of phrases) heard.push(`${Date.now() - started}ms ${p}`);
-      await sleep(50);
-    }
-    return heard;
-  };
-
   const openApp = async (route: string) => {
     await chrome.closeAllWindows();
     await chrome.openUrl(baseUrl + route);
@@ -124,7 +111,7 @@ export async function main(): Promise<void> {
     await harness.focusWebArea(focusMainContent(chrome));
   };
 
-  const typingTrials = async (page: string, selector: string) => {
+  const typingTrials = async (page: string, selector: string, label: RegExp) => {
     for (const route of ["user", "host", "paste"] as const) {
       for (let trial = 1; trial <= TRIALS; trial++) {
         const row: Record<string, unknown> = { page, route, trial };
@@ -141,7 +128,7 @@ export async function main(): Promise<void> {
               await nvda.perform(kc.moveToNextEditField, { capture: "initial" });
               const said = await nvda.lastSpokenPhrase();
               hops.push(said);
-              if (!/search/i.test(said)) break;
+              if (label.test(said)) break;
             }
             row.hops = hops;
             await nvda.press("Enter", { capture: false });
@@ -180,14 +167,21 @@ export async function main(): Promise<void> {
       return "ok";
     })()`);
     await sleep(1_500);
-    const focusSpeech = (await nvda.spokenPhraseLog()).slice(-3);
-    await nvda.press("Enter", { capture: false });
-    const heard = await listen(4_000);
+    // Guidepup only logs speech for commands it captures, so both of these must.
+    const said = async (command: () => Promise<void>) => {
+      const from = (await nvda.spokenPhraseLog()).length;
+      await command();
+      return (await nvda.spokenPhraseLog()).slice(from);
+    };
+    const focusSpeech = await said(() => nvda.perform(kc.reportCurrentFocus, { capture: true }));
+    const heard = await said(() => nvda.press("Enter", { capture: true }));
+    await sleep(1_500);
+    const reported = await said(() => nvda.perform(kc.reportCurrentFocus, { capture: true }));
     const focus = await chrome.evalJs(`(() => {
       const a = document.activeElement;
       return a ? a.tagName + " name=" + (a.getAttribute("aria-label") || (a.textContent || "").slice(0, 40)) + " expanded=" + a.getAttribute("aria-expanded") : "none";
     })()`);
-    log({ step, name, found, focusSpeech, heard, focus });
+    log({ step, name, found, focusSpeech, heard, reported, focus });
   };
 
   const guarded = async (name: string, fn: () => Promise<void>) => {
@@ -205,7 +199,7 @@ export async function main(): Promise<void> {
     await guarded("plain", async () => {
       await chrome.openUrl(PLAIN_PAGE);
       await harness.focusWebArea(focusMainContent(chrome));
-      await typingTrials("plain", "input");
+      await typingTrials("plain", "input", /your name/i);
     });
     await loginWithNvda(chrome, harness, seed.student, baseUrl);
     await guarded("help-card", async () => {
@@ -219,7 +213,11 @@ export async function main(): Promise<void> {
     });
     await guarded("survey", async () => {
       await openApp(seed.routes["survey-taking"]);
-      await typingTrials("survey", "#main-content input[type=text], #main-content input:not([type])");
+      await typingTrials(
+        "survey",
+        "#main-content input[type=text], #main-content input:not([type])",
+        /what is your name/i
+      );
     });
     await guarded("help-request", async () => {
       await openApp(seed.routes["office-hours"]);
@@ -228,7 +226,7 @@ export async function main(): Promise<void> {
       );
       if (!href) throw new Error("no new-request link on the office hours page");
       await openApp(href);
-      await typingTrials("help-request", "#main-content textarea");
+      await typingTrials("help-request", "#main-content textarea", /help request description/i);
     });
   } finally {
     await harness.stop();
