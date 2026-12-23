@@ -13,7 +13,6 @@ import {
   UserRoleWithPrivateProfileAndUser
 } from "@/utils/supabase/DatabaseTypes";
 import {
-  Alert,
   Box,
   Container,
   Dialog,
@@ -29,18 +28,21 @@ import {
   VStack
 } from "@chakra-ui/react";
 import { format, parse } from "date-fns";
-import { useParams, useSearchParams, useRouter } from "next/navigation";
+import { useSearchParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { FaCalendar, FaEdit, FaPlus, FaTrash } from "react-icons/fa";
-import { useCourseController } from "@/hooks/useCourseController";
+import { useCourse, useCourseController } from "@/hooks/useCourseController";
+import { CreateLabSectionModal, DAYS_OF_WEEK, EditLabSectionData } from "./CreateLabSectionModal";
+import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
+import { sectionTimeZone } from "@/lib/labDueDate";
+import { upcomingLabMeetings } from "@/lib/sectionMeetings";
 import {
   useIsTableControllerReady,
   useTableControllerTableValues,
   useListTableControllerValues
 } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
-import { Select, MultiValue } from "chakra-react-select";
 import {
   ColumnDef,
   flexRender,
@@ -50,359 +52,6 @@ import {
   getSortedRowModel,
   useReactTable
 } from "@tanstack/react-table";
-
-interface CreateLabSectionData {
-  name: string;
-  day_of_week: DayOfWeek;
-  start_time: string;
-  // Load-bearing, not cosmetic: lab-based assignment deadlines are measured from this time
-  // (calculate_effective_due_date), so it is required rather than optional.
-  end_time: string;
-  lab_leader_ids: string[];
-  meeting_location?: string;
-  description?: string;
-}
-
-interface EditLabSectionData extends CreateLabSectionData {
-  id: number;
-  sis_crn?: number | null;
-}
-
-const DAYS_OF_WEEK: { value: DayOfWeek; label: string }[] = [
-  { value: "monday", label: "Monday" },
-  { value: "tuesday", label: "Tuesday" },
-  { value: "wednesday", label: "Wednesday" },
-  { value: "thursday", label: "Thursday" },
-  { value: "friday", label: "Friday" },
-  { value: "saturday", label: "Saturday" },
-  { value: "sunday", label: "Sunday" }
-];
-
-function CreateLabSectionModal({
-  isOpen,
-  onClose,
-  onSuccess,
-  initialData
-}: {
-  isOpen: boolean;
-  onClose: () => void;
-  onSuccess: () => void;
-  initialData?: EditLabSectionData;
-}) {
-  const { course_id } = useParams();
-  const controller = useCourseController();
-  const supabase = createClient();
-  const [isLoading, setIsLoading] = useState(false);
-  const [selectedLeaders, setSelectedLeaders] = useState<MultiValue<{ value: string; label: string }>>([]);
-
-  const {
-    register,
-    handleSubmit,
-    formState: { errors },
-    reset,
-    setValue
-  } = useForm<CreateLabSectionData>({
-    defaultValues: {
-      name: "",
-      day_of_week: "monday",
-      start_time: "10:00",
-      end_time: "11:00",
-      lab_leader_ids: [],
-      meeting_location: "",
-      description: ""
-    },
-    mode: "onChange"
-  });
-
-  // Get instructors and graders for lab leader selection
-  const staffRolesPredicate = useCallback(
-    (role: UserRoleWithPrivateProfileAndUser) => role.role === "instructor" || role.role === "grader",
-    []
-  );
-  const staffRoles = useListTableControllerValues(controller.userRolesWithProfiles, staffRolesPredicate);
-
-  // Fetch existing lab section leaders when editing
-  useEffect(() => {
-    const fetchLeaders = async () => {
-      if (initialData?.id && initialData.lab_leader_ids) {
-        // Fetch profile names for the selected leader IDs
-        const { data: profiles } = await supabase
-          .from("profiles")
-          .select("id, name")
-          .in("id", initialData.lab_leader_ids);
-
-        if (profiles) {
-          const leaderOptions = profiles.map((p) => ({
-            value: p.id,
-            label: p.name || "Unknown"
-          }));
-          setSelectedLeaders(leaderOptions);
-        }
-      } else {
-        setSelectedLeaders([]);
-      }
-    };
-
-    if (isOpen) {
-      fetchLeaders();
-    }
-  }, [initialData, isOpen, supabase]);
-
-  useEffect(() => {
-    if (initialData) {
-      reset({
-        name: initialData.name,
-        day_of_week: initialData.day_of_week,
-        start_time: initialData.start_time,
-        // Legacy and SIS-imported sections can have no end time; surface it as empty so the
-        // now-required field forces the instructor to supply one before saving.
-        end_time: initialData.end_time ?? "",
-        lab_leader_ids: initialData.lab_leader_ids || [],
-        meeting_location: initialData.meeting_location,
-        description: initialData.description
-      });
-    } else {
-      reset({
-        name: "",
-        day_of_week: "monday",
-        start_time: "10:00",
-        end_time: "11:00",
-        lab_leader_ids: [],
-        meeting_location: "",
-        description: ""
-      });
-    }
-  }, [initialData, isOpen, reset]);
-
-  const onSubmit = useCallback(
-    async (data: CreateLabSectionData) => {
-      setIsLoading(true);
-      try {
-        // Validate at least one lab leader
-        if (!data.lab_leader_ids || data.lab_leader_ids.length === 0) {
-          toaster.error({
-            title: "Validation Error",
-            description: "At least one lab facilitator is required"
-          });
-          setIsLoading(false);
-          return;
-        }
-
-        const labSectionData = {
-          name: data.name,
-          day_of_week: data.day_of_week,
-          start_time: data.start_time,
-          end_time: data.end_time,
-          meeting_location: data.meeting_location || null,
-          description: data.description || null,
-          class_id: Number(course_id),
-          campus: null,
-          meeting_times: null,
-          // Preserve sis_crn when updating, only set to null when creating
-          sis_crn: initialData?.sis_crn ?? null
-        };
-
-        let labSectionId: number;
-
-        if (initialData) {
-          // Update lab section
-          await controller.labSections.update(initialData.id, labSectionData);
-          labSectionId = initialData.id;
-
-          // Update lab section leaders: delete existing and insert new ones
-          const { error: deleteError } = await supabase
-            .from("lab_section_leaders")
-            .delete()
-            .eq("lab_section_id", labSectionId);
-
-          if (deleteError) {
-            throw new Error(`Failed to delete existing leaders: ${deleteError.message}`);
-          }
-
-          if (data.lab_leader_ids.length > 0) {
-            const { error: insertError } = await supabase.from("lab_section_leaders").insert(
-              data.lab_leader_ids.map((profile_id) => ({
-                lab_section_id: labSectionId,
-                profile_id,
-                class_id: Number(course_id)
-              }))
-            );
-
-            if (insertError) {
-              throw new Error(`Failed to insert leaders: ${insertError.message}`);
-            }
-          }
-
-          // Refresh lab section meetings after update to show recalculated meetings
-          await controller.labSectionMeetings.refetchAll();
-          toaster.success({
-            title: "Lab section updated successfully"
-          });
-        } else {
-          // Create lab section
-          const result = await controller.labSections.create(labSectionData);
-          labSectionId = result.id;
-
-          // Insert lab section leaders
-          if (data.lab_leader_ids.length > 0) {
-            const { error: insertError } = await supabase.from("lab_section_leaders").insert(
-              data.lab_leader_ids.map((profile_id) => ({
-                lab_section_id: labSectionId,
-                profile_id,
-                class_id: Number(course_id)
-              }))
-            );
-
-            if (insertError) {
-              throw new Error(`Failed to insert leaders: ${insertError.message}`);
-            }
-          }
-
-          toaster.success({
-            title: "Lab section created successfully"
-          });
-        }
-        onSuccess();
-        onClose();
-      } catch (error) {
-        toaster.error({
-          title: "Error saving lab section",
-          description: error instanceof Error ? error.message : "An unknown error occurred"
-        });
-      } finally {
-        setIsLoading(false);
-      }
-    },
-    [initialData, controller, course_id, onSuccess, onClose, supabase]
-  );
-
-  return (
-    <Portal>
-      <Dialog.Root open={isOpen} onOpenChange={({ open }) => !open && onClose()}>
-        <Dialog.Backdrop />
-        <Dialog.Positioner>
-          <Dialog.Content>
-            <Dialog.Header>
-              <Dialog.Title>{initialData ? "Edit Lab Section" : "Create Lab Section"}</Dialog.Title>
-            </Dialog.Header>
-            <Dialog.Body>
-              <form onSubmit={handleSubmit(onSubmit)}>
-                <VStack gap={4}>
-                  {initialData && (
-                    <Alert.Root status="warning">
-                      <Alert.Indicator />
-                      <Alert.Content>
-                        <Alert.Title>Schedule Change Warning</Alert.Title>
-                        <Alert.Description>
-                          Changing the day of week will automatically recalculate all lab section meetings based on the
-                          new schedule. Existing meetings will be removed and new ones generated.
-                        </Alert.Description>
-                      </Alert.Content>
-                    </Alert.Root>
-                  )}
-
-                  <Field.Root invalid={!!errors.name}>
-                    <Field.Label>Name</Field.Label>
-                    <Input placeholder="e.g., Lab Section A" {...register("name", { required: "Name is required" })} />
-                    <Field.ErrorText>{errors.name?.message}</Field.ErrorText>
-                  </Field.Root>
-
-                  <Field.Root invalid={!!errors.day_of_week}>
-                    <Field.Label>Day of Week</Field.Label>
-                    <NativeSelect.Root>
-                      <NativeSelect.Field {...register("day_of_week", { required: "Day of week is required" })}>
-                        {DAYS_OF_WEEK.map((day) => (
-                          <option key={day.value} value={day.value}>
-                            {day.label}
-                          </option>
-                        ))}
-                      </NativeSelect.Field>
-                    </NativeSelect.Root>
-                    <Field.ErrorText>{errors.day_of_week?.message}</Field.ErrorText>
-                  </Field.Root>
-
-                  <HStack gap={4} width="100%">
-                    <Field.Root invalid={!!errors.start_time}>
-                      <Field.Label>Start Time</Field.Label>
-                      <Input type="time" {...register("start_time", { required: "Start time is required" })} />
-                      <Field.ErrorText>{errors.start_time?.message}</Field.ErrorText>
-                    </Field.Root>
-
-                    <Field.Root invalid={!!errors.end_time}>
-                      <Field.Label>End Time</Field.Label>
-                      <Input
-                        type="time"
-                        {...register("end_time", {
-                          required: "End time is required",
-                          validate: (value, formValues) => {
-                            if (!value || !formValues.start_time) return true;
-                            const startTime = new Date(`2000-01-01T${formValues.start_time}`);
-                            const endTime = new Date(`2000-01-01T${value}`);
-                            return endTime > startTime || "End time must be after start time";
-                          }
-                        })}
-                      />
-                      <Field.HelperText>
-                        Assignment deadlines that are set relative to lab are measured from this time. A section with no
-                        end time recorded — an older section, or one imported from the SIS with unparseable meeting
-                        times — is treated as ending at 11:59:59 PM on its meeting day.
-                      </Field.HelperText>
-                      <Field.ErrorText>{errors.end_time?.message}</Field.ErrorText>
-                    </Field.Root>
-                  </HStack>
-
-                  <Field.Root invalid={!!errors.lab_leader_ids}>
-                    <Field.Label>Lab Facilitators</Field.Label>
-                    <Select
-                      isMulti
-                      options={staffRoles.map((role) => ({
-                        value: role.private_profile_id,
-                        label: `${role.profiles?.name || "Unknown"} (${role.role})`
-                      }))}
-                      value={selectedLeaders}
-                      onChange={(selected) => {
-                        const newLeaders = selected || [];
-                        setSelectedLeaders(newLeaders);
-                        const leaderIds = newLeaders.map((s) => s.value);
-                        setValue("lab_leader_ids", leaderIds, {
-                          shouldValidate: true
-                        });
-                      }}
-                      placeholder="Select lab facilitators..."
-                    />
-                    <Field.ErrorText>{errors.lab_leader_ids?.message}</Field.ErrorText>
-                  </Field.Root>
-
-                  <Field.Root invalid={!!errors.meeting_location}>
-                    <Field.Label>Room Location (Optional)</Field.Label>
-                    <Input placeholder="e.g., Room 101, Building A" {...register("meeting_location")} />
-                    <Field.ErrorText>{errors.meeting_location?.message}</Field.ErrorText>
-                  </Field.Root>
-
-                  <Field.Root invalid={!!errors.description}>
-                    <Field.Label>Description (Optional)</Field.Label>
-                    <Input placeholder="Optional description" {...register("description")} />
-                    <Field.ErrorText>{errors.description?.message}</Field.ErrorText>
-                  </Field.Root>
-                </VStack>
-              </form>
-            </Dialog.Body>
-            <Dialog.Footer>
-              <Dialog.ActionTrigger asChild>
-                <Button variant="outline" onClick={onClose}>
-                  Cancel
-                </Button>
-              </Dialog.ActionTrigger>
-              <Button onClick={handleSubmit(onSubmit)} loading={isLoading} colorPalette="green">
-                {initialData ? "Update" : "Create"}
-              </Button>
-            </Dialog.Footer>
-          </Dialog.Content>
-        </Dialog.Positioner>
-      </Dialog.Root>
-    </Portal>
-  );
-}
 
 function ManageMeetingsModal({
   isOpen,
@@ -549,6 +198,7 @@ function CreateMeetingModal({
   labSection: LabSection | null;
 }) {
   const controller = useCourseController();
+  const { time_zone: courseTimeZone } = useCourse();
   const [isLoading, setIsLoading] = useState(false);
 
   const {
@@ -631,6 +281,8 @@ function CreateMeetingModal({
                       {labSection.end_time
                         ? format(new Date(`2000-01-01T${labSection.end_time}`), "h:mm a")
                         : "Not set"}
+                      {sectionTimeZoneLabel(labSection.time_zone, courseTimeZone) &&
+                        ` ${sectionTimeZoneLabel(labSection.time_zone, courseTimeZone)}`}
                     </Field.HelperText>
                   </Field.Root>
 
@@ -761,6 +413,12 @@ function LabSectionsTable() {
     return format(new Date(`2000-01-01T${time}`), "h:mm a");
   }, []);
 
+  const { time_zone: courseTimeZone } = useCourse();
+  const sectionZoneLabel = useCallback(
+    (sectionZone: string | null) => sectionTimeZoneLabel(sectionZone, courseTimeZone),
+    [courseTimeZone]
+  );
+
   const getDayDisplayName = useCallback((day: string) => {
     return DAYS_OF_WEEK.find((d) => d.value === day)?.label || day;
   }, []);
@@ -768,14 +426,11 @@ function LabSectionsTable() {
   const getUpcomingMeetings = useCallback(
     (labSectionId: number) => {
       const meetings = labSectionMeetings.filter((meeting) => meeting.lab_section_id === labSectionId);
-      // Get today's date as YYYY-MM-DD string for date-only comparison
-      const today = new Date();
-      const todayStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-      return meetings
-        .filter((meeting) => meeting.meeting_date >= todayStr && !meeting.cancelled)
-        .sort((a, b) => a.meeting_date.localeCompare(b.meeting_date));
+      // "Today" where the section meets, not in the browser's zone (#986).
+      const section = labSections.find((s) => s.id === labSectionId);
+      return upcomingLabMeetings(meetings, sectionTimeZone(section, courseTimeZone));
     },
-    [labSectionMeetings]
+    [labSectionMeetings, labSections, courseTimeZone]
   );
 
   // Transform lab sections to include computed data
@@ -810,6 +465,7 @@ function LabSectionsTable() {
         day_of_week: labSection.day_of_week as DayOfWeek,
         start_time: labSection.start_time || "",
         end_time: labSection.end_time || "",
+        time_zone: labSection.time_zone ?? "",
         lab_leader_ids: leaders?.map((l) => l.profile_id) || [],
         meeting_location: labSection.meeting_location || undefined,
         description: labSection.description || undefined,
@@ -884,6 +540,9 @@ function LabSectionsTable() {
             <Text fontSize="sm" color="fg.muted">
               {row.original.start_time ? formatTime(row.original.start_time) : "N/A"}
               {row.original.end_time && ` - ${formatTime(row.original.end_time)}`}
+              {row.original.start_time && sectionZoneLabel(row.original.time_zone) && (
+                <> {sectionZoneLabel(row.original.time_zone)}</>
+              )}
             </Text>
           </VStack>
         ),
@@ -1006,7 +665,16 @@ function LabSectionsTable() {
         )
       }
     ],
-    [getDayDisplayName, formatTime, getUpcomingMeetings, isDeleting, handleDelete, handleEdit, openMeetingsModal]
+    [
+      getDayDisplayName,
+      formatTime,
+      sectionZoneLabel,
+      getUpcomingMeetings,
+      isDeleting,
+      handleDelete,
+      handleEdit,
+      openMeetingsModal
+    ]
   );
 
   // Create table instance

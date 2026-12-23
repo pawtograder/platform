@@ -1,6 +1,7 @@
 "use client";
 
-import { useCourseController } from "@/hooks/useCourseController";
+import { useCourse, useCourseController } from "@/hooks/useCourseController";
+import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { LabSection } from "@/utils/supabase/DatabaseTypes";
 import { Box, Card, Heading, HStack, Text, VStack } from "@chakra-ui/react";
@@ -21,6 +22,7 @@ const DAYS_OF_WEEK: Record<string, string> = {
 
 export default function StudentLabSection() {
   const controller = useCourseController();
+  const { time_zone: courseTimeZone } = useCourse();
   const { role } = useClassProfiles();
 
   // Get lab sections data
@@ -100,6 +102,9 @@ export default function StudentLabSection() {
               <Text fontWeight="medium">
                 {studentLabSection.start_time ? formatTime(studentLabSection.start_time) : "N/A"}
                 {studentLabSection.end_time && ` - ${formatTime(studentLabSection.end_time)}`}
+                {studentLabSection.start_time &&
+                  sectionTimeZoneLabel(studentLabSection.time_zone, courseTimeZone) &&
+                  ` ${sectionTimeZoneLabel(studentLabSection.time_zone, courseTimeZone)}`}
               </Text>
             </VStack>
           </HStack>
