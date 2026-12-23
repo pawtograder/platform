@@ -263,6 +263,13 @@ for (const config of MODES) {
         GOTO
       );
       await expect(staffPage.getByTestId("provisional-total-badge").first()).toBeVisible({ timeout: 60_000 });
+      // The Grade tab's note is written to the student ("until your grade is released").
+      await staffPage.goto(
+        `/course/${ids.course}/assignments/${ids.assignment}/submissions/${ids.submission}/grade`,
+        GOTO
+      );
+      await expect(staffPage.getByText("Autograder subtotal:")).toBeVisible({ timeout: 60_000 });
+      await expect(staffPage.getByTestId("manual-grading-pending")).toHaveCount(0);
 
       // 3. Released: the real total, and no note.
       const { error: releaseError } = await supabase

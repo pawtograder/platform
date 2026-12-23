@@ -108,6 +108,7 @@ export default function GradePage() {
           hasAutograder={hasAutograder}
           hasHandGrading={hasHandGrading}
           manualGradingPending={showsManualGradingPending({
+            viewerIsStaff: isStaffViewer,
             released,
             hasHandGrading: assignmentHasHandGrading,
             submission

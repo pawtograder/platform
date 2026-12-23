@@ -85,16 +85,25 @@ function isSubmissionBeingGraded(submission: SubmissionGradingState | null | und
 }
 
 /**
- * Whether the Grade tab says "manual grading pending": the assignment has hand grading, the grade
- * is not released, and this is the active submission (#1201).
+ * Whether the Grade tab says "manual grading pending": the viewer is a student (or staff viewing
+ * as one), the assignment has hand grading, the grade is not released, and this is the active
+ * submission (#1201). The note is written to the student ("until your grade is released"), so staff
+ * never get it.
  */
 export function showsManualGradingPending(params: {
+  /** From useIsGraderOrInstructor, which is false while staff view as a student. */
+  viewerIsStaff: boolean;
   released: boolean;
   /** From useAssignmentIdsWithHandGrading; `undefined` while loading. */
   hasHandGrading: boolean | undefined;
   submission: SubmissionGradingState | null | undefined;
 }): boolean {
-  return !params.released && params.hasHandGrading === true && isSubmissionBeingGraded(params.submission);
+  return (
+    !params.viewerIsStaff &&
+    !params.released &&
+    params.hasHandGrading === true &&
+    isSubmissionBeingGraded(params.submission)
+  );
 }
 
 /**

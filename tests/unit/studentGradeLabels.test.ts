@@ -544,13 +544,38 @@ describe("only the active submission is pending manual grading", () => {
   const notGraded = { is_active: false, is_not_graded: true };
 
   it("Grade tab: the note shows for the active, unreleased submission only", () => {
-    expect(showsManualGradingPending({ released: false, hasHandGrading: true, submission: active })).toBe(true);
-    expect(showsManualGradingPending({ released: false, hasHandGrading: true, submission: inactive })).toBe(false);
-    expect(showsManualGradingPending({ released: false, hasHandGrading: true, submission: notGraded })).toBe(false);
-    expect(showsManualGradingPending({ released: true, hasHandGrading: true, submission: active })).toBe(false);
-    expect(showsManualGradingPending({ released: false, hasHandGrading: false, submission: active })).toBe(false);
-    expect(showsManualGradingPending({ released: false, hasHandGrading: undefined, submission: active })).toBe(false);
-    expect(showsManualGradingPending({ released: false, hasHandGrading: true, submission: null })).toBe(false);
+    expect(
+      showsManualGradingPending({ viewerIsStaff: false, released: false, hasHandGrading: true, submission: active })
+    ).toBe(true);
+    expect(
+      showsManualGradingPending({ viewerIsStaff: false, released: false, hasHandGrading: true, submission: inactive })
+    ).toBe(false);
+    expect(
+      showsManualGradingPending({ viewerIsStaff: false, released: false, hasHandGrading: true, submission: notGraded })
+    ).toBe(false);
+    expect(
+      showsManualGradingPending({ viewerIsStaff: false, released: true, hasHandGrading: true, submission: active })
+    ).toBe(false);
+    expect(
+      showsManualGradingPending({ viewerIsStaff: false, released: false, hasHandGrading: false, submission: active })
+    ).toBe(false);
+    expect(
+      showsManualGradingPending({
+        viewerIsStaff: false,
+        released: false,
+        hasHandGrading: undefined,
+        submission: active
+      })
+    ).toBe(false);
+    expect(
+      showsManualGradingPending({ viewerIsStaff: false, released: false, hasHandGrading: true, submission: null })
+    ).toBe(false);
+  });
+
+  it("Grade tab: staff never get the student's note, which says 'until your grade is released'", () => {
+    expect(
+      showsManualGradingPending({ viewerIsStaff: true, released: false, hasHandGrading: true, submission: active })
+    ).toBe(false);
   });
 
   it("staff: only the active submission's unreleased total is provisional", () => {
