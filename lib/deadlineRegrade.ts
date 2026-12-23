@@ -90,42 +90,222 @@ export async function stageCandidate(
 }
 
 /**
+ * What Promote would replace for one candidate, read live (deadline_regrade_comparisons): the
+ * student's active submission with its grading review's total (hand grading included), release and
+ * push time, and the preview's score on the same scale. apply_deadline_regrade checks the same
+ * values, so the page and the database agree on what is lost.
+ */
+export type RegradeComparison = Database["public"]["Functions"]["deadline_regrade_comparisons"]["Returns"][number];
+
+const COMPARISON_PAGE_SIZE = 1000;
+
+/** Fetch the comparison for every candidate in a batch, keyed by candidate id. */
+export async function fetchRegradeComparisons(
+  supabase: AnyClient,
+  batchId: number
+): Promise<Map<number, RegradeComparison>> {
+  const byCandidate = new Map<number, RegradeComparison>();
+  for (let from = 0; ; from += COMPARISON_PAGE_SIZE) {
+    const { data, error } = await supabase
+      .rpc("deadline_regrade_comparisons", { p_batch_id: batchId })
+      .order("candidate_id", { ascending: true })
+      .range(from, from + COMPARISON_PAGE_SIZE - 1);
+    if (error) {
+      throw new Error(error.message);
+    }
+    const page = (data ?? []) as RegradeComparison[];
+    page.forEach((row) => byCandidate.set(row.candidate_id, row));
+    if (page.length < COMPARISON_PAGE_SIZE) {
+      break;
+    }
+  }
+  return byCandidate;
+}
+
+export type ApplyDeadlineRegradeResult =
+  | {
+      status: "applied";
+      old_submission_id: number | null;
+      new_submission_id: number;
+      old_score: number | null;
+      new_score: number | null;
+      notified: number;
+    }
+  | { status: "already_applied" }
+  | {
+      status: "active_changed";
+      old_submission_id: number | null;
+      old_score: number | null;
+      new_submission_id?: number;
+      new_score?: number | null;
+    }
+  | {
+      status: "newer_submission";
+      old_submission_id: number;
+      old_score: number | null;
+      current_pushed_at: string;
+      candidate_pushed_at: string;
+    }
+  | {
+      status: "needs_acknowledgement";
+      old_submission_id: number;
+      old_score: number | null;
+      old_released: boolean;
+      old_completed: boolean;
+      old_hand_points: number | null;
+      old_comment_count: number;
+      new_submission_id: number;
+      new_score: number | null;
+    };
+
+/**
  * Promote a candidate's staged submission to active and notify the student(s).
- * Compare-and-swap: the candidate's current/staged values are what the page
- * showed; if either submission changed since, nothing is promoted and the
- * result is `active_changed` with the fresh numbers.
+ * Compare-and-swap on the comparison the page showed: if either submission or
+ * score changed since, nothing is promoted and the result is `active_changed`.
+ * The database also refuses (`newer_submission`) when the active submission's
+ * commit was pushed after the candidate's, and asks for `acknowledgeHandGrading`
+ * (`needs_acknowledgement`) when the active submission's review is completed,
+ * released or has hand grading, which Promote does not carry over.
  */
 export async function applyDeadlineRegrade(
   supabase: AnyClient,
-  candidate: Pick<
-    DeadlineRegradeCandidate,
-    "id" | "current_submission_id" | "current_score" | "staged_submission_id" | "staged_score"
-  >
-): Promise<{
-  status: string;
-  old_submission_id?: number;
-  new_submission_id?: number;
-  old_score?: number;
-  new_score?: number;
-}> {
+  candidateId: number,
+  comparison: Pick<
+    RegradeComparison,
+    "current_submission_id" | "current_score" | "staged_submission_id" | "staged_score"
+  >,
+  options: { acknowledgeHandGrading?: boolean } = {}
+): Promise<ApplyDeadlineRegradeResult> {
   const { data, error } = await supabase.rpc("apply_deadline_regrade", {
-    p_candidate_id: candidate.id,
+    p_candidate_id: candidateId,
     // The generated Args type marks every parameter non-null; SQL NULL is a valid expectation here.
-    p_expected_current_submission_id: candidate.current_submission_id as number,
-    p_expected_current_score: candidate.current_score as number,
-    p_expected_staged_submission_id: candidate.staged_submission_id as number,
-    p_expected_staged_score: candidate.staged_score as number
+    p_expected_current_submission_id: comparison.current_submission_id as number,
+    p_expected_current_score: comparison.current_score as number,
+    p_expected_staged_submission_id: comparison.staged_submission_id as number,
+    p_expected_staged_score: comparison.staged_score as number,
+    p_acknowledge_hand_grading: options.acknowledgeHandGrading ?? false
   });
   if (error) {
     throw new Error(error.message);
   }
-  return data as unknown as {
-    status: string;
-    old_submission_id?: number;
-    new_submission_id?: number;
-    old_score?: number;
-    new_score?: number;
-  };
+  return data as unknown as ApplyDeadlineRegradeResult;
+}
+
+/** How long a started preview run may take before it counts as stuck (the database's limit). */
+export const PREVIEW_RUN_LIMIT_MS = 30 * 60 * 1000;
+/** How long a dispatched preview may wait for a runner before it counts as lost. */
+export const PREVIEW_QUEUE_LIMIT_MS = 24 * 60 * 60 * 1000;
+
+export type PreviewProgress = "idle" | "queued" | "running";
+
+/**
+ * Where a candidate's preview run is, by the rule regrade_reserve_preview_run applies: a dispatched
+ * run waits in the runner queue (up to 24 hours) until autograder-create-submission claims it, and
+ * then has 30 minutes to report. Anything else is idle: never started, finished, failed, or stale.
+ */
+export function previewProgress(
+  c: Pick<DeadlineRegradeCandidate, "decision" | "preview_in_flight" | "staged_triggered_at" | "staged_started_at">,
+  now: number = Date.now()
+): PreviewProgress {
+  if (c.decision !== "pending" || !c.preview_in_flight) return "idle";
+  if (c.staged_started_at) {
+    return now - new Date(c.staged_started_at).getTime() < PREVIEW_RUN_LIMIT_MS ? "running" : "idle";
+  }
+  if (!c.staged_triggered_at) return "queued";
+  return now - new Date(c.staged_triggered_at).getTime() < PREVIEW_QUEUE_LIMIT_MS ? "queued" : "idle";
+}
+
+/**
+ * The grade Promote replaces and what it becomes, in one line, for example
+ * "95, released, includes 10 hand-graded points, becomes 90, unreleased".
+ */
+export function describeReplacedGrade(
+  c: Pick<
+    RegradeComparison,
+    | "current_score"
+    | "current_released"
+    | "current_completed"
+    | "current_hand_points"
+    | "current_comment_count"
+    | "staged_score"
+  >
+): string {
+  const parts: string[] = [
+    c.current_score === null || c.current_score === undefined ? "no score" : `${c.current_score}`
+  ];
+  parts.push(
+    c.current_released ? "released" : c.current_completed ? "grading completed, not released" : "not released"
+  );
+  const hand = Number(c.current_hand_points ?? 0);
+  if (hand !== 0) parts.push(`includes ${hand} hand-graded ${Math.abs(hand) === 1 ? "point" : "points"}`);
+  const comments = Number(c.current_comment_count ?? 0);
+  if (comments > 0) parts.push(`${comments} grading ${comments === 1 ? "comment" : "comments"}`);
+  const next = c.staged_score === null || c.staged_score === undefined ? "no score" : `${c.staged_score}`;
+  return `${parts.join(", ")}, becomes ${next}, unreleased`;
+}
+
+// Errors that will come back for every repository in the batch: the GitHub App
+// is not installed or lacks access, GitHub is rate limiting, or the request
+// never reached the server.
+const REPEATING_ERROR_PATTERNS = [
+  /rate limit/i,
+  /not installed/i,
+  /no octokit/i,
+  /installation/i,
+  /bad credentials/i,
+  /circuit/i,
+  /failed to fetch/i,
+  /network ?error/i,
+  /failed to send a request/i
+];
+
+export function isRepeatingStageError(message: string): boolean {
+  return REPEATING_ERROR_PATTERNS.some((p) => p.test(message));
+}
+
+export type StageAllSummary<T> = {
+  started: T[];
+  failed: Array<{ item: T; message: string }>;
+  /** Set when the run stopped early because the error would repeat for every remaining row. */
+  stoppedBecause: string | null;
+  notAttempted: T[];
+};
+
+/**
+ * Start a preview for each item in order, one at a time. Stops at the first error that will repeat
+ * for every row (see isRepeatingStageError), or after three consecutive failures with the same
+ * message, and reports what happened in one summary instead of a message per row.
+ */
+export async function stageAll<T>(
+  items: T[],
+  stage: (item: T) => Promise<void>,
+  describeError: (e: unknown) => string
+): Promise<StageAllSummary<T>> {
+  const summary: StageAllSummary<T> = { started: [], failed: [], stoppedBecause: null, notAttempted: [] };
+  let lastMessage: string | null = null;
+  let sameInARow = 0;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    try {
+      await stage(item);
+      summary.started.push(item);
+      lastMessage = null;
+      sameInARow = 0;
+    } catch (e) {
+      const message = describeError(e);
+      // Classify on the raw error too: the message shown to the instructor may be reworded.
+      const raw = e instanceof Error ? `${e.message} ${String((e as { details?: unknown }).details ?? "")}` : String(e);
+      summary.failed.push({ item, message });
+      sameInARow = message === lastMessage ? sameInARow + 1 : 1;
+      lastMessage = message;
+      if (isRepeatingStageError(raw) || isRepeatingStageError(message) || sameInARow >= 3) {
+        summary.stoppedBecause = message;
+        summary.notAttempted = items.slice(i + 1);
+        break;
+      }
+    }
+  }
+  return summary;
 }
 
 /** Mark a candidate as skipped (instructor chose not to promote it). */

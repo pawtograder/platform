@@ -726,6 +726,7 @@ export default function EditAssignment() {
             // from the toast even after the form reloads with the new values.
             const scanLateCommits = async () => {
               try {
+                const openBefore = await fetchOpenRegradeBatch(supabase, Number.parseInt(assignment_id as string));
                 const batchId = await enumerateDeadlineRegradeCandidates(supabase, {
                   assignment_id: Number.parseInt(assignment_id as string),
                   old_due_date: oldDue,
@@ -733,7 +734,12 @@ export default function EditAssignment() {
                 });
                 const rows = await fetchRegradeCandidates(supabase, batchId);
                 if (rows.length > 0) {
-                  setRegradePrompt({ batchId, count: rows.length, cause: "class" });
+                  setRegradePrompt({
+                    batchId,
+                    count: rows.length,
+                    cause: "class",
+                    replacesOpenReview: openBefore !== null && openBefore.id !== batchId
+                  });
                 }
               } catch (regradeError) {
                 // Surface softly; the deadline change itself succeeded.

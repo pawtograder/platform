@@ -3,7 +3,11 @@
 import { toaster } from "@/components/ui/toaster";
 import { useIsInstructor } from "@/hooks/useClassProfiles";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
-import { enumerateExceptionRegradeCandidates, fetchRegradeCandidates } from "@/lib/deadlineRegrade";
+import {
+  enumerateExceptionRegradeCandidates,
+  fetchOpenRegradeBatch,
+  fetchRegradeCandidates
+} from "@/lib/deadlineRegrade";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { createClient } from "@/utils/supabase/client";
 import { Button, Dialog, Text } from "@chakra-ui/react";
@@ -15,6 +19,11 @@ export type LateCommitRegradePromptState = {
   count: number;
   /** What moved the deadline: "class" for the assignment's due date, "exception" for a granted extension. */
   cause: "class" | "exception";
+  /**
+   * A review was still open for the assignment when this one was created. The new review replaces
+   * it and carries its commits over, so not every commit in it comes from this change.
+   */
+  replacesOpenReview?: boolean;
 };
 
 /**
@@ -46,9 +55,11 @@ export function LateCommitRegradePrompt({
           </Dialog.Header>
           <Dialog.Body>
             <Text>
-              {prompt?.cause === "exception"
-                ? `The extension you granted moves a deadline past commits that were pushed after the old one. ${who} pushed a commit like this, and it was never graded.`
-                : `You extended this assignment's deadline. ${who} pushed a commit after the old deadline that was never graded.`}{" "}
+              {prompt?.replacesOpenReview
+                ? `${who} pushed a commit after their old deadline and before their new one, and it was never graded. This includes the commits from the review that was still open for this assignment, which this one replaces.`
+                : prompt?.cause === "exception"
+                  ? `The extension you granted moves a deadline past commits that were pushed after the old one. ${who} pushed a commit like this, and it was never graded.`
+                  : `You extended this assignment's deadline. ${who} pushed a commit after the old deadline that was never graded.`}{" "}
               You can grade those commits as previews, compare the scores, and choose which to promote. Nothing changes
               until you promote a commit.
             </Text>
@@ -95,11 +106,17 @@ export function useExceptionRegradeOffer(assignment: { id: number; has_autograde
       if (!isInstructor || !assignment.has_autograder || exceptionIds.length === 0) return;
       const scan = async () => {
         try {
+          const openBefore = await fetchOpenRegradeBatch(supabase, assignment.id);
           const batchId = await enumerateExceptionRegradeCandidates(supabase, exceptionIds);
           if (batchId === null) return;
           const rows = await fetchRegradeCandidates(supabase, batchId);
           if (rows.length > 0) {
-            setPrompt({ batchId, count: rows.length, cause: "exception" });
+            setPrompt({
+              batchId,
+              count: rows.length,
+              cause: "exception",
+              replacesOpenReview: openBefore !== null && openBefore.id !== batchId
+            });
           }
         } catch (error) {
           toaster.create({
@@ -112,7 +129,7 @@ export function useExceptionRegradeOffer(assignment: { id: number; has_autograde
       };
       await scan();
     },
-    [supabase, isInstructor, assignment.has_autograder, errorRole]
+    [supabase, isInstructor, assignment.id, assignment.has_autograder, errorRole]
   );
 
   return { prompt, closePrompt: useCallback(() => setPrompt(null), []), offer };
