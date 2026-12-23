@@ -807,9 +807,8 @@ export default class TableController<
    */
   private _postSsrCatchUpDone: boolean = false;
   private _closed: boolean = false;
-  /** Resolves when {@link close} runs; lets {@link refetchAllAfterWrite} stop waiting. */
-  private _resolveClosed: () => void = () => {};
-  private _whenClosed: Promise<void> = new Promise<void>((resolve) => (this._resolveClosed = resolve));
+  /** Post-write reloads in progress; {@link close} aborts them. */
+  private _postWriteReloads: Set<AbortController> = new Set();
   private _realtimeFilter: RealtimeFilter<RelationName> | null = null;
   private _shouldRefetchUncachedIdOnly: ((id: IDType) => boolean) | null = null;
   private _fullRefetchOnReconnect: boolean = false;
@@ -1346,7 +1345,7 @@ export default class TableController<
   /**
    * Fetch initial data with pagination
    */
-  private async _fetchInitialData(loadEntireTable: boolean): Promise<ResultOne[]> {
+  private async _fetchInitialData(loadEntireTable: boolean, signal?: AbortSignal): Promise<ResultOne[]> {
     const rows: ResultOne[] = [];
     let page = 0;
     const pageSize = POSTGREST_PAGE_SIZE_DEFAULT;
@@ -1371,7 +1370,9 @@ export default class TableController<
           if (rangeStart >= nRows) break;
           rangeEnd = Math.min(rangeEnd, nRows - 1);
         }
-        const { data, error } = await orderedQuery.range(rangeStart, rangeEnd);
+        const pageQuery = orderedQuery.range(rangeStart, rangeEnd);
+        const { data, error } = await (signal ? pageQuery.abortSignal(signal) : pageQuery);
+        if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
         if (this._closed) {
           return [];
         }
@@ -1405,14 +1406,19 @@ export default class TableController<
   /**
    * Refetch all data and notify subscribers of changes (full refresh)
    */
-  private async _refetchAllDataFull({ throwOnError = false }: { throwOnError?: boolean } = {}): Promise<void> {
+  private async _refetchAllDataFull({
+    throwOnError = false,
+    signal
+  }: { throwOnError?: boolean; signal?: AbortSignal } = {}): Promise<void> {
     // Set refetch state to true and notify listeners
     this._isRefetching = true;
     this._refetchListeners.forEach((listener) => listener(true));
 
     try {
       const oldRows = [...this._rows];
-      const newData = await this._fetchInitialData(true);
+      const newData = await this._fetchInitialData(true, signal);
+      // An aborted reload applies nothing, however far it got.
+      if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
 
       // Convert new data to our internal format
       const newRows = newData.map((row) => ({
@@ -1496,8 +1502,11 @@ export default class TableController<
         }
       }
     } catch (error) {
-      Sentry.captureException(error);
-      this._onError?.(error);
+      // An abort is the caller giving up (timeout or close), not a failure to report.
+      if (!signal?.aborted) {
+        Sentry.captureException(error);
+        this._onError?.(error);
+      }
       if (throwOnError) throw error;
     } finally {
       // Set refetch state to false and notify listeners
@@ -1561,8 +1570,9 @@ export default class TableController<
    * in flight, which may have read before the write committed: it waits for that one (and for the
    * initial load) and then fetches every row, never only rows newer than the `updated_at`
    * watermark. It rejects if the fetch fails or if waiting and fetching take longer than
-   * `timeoutMs`, so the caller can warn that the page may be out of date; a fetch still pending
-   * then lands later. It resolves without fetching if the controller closes first.
+   * `timeoutMs`, so the caller can warn that the page may be out of date. It resolves if the
+   * controller closes first. A timeout or close aborts the requests, and an aborted reload
+   * applies nothing.
    */
   async refetchAllAfterWrite(timeoutMs = 30_000): Promise<void> {
     if (this._closed) {
@@ -1570,27 +1580,31 @@ export default class TableController<
         `TableController for table '${this._table}' is closed. Cannot call refetchAllAfterWrite(). This indicates a stale reference is being used.`
       );
     }
+    const abort = new AbortController();
+    this._postWriteReloads.add(abort);
+    const aborted = new Promise<"aborted">((resolve) =>
+      abort.signal.addEventListener("abort", () => resolve("aborted"), { once: true })
+    );
+    const timer = setTimeout(
+      () => abort.abort(new Error(`Reloading '${this._table}' after a write took longer than ${timeoutMs} ms`)),
+      timeoutMs
+    );
     const run = (async () => {
       await this.readyPromise;
-      while (this._isRefetching && !this._closed) {
-        await this.waitForRefetchToComplete();
+      while (this._isRefetching && !abort.signal.aborted) {
+        await Promise.race([this.waitForRefetchToComplete(), aborted]);
       }
-      if (this._closed) return;
-      await this._refetchAllDataFull({ throwOnError: true });
+      if (abort.signal.aborted) return;
+      await this._refetchAllDataFull({ throwOnError: true, signal: abort.signal });
     })();
-    // After a timeout or close nobody awaits `run`; keep its failure from going unhandled.
+    // After an abort nobody awaits `run`; keep its failure from going unhandled.
     run.catch(() => {});
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), timeoutMs);
-    });
     try {
-      const outcome = await Promise.race([run.then(() => "done" as const), timedOut, this._whenClosed]);
-      if (outcome === "timeout") {
-        throw new Error(`Reloading '${this._table}' after a write took longer than ${timeoutMs} ms`);
-      }
+      const outcome = await Promise.race([run.then(() => "done" as const), aborted]);
+      if (outcome === "aborted" && !this._closed) throw abort.signal.reason;
     } finally {
       clearTimeout(timer);
+      this._postWriteReloads.delete(abort);
     }
   }
 
@@ -2152,7 +2166,8 @@ export default class TableController<
       return;
     }
     this._closed = true;
-    this._resolveClosed();
+    for (const reload of this._postWriteReloads) reload.abort(new Error("TableController closed"));
+    this._postWriteReloads.clear();
     unregisterRowSource(this._bugReportRef);
     this._bugReportRef = undefined;
 

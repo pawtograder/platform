@@ -36,21 +36,25 @@ function jsonResponse(body: unknown): Response {
 /**
  * A fake PostgREST for assignment_groups; other tables are empty. Each response is the table as it
  * was when the request arrived, so holding a response back models a read that happened before a
- * later write committed.
+ * later write committed. A held request rejects when its abort signal fires, as fetch does.
  */
 export function fakeGroupsServer(initial: Group[]) {
   let groups: Group[] = clone(initial);
   const requests: URL[] = [];
+  /** The abort signal each request was sent with, in request order (undefined if none). */
+  const signals: (AbortSignal | undefined)[] = [];
   let hold: Promise<void> | null = null;
   let failing = false;
   let delayMs = 0;
   const client = createClient<Database>("http://localhost:54321", "test", {
     auth: { persistSession: false, autoRefreshToken: false },
     global: {
-      fetch: async (input) => {
+      fetch: async (input, init) => {
         const url = new URL(String(input));
         if (!url.pathname.endsWith("/assignment_groups")) return jsonResponse([]);
         requests.push(url);
+        const signal = init?.signal ?? undefined;
+        signals.push(signal);
         if (failing) {
           return { ...jsonResponse({ message: "unavailable" }), ok: false, status: 503 } as unknown as Response;
         }
@@ -70,7 +74,18 @@ export function fakeGroupsServer(initial: Group[]) {
         const offset = Number(url.searchParams.get("offset") ?? 0);
         const limit = Number(url.searchParams.get("limit") ?? rows.length);
         if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs * (0.5 + Math.random())));
-        if (hold) await hold;
+        if (hold) {
+          const held = hold;
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => reject(new DOMException("The operation was aborted.", "AbortError"));
+            if (signal?.aborted) return onAbort();
+            signal?.addEventListener("abort", onAbort, { once: true });
+            void held.then(() => {
+              signal?.removeEventListener("abort", onAbort);
+              resolve();
+            });
+          });
+        }
         return jsonResponse(rows.slice(offset, offset + limit));
       }
     }
@@ -78,6 +93,7 @@ export function fakeGroupsServer(initial: Group[]) {
   return {
     client,
     requests,
+    signals,
     get groups() {
       return clone(groups);
     },
@@ -151,6 +167,22 @@ export function groupsMessage(rowIds: number[]): BroadcastMessage {
     row_ids: rowIds,
     affected_count: rowIds.length,
     requires_refetch: false,
+    timestamp: new Date().toISOString()
+  };
+}
+
+/**
+ * The message it sends once a transaction has named more than MAX_IDS (10) groups: a BULK_UPDATE,
+ * which the controller reloads on whatever affected_count says.
+ */
+export function bulkReloadMessage(affectedCount: number): BroadcastMessage {
+  return {
+    type: "table_change",
+    operation: "BULK_UPDATE",
+    table: "assignment_groups",
+    class_id: 1,
+    affected_count: affectedCount,
+    requires_refetch: true,
     timestamp: new Date().toISOString()
   };
 }

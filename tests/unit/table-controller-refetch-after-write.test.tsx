@@ -15,6 +15,7 @@ import { CourseController } from "@/hooks/useCourseController";
 import { AssignmentController } from "@/hooks/useAssignment";
 import {
   SELECT,
+  bulkReloadMessage,
   fakeGroupsServer,
   fakeRealtime,
   groupA,
@@ -135,7 +136,7 @@ describe("refetchAllAfterWrite", () => {
     }
   });
 
-  it("stops waiting for a stalled refetch after its time limit, and still fetches once it lands", async () => {
+  it("gives up on a stalled refetch after its time limit, and fetches nothing later", async () => {
     const server = fakeGroupsServer([groupA(["s1"])]);
     const controller = makeGroupsController(server);
     try {
@@ -147,12 +148,50 @@ describe("refetchAllAfterWrite", () => {
       await expect(controller.refetchAllAfterWrite(50)).rejects.toThrow(/longer than 50 ms/);
       release();
       await stalled;
-      // The reload it queued runs after the stalled refetch and brings the write.
-      await waitFor(() => expect(membersOf(controller, 1)).toEqual(["s1", "s2"]));
-      expect(server.requests).toHaveLength(3);
+      await sleep(20);
+      expect(server.requests).toHaveLength(2);
     } finally {
       controller.close();
     }
+  });
+
+  it("aborts its own request at the time limit, and the aborted reload applies nothing", async () => {
+    const server = fakeGroupsServer([groupA(["s1"])]);
+    const controller = makeGroupsController(server);
+    try {
+      await controller.readyPromise;
+      server.commit([groupA(["s1", "s2"])]);
+      const release = server.holdResponses();
+      const reload = controller.refetchAllAfterWrite(300);
+      await waitFor(() => expect(server.requests).toHaveLength(2), { interval: 5 });
+      const signal = server.signals[1];
+      expect(signal?.aborted).toBe(false);
+      await expect(reload).rejects.toThrow(/longer than 300 ms/);
+      expect(signal?.aborted).toBe(true);
+      release();
+      await sleep(20);
+      expect(membersOf(controller, 1)).toEqual(["s1"]);
+      expect(controller.isRefetching).toBe(false);
+    } finally {
+      controller.close();
+    }
+  });
+
+  it("aborts its request when the controller closes, resolves, and applies nothing", async () => {
+    const server = fakeGroupsServer([groupA(["s1"])]);
+    const controller = makeGroupsController(server);
+    await controller.readyPromise;
+    server.commit([groupA(["s1", "s2"])]);
+    const release = server.holdResponses();
+    const reload = controller.refetchAllAfterWrite();
+    await waitFor(() => expect(server.requests).toHaveLength(2));
+    controller.close();
+    expect(server.signals[1]?.aborted).toBe(true);
+    await expect(reload).resolves.toBeUndefined();
+    release();
+    await sleep(20);
+    expect(membersOf(controller, 1)).toEqual(["s1"]);
+    expect(server.requests).toHaveLength(2);
   });
 
   it("resolves when the controller closes while it waits", async () => {
@@ -207,10 +246,37 @@ describe("assignment_groups broadcasts", () => {
     }
   });
 
+  for (const count of [10, 11, 49, 300]) {
+    it(`a publish of ${count} groups ends with every group, reloading fully only past 10`, async () => {
+      // The trigger names at most 10 groups one by one, then sends one BULK_UPDATE whose
+      // affected_count (11) is below the 50 other tables use for bulk messages.
+      const created = Array.from({ length: count }, (_, i) => ({ ...groupA([`p${i}`]), id: 1000 + i, name: `g${i}` }));
+      const server = fakeGroupsServer([]);
+      const { realtime, send } = fakeRealtime();
+      const controller = makeGroupsController(server, realtime);
+      try {
+        await controller.readyPromise;
+        const before = server.requests.length;
+        server.commit(created);
+        for (const group of created.slice(0, 10)) send(groupsMessage([group.id]));
+        if (count > 10) send(bulkReloadMessage(11));
+        await waitFor(() => expect(controller.rows).toHaveLength(count));
+        await sleep(50);
+        const reads = server.requests.slice(before);
+        const fullReloads = reads.filter((url) => !url.searchParams.has("id")).length;
+        expect(fullReloads).toBe(count > 10 ? 1 : 0);
+        expect(reads.length).toBeLessThanOrEqual(2);
+        expect(membersOf(controller, 1000 + count - 1)).toEqual([`p${count - 1}`]);
+      } finally {
+        controller.close();
+      }
+    });
+  }
+
   it("merge the messages of one publish into one batch of refetches", async () => {
     // publish_assignment_group_changes writes one statement per group and per member; the trigger
-    // sends each group id once per transaction, up to MAX_IDS (50) one-id messages.
-    const created = Array.from({ length: 50 }, (_, i) => ({ ...groupA([`p${i}`, `q${i}`]), id: 1000 + i }));
+    // sends each group id once per transaction, up to MAX_IDS (10) one-id messages.
+    const created = Array.from({ length: 10 }, (_, i) => ({ ...groupA([`p${i}`, `q${i}`]), id: 1000 + i }));
     const server = fakeGroupsServer([]);
     const { realtime, send } = fakeRealtime();
     const controller = makeGroupsController(server, realtime);
@@ -219,7 +285,7 @@ describe("assignment_groups broadcasts", () => {
       const before = server.requests.length;
       server.commit(created);
       for (const group of created) send(groupsMessage([group.id]));
-      await waitFor(() => expect(controller.rows).toHaveLength(50));
+      await waitFor(() => expect(controller.rows).toHaveLength(10));
       await sleep(20);
       expect(server.requests.length - before).toBe(1);
     } finally {
