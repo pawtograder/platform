@@ -16186,6 +16186,15 @@ export type Database = {
         Returns: boolean;
       };
       github_team_slugify: { Args: { p_value: string }; Returns: string };
+      gradebook_assignment_release_summary: {
+        Args: { p_class_id: number };
+        Returns: {
+          assignment_id: number;
+          graded_count: number;
+          released_count: number;
+          review_round: string;
+        }[];
+      };
       gradebook_auto_layout: {
         Args: { p_gradebook_id: number };
         Returns: undefined;
@@ -16193,6 +16202,15 @@ export type Database = {
       gradebook_auto_layout_inner: {
         Args: { p_gradebook_id: number };
         Returns: undefined;
+      };
+      gradebook_column_clear_public_cells: {
+        Args: {
+          p_class_id: number;
+          p_column_id: number;
+          p_queue_dependents: boolean;
+          p_student_ids: string[];
+        };
+        Returns: string[];
       };
       gradebook_column_family_display_name: {
         Args: { p_family: string };
@@ -16293,6 +16311,10 @@ export type Database = {
       gradebook_columns_reorder_inner: {
         Args: { p_ordered_column_ids: number[] };
         Returns: undefined;
+      };
+      gradebook_columns_set_dependencies_and_recalculate: {
+        Args: { p_columns: Json; p_gradebook_id: number };
+        Returns: number;
       };
       gradebook_columns_set_group: {
         Args: { p_column_ids: number[]; p_group_id: number };
@@ -17038,6 +17060,10 @@ export type Database = {
       };
       set_discussion_thread_visibility: {
         Args: { p_instructors_only: boolean; p_thread_id: number };
+        Returns: undefined;
+      };
+      set_gradebook_column_students_released: {
+        Args: { p_column_id: number; p_released: boolean; p_student_ids: Json };
         Returns: undefined;
       };
       set_help_queue_notification_override: {

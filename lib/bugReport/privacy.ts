@@ -3193,8 +3193,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   github_org_invite_window_open: "none",
   // UNCERTAIN: Pure slug helper; output is only PII when the input is built from usernames (team names), marked handle to be safe
   github_team_slugify: "handle",
+  gradebook_assignment_release_summary: "none",
   gradebook_auto_layout: "none",
   gradebook_auto_layout_inner: "none",
+  gradebook_column_clear_public_cells: "none",
   gradebook_column_family_display_name: "none",
   gradebook_column_group_create: "none",
   gradebook_column_move_left: { $table: "gradebook_columns" },
@@ -3206,6 +3208,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_columns_compact_groups: "none",
   gradebook_columns_reorder: "none",
   gradebook_columns_reorder_inner: "none",
+  gradebook_columns_set_dependencies_and_recalculate: "none",
   gradebook_columns_set_group: "none",
   gradebook_columns_set_topic: "none",
   gradebook_common_name_prefix: "none",
@@ -3402,6 +3405,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   set_course_gemini_key: "none",
   set_discussion_thread_topic: "none",
   set_discussion_thread_visibility: "none",
+  set_gradebook_column_students_released: "none",
   set_help_queue_notification_override: "none",
   set_pr_state: "none",
   // Service-role only, like the batch form below: booleans and ids.

@@ -6,6 +6,8 @@ export type GradebookExpressionValue = {
   score: number | null;
   score_override: number | null;
   is_missing?: boolean | null;
+  /** True when this value is released to (visible to) the student. See `is_released(...)`. */
+  is_released?: boolean | null;
   is_droppable: boolean;
   is_excused: boolean;
   max_score: number;
@@ -426,6 +428,28 @@ export function addCommonExpressionFunctions(
       }
     }
     return ret;
+  }) as (...args: never[]) => unknown;
+
+  // is_released(value): true when the student can see this gradebook column value. Accepts a
+  // single gradebook value object, or an array/matrix of them (e.g. from gradebook_columns("hw-*")),
+  // in which case it is released iff every element is released.
+  // It reads only the `is_released` field that the value builders set with cellReleasedToStudent
+  // (shared.ts): released normal columns are true; staff-only and calculated columns, bare numbers
+  // (e.g. from assignments()) and values without the field are false. It never falls back to the
+  // row's raw `released` flag, which on a staff-only or calculated column does not mean the student
+  // sees it. Use assignment_released() for assignments.
+  const releasedForValue = (value: unknown): boolean => {
+    if (isGradebookExpressionValue(value)) {
+      return (value as GradebookExpressionValue).is_released === true;
+    }
+    return false;
+  };
+  imports["is_released"] = ((value: unknown) => {
+    const values = isDenseMatrix(value) ? value.toArray() : value;
+    if (Array.isArray(values)) {
+      return values.every((v) => releasedForValue(v));
+    }
+    return releasedForValue(values);
   }) as (...args: never[]) => unknown;
 
   imports["case_when"] = ((conditions: Matrix<unknown>) => {
