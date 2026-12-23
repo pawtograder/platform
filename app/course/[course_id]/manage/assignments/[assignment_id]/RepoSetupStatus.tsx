@@ -637,13 +637,13 @@ export function AssignmentReposAndReadinessBar() {
           variant={summary.tone === "ready" ? "subtle" : "surface"}
           colorPalette={palette}
           onClick={() => setDrawerOpen(true)}
-          aria-label={`Repository setup and student readiness: ${summary.label}${summary.totalCount > 0 ? `, ${summary.passedCount} of ${summary.totalCount} checks passed` : ""}`}
+          aria-label={`Repository setup and student readiness: ${summary.label}${summary.totalCount > 0 && !summary.missingGradedParts ? `, ${summary.passedCount} of ${summary.totalCount} checks passed` : ""}`}
         >
           <ReadinessToneIcon tone={summary.tone} />
           <Text as="span" fontWeight="medium">
             {summary.label}
           </Text>
-          {summary.totalCount > 0 && (
+          {summary.totalCount > 0 && !summary.missingGradedParts && (
             <Text as="span" opacity={0.8} fontVariantNumeric="tabular-nums">
               {summary.passedCount}/{summary.totalCount}
             </Text>
