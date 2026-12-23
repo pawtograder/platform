@@ -1231,9 +1231,10 @@ export function preflightGradebookSchemaPlan(
   const dependencyRefresh: string[] = [];
   const edges = new Map<string, string[]>();
 
-  // A prefix that reads columns or assignments is evaluated with every expression, but a
-  // rule-managed standing column stores only its attempt ids (the database regenerates them), so
-  // recalculation does not load what the prefix reads for it. Say so instead of failing silently.
+  // The prefix is evaluated with every expression, rule-managed standing columns included. The
+  // recalculation loads whatever its top-level statements read for every column
+  // (prefixReadDependencies in gradebook-column-recalculate), but a prefix that names nothing fails
+  // them all, and preflight skips rule-managed standings, so check the prefix on its own.
   if (effectivePrefix && effectivePrefix.trim() !== "" && !prefixSyntaxReported) {
     const prefixOnly = resolve("0", desiredUniverse, desiredSlugById, effectivePrefix);
     const standingList = [...ruleManaged.keys()].map((s) => `"${s}"`).join(", ");
@@ -1245,16 +1246,6 @@ export function preflightGradebookSchemaPlan(
         (ruleManaged.size > 0 ? ` (rule-managed standing column(s) ${standingList} would fail to calculate)` : "");
       if (prefixChange) errors.push(msg);
       else if (ruleManaged.size > 0) warnings.push(msg);
-    } else if (prefixOnly.deps && ruleManaged.size > 0) {
-      const read = [
-        ...prefixOnly.deps.gradebook_columns.map((s) => `"${s}"`),
-        ...prefixOnly.deps.assignments.map((id) => `assignment ${id}`)
-      ];
-      warnings.push(
-        `expression_prefix reads ${read.join(", ")}, but rule-managed standing column(s) ${standingList} ` +
-          `store only their attempt dependencies, so recalculation does not load those values for them. ` +
-          `If the prefix dereferences them (e.g. .score), those standing columns will fail to calculate.`
-      );
     }
   }
 
@@ -1614,4 +1605,68 @@ export function buildGradebookSchemaRpcPlan(
           },
     column_order: plan.reorder_needed ? plan.desired_column_order : null
   };
+}
+
+/** A column as `gradebook columns release` sees it. */
+export interface ReleaseTargetColumn {
+  id: number;
+  released: boolean;
+  instructor_only: boolean;
+  score_expression: string | null;
+}
+
+/** True for a normal (manual or imported) column, the only kind with per-student release. */
+export function isNormalGradebookColumn(column: Pick<ReleaseTargetColumn, "instructor_only" | "score_expression">) {
+  return !column.score_expression && !column.instructor_only;
+}
+
+/**
+ * Which columns `gradebook columns release` must write. A normal column can be partly released
+ * (set_gradebook_column_students_released changes only some private cells and leaves the column
+ * flag alone), so for normal columns the private cells decide: the column is written when any of its
+ * private cells differs from the requested state, even if the column flag already matches.
+ * `differingNormalColumnIds` holds the normal columns with at least one such cell. Calculated
+ * columns go by the column flag (their cells' flags are set by the recalculation), and a release of
+ * a staff-only column always goes through release_instructor_only_gradebook_column.
+ */
+export function planColumnRelease<T extends ReleaseTargetColumn>(
+  targets: readonly T[],
+  released: boolean,
+  differingNormalColumnIds: ReadonlySet<number>
+): { toChange: T[]; unchanged: T[] } {
+  const toChange: T[] = [];
+  const unchanged: T[] = [];
+  for (const c of targets) {
+    const write =
+      c.released !== released ||
+      (released && c.instructor_only) ||
+      (isNormalGradebookColumn(c) && differingNormalColumnIds.has(c.id));
+    (write ? toChange : unchanged).push(c);
+  }
+  return { toChange, unchanged };
+}
+
+/**
+ * Why `columns update --instructor-only` can't make this column staff-only, or null if it can. A
+ * column released to anyone must be unreleased first: the whole column (the column flag) or, for a
+ * normal column, the students it was released to one at a time (`releasedCellCount`, the private
+ * cells with released = true). The database unreleases those anyway (trigger
+ * gradebook_column_staff_only_unrelease_cells); this makes the CLI say so before it happens. A
+ * calculated column's private `released` is bookkeeping (set from whether a score exists), not
+ * what students see, so only its column flag counts.
+ */
+export function staffOnlySwitchProblem(
+  column: { slug: string; released: boolean | null; score_expression: string | null },
+  releasedCellCount: number
+): string | null {
+  if (column.released) {
+    return `Column "${column.slug}" is currently released and cannot be marked instructor-only. Unrelease it first.`;
+  }
+  if (!column.score_expression && releasedCellCount > 0) {
+    return (
+      `Column "${column.slug}" is released to ${releasedCellCount} student${releasedCellCount === 1 ? "" : "s"} ` +
+      `and cannot be marked instructor-only. Unrelease it first ("gradebook columns unrelease").`
+    );
+  }
+  return null;
 }

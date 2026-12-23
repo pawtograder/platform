@@ -2,7 +2,12 @@ import { assertEquals } from "jsr:@std/assert@^1";
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
-import { processGradebookRowCalculation, processGradebookRowsCalculation } from "./GradebookProcessor.ts";
+import {
+  processGradebookRowCalculation,
+  processGradebookRowsCalculation,
+  topoSortColumns
+} from "./GradebookProcessor.ts";
+import { extractDependenciesFromExpression } from "../gradebook-column-inserted/dependencies.ts";
 
 type MockColumn = {
   id: number;
@@ -367,3 +372,54 @@ Deno.test(
     });
   }
 );
+
+// Review of #809: with `labs = gradebook_columns("lab-*")` in the prefix and calculated labs, the
+// gradebook-column-inserted hook stored lab-1 -> lab-2 and lab-2 -> lab-1. The cycle made the sort
+// fall back to the given order, so a total placed left of the labs was evaluated first, on old
+// lab scores. Prefix values now count only for the columns that read them.
+Deno.test("topoSortColumns: a prefix glob over calculated labs orders the total after the labs", () => {
+  const prefix = 'labs = gradebook_columns("lab-*")';
+  const cols = [
+    { id: 1, slug: "total" },
+    { id: 2, slug: "lab-1" },
+    { id: 3, slug: "lab-2" }
+  ];
+  const assignments = [
+    { id: 7, slug: "a1" },
+    { id: 8, slug: "a2" }
+  ];
+  const stored = [
+    { id: 1, dependencies: extractDependenciesFromExpression("sum(labs)", prefix, assignments, cols) ?? null },
+    { id: 2, dependencies: extractDependenciesFromExpression('assignments("a1")', prefix, assignments, cols) ?? null },
+    { id: 3, dependencies: extractDependenciesFromExpression('assignments("a2")', prefix, assignments, cols) ?? null }
+  ];
+  assertEquals(stored[1].dependencies, { assignments: [7] });
+  assertEquals(topoSortColumns(stored), [2, 3, 1]);
+  // What the earlier hook stored: the labs depend on each other, and the total goes first.
+  const cyclic = [
+    stored[0],
+    { id: 2, dependencies: { assignments: [7], gradebook_columns: [3] } },
+    { id: 3, dependencies: { assignments: [8], gradebook_columns: [2] } }
+  ];
+  assertEquals(topoSortColumns(cyclic)[0], 1);
+});
+
+// Review of ace3cbf4: a prefix value is a dependency only of the columns that read it, but every
+// column evaluates the whole prefix. A value no column reads must still be loaded, or dereferencing
+// it fails every column.
+Deno.test("GradebookProcessor: loads what an unused prefix value reads", async () => {
+  const prefix = 'quiz1 = gradebook_columns("qa-quiz-1").score';
+  const columns: MockColumn[] = makeColumns()
+    .slice(0, 3)
+    .map((c) => ({ ...c, gradebooks: { expression_prefix: prefix } }));
+  assertEquals(columns[2].dependencies, { gradebook_columns: [2] });
+  const s1Rows: MockGcs[] = [makeGcs(401, 1, "s1", 15), makeGcs(402, 2, "s1", 17), makeGcs(403, 3, "s1", null)];
+  const supabase = createMockSupabase(columns, s1Rows);
+  const batchResult = await processGradebookRowsCalculation(supabase, new Sentry.Scope(), {
+    class_id: CLASS_ID,
+    gradebook_id: GRADEBOOK_ID,
+    rows: [{ student_id: "s1", is_private: true, gcsRows: s1Rows }]
+  });
+  const update = (batchResult.get("s1") ?? []).find((u) => u.gradebook_column_id === 3);
+  assertEquals(update?.score, 17);
+});

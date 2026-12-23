@@ -2,6 +2,7 @@
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import TableController, {
   fetchPostgrestAllPages,
+  useTableControllerTableValues,
   type BroadcastMessage,
   type PossiblyTentativeResult
 } from "@/lib/TableController";
@@ -27,6 +28,15 @@ import { Database } from "@/utils/supabase/SupabaseTypes";
 // Types are imported statically for type checking, but actual library is loaded dynamically
 import type { Matrix } from "mathjs";
 import { extractAndValidateExpressionDependencies } from "@/lib/gradebookExpressionDependencies";
+import { debounceWithMaxWait } from "@/lib/debounceWithMaxWait";
+import {
+  ASSIGNMENT_RELEASE_SUMMARY_REFRESH_TABLES,
+  assignmentDependencyReleaseFor,
+  assignmentRoundsReadByColumns,
+  leafDependencyColumnsReleased,
+  type AssignmentRoundReleaseSummary
+} from "@/lib/gradebookReleaseStatus";
+import type { ExpressionDependencyCandidate } from "@/supabase/functions/gradebook-column-recalculate/expression/dependencies";
 import {
   filterGradebookColumnsForStudentView,
   filterGradebookEntriesForCaller,
@@ -369,38 +379,103 @@ export function useReferencedContent(
 }
 
 /**
- * Hook to check if all dependencies of a column have been released
- * Sets up subscriptions to watch for changes in grades and release status
+ * The gradebook columns a column depends on (transitively), and every assignment it or those
+ * columns read through assignments(...) or assignment_released(...).
+ */
+function collectColumnDependencyGraph(
+  columnId: number,
+  gradebookController: GradebookController
+): { columnIds: number[]; assignmentIds: number[] } {
+  const visited = new Set<number>();
+  const dependencies: number[] = [];
+  const assignmentIds = new Set<number>();
+
+  const collectDependencies = (colId: number) => {
+    if (visited.has(colId)) return;
+    visited.add(colId);
+
+    const col = gradebookController.getGradebookColumn(colId);
+    if (!col?.dependencies) return;
+
+    const deps = col.dependencies as GradebookColumnDependencies;
+    for (const assignmentId of deps.assignments ?? []) {
+      assignmentIds.add(assignmentId);
+    }
+    if (deps.gradebook_columns) {
+      for (const depId of deps.gradebook_columns) {
+        dependencies.push(depId);
+        collectDependencies(depId);
+      }
+    }
+  };
+
+  collectDependencies(columnId);
+  return { columnIds: [...new Set(dependencies)], assignmentIds: [...assignmentIds] };
+}
+
+/** For one assignment and review round: students with a review on their active submission, and how
+ * many of those reviews are released. */
+export type AssignmentReleaseCounts = { graded: number; released: number };
+
+/**
+ * Whether students can see the assignment grades a calculated column reads (#524), summed over
+ * every assignment it depends on, directly or through other columns. Assignments with no graded
+ * submission don't count. `unknown` means the summary hasn't loaded (or failed to).
+ */
+export type AssignmentDependencyRelease =
+  | { state: "none" }
+  | { state: "unknown" }
+  | { state: "released" | "not_released" | "mixed"; released: number; graded: number };
+
+/** Per-assignment, per-round release counts for the class, refreshed as reviews are released (staff only). */
+export function useAssignmentReleaseSummary(): AssignmentRoundReleaseSummary | null {
+  const gradebookController = useGradebookController();
+  const [summary, setSummary] = useState(gradebookController.assignmentReleaseSummary);
+  useEffect(() => {
+    const unsubscribe = gradebookController.subscribeToAssignmentReleaseSummary(() =>
+      setSummary(gradebookController.assignmentReleaseSummary)
+    );
+    setSummary(gradebookController.assignmentReleaseSummary);
+    return unsubscribe;
+  }, [gradebookController]);
+  return summary;
+}
+
+export function useAssignmentDependencyRelease(columnId: number): AssignmentDependencyRelease {
+  const gradebookController = useGradebookController();
+  const columns = gradebookController.gradebook_columns.rows;
+  const summary = useAssignmentReleaseSummary();
+  const expressionPrefix = useGradebookExpressionPrefix();
+  // The header can render before the assignments load; recompute when they arrive or change.
+  const assignments = useTableControllerTableValues(gradebookController.assignments_table);
+  // The (assignment, review round) pairs read by this column and every column it depends on.
+  const rounds = useMemo(
+    () =>
+      gradebookController.assignmentRoundsReadBy(
+        [columnId, ...collectColumnDependencyGraph(columnId, gradebookController).columnIds],
+        assignments
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [columnId, gradebookController, columns, expressionPrefix, assignments]
+  );
+  return useMemo(() => assignmentDependencyReleaseFor(rounds, summary), [rounds, summary]);
+}
+
+/**
+ * Whether every gradebook column a column depends on (transitively) is released to every student.
+ * Assignment dependencies are reported separately by useAssignmentDependencyRelease.
  */
 export function useAreAllDependenciesReleased(columnId: number): boolean {
   const gradebookController = useGradebookController();
   const column = gradebookController.gradebook_columns.rows.find((col) => col.id === columnId);
   const [dependenciesReleased, setDependenciesReleased] = useState(false);
 
-  // Get all dependency column IDs recursively
-  const allDependencyColumnIds = useMemo(() => {
-    const visited = new Set<number>();
-    const dependencies: number[] = [];
-
-    const collectDependencies = (colId: number) => {
-      if (visited.has(colId)) return;
-      visited.add(colId);
-
-      const col = gradebookController.getGradebookColumn(colId);
-      if (!col?.dependencies) return;
-
-      const deps = col.dependencies as GradebookColumnDependencies;
-      if (deps.gradebook_columns) {
-        for (const depId of deps.gradebook_columns) {
-          dependencies.push(depId);
-          collectDependencies(depId);
-        }
-      }
-    };
-
-    collectDependencies(columnId);
-    return [...new Set(dependencies)];
-  }, [columnId, gradebookController]);
+  // Get all dependency column IDs recursively.
+  const { columnIds: allDependencyColumnIds } = useMemo(
+    () => collectColumnDependencyGraph(columnId, gradebookController),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [columnId, gradebookController, column?.dependencies]
+  );
 
   // Function to check all dependencies
   const checkDependencies = useCallback(() => {
@@ -409,11 +484,13 @@ export function useAreAllDependenciesReleased(columnId: number): boolean {
       return;
     }
 
-    const allReleased = allDependencyColumnIds.every((depId) => {
-      const depColumn = gradebookController.getGradebookColumn(depId);
-      if (!depColumn) return false;
-      return depColumn.released;
-    });
+    // Only normal and staff-only leaves count (see leafDependencyColumnsReleased). Their per-student
+    // rows decide, so per-section release (column.released=false, all rows true) and per-section
+    // unrelease (column.released=true, some rows false) are both reflected.
+    const allReleased = leafDependencyColumnsReleased(
+      allDependencyColumnIds.map((depId) => gradebookController.getGradebookColumn(depId)),
+      (depId) => gradebookController.getStudentsForColumn(depId)
+    );
 
     setDependenciesReleased(allReleased);
   }, [column, allDependencyColumnIds, gradebookController]);
@@ -1442,6 +1519,19 @@ export class GradebookController {
 
   // Refetch tracking
   private _isAnyTableRefetching: boolean = false;
+  /** Per-assignment release counts (#524); null until the first fetch succeeds. */
+  private _assignmentReleaseSummary: AssignmentRoundReleaseSummary | null = null;
+  private _assignmentReleaseListeners = new Set<() => void>();
+  private _assignmentReleaseUnsubscribes: (() => void)[] = [];
+  // Refetches the summary 3 s after the last review, recalc-state or enrollment change, and at
+  // least every 15 s while they keep coming (a bulk recalculation would otherwise hold a plain
+  // debounce off).
+  private _assignmentReleaseRefresh = debounceWithMaxWait(
+    () => void this._fetchAssignmentReleaseSummary(),
+    3000,
+    15000
+  );
+  private _assignmentReleaseFetchSeq = 0;
   private _refetchStatusListeners: ((isRefetching: boolean) => void)[] = [];
   private _tableRefetchUnsubscribes: (() => void)[] = [];
 
@@ -1638,7 +1728,69 @@ export class GradebookController {
     }
   }
 
+  public get assignmentReleaseSummary(): AssignmentRoundReleaseSummary | null {
+    return this._assignmentReleaseSummary;
+  }
+
+  /**
+   * Listen for changes to the per-assignment release counts. The first listener starts loading
+   * them (staff only), and they are refetched a few seconds after reviews change or gradebook rows
+   * are recalculated, which is what releasing a grading review does. The last listener stops it.
+   */
+  public subscribeToAssignmentReleaseSummary(listener: () => void): () => void {
+    this._assignmentReleaseListeners.add(listener);
+    if (this._assignmentReleaseListeners.size === 1) {
+      this._startAssignmentReleaseSummary();
+    }
+    return () => {
+      this._assignmentReleaseListeners.delete(listener);
+      if (this._assignmentReleaseListeners.size === 0) {
+        this._stopAssignmentReleaseSummary();
+      }
+    };
+  }
+
+  private _startAssignmentReleaseSummary() {
+    if (!this._isInstructorOrGrader) return;
+    void this._fetchAssignmentReleaseSummary();
+    const schedule = () => this._assignmentReleaseRefresh.schedule();
+    this._assignmentReleaseUnsubscribes = ASSIGNMENT_RELEASE_SUMMARY_REFRESH_TABLES.map((table) =>
+      this._classRealTimeController.subscribeToTable(table, schedule)
+    );
+  }
+
+  private _stopAssignmentReleaseSummary() {
+    this._assignmentReleaseUnsubscribes.forEach((unsubscribe) => unsubscribe());
+    this._assignmentReleaseUnsubscribes = [];
+    this._assignmentReleaseRefresh.cancel();
+    // A response still in flight is dropped.
+    this._assignmentReleaseFetchSeq++;
+  }
+
+  private async _fetchAssignmentReleaseSummary() {
+    const seq = ++this._assignmentReleaseFetchSeq;
+    const { data, error } = await createClient().rpc("gradebook_assignment_release_summary", {
+      p_class_id: this.class_id
+    });
+    if (seq !== this._assignmentReleaseFetchSeq) return;
+    if (error) {
+      // Keep the last good summary; the header falls back to its generic note while it is null.
+      Sentry.captureException(error);
+      return;
+    }
+    const summary = new Map<number, Map<string, AssignmentReleaseCounts>>();
+    for (const row of data ?? []) {
+      const byRound = summary.get(row.assignment_id) ?? new Map<string, AssignmentReleaseCounts>();
+      byRound.set(row.review_round, { graded: row.graded_count, released: row.released_count });
+      summary.set(row.assignment_id, byRound);
+    }
+    this._assignmentReleaseSummary = summary;
+    this._assignmentReleaseListeners.forEach((listener) => listener());
+  }
+
   close() {
+    this._stopAssignmentReleaseSummary();
+    this._assignmentReleaseListeners.clear();
     this.gradebook_row.close();
     this.gradebook_columns.close();
     this.gradebook_column_groups.close();
@@ -1918,6 +2070,25 @@ export class GradebookController {
       this._sharedMath = math;
     }
     return this._sharedMath;
+  }
+
+  /**
+   * The (assignment, review round) pairs the score expressions of `columnIds` read; see
+   * assignmentRoundsReadByColumns. Pass `assignments` from a subscription to assignments_table so
+   * the result follows the assignments as they load and change.
+   */
+  public assignmentRoundsReadBy(
+    columnIds: readonly number[],
+    assignments: readonly ExpressionDependencyCandidate[] = this.assignments_table.rows
+  ): { assignment_id: number; round: string | null }[] {
+    const math = this._getSharedMath();
+    return assignmentRoundsReadByColumns({
+      parse: (source) => math.parse(source),
+      columnIds,
+      columns: this.gradebook_columns.rows,
+      assignments,
+      expressionPrefix: this._expression_prefix
+    });
   }
 
   public extractAndValidateDependencies(expr: string, column_id: number, expressionPrefix?: string) {
