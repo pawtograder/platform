@@ -1,6 +1,7 @@
 "use client";
 
-import { useCourseController } from "@/hooks/useCourseController";
+import { useCourse, useCourseController } from "@/hooks/useCourseController";
+import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import {
   Box,
@@ -70,6 +71,7 @@ const CompactDataListRoot = ({ children, ...props }: React.ComponentProps<typeof
 
 export function AssignedLabSections() {
   const controller = useCourseController();
+  const { time_zone: courseTimeZone } = useCourse();
   const { private_profile_id } = useClassProfiles();
   const { course_id } = useParams();
   const router = useRouter();
@@ -172,6 +174,9 @@ export function AssignedLabSections() {
                         {section.day_of_week ? getDayDisplayName(section.day_of_week) : "N/A"}
                         {section.start_time && ` • ${formatTime(section.start_time)}`}
                         {section.end_time && ` - ${formatTime(section.end_time)}`}
+                        {section.start_time &&
+                          sectionTimeZoneLabel(section.time_zone, courseTimeZone) &&
+                          ` ${sectionTimeZoneLabel(section.time_zone, courseTimeZone)}`}
                       </Text>
                     </DataListItemValue>
                   </DataListItem>

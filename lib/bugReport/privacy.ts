@@ -414,6 +414,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   // UNCERTAIN: section names from SIS are codes, but hand-made ones can name the leader
   "class_sections.name": "none",
   "class_sections.sis_crn": "none",
+  "class_sections.time_zone": "none",
   "class_sections.updated_at": "none",
   "class_staff_settings.class_id": "none",
   "class_staff_settings.created_at": "none",
@@ -1432,6 +1433,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "lab_sections.name": "none",
   "lab_sections.sis_crn": "none",
   "lab_sections.start_time": "none",
+  "lab_sections.time_zone": "none",
   "lab_sections.updated_at": "none",
   "live_poll_responses.created_at": "none",
   "live_poll_responses.id": "none",
@@ -3482,6 +3484,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   update_card_progress: "none",
   update_class_late_tokens_per_student: "none",
   update_class_section_name: "none",
+  update_class_section_time_zone: "none",
   update_gradebook_column_student_with_recalc: "none",
   update_gradebook_column_students_batch_with_recalc: "none",
   update_gradebook_row: "none",
