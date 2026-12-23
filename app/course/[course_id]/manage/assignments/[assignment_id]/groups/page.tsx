@@ -42,6 +42,7 @@ import BulkAssignGroup from "./bulkCreateGroupModal";
 import BulkModifyGroup from "./bulkModifyGroup";
 import CreateNewGroup from "./createNewGroupModal";
 import { findGroupForProfileOnAssignment } from "./groupMembershipUtils";
+import { refreshGroupsAfterWrite } from "./refreshGroupsAfterWrite";
 import { GroupCreateData, GroupManagementProvider, useGroupManagement } from "./GroupManagementContext";
 import useTags from "@/hooks/useTags";
 import TagDisplay from "@/components/ui/tag";
@@ -98,6 +99,16 @@ function downloadCSV(csvContent: string, filename: string) {
 
 export type RolesWithProfilesAndGroupMemberships = UserRoleWithPrivateProfileGroupMembershipsAndUser;
 
+/**
+ * Reload the course's groups after Publish Changes or Copy Groups, whether or not the write
+ * succeeded. A failed reload gets its own warning, separate from the write's result, because the
+ * write may have succeeded while the page still shows the old groups.
+ *
+ * Not refetchAll(): it refuses a second call within 3 s and can return a fetch that read before
+ * the write committed, which left moved students in their old group (#1279). Only the groups are
+ * reloaded: this page reads membership from them, not from the members embedded in
+ * userRolesWithProfiles.
+ */
 type CopyGroupsResult = {
   groups_processed?: number;
   members_copied?: number;
@@ -144,11 +155,6 @@ function CopyGroupsFromAssignmentDialog({
         supabase
       )) as CopyGroupsResult;
 
-      await Promise.all([
-        courseController.assignmentGroupsWithMembers.refetchAll(),
-        courseController.userRolesWithProfiles.refetchAll()
-      ]);
-
       const parts = [
         `${result.groups_processed ?? 0} group(s) copied`,
         `${result.members_copied ?? 0} member(s) assigned`
@@ -170,6 +176,7 @@ function CopyGroupsFromAssignmentDialog({
       });
       setOpen(false);
       setSourceAssignmentId("");
+      await refreshGroupsAfterWrite(courseController, true);
     } catch (error) {
       Sentry.captureException(error);
       toaster.create({
@@ -327,6 +334,8 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
    */
   const publishChanges = async () => {
     setLoading(true);
+    // True once every staged change was published without errors.
+    let saved = false;
     try {
       const { data, error } = await (supabase.rpc as CallableFunction)("publish_assignment_group_changes", {
         p_class_id: course_id,
@@ -394,6 +403,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
 
         clearGroupsToCreate();
         clearMovesToFulfill();
+        saved = true;
       }
     } catch (e) {
       console.error(e);
@@ -409,14 +419,9 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
         type: "error"
       });
     } finally {
-      try {
-        await Promise.all([
-          courseController.assignmentGroupsWithMembers.refetchAll(),
-          courseController.userRolesWithProfiles.refetchAll()
-        ]);
-      } catch (refetchErr) {
-        Sentry.captureException(refetchErr);
-      }
+      // Reload even after an error: a publish that reported errors, or whose response was lost,
+      // may still have changed groups.
+      await refreshGroupsAfterWrite(courseController, saved);
       setLoading(false);
     }
   };
