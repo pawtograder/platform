@@ -14589,6 +14589,14 @@ export type Database = {
         };
         Returns: boolean;
       };
+      check_self_review_filter_for_submissions: {
+        Args: {
+          p_allowed_statuses: string[];
+          p_assignment_id: number;
+          p_submission_ids: number[];
+        };
+        Returns: Json;
+      };
       check_unified_realtime_authorization: {
         Args: { topic_text: string };
         Returns: boolean;
@@ -15864,7 +15872,7 @@ export type Database = {
         Returns: number[];
       };
       get_self_review_status_for_assignment: {
-        Args: { p_assignment_id: number; p_student_profile_ids?: string[] };
+        Args: { p_assignment_id: number };
         Returns: Json;
       };
       get_stuck_discord_membership_alerts: {
@@ -16847,6 +16855,14 @@ export type Database = {
         Args: { p_assignment_id: number; p_submission_ids: number[] };
         Returns: number;
       };
+      release_grading_reviews_if_self_review_matches: {
+        Args: {
+          p_allowed_statuses: string[];
+          p_assignment_id: number;
+          p_submission_ids: number[];
+        };
+        Returns: Json;
+      };
       release_instructor_only_gradebook_column: {
         Args: { p_column_id: number };
         Returns: undefined;
@@ -16960,6 +16976,13 @@ export type Database = {
       seed_default_class_roles: {
         Args: { p_class_id: number };
         Returns: undefined;
+      };
+      self_review_statuses: {
+        Args: { p_assignment_id: number; p_self_review_rubric_id: number };
+        Returns: {
+          status: string;
+          student_profile_id: string;
+        }[];
       };
       send_signup_welcome_message: {
         Args: { p_user_id: string };
@@ -17145,6 +17168,14 @@ export type Database = {
       unrelease_grading_reviews_for_submissions: {
         Args: { p_assignment_id: number; p_submission_ids: number[] };
         Returns: number;
+      };
+      unrelease_grading_reviews_if_self_review_matches: {
+        Args: {
+          p_allowed_statuses: string[];
+          p_assignment_id: number;
+          p_submission_ids: number[];
+        };
+        Returns: Json;
       };
       update_api_gateway_call: {
         Args: { p_latency_ms?: number; p_log_id: number; p_status_code: number };

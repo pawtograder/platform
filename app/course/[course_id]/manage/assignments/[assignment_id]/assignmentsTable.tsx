@@ -83,10 +83,15 @@ import { Select } from "chakra-react-select";
 import { formatInTimeZone } from "date-fns-tz";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import Papa from "papaparse";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaCheck, FaSort, FaSortDown, FaSortUp, FaTimes } from "react-icons/fa";
 import { TbEye, TbEyeOff } from "react-icons/tb";
 import { describeBulkReleaseResult } from "@/lib/bulkReleaseMessage";
+import {
+  describeSelfReviewMismatches,
+  parseFilteredReleaseResult,
+  type SelectedBulkRow
+} from "@/lib/selfReviewFilteredRelease";
 import { groupBySubmissionId } from "@/lib/groupBySubmissionId";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
@@ -490,8 +495,11 @@ export default function AssignmentsTable({
   const { classRealTimeController } = useCourseController();
   const { timeZone } = useTimeZone();
   const supabase = useMemo(() => createClient(), []);
-  const [isReleasingAll, setIsReleasingAll] = useState(false);
-  const [isUnreleasingAll, setIsUnreleasingAll] = useState(false);
+  // The bulk action running now, if any. The ref is the lock (set before the first await, so a
+  // second click cannot start another); the state drives the disabled controls.
+  const [bulkAction, setBulkAction] = useState<"released" | "unreleased" | null>(null);
+  const bulkActionLock = useRef(false);
+  const bulkActionRunning = bulkAction !== null;
   const [isReleaseIncompleteWarningOpen, setIsReleaseIncompleteWarningOpen] = useState(false);
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
 
@@ -581,7 +589,7 @@ export default function AssignmentsTable({
               <Checkbox
                 aria-label="Select all rows matching current filters"
                 checked={someSelected ? "indeterminate" : allSelected}
-                disabled={selectableRows.length === 0}
+                disabled={selectableRows.length === 0 || bulkActionRunning}
                 onCheckedChange={(details) => {
                   const checked = details.checked === true;
                   for (const r of selectableRows) {
@@ -593,7 +601,7 @@ export default function AssignmentsTable({
                 <Button
                   size="2xs"
                   variant="plain"
-                  disabled={selectableRows.length === 0}
+                  disabled={selectableRows.length === 0 || bulkActionRunning}
                   onClick={() => {
                     for (const r of selectableRows) {
                       r.toggleSelected(true);
@@ -602,7 +610,12 @@ export default function AssignmentsTable({
                 >
                   All in view
                 </Button>
-                <Button size="2xs" variant="plain" onClick={() => table.resetRowSelection()}>
+                <Button
+                  size="2xs"
+                  variant="plain"
+                  disabled={bulkActionRunning}
+                  onClick={() => table.resetRowSelection()}
+                >
                   None
                 </Button>
               </HStack>
@@ -616,7 +629,7 @@ export default function AssignmentsTable({
               <Checkbox
                 aria-label={canSelect ? "Select row for bulk actions" : "No submission to select"}
                 checked={row.getIsSelected()}
-                disabled={!canSelect}
+                disabled={!canSelect || bulkActionRunning}
                 onCheckedChange={(details) => row.toggleSelected(details.checked === true)}
               />
             </Box>
@@ -1029,7 +1042,10 @@ export default function AssignmentsTable({
       showGroupMentorColumn,
       hasCodeWalk,
       hasSelfReview,
-      selfReviewStore
+      selfReviewStore,
+      // Selection controls are disabled while a bulk action runs; this rebuilds the columns
+      // once when it starts and once when it ends.
+      bulkActionRunning
     ]
   );
 
@@ -1142,40 +1158,6 @@ export default function AssignmentsTable({
 
   const selectedCount = selectedSubmissionIds.length;
 
-  const releaseSelectedSubmissionReviews = useCallback(async () => {
-    setIsReleasingAll(true);
-    try {
-      const { data, error } = await supabase.rpc("release_grading_reviews_for_submissions", {
-        p_assignment_id: Number(assignment_id),
-        p_submission_ids: selectedSubmissionIds
-      });
-
-      if (error) {
-        throw new Error(`Failed to release reviews: ${error.message}`);
-      }
-
-      await tableController?.refetchAll();
-      resetRowSelection();
-
-      // Report what the RPC actually changed. It touches only each submission's grading review
-      // (never the self-review or meta-grading rounds) and filters on `s.is_active` and on the
-      // review not already being released, so selecting 40 can legitimately release 12 — and the
-      // old toast claimed all 40 regardless.
-      const affected = typeof data === "number" ? data : 0;
-      const message = describeBulkReleaseResult({ affected, selectedCount, action: "released" });
-      toaster[message.status]({ title: message.title, description: message.description });
-    } catch (error) {
-      // eslint-disable-next-line no-console
-      console.error("Error releasing grading reviews for selection:", error);
-      toaster.error({
-        title: "Error",
-        description: getUserFacingErrorMessage(error, { role: errorRole })
-      });
-    } finally {
-      setIsReleasingAll(false);
-    }
-  }, [errorRole, assignment_id, resetRowSelection, selectedCount, selectedSubmissionIds, supabase, tableController]);
-
   const selfReviewFilter = getState().columnFilters.find((filter) => filter.id === "self_review");
   const selfReviewFilterValues: string[] =
     selfReviewFilter == null || selfReviewFilter.value == null
@@ -1189,41 +1171,106 @@ export default function AssignmentsTable({
     setSelfReviewOrdersRows(selfReviewFilterActive || selfReviewSortActive);
   }, [selfReviewFilterActive, selfReviewSortActive]);
 
-  // With a Self Review filter on, the selection came from statuses up to one poll old. Before a
-  // release or unrelease, re-read the selected students' statuses. If any no longer match the
-  // filter, nothing runs: the fresh statuses go into the store, those rows leave the filtered
-  // table and so the selection, and the user checks what is left and clicks again. The filter is
-  // not cleared for the user: that would silently widen the bulk action to every student.
-  // Known limit: the check and the release are two requests, so a status that changes in the one
-  // round trip between them is not caught.
-  const [isCheckingSelfReview, setIsCheckingSelfReview] = useState(false);
-  const selfReviewFilterStillMatches = async (action: "released" | "unreleased"): Promise<boolean> => {
-    if (!selfReviewFilterActive) return true;
-    const studentIds = getFilteredRowModel()
-      .rows.filter((row) => row.getIsSelected() && row.original.activesubmissionid != null)
-      .map((row) => row.original.student_private_profile_id)
-      .filter((id): id is string => id != null);
-    setIsCheckingSelfReview(true);
-    let result;
+  // What a bulk action acts on, fixed when Release or Unrelease is clicked. Later changes to the
+  // selection or the filters, or a poll that moves rows, do not change an action already started.
+  type BulkSnapshot = {
+    submissionIds: number[];
+    selectedCount: number;
+    selfReviewFilterValues: string[] | null;
+    selectedRows: SelectedBulkRow[];
+  };
+  const captureBulkSnapshot = (): BulkSnapshot => {
+    const rows = getFilteredRowModel().rows.filter(
+      (row) => row.getIsSelected() && row.original.activesubmissionid != null
+    );
+    return {
+      submissionIds: [...selectedSubmissionIds],
+      selectedCount,
+      selfReviewFilterValues: selfReviewFilterActive ? [...selfReviewFilterValues] : null,
+      selectedRows: rows.map((row) => ({
+        submissionId: row.original.activesubmissionid as number,
+        studentProfileId: row.original.student_private_profile_id,
+        name: row.original.name
+      }))
+    };
+  };
+  const [pendingReleaseSnapshot, setPendingReleaseSnapshot] = useState<BulkSnapshot | null>(null);
+
+  // Release or unrelease the snapshot's submissions. With a Self Review filter on, the database
+  // checks every member of each submission (group partners included) against the filter and acts
+  // only if all match, in the same transaction as the release; otherwise nothing changes and the
+  // toast names who did not match. The filter is never cleared for the user: that would silently
+  // widen the action to every student. Without the filter, the existing RPCs run as before.
+  const runBulkAction = async (action: "released" | "unreleased", snapshot: BulkSnapshot) => {
+    if (bulkActionLock.current) return;
+    bulkActionLock.current = true;
+    setBulkAction(action);
+    const filtered = snapshot.selfReviewFilterValues !== null;
     try {
-      result = await selfReviewStore.verify(studentIds, selfReviewFilterValues);
-    } finally {
-      setIsCheckingSelfReview(false);
-    }
-    if (result.status === "ok") return true;
-    if (result.status === "changed") {
-      const n = result.changedStudentIds.length;
-      toaster.warning({
-        title: "Self-review status changed",
-        description: `${n} selected student${n === 1 ? "" : "s"} no longer match${n === 1 ? "es" : ""} the Self Review filter, so nothing was ${action}. The table now shows their current status. Check the selection and try again.`
-      });
-    } else {
+      let affected: number;
+      if (snapshot.selfReviewFilterValues !== null) {
+        const { data, error } = await supabase.rpc(
+          action === "released"
+            ? "release_grading_reviews_if_self_review_matches"
+            : "unrelease_grading_reviews_if_self_review_matches",
+          {
+            p_assignment_id: Number(assignment_id),
+            p_submission_ids: snapshot.submissionIds,
+            p_allowed_statuses: snapshot.selfReviewFilterValues
+          }
+        );
+        if (error)
+          throw new Error(`Failed to ${action === "released" ? "release" : "unrelease"} reviews: ${error.message}`);
+        const result = parseFilteredReleaseResult(data);
+        if (result.mismatches.length > 0) {
+          // Show current statuses, so rows that changed since the last poll move now.
+          void selfReviewStore.load();
+          const nameFor = (studentProfileId: string) =>
+            getCoreRowModel().rows.find((row) => row.original.student_private_profile_id === studentProfileId)?.original
+              .name;
+          const message = describeSelfReviewMismatches({
+            mismatches: result.mismatches,
+            selectedRows: snapshot.selectedRows,
+            nameFor,
+            action
+          });
+          toaster.warning({ title: message.title, description: message.description });
+          return;
+        }
+        affected = result.affected;
+      } else {
+        const { data, error } = await supabase.rpc(
+          action === "released"
+            ? "release_grading_reviews_for_submissions"
+            : "unrelease_grading_reviews_for_submissions",
+          { p_assignment_id: Number(assignment_id), p_submission_ids: snapshot.submissionIds }
+        );
+        if (error)
+          throw new Error(`Failed to ${action === "released" ? "release" : "unrelease"} reviews: ${error.message}`);
+        affected = typeof data === "number" ? data : 0;
+      }
+
+      await tableController?.refetchAll();
+      resetRowSelection();
+      // Report what the RPC actually changed. It touches only each submission's grading review
+      // (never the self-review or meta-grading rounds) and filters on `s.is_active` and on the
+      // review not already being in the target state, so selecting 40 can legitimately change 12.
+      const message = describeBulkReleaseResult({ affected, selectedCount: snapshot.selectedCount, action });
+      toaster[message.status]({ title: message.title, description: message.description });
+    } catch (error) {
+      // eslint-disable-next-line no-console
+      console.error(`Error during bulk ${action} for selection:`, error);
+      // A failed filtered call changed nothing (one transaction), but reload anyway so the table
+      // shows the database's state.
+      if (filtered) void tableController?.refetchAll();
       toaster.error({
-        title: "Could not check self-review status",
-        description: `Nothing was ${action}. Try again.`
+        title: "Error",
+        description: `Nothing was ${action}. ${getUserFacingErrorMessage(error, { role: errorRole })}`
       });
+    } finally {
+      bulkActionLock.current = false;
+      setBulkAction(null);
     }
-    return false;
   };
 
   const columnFiltersKey = JSON.stringify(getState().columnFilters);
@@ -1302,15 +1349,16 @@ export default function AssignmentsTable({
               <Button
                 colorPalette="green"
                 variant="subtle"
-                loading={isReleasingAll}
-                disabled={isReleasingAll || isUnreleasingAll || isCheckingSelfReview || selectedCount === 0}
+                loading={bulkAction === "released"}
+                disabled={bulkActionRunning || selectedCount === 0}
                 onClick={async () => {
-                  if (!(await selfReviewFilterStillMatches("released"))) return;
+                  const snapshot = captureBulkSnapshot();
                   if (selectedIncompleteCount > 0) {
+                    setPendingReleaseSnapshot(snapshot);
                     setIsReleaseIncompleteWarningOpen(true);
                     return;
                   }
-                  await releaseSelectedSubmissionReviews();
+                  await runBulkAction("released", snapshot);
                 }}
               >
                 {selectedCount === 0
@@ -1320,42 +1368,10 @@ export default function AssignmentsTable({
               <Button
                 variant="ghost"
                 colorPalette="red"
-                loading={isUnreleasingAll}
-                disabled={isReleasingAll || isUnreleasingAll || isCheckingSelfReview || selectedCount === 0}
+                loading={bulkAction === "unreleased"}
+                disabled={bulkActionRunning || selectedCount === 0}
                 onClick={async () => {
-                  if (!(await selfReviewFilterStillMatches("unreleased"))) return;
-                  setIsUnreleasingAll(true);
-                  try {
-                    const { data, error } = await supabase.rpc("unrelease_grading_reviews_for_submissions", {
-                      p_assignment_id: Number(assignment_id),
-                      p_submission_ids: selectedSubmissionIds
-                    });
-
-                    if (error) {
-                      throw new Error(`Failed to unrelease reviews: ${error.message}`);
-                    }
-
-                    await tableController?.refetchAll();
-                    resetRowSelection();
-                    // Same as the release path: grading review only, and report the RPC's
-                    // ROW_COUNT rather than the selection size.
-                    const affected = typeof data === "number" ? data : 0;
-                    const message = describeBulkReleaseResult({
-                      affected,
-                      selectedCount,
-                      action: "unreleased"
-                    });
-                    toaster[message.status]({ title: message.title, description: message.description });
-                  } catch (error) {
-                    // eslint-disable-next-line no-console
-                    console.error("Error unreleasing grading reviews for selection:", error);
-                    toaster.error({
-                      title: "Error",
-                      description: getUserFacingErrorMessage(error, { role: errorRole })
-                    });
-                  } finally {
-                    setIsUnreleasingAll(false);
-                  }
+                  await runBulkAction("unreleased", captureBulkSnapshot());
                 }}
               >
                 {selectedCount === 0
@@ -1366,7 +1382,11 @@ export default function AssignmentsTable({
           ))}
         <DialogRoot
           open={isReleaseIncompleteWarningOpen}
-          onOpenChange={(e) => setIsReleaseIncompleteWarningOpen(e.open)}
+          onOpenChange={(e) => {
+            // Stays open while the release it started is running.
+            if (!e.open && bulkActionRunning) return;
+            setIsReleaseIncompleteWarningOpen(e.open);
+          }}
         >
           <DialogContent>
             <DialogHeader>
@@ -1381,7 +1401,7 @@ export default function AssignmentsTable({
             </DialogBody>
             <DialogFooter flexDirection={{ base: "column", md: "row" }} alignItems="stretch">
               <DialogActionTrigger asChild>
-                <Button variant="ghost" w={{ base: "100%", md: "auto" }}>
+                <Button variant="ghost" w={{ base: "100%", md: "auto" }} disabled={bulkActionRunning}>
                   Cancel
                 </Button>
               </DialogActionTrigger>
@@ -1390,6 +1410,7 @@ export default function AssignmentsTable({
                 w={{ base: "100%", md: "auto" }}
                 whiteSpace="normal"
                 h="auto"
+                disabled={bulkActionRunning}
                 onClick={() => {
                   setIsReleaseIncompleteWarningOpen(false);
                   router.push(`/course/${course_id}/manage/assignments/${assignment_id}?grading_complete=incomplete`, {
@@ -1402,15 +1423,14 @@ export default function AssignmentsTable({
               <Button
                 colorPalette="green"
                 w={{ base: "100%", md: "auto" }}
-                loading={isReleasingAll || isCheckingSelfReview}
-                disabled={isCheckingSelfReview}
+                loading={bulkAction === "released"}
+                disabled={bulkActionRunning || pendingReleaseSnapshot === null}
                 onClick={async () => {
-                  // Time may have passed with the dialog open, so check again.
-                  if (!(await selfReviewFilterStillMatches("released"))) {
-                    setIsReleaseIncompleteWarningOpen(false);
-                    return;
-                  }
-                  await releaseSelectedSubmissionReviews();
+                  // The selection the dialog was opened for. The database checks the Self Review
+                  // filter now, at release time.
+                  if (pendingReleaseSnapshot === null) return;
+                  await runBulkAction("released", pendingReleaseSnapshot);
+                  setPendingReleaseSnapshot(null);
                   setIsReleaseIncompleteWarningOpen(false);
                 }}
               >
@@ -1724,7 +1744,7 @@ export default function AssignmentsTable({
                                   header.column.setFilterValue(values.length > 0 ? values : undefined);
                                 }}
                                 options={SELF_REVIEW_STATUS_OPTIONS.map((status) => ({ label: status, value: status }))}
-                                isDisabled={!selfReviewLoaded}
+                                isDisabled={!selfReviewLoaded || bulkActionRunning}
                                 placeholder={selfReviewLoaded ? "Filter by self review..." : "Loading self reviews..."}
                               />
                             )}

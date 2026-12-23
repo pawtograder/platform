@@ -1,46 +1,77 @@
--- Read-only RPCs for #1052 and #1201.
+-- RPCs for #1052 and #1201.
 --
 -- ---------------------------------------------------------------------------------------------
--- 1. get_self_review_status_for_assignment (#1052): self-review status per student for the
---    Assignment Home table.
+-- 1. Self-review status on Assignment Home (#1052)
 -- ---------------------------------------------------------------------------------------------
 -- Assignment Home lists one row per student (a group submission appears once per member), and
--- each student gets their own self-review `review_assignments` row (auto_assign_self_reviews), so
--- this returns one status per student who has a self-review on the assignment. Students without
--- one (no submission yet, or the deadline has not passed) are absent.
+-- each student gets their own self-review `review_assignments` row (check_assignment_deadlines_passed
+-- and finalize_submission_early create them, both only while the assignment's self-review setting
+-- is enabled). Students without one (no submission yet, or the deadline has not passed) have no
+-- status and read "Not assigned".
 --
--- `status` uses the same rules as getReviewStatus in the Grading Assignments "Self reviews" tab
--- (app/course/[course_id]/manage/assignments/[assignment_id]/reviews/ReviewsTable.tsx), so both
--- screens agree:
+-- The status uses the same rules as getReviewStatus in the Grading Assignments "Self reviews" tab
+-- (app/course/[course_id]/manage/assignments/[assignment_id]/reviews/ReviewsTable.tsx):
 --   Completed    review_assignments.completed_at is set, or the matching submission review
 --                (same submission and rubric, graded by the assignee) has completed_at set
 --   Late         otherwise, the review's due date has passed
 --   In Progress  otherwise, a matching submission review exists
 --   Pending      otherwise
--- Completing a group's shared self-review completes every member's review assignment
--- (complete_remaining_review_assignments), so group members read Completed together.
+-- A student can hold more than one self-review row after resubmitting; the one on the active
+-- submission counts, then the newest. Completing a group's shared self-review completes every
+-- member's review assignment (complete_remaining_review_assignments), so members read Completed
+-- together. Before that, members of one group can read differently, for example In Progress and
+-- Pending.
 --
 -- Access: every instructor and grader of the class, deliberately. Default graders cannot read
 -- other people's review_assignments rows (#1010 limits that SELECT to manage_review_assignments),
 -- but the maintainer decided that every grader may see every student's self-review STATUS on
--- Assignment Home. That is why the function is SECURITY DEFINER, and why it returns only the
--- status: no review assignment ids, submission ids, due dates or completion times.
---
--- The result is one jsonb object, {"<student private profile id>": "<status>", ...}, rather than
--- a set of rows, so PostgREST's max_rows limit (1000) cannot truncate a large roster.
---
--- When the assignment's self-review setting is not enabled the result is '{}', even if review
--- assignments exist, so the column and its data follow the setting the instructor controls.
---
--- p_student_profile_ids (optional) narrows the result to those students. Assignment Home uses it
--- to re-check the selected rows when a release or unrelease is clicked under a Self Review
--- filter. It is a filter on the full call, so it never returns an entry the full call would not.
--- At most 5000 ids are accepted (SQLSTATE 22023 beyond that); an empty array returns '{}'.
+-- Assignment Home. So the functions below that read statuses are SECURITY DEFINER with a grader
+-- guard, and return only profile ids, submission ids and statuses: no review assignment ids, due
+-- dates or completion times.
 
-create function public.get_self_review_status_for_assignment(
-  p_assignment_id bigint,
-  p_student_profile_ids uuid[] default null
-)
+-- self_review_statuses: the one status calculation, shared by the status RPC and the filtered
+-- release check so the two cannot disagree. Internal: no guard of its own, so no one but the
+-- owner may execute it; the SECURITY DEFINER callers below check access first.
+create function public.self_review_statuses(p_assignment_id bigint, p_self_review_rubric_id bigint)
+returns table (student_profile_id uuid, status text)
+language sql
+stable
+set search_path = ''
+as $$
+  select distinct on (ra.assignee_profile_id)
+         ra.assignee_profile_id,
+         case
+           when ra.completed_at is not null or sr.completed_at is not null then 'Completed'
+           when ra.due_date is not null and ra.due_date < now() then 'Late'
+           when sr.id is not null then 'In Progress'
+           else 'Pending'
+         end
+    from public.review_assignments ra
+    left join public.submissions s on s.id = ra.submission_id
+    left join lateral (
+      select sr.id, sr.completed_at
+        from public.submission_reviews sr
+       where sr.submission_id = ra.submission_id
+         and sr.rubric_id = ra.rubric_id
+         and sr.grader = ra.assignee_profile_id
+       order by sr.completed_at desc nulls last, sr.id desc
+       limit 1
+    ) sr on true
+   where ra.assignment_id = p_assignment_id
+     and ra.rubric_id = p_self_review_rubric_id
+   order by ra.assignee_profile_id,
+            s.is_active desc nulls last,
+            ra.created_at desc,
+            ra.id desc
+$$;
+
+revoke all on function public.self_review_statuses(bigint, bigint) from public, anon, authenticated;
+
+-- get_self_review_status_for_assignment: every student's status, for the Self Review column.
+-- One jsonb object, {"<student private profile id>": "<status>", ...}, rather than a set of rows,
+-- so PostgREST's max_rows limit (1000) cannot truncate a large roster. When the assignment's
+-- self-review setting is not enabled the result is '{}', even if review assignments remain.
+create function public.get_self_review_status_for_assignment(p_assignment_id bigint)
 returns jsonb
 language plpgsql
 stable
@@ -51,6 +82,81 @@ declare
   v_class_id bigint;
   v_self_review_rubric_id bigint;
   v_self_review_enabled boolean;
+begin
+  select a.class_id, a.self_review_rubric_id, coalesce(srs.enabled, false)
+    into v_class_id, v_self_review_rubric_id, v_self_review_enabled
+    from public.assignments a
+    left join public.assignment_self_review_settings srs on srs.id = a.self_review_setting_id
+   where a.id = p_assignment_id;
+
+  if v_class_id is null or not public.authorizeforclassgrader(v_class_id) then
+    raise exception 'not authorized to read self-review status for this assignment'
+      using errcode = '42501';
+  end if;
+
+  if v_self_review_rubric_id is null or not v_self_review_enabled then
+    return '{}'::jsonb;
+  end if;
+
+  return (
+    select coalesce(jsonb_object_agg(x.student_profile_id, x.status), '{}'::jsonb)
+      from public.self_review_statuses(p_assignment_id, v_self_review_rubric_id) x
+  );
+end;
+$$;
+
+revoke all on function public.get_self_review_status_for_assignment(bigint) from public, anon;
+grant execute on function public.get_self_review_status_for_assignment(bigint) to authenticated, service_role;
+
+-- check_self_review_filter_for_submissions: before a bulk release or unrelease chosen under a
+-- Self Review filter, find every current member of the selected submissions whose status is not
+-- one the filter allows. A group submission is released for all its members, so a partner who is
+-- outside the filter blocks it just as the selected student would. Members are the submitter of
+-- an individual submission, or the enrolled (not disabled) student members of the group, the
+-- same people Assignment Home lists for the submission.
+--
+-- p_allowed_statuses are the filter's values: 'Completed', 'In Progress', 'Late', 'Pending' and
+-- 'Not assigned' (no self-review). Anything else, an empty list, or an assignment whose
+-- self-review setting is off raises 22023 / 55000, so a bad filter never releases anything.
+--
+-- Returns [{"submission_id", "student_profile_id", "status"}] for the members that do not match;
+-- [] means every member matches. Submission ids that are not active submissions of this
+-- assignment are ignored, as release_grading_reviews_for_submissions ignores them.
+--
+-- Locking. It takes FOR SHARE locks, with NOWAIT, on the members' self-review review_assignments
+-- rows and on the self-review submission_reviews rows of their submissions, then reads the
+-- statuses. These locks last until the caller's transaction ends, so in the release RPCs below:
+--   * A completion, or a start (setting the grader), is an UPDATE of one of those rows. If it is
+--     already in progress, NOWAIT fails at once with 55P03 and nothing is released; the grader
+--     tries again. If it starts after the lock, it waits and commits after the release.
+--   * A completion committed before the lock is seen, because the status query runs after the
+--     lock statement and READ COMMITTED gives each statement a fresh snapshot.
+--   * NOWAIT means this function never waits for a lock, so it cannot be part of a deadlock cycle.
+--     The completion triggers lock these rows in both orders (submission review then review
+--     assignments, and review assignment then siblings then submission review), which is why it
+--     must not wait. FOR SHARE does not conflict with another check's FOR SHARE, and the release
+--     UPDATE that follows touches only the grading review, submissions and comment rows, not
+--     these.
+--   Not covered: rows inserted during the call (a new review assignment turning "Not assigned"
+--   into "Pending", or a first matching submission review) are not locked, and the due date
+--   passing during the call is not a row change. Both windows are the length of one call.
+create function public.check_self_review_filter_for_submissions(
+  p_assignment_id bigint,
+  p_submission_ids bigint[],
+  p_allowed_statuses text[]
+)
+returns jsonb
+language plpgsql
+volatile
+security definer
+set search_path = ''
+as $$
+declare
+  v_class_id bigint;
+  v_self_review_rubric_id bigint;
+  v_self_review_enabled boolean;
+  v_members uuid[];
+  v_member_submissions bigint[];
   v_result jsonb;
 begin
   select a.class_id, a.self_review_rubric_id, coalesce(srs.enabled, false)
@@ -64,55 +170,168 @@ begin
       using errcode = '42501';
   end if;
 
-  if p_student_profile_ids is not null and cardinality(p_student_profile_ids) > 5000 then
-    raise exception 'at most 5000 student ids per call'
+  if p_allowed_statuses is null or cardinality(p_allowed_statuses) = 0
+     or exists (
+       select 1 from unnest(p_allowed_statuses) v
+        where v is null or v not in ('Completed', 'In Progress', 'Late', 'Pending', 'Not assigned')
+     ) then
+    raise exception 'unknown self-review status in filter: %', p_allowed_statuses
       using errcode = '22023';
   end if;
 
-  if v_self_review_rubric_id is null or not v_self_review_enabled
-     or cardinality(p_student_profile_ids) = 0 then
-    return '{}'::jsonb;
+  if v_self_review_rubric_id is null or not v_self_review_enabled then
+    raise exception 'self-review is not enabled for this assignment'
+      using errcode = '55000';
   end if;
 
-  select coalesce(jsonb_object_agg(x.student_profile_id, x.status), '{}'::jsonb)
+  if p_submission_ids is null or cardinality(p_submission_ids) = 0 then
+    return '[]'::jsonb;
+  end if;
+
+  with members as (
+    select s.id as submission_id, s.profile_id as student_profile_id
+      from public.submissions s
+     where s.id = any (p_submission_ids)
+       and s.assignment_id = p_assignment_id
+       and s.is_active
+       and s.assignment_group_id is null
+       and s.profile_id is not null
+    union
+    select s.id, agm.profile_id
+      from public.submissions s
+      join public.assignment_groups_members agm on agm.assignment_group_id = s.assignment_group_id
+      join public.user_roles ur
+        on ur.private_profile_id = agm.profile_id
+       and ur.class_id = s.class_id
+       and ur.role = 'student'::public.app_role
+       and ur.disabled = false
+     where s.id = any (p_submission_ids)
+       and s.assignment_id = p_assignment_id
+       and s.is_active
+       and s.assignment_group_id is not null
+  )
+  select array_agg(m.submission_id order by m.submission_id, m.student_profile_id),
+         array_agg(m.student_profile_id order by m.submission_id, m.student_profile_id)
+    into v_member_submissions, v_members
+    from members m;
+  if v_members is null then
+    return '[]'::jsonb;
+  end if;
+
+  begin
+    perform 1
+       from public.review_assignments ra
+      where ra.assignment_id = p_assignment_id
+        and ra.rubric_id = v_self_review_rubric_id
+        and ra.assignee_profile_id = any (v_members)
+      order by ra.id
+        for share nowait;
+    perform 1
+       from public.submission_reviews sr
+      where sr.rubric_id = v_self_review_rubric_id
+        and sr.submission_id in (
+          select ra.submission_id
+            from public.review_assignments ra
+           where ra.assignment_id = p_assignment_id
+             and ra.rubric_id = v_self_review_rubric_id
+             and ra.assignee_profile_id = any (v_members)
+        )
+      order by sr.id
+        for share nowait;
+  exception when lock_not_available then
+    raise exception 'a self-review in this selection is being saved right now; try again'
+      using errcode = '55P03';
+  end;
+
+  select coalesce(
+           jsonb_agg(
+             jsonb_build_object(
+               'submission_id', m.submission_id,
+               'student_profile_id', m.student_profile_id,
+               'status', coalesce(st.status, 'Not assigned')
+             )
+             order by m.submission_id, m.student_profile_id
+           ),
+           '[]'::jsonb
+         )
     into v_result
-    from (
-      select distinct on (ra.assignee_profile_id)
-             ra.assignee_profile_id as student_profile_id,
-             case
-               when ra.completed_at is not null or sr.completed_at is not null then 'Completed'
-               when ra.due_date is not null and ra.due_date < now() then 'Late'
-               when sr.id is not null then 'In Progress'
-               else 'Pending'
-             end as status
-        from public.review_assignments ra
-        left join public.submissions s on s.id = ra.submission_id
-        left join lateral (
-          select sr.id, sr.completed_at
-            from public.submission_reviews sr
-           where sr.submission_id = ra.submission_id
-             and sr.rubric_id = ra.rubric_id
-             and sr.grader = ra.assignee_profile_id
-           order by sr.completed_at desc nulls last, sr.id desc
-           limit 1
-        ) sr on true
-       where ra.assignment_id = p_assignment_id
-         and ra.rubric_id = v_self_review_rubric_id
-         and (p_student_profile_ids is null or ra.assignee_profile_id = any (p_student_profile_ids))
-       -- A student can hold more than one self-review row after resubmitting; report the one on
-       -- the active submission, then the newest.
-       order by ra.assignee_profile_id,
-                s.is_active desc nulls last,
-                ra.created_at desc,
-                ra.id desc
-    ) x;
+    from unnest(v_member_submissions, v_members) as m(submission_id, student_profile_id)
+    left join public.self_review_statuses(p_assignment_id, v_self_review_rubric_id) st
+      on st.student_profile_id = m.student_profile_id
+   where coalesce(st.status, 'Not assigned') <> all (p_allowed_statuses);
 
   return v_result;
 end;
 $$;
 
-revoke all on function public.get_self_review_status_for_assignment(bigint, uuid[]) from public, anon;
-grant execute on function public.get_self_review_status_for_assignment(bigint, uuid[]) to authenticated, service_role;
+revoke all on function public.check_self_review_filter_for_submissions(bigint, bigint[], text[]) from public, anon;
+grant execute on function public.check_self_review_filter_for_submissions(bigint, bigint[], text[])
+  to authenticated, service_role;
+
+-- release_ / unrelease_grading_reviews_if_self_review_matches: the bulk
+-- actions Assignment Home calls while a Self Review filter is on. One call checks and acts in one
+-- transaction: if any member of the selected submissions is outside the filter, nothing changes
+-- and the mismatches come back; otherwise the existing release or unrelease function runs.
+-- SECURITY INVOKER, so that function's checks (RLS on submission_reviews) apply to the caller
+-- exactly as when it is called directly. They set no search_path, so the release cascade
+-- triggers run with the caller's usual one, as they do today.
+-- Returns {"affected": <rows changed>, "mismatches": [...]}.
+create function public.release_grading_reviews_if_self_review_matches(
+  p_assignment_id bigint,
+  p_submission_ids bigint[],
+  p_allowed_statuses text[]
+)
+returns jsonb
+language plpgsql
+volatile
+security invoker
+as $$
+declare
+  v_mismatches jsonb;
+begin
+  v_mismatches := public.check_self_review_filter_for_submissions(p_assignment_id, p_submission_ids, p_allowed_statuses);
+  if jsonb_array_length(v_mismatches) > 0 then
+    return jsonb_build_object('affected', 0, 'mismatches', v_mismatches);
+  end if;
+  return jsonb_build_object(
+    'affected', public.release_grading_reviews_for_submissions(p_assignment_id, p_submission_ids),
+    'mismatches', '[]'::jsonb
+  );
+end;
+$$;
+
+create function public.unrelease_grading_reviews_if_self_review_matches(
+  p_assignment_id bigint,
+  p_submission_ids bigint[],
+  p_allowed_statuses text[]
+)
+returns jsonb
+language plpgsql
+volatile
+security invoker
+as $$
+declare
+  v_mismatches jsonb;
+begin
+  v_mismatches := public.check_self_review_filter_for_submissions(p_assignment_id, p_submission_ids, p_allowed_statuses);
+  if jsonb_array_length(v_mismatches) > 0 then
+    return jsonb_build_object('affected', 0, 'mismatches', v_mismatches);
+  end if;
+  return jsonb_build_object(
+    'affected', public.unrelease_grading_reviews_for_submissions(p_assignment_id, p_submission_ids),
+    'mismatches', '[]'::jsonb
+  );
+end;
+$$;
+
+revoke all on function public.release_grading_reviews_if_self_review_matches(bigint, bigint[], text[])
+  from public, anon;
+revoke all on function public.unrelease_grading_reviews_if_self_review_matches(bigint, bigint[], text[])
+  from public, anon;
+grant execute on function public.release_grading_reviews_if_self_review_matches(bigint, bigint[], text[])
+  to authenticated;
+grant execute on function public.unrelease_grading_reviews_if_self_review_matches(bigint, bigint[], text[])
+  to authenticated;
 
 -- ---------------------------------------------------------------------------------------------
 -- 2. get_assignment_ids_with_hand_grading (#1201): which assignments in a class have hand

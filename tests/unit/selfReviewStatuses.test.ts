@@ -20,7 +20,8 @@ jest.mock("@/utils/supabase/client", () => ({ createClient: () => ({ rpc }) }));
 
 import {
   parseSelfReviewStatuses,
-  SELF_REVIEW_MAX_IDS_PER_CALL,
+  nextSelfReviewPollDelay,
+  SELF_REVIEW_POLL_JITTER_MS,
   SELF_REVIEW_POLL_MS,
   SelfReviewStatusStore,
   selfReviewStatusLabel,
@@ -67,10 +68,10 @@ const ok = (data: Record<string, string>): RpcResult => ({ data, error: null });
 
 /** A store whose fetcher replies with whatever the test queues, in call order. */
 function storeWithReplies() {
-  const calls: Array<{ ids: string[] | null; reply: ReturnType<typeof deferred<RpcResult>> }> = [];
-  const store = new SelfReviewStatusStore(7, (_assignmentId, ids) => {
+  const calls: Array<{ reply: ReturnType<typeof deferred<RpcResult>> }> = [];
+  const store = new SelfReviewStatusStore(7, () => {
     const reply = deferred<RpcResult>();
-    calls.push({ ids, reply });
+    calls.push({ reply });
     return reply.promise;
   });
   return { store, calls };
@@ -135,29 +136,6 @@ describe("SelfReviewStatusStore", () => {
     expect(calls).toHaveLength(2);
   });
 
-  it("a slow full load does not undo a newer click-time check", async () => {
-    const { store, calls } = storeWithReplies();
-    const load = store.load();
-    const verify = store.verify(["a"], ["Pending"]);
-    calls[1].reply.resolve(ok({ a: "Completed" }));
-    await expect(verify).resolves.toEqual({ status: "changed", changedStudentIds: ["a"] });
-    calls[0].reply.resolve(ok({ a: "Pending", b: "Late" }));
-    await load;
-    expect(store.getStatus("a")).toBe("Completed");
-    expect(store.getStatus("b")).toBe("Late");
-  });
-
-  it("a slow click-time check does not undo a newer full load", async () => {
-    const { store, calls } = storeWithReplies();
-    const verify = store.verify(["a"], ["Pending"]);
-    const load = store.load();
-    calls[1].reply.resolve(ok({ a: "Completed" }));
-    await load;
-    calls[0].reply.resolve(ok({ a: "Pending" }));
-    await verify;
-    expect(store.getStatus("a")).toBe("Completed");
-  });
-
   it("a failed reload keeps the statuses shown and reports the error until a load succeeds", async () => {
     const { store, calls } = storeWithReplies();
     let load = store.load();
@@ -173,52 +151,13 @@ describe("SelfReviewStatusStore", () => {
     await load;
     expect(store.getMeta()).toEqual({ loaded: true, error: null });
   });
+});
 
-  describe("verify", () => {
-    it("asks only for the selected students and passes when they all still match", async () => {
-      const { store, calls } = storeWithReplies();
-      const verify = store.verify(["a", "b", "a"], ["Pending", "Not assigned"]);
-      expect(calls[0].ids).toEqual(["a", "b"]);
-      calls[0].reply.resolve(ok({ a: "Pending" }));
-      await expect(verify).resolves.toEqual({ status: "ok" });
-    });
-
-    it("reports the students that no longer match and stores their fresh status", async () => {
-      const { store, calls } = storeWithReplies();
-      const load = store.load();
-      calls[0].reply.resolve(ok({ a: "Pending", b: "Pending" }));
-      await load;
-      const counts = counters(store, ["a", "b"]);
-      const verify = store.verify(["a", "b"], ["Pending"]);
-      calls[1].reply.resolve(ok({ a: "Pending", b: "In Progress" }));
-      await expect(verify).resolves.toEqual({ status: "changed", changedStudentIds: ["b"] });
-      expect(store.getStatus("b")).toBe("In Progress");
-      expect(counts).toEqual({ meta: 0, version: 1, a: 0, b: 1 });
-    });
-
-    it("fails closed when the check itself fails", async () => {
-      const { store, calls } = storeWithReplies();
-      const verify = store.verify(["a"], ["Pending"]);
-      calls[0].reply.resolve({ data: null, error: { message: "network" } });
-      await expect(verify).resolves.toEqual({ status: "error", message: "network" });
-      const thrown = new SelfReviewStatusStore(7, () => Promise.reject(new Error("offline")));
-      await expect(thrown.verify(["a"], ["Pending"])).resolves.toMatchObject({ status: "error" });
-    });
-
-    it("has nothing to check for an empty selection", async () => {
-      const { store, calls } = storeWithReplies();
-      await expect(store.verify([], ["Pending"])).resolves.toEqual({ status: "ok" });
-      expect(calls).toHaveLength(0);
-    });
-
-    it("falls back to one full load for a selection over the RPC's cap", async () => {
-      const { store, calls } = storeWithReplies();
-      const ids = Array.from({ length: SELF_REVIEW_MAX_IDS_PER_CALL + 1 }, (_, i) => `s${i}`);
-      const verify = store.verify(ids, ["Not assigned"]);
-      expect(calls[0].ids).toBeNull();
-      calls[0].reply.resolve(ok({ s3: "Late" }));
-      await expect(verify).resolves.toEqual({ status: "changed", changedStudentIds: ["s3"] });
-    });
+describe("nextSelfReviewPollDelay", () => {
+  it("waits the poll interval plus or minus half the jitter", () => {
+    expect(nextSelfReviewPollDelay(() => 0)).toBe(SELF_REVIEW_POLL_MS - SELF_REVIEW_POLL_JITTER_MS / 2);
+    expect(nextSelfReviewPollDelay(() => 0.5)).toBe(SELF_REVIEW_POLL_MS);
+    expect(nextSelfReviewPollDelay(() => 1)).toBe(SELF_REVIEW_POLL_MS + SELF_REVIEW_POLL_JITTER_MS / 2);
   });
 });
 
@@ -241,9 +180,13 @@ describe("useSelfReviewStatuses", () => {
     subscribeToTable.mockReset();
     realtimeListeners.length = 0;
     Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "visible" });
+    // Every wait at the middle of its jitter range, exactly SELF_REVIEW_POLL_MS, unless a test
+    // draws its own.
+    jest.spyOn(Math, "random").mockReturnValue(0.5);
   });
   afterEach(() => {
     jest.useRealTimers();
+    jest.restoreAllMocks();
   });
 
   it("sends nothing while disabled, whatever the clock or the tab does", async () => {
@@ -286,6 +229,35 @@ describe("useSelfReviewStatuses", () => {
     Array.from({ length: 20 }, () => renderHook(() => useSelfReviewStatuses(7, true)));
     await advance(10 * 60_000);
     expect(rpc).toHaveBeenCalledTimes(20);
+  });
+
+  it("tabs opened together spread their polls over the jitter range", async () => {
+    const draws = [0, 0.25, 0.5, 0.75, 1];
+    let n = 0;
+    jest.spyOn(Math, "random").mockImplementation(() => draws[n++ % draws.length]);
+    Array.from({ length: 5 }, () => renderHook(() => useSelfReviewStatuses(7, true)));
+    await advance(0);
+    expect(rpc).toHaveBeenCalledTimes(5);
+    await advance(SELF_REVIEW_POLL_MS - SELF_REVIEW_POLL_JITTER_MS / 2);
+    expect(rpc).toHaveBeenCalledTimes(6);
+    for (let i = 1; i <= 4; i++) {
+      await advance(SELF_REVIEW_POLL_JITTER_MS / 4);
+      expect(rpc).toHaveBeenCalledTimes(6 + i);
+    }
+  });
+
+  it("returning to the tab reloads and starts the wait over", async () => {
+    renderHook(() => useSelfReviewStatuses(7, true));
+    await advance(100_000);
+    expect(rpc).toHaveBeenCalledTimes(1);
+    act(() => setVisibility("hidden"));
+    await act(async () => setVisibility("visible"));
+    expect(rpc).toHaveBeenCalledTimes(2);
+    // The old schedule would poll at 120 s, straight after the return at 100 s.
+    await advance(20_000);
+    expect(rpc).toHaveBeenCalledTimes(2);
+    await advance(100_000);
+    expect(rpc).toHaveBeenCalledTimes(3);
   });
 
   it("reloads at once when the tab becomes visible again", async () => {
@@ -387,18 +359,5 @@ describe("useSelfReviewStatuses", () => {
     await act(async () => first.resolve(ok({ a: "Completed" })));
     expect(result.current.store.getStatus("a")).toBeUndefined();
     expect(result.current.store.getStatus("b")).toBe("Late");
-  });
-
-  it("asks only for the given students on a click-time check", async () => {
-    const { result } = renderHook(() => useSelfReviewStatuses(7, true));
-    await advance(0);
-    rpc.mockResolvedValueOnce(ok({ a: "Pending" }));
-    await act(async () => {
-      await result.current.store.verify(["a"], ["Pending"]);
-    });
-    expect(rpc).toHaveBeenLastCalledWith("get_self_review_status_for_assignment", {
-      p_assignment_id: 7,
-      p_student_profile_ids: ["a"]
-    });
   });
 });

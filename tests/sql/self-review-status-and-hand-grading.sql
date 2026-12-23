@@ -1,6 +1,8 @@
 -- 20261223190000_self_review_status_and_hand_grading.sql:
 --   get_self_review_status_for_assignment, the per-student self-review status behind Assignment
---   Home's "Self Review" column (#1052); get_assignment_ids_with_hand_grading, which decides
+--   Home's "Self Review" column (#1052); release_/unrelease_grading_reviews_if_self_review_matches
+--   and check_self_review_filter_for_submissions, the all-or-nothing bulk release under a Self
+--   Review filter (#1052); get_assignment_ids_with_hand_grading, which decides
 --   where students see "manual grading pending" (#1201); and get_assignments_for_student_dashboard's
 --   new grader_run_failed column (#1201).
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
@@ -191,6 +193,164 @@ BEGIN
 END $$;
 RESET ROLE;
 
+-- ---------------------------------------------------------------------------------------------
+-- Filtered bulk release: one call checks every member of the selected submissions against the
+-- Self Review filter and releases all or nothing. Statuses now: 991053 (student 3) Completed,
+-- 991054 (4) Pending, 991055 (5) Late, 991056 (6) In Progress; group submission 991059 has
+-- members 3 and 4, both Pending.
+-- ---------------------------------------------------------------------------------------------
+CREATE FUNCTION pg_temp.grading_released(p_submission bigint) RETURNS boolean LANGUAGE sql AS $$
+  SELECT sr.released FROM public.submission_reviews sr JOIN public.submissions s ON s.grading_review_id = sr.id
+  WHERE s.id = p_submission
+$$;
+GRANT EXECUTE ON FUNCTION pg_temp.grading_released(bigint) TO authenticated, anon;
+
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE v jsonb;
+BEGIN
+  PERFORM pg_temp.ok(NOT pg_temp.grading_released(991053) AND NOT pg_temp.grading_released(991054)
+    AND NOT pg_temp.grading_released(991059), 'precondition: no grading review is released');
+
+  v := public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991053, 991054]::bigint[], ARRAY['Pending']);
+  PERFORM pg_temp.ok(v = jsonb_build_object('affected', 0, 'mismatches', jsonb_build_array(
+      jsonb_build_object('submission_id', 991053, 'student_profile_id', pg_temp.p(3), 'status', 'Completed'))),
+    'one selected student outside the filter blocks the whole release and is named');
+  PERFORM pg_temp.ok(NOT pg_temp.grading_released(991053) AND NOT pg_temp.grading_released(991054),
+    'all or nothing: the matching submission was not released either');
+
+  v := public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991054]::bigint[], ARRAY['Pending', 'Late']);
+  PERFORM pg_temp.ok(v = '{"affected": 1, "mismatches": []}'::jsonb AND pg_temp.grading_released(991054),
+    'every member matches: the existing release runs and its row count comes back');
+  v := public.unrelease_grading_reviews_if_self_review_matches(991052, ARRAY[991054]::bigint[], ARRAY['Pending']);
+  PERFORM pg_temp.ok(v = '{"affected": 1, "mismatches": []}'::jsonb AND NOT pg_temp.grading_released(991054),
+    'unrelease follows the same rule');
+
+  v := public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991054]::bigint[], ARRAY['Not assigned']);
+  PERFORM pg_temp.ok(v -> 'mismatches' -> 0 ->> 'status' = 'Pending' AND NOT pg_temp.grading_released(991054),
+    'a student with a self-review does not pass a Not assigned filter');
+
+  v := public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991050, 991059, -1]::bigint[], ARRAY['Pending']);
+  PERFORM pg_temp.ok(v = '{"affected": 0, "mismatches": []}'::jsonb,
+    'an inactive submission, another assignment''s submission and an unknown id are ignored, as the release ignores them');
+END $$;
+RESET ROLE;
+
+-- The student completes their self-review after the grader's page last loaded: the call sees it.
+UPDATE public.review_assignments SET completed_at = now(), completed_by = pg_temp.p(4)
+WHERE assignee_profile_id = pg_temp.p(4) AND submission_id = 991054;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE v jsonb;
+BEGIN
+  v := public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991054]::bigint[], ARRAY['Pending']);
+  PERFORM pg_temp.ok(v -> 'mismatches' -> 0 ->> 'status' = 'Completed' AND NOT pg_temp.grading_released(991054),
+    'a status that changed before the call blocks the release');
+END $$;
+RESET ROLE;
+UPDATE public.review_assignments SET completed_at = NULL, completed_by = NULL
+WHERE assignee_profile_id = pg_temp.p(4) AND submission_id = 991054;
+
+-- Group: member 3 starts the shared self-review (In Progress), member 4 has not (Pending).
+UPDATE public.submission_reviews SET grader = pg_temp.p(3) WHERE id = pg_temp.self_sr(991059);
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE v jsonb;
+BEGIN
+  PERFORM pg_temp.ok(pg_temp.status_of(991053, pg_temp.p(3)) = 'In Progress' AND pg_temp.status_of(991053, pg_temp.p(4)) = 'Pending',
+    'precondition: the group members read differently');
+  v := public.release_grading_reviews_if_self_review_matches(991053, ARRAY[991059]::bigint[], ARRAY['In Progress']);
+  PERFORM pg_temp.ok(v = jsonb_build_object('affected', 0, 'mismatches', jsonb_build_array(
+      jsonb_build_object('submission_id', 991059, 'student_profile_id', pg_temp.p(4), 'status', 'Pending'))),
+    'a partner outside the filter blocks the group release and is named');
+  PERFORM pg_temp.ok(NOT pg_temp.grading_released(991059), 'the group grade was not released');
+  v := public.release_grading_reviews_if_self_review_matches(991053, ARRAY[991059]::bigint[], ARRAY['In Progress', 'Pending']);
+  PERFORM pg_temp.ok(v = '{"affected": 1, "mismatches": []}'::jsonb AND pg_temp.grading_released(991059),
+    'with both statuses in the filter the group release goes ahead');
+  v := public.unrelease_grading_reviews_if_self_review_matches(991053, ARRAY[991059]::bigint[], ARRAY['In Progress']);
+  PERFORM pg_temp.ok(v -> 'mismatches' -> 0 ->> 'student_profile_id' = pg_temp.p(4)::text AND pg_temp.grading_released(991059),
+    'a partner outside the filter blocks the group unrelease too');
+  PERFORM public.unrelease_grading_reviews_for_submissions(991053, ARRAY[991059]::bigint[]);
+END $$;
+RESET ROLE;
+UPDATE public.submission_reviews SET grader = NULL WHERE id = pg_temp.self_sr(991059);
+
+-- A dropped group member is not on Assignment Home and does not block.
+UPDATE public.user_roles SET disabled = true WHERE private_profile_id = pg_temp.p(4);
+UPDATE public.submission_reviews SET grader = pg_temp.p(3) WHERE id = pg_temp.self_sr(991059);
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.ok(
+  public.release_grading_reviews_if_self_review_matches(991053, ARRAY[991059]::bigint[], ARRAY['In Progress'])
+    = '{"affected": 1, "mismatches": []}'::jsonb,
+  'a disabled member is not checked');
+SELECT public.unrelease_grading_reviews_for_submissions(991053, ARRAY[991059]::bigint[]);
+RESET ROLE;
+UPDATE public.user_roles SET disabled = false WHERE private_profile_id = pg_temp.p(4);
+UPDATE public.submission_reviews SET grader = NULL WHERE id = pg_temp.self_sr(991059);
+
+-- Bad filters, a disabled setting and callers without access release nothing.
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.expect_state(
+  'SELECT public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991054]::bigint[], ARRAY[''Done''])',
+  '22023', 'an unknown status is refused');
+SELECT pg_temp.expect_state(
+  'SELECT public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991054]::bigint[], ARRAY[]::text[])',
+  '22023', 'an empty filter is refused');
+SELECT pg_temp.expect_state(
+  'SELECT public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991054]::bigint[], ARRAY[NULL]::text[])',
+  '22023', 'a null status is refused');
+SELECT pg_temp.expect_state(
+  'SELECT public.release_grading_reviews_if_self_review_matches(991054, ARRAY[991054]::bigint[], ARRAY[''Pending''])',
+  '55000', 'an assignment without a self-review rubric is refused');
+RESET ROLE;
+UPDATE public.assignment_self_review_settings SET enabled = false WHERE id = 991052;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.expect_state(
+  'SELECT public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991054]::bigint[], ARRAY[''Pending''])',
+  '55000', 'a disabled self-review setting is refused');
+SELECT pg_temp.expect_state(
+  'SELECT public.unrelease_grading_reviews_if_self_review_matches(991052, ARRAY[991054]::bigint[], ARRAY[''Pending''])',
+  '55000', 'a disabled self-review setting is refused for unrelease');
+RESET ROLE;
+UPDATE public.assignment_self_review_settings SET enabled = true WHERE id = 991052;
+
+SELECT pg_temp.as_user(pg_temp.u(3));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.expect_state(
+  'SELECT public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991053]::bigint[], ARRAY[''Completed''])',
+  '42501', 'a student cannot release, even their own submission under a matching filter');
+SELECT pg_temp.expect_state(
+  'SELECT public.check_self_review_filter_for_submissions(991052, ARRAY[991054]::bigint[], ARRAY[''Pending''])',
+  '42501', 'a student cannot call the check directly');
+RESET ROLE;
+SELECT pg_temp.as_user(pg_temp.u(8));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.expect_state(
+  'SELECT public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991054]::bigint[], ARRAY[''Pending''])',
+  '42501', 'an instructor of another class is refused');
+RESET ROLE;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"anon"}', true); END $$;
+SET LOCAL ROLE anon;
+SELECT pg_temp.expect_state(
+  'SELECT public.release_grading_reviews_if_self_review_matches(991052, ARRAY[991054]::bigint[], ARRAY[''Pending''])',
+  '42501', 'anon cannot execute the release');
+SELECT pg_temp.expect_state('SELECT public.self_review_statuses(991052, 1)', '42501',
+  'the shared status calculation is not callable by clients');
+RESET ROLE;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.expect_state('SELECT public.self_review_statuses(991052, 1)', '42501',
+  'the shared status calculation is not callable by staff either; it has no guard of its own');
+RESET ROLE;
+SELECT pg_temp.ok(NOT pg_temp.grading_released(991053) AND NOT pg_temp.grading_released(991054)
+  AND NOT pg_temp.grading_released(991059), 'after every refused call nothing is released');
+
 -- Graders without manage_review_assignments cannot read other people's review_assignments rows,
 -- but still see the column's data.
 SELECT pg_temp.as_user(pg_temp.u(2));
@@ -218,49 +378,6 @@ BEGIN
 END $$;
 RESET ROLE;
 
--- ---------------------------------------------------------------------------------------------
--- The optional student id list narrows the full result and never adds to it.
--- ---------------------------------------------------------------------------------------------
-SELECT pg_temp.as_user(pg_temp.u(2));
-SET LOCAL ROLE authenticated;
-DO $$
-DECLARE v_full jsonb := public.get_self_review_status_for_assignment(991052);
-BEGIN
-  PERFORM pg_temp.ok(
-    public.get_self_review_status_for_assignment(991052, ARRAY[pg_temp.p(3), pg_temp.p(6)])
-      = jsonb_build_object(pg_temp.p(3)::text, 'Completed', pg_temp.p(6)::text, 'In Progress'),
-    'a subset returns only those students, with the same statuses as the full call');
-  PERFORM pg_temp.ok(
-    public.get_self_review_status_for_assignment(991052, ARRAY[pg_temp.p(3), pg_temp.p(7), pg_temp.p(8),
-      '00000000-0000-4000-8000-0000ffffffff'::uuid])
-      = jsonb_build_object(pg_temp.p(3)::text, 'Completed'),
-    'ids without a self-review here (grading review only, another class, unknown) get no entry');
-  PERFORM pg_temp.ok(
-    (SELECT bool_and(v_full -> k = v)
-       FROM jsonb_each(public.get_self_review_status_for_assignment(991052,
-         ARRAY[pg_temp.p(3), pg_temp.p(4), pg_temp.p(5), pg_temp.p(6), pg_temp.p(7)])) e(k, v)),
-    'every subset entry equals the full call''s entry');
-  PERFORM pg_temp.ok(public.get_self_review_status_for_assignment(991052, ARRAY[]::uuid[]) = '{}'::jsonb,
-    'an empty id list returns an empty object');
-  PERFORM pg_temp.ok(public.get_self_review_status_for_assignment(991052, NULL) = v_full,
-    'a null id list is the full call');
-  PERFORM pg_temp.ok(
-    (SELECT count(*) FROM jsonb_object_keys(public.get_self_review_status_for_assignment(991052,
-       (SELECT array_agg(gen_random_uuid()) FROM generate_series(1, 4999)) || pg_temp.p(4)))) = 1,
-    '5000 ids are accepted');
-END $$;
-SELECT pg_temp.expect_state(
-  'SELECT public.get_self_review_status_for_assignment(991052, (SELECT array_agg(gen_random_uuid()) FROM generate_series(1, 5001)))',
-  '22023', 'more than 5000 ids are refused');
-RESET ROLE;
-
-SELECT pg_temp.as_user(pg_temp.u(3));
-SET LOCAL ROLE authenticated;
-SELECT pg_temp.expect_state(
-  format('SELECT public.get_self_review_status_for_assignment(991052, ARRAY[%L]::uuid[])', pg_temp.p(3)),
-  '42501', 'a student is refused even when asking only about themselves');
-RESET ROLE;
-
 -- Turning the self-review setting off empties the result, even with review assignments in place.
 UPDATE public.assignment_self_review_settings SET enabled = false WHERE id = 991052;
 SELECT pg_temp.as_user(pg_temp.u(1));
@@ -269,8 +386,6 @@ DO $$
 BEGIN
   PERFORM pg_temp.ok(public.get_self_review_status_for_assignment(991052) = '{}'::jsonb,
     'a disabled self-review setting returns an empty object');
-  PERFORM pg_temp.ok(public.get_self_review_status_for_assignment(991052, ARRAY[pg_temp.p(3)]) = '{}'::jsonb,
-    'a disabled self-review setting returns an empty object for a subset too');
 END $$;
 RESET ROLE;
 UPDATE public.assignment_self_review_settings SET enabled = true WHERE id = 991052;

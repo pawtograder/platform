@@ -2625,6 +2625,9 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   check_no_submission_release_dates: "none",
   check_required_check_satisfied_for_uncovered: "none",
+  // Members outside a Self Review filter (#1052): [{ submission_id, student_profile_id, status }].
+  // Ids and status labels only.
+  check_self_review_filter_for_submissions: "none",
   check_unified_realtime_authorization: "none",
   claim_assignment_repo_setup: "none",
   claim_discord_guild: {
@@ -3362,6 +3365,9 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // DRAFT: new entry, review and remove this comment
   release_code_walk_reviews_for_assignment: "none",
   release_grading_reviews_for_submissions: "none",
+  // { affected: <row count>, mismatches: [{ submission_id, student_profile_id, status }] } (#1052).
+  // A count, ids and status labels only.
+  release_grading_reviews_if_self_review_matches: "none",
   release_instructor_only_gradebook_column: "none",
   remove_course_gemini_key: "none",
   reorder_surveys_in_series: "none",
@@ -3388,6 +3394,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   save_forgejo_group_repo: "none",
   // DRAFT: new entry, review and remove this comment
   seed_default_class_roles: "none",
+  // Internal: not executable by clients (#1052). Profile ids and status labels only.
+  self_review_statuses: { "$[*].status": "none", "$[*].student_profile_id": "none" },
   send_signup_welcome_message: "none",
   set_class_template_overrides: "none",
   set_course_gemini_key: "none",
@@ -3439,6 +3447,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // DRAFT: new entry, review and remove this comment
   unrelease_code_walk_reviews_for_assignment: "none",
   unrelease_grading_reviews_for_submissions: "none",
+  // Same shape as release_grading_reviews_if_self_review_matches.
+  unrelease_grading_reviews_if_self_review_matches: "none",
   update_api_gateway_call: "none",
   update_card_progress: "none",
   update_class_late_tokens_per_student: "none",

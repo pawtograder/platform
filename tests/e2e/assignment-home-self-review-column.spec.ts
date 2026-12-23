@@ -257,10 +257,10 @@ test.describe("Assignment Home: Self Review column", () => {
 
 /**
  * On its own class and assignment, so it does not depend on the tests above. Statuses reload every
- * two minutes, so a self-review completed meanwhile still shows Pending; the click-time check must
- * catch it before anything is released.
+ * two minutes, so a self-review completed meanwhile still shows Pending; the release call checks
+ * the statuses in the database and must refuse.
  */
-test.describe("Assignment Home: a release under a Self Review filter re-checks the selected statuses", () => {
+test.describe("Assignment Home: a release under a Self Review filter checks statuses in the database", () => {
   test.describe.configure({ timeout: 180_000 });
 
   let course: Course;
@@ -270,11 +270,11 @@ test.describe("Assignment Home: a release under a Self Review filter re-checks t
   let assignmentId: number;
 
   test.beforeAll(async () => {
-    course = await createClass({ name: "Self review click-time check e2e" });
+    course = await createClass({ name: "Self review release check e2e" });
     const stamp = Date.now();
     [instructor] = await createUsersInClass([
       {
-        name: "Click Check Instructor",
+        name: "Release Check Instructor",
         email: `sr-check-instructor-${stamp}@pawtograder.net`,
         role: "instructor",
         class_id: course.id,
@@ -283,7 +283,7 @@ test.describe("Assignment Home: a release under a Self Review filter re-checks t
     ]);
     [completed, pending] = await createUsersInClass(
       ["Completed", "Pending"].map((label) => ({
-        name: `Click Check ${label} Student`,
+        name: `Release Check ${label} Student`,
         email: `sr-check-${label.toLowerCase()}-${stamp}@pawtograder.net`,
         role: "student" as const,
         class_id: course.id,
@@ -297,24 +297,10 @@ test.describe("Assignment Home: a release under a Self Review filter re-checks t
   });
 
   async function pendingGradingReviewReleased(): Promise<boolean> {
-    const { data, error } = await supabase
-      .from("submissions")
-      .select("grading_review_id")
-      .eq("assignment_id", assignmentId)
-      .eq("profile_id", pending.private_profile_id)
-      .eq("is_active", true)
-      .single();
-    if (error || !data?.grading_review_id) throw new Error(`no grading review: ${error?.message}`);
-    const review = await supabase
-      .from("submission_reviews")
-      .select("released")
-      .eq("id", data.grading_review_id)
-      .single();
-    if (review.error) throw new Error(review.error.message);
-    return review.data.released;
+    return gradingReviewReleased(assignmentId, { profileId: pending.private_profile_id });
   }
 
-  test("a failed check or a changed status releases nothing; a changed row leaves the filter", async ({
+  test("a failed call or a changed status releases nothing; a changed row leaves the filter", async ({
     page,
     browserName
   }) => {
@@ -326,30 +312,24 @@ test.describe("Assignment Home: a release under a Self Review filter re-checks t
     await expect(rowFor(page, pendingName)).toBeVisible({ timeout: 60_000 });
     await expect(await cellFor(page, pendingName, "Self Review")).toHaveText("Pending", { timeout: 15_000 });
 
-    const filter = headers(page)
-      .filter({ hasText: /^Self Review/ })
-      .getByRole("combobox");
-    await filter.fill("Pending");
-    await filter.press("Enter");
+    await filterSelfReview(page, ["Pending"]);
     await expect(rowFor(page, completedName)).toHaveCount(0);
     await expect(rowFor(page, pendingName)).toBeVisible();
     await page.getByRole("button", { name: "All in view" }).click();
     const release = page.getByRole("button", { name: /^Release 1 selected submission$/ });
     await expect(release).toBeEnabled();
 
-    // The check fails: nothing is released and the filtered rows stay as they were.
-    const statusRpc = "**/rest/v1/rpc/get_self_review_status_for_assignment*";
-    await page.route(statusRpc, (route) =>
-      route.request().postData()?.includes("p_student_profile_ids")
-        ? route.fulfill({ status: 500, contentType: "application/json", body: '{"message":"check failed"}' })
-        : route.continue()
+    // The call fails: nothing is released, the controls unlock and the rows stay.
+    const filteredRelease = "**/rest/v1/rpc/release_grading_reviews_if_self_review_matches*";
+    await page.route(filteredRelease, (route) =>
+      route.fulfill({ status: 500, contentType: "application/json", body: '{"message":"release failed"}' })
     );
-    await release.click();
-    await expect(page.getByText("Could not check self-review status")).toBeVisible({ timeout: 15_000 });
+    await releaseThroughIncompleteDialog(page, release);
+    await expect(page.getByText(/^Nothing was released\./)).toBeVisible({ timeout: 15_000 });
     await expect(rowFor(page, pendingName)).toBeVisible();
     await expect(release).toBeEnabled();
     expect(await pendingGradingReviewReleased()).toBe(false);
-    await page.unroute(statusRpc);
+    await page.unroute(filteredRelease);
 
     // The student completes their self-review. No reload has run, so the row still reads Pending.
     const { data: ra, error } = await supabase
@@ -362,11 +342,192 @@ test.describe("Assignment Home: a release under a Self Review filter re-checks t
     expect(ra).toHaveLength(1);
     await expect(await cellFor(page, pendingName, "Self Review")).toHaveText("Pending");
 
-    await release.click();
-    await expect(page.getByText("Self-review status changed")).toBeVisible({ timeout: 15_000 });
-    // The fresh status takes the row out of the Pending filter, and so out of the selection.
-    await expect(rowFor(page, pendingName)).toHaveCount(0);
+    await releaseThroughIncompleteDialog(page, release);
+    await expect(page.getByText("Nothing was released", { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText(`${pendingName} is Completed.`, { exact: false })).toBeVisible();
+    // The reload after the refusal takes the row out of the Pending filter, and so out of the
+    // selection.
+    await expect(rowFor(page, pendingName)).toHaveCount(0, { timeout: 15_000 });
     await expect(page.getByRole("button", { name: /^Release \d+ selected submission/ })).toHaveCount(0);
     expect(await pendingGradingReviewReleased()).toBe(false);
   });
 });
+
+/**
+ * A group submission is released for every member. Under a Self Review filter, a partner whose
+ * status is outside the filter blocks the release, and the message names them.
+ */
+test.describe("Assignment Home: a filtered release of a group submission checks the partner", () => {
+  test.describe.configure({ timeout: 180_000 });
+
+  let course: Course;
+  let instructor: TestingUser;
+  let started: TestingUser;
+  let partner: TestingUser;
+  let assignmentId: number;
+
+  test.beforeAll(async () => {
+    course = await createClass({ name: "Self review group release e2e" });
+    const stamp = Date.now();
+    [instructor] = await createUsersInClass([
+      {
+        name: "Group Release Instructor",
+        email: `sr-group-instructor-${stamp}@pawtograder.net`,
+        role: "instructor",
+        class_id: course.id,
+        useMagicLink: true
+      }
+    ]);
+    [started, partner] = await createUsersInClass(
+      ["Started", "Partner"].map((label) => ({
+        name: `Group Release ${label} Student`,
+        email: `sr-group-${label.toLowerCase()}-${stamp}@pawtograder.net`,
+        role: "student" as const,
+        class_id: course.id,
+        useMagicLink: true
+      }))
+    );
+    const assignment = await insertAssignment({
+      class_id: course.id,
+      name: "Self review group release assignment",
+      due_date: addDays(new Date(), 3).toUTCString(),
+      release_date: addDays(new Date(), -3).toUTCString(),
+      group_config: "groups"
+    });
+    assignmentId = assignment.id;
+    const selfRubric = assignment.self_review_rubric_id;
+    if (!selfRubric) throw new Error("insertAssignment did not create a self-review rubric");
+    const { data: group, error: groupError } = await supabase
+      .from("assignment_groups")
+      .insert({ class_id: course.id, assignment_id: assignment.id, name: `srgrp${stamp.toString(36)}` })
+      .select("id")
+      .single();
+    if (groupError) throw new Error(`group insert failed: ${groupError.message}`);
+    const { error: membersError } = await supabase.from("assignment_groups_members").insert(
+      [started, partner].map((m) => ({
+        class_id: course.id,
+        assignment_id: assignment.id,
+        assignment_group_id: group.id,
+        profile_id: m.private_profile_id,
+        added_by: instructor.private_profile_id
+      }))
+    );
+    if (membersError) throw new Error(`group members insert failed: ${membersError.message}`);
+    const sub = await insertPreBakedSubmission({
+      assignment_id: assignment.id,
+      class_id: course.id,
+      assignment_group_id: group.id
+    });
+    let { data: selfReview } = await supabase
+      .from("submission_reviews")
+      .select("id")
+      .eq("submission_id", sub.submission_id)
+      .eq("rubric_id", selfRubric)
+      .maybeSingle();
+    if (!selfReview) {
+      const inserted = await supabase
+        .from("submission_reviews")
+        .insert({
+          class_id: course.id,
+          submission_id: sub.submission_id,
+          rubric_id: selfRubric,
+          name: "Self Review",
+          total_score: 0,
+          released: false,
+          tweak: 0
+        })
+        .select("id")
+        .single();
+      if (inserted.error) throw new Error(`self-review insert failed: ${inserted.error.message}`);
+      selfReview = inserted.data;
+    }
+    const { error: raError } = await supabase.from("review_assignments").insert(
+      [started, partner].map((m) => ({
+        class_id: course.id,
+        assignment_id: assignment.id,
+        submission_id: sub.submission_id,
+        submission_review_id: selfReview!.id,
+        rubric_id: selfRubric,
+        assignee_profile_id: m.private_profile_id,
+        due_date: addDays(new Date(), 5).toISOString()
+      }))
+    );
+    if (raError) throw new Error(`review assignment insert failed: ${raError.message}`);
+    // One member opens the shared self-review: In Progress for them, Pending for the partner.
+    const { error: graderError } = await supabase
+      .from("submission_reviews")
+      .update({ grader: started.private_profile_id })
+      .eq("id", selfReview!.id);
+    if (graderError) throw new Error(`starting the self-review failed: ${graderError.message}`);
+  });
+
+  test("a partner outside the filter blocks the release and is named", async ({ page, browserName }) => {
+    test.skip(browserName !== "chromium", "Chromium only");
+    const startedName = started.private_profile_name;
+    const partnerName = partner.private_profile_name;
+    await loginAsUser(page, instructor, course);
+    await page.goto(`/course/${course.id}/manage/assignments/${assignmentId}`);
+    await expect(rowFor(page, startedName)).toBeVisible({ timeout: 60_000 });
+    await expect(await cellFor(page, startedName, "Self Review")).toHaveText("In Progress", { timeout: 15_000 });
+    await expect(await cellFor(page, partnerName, "Self Review")).toHaveText("Pending");
+
+    await filterSelfReview(page, ["In Progress"]);
+    await expect(rowFor(page, partnerName)).toHaveCount(0);
+    await page.getByRole("button", { name: "All in view" }).click();
+    await releaseThroughIncompleteDialog(page, page.getByRole("button", { name: /^Release 1 selected submission$/ }));
+
+    await expect(page.getByText("Nothing was released", { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText(`${startedName}'s partner ${partnerName} is Pending.`, { exact: false })).toBeVisible();
+    await expect(page.getByText("Include Pending in the Self Review filter", { exact: false })).toBeVisible();
+    expect(await gradingReviewReleased(assignmentId, { groupMember: started.private_profile_id })).toBe(false);
+  });
+});
+
+/**
+ * Clicks a Release button and confirms the "Some selected reviews are incomplete" dialog: these
+ * fixtures never complete their grading reviews, and the Self Review check runs at release time.
+ */
+async function releaseThroughIncompleteDialog(page: Page, release: Locator) {
+  await release.click();
+  await page.getByRole("dialog").getByRole("button", { name: "Continue anyway" }).click();
+}
+
+/** Picks `statuses` in the Self Review column's filter. */
+async function filterSelfReview(page: Page, statuses: string[]) {
+  const filter = headers(page)
+    .filter({ hasText: /^Self Review/ })
+    .getByRole("combobox");
+  for (const status of statuses) {
+    await filter.fill(status);
+    await filter.press("Enter");
+  }
+}
+
+/** Whether the grading review of a student's active submission (their own, or their group's) is released. */
+async function gradingReviewReleased(
+  assignmentId: number,
+  who: { profileId: string } | { groupMember: string }
+): Promise<boolean> {
+  let query = supabase
+    .from("submissions")
+    .select("grading_review_id")
+    .eq("assignment_id", assignmentId)
+    .eq("is_active", true);
+  if ("profileId" in who) {
+    query = query.eq("profile_id", who.profileId);
+  } else {
+    const { data: membership, error } = await supabase
+      .from("assignment_groups_members")
+      .select("assignment_group_id")
+      .eq("assignment_id", assignmentId)
+      .eq("profile_id", who.groupMember)
+      .single();
+    if (error) throw new Error(`no group: ${error.message}`);
+    query = query.eq("assignment_group_id", membership.assignment_group_id);
+  }
+  const { data, error } = await query.single();
+  if (error || !data?.grading_review_id) throw new Error(`no grading review: ${error?.message}`);
+  const review = await supabase.from("submission_reviews").select("released").eq("id", data.grading_review_id).single();
+  if (review.error) throw new Error(review.error.message);
+  return review.data.released;
+}
