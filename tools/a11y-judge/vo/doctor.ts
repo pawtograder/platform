@@ -84,7 +84,7 @@ const checks: Check[] = [
   },
   {
     name: "VoiceOver AppleScript control",
-    hint: "run `npx @guidepup/setup`, then re-grant Accessibility + Automation in System Settings ▸ Privacy & Security (runbook §3)",
+    hint: "run `npx @guidepup/setup setup` and `npx @guidepup/setup install` from this checkout, then re-grant Accessibility + Automation in System Settings ▸ Privacy & Security (runbook §3)",
     run: async () => {
       // Lazy: @guidepup/guidepup throws at import time off-macOS.
       const { voiceOver } = await import("@guidepup/guidepup");
