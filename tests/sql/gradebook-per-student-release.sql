@@ -197,6 +197,29 @@ SELECT pg_temp.as_user(pg_temp.u(1));
 SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(12)], false) = '00000', 'student 12 unreleased again');
 RESET ROLE;
 
+-- An alias of is_released in the prefix (review of 881deece) still queues the private row.
+UPDATE public.gradebooks SET expression_prefix = 'shown = is_released'
+WHERE id = (SELECT gradebook_id FROM public.classes WHERE id = 990801);
+UPDATE public.gradebook_columns
+SET score_expression = 'shown(gradebook_columns("psr-lab-1")) ? 1 : 0'
+WHERE id = 990804;
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(12)], true) = '00000', 'instructor re-releases student 12 (alias)');
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(12)], false) = '00000', 'student 12 unreleased again (alias)');
+RESET ROLE;
+SELECT pg_temp.ok(
+  EXISTS (SELECT 1 FROM public.gradebook_row_recalc_state
+          WHERE class_id = 990801 AND student_id = pg_temp.p(12) AND is_private),
+  'prefix alias shown = is_released enqueues the private row'
+);
+UPDATE public.gradebooks SET expression_prefix = 'shown(c) = is_released(c)'
+WHERE id = (SELECT gradebook_id FROM public.classes WHERE id = 990801);
+UPDATE public.gradebook_columns
+SET score_expression = 'case_when([shown(gradebook_columns("psr-lab-1")), gradebook_columns("psr-lab-1"); true, 10])'
+WHERE id = 990804;
+
 -- Only normal columns qualify.
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.as_user(pg_temp.u(1));
@@ -253,6 +276,49 @@ SELECT pg_temp.ok(
   NOT EXISTS (SELECT 1 FROM public.gradebook_column_students WHERE gradebook_column_id = 990801 AND released),
   'whole-column unrelease reaches every cell'
 );
+
+-- Review of 881deece (architecture finding): a column that used to be calculated can hold an
+-- override on its public rows. Unreleasing must clear it, including a repeated unrelease that
+-- changes no private cell, and a release must not leave it next to the mirrored score.
+RESET ROLE;
+CREATE FUNCTION pg_temp.public_override(p_student int) RETURNS numeric LANGUAGE sql AS $$
+  SELECT score_override FROM public.gradebook_column_students
+  WHERE gradebook_column_id = 990801 AND student_id = pg_temp.p(p_student) AND NOT is_private
+$$;
+CREATE FUNCTION pg_temp.plant_override(p_student int) RETURNS void LANGUAGE sql AS $$
+  UPDATE public.gradebook_column_students SET score_override = 5, incomplete_values = '{"missing": {}}'::jsonb
+  WHERE gradebook_column_id = 990801 AND student_id = pg_temp.p(p_student) AND NOT is_private
+$$;
+GRANT EXECUTE ON FUNCTION pg_temp.public_override(int), pg_temp.plant_override(int) TO authenticated;
+SELECT pg_temp.plant_override(13);
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(13)], false) = '00000', 'repeated unrelease of student 13');
+RESET ROLE;
+SELECT pg_temp.ok(pg_temp.public_override(13) IS NULL
+  AND (SELECT incomplete_values IS NULL FROM public.gradebook_column_students
+       WHERE gradebook_column_id = 990801 AND student_id = pg_temp.p(13) AND NOT is_private),
+  'a repeated unrelease clears a public override and incomplete values');
+SELECT pg_temp.plant_override(13);
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(13)], true) = '00000', 'release student 13');
+RESET ROLE;
+SELECT pg_temp.ok(pg_temp.public_score(990801, 13) = 7 AND pg_temp.public_override(13) IS NULL,
+  'a release mirrors the score and clears the old public override');
+SELECT pg_temp.plant_override(13);
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+SELECT pg_temp.ok(pg_temp.call(990801, ARRAY[pg_temp.p(13)], false) = '00000', 'unrelease student 13');
+RESET ROLE;
+SELECT pg_temp.ok(pg_temp.public_score(990801, 13) IS NULL AND pg_temp.public_override(13) IS NULL,
+  'an unrelease clears the public score and override');
+SELECT pg_temp.plant_override(12);
+UPDATE public.gradebook_columns SET released = false WHERE id = 990801;
+SELECT pg_temp.ok(pg_temp.public_override(12) IS NULL, 'a repeated whole-column unrelease clears a public override');
+SELECT pg_temp.ok(
+  NOT EXISTS (SELECT 1 FROM public.gradebook_column_students WHERE gradebook_column_id = 990801 AND released),
+  'override checks leave every cell unreleased');
 
 -- Review item 3: release-only edits through the other write paths also queue the private row of a
 -- dependent that uses is_released(...) (trigger_enqueue_recalc_on_released_change), and a release
@@ -393,6 +459,53 @@ SELECT public.release_instructor_only_gradebook_column(990801);
 RESET ROLE;
 SELECT pg_temp.ok(pg_temp.public_score(990801, 11) = 9 AND pg_temp.public_score(990801, 12) = 7,
   'releasing the staff-only column publishes the current scores');
+
+-- Review of 881deece: gradebook-column-inserted stores changed dependencies and queues the rows
+-- in one transaction (gradebook_columns_set_dependencies_and_recalculate). A failure while
+-- queueing must leave the dependencies as they were, so a retry still sees the change.
+RESET ROLE;
+DELETE FROM public.gradebook_row_recalc_state WHERE class_id = 990801;
+UPDATE public.gradebook_columns SET dependencies = '{"gradebook_columns": [990801]}'::jsonb WHERE id = 990802;
+SAVEPOINT queue_down;
+CREATE OR REPLACE FUNCTION public.enqueue_gradebook_row_recalculation_batch(p_rows jsonb[]) RETURNS void
+LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'queue down'; END $$;
+DO $$
+BEGIN
+  PERFORM public.gradebook_columns_set_dependencies_and_recalculate(
+    (SELECT gradebook_id FROM public.classes WHERE id = 990801),
+    '[{"id": 990802, "dependencies": {"gradebook_columns": [990801, 990803]}}]'::jsonb);
+  RAISE EXCEPTION 'FAILED: the queue failure did not reach the caller';
+EXCEPTION WHEN OTHERS THEN
+  IF SQLERRM <> 'queue down' THEN RAISE; END IF;
+END $$;
+SELECT pg_temp.ok(
+  (SELECT dependencies FROM public.gradebook_columns WHERE id = 990802) = '{"gradebook_columns": [990801]}'::jsonb,
+  'a failed queue leaves the stored dependencies unchanged');
+ROLLBACK TO SAVEPOINT queue_down;
+-- The retry stores them and queues every student's rows of the column once.
+SELECT pg_temp.mark_queue();
+SELECT pg_temp.ok(public.gradebook_columns_set_dependencies_and_recalculate(
+    (SELECT gradebook_id FROM public.classes WHERE id = 990801),
+    '[{"id": 990802, "dependencies": {"gradebook_columns": [990801, 990803]}}, {"id": 990804, "dependencies": null}]'::jsonb) = 2,
+  'retry updates both columns');
+SELECT pg_temp.ok(
+  (SELECT dependencies FROM public.gradebook_columns WHERE id = 990802) = '{"gradebook_columns": [990801, 990803]}'::jsonb
+  AND (SELECT dependencies FROM public.gradebook_columns WHERE id = 990804) IS NULL,
+  'retry stores the dependencies');
+SELECT pg_temp.ok(
+  pg_temp.queued(11, true) = 1 AND pg_temp.queued(11, false) = 1
+  AND pg_temp.queued(12, true) = 1 AND pg_temp.queued(13, false) = 1,
+  format('retry queues one private and one public message per student (student 11: %s private, %s public)',
+         pg_temp.queued(11, true), pg_temp.queued(11, false)));
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u(1));
+DO $$
+BEGIN
+  PERFORM public.gradebook_columns_set_dependencies_and_recalculate(1, '[]'::jsonb);
+  RAISE EXCEPTION 'FAILED: an instructor could call gradebook_columns_set_dependencies_and_recalculate';
+EXCEPTION WHEN insufficient_privilege THEN NULL;
+END $$;
+RESET ROLE;
 
 RESET ROLE;
 \echo 'gradebook-per-student-release: all checks passed'

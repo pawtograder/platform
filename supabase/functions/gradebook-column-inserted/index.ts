@@ -124,79 +124,40 @@ Deno.serve(async (req) => {
     (c) => c.score_expression !== null && c.id !== excludeColumnId
   );
 
-  let updated = 0;
-  const rowsToRecalculate = new Map<
-    string,
-    {
-      class_id: number;
-      gradebook_id: number;
-      student_id: string;
-      is_private: boolean;
-      source: string;
-      source_column_id: null;
-    }
-  >();
+  // Work out every changed column first, then store them all and queue their student rows in one
+  // transaction (gradebook_columns_set_dependencies_and_recalculate). Queueing after the stored
+  // dependencies, in a separate call, could lose the recalculation: if it failed, a retry would see
+  // the dependencies unchanged and skip the column, leaving its grades stale. The recalculation
+  // covers scores set on a new dependency column before its dependents' dependencies listed it.
+  const changes: Array<{ id: number; dependencies: { assignments?: number[]; gradebook_columns?: number[] } | null }> =
+    [];
   for (const col of targetColumns) {
     const expr = col.score_expression as string;
     const deps = extractDependenciesFromExpression(expr, expressionPrefix, validAssignments, validColumns);
     if (deps === undefined) continue;
     const current = normalized(col.dependencies);
     const next = normalized(deps);
-    const changed = JSON.stringify(current) !== JSON.stringify(next);
-    if (changed) {
+    if (JSON.stringify(current) !== JSON.stringify(next)) {
       console.log(
         `Updating dependencies for column ${col.id} (${col.slug}): ${JSON.stringify(current)} -> ${JSON.stringify(next)}`
       );
-      const { error: updateError } = await admin
-        .from("gradebook_columns")
-        .update({ dependencies: next })
-        .eq("id", col.id);
-      if (updateError) {
-        return new Response(JSON.stringify({ error: `Failed to update dependencies for column ${col.id}` }), {
-          headers: { "Content-Type": "application/json" },
-          status: 500
-        });
-      }
-      updated++;
-
-      // Recalculate every student row of this column once the dependencies are stored. This
-      // handles the race where scores were set on the new dependent column BEFORE the
-      // dependencies were updated: those scores would have been left out of the calculation.
-      // Every column has the same student rows, so the rows are collected here and queued once
-      // after the loop rather than once per changed column.
-      const { data: studentRows, error: studentRowsError } = await admin
-        .from("gradebook_column_students")
-        .select("class_id, gradebook_id, student_id, is_private")
-        .eq("gradebook_column_id", col.id);
-      if (studentRowsError) {
-        return new Response(JSON.stringify({ error: `Failed to load rows for column ${col.id}` }), {
-          headers: { "Content-Type": "application/json" },
-          status: 500
-        });
-      }
-      for (const r of studentRows ?? []) {
-        rowsToRecalculate.set(`${r.class_id}:${r.gradebook_id}:${r.student_id}:${r.is_private}`, {
-          class_id: r.class_id,
-          gradebook_id: r.gradebook_id,
-          student_id: r.student_id,
-          is_private: r.is_private,
-          source: "deps_update",
-          source_column_id: null
-        });
-      }
+      changes.push({ id: col.id, dependencies: next });
     }
   }
 
-  if (rowsToRecalculate.size > 0) {
-    const { error: enqueueError } = await admin.rpc("enqueue_gradebook_row_recalculation_batch", {
-      p_rows: [...rowsToRecalculate.values()]
+  let updated = 0;
+  if (changes.length > 0) {
+    const { data, error } = await admin.rpc("gradebook_columns_set_dependencies_and_recalculate", {
+      p_gradebook_id: gradebookId,
+      p_columns: changes
     });
-    if (enqueueError) {
-      return new Response(JSON.stringify({ error: "Failed to enqueue recalculation for the updated columns" }), {
+    if (error) {
+      return new Response(JSON.stringify({ error: "Failed to update dependencies for the changed columns" }), {
         headers: { "Content-Type": "application/json" },
         status: 500
       });
     }
+    updated = data ?? 0;
   }
 
   return new Response(JSON.stringify({ updated }), {

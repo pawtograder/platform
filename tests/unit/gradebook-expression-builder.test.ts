@@ -1738,13 +1738,22 @@ describe("prefix value bindings", () => {
     );
   });
 
-  it("does not follow a helper whose name the prefix later binds to a value", () => {
-    const prefix = 'x(t) = gradebook_columns("hw-1")\nx = 4';
-    expect(extractDependenciesFromExpression("x + 1", prefix, [], cols)).toBeNull();
-    expect(validate("x + 1", 3, prefix)).toBeNull();
-    // The helper still counts when the prefix binds the name to a function last.
+  it("takes the dependencies of every binding of a name the prefix binds more than once", () => {
+    // Review of 881deece: `saved` reads the helper f before f is rebound to a value. Following only
+    // the last binding dropped hw-1, so saved's grade could go stale without any error.
+    const rebound = 'f(t) = gradebook_columns("hw-1").score\nsaved = f(1)\nf = 4';
+    expect(extractDependenciesFromExpression("saved", rebound, [], cols)).toEqual({ gradebook_columns: [3] });
+    expect(validate("saved", 4, rebound)).toEqual({ gradebook_columns: [3] });
+    // Over-counted on purpose, whichever binding the read sees.
+    expect(extractDependenciesFromExpression("x + 1", 'x(t) = gradebook_columns("hw-1")\nx = 4', [], cols)).toEqual({
+      gradebook_columns: [3]
+    });
     expect(extractDependenciesFromExpression("x(1)", 'x = 4\nx(t) = gradebook_columns("hw-1")', [], cols)).toEqual({
       gradebook_columns: [3]
     });
+    // Known limit: an overwritten self read on lab-1 reports a cycle although the value is 4.
+    expect(() => validate("x + 1", 1, 'x = gradebook_columns("lab-1").score\nx = 4')).toThrow(
+      "Cycle detected in score expression"
+    );
   });
 });

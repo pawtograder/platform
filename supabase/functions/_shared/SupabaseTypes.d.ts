@@ -16143,6 +16143,14 @@ export type Database = {
         Args: { p_gradebook_id: number };
         Returns: undefined;
       };
+      gradebook_column_clear_public_cells: {
+        Args: {
+          p_class_id: number;
+          p_column_id: number;
+          p_student_ids: string[];
+        };
+        Returns: undefined;
+      };
       gradebook_column_family_display_name: {
         Args: { p_family: string };
         Returns: string;
@@ -16242,6 +16250,10 @@ export type Database = {
       gradebook_columns_reorder_inner: {
         Args: { p_ordered_column_ids: number[] };
         Returns: undefined;
+      };
+      gradebook_columns_set_dependencies_and_recalculate: {
+        Args: { p_columns: Json; p_gradebook_id: number };
+        Returns: number;
       };
       gradebook_columns_set_group: {
         Args: { p_column_ids: number[]; p_group_id: number };

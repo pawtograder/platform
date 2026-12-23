@@ -18,6 +18,38 @@
 -- partially-released column simply reads as "mixed" in the UI (derived from the
 -- student rows). Mutating it here would re-trigger the column-wide clobber.
 
+-- Clears the public (student) rows of a normal column, for the given students or all of them
+-- (p_student_ids NULL), that still hold anything a student could read. is_missing, is_droppable and
+-- is_excused are left out of the test: is_droppable defaults to true on every row, and a release
+-- copies all three from the private row anyway.
+CREATE OR REPLACE FUNCTION public.gradebook_column_clear_public_cells(
+  p_column_id bigint,
+  p_class_id bigint,
+  p_student_ids uuid[]
+) RETURNS void
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path TO public, pg_temp
+AS $$
+  UPDATE public.gradebook_column_students gcs
+  SET score = NULL,
+      score_override = NULL,
+      score_override_note = NULL,
+      incomplete_values = NULL,
+      is_missing = false,
+      is_droppable = false,
+      is_excused = false,
+      released = false
+  WHERE gcs.gradebook_column_id = p_column_id
+    AND gcs.class_id = p_class_id
+    AND gcs.is_private = false
+    AND (p_student_ids IS NULL OR gcs.student_id = ANY(p_student_ids))
+    AND (gcs.released OR gcs.score IS NOT NULL OR gcs.score_override IS NOT NULL
+         OR gcs.score_override_note IS NOT NULL OR gcs.incomplete_values IS NOT NULL);
+$$;
+
+REVOKE ALL ON FUNCTION public.gradebook_column_clear_public_cells(bigint, bigint, uuid[]) FROM PUBLIC, anon, authenticated;
+
 CREATE OR REPLACE FUNCTION public.set_gradebook_column_students_released(
   p_column_id bigint,
   p_student_ids jsonb,
@@ -103,6 +135,14 @@ BEGIN
     AND gcs.student_id = ANY(v_student_ids)
     AND gcs.released IS DISTINCT FROM p_released;
 
+  -- Unreleasing a student whose private cell is already unreleased changes nothing above, so the
+  -- mirror never runs. Clear any public row of the requested students that still holds a value
+  -- (for example an override copied there while the column was calculated), so repeating the
+  -- unrelease cleans up.
+  IF NOT p_released THEN
+    PERFORM public.gradebook_column_clear_public_cells(p_column_id, v_class_id, v_student_ids);
+  END IF;
+
   -- No enqueue here: trigger_enqueue_recalc_on_released_change fires on the UPDATE above and
   -- queues each affected student once (see enqueue_recalc_on_released_change below).
 END;
@@ -147,6 +187,12 @@ BEGIN
   SELECT array_agg(DISTINCT student_id)
     INTO v_updated_student_ids
   FROM updated;
+
+  -- As in set_gradebook_column_students_released: an unrelease of a normal column also clears
+  -- public rows still holding a value, even when no private cell changed.
+  IF NOT NEW.released AND NEW.score_expression IS NULL THEN
+    PERFORM public.gradebook_column_clear_public_cells(NEW.id, NEW.class_id, NULL);
+  END IF;
 
   IF (NEW.score_expression IS NOT NULL OR COALESCE(NEW.instructor_only, false))
      AND v_updated_student_ids IS NOT NULL AND array_length(v_updated_student_ids, 1) > 0 THEN
@@ -203,6 +249,10 @@ $$;
 --   trigger_sync_private_gradebook_column_student, so the private statement has already marked
 --   the public row as recalculating and the second statement adds nothing.
 --
+-- "Uses is_released" means the word appears anywhere in the dependent's expression or the
+-- gradebook prefix, so an alias such as `shown = is_released` counts too. A false match costs one
+-- extra message per student.
+--
 -- Loop guard: the 'deps_update' entries come only from cells of normal columns (no
 -- score_expression, not instructor_only). The recalculation worker writes only calculated
 -- columns' cells, so the `released` values it writes never reach them. Those are also the only
@@ -241,7 +291,7 @@ BEGIN
              LEFT JOIN public.gradebooks g ON g.id = dep.gradebook_id
              WHERE dep.gradebook_id = c.gradebook_id
                AND dep.dependencies->'gradebook_columns' @> to_jsonb(ARRAY[c.id]::bigint[])
-               AND (dep.score_expression ~ '\mis_released\s*\(' OR g.expression_prefix ~ '\mis_released\s*\(')
+               AND (dep.score_expression ~ '\mis_released\M' OR g.expression_prefix ~ '\mis_released\M')
            ) AS has_is_released_dependent
     FROM public.gradebook_columns c
     WHERE c.id IN (SELECT DISTINCT gradebook_column_id FROM changed)
@@ -293,6 +343,153 @@ $$;
 COMMENT ON TRIGGER trigger_enqueue_recalc_on_released_change ON public.gradebook_column_students
   IS 'Statement-level trigger: when released changes on a cell, queues the student once. A normal column''s private cell with an is_released(...) dependent queues the private row (the batch adds the public one); one with another dependent queues the public row with source deps_update; anything else queues the public row unless it is recalculating.';
 
+-- The normal-column mirror (definition from 20261216010000_fix_release_instructor_only_leak.sql)
+-- now also clears the public score_override, score_override_note and incomplete_values on release
+-- and on unrelease. A column that used to be calculated can hold an override on its public rows
+-- (release_instructor_only_gradebook_column copies it there), and the mirror only ever wrote score,
+-- so after the formula was removed, unreleasing a student left that override readable, and a
+-- release showed it in place of the mirrored score. For a normal column the public score already
+-- carries the private override.
+CREATE OR REPLACE FUNCTION public.sync_private_gradebook_column_student()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $function$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM new_table
+    INNER JOIN old_table ON new_table.id = old_table.id
+    INNER JOIN public.gradebook_columns gc ON gc.id = new_table.gradebook_column_id
+    WHERE new_table.is_private = true
+      AND new_table.released IS DISTINCT FROM old_table.released
+      AND gc.score_expression IS NULL
+  ) THEN
+    RETURN NULL;
+  END IF;
+
+  UPDATE public.gradebook_column_students AS gcs
+  SET
+    score = CASE
+      WHEN new_table.score_override IS NOT NULL THEN new_table.score_override
+      ELSE new_table.score
+    END,
+    score_override = NULL,
+    score_override_note = NULL,
+    incomplete_values = NULL,
+    is_missing = new_table.is_missing,
+    is_droppable = new_table.is_droppable,
+    is_excused = new_table.is_excused,
+    released = true
+  FROM new_table
+  INNER JOIN old_table ON new_table.id = old_table.id
+  INNER JOIN public.gradebook_columns gc ON gc.id = new_table.gradebook_column_id
+  WHERE gcs.gradebook_column_id = new_table.gradebook_column_id
+    AND gcs.student_id = new_table.student_id
+    AND gcs.is_private = false
+    AND new_table.is_private = true
+    AND new_table.released = true
+    AND old_table.released = false
+    AND old_table.is_recalculating = false
+    AND new_table.is_recalculating = false
+    AND gcs.released = false
+    AND gc.score_expression IS NULL;
+
+  UPDATE public.gradebook_column_students AS gcs
+  SET
+    score = NULL,
+    score_override = NULL,
+    score_override_note = NULL,
+    incomplete_values = NULL,
+    is_missing = false,
+    is_droppable = false,
+    is_excused = false,
+    released = false
+  FROM new_table
+  INNER JOIN old_table ON new_table.id = old_table.id
+  INNER JOIN public.gradebook_columns gc ON gc.id = new_table.gradebook_column_id
+  WHERE gcs.gradebook_column_id = new_table.gradebook_column_id
+    AND gcs.student_id = new_table.student_id
+    AND gcs.is_private = false
+    AND new_table.is_private = true
+    AND new_table.released = false
+    AND old_table.released = true
+    AND old_table.is_recalculating = false
+    AND new_table.is_recalculating = false
+    AND (gcs.released OR gcs.score_override IS NOT NULL OR gcs.incomplete_values IS NOT NULL
+         OR gcs.score_override_note IS NOT NULL)
+    AND gc.score_expression IS NULL;
+
+  RETURN NULL;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.sync_private_gradebook_column_student() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.sync_private_gradebook_column_student() TO service_role;
+
+-- gradebook-column-inserted recomputes the dependencies of a gradebook's calculated columns when a
+-- column is added, then recalculates the student rows of the ones that changed (scores set on the
+-- new column before its dependents listed it were left out). It stored the dependencies and queued
+-- the rows in separate calls, so a failure in between left the dependencies stored and nothing
+-- queued, and a retry saw no change and skipped the column, leaving its grades stale. This stores
+-- them and queues each student row once, in one transaction. Service role only.
+CREATE OR REPLACE FUNCTION public.gradebook_columns_set_dependencies_and_recalculate(
+  p_gradebook_id bigint,
+  p_columns jsonb
+) RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO public, pg_temp
+AS $$
+DECLARE
+  v_ids bigint[];
+  v_rows jsonb[];
+BEGIN
+  IF jsonb_typeof(p_columns) IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION 'p_columns must be a JSONB array of {id, dependencies}, got type: %', jsonb_typeof(p_columns)
+      USING ERRCODE = 'invalid_parameter_value';
+  END IF;
+
+  WITH updated AS (
+    UPDATE public.gradebook_columns gc
+    SET dependencies = CASE WHEN jsonb_typeof(c.value->'dependencies') = 'object' THEN c.value->'dependencies' END
+    FROM jsonb_array_elements(p_columns) AS c
+    WHERE gc.id = (c.value->>'id')::bigint
+      AND gc.gradebook_id = p_gradebook_id
+    RETURNING gc.id
+  )
+  SELECT array_agg(id) INTO v_ids FROM updated;
+
+  IF v_ids IS NULL THEN
+    RETURN 0;
+  END IF;
+
+  SELECT array_agg(jsonb_build_object(
+    'class_id', r.class_id,
+    'gradebook_id', r.gradebook_id,
+    'student_id', r.student_id,
+    'is_private', r.is_private,
+    'source', 'deps_update'
+  ))
+  INTO v_rows
+  FROM (
+    SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+    FROM public.gradebook_column_students gcs
+    WHERE gcs.gradebook_column_id = ANY(v_ids)
+  ) r;
+
+  IF v_rows IS NOT NULL THEN
+    PERFORM public.enqueue_gradebook_row_recalculation_batch(v_rows);
+  END IF;
+
+  RETURN array_length(v_ids, 1);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.gradebook_columns_set_dependencies_and_recalculate(bigint, jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.gradebook_columns_set_dependencies_and_recalculate(bigint, jsonb) TO service_role;
+
 -- Making a normal column staff-only unreleases it for every student, whichever client does it.
 --
 -- The web edit dialog sends released = false with instructor_only = true, which fires
@@ -341,22 +538,7 @@ BEGIN
     AND gcs.released = true;
 
   -- Students see nothing of a staff-only column until it is released.
-  UPDATE public.gradebook_column_students gcs
-  SET score = NULL,
-      score_override = NULL,
-      score_override_note = NULL,
-      incomplete_values = NULL,
-      is_missing = false,
-      is_droppable = false,
-      is_excused = false,
-      released = false
-  WHERE gcs.gradebook_column_id = NEW.id
-    AND gcs.class_id = NEW.class_id
-    AND gcs.is_private = false
-    -- is_missing, is_droppable and is_excused are left out of the test: is_droppable defaults to
-    -- true on every row, and a release copies all three from the private row anyway.
-    AND (gcs.released OR gcs.score IS NOT NULL OR gcs.score_override IS NOT NULL
-         OR gcs.score_override_note IS NOT NULL OR gcs.incomplete_values IS NOT NULL);
+  PERFORM public.gradebook_column_clear_public_cells(NEW.id, NEW.class_id, NULL);
 
   RETURN NULL;
 END;

@@ -64,8 +64,11 @@ export type CollectedExpressionDependencies = {
  * every lab without making each lab depend on the others (or on itself). A self reference the
  * expression does reach, through the prefix or not, is kept, so the cycle check sees it.
  *
- * A name the prefix last binds to a value (`x(t) = ...; x = 4`) is that value in the expression,
- * not the helper of the same name. The prefix's other top-level statements still run with every
+ * A name the prefix binds more than once (`f(t) = ...; saved = f(1); f = 4`) contributes the
+ * dependencies of every binding, helper or value, wherever it is read. That over-counts on purpose:
+ * which binding a read sees depends on statement order, and a missed dependency leaves a grade
+ * stale without any error, while an extra one at worst reports a cycle the expression doesn't have
+ * (`x = gradebook_columns("lab-1").score; x = 4` on lab-1). The prefix's other top-level statements still run with every
  * column: what they read is returned separately as `prefixOnlyDependencies`, and a call in them
  * that resolves to nothing is still reported in `problems`.
  *
@@ -99,8 +102,6 @@ export function collectExpressionDependencies(params: {
   const helperDefs = new Map<string, MathNode[]>();
   // Top-level prefix value assignments (`labs = ...`) by the name they bind.
   const valueDefs = new Map<string, MathNode[]>();
-  // How the prefix last binds each top-level name: a helper function or a value.
-  const prefixBindings = new Map<string, "function" | "value">();
 
   const trimmedPrefix = (expressionPrefix ?? "").trim();
   if (trimmedPrefix) {
@@ -126,14 +127,12 @@ export function collectExpressionDependencies(params: {
         // outer prefix helper names while traversing its body.
         list.push(fnDef);
         helperDefs.set(fnDef.name, list);
-        prefixBindings.set(fnDef.name, "function");
       } else {
         eagerStatements.push(stmt);
         if (stmt.type === "AssignmentNode") {
           const obj = (stmt as unknown as { object?: MathNode }).object;
           if (obj?.type === "SymbolNode") {
             const name = (obj as SymbolNode).name;
-            prefixBindings.set(name, "value");
             valueDefs.set(name, [...(valueDefs.get(name) ?? []), stmt]);
           }
         }
@@ -164,11 +163,10 @@ export function collectExpressionDependencies(params: {
 
   const visited = new Set<string>();
   const queue: MathNode[] = [exprNode];
-  // Follow a prefix name the walk reaches: the helper or the value statement it was last bound to.
-  const followPrefixName = (name: string, asCall: boolean) => {
-    const binding = prefixBindings.get(name);
-    const defs = binding === "function" ? helperDefs.get(name) : asCall ? undefined : valueDefs.get(name);
-    if (!defs || visited.has(name)) return;
+  // Follow a prefix name the walk reaches: every helper and value statement that binds it.
+  const followPrefixName = (name: string) => {
+    const defs = [...(helperDefs.get(name) ?? []), ...(valueDefs.get(name) ?? [])];
+    if (defs.length === 0 || visited.has(name)) return;
     visited.add(name);
     queue.push(...defs);
   };
@@ -266,7 +264,7 @@ export function collectExpressionDependencies(params: {
         }
         return;
       }
-      if (!shadowed.has(functionName)) followPrefixName(functionName, true);
+      if (!shadowed.has(functionName)) followPrefixName(functionName);
       for (const arg of fnNode.args) {
         walkNode(arg, shadowed);
       }
@@ -276,7 +274,7 @@ export function collectExpressionDependencies(params: {
     // prefix values (`labs`), unless shadowed by a local parameter or assignment binding.
     if (node.type === "SymbolNode") {
       const symName = (node as SymbolNode).name;
-      if (!shadowed.has(symName)) followPrefixName(symName, false);
+      if (!shadowed.has(symName)) followPrefixName(symName);
       return;
     }
     (node as unknown as { forEach?: (cb: (child: MathNode) => void) => void }).forEach?.((child: MathNode) => {
