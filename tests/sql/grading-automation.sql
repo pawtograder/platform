@@ -1,0 +1,544 @@
+-- Disposable-database regression suite for grading automation profiles, per-assignment
+-- auto-assignment, tombstones, late-token windows, triggers, RLS validation, and grading reminders
+-- (supabase/migrations/20261223150000_grading_automation_profiles_and_reminders.sql).
+--
+-- Run against a disposable, fully migrated Supabase database (never production), e.g.
+--   docker exec -i <supabase_db_container> psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
+--     < tests/sql/grading-automation.sql
+-- Everything runs in one transaction and is rolled back. Prints "grading-automation: all checks
+-- passed" at the end; any failed check raises and stops the script.
+\set QUIET on
+SET client_min_messages = error;
+BEGIN;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- Helpers
+-- ---------------------------------------------------------------------------------------------
+CREATE FUNCTION pg_temp.ok(c boolean, msg text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  IF c IS NOT TRUE THEN RAISE EXCEPTION 'FAIL: %', msg; END IF;
+END $$;
+
+CREATE FUNCTION pg_temp.expect_state(p_sql text, p_state text, msg text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_state text;
+BEGIN
+  BEGIN
+    EXECUTE p_sql;
+  EXCEPTION WHEN OTHERS THEN
+    v_state := SQLSTATE;
+  END;
+  IF v_state IS DISTINCT FROM p_state THEN
+    RAISE EXCEPTION 'FAIL: % (expected SQLSTATE %, got %)', msg, p_state, coalesce(v_state, 'no error');
+  END IF;
+END $$;
+
+CREATE FUNCTION pg_temp.as_user(p_user uuid) RETURNS void LANGUAGE sql AS $$
+  SELECT set_config('request.jwt.claims', json_build_object('sub', p_user, 'role', 'authenticated')::text, true);
+$$;
+
+CREATE FUNCTION pg_temp.u(p_name text) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
+  SELECT ('00000000-0000-4000-8000-' || lpad(
+    CASE p_name
+      WHEN 'inst' THEN '9101'
+      WHEN 'g1' THEN '9102'
+      WHEN 'g2' THEN '9103'
+      WHEN 'g_off' THEN '9104'
+      WHEN 's1' THEN '9105'
+      WHEN 's2' THEN '9106'
+      WHEN 's_drop' THEN '9107'
+      WHEN 's_tok' THEN '9108'
+      WHEN 'outsider' THEN '9109'
+    END, 12, '0'))::uuid
+$$;
+
+CREATE FUNCTION pg_temp.p(p_idx integer) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
+  SELECT ('00000000-0000-4000-8000-0000009911' || lpad(p_idx::text, 2, '0'))::uuid
+$$;
+
+CREATE TEMP TABLE fx (k text PRIMARY KEY, v_bigint bigint, v_uuid uuid, v_ts timestamptz) ON COMMIT DROP;
+
+GRANT SELECT ON fx TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.ok(boolean, text) TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.expect_state(text, text, text) TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.as_user(uuid) TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.u(text) TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.p(integer) TO authenticated, anon;
+
+-- ---------------------------------------------------------------------------------------------
+-- Fixtures: class, users, profiles, roles (with capabilities), assignments, rubrics
+-- ---------------------------------------------------------------------------------------------
+INSERT INTO auth.users (id, email)
+SELECT pg_temp.u(n), 'ga-' || n || '@example.test'
+FROM unnest(ARRAY['inst', 'g1', 'g2', 'g_off', 's1', 's2', 's_drop', 's_tok', 'outsider']) n;
+
+INSERT INTO public.classes (id, name, slug, time_zone, late_tokens_per_student)
+VALUES (991101, 'CS Grading Auto', 'cs-ga-991101', 'America/New_York', 2);
+
+INSERT INTO public.profiles (id, class_id, is_private_profile, name)
+SELECT pg_temp.p(n), 991101, n % 2 = 1, 'ga-p' || n
+FROM generate_series(1, 16) n;
+
+INSERT INTO public.user_roles (user_id, class_id, role, private_profile_id, public_profile_id, disabled) VALUES
+  (pg_temp.u('inst'),   991101, 'instructor', pg_temp.p(1),  pg_temp.p(2),  false),
+  (pg_temp.u('g1'),     991101, 'grader',     pg_temp.p(3),  pg_temp.p(4),  false),
+  (pg_temp.u('g2'),     991101, 'grader',     pg_temp.p(5),  pg_temp.p(6),  false),
+  (pg_temp.u('g_off'),  991101, 'grader',     pg_temp.p(7),  pg_temp.p(8),  true),
+  (pg_temp.u('s1'),     991101, 'student',    pg_temp.p(9),  pg_temp.p(10), false),
+  (pg_temp.u('s2'),     991101, 'student',    pg_temp.p(11), pg_temp.p(12), false),
+  (pg_temp.u('s_drop'), 991101, 'student',    pg_temp.p(13), pg_temp.p(14), true),
+  (pg_temp.u('s_tok'),  991101, 'student',    pg_temp.p(15), pg_temp.p(16), false);
+
+-- Ensure grader conflict: g1 has a conflict with s1 (so s1 must go to g2).
+INSERT INTO public.grading_conflicts (class_id, student_profile_id, grader_profile_id, created_by_profile_id, reason)
+VALUES (991101, pg_temp.p(9), pg_temp.p(3), pg_temp.p(1), 'Fixture conflict');
+
+-- ---------------------------------------------------------------------------------------------
+-- 1. Profile single-default enforcement, default adoption on new assignment, and profile deletion
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_prof1 bigint;
+  v_prof2 bigint;
+  v_srs1 bigint;
+  v_srs2 bigint;
+  v_a_main bigint;
+  v_a_del bigint;
+  v_pol record;
+BEGIN
+  INSERT INTO public.course_grading_profiles (class_id, name, is_default, assignee_pool, review_due_hours)
+  VALUES (991101, 'Default Graders', true, 'graders', 72)
+  RETURNING id INTO v_prof1;
+
+  INSERT INTO public.course_grading_profiles (class_id, name, is_default, assignee_pool, review_due_hours)
+  VALUES (991101, 'Second Default', true, 'graders', 48)
+  RETURNING id INTO v_prof2;
+
+  PERFORM pg_temp.ok(
+    (SELECT is_default FROM public.course_grading_profiles WHERE id = v_prof1) = false
+    AND (SELECT is_default FROM public.course_grading_profiles WHERE id = v_prof2) = true,
+    'inserting a second default profile clears is_default on the first'
+  );
+
+  -- Switch default back to prof1 (72h)
+  UPDATE public.course_grading_profiles SET is_default = true WHERE id = v_prof1;
+
+  INSERT INTO public.assignment_self_review_settings (class_id) VALUES (991101) RETURNING id INTO v_srs1;
+  INSERT INTO public.assignment_self_review_settings (class_id) VALUES (991101) RETURNING id INTO v_srs2;
+
+  -- Create main assignment due 7 days ago (tests Must Fix #1: due date must use GREATEST(now(), ...))
+  INSERT INTO public.assignments (
+    class_id, title, slug, description, release_date, due_date, total_points, autograder_points,
+    group_config, self_review_setting_id, max_late_tokens, require_tokens_before_due_date, skip_repo_setup
+  ) VALUES (
+    991101, 'HW Past Due', 'hw-past-due-991101', 'desc',
+    now() - interval '14 days', now() - interval '7 days', 100, 0,
+    'individual', v_srs1, 0, true, true
+  ) RETURNING id INTO v_a_main;
+
+  SELECT * INTO v_pol FROM public.assignment_grading_policies WHERE assignment_id = v_a_main;
+  PERFORM pg_temp.ok(v_pol.enabled = true AND v_pol.profile_id = v_prof1,
+    'new assignment automatically adopts course default grading profile');
+
+  -- Create a throwaway assignment linked to prof2 and delete prof2 -> policy must be disabled with error
+  INSERT INTO public.assignments (
+    class_id, title, slug, description, release_date, due_date, total_points, autograder_points,
+    group_config, self_review_setting_id, max_late_tokens, require_tokens_before_due_date, skip_repo_setup
+  ) VALUES (
+    991101, 'HW Profile Delete', 'hw-del-991101', 'desc',
+    now() - interval '5 days', now() - interval '1 day', 100, 0,
+    'individual', v_srs2, 0, true, true
+  ) RETURNING id INTO v_a_del;
+
+  UPDATE public.assignment_grading_policies SET profile_id = v_prof2, enabled = true WHERE assignment_id = v_a_del;
+  DELETE FROM public.course_grading_profiles WHERE id = v_prof2;
+
+  SELECT * INTO v_pol FROM public.assignment_grading_policies WHERE assignment_id = v_a_del;
+  PERFORM pg_temp.ok(
+    v_pol.enabled = false AND v_pol.profile_id IS NULL AND v_pol.last_error LIKE '%Second Default%',
+    'deleting a linked profile disables linked policies with an explicit error'
+  );
+
+  INSERT INTO fx (k, v_bigint) VALUES ('prof1', v_prof1), ('a_main', v_a_main), ('a_del', v_a_del);
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 2. BEFORE validation triggers block unprivileged probing before touching assignments/user_roles
+-- ---------------------------------------------------------------------------------------------
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE v_a_main bigint := (SELECT v_bigint FROM fx WHERE k = 'a_main');
+BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u('outsider'));
+  PERFORM pg_temp.expect_state(
+    format('INSERT INTO public.assignment_grading_policies (assignment_id, class_id, enabled) VALUES (%s, 991101, true)', v_a_main),
+    '42501',
+    'outsider cannot probe assignment existence via assignment_grading_policies BEFORE trigger'
+  );
+  PERFORM pg_temp.expect_state(
+    format('INSERT INTO public.course_grading_reminder_settings (class_id, reply_to_profile_id) VALUES (991101, %L)', pg_temp.p(1)),
+    '42501',
+    'outsider cannot probe staff profile via course_grading_reminder_settings BEFORE trigger'
+  );
+
+  PERFORM pg_temp.as_user(pg_temp.u('s1'));
+  PERFORM pg_temp.expect_state(
+    format('SELECT public.run_auto_assign_reviews_for_assignment(%s)', v_a_main),
+    '42501',
+    'student cannot invoke run_auto_assign_reviews_for_assignment'
+  );
+  PERFORM pg_temp.expect_state(
+    format('SELECT public.get_assignment_auto_assign_coverage(%s)', v_a_main),
+    '42501',
+    'student cannot invoke get_assignment_auto_assign_coverage'
+  );
+END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 3. Auto-assignment engine: rubric checks guard, due date >= now() + due_hours,
+--    COI exclusion, dropped student & disabled grader filters, idempotency, tombstones
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_a_main bigint := (SELECT v_bigint FROM fx WHERE k = 'a_main');
+  v_rubric_id bigint;
+  v_part_id bigint;
+  v_crit_id bigint;
+  v_sub_s1 bigint;
+  v_sub_s2 bigint;
+  v_sub_drop bigint;
+  v_res jsonb;
+  v_ra_s1 record;
+  v_ra_s2 record;
+  v_cov jsonb;
+BEGIN
+  SELECT grading_rubric_id INTO v_rubric_id FROM public.assignments WHERE id = v_a_main;
+  IF v_rubric_id IS NULL THEN
+    INSERT INTO public.rubrics (assignment_id, class_id, name, review_round)
+    VALUES (v_a_main, 991101, 'Grading Rubric', 'grading-review')
+    RETURNING id INTO v_rubric_id;
+    UPDATE public.assignments SET grading_rubric_id = v_rubric_id WHERE id = v_a_main;
+  END IF;
+
+  -- Create submissions for s1 (active, conflicted with g1), s2 (active), and s_drop (disabled student)
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES
+    (v_a_main, 991101, pg_temp.p(9),  'org/s1',   'sha1', 1, 1, true, now() - interval '8 days') RETURNING id INTO v_sub_s1;
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES
+    (v_a_main, 991101, pg_temp.p(11), 'org/s2',   'sha2', 1, 1, true, now() - interval '8 days') RETURNING id INTO v_sub_s2;
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES
+    (v_a_main, 991101, pg_temp.p(13), 'org/drop', 'sha3', 1, 1, true, now() - interval '8 days') RETURNING id INTO v_sub_drop;
+
+  -- With 0 rubric checks, engine must return waiting_config and create 0 review assignments
+  v_res := public._auto_assign_reviews_for_assignment(v_a_main);
+  PERFORM pg_temp.ok(v_res->>'status' = 'waiting_config', 'skips assignment with 0 rubric checks');
+  PERFORM pg_temp.ok(
+    (SELECT count(*) FROM public.review_assignments WHERE assignment_id = v_a_main) = 0,
+    'creates 0 reviews when rubric has 0 checks'
+  );
+
+  -- Add a rubric part, criteria, and check
+  INSERT INTO public.rubric_parts (assignment_id, rubric_id, class_id, name, ordinal)
+  VALUES (v_a_main, v_rubric_id, 991101, 'Part 1', 1) RETURNING id INTO v_part_id;
+  INSERT INTO public.rubric_criteria (assignment_id, rubric_id, rubric_part_id, class_id, name, ordinal, total_points, is_additive)
+  VALUES (v_a_main, v_rubric_id, v_part_id, 991101, 'Correctness', 1, 10, true) RETURNING id INTO v_crit_id;
+  INSERT INTO public.rubric_checks (assignment_id, rubric_id, rubric_criteria_id, class_id, name, ordinal, points, is_annotation, is_comment_required, is_required)
+  VALUES (v_a_main, v_rubric_id, v_crit_id, 991101, 'Works', 1, 10, false, false, false);
+
+  -- Run auto-assign now!
+  v_res := public._auto_assign_reviews_for_assignment(v_a_main);
+  PERFORM pg_temp.ok(v_res->>'status' = 'ok' AND (v_res->>'assigned_count')::integer = 2,
+    'assigns exactly the 2 active students and skips the dropped student: ' || v_res::text);
+
+  -- Dropped student must NOT have a review assignment
+  PERFORM pg_temp.ok(
+    NOT EXISTS (SELECT 1 FROM public.review_assignments WHERE submission_id = v_sub_drop),
+    'dropped student submission is not assigned'
+  );
+
+  -- Disabled grader g_off (p(7)) must NOT receive any assignment
+  PERFORM pg_temp.ok(
+    NOT EXISTS (SELECT 1 FROM public.review_assignments WHERE assignment_id = v_a_main AND assignee_profile_id = pg_temp.p(7)),
+    'disabled grader is never assigned'
+  );
+
+  -- s1 has COI with g1 (p(3)), so s1 MUST be assigned to g2 (p(5))
+  SELECT * INTO v_ra_s1 FROM public.review_assignments WHERE submission_id = v_sub_s1 AND rubric_id = v_rubric_id;
+  SELECT * INTO v_ra_s2 FROM public.review_assignments WHERE submission_id = v_sub_s2 AND rubric_id = v_rubric_id;
+  PERFORM pg_temp.ok(v_ra_s1.assignee_profile_id = pg_temp.p(5), 'COI respected: s1 assigned to g2');
+  PERFORM pg_temp.ok(v_ra_s2.assignee_profile_id = pg_temp.p(3), 'load balancing: s2 assigned to g1');
+
+  -- Must Fix #1: even though assignment was due 7 days ago and submission was 8 days ago,
+  -- review due_date must be >= now() + 71h (i.e. GREATEST(now(), effective_due, created_at) + 72h)
+  PERFORM pg_temp.ok(
+    v_ra_s1.due_date >= now() + interval '71 hours' AND v_ra_s2.due_date >= now() + interval '71 hours',
+    'review due_date is anchored at least to now() + review_due_hours so late setup never creates already-overdue reviews'
+  );
+
+  -- Re-run idempotency
+  v_res := public._auto_assign_reviews_for_assignment(v_a_main);
+  PERFORM pg_temp.ok((v_res->>'assigned_count')::integer = 0, 're-run is idempotent and assigns 0 duplicates');
+
+  -- Must Fix #3: deleting an auto-assigned review records a tombstone so next run does NOT recreate it
+  DELETE FROM public.review_assignments WHERE id = v_ra_s2.id;
+  PERFORM pg_temp.ok(
+    EXISTS (SELECT 1 FROM public.auto_assign_review_tombstones WHERE submission_id = v_sub_s2 AND rubric_id = v_rubric_id),
+    'deleting a review assignment inserts an auto_assign_review_tombstones record'
+  );
+
+  v_res := public._auto_assign_reviews_for_assignment(v_a_main);
+  PERFORM pg_temp.ok(
+    (v_res->>'assigned_count')::integer = 0
+    AND NOT EXISTS (SELECT 1 FROM public.review_assignments WHERE submission_id = v_sub_s2 AND rubric_id = v_rubric_id),
+    'tombstoned submission is NOT recreated by subsequent auto-assign runs'
+  );
+
+  -- Coverage RPC accurately reports 2 eligible, 1 assigned, 1 tombstoned, 0 disabled-grader
+  v_cov := public.get_assignment_auto_assign_coverage(v_a_main);
+  PERFORM pg_temp.ok(
+    (v_cov->>'eligible_submission_count')::integer = 2
+    AND (v_cov->>'assigned_submission_count')::integer = 1
+    AND (v_cov->>'tombstoned_submission_count')::integer = 1
+    AND (v_cov->>'disabled_grader_review_count')::integer = 0,
+    'get_assignment_auto_assign_coverage returns exact counts: ' || v_cov::text
+  );
+
+  INSERT INTO fx (k, v_bigint) VALUES
+    ('rubric_main', v_rubric_id),
+    ('sub_s1', v_sub_s1),
+    ('sub_s2', v_sub_s2),
+    ('sub_drop', v_sub_drop),
+    ('ra_s1', v_ra_s1.id);
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 4. Late-token auto-apply window + next_check_at cron skip + early finalization wake-up
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_srs_tok bigint;
+  v_a_tok bigint;
+  v_rubric_id bigint;
+  v_part_id bigint;
+  v_crit_id bigint;
+  v_sub_tok bigint;
+  v_res jsonb;
+  v_next_check timestamptz;
+  v_cands bigint[];
+BEGIN
+  -- Assignment due 2 hours ago, max_late_tokens=2, require_tokens_before_due_date=false.
+  -- Student s_tok has 2 late tokens remaining -> auto-apply window closes in +46h!
+  INSERT INTO public.assignment_self_review_settings (class_id) VALUES (991101) RETURNING id INTO v_srs_tok;
+  INSERT INTO public.assignments (
+    class_id, title, slug, description, release_date, due_date, total_points, autograder_points,
+    group_config, self_review_setting_id, max_late_tokens, require_tokens_before_due_date, skip_repo_setup
+  ) VALUES (
+    991101, 'HW Auto Late Token', 'hw-tok-991101', 'desc',
+    now() - interval '7 days', now() - interval '2 hours', 100, 0,
+    'individual', v_srs_tok, 2, false, true
+  ) RETURNING id INTO v_a_tok;
+
+  SELECT grading_rubric_id INTO v_rubric_id FROM public.assignments WHERE id = v_a_tok;
+  IF v_rubric_id IS NULL THEN
+    INSERT INTO public.rubrics (assignment_id, class_id, name, review_round)
+    VALUES (v_a_tok, 991101, 'Grading Rubric', 'grading-review')
+    RETURNING id INTO v_rubric_id;
+    UPDATE public.assignments SET grading_rubric_id = v_rubric_id WHERE id = v_a_tok;
+  END IF;
+  INSERT INTO public.rubric_parts (assignment_id, rubric_id, class_id, name, ordinal) VALUES (v_a_tok, v_rubric_id, 991101, 'P1', 1) RETURNING id INTO v_part_id;
+  INSERT INTO public.rubric_criteria (assignment_id, rubric_id, rubric_part_id, class_id, name, ordinal, total_points, is_additive) VALUES (v_a_tok, v_rubric_id, v_part_id, 991101, 'C1', 1, 10, true) RETURNING id INTO v_crit_id;
+  INSERT INTO public.rubric_checks (assignment_id, rubric_id, rubric_criteria_id, class_id, name, ordinal, points, is_annotation, is_comment_required, is_required) VALUES (v_a_tok, v_rubric_id, v_crit_id, 991101, 'K1', 1, 10, false, false, true);
+
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES (v_a_tok, 991101, pg_temp.p(15), 'org/stok', 'shatok', 1, 1, true, now() - interval '3 hours')
+  RETURNING id INTO v_sub_tok;
+
+  v_res := public._auto_assign_reviews_for_assignment(v_a_tok);
+  PERFORM pg_temp.ok(
+    (v_res->>'assigned_count')::integer = 0 AND (v_res->>'skipped_not_due_count')::integer = 1,
+    'skips submission while student still has auto-applicable late tokens open'
+  );
+
+  SELECT next_check_at INTO v_next_check FROM public.assignment_grading_policies WHERE assignment_id = v_a_tok;
+  PERFORM pg_temp.ok(v_next_check IS NOT NULL AND v_next_check > now() + interval '40 hours',
+    'records next_check_at for the pending late-token window');
+
+  -- Should Fix #10: cron candidate selector must NOT re-select v_a_tok while next_check_at > now()
+  v_cands := public._select_grading_automation_cron_assignments();
+  PERFORM pg_temp.ok(NOT (v_a_tok = ANY(v_cands)),
+    'cron selector skips assignment whose next_check_at is still in the future');
+
+  -- Student finalizes early (negative due-date exception) -> trigger clears next_check_at and engine assigns immediately!
+  INSERT INTO public.assignment_due_date_exceptions (assignment_id, class_id, student_id, creator_id, hours, minutes, tokens_consumed, note)
+  VALUES (v_a_tok, 991101, pg_temp.p(15), pg_temp.p(15), -1, 0, 0, 'Early finalize');
+
+  SELECT next_check_at INTO v_next_check FROM public.assignment_grading_policies WHERE assignment_id = v_a_tok;
+  PERFORM pg_temp.ok(v_next_check IS NULL, 'negative due-date exception clears next_check_at');
+
+  v_res := public._auto_assign_reviews_for_assignment(v_a_tok);
+  PERFORM pg_temp.ok((v_res->>'assigned_count')::integer = 1,
+    'early-finalized student is assigned immediately without waiting for late-token window');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 5. Positive extension & resubmission triggers refresh auto-assigned review due_date only
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_a_main bigint := (SELECT v_bigint FROM fx WHERE k = 'a_main');
+  v_ra_s1 bigint := (SELECT v_bigint FROM fx WHERE k = 'ra_s1');
+  v_old_due timestamptz;
+  v_new_due timestamptz;
+BEGIN
+  SELECT due_date INTO v_old_due FROM public.review_assignments WHERE id = v_ra_s1;
+
+  -- Grant s1 a +240h (10-day) extension -> pushes effective due past now, so review due_date extends
+  INSERT INTO public.assignment_due_date_exceptions (assignment_id, class_id, student_id, creator_id, hours, minutes, tokens_consumed, note)
+  VALUES (v_a_main, 991101, pg_temp.p(9), pg_temp.p(1), 240, 0, 0, 'Medical extension');
+
+  SELECT due_date INTO v_new_due FROM public.review_assignments WHERE id = v_ra_s1;
+  PERFORM pg_temp.ok(v_new_due > v_old_due,
+    'positive due-date extension pushes auto-assigned review due_date forward');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 6. Reminders: upcoming window, full open count, per-grader throttle, dedupe,
+--    completed-by-other-staff suppression, dropped-student filter, overdue window & TZ in body
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_a_main bigint := (SELECT v_bigint FROM fx WHERE k = 'a_main');
+  v_rubric_main bigint := (SELECT v_bigint FROM fx WHERE k = 'rubric_main');
+  v_sub_s1 bigint := (SELECT v_bigint FROM fx WHERE k = 'sub_s1');
+  v_sub_s2 bigint := (SELECT v_bigint FROM fx WHERE k = 'sub_s2');
+  v_sub_drop bigint := (SELECT v_bigint FROM fx WHERE k = 'sub_drop');
+  v_ra_s1 bigint := (SELECT v_bigint FROM fx WHERE k = 'ra_s1');
+  v_sr_s2 bigint;
+  v_sr_drop bigint;
+  v_ra_s2_new bigint;
+  v_ra_drop bigint;
+  v_ra_disabled bigint;
+  v_res jsonb;
+  v_email_body text;
+  v_summary jsonb;
+BEGIN
+  -- Enable both upcoming (24h) and overdue (24h interval, 0h grace) reminders.
+  -- Also verify default overdue_cc_mode is 'none'.
+  INSERT INTO public.course_grading_reminder_settings (class_id, upcoming_enabled, upcoming_hours_before, overdue_enabled, overdue_interval_hours, overdue_grace_hours)
+  VALUES (991101, true, 24, true, 24, 0);
+
+  PERFORM pg_temp.ok(
+    (SELECT overdue_cc_mode FROM public.course_grading_reminder_settings WHERE class_id = 991101) = 'none',
+    'overdue_cc_mode defaults to none'
+  );
+
+  -- Put ra_s1 (assigned to g2) into upcoming window (+6h)
+  UPDATE public.review_assignments SET due_date = now() + interval '6 hours' WHERE id = v_ra_s1;
+
+  -- Add a second upcoming review for g2 (on sub_s2, +10h) and a dropped-student review for g2 (+4h)
+  INSERT INTO public.submission_reviews (submission_id, rubric_id, class_id, name, total_score, total_autograde_score, tweak)
+  VALUES (v_sub_s2, v_rubric_main, 991101, 'Grading Rubric', 0, 0, 0)
+  ON CONFLICT (submission_id, rubric_id) DO NOTHING;
+  SELECT id INTO v_sr_s2 FROM public.submission_reviews WHERE submission_id = v_sub_s2 AND rubric_id = v_rubric_main;
+
+  INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id, rubric_id, class_id, due_date)
+  VALUES (pg_temp.p(5), v_sub_s2, v_sr_s2, v_a_main, v_rubric_main, 991101, now() + interval '10 hours')
+  RETURNING id INTO v_ra_s2_new;
+
+  INSERT INTO public.submission_reviews (submission_id, rubric_id, class_id, name, total_score, total_autograde_score, tweak)
+  VALUES (v_sub_drop, v_rubric_main, 991101, 'Grading Rubric', 0, 0, 0)
+  ON CONFLICT (submission_id, rubric_id) DO NOTHING;
+  SELECT id INTO v_sr_drop FROM public.submission_reviews WHERE submission_id = v_sub_drop AND rubric_id = v_rubric_main;
+
+  INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id, rubric_id, class_id, due_date)
+  VALUES (pg_temp.p(5), v_sub_drop, v_sr_drop, v_a_main, v_rubric_main, 991101, now() + interval '4 hours')
+  RETURNING id INTO v_ra_drop;
+
+  -- Add an incomplete review assigned to disabled grader g_off (p(7)) so summary reports it
+  INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id, rubric_id, class_id, due_date)
+  VALUES (pg_temp.p(7), v_sub_s2, v_sr_s2, v_a_main, v_rubric_main, 991101, now() - interval '2 hours')
+  RETURNING id INTO v_ra_disabled;
+
+  -- First reminder pass: g2 should get 1 upcoming digest for 2 active reviews (excluding dropped student!)
+  -- and body must include the course time zone.
+  v_res := public.process_course_grading_reminders(991101);
+  PERFORM pg_temp.ok((v_res->>'upcoming_sent')::integer = 1 AND (v_res->>'overdue_sent')::integer = 0,
+    'first pass sends 1 upcoming digest and 0 overdue: ' || v_res::text);
+
+  SELECT body INTO v_email_body
+  FROM public.emails
+  WHERE class_id = 991101 AND user_id = pg_temp.u('g2')
+  ORDER BY id DESC LIMIT 1;
+
+  PERFORM pg_temp.ok(v_email_body LIKE '%2 incomplete grading reviews%',
+    'upcoming digest counts active reviews only (2, excluding dropped student): ' || coalesce(v_email_body, 'NULL'));
+  PERFORM pg_temp.ok(v_email_body LIKE '%America/New_York%',
+    'upcoming digest includes course time zone');
+
+  -- Immediate re-run must send 0 (deduped)
+  v_res := public.process_course_grading_reminders(991101);
+  PERFORM pg_temp.ok((v_res->>'upcoming_sent')::integer = 0, 'upcoming digest dedupes on immediate re-run');
+
+  -- Even if ra_s2_new due_date shifts (staggered late review entering window), per-grader throttle
+  -- prevents another upcoming email right away!
+  UPDATE public.review_assignments SET due_date = now() + interval '12 hours' WHERE id = v_ra_s2_new;
+  v_res := public.process_course_grading_reminders(991101);
+  PERFORM pg_temp.ok((v_res->>'upcoming_sent')::integer = 0,
+    'per-grader upcoming throttle prevents repeat emails when staggered reviews enter window');
+
+  -- Backdate throttle by 13h -> now a single consolidated digest goes out counting BOTH open reviews (not just 1!)
+  UPDATE public.course_grading_reminder_throttle
+  SET last_upcoming_reminded_at = now() - interval '13 hours'
+  WHERE class_id = 991101 AND recipient_profile_id = pg_temp.p(5);
+
+  v_res := public.process_course_grading_reminders(991101);
+  PERFORM pg_temp.ok((v_res->>'upcoming_sent')::integer = 1, 'sends upcoming digest after throttle expires');
+
+  SELECT body INTO v_email_body
+  FROM public.emails
+  WHERE class_id = 991101 AND user_id = pg_temp.u('g2')
+  ORDER BY id DESC LIMIT 1;
+  PERFORM pg_temp.ok(v_email_body LIKE '%2 incomplete grading reviews%',
+    'throttled follow-up digest reports ALL open upcoming reviews (2), not only newly entering (1): ' || coalesce(v_email_body, 'NULL'));
+
+  -- Should Fix #7: if instructor (p(1)) completes submission_review v_sr_s2, g2 must NOT be nagged
+  -- about v_ra_s2_new even if v_ra_s2_new.completed_at is still NULL and overdue!
+  UPDATE public.submission_reviews SET completed_at = now(), grader = pg_temp.p(1) WHERE id = v_sr_s2;
+  UPDATE public.review_assignments SET completed_at = NULL, due_date = now() - interval '3 hours' WHERE id IN (v_ra_s1, v_ra_s2_new);
+
+  v_res := public.process_course_grading_reminders(991101);
+  PERFORM pg_temp.ok((v_res->>'overdue_sent')::integer = 1, 'overdue pass sends 1 digest for remaining incomplete review');
+
+  SELECT body INTO v_email_body
+  FROM public.emails
+  WHERE class_id = 991101 AND user_id = pg_temp.u('g2')
+  ORDER BY id DESC LIMIT 1;
+  PERFORM pg_temp.ok(v_email_body LIKE '%1 overdue grading review%' AND v_email_body LIKE '%America/New_York%',
+    'overdue digest suppresses review completed by instructor and includes time zone: ' || coalesce(v_email_body, 'NULL'));
+
+  -- Overdue throttle prevents duplicate overdue email on immediate re-run
+  v_res := public.process_course_grading_reminders(991101);
+  PERFORM pg_temp.ok((v_res->>'overdue_sent')::integer = 0, 'overdue throttle suppresses repeat digest within interval');
+
+  -- Summary RPC reports 2 active overdue reviews and 1 disabled-grader review once reopened!
+  UPDATE public.submission_reviews SET completed_at = NULL WHERE id = v_sr_s2;
+  UPDATE public.review_assignments SET completed_at = NULL WHERE id = v_ra_disabled;
+  v_summary := public.get_course_grading_reminder_summary(991101);
+  PERFORM pg_temp.ok(
+    (v_summary->>'overdue_review_count')::integer = 2
+    AND (v_summary->>'disabled_grader_review_count')::integer = 1,
+    'get_course_grading_reminder_summary reports active overdue and disabled-grader counts: ' || v_summary::text
+  );
+
+  PERFORM pg_temp.ok(
+    (public.get_assignment_auto_assign_coverage(v_a_main)->>'disabled_grader_review_count')::integer = 1,
+    'get_assignment_auto_assign_coverage reports disabled_grader_review_count = 1'
+  );
+END $$;
+
+ROLLBACK;
+\echo grading-automation: all checks passed

@@ -3,18 +3,30 @@
 --
 -- Architecture:
 --   * All configuration lives in dedicated staff-only tables gated by `manage_review_assignments`.
---     No columns are added to student-readable `public.assignments`.
+--     No columns are added to student-readable `public.assignments` or `public.review_assignments`.
 --   * Multiple named `course_grading_profiles` per class, with at most one `is_default = true`.
 --     Newly created assignments automatically adopt the default profile via trigger.
 --   * `assignment_grading_policies` links live to a profile (`profile_id`) or stores a custom
 --     per-assignment override. Deleting a linked profile cleanly disables linked assignments
 --     rather than silently falling back to stale inline defaults.
---   * One unified, idempotent `_auto_assign_reviews_for_assignment(bigint)` handles initial
---     deadline sweeps, config-fix retries, manual "Run Now" triggers, and late/extended
---     submissions (respecting lab-section due dates and `assignment_due_date_exceptions`).
+--   * `auto_assign_review_tombstones` records manually unassigned / cleared `(submission_id, rubric_id)`
+--     pairs via an `AFTER DELETE` trigger on `review_assignments` so instructors can unassign or
+--     clear reviews without the 5-minute cron recreating them.
+--   * One unified, idempotent `_auto_assign_reviews_for_assignment(bigint)` bulk-inserts all
+--     planned `review_assignments` in a single statement per assignment (hitting the bulk realtime
+--     broadcast path), waits for lab-section deadlines, extensions, and automatic late-token
+--     windows to close, and records `next_check_at` to avoid rescanning pending extensions.
+--   * `run_grading_automation_cron_proc()` is a `PROCEDURE` invoked by `pg_cron` via `CALL` that
+--     commits per assignment and per class so row/advisory locks are released immediately and a
+--     single timeout never rolls back the sweep.
 --   * Course-level reminders (`course_grading_reminder_settings`) send per-grader digests for
---     both upcoming (before-due) and overdue grading work. CC and Reply-To are restricted to
---     active staff profiles in the same course (no free-text external email relay).
+--     both upcoming (before-due, throttled per grader and including all open upcoming reviews)
+--     and overdue grading work. CC and Reply-To are restricted to active staff profiles in the
+--     same course (no free-text external email relay).
+
+-- Bound lock wait during DDL / FK / trigger / index creation so deploys fail fast instead of
+-- queueing live writes behind a long-running `bulk_assign_reviews`.
+SET LOCAL lock_timeout = '10s';
 
 -- ---------------------------------------------------------------------------------------------
 -- 1. Course grading profiles
@@ -127,6 +139,7 @@ CREATE TABLE IF NOT EXISTS public.assignment_grading_policies (
   review_due_hours integer NOT NULL DEFAULT 72,
   exclude_from_reminders boolean NOT NULL DEFAULT false,
   last_run_at timestamptz,
+  next_check_at timestamptz,
   last_assigned_count integer NOT NULL DEFAULT 0,
   last_unassigned_count integer NOT NULL DEFAULT 0,
   last_error text,
@@ -157,6 +170,10 @@ CREATE INDEX IF NOT EXISTS idx_assignment_grading_policies_class_enabled
 CREATE INDEX IF NOT EXISTS idx_assignment_grading_policies_profile_id
   ON public.assignment_grading_policies (profile_id)
   WHERE profile_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_assignment_grading_policies_next_check
+  ON public.assignment_grading_policies (next_check_at)
+  WHERE enabled = true AND next_check_at IS NOT NULL;
 
 ALTER TABLE public.assignment_grading_policies ENABLE ROW LEVEL SECURITY;
 
@@ -193,6 +210,8 @@ TO authenticated
 USING (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')));
 
 -- Ensure policy class_id always matches the referenced assignment's class_id.
+-- Checks capability BEFORE querying public.assignments so unprivileged callers cannot probe
+-- assignment existence or class ownership before RLS WITH CHECK runs.
 CREATE OR REPLACE FUNCTION public._assignment_grading_policies_validate()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -202,6 +221,13 @@ AS $$
 DECLARE
   v_assignment_class_id bigint;
 BEGIN
+  IF pg_trigger_depth() <= 1
+     AND COALESCE(auth.role(), '') IN ('authenticated', 'anon')
+     AND NOT (NEW.class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))) THEN
+    RAISE EXCEPTION 'Access denied: manage_review_assignments capability required'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
   SELECT a.class_id INTO v_assignment_class_id
   FROM public.assignments a
   WHERE a.id = NEW.assignment_id;
@@ -215,6 +241,17 @@ BEGIN
     RAISE EXCEPTION 'Assignment grading policy class_id (%) must match assignment class_id (%)',
       NEW.class_id, v_assignment_class_id
       USING ERRCODE = 'check_violation';
+  END IF;
+
+  -- If the policy configuration changed (pool, subset, profile, or enabled), clear any
+  -- deferred next_check_at so the next cron sweep re-evaluates promptly.
+  IF TG_OP = 'UPDATE' AND (
+    NEW.enabled IS DISTINCT FROM OLD.enabled
+    OR NEW.profile_id IS DISTINCT FROM OLD.profile_id
+    OR NEW.assignee_pool IS DISTINCT FROM OLD.assignee_pool
+    OR NEW.grader_subset_profile_ids IS DISTINCT FROM OLD.grader_subset_profile_ids
+  ) THEN
+    NEW.next_check_at := NULL;
   END IF;
 
   NEW.updated_at := now();
@@ -242,6 +279,7 @@ BEGIN
   UPDATE public.assignment_grading_policies
   SET profile_id = NULL,
       enabled = false,
+      next_check_at = NULL,
       last_error = format('Linked grading profile "%s" was deleted; re-enable or choose another profile.', OLD.name),
       updated_at = now()
   WHERE profile_id = OLD.id
@@ -317,7 +355,7 @@ CREATE TABLE IF NOT EXISTS public.course_grading_reminder_settings (
   overdue_enabled boolean NOT NULL DEFAULT false,
   overdue_interval_hours integer NOT NULL DEFAULT 24,
   overdue_grace_hours integer NOT NULL DEFAULT 0,
-  overdue_cc_mode text NOT NULL DEFAULT 'instructors',
+  overdue_cc_mode text NOT NULL DEFAULT 'none',
   cc_staff_profile_ids uuid[] NOT NULL DEFAULT '{}'::uuid[],
   reply_to_profile_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
   last_checked_at timestamptz,
@@ -376,6 +414,8 @@ FOR DELETE
 TO authenticated
 USING (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')));
 
+-- Checks capability BEFORE querying public.user_roles so unprivileged callers cannot probe
+-- whether arbitrary profile IDs are active staff in another class.
 CREATE OR REPLACE FUNCTION public._course_grading_reminder_settings_validate()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -383,6 +423,13 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 BEGIN
+  IF pg_trigger_depth() <= 1
+     AND COALESCE(auth.role(), '') IN ('authenticated', 'anon')
+     AND NOT (NEW.class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))) THEN
+    RAISE EXCEPTION 'Access denied: manage_review_assignments capability required'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
   IF NEW.reply_to_profile_id IS NOT NULL
      AND (TG_OP = 'INSERT' OR NEW.reply_to_profile_id IS DISTINCT FROM OLD.reply_to_profile_id) THEN
     IF NOT EXISTS (
@@ -430,13 +477,17 @@ BEFORE INSERT OR UPDATE ON public.course_grading_reminder_settings
 FOR EACH ROW
 EXECUTE FUNCTION public._course_grading_reminder_settings_validate();
 
--- Per-grader overdue reminder throttle (service_role only).
+-- Per-grader reminder throttle for both upcoming and overdue digests (service_role only).
 CREATE TABLE IF NOT EXISTS public.course_grading_reminder_throttle (
   class_id bigint NOT NULL REFERENCES public.classes(id) ON DELETE CASCADE,
   recipient_profile_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
-  last_overdue_reminded_at timestamptz NOT NULL DEFAULT now(),
+  last_overdue_reminded_at timestamptz,
+  last_upcoming_reminded_at timestamptz,
   PRIMARY KEY (class_id, recipient_profile_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_course_grading_reminder_throttle_recipient
+  ON public.course_grading_reminder_throttle (recipient_profile_id);
 
 ALTER TABLE public.course_grading_reminder_throttle ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.course_grading_reminder_throttle FROM PUBLIC, anon, authenticated;
@@ -461,6 +512,9 @@ CREATE TABLE IF NOT EXISTS public.review_assignment_upcoming_reminders (
 
 CREATE INDEX IF NOT EXISTS idx_review_assignment_upcoming_reminders_class_id
   ON public.review_assignment_upcoming_reminders (class_id);
+
+CREATE INDEX IF NOT EXISTS idx_review_assignment_upcoming_reminders_assignee
+  ON public.review_assignment_upcoming_reminders (reminded_assignee_profile_id);
 
 ALTER TABLE public.review_assignment_upcoming_reminders ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.review_assignment_upcoming_reminders FROM PUBLIC, anon, authenticated;
@@ -502,9 +556,79 @@ TO service_role
 USING (true)
 WITH CHECK (true);
 
+-- Tombstones for manually deleted or cleared review assignments (service_role only).
+-- Prevents the 5-minute auto-assignment cron from recreating a review an instructor deliberately
+-- unassigned or cleared (e.g., via ReviewsTable delete or clear_unfinished_review_assignments).
+CREATE TABLE IF NOT EXISTS public.auto_assign_review_tombstones (
+  submission_id bigint NOT NULL REFERENCES public.submissions(id) ON DELETE CASCADE,
+  rubric_id bigint NOT NULL REFERENCES public.rubrics(id) ON DELETE CASCADE,
+  assignment_id bigint NOT NULL REFERENCES public.assignments(id) ON DELETE CASCADE,
+  class_id bigint NOT NULL REFERENCES public.classes(id) ON DELETE CASCADE,
+  suppressed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (submission_id, rubric_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_auto_assign_review_tombstones_assignment_rubric
+  ON public.auto_assign_review_tombstones (assignment_id, rubric_id);
+
+CREATE INDEX IF NOT EXISTS idx_auto_assign_review_tombstones_class_id
+  ON public.auto_assign_review_tombstones (class_id);
+
+ALTER TABLE public.auto_assign_review_tombstones ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.auto_assign_review_tombstones FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE public.auto_assign_review_tombstones TO service_role;
+
+CREATE POLICY "Service role manages auto assign review tombstones"
+ON public.auto_assign_review_tombstones
+AS PERMISSIVE
+FOR ALL
+TO service_role
+USING (true)
+WITH CHECK (true);
+
+CREATE OR REPLACE FUNCTION public._review_assignments_record_auto_assign_tombstone()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  -- Skip cascade deletes where the submission, rubric, or assignment is also being removed.
+  IF EXISTS (SELECT 1 FROM public.submissions s WHERE s.id = OLD.submission_id)
+     AND EXISTS (SELECT 1 FROM public.rubrics r WHERE r.id = OLD.rubric_id)
+     AND EXISTS (SELECT 1 FROM public.assignments a WHERE a.id = OLD.assignment_id) THEN
+    INSERT INTO public.auto_assign_review_tombstones (
+      submission_id,
+      rubric_id,
+      assignment_id,
+      class_id,
+      suppressed_at
+    ) VALUES (
+      OLD.submission_id,
+      OLD.rubric_id,
+      OLD.assignment_id,
+      OLD.class_id,
+      now()
+    )
+    ON CONFLICT (submission_id, rubric_id) DO UPDATE
+      SET suppressed_at = EXCLUDED.suppressed_at;
+  END IF;
+
+  RETURN OLD;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._review_assignments_record_auto_assign_tombstone() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_review_assignments_record_auto_assign_tombstone ON public.review_assignments;
+CREATE TRIGGER trg_review_assignments_record_auto_assign_tombstone
+AFTER DELETE ON public.review_assignments
+FOR EACH ROW
+EXECUTE FUNCTION public._review_assignments_record_auto_assign_tombstone();
+
 -- When an auto-assigned review assignment is moved to a new active submission on resubmission,
--- extend its due_date (never shorten it) so graders still receive the configured review_due_hours
--- from the new submission or updated effective deadline.
+-- extend its due_date (never shorten it) so graders still receive at least `review_due_hours`
+-- from now / the new submission / the updated effective deadline.
 CREATE OR REPLACE FUNCTION public._refresh_auto_assigned_review_due_date()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -591,7 +715,7 @@ BEGIN
     v_effective_due := v_sub.assignment_due_date;
   END IF;
 
-  v_new_due := GREATEST(v_effective_due, v_sub.created_at) + make_interval(hours => v_due_hours);
+  v_new_due := GREATEST(now(), v_effective_due, v_sub.created_at) + make_interval(hours => v_due_hours);
   NEW.due_date := GREATEST(OLD.due_date, v_new_due);
   RETURN NEW;
 END;
@@ -609,6 +733,8 @@ EXECUTE FUNCTION public._refresh_auto_assigned_review_due_date();
 -- When a student/group receives a positive due-date extension after an automated review was
 -- already assigned, push the grader's review due_date forward (never shorten it) so graders
 -- aren't flagged overdue while the student still has time to submit.
+-- Also clears `next_check_at` when a negative (early-finalization) exception arrives so the
+-- next cron run picks up the finalized submission promptly.
 CREATE OR REPLACE FUNCTION public._refresh_auto_assigned_review_due_date_on_extension()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -623,6 +749,16 @@ DECLARE
   v_effective_due timestamptz;
   v_new_due timestamptz;
 BEGIN
+  IF COALESCE(NEW.hours, 0) < 0 OR COALESCE(NEW.minutes, 0) < 0 THEN
+    UPDATE public.assignment_grading_policies
+    SET next_check_at = NULL,
+        updated_at = now()
+    WHERE assignment_id = NEW.assignment_id
+      AND enabled = true
+      AND next_check_at IS NOT NULL;
+    RETURN NEW;
+  END IF;
+
   IF COALESCE(NEW.hours, 0) <= 0 AND COALESCE(NEW.minutes, 0) <= 0 THEN
     RETURN NEW;
   END IF;
@@ -717,7 +853,7 @@ BEGIN
       v_effective_due := v_assignment_due;
     END IF;
 
-    v_new_due := GREATEST(v_effective_due, v_ra.submission_created_at) + make_interval(hours => v_due_hours);
+    v_new_due := GREATEST(now(), v_effective_due, v_ra.submission_created_at) + make_interval(hours => v_due_hours);
 
     IF v_new_due > v_ra.current_due_date THEN
       UPDATE public.review_assignments
@@ -739,7 +875,7 @@ FOR EACH ROW
 EXECUTE FUNCTION public._refresh_auto_assigned_review_due_date_on_extension();
 
 -- ---------------------------------------------------------------------------------------------
--- 4. Unified auto-assignment engine (initial sweep + retries + late/extended submissions)
+-- 4. Unified auto-assignment engine (bulk insert + late-token awareness + tombstones)
 -- ---------------------------------------------------------------------------------------------
 
 CREATE OR REPLACE FUNCTION public._auto_assign_reviews_for_assignment(p_assignment_id bigint)
@@ -750,6 +886,7 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_assignment public.assignments%ROWTYPE;
+  v_class_late_tokens integer := 0;
   v_policy public.assignment_grading_policies%ROWTYPE;
   v_pool text;
   v_subset uuid[];
@@ -758,15 +895,18 @@ DECLARE
   v_now timestamptz := now();
   v_sub record;
   v_effective_due timestamptz;
+  v_auto_assign_ready_at timestamptz;
+  v_earliest_pending_ready_at timestamptz := NULL;
+  v_finalized_early boolean;
+  v_tokens_used_assignment integer;
+  v_tokens_used_class integer;
+  v_remaining_auto_tokens integer;
   v_review_due timestamptz;
   v_excluded uuid[];
   v_candidate uuid;
   v_assigned_count integer := 0;
   v_unassigned_count integer := 0;
   v_skipped_not_due integer := 0;
-  v_submission_review_id bigint;
-  v_review_assignment_id bigint;
-  v_sub_still_eligible boolean;
   v_last_error text := NULL;
   v_has_any_graders boolean := false;
 BEGIN
@@ -784,6 +924,10 @@ BEGIN
   IF NOT FOUND THEN
     RETURN jsonb_build_object('status', 'skipped', 'reason', 'assignment_not_found_or_archived');
   END IF;
+
+  SELECT COALESCE(c.late_tokens_per_student, 0) INTO v_class_late_tokens
+  FROM public.classes c
+  WHERE c.id = v_assignment.class_id;
 
   SELECT * INTO v_policy
   FROM public.assignment_grading_policies gp
@@ -806,6 +950,7 @@ BEGIN
       v_last_error := 'Linked grading profile could not be found.';
       UPDATE public.assignment_grading_policies
       SET last_run_at = v_now,
+          next_check_at = NULL,
           last_assigned_count = 0,
           last_unassigned_count = 0,
           last_error = v_last_error,
@@ -823,6 +968,7 @@ BEGIN
     v_last_error := 'No grading rubric is configured for this assignment yet. Will retry automatically once a rubric is added.';
     UPDATE public.assignment_grading_policies
     SET last_run_at = v_now,
+        next_check_at = NULL,
         last_assigned_count = 0,
         last_unassigned_count = 0,
         last_error = v_last_error,
@@ -840,6 +986,7 @@ BEGIN
     v_last_error := 'Configured grading rubric was not found on this assignment.';
     UPDATE public.assignment_grading_policies
     SET last_run_at = v_now,
+        next_check_at = NULL,
         last_assigned_count = 0,
         last_unassigned_count = 0,
         last_error = v_last_error,
@@ -859,6 +1006,7 @@ BEGIN
     v_last_error := 'Grading rubric has no rubric checks configured yet. Will retry automatically once rubric checks are added.';
     UPDATE public.assignment_grading_policies
     SET last_run_at = v_now,
+        next_check_at = NULL,
         last_assigned_count = 0,
         last_unassigned_count = 0,
         last_error = v_last_error,
@@ -867,30 +1015,55 @@ BEGIN
     RETURN jsonb_build_object('status', 'waiting_config', 'error', v_last_error);
   END IF;
 
-  -- Check whether the class has at least one active eligible staff member in the configured pool.
-  SELECT EXISTS (
-    SELECT 1
-    FROM public.user_roles ur
-    JOIN public.role_capabilities rc
-      ON rc.role_id = ur.class_role_id
-     AND rc.capability = 'grade_submissions'
-    WHERE ur.class_id = v_assignment.class_id
-      AND ur.disabled = false
-      AND (
-        (v_pool = 'graders' AND ur.role = 'grader')
-        OR (v_pool = 'instructors' AND ur.role = 'instructor')
-        OR (v_pool IN ('instructors_and_graders', 'lab_leaders', 'group_mentors') AND ur.role IN ('grader', 'instructor'))
-      )
-      AND (
-        COALESCE(array_length(v_subset, 1), 0) = 0
-        OR ur.private_profile_id = ANY(v_subset)
-      )
-  ) INTO v_has_any_graders;
+  -- Prepare session-local temp tables so we balance loads cleanly and insert all planned
+  -- review_assignments in a single bulk statement per assignment (triggering the bulk
+  -- realtime broadcast path from reduce-rt-spam instead of N individual broadcasts).
+  CREATE TEMP TABLE IF NOT EXISTS _auto_assign_grader_loads (
+    profile_id uuid PRIMARY KEY,
+    current_load bigint NOT NULL
+  ) ON COMMIT DELETE ROWS;
+  TRUNCATE _auto_assign_grader_loads;
+
+  CREATE TEMP TABLE IF NOT EXISTS _auto_assign_plan (
+    submission_id bigint PRIMARY KEY,
+    assignee_profile_id uuid NOT NULL,
+    due_date timestamptz NOT NULL
+  ) ON COMMIT DELETE ROWS;
+  TRUNCATE _auto_assign_plan;
+
+  INSERT INTO _auto_assign_grader_loads (profile_id, current_load)
+  SELECT
+    ur.private_profile_id,
+    (
+      SELECT COUNT(*)
+      FROM public.review_assignments ra
+      WHERE ra.assignment_id = v_assignment.id
+        AND ra.rubric_id = v_assignment.grading_rubric_id
+        AND ra.assignee_profile_id = ur.private_profile_id
+    )
+  FROM public.user_roles ur
+  JOIN public.role_capabilities rc
+    ON rc.role_id = ur.class_role_id
+   AND rc.capability = 'grade_submissions'
+  WHERE ur.class_id = v_assignment.class_id
+    AND ur.disabled = false
+    AND (
+      (v_pool = 'graders' AND ur.role = 'grader')
+      OR (v_pool = 'instructors' AND ur.role = 'instructor')
+      OR (v_pool IN ('instructors_and_graders', 'lab_leaders', 'group_mentors') AND ur.role IN ('grader', 'instructor'))
+    )
+    AND (
+      COALESCE(array_length(v_subset, 1), 0) = 0
+      OR ur.private_profile_id = ANY(v_subset)
+    );
+
+  SELECT EXISTS (SELECT 1 FROM _auto_assign_grader_loads) INTO v_has_any_graders;
 
   IF NOT v_has_any_graders THEN
     v_last_error := format('No active staff with grade_submissions capability match the "%s" pool/subset.', v_pool);
     UPDATE public.assignment_grading_policies
     SET last_run_at = v_now,
+        next_check_at = NULL,
         last_assigned_count = 0,
         last_unassigned_count = 0,
         last_error = v_last_error,
@@ -899,8 +1072,8 @@ BEGIN
     RETURN jsonb_build_object('status', 'waiting_config', 'error', v_last_error);
   END IF;
 
-  -- Process every active eligible submission that does not yet have a review assignment
-  -- (or completed submission review) for this assignment's grading rubric.
+  -- Plan assignments for every active eligible submission that does not yet have a review
+  -- assignment, a completed submission review, or a manual-unassign tombstone.
   FOR v_sub IN
     SELECT
       s.id,
@@ -958,6 +1131,12 @@ BEGIN
           AND sr.rubric_id = v_assignment.grading_rubric_id
           AND sr.completed_at IS NOT NULL
       )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.auto_assign_review_tombstones t
+        WHERE t.submission_id = s.id
+          AND t.rubric_id = v_assignment.grading_rubric_id
+      )
     ORDER BY s.created_at ASC, s.id ASC
   LOOP
     -- Compute effective due date (lab-section aware + due-date exceptions).
@@ -991,9 +1170,83 @@ BEGIN
       v_effective_due := v_assignment.due_date;
     END IF;
 
-    -- Do not auto-assign a student/group before their extended or lab-section due date passes.
-    IF v_effective_due > v_now THEN
+    -- When automatic late tokens are enabled (`require_tokens_before_due_date = false`),
+    -- wait until the student's remaining auto-applicable late-token window closes (unless
+    -- they already finalized early with a negative due-date exception) so a late push does
+    -- not move an in-progress review and wipe completed grader work.
+    v_auto_assign_ready_at := v_effective_due;
+    IF COALESCE(v_assignment.require_tokens_before_due_date, true) = false
+       AND COALESCE(v_assignment.max_late_tokens, 0) > 0
+       AND v_class_late_tokens > 0 THEN
+      IF v_sub.assignment_group_id IS NOT NULL THEN
+        SELECT EXISTS (
+          SELECT 1
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.assignment_id = v_assignment.id
+            AND (
+              e.assignment_group_id = v_sub.assignment_group_id
+              OR e.student_id IN (
+                SELECT agm.profile_id
+                FROM public.assignment_groups_members agm
+                WHERE agm.assignment_group_id = v_sub.assignment_group_id
+                  AND agm.assignment_id = v_assignment.id
+              )
+            )
+            AND (COALESCE(e.hours, 0) < 0 OR COALESCE(e.minutes, 0) < 0)
+        ) INTO v_finalized_early;
+
+        IF NOT COALESCE(v_finalized_early, false) THEN
+          SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_assignment
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.assignment_id = v_assignment.id
+            AND e.assignment_group_id = v_sub.assignment_group_id;
+
+          SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_class
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.class_id = v_assignment.class_id
+            AND e.assignment_group_id = v_sub.assignment_group_id;
+
+          v_remaining_auto_tokens := GREATEST(
+            0,
+            LEAST(v_assignment.max_late_tokens - v_tokens_used_assignment, v_class_late_tokens - v_tokens_used_class)
+          );
+          v_auto_assign_ready_at := v_effective_due + make_interval(hours => v_remaining_auto_tokens * 24);
+        END IF;
+      ELSIF v_sub.profile_id IS NOT NULL THEN
+        SELECT EXISTS (
+          SELECT 1
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.assignment_id = v_assignment.id
+            AND e.student_id = v_sub.profile_id
+            AND (COALESCE(e.hours, 0) < 0 OR COALESCE(e.minutes, 0) < 0)
+        ) INTO v_finalized_early;
+
+        IF NOT COALESCE(v_finalized_early, false) THEN
+          SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_assignment
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.assignment_id = v_assignment.id
+            AND e.student_id = v_sub.profile_id;
+
+          SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_class
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.class_id = v_assignment.class_id
+            AND e.student_id = v_sub.profile_id;
+
+          v_remaining_auto_tokens := GREATEST(
+            0,
+            LEAST(v_assignment.max_late_tokens - v_tokens_used_assignment, v_class_late_tokens - v_tokens_used_class)
+          );
+          v_auto_assign_ready_at := v_effective_due + make_interval(hours => v_remaining_auto_tokens * 24);
+        END IF;
+      END IF;
+    END IF;
+
+    -- Do not auto-assign a student/group before their effective deadline + auto-token window closes.
+    IF v_auto_assign_ready_at > v_now THEN
       v_skipped_not_due := v_skipped_not_due + 1;
+      IF v_earliest_pending_ready_at IS NULL OR v_auto_assign_ready_at < v_earliest_pending_ready_at THEN
+        v_earliest_pending_ready_at := v_auto_assign_ready_at;
+      END IF;
       CONTINUE;
     END IF;
 
@@ -1019,7 +1272,8 @@ BEGIN
     INTO v_excluded
     FROM excluded;
 
-    -- Select the least-loaded eligible grader for this submission.
+    -- Select the least-loaded eligible grader, breaking ties deterministically per assignment
+    -- via md5(assignment_id || ':' || profile_id) so the same grader does not absorb every remainder.
     WITH submitter_profiles AS (
       SELECT v_sub.profile_id AS pid WHERE v_sub.profile_id IS NOT NULL
       UNION
@@ -1028,70 +1282,44 @@ BEGIN
       WHERE v_sub.assignment_group_id IS NOT NULL
         AND agm.assignment_group_id = v_sub.assignment_group_id
         AND agm.assignment_id = v_assignment.id
-    ),
-    base_candidates AS (
-      SELECT ur.private_profile_id
-      FROM public.user_roles ur
-      JOIN public.role_capabilities rc
-        ON rc.role_id = ur.class_role_id
-       AND rc.capability = 'grade_submissions'
-      WHERE ur.class_id = v_assignment.class_id
-        AND ur.disabled = false
-        AND NOT (ur.private_profile_id = ANY(v_excluded))
-        AND (
-          COALESCE(array_length(v_subset, 1), 0) = 0
-          OR ur.private_profile_id = ANY(v_subset)
-        )
-        AND (
-          (v_pool = 'graders' AND ur.role = 'grader')
-          OR (v_pool = 'instructors' AND ur.role = 'instructor')
-          OR (v_pool = 'instructors_and_graders' AND ur.role IN ('grader', 'instructor'))
-          OR (
-            v_pool = 'lab_leaders'
-            AND ur.role IN ('grader', 'instructor')
-            AND EXISTS (
-              SELECT 1
-              FROM submitter_profiles sp
-              JOIN public.user_roles stu_ur
-                ON stu_ur.private_profile_id = sp.pid
-               AND stu_ur.class_id = v_assignment.class_id
-               AND stu_ur.lab_section_id IS NOT NULL
-              JOIN public.lab_section_leaders lsl
-                ON lsl.lab_section_id = stu_ur.lab_section_id
-               AND lsl.class_id = v_assignment.class_id
-               AND lsl.profile_id = ur.private_profile_id
-            )
-          )
-          OR (
-            v_pool = 'group_mentors'
-            AND ur.role IN ('grader', 'instructor')
-            AND v_sub.assignment_group_id IS NOT NULL
-            AND EXISTS (
-              SELECT 1
-              FROM public.assignment_groups ag
-              WHERE ag.id = v_sub.assignment_group_id
-                AND ag.class_id = v_assignment.class_id
-                AND ag.mentor_profile_id = ur.private_profile_id
-            )
-          )
-        )
-    ),
-    candidate_loads AS (
-      SELECT
-        bc.private_profile_id,
-        (
-          SELECT COUNT(*)
-          FROM public.review_assignments ra
-          WHERE ra.assignment_id = v_assignment.id
-            AND ra.rubric_id = v_assignment.grading_rubric_id
-            AND ra.assignee_profile_id = bc.private_profile_id
-        ) AS current_load
-      FROM base_candidates bc
     )
-    SELECT cl.private_profile_id
+    SELECT gl.profile_id
     INTO v_candidate
-    FROM candidate_loads cl
-    ORDER BY cl.current_load ASC, cl.private_profile_id ASC
+    FROM _auto_assign_grader_loads gl
+    WHERE NOT (gl.profile_id = ANY(v_excluded))
+      AND (
+        v_pool IN ('graders', 'instructors', 'instructors_and_graders')
+        OR (
+          v_pool = 'lab_leaders'
+          AND EXISTS (
+            SELECT 1
+            FROM submitter_profiles sp
+            JOIN public.user_roles stu_ur
+              ON stu_ur.private_profile_id = sp.pid
+             AND stu_ur.class_id = v_assignment.class_id
+             AND stu_ur.lab_section_id IS NOT NULL
+            JOIN public.lab_section_leaders lsl
+              ON lsl.lab_section_id = stu_ur.lab_section_id
+             AND lsl.class_id = v_assignment.class_id
+             AND lsl.profile_id = gl.profile_id
+          )
+        )
+        OR (
+          v_pool = 'group_mentors'
+          AND v_sub.assignment_group_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1
+            FROM public.assignment_groups ag
+            WHERE ag.id = v_sub.assignment_group_id
+              AND ag.class_id = v_assignment.class_id
+              AND ag.mentor_profile_id = gl.profile_id
+          )
+        )
+      )
+    ORDER BY
+      gl.current_load ASC,
+      md5(v_assignment.id::text || ':' || gl.profile_id::text) ASC,
+      gl.profile_id ASC
     LIMIT 1;
 
     IF v_candidate IS NULL THEN
@@ -1099,43 +1327,58 @@ BEGIN
       CONTINUE;
     END IF;
 
-    -- Lock and revalidate the submission row right before creating the review assignment so
-    -- a concurrent resubmission/deactivation cannot race ahead of this insert.
-    PERFORM 1
+    -- Give graders at least `v_due_hours` from NOW (as well as effective deadline and submission
+    -- time) so late rubric setup, config retries, or "Run Now" never create already-overdue reviews.
+    v_review_due := GREATEST(v_now, v_effective_due, v_sub.created_at) + make_interval(hours => v_due_hours);
+
+    INSERT INTO _auto_assign_plan (submission_id, assignee_profile_id, due_date)
+    VALUES (v_sub.id, v_candidate, v_review_due);
+
+    UPDATE _auto_assign_grader_loads
+    SET current_load = current_load + 1
+    WHERE profile_id = v_candidate;
+  END LOOP;
+
+  -- Lock all planned submissions in deterministic ID order and revalidate eligibility so
+  -- concurrent resubmissions, manual assignments, or deletions cannot race with our bulk insert.
+  IF EXISTS (SELECT 1 FROM _auto_assign_plan) THEN
+    PERFORM s.id
     FROM public.submissions s
-    WHERE s.id = v_sub.id
-      AND s.is_active = true
-      AND COALESCE(s.ingestion_pending, false) = false
-    FOR UPDATE;
+    JOIN _auto_assign_plan p ON p.submission_id = s.id
+    ORDER BY s.id ASC
+    FOR UPDATE OF s;
 
-    IF NOT FOUND THEN
-      CONTINUE;
-    END IF;
-
-    SELECT NOT EXISTS (
+    DELETE FROM _auto_assign_plan p
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM public.submissions s
+      WHERE s.id = p.submission_id
+        AND s.is_active = true
+        AND COALESCE(s.ingestion_pending, false) = false
+    )
+    OR EXISTS (
       SELECT 1
       FROM public.review_assignments ra
-      WHERE ra.submission_id = v_sub.id
+      WHERE ra.submission_id = p.submission_id
         AND ra.rubric_id = v_assignment.grading_rubric_id
     )
-    AND NOT EXISTS (
+    OR EXISTS (
       SELECT 1
       FROM public.submission_reviews sr
-      WHERE sr.submission_id = v_sub.id
+      WHERE sr.submission_id = p.submission_id
         AND sr.rubric_id = v_assignment.grading_rubric_id
         AND sr.completed_at IS NOT NULL
     )
-    INTO v_sub_still_eligible;
+    OR EXISTS (
+      SELECT 1
+      FROM public.auto_assign_review_tombstones t
+      WHERE t.submission_id = p.submission_id
+        AND t.rubric_id = v_assignment.grading_rubric_id
+    );
+  END IF;
 
-    IF NOT COALESCE(v_sub_still_eligible, false) THEN
-      CONTINUE;
-    END IF;
-
-    -- Give graders at least `v_due_hours` from when the submission became eligible/arrived.
-    v_review_due := GREATEST(v_effective_due, v_sub.created_at) + make_interval(hours => v_due_hours);
-
-    -- Ensure submission_review exists without firing UPDATE triggers on existing reviews.
-    v_submission_review_id := NULL;
+  IF EXISTS (SELECT 1 FROM _auto_assign_plan) THEN
+    -- 1. Bulk ensure submission_reviews exist without firing UPDATE triggers on existing reviews.
     INSERT INTO public.submission_reviews (
       submission_id,
       rubric_id,
@@ -1144,61 +1387,66 @@ BEGIN
       total_score,
       total_autograde_score,
       tweak
-    ) VALUES (
-      v_sub.id,
+    )
+    SELECT
+      p.submission_id,
       v_assignment.grading_rubric_id,
       v_assignment.class_id,
       v_rubric_name,
       0,
       0,
       0
-    )
-    ON CONFLICT (submission_id, rubric_id) DO NOTHING
-    RETURNING id INTO v_submission_review_id;
+    FROM _auto_assign_plan p
+    ON CONFLICT (submission_id, rubric_id) DO NOTHING;
 
-    IF v_submission_review_id IS NULL THEN
-      SELECT sr.id INTO v_submission_review_id
-      FROM public.submission_reviews sr
-      WHERE sr.submission_id = v_sub.id
-        AND sr.rubric_id = v_assignment.grading_rubric_id;
-    END IF;
+    -- 2. Bulk link submissions.grading_review_id when missing (e.g. rubric added after submission).
+    UPDATE public.submissions s
+    SET grading_review_id = sr.id
+    FROM _auto_assign_plan p
+    JOIN public.submission_reviews sr
+      ON sr.submission_id = p.submission_id
+     AND sr.rubric_id = v_assignment.grading_rubric_id
+    WHERE s.id = p.submission_id
+      AND s.grading_review_id IS NULL;
 
-    -- Ensure the submission points to this grading review (covers rubrics added after submission).
-    UPDATE public.submissions
-    SET grading_review_id = v_submission_review_id
-    WHERE id = v_sub.id
-      AND grading_review_id IS NULL;
-
-    v_review_assignment_id := NULL;
-    INSERT INTO public.review_assignments (
-      assignee_profile_id,
-      submission_id,
-      submission_review_id,
-      assignment_id,
-      rubric_id,
-      class_id,
-      due_date,
-      completed_at
-    ) VALUES (
-      v_candidate,
-      v_sub.id,
-      v_submission_review_id,
-      v_assignment.id,
-      v_assignment.grading_rubric_id,
-      v_assignment.class_id,
-      v_review_due,
-      NULL
-    )
-    ON CONFLICT DO NOTHING
-    RETURNING id INTO v_review_assignment_id;
-
-    IF v_review_assignment_id IS NOT NULL THEN
+    -- 3. Single bulk INSERT into review_assignments so statement-level broadcast triggers use the
+    -- bulk path once per assignment instead of broadcasting once per row.
+    WITH inserted_ras AS (
+      INSERT INTO public.review_assignments (
+        assignee_profile_id,
+        submission_id,
+        submission_review_id,
+        assignment_id,
+        rubric_id,
+        class_id,
+        due_date,
+        completed_at
+      )
+      SELECT
+        p.assignee_profile_id,
+        p.submission_id,
+        sr.id,
+        v_assignment.id,
+        v_assignment.grading_rubric_id,
+        v_assignment.class_id,
+        p.due_date,
+        NULL
+      FROM _auto_assign_plan p
+      JOIN public.submission_reviews sr
+        ON sr.submission_id = p.submission_id
+       AND sr.rubric_id = v_assignment.grading_rubric_id
+      ON CONFLICT DO NOTHING
+      RETURNING id
+    ),
+    tracked AS (
       INSERT INTO public.auto_assigned_review_assignments (review_assignment_id, class_id)
-      VALUES (v_review_assignment_id, v_assignment.class_id)
-      ON CONFLICT (review_assignment_id) DO NOTHING;
-      v_assigned_count := v_assigned_count + 1;
-    END IF;
-  END LOOP;
+      SELECT id, v_assignment.class_id
+      FROM inserted_ras
+      ON CONFLICT (review_assignment_id) DO NOTHING
+      RETURNING review_assignment_id
+    )
+    SELECT COUNT(*)::integer INTO v_assigned_count FROM tracked;
+  END IF;
 
   IF v_unassigned_count > 0 THEN
     v_last_error := format(
@@ -1210,6 +1458,7 @@ BEGIN
 
   UPDATE public.assignment_grading_policies
   SET last_run_at = v_now,
+      next_check_at = v_earliest_pending_ready_at,
       last_assigned_count = v_assigned_count,
       last_unassigned_count = v_unassigned_count,
       last_error = v_last_error,
@@ -1221,6 +1470,7 @@ BEGIN
     'assigned_count', v_assigned_count,
     'unassigned_count', v_unassigned_count,
     'skipped_not_due_count', v_skipped_not_due,
+    'next_check_at', v_earliest_pending_ready_at,
     'error', v_last_error
   );
 END;
@@ -1230,11 +1480,14 @@ REVOKE ALL ON FUNCTION public._auto_assign_reviews_for_assignment(bigint) FROM P
 GRANT EXECUTE ON FUNCTION public._auto_assign_reviews_for_assignment(bigint) TO service_role;
 
 -- Staff-facing wrapper for "Run Auto-Assign Now" on Assignment -> Reviews -> Auto-Assignment.
+-- Uses a 3-minute statement_timeout matching bulk_assign_reviews so large-class sweeps don't
+-- hit PostgREST's default timeout.
 CREATE OR REPLACE FUNCTION public.run_auto_assign_reviews_for_assignment(p_assignment_id bigint)
 RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
+SET statement_timeout = '3min'
 AS $$
 DECLARE
   v_class_id bigint;
@@ -1259,6 +1512,151 @@ $$;
 
 REVOKE ALL ON FUNCTION public.run_auto_assign_reviews_for_assignment(bigint) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.run_auto_assign_reviews_for_assignment(bigint) TO authenticated, service_role;
+
+-- Exact server-side coverage & health counts for AutoAssignmentTab (avoids PostgREST's 1,000-row
+-- max_rows cap and surfaces incomplete reviews assigned to disabled graders or tombstoned submissions).
+CREATE OR REPLACE FUNCTION public.get_assignment_auto_assign_coverage(p_assignment_id bigint)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_assignment record;
+  v_eligible_count integer := 0;
+  v_assigned_count integer := 0;
+  v_disabled_grader_count integer := 0;
+  v_tombstoned_count integer := 0;
+  v_rubric_checks_count integer := 0;
+BEGIN
+  SELECT a.id, a.class_id, a.grading_rubric_id, a.assignment_type::text AS assignment_type, a.repo_mode::text AS repo_mode
+  INTO v_assignment
+  FROM public.assignments a
+  WHERE a.id = p_assignment_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Assignment % not found', p_assignment_id;
+  END IF;
+
+  IF COALESCE(auth.role(), '') <> 'service_role'
+     AND NOT (v_assignment.class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))) THEN
+    RAISE EXCEPTION 'Access denied: manage_review_assignments capability required'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  IF v_assignment.grading_rubric_id IS NOT NULL THEN
+    SELECT COUNT(*)::integer INTO v_rubric_checks_count
+    FROM public.rubric_checks rc
+    WHERE rc.rubric_id = v_assignment.grading_rubric_id
+      AND rc.class_id = v_assignment.class_id;
+  END IF;
+
+  WITH eligible_subs AS (
+    SELECT s.id
+    FROM public.submissions s
+    WHERE s.assignment_id = v_assignment.id
+      AND s.class_id = v_assignment.class_id
+      AND s.is_active = true
+      AND COALESCE(s.ingestion_pending, false) = false
+      AND (
+        v_assignment.assignment_type <> 'code'
+        OR v_assignment.repo_mode = 'no_submission'
+        OR s.submitted_via IS DISTINCT FROM 'manual'
+      )
+      AND (
+        (
+          s.assignment_group_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1
+            FROM public.assignment_groups_members agm
+            JOIN public.user_roles ur_stu
+              ON ur_stu.private_profile_id = agm.profile_id
+             AND ur_stu.class_id = v_assignment.class_id
+             AND ur_stu.role = 'student'
+             AND ur_stu.disabled = false
+            WHERE agm.assignment_group_id = s.assignment_group_id
+              AND agm.assignment_id = v_assignment.id
+          )
+        )
+        OR (
+          s.assignment_group_id IS NULL
+          AND s.profile_id IS NOT NULL
+          AND EXISTS (
+            SELECT 1
+            FROM public.user_roles ur_stu
+            WHERE ur_stu.private_profile_id = s.profile_id
+              AND ur_stu.class_id = v_assignment.class_id
+              AND ur_stu.role = 'student'
+              AND ur_stu.disabled = false
+          )
+        )
+      )
+  )
+  SELECT
+    COUNT(*)::integer,
+    CASE
+      WHEN v_assignment.grading_rubric_id IS NULL THEN 0
+      ELSE COUNT(*) FILTER (
+        WHERE EXISTS (
+          SELECT 1
+          FROM public.review_assignments ra
+          WHERE ra.submission_id = eligible_subs.id
+            AND ra.rubric_id = v_assignment.grading_rubric_id
+        )
+      )::integer
+    END,
+    CASE
+      WHEN v_assignment.grading_rubric_id IS NULL THEN 0
+      ELSE COUNT(*) FILTER (
+        WHERE NOT EXISTS (
+          SELECT 1
+          FROM public.review_assignments ra
+          WHERE ra.submission_id = eligible_subs.id
+            AND ra.rubric_id = v_assignment.grading_rubric_id
+        )
+        AND EXISTS (
+          SELECT 1
+          FROM public.auto_assign_review_tombstones t
+          WHERE t.submission_id = eligible_subs.id
+            AND t.rubric_id = v_assignment.grading_rubric_id
+        )
+      )::integer
+    END
+  INTO v_eligible_count, v_assigned_count, v_tombstoned_count
+  FROM eligible_subs;
+
+  IF v_assignment.grading_rubric_id IS NOT NULL THEN
+    SELECT COUNT(*)::integer INTO v_disabled_grader_count
+    FROM public.review_assignments ra
+    JOIN public.submissions s
+      ON s.id = ra.submission_id
+     AND s.is_active = true
+     AND COALESCE(s.ingestion_pending, false) = false
+    JOIN public.user_roles ur
+      ON ur.private_profile_id = ra.assignee_profile_id
+     AND ur.class_id = ra.class_id
+     AND ur.disabled = true
+    LEFT JOIN public.submission_reviews sr ON sr.id = ra.submission_review_id
+    WHERE ra.assignment_id = v_assignment.id
+      AND ra.class_id = v_assignment.class_id
+      AND ra.rubric_id = v_assignment.grading_rubric_id
+      AND ra.completed_at IS NULL
+      AND sr.completed_at IS NULL;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'eligible_submission_count', v_eligible_count,
+    'assigned_submission_count', v_assigned_count,
+    'tombstoned_submission_count', v_tombstoned_count,
+    'disabled_grader_review_count', v_disabled_grader_count,
+    'rubric_checks_count', v_rubric_checks_count
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_assignment_auto_assign_coverage(bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_assignment_auto_assign_coverage(bigint) TO authenticated, service_role;
 
 -- ---------------------------------------------------------------------------------------------
 -- 5. Course-level grading reminders (before-due upcoming digest + overdue digest)
@@ -1317,6 +1715,7 @@ DECLARE
   v_time_zone text;
   v_reply_to text := NULL;
   v_now timestamptz := now();
+  v_upcoming_throttle_hours integer;
   v_upcoming_sent integer := 0;
   v_overdue_sent integer := 0;
   v_batch_id bigint;
@@ -1363,6 +1762,10 @@ BEGIN
     LIMIT 1;
   END IF;
 
+  -- Per-grader throttle for upcoming digests so staggered late/extended due dates never fire
+  -- repeated 1-review emails on every 5-minute tick.
+  v_upcoming_throttle_hours := GREATEST(1, LEAST(v_settings.upcoming_hours_before, 12));
+
   -- Pass A: Before-due (upcoming) per-grader digests.
   IF v_settings.upcoming_enabled THEN
     v_subject := format('Upcoming grading due soon — %s', v_class_name);
@@ -1408,16 +1811,53 @@ BEGIN
         WHERE ra.class_id = p_class_id
           AND COALESCE(gp.exclude_from_reminders, false) = false
           AND ra.completed_at IS NULL
+          AND sr.completed_at IS NULL
           AND (ra.release_date IS NULL OR ra.release_date <= v_now)
-          AND (sr.completed_at IS NULL OR sr.grader IS DISTINCT FROM ra.assignee_profile_id)
+          AND (
+            (
+              s.assignment_group_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm
+                JOIN public.user_roles ur_stu
+                  ON ur_stu.private_profile_id = agm.profile_id
+                 AND ur_stu.class_id = ra.class_id
+                 AND ur_stu.role = 'student'
+                 AND ur_stu.disabled = false
+                WHERE agm.assignment_group_id = s.assignment_group_id
+                  AND agm.assignment_id = a.id
+              )
+            )
+            OR (
+              s.assignment_group_id IS NULL
+              AND s.profile_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.user_roles ur_stu
+                WHERE ur_stu.private_profile_id = s.profile_id
+                  AND ur_stu.class_id = ra.class_id
+                  AND ur_stu.role = 'student'
+                  AND ur_stu.disabled = false
+              )
+            )
+          )
           AND ra.due_date > v_now
           AND ra.due_date <= v_now + make_interval(hours => v_settings.upcoming_hours_before)
       ),
       graders_to_notify AS (
-        SELECT DISTINCT assignee_profile_id, user_id
-        FROM upcoming_ras
-        WHERE needs_reminder = true
+        SELECT DISTINCT u.assignee_profile_id, u.user_id
+        FROM upcoming_ras u
+        LEFT JOIN public.course_grading_reminder_throttle th
+          ON th.class_id = p_class_id
+         AND th.recipient_profile_id = u.assignee_profile_id
+        WHERE u.needs_reminder = true
+          AND (
+            th.last_upcoming_reminded_at IS NULL
+            OR th.last_upcoming_reminded_at <= v_now - make_interval(hours => v_upcoming_throttle_hours)
+          )
       ),
+      -- Include ALL open upcoming reviews for each notified grader (not just newly entering ones)
+      -- so the digest accurately reflects total remaining work due soon.
       per_assignment AS (
         SELECT
           g.assignee_profile_id,
@@ -1429,7 +1869,6 @@ BEGIN
         FROM graders_to_notify g
         JOIN upcoming_ras u
           ON u.assignee_profile_id = g.assignee_profile_id
-         AND u.needs_reminder = true
         GROUP BY g.assignee_profile_id, g.user_id, u.assignment_id, u.assignment_title
       ),
       included_per_grader AS (
@@ -1445,7 +1884,6 @@ BEGIN
         FROM graders_to_notify g
         JOIN upcoming_ras u
           ON u.assignee_profile_id = g.assignee_profile_id
-         AND u.needs_reminder = true
         GROUP BY g.assignee_profile_id
       )
       SELECT
@@ -1454,11 +1892,12 @@ BEGIN
         SUM(pa.remaining_count)::integer AS total_remaining,
         string_agg(
           format(
-            '- %s: %s incomplete review%s (earliest due %s)',
+            '- %s: %s incomplete review%s (earliest due %s %s)',
             pa.assignment_title,
             pa.remaining_count,
             CASE WHEN pa.remaining_count = 1 THEN '' ELSE 's' END,
-            to_char(pa.earliest_due AT TIME ZONE v_time_zone, 'Mon DD, YYYY HH12:MI AM')
+            to_char(pa.earliest_due AT TIME ZONE v_time_zone, 'Mon DD, YYYY HH12:MI AM'),
+            v_time_zone
           ),
           E'\n'
           ORDER BY pa.earliest_due ASC, pa.assignment_title ASC
@@ -1500,7 +1939,7 @@ BEGIN
       INSERT INTO public.emails (user_id, batch_id, class_id, subject, body, cc_emails, reply_to)
       VALUES (v_rec.user_id, v_batch_id, p_class_id, v_subject, v_body, v_cc_json, v_reply_to);
 
-      -- Mark strictly the exact review assignments that were included in this digest.
+      -- Mark every review assignment included in this digest and record the per-grader throttle.
       INSERT INTO public.review_assignment_upcoming_reminders (
         review_assignment_id,
         class_id,
@@ -1519,6 +1958,18 @@ BEGIN
         SET reminded_assignee_profile_id = EXCLUDED.reminded_assignee_profile_id,
             reminded_due_date = EXCLUDED.reminded_due_date,
             sent_at = EXCLUDED.sent_at;
+
+      INSERT INTO public.course_grading_reminder_throttle (
+        class_id,
+        recipient_profile_id,
+        last_upcoming_reminded_at
+      ) VALUES (
+        p_class_id,
+        v_rec.assignee_profile_id,
+        v_now
+      )
+      ON CONFLICT (class_id, recipient_profile_id) DO UPDATE
+        SET last_upcoming_reminded_at = EXCLUDED.last_upcoming_reminded_at;
 
       v_upcoming_sent := v_upcoming_sent + 1;
     END LOOP;
@@ -1565,8 +2016,36 @@ BEGIN
         WHERE ra.class_id = p_class_id
           AND COALESCE(gp.exclude_from_reminders, false) = false
           AND ra.completed_at IS NULL
+          AND sr.completed_at IS NULL
           AND (ra.release_date IS NULL OR ra.release_date <= v_now)
-          AND (sr.completed_at IS NULL OR sr.grader IS DISTINCT FROM ra.assignee_profile_id)
+          AND (
+            (
+              s.assignment_group_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm
+                JOIN public.user_roles ur_stu
+                  ON ur_stu.private_profile_id = agm.profile_id
+                 AND ur_stu.class_id = ra.class_id
+                 AND ur_stu.role = 'student'
+                 AND ur_stu.disabled = false
+                WHERE agm.assignment_group_id = s.assignment_group_id
+                  AND agm.assignment_id = a.id
+              )
+            )
+            OR (
+              s.assignment_group_id IS NULL
+              AND s.profile_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.user_roles ur_stu
+                WHERE ur_stu.private_profile_id = s.profile_id
+                  AND ur_stu.class_id = ra.class_id
+                  AND ur_stu.role = 'student'
+                  AND ur_stu.disabled = false
+              )
+            )
+          )
           AND ra.due_date + make_interval(hours => v_settings.overdue_grace_hours) <= v_now
           AND ra.due_date >= v_now - make_interval(days => 30)
           AND (
@@ -1591,11 +2070,12 @@ BEGIN
         SUM(pa.overdue_count)::integer AS total_overdue,
         string_agg(
           format(
-            '- %s: %s overdue review%s (oldest due %s)',
+            '- %s: %s overdue review%s (oldest due %s %s)',
             pa.assignment_title,
             pa.overdue_count,
             CASE WHEN pa.overdue_count = 1 THEN '' ELSE 's' END,
-            to_char(pa.oldest_due AT TIME ZONE v_time_zone, 'Mon DD, YYYY HH12:MI AM')
+            to_char(pa.oldest_due AT TIME ZONE v_time_zone, 'Mon DD, YYYY HH12:MI AM'),
+            v_time_zone
           ),
           E'\n'
           ORDER BY pa.oldest_due ASC, pa.assignment_title ASC
@@ -1681,6 +2161,7 @@ DECLARE
   v_overdue_graders integer := 0;
   v_overdue_reviews integer := 0;
   v_overdue_assignments integer := 0;
+  v_disabled_grader_reviews integer := 0;
 BEGIN
   IF COALESCE(auth.role(), '') <> 'service_role'
      AND NOT (p_class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))) THEN
@@ -1695,7 +2176,6 @@ BEGIN
   FROM public.course_grading_reminder_settings s
   WHERE s.class_id = p_class_id;
 
-  -- SELECT INTO sets variables to NULL when no row exists; apply defaults explicitly.
   v_upcoming_hours := COALESCE(v_upcoming_hours, 24);
   v_overdue_grace := COALESCE(v_overdue_grace, 0);
 
@@ -1726,8 +2206,36 @@ BEGIN
   WHERE ra.class_id = p_class_id
     AND COALESCE(gp.exclude_from_reminders, false) = false
     AND ra.completed_at IS NULL
+    AND sr.completed_at IS NULL
     AND (ra.release_date IS NULL OR ra.release_date <= v_now)
-    AND (sr.completed_at IS NULL OR sr.grader IS DISTINCT FROM ra.assignee_profile_id)
+    AND (
+      (
+        s.assignment_group_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm
+          JOIN public.user_roles ur_stu
+            ON ur_stu.private_profile_id = agm.profile_id
+           AND ur_stu.class_id = ra.class_id
+           AND ur_stu.role = 'student'
+           AND ur_stu.disabled = false
+          WHERE agm.assignment_group_id = s.assignment_group_id
+            AND agm.assignment_id = a.id
+        )
+      )
+      OR (
+        s.assignment_group_id IS NULL
+        AND s.profile_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM public.user_roles ur_stu
+          WHERE ur_stu.private_profile_id = s.profile_id
+            AND ur_stu.class_id = ra.class_id
+            AND ur_stu.role = 'student'
+            AND ur_stu.disabled = false
+        )
+      )
+    )
     AND ra.due_date > v_now
     AND ra.due_date <= v_now + make_interval(hours => v_upcoming_hours);
 
@@ -1758,9 +2266,63 @@ BEGIN
   WHERE ra.class_id = p_class_id
     AND COALESCE(gp.exclude_from_reminders, false) = false
     AND ra.completed_at IS NULL
+    AND sr.completed_at IS NULL
     AND (ra.release_date IS NULL OR ra.release_date <= v_now)
-    AND (sr.completed_at IS NULL OR sr.grader IS DISTINCT FROM ra.assignee_profile_id)
+    AND (
+      (
+        s.assignment_group_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm
+          JOIN public.user_roles ur_stu
+            ON ur_stu.private_profile_id = agm.profile_id
+           AND ur_stu.class_id = ra.class_id
+           AND ur_stu.role = 'student'
+           AND ur_stu.disabled = false
+          WHERE agm.assignment_group_id = s.assignment_group_id
+            AND agm.assignment_id = a.id
+        )
+      )
+      OR (
+        s.assignment_group_id IS NULL
+        AND s.profile_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM public.user_roles ur_stu
+          WHERE ur_stu.private_profile_id = s.profile_id
+            AND ur_stu.class_id = ra.class_id
+            AND ur_stu.role = 'student'
+            AND ur_stu.disabled = false
+        )
+      )
+    )
     AND ra.due_date + make_interval(hours => v_overdue_grace) <= v_now
+    AND ra.due_date >= v_now - make_interval(days => 30);
+
+  -- Count incomplete reviews assigned to graders who have since been disabled so instructors
+  -- are explicitly alerted to reassign them.
+  SELECT COUNT(*)::integer INTO v_disabled_grader_reviews
+  FROM public.review_assignments ra
+  JOIN public.submissions s
+    ON s.id = ra.submission_id
+   AND s.is_active = true
+   AND COALESCE(s.ingestion_pending, false) = false
+  JOIN public.assignments a
+    ON a.id = ra.assignment_id
+   AND a.class_id = ra.class_id
+   AND a.archived_at IS NULL
+  JOIN public.rubrics rb
+    ON rb.id = ra.rubric_id
+   AND rb.review_round IS DISTINCT FROM 'self-review'
+  JOIN public.user_roles ur
+    ON ur.private_profile_id = ra.assignee_profile_id
+   AND ur.class_id = ra.class_id
+   AND ur.disabled = true
+  LEFT JOIN public.submission_reviews sr ON sr.id = ra.submission_review_id
+  WHERE ra.class_id = p_class_id
+    AND ra.completed_at IS NULL
+    AND sr.completed_at IS NULL
+    AND (ra.release_date IS NULL OR ra.release_date <= v_now)
     AND ra.due_date >= v_now - make_interval(days => 30);
 
   RETURN jsonb_build_object(
@@ -1769,7 +2331,8 @@ BEGIN
     'upcoming_assignment_count', v_upcoming_assignments,
     'overdue_grader_count', v_overdue_graders,
     'overdue_review_count', v_overdue_reviews,
-    'overdue_assignment_count', v_overdue_assignments
+    'overdue_assignment_count', v_overdue_assignments,
+    'disabled_grader_review_count', v_disabled_grader_reviews
   );
 END;
 $$;
@@ -1778,27 +2341,22 @@ REVOKE ALL ON FUNCTION public.get_course_grading_reminder_summary(bigint) FROM P
 GRANT EXECUTE ON FUNCTION public.get_course_grading_reminder_summary(bigint) TO authenticated, service_role;
 
 -- ---------------------------------------------------------------------------------------------
--- 6. Periodic cron runner (auto-assignment + course reminders)
+-- 6. Periodic cron runner (per-assignment & per-class committing procedure + helper)
 -- ---------------------------------------------------------------------------------------------
 
-CREATE OR REPLACE FUNCTION public.run_grading_automation_cron()
-RETURNS jsonb
-LANGUAGE plpgsql
+CREATE OR REPLACE FUNCTION public._select_grading_automation_cron_assignments()
+RETURNS bigint[]
+LANGUAGE sql
+STABLE
 SECURITY DEFINER
-SET search_path = public, pg_temp
+SET search_path = ''
 AS $$
-DECLARE
-  v_row record;
-  v_res jsonb;
-  v_assignments_processed integer := 0;
-  v_reviews_assigned integer := 0;
-  v_courses_reminded integer := 0;
-  v_upcoming_sent integer := 0;
-  v_overdue_sent integer := 0;
-BEGIN
-  -- 1. Auto-assign eligible unassigned submissions on enabled assignments whose deadline has passed.
-  FOR v_row IN
-    SELECT gp.assignment_id
+  SELECT COALESCE(array_agg(cand.assignment_id ORDER BY cand.sort_last_run ASC NULLS FIRST, cand.sort_due ASC, cand.assignment_id ASC), '{}'::bigint[])
+  FROM (
+    SELECT
+      gp.assignment_id,
+      gp.last_run_at AS sort_last_run,
+      a.due_date AS sort_due
     FROM public.assignment_grading_policies gp
     JOIN public.assignments a
       ON a.id = gp.assignment_id
@@ -1817,6 +2375,34 @@ BEGIN
         gp.last_error IS NULL
         OR gp.last_run_at IS NULL
         OR gp.last_run_at <= now() - interval '15 minutes'
+      )
+      -- Do not re-scan every 5 minutes when the only remaining unassigned submissions are
+      -- waiting on a future extension or late-token window (`next_check_at > now()`), unless
+      -- a brand-new unassigned submission arrived after `last_run_at`.
+      AND (
+        gp.next_check_at IS NULL
+        OR gp.next_check_at <= now()
+        OR EXISTS (
+          SELECT 1
+          FROM public.submissions s_new
+          WHERE s_new.assignment_id = a.id
+            AND s_new.class_id = a.class_id
+            AND s_new.is_active = true
+            AND COALESCE(s_new.ingestion_pending, false) = false
+            AND (gp.last_run_at IS NULL OR s_new.created_at > gp.last_run_at)
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.review_assignments ra
+              WHERE ra.submission_id = s_new.id
+                AND ra.rubric_id = a.grading_rubric_id
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.auto_assign_review_tombstones t
+              WHERE t.submission_id = s_new.id
+                AND t.rubric_id = a.grading_rubric_id
+            )
+        )
       )
       AND (
         (
@@ -1859,23 +2445,24 @@ BEGIN
                     )
                   )
                 )
-                AND (
-                  a.grading_rubric_id IS NULL
-                  OR (
-                    NOT EXISTS (
-                      SELECT 1
-                      FROM public.review_assignments ra
-                      WHERE ra.submission_id = s.id
-                        AND ra.rubric_id = a.grading_rubric_id
-                    )
-                    AND NOT EXISTS (
-                      SELECT 1
-                      FROM public.submission_reviews sr
-                      WHERE sr.submission_id = s.id
-                        AND sr.rubric_id = a.grading_rubric_id
-                        AND sr.completed_at IS NOT NULL
-                    )
-                  )
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM public.review_assignments ra
+                  WHERE ra.submission_id = s.id
+                    AND ra.rubric_id = a.grading_rubric_id
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM public.submission_reviews sr
+                  WHERE sr.submission_id = s.id
+                    AND sr.rubric_id = a.grading_rubric_id
+                    AND sr.completed_at IS NOT NULL
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM public.auto_assign_review_tombstones t
+                  WHERE t.submission_id = s.id
+                    AND t.rubric_id = a.grading_rubric_id
                 )
             )
           )
@@ -1929,45 +2516,137 @@ BEGIN
                   )
                 )
               )
-              AND (
-                a.grading_rubric_id IS NULL
-                OR (
-                  NOT EXISTS (
-                    SELECT 1
-                    FROM public.review_assignments ra
-                    WHERE ra.submission_id = s.id
-                      AND ra.rubric_id = a.grading_rubric_id
-                  )
-                  AND NOT EXISTS (
-                    SELECT 1
-                    FROM public.submission_reviews sr
-                    WHERE sr.submission_id = s.id
-                      AND sr.rubric_id = a.grading_rubric_id
-                      AND sr.completed_at IS NOT NULL
-                  )
-                )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.review_assignments ra
+                WHERE ra.submission_id = s.id
+                  AND ra.rubric_id = a.grading_rubric_id
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.submission_reviews sr
+                WHERE sr.submission_id = s.id
+                  AND sr.rubric_id = a.grading_rubric_id
+                  AND sr.completed_at IS NOT NULL
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.auto_assign_review_tombstones t
+                WHERE t.submission_id = s.id
+                  AND t.rubric_id = a.grading_rubric_id
               )
           )
         )
       )
     ORDER BY gp.last_run_at ASC NULLS FIRST, a.due_date ASC, gp.assignment_id ASC
     LIMIT 100
-  LOOP
+  ) cand;
+$$;
+
+REVOKE ALL ON FUNCTION public._select_grading_automation_cron_assignments() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._select_grading_automation_cron_assignments() TO service_role;
+
+-- Per-assignment / per-class committing cron procedure (invoked by pg_cron via CALL).
+-- Must remain SECURITY INVOKER with no SET header so PostgreSQL permits COMMIT per unit of work,
+-- releasing submission row locks and advisory locks after each assignment/class instead of holding
+-- locks across the entire sweep.
+CREATE OR REPLACE PROCEDURE public.run_grading_automation_cron_proc()
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_assignment_ids bigint[];
+  v_class_ids bigint[];
+  v_assignment_id bigint;
+  v_class_id bigint;
+BEGIN
+  v_assignment_ids := public._select_grading_automation_cron_assignments();
+
+  SELECT COALESCE(array_agg(cand.class_id ORDER BY cand.sort_checked ASC NULLS FIRST, cand.class_id ASC), '{}'::bigint[])
+  INTO v_class_ids
+  FROM (
+    SELECT s.class_id, s.last_checked_at AS sort_checked
+    FROM public.course_grading_reminder_settings s
+    JOIN public.classes c
+      ON c.id = s.class_id
+     AND COALESCE(c.archived, false) = false
+    WHERE s.upcoming_enabled = true OR s.overdue_enabled = true
+    ORDER BY s.last_checked_at ASC NULLS FIRST, s.class_id ASC
+    LIMIT 200
+  ) cand;
+
+  COMMIT;
+
+  FOREACH v_assignment_id IN ARRAY v_assignment_ids LOOP
     BEGIN
-      v_res := public._auto_assign_reviews_for_assignment(v_row.assignment_id);
-      v_assignments_processed := v_assignments_processed + 1;
-      v_reviews_assigned := v_reviews_assigned + COALESCE((v_res->>'assigned_count')::integer, 0);
+      PERFORM set_config('statement_timeout', '180000', true);
+      PERFORM set_config('lock_timeout', '5000', true);
+      PERFORM public._auto_assign_reviews_for_assignment(v_assignment_id);
     EXCEPTION WHEN OTHERS THEN
-      RAISE WARNING 'run_grading_automation_cron: assignment % failed: %', v_row.assignment_id, SQLERRM;
+      RAISE WARNING 'run_grading_automation_cron_proc: assignment % failed: %', v_assignment_id, SQLERRM;
       UPDATE public.assignment_grading_policies
       SET last_run_at = now(),
           last_error = left('Cron error: ' || SQLERRM, 500),
           updated_at = now()
-      WHERE assignment_id = v_row.assignment_id;
+      WHERE assignment_id = v_assignment_id;
+    END;
+    COMMIT;
+  END LOOP;
+
+  FOREACH v_class_id IN ARRAY v_class_ids LOOP
+    BEGIN
+      PERFORM set_config('statement_timeout', '60000', true);
+      PERFORM set_config('lock_timeout', '5000', true);
+      PERFORM public.process_course_grading_reminders(v_class_id);
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'run_grading_automation_cron_proc: class % reminders failed: %', v_class_id, SQLERRM;
+      UPDATE public.course_grading_reminder_settings
+      SET last_checked_at = now(),
+          updated_at = now()
+      WHERE class_id = v_class_id;
+    END;
+    COMMIT;
+  END LOOP;
+END;
+$$;
+
+REVOKE ALL ON PROCEDURE public.run_grading_automation_cron_proc() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON PROCEDURE public.run_grading_automation_cron_proc() TO service_role;
+
+-- Single-transaction summary wrapper kept for service_role diagnostics and transactional SQL tests.
+CREATE OR REPLACE FUNCTION public.run_grading_automation_cron()
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_assignment_ids bigint[];
+  v_assignment_id bigint;
+  v_row record;
+  v_res jsonb;
+  v_assignments_processed integer := 0;
+  v_reviews_assigned integer := 0;
+  v_courses_reminded integer := 0;
+  v_upcoming_sent integer := 0;
+  v_overdue_sent integer := 0;
+BEGIN
+  v_assignment_ids := public._select_grading_automation_cron_assignments();
+
+  FOREACH v_assignment_id IN ARRAY v_assignment_ids LOOP
+    BEGIN
+      v_res := public._auto_assign_reviews_for_assignment(v_assignment_id);
+      v_assignments_processed := v_assignments_processed + 1;
+      v_reviews_assigned := v_reviews_assigned + COALESCE((v_res->>'assigned_count')::integer, 0);
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'run_grading_automation_cron: assignment % failed: %', v_assignment_id, SQLERRM;
+      UPDATE public.assignment_grading_policies
+      SET last_run_at = now(),
+          last_error = left('Cron error: ' || SQLERRM, 500),
+          updated_at = now()
+      WHERE assignment_id = v_assignment_id;
     END;
   END LOOP;
 
-  -- 2. Process course-level upcoming and overdue grading reminders.
   FOR v_row IN
     SELECT s.class_id
     FROM public.course_grading_reminder_settings s
@@ -2014,7 +2693,7 @@ BEGIN
     PERFORM cron.schedule(
       'run-grading-automation-every-5-minutes',
       '*/5 * * * *',
-      $cron$SELECT public.run_grading_automation_cron();$cron$
+      $cron$CALL public.run_grading_automation_cron_proc();$cron$
     );
   ELSE
     RAISE NOTICE 'pg_cron extension not available - grading automation schedule not created';

@@ -657,6 +657,7 @@ export type Database = {
           last_error: Pii<"free_text", string> | null;
           last_run_at: string | null;
           last_unassigned_count: number;
+          next_check_at: string | null;
           profile_id: number | null;
           review_due_hours: number;
           updated_at: string;
@@ -673,6 +674,7 @@ export type Database = {
           last_error?: string | null;
           last_run_at?: string | null;
           last_unassigned_count?: number;
+          next_check_at?: string | null;
           profile_id?: number | null;
           review_due_hours?: number;
           updated_at?: string;
@@ -689,6 +691,7 @@ export type Database = {
           last_error?: string | null;
           last_run_at?: string | null;
           last_unassigned_count?: number;
+          next_check_at?: string | null;
           profile_id?: number | null;
           review_due_hours?: number;
           updated_at?: string;
@@ -1652,6 +1655,59 @@ export type Database = {
             isOneToOne: false;
             referencedRelation: "users";
             referencedColumns: ["user_id"];
+          }
+        ];
+      };
+      auto_assign_review_tombstones: {
+        Row: {
+          assignment_id: number;
+          class_id: number;
+          rubric_id: number;
+          submission_id: number;
+          suppressed_at: string;
+        };
+        Insert: {
+          assignment_id: number;
+          class_id: number;
+          rubric_id: number;
+          submission_id: number;
+          suppressed_at?: string;
+        };
+        Update: {
+          assignment_id?: number;
+          class_id?: number;
+          rubric_id?: number;
+          submission_id?: number;
+          suppressed_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "auto_assign_review_tombstones_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "auto_assign_review_tombstones_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "auto_assign_review_tombstones_rubric_id_fkey";
+            columns: ["rubric_id"];
+            isOneToOne: false;
+            referencedRelation: "rubrics";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "auto_assign_review_tombstones_submission_id_fkey";
+            columns: ["submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions";
+            referencedColumns: ["id"];
           }
         ];
       };
@@ -2833,17 +2889,20 @@ export type Database = {
       course_grading_reminder_throttle: {
         Row: {
           class_id: number;
-          last_overdue_reminded_at: string;
+          last_overdue_reminded_at: string | null;
+          last_upcoming_reminded_at: string | null;
           recipient_profile_id: string;
         };
         Insert: {
           class_id: number;
-          last_overdue_reminded_at?: string;
+          last_overdue_reminded_at?: string | null;
+          last_upcoming_reminded_at?: string | null;
           recipient_profile_id: string;
         };
         Update: {
           class_id?: number;
-          last_overdue_reminded_at?: string;
+          last_overdue_reminded_at?: string | null;
+          last_upcoming_reminded_at?: string | null;
           recipient_profile_id?: string;
         };
         Relationships: [
@@ -14226,6 +14285,10 @@ export type Database = {
         Args: { p_assignment_id: number; p_filter: Json; p_rubric_id: number };
         Returns: number[];
       };
+      _select_grading_automation_cron_assignments: {
+        Args: never;
+        Returns: number[];
+      };
       _submission_review_is_completable: {
         Args: { p_submission_review_id: number };
         Returns: boolean;
@@ -15987,6 +16050,10 @@ export type Database = {
       };
       get_course_gemini_key_status: {
         Args: { p_class_id: number };
+        Returns: Json;
+      };
+      get_assignment_auto_assign_coverage: {
+        Args: { p_assignment_id: number };
         Returns: Json;
       };
       get_course_grading_reminder_summary: {

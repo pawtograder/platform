@@ -10,6 +10,7 @@ import { toaster } from "@/components/ui/toaster";
 import {
   ASSIGNEE_POOL_OPTIONS,
   type AssigneePool,
+  type AssignmentAutoAssignCoverage,
   type AssignmentGradingPolicyRow,
   type CourseGradingProfileRow,
   formatHoursDuration,
@@ -96,6 +97,8 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
   const [savedPolicy, setSavedPolicy] = useState<AssignmentGradingPolicyRow | null>(null);
   const [activeSubmissionsCount, setActiveSubmissionsCount] = useState<number>(0);
   const [assignedReviewsCount, setAssignedReviewsCount] = useState<number>(0);
+  const [disabledGraderReviewCount, setDisabledGraderReviewCount] = useState<number>(0);
+  const [tombstonedSubmissionCount, setTombstonedSubmissionCount] = useState<number>(0);
   const [rubricChecksCount, setRubricChecksCount] = useState<number>(0);
 
   // Editable form state
@@ -112,7 +115,7 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
     setLoading(true);
     setLoadError(null);
     try {
-      const [assignmentRes, policyRes, profilesRes, staffRes, studentRolesRes] = await Promise.all([
+      const [assignmentRes, policyRes, profilesRes, staffRes, coverageRes] = await Promise.all([
         supabase
           .from("assignments")
           .select("id, title, due_date, grading_rubric_id, minutes_due_after_lab, repo_mode, assignment_type")
@@ -137,20 +140,14 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
           .eq("class_id", courseId)
           .eq("disabled", false)
           .in("role", ["instructor", "grader"]),
-        supabase
-          .from("user_roles")
-          .select("private_profile_id")
-          .eq("class_id", courseId)
-          .eq("disabled", false)
-          .eq("role", "student")
-          .limit(5000)
+        supabase.rpc("get_assignment_auto_assign_coverage", { p_assignment_id: assignmentId })
       ]);
 
       if (assignmentRes.error) throw assignmentRes.error;
       if (policyRes.error) throw policyRes.error;
       if (profilesRes.error) throw profilesRes.error;
       if (staffRes.error) throw staffRes.error;
-      if (studentRolesRes.error) throw studentRolesRes.error;
+      if (coverageRes.error) throw coverageRes.error;
 
       const loadedAssignment = assignmentRes.data as AssignmentSummary;
       const loadedPolicy = policyRes.data;
@@ -212,71 +209,12 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
       setExcludeFromReminders(hydratedSnapshot.excludeFromReminders);
       setInitialSnapshot(hydratedSnapshot);
 
-      // Compute distinct eligible active student submissions and distinct assigned coverage
-      const activeStudentIds = new Set((studentRolesRes.data ?? []).map((r) => r.private_profile_id));
-
-      const subsQuery = supabase
-        .from("submissions")
-        .select(
-          "id, profile_id, assignment_group_id, submitted_via, assignment_groups(assignment_groups_members(profile_id))"
-        )
-        .eq("assignment_id", assignmentId)
-        .eq("class_id", courseId)
-        .eq("is_active", true)
-        .eq("ingestion_pending", false)
-        .limit(5000);
-
-      const raRowsPromise = loadedAssignment.grading_rubric_id
-        ? supabase
-            .from("review_assignments")
-            .select("submission_id")
-            .eq("assignment_id", assignmentId)
-            .eq("class_id", courseId)
-            .eq("rubric_id", loadedAssignment.grading_rubric_id)
-            .limit(10000)
-        : Promise.resolve({ data: [] as { submission_id: number }[], error: null });
-
-      const rubricChecksPromise = loadedAssignment.grading_rubric_id
-        ? supabase
-            .from("rubric_checks")
-            .select("id", { count: "exact", head: true })
-            .eq("rubric_id", loadedAssignment.grading_rubric_id)
-            .eq("class_id", courseId)
-        : Promise.resolve({ count: 0, error: null });
-
-      const [subsRes, raRowsRes, rubricChecksRes] = await Promise.all([subsQuery, raRowsPromise, rubricChecksPromise]);
-      if (!subsRes.error) {
-        const allowManual =
-          loadedAssignment.assignment_type !== "code" || loadedAssignment.repo_mode === "no_submission";
-        const eligibleSubmissionIds = new Set<number>();
-        for (const sub of subsRes.data ?? []) {
-          if (!allowManual && sub.submitted_via === "manual") continue;
-          if (sub.assignment_group_id != null) {
-            const ag = Array.isArray(sub.assignment_groups) ? sub.assignment_groups[0] : sub.assignment_groups;
-            const members: { profile_id: string }[] = Array.isArray(ag?.assignment_groups_members)
-              ? ag.assignment_groups_members
-              : [];
-            if (members.some((m) => activeStudentIds.has(m.profile_id))) {
-              eligibleSubmissionIds.add(sub.id);
-            }
-          } else if (sub.profile_id && activeStudentIds.has(sub.profile_id)) {
-            eligibleSubmissionIds.add(sub.id);
-          }
-        }
-        setActiveSubmissionsCount(eligibleSubmissionIds.size);
-        if (!raRowsRes.error) {
-          const assignedEligible = new Set<number>();
-          for (const ra of raRowsRes.data ?? []) {
-            if (eligibleSubmissionIds.has(ra.submission_id)) {
-              assignedEligible.add(ra.submission_id);
-            }
-          }
-          setAssignedReviewsCount(assignedEligible.size);
-        }
-      }
-      if (!rubricChecksRes.error) {
-        setRubricChecksCount(rubricChecksRes.count ?? 0);
-      }
+      const coverage = (coverageRes.data as unknown as AssignmentAutoAssignCoverage | null) ?? null;
+      setActiveSubmissionsCount(coverage?.eligible_submission_count ?? 0);
+      setAssignedReviewsCount(coverage?.assigned_submission_count ?? 0);
+      setDisabledGraderReviewCount(coverage?.disabled_grader_review_count ?? 0);
+      setTombstonedSubmissionCount(coverage?.tombstoned_submission_count ?? 0);
+      setRubricChecksCount(coverage?.rubric_checks_count ?? 0);
       setHydrated(true);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to load auto-assignment settings.");
@@ -747,6 +685,23 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
                     {assignedReviewsCount} / {activeSubmissionsCount}
                   </Text>
                 </HStack>
+
+                {tombstonedSubmissionCount > 0 && (
+                  <Text fontSize="xs" color="fg.muted">
+                    {tombstonedSubmissionCount} manually unassigned submission
+                    {tombstonedSubmissionCount === 1 ? "" : "s"} will not be re-assigned automatically.
+                  </Text>
+                )}
+
+                {disabledGraderReviewCount > 0 && (
+                  <Alert status="warning" title="Disabled grader has open reviews">
+                    <Text fontSize="xs">
+                      {disabledGraderReviewCount} incomplete review
+                      {disabledGraderReviewCount === 1 ? " is" : "s are"} assigned to a disabled staff member and must
+                      be reassigned manually.
+                    </Text>
+                  </Alert>
+                )}
 
                 <Separator />
 

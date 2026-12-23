@@ -164,6 +164,15 @@ export interface CourseReminderSummary {
   overdue_grader_count: number;
   overdue_review_count: number;
   overdue_assignment_count: number;
+  disabled_grader_review_count?: number;
+}
+
+export interface AssignmentAutoAssignCoverage {
+  eligible_submission_count: number;
+  assigned_submission_count: number;
+  tombstoned_submission_count: number;
+  disabled_grader_review_count: number;
+  rubric_checks_count: number;
 }
 
 export interface StaffMemberOption {

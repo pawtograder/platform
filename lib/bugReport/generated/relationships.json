@@ -409,6 +409,19 @@
     "kind": "table",
     "fks": [{ "name": "audit_user_id_fkey", "columns": ["user_id"], "ref": "users" }]
   },
+  "auto_assign_review_tombstones": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "auto_assign_review_tombstones_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments"
+      },
+      { "name": "auto_assign_review_tombstones_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      { "name": "auto_assign_review_tombstones_rubric_id_fkey", "columns": ["rubric_id"], "ref": "rubrics" },
+      { "name": "auto_assign_review_tombstones_submission_id_fkey", "columns": ["submission_id"], "ref": "submissions" }
+    ]
+  },
   "auto_assigned_review_assignments": {
     "kind": "table",
     "fks": [

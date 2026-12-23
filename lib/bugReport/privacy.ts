@@ -100,6 +100,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "assignment_grading_policies.last_error": "free_text",
   "assignment_grading_policies.last_run_at": "none",
   "assignment_grading_policies.last_unassigned_count": "none",
+  "assignment_grading_policies.next_check_at": "none",
   "assignment_grading_policies.profile_id": "none",
   "assignment_grading_policies.review_due_hours": "none",
   "assignment_grading_policies.updated_at": "none",
@@ -301,6 +302,12 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "audit_legacy.old": "free_text",
   "audit_legacy.table": "none",
   "audit_legacy.user_id": "none",
+  // service_role only tombstones for manually unassigned / cleared review assignments
+  "auto_assign_review_tombstones.assignment_id": "none",
+  "auto_assign_review_tombstones.class_id": "none",
+  "auto_assign_review_tombstones.rubric_id": "none",
+  "auto_assign_review_tombstones.submission_id": "none",
+  "auto_assign_review_tombstones.suppressed_at": "none",
   // service_role only tracking of review assignments created by automation
   "auto_assigned_review_assignments.class_id": "none",
   "auto_assigned_review_assignments.created_at": "none",
@@ -564,6 +571,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   // service_role only reminder dispatch tracking
   "course_grading_reminder_throttle.class_id": "none",
   "course_grading_reminder_throttle.last_overdue_reminded_at": "none",
+  "course_grading_reminder_throttle.last_upcoming_reminded_at": "none",
   "course_grading_reminder_throttle.recipient_profile_id": "none",
   "discord_channels.channel_type": "none",
   "discord_channels.class_id": "none",
@@ -2481,6 +2489,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _resolve_course_staff_cc_emails: { $: "none", "$.emails[*]": "email" },
   _rubric_check_application_stats: "none",
   _rubric_report_cohort_member_ids: "none",
+  // service_role internal cron assignment candidate selector (returns assignment IDs)
+  _select_grading_automation_cron_assignments: "none",
   _submission_review_is_completable: "none",
   _submission_review_recompute_scores: "none",
   // rubric part names (course content) in a fixed error message
@@ -3017,6 +3027,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$.common_errors[*].sample_outputs": "free_text",
     "$.common_errors[*].error_signature": "free_text"
   },
+  // staff-authorized integer counts of eligible/assigned/tombstoned/disabled-grader reviews
+  get_assignment_auto_assign_coverage: "none",
   get_course_gemini_key_status: "none",
   // integer counts of upcoming and overdue grading reviews/graders/assignments
   get_course_grading_reminder_summary: "none",

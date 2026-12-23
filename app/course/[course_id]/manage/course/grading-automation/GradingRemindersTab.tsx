@@ -53,7 +53,7 @@ const DEFAULT_SETTINGS = {
   overdue_enabled: false,
   overdue_interval_hours: 24,
   overdue_grace_hours: 0,
-  overdue_cc_mode: "instructors" as ReminderCcMode,
+  overdue_cc_mode: "none" as ReminderCcMode,
   cc_staff_profile_ids: [] as string[],
   reply_to_profile_id: null as string | null
 };
@@ -513,6 +513,15 @@ export default function GradingRemindersTab({
                     ? `${summary.overdue_grader_count} grader(s), ${summary.overdue_review_count} review(s) across ${summary.overdue_assignment_count} assignment(s)`
                     : "—"}
                 </Text>
+                {(summary?.disabled_grader_review_count ?? 0) > 0 && (
+                  <Alert status="warning" title="Disabled graders have open reviews">
+                    <Text fontSize="xs">
+                      {summary?.disabled_grader_review_count} incomplete review
+                      {summary?.disabled_grader_review_count === 1 ? " is" : "s are"} assigned to disabled staff members
+                      and will not receive reminders. Reassign them from each assignment&rsquo;s Reviews tab.
+                    </Text>
+                  </Alert>
+                )}
                 <Separator my={1} />
                 <Text fontSize="xs" color="fg.muted">
                   Last checked: {formatTimestamp(savedRow?.last_checked_at)}
@@ -544,7 +553,7 @@ export default function GradingRemindersTab({
                     </Text>
                     <Separator my={1} />
                     <Text whiteSpace="pre-line">
-                      {`Hello,\n\nYou have 4 incomplete grading reviews due within the next ${Number(upcomingHoursInput) || 24} hours in ${courseName}:\n\n- HW 4: 3 incomplete reviews (earliest due Tomorrow 5:00 PM)\n- Lab 5: 1 incomplete review (earliest due Tomorrow 11:00 AM)\n\nPlease visit Pawtograder to finish your remaining reviews before the deadline.`}
+                      {`Hello,\n\nYou have 4 incomplete grading reviews due within the next ${Number(upcomingHoursInput) || 24} hours in ${courseName}:\n\n- HW 4: 3 incomplete reviews (earliest due Tomorrow 5:00 PM America/New_York)\n- Lab 5: 1 incomplete review (earliest due Tomorrow 11:00 AM America/New_York)\n\nPlease visit Pawtograder to finish your remaining reviews before the deadline.`}
                     </Text>
                   </VStack>
                 </Box>
@@ -561,7 +570,7 @@ export default function GradingRemindersTab({
                     </Text>
                     <Separator my={1} />
                     <Text whiteSpace="pre-line">
-                      {`Hello,\n\nYou have 3 overdue grading reviews in ${courseName}:\n\n- HW 3: 2 overdue reviews (oldest due Dec 20, 5:00 PM)\n- Lab 4: 1 overdue review (oldest due Dec 21, 11:00 AM)\n\nPlease visit Pawtograder to complete your overdue reviews as soon as possible.`}
+                      {`Hello,\n\nYou have 3 overdue grading reviews in ${courseName}:\n\n- HW 3: 2 overdue reviews (oldest due Dec 20, 5:00 PM America/New_York)\n- Lab 4: 1 overdue review (oldest due Dec 21, 11:00 AM America/New_York)\n\nPlease visit Pawtograder to complete your overdue reviews as soon as possible.`}
                     </Text>
                   </VStack>
                 </Box>
