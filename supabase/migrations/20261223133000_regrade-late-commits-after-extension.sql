@@ -1570,7 +1570,12 @@ begin
   -- retry (another instructor's dispatch may be in flight, and clearing it
   -- would stop polling and re-enable Finish under it). The generation is
   -- unique across batches, so this also releases the copy a later review
-  -- carried forward. p_candidate_id is kept for the caller's logs.
+  -- carried forward. p_candidate_id also names the assignment whose settle
+  -- lock this waits on: a review that is replacing this one finishes copying
+  -- the reservation first, and the update below (a later statement, so a
+  -- later snapshot) then releases the copy as well.
+  perform public._deadline_regrade_settle_lock(
+    (select c.assignment_id from public.deadline_regrade_candidates c where c.id = p_candidate_id));
   update public.deadline_regrade_candidates
   set staged_status = case when staged_status = 'grading' then 'none' else staged_status end,
       preview_in_flight = false,
@@ -2058,7 +2063,9 @@ create or replace function public._deadline_regrade_active_state(
   -- Individual adjustments (per_student_tweaks) that are numbers other than 0.
   student_tweak_count integer,
   -- What the instructor confirms: changes whenever the review, its release or
-  -- completion, its total or adjustments, or any grading comment changes.
+  -- completion, its total or adjustments, a group member's line or which
+  -- member an assign-to-student part belongs to, or any grading comment
+  -- changes.
   -- apply_deadline_regrade compares it with the one the page showed.
   state_token text,
   -- Each group member's released line (per_student_grading_totals).
@@ -2082,9 +2089,10 @@ as $$
     coalesce(sr.released, false) or sr.completed_at is not null or cm.n > 0 or coalesce(sr.tweak, 0) <> 0
       or tw.n > 0,
     tw.n,
-    md5(format('%s|%s|%s|%s|%s|%s|%s|%s|%s',
+    md5(format('%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s',
       s.id, sr.id, coalesce(sr.released, false), sr.completed_at, sr.total_score, sr.tweak,
-      sr.per_student_tweaks, cm.n, cm.last_change)),
+      sr.per_student_tweaks, sr.per_student_grading_totals, sr.rubric_part_student_assignments,
+      cm.n, cm.last_change)),
     sr.per_student_grading_totals
   from public.submissions s
   left join public.submission_reviews sr on sr.id = s.grading_review_id
@@ -2403,8 +2411,8 @@ begin
     end if;
   end if;
 
-  -- Lock the active submission's grader result, then its grading review, then
-  -- the active submission(s) and the preview, and only then read the
+  -- Lock the grader results of the active submission and the preview, then
+  -- their grading reviews, then the submissions, and only then read the
   -- comparison. In this order:
   --   * grader result before review: feedback ingestion holds the result (its
   --     own row, or the key-share lock of a test row's foreign key) when the
@@ -2434,12 +2442,12 @@ begin
   order by gr.id
   for update of gr;
 
+  -- The preview's review too: its total is the staged score compared below.
   perform 1 from public.submission_reviews sr
   where sr.id in (
     select s.grading_review_id from public.submissions s
     where s.assignment_id = v_cand.assignment_id
-      and s.is_active
-      and s.id <> v_staged_id
+      and (s.is_active or s.id = v_staged_id)
       and (
         (v_cand.assignment_group_id is not null and s.assignment_group_id = v_cand.assignment_group_id)
         or (v_cand.assignment_group_id is null and s.profile_id = v_cand.profile_id and s.assignment_group_id is null)

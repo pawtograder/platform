@@ -1330,6 +1330,17 @@ Deno.test("dispatchGradingWorkflow: a 502 on the dispatch is not resent, and is 
   assertEquals(isPreDispatchError(err), false);
 });
 
+Deno.test("dispatchGradingWorkflow: an ordinary dispatch that gets a 502 is retried and succeeds", async () => {
+  const { octokit, sent } = octokitWithTransport((req, attempt) => {
+    if (req.path.endsWith("/dispatches")) return attempt === 0 ? json(502, { message: "Bad Gateway" }) : json(204);
+    return json(201, {});
+  });
+  await dispatchGradingWorkflow(octokit, "cs101", "hw1-alex", PREVIEW_SHA, "grade.yml", { kind: "submit" }, () => {
+    throw new Error("an ordinary dispatch does not use the limiter");
+  });
+  assertEquals(sent.filter((r) => r.path.endsWith("/dispatches")).length, 2);
+});
+
 Deno.test("dispatchGradingWorkflow: a limiter that cannot be set up sends nothing and is pre-dispatch", async () => {
   const { octokit, sent } = octokitWithTransport(() => json(201, {}));
   const err = await assertRejects(() =>

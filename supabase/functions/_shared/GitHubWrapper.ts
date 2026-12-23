@@ -5232,10 +5232,11 @@ export async function dispatchGradingWorkflow(
         repo,
         workflow_id: workflow_name,
         ref,
-        // Never resent automatically (@octokit/plugin-retry retries a 5xx up to 3 times by
-        // default). GitHub may have accepted a dispatch whose response was lost, and a second
-        // dispatch would start a second run of the same preview generation.
-        request: { retries: 0 }
+        // A preview dispatch is never resent automatically (@octokit/plugin-retry retries a 5xx
+        // up to 3 times by default). GitHub may have accepted a dispatch whose response was lost,
+        // and a second dispatch would start a second run of the same preview generation. Other
+        // dispatches keep the default retries.
+        ...(tagRef.kind === "preview" ? { request: { retries: 0 } } : {})
       });
     });
   } catch (err) {

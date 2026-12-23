@@ -87,6 +87,14 @@ INSERT INTO public.rubric_criteria (id, rubric_id, name, total_points, is_additi
 SELECT 993205, grading_rubric_id, 'Participation', 10, true, 993001, 993204, 993001 FROM public.assignments WHERE id = 993001;
 INSERT INTO public.rubric_checks (id, rubric_criteria_id, name, ordinal, is_annotation, points, class_id, assignment_id, rubric_id)
 SELECT 993206, 993205, 'Took part', 1, false, 10, 993001, 993001, grading_rubric_id FROM public.assignments WHERE id = 993001;
+-- An assign-to-student part: its points go to the group member the grader assigns it to
+-- (rubric_part_student_assignments). Without a comment it adds 0 everywhere.
+INSERT INTO public.rubric_parts (id, class_id, rubric_id, name, ordinal, assignment_id, is_assign_to_student)
+SELECT 993207, 993001, grading_rubric_id, 'Assigned', 3, 993001, true FROM public.assignments WHERE id = 993001;
+INSERT INTO public.rubric_criteria (id, rubric_id, name, total_points, is_additive, class_id, rubric_part_id, assignment_id)
+SELECT 993208, grading_rubric_id, 'Parser', 10, true, 993001, 993207, 993001 FROM public.assignments WHERE id = 993001;
+INSERT INTO public.rubric_checks (id, rubric_criteria_id, name, ordinal, is_annotation, points, class_id, assignment_id, rubric_id)
+SELECT 993209, 993208, 'Wrote the parser', 1, false, 3, 993001, 993001, grading_rubric_id FROM public.assignments WHERE id = 993001;
 
 INSERT INTO public.assignment_groups (id, class_id, assignment_id, name) VALUES (993010, 993001, 993001, 'cd');
 INSERT INTO public.assignment_groups_members (assignment_group_id, assignment_id, class_id, profile_id, added_by)
@@ -521,9 +529,10 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
--- 7. Group jk (jay + kim). Their on-time submission scored 70 on the autograder, and jay has an
---    individual adjustment of +5: the review is not completed, released or commented, yet Promote
---    would drop the adjustment. The late push previews at 80 visible plus 10 in hidden tests.
+-- 7. Group jk (jay + kim). Their on-time submission scored 70 on the autograder, jay has an
+--    individual adjustment of +5, and a draft comment gives 3 points on the assign-to-student part,
+--    assigned to kim: the group's total is 78, jay's line 75 and kim's 73. The late push previews
+--    at 80 visible plus 10 in hidden tests.
 -- ---------------------------------------------------------------------------------------------
 RESET ROLE;
 DO $$
@@ -533,14 +542,18 @@ BEGIN
   v_s1 := pg_temp.graded_submission(993111, 'jk-ontime', pg_temp.d0() - interval '1 hour', 70);
   SELECT grading_review_id INTO v_rev FROM public.submissions WHERE id = v_s1;
   UPDATE public.submission_reviews
-  SET per_student_tweaks = jsonb_build_object(pg_temp.p('jay')::text, 5, pg_temp.p('kim')::text, '0')
+  SET per_student_tweaks = jsonb_build_object(pg_temp.p('jay')::text, 5, pg_temp.p('kim')::text, '0'),
+      rubric_part_student_assignments = jsonb_build_object('993207', pg_temp.p('kim')::text)
   WHERE id = v_rev;
+  INSERT INTO public.submission_comments (submission_id, author, comment, class_id, points, rubric_check_id,
+                                          submission_review_id, released)
+  VALUES (v_s1, pg_temp.p('grace'), 'Parser', 993001, 3, 993209, v_rev, false);
   PERFORM public._submission_review_recompute_scores(v_rev);
-  PERFORM pg_temp.ok((SELECT total_score = 75
+  PERFORM pg_temp.ok((SELECT total_score = 78
                              AND (per_student_grading_totals ->> pg_temp.p('jay')::text)::numeric = 75
-                             AND (per_student_grading_totals ->> pg_temp.p('kim')::text)::numeric = 70
+                             AND (per_student_grading_totals ->> pg_temp.p('kim')::text)::numeric = 73
                       FROM public.submission_reviews WHERE id = v_rev),
-    'fixture: the group''s review totals 75, jay''s line 75 and kim''s 70');
+    'fixture: the group''s review totals 78, jay''s line 75 and kim''s 73');
   PERFORM pg_temp.push(993111, 'jk-late', interval '1 hour');
   INSERT INTO ids VALUES ('jk_s1', v_s1), ('jk_rev', v_rev), ('jk_exc', pg_temp.grant_exception(NULL, 993011, 24));
 END $$;
@@ -558,9 +571,9 @@ DO $$
 DECLARE v jsonb; v_res jsonb;
 BEGIN
   v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'jk_cand'));
-  PERFORM pg_temp.ok((v->>'current_score')::numeric = 75 AND NOT (v->>'current_released')::boolean
-                     AND NOT (v->>'current_completed')::boolean AND (v->>'current_comment_count')::integer = 0,
-    'fixture: the page shows 75, not released, not completed, no comments');
+  PERFORM pg_temp.ok((v->>'current_score')::numeric = 78 AND NOT (v->>'current_released')::boolean
+                     AND NOT (v->>'current_completed')::boolean AND (v->>'current_comment_count')::integer = 1,
+    'fixture: the page shows 78, not released, not completed, one comment');
   PERFORM pg_temp.ok((v->>'current_student_tweak_count')::integer = 1,
     'the page counts the one non-zero individual adjustment');
   PERFORM pg_temp.ok((v->>'needs_acknowledgement')::boolean, 'an individual adjustment needs the acknowledgement');
@@ -571,13 +584,13 @@ BEGIN
   -- The instructor opens the confirmation with this comparison.
   INSERT INTO seen VALUES ('jk', v);
 END $$;
--- Meanwhile another instructor completes and releases the review. The total stays 75.
+-- Meanwhile another instructor completes and releases the review. The total stays 78.
 RESET ROLE;
 DO $$
 BEGIN
   UPDATE public.submission_reviews SET completed_at = now(), completed_by = pg_temp.p('grace'), released = true
   WHERE id = (SELECT ids.v FROM ids WHERE k = 'jk_rev');
-  PERFORM pg_temp.ok((SELECT total_score = 75 AND released FROM public.submission_reviews
+  PERFORM pg_temp.ok((SELECT total_score = 78 AND released FROM public.submission_reviews
                       WHERE id = (SELECT ids.v FROM ids WHERE k = 'jk_rev')), 'fixture: released with the same total');
 END $$;
 SET LOCAL ROLE authenticated;
@@ -590,20 +603,47 @@ BEGIN
     'an acknowledgement given for the unreleased grade does not cover the release');
   PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = (SELECT ids.v FROM ids WHERE k = 'jk_s1')),
     'the released submission stays active');
+  -- The instructor confirms again, against the released grade.
+  INSERT INTO seen VALUES ('jk2', pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'jk_cand')));
+END $$;
+-- Meanwhile a grader moves the assigned part from kim to jay. The group's total stays 78, but jay's
+-- line becomes 78 and kim's 70.
+RESET ROLE;
+DO $$
+DECLARE v_rev bigint := (SELECT ids.v FROM ids WHERE k = 'jk_rev');
+BEGIN
+  UPDATE public.submission_reviews
+  SET rubric_part_student_assignments = jsonb_build_object('993207', pg_temp.p('jay')::text)
+  WHERE id = v_rev;
+  PERFORM public._submission_review_recompute_scores(v_rev);
+  PERFORM pg_temp.ok((SELECT total_score = 78
+                             AND (per_student_grading_totals ->> pg_temp.p('jay')::text)::numeric = 78
+                             AND (per_student_grading_totals ->> pg_temp.p('kim')::text)::numeric = 70
+                      FROM public.submission_reviews WHERE id = v_rev),
+    'fixture: the reassignment moves 3 points from kim to jay and keeps the total at 78');
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v_res jsonb;
+BEGIN
+  v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'jk_cand'), true, (SELECT seen.v FROM seen WHERE k = 'jk2'));
+  PERFORM pg_temp.ok(v_res->>'status' = 'active_changed',
+    'an acknowledgement does not cover a reassignment that changes the members'' lines');
   v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'jk_cand'), true);
-  PERFORM pg_temp.ok(v_res->>'status' = 'applied', 'confirmed against the released grade, it is promoted');
-  PERFORM pg_temp.ok((v_res->>'new_score')::numeric = 90 AND (v_res->>'old_score')::numeric = 75,
+  PERFORM pg_temp.ok(v_res->>'status' = 'applied', 'confirmed against the current grade, it is promoted');
+  PERFORM pg_temp.ok((v_res->>'new_score')::numeric = 90 AND (v_res->>'old_score')::numeric = 78,
     'the instructor''s result keeps the review totals');
 END $$;
 RESET ROLE;
 DO $$
 BEGIN
   PERFORM pg_temp.ok((SELECT n.body->>'old_score_text' FROM public.notifications n
-                      WHERE n.user_id = pg_temp.u('jay') AND n.body->>'type' = 'submission_regraded') = '75',
-    'jay is told his own released line, 75');
+                      WHERE n.user_id = pg_temp.u('jay') AND n.body->>'type' = 'submission_regraded') = '78',
+    'jay is told his own released line, 78');
   PERFORM pg_temp.ok((SELECT n.body->>'old_score_text' FROM public.notifications n
                       WHERE n.user_id = pg_temp.u('kim') AND n.body->>'type' = 'submission_regraded') = '70',
-    'kim is told her own released line, 70, not the group''s 75');
+    'kim is told her own released line, 70, not the group''s 78');
   PERFORM pg_temp.ok((SELECT bool_and(n.body->>'new_score_text' = '80' AND (n.body->>'new_score')::numeric = 80)
                       FROM public.notifications n
                       WHERE n.user_id IN (pg_temp.u('jay'), pg_temp.u('kim')) AND n.body->>'type' = 'submission_regraded'),
