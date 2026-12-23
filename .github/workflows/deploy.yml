@@ -751,6 +751,37 @@ jobs:
         if: matrix.argos_index == 1
         run: npm run check:delete-paths
 
+      # Section time zones (#986): _calculate_effective_due_date against the cases
+      # lib/labDueDate.ts is tested with, the time zone allowlist, and the
+      # class-section time zone RPC. Self-contained: it creates its own rows in one
+      # transaction and rolls back. Run once on chromium-1.
+      #
+      # This workflow comes from the base branch but the checkout is the PR's head,
+      # so a branch cut before the section time zone migration has none of these
+      # files: skip with a notice. A branch that has the migration must have every
+      # input, or the step fails.
+      - name: Run section time zone SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration=supabase/migrations/20261223132000_section_time_zones.sql
+          if [ ! -f "$migration" ]; then
+            echo "::notice::Skipping the section time zone SQL tests: this checkout predates $migration."
+            exit 0
+          fi
+          missing=0
+          for input in tests/sql/section-time-zones.sql tests/sql/section-time-zones.cases.json lib/sectionTimeZones.json; do
+            if [ ! -f "$input" ]; then
+              echo "::error file=$input::$migration is present but $input, an input of its SQL test, is missing."
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            -v cases="$(cat tests/sql/section-time-zones.cases.json)" \
+            -v zones="$(cat lib/sectionTimeZones.json)" \
+            < tests/sql/section-time-zones.sql
+
       # The course credential specs (tests/e2e/course-gemini-key-*.spec.ts) connect as postgres to
       # compare stored Vault values and inject faults, and refuse any database that does not carry a
       # disposable-database marker. Mark this job's fresh database and export its identity; only the
