@@ -184,12 +184,13 @@ export function formatPointsMaximum(totalPoints: number | null | undefined): str
  * Precedence:
  * 1. No submission -> "Have not submitted yet".
  * 2. Released grading review (`grading_total_score != null`, including 0) -> `#n (score/total_points)`.
- * 3. Recorded autograder result (including a genuine 0/max) -> `#n (score/max)`.
- * 4. Otherwise (ungraded manual submission or absent autograder result) -> `#n (Pending)`.
+ * 3. Failed autograder run (`grader_run_failed`) -> `#n (Error)`, as Submission History reads it.
+ * 4. Recorded autograder result (including a genuine 0/max) -> `#n (score/max)`.
+ * 5. Otherwise (ungraded manual submission or absent autograder result) -> `#n (Pending)`.
  *
  * When the assignment has hand grading (`has_hand_grading`) and the submission is the active one,
- * cases 3 and 4 say so: `#n (score/max autograder, manual grading pending)` and
- * `#n (Manual grading pending)`. The RPC withholds an unreleased review, so no rubric points reach
+ * cases 3 to 5 say so: `#n (autograder error, manual grading pending)`,
+ * `#n (score/max autograder, manual grading pending)` and `#n (Manual grading pending)`. The RPC withholds an unreleased review, so no rubric points reach
  * this label before release, in any rubric mode (#1201).
  */
 export function formatLatestSubmissionLabel(assignment: LatestSubmissionLabelInput): string {
@@ -201,6 +202,11 @@ export function formatLatestSubmissionLabel(assignment: LatestSubmissionLabelInp
   const pendingLabel = manualGradingPending ? MANUAL_GRADING_PENDING : "Pending";
   if (assignment.grading_total_score != null) {
     return `#${ordinal} (${assignment.grading_total_score}/${formatPointsMaximum(assignment.total_points)})`;
+  }
+  if (assignment.grader_run_failed === true) {
+    return manualGradingPending
+      ? `#${ordinal} (autograder error, ${MANUAL_GRADING_PENDING.toLowerCase()})`
+      : `#${ordinal} (Error)`;
   }
   if (
     hasRecordedAutograderScore(

@@ -340,6 +340,36 @@ describe("penalty-only after release", () => {
   });
 });
 
+describe("a failed autograder run in the assignments list", () => {
+  // Submission History's Auto Grader Score column reads "Error" for the same run
+  // (autograderScoreLabel on the assignment page), so the list must not say Pending.
+  const failed = { grader_result_id: 9, grader_result_score: 0, grader_result_max_score: 10, grader_run_failed: true };
+
+  it("reads Error, not Pending, without hand grading", () => {
+    expect(formatLatestSubmissionLabel(row({ ...failed, has_hand_grading: false }))).toBe("#1 (Error)");
+    expect(formatLatestSubmissionLabel(row(failed))).toBe("#1 (Error)");
+  });
+
+  it("names the autograder error beside the manual grading note on the active submission", () => {
+    expect(formatLatestSubmissionLabel(row({ ...failed, has_hand_grading: true }))).toBe(
+      "#1 (autograder error, manual grading pending)"
+    );
+    expect(formatLatestSubmissionLabel(row({ ...failed, has_hand_grading: true, submission_is_active: false }))).toBe(
+      "#1 (Error)"
+    );
+  });
+
+  it("still shows a released total over a failed run", () => {
+    expect(formatLatestSubmissionLabel(row({ ...failed, has_hand_grading: true, grading_total_score: 42 }))).toBe(
+      "#1 (42/100)"
+    );
+  });
+
+  it("keeps Pending when the run has not failed and has no result yet", () => {
+    expect(formatLatestSubmissionLabel(row({ grader_run_failed: false }))).toBe("#1 (Pending)");
+  });
+});
+
 describe("an assignment without hand grading", () => {
   it("keeps the plain labels and gets no provisional mark", () => {
     expect(
@@ -481,7 +511,13 @@ describe("dashboard and Grade tab agree on the autograder score", () => {
   }
 
   it.each([
-    ["a failed-workflow placeholder", placeholder, false, "#1 (Pending)", "#1 (Manual grading pending)"],
+    [
+      "a failed-workflow placeholder",
+      placeholder,
+      false,
+      "#1 (Error)",
+      "#1 (autograder error, manual grading pending)"
+    ],
     [
       "a preserved result with the warning marker",
       preserved,

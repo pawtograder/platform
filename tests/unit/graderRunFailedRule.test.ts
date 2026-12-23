@@ -59,6 +59,6 @@ describe("grader run failed: one rule for the Grade tab and the dashboard", () =
         grader_run_failed: c.failed,
         has_autograder: true
       })
-    ).toBe(c.failed ? "#1 (Pending)" : "#1 (25/50)");
+    ).toBe(c.failed ? "#1 (Error)" : "#1 (25/50)");
   });
 });
