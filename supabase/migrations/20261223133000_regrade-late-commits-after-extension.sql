@@ -880,8 +880,9 @@ create policy deadline_regrade_candidates_instructor_select
 --     due date. For lab-scheduled assignments that is not new_effective minus
 --     the extension: the lab meeting is chosen relative to the base due date,
 --     so the result jumps when the base crosses a meeting.
---     Extends the internal `_calculate_effective_due_date` introduced in
---     20261015120000_lock_down_security_definer_functions.sql so the public
+--     Extends the internal `_calculate_effective_due_date` from
+--     20261223132000_section_time_zones.sql (lab times read in the lab
+--     section's own time zone, #986) so the public
 --     `calculate_effective_due_date` keeps its `_due_date_lookup_allowed`
 --     authorization check intact.
 -- =====================================================================
@@ -902,6 +903,7 @@ DECLARE
     lab_end_time time;
     base_due_date timestamp with time zone;
     base_minutes_due_after_lab integer;
+    lab_time_zone text;
 BEGIN
     -- Get assignment details
     SELECT * INTO assignment_record
@@ -940,7 +942,7 @@ BEGIN
         RETURN base_due_date;
     END IF;
 
-    -- Get lab section details (for end_time)
+    -- Get lab section details (for end_time and time_zone)
     SELECT * INTO lab_section_record
     FROM public.lab_sections
     WHERE id = student_lab_section_id;
@@ -964,13 +966,16 @@ BEGIN
     -- what the assignment form's Lab Section Due Date Preview already shows.
     lab_end_time := COALESCE(lab_section_record.end_time, TIME '23:59:59');
 
+    -- The lab's times are wall-clock times where the lab meets (#986).
+    lab_time_zone := COALESCE(lab_section_record.time_zone, course_record.time_zone);
+
     -- Find the most recent lab section meeting before the assignment's original due date
-    -- Convert meeting date + lab section end time to timestamp in course timezone
+    -- Convert meeting date + lab section end time to timestamp in the lab's time zone
     SELECT meeting_date INTO most_recent_lab_meeting_date
     FROM public.lab_section_meetings lsm
     WHERE lsm.lab_section_id = student_lab_section_id
     AND (
-        (lsm.meeting_date::text || ' ' || lab_end_time::text)::timestamp AT TIME ZONE course_record.time_zone
+        (lsm.meeting_date::text || ' ' || lab_end_time::text)::timestamp AT TIME ZONE lab_time_zone
     ) <= base_due_date
     AND NOT lsm.cancelled
     ORDER BY lsm.meeting_date DESC
@@ -981,10 +986,10 @@ BEGIN
         RETURN base_due_date;
     END IF;
 
-    -- Combine meeting date with lab section end time and apply course time zone
+    -- Combine meeting date with lab section end time and apply the lab's time zone
     lab_meeting_timestamp := (
         most_recent_lab_meeting_date::text || ' ' || lab_end_time::text
-    )::timestamp AT TIME ZONE course_record.time_zone;
+    )::timestamp AT TIME ZONE lab_time_zone;
 
     -- Calculate lab-based due date
     lab_based_due_date := lab_meeting_timestamp
