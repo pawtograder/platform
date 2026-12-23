@@ -5158,28 +5158,37 @@ export async function triggerWorkflow(
     throw markPreDispatchError(new Error("No octokit found for organization " + org));
   }
   const ref = gradingTagForSha(sha, tagRef);
+  // A preview's three POSTs (tag, ref, dispatch) are content-creating requests, in the same
+  // per-org secondary rate-limit bucket as repo creation and invitations. "Stage all" sends one
+  // preview per candidate, so previews wait their turn in that bucket's limiter.
+  const limiter = tagRef.kind === "preview" ? getCreateContentLimiter(org) : null;
+  const createContent = <T>(request: () => Promise<T>): Promise<T> => (limiter ? limiter.schedule(request) : request());
   //Create a tag for this sha to use to trigger the workflow
   try {
     // console.log("created ref", res.data);
-    await octokit.request("POST /repos/{owner}/{repo}/git/tags", {
-      owner: org,
-      repo,
-      tag: ref,
-      message: "pawtograder submission",
-      object: sha,
-      type: "commit",
-      tagger: {
-        name: "pawtograder",
-        email: "khoury-pawtograder-app@ccs.neu.edu",
-        date: new Date().toISOString()
-      }
-    });
-    await octokit.request("POST /repos/{owner}/{repo}/git/refs", {
-      owner: org,
-      repo,
-      ref: `refs/tags/${ref}`,
-      sha
-    });
+    await createContent(() =>
+      octokit.request("POST /repos/{owner}/{repo}/git/tags", {
+        owner: org,
+        repo,
+        tag: ref,
+        message: "pawtograder submission",
+        object: sha,
+        type: "commit",
+        tagger: {
+          name: "pawtograder",
+          email: "khoury-pawtograder-app@ccs.neu.edu",
+          date: new Date().toISOString()
+        }
+      })
+    );
+    await createContent(() =>
+      octokit.request("POST /repos/{owner}/{repo}/git/refs", {
+        owner: org,
+        repo,
+        ref: `refs/tags/${ref}`,
+        sha
+      })
+    );
   } catch (err) {
     //If the ref already exists, don't worry about it
     if (err instanceof RequestError && err.message.includes("Reference already exists")) {
@@ -5189,12 +5198,21 @@ export async function triggerWorkflow(
     }
   }
   console.log(`triggering workflow ${workflow_name} on ${repo_full_name} at ${ref}`);
-  await octokit.request("POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches", {
-    owner: org,
-    repo,
-    workflow_id: workflow_name,
-    ref
-  });
+  let dispatchSent = false;
+  try {
+    await createContent(() => {
+      dispatchSent = true;
+      return octokit.request("POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches", {
+        owner: org,
+        repo,
+        workflow_id: workflow_name,
+        ref
+      });
+    });
+  } catch (err) {
+    // A limiter failure (queue timeout, Redis error) means the dispatch was never sent.
+    throw dispatchSent ? err : markPreDispatchError(err);
+  }
   console.log("Workflow triggered on ", repo_full_name);
   return "Workflow triggered";
 }

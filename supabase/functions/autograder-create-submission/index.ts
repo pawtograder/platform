@@ -24,11 +24,11 @@ import {
   SecondaryRateLimitError
 } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
-import { parsePreviewTagRef } from "../_shared/GradingTag.ts";
+import { parsePreviewTagRef, previewFailureReason } from "../_shared/GradingTag.ts";
 import { hasActiveRepositoryEnrollment } from "../_shared/RepoPush.ts";
 import { ArchiveTooLargeError, downloadArchive, forgejoConfig } from "../_shared/ForgejoWrapper.ts";
 import { SecurityError, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
-import { attachWorkflowRunLink } from "../_shared/workflowRunUrl.ts";
+import { attachWorkflowRunLink, workflowRunUrl } from "../_shared/workflowRunUrl.ts";
 import {
   ingestSubmissionFilesFromZip,
   SubmissionFileTooLargeError,
@@ -2030,7 +2030,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
       const { error: failError } = await adminSupabase.rpc("regrade_fail_preview_run", {
         p_repository_id: claimedPreview.repositoryId,
         p_sha: claimedPreview.sha,
-        p_generation: claimedPreview.generation
+        p_generation: claimedPreview.generation,
+        p_reason: previewFailureReason(err),
+        p_run_url: decoded.provider === "github" ? workflowRunUrl({ repository, run_id, run_attempt }) : undefined
       });
       if (failError) {
         Sentry.captureException(failError, scope);

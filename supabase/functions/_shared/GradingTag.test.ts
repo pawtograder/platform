@@ -4,7 +4,9 @@ import {
   isDefiniteDispatchRejection,
   isPreDispatchError,
   markPreDispatchError,
-  parsePreviewTagRef
+  parsePreviewTagRef,
+  previewFailureReason,
+  previewRunFailure
 } from "./GradingTag.ts";
 
 Deno.test("gradingTagForSha formats submit and generation-scoped preview tags", () => {
@@ -38,4 +40,53 @@ Deno.test("isDefiniteDispatchRejection releases only pre-dispatch or non-408 4xx
   assertEquals(isDefiniteDispatchRejection(Object.assign(new Error("internal error"), { status: 500 })), false);
   assertEquals(isDefiniteDispatchRejection(new TypeError("connection reset by peer")), false);
   assertEquals(isDefiniteDispatchRejection(new Error("unexpected EOF")), false);
+});
+
+Deno.test("previewFailureReason prefers an error's user-facing details", () => {
+  assertEquals(
+    previewFailureReason(Object.assign(new Error("raw"), { details: "No files matched" })),
+    "No files matched"
+  );
+  assertEquals(previewFailureReason(new Error("Archive too large")), "Archive too large");
+  assertEquals(previewFailureReason("??"), "The preview run failed before it reported a result.");
+});
+
+Deno.test("previewRunFailure reports only failed runs on a generation-scoped preview tag", () => {
+  const sha = "d9eb975102fb245857b4b4f7165062854958d9bf";
+  const url = "https://github.com/cs101/hw1-alex/actions/runs/55";
+  assertEquals(
+    previewRunFailure({
+      head_branch: `pawtograder-preview/7/${sha}`,
+      head_sha: sha,
+      conclusion: "cancelled",
+      html_url: url
+    }),
+    {
+      generation: 7,
+      sha,
+      reason: 'The preview\'s grading workflow ended with "cancelled" before it reported a result.',
+      runUrl: url
+    }
+  );
+  assertEquals(
+    previewRunFailure({
+      head_branch: `pawtograder-preview/7/${sha}`,
+      head_sha: sha,
+      conclusion: "startup_failure"
+    })?.reason.includes("startup failure"),
+    true
+  );
+  assertEquals(
+    previewRunFailure({ head_branch: `pawtograder-preview/7/${sha}`, head_sha: sha, conclusion: "success" }),
+    null
+  );
+  assertEquals(
+    previewRunFailure({ head_branch: `pawtograder-submit/${sha}`, head_sha: sha, conclusion: "failure" }),
+    null
+  );
+  assertEquals(
+    previewRunFailure({ head_branch: `pawtograder-preview/${sha}`, head_sha: sha, conclusion: "failure" }),
+    null
+  );
+  assertEquals(previewRunFailure({ head_branch: "main", head_sha: sha, conclusion: "failure" }), null);
 });

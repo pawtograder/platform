@@ -58,3 +58,43 @@ export function isDefiniteDispatchRejection(err: unknown): boolean {
   }
   return false;
 }
+
+/**
+ * The reason a deadline-regrade preview failed, as the instructor sees it on the review page.
+ * Prefers the error's user-facing `details` (UserVisibleError, SecurityError) over its message.
+ */
+export function previewFailureReason(err: unknown): string {
+  const details = err && typeof err === "object" ? (err as { details?: unknown }).details : undefined;
+  if (typeof details === "string" && details.trim()) return details.trim();
+  if (err instanceof Error && err.message.trim()) return err.message.trim();
+  return "The preview run failed before it reported a result.";
+}
+
+const FAILED_RUN_CONCLUSIONS = new Set(["failure", "cancelled", "timed_out", "startup_failure", "action_required"]);
+
+/**
+ * A completed workflow run that was a deadline-regrade preview and ended without success, as
+ * `regrade_fail_preview_run` arguments. A tag-dispatched run reports the tag name as its
+ * `head_branch`. Returns null for any other run, including a preview that succeeded: its result
+ * (or create-submission's own failure report) has already settled the reservation.
+ */
+export function previewRunFailure(run: {
+  head_branch?: string | null;
+  head_sha?: string | null;
+  conclusion?: string | null;
+  html_url?: string | null;
+}): { generation: number; sha: string; reason: string; runUrl: string | null } | null {
+  if (!run.conclusion || !FAILED_RUN_CONCLUSIONS.has(run.conclusion)) return null;
+  const branch = run.head_branch ?? "";
+  const { isPreview, generation } = parsePreviewTagRef(
+    branch.startsWith("refs/tags/") ? branch : `refs/tags/${branch}`
+  );
+  if (!isPreview || generation === null || generation <= 0 || !run.head_sha) return null;
+  const how = run.conclusion.replace(/_/g, " ");
+  return {
+    generation,
+    sha: run.head_sha,
+    reason: `The preview's grading workflow ended with "${how}" before it reported a result.`,
+    runUrl: run.html_url ?? null
+  };
+}

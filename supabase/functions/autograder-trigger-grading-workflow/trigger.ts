@@ -287,7 +287,13 @@ export async function triggerGradingWorkflowForRepository({
         scope?.setTag("preview_release_skipped", "ambiguous_dispatch_failure");
       }
     }
-    if (dispatchAttempted && !(dispatchError instanceof UserVisibleError) && !isPreDispatchError(dispatchError)) {
+    if (dispatchAttempted && !(dispatchError instanceof UserVisibleError)) {
+      if ((dispatchHttpStatus === 404 || dispatchHttpStatus === 422) && isPreDispatchError(dispatchError)) {
+        throw new UserVisibleError(
+          `Could not create the grading tag for commit ${commit.sha.slice(0, 7)} (HTTP ${dispatchHttpStatus}): check that the Pawtograder app can write to ${repository}.`,
+          422
+        );
+      }
       if (dispatchHttpStatus === 404 || dispatchHttpStatus === 422) {
         throw new UserVisibleError(
           `Could not dispatch ${GRADE_WORKFLOW_PATH} for commit ${commit.sha.slice(0, 7)}: ensure the repository has a grading workflow with a workflow_dispatch trigger.`,

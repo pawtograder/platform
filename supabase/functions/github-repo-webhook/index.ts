@@ -26,6 +26,7 @@ import {
   repoHasFileAtRef
 } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
+import { previewRunFailure } from "../_shared/GradingTag.ts";
 import { recordMissingGraderResult } from "../_shared/missingGraderResult.ts";
 import { isHandoutSyncPush } from "../_shared/handoutSyncPush.ts";
 import {
@@ -2206,6 +2207,23 @@ eventHandler.on("workflow_run", async ({ payload }: { payload: WorkflowRunEvent 
 
     scope?.setTag("workflow_event_logged", "true");
     console.log(`[WORKFLOW_RUN] Logged ${eventType} for run=${workflowRun.id} attempt=${workflowRun.run_attempt}`);
+
+    // A deadline-regrade preview whose run failed before it reached autograder-create-submission
+    // (checkout failed, runner cancelled, workflow disabled) would otherwise hold its reservation
+    // until it expires, with no reason shown. End it now with the run's conclusion and link.
+    const previewFailure = eventType === "completed" && repositoryId ? previewRunFailure(workflowRun) : null;
+    if (previewFailure && repositoryId) {
+      const { error: previewFailError } = await adminSupabase.rpc("regrade_fail_preview_run", {
+        p_repository_id: repositoryId,
+        p_sha: previewFailure.sha,
+        p_generation: previewFailure.generation,
+        p_reason: previewFailure.reason,
+        p_run_url: previewFailure.runUrl ?? undefined
+      });
+      if (previewFailError) {
+        Sentry.captureException(previewFailError, scope);
+      }
+    }
 
     // Add error detection for completed workflows
     if (eventType === "completed" && repositoryId && classId) {
