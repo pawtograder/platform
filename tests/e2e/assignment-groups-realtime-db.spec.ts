@@ -3,10 +3,12 @@
  * supabase/migrations/20261223180000_assignment_groups_realtime.sql:
  *   - a membership UPDATE between two groups that both survive names both groups;
  *   - a membership DELETE names the group;
- *   - one statement over 50 groups sends a single full-reload message (requires_refetch, no ids);
- *   - a publish sends each group once, however many statements touch it, and after 50 groups one
- *     full-reload message instead of the rest;
- *   - every message is an id-only UPDATE on class:<class_id>:staff. Realtime refuses a student
+ *   - one statement naming 10 groups sends their ids; one naming 11 sends a single full-reload
+ *     message (BULK_UPDATE, requires_refetch, no ids);
+ *   - a publish sends each group once, however many statements touch it, and after 10 groups one
+ *     full-reload message instead of the rest, so at most 11 messages;
+ *   - every message goes to class:<class_id>:staff and carries ids only: an UPDATE naming groups,
+ *     or the full-reload BULK_UPDATE. Realtime refuses a student
  *     that channel as unauthorized, and neither channel a student can join (their user channel
  *     and class:<class_id>:students) gets an assignment_groups message.
  *
@@ -216,30 +218,44 @@ test.describe("assignment groups realtime contract", () => {
       .toEqual([expect.objectContaining({ operation: "UPDATE", row_ids: [group], requires_refetch: false })]);
   });
 
-  test("one statement over 50 groups sends a single full-reload message", async () => {
-    const seen = staffChannel.messages.length;
-    const tag = Date.now().toString(36);
-    const { error } = await supabase.from("assignment_groups").insert(
-      Array.from({ length: 51 }, (_, i) => ({
-        assignment_id: assignmentId,
-        class_id: classId,
-        name: `bulk${tag}${i}`
-      }))
-    );
-    expect(error).toBeNull();
+  for (const count of [10, 11]) {
+    test(`one statement naming ${count} groups sends ${count > 10 ? "a single full-reload message" : "their ids"}`, async () => {
+      const seen = staffChannel.messages.length;
+      const tag = Date.now().toString(36);
+      const { error } = await supabase.from("assignment_groups").insert(
+        Array.from({ length: count }, (_, i) => ({
+          assignment_id: assignmentId,
+          class_id: classId,
+          name: `bulk${tag}${i}`
+        }))
+      );
+      expect(error).toBeNull();
+      const sent = () => staffChannel.messages.slice(seen).filter((m) => m.table === "assignment_groups");
 
-    await expect
-      .poll(() => staffChannel.messages.slice(seen).filter((m) => m.table === "assignment_groups"))
-      .toEqual([expect.objectContaining({ operation: "UPDATE", requires_refetch: true, affected_count: 51 })]);
-    expect(staffChannel.messages.slice(seen)[0].row_ids).toBeUndefined();
+      if (count > 10) {
+        await expect
+          .poll(sent)
+          .toEqual([
+            expect.objectContaining({ operation: "BULK_UPDATE", requires_refetch: true, affected_count: count })
+          ]);
+        expect(sent()[0].row_ids).toBeUndefined();
+      } else {
+        await expect
+          .poll(sent)
+          .toEqual([expect.objectContaining({ operation: "UPDATE", requires_refetch: false, affected_count: count })]);
+        expect(sent()[0].row_ids).toHaveLength(count);
+      }
 
-    const { error: cleanupError } = await supabase
-      .from("assignment_groups")
-      .delete()
-      .eq("assignment_id", assignmentId)
-      .like("name", `bulk${tag}%`);
-    expect(cleanupError).toBeNull();
-  });
+      const { error: cleanupError } = await supabase
+        .from("assignment_groups")
+        .delete()
+        .eq("assignment_id", assignmentId)
+        .like("name", `bulk${tag}%`);
+      expect(cleanupError).toBeNull();
+      // Let the cleanup's own message arrive before the next test counts messages.
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    });
+  }
 
   test("a publish sends each group once, however many statements touch it", async () => {
     const instructorClient = await createAuthenticatedClient(instructor);
@@ -291,43 +307,52 @@ test.describe("assignment groups realtime contract", () => {
     expect(sent.every((m) => m.operation === "UPDATE")).toBe(true);
   });
 
-  test("a publish of 51 groups sends 50 id messages, then one full reload", async () => {
-    const instructorClient = await createAuthenticatedClient(instructor);
-    const tag = Date.now().toString(36);
-    const fresh = await insertAssignment({
-      class_id: classId,
-      due_date: addDays(new Date(), 21).toISOString(),
-      name: `E2E Groups RT big publish ${tag}`,
-      assignment_slug: `e2e-grp-rt-big-${tag}`,
-      group_config: "groups",
-      min_group_size: 1,
-      max_group_size: 4,
-      group_formation_deadline: addDays(new Date(), 21).toISOString()
-    });
-    const seen = staffChannel.messages.length;
+  for (const count of [10, 11, 49, 300]) {
+    test(`a publish of ${count} groups sends ${count > 10 ? "10 id messages, then one full reload" : "its ids"}`, async () => {
+      const instructorClient = await createAuthenticatedClient(instructor);
+      const tag = `${Date.now().toString(36)}n${count}`;
+      const fresh = await insertAssignment({
+        class_id: classId,
+        due_date: addDays(new Date(), 21).toISOString(),
+        name: `E2E Groups RT big publish ${tag}`,
+        assignment_slug: `e2e-grp-rt-big-${tag}`,
+        group_config: "groups",
+        min_group_size: 1,
+        max_group_size: 4,
+        group_formation_deadline: addDays(new Date(), 21).toISOString()
+      });
+      const seen = staffChannel.messages.length;
 
-    // One statement per group, all in one transaction.
-    const { data, error } = await instructorClient.rpc("publish_assignment_group_changes", {
-      p_class_id: classId,
-      p_assignment_id: fresh.id,
-      p_groups_to_create: Array.from({ length: 51 }, (_, i) => ({ name: `big${tag}${i}`, member_ids: [] })),
-      p_moves_to_fulfill: []
-    });
-    expect(error).toBeNull();
-    expect((data as { groups_created: number }).groups_created).toBe(51);
+      // One statement per group, all in one transaction.
+      const { data, error } = await instructorClient.rpc("publish_assignment_group_changes", {
+        p_class_id: classId,
+        p_assignment_id: fresh.id,
+        p_groups_to_create: Array.from({ length: count }, (_, i) => ({ name: `big${tag}x${i}`, member_ids: [] })),
+        p_moves_to_fulfill: []
+      });
+      expect(error).toBeNull();
+      expect((data as { groups_created: number }).groups_created).toBe(count);
 
-    const sent = () => staffChannel.messages.slice(seen).filter((m) => m.table === "assignment_groups");
-    await expect.poll(() => sent().filter((m) => m.requires_refetch).length).toBe(1);
-    await new Promise((resolve) => setTimeout(resolve, 2_000));
-    const messages = sent();
-    expect(messages).toHaveLength(51);
-    expect(messages.filter((m) => m.requires_refetch)).toEqual([
-      expect.objectContaining({ operation: "UPDATE", requires_refetch: true, affected_count: 51 })
-    ]);
-    const ids = messages.flatMap((m) => m.row_ids ?? []);
-    expect(new Set(ids).size).toBe(50);
-    expect(ids).toHaveLength(50);
-  });
+      const sent = () => staffChannel.messages.slice(seen).filter((m) => m.table === "assignment_groups");
+      const ids = () => sent().flatMap((m) => m.row_ids ?? []);
+      if (count > 10) {
+        await expect.poll(() => sent().filter((m) => m.requires_refetch).length).toBe(1);
+      } else {
+        await expect.poll(() => ids().length).toBe(count);
+      }
+      // Nothing more arrives later.
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      const messages = sent();
+      expect(messages).toHaveLength(Math.min(count, 11));
+      expect(new Set(ids()).size).toBe(Math.min(count, 10));
+      expect(ids()).toHaveLength(Math.min(count, 10));
+      expect(messages.filter((m) => m.requires_refetch)).toEqual(
+        count > 10
+          ? [expect.objectContaining({ operation: "BULK_UPDATE", requires_refetch: true, affected_count: 11 })]
+          : []
+      );
+    });
+  }
 
   test("realtime refuses a student the staff channel, and the student's channels get no group messages", async () => {
     // Refused for authorization, not a timeout or another error that would pass for one.

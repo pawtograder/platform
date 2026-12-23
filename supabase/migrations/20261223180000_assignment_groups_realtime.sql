@@ -16,10 +16,16 @@
 -- publish of 300 groups of two runs 900 statements. Realtime delivers messages after commit, and
 -- one refetch after commit sees the group's final state, so each group id is sent at most once
 -- per transaction. Using a single operation (UPDATE) lets the client merge the messages of one
--- commit into one batch of refetches. Once a transaction has named more than MAX_IDS groups of a
--- class, the class gets one requires_refetch message (a full reload) and nothing more. MAX_IDS is
--- 50, the client's bulk threshold, so a publish of any size sends at most 51 messages to the staff
--- channel (the realtime tenant allows 1000 events per second in all).
+-- commit into one batch of refetches.
+--
+-- Every message reaches every staff tab of the class, and the realtime tenant allows 1000 events
+-- per second in all. Once a transaction has named more than MAX_IDS (10) groups of a class, the
+-- class gets one full-reload message and nothing more, so a publish of any size sends at most 11
+-- messages: 220 deliveries with 20 staff tabs open. The full-reload message is a BULK_UPDATE with
+-- requires_refetch. TableController reloads on any BULK_UPDATE; it treats an INSERT, UPDATE or
+-- DELETE with requires_refetch as bulk only from affected_count 50 up, the other tables' threshold,
+-- which a reload for 11 to 49 groups would not reach. affected_count is the number of groups the
+-- transaction had named when it crossed the limit.
 
 CREATE OR REPLACE FUNCTION public.broadcast_assignment_groups_statement()
 RETURNS trigger
@@ -40,7 +46,7 @@ DECLARE
   v_sent text := coalesce(nullif(current_setting('pawtograder.assignment_groups_broadcast_sent', true), ''), ',');
   v_class_prefix text;
   v_sent_for_class integer;
-  MAX_IDS CONSTANT integer := 50;
+  MAX_IDS CONSTANT integer := 10;
 BEGIN
   -- Each branch reads only the transition tables its trigger declares.
   IF TG_TABLE_NAME = 'assignment_groups' THEN
@@ -90,6 +96,7 @@ BEGIN
     );
     IF v_sent_for_class + cardinality(v_class.group_ids) > MAX_IDS THEN
       v_payload := v_payload || jsonb_build_object(
+        'operation', 'BULK_UPDATE',
         'requires_refetch', true,
         'affected_count', v_sent_for_class + cardinality(v_class.group_ids)
       );
