@@ -139,7 +139,8 @@ describe("regrade request setting (#1015)", () => {
     );
     expect(mockRpc).toHaveBeenCalledWith("get_my_regrade_request_notification_setting", { p_class_id: 7 });
     // The same default text under both settings, and no longer the Discord-only wording.
-    expect(screen.getAllByText(new RegExp(DEFAULT_TEXT.replace(/[.]/g, "\\.")))).toHaveLength(2);
+    // A plain substring match (exact: false): the helper text starts with the setting's own sentence.
+    expect(screen.getAllByText(DEFAULT_TEXT, { exact: false })).toHaveLength(2);
     expect(screen.queryByText(/Default is NO email notifications/)).not.toBeInTheDocument();
   });
 
