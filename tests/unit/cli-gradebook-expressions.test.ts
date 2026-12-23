@@ -5,6 +5,7 @@
 import {
   compileRenderExpression,
   evaluateScoreExpressionForStudent,
+  previewLoadIds,
   extractAndValidateDependencies,
   normalizeExpression,
   validateRenderExpression,
@@ -134,6 +135,41 @@ describe("gradebookExpressions", () => {
       expect(blocked({ score: 50, score_override: null, is_missing: false, max_score: 100 })).toBe(
         "Expression evaluation error"
       );
+    });
+  });
+
+  describe("previewLoadIds", () => {
+    // Review of c8d0a93a: `validate-expression` loaded only the expression's dependencies, so a
+    // prefix statement reading another column evaluated against nothing and the preview failed.
+    const prefix = 'hw = gradebook_columns("hw-1").score';
+    const expr = 'gradebook_columns("quiz-1").score';
+    const cell = (column_id: number, column_slug: string, score: number): StudentCellForEval => ({
+      column_id,
+      column_slug,
+      max_score: 100,
+      score,
+      score_override: null,
+      is_missing: false,
+      is_excused: false,
+      is_droppable: true,
+      is_private: true
+    });
+    const cellsById = new Map([
+      [1, cell(1, "hw-1", 80)],
+      [3, cell(3, "quiz-1", 7)]
+    ]);
+
+    it("loads what unused prefix statements read, so the preview evaluates", () => {
+      const res = extractAndValidateDependencies(expr, -1, columns, assignments, prefix);
+      expect(res.valid).toBe(true);
+      expect(res.dependencies).toEqual({ gradebook_columns: [3] });
+      expect(res.prefixOnlyDependencies).toEqual({ gradebook_columns: [1] });
+      const ids = previewLoadIds(res);
+      expect(ids).toEqual({ gradebook_columns: [3, 1], assignments: [] });
+      const loaded = ids.gradebook_columns.map((id) => cellsById.get(id)!);
+      expect(evaluateScoreExpressionForStudent(expr, loaded, prefix)).toMatchObject({ score: 7, error: null });
+      // Loading only the dependencies, as before, fails on the prefix.
+      expect(evaluateScoreExpressionForStudent(expr, [cellsById.get(3)!], prefix).error).not.toBeNull();
     });
   });
 

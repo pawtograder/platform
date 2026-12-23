@@ -2363,7 +2363,7 @@ function GradebookColumnHeader({
         if (!releasedRows || releasedRows.length === 0) {
           await gradebookController.gradebook_columns.refetchByIds([column_id]);
           throw new Error(
-            `"${column.name}" was made staff-only since this page loaded, so it was not released. Reload and try again.`
+            `"${column.name}" was not released: it changed since this page loaded (made staff-only or deleted), or you can no longer release it. Reload and try again.`
           );
         }
       }

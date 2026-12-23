@@ -33,6 +33,7 @@ import {
   compileRenderExpression,
   evaluateScoreExpressionForStudent,
   extractAndValidateDependencies,
+  previewLoadIds,
   normalizeExpression,
   validateRenderExpression,
   type StudentCellForEval
@@ -2382,7 +2383,9 @@ async function handleColumnsValidateExpression(
     }
 
     const colById = new Map(columns.map((c) => [c.id, c]));
-    const depColIds = depResult.dependencies?.gradebook_columns ?? [];
+    // The whole prefix runs with the expression, so load what its other statements read as well.
+    const loadIds = previewLoadIds(depResult);
+    const depColIds = loadIds.gradebook_columns;
     const renderer =
       renderExpr && renderResult.valid ? compileRenderExpression(renderExpr, gradebook.expression_prefix) : null;
     const maxScoreForRender =
@@ -2424,7 +2427,7 @@ async function handleColumnsValidateExpression(
 
       // assignments(...) dependencies read the same view the recalculation's assignment
       // dependency source reads, through the same row conversion (rowEvaluation.ts).
-      const depAssignmentIds = depResult.dependencies?.assignments ?? [];
+      const depAssignmentIds = loadIds.assignments;
       const assignmentRows = (depAssignmentIds.length > 0
         ? await pageAll(
             () =>

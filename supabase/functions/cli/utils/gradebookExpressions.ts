@@ -85,6 +85,11 @@ export interface DependencyValidationResult {
   matchedAssignmentSlugs: string[];
   /** Not errors: the expression saves. See isReleasedArgumentWarnings. */
   warnings: string[];
+  /**
+   * What the prefix's other statements read (collectExpressionDependencies). Not dependencies, but
+   * evaluation runs the whole prefix, so a preview must load them as the recalculation does.
+   */
+  prefixOnlyDependencies: ExtractedDependencies | null;
 }
 
 export interface RenderCellInput {
@@ -197,6 +202,31 @@ export function normalizeExpression(expr: string | null | undefined): string | n
  *
  * Pass `currentColumnId = -1` when validating a brand-new column.
  */
+function sortedDependencies(deps: {
+  assignments?: number[];
+  gradebook_columns?: number[];
+}): ExtractedDependencies | null {
+  const out: ExtractedDependencies = {};
+  if (deps.gradebook_columns?.length) out.gradebook_columns = [...deps.gradebook_columns].sort((a, b) => a - b);
+  if (deps.assignments?.length) out.assignments = [...deps.assignments].sort((a, b) => a - b);
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * The column and assignment ids a preview of the expression must load: its dependencies plus what
+ * the prefix's other statements read, because evaluation runs the whole prefix (as the
+ * recalculation does, see prefixReadDependencies in gradebook-column-recalculate).
+ */
+export function previewLoadIds(result: Pick<DependencyValidationResult, "dependencies" | "prefixOnlyDependencies">): {
+  gradebook_columns: number[];
+  assignments: number[];
+} {
+  const union = (key: "gradebook_columns" | "assignments") => [
+    ...new Set([...(result.dependencies?.[key] ?? []), ...(result.prefixOnlyDependencies?.[key] ?? [])])
+  ];
+  return { gradebook_columns: union("gradebook_columns"), assignments: union("assignments") };
+}
+
 export function extractAndValidateDependencies(
   expr: string | null | undefined,
   currentColumnId: number,
@@ -213,7 +243,8 @@ export function extractAndValidateDependencies(
       dependencyErrors: [],
       matchedColumnSlugs: [],
       matchedAssignmentSlugs: [],
-      warnings: []
+      warnings: [],
+      prefixOnlyDependencies: null
     };
   }
 
@@ -230,7 +261,8 @@ export function extractAndValidateDependencies(
       dependencyErrors: [],
       matchedColumnSlugs: [],
       matchedAssignmentSlugs: [],
-      warnings: []
+      warnings: [],
+      prefixOnlyDependencies: null
     };
   }
 
@@ -253,7 +285,8 @@ export function extractAndValidateDependencies(
       dependencyErrors: [],
       matchedColumnSlugs: [],
       matchedAssignmentSlugs: [],
-      warnings: []
+      warnings: [],
+      prefixOnlyDependencies: null
     };
   }
 
@@ -291,7 +324,8 @@ export function extractAndValidateDependencies(
       expr: normalized,
       expressionPrefix,
       columns
-    })
+    }),
+    prefixOnlyDependencies: sortedDependencies(collected.prefixOnlyDependencies)
   };
 }
 
