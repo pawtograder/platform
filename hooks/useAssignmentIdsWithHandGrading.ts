@@ -1,15 +1,21 @@
 "use client";
 
+import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { createClient } from "@/utils/supabase/client";
 import { useEffect, useState } from "react";
 
-/** How long one class's answer is reused across components and page navigations. */
+/** How long one user's answer for a class is reused across components and page navigations. */
 const CACHE_TTL_MS = 60_000;
 
-const cache = new Map<number, { at: number; promise: Promise<ReadonlySet<number>> }>();
+/**
+ * Keyed by the signed-in user as well as the class: the answer depends on who asks (staff also get
+ * unreleased assignments), so a student who signs in on the same tab must not reuse a staff answer.
+ */
+const cache = new Map<string, { at: number; promise: Promise<ReadonlySet<number>> }>();
 
-function loadAssignmentIdsWithHandGrading(classId: number): Promise<ReadonlySet<number>> {
-  const cached = cache.get(classId);
+function loadAssignmentIdsWithHandGrading(userKey: string, classId: number): Promise<ReadonlySet<number>> {
+  const key = `${userKey}:${classId}`;
+  const cached = cache.get(key);
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
     return cached.promise;
   }
@@ -22,11 +28,11 @@ function loadAssignmentIdsWithHandGrading(classId: number): Promise<ReadonlySet<
     }
     return new Set<number>(data ?? []);
   })();
-  cache.set(classId, { at: Date.now(), promise });
+  cache.set(key, { at: Date.now(), promise });
   // A failed load is not cached, so the next caller retries.
   promise.catch(() => {
-    if (cache.get(classId)?.promise === promise) {
-      cache.delete(classId);
+    if (cache.get(key)?.promise === promise) {
+      cache.delete(key);
     }
   });
   return promise;
@@ -41,16 +47,19 @@ function loadAssignmentIdsWithHandGrading(classId: number): Promise<ReadonlySet<
  * `undefined` while loading or after a failed load; callers then show no note.
  */
 export function useAssignmentIdsWithHandGrading(classId: number | null | undefined): ReadonlySet<number> | undefined {
-  const [ids, setIds] = useState<{ classId: number; ids: ReadonlySet<number> } | undefined>(undefined);
+  // The real signed-in profile, unaffected by view-as: the RPC answers for whoever is signed in.
+  const { realPrivateProfileId } = useClassProfiles();
+  const [ids, setIds] = useState<{ key: string; ids: ReadonlySet<number> } | undefined>(undefined);
+  const key = `${realPrivateProfileId}:${classId}`;
 
   useEffect(() => {
     if (classId == null || !Number.isFinite(classId)) {
       return;
     }
     let cancelled = false;
-    loadAssignmentIdsWithHandGrading(classId).then(
+    loadAssignmentIdsWithHandGrading(realPrivateProfileId, classId).then(
       (loaded) => {
-        if (!cancelled) setIds({ classId, ids: loaded });
+        if (!cancelled) setIds({ key: `${realPrivateProfileId}:${classId}`, ids: loaded });
       },
       () => {
         // Leave the answer unknown: pages then show no note, as for an assignment without hand
@@ -60,9 +69,9 @@ export function useAssignmentIdsWithHandGrading(classId: number | null | undefin
     return () => {
       cancelled = true;
     };
-  }, [classId]);
+  }, [classId, realPrivateProfileId]);
 
-  return ids && ids.classId === classId ? ids.ids : undefined;
+  return ids && ids.key === key ? ids.ids : undefined;
 }
 
 /** Whether one assignment has hand grading; `undefined` while that is not known yet. */
