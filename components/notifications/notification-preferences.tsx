@@ -531,7 +531,7 @@ export default function NotificationPreferencesPanel({
                   {user?.id && <HelpQueueNotificationOverrides classId={classId} userId={user.id} />}
                   <Field
                     label="Regrade Request Notifications"
-                    helperText={`Choose how you want to be notified about regrade requests. ${notChosenDefaultText}`}
+                    helperText={`Choose whether you are notified about new comments on regrade requests you are assigned to or have commented on. ${notChosenDefaultText}`}
                   >
                     <NativeSelect.Root>
                       <NativeSelect.Field
@@ -543,8 +543,16 @@ export default function NotificationPreferencesPanel({
                           }));
                         }}
                       >
-                        <option value="all">All: Get notified for all regrade request activity.</option>
-                        <option value="none">None: No email notifications for regrade requests.</option>
+                        {/* notify_regrade_request_participants() reads this setting. The notifications
+                            from update_regrade_request_status() (a request opened on your grading, and
+                            escalation to instructors) do not, so None leaves them on. */}
+                        <option value="all">
+                          All: Get a notification and an email for each new comment on these regrade requests.
+                        </option>
+                        <option value="none">
+                          None: No notifications or emails about new comments. You are still notified when a regrade
+                          request is opened on your grading, and instructors when one is escalated.
+                        </option>
                       </NativeSelect.Field>
                     </NativeSelect.Root>
                   </Field>

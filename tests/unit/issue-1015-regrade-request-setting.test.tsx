@@ -143,6 +143,23 @@ describe("regrade request setting (#1015)", () => {
     expect(screen.queryByText(/Default is NO email notifications/)).not.toBeInTheDocument();
   });
 
+  it("says what each option does: the setting covers new comments only", async () => {
+    render(panel());
+    await waitFor(() => expect(regradeSelect()).toHaveValue("none"));
+    const options = Array.from(regradeSelect().querySelectorAll("option")).map((o) =>
+      o.textContent?.replace(/\s+/g, " ")
+    );
+    expect(options).toEqual([
+      "All: Get a notification and an email for each new comment on these regrade requests.",
+      "None: No notifications or emails about new comments. You are still notified when a regrade request is opened on your grading, and instructors when one is escalated."
+    ]);
+    expect(
+      screen.getByText(/Choose whether you are notified about new comments on regrade requests you are assigned to/)
+    ).toBeInTheDocument();
+    // The old wording claimed None stopped all regrade email.
+    expect(screen.queryByText(/No email notifications for regrade requests/)).not.toBeInTheDocument();
+  });
+
   it("an unchosen regrade setting is not saved when another setting changes", async () => {
     mockPreferenceRows = [ROW];
     render(panel());
