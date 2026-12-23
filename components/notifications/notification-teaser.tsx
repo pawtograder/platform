@@ -266,8 +266,13 @@ export type SubmissionRegradedNotification = NotificationEnvelope & {
   submission_id: number;
   old_submission_id: number | null;
   assignment_id: number;
+  assignment_name?: string;
+  // The replaced submission's score as the student could see it: its grading
+  // review's total once released, otherwise its autograder score.
   old_score: number | null;
   new_score: number | null;
+  old_score_text?: string;
+  new_score_text?: string;
   regraded_by: string;
   regraded_by_name: string;
 };
@@ -559,7 +564,7 @@ function SubmissionRegradedNotificationTeaser({ notification }: { notification: 
       <VStack align="flex-start" gap="1" flex="1">
         <ReportBlock>
           <Markdown style={NOTIFICATION_BODY_STYLE}>
-            {`**${body.regraded_by_name}** accepted a later commit for grading after extending the deadline. Your autograder score changed from **${formatScore(body.old_score)}** to **${formatScore(body.new_score)}**${direction}.`}
+            {`**${body.regraded_by_name}** accepted a later commit for grading after extending the deadline. Your score changed from **${formatScore(body.old_score)}** to **${formatScore(body.new_score)}**${direction}.`}
           </Markdown>
         </ReportBlock>
       </VStack>
