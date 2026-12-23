@@ -7,6 +7,8 @@
  * to the exact reservation generation that dispatched it.
  */
 
+import { GRADE_WORKFLOW_PATH } from "./syncConflictGuard.ts";
+
 export type GradingTagRef = { kind: "submit" } | { kind: "preview"; generation: number };
 
 export function gradingTagForSha(sha: string, tagRef: GradingTagRef = { kind: "submit" }): string {
@@ -72,24 +74,38 @@ export function previewFailureReason(err: unknown): string {
 
 const FAILED_RUN_CONCLUSIONS = new Set(["failure", "cancelled", "timed_out", "startup_failure", "action_required"]);
 
+/** A preview tag as a run reports it in `head_branch`: `pawtograder-preview/<generation>/<full sha>`. */
+const PREVIEW_HEAD_BRANCH = /^(?:refs\/tags\/)?pawtograder-preview\/(\d+)\/([0-9a-f]{40})$/i;
+
 /**
  * A completed workflow run that was a deadline-regrade preview and ended without success, as
- * `regrade_fail_preview_run` arguments. A tag-dispatched run reports the tag name as its
- * `head_branch`. Returns null for any other run, including a preview that succeeded: its result
- * (or create-submission's own failure report) has already settled the reservation.
+ * `regrade_fail_preview_run` arguments. Only the grading workflow dispatched on the preview tag
+ * counts: `GRADE_WORKFLOW_PATH`, event `workflow_dispatch`, and a `head_branch` naming the full
+ * preview tag whose SHA is the run's `head_sha`. Creating the tag can also start a repository's own
+ * tag-triggered workflow; its failure must not end the preview. Returns null for any other run,
+ * including a preview that succeeded: its result (or create-submission's own failure report) has
+ * already settled the reservation.
+ *
+ * Not bound to one run or attempt: a failed earlier attempt of the same dispatched run, reported
+ * late, ends the reservation for that generation too.
  */
 export function previewRunFailure(run: {
   head_branch?: string | null;
   head_sha?: string | null;
   conclusion?: string | null;
   html_url?: string | null;
+  path?: string | null;
+  event?: string | null;
 }): { generation: number; sha: string; reason: string; runUrl: string | null } | null {
   if (!run.conclusion || !FAILED_RUN_CONCLUSIONS.has(run.conclusion)) return null;
-  const branch = run.head_branch ?? "";
-  const { isPreview, generation } = parsePreviewTagRef(
-    branch.startsWith("refs/tags/") ? branch : `refs/tags/${branch}`
-  );
-  if (!isPreview || generation === null || generation <= 0 || !run.head_sha) return null;
+  if (run.event !== "workflow_dispatch") return null;
+  // GitHub reports the workflow file's path, sometimes followed by "@<ref>".
+  if ((run.path ?? "").split("@")[0] !== GRADE_WORKFLOW_PATH) return null;
+  const match = (run.head_branch ?? "").match(PREVIEW_HEAD_BRANCH);
+  if (!match || !run.head_sha) return null;
+  const generation = Number.parseInt(match[1], 10);
+  if (!Number.isSafeInteger(generation) || generation <= 0) return null;
+  if (match[2].toLowerCase() !== run.head_sha.toLowerCase()) return null;
   const how = run.conclusion.replace(/_/g, " ");
   return {
     generation,

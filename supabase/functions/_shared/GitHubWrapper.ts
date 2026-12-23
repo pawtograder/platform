@@ -5157,11 +5157,36 @@ export async function triggerWorkflow(
   if (!octokit) {
     throw markPreDispatchError(new Error("No octokit found for organization " + org));
   }
+  await dispatchGradingWorkflow(octokit, org, repo, sha, workflow_name, tagRef);
+  console.log("Workflow triggered on ", repo_full_name);
+  return "Workflow triggered";
+}
+
+/**
+ * Tag `sha` for grading and dispatch `workflow_name` on that tag. An error thrown before the
+ * dispatch request was sent is marked with markPreDispatchError. Exported for tests, which pass
+ * an Octokit with a mocked transport and their own limiter.
+ */
+export async function dispatchGradingWorkflow(
+  octokit: Octokit,
+  org: string,
+  repo: string,
+  sha: string,
+  workflow_name: string,
+  tagRef: GradingTagRef,
+  getLimiter: (org: string) => Bottleneck = getCreateContentLimiter
+): Promise<void> {
   const ref = gradingTagForSha(sha, tagRef);
   // A preview's three POSTs (tag, ref, dispatch) are content-creating requests, in the same
   // per-org secondary rate-limit bucket as repo creation and invitations. "Stage all" sends one
   // preview per candidate, so previews wait their turn in that bucket's limiter.
-  const limiter = tagRef.kind === "preview" ? getCreateContentLimiter(org) : null;
+  let limiter: Bottleneck | null = null;
+  try {
+    limiter = tagRef.kind === "preview" ? getLimiter(org) : null;
+  } catch (err) {
+    // Nothing has been sent yet: the reservation can be released.
+    throw markPreDispatchError(err);
+  }
   const createContent = <T>(request: () => Promise<T>): Promise<T> => (limiter ? limiter.schedule(request) : request());
   //Create a tag for this sha to use to trigger the workflow
   try {
@@ -5197,7 +5222,7 @@ export async function triggerWorkflow(
       throw markPreDispatchError(err);
     }
   }
-  console.log(`triggering workflow ${workflow_name} on ${repo_full_name} at ${ref}`);
+  console.log(`triggering workflow ${workflow_name} on ${org}/${repo} at ${ref}`);
   let dispatchSent = false;
   try {
     await createContent(() => {
@@ -5206,15 +5231,17 @@ export async function triggerWorkflow(
         owner: org,
         repo,
         workflow_id: workflow_name,
-        ref
+        ref,
+        // Never resent automatically (@octokit/plugin-retry retries a 5xx up to 3 times by
+        // default). GitHub may have accepted a dispatch whose response was lost, and a second
+        // dispatch would start a second run of the same preview generation.
+        request: { retries: 0 }
       });
     });
   } catch (err) {
     // A limiter failure (queue timeout, Redis error) means the dispatch was never sent.
     throw dispatchSent ? err : markPreDispatchError(err);
   }
-  console.log("Workflow triggered on ", repo_full_name);
-  return "Workflow triggered";
 }
 
 export type CheckRunUpdateProps = Endpoints["PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}"]["parameters"];
