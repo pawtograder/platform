@@ -128,6 +128,20 @@ describe("SurveyJS AA themes (#905)", () => {
     const darkErrorFg = composite(parseRgba(AccessibleDark.cssVariables["--sjs-special-red"]), darkErrorBg);
     expect(contrastRatio(darkErrorFg, darkErrorBg)).toBeGreaterThanOrEqual(4.5);
   });
+
+  it("keeps secondary text >= 4.5:1 on every general background in both modes", () => {
+    for (const { cssVariables } of [AccessibleLight, AccessibleDark]) {
+      const vars = cssVariables as Record<string, string>;
+      const backgrounds = Object.keys(vars).filter((k) => /^--sjs-general-backcolor/.test(k));
+      expect(backgrounds.length).toBeGreaterThan(3);
+      for (const name of backgrounds) {
+        const bg = composite(parseRgba(vars[name]), [255, 255, 255]);
+        for (const token of ["--sjs-general-forecolor-light", "--sjs-general-dim-forecolor-light"]) {
+          expect(contrastRatio(composite(parseRgba(vars[token]), bg), bg)).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
+  });
 });
 
 describe("Chakra theme semantic tokens (#905)", () => {
