@@ -956,6 +956,12 @@ async function discussionEnvelopeDropped(
 /**
  * Delete a Discord message and its tracking row (#1010). A message already gone counts as deleted.
  * Throws if either fails, so the caller retries the whole delete.
+ *
+ * A terminal failure (the bot has lost access to the channel: 403 / 50001) is recorded on the
+ * tracking row before it is rethrown. The row stays, as the record that the message may still be on
+ * Discord, and the delete is dead-lettered once as before. The hourly sweep in
+ * queue_discussion_discord_deletes skips marked rows: without the mark it re-queued the same doomed
+ * deletes every hour, and PawtograderDiscordDLQGrowing never cleared.
  */
 async function deleteTrackedMessage(
   adminSupabase: SupabaseClient<Database>,
@@ -965,7 +971,25 @@ async function deleteTrackedMessage(
   try {
     await discord.deleteMessage(message, scope);
   } catch (error) {
-    if (!isResourceGone(error)) throw error;
+    if (!isResourceGone(error)) {
+      const classification = classifyDiscordError(error);
+      if (classification.terminal) {
+        const reason = [classification.httpStatus, classification.code, classification.reason]
+          .filter((part) => part !== undefined)
+          .join(" ");
+        const { error: markError } = await adminSupabase
+          .from("discord_messages")
+          .update({ delete_failed_at: new Date().toISOString(), delete_failed_reason: reason })
+          .eq("discord_message_id", message.message_id)
+          .eq("discord_channel_id", message.channel_id);
+        if (markError) {
+          // The delete is dead-lettered either way; an unmarked row only means the sweep queues it again.
+          console.error(`[deleteTrackedMessage] Could not mark message ${message.message_id} undeletable:`, markError);
+          Sentry.captureException(markError, scope);
+        }
+      }
+      throw error;
+    }
     console.log(`[deleteTrackedMessage] Message ${message.message_id} is already gone`);
   }
   const { error } = await adminSupabase

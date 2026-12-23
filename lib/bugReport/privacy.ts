@@ -555,6 +555,9 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "discord_membership_status.user_id": "none",
   "discord_messages.class_id": "none",
   "discord_messages.created_at": "none",
+  "discord_messages.delete_failed_at": "none",
+  // Discord HTTP status, error code and classifier reason; no personal data.
+  "discord_messages.delete_failed_reason": "none",
   "discord_messages.discord_channel_id": "none",
   "discord_messages.discord_message_id": "none",
   "discord_messages.id": "none",
