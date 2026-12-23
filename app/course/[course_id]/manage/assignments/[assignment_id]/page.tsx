@@ -1,23 +1,23 @@
 "use client";
 
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
-import { useAssignmentController, useMyReviewAssignments } from "@/hooks/useAssignment";
-import { useCourseController } from "@/hooks/useCourseController";
-import { useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { CourseFeatureGate } from "@/components/course/course-feature-gate";
+import { useAssignmentController, useMyReviewAssignments } from "@/hooks/useAssignment";
+import { useIsInstructor } from "@/hooks/useClassProfiles";
+import { useCourseController } from "@/hooks/useCourseController";
+import { getAssignmentLifecycleStatus, NO_REPO_MODES } from "@/lib/assignmentRepoReadiness";
 import { COURSE_FEATURES } from "@/lib/courseFeatures";
 import TableController from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
-import { Box, DataList, HStack, Link, Tabs, Text, VStack } from "@chakra-ui/react";
+import { Badge, CardBody, CardRoot, HStack, Separator, Tabs, Text, VStack } from "@chakra-ui/react";
 import * as Sentry from "@sentry/nextjs";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useState } from "react";
-import { useIsInstructor } from "@/hooks/useClassProfiles";
 import AssignmentDashboard from "./assignmentDashboard";
 import { AssignmentExportControls } from "./assignmentsTable";
 import CreateSubmissionForStudentDialog from "./createSubmissionForStudentDialog";
 import ReviewAssignmentsTable from "./reviewAssignmentsTable";
-import { AssignmentRepoSetupPanel, RepoSetupStateBadge, useAssignmentRepoSetup } from "./RepoSetupStatus";
+import { AssignmentReposAndReadinessBar } from "./RepoSetupStatus";
 
 const VALID_TABS = ["dashboard", "assigned-grading"] as const;
 
@@ -65,18 +65,40 @@ function AssignmentHomeTabs({
   );
 }
 
+function ScheduleItem({ label, date }: { label: string; date: string | null | undefined }) {
+  return (
+    <HStack gap={1.5} align="baseline">
+      <Text fontSize="xs" fontWeight="medium" color="fg.muted">
+        {label}:
+      </Text>
+      <Text fontSize="sm">
+        {date ? (
+          <TimeZoneAwareDate date={date} format="Pp" />
+        ) : (
+          <Text as="span" color="fg.muted">
+            N/A
+          </Text>
+        )}
+      </Text>
+    </HStack>
+  );
+}
+
 export default function AssignmentHome() {
   const controller = useAssignmentController();
   const assignment = controller.assignment;
   const myReviewAssignments = useMyReviewAssignments();
   const hasReviewAssignments = myReviewAssignments.length > 0;
   const { classRealTimeController } = useCourseController();
-  const repoSetup = useAssignmentRepoSetup();
   const { assignment_id } = useParams();
   const isInstructor = useIsInstructor();
   const supabase = useMemo(() => createClient(), []);
-  const handoutHost = useRepoWebHost(assignment?.git_provider);
-  const graderRepo = repoSetup.checks?.grader_repo;
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
 
   const [tableController, setTableController] = useState<TableController<"submissions"> | null>(null);
 
@@ -113,114 +135,75 @@ export default function AssignmentHome() {
     return <div>Assignment not found</div>;
   }
 
+  const lifecycle = getAssignmentLifecycleStatus(assignment, nowMs);
+  const hasRepoSection = !NO_REPO_MODES.has(assignment.repo_mode ?? "");
+
   return (
-    <Box>
-      <Box>
-        <HStack justify="space-between">
-          <VStack align="flex-start">
-            <DataList.Root orientation="horizontal">
-              <DataList.Item>
-                <DataList.ItemLabel>Released</DataList.ItemLabel>
-                <DataList.ItemValue>
-                  {assignment.release_date ? <TimeZoneAwareDate date={assignment.release_date} format="Pp" /> : "N/A"}
-                </DataList.ItemValue>
-              </DataList.Item>
-              {/* Mastery-grading courses start grading at the suggested date rather than the
-                  hard deadline (#894). "Due" keeps meaning the enforced deadline for staff, so
-                  nobody has to guess which date the autograder actually applies. */}
-              {assignment.suggested_due_date && (
-                <CourseFeatureGate feature={COURSE_FEATURES.SUGGESTED_DUE_DATE}>
-                  <DataList.Item>
-                    <DataList.ItemLabel>Suggested due</DataList.ItemLabel>
-                    <DataList.ItemValue>
-                      <TimeZoneAwareDate date={assignment.suggested_due_date} format="Pp" />
-                    </DataList.ItemValue>
-                  </DataList.Item>
-                </CourseFeatureGate>
-              )}
-              <DataList.Item>
-                <DataList.ItemLabel>Due</DataList.ItemLabel>
-                <DataList.ItemValue>
-                  {assignment.due_date ? <TimeZoneAwareDate date={assignment.due_date} format="Pp" /> : "N/A"}
-                </DataList.ItemValue>
-              </DataList.Item>
-              <DataList.Item>
-                <DataList.ItemLabel>Handout repo</DataList.ItemLabel>
-                <DataList.ItemValue>
-                  {assignment.repo_mode === "fork_from_prior_assignment" ? (
-                    <Text fontStyle="italic" color="fg.muted">
-                      Copied from a prior assignment
-                    </Text>
-                  ) : assignment.template_repo ? (
-                    handoutHost ? (
-                      <Link href={`${handoutHost}/${assignment.template_repo}`} target="_blank">
-                        {assignment.template_repo}
-                      </Link>
-                    ) : (
-                      <Text>{assignment.template_repo}</Text>
-                    )
-                  ) : assignment.repo_mode === "none" || assignment.repo_mode === "no_submission" ? (
-                    <Text fontStyle="italic" color="fg.muted">
-                      No handout repository
-                    </Text>
-                  ) : repoSetup.rows.handout ? (
-                    <RepoSetupStateBadge row={repoSetup.rows.handout} />
-                  ) : (
-                    <Text fontStyle="italic" color="fg.muted">
-                      No handout repository
-                    </Text>
-                  )}
-                </DataList.ItemValue>
-              </DataList.Item>
-              {assignment.repo_mode !== "none" && assignment.repo_mode !== "no_submission" && (
-                <DataList.Item>
-                  <DataList.ItemLabel>Grader repo</DataList.ItemLabel>
-                  <DataList.ItemValue>
-                    {/* The recorded pointer, not a name built from the naming convention: the
-                        convention names a repository whether or not it was ever created, which is
-                        how a missing solution repo used to show up only as a GitHub 404.
-                        The grader stays on GitHub, for Forgejo assignments too (D6). */}
-                    {graderRepo ? (
-                      <Link href={`https://github.com/${graderRepo}`} target="_blank">
-                        {graderRepo}
-                      </Link>
-                    ) : (
-                      <HStack gap={2}>
-                        <Text fontStyle="italic" color="fg.muted">
-                          No grader repository
-                        </Text>
-                        {repoSetup.rows.solution && <RepoSetupStateBadge row={repoSetup.rows.solution} />}
-                      </HStack>
-                    )}
-                  </DataList.ItemValue>
-                </DataList.Item>
-              )}
-            </DataList.Root>
-          </VStack>
-          <HStack>
-            {assignment.repo_mode === "none" && (
-              <CreateSubmissionForStudentDialog
-                assignmentId={assignment.id}
-                groupConfig={(assignment.group_config ?? "individual") as "individual" | "groups" | "both"}
-                onSubmissionCreated={async () => {
-                  // Pull the just-created submission into the table cache; without
-                  // this the new row only appears after a full page reload.
-                  try {
-                    await tableController?.refetchAll();
-                  } catch (e) {
-                    Sentry.captureException(e);
-                  }
-                }}
-              />
+    <VStack align="stretch" gap={4} mt={3}>
+      <CardRoot variant="outline">
+        <CardBody py={3} px={4}>
+          <VStack align="stretch" gap={3}>
+            <HStack justify="space-between" align="center" wrap="wrap" gap={3}>
+              <HStack gap={3} wrap="wrap" align="center">
+                <Badge colorPalette={lifecycle.colorPalette} variant="subtle">
+                  {lifecycle.label}
+                </Badge>
+                {assignment.git_provider === "forgejo" && (
+                  <Badge colorPalette="orange" variant="subtle">
+                    Forgejo
+                  </Badge>
+                )}
+                <ScheduleItem label="Released" date={assignment.release_date} />
+                {/* Mastery-grading courses start grading at the suggested date rather than the
+                    hard deadline (#894). "Due" keeps meaning the enforced deadline for staff, so
+                    nobody has to guess which date the autograder actually applies. */}
+                {assignment.suggested_due_date && (
+                  <CourseFeatureGate feature={COURSE_FEATURES.SUGGESTED_DUE_DATE}>
+                    <>
+                      <Separator orientation="vertical" height="3.5" display={{ base: "none", sm: "block" }} />
+                      <ScheduleItem label="Suggested due" date={assignment.suggested_due_date} />
+                    </>
+                  </CourseFeatureGate>
+                )}
+                <Separator orientation="vertical" height="3.5" display={{ base: "none", sm: "block" }} />
+                <ScheduleItem label="Due" date={assignment.due_date} />
+              </HStack>
+
+              <HStack gap={2} wrap="wrap">
+                {assignment.repo_mode === "none" && (
+                  <CreateSubmissionForStudentDialog
+                    assignmentId={assignment.id}
+                    groupConfig={(assignment.group_config ?? "individual") as "individual" | "groups" | "both"}
+                    onSubmissionCreated={async () => {
+                      // Pull the just-created submission into the table cache; without
+                      // this the new row only appears after a full page reload.
+                      try {
+                        await tableController?.refetchAll();
+                      } catch (e) {
+                        Sentry.captureException(e);
+                      }
+                    }}
+                  />
+                )}
+                {isInstructor && (
+                  <AssignmentExportControls assignment_id={assignment.id} class_id={assignment.class_id} />
+                )}
+              </HStack>
+            </HStack>
+
+            {hasRepoSection && (
+              <>
+                <Separator />
+                <AssignmentReposAndReadinessBar />
+              </>
             )}
-            {isInstructor && <AssignmentExportControls assignment_id={assignment.id} class_id={assignment.class_id} />}
-          </HStack>
-        </HStack>
-      </Box>
-      <AssignmentRepoSetupPanel />
+          </VStack>
+        </CardBody>
+      </CardRoot>
+
       <Suspense fallback={null}>
         <AssignmentHomeTabs hasReviewAssignments={hasReviewAssignments} tableController={tableController} />
       </Suspense>
-    </Box>
+    </VStack>
   );
 }
