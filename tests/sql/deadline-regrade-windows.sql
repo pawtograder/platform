@@ -1,5 +1,5 @@
 -- Disposable-database checks for the deadline-extension regrade review
--- (supabase/migrations/20261222160000_regrade-late-commits-after-extension.sql): which commits each
+-- (supabase/migrations/20261223133000_regrade-late-commits-after-extension.sql): which commits each
 -- entry point selects, and how a preview's reservation binds its run.
 --
 -- Run against a fully migrated, disposable Supabase database, never production:
