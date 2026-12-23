@@ -49,7 +49,20 @@ async function insertCheckRun(sha: string, message: string, pushedDaysAgo: numbe
   if (error) throw new Error(`insert check run failed: ${error.message}`);
 }
 
-async function insertSubmission(sha: string, isStaged: boolean, stagedGeneration?: number): Promise<number> {
+/**
+ * A submission of `sha`. `pushedDaysAgo` also records the push that produced it, as the webhook
+ * would: apply_deadline_regrade compares push times, and a submission with no recorded push counts
+ * as pushed when its row was created.
+ */
+async function insertSubmission(
+  sha: string,
+  isStaged: boolean,
+  stagedGeneration?: number,
+  pushedDaysAgo?: number
+): Promise<number> {
+  if (pushedDaysAgo !== undefined) {
+    await insertCheckRun(sha, "on-time work", pushedDaysAgo);
+  }
   const { data, error } = await ADMIN()
     .from("submissions")
     .insert({
@@ -57,6 +70,7 @@ async function insertSubmission(sha: string, isStaged: boolean, stagedGeneration
       class_id: course.id,
       profile_id: student.private_profile_id,
       repository: repoFullName,
+      repository_id: repoId,
       sha,
       run_number: Math.floor(Math.random() * 1_000_000),
       run_attempt: 1,
@@ -69,8 +83,12 @@ async function insertSubmission(sha: string, isStaged: boolean, stagedGeneration
   return data!.id;
 }
 
+/**
+ * A grader result with one test carrying the whole score, as autograder-submit-feedback writes it,
+ * so the submission's grading review totals `score` (Promote compares review totals).
+ */
 async function insertGraderResult(submissionId: number, score: number): Promise<void> {
-  const { error } = await ADMIN()
+  const { data, error } = await ADMIN()
     .from("grader_results")
     .insert({
       submission_id: submissionId,
@@ -81,8 +99,34 @@ async function insertGraderResult(submissionId: number, score: number): Promise<
       lint_output: "",
       lint_output_format: "text",
       lint_passed: true
-    } as Database["public"]["Tables"]["grader_results"]["Insert"]);
+    } as Database["public"]["Tables"]["grader_results"]["Insert"])
+    .select("id")
+    .single();
   if (error) throw new Error(`insert grader_results failed: ${error.message}`);
+  const { error: testError } = await ADMIN()
+    .from("grader_result_tests")
+    .insert({
+      grader_result_id: data!.id,
+      class_id: course.id,
+      student_id: student.private_profile_id,
+      submission_id: submissionId,
+      name: "all",
+      score,
+      max_score: 100,
+      is_released: true
+    } as Database["public"]["Tables"]["grader_result_tests"]["Insert"]);
+  if (testError) throw new Error(`insert grader_result_tests failed: ${testError.message}`);
+}
+
+/** Re-score a submission's grader result and its test, as a retried workflow run does. */
+async function rescore(submissionId: number, score: number): Promise<void> {
+  const { error } = await ADMIN().from("grader_results").update({ score }).eq("submission_id", submissionId);
+  if (error) throw new Error(`rescore failed: ${error.message}`);
+  const { error: testError } = await ADMIN()
+    .from("grader_result_tests")
+    .update({ score })
+    .eq("submission_id", submissionId);
+  if (testError) throw new Error(`rescore tests failed: ${testError.message}`);
 }
 
 /** Reserve a preview for a commit as autograder-trigger-grading-workflow does; returns its generation. */
@@ -146,7 +190,7 @@ test.beforeEach(async () => {
 /** Enumerate, stage, and grade one in-window commit; returns the candidate and staged submission ids. */
 async function stagedCandidate(): Promise<{ batchId: number; candidateId: number; stagedSubId: number }> {
   const oldDue = subDays(new Date(), 2).toISOString();
-  const currentSubId = await insertSubmission(`cur${repoId}`, false);
+  const currentSubId = await insertSubmission(`cur${repoId}`, false, undefined, 3);
   await insertGraderResult(currentSubId, 50);
   await insertCheckRun(`late${repoId}`, "late work", 1);
   const { data: batchId, error } = await instructorClient.rpc("enumerate_deadline_regrade_candidates", {
@@ -163,9 +207,9 @@ async function stagedCandidate(): Promise<{ batchId: number; candidateId: number
 }
 
 /**
- * Promote as the review page does: the expected values are the candidate's
- * current snapshot, i.e. what the page would be showing. `expected` overrides
- * individual values to simulate a page that is out of date.
+ * Promote as the review page does: the expected values are what
+ * deadline_regrade_comparisons reports, i.e. what the page would be showing.
+ * `expected` overrides individual values to simulate a page that is out of date.
  */
 async function applyCandidate(
   candidateId: number,
@@ -174,20 +218,27 @@ async function applyCandidate(
     current_score: number | null;
     staged_submission_id: number | null;
     staged_score: number | null;
-  }> = {}
+  }> = {},
+  acknowledgeHandGrading = false
 ) {
   const { data: c } = await ADMIN()
     .from("deadline_regrade_candidates")
-    .select("current_submission_id, current_score, staged_submission_id, staged_score")
+    .select("batch_id")
     .eq("id", candidateId)
     .single();
-  const snap = { ...c!, ...expected };
+  const { data: rows, error } = await instructorClient.rpc("deadline_regrade_comparisons", {
+    p_batch_id: c!.batch_id
+  });
+  if (error) throw new Error(`comparisons failed: ${error.message}`);
+  const shown = (rows ?? []).find((r) => r.candidate_id === candidateId)!;
+  const snap = { ...shown, ...expected };
   return instructorClient.rpc("apply_deadline_regrade", {
     p_candidate_id: candidateId,
     p_expected_current_submission_id: snap.current_submission_id as number,
     p_expected_current_score: snap.current_score as number,
     p_expected_staged_submission_id: snap.staged_submission_id as number,
-    p_expected_staged_score: snap.staged_score as number
+    p_expected_staged_score: snap.staged_score as number,
+    p_acknowledge_hand_grading: acknowledgeHandGrading
   });
 }
 
@@ -228,7 +279,7 @@ test.describe("Deadline-extension regrade", () => {
     const oldDue = subDays(new Date(), 2).toISOString();
 
     // Baseline on-time submission scoring 50.
-    const currentSubId = await insertSubmission("oldsha50", false);
+    const currentSubId = await insertSubmission("oldsha50", false, undefined, 3);
     await insertGraderResult(currentSubId, 50);
 
     // A later commit inside the window.
@@ -411,15 +462,15 @@ test.describe("Deadline-extension regrade", () => {
     expect(cands[0].staged_submission_id).toBe(stagedSubId);
   });
 
-  test("apply refuses to replace an active submission that changed after enumeration", async () => {
+  test("apply never replaces a submission pushed after the candidate commit", async () => {
     const { candidateId, stagedSubId } = await stagedCandidate();
     // The student pushes again under the extended deadline and it becomes active.
-    const newerSubId = await insertSubmission(`newer${repoId}`, false);
+    const newerSubId = await insertSubmission(`newer${repoId}`, false, undefined, 0.25);
     await insertGraderResult(newerSubId, 95);
 
     const stale = await applyCandidate(candidateId);
     expect(stale.error).toBeNull();
-    expect((stale.data as { status: string }).status).toBe("active_changed");
+    expect((stale.data as { status: string }).status).toBe("newer_submission");
     const { data: stillActive } = await ADMIN().from("submissions").select("is_active").eq("id", newerSubId).single();
     expect(stillActive!.is_active).toBe(true);
     expect(await regradeNotificationCount()).toBe(0);
@@ -431,11 +482,11 @@ test.describe("Deadline-extension regrade", () => {
     expect(snapshot!.current_submission_id).toBe(newerSubId);
     expect(Number(snapshot!.current_score)).toBe(95);
 
-    // Having seen the refreshed comparison, the instructor promotes again.
+    // Seeing the refreshed comparison does not make a second Promote go through.
     const again = await applyCandidate(candidateId);
-    expect((again.data as { status: string }).status).toBe("applied");
-    const { data: promoted } = await ADMIN().from("submissions").select("is_active").eq("id", stagedSubId).single();
-    expect(promoted!.is_active).toBe(true);
+    expect((again.data as { status: string }).status).toBe("newer_submission");
+    const { data: preview } = await ADMIN().from("submissions").select("is_active").eq("id", stagedSubId).single();
+    expect(preview!.is_active).toBe(false);
   });
 
   test("reserving a preview marks the candidate grading without downgrading, and release undoes it", async () => {
@@ -473,11 +524,12 @@ test.describe("Deadline-extension regrade", () => {
     // While that preview is live, a second reservation is refused.
     const overlap = await ADMIN().rpc("regrade_reserve_preview_run", { p_repository_id: repoId, p_sha: fresh.sha });
     expect(overlap.error?.message).toContain("already being graded");
-    // Past the page's 30-minute stale threshold a retry may reserve; if the
-    // stale first dispatch then reports failure, it must not clear the retry.
+    // Once the first run has been running for 30 minutes a retry may reserve;
+    // if the stale first dispatch then reports failure, it must not clear the retry.
+    const longAgo = new Date(Date.now() - 31 * 60 * 1000).toISOString();
     await ADMIN()
       .from("deadline_regrade_candidates")
-      .update({ staged_triggered_at: new Date(Date.now() - 31 * 60 * 1000).toISOString() })
+      .update({ staged_triggered_at: longAgo, staged_started_at: longAgo })
       .eq("id", fresh.id);
     const second = await reserve();
     await release(first);
@@ -528,7 +580,7 @@ test.describe("Deadline-extension regrade", () => {
 
   test("a re-scored preview refreshes the candidate and blocks a stale promotion", async () => {
     const { candidateId, stagedSubId } = await stagedCandidate();
-    await ADMIN().from("grader_results").update({ score: 30 }).eq("submission_id", stagedSubId);
+    await rescore(stagedSubId, 30);
     const { data: cand } = await ADMIN()
       .from("deadline_regrade_candidates")
       .select("staged_score")
@@ -568,9 +620,10 @@ test.describe("Deadline-extension regrade", () => {
       .select("current_submission_id")
       .eq("id", candidateId)
       .single();
-    await ADMIN().from("grader_results").update({ score: 90 }).eq("submission_id", cand!.current_submission_id!);
+    await rescore(cand!.current_submission_id!, 90);
 
-    const stale = await applyCandidate(candidateId);
+    // The page still shows the 50 it loaded.
+    const stale = await applyCandidate(candidateId, { current_score: 50 });
     expect((stale.data as { status: string }).status).toBe("active_changed");
     expect(Number((stale.data as { old_score: number }).old_score)).toBe(90);
   });
@@ -590,7 +643,7 @@ test.describe("Deadline-extension regrade", () => {
     const { candidateId, stagedSubId } = await stagedCandidate();
     // The preview is re-scored after the page loaded (80 -> 60); the backfill
     // trigger refreshes the candidate row, but the page still shows 80.
-    await ADMIN().from("grader_results").update({ score: 60 }).eq("submission_id", stagedSubId);
+    await rescore(stagedSubId, 60);
     const stale = await applyCandidate(candidateId, { staged_score: 80 });
     expect(stale.error).toBeNull();
     expect((stale.data as { status: string }).status).toBe("active_changed");
@@ -602,9 +655,19 @@ test.describe("Deadline-extension regrade", () => {
   test("staff cannot un-stage or activate a preview directly", async () => {
     const { stagedSubId } = await stagedCandidate();
     const unstage = await instructorClient.from("submissions").update({ is_staged: false }).eq("id", stagedSubId);
-    expect(unstage.error?.message).toContain("only be promoted from the regrade review");
+    expect(unstage.error?.message).toContain("Only the regrade review can change whether a submission is");
     const activate = await instructorClient.from("submissions").update({ is_active: true }).eq("id", stagedSubId);
-    expect(activate.error?.message).toContain("only be promoted from the regrade review");
+    expect(activate.error?.message).toContain("Only the regrade review can change whether a submission is");
+    // Nor can staff hide an active submission by marking it a preview.
+    const { data: active } = await ADMIN()
+      .from("submissions")
+      .select("id")
+      .eq("assignment_id", assignment.id)
+      .eq("profile_id", student.private_profile_id)
+      .eq("is_active", true)
+      .single();
+    const hide = await instructorClient.from("submissions").update({ is_staged: true }).eq("id", active!.id);
+    expect(hide.error?.message).toContain("Only the regrade review can change whether a submission is");
     // Other edits to a preview are still allowed.
     const released = await instructorClient.from("submissions").update({ released: null }).eq("id", stagedSubId);
     expect(released.error).toBeNull();
@@ -652,10 +715,11 @@ test.describe("Deadline-extension regrade", () => {
         generation: number;
       }
     ).generation;
-    // Simulate gen1 going stale and gen2 being reserved.
+    // Simulate gen1 starting and running past the 30-minute limit, then gen2 being reserved.
+    const longAgo = new Date(Date.now() - 31 * 60 * 1000).toISOString();
     await ADMIN()
       .from("deadline_regrade_candidates")
-      .update({ staged_triggered_at: new Date(Date.now() - 31 * 60 * 1000).toISOString() })
+      .update({ staged_triggered_at: longAgo, staged_started_at: longAgo })
       .eq("id", cand.id);
     const gen2 = (
       (await ADMIN().rpc("regrade_reserve_preview_run", { p_repository_id: repoId, p_sha: sha })).data as {
@@ -817,6 +881,28 @@ test.describe("Deadline-extension regrade", () => {
     expect((applied.data as { status: string }).status).toBe("applied");
     const { data: active } = await ADMIN().from("submissions").select("is_active").eq("id", staged!.id).single();
     expect(active!.is_active).toBe(true);
+  });
+
+  test("promoting over a released grade needs the instructor's acknowledgement", async () => {
+    const { candidateId, stagedSubId } = await stagedCandidate();
+    const { data: cur } = await ADMIN()
+      .from("submissions")
+      .select("id, grading_review_id")
+      .eq("assignment_id", assignment.id)
+      .eq("profile_id", student.private_profile_id)
+      .eq("is_active", true)
+      .single();
+    await ADMIN().from("submission_reviews").update({ released: true }).eq("id", cur!.grading_review_id!);
+
+    const refused = await applyCandidate(candidateId);
+    expect(refused.error).toBeNull();
+    expect(refused.data).toMatchObject({ status: "needs_acknowledgement", old_released: true });
+    const { data: stillStaged } = await ADMIN().from("submissions").select("is_staged").eq("id", stagedSubId).single();
+    expect(stillStaged!.is_staged).toBe(true);
+    expect(await regradeNotificationCount()).toBe(0);
+
+    const applied = await applyCandidate(candidateId, {}, true);
+    expect(applied.data).toMatchObject({ status: "applied", notified: 1 });
   });
 
   test("submission_promote_to_active refuses staged previews", async () => {
