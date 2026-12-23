@@ -1,4 +1,4 @@
--- Section time zones (#986, supabase/migrations/20261222150000_section_time_zones.sql).
+-- Section time zones (#986, supabase/migrations/20261223132000_section_time_zones.sql).
 --
 -- Run against a disposable, fully migrated Supabase database (never production), from the repo root:
 --   docker exec -i supabase_db_pawtograder-platform psql -U postgres -d postgres -v ON_ERROR_STOP=1 \

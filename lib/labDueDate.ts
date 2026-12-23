@@ -5,7 +5,7 @@ import { addMinutes } from "date-fns";
  * The single client-side implementation of the lab-based due date rule.
  *
  * This mirrors `public._calculate_effective_due_date` (latest definition in
- * `supabase/migrations/20261222150000_section_time_zones.sql`):
+ * `supabase/migrations/20261223132000_section_time_zones.sql`):
  * take the most recent non-cancelled meeting of the student's lab section whose END has already
  * passed by the assignment's original deadline, and add `minutes_due_after_lab` to that end.
  * The lab's times are wall-clock times in the lab's own time zone, or the course's when the lab

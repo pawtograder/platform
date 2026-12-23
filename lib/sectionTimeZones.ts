@@ -3,7 +3,7 @@ import SECTION_TIME_ZONE_LIST from "./sectionTimeZones.json";
 /**
  * The time zones a lab or class section may be set to (#986), each with the label the picker
  * shows. The section time zone picker offers exactly these, and the database accepts exactly
- * these: `sections_validate_time_zone` in supabase/migrations/20261222150000_section_time_zones.sql
+ * these: `sections_validate_time_zone` in supabase/migrations/20261223132000_section_time_zones.sql
  * holds the same names, for direct `lab_sections` writes and for `update_class_section_time_zone`.
  * A section with no zone inherits the course's, which this list does not restrict.
  *

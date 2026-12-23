@@ -764,7 +764,7 @@ jobs:
         if: matrix.argos_index == 1
         run: |
           set -euo pipefail
-          migration=supabase/migrations/20261222150000_section_time_zones.sql
+          migration=supabase/migrations/20261223132000_section_time_zones.sql
           if [ ! -f "$migration" ]; then
             echo "::notice::Skipping the section time zone SQL tests: this checkout predates $migration."
             exit 0
