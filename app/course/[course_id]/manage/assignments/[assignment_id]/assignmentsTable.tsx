@@ -44,7 +44,7 @@ import {
   fetchCodeWalkReviewStates
 } from "@/lib/codeWalkExportStatus";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
-import { isGradingTotalProvisional } from "@/lib/studentGradeLabels";
+import { showsProvisionalTotalBadge } from "@/lib/studentGradeLabels";
 import { useAssignmentHasHandGrading } from "@/hooks/useAssignmentIdsWithHandGrading";
 import { useClearHiddenColumnState } from "@/hooks/useClearHiddenColumnState";
 import TableController from "@/lib/TableController";
@@ -314,9 +314,15 @@ function TotalScoreCellUnknownStudent({
   const individualScores = row.original.individual_scores as IndividualScores | null | undefined;
   const hasIndividual = individualScores && Object.keys(individualScores).length > 0;
   const displayScore = getDisplayedTotalScore(row.original);
-  const provisional =
-    displayScore != null &&
-    isGradingTotalProvisional(row.original, hasHandGrading, { is_active: row.original.activesubmissionid != null });
+  // No student to reveal, so obfuscated mode hides it (the whole cell is a skeleton then).
+  const provisional = showsProvisionalTotalBadge({
+    displayedTotal: displayScore,
+    review: row.original,
+    hasHandGrading,
+    isActive: row.original.activesubmissionid != null,
+    isObfuscated,
+    canShowGradeFor: false
+  });
   if (isObfuscated) {
     return <Skeleton w="50px" h="1em" />;
   }
@@ -368,11 +374,14 @@ function TotalScoreCellWithStudent({
   const displayScore = getDisplayedTotalScore(row.original);
   const { assignment } = useAssignmentController();
   const hasHandGrading = useAssignmentHasHandGrading(assignment.class_id, assignment.id);
-  // Hidden with the score itself in obfuscated mode, so it doesn't reveal who has a grade.
-  const provisional =
-    displayScore != null &&
-    isGradingTotalProvisional(row.original, hasHandGrading, { is_active: row.original.activesubmissionid != null }) &&
-    (!isObfuscated || canShowGradeFor);
+  const provisional = showsProvisionalTotalBadge({
+    displayedTotal: displayScore,
+    review: row.original,
+    hasHandGrading,
+    isActive: row.original.activesubmissionid != null,
+    isObfuscated,
+    canShowGradeFor
+  });
 
   const tooltipContent =
     individualScores && individualScores[studentId] !== undefined

@@ -9,6 +9,7 @@ import {
   hasRecordedAutograderScore,
   isGradingTotalProvisional,
   showsManualGradingPending,
+  showsProvisionalTotalBadge,
   shouldShowGradingTotal
 } from "@/lib/studentGradeLabels";
 
@@ -635,5 +636,36 @@ describe("formatSubmissionTotalCell without a grade", () => {
   });
   it("shows a dash for an older, inactive submission", () => {
     expect(formatSubmissionTotalCell({ ...base, isActive: false, isNotGraded: false })).toBe("—");
+  });
+});
+
+describe("showsProvisionalTotalBadge on Assignment Home", () => {
+  const provisionalRow = {
+    displayedTotal: 40,
+    review: { released: false },
+    hasHandGrading: true,
+    isActive: true,
+    isObfuscated: false,
+    canShowGradeFor: false
+  };
+
+  it("marks an unreleased total on the active submission", () => {
+    expect(showsProvisionalTotalBadge(provisionalRow)).toBe(true);
+  });
+
+  it("is hidden with the score in obfuscated grades mode, so it does not reveal who has a grade", () => {
+    expect(showsProvisionalTotalBadge({ ...provisionalRow, isObfuscated: true })).toBe(false);
+  });
+
+  it("shows in obfuscated mode for a student whose grade was revealed", () => {
+    expect(showsProvisionalTotalBadge({ ...provisionalRow, isObfuscated: true, canShowGradeFor: true })).toBe(true);
+  });
+
+  it("is absent without a total, after release, without hand grading, or for an inactive submission", () => {
+    expect(showsProvisionalTotalBadge({ ...provisionalRow, displayedTotal: null })).toBe(false);
+    expect(showsProvisionalTotalBadge({ ...provisionalRow, review: { released: true } })).toBe(false);
+    expect(showsProvisionalTotalBadge({ ...provisionalRow, hasHandGrading: false })).toBe(false);
+    expect(showsProvisionalTotalBadge({ ...provisionalRow, hasHandGrading: undefined })).toBe(false);
+    expect(showsProvisionalTotalBadge({ ...provisionalRow, isActive: false })).toBe(false);
   });
 });

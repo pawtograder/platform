@@ -126,6 +126,27 @@ export function isGradingTotalProvisional(
 }
 
 /**
+ * Whether an Assignment Home total gets the staff "Provisional" badge: there is a total and it is
+ * provisional (isGradingTotalProvisional). In obfuscated grades mode it is hidden with the score
+ * itself, so it does not reveal who has a grade, unless that student's grade has been revealed.
+ */
+export function showsProvisionalTotalBadge(params: {
+  displayedTotal: number | null;
+  review: { released?: boolean | null } | null | undefined;
+  hasHandGrading: boolean | undefined;
+  isActive: boolean;
+  isObfuscated: boolean;
+  /** From useCanShowGradeFor; false when the row has no student to reveal. */
+  canShowGradeFor: boolean;
+}): boolean {
+  return (
+    params.displayedTotal != null &&
+    isGradingTotalProvisional(params.review, params.hasHandGrading, { is_active: params.isActive }) &&
+    (!params.isObfuscated || params.canShowGradeFor)
+  );
+}
+
+/**
  * The "Total Score" cell on the student's assignment page. A student sees a hand-grading total
  * only once its review is released; until then the cell says manual grading is pending (the
  * autograder score has its own column). Staff keep the `shouldShowGradingTotal` rule, which also
