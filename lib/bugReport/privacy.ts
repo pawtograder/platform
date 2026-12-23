@@ -521,7 +521,12 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "deadline_regrade_candidates.repository_id": "none",
   "deadline_regrade_candidates.reservation_generation": "none",
   "deadline_regrade_candidates.sha": "none",
+  // The reason a preview failed: an error message, which can quote file names or output.
+  "deadline_regrade_candidates.staged_error": "free_text",
+  // A GitHub Actions run URL, which names the student's repository.
+  "deadline_regrade_candidates.staged_run_url": "handle",
   "deadline_regrade_candidates.staged_score": "grade",
+  "deadline_regrade_candidates.staged_started_at": "none",
   "deadline_regrade_candidates.staged_status": "none",
   "deadline_regrade_candidates.staged_submission_id": "none",
   "deadline_regrade_candidates.staged_triggered_at": "none",
@@ -2448,7 +2453,18 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].bare_regrade_requests[*].assignee_name": "name",
     "$[*].bare_regrade_requests[*].assignee_email": "email"
   },
+  _deadline_regrade_active_state: {
+    $: "none",
+    "$[*].score": "grade",
+    "$[*].autograder_score": "grade",
+    "$[*].hand_points": "grade"
+  },
   _deadline_regrade_enumerate: "none",
+  _deadline_regrade_group_member: "none",
+  _deadline_regrade_preview_busy: "none",
+  _deadline_regrade_preview_claimable: "none",
+  _deadline_regrade_submission_pushed_at: "none",
+  _deadline_regrade_submission_score: "grade",
   // DRAFT: new entry, review and remove this comment
   // boolean: whether this transaction already ran a deferred recompute for the key
   _deferred_recompute_claim: "none",
@@ -2584,7 +2600,12 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   answer_help_request_check_in: "none",
   // Service-role atomic commit for autograder config/points; returns status and revision integer.
   apply_autograder_solution_config: "none",
-  apply_deadline_regrade: { $: "none", "$.old_score": "grade", "$.new_score": "grade" },
+  apply_deadline_regrade: {
+    $: "none",
+    "$.old_score": "grade",
+    "$.new_score": "grade",
+    "$.old_hand_points": "grade"
+  },
   apply_late_token_extension: { $: "none", "$.tokens_needed": "grade", "$.tokens_remaining": "grade" },
   assignment_due_date_exception_lock_key: "none",
   assignment_repo_setup_jobs_dead_lettered: {
@@ -2765,6 +2786,13 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   discussion_private_post_readers: "none",
   discussion_reply_can_answer: "none",
   discussion_threads_readable_by: "none",
+  deadline_regrade_comparisons: {
+    $: "none",
+    "$[*].current_score": "grade",
+    "$[*].current_autograder_score": "grade",
+    "$[*].current_hand_points": "grade",
+    "$[*].staged_score": "grade"
+  },
   dismiss_deadline_regrade_batch: "none",
   dual_active_invariants_version: "none",
   enqueue_assignment_repo_setup: "none",

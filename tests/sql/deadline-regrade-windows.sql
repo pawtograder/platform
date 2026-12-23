@@ -343,15 +343,19 @@ BEGIN
 END $$;
 SELECT pg_temp.as_user(pg_temp.u('instructor'));
 DO $$
-DECLARE v_c record; v_res jsonb; v_cand bigint;
+DECLARE v_c record; v_res jsonb; v_cand bigint; v_cmp record;
 BEGIN
   -- frank's candidate now lives in the latest review (carried forward with its preview).
   SELECT * INTO v_c FROM public.deadline_regrade_candidates
   WHERE batch_id = (SELECT v FROM ids WHERE k = 'batch_carry') AND repository_id = 991106;
   PERFORM pg_temp.ok(v_c.staged_submission_id = (SELECT v FROM ids WHERE k = 'frank_sub'), 'frank''s preview was carried forward');
-  v_res := public.apply_deadline_regrade(v_c.id, v_c.current_submission_id, v_c.current_score, v_c.staged_submission_id + 1, v_c.staged_score);
+  -- Promote with what the page shows (deadline_regrade_comparisons).
+  SELECT * INTO v_cmp FROM public.deadline_regrade_comparisons(v_c.batch_id) x WHERE x.candidate_id = v_c.id;
+  v_res := public.apply_deadline_regrade(v_c.id, v_cmp.current_submission_id, v_cmp.current_score,
+                                         v_cmp.staged_submission_id + 1, v_cmp.staged_score);
   PERFORM pg_temp.ok(v_res->>'status' = 'active_changed', 'a different staged submission than the page showed is not promoted');
-  v_res := public.apply_deadline_regrade(v_c.id, v_c.current_submission_id, v_c.current_score, v_c.staged_submission_id, v_c.staged_score);
+  v_res := public.apply_deadline_regrade(v_c.id, v_cmp.current_submission_id, v_cmp.current_score,
+                                         v_cmp.staged_submission_id, v_cmp.staged_score);
   PERFORM pg_temp.ok(v_res->>'status' = 'applied', 'the reviewed preview is promoted');
 END $$;
 SELECT pg_temp.as_user(pg_temp.u('frank'));

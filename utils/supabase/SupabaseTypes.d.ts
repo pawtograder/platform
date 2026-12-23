@@ -2643,7 +2643,10 @@ export type Database = {
           repository_id: number;
           reservation_generation: number;
           sha: string;
+          staged_error: Pii<"free_text", string> | null;
+          staged_run_url: Pii<"handle", string> | null;
           staged_score: Pii<"grade", number> | null;
+          staged_started_at: string | null;
           staged_status: string;
           staged_submission_id: number | null;
           staged_triggered_at: string | null;
@@ -2669,7 +2672,10 @@ export type Database = {
           repository_id: number;
           reservation_generation?: number;
           sha: string;
+          staged_error?: string | null;
+          staged_run_url?: string | null;
           staged_score?: number | null;
+          staged_started_at?: string | null;
           staged_status?: string;
           staged_submission_id?: number | null;
           staged_triggered_at?: string | null;
@@ -2695,7 +2701,10 @@ export type Database = {
           repository_id?: number;
           reservation_generation?: number;
           sha?: string;
+          staged_error?: string | null;
+          staged_run_url?: string | null;
           staged_score?: number | null;
+          staged_started_at?: string | null;
           staged_status?: string;
           staged_submission_id?: number | null;
           staged_triggered_at?: string | null;
@@ -14182,6 +14191,24 @@ export type Database = {
         Args: { p_check_ids: number[]; p_class_id: number; p_rubric_id: number };
         Returns: Json;
       };
+      _deadline_regrade_active_state: {
+        Args: {
+          p_assignment_group_id: number;
+          p_assignment_id: number;
+          p_profile_id: string;
+        };
+        Returns: {
+          autograder_score: number;
+          comment_count: number;
+          completed: boolean;
+          hand_graded: boolean;
+          hand_points: number;
+          pushed_at: string;
+          released: boolean;
+          score: number;
+          submission_id: number;
+        }[];
+      };
       _deadline_regrade_enumerate: {
         Args: {
           p_assignment_id: number;
@@ -14190,6 +14217,30 @@ export type Database = {
           p_old_due_date: string;
           p_old_minutes_due_after_lab: number;
         };
+        Returns: number;
+      };
+      _deadline_regrade_group_member: {
+        Args: { p_assignment_group_id: number };
+        Returns: string;
+      };
+      _deadline_regrade_preview_busy: {
+        Args: {
+          p_in_flight: boolean;
+          p_started_at: string;
+          p_triggered_at: string;
+        };
+        Returns: boolean;
+      };
+      _deadline_regrade_preview_claimable: {
+        Args: { p_in_flight: boolean; p_triggered_at: string };
+        Returns: boolean;
+      };
+      _deadline_regrade_submission_pushed_at: {
+        Args: { p_submission_id: number };
+        Returns: string;
+      };
+      _deadline_regrade_submission_score: {
+        Args: { p_submission_id: number };
         Returns: number;
       };
       _deferred_recompute_claim: { Args: { p_key: string }; Returns: boolean };
@@ -14628,6 +14679,7 @@ export type Database = {
       };
       apply_deadline_regrade: {
         Args: {
+          p_acknowledge_hand_grading?: boolean;
           p_candidate_id: number;
           p_expected_current_score: number;
           p_expected_current_submission_id: number;
@@ -15404,6 +15456,24 @@ export type Database = {
       };
       custom_access_token_hook: { Args: { event: Json }; Returns: Json };
       deactivate_expired_polls: { Args: never; Returns: undefined };
+      deadline_regrade_comparisons: {
+        Args: { p_batch_id: number };
+        Returns: {
+          candidate_id: number;
+          current_autograder_score: number | null;
+          current_comment_count: number | null;
+          current_completed: boolean | null;
+          current_hand_points: number | null;
+          current_pushed_at: string | null;
+          current_released: boolean | null;
+          current_score: number | null;
+          current_submission_id: number | null;
+          needs_acknowledgement: boolean;
+          newer_than_candidate: boolean;
+          staged_score: number | null;
+          staged_submission_id: number | null;
+        }[];
+      };
       delete_assignment_with_all_data: {
         Args: {
           p_assignment_id: number;
@@ -17183,7 +17253,13 @@ export type Database = {
         Returns: number;
       };
       regrade_fail_preview_run: {
-        Args: { p_generation: number; p_repository_id: number; p_sha: string };
+        Args: {
+          p_generation: number;
+          p_reason?: string;
+          p_repository_id: number;
+          p_run_url?: string;
+          p_sha: string;
+        };
         Returns: undefined;
       };
       regrade_release_preview_run: {
