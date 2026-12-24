@@ -66,9 +66,12 @@ async function listen(client: SupabaseClient<Database>, topic: string): Promise<
     await client.removeChannel(channel);
     throw err;
   }
+  // The longest lease allowed (3600 s), not the default 150 s: the serial file can outlast that, and
+  // safe_broadcast() would then go silent mid-run.
   const { error } = await client.rpc("register_realtime_subscription", {
     p_channel: topic,
-    p_client_id: randomUUID()
+    p_client_id: randomUUID(),
+    p_lease_seconds: 3600
   });
   if (error) {
     await client.removeChannel(channel);
