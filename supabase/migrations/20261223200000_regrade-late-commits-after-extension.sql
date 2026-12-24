@@ -2066,7 +2066,8 @@ create or replace function public._deadline_regrade_active_state(
   autograder_score numeric,
   released boolean,
   completed boolean,
-  -- The review total less the autograder's tests and annotations.
+  -- The review total less the autograder's tests and annotations: hand grading,
+  -- tweak and individual adjustments.
   hand_points numeric,
   -- Grading comments, not counting the autograder's annotations.
   comment_count integer,

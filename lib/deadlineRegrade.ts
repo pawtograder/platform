@@ -243,13 +243,19 @@ export function describeReplacedGrade(
     c.current_released ? "released" : c.current_completed ? "grading completed, not released" : "not released"
   );
   const hand = Number(c.current_hand_points ?? 0);
-  if (hand !== 0) parts.push(`includes ${hand} hand-graded ${Math.abs(hand) === 1 ? "point" : "points"}`);
+  const adjustments = Number(c.current_student_tweak_count ?? 0);
+  const adjustmentText = `${adjustments} individual ${adjustments === 1 ? "adjustment" : "adjustments"} for group members`;
+  // The hand-graded points are the review total less the autograder's tests and annotations, so
+  // they already include the individual adjustments: name those as part of the points, not as more.
+  if (hand !== 0) {
+    parts.push(
+      `includes ${hand} hand-graded ${Math.abs(hand) === 1 ? "point" : "points"}` +
+        (adjustments > 0 ? ` (counting ${adjustmentText})` : "")
+    );
+  }
   const comments = Number(c.current_comment_count ?? 0);
   if (comments > 0) parts.push(`${comments} grading ${comments === 1 ? "comment" : "comments"}`);
-  const adjustments = Number(c.current_student_tweak_count ?? 0);
-  if (adjustments > 0) {
-    parts.push(`${adjustments} individual ${adjustments === 1 ? "adjustment" : "adjustments"} for group members`);
-  }
+  if (adjustments > 0 && hand === 0) parts.push(adjustmentText);
   const next = c.staged_score === null || c.staged_score === undefined ? "no score" : `${c.staged_score}`;
   return `${parts.join(", ")}, becomes ${next}, unreleased`;
 }

@@ -176,8 +176,20 @@ describe("deadline regrade helpers", () => {
         })
       )
     ).toBe(
-      "75, not released, includes 5 hand-graded points, 1 individual adjustment for group members, becomes 90, unreleased"
+      "75, not released, includes 5 hand-graded points (counting 1 individual adjustment for group members), becomes 90, unreleased"
     );
+    // Adjustments that add up to nothing still change the members' lines.
+    expect(
+      lib.describeReplacedGrade(
+        comparison(1, {
+          current_score: 70,
+          current_released: true,
+          current_hand_points: 0,
+          current_comment_count: 0,
+          current_student_tweak_count: 2
+        })
+      )
+    ).toBe("70, released, 2 individual adjustments for group members, becomes 90, unreleased");
   });
 
   it("tells a queued preview from a running one by the database's limits", () => {
@@ -374,7 +386,12 @@ describe("regrade-late-commits page", () => {
     );
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Promote" }));
-    expect(await screen.findByText(/1 individual adjustment for group members/)).toBeTruthy();
+    // The adjustment is part of the 5 hand-graded points, not more on top of them.
+    expect(
+      await screen.findByText(
+        /75, not released, includes 5 hand-graded points \(counting 1 individual adjustment for group members\), becomes 90, unreleased/
+      )
+    ).toBeTruthy();
     expect(mockApply).not.toHaveBeenCalled();
   });
 
