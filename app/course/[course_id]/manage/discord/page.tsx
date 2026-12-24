@@ -33,8 +33,9 @@ import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 /**
- * Admin page for configuring Discord server integration for a class
- * Accessible to instructors and graders, but only instructors can edit settings
+ * Course Settings → Integrations: the Discord server and the office hours / events calendars for a
+ * class. The route is still /manage/discord because the Discord install and disconnect flows redirect
+ * here. Accessible to instructors and graders, but only instructors can edit settings.
  */
 export default function DiscordManagementPage() {
   const errorRole = useStaffErrorRole();
@@ -93,6 +94,18 @@ export default function DiscordManagementPage() {
   // that panel exists.
   const isServerConfigured = !!course?.discord_server_id;
   const isCalendarConfigured = !!(course?.office_hours_ics_url || course?.events_ics_url);
+
+  // The Calendar section starts collapsed once a calendar is set. The create and edit queue dialogs
+  // link to #calendar, so opening the page through that link expands it. null: not toggled yet.
+  const [calendarOpen, setCalendarOpen] = useState<boolean | null>(null);
+  useEffect(() => {
+    const openForHash = () => {
+      if (window.location.hash === "#calendar") setCalendarOpen(true);
+    };
+    openForHash();
+    window.addEventListener("hashchange", openForHash);
+    return () => window.removeEventListener("hashchange", openForHash);
+  }, []);
 
   if (!isStaff) {
     return (
@@ -170,9 +183,18 @@ export default function DiscordManagementPage() {
   return (
     <VStack align="stretch" gap={6} w="100%" p={4}>
       <Box>
+        <Heading size="lg" mb={2}>
+          Integrations
+        </Heading>
+        <Text fontSize="sm" color="fg.muted">
+          Connect this class to a Discord server and to the calendars that set office hours schedules.
+        </Text>
+      </Box>
+
+      <Box>
         <HStack gap={2} mb={2}>
           <Icon as={BsDiscord} size="xl" />
-          <Heading size="lg">Discord Integration</Heading>
+          <Heading size="md">Discord</Heading>
         </HStack>
         <Text fontSize="sm" color="fg.muted">
           Configure Discord server integration for this class. When enabled, help requests and regrade requests will be
@@ -341,9 +363,37 @@ export default function DiscordManagementPage() {
         </Collapsible.Root>
       </Box>
 
-      {/* Calendar Integration */}
-      <Box borderWidth="1px" borderRadius="md" p={4}>
-        <Collapsible.Root defaultOpen={!isCalendarConfigured}>
+      {/* Information Box */}
+      <Box borderWidth="1px" borderRadius="md" p={4} bg="bg.info">
+        <VStack align="stretch" gap={2}>
+          <HStack>
+            <Icon as={BsInfoCircle} />
+            <Heading size="sm">How It Works</Heading>
+          </HStack>
+          <Text fontSize="sm">Once configured, the Discord bot will automatically:</Text>
+          <Stack as="ul" pl={4} fontSize="sm" gap={1}>
+            <li>Create channels for assignments, labs, and office hours queues</li>
+            <li>Post help requests to the appropriate office hours channel</li>
+            <li>Post regrade requests to the #regrades channel</li>
+            <li>Update messages when request status changes</li>
+            {/* The office-hours duty and event start/end announcements were removed, not moved: they
+                were disabled by 20260109111546_disable_calendar_discord_notifications.sql, and
+                supabase/functions/calendar-sync/index.ts still marks that path "Currently unused".
+                Promising them here was the only place the product still claimed they happen. */}
+          </Stack>
+          <Text fontSize="sm" mt={2}>
+            Staff members can click the Discord icon on help requests and regrade requests to open the Discord message
+            in a new tab for side-chat.
+          </Text>
+        </VStack>
+      </Box>
+
+      {/* Calendar. id="calendar" is the target of the link in the create / edit queue dialogs. */}
+      <Box id="calendar" borderWidth="1px" borderRadius="md" p={4} scrollMarginTop="80px">
+        <Collapsible.Root
+          open={calendarOpen ?? !isCalendarConfigured}
+          onOpenChange={(details) => setCalendarOpen(details.open)}
+        >
           <Collapsible.Trigger asChild>
             <HStack
               justify="space-between"
@@ -356,7 +406,7 @@ export default function DiscordManagementPage() {
             >
               <HStack gap={2}>
                 <Icon as={BsCalendar} />
-                <Heading size="md">Calendar Integration</Heading>
+                <Heading size="md">Calendar</Heading>
                 {isCalendarConfigured && (
                   <Text fontSize="sm" color="fg.muted" fontWeight="normal">
                     (Configured, will auto-sync every 5 minutes)
@@ -382,7 +432,9 @@ export default function DiscordManagementPage() {
                         </Text>
                         <Text fontSize="sm">
                           <strong>Office Hours Calendar:</strong> For staff schedules. Event titles should be in the
-                          format &quot;Name (Queue)&quot; or just &quot;Name&quot;.
+                          format &quot;Name (Queue)&quot; or just &quot;Name&quot;. An event appears on a queue&apos;s
+                          schedule when the text in parentheses at the end of its title matches the queue&apos;s name,
+                          ignoring capitalization.
                         </Text>
                         <Text fontSize="sm">
                           <strong>Events Calendar:</strong> For staff meetings, etc. Not shown to students.
@@ -411,7 +463,9 @@ export default function DiscordManagementPage() {
                   disabled={!isInstructor}
                 />
                 <Field.HelperText>
-                  Public ICS feed URL for office hours schedule. Events will be displayed to students.
+                  Public ICS feed URL for office hours schedule. Events will be displayed to students. An event whose
+                  title ends with a queue name in parentheses, such as &quot;Ada Lovelace (General Help)&quot;, appears
+                  on that queue&apos;s schedule.
                 </Field.HelperText>
               </Field.Root>
 
@@ -449,31 +503,6 @@ export default function DiscordManagementPage() {
             </VStack>
           </Collapsible.Content>
         </Collapsible.Root>
-      </Box>
-
-      {/* Information Box */}
-      <Box borderWidth="1px" borderRadius="md" p={4} bg="bg.info">
-        <VStack align="stretch" gap={2}>
-          <HStack>
-            <Icon as={BsInfoCircle} />
-            <Heading size="sm">How It Works</Heading>
-          </HStack>
-          <Text fontSize="sm">Once configured, the Discord bot will automatically:</Text>
-          <Stack as="ul" pl={4} fontSize="sm" gap={1}>
-            <li>Create channels for assignments, labs, and office hours queues</li>
-            <li>Post help requests to the appropriate office hours channel</li>
-            <li>Post regrade requests to the #regrades channel</li>
-            <li>Update messages when request status changes</li>
-            {/* The office-hours duty and event start/end announcements were removed, not moved: they
-                were disabled by 20260109111546_disable_calendar_discord_notifications.sql, and
-                supabase/functions/calendar-sync/index.ts still marks that path "Currently unused".
-                Promising them here was the only place the product still claimed they happen. */}
-          </Stack>
-          <Text fontSize="sm" mt={2}>
-            Staff members can click the Discord icon on help requests and regrade requests to open the Discord message
-            in a new tab for side-chat.
-          </Text>
-        </VStack>
       </Box>
     </VStack>
   );
