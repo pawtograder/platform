@@ -292,6 +292,13 @@ const FOREIGN_KEYS: Record<
     target: "submissions",
     onDelete: "no action",
     note: "cleared by cleanup_individual_repositories_for_assignment and deleted by delete_assignment_with_all_data"
+  },
+  auto_assign_review_tombstones_submission_id_fkey: {
+    table: "auto_assign_review_tombstones",
+    column: "submission_id",
+    target: "submissions",
+    onDelete: "no action",
+    note: "deleted by cleanup_individual_repositories_for_assignment and delete_assignment_with_all_data after their review_assignments delete, which records the tombstones"
   }
 };
 

@@ -560,7 +560,9 @@ WITH CHECK (true);
 -- Prevents the 5-minute auto-assignment cron from recreating a review an instructor deliberately
 -- unassigned or cleared (e.g., via ReviewsTable delete or clear_unfinished_review_assignments).
 CREATE TABLE IF NOT EXISTS public.auto_assign_review_tombstones (
-  submission_id bigint NOT NULL REFERENCES public.submissions(id) ON DELETE CASCADE,
+  -- NO ACTION like every foreign key into submissions: the registered delete paths below clear
+  -- these rows explicitly (scripts/CheckDeletePaths.ts).
+  submission_id bigint NOT NULL REFERENCES public.submissions(id),
   rubric_id bigint NOT NULL REFERENCES public.rubrics(id) ON DELETE CASCADE,
   assignment_id bigint NOT NULL REFERENCES public.assignments(id) ON DELETE CASCADE,
   class_id bigint NOT NULL REFERENCES public.classes(id) ON DELETE CASCADE,
@@ -625,6 +627,850 @@ CREATE TRIGGER trg_review_assignments_record_auto_assign_tombstone
 AFTER DELETE ON public.review_assignments
 FOR EACH ROW
 EXECUTE FUNCTION public._review_assignments_record_auto_assign_tombstone();
+
+-- Registered delete paths for submissions (scripts/CheckDeletePaths.ts, AGENTS.md "Deleting
+-- repositories and submissions"). auto_assign_review_tombstones references submissions with NO
+-- ACTION, and both functions delete review_assignments before submissions, which records a
+-- tombstone per deleted review, so each clears the tombstones before deleting the submissions.
+-- Verbatim copies of the latest definitions (20261223200000_regrade-late-commits-after-extension.sql)
+-- with only that delete added. delete_repository_rows never deletes submissions and needs no change.
+CREATE OR REPLACE FUNCTION public.cleanup_individual_repositories_for_assignment(p_class_id bigint, p_assignment_id bigint)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE
+    v_github_org text;
+    v_repo record;
+    v_org_name text;
+    v_repo_name text;
+    v_individual_repo_ids bigint[];
+    v_submission_ids bigint[];
+    v_enqueued integer := 0;
+    v_deleted_repos integer := 0;
+    v_repositories_skipped_unparseable integer := 0;
+    v_skipped_org_mismatch integer := 0;
+    v_skipped_org_mismatch_details jsonb := '[]'::jsonb;
+    v_forgejo_queued integer := 0;
+    v_skipped_not_in_group integer := 0;
+    v_kept_message text;
+BEGIN
+    IF auth.uid() IS NULL THEN
+        RAISE EXCEPTION 'Not authenticated';
+    END IF;
+    IF p_class_id IS NULL OR p_class_id NOT IN (SELECT public.user_class_ids_with_capability('manage_student_repositories')) THEN
+        RAISE EXCEPTION 'Not authorized to clean up individual repositories in this class'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+
+    SELECT github_org INTO v_github_org
+    FROM public.classes
+    WHERE id = p_class_id;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM public.assignments a
+        WHERE a.id = p_assignment_id AND a.class_id = p_class_id
+    ) THEN
+        RAISE EXCEPTION 'Assignment not found for this course';
+    END IF;
+
+    SELECT coalesce(array_agg(r.id) FILTER (
+               WHERE r.git_provider <> 'forgejo' OR membership.found
+           ), '{}'),
+           count(*) FILTER (WHERE r.git_provider = 'forgejo' AND membership.found IS NULL)::integer
+    INTO v_individual_repo_ids, v_skipped_not_in_group
+    FROM public.repositories r
+    LEFT JOIN LATERAL (
+        SELECT true AS found
+        FROM public.assignment_groups_members m
+        WHERE r.git_provider = 'forgejo'
+          AND m.assignment_id = r.assignment_id AND m.profile_id = r.profile_id
+        LIMIT 1
+        FOR UPDATE OF m
+    ) membership ON true
+    WHERE r.class_id = p_class_id
+      AND r.assignment_id = p_assignment_id
+      AND r.assignment_group_id IS NULL
+      AND r.profile_id IS NOT NULL;
+
+    IF v_skipped_not_in_group > 0 THEN
+        v_kept_message := format(
+            'Kept %s Forgejo %s for students who are not in a group.',
+            v_skipped_not_in_group,
+            CASE WHEN v_skipped_not_in_group = 1 THEN 'repository' ELSE 'repositories' END
+        );
+    END IF;
+
+    IF cardinality(v_individual_repo_ids) = 0 THEN
+        RETURN jsonb_build_object(
+            'message', coalesce(v_kept_message, 'No individual repositories found for this assignment.'),
+            'summary', jsonb_build_object(
+                'repositories_enqueued_for_archive', 0,
+                'repositories_deleted', 0,
+                'submissions_deleted', 0,
+                'repositories_skipped_unparseable', 0,
+                'skipped_org_mismatch', 0,
+                'skipped_org_mismatch_details', '[]'::jsonb,
+                'forgejo_repositories_queued_for_archive', 0,
+                'skipped_not_in_group', v_skipped_not_in_group
+            )
+        );
+    END IF;
+
+    SELECT coalesce(array_agg(s.id), '{}')
+    INTO v_submission_ids
+    FROM public.submissions s
+    WHERE s.repository_id = ANY (v_individual_repo_ids);
+
+    FOR v_repo IN
+        SELECT r.id, r.repository, r.is_github_ready, r.git_provider
+        FROM public.repositories r
+        WHERE r.id = ANY (v_individual_repo_ids)
+    LOOP
+        IF v_repo.git_provider = 'forgejo' THEN
+            IF v_repo.repository LIKE '%_/_%' THEN
+                v_forgejo_queued := v_forgejo_queued + 1;
+            END IF;
+            CONTINUE;
+        END IF;
+
+        IF v_github_org IS NULL OR v_github_org = '' THEN
+            RAISE EXCEPTION 'Course has no GitHub organization configured';
+        END IF;
+
+        IF v_repo.repository IS NULL
+           OR v_repo.repository = ''
+           OR position('/' IN v_repo.repository) = 0
+        THEN
+            v_repositories_skipped_unparseable := v_repositories_skipped_unparseable + 1;
+            CONTINUE;
+        END IF;
+
+        v_org_name := split_part(v_repo.repository, '/', 1);
+        v_repo_name := split_part(v_repo.repository, '/', 2);
+
+        IF v_org_name IS NULL OR v_org_name = '' OR v_repo_name IS NULL OR v_repo_name = '' THEN
+            v_repositories_skipped_unparseable := v_repositories_skipped_unparseable + 1;
+            CONTINUE;
+        END IF;
+
+        IF v_org_name != v_github_org THEN
+            v_skipped_org_mismatch := v_skipped_org_mismatch + 1;
+            v_skipped_org_mismatch_details := v_skipped_org_mismatch_details || jsonb_build_array(
+                jsonb_build_object(
+                    'repository', v_repo.repository,
+                    'org_name', v_org_name
+                )
+            );
+            CONTINUE;
+        END IF;
+
+        IF coalesce(v_repo.is_github_ready, false) THEN
+            PERFORM public.enqueue_github_archive_repo(
+                p_class_id,
+                v_org_name,
+                v_repo_name,
+                'cleanup-individual-repos-' || v_repo.id::text,
+                'github'
+            );
+            v_enqueued := v_enqueued + 1;
+        END IF;
+    END LOOP;
+
+    IF v_submission_ids IS NOT NULL AND cardinality(v_submission_ids) > 0 THEN
+        UPDATE public.repository_check_runs rcr
+        SET target_submission_id = NULL
+        WHERE rcr.target_submission_id = ANY (v_submission_ids);
+
+        UPDATE public.grader_results gr
+        SET rerun_for_submission_id = NULL
+        WHERE gr.rerun_for_submission_id = ANY (v_submission_ids);
+
+        UPDATE public.assignment_leaderboard al
+        SET submission_id = NULL
+        WHERE al.submission_id = ANY (v_submission_ids);
+
+        UPDATE public.deadline_regrade_candidates drc
+        SET current_submission_id = CASE WHEN drc.current_submission_id = ANY (v_submission_ids) THEN NULL ELSE drc.current_submission_id END,
+            staged_submission_id = CASE WHEN drc.staged_submission_id = ANY (v_submission_ids) THEN NULL ELSE drc.staged_submission_id END
+        WHERE drc.current_submission_id = ANY (v_submission_ids)
+           OR drc.staged_submission_id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_regrade_request_comments srrc
+        USING public.submission_regrade_requests srr
+        WHERE srrc.submission_regrade_request_id = srr.id
+          AND srr.submission_id = ANY (v_submission_ids);
+
+        UPDATE public.submission_comments sc
+        SET regrade_request_id = NULL
+        WHERE sc.regrade_request_id IN (
+            SELECT id FROM public.submission_regrade_requests
+            WHERE submission_id = ANY (v_submission_ids)
+        );
+
+        UPDATE public.submission_file_comments sfc
+        SET regrade_request_id = NULL
+        WHERE sfc.regrade_request_id IN (
+            SELECT id FROM public.submission_regrade_requests
+            WHERE submission_id = ANY (v_submission_ids)
+        );
+
+        UPDATE public.submission_artifact_comments sac
+        SET regrade_request_id = NULL
+        WHERE sac.regrade_request_id IN (
+            SELECT id FROM public.submission_regrade_requests
+            WHERE submission_id = ANY (v_submission_ids)
+        );
+
+        DELETE FROM public.submission_regrade_requests
+        WHERE submission_id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_artifact_comments sac
+        USING public.submission_artifacts sa
+        JOIN public.submissions s ON sa.submission_id = s.id
+        WHERE sac.submission_artifact_id = sa.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_artifacts sa
+        USING public.submissions s
+        WHERE sa.submission_id = s.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_file_comments sfc
+        USING public.submission_files sf
+        JOIN public.submissions s ON sf.submission_id = s.id
+        WHERE sfc.submission_file_id = sf.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_files sf
+        USING public.submissions s
+        WHERE sf.submission_id = s.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_comments sc
+        USING public.submissions s
+        WHERE sc.submission_id = s.id
+          AND s.id = ANY (v_submission_ids)
+          AND sc.regrade_request_id IS NULL;
+
+        DELETE FROM public.grader_result_test_output grto
+        USING public.grader_result_tests grt
+        JOIN public.grader_results gr ON grt.grader_result_id = gr.id
+        JOIN public.submissions s ON gr.submission_id = s.id
+        WHERE grto.grader_result_test_id = grt.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.grader_result_tests grt
+        USING public.grader_results gr
+        JOIN public.submissions s ON gr.submission_id = s.id
+        WHERE grt.grader_result_id = gr.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.grader_result_output gro
+        USING public.grader_results gr
+        JOIN public.submissions s ON gr.submission_id = s.id
+        WHERE gro.grader_result_id = gr.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.grader_results gr
+        USING public.submissions s
+        WHERE gr.submission_id = s.id
+          AND s.id = ANY (v_submission_ids);
+
+        UPDATE public.submissions s
+        SET grading_review_id = NULL
+        WHERE s.id = ANY (v_submission_ids)
+          AND s.grading_review_id IS NOT NULL;
+
+        DELETE FROM public.review_assignments ra
+        WHERE ra.submission_id = ANY (v_submission_ids);
+
+        -- Deleting the review assignments above records auto-assign tombstones, which reference
+        -- submissions with NO ACTION.
+        DELETE FROM public.auto_assign_review_tombstones t
+        WHERE t.submission_id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_reviews sr
+        USING public.submissions s
+        WHERE sr.submission_id = s.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.submissions s
+        WHERE s.id = ANY (v_submission_ids);
+    END IF;
+
+    v_deleted_repos := public.delete_repository_rows(v_individual_repo_ids);
+
+    RETURN jsonb_build_object(
+        'message', format(
+            'Queued %s individual repositories for archival on GitHub and %s on Forgejo, and removed %s repository row(s) locally.',
+            v_enqueued,
+            v_forgejo_queued,
+            v_deleted_repos
+        ) || coalesce(' ' || v_kept_message, ''),
+        'summary', jsonb_build_object(
+            'repositories_enqueued_for_archive', v_enqueued,
+            'repositories_deleted', v_deleted_repos,
+            'submissions_deleted', coalesce(cardinality(v_submission_ids), 0)::integer,
+            'repositories_skipped_unparseable', v_repositories_skipped_unparseable,
+            'skipped_org_mismatch', v_skipped_org_mismatch,
+            'skipped_org_mismatch_details', v_skipped_org_mismatch_details,
+            'forgejo_repositories_queued_for_archive', v_forgejo_queued,
+            'skipped_not_in_group', v_skipped_not_in_group
+        )
+    );
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.cleanup_individual_repositories_for_assignment(p_class_id bigint, p_assignment_id bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.cleanup_individual_repositories_for_assignment(p_class_id bigint, p_assignment_id bigint) TO authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.delete_assignment_with_all_data(
+    p_assignment_id bigint,
+    p_class_id bigint,
+    p_enqueue_github_archives boolean DEFAULT false,
+    p_expected_repository_ids bigint[] DEFAULT NULL
+)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE
+    v_assignment_title text;
+    v_git_provider text;
+    v_forgejo_names text[];
+    v_forgejo_repositories jsonb := '[]'::jsonb;
+    v_template_repo text;
+    v_grader_repo text;
+    v_assignment_group_ids bigint[];
+    v_gradebook_column_id bigint;
+    v_repository_ids bigint[];
+    v_repository_names text[];
+    v_github_repositories jsonb := '[]'::jsonb;
+    v_target record;
+    v_index integer := 0;
+    v_archives_queued integer := 0;
+    v_sync_msg_ids bigint[];
+    v_low_priority_sync_msg_ids bigint[];
+    v_handout_sync_msg_ids bigint[];
+    v_syncs_in_flight integer := 0;
+    v_syncs_cancelled integer := 0;
+BEGIN
+    -- Only service_role and postgres may call this (the grants set by
+    -- 20261016120000_assignment_delete_atomic_archive.sql, which CREATE OR REPLACE keeps); authorization
+    -- of the human behind the request is the calling edge function's job.
+
+    -- Check if assignment exists and belongs to the specified class
+    SELECT title, template_repo, git_provider INTO v_assignment_title, v_template_repo, v_git_provider
+    FROM public.assignments
+    WHERE id = p_assignment_id AND class_id = p_class_id FOR UPDATE; -- Lock the assignment row
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Assignment not found or does not belong to this class'
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+
+    -- Check for released submission reviews (safety check)
+    IF EXISTS (
+        SELECT 1 FROM public.submission_reviews sr
+        JOIN public.submissions s ON sr.submission_id = s.id
+        WHERE s.assignment_id = p_assignment_id AND sr.released = true
+    ) THEN
+        RAISE EXCEPTION 'Cannot delete assignment: This assignment has released submission reviews. Delete cannot proceed.'
+            USING ERRCODE = 'check_violation';
+    END IF;
+
+    -- Read before the autograder row is deleted below.
+    SELECT grader_repo INTO v_grader_repo FROM public.autograder WHERE id = p_assignment_id;
+
+    -- Lock this assignment's repository rows before looking at the queue. The only producer of
+    -- handout syncs, queue_repository_syncs, locks the same rows (`FOR UPDATE OF r`, ordered by
+    -- id, as here) before it enqueues. So a sync press either committed before this point, and
+    -- its message is visible to the scan below, or it waits here and, once this transaction
+    -- commits, finds the rows deleted and queues nothing. Without this lock it could enqueue
+    -- after the scan and a worker could start on a repository this delete is about to archive.
+    SELECT array_agg(id ORDER BY id) INTO v_repository_ids
+      FROM (
+        SELECT id FROM public.repositories
+         WHERE assignment_id = p_assignment_id
+         ORDER BY id
+         FOR UPDATE
+      ) locked;
+
+    -- The repositories the caller ran its safety checks on (that each holds only template
+    -- commits). A row created since then, e.g. by a repository-creation job that committed in
+    -- between, has not been checked, and this call would archive it or, on the synchronous
+    -- path, the edge function would DELETE it from GitHub, student work included. Now that the
+    -- rows are locked the set cannot change, so compare it and let the caller re-check.
+    IF p_expected_repository_ids IS NOT NULL
+       AND COALESCE(v_repository_ids, ARRAY[]::bigint[])
+           IS DISTINCT FROM COALESCE(ARRAY(SELECT DISTINCT u FROM unnest(p_expected_repository_ids) u ORDER BY u), ARRAY[]::bigint[])
+    THEN
+        RAISE EXCEPTION 'Cannot delete assignment: its repositories changed while the delete was being checked. Try again.'
+            USING ERRCODE = 'serialization_failure';
+    END IF;
+
+    -- Handout syncs already queued for those repositories, on every queue a sync can be on:
+    -- async_calls and async_calls_low_priority (the edge worker) and handout_sync (the git
+    -- worker, 20261222130000, whose running test is different and is described at git_q).
+    -- An unclaimed one would write a sync branch into a repository that is about to be
+    -- archived, so it is cancelled. A RUNNING one (defined below) cannot be
+    -- stopped from here: deleting its queue row does not stop the worker holding the envelope,
+    -- which may be past its row check and mutating GitHub. So the delete refuses and the
+    -- caller retries once it finishes. FOR UPDATE keeps the answer true for the rest of this
+    -- transaction, because pgmq.read claims with FOR UPDATE SKIP LOCKED. (read_ct = 0 with a
+    -- future vt is a delayed requeue, not a claim.)
+    --
+    -- The refusal applies only to a caller that leaves GitHub cleanup to this function. A
+    -- caller passing p_enqueue_github_archives = false is an assignment-delete from before this
+    -- migration, which has ALREADY committed its archive jobs: refusing it would leave those
+    -- jobs archiving an assignment that stays live, the very failure this migration fixes. It
+    -- gets the old behaviour (delete, cancel only what is not running) during the rollout.
+    IF v_repository_ids IS NOT NULL THEN
+        -- What counts as RUNNING, not merely queued:
+        --   * a claimed message: read_ct > 0 and still invisible; or
+        --   * a message whose handler has planted its marker on the repository row. A handler
+        --     that outlives its visibility timeout (a batch of 4 has been measured at ~420s
+        --     against the chart's 300s default) has a message that LOOKS unclaimed again while
+        --     its worker is still mutating GitHub. Before any GitHub write the handler sets
+        --     sync_data = {status: in_progress, msg_id, ...} and overwrites it when it ends,
+        --     so the marker lasts exactly as long as the handler. Only markers whose message is
+        --     still in the queue count: one whose message has left it (archived when the
+        --     handler ended, dead-lettered, or replaced by a requeue under a new msg_id) is
+        --     stale, so a crashed worker cannot pin an assignment for good.
+        --   * a message some worker has read (read_ct > 0) while a drain lease for its org is
+        --     live. The marker is one value per repository, so two overlapping handlers for the
+        --     same repository (H2 and H3: queue_repository_syncs serializes nothing per
+        --     repository) share it, and the newer one can overwrite and then clear it while the
+        --     older one, past its timeout, is still running. What does last for every handler is
+        --     the org slot it runs under: a leaseholder renews async_worker_slots while it works
+        --     and releases it only after every in-flight message finishes. The org is the one
+        --     the slot allocator charges a sync to (claim_org_slot_and_read,
+        --     20260914120000_async_lease_pin_org.sql): the owner in args.repository_full_name,
+        --     lowercased, on the same queue. No new handler can pick these messages up while
+        --     this transaction holds them, so a live slot means one that already has may still
+        --     be running. It is coarse (any work for the org keeps the slot live), so it is
+        --     applied only to messages that have been read at least once.
+        --     With org slots disabled (orgSlotGlobalCap 0, the chart default) there is no lease
+        --     to consult and this arm never fires; production runs with them enabled.
+        -- The window before the marker is written needs no check: the worker plants it with a
+        -- guarded UPDATE of these repository rows, which this transaction holds locked; after
+        -- the commit that UPDATE matches nothing and the worker drops the job without touching
+        -- GitHub (retireStaleSync: "the repository row is gone").
+        --
+        -- One locked scan per queue (FOR UPDATE is not allowed under UNION, but is in a CTE).
+        --
+        -- The running tests use EXISTS against markers, never IN: an IN over a set holding a NULL
+        -- yields NULL for a non-match, and a NULL `running` matches neither `WHERE running` nor
+        -- `WHERE NOT running`, which would let the delete commit with that message still queued.
+        WITH raw_markers AS (
+            -- CASE, not a WHERE conjunct: SQL does not promise to test the pattern before
+            -- the cast, and a malformed marker must be ignored rather than fail the delete.
+            SELECT CASE WHEN sync_data->>'msg_id' ~ '^[0-9]{1,18}$' THEN (sync_data->>'msg_id')::bigint END AS msg_id
+              FROM public.repositories
+             WHERE id = ANY (v_repository_ids)
+               AND sync_data->>'status' = 'in_progress'
+        ), markers AS (
+            -- A missing or malformed msg_id marks nothing as running.
+            SELECT msg_id FROM raw_markers WHERE msg_id IS NOT NULL
+        ), main_q AS (
+            SELECT q.msg_id,
+                   (q.read_ct > 0 AND q.vt > clock_timestamp())
+                   OR EXISTS (SELECT 1 FROM markers m WHERE m.msg_id = q.msg_id)
+                   OR (q.read_ct > 0 AND EXISTS (
+                         SELECT 1 FROM public.async_worker_slots sl
+                          WHERE sl.queue_name = 'async_calls'
+                            AND sl.org = lower(split_part(q.message->'args'->>'repository_full_name', '/', 1))
+                            AND sl.expires_at > clock_timestamp())) AS running
+              FROM pgmq.q_async_calls q
+             WHERE q.message->>'method' = 'sync_repo_to_handout'
+               AND q.message->'args'->>'repository_id' = ANY (v_repository_ids::text[])
+               FOR UPDATE OF q
+        ), low_q AS (
+            SELECT q.msg_id,
+                   (q.read_ct > 0 AND q.vt > clock_timestamp())
+                   OR EXISTS (SELECT 1 FROM markers m WHERE m.msg_id = q.msg_id)
+                   OR (q.read_ct > 0 AND EXISTS (
+                         SELECT 1 FROM public.async_worker_slots sl
+                          WHERE sl.queue_name = 'async_calls_low_priority'
+                            AND sl.org = lower(split_part(q.message->'args'->>'repository_full_name', '/', 1))
+                            AND sl.expires_at > clock_timestamp())) AS running
+              FROM pgmq.q_async_calls_low_priority q
+             WHERE q.message->>'method' = 'sync_repo_to_handout'
+               AND q.message->'args'->>'repository_id' = ANY (v_repository_ids::text[])
+               FOR UPDATE OF q
+        ), git_q AS (
+            -- The git worker's queue (20261222130000). Its heartbeat keeps vt in the future for
+            -- as long as a job runs, so a claimed message is a running one and there is no org
+            -- slot to consult; the marker arm still covers a heartbeat that failed mid-job. A
+            -- shadow copy pushes nothing and writes nothing to the repository, so it is never
+            -- running and is always cancelled.
+            SELECT q.msg_id,
+                   q.message->'shadow' IS DISTINCT FROM 'true'::jsonb
+                   AND ((q.read_ct > 0 AND q.vt > clock_timestamp())
+                        OR EXISTS (SELECT 1 FROM markers m WHERE m.msg_id = q.msg_id)) AS running
+              FROM pgmq.q_handout_sync q
+             WHERE q.message->>'method' = 'sync_repo_to_handout'
+               AND q.message->'args'->>'repository_id' = ANY (v_repository_ids::text[])
+               FOR UPDATE OF q
+        )
+        SELECT (SELECT array_agg(msg_id) FROM main_q WHERE NOT running),
+               (SELECT array_agg(msg_id) FROM low_q WHERE NOT running),
+               (SELECT array_agg(msg_id) FROM git_q WHERE NOT running),
+               (SELECT count(*) FROM main_q WHERE running) + (SELECT count(*) FROM low_q WHERE running)
+                 + (SELECT count(*) FROM git_q WHERE running)
+          INTO v_sync_msg_ids, v_low_priority_sync_msg_ids, v_handout_sync_msg_ids, v_syncs_in_flight;
+
+        IF v_syncs_in_flight > 0 AND p_enqueue_github_archives THEN
+            RAISE EXCEPTION 'Cannot delete assignment: % handout sync(s) for its repositories are running right now. Try again in a few minutes.',
+                v_syncs_in_flight
+                USING ERRCODE = 'object_in_use';
+        END IF;
+
+        IF v_sync_msg_ids IS NOT NULL THEN
+            SELECT count(*) INTO v_syncs_cancelled FROM pgmq.delete('async_calls', v_sync_msg_ids);
+        END IF;
+        IF v_low_priority_sync_msg_ids IS NOT NULL THEN
+            v_syncs_cancelled := v_syncs_cancelled
+                + (SELECT count(*) FROM pgmq.delete('async_calls_low_priority', v_low_priority_sync_msg_ids));
+        END IF;
+        IF v_handout_sync_msg_ids IS NOT NULL THEN
+            v_syncs_cancelled := v_syncs_cancelled
+                + (SELECT count(*) FROM pgmq.delete('handout_sync', v_handout_sync_msg_ids));
+        END IF;
+    END IF;
+
+    -- Get assignment group IDs for this assignment
+    SELECT array_agg(id) INTO v_assignment_group_ids
+    FROM public.assignment_groups
+    WHERE assignment_id = p_assignment_id;
+
+    -- Get the gradebook column ID for this assignment
+    SELECT gradebook_column_id INTO v_gradebook_column_id
+    FROM public.assignments
+    WHERE id = p_assignment_id;
+
+    -- Start transaction
+    BEGIN
+        -- Remove gradebook column dependencies first (if this assignment has a gradebook column)
+        IF v_gradebook_column_id IS NOT NULL THEN
+            UPDATE public.gradebook_columns
+            SET dependencies = jsonb_set(
+                COALESCE(dependencies, '{}'::jsonb),
+                '{gradebook_columns}',
+                to_jsonb(
+                    array_remove(
+                        ARRAY(SELECT jsonb_array_elements_text(COALESCE(dependencies->'gradebook_columns', '[]'::jsonb)))::bigint[],
+                        v_gradebook_column_id
+                    )
+                )
+            )
+            WHERE class_id = p_class_id
+              AND id != v_gradebook_column_id
+              AND dependencies IS NOT NULL
+              AND dependencies->'gradebook_columns' IS NOT NULL
+              AND dependencies->'gradebook_columns' @> to_jsonb(ARRAY[v_gradebook_column_id]::bigint[]);
+        END IF;
+
+        -- Delete in order to respect foreign key constraints
+
+        -- Delete submission regrade request comments
+        DELETE FROM public.submission_regrade_request_comments srrc
+        USING public.submission_regrade_requests srr
+        WHERE srrc.submission_regrade_request_id = srr.id AND srr.assignment_id = p_assignment_id;
+
+        -- Handle circular FK constraints: clear regrade_request_id references first
+        UPDATE public.submission_comments
+        SET regrade_request_id = NULL
+        WHERE regrade_request_id IN (
+            SELECT id FROM public.submission_regrade_requests WHERE assignment_id = p_assignment_id
+        );
+
+        UPDATE public.submission_file_comments
+        SET regrade_request_id = NULL
+        WHERE regrade_request_id IN (
+            SELECT id FROM public.submission_regrade_requests WHERE assignment_id = p_assignment_id
+        );
+
+        UPDATE public.submission_artifact_comments
+        SET regrade_request_id = NULL
+        WHERE regrade_request_id IN (
+            SELECT id FROM public.submission_regrade_requests WHERE assignment_id = p_assignment_id
+        );
+
+        -- Delete submission regrade requests (now safe after clearing circular FK)
+        DELETE FROM public.submission_regrade_requests WHERE assignment_id = p_assignment_id;
+
+        -- Delete submission artifact comments first (before submission artifacts)
+        DELETE FROM public.submission_artifact_comments sac
+        USING public.submission_artifacts sa
+        JOIN public.submissions s ON sa.submission_id = s.id
+        WHERE sac.submission_artifact_id = sa.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete submission artifacts (before submission files due to FK constraint)
+        DELETE FROM public.submission_artifacts sa
+        USING public.submissions s
+        WHERE sa.submission_id = s.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete submission file comments
+        DELETE FROM public.submission_file_comments sfc
+        USING public.submission_files sf
+        JOIN public.submissions s ON sf.submission_id = s.id
+        WHERE sfc.submission_file_id = sf.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete submission files
+        DELETE FROM public.submission_files sf
+        USING public.submissions s
+        WHERE sf.submission_id = s.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete submission comments (only those that don't reference regrade requests)
+        DELETE FROM public.submission_comments sc
+        USING public.submissions s
+        WHERE sc.submission_id = s.id AND s.assignment_id = p_assignment_id
+          AND sc.regrade_request_id IS NULL;
+
+        -- Delete grader result test output first (before grader result tests)
+        DELETE FROM public.grader_result_test_output grto
+        USING public.grader_result_tests grt
+        JOIN public.grader_results gr ON grt.grader_result_id = gr.id
+        JOIN public.submissions s ON gr.submission_id = s.id
+        WHERE grto.grader_result_test_id = grt.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete grader result tests (before grader results)
+        DELETE FROM public.grader_result_tests grt
+        USING public.grader_results gr
+        JOIN public.submissions s ON gr.submission_id = s.id
+        WHERE grt.grader_result_id = gr.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete grader result output (before grader results)
+        DELETE FROM public.grader_result_output gro
+        USING public.grader_results gr
+        JOIN public.submissions s ON gr.submission_id = s.id
+        WHERE gro.grader_result_id = gr.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete grader results
+        DELETE FROM public.grader_results gr
+        USING public.submissions s
+        WHERE gr.submission_id = s.id AND s.assignment_id = p_assignment_id;
+
+        -- Clear grading_review_id references before deleting submission reviews
+        UPDATE public.submissions
+        SET grading_review_id = NULL
+        WHERE assignment_id = p_assignment_id AND grading_review_id IS NOT NULL;
+
+        -- Delete review assignments (before submission reviews due to FK constraint)
+        DELETE FROM public.review_assignments WHERE assignment_id = p_assignment_id;
+
+        -- Deleting the review assignments above records auto-assign tombstones, which reference
+        -- submissions with NO ACTION.
+        DELETE FROM public.auto_assign_review_tombstones t
+        USING public.submissions s
+        WHERE t.submission_id = s.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete submission reviews
+        DELETE FROM public.submission_reviews sr
+        USING public.submissions s
+        WHERE sr.submission_id = s.id AND s.assignment_id = p_assignment_id;
+
+        -- A check run can reference a submission even if its own repository will be kept.
+        UPDATE public.repository_check_runs rcr
+        SET target_submission_id = NULL
+        FROM public.submissions s
+        WHERE s.id = rcr.target_submission_id AND s.assignment_id = p_assignment_id;
+
+        -- Delete deadline regrade reviews before deleting submissions and repositories.
+        DELETE FROM public.deadline_regrade_candidates WHERE assignment_id = p_assignment_id;
+        DELETE FROM public.deadline_regrade_batches WHERE assignment_id = p_assignment_id;
+
+        -- Delete submissions
+        DELETE FROM public.submissions WHERE assignment_id = p_assignment_id;
+
+        -- Capture cleanup targets from the locked rows. The shared delete helper fires the
+        -- repositories AFTER DELETE trigger, which queues Forgejo rows in the same transaction.
+        SELECT array_agg(repository ORDER BY id) FILTER (WHERE git_provider = 'github'),
+               array_agg(repository ORDER BY id) FILTER (WHERE git_provider = 'forgejo')
+          INTO v_repository_names, v_forgejo_names
+          FROM public.repositories
+         WHERE id = ANY (v_repository_ids);
+
+        PERFORM public.delete_repository_rows(v_repository_ids);
+
+        -- Delete assignment group members
+        DELETE FROM public.assignment_groups_members WHERE assignment_id = p_assignment_id;
+
+        -- Delete assignment group invitations for this assignment's groups
+        IF v_assignment_group_ids IS NOT NULL AND array_length(v_assignment_group_ids, 1) > 0 THEN
+            DELETE FROM public.assignment_group_invitations
+            WHERE assignment_group_id = ANY(v_assignment_group_ids);
+        END IF;
+
+        -- Delete assignment group join requests
+        DELETE FROM public.assignment_group_join_request WHERE assignment_id = p_assignment_id;
+
+        -- Delete due date exceptions before the groups: a group's exception
+        -- references its group (NO ACTION).
+        DELETE FROM public.assignment_due_date_exceptions WHERE assignment_id = p_assignment_id;
+
+        -- Delete assignment groups
+        DELETE FROM public.assignment_groups WHERE assignment_id = p_assignment_id;
+
+        -- Clear rubric references in assignments before deleting rubrics
+        UPDATE public.assignments
+        SET grading_rubric_id = NULL,
+            meta_grading_rubric_id = NULL,
+            self_review_rubric_id = NULL
+        WHERE id = p_assignment_id AND (
+            grading_rubric_id IS NOT NULL OR
+            meta_grading_rubric_id IS NOT NULL OR
+            self_review_rubric_id IS NOT NULL
+        );
+
+        -- Delete rubric-related data (in dependency order)
+        DELETE FROM public.rubric_checks rc
+        USING public.rubric_criteria rcrit
+        JOIN public.rubric_parts rp ON rcrit.rubric_part_id = rp.id
+        JOIN public.rubrics r ON rp.rubric_id = r.id
+        WHERE rc.rubric_criteria_id = rcrit.id AND r.assignment_id = p_assignment_id;
+
+        DELETE FROM public.rubric_criteria rcrit
+        USING public.rubric_parts rp
+        JOIN public.rubrics r ON rp.rubric_id = r.id
+        WHERE rcrit.rubric_part_id = rp.id AND r.assignment_id = p_assignment_id;
+
+        DELETE FROM public.rubric_parts rp
+        USING public.rubrics r
+        WHERE rp.rubric_id = r.id AND r.assignment_id = p_assignment_id;
+
+        DELETE FROM public.rubrics WHERE assignment_id = p_assignment_id;
+
+        -- Delete assignment handout commits (before assignment due to FK constraint)
+        DELETE FROM public.assignment_handout_commits WHERE assignment_id = p_assignment_id;
+
+        -- Delete autograder commits (before autograder due to FK constraint)
+        DELETE FROM public.autograder_commits ac
+        USING public.autograder a
+        WHERE ac.autograder_id = a.id AND a.id = p_assignment_id;
+
+        -- Delete autograder regression tests (before autograder due to FK constraint)
+        DELETE FROM public.autograder_regression_test art
+        USING public.autograder a
+        WHERE art.autograder_id = a.id AND a.id = p_assignment_id;
+
+        -- Delete autograder if exists
+        DELETE FROM public.autograder WHERE id = p_assignment_id;
+
+        -- Delete gradebook column students (before gradebook column due to FK constraint)
+        IF v_gradebook_column_id IS NOT NULL THEN
+            DELETE FROM public.gradebook_column_students
+            WHERE gradebook_column_id = v_gradebook_column_id;
+        END IF;
+
+        -- Delete gradebook column (using the assignment's gradebook_column_id)
+        DELETE FROM public.gradebook_columns
+        WHERE id = (SELECT gradebook_column_id FROM public.assignments WHERE id = p_assignment_id);
+
+        -- Finally, delete the assignment itself
+        DELETE FROM public.assignments
+        WHERE id = p_assignment_id AND class_id = p_class_id;
+
+        -- GitHub targets: students, then template, then solution, deduplicated case-insensitively
+        -- A Forgejo assignment's students and template are on Forgejo (handled below); its
+        -- solution (grader) repo stays on GitHub (D6), so it is still a GitHub target.
+        -- and limited to well-formed owner/repo names, matching collectGitHubRepoTargets in
+        -- supabase/functions/assignment-delete/repositoryCleanup.ts. Malformed student names are
+        -- skipped; the edge function rejects a malformed template/solution before calling.
+        FOR v_target IN
+            -- Parsed exactly like parseGitHubRepoFullName: trim ASCII spaces, split on '/', require
+            -- exactly two parts, trim each, and require GitHub's name characters in both. "Org /
+            -- repo" is Org/repo on both sides; a tab, newline or non-breaking space is invalid on
+            -- both sides. Any difference would let the edge function validate a target that this
+            -- loop drops or queues malformed.
+            WITH raw AS (
+                SELECT 'student'::text AS kind, name AS value, ord AS ord
+                  FROM unnest(COALESCE(v_repository_names, ARRAY[]::text[])) WITH ORDINALITY AS u(name, ord)
+                UNION ALL SELECT 'template', v_template_repo, 1000000001 WHERE v_git_provider = 'github'
+                UNION ALL SELECT 'solution', v_grader_repo, 1000000002
+            ), parts AS (
+                SELECT kind, ord, string_to_array(btrim(value, ' '), '/') AS p
+                  FROM raw WHERE btrim(value, ' ') <> ''
+            ), parsed AS (
+                SELECT kind, ord, btrim(p[1], ' ') AS org, btrim(p[2], ' ') AS repo
+                  FROM parts WHERE cardinality(p) = 2
+            ), valid AS (
+                SELECT kind, ord, org, repo, org || '/' || repo AS full_name,
+                       row_number() OVER (PARTITION BY lower(org || '/' || repo) ORDER BY ord) AS dup
+                  FROM parsed
+                 WHERE org ~ '^[A-Za-z0-9._-]+$' AND repo ~ '^[A-Za-z0-9._-]+$'
+            )
+            SELECT kind, full_name, org, repo
+              FROM valid WHERE dup = 1 ORDER BY ord
+        LOOP
+            v_github_repositories := v_github_repositories
+                || jsonb_build_object('kind', v_target.kind, 'full_name', v_target.full_name);
+            IF p_enqueue_github_archives THEN
+                -- Same debug_id shape as buildAssignmentDeleteArchiveDebugId.
+                PERFORM public.enqueue_github_archive_repo(
+                    p_class_id,
+                    v_target.org,
+                    v_target.repo,
+                    format('assignment-delete-%s-%s-%s-%s', p_assignment_id, v_target.kind, v_index + 1,
+                           left(regexp_replace(v_target.repo, '[^a-zA-Z0-9_.-]+', '-', 'g'), 80)),
+                    -- The GitHub row is already deleted, so the host can't be read back by name.
+                    p_git_provider => 'github'
+                );
+                v_archives_queued := v_archives_queued + 1;
+            END IF;
+            v_index := v_index + 1;
+        END LOOP;
+
+        -- Forgejo targets: students, then the template, in the same {kind, full_name} shape,
+        -- lowercased like every Forgejo name Pawtograder stores. All of them are queued for
+        -- forgejo-reconciler to archive, inside this transaction, whatever cleanup the caller
+        -- then does: the queue is the guarantee and an immediate delete only an optimisation,
+        -- as on GitHub. Students were queued by the trigger; ON CONFLICT makes this a no-op
+        -- for them. The template is queued here (and by the assignments AFTER DELETE trigger).
+        WITH raw AS (
+            SELECT 'student'::text AS kind, lower(btrim(name)) AS full_name, ord
+              FROM unnest(COALESCE(v_forgejo_names, ARRAY[]::text[])) WITH ORDINALITY AS u(name, ord)
+            UNION ALL
+            SELECT 'template', lower(btrim(v_template_repo)), 1000000001 WHERE v_git_provider = 'forgejo'
+        ), valid AS (
+            SELECT kind, full_name, ord,
+                   row_number() OVER (PARTITION BY full_name ORDER BY ord) AS dup
+              FROM raw
+             WHERE full_name ~ '^[a-z0-9._-]+/[a-z0-9._-]+$'
+        )
+        SELECT COALESCE(jsonb_agg(jsonb_build_object('kind', kind, 'full_name', full_name) ORDER BY ord), '[]'::jsonb)
+          INTO v_forgejo_repositories
+          FROM valid WHERE dup = 1;
+
+        PERFORM public.queue_forgejo_repo_archives(
+            ARRAY(SELECT p_class_id FROM jsonb_array_elements(v_forgejo_repositories)),
+            ARRAY(SELECT t->>'full_name' FROM jsonb_array_elements(v_forgejo_repositories) t)
+        );
+
+        RETURN jsonb_build_object(
+            'success', true,
+            'message', format('Assignment "%s" has been successfully deleted along with all related data.', v_assignment_title),
+            'assignment_id', p_assignment_id,
+            'class_id', p_class_id,
+            'github_repositories', v_github_repositories,
+            'github_archives_queued', v_archives_queued,
+            'forgejo_repositories', v_forgejo_repositories,
+            'handout_syncs_cancelled', v_syncs_cancelled
+        );
+
+    EXCEPTION
+        WHEN OTHERS THEN
+            RAISE;
+    END;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.delete_assignment_with_all_data(bigint, bigint, boolean, bigint[]) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.delete_assignment_with_all_data(bigint, bigint, boolean, bigint[]) TO service_role, postgres;
 
 -- When an auto-assigned review assignment is moved to a new active submission on resubmission,
 -- extend its due_date (never shorten it) so graders still receive at least `review_due_hours`
