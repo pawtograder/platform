@@ -459,6 +459,8 @@ function RepositorySettings({
   const forkReason = repoModeUnavailableReason(provider, "template_with_student_forks", saved);
   const prReason = submissionModeUnavailableReason(provider, "pr", saved);
   const autograderLock = capabilities.locks.has_autograder;
+  // Until the prior assignment has loaded there is nothing to compare with, so don't offer a choice.
+  const sourceLoading = kind === "prior" && !source && !!Number(form.watch("source_assignment_id"));
   // A saved pair that disagrees stays editable, so it can be put right.
   const autograderFollowsSource =
     kind === "prior" && !!source && sourceAutograder === capabilities.effectiveHasAutograder;
@@ -570,19 +572,21 @@ function RepositorySettings({
         form={form}
         name="has_autograder"
         label="Run the autograder"
-        disabled={!!autograderLock || autograderFollowsSource}
+        disabled={!!autograderLock || autograderFollowsSource || sourceLoading}
         // Shown off in pull-request mode without changing the stored choice, so switching back
         // restores it. Both save paths write what is shown.
         shownChecked={() => capabilities.effectiveHasAutograder}
         helperText={
           autograderLock ??
-          (autograderFollowsSource
-            ? `Same as ${source.title}, because both use one handout.`
-            : capabilities.effectiveHasAutograder
-              ? isForgejo
-                ? "Adds the grading workflow (grade.yml) to repositories. Student pushes run it."
-                : "Adds the grading workflow (grade.yml) to repositories. A push with #submit in the commit message runs it."
-              : "No grading workflow. Each push to the default branch is a submission for you to grade by hand.")
+          (sourceLoading
+            ? "Checking the prior assignment's setting…"
+            : autograderFollowsSource
+              ? `Same as ${source.title}, because both use one handout.`
+              : capabilities.effectiveHasAutograder
+                ? isForgejo
+                  ? "Adds the grading workflow (grade.yml) to repositories. Student pushes run it."
+                  : "Adds the grading workflow (grade.yml) to repositories. A push with #submit in the commit message runs it."
+                : "No grading workflow. Each push to the default branch is a submission for you to grade by hand.")
         }
       />
       <RepositoryHostPicker form={form} />

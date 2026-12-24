@@ -48,7 +48,8 @@ jest.mock("@/utils/supabase/server", () => ({
 
 jest.mock("@/utils/supabase/client", () => ({
   createClient: jest.fn(() => ({
-    from: jest.fn(),
+    // The edit page reads the handout again before it saves an assignment that had none.
+    from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }) }),
     rpc: jest.fn(async () => ({ data: null, error: null }))
   }))
 }));
@@ -86,6 +87,7 @@ jest.mock("@refinedev/react-hook-form", () => ({
     setValue: jest.fn(),
     watch: jest.fn(() => ({})),
     getValues: jest.fn(),
+    formState: { dirtyFields: {} },
     refineCore: {
       query: { data: { data: mockQueryData }, error: null },
       queryResult: { data: { data: mockQueryData } },
@@ -257,6 +259,7 @@ describe("I-5: EditAssignment error toasts", () => {
         type: "error"
       })
     );
+    expect(mockFormOnFinish).toHaveBeenCalledTimes(1);
     expect(mockToasterError).not.toHaveBeenCalled();
     expect(mockUpdateAsync).not.toHaveBeenCalled();
   });

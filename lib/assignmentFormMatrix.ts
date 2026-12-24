@@ -218,6 +218,19 @@ function sharesPriorHandout(saved: SavedHostValues | null | undefined): boolean 
 }
 
 /**
+ * Whether `repoMode` would trade the handout a saved assignment has for a different owner's. One
+ * mode uses the prior assignment's handout and the others use the assignment's own, and nothing
+ * moves an assignment from one to the other.
+ */
+export function swapsHandoutOwner(
+  saved: SavedHostValues | null | undefined,
+  repoMode: string | null | undefined
+): boolean {
+  if (!hasHandout(saved) || !repoMode || repoMode === "none" || repoMode === "no_submission") return false;
+  return (saved?.repo_mode === "fork_from_prior_assignment") !== (repoMode === "fork_from_prior_assignment");
+}
+
+/**
  * Whether saving `next` would leave a released assignment with no handout to copy. Mirrors the
  * `assignments_require_repo_source` trigger, including its exception for an assignment that was
  * already released that way, so other settings on it can still be edited.

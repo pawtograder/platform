@@ -38,6 +38,7 @@ let mockChecks: Record<string, unknown> | null = null;
 let mockHealthError: { message: string } | null = null;
 let mockSubmissionError: { message: string } | null = null;
 let mockSources: Record<string, unknown>[] = [];
+let mockListLoading = false;
 let mockSubmissionCount = 0;
 const HEALTHY = {
   missing_repo_source: false,
@@ -107,7 +108,7 @@ jest.mock("@/lib/edgeFunctions", () => ({
   assignmentSyncAutograderWorkflow: (...args: unknown[]) => mockAssignmentSyncAutograderWorkflow(...args)
 }));
 jest.mock("@refinedev/core", () => ({
-  useList: () => (mockSources.length ? { data: { data: mockSources } } : STABLE_EMPTY_LIST),
+  useList: () => (mockSources.length && !mockListLoading ? { data: { data: mockSources } } : STABLE_EMPTY_LIST),
   useOne: () => ({
     data: mockSelfReviewFetched ? { data: mockSelfReviewData } : undefined,
     isFetched: mockSelfReviewFetched || mockSelfReviewFailed,
@@ -125,6 +126,7 @@ jest.mock("@refinedev/react-hook-form", () => {
   return {
     useForm: (opts: Record<string, unknown>) => {
       const form = rhf.useForm(opts);
+      const { setValue, getValues } = form;
       const row = mockQueryData;
       const refineCore = React.useMemo(
         () => ({
@@ -134,6 +136,12 @@ jest.mock("@refinedev/react-hook-form", () => {
         }),
         [row]
       );
+      // As the real hook does: every new row is copied over the form, typed values included.
+      React.useEffect(() => {
+        for (const name of Object.keys(getValues())) {
+          if (name in row) setValue(name, row[name]);
+        }
+      }, [row, setValue, getValues]);
       return Object.assign(form, { refineCore });
     }
   };
@@ -227,6 +235,7 @@ beforeEach(() => {
   mockHealthError = null;
   mockSubmissionError = null;
   mockSources = [];
+  mockListLoading = false;
   mockSelfReviewData = {
     id: 50,
     enabled: false,
@@ -631,6 +640,48 @@ describe("an assignment that can't create its repositories (#1282)", () => {
     expect(written).not.toHaveProperty("latest_template_sha");
   });
 
+  test("a save works from the handout created since the page loaded", async () => {
+    mockQueryData = { ...mockQueryData, release_date: "2099-01-01T14:00:00Z", due_date: "2099-02-01T14:00:00Z" };
+    mockSources = [{ id: 77, template_repo: "org/new-handout", upstream_repo: null, latest_template_sha: "abc" }];
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(kindRadio("pull_request")).not.toBeDisabled());
+    await chooseKind("pull_request");
+    await save();
+    const written = mockRefineOnFinish.mock.calls[0][0];
+    // Pull requests are matched by upstream_repo, so it has to follow the new handout.
+    expect(written).toMatchObject({ submission_mode: "pr", upstream_repo: "org/new-handout" });
+    expect(written).not.toHaveProperty("template_repo");
+  });
+
+  test("a save can't change to a prior assignment once the handout was created", async () => {
+    mockQueryData = { ...mockQueryData, release_date: "2099-01-01T14:00:00Z", due_date: "2099-02-01T14:00:00Z" };
+    mockSources = [
+      { id: 77, template_repo: "org/new-handout" },
+      { id: 1, title: "HW A", repo_mode: "template_only_staff", template_repo: "org/a", has_autograder: true }
+    ];
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(kindRadio("prior")).not.toBeDisabled());
+    await chooseKind("prior");
+    await act(async () => fireEvent.change(screen.getByLabelText(/^Prior assignment/), { target: { value: "1" } }));
+    await submit();
+    await waitFor(() =>
+      expect(mockToastCreate).toHaveBeenCalledWith(
+        expect.objectContaining({ description: expect.stringMatching(/handout has been created/) })
+      )
+    );
+    expect(mockRefineOnFinish).not.toHaveBeenCalled();
+  });
+
+  test("nothing is cleared when the counts couldn't be read, because nothing was offered", async () => {
+    mockHealthError = { message: "offline" };
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(kindRadio("nothing")).not.toBeDisabled());
+    await chooseKind("nothing");
+    expect(screen.queryByRole("checkbox", { name: /could never be created/ })).not.toBeInTheDocument();
+    await save();
+    expect(mockRpc).not.toHaveBeenCalledWith("cleanup_unprovisioned_repositories", expect.anything());
+  });
+
   test("a new copy of the row keeps unsaved changes and drops the warning", async () => {
     const { rerender } = render(wrap(<EditAssignment />));
     const title = () => screen.getByLabelText(/^Title/) as HTMLInputElement;
@@ -695,6 +746,41 @@ describe("settings that are easy to change by accident (#1282)", () => {
     await act(async () => fireEvent.change(source(), { target: { value: "2" } }));
     await save();
     expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ source_assignment_id: 2, has_autograder: false });
+  });
+
+  test("turning the autograder off is refused while a prior assignment on the same handout has it on", async () => {
+    mockSources = [A];
+    // The list hasn't loaded, so the form can't tell. The save checks for itself.
+    mockListLoading = true;
+    mockQueryData = {
+      ...CODE,
+      repo_mode: "fork_from_prior_assignment",
+      source_assignment_id: 1,
+      template_repo: "org/a",
+      has_autograder: true
+    };
+    const { rerender } = render(wrap(<EditAssignment />));
+    await waitFor(() => expect(kindRadio("nothing")).not.toBeDisabled());
+    expect(autograder()).toBeDisabled();
+    mockListLoading = false;
+    rerender(wrap(<EditAssignment />));
+    await waitFor(() => expect(screen.getByText(/Same as HW A/)).toBeInTheDocument());
+    expect(autograder()).toBeDisabled();
+
+    // Even if the prior assignment's setting changed after this page read it.
+    mockSources = [{ ...A, has_autograder: false }];
+    rerender(wrap(<EditAssignment />));
+    await waitFor(() => expect(autograder()).not.toBeDisabled());
+    await act(async () => fireEvent.click(autograder()));
+    mockSources = [A];
+    await submit();
+    await waitFor(() =>
+      expect(mockToastCreate).toHaveBeenCalledWith(
+        expect.objectContaining({ description: expect.stringMatching(/needs the same setting/) })
+      )
+    );
+    expect(mockRefineOnFinish).not.toHaveBeenCalled();
+    expect(mockAssignmentSyncAutograderWorkflow).not.toHaveBeenCalled();
   });
 
   test("a file upload can become a continuation of an autograded assignment", async () => {
