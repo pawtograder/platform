@@ -1038,6 +1038,30 @@ BEGIN
   PERFORM pg_temp.ok(v_res->>'status' = 'applied', 'with the acknowledgement it is promoted');
 END $$;
 
+-- ---------------------------------------------------------------------------------------------
+-- 12. Deleting an assignment whose group has a due date exception (this migration redefines
+--     delete_assignment_with_all_data): the exception goes before the group it references.
+-- ---------------------------------------------------------------------------------------------
+RESET ROLE;
+DO $$
+BEGIN
+  PERFORM pg_temp.as_service();
+  INSERT INTO public.assignment_self_review_settings (id, class_id, enabled, deadline_offset, allow_early)
+  VALUES (993002, 993001, false, 0, false);
+  INSERT INTO public.assignments (id, class_id, title, slug, due_date, has_autograder, group_config, self_review_setting_id)
+  VALUES (993002, 993001, 'Regrade guards (deleted)', 'regrade-guards-deleted', pg_temp.d0(), true, 'groups', 993002);
+  INSERT INTO public.assignment_groups (id, class_id, assignment_id, name) VALUES (993020, 993001, 993002, 'del');
+  INSERT INTO public.assignment_groups_members (assignment_group_id, assignment_id, class_id, profile_id, added_by)
+  VALUES (993020, 993002, 993001, pg_temp.p('carol'), pg_temp.p('instructor'));
+  INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, assignment_group_id, hours, creator_id)
+  VALUES (993001, 993002, NULL, 993020, 24, pg_temp.p('instructor'));
+  PERFORM public.delete_assignment_with_all_data(993002, 993001, false, NULL);
+  PERFORM pg_temp.ok(NOT EXISTS (SELECT 1 FROM public.assignments WHERE id = 993002)
+                     AND NOT EXISTS (SELECT 1 FROM public.assignment_due_date_exceptions WHERE assignment_id = 993002)
+                     AND NOT EXISTS (SELECT 1 FROM public.assignment_groups WHERE id = 993020),
+    'an assignment with a group''s due date exception is deleted with its exception and group');
+END $$;
+
 RESET ROLE;
 \echo deadline-regrade-promotion-guards: all checks passed
 ROLLBACK;

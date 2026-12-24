@@ -3836,11 +3836,12 @@ BEGIN
         -- Delete assignment group join requests
         DELETE FROM public.assignment_group_join_request WHERE assignment_id = p_assignment_id;
 
+        -- Delete due date exceptions before the groups: a group's exception
+        -- references its group (NO ACTION).
+        DELETE FROM public.assignment_due_date_exceptions WHERE assignment_id = p_assignment_id;
+
         -- Delete assignment groups
         DELETE FROM public.assignment_groups WHERE assignment_id = p_assignment_id;
-
-        -- Delete due date exceptions
-        DELETE FROM public.assignment_due_date_exceptions WHERE assignment_id = p_assignment_id;
 
         -- Clear rubric references in assignments before deleting rubrics
         UPDATE public.assignments
