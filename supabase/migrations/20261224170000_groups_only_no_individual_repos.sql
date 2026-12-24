@@ -21,6 +21,10 @@
 --   3. `create_no_repo_submission` (student file upload) and `ingest_pr_submission`
 --      (PR-mode ingest) did not reject individual submissions from ungrouped
 --      students when `group_config = 'groups'`.
+--   4. `_deadline_regrade_enumerate` (#815) listed an ungrouped student's
+--      personal repository on a groups-only assignment as a late-commit
+--      candidate, so Promote could activate a submission that every submission
+--      path now rejects.
 --
 -- Only the individual loops are gated. The group loops are not: an assignment
 -- switched from groups to individual after its groups formed still gives those
@@ -682,3 +686,257 @@ $$;
 
 revoke all on function public.ingest_pr_submission(bigint, text, integer, text, text, text, uuid, bigint, boolean) from public, anon, authenticated;
 grant execute on function public.ingest_pr_submission(bigint, text, integer, text, text, text, uuid, bigint, boolean) to service_role;
+
+-- ============================================================================
+-- 5. _deadline_regrade_enumerate
+--    Latest body from 20261223200000_regrade-late-commits-after-extension.sql
+--    (#815). On a groups-only assignment it listed an ungrouped student's
+--    personal repository (one left from before this fix) as a late-commit
+--    candidate. A claimed preview skips autograder-create-submission's
+--    student checks, so Promote could activate an individual submission that
+--    every other entry point now rejects. Exclude personal repositories there.
+--    Its callers, enumerate_deadline_regrade_candidates and
+--    enumerate_exception_regrade_candidates, are unchanged.
+-- ============================================================================
+create or replace function public._deadline_regrade_enumerate(
+  p_assignment_id bigint,
+  p_class_id bigint,
+  -- The class-wide schedule before the save being handled. An exception grant
+  -- passes the current schedule, which opens no class-wide window.
+  p_old_due_date timestamptz,
+  p_old_minutes_due_after_lab integer,
+  -- Exceptions granted by the save being handled (empty for the editor).
+  p_exception_ids bigint[]
+) returns bigint
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_new_due_date timestamptz;
+  v_group_config public.assignment_group_mode;
+  v_earliest record;
+  v_old_due_date timestamptz;
+  v_old_minutes integer;
+  v_creator uuid;
+  v_batch_id bigint;
+  v_superseded bigint[];
+  v_count integer;
+begin
+  select due_date, group_config into v_new_due_date, v_group_config
+  from public.assignments where id = p_assignment_id;
+
+  select private_profile_id into v_creator
+  from public.user_roles
+  where user_id = auth.uid() and class_id = p_class_id
+  limit 1;
+
+  -- Two instructors saving the same assignment at once must not both see "no
+  -- open batch" and each open a review. Serialize per assignment; the partial
+  -- unique index on open batches is the backstop.
+  perform pg_advisory_xact_lock(hashtextextended('deadline_regrade_batches:' || p_assignment_id::text, 0));
+
+  -- A second extension before the first review is finished supersedes the open
+  -- batch. Widen the class-wide window back to the earliest open batch's old
+  -- schedule, and each repository's window back to its superseded candidate's
+  -- window (below), so unresolved commits are re-enumerated here rather than
+  -- stranded.
+  select array_agg(id) into v_superseded
+  from public.deadline_regrade_batches
+  where assignment_id = p_assignment_id and status = 'open';
+  select old_due_date, old_minutes_due_after_lab into v_earliest
+  from public.deadline_regrade_batches
+  where assignment_id = p_assignment_id and status = 'open'
+  order by old_due_date asc
+  limit 1;
+  -- An open batch's old schedule predates the save being handled now (it was
+  -- the schedule before an earlier, still-unreviewed extension), so always
+  -- keep it whole -- due date AND lab offset -- rather than comparing only the
+  -- due dates, which are equal when the extensions were lab-offset-only.
+  if v_earliest.old_due_date is not null then
+    v_old_due_date := v_earliest.old_due_date;
+    v_old_minutes := v_earliest.old_minutes_due_after_lab;
+  else
+    v_old_due_date := p_old_due_date;
+    v_old_minutes := p_old_minutes_due_after_lab;
+  end if;
+
+  update public.deadline_regrade_batches
+  set status = 'superseded', updated_at = now()
+  where id = any(coalesce(v_superseded, '{}'::bigint[]));
+  -- Hold the replaced review's candidates while they are copied below, batch
+  -- first and then candidates in id order, as the other regrade RPCs lock.
+  -- The advisory lock above keeps claim, fail, the result backfill and apply
+  -- (_deadline_regrade_settle_lock) from changing them until this commits.
+  perform 1 from public.deadline_regrade_candidates c
+  where c.batch_id = any(coalesce(v_superseded, '{}'::bigint[]))
+  order by c.id
+  for update;
+
+  insert into public.deadline_regrade_batches
+    (class_id, assignment_id, created_by, old_due_date, old_minutes_due_after_lab, new_due_date, status)
+  values (p_class_id, p_assignment_id, v_creator, v_old_due_date, v_old_minutes, v_new_due_date, 'open')
+  returning id into v_batch_id;
+
+  -- For each repository (one per student or group) compute the per-student
+  -- effective window and select the latest commit pushed inside it.
+  insert into public.deadline_regrade_candidates
+    (batch_id, class_id, assignment_id, profile_id, assignment_group_id,
+     repository_id, repository, sha, commit_message, commit_date, pushed_at,
+     current_submission_id, current_score, staged_status, decision, window_start)
+  select
+    v_batch_id, p_class_id, p_assignment_id, r.profile_id, r.assignment_group_id,
+    r.id, r.repository, cand.sha, cand.commit_message, cand.commit_date, cand.pushed_at,
+    act.id, act.score, 'none', 'pending', win.old_eff
+  from public.repositories r
+  -- Group repositories have no profile_id, but calculate_final_due_date derives
+  -- the lab-based deadline from a student profile. apply_deadline_regrade
+  -- re-checks the deadline with the same member (6c).
+  cross join lateral (
+    select case when r.assignment_group_id is not null
+      then public._deadline_regrade_group_member(r.assignment_group_id) end as profile_id
+  ) member
+  cross join lateral (
+    select public.calculate_final_due_date(
+      p_assignment_id, coalesce(r.profile_id, member.profile_id), r.assignment_group_id
+    ) as new_eff,
+    public._calculate_effective_due_date(p_assignment_id, coalesce(r.profile_id, member.profile_id)) as new_base,
+    public._calculate_effective_due_date(
+      p_assignment_id, coalesce(r.profile_id, member.profile_id), v_old_due_date, v_old_minutes
+    ) as old_base
+  ) eff
+  cross join lateral (
+    -- Minutes this call's exceptions add to this repository's deadline, matched
+    -- the way calculate_final_due_date sums exceptions (the profile's own plus
+    -- the group's).
+    select coalesce(sum(e.hours * 60 + e.minutes), 0) as minutes
+    from public.assignment_due_date_exceptions e
+    where e.id = any(coalesce(p_exception_ids, '{}'::bigint[]))
+      and e.assignment_id = p_assignment_id
+      and (
+        e.student_id = coalesce(r.profile_id, member.profile_id)
+        or (r.assignment_group_id is not null and e.assignment_group_id = r.assignment_group_id)
+      )
+  ) granted
+  cross join lateral (
+    select min(p.window_start) as window_start
+    from public.deadline_regrade_candidates p
+    where p.batch_id = any(coalesce(v_superseded, '{}'::bigint[]))
+      and p.repository_id = r.id
+  ) prev
+  cross join lateral (
+    -- least() skips NULLs, so each term only widens the window.
+    select eff.new_eff as new_eff,
+           least(
+             -- Class-wide move: the old lab/regular deadline plus the student's
+             -- exceptions, which that save did not change. new_eff - new_base is
+             -- the sum of the student's CURRENT exceptions, so this term alone
+             -- cannot see a newly granted exception: it adds it to the old
+             -- deadline as well and the window comes out empty.
+             eff.old_base + (eff.new_eff - eff.new_base),
+             -- Newly granted exceptions: the deadline without them.
+             case when granted.minutes > 0 then eff.new_eff - granted.minutes * interval '1 minute' end,
+             -- A superseded review's window for this repository.
+             prev.window_start
+           ) as old_eff
+  ) win
+  left join lateral (
+    -- The window is judged on push time (check run created_at), which is what
+    -- autograder-create-submission's deadline check uses; the commit's own
+    -- timestamp is kept for display only. #NOT-GRADED commits are practice
+    -- runs that must never become the graded submission. A row inserted by a
+    -- staff manual trigger records when staff asked for grading, not when the
+    -- student pushed, so it cannot place a commit inside the window.
+    select cr.sha, cr.commit_message,
+           coalesce((cr.status->>'commit_date')::timestamptz, cr.created_at) as commit_date,
+           cr.created_at as pushed_at
+    from public.repository_check_runs cr
+    where cr.repository_id = r.id
+      and cr.created_at > win.old_eff
+      and cr.created_at <= win.new_eff
+      and upper(coalesce(cr.commit_message, '')) not like '%#NOT-GRADED%'
+      and coalesce(cr.status->>'created_by', '') not like 'manual trigger%'
+    order by cr.created_at desc, cr.id desc
+    limit 1
+  ) cand on true
+  left join lateral (
+    select a.submission_id as id, a.score
+    from public._deadline_regrade_active_state(p_assignment_id, r.profile_id, r.assignment_group_id) a
+  ) act on true
+  where r.assignment_id = p_assignment_id
+    and cand.sha is not null
+    -- Only students still enrolled: repositories and their push history
+    -- outlive an SIS drop (user_roles.disabled). A group needs one enabled member.
+    and exists (
+      select 1 from public.user_roles ur
+      where ur.class_id = p_class_id and ur.role = 'student' and not ur.disabled
+        and (
+          ur.private_profile_id = r.profile_id
+          or (r.assignment_group_id is not null and ur.private_profile_id in (
+                select agm.profile_id from public.assignment_groups_members agm
+                where agm.assignment_group_id = r.assignment_group_id))
+        )
+    )
+    -- #1195: a groups-only assignment grades only group repositories. Every entry
+    -- point rejects a student's submission from a personal one, grouped or not, so
+    -- Promote must not make one active either. Staff test repositories are already
+    -- out: the enrollment check above wants a student.
+    and not (r.assignment_group_id is null and v_group_config = 'groups')
+    -- A personal repository retained after its owner joined a group cannot be
+    -- graded (autograder-create-submission rejects it); the group repo covers them.
+    and not (
+      r.assignment_group_id is null and exists (
+        select 1 from public.assignment_groups_members agm
+        where agm.assignment_id = p_assignment_id and agm.profile_id = r.profile_id
+      )
+    )
+    -- skip when the candidate commit is already the active submission's commit
+    and (act.id is null or not exists (
+          select 1 from public.submissions s2 where s2.id = act.id and s2.sha = cand.sha
+        ));
+  get diagnostics v_count = row_count;
+
+  -- Carry forward work already done in superseded batches on the same commit:
+  -- a graded preview does not need re-grading, a skip stays a skip, and a
+  -- preview still in flight keeps its reservation. reservation_generation is
+  -- unique across batches, so the carried reservation is the same one: its
+  -- result or its release applies to both copies.
+  if v_superseded is not null then
+    update public.deadline_regrade_candidates c
+    set staged_submission_id = prev.staged_submission_id,
+        staged_score = prev.staged_score,
+        staged_status = prev.staged_status,
+        staged_triggered_at = prev.staged_triggered_at,
+        staged_started_at = prev.staged_started_at,
+        staged_error = prev.staged_error,
+        staged_run_url = prev.staged_run_url,
+        reservation_generation = prev.reservation_generation,
+        preview_in_flight = prev.preview_in_flight,
+        decision = prev.decision,
+        updated_at = now()
+    from (
+      select distinct on (p.repository_id, p.sha) p.*
+      from public.deadline_regrade_candidates p
+      where p.batch_id = any(v_superseded) and p.decision <> 'applied'
+      order by p.repository_id, p.sha, p.id desc
+    ) prev
+    where c.batch_id = v_batch_id
+      and c.repository_id = prev.repository_id
+      and c.sha = prev.sha;
+  end if;
+
+  -- Nothing to review: close the batch so the dashboard does not show an empty
+  -- "late commits await review" banner.
+  if v_count = 0 then
+    update public.deadline_regrade_batches
+    set status = 'dismissed', updated_at = now()
+    where id = v_batch_id;
+  end if;
+
+  return v_batch_id;
+end;
+$$
+;
+
+revoke all on function public._deadline_regrade_enumerate(bigint, bigint, timestamptz, integer, bigint[])
+  from public, anon, authenticated;
