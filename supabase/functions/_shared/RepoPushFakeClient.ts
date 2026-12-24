@@ -1,7 +1,10 @@
 /**
  * In-memory stand-in for the admin Supabase client, covering only the calls RepoPush.ts and forgejo-repo-webhook make.
  * `eq` and `ilike` filters are applied to the rows, so a test can tell a provider-scoped lookup from
- * one that ignores the provider, and an escaped ILIKE pattern from a wildcard. Used by RepoPush.test.ts, PushDirectSubmission.test.ts and forgejo-repo-webhook/webhook.test.ts.
+ * one that ignores the provider, and an escaped ILIKE pattern from a wildcard. A `select` that names its
+ * columns returns only those (and the named embedded relations), so code that reads a column it forgot to
+ * select sees it missing, as it would against PostgREST. Used by RepoPush.test.ts, PushDirectSubmission.test.ts
+ * and forgejo-repo-webhook/webhook.test.ts.
  */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import type { Database } from "./SupabaseTypes.d.ts";
@@ -61,6 +64,43 @@ function matches(row: Row, [column, value]: [string, unknown]): boolean {
   return cell === value;
 }
 
+/**
+ * The keys a PostgREST select list returns: its top-level columns and embedded relation names. Null
+ * (return the whole row) for `*` or a renamed column (`alias:column`), which this fake does not model.
+ */
+export function selectedKeys(columns: string | undefined): string[] | null {
+  if (columns === undefined) return null;
+  const parts: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (const c of columns) {
+    if (c === "(") depth++;
+    if (c === ")") depth--;
+    if (c === "," && depth === 0) {
+      parts.push(current);
+      current = "";
+    } else {
+      current += c;
+    }
+  }
+  parts.push(current);
+  const keys: string[] = [];
+  for (const part of parts) {
+    const name = part
+      .trim()
+      .replace(/[!(][\s\S]*$/, "")
+      .trim();
+    if (name === "*" || name.includes(":")) return null;
+    if (name) keys.push(name);
+  }
+  return keys;
+}
+
+function project(row: Row, keys: string[] | null): Row {
+  if (!keys) return row;
+  return Object.fromEntries(keys.filter((k) => k in row).map((k) => [k, row[k]]));
+}
+
 export function fakeSupabase(
   tables: Record<string, Row[]>,
   opts: {
@@ -76,9 +116,13 @@ export function fakeSupabase(
     from(table: string) {
       const query: FakeQuery = { table, filters: [] };
       let updateValues: Row | null = null;
+      let selected: string[] | null = null;
       const rows = () => (tables[table] ?? []).filter((row) => query.filters.every((filter) => matches(row, filter)));
       const chain = {
-        select: () => chain,
+        select(columns?: string) {
+          selected = selectedKeys(columns);
+          return chain;
+        },
         order: () => chain,
         limit: () => chain,
         eq(column: string, value: unknown) {
@@ -95,7 +139,8 @@ export function fakeSupabase(
         },
         maybeSingle() {
           queries.push(query);
-          return Promise.resolve({ data: rows()[0] ?? null, error: null });
+          const row = rows()[0];
+          return Promise.resolve({ data: row ? project(row, selected) : null, error: null });
         },
         then(resolve: (result: { data: Row[] | null; error: null }) => unknown) {
           if (updateValues) {
@@ -106,7 +151,7 @@ export function fakeSupabase(
             return Promise.resolve({ data: matched, error: null }).then(resolve);
           }
           queries.push(query);
-          return Promise.resolve({ data: rows(), error: null }).then(resolve);
+          return Promise.resolve({ data: rows().map((row) => project(row, selected)), error: null }).then(resolve);
         },
         update(values: Row) {
           updateValues = values;
