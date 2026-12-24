@@ -77,11 +77,13 @@ async function listen(client: SupabaseClient<Database>, topic: string): Promise<
   return { messages, channel, client };
 }
 
-const groupMessages = (listener: Listener) => listener.messages.filter((m) => m.table === "assignment_groups");
+/** assignment_groups messages, from the listener's message number `since` on. */
+const groupMessages = (listener: Listener, since = 0) =>
+  listener.messages.slice(since).filter((m) => m.table === "assignment_groups");
 
-/** Messages naming any of these group ids. */
-const naming = (listener: Listener, ids: number[]) =>
-  groupMessages(listener).filter((m) => (m.row_ids ?? []).some((id) => ids.includes(id)));
+/** Messages naming any of these group ids, from message number `since` on. */
+const naming = (listener: Listener, ids: number[], since = 0) =>
+  groupMessages(listener, since).filter((m) => (m.row_ids ?? []).some((id) => ids.includes(id)));
 
 test.describe("assignment groups realtime contract", () => {
   test.describe.configure({ mode: "serial", timeout: 120_000 });
@@ -176,7 +178,6 @@ test.describe("assignment groups realtime contract", () => {
     const joined = await insertGroup(`joined${Date.now().toString(36)}`, [c]);
     // Two requests per group (the group, then its members), each its own transaction.
     await expect.poll(() => naming(staffChannel, [left, joined]).length).toBeGreaterThanOrEqual(4);
-    await new Promise((resolve) => setTimeout(resolve, 500));
     const seen = staffChannel.messages.length;
 
     const { error } = await supabase
@@ -186,24 +187,24 @@ test.describe("assignment groups realtime contract", () => {
       .eq("profile_id", a.private_profile_id);
     expect(error).toBeNull();
 
-    await expect
-      .poll(() => staffChannel.messages.slice(seen).filter((m) => m.table === "assignment_groups"))
-      .toEqual([
-        expect.objectContaining({
-          type: "table_change",
-          operation: "UPDATE",
-          row_ids: [left, joined].sort((x, y) => x - y),
-          requires_refetch: false
-        })
-      ]);
-    expect(staffChannel.messages.slice(seen)[0].data).toBeUndefined();
+    // Only messages naming these groups: a late one about another group (say, a probe from
+    // beforeAll) is not this statement's.
+    const sent = () => naming(staffChannel, [left, joined], seen);
+    await expect.poll(sent).toEqual([
+      expect.objectContaining({
+        type: "table_change",
+        operation: "UPDATE",
+        row_ids: [left, joined].sort((x, y) => x - y),
+        requires_refetch: false
+      })
+    ]);
+    expect(sent()[0].data).toBeUndefined();
   });
 
   test("a membership DELETE names the group", async () => {
     const [, , , d, e] = students;
     const group = await insertGroup(`del${Date.now().toString(36)}`, [d, e]);
     await expect.poll(() => naming(staffChannel, [group]).length).toBeGreaterThanOrEqual(2);
-    await new Promise((resolve) => setTimeout(resolve, 500));
     const seen = staffChannel.messages.length;
 
     const { error } = await supabase
@@ -214,7 +215,7 @@ test.describe("assignment groups realtime contract", () => {
     expect(error).toBeNull();
 
     await expect
-      .poll(() => staffChannel.messages.slice(seen).filter((m) => m.table === "assignment_groups"))
+      .poll(() => naming(staffChannel, [group], seen))
       .toEqual([expect.objectContaining({ operation: "UPDATE", row_ids: [group], requires_refetch: false })]);
   });
 
@@ -245,6 +246,7 @@ test.describe("assignment groups realtime contract", () => {
           .toEqual([expect.objectContaining({ operation: "UPDATE", requires_refetch: false, affected_count: count })]);
         expect(sent()[0].row_ids).toHaveLength(count);
       }
+      const inserted = sent()[0];
 
       const { error: cleanupError } = await supabase
         .from("assignment_groups")
@@ -252,8 +254,20 @@ test.describe("assignment groups realtime contract", () => {
         .eq("assignment_id", assignmentId)
         .like("name", `bulk${tag}%`);
       expect(cleanupError).toBeNull();
-      // Let the cleanup's own message arrive before the next test counts messages.
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      // Wait for the cleanup's own message, so that the next test does not count it: the same ids
+      // again, or another full reload.
+      await expect
+        .poll(() => sent().slice(1))
+        .toContainEqual(
+          count > 10
+            ? expect.objectContaining({ operation: "BULK_UPDATE", requires_refetch: true, affected_count: count })
+            : expect.objectContaining({
+                operation: "UPDATE",
+                requires_refetch: false,
+                affected_count: count,
+                row_ids: inserted.row_ids
+              })
+        );
     });
   }
 
