@@ -3,6 +3,8 @@ import RepoLink from "@/components/ui/link";
 import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { Button } from "@/components/ui/button";
 import { toaster } from "@/components/ui/toaster";
+import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useCourse } from "@/hooks/useCourseController";
 import { confirmPrLink } from "@/lib/edgeFunctions";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, SubmissionPrLink } from "@/utils/supabase/DatabaseTypes";
@@ -10,6 +12,7 @@ import { Alert, Badge, Box, Heading, HStack, Spinner, Stack, Table, Text } from 
 import { CrudFilter, useList } from "@refinedev/core";
 import { useMemo, useState } from "react";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { getGroupsOnlySubmissionGuidance } from "./manageGroupWidget";
 
 /**
  * Student-facing panel for pr-mode assignments: explains how to submit (open a
@@ -34,7 +37,12 @@ export default function PrSubmissionPanel({
   onConfirmed?: () => void;
 }) {
   const repoHost = useRepoWebHost(assignment.git_provider);
+  const { role } = useClassProfiles();
+  const { time_zone } = useCourse();
   const [confirmingId, setConfirmingId] = useState<number | null>(null);
+  // Ungrouped students on a groups-only assignment cannot submit or confirm individual PRs;
+  // staff remain allowed for Instructor Test Assignment.
+  const blockedByGroupsOnly = assignment.group_config === "groups" && !assignmentGroupId && role?.role === "student";
 
   const filters = useMemo(() => {
     const f: CrudFilter[] = [{ field: "assignment_id", operator: "eq", value: assignment.id }];
@@ -108,7 +116,12 @@ export default function PrSubmissionPanel({
         </Alert.Root>
       )}
 
-      {isLoading ? (
+      {blockedByGroupsOnly ? (
+        <Alert.Root status="info">
+          <Alert.Title>Group membership required</Alert.Title>
+          <Alert.Description>{getGroupsOnlySubmissionGuidance(assignment, "pr", time_zone)}</Alert.Description>
+        </Alert.Root>
+      ) : isLoading ? (
         <HStack color="fg.muted">
           <Spinner size="sm" /> <Text>Loading your pull requests…</Text>
         </HStack>

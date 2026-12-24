@@ -37,7 +37,7 @@ import { useParams } from "next/navigation";
 import { useEffect, useMemo, useRef } from "react";
 import UploadSubmission from "@/components/submissions/upload-submission";
 import { CommitHistoryDialog } from "./commitHistory";
-import ManageGroupWidget from "./manageGroupWidget";
+import ManageGroupWidget, { getGroupsOnlySubmissionGuidance } from "./manageGroupWidget";
 import PrSubmissionPanel from "./prSubmissionPanel";
 import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
 import { WorkspaceStatus } from "@/components/workspace/WorkspaceStatus";
@@ -250,7 +250,14 @@ export default function AssignmentPage() {
           ) : isPrMode ? (
             <></>
           ) : assignment.repo_mode === "none" ? (
-            <UploadSubmission assignmentId={Number(assignment_id)} onUploaded={() => refetchSubmissions()} />
+            assignment.group_config === "groups" && !assignmentGroup ? (
+              <Alert.Root status="info" flexDirection="column" m={4} maxW="4xl">
+                <Alert.Title>Group membership required to submit</Alert.Title>
+                <Alert.Description>{getGroupsOnlySubmissionGuidance(assignment, "upload", timeZone)}</Alert.Description>
+              </Alert.Root>
+            ) : (
+              <UploadSubmission assignmentId={Number(assignment_id)} onUploaded={() => refetchSubmissions()} />
+            )
           ) : assignment.repo_mode === "no_submission" ? (
             <Alert.Root status="info" flexDirection="column" m={4} maxW="4xl">
               <Alert.Title>No submission required</Alert.Title>

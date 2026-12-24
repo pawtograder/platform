@@ -26,6 +26,7 @@ import {
   repoHasFileAtRef
 } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
+import { isGroupsOnlyIndividualSubmissionRejected } from "../_shared/groupSubmissionPolicy.ts";
 import { recordMissingGraderResult } from "../_shared/missingGraderResult.ts";
 import { isHandoutSyncPush } from "../_shared/handoutSyncPush.ts";
 import {
@@ -642,6 +643,7 @@ async function handlePushToStudentRepo(
         requireTokensBeforeDueDate: pushAssignment.require_tokens_before_due_date ?? false,
         classLateTokensPerStudent: pushAssignment.classes?.late_tokens_per_student ?? 0
       },
+      groupConfig: pushAssignment.group_config,
       // Staff pushing to their OWN repository — the Instructor Test Assignment flow — keeps the
       // bypasses the Actions path gives them. Losing that meant a no-autograder test assignment
       // could reject an instructor's post-deadline or empty test push, and could even spend their
@@ -734,6 +736,7 @@ async function handlePushToStudentRepo(
             requireTokensBeforeDueDate: pushAssignment?.require_tokens_before_due_date ?? false,
             classLateTokensPerStudent: pushAssignment?.classes?.late_tokens_per_student ?? 0
           },
+          groupConfig: pushAssignment?.group_config,
           actorIsStaffOwner: fallbackStanding.isOwnerStaff,
           scope
         });
@@ -2395,7 +2398,7 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
   const upstreamRepoPattern = upstreamRepo.replace(/[\\%_]/g, "\\$&");
   const { data: assignments, error: assignmentsError } = await adminSupabase
     .from("assignments")
-    .select("id, class_id, upstream_base_branch, pr_identification, pr_branch_convention")
+    .select("id, class_id, upstream_base_branch, pr_identification, pr_branch_convention, group_config")
     .eq("git_provider", "github")
     .eq("submission_mode", "pr")
     .ilike("upstream_repo", upstreamRepoPattern);
@@ -2549,6 +2552,32 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
     );
     Sentry.captureMessage("PR head repo has no owner profile or group", scope);
     return;
+  }
+
+  // Groups-only assignments reject PRs opened from an individual student fork (#1195).
+  // Staff profiles (Instructor Test Assignment) remain allowed, matching ingest_pr_submission.
+  if (isGroupsOnlyIndividualSubmissionRejected({ groupConfig: a.group_config, assignmentGroupId: groupId })) {
+    const { data: staffRole, error: staffRoleError } = await adminSupabase
+      .from("user_roles")
+      .select("id")
+      .eq("class_id", a.class_id)
+      .eq("private_profile_id", profileId!)
+      .in("role", ["instructor", "grader", "admin"])
+      .eq("disabled", false)
+      .limit(1)
+      .maybeSingle();
+    if (staffRoleError) {
+      console.log(`[PR_INGEST] error assignment=${a.id}: staff role lookup failed: ${staffRoleError.message} ${ctx}`);
+      Sentry.captureException(staffRoleError, scope);
+      throw staffRoleError;
+    }
+    if (!staffRole) {
+      scope.setTag("skipped_reason", "groups_only_individual_repo");
+      console.log(
+        `[PR_INGEST] skip assignment=${a.id}: groups-only assignment requires a group fork, not individual repo '${headRepo}' ${ctx}`
+      );
+      return;
+    }
   }
 
   // Resolve the diff base to the MERGE-BASE (where the student branched off the
