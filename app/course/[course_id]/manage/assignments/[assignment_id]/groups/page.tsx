@@ -36,7 +36,7 @@ import {
 } from "@chakra-ui/react";
 import { useShow } from "@refinedev/core";
 import { useParams } from "next/navigation";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaArrowRight, FaCopy, FaEdit, FaRegTimesCircle, FaDownload } from "react-icons/fa";
 import BulkAssignGroup from "./bulkCreateGroupModal";
 import BulkModifyGroup from "./bulkModifyGroup";
@@ -107,14 +107,29 @@ type CopyGroupsResult = {
   groups_preserved?: number;
 };
 
+/** A function that says whether the calling component is still mounted. */
+function useIsMounted(): () => boolean {
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  return useCallback(() => mounted.current, []);
+}
+
 function CopyGroupsFromAssignmentDialog({
   assignment,
   course_id,
-  sourceAssignments
+  sourceAssignments,
+  pageIsOpen
 }: {
   assignment: Assignment;
   course_id: number;
   sourceAssignments: Assignment[];
+  /** Whether Manage Groups is still on screen; see refreshGroupsAfterWrite. */
+  pageIsOpen: () => boolean;
 }) {
   const errorRole = useStaffErrorRole();
   const courseController = useCourseController();
@@ -166,7 +181,7 @@ function CopyGroupsFromAssignmentDialog({
       });
       setOpen(false);
       setSourceAssignmentId("");
-      await refreshGroupsAfterWrite(courseController, true);
+      await refreshGroupsAfterWrite(courseController, true, pageIsOpen);
     } catch (error) {
       Sentry.captureException(error);
       toaster.create({
@@ -249,6 +264,8 @@ function CopyGroupsFromAssignmentDialog({
 function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignment; course_id: number }) {
   const errorRole = useStaffErrorRole();
   const courseController = useCourseController();
+  // Publish and Copy can outlast the page; their reload warning is for this page only.
+  const pageIsOpen = useIsMounted();
   // Staging group changes and publishing them need publish_groups (#1010).
   const canEditGroups = useCapability("publish_groups");
   // Copy Groups writes the groups at once, without staging, so it needs manage_groups.
@@ -411,7 +428,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
     } finally {
       // Reload even after an error: a publish that reported errors, or whose response was lost,
       // may still have changed groups.
-      await refreshGroupsAfterWrite(courseController, saved);
+      await refreshGroupsAfterWrite(courseController, saved, pageIsOpen);
       setLoading(false);
     }
   };
@@ -452,6 +469,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
             assignment={assignment}
             course_id={course_id}
             sourceAssignments={orderedSourceAssignments}
+            pageIsOpen={pageIsOpen}
           />
         )}
       </Flex>
