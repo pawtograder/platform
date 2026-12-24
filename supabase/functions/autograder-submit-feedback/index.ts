@@ -28,7 +28,11 @@ import {
   fetchDefaultGradeTargetStudentProfileId,
   fetchRubricCheckIdsRequiringTargetStudentProfileId
 } from "../_shared/rubricCommentTargetStudentProfileId.ts";
-import { hasGradeableContent, resolveGraderResultConflictVerdict } from "../_shared/graderResultVerdict.ts";
+import {
+  hasGradeableContent,
+  isFailedEmptyRun,
+  resolveGraderResultConflictVerdict
+} from "../_shared/graderResultVerdict.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { graderResultErrorsIndicateFailure } from "../_shared/graderResultStatus.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
@@ -505,6 +509,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope): Promise<
   let isRegressionRerun = false;
   let rerunTargetSubmissionId: number | null = null;
   let autoPromoteResult = false;
+  // A deadline-regrade preview (submissions.is_staged): promotable only after every part of its
+  // feedback is written, which regrade_finalize_preview_result records at the end.
+  let isStagedPreview = false;
   async function recordWorkflowRunError({ name, data, is_private }: { name: string; data: Json; is_private: boolean }) {
     if (!class_id) {
       throw new SecurityError(
@@ -703,6 +710,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope): Promise<
 
       class_id = targetSubmission.class_id;
       submission_id = autoPromoteResult ? targetSubmission.id : null;
+      isStagedPreview = autoPromoteResult && targetSubmission.is_staged === true;
       profile_id = targetSubmission.profile_id;
       assignment_group_id = targetSubmission.assignment_group_id;
       grading_review_id = targetSubmission.grading_review_id;
@@ -712,6 +720,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope): Promise<
     } else {
       class_id = submission.class_id;
       submission_id = submission.id;
+      isStagedPreview = submission.is_staged === true;
       profile_id = submission.profile_id;
       assignment_group_id = submission.assignment_group_id;
       grading_review_id = submission.grading_review_id;
@@ -816,9 +825,20 @@ export async function handleRequest(req: Request, scope: Sentry.Scope): Promise<
       rerun_for_submission_id: rerunForSubmissionId
     } satisfies Omit<Database["public"]["Tables"]["grader_results"]["Insert"], "errors">;
 
+    // A preview's first result from a run that crashed before grading anything: recorded as a
+    // failure, so the preview ends in error with this reason instead of offering its 0 for
+    // Promote. Ordinary submissions keep their result as before.
+    const emptyFailedPreview =
+      isStagedPreview && isFailedEmptyRun(requestBody.ret_code, hasGradeableContent(requestBody.feedback));
     const graderResultPayload: Database["public"]["Tables"]["grader_results"]["Insert"] = {
       ...baseGraderResultPayload,
-      errors: null
+      errors: emptyFailedPreview
+        ? {
+            user_visible_message:
+              `The grading run exited with code ${requestBody.ret_code} and produced no test results, ` +
+              `so this preview has no grade. Check the workflow run, then grade it again.`
+          }
+        : null
     };
 
     const insertResponse = await adminSupabase.from("grader_results").insert(graderResultPayload).select("id").single();
@@ -1151,6 +1171,28 @@ export async function handleRequest(req: Request, scope: Sentry.Scope): Promise<
       throw new UserVisibleError(`Internal error: Failed to insert feedback: ${(e as Error).message}`);
     }
 
+    if (submission_id && isStagedPreview && !emptyFailedPreview) {
+      // Not thrown: the feedback is written. Without this call the review page keeps the preview
+      // "grading" until the run's 30 minutes are up, and the instructor can then grade it again.
+      const { data: finalized, error: finalizeError } = await adminSupabase.rpc("regrade_finalize_preview_result", {
+        p_grader_result_id: resultID.id
+      });
+      if (finalizeError) {
+        console.error(finalizeError);
+        Sentry.captureException(finalizeError, scope);
+      } else if (finalized !== true) {
+        // No pending candidate in an open review was waiting for this result: the review was
+        // replaced or closed, the reservation was retried, or the run's 30 minutes ran out.
+        console.warn(
+          `regrade_finalize_preview_result(${resultID.id}) marked no candidate graded for submission ${submission_id}`
+        );
+        Sentry.withScope((s) => {
+          s.setFingerprint(["regrade-finalize-no-candidate"]);
+          s.setTag("grader_result_id", String(resultID.id));
+          Sentry.captureMessage("A preview's feedback finished but no regrade candidate was marked graded", s);
+        });
+      }
+    }
     await completeCheckRunIfNeeded();
     if (submission_id) {
       return {

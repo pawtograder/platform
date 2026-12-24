@@ -5,6 +5,7 @@
  * Run from supabase/functions:  deno test --no-check --allow-env --allow-net _shared/ForgejoWrapper.test.ts
  */
 import { assert, assertEquals, assertRejects, assertThrows } from "jsr:@std/assert@^1";
+import { isDefiniteDispatchRejection, isPreDispatchError } from "./GradingTag.ts";
 import {
   archivedRepoName,
   archiveRepo,
@@ -1001,6 +1002,58 @@ Deno.test("startGrading: tags the commit and dispatches grade.yml at the tag", a
   });
   await withForgejo([status(201), status(404)], async () => {
     await assertRejects(() => startGrading(config, "cs4535/hw1-alex.kim", sha), Error, "workflow dispatch failed: 404");
+  });
+});
+
+Deno.test("startGrading: preview tag encodes generation and classifies dispatch errors", async () => {
+  const sha = "27d062d99f8551af7be5e9ff7812241574198a0b";
+  await withForgejo([status(201), new Response(null, { status: 204 })], async (calls) => {
+    await startGrading(config, "cs4535/hw1-alex.kim", sha, { kind: "preview", generation: 3 });
+    assertEquals(calls[0].body, {
+      tag_name: `pawtograder-preview/3/${sha}`,
+      target: sha,
+      message: "pawtograder submission"
+    });
+    assertEquals(calls[1].body, { ref: `pawtograder-preview/3/${sha}` });
+  });
+  await withForgejo([status(500)], async () => {
+    const err = await assertRejects(() =>
+      startGrading(config, "cs4535/hw1-alex.kim", sha, { kind: "preview", generation: 3 })
+    );
+    // Tag creation failed before the dispatch POST was ever sent.
+    assertEquals(isPreDispatchError(err), true);
+    assertEquals(isDefiniteDispatchRejection(err), true);
+  });
+  await withForgejo([status(201), status(422)], async () => {
+    const err = await assertRejects(() =>
+      startGrading(config, "cs4535/hw1-alex.kim", sha, { kind: "preview", generation: 3 })
+    );
+    assertEquals(isPreDispatchError(err), false);
+    assertEquals(isDefiniteDispatchRejection(err), true);
+  });
+  await withForgejo([status(201), status(502)], async () => {
+    const err = await assertRejects(() =>
+      startGrading(config, "cs4535/hw1-alex.kim", sha, { kind: "preview", generation: 3 })
+    );
+    // Ambiguous 5xx on the dispatch POST itself must preserve the reservation.
+    assertEquals(isPreDispatchError(err), false);
+    assertEquals(isDefiniteDispatchRejection(err), false);
+  });
+  // A 422 whose body cannot be read is still a definite rejection.
+  const unreadable = new Response(
+    new ReadableStream({
+      pull(controller) {
+        controller.error(new TypeError("connection reset"));
+      }
+    }),
+    { status: 422 }
+  );
+  await withForgejo([status(201), unreadable], async () => {
+    const err = await assertRejects(() =>
+      startGrading(config, "cs4535/hw1-alex.kim", sha, { kind: "preview", generation: 3 })
+    );
+    assertEquals((err as { status?: number }).status, 422);
+    assertEquals(isDefiniteDispatchRejection(err), true);
   });
 });
 

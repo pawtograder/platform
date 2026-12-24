@@ -6,6 +6,7 @@ import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import Bottleneck from "https://esm.sh/bottleneck?target=deno";
 import { App, Endpoints, Octokit, RequestError } from "npm:octokit";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
+import { gradingTagForSha, type GradingTagRef, markPreDispatchError } from "./GradingTag.ts";
 import { JobTokenRejectedError, SecurityError } from "./HandlerUtils.ts";
 
 // Structured error used to signal Octokit secondary rate limit back to callers
@@ -5151,7 +5152,10 @@ export async function triggerWorkflow(
   repo_full_name: string,
   sha: string,
   workflow_name: string,
-  _scope?: Sentry.Scope
+  _scope?: Sentry.Scope,
+  // The run's OIDC token carries this ref, so a preview tag binds the run
+  // (and its reservation generation) to the deadline-regrade preview flow.
+  tagRef: GradingTagRef = { kind: "submit" }
 ) {
   const scope = _scope?.clone();
   scope?.setTag("github_operation", "trigger_workflow");
@@ -5160,50 +5164,98 @@ export async function triggerWorkflow(
   scope?.setTag("workflow_name", workflow_name);
 
   const [org, repo] = repo_full_name.split("/");
-  const octokit = await getOctoKit(org, scope);
+  const octokit = await getOctoKit(org, scope).catch((err) => {
+    throw markPreDispatchError(err);
+  });
   if (!octokit) {
-    throw new Error("No octokit found for organization " + org);
+    throw markPreDispatchError(new Error("No octokit found for organization " + org));
   }
-  const ref = `pawtograder-submit/${sha}`;
+  await dispatchGradingWorkflow(octokit, org, repo, sha, workflow_name, tagRef);
+  console.log("Workflow triggered on ", repo_full_name);
+  return "Workflow triggered";
+}
+
+/**
+ * Tag `sha` for grading and dispatch `workflow_name` on that tag. An error thrown before the
+ * dispatch request was sent is marked with markPreDispatchError. Exported for tests, which pass
+ * an Octokit with a mocked transport and their own limiter.
+ */
+export async function dispatchGradingWorkflow(
+  octokit: Octokit,
+  org: string,
+  repo: string,
+  sha: string,
+  workflow_name: string,
+  tagRef: GradingTagRef,
+  getLimiter: (org: string) => Bottleneck = getCreateContentLimiter
+): Promise<void> {
+  const ref = gradingTagForSha(sha, tagRef);
+  // A preview's three POSTs (tag, ref, dispatch) are content-creating requests, in the same
+  // per-org secondary rate-limit bucket as repo creation and invitations. "Stage all" sends one
+  // preview per candidate, so previews wait their turn in that bucket's limiter.
+  let limiter: Bottleneck | null = null;
+  try {
+    limiter = tagRef.kind === "preview" ? getLimiter(org) : null;
+  } catch (err) {
+    // Nothing has been sent yet: the reservation can be released.
+    throw markPreDispatchError(err);
+  }
+  const createContent = <T>(request: () => Promise<T>): Promise<T> => (limiter ? limiter.schedule(request) : request());
   //Create a tag for this sha to use to trigger the workflow
   try {
     // console.log("created ref", res.data);
-    await octokit.request("POST /repos/{owner}/{repo}/git/tags", {
-      owner: org,
-      repo,
-      tag: `pawtograder-submit/${sha}`,
-      message: "pawtograder submission",
-      object: sha,
-      type: "commit",
-      tagger: {
-        name: "pawtograder",
-        email: "khoury-pawtograder-app@ccs.neu.edu",
-        date: new Date().toISOString()
-      }
-    });
-    await octokit.request("POST /repos/{owner}/{repo}/git/refs", {
-      owner: org,
-      repo,
-      ref: `refs/tags/${ref}`,
-      sha
-    });
+    await createContent(() =>
+      octokit.request("POST /repos/{owner}/{repo}/git/tags", {
+        owner: org,
+        repo,
+        tag: ref,
+        message: "pawtograder submission",
+        object: sha,
+        type: "commit",
+        tagger: {
+          name: "pawtograder",
+          email: "khoury-pawtograder-app@ccs.neu.edu",
+          date: new Date().toISOString()
+        }
+      })
+    );
+    await createContent(() =>
+      octokit.request("POST /repos/{owner}/{repo}/git/refs", {
+        owner: org,
+        repo,
+        ref: `refs/tags/${ref}`,
+        sha
+      })
+    );
   } catch (err) {
     //If the ref already exists, don't worry about it
     if (err instanceof RequestError && err.message.includes("Reference already exists")) {
       console.log("Reference already exists, skipping");
     } else {
-      throw err;
+      throw markPreDispatchError(err);
     }
   }
-  console.log(`triggering workflow ${workflow_name} on ${repo_full_name} at ${ref}`);
-  await octokit.request("POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches", {
-    owner: org,
-    repo,
-    workflow_id: workflow_name,
-    ref
-  });
-  console.log("Workflow triggered on ", repo_full_name);
-  return "Workflow triggered";
+  console.log(`triggering workflow ${workflow_name} on ${org}/${repo} at ${ref}`);
+  let dispatchSent = false;
+  try {
+    await createContent(() => {
+      dispatchSent = true;
+      return octokit.request("POST /repos/{owner}/{repo}/actions/workflows/{workflow_id}/dispatches", {
+        owner: org,
+        repo,
+        workflow_id: workflow_name,
+        ref,
+        // A preview dispatch is never resent automatically (@octokit/plugin-retry retries a 5xx
+        // up to 3 times by default). GitHub may have accepted a dispatch whose response was lost,
+        // and a second dispatch would start a second run of the same preview generation. Other
+        // dispatches keep the default retries.
+        ...(tagRef.kind === "preview" ? { request: { retries: 0 } } : {})
+      });
+    });
+  } catch (err) {
+    // A limiter failure (queue timeout, Redis error) means the dispatch was never sent.
+    throw dispatchSent ? err : markPreDispatchError(err);
+  }
 }
 
 export type CheckRunUpdateProps = Endpoints["PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}"]["parameters"];

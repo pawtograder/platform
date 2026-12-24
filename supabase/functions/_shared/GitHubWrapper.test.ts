@@ -11,6 +11,7 @@
  */
 import { assertEquals, assertRejects } from "jsr:@std/assert@^1";
 import { Octokit, RequestError } from "npm:octokit";
+import { isPreDispatchError } from "./GradingTag.ts";
 
 // GitHubWrapper builds a GitHub App at import time, which requires a non-empty private key. The
 // helpers under test never authenticate, so set a placeholder before importing the module (dynamic
@@ -19,6 +20,7 @@ Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRIN
 const {
   assertSourceForkable,
   destinationHasContent,
+  dispatchGradingWorkflow,
   assertSourceNotEmpty,
   cancelLapsedInvitation,
   computeCollaboratorRemovals,
@@ -1293,3 +1295,105 @@ for (const blank of [null, undefined, "", "  "]) {
     assertEquals(error.status, 400);
   });
 }
+
+// dispatchGradingWorkflow through a real Octokit (its retry plugin included) whose HTTP transport is
+// a fake fetch, so the test sees every request the plugin actually sends.
+type SentRequest = { method: string; path: string };
+function octokitWithTransport(respond: (req: SentRequest, attempt: number) => Response) {
+  const sent: SentRequest[] = [];
+  const fetch = (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+    const req = { method: (init?.method ?? "GET").toUpperCase(), path: url.pathname };
+    const attempt = sent.filter((r) => r.method === req.method && r.path === req.path).length;
+    sent.push(req);
+    return Promise.resolve(respond(req, attempt));
+  };
+  // Retry delays in milliseconds rather than seconds, so a retried request costs the test nothing.
+  const octokit = new Octokit({ request: { fetch }, throttle: { enabled: false }, retry: { retryAfterBaseValue: 1 } });
+  return { octokit, sent };
+}
+function json(status: number, body: unknown = {}): Response {
+  return new Response(status === 204 ? null : JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" }
+  });
+}
+const PREVIEW_SHA = "d9eb975102fb245857b4b4f7165062854958d9bf";
+const immediateLimiter = () => ({ schedule: <T>(fn: () => Promise<T>) => fn() }) as never;
+
+Deno.test("dispatchGradingWorkflow: a 502 on the dispatch is not resent, and is not marked pre-dispatch", async () => {
+  const { octokit, sent } = octokitWithTransport((req, attempt) => {
+    if (req.path.endsWith("/git/tags")) return attempt === 0 ? json(502) : json(201, { sha: "t" });
+    if (req.path.endsWith("/git/refs")) return json(201, {});
+    return json(502, { message: "Bad Gateway" });
+  });
+  const err = await assertRejects(() =>
+    dispatchGradingWorkflow(
+      octokit,
+      "cs101",
+      "hw1-alex",
+      PREVIEW_SHA,
+      "grade.yml",
+      { kind: "preview", generation: 7 },
+      immediateLimiter
+    )
+  );
+  const dispatches = sent.filter((r) => r.path.endsWith("/dispatches"));
+  assertEquals(dispatches.length, 1);
+  // The same client does retry other requests: the tag POST's 502 was resent once.
+  assertEquals(sent.filter((r) => r.path.endsWith("/git/tags")).length, 2);
+  assertEquals(isPreDispatchError(err), false);
+});
+
+Deno.test("dispatchGradingWorkflow: an ordinary dispatch that gets a 502 is retried and succeeds", async () => {
+  const { octokit, sent } = octokitWithTransport((req, attempt) => {
+    if (req.path.endsWith("/dispatches")) return attempt === 0 ? json(502, { message: "Bad Gateway" }) : json(204);
+    return json(201, {});
+  });
+  await dispatchGradingWorkflow(octokit, "cs101", "hw1-alex", PREVIEW_SHA, "grade.yml", { kind: "submit" }, () => {
+    throw new Error("an ordinary dispatch does not use the limiter");
+  });
+  assertEquals(sent.filter((r) => r.path.endsWith("/dispatches")).length, 2);
+});
+
+Deno.test("dispatchGradingWorkflow: a limiter that cannot be set up sends nothing and is pre-dispatch", async () => {
+  const { octokit, sent } = octokitWithTransport(() => json(201, {}));
+  const err = await assertRejects(() =>
+    dispatchGradingWorkflow(
+      octokit,
+      "cs101",
+      "hw1-alex",
+      PREVIEW_SHA,
+      "grade.yml",
+      { kind: "preview", generation: 7 },
+      () => {
+        throw new Error("Redis unavailable");
+      }
+    )
+  );
+  assertEquals(sent.length, 0);
+  assertEquals(isPreDispatchError(err), true);
+});
+
+Deno.test("dispatchGradingWorkflow: a preview dispatches on its generation tag", async () => {
+  const { octokit, sent } = octokitWithTransport((req) =>
+    req.path.endsWith("/dispatches") ? json(204) : json(201, {})
+  );
+  await dispatchGradingWorkflow(
+    octokit,
+    "cs101",
+    "hw1-alex",
+    PREVIEW_SHA,
+    "grade.yml",
+    { kind: "preview", generation: 7 },
+    immediateLimiter
+  );
+  assertEquals(
+    sent.map((r) => `${r.method} ${r.path}`),
+    [
+      "POST /repos/cs101/hw1-alex/git/tags",
+      "POST /repos/cs101/hw1-alex/git/refs",
+      "POST /repos/cs101/hw1-alex/actions/workflows/grade.yml/dispatches"
+    ]
+  );
+});

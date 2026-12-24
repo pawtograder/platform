@@ -149,5 +149,18 @@ export const emailTemplates = {
       subject: "{course_name} - New comment on a regrade request",
       body: "{comment_author_name} commented on a regrade request you're involved in. Read more details in Pawtograder at {regrade_request_url}"
     }
+  },
+  /**
+   * Submission regraded variables (apply_deadline_regrade):
+   * {assignment_name} - The assignment's title
+   * {old_score_text} - The replaced submission's score as this student could see it, or "no score"
+   * {new_score_text} - The promoted submission's autograder score as students see it, or "no score"
+   * {regraded_by_name} - The instructor who promoted it
+   */
+  submission_regraded: {
+    promoted_after_extension: {
+      subject: "{course_name} - Your later commit for {assignment_name} is now your submission",
+      body: "After your deadline for {assignment_name} was extended, {regraded_by_name} made the commit you pushed after the original deadline your graded submission. Its autograder score is {new_score_text}; your earlier submission's score was {old_score_text}. If your earlier submission was hand-graded, that grading does not carry over. See the submission in Pawtograder at {assignment_url}"
+    }
   }
 };
