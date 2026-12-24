@@ -1,6 +1,6 @@
 -- Disposable-database regression suite for grading automation profiles, per-assignment
 -- auto-assignment, tombstones, late-token windows, triggers, RLS validation, and grading reminders
--- (supabase/migrations/20261223150000_grading_automation_profiles_and_reminders.sql).
+-- (supabase/migrations/20261224160000_grading_automation_profiles_and_reminders.sql).
 --
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i <supabase_db_container> psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
