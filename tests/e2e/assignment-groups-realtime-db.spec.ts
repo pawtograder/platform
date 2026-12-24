@@ -1,6 +1,6 @@
 /**
  * Realtime contract for assignment groups (#1279), from
- * supabase/migrations/20261223180000_assignment_groups_realtime.sql:
+ * supabase/migrations/20261224100000_assignment_groups_realtime.sql:
  *   - a membership UPDATE between two groups that both survive names both groups;
  *   - a membership DELETE names the group;
  *   - one statement naming 10 groups sends their ids; one naming 11 sends a single full-reload

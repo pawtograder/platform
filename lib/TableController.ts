@@ -130,7 +130,7 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
   submissions: [],
   assignments: [],
   // Membership changes are broadcast as assignment_groups updates (staff only), so controllers
-  // that embed members refetch the affected groups. See 20261223180000_assignment_groups_realtime.
+  // that embed members refetch the affected groups. See 20261224100000_assignment_groups_realtime.
   assignment_groups: ["staff"],
   assignment_groups_members: [],
   classes: [],
