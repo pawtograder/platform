@@ -148,6 +148,33 @@ describe("Fix GitHub (github-user-sync)", () => {
   });
 });
 
+describe("creating an assignment's missing repositories (assignment-create-all-repos)", () => {
+  it.each([
+    ["creates one whose row is still there", [{ id: 5 }], 1],
+    ["creates nothing when the row was removed after it was read", [], 0]
+  ])("%s", async (_label, rows, created) => {
+    const createRepo = jest.fn(async () => "sha");
+    const syncRepoPermissions = jest.fn(async () => ({ madeChanges: true }));
+    const ensure = load("supabase/functions/assignment-create-all-repos/index.ts", "ensureExistingRepoCreated", {
+      github: { getRepo: () => Promise.reject(new Error("Not Found")) },
+      getGitProvider: () => ({ createRepo, syncRepoPermissions }),
+      resolveRepoCreationStrategy,
+      shouldSkipRealGithubForE2eFixture: () => false,
+      Error,
+      console: { log: jest.fn(), error: jest.fn() }
+    });
+    await ensure({
+      repo: { id: 5, repository: "org/hw1-alice", profiles: { user_roles: { users: { github_username: "alice" } } } },
+      assignment: { classes: { slug: "course" } },
+      adminSupabase: { from: () => query(rows, []) },
+      assignmentForStrategy: { id: 1, repo_mode: "template_only_staff", template_repo: "org/handout" },
+      sourceAssignmentRepos: []
+    });
+    expect(createRepo).toHaveBeenCalledTimes(created);
+    expect(syncRepoPermissions).toHaveBeenCalledTimes(created);
+  });
+});
+
 describe("fork source", () => {
   const assignment = {
     id: 2,

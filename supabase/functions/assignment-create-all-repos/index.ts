@@ -170,11 +170,17 @@ async function ensureExistingRepoCreated({
         // From here on the repository may exist on GitHub, even if a later step fails. An error recorded by an
         // earlier attempt would let cleanup_unprovisioned_repositories() remove the row as never created. If the
         // request is denied or dies, reconcile_stuck_repo_creations() picks the row up again.
-        const { error: attemptError } = await adminSupabase
+        const { data: marked, error: attemptError } = await adminSupabase
           .from("repositories")
           .update({ creation_error: null, last_creation_attempt_at: new Date().toISOString() })
-          .eq("id", repo.id);
+          .eq("id", repo.id)
+          .select("id");
         if (attemptError) throw attemptError;
+        // That cleanup may also have removed the row since it was read. Nothing would track the repository then.
+        if (marked.length === 0) {
+          console.log(`Skipping recreation of ${repo.repository}: its row was removed`);
+          return;
+        }
         // Create the repository via template-generate or fork as configured.
         const headSha = await getGitProvider().createRepo(
           org,

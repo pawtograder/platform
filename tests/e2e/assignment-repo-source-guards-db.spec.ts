@@ -564,6 +564,53 @@ test.describe("assignments without a repository source (#1282)", () => {
     expect(await jobsQueued(course, "create_repo")).toBe(1);
   });
 
+  test("Retry during a release does not deadlock with the release queueing the same repository", async () => {
+    const student = await makeStudent(course);
+    const assignment = await makeAssignment(course, { released: false, groups: "individual" });
+    const row = await addRepository(assignment, {
+      profile_id: student.private_profile_id,
+      creation_error: DEAD_LETTERED
+    });
+
+    // Both on direct connections: PostgREST runs a call again after a deadlock, which would hide one.
+    const release = new Client({ connectionString: DB_URL });
+    const retry = new Client({ connectionString: DB_URL });
+    const deadlocks: string[] = [];
+    release.on("notice", (notice) => {
+      if (notice.message?.includes("deadlock")) deadlocks.push(notice.message);
+    });
+    await release.connect();
+    await retry.connect();
+    try {
+      await retry.query("SELECT set_config('request.jwt.claims', $1, false)", [
+        JSON.stringify({ sub: instructor.user_id, role: "authenticated" })
+      ]);
+      // Hold the assignment, as the release does while it creates the other repositories.
+      await release.query("BEGIN");
+      await release.query("SELECT 1 FROM public.assignments WHERE id = $1 FOR NO KEY UPDATE", [assignment.id]);
+      const retried = retry
+        .query("SELECT public.retry_repository_creation($1) AS message_id", [row.id])
+        .then(({ rows }) => rows[0].message_id as string | null)
+        .catch((error: Error) => error.message);
+      await expect
+        .poll(async () => {
+          const { rows } = await release.query(
+            "SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY (pg_blocking_pids(pid))"
+          );
+          return rows.length;
+        })
+        .toBe(1);
+      await release.query("UPDATE public.assignments SET release_date = $2 WHERE id = $1", [assignment.id, past()]);
+      await release.query("COMMIT");
+      expect(await retried).toMatch(/^\d+$/);
+      expect(deadlocks).toEqual([]);
+    } finally {
+      await release.end();
+      await retry.end();
+    }
+    expect(await repositoriesOf(assignment)).toMatchObject([{ id: row.id, creation_error: null }]);
+  });
+
   test.describe("the form's RPCs", () => {
     test("get_assignment_config_health reports the state to staff who can edit the assignment", async () => {
       const assignment = await makeAssignment(course, { handout: null });
@@ -716,17 +763,19 @@ test.describe("assignments without a repository source (#1282)", () => {
       const cleanup = () =>
         instructorClient.rpc("cleanup_unprovisioned_repositories", { p_assignment_id: assignment.id });
 
-      // Retry locks the repository, then the assignment. Cleanup holds the assignment, so waiting would deadlock.
-      const retry = new Client({ connectionString: DB_URL });
-      await retry.connect();
+      // The reconciler locks repositories, then the assignment. Cleanup holds the assignment, so waiting would deadlock.
+      const reconciler = new Client({ connectionString: DB_URL });
+      await reconciler.connect();
       try {
-        await retry.query("BEGIN");
-        await retry.query("UPDATE public.repositories SET creation_error = creation_error WHERE id = $1", [row.id]);
+        await reconciler.query("BEGIN");
+        await reconciler.query("UPDATE public.repositories SET creation_error = creation_error WHERE id = $1", [
+          row.id
+        ]);
         expect(await ok(cleanup())).toBe(0);
-        await retry.query("SELECT 1 FROM public.assignments WHERE id = $1 FOR SHARE", [assignment.id]);
-        await retry.query("ROLLBACK");
+        await reconciler.query("SELECT 1 FROM public.assignments WHERE id = $1 FOR SHARE", [assignment.id]);
+        await reconciler.query("ROLLBACK");
       } finally {
-        await retry.end();
+        await reconciler.end();
       }
       expect(await ok(cleanup())).toBe(1);
     });
