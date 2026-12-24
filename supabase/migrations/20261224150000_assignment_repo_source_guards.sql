@@ -6,7 +6,8 @@
 --
 -- What:
 --   1. assignment_has_repo_source(): the one SQL definition of "there is something to create repos from".
---   2. A trigger on assignments that refuses an update that newly leaves a released assignment without a source.
+--   2. A trigger on assignments that refuses an update that newly leaves a released assignment without a source,
+--      unless the update itself queues the handout job.
 --   3. The queueing functions skip repository work when there is no source. The group change, release or
 --      publish they run in still succeeds.
 --   4. When the handout is set on a released assignment, repositories that were skipped or failed are queued. Set
@@ -1464,24 +1465,59 @@ grant execute on function public.cleanup_unprovisioned_repositories(bigint) to a
 -- created once the row exists. enqueue_assignment_repo_setup (GitHub), assignment-create-handout-repo (Forgejo)
 -- and `assignments copy` all set template_repo afterwards, and the assignment may be inserted already released.
 -- Until then the functions above create no student repositories, and they do so when template_repo is set.
+--
+-- An update that queues its own handout is allowed too. The edit page lets an instructor switch an assignment
+-- without repositories to a template mode, and its form has no template_repo field. In the same transaction,
+-- enqueue_assignment_repo_setup_on_repo_mode_change (AFTER UPDATE, 20261221040100) queues the GitHub handout job.
+-- The job sets template_repo, and check_assignment_for_repo_creation then creates the repositories. The test
+-- below repeats the conditions under which that trigger and enqueue_assignment_repo_setup() queue the job:
+--   * the switch is from none/no_submission to template_only_staff or template_with_student_forks;
+--   * skip_repo_setup is off;
+--   * the assignment is not on Forgejo. Its handout comes from assignment-create-handout-repo, which only the
+--     new-assignment page and the Retry button call;
+--   * the course has a GitHub organization. Without one, the setup row is marked failed and nothing is queued;
+--   * no handout setup row is ready. The trigger skips a ready row.
+-- A fork needs its source assignment, which no job sets, so this doesn't apply to fork_from_prior_assignment.
 create or replace function public.assignments_require_repo_source()
 returns trigger
 language plpgsql
+-- Definer, so that the classes and assignment_repo_setup reads below see the rows whatever the caller's RLS.
+security definer
 set search_path = ''
 as $$
+declare
+  v_was_released boolean := old.release_date is null or old.release_date <= now();
 begin
   if new.release_date > now()
      or public.assignment_has_repo_source(new.repo_mode, new.template_repo, new.source_assignment_id) then
     return new;
   end if;
   -- Already released without a source.
-  if (old.release_date is null or old.release_date <= now())
+  if v_was_released
      and not public.assignment_has_repo_source(old.repo_mode, old.template_repo, old.source_assignment_id) then
+    return new;
+  end if;
+  -- The handout job is queued by this update.
+  if old.repo_mode in ('none', 'no_submission')
+     and new.repo_mode in ('template_only_staff', 'template_with_student_forks')
+     and new.git_provider <> 'forgejo'
+     and not new.skip_repo_setup
+     and exists (select 1 from public.classes c where c.id = new.class_id and nullif(c.github_org, '') is not null)
+     and not exists (select 1 from public.assignment_repo_setup s
+                      where s.assignment_id = new.id and s.kind = 'handout' and s.state = 'ready') then
     return new;
   end if;
 
   if new.repo_mode = 'fork_from_prior_assignment' then
+    if v_was_released then
+      raise exception 'This assignment is already released, and after this change it would fork student repositories from an earlier assignment without one being chosen. Choose the assignment to fork from, or a configuration without repositories.'
+        using errcode = 'check_violation';
+    end if;
     raise exception 'This assignment forks student repositories from an earlier assignment, but no earlier assignment is chosen, so it can''t be released. Choose the assignment to fork from, or a configuration without repositories.'
+      using errcode = 'check_violation';
+  end if;
+  if v_was_released then
+    raise exception 'This assignment is already released, and after this change it would create student repositories with no handout repository to create them from. Choose a configuration without repositories, or move the release date to the future, save, and release the assignment once its handout exists.'
       using errcode = 'check_violation';
   end if;
   raise exception 'This assignment creates student repositories but has no handout repository, so it can''t be released. Choose a configuration without repositories, or move the release date to the future, save, and release the assignment once its handout exists.'
@@ -1490,7 +1526,7 @@ end;
 $$;
 
 comment on function public.assignments_require_repo_source() is
-  'Refuses an assignments update that newly leaves a released assignment set to create repositories with no handout or source assignment (#1282). Inserts, and updates to an assignment already in that state, are allowed.';
+  'Refuses an assignments update that newly leaves a released assignment set to create repositories with no handout or source assignment and no handout job coming (#1282). Inserts, updates to an assignment already in that state, and a switch from no repositories to a template mode that queues the GitHub handout job are allowed.';
 
 revoke all on function public.assignments_require_repo_source() from public, anon, authenticated;
 

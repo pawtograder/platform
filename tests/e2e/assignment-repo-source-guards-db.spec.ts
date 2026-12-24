@@ -65,6 +65,8 @@ async function makeAssignment(
     mode?: Mode;
     source?: number;
     groups?: "groups" | "individual" | "both";
+    /** false: a later switch to a repository mode queues the handout job. */
+    skipRepoSetup?: boolean;
   } = {}
 ): Promise<Assignment> {
   const {
@@ -72,7 +74,8 @@ async function makeAssignment(
     released = true,
     mode = "template_only_staff",
     source,
-    groups = "groups"
+    groups = "groups",
+    skipRepoSetup = true
   } = opts;
   const settings = await ok(
     supabase
@@ -99,7 +102,7 @@ async function makeAssignment(
         repo_mode: mode,
         source_assignment_id: source ?? null,
         template_repo: noRepos ? null : handout,
-        skip_repo_setup: true,
+        skip_repo_setup: skipRepoSetup,
         ...(noRepos ? NO_PROTECTION : {})
       })
       .select("*")
@@ -179,6 +182,26 @@ async function jobsQueued(course: Course, method: "create_repo" | "sync_repo_per
   return rows.length;
 }
 
+/**
+ * Runs `body` in a transaction on a direct connection, as `user` under RLS, then rolls it back. For updates that queue
+ * a handout job: rolled back, the job never reaches github-async-worker. `RESET ROLE` inside continues as postgres.
+ */
+async function rolledBack(user: TestingUser, body: (db: Client) => Promise<void>) {
+  const db = new Client({ connectionString: DB_URL });
+  await db.connect();
+  try {
+    await db.query("BEGIN");
+    await db.query("SELECT set_config('request.jwt.claims', $1, true)", [
+      JSON.stringify({ sub: user.user_id, role: "authenticated" })
+    ]);
+    await db.query("SET LOCAL ROLE authenticated");
+    await body(db);
+  } finally {
+    await db.query("ROLLBACK").catch(() => undefined);
+    await db.end();
+  }
+}
+
 test.describe("assignments without a repository source (#1282)", () => {
   let course: Course;
   let instructor: TestingUser;
@@ -207,9 +230,11 @@ test.describe("assignments without a repository source (#1282)", () => {
         expect(cleared.error?.code, `template_repo ${JSON.stringify(blank)}`).toBe("23514");
       }
 
+      // skip_repo_setup is set, so the switch queues no handout job.
       const switched = await update(groupsOnly.id, { repo_mode: "template_only_staff" }, instructorClient);
       expect(switched.error?.code).toBe("23514");
-      expect(switched.error?.message).toContain("has no handout repository");
+      expect(switched.error?.message).toContain("is already released");
+      expect(switched.error?.message).toContain("no handout repository");
 
       // Nothing was written.
       expect((await ok(supabase.from("assignments").select("*").eq("id", released.id).single())).template_repo).toBe(
@@ -256,6 +281,53 @@ test.describe("assignments without a repository source (#1282)", () => {
       );
       const noSubmission = await makeAssignment(course, { mode: "no_submission", released: false });
       await ok(update(noSubmission.id, { release_date: past() }, instructorClient));
+    });
+
+    test("allows switching a released assignment without repositories to a template mode, which queues its handout", async () => {
+      // The edit page's switch: its form has no template_repo field.
+      const assignment = await makeAssignment(course, { mode: "none", skipRepoSetup: false });
+      const group = await addGroup(assignment);
+      await addMember(assignment, group.id, await makeStudent(course));
+
+      await rolledBack(instructor, async (db) => {
+        await db.query("UPDATE public.assignments SET repo_mode = 'template_only_staff' WHERE id = $1", [
+          assignment.id
+        ]);
+        await db.query("RESET ROLE");
+        const setup = await db.query(
+          "SELECT state FROM public.assignment_repo_setup WHERE assignment_id = $1 AND kind = 'handout'",
+          [assignment.id]
+        );
+        expect(setup.rows).toEqual([{ state: "queued" }]);
+        const calls = `SELECT method, count(*)::int AS n FROM public.api_gateway_calls
+                        WHERE class_id = $1 AND method IN ('setup_handout_repo', 'create_repo') GROUP BY method ORDER BY method`;
+        expect((await db.query(calls, [course.id])).rows).toEqual([{ method: "setup_handout_repo", n: 1 }]);
+
+        // The handout job sets template_repo, and the group's repository is queued.
+        await db.query("UPDATE public.assignments SET template_repo = $2 WHERE id = $1", [
+          assignment.id,
+          TEST_HANDOUT_REPO
+        ]);
+        const repositories = await db.query(
+          "SELECT assignment_group_id FROM public.repositories WHERE assignment_id = $1",
+          [assignment.id]
+        );
+        expect(repositories.rows.map((r) => Number(r.assignment_group_id))).toEqual([group.id]);
+        expect((await db.query(calls, [course.id])).rows).toEqual([
+          { method: "create_repo", n: 1 },
+          { method: "setup_handout_repo", n: 1 }
+        ]);
+      });
+
+      // Still refused when no handout job comes, here because skip_repo_setup is set.
+      const noJob = await makeAssignment(course, { mode: "none" });
+      const refused = await update(noJob.id, { repo_mode: "template_with_student_forks" }, instructorClient);
+      expect(refused.error?.code).toBe("23514");
+      expect(refused.error?.message).toContain(
+        "This assignment is already released, and after this change it would create student repositories with no handout repository"
+      );
+      const unchanged = await ok(supabase.from("assignments").select("repo_mode").eq("id", noJob.id).single());
+      expect(unchanged.repo_mode).toBe("none");
     });
 
     test("leaves the creation window open, and an assignment already in the state editable", async () => {
