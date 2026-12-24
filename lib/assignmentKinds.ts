@@ -6,8 +6,12 @@
  * groups-only assignment that still created repositories. A kind sets all three together, so only
  * combinations the rest of the system supports can be chosen.
  */
-import { hasHandout, normalizeAssignmentType, type AssignmentFormCapabilities } from "@/lib/assignmentFormMatrix";
-import { NO_REPO_MODES } from "@/lib/assignmentRepoReadiness";
+import {
+  hasHandout,
+  normalizeAssignmentType,
+  swapsHandoutOwner,
+  type AssignmentFormCapabilities
+} from "@/lib/assignmentFormMatrix";
 import {
   repoModeUnavailableReason,
   submissionModeUnavailableReason,
@@ -149,11 +153,7 @@ export function assignmentKindUnavailableReason({
   if (capabilities.mode === "edit") {
     if (target.assignment_type !== capabilities.assignmentType) return "Needs a new assignment.";
     if (capabilities.locks.repo_mode) return capabilities.locks.repo_mode;
-    // One kind copies this assignment's own handout and the other copies the prior assignment's.
-    // Nothing swaps one for the other once a handout exists.
-    const samePlace =
-      (saved?.repo_mode === "fork_from_prior_assignment") === (target.repo_mode === "fork_from_prior_assignment");
-    if (hasHandout(saved) && target.repo_mode && !NO_REPO_MODES.has(target.repo_mode) && !samePlace) {
+    if (swapsHandoutOwner(saved, target.repo_mode)) {
       return "Needs a new assignment, because this one already has a handout.";
     }
     // The handout is created after this save, too late for an assignment students can already see.
