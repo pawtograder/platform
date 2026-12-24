@@ -1,4 +1,4 @@
--- Regression proof harness for 20261224140000_groups_only_no_individual_repos.sql (#1195).
+-- Regression proof harness for 20261224170000_groups_only_no_individual_repos.sql (#1195).
 --
 -- Makes its own fixtures and ends in ROLLBACK. Run against local Supabase PG17:
 --

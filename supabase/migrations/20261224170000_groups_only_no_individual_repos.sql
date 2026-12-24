@@ -27,16 +27,18 @@
 
 -- ============================================================================
 -- 1. create_all_repos_for_assignment_internal
---    Latest body from 20260816120000_bound_repo_creation_retries.sql, adding
---    a.group_config gating on the individual-repo and group-repo loops.
+--    Latest body from 20261224150000_assignment_repo_source_guards.sql (#1282), which
+--    must stay: the assignment_has_repo_source() warning-and-return in place of the two
+--    template/source exceptions, and the (is_github_ready or creation_error is null)
+--    filter on both fork-source lookups. #1195 adds a.group_config and gates the
+--    individual-repo loop on it.
 -- ============================================================================
-create or replace function public.create_all_repos_for_assignment_internal(
-  course_id bigint, assignment_id bigint, p_force boolean default false
-) returns void
-language plpgsql
-security definer
-set search_path = public
-as $$
+CREATE OR REPLACE FUNCTION public.create_all_repos_for_assignment_internal(course_id bigint, assignment_id bigint, p_force boolean DEFAULT false)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
 declare
   v_course_id bigint := course_id;
   v_assignment_id bigint := assignment_id;
@@ -93,14 +95,12 @@ begin
     return;
   end if;
 
-  if v_repo_mode in ('template_only_staff', 'template_with_student_forks')
-     and (v_template_repo is null or v_template_repo = '')
-  then
-    raise exception 'Assignment % is missing template_repo for mode %', v_assignment_id, v_repo_mode;
-  end if;
-
-  if v_repo_mode = 'fork_from_prior_assignment' and v_source_assignment_id is null then
-    raise exception 'Assignment % has repo_mode=fork_from_prior_assignment but no source_assignment_id', v_assignment_id;
+  -- #1282: skip, don't raise. This runs inside the membership triggers and the every-minute release check, where
+  -- an exception would undo the group change or stop the other assignments being released.
+  -- check_assignment_for_repo_creation runs it again when the handout is set.
+  if not public.assignment_has_repo_source(v_repo_mode, v_template_repo, v_source_assignment_id) then
+    raise warning 'Assignment % has repo_mode=% but no handout or source assignment; no repositories created', v_assignment_id, v_repo_mode;
+    return;
   end if;
 
   v_creation_method := case
@@ -109,8 +109,9 @@ begin
   end;
   v_default_source := v_template_repo;
 
-  -- Enqueue individual repos for students not in groups (individual and both modes only;
-  -- groups-only assignments require students to join/be placed in a group first, #1195).
+  -- Enqueue individual repos for students not in groups. Not on a groups-only assignment (#1195): there a student
+  -- submits from their group's repository, so a personal one is never graded. The group loop below is not gated; an
+  -- assignment switched away from groups after its groups were formed still gives those groups their repositories.
   if v_group_config is distinct from 'groups' then
     for r_user_id, r_username, r_profile_id in
       select ur.user_id, u.github_username, ur.private_profile_id
@@ -140,6 +141,7 @@ begin
           from public.repositories r
          where r.assignment_id = v_source_assignment_id
            and r.profile_id = r_profile_id
+           and (r.is_github_ready or r.creation_error is null)
          limit 1;
         if r_source_repo is null then
           raise warning 'No source repository for profile % on assignment %; skipping', r_profile_id, v_source_assignment_id;
@@ -170,105 +172,104 @@ begin
     end loop;
   end if;
 
-  -- Enqueue group repos (groups and both modes only).
-  if v_group_config in ('groups', 'both') then
-    for r_group_id, r_group_name, r_members in
-      select distinct on (ag.id)
-             ag.id as group_id,
-             ag.name as group_name,
-             array_remove(array_agg(u.github_username), null) as members
-      from public.assignment_groups ag
-      left join public.assignment_groups_members agm on agm.assignment_group_id = ag.id
-      left join public.user_roles ur on ur.private_profile_id = agm.profile_id and ur.disabled = false
-      left join public.users u on u.user_id = ur.user_id
-      where ag.assignment_id = v_assignment_id
-        and (
-          p_force
-          -- Identity, not name. A renamed group used to miss here forever.
-          or not exists (
-            select 1 from public.repositories r
-            where r.assignment_id = v_assignment_id
-              and r.assignment_group_id = ag.id
-          )
+  -- Enqueue group repos.
+  for r_group_id, r_group_name, r_members in
+    select distinct on (ag.id)
+           ag.id as group_id,
+           ag.name as group_name,
+           array_remove(array_agg(u.github_username), null) as members
+    from public.assignment_groups ag
+    left join public.assignment_groups_members agm on agm.assignment_group_id = ag.id
+    left join public.user_roles ur on ur.private_profile_id = agm.profile_id and ur.disabled = false
+    left join public.users u on u.user_id = ur.user_id
+    where ag.assignment_id = v_assignment_id
+      and (
+        p_force
+        -- Identity, not name. A renamed group used to miss here forever.
+        or not exists (
+          select 1 from public.repositories r
+          where r.assignment_id = v_assignment_id
+            and r.assignment_group_id = ag.id
         )
-      group by ag.id, ag.name
-      having array_length(array_remove(array_agg(u.github_username), null), 1) > 0
-    loop
-      if v_repo_mode = 'fork_from_prior_assignment' then
-        select r.repository into r_source_repo
-          from public.repositories r
-          join public.assignment_groups ag on ag.id = r.assignment_group_id
-         where r.assignment_id = v_source_assignment_id
-           and ag.name = r_group_name
-         limit 1;
-        if r_source_repo is null then
-          raise warning 'No source repository for group % on assignment %; skipping', r_group_name, v_source_assignment_id;
-          continue;
-        end if;
-      else
-        r_source_repo := v_default_source;
+      )
+    group by ag.id, ag.name
+    having array_length(array_remove(array_agg(u.github_username), null), 1) > 0
+  loop
+    if v_repo_mode = 'fork_from_prior_assignment' then
+      select r.repository into r_source_repo
+        from public.repositories r
+        join public.assignment_groups ag on ag.id = r.assignment_group_id
+       where r.assignment_id = v_source_assignment_id
+         and ag.name = r_group_name
+         and (r.is_github_ready or r.creation_error is null)
+       limit 1;
+      if r_source_repo is null then
+        raise warning 'No source repository for group % on assignment %; skipping', r_group_name, v_source_assignment_id;
+        continue;
       end if;
+    else
+      r_source_repo := v_default_source;
+    end if;
 
-      -- One unusable group name must not take down the assignment-wide pass. This runs
-      -- inside the FOR EACH ROW trigger on assignment_groups_members, so an exception here
-      -- aborts whatever transaction touched membership -- a student's group join, say.
-      -- Two reachable cases, both allowed by the group-name validators
-      -- (`^[a-zA-Z0-9_-]{1,36}$` in the UI and edge functions, `^[a-zA-Z0-9_-]+$` in the
-      -- SQL RPCs), neither of which the sanitizer can express:
-      --   * separator-only names ("---", "_") trim to an empty component and raise;
-      --   * "Team-One" and "Team--One" both collapse to "Team-One" and collide on
-      --     unique_repo_name.
-      -- The TypeScript paths hit exactly the same two walls, since they call
-      -- sanitizeRepoNameComponent on the same input -- so skipping is the consistent
-      -- outcome, not a SQL-only quirk. Warn, skip that group, keep going. Validating
-      -- names against the sanitizer at group-creation time (with post-sanitization
-      -- uniqueness) is the real fix and belongs with the group-creation paths.
-      begin
-        perform public.enqueue_github_create_repo(
-          v_course_id,
-          v_org,
-          -- Sanitize the group name as its own COMPONENT, exactly as the TypeScript paths
-          -- do, so a name derived here and the same name derived there agree. Netting only
-          -- the assembled name would leave "Team--One" uncollapsed in SQL while TypeScript
-          -- collapses it -- the divergence this migration exists to close.
-          v_slug || '-' || v_assignment_slug || '-group-' || public.sanitize_repo_name_component(r_group_name),
-          coalesce(v_template_repo, r_source_repo),
-          v_slug,
-          r_members,
-          false,
-          null,
-          v_assignment_id,
-          null,
-          r_group_id,
-          v_latest_template_sha,
-          v_creation_method,
-          r_source_repo,
-          v_branch_protection,
-          null
-        );
-      exception
-        -- Narrow on purpose. raise_exception covers the two name failures this handler
-        -- exists for -- sanitize_repo_name_component rejecting a separator-only name, and
-        -- the same-name-different-identity guard in enqueue_github_create_repo --
-        -- and unique_violation covers two allowed names colliding after collapse.
-        -- Everything else (a pgmq send failure, a deadlock, a permission error) propagates
-        -- as before: those are not a property of this group's name, they affect every
-        -- group in the pass, and swallowing them would report a success that never
-        -- happened.
-        when raise_exception or unique_violation then
-          raise warning 'Could not enqueue a repo for group "%" (id %) on assignment %: %. Rename the group to something that survives repo-name normalization; no repository will be created for it until then.',
-            r_group_name, r_group_id, v_assignment_id, sqlerrm;
-      end;
-    end loop;
-  end if;
+    -- One unusable group name must not take down the assignment-wide pass. This runs
+    -- inside the FOR EACH ROW trigger on assignment_groups_members, so an exception here
+    -- aborts whatever transaction touched membership -- a student's group join, say.
+    -- Two reachable cases, both allowed by the group-name validators
+    -- (`^[a-zA-Z0-9_-]{1,36}$` in the UI and edge functions, `^[a-zA-Z0-9_-]+$` in the
+    -- SQL RPCs), neither of which the sanitizer can express:
+    --   * separator-only names ("---", "_") trim to an empty component and raise;
+    --   * "Team-One" and "Team--One" both collapse to "Team-One" and collide on
+    --     unique_repo_name.
+    -- The TypeScript paths hit exactly the same two walls, since they call
+    -- sanitizeRepoNameComponent on the same input -- so skipping is the consistent
+    -- outcome, not a SQL-only quirk. Warn, skip that group, keep going. Validating
+    -- names against the sanitizer at group-creation time (with post-sanitization
+    -- uniqueness) is the real fix and belongs with the group-creation paths.
+    begin
+      perform public.enqueue_github_create_repo(
+        v_course_id,
+        v_org,
+        -- Sanitize the group name as its own COMPONENT, exactly as the TypeScript paths
+        -- do, so a name derived here and the same name derived there agree. Netting only
+        -- the assembled name would leave "Team--One" uncollapsed in SQL while TypeScript
+        -- collapses it -- the divergence this migration exists to close.
+        v_slug || '-' || v_assignment_slug || '-group-' || public.sanitize_repo_name_component(r_group_name),
+        coalesce(v_template_repo, r_source_repo),
+        v_slug,
+        r_members,
+        false,
+        null,
+        v_assignment_id,
+        null,
+        r_group_id,
+        v_latest_template_sha,
+        v_creation_method,
+        r_source_repo,
+        v_branch_protection,
+        null
+      );
+    exception
+      -- Narrow on purpose. raise_exception covers the two name failures this handler
+      -- exists for -- sanitize_repo_name_component rejecting a separator-only name, and
+      -- the same-name-different-identity guard in enqueue_github_create_repo --
+      -- and unique_violation covers two allowed names colliding after collapse.
+      -- Everything else (a pgmq send failure, a deadlock, a permission error) propagates
+      -- as before: those are not a property of this group's name, they affect every
+      -- group in the pass, and swallowing them would report a success that never
+      -- happened.
+      when raise_exception or unique_violation then
+        raise warning 'Could not enqueue a repo for group "%" (id %) on assignment %: %. Rename the group to something that survives repo-name normalization; no repository will be created for it until then.',
+          r_group_name, r_group_id, v_assignment_id, sqlerrm;
+    end;
+  end loop;
 end;
-$$;
+$function$;
 
 revoke all on function public.create_all_repos_for_assignment_internal(bigint, bigint, boolean) from public, anon, authenticated;
 grant execute on function public.create_all_repos_for_assignment_internal(bigint, bigint, boolean) to postgres, service_role;
 
 comment on function public.create_all_repos_for_assignment_internal(bigint, bigint, boolean) is
-  'Enqueue repo creation for an assignment per its repo_mode (template/fork/none) and group_config (skips individual repos when group_config=groups) without auth.uid()/instructor checks; for triggers and other trusted callers. Skips students/groups that already have a repository row for this assignment, keyed on identity (profile_id / assignment_group_id) to match enqueue_github_create_repo -- never on a derived repo name, which cannot converge once it diverges.';
+  'Enqueue repo creation for an assignment per its repo_mode (template/fork/none) and group_config (no individual repos when group_config=groups) without auth.uid()/instructor checks; for triggers and other trusted callers. Creates nothing, with a warning, when the assignment has no handout or source assignment (#1282). Skips students/groups that already have a repository row for this assignment, keyed on identity (profile_id / assignment_group_id) to match enqueue_github_create_repo -- never on a derived repo name, which cannot converge once it diverges.';
 
 -- ============================================================================
 -- 2. create_all_manual_submissions_for_assignment & enrollment trigger
