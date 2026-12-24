@@ -293,7 +293,7 @@ test.describe("Assignment repo configuration form", () => {
     await expect(page.getByLabel("Who forms groups")).toHaveValue("false");
     await page.getByLabel(/^Smallest group/).fill("2");
     await page.getByLabel(/^Largest group/).fill("4");
-    await expect(page.getByText("No repositories are created, even when groups are published.")).toBeVisible();
+    await expect(page.getByText("No repositories are created, even when groups are published")).toBeVisible();
     await createButton(page).click();
 
     const saved = await savedAssignment(title);

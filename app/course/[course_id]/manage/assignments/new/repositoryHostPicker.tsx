@@ -15,7 +15,7 @@ import {
 } from "@/lib/gitProviderOptions";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
-import { Fieldset, NativeSelect, Text } from "@chakra-ui/react";
+import { Box, NativeSelect, Text } from "@chakra-ui/react";
 import { UseFormReturnType } from "@refinedev/react-hook-form";
 import { useEffect, useRef, useState } from "react";
 import { Controller } from "react-hook-form";
@@ -148,7 +148,7 @@ export default function RepositoryHostPicker({ form }: { form: UseFormReturnType
   if (!visible) return null;
 
   return (
-    <Fieldset.Content>
+    <Box>
       <Controller
         name="git_provider"
         control={form.control}
@@ -195,6 +195,6 @@ export default function RepositoryHostPicker({ form }: { form: UseFormReturnType
           {conflicts.join(" ")}
         </Text>
       )}
-    </Fieldset.Content>
+    </Box>
   );
 }

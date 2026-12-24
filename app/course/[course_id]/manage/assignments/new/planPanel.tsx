@@ -75,7 +75,7 @@ export function AssignmentPlanSummary({ plan }: { plan: AssignmentPlan }) {
         </VStack>
       </Box>
       <PlanList title="Before release, you'll need to" items={plan.todo} icon={FiCircle} />
-      <PlanList title="What won't happen" items={plan.notIncluded} icon={FiSlash} />
+      <PlanList title="Good to know" items={plan.notIncluded} icon={FiSlash} />
     </>
   );
 }
