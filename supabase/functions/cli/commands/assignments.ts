@@ -14,6 +14,7 @@ import { copyLinkedSurveysForAssignment, fetchLatestLinkedSurveysForAssignment }
 import { copyRubricStructure, copyRubricCheckReferencesForAssignment } from "../utils/rubric.ts";
 import { repoExistsOnGitHub } from "../utils/github.ts";
 import { CLICommandError } from "../errors.ts";
+import { assignmentProvisionsRepositories } from "../../_shared/repoCreationStrategy.ts";
 import type {
   CLIResponse,
   AssignmentsListParams,
@@ -361,6 +362,8 @@ async function handleAssignmentsCopy(ctx: MCPAuthContext, params: Record<string,
     throw new CLICommandError("No assignments to copy");
   }
 
+  await assertCopiesCanBeReleased(supabase, assignmentsToCopy, targetClass, skipRepos);
+
   if (dryRun) {
     if (copyDebug) {
       const { log } = createAssignmentCopyDebugLog({
@@ -477,6 +480,42 @@ async function handleAssignmentsCopy(ctx: MCPAuthContext, params: Record<string,
       }
     }
   };
+}
+
+/**
+ * Refuses the whole command, before anything is written, when a copy would be released with no handout to create
+ * student repositories from (#1282). Students see an assignment without a release date, so that counts as released.
+ */
+async function assertCopiesCanBeReleased(
+  supabase: SupabaseClient<Database>,
+  specs: CopySpec[],
+  targetClass: ClassRow,
+  skipRepos: boolean
+) {
+  const now = new Date();
+  const blocked = specs.filter(({ assignment, releaseDateOverride }) => {
+    // Forgejo copies are refused on their own, with their own reason.
+    if (assignment.git_provider !== "github" || !assignmentProvisionsRepositories(assignment.repo_mode)) return false;
+    if (!skipRepos && targetClass.github_org && assignment.template_repo) return false;
+    const releaseDate =
+      resolveScheduleDate(releaseDateOverride, targetClass.time_zone, "release_date") ?? assignment.release_date;
+    return !releaseDate || new Date(releaseDate) <= now;
+  });
+  if (blocked.length === 0) return;
+
+  // An assignment that is already in the target class is updated in place and keeps its own release date.
+  const { data: existing, error } = await supabase.from("assignments").select("slug").eq("class_id", targetClass.id);
+  if (error) throw new CLICommandError(`Failed to look up assignments in the target class: ${error.message}`, 500);
+  const existingSlugs = new Set((existing ?? []).map((a) => a.slug));
+  const refused = blocked.filter(({ assignment }) => !assignment.slug || !existingSlugs.has(assignment.slug));
+  if (refused.length === 0) return;
+
+  const names = refused.map(({ assignment }) => `"${assignment.slug ?? assignment.title}"`).join(", ");
+  throw new CLICommandError(
+    `Nothing was copied. These copies would be released without a handout, so students would get no repositories: ${names}. ` +
+      `Give each one a release_date in the future with --schedule` +
+      (skipRepos ? `, or copy without --skip-repos if the source assignment has a handout.` : `.`)
+  );
 }
 
 async function getOrCreateDefaultSelfReviewSetting(
@@ -643,6 +682,17 @@ async function copySingleAssignment(
       grading_rubric_id: null,
       self_review_rubric_id: null,
       meta_grading_rubric_id: null,
+      // Without this a copy of an assignment that has no repositories (a group-forming assignment, an exam) would
+      // get the column default, template_only_staff, with no handout. The no-repo modes require branch
+      // protection to be off. The other modes still copy as template_only_staff with their own handout.
+      ...(assignmentProvisionsRepositories(sourceAssignment.repo_mode)
+        ? {}
+        : {
+            repo_mode: sourceAssignment.repo_mode,
+            protect_block_force_push: false,
+            protect_require_pull_request: false,
+            protect_required_reviewers: 0
+          }),
       template_repo: null,
       student_repo_prefix: null,
       // Inserting an assignment queues its handout and solution repo creation server-side. The
@@ -848,7 +898,7 @@ async function copySingleAssignment(
     mark("autograder_config_done", { copied: status.autograderConfigCopied });
   }
 
-  if (!options.skipRepos && targetClass.github_org) {
+  if (!options.skipRepos && targetClass.github_org && assignmentProvisionsRepositories(newAssignment.repo_mode)) {
     mark("repos_start", { github_org: targetClass.github_org });
 
     // Handout repo: ensure an empty target exists; do not copy contents here — the CLI does it locally via SSH git.

@@ -2144,6 +2144,14 @@ async function finalizeRepo(
   return heads.data.object.sha as string;
 }
 
+/** What to tell an instructor whose assignment creates repositories but has nothing to create them from (#1282). */
+export function missingRepoSourceMessage(fullName: string): string {
+  return (
+    `Cannot create ${fullName}: the assignment has no handout or source repository to create it from. ` +
+    `Set the assignment's handout repository, or switch the assignment to a configuration without repositories.`
+  );
+}
+
 /**
  * Step-level timing wrapper around repo creation. See _shared/stepTimings.ts for the measurement
  * that motivated it: 58 prod `create_repo` messages on 2026-09-07 took p50 279.5s each (vs
@@ -2200,6 +2208,11 @@ async function createRepoInstrumented(
   scope?.setTag("template_repo", template_repo);
   scope?.setTag("is_template", is_template_repo?.toString() || "false");
   scope?.setTag("creation_method", creation_method);
+
+  // The type says string, but callers read it from a nullable column or a queued message.
+  if (!template_repo?.trim()) {
+    throw new UserVisibleError(missingRepoSourceMessage(`${org}/${repoName}`), 400);
+  }
 
   // E2E stub seam: skip every GitHub call (template-generate, fork, wait-ready,
   // PATCH settings, enable Actions, GET head, applyBranchProtectionRuleset).

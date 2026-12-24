@@ -364,6 +364,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
         groups_dissolved: number;
         syncs_enqueued: number;
         repos_deferred: number;
+        repos_skipped: number;
         errors: { error: string; profile_id?: string; group_name?: string }[];
       };
 
@@ -401,6 +402,15 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
         if (result.groups_dissolved > 0) parts.push(`${result.groups_dissolved} group(s) dissolved`);
         if (result.syncs_enqueued > 0) parts.push(`${result.syncs_enqueued} permission sync(s) queued`);
         if (result.repos_deferred > 0) parts.push(`${result.repos_deferred} repo(s) will be created at release`);
+        if (result.repos_skipped > 0) {
+          parts.push(
+            assignment.repo_mode === "fork_from_prior_assignment"
+              ? `${result.repos_skipped} group(s) have no repo because the group has none on the earlier assignment. ` +
+                  `Once it does, open Diagnose GitHub errors for one member of each group on the Enrollments page and click Sync permissions`
+              : `${result.repos_skipped} group(s) have no repo because the assignment has no handout. ` +
+                  `They are created when the handout is set and the assignment is released`
+          );
+        }
 
         toaster.create({
           title: "Changes published",

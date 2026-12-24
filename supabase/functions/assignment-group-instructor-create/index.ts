@@ -7,6 +7,7 @@ import {
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { sanitizeRepoNameComponent } from "../_shared/repoNames.ts";
+import { repoSourceEnqueueArgs, resolveGroupRepoStrategy } from "../_shared/assignmentRepoSource.ts";
 import { assignmentProvisionsRepositories } from "../_shared/repoCreationStrategy.ts";
 import {
   SecurityError,
@@ -126,8 +127,21 @@ async function instructorCreateAutograderGroup(
     throw new UserVisibleError("Failed to create group");
   }
 
-  //Enqueue async repo creation for the group, unless this assignment never provisions one
-  if (providesRepositories) {
+  //Enqueue async repo creation for the group, unless this assignment never provisions one or has nothing to create it
+  //from. A missing handout must not fail the group.
+  let repoStrategy;
+  try {
+    repoStrategy = await resolveGroupRepoStrategy(adminSupabase, assignment, trimmedName);
+  } catch (strategyError) {
+    Sentry.captureException(strategyError, scope);
+    throw new UserVisibleError(
+      "The group was created, but we could not start creating its repository. Once it has a member, create it with Sync permissions, under Diagnose GitHub errors on the Enrollments page."
+    );
+  }
+  if (repoStrategy.kind === "skip") {
+    scope.setTag("repo_creation_skipped", repoStrategy.reason);
+    console.log(`No repository queued for group ${newGroup.id}: ${repoStrategy.reason}`);
+  } else {
     //Sanitize the group-name component the same way every other repo-name derivation does, or this group's repository
     //is named differently here than in github-user-sync and assignment-create-all-repos
     const repoName = `${profile.classes!.slug}-${assignment.slug}-group-${sanitizeRepoNameComponent(trimmedName)}`;
@@ -136,7 +150,7 @@ async function instructorCreateAutograderGroup(
       p_class_id: assignment.class_id!,
       p_org: profile.classes!.github_org!,
       p_repo_name: repoName,
-      p_template_repo: assignment.template_repo!,
+      ...repoSourceEnqueueArgs(assignment, repoStrategy),
       p_course_slug: profile.classes!.slug!,
       p_github_usernames: [],
       p_is_template_repo: false,
