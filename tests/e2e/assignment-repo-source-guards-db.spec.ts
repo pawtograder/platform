@@ -758,7 +758,7 @@ test.describe("assignments without a repository source (#1282)", () => {
       expect(await ok(health())).toMatchObject({ released: true });
     });
 
-    test("both RPCs refuse anyone without manage_assignments in the class", async () => {
+    test("the health check needs manage_assignments and the cleanup manage_student_repositories, in the class", async () => {
       const assignment = await makeAssignment(course, { mode: "none" });
       const otherCourse = await createClass({ name: unique("Other") });
       const outsiders = [
@@ -766,14 +766,40 @@ test.describe("assignments without a repository source (#1282)", () => {
         await createUserInClass({ role: "grader", class_id: course.id }),
         await createUserInClass({ role: "instructor", class_id: otherCourse.id })
       ];
+      const refused = (result: { error: { code: string; message: string } | null }, label: string) => {
+        expect(result.error?.code, label).toBe("42501");
+        expect(result.error?.message, label).toContain("Not authorized");
+      };
       for (const outsider of outsiders) {
         const client = await createAuthenticatedClient(outsider);
         for (const rpc of ["get_assignment_config_health", "cleanup_unprovisioned_repositories"] as const) {
-          const { error } = await client.rpc(rpc, { p_assignment_id: assignment.id });
-          expect(error?.code, rpc).toBe("42501");
-          expect(error?.message, rpc).toContain("Not authorized");
+          refused(await client.rpc(rpc, { p_assignment_id: assignment.id }), rpc);
         }
       }
+
+      // A custom role that may edit assignments but not manage student repositories: it may look, not delete.
+      const editor = await createUserInClass({ role: "grader", class_id: course.id });
+      const role = await ok(
+        supabase
+          .from("class_roles")
+          .insert({ class_id: course.id, name: unique("Editor") })
+          .select("id")
+          .single()
+      );
+      await ok(supabase.from("role_capabilities").insert({ role_id: role.id, capability: "manage_assignments" }));
+      await ok(
+        supabase
+          .from("user_roles")
+          .update({ class_role_id: role.id })
+          .eq("user_id", editor.user_id)
+          .eq("class_id", course.id)
+      );
+      const client = await createAuthenticatedClient(editor);
+      await ok(client.rpc("get_assignment_config_health", { p_assignment_id: assignment.id }));
+      refused(
+        await client.rpc("cleanup_unprovisioned_repositories", { p_assignment_id: assignment.id }),
+        "cleanup_unprovisioned_repositories"
+      );
     });
 
     test("cleanup_unprovisioned_repositories removes only rows whose creation never reached GitHub", async () => {

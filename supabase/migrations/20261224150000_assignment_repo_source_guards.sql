@@ -1396,10 +1396,9 @@ begin
   if not found then
     raise exception 'Assignment % not found', p_assignment_id;
   end if;
-  if not (
-    exists (select 1 from public.user_privileges up where up.user_id = auth.uid() and up.role = 'admin')
-    or v_class_id in (select public.user_class_ids_with_capability('manage_assignments'))
-  ) then
+  -- manage_student_repositories in the class, as for the other ways to delete repository rows
+  -- (cleanup_individual_repositories_for_assignment) and for Retry (retry_repository_creation).
+  if v_class_id not in (select public.user_class_ids_with_capability('manage_student_repositories')) then
     raise exception 'Not authorized to remove repositories for this assignment'
       using errcode = 'insufficient_privilege';
   end if;
@@ -1462,7 +1461,7 @@ end;
 $$;
 
 comment on function public.cleanup_unprovisioned_repositories(bigint) is
-  'Remove the GitHub repositories rows of an assignment that no longer creates repositories, where every creation job failed for lack of a handout or source repository. Keeps every other row, because its repository may exist on GitHub. Requires manage_assignments and repo_mode none/no_submission. Returns the number removed.';
+  'Remove the GitHub repositories rows of an assignment that no longer creates repositories, where every creation job failed for lack of a handout or source repository. Keeps every other row, because its repository may exist on GitHub. Requires manage_student_repositories and repo_mode none/no_submission. Returns the number removed.';
 
 revoke all on function public.cleanup_unprovisioned_repositories(bigint) from public, anon;
 grant execute on function public.cleanup_unprovisioned_repositories(bigint) to authenticated;
