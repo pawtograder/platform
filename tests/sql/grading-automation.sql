@@ -1,6 +1,6 @@
 -- Disposable-database regression suite for grading automation profiles, per-assignment
 -- auto-assignment, tombstones, late-token windows, triggers, RLS validation, and grading reminders
--- (supabase/migrations/20261223150000_grading_automation_profiles_and_reminders.sql).
+-- (supabase/migrations/20261224160000_grading_automation_profiles_and_reminders.sql).
 --
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i <supabase_db_container> psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
@@ -10664,6 +10664,98 @@ BEGIN
       END;
     END;
   END;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 8. Registered submission delete paths clear tombstones. auto_assign_review_tombstones references
+--    submissions with NO ACTION, and both paths delete review_assignments (which records
+--    tombstones) before deleting submissions, so a path that missed the table would fail with 23503.
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_srs bigint;
+  v_a_repo bigint;
+  v_rubric_id bigint;
+  v_repo_id bigint;
+  v_sub bigint;
+  v_sr bigint;
+BEGIN
+  UPDATE public.classes SET github_org = 'ga-org-991101' WHERE id = 991101;
+  INSERT INTO public.assignment_self_review_settings (class_id) VALUES (991101) RETURNING id INTO v_srs;
+  INSERT INTO public.assignments (
+    class_id, title, slug, description, release_date, due_date, total_points, autograder_points,
+    group_config, self_review_setting_id, max_late_tokens, require_tokens_before_due_date, skip_repo_setup
+  ) VALUES (
+    991101, 'HW Repo Cleanup', 'hw-repo-991101', 'desc',
+    now() - interval '5 days', now() - interval '1 day', 100, 0,
+    'individual', v_srs, 0, true, true
+  ) RETURNING id INTO v_a_repo;
+
+  SELECT grading_rubric_id INTO v_rubric_id FROM public.assignments WHERE id = v_a_repo;
+  IF v_rubric_id IS NULL THEN
+    INSERT INTO public.rubrics (assignment_id, class_id, name, review_round)
+    VALUES (v_a_repo, 991101, 'Grading Rubric', 'grading-review')
+    RETURNING id INTO v_rubric_id;
+    UPDATE public.assignments SET grading_rubric_id = v_rubric_id WHERE id = v_a_repo;
+  END IF;
+
+  INSERT INTO public.repositories (class_id, assignment_id, profile_id, assignment_group_id, repository)
+  VALUES (991101, v_a_repo, pg_temp.p(11), NULL, 'ga-org-991101/hw-repo-s2')
+  RETURNING id INTO v_repo_id;
+
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, repository_id, sha, run_number, run_attempt, is_active)
+  VALUES (v_a_repo, 991101, pg_temp.p(11), 'ga-org-991101/hw-repo-s2', v_repo_id, 'sharepo', 1, 1, true)
+  RETURNING id INTO v_sub;
+
+  INSERT INTO public.submission_reviews (submission_id, rubric_id, class_id, name, total_score, total_autograde_score, tweak)
+  VALUES (v_sub, v_rubric_id, 991101, 'Grading Rubric', 0, 0, 0)
+  ON CONFLICT (submission_id, rubric_id) DO NOTHING;
+  SELECT id INTO v_sr FROM public.submission_reviews WHERE submission_id = v_sub AND rubric_id = v_rubric_id;
+
+  INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id, rubric_id, class_id, due_date)
+  VALUES (pg_temp.p(3), v_sub, v_sr, v_a_repo, v_rubric_id, 991101, now() + interval '1 day');
+
+  INSERT INTO fx (k, v_bigint) VALUES ('a_repo', v_a_repo), ('repo_sub', v_sub), ('repo_id', v_repo_id);
+END $$;
+
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  v_a_repo bigint := (SELECT v_bigint FROM fx WHERE k = 'a_repo');
+  v_res jsonb;
+BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u('inst'));
+  v_res := public.cleanup_individual_repositories_for_assignment(991101, v_a_repo);
+  PERFORM pg_temp.ok((v_res->'summary'->>'submissions_deleted')::integer = 1,
+    'cleanup_individual_repositories_for_assignment deletes the submission: ' || v_res::text);
+END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+DO $$
+DECLARE
+  v_a_main bigint := (SELECT v_bigint FROM fx WHERE k = 'a_main');
+  v_repo_sub bigint := (SELECT v_bigint FROM fx WHERE k = 'repo_sub');
+  v_repo_id bigint := (SELECT v_bigint FROM fx WHERE k = 'repo_id');
+BEGIN
+  PERFORM pg_temp.ok(
+    NOT EXISTS (SELECT 1 FROM public.submissions WHERE id = v_repo_sub)
+    AND NOT EXISTS (SELECT 1 FROM public.repositories WHERE id = v_repo_id)
+    AND NOT EXISTS (SELECT 1 FROM public.auto_assign_review_tombstones WHERE submission_id = v_repo_sub),
+    'cleanup_individual_repositories_for_assignment removes the submission, its repository and its tombstone'
+  );
+
+  PERFORM pg_temp.ok(
+    EXISTS (SELECT 1 FROM public.auto_assign_review_tombstones WHERE assignment_id = v_a_main),
+    'fixture: the assignment to delete still has a tombstone'
+  );
+  PERFORM public.delete_assignment_with_all_data(v_a_main, 991101, false, NULL);
+  PERFORM pg_temp.ok(
+    NOT EXISTS (SELECT 1 FROM public.assignments WHERE id = v_a_main)
+    AND NOT EXISTS (SELECT 1 FROM public.submissions WHERE assignment_id = v_a_main)
+    AND NOT EXISTS (SELECT 1 FROM public.auto_assign_review_tombstones WHERE assignment_id = v_a_main),
+    'delete_assignment_with_all_data removes the assignment, its submissions and their tombstones'
+  );
 END $$;
 
 ROLLBACK;

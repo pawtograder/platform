@@ -664,6 +664,8 @@ WITH CHECK (true);
 -- Prevents the 5-minute auto-assignment cron from recreating a review an instructor deliberately
 -- unassigned or cleared (e.g., via ReviewsTable delete or clear_unfinished_review_assignments).
 CREATE TABLE IF NOT EXISTS public.auto_assign_review_tombstones (
+  -- NO ACTION like every foreign key into submissions: the registered delete paths below clear
+  -- these rows explicitly (scripts/CheckDeletePaths.ts).
   submission_id bigint NOT NULL REFERENCES public.submissions(id) ON DELETE NO ACTION,
   rubric_id bigint NOT NULL REFERENCES public.rubrics(id) ON DELETE CASCADE,
   assignment_id bigint NOT NULL REFERENCES public.assignments(id) ON DELETE CASCADE,
@@ -5101,8 +5103,9 @@ REVOKE ALL ON FUNCTION public._auto_assign_reviews_for_assignment(bigint) FROM P
 GRANT EXECUTE ON FUNCTION public._auto_assign_reviews_for_assignment(bigint) TO service_role;
 
 -- Staff-facing wrapper for "Run Auto-Assign Now" on Assignment -> Reviews -> Auto-Assignment.
--- Uses a 3-minute statement_timeout matching bulk_assign_reviews so large-class sweeps don't
--- hit PostgREST's default timeout.
+-- The SET statement_timeout clause matches bulk_assign_reviews. It does not lengthen the timeout
+-- PostgREST has already started for the request, so a sweep has to fit the authenticated role's
+-- budget; a 1,000-submission sweep took about 0.5 s when this was written.
 CREATE OR REPLACE FUNCTION public.run_auto_assign_reviews_for_assignment(p_assignment_id bigint)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -7937,6 +7940,12 @@ BEGIN
         SET submission_id = NULL
         WHERE al.submission_id = ANY (v_submission_ids);
 
+        UPDATE public.deadline_regrade_candidates drc
+        SET current_submission_id = CASE WHEN drc.current_submission_id = ANY (v_submission_ids) THEN NULL ELSE drc.current_submission_id END,
+            staged_submission_id = CASE WHEN drc.staged_submission_id = ANY (v_submission_ids) THEN NULL ELSE drc.staged_submission_id END
+        WHERE drc.current_submission_id = ANY (v_submission_ids)
+           OR drc.staged_submission_id = ANY (v_submission_ids);
+
         DELETE FROM public.submission_regrade_request_comments srrc
         USING public.submission_regrade_requests srr
         WHERE srrc.submission_regrade_request_id = srr.id
@@ -8423,6 +8432,10 @@ BEGIN
         FROM public.submissions s
         WHERE s.id = rcr.target_submission_id AND s.assignment_id = p_assignment_id;
 
+        -- Delete deadline regrade reviews before deleting submissions and repositories.
+        DELETE FROM public.deadline_regrade_candidates WHERE assignment_id = p_assignment_id;
+        DELETE FROM public.deadline_regrade_batches WHERE assignment_id = p_assignment_id;
+
         -- Delete submissions
         DELETE FROM public.submissions WHERE assignment_id = p_assignment_id;
 
@@ -8448,11 +8461,12 @@ BEGIN
         -- Delete assignment group join requests
         DELETE FROM public.assignment_group_join_request WHERE assignment_id = p_assignment_id;
 
+        -- Delete due date exceptions before the groups: a group's exception
+        -- references its group (NO ACTION).
+        DELETE FROM public.assignment_due_date_exceptions WHERE assignment_id = p_assignment_id;
+
         -- Delete assignment groups
         DELETE FROM public.assignment_groups WHERE assignment_id = p_assignment_id;
-
-        -- Delete due date exceptions
-        DELETE FROM public.assignment_due_date_exceptions WHERE assignment_id = p_assignment_id;
 
         -- Clear rubric references in assignments before deleting rubrics
         UPDATE public.assignments
@@ -11241,10 +11255,10 @@ BEGIN
         RETURN FALSE;
     END IF;
 
-    -- Prevent NOT-GRADED, incomplete (ingestion_pending), fileless two-phase uploads, or rejected
-    -- push-direct submissions (recorded with workflow_run_error by record_rejected_push_submission
-    -- / deactivateRejectedSubmission) from becoming active.
+    -- Prevent NOT-GRADED, staged deadline-regrade previews, incomplete (ingestion_pending),
+    -- fileless two-phase uploads, or rejected push-direct submissions from becoming active.
     IF submission_record.is_not_graded
+       OR COALESCE(submission_record.is_staged, false)
        OR COALESCE(submission_record.ingestion_pending, false)
        OR (
          submission_record.submitted_via = 'upload'
@@ -11293,6 +11307,7 @@ BEGIN
         WHERE assignment_id = submission_record.assignment_id
           AND assignment_group_id = submission_record.assignment_group_id
           AND id != _submission_id
+          AND NOT is_staged
           AND (
             is_active = true
             OR activate_on_ingestion_complete = true
@@ -11367,6 +11382,7 @@ BEGIN
           AND profile_id = submission_record.profile_id
           AND assignment_group_id IS NULL
           AND id != _submission_id
+          AND NOT is_staged
           AND (
             is_active = true
             OR activate_on_ingestion_complete = true
@@ -11391,6 +11407,7 @@ $$;
 REVOKE ALL ON FUNCTION public.submission_set_active(_submission_id bigint) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.submission_set_active(_submission_id bigint) TO authenticated, service_role;
 
+DROP FUNCTION IF EXISTS public.create_submission_with_ingestion_lease(bigint, bigint, text, bigint, text, bigint, bigint, uuid, uuid, bigint, bigint, boolean, boolean);
 CREATE OR REPLACE FUNCTION public.create_submission_with_ingestion_lease(
   p_assignment_id bigint,
   p_class_id bigint,
@@ -11404,7 +11421,9 @@ CREATE OR REPLACE FUNCTION public.create_submission_with_ingestion_lease(
   p_assignment_group_id bigint DEFAULT NULL,
   p_repository_check_run_id bigint DEFAULT NULL,
   p_is_not_graded boolean DEFAULT false,
-  p_staff_triggered boolean DEFAULT false
+  p_staff_triggered boolean DEFAULT false,
+  p_is_staged boolean DEFAULT false,
+  p_staged_generation integer DEFAULT NULL
 )
 RETURNS bigint
 LANGUAGE plpgsql
@@ -11435,7 +11454,9 @@ BEGIN
     ingestion_pending,
     ingestion_leased_at,
     activate_on_ingestion_complete,
-    staff_triggered
+    staff_triggered,
+    is_staged,
+    staged_generation
   ) VALUES (
     p_profile_id,
     p_assignment_group_id,
@@ -11451,8 +11472,10 @@ BEGIN
     false,
     true,
     now(),
-    NOT COALESCE(p_is_not_graded, false),
-    COALESCE(p_staff_triggered, false)
+    NOT COALESCE(p_is_not_graded, false) AND NOT COALESCE(p_is_staged, false),
+    COALESCE(p_staff_triggered, false),
+    COALESCE(p_is_staged, false),
+    p_staged_generation
   )
   RETURNING id INTO v_submission_id;
 
@@ -11474,8 +11497,8 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.create_submission_with_ingestion_lease(bigint, bigint, text, bigint, text, bigint, bigint, uuid, uuid, bigint, bigint, boolean, boolean) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.create_submission_with_ingestion_lease(bigint, bigint, text, bigint, text, bigint, bigint, uuid, uuid, bigint, bigint, boolean, boolean) TO service_role;
+REVOKE ALL ON FUNCTION public.create_submission_with_ingestion_lease(bigint, bigint, text, bigint, text, bigint, bigint, uuid, uuid, bigint, bigint, boolean, boolean, boolean, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_submission_with_ingestion_lease(bigint, bigint, text, bigint, text, bigint, bigint, uuid, uuid, bigint, bigint, boolean, boolean, boolean, integer) TO service_role;
 
 CREATE OR REPLACE FUNCTION public.claim_pr_submission_ingestion_lease(
   p_submission_id bigint,
@@ -11964,7 +11987,7 @@ BEGIN
   -- Unlocked read for submitter key so we can acquire the global submitter locks BEFORE locking
   -- the submissions row when activation may occur (same lock order as submission_promote_to_active,
   -- submission_set_active, and submissions_insert_hook_optimized).
-  SELECT s.assignment_id, s.profile_id, s.assignment_group_id, s.is_active, s.is_not_graded, s.ordinal,
+  SELECT s.assignment_id, s.profile_id, s.assignment_group_id, s.is_active, s.is_not_graded, s.is_staged, s.ordinal,
          s.activate_on_ingestion_complete, s.activation_expected_active_submission_id,
          s.ingestion_completed_once, s.submitted_via, s.repository, s.pr_number, s.staff_triggered
   INTO v_sub
@@ -11978,6 +12001,7 @@ BEGIN
 
   IF COALESCE(p_activate_if_latest, false)
      AND NOT COALESCE(v_sub.is_not_graded, false)
+     AND NOT COALESCE(v_sub.is_staged, false)
      AND (NOT COALESCE(v_sub.is_active, false) OR v_sub.submitted_via = 'pr') THEN
     v_submitter := coalesce('g' || v_sub.assignment_group_id::text, 'p' || v_sub.profile_id::text);
     IF v_submitter IS NOT NULL THEN
@@ -12021,7 +12045,7 @@ BEGIN
     END IF;
   END IF;
 
-  SELECT s.assignment_id, s.profile_id, s.assignment_group_id, s.is_active, s.is_not_graded, s.ordinal,
+  SELECT s.assignment_id, s.profile_id, s.assignment_group_id, s.is_active, s.is_not_graded, s.is_staged, s.ordinal,
          s.activate_on_ingestion_complete, s.activation_expected_active_submission_id,
          s.ingestion_completed_once, s.submitted_via, s.repository, s.pr_number, s.staff_triggered
   INTO v_sub
@@ -12055,7 +12079,8 @@ BEGIN
   IF COALESCE(p_activate_if_latest, false)
      AND COALESCE(v_sub.activate_on_ingestion_complete, false) = true
      AND NOT COALESCE(v_sub.is_active, false)
-     AND NOT COALESCE(v_sub.is_not_graded, false) THEN
+     AND NOT COALESCE(v_sub.is_not_graded, false)
+     AND NOT COALESCE(v_sub.is_staged, false) THEN
     IF v_sub.submitted_via = 'pr' THEN
       SELECT EXISTS (
         SELECT 1
@@ -12698,6 +12723,9 @@ BEGIN
   IF NOT FOUND THEN
     RETURN 'missing';
   END IF;
+  IF v_sub.is_staged THEN
+    RETURN 'not_promotable';
+  END IF;
 
   SELECT v.version INTO v_version
     FROM public.push_direct_promotion_versions v
@@ -12711,6 +12739,7 @@ BEGIN
     WHERE s.assignment_id = v_sub.assignment_id
       AND s.id > p_newer_than_submission_id
       AND s.id <> v_sub.id
+      AND NOT s.is_staged
       AND (
         (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
         OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
@@ -16776,6 +16805,7 @@ BEGIN
                 FROM public.submissions
                 WHERE assignment_id = OLD.assignment_id
                   AND assignment_group_id = OLD.assignment_group_id
+                  AND NOT is_staged
                   AND id != OLD.id
                 ORDER BY created_at DESC, id DESC
                 LIMIT 1;
@@ -16796,6 +16826,7 @@ BEGIN
                 FROM public.submissions
                 WHERE assignment_id = OLD.assignment_id
                   AND profile_id = OLD.profile_id
+                  AND NOT is_staged
                   AND id != OLD.id
                 ORDER BY created_at DESC, id DESC
                 LIMIT 1;

@@ -171,7 +171,7 @@ export async function createPushDirectSubmission(
   // submissions_repository_id_sha_run_unique carries the same key, so the insert below agrees.
   const { data: existing, error: existingErr } = await adminSupabase
     .from("submissions")
-    .select("id, is_active, is_not_graded, ingestion_pending, created_at")
+    .select("id, is_active, is_not_graded, is_staged, ingestion_pending, created_at")
     .eq("repository_id", studentRepo.id)
     .eq("repository", repoName)
     .eq("sha", sha)
@@ -1353,7 +1353,7 @@ async function applyAutomaticLateTokens(params: {
 async function promoteSubmissionForCurrentHead(
   adminSupabase: SupabaseClient<Database>,
   studentRepo: Database["public"]["Tables"]["repositories"]["Row"],
-  existing: { id: number; is_not_graded: boolean | null },
+  existing: { id: number; is_not_graded: boolean | null; is_staged?: boolean | null },
   push: PushDirectPush,
   bypassEarlyFinalization: boolean,
   scope: Sentry.Scope
@@ -1361,6 +1361,10 @@ async function promoteSubmissionForCurrentHead(
   const { repoName, sha } = push;
   if (existing.is_not_graded) {
     scope.setTag("force_push_promote_skipped", "is_not_graded");
+    return;
+  }
+  if (existing.is_staged) {
+    scope.setTag("force_push_promote_skipped", "is_staged");
     return;
   }
   if (await getRejectionErrorType(adminSupabase, existing.id)) {
@@ -1455,13 +1459,21 @@ async function findActiveSubmissionId(
   return data?.id ?? null;
 }
 
-/** The submitter's most recently inserted submission for this assignment, if any. */
+/**
+ * The submitter's most recently inserted submission for this assignment, if any. A staged
+ * deadline-regrade preview is not counted: it never becomes active on its own, so it is not a newer
+ * delivery that should stop a promotion (promote_push_direct_submission skips it too).
+ */
 async function findNewestSubmissionId(
   adminSupabase: SupabaseClient<Database>,
   studentRepo: RepositoryRow
 ): Promise<number | null> {
   const { data, error } = await forSubmitter(
-    adminSupabase.from("submissions").select("id").eq("assignment_id", studentRepo.assignment_id),
+    adminSupabase
+      .from("submissions")
+      .select("id")
+      .eq("assignment_id", studentRepo.assignment_id)
+      .eq("is_staged", false),
     studentRepo
   )
     .order("id", { ascending: false })
@@ -1590,7 +1602,7 @@ async function reactivatePreviousSubmission(
       const { data: preferred, error: preferredErr } = await forSubmitter(
         adminSupabase
           .from("submissions")
-          .select("id, is_not_graded, ingestion_pending")
+          .select("id, is_not_graded, is_staged, ingestion_pending")
           .eq("id", preferredId)
           .eq("assignment_id", studentRepo.assignment_id),
         studentRepo
@@ -1599,6 +1611,7 @@ async function reactivatePreviousSubmission(
       if (
         preferred &&
         !preferred.is_not_graded &&
+        !preferred.is_staged &&
         !preferred.ingestion_pending &&
         !(await getRejectionErrorType(adminSupabase, preferred.id))
       ) {
@@ -1639,6 +1652,8 @@ async function reactivatePreviousSubmission(
         // promoting one would activate a submission the student asked not to be
         // graded. Only ever restore a gradeable submission.
         .eq("is_not_graded", false)
+        // Staged deadline-regrade previews are staff-only until explicitly promoted.
+        .eq("is_staged", false)
         // Nor a row whose ingestion is unfinished, or whose cleanup started and stopped partway:
         // its files may be missing. A completed submission with no files keeps the flag false.
         // submission_promote_to_active refuses the same rows, so the scan skips them.

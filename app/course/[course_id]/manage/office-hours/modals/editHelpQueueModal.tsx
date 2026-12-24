@@ -10,6 +10,7 @@ import type { HelpQueue } from "@/utils/supabase/DatabaseTypes";
 import { toaster } from "@/components/ui/toaster";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import QueueScheduleHelp from "./queueScheduleHelp";
 
 type HelpQueueFormData = {
   name: string;
@@ -145,6 +146,8 @@ export default function EditHelpQueueModal({ isOpen, onClose, onSuccess, queue }
                     Optional description to help students understand when to use this queue
                   </Field.HelperText>
                 </Field.Root>
+
+                <QueueScheduleHelp courseId={queue.class_id} />
 
                 <Field.Root invalid={!!errors.queue_type}>
                   <Field.Label>Queue Type</Field.Label>

@@ -22,10 +22,19 @@ import {
 } from "mathjs";
 import { minimatch } from "minimatch";
 import { addCommonExpressionFunctions, COMMON_CONTEXT_FUNCTIONS, extractFinalScore } from "./commonMathFunctions.ts";
-import { pushMissingDependenciesToContext, type IncompleteValuesAdvice } from "./shared.ts";
+import {
+  assignmentRoundReleased,
+  cellReleasedToStudent,
+  pushMissingDependenciesToContext,
+  type IncompleteValuesAdvice
+} from "./shared.ts";
 
-/** Functions that resolve a key (slug or glob) to dependency values. */
-export const DEPENDENCY_FUNCTIONS = ["assignments", "gradebook_columns"] as const;
+/**
+ * Functions that resolve a key to dependency values, and so get the evaluation `context` injected
+ * as their first argument. `assignment_released` takes a literal slug only: there is no expander
+ * registered under its name, so a `*` in its key is never expanded.
+ */
+export const DEPENDENCY_FUNCTIONS: readonly string[] = ["assignments", "gradebook_columns", "assignment_released"];
 
 /** A dependency value for one student, one key, and one privacy side. */
 export type ResolvedDependencyValue = {
@@ -58,7 +67,7 @@ export function instrumentScoreExpression(math: MathJsInstance, expr: MathNode, 
         fn.args = newArgs;
         return node;
       }
-      if ((fn.fn.name === "assignments" || fn.fn.name === "gradebook_columns") && fn.args.length > 0) {
+      if (DEPENDENCY_FUNCTIONS.includes(fn.fn.name) && fn.args.length > 0) {
         const argType = fn.args[0].type;
         const newArgs: MathNode[] = [];
         newArgs.push(new math.SymbolNode("context"));
@@ -123,15 +132,20 @@ export function selectDependencyValue(
 }
 
 /** The value a `gradebook_columns(...)` call yields for one stored cell. */
-export function gradebookColumnDependencyValue<T extends { score: number | null; score_override: number | null }>(
+export function gradebookColumnDependencyValue<
+  T extends { score: number | null; score_override: number | null; released?: boolean | null }
+>(
   studentRecord: T,
-  column: { slug: string; max_score: number | null } | undefined
-): Omit<T, "score"> & { score: number | null; max_score: number; column_slug: string } {
+  column:
+    | { slug: string; max_score: number | null; score_expression?: string | null; instructor_only?: boolean | null }
+    | undefined
+): Omit<T, "score"> & { score: number | null; max_score: number; column_slug: string; is_released: boolean } {
   return {
     ...studentRecord,
     score: studentRecord.score_override ?? studentRecord.score ?? null,
     max_score: column?.max_score ?? 0,
-    column_slug: column?.slug ?? "unknown"
+    column_slug: column?.slug ?? "unknown",
+    is_released: cellReleasedToStudent(studentRecord.released, column)
   };
 }
 
@@ -216,9 +230,14 @@ export function assignmentDependencyValues(
   ];
 }
 
+/** The review round named by the optional argument after the key, defaulting to `grading-review`. */
+function requestedReviewRound(args: unknown[] | undefined): string {
+  return args && typeof args[0] === "string" ? args[0] : "grading-review";
+}
+
 /** `assignments(...)` result for one resolved value: the score of `requestedRound` (default `grading-review`). */
 export function assignmentRoundValue(val: unknown, args: unknown[] | undefined): number | undefined {
-  const requestedRound = (args && typeof args[0] === "string" ? (args[0] as string) : "grading-review") as string;
+  const requestedRound = requestedReviewRound(args);
   if (val === null || val === undefined) return undefined;
   if (typeof val === "number") return val;
   if (typeof val === "object" && val !== null && requestedRound in (val as Record<string, unknown>)) {
@@ -226,6 +245,25 @@ export function assignmentRoundValue(val: unknown, args: unknown[] | undefined):
     return v === undefined || v === null ? undefined : (v as number);
   }
   return undefined;
+}
+
+/**
+ * `assignment_released(key, round?)` for one student: whether the student can see that round of
+ * the assignment, true exactly when its public (student-visible) score is present. It reads the
+ * public value whichever side is being calculated, so the staff calculation and the student
+ * calculation take the same branch.
+ */
+export function assignmentReleasedResult(
+  studentValues: readonly ResolvedDependencyValue[] | undefined,
+  key: string | string[] | Matrix<string>,
+  class_id: number,
+  args: unknown[] | undefined
+): boolean | boolean[] {
+  const round = requestedReviewRound(args);
+  const publicValues = selectDependencyValue(studentValues, key, class_id, false);
+  const released = (value: unknown) =>
+    assignmentRoundReleased(value as Record<string, number | undefined> | undefined, round);
+  return Array.isArray(publicValues) ? publicValues.map(released) : released(publicValues);
 }
 
 export type RowEvaluationContext = {
@@ -309,6 +347,13 @@ export function evaluateScoreExpressionForRow(input: ScoreExpressionRowInput): S
     if (Array.isArray(raw)) return raw.map((v) => assignmentRoundValue(v, rest));
     return assignmentRoundValue(raw, rest);
   }) as ImportFunction;
+  imports["assignment_released"] = ((context: RowEvaluationContext, ...args: unknown[]) =>
+    assignmentReleasedResult(
+      input.assignmentValues,
+      args[0] as string | string[],
+      context.class_id,
+      args.slice(1)
+    )) as ImportFunction;
   addCommonExpressionFunctions(imports, { enforcePrivateCalculationMatch: true, includeSecurityGuards: true });
   for (const fnName of input.blockedFunctions ?? []) {
     imports[fnName] = (() => {

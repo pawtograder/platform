@@ -10,6 +10,7 @@ import PersonAvatar from "@/components/ui/person-avatar";
 import PersonName from "@/components/ui/person-name";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { toaster } from "@/components/ui/toaster";
+import { LateCommitRegradePrompt, useExceptionRegradeOffer } from "@/components/assignments/late-commit-regrade-prompt";
 import { useCapability, useClassProfiles } from "@/hooks/useClassProfiles";
 import {
   useAssignmentDueDate,
@@ -98,13 +99,16 @@ function AdjustDueDateDialogContent({
   group,
   assignment,
   open,
-  setOpen
+  setOpen,
+  onGranted
 }: {
   student_id: string;
   group?: AssignmentGroup;
   assignment: Assignment;
   open: boolean;
   setOpen: (open: boolean) => void;
+  /** Called with the new exception's id after it is saved and the dialog closes. */
+  onGranted: (exceptionId: number) => void;
 }) {
   const studentOrGroup = group ? "group" : "student";
 
@@ -213,7 +217,7 @@ function AdjustDueDateDialogContent({
         creator_id: private_profile_id!
       };
       try {
-        await assignmentDueDateExceptions.create(data);
+        const created = await assignmentDueDateExceptions.create(data);
         toaster.create({
           title: "Due date exception added",
           description: "The due date exception has been added.",
@@ -222,6 +226,7 @@ function AdjustDueDateDialogContent({
         // Close dialog and reset form after successful submission
         setOpen(false);
         reset();
+        onGranted(created.id);
       } catch {
         toaster.error({
           title: "Error adding due date exception",
@@ -240,6 +245,7 @@ function AdjustDueDateDialogContent({
       reset,
       setError,
       setOpen,
+      onGranted,
       targetDateError,
       isGroupDeadlineUnavailable
     ]
@@ -685,6 +691,9 @@ export function AdjustDueDateDialog({
   compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  // Lives outside the dialog content, which unmounts when the dialog closes on save.
+  const { prompt, closePrompt, offer } = useExceptionRegradeOffer(assignment);
+  const onGranted = useCallback((exceptionId: number) => void offer([exceptionId]), [offer]);
   // Granting and deleting an extension follow grant_extensions (#1010). On this page, a submission
   // page and a student's page, both go through this dialog.
   const canGrantExtensions = useCapability("grant_extensions");
@@ -698,23 +707,32 @@ export function AdjustDueDateDialog({
   }
 
   return (
-    <Dialog.Root size="xl" open={open} onOpenChange={handleOpenChange} lazyMount unmountOnExit>
-      <Dialog.Trigger asChild>
-        <Button size="xs" colorPalette="green" variant="subtle" aria-label={compact ? "Adjust Due Date" : undefined}>
-          {compact ? "Adjust" : "Adjust Due Date"}
-        </Button>
-      </Dialog.Trigger>
-      <Dialog.Backdrop />
-      <Dialog.Positioner>
-        <AdjustDueDateDialogContent
-          student_id={student_id}
-          group={group || undefined}
-          assignment={assignment}
-          open={open}
-          setOpen={setOpen}
-        />
-      </Dialog.Positioner>
-    </Dialog.Root>
+    <>
+      <Dialog.Root size="xl" open={open} onOpenChange={handleOpenChange} lazyMount unmountOnExit>
+        <Dialog.Trigger asChild>
+          <Button size="xs" colorPalette="green" variant="subtle" aria-label={compact ? "Adjust Due Date" : undefined}>
+            {compact ? "Adjust" : "Adjust Due Date"}
+          </Button>
+        </Dialog.Trigger>
+        <Dialog.Backdrop />
+        <Dialog.Positioner>
+          <AdjustDueDateDialogContent
+            student_id={student_id}
+            group={group || undefined}
+            assignment={assignment}
+            open={open}
+            setOpen={setOpen}
+            onGranted={onGranted}
+          />
+        </Dialog.Positioner>
+      </Dialog.Root>
+      <LateCommitRegradePrompt
+        prompt={prompt}
+        onClose={closePrompt}
+        courseId={assignment.class_id}
+        assignmentId={assignment.id}
+      />
+    </>
   );
 }
 

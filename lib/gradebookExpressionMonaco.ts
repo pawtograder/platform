@@ -34,6 +34,20 @@ export const GRADEBOOK_BUILTIN_FUNCTIONS: GradebookBuiltinFunction[] = [
     insertText: 'assignments("${1:slug}")'
   },
   {
+    name: "is_released",
+    signature: "is_released(value)",
+    description:
+      'True when a normal (manual or imported) column\'s cell is released to the student, e.g. case_when([is_released(gradebook_columns("quiz-1")), gradebook_columns("quiz-1"); true, 10]). Always false for calculated columns (assignment-backed ones included) and staff-only columns; for an assignment\'s grade use assignment_released("assignment-slug"). For several columns it is true only if every cell is released.',
+    insertText: 'is_released(${1:gradebook_columns("slug")})'
+  },
+  {
+    name: "assignment_released",
+    signature: 'assignment_released("assignment-slug", round?)',
+    description:
+      'True when the student can see the assignment\'s grade for the given round (defaults to "grading-review"). Companion to assignments(); use literal slugs (no glob). False for a student with no submission (there is no review to release), so case_when([assignment_released("hw-1"), assignments("hw-1"); true, 100]) keeps a non-submitter at 100. To give non-submitters 0 once grades are out, add a normal column (e.g. "hw-1-graded") that you release when the reviews are released: case_when([assignment_released("hw-1"), assignments("hw-1"); is_released(gradebook_columns("hw-1-graded")), 0; true, 100]).',
+    insertText: 'assignment_released("${1:slug}")'
+  },
+  {
     name: "add",
     signature: "add(a, b)",
     description: "Add; unwraps gradebook value operands to their numeric score.",

@@ -751,6 +751,90 @@ jobs:
         if: matrix.argos_index == 1
         run: npm run check:delete-paths
 
+      # Section time zones (#986): _calculate_effective_due_date against the cases
+      # lib/labDueDate.ts is tested with, the time zone allowlist, and the
+      # class-section time zone RPC. Self-contained: it creates its own rows in one
+      # transaction and rolls back. Run once on chromium-1.
+      #
+      # This workflow comes from the base branch but the checkout is the PR's head,
+      # so a branch cut before the section time zone migration has none of these
+      # files: skip with a notice. A branch that has the migration must have every
+      # input, or the step fails.
+      - name: Run section time zone SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration=supabase/migrations/20261223132000_section_time_zones.sql
+          if [ ! -f "$migration" ]; then
+            echo "::notice::Skipping the section time zone SQL tests: this checkout predates $migration."
+            exit 0
+          fi
+          missing=0
+          for input in tests/sql/section-time-zones.sql tests/sql/section-time-zones.cases.json lib/sectionTimeZones.json; do
+            if [ ! -f "$input" ]; then
+              echo "::error file=$input::$migration is present but $input, an input of its SQL test, is missing."
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            -v cases="$(cat tests/sql/section-time-zones.cases.json)" \
+            -v zones="$(cat lib/sectionTimeZones.json)" \
+            < tests/sql/section-time-zones.sql
+
+      # Deadline-extension regrade (#815): what Promote may replace, how a preview's reservation
+      # ages and fails, and which late commits each entry point selects. Self-contained: each suite
+      # creates its own rows in one transaction and rolls back. Run once on chromium-1.
+      # tests/sql/deadline-regrade-apply-race.sh is not run here: it needs two sessions, so it
+      # commits its fixture, which would stay in the database the e2e tests run against.
+      #
+      # As above, a checkout cut before the regrade migration has none of these files: skip with a
+      # notice. A checkout that has the migration must have both suites, or the step fails.
+      - name: Run deadline regrade SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration="$(compgen -G 'supabase/migrations/*_regrade-late-commits-after-extension.sql' | head -n 1 || true)"
+          if [ -z "$migration" ]; then
+            echo "::notice::Skipping the deadline regrade SQL tests: this checkout predates the regrade-late-commits-after-extension migration."
+            exit 0
+          fi
+          suites="tests/sql/deadline-regrade-promotion-guards.sql tests/sql/deadline-regrade-windows.sql"
+          missing=0
+          for suite in $suites; do
+            if [ ! -f "$suite" ]; then
+              echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          for suite in $suites; do
+            echo "Running $suite"
+            docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+              < "$suite"
+          done
+
+      # Grading automation (#1530): the auto-assignment engine, tombstones, late-token windows, the
+      # cron selector, reminder digests and the registered delete paths. Self-contained: creates its
+      # own rows in one transaction and rolls back. Run once on chromium-1, skipped (with a notice)
+      # on a checkout cut before the migration.
+      - name: Run grading automation SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration="$(compgen -G 'supabase/migrations/*_grading_automation_profiles_and_reminders.sql' | head -n 1 || true)"
+          if [ -z "$migration" ]; then
+            echo "::notice::Skipping the grading automation SQL tests: this checkout predates the grading automation migration."
+            exit 0
+          fi
+          suite=tests/sql/grading-automation.sql
+          if [ ! -f "$suite" ]; then
+            echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
+            exit 1
+          fi
+          docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            < "$suite"
+
       # The course credential specs (tests/e2e/course-gemini-key-*.spec.ts) connect as postgres to
       # compare stored Vault values and inject faults, and refuse any database that does not carry a
       # disposable-database marker. Mark this job's fresh database and export its identity; only the

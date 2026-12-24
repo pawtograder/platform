@@ -446,6 +446,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   // UNCERTAIN: section names from SIS are codes, but hand-made ones can name the leader
   "class_sections.name": "none",
   "class_sections.sis_crn": "none",
+  "class_sections.time_zone": "none",
   "class_sections.updated_at": "none",
   "class_staff_settings.class_id": "none",
   "class_staff_settings.created_at": "none",
@@ -524,6 +525,46 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "coder_workspaces.superseded_at": "none",
   "coder_workspaces.updated_at": "none",
   "coder_workspaces.user_id": "none",
+  "deadline_regrade_batches.assignment_id": "none",
+  "deadline_regrade_batches.class_id": "none",
+  "deadline_regrade_batches.created_at": "none",
+  "deadline_regrade_batches.created_by": "none",
+  "deadline_regrade_batches.id": "none",
+  "deadline_regrade_batches.new_due_date": "none",
+  "deadline_regrade_batches.old_due_date": "none",
+  "deadline_regrade_batches.old_minutes_due_after_lab": "none",
+  "deadline_regrade_batches.status": "none",
+  "deadline_regrade_batches.updated_at": "none",
+  "deadline_regrade_candidates.assignment_group_id": "none",
+  "deadline_regrade_candidates.assignment_id": "none",
+  "deadline_regrade_candidates.batch_id": "none",
+  "deadline_regrade_candidates.class_id": "none",
+  "deadline_regrade_candidates.commit_date": "none",
+  "deadline_regrade_candidates.commit_message": "free_text",
+  "deadline_regrade_candidates.created_at": "none",
+  "deadline_regrade_candidates.current_score": "grade",
+  "deadline_regrade_candidates.current_submission_id": "none",
+  "deadline_regrade_candidates.decision": "none",
+  "deadline_regrade_candidates.id": "none",
+  "deadline_regrade_candidates.preview_in_flight": "none",
+  "deadline_regrade_candidates.profile_id": "none",
+  "deadline_regrade_candidates.pushed_at": "none",
+  "deadline_regrade_candidates.repository": "handle",
+  "deadline_regrade_candidates.repository_id": "none",
+  "deadline_regrade_candidates.reservation_generation": "none",
+  "deadline_regrade_candidates.sha": "none",
+  // The reason a preview failed: an error message, which can quote file names or output.
+  "deadline_regrade_candidates.staged_error": "free_text",
+  // A GitHub Actions run URL, which names the student's repository.
+  "deadline_regrade_candidates.staged_run_url": "handle",
+  "deadline_regrade_candidates.staged_score": "grade",
+  "deadline_regrade_candidates.staged_started_at": "none",
+  "deadline_regrade_candidates.staged_status": "none",
+  "deadline_regrade_candidates.staged_submission_id": "none",
+  "deadline_regrade_candidates.staged_triggered_at": "none",
+  "deadline_regrade_candidates.updated_at": "none",
+  // The student's deadline before the extension, so it reveals an accommodation, like exception hours.
+  "deadline_regrade_candidates.window_start": "grade",
   "discord_async_errors.created_at": "none",
   // UNCERTAIN: error or sync message; free_text assumes upstream errors can echo usernames or emails
   "discord_async_errors.error_data": "free_text",
@@ -619,6 +660,9 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "discord_membership_status.user_id": "none",
   "discord_messages.class_id": "none",
   "discord_messages.created_at": "none",
+  "discord_messages.delete_failed_at": "none",
+  // Discord HTTP status, error code and classifier reason; no personal data.
+  "discord_messages.delete_failed_reason": "none",
   "discord_messages.discord_channel_id": "none",
   "discord_messages.discord_message_id": "none",
   "discord_messages.id": "none",
@@ -1298,6 +1342,13 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "help_queue_assignments.started_at": "none",
   "help_queue_assignments.ta_profile_id": "none",
   "help_queue_assignments.updated_at": "none",
+  "help_queue_notification_overrides.class_id": "none",
+  "help_queue_notification_overrides.created_at": "none",
+  "help_queue_notification_overrides.help_queue_id": "none",
+  "help_queue_notification_overrides.id": "none",
+  "help_queue_notification_overrides.setting": "none",
+  "help_queue_notification_overrides.updated_at": "none",
+  "help_queue_notification_overrides.user_id": "none",
   "help_queues.available": "none",
   "help_queues.class_id": "none",
   "help_queues.closing_at": "none",
@@ -1466,6 +1517,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "lab_sections.name": "none",
   "lab_sections.sis_crn": "none",
   "lab_sections.start_time": "none",
+  "lab_sections.time_zone": "none",
   "lab_sections.updated_at": "none",
   "live_poll_responses.created_at": "none",
   "live_poll_responses.id": "none",
@@ -2120,6 +2172,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submissions.is_active": "none",
   "submissions.is_empty_submission": "none",
   "submissions.is_not_graded": "none",
+  "submissions.is_staged": "none",
   "submissions.last_pr_event_updated_at": "none",
   "submissions.manually_activated_at": "none",
   "submissions.needs_live_head_reconciliation": "none",
@@ -2135,6 +2188,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submissions.run_number": "none",
   "submissions.sha": "none",
   "submissions.staff_triggered": "none",
+  "submissions.staged_generation": "none",
   "submissions.submitted_via": "none",
   "submissions_agg.assignment_id": "none",
   "submissions_agg.avatar_url": "handle",
@@ -2515,6 +2569,19 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].bare_regrade_requests[*].assignee_name": "name",
     "$[*].bare_regrade_requests[*].assignee_email": "email"
   },
+  _deadline_regrade_active_state: {
+    $: "none",
+    "$[*].score": "grade",
+    "$[*].autograder_score": "grade",
+    "$[*].hand_points": "grade",
+    "$[*].per_student_totals": "grade"
+  },
+  _deadline_regrade_enumerate: "none",
+  _deadline_regrade_group_member: "none",
+  _deadline_regrade_preview_busy: "none",
+  _deadline_regrade_settle_lock: "none",
+  _deadline_regrade_submission_pushed_at: "none",
+  _deadline_regrade_submission_score: "grade",
   // DRAFT: new entry, review and remove this comment
   // boolean: whether this transaction already ran a deferred recompute for the key
   _deferred_recompute_claim: "none",
@@ -2662,6 +2729,12 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   answer_help_request_check_in: "none",
   // Service-role atomic commit for autograder config/points; returns status and revision integer.
   apply_autograder_solution_config: "none",
+  apply_deadline_regrade: {
+    $: "none",
+    "$.old_score": "grade",
+    "$.new_score": "grade",
+    "$.old_hand_points": "grade"
+  },
   apply_late_token_extension: { $: "none", "$.tokens_needed": "grade", "$.tokens_remaining": "grade" },
   assignment_due_date_exception_lock_key: "none",
   assignment_repo_setup_jobs_dead_lettered: {
@@ -2721,6 +2794,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   can_follow_up_help_request: "none",
   can_manage_survey_in_class: "none",
   can_respond_to_survey: "none",
+  cancel_deadline_regrade_preview: "none",
   cbtf_hid_config_is_valid: "none",
   cbtf_json_is_int_between: "none",
   cbtf_locations_config_is_valid: "none",
@@ -2848,6 +2922,14 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   discussion_private_post_readers: "none",
   discussion_reply_can_answer: "none",
   discussion_threads_readable_by: "none",
+  deadline_regrade_comparisons: {
+    $: "none",
+    "$[*].current_score": "grade",
+    "$[*].current_autograder_score": "grade",
+    "$[*].current_hand_points": "grade",
+    "$[*].staged_score": "grade"
+  },
+  dismiss_deadline_regrade_batch: "none",
   dual_active_invariants_version: "none",
   enqueue_assignment_repo_setup: "none",
   enqueue_autograder_reruns: {
@@ -2883,6 +2965,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   enqueue_gradebook_row_recalculation_batch: "none",
   enqueue_repo_analytics_fetch: "none",
   enqueue_sync_repo_permissions_for_repo: "none",
+  enumerate_deadline_regrade_candidates: "none",
+  enumerate_exception_regrade_candidates: "none",
   escalate_help_request: "none",
   evaluate_error_pin_rule: "none",
   // DRAFT: new entry, review and remove this comment
@@ -3185,6 +3269,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   // UNCERTAIN: tags (jsonb) and account come from llm_inference_usage; assumed to be system tags and API account labels, not personal data
   get_llm_tags_breakdown: "none",
+  // The caller's own class-wide setting: an enum value.
+  get_my_help_request_creation_notification_setting: "none",
+  // The caller's own regrade request setting: an enum value.
+  get_my_regrade_request_notification_setting: "none",
   get_rubric_check_application_stats: "none",
   get_rubric_report_cohort_members: "none",
   // UNCERTAIN: detail: error or sync message; free_text assumes upstream errors can echo usernames or emails
@@ -3310,8 +3398,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   github_org_invite_window_open: "none",
   // UNCERTAIN: Pure slug helper; output is only PII when the input is built from usernames (team names), marked handle to be safe
   github_team_slugify: "handle",
+  gradebook_assignment_release_summary: "none",
   gradebook_auto_layout: "none",
   gradebook_auto_layout_inner: "none",
+  gradebook_column_clear_public_cells: "none",
   gradebook_column_family_display_name: "none",
   gradebook_column_group_create: "none",
   gradebook_column_move_left: { $table: "gradebook_columns" },
@@ -3323,6 +3413,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_columns_compact_groups: "none",
   gradebook_columns_reorder: "none",
   gradebook_columns_reorder_inner: "none",
+  gradebook_columns_set_dependencies_and_recalculate: "none",
   gradebook_columns_set_group: "none",
   gradebook_columns_set_topic: "none",
   gradebook_common_name_prefix: "none",
@@ -3336,7 +3427,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_topic_standing_expression: "none",
   gradebook_topics_apply_suggestion: "none",
   gradebook_topics_suggest: "none",
+  grader_result_is_staged_preview: "none",
   help_request_caller_profile: "none",
+  // Service-role only. An enum value: "all", "only_active_queue" or "none".
+  help_request_creation_notification_setting: "none",
   help_request_is_private: "none",
   help_request_notification: "none",
   import_gradebook_scores: "none",
@@ -3412,6 +3506,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   metrics_workflow_run_percentiles: { "$[*].class_id": "none", "$[*].p50": "none", "$[*].p95": "none" },
   metrics_workflow_runs_by_conclusion: { "$[*].class_id": "none", "$[*].conclusion": "none", "$[*].count": "none" },
+  // Service-role only. An enum value: "all" or "none".
+  notification_setting_default: "none",
   // Queue names are course content (see the decision in PRIVACY_REVIEW.md); the rest are counts and times.
   office_hours_queue_health: {
     "$[*].helping": "none",
@@ -3488,7 +3584,14 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   record_rejected_push_submission: "none",
   recount_discussion_thread_children: "none",
   refresh_realtime_subscription: "none",
+  // Service-role only. An enum value: "all", "only_active_queue" or "none".
+  regrade_request_notification_setting: "none",
   register_realtime_subscription: "none",
+  regrade_claim_preview_run: "none",
+  regrade_fail_preview_run: "none",
+  regrade_finalize_preview_result: "none",
+  regrade_release_preview_run: "none",
+  regrade_reserve_preview_run: "none",
   release_all_grading_reviews_for_assignment: "none",
   // DRAFT: new entry, review and remove this comment
   release_code_walk_reviews_for_assignment: "none",
@@ -3532,11 +3635,23 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   set_course_gemini_key: "none",
   set_discussion_thread_topic: "none",
   set_discussion_thread_visibility: "none",
+  set_gradebook_column_students_released: "none",
+  set_help_queue_notification_override: "none",
   set_pr_state: "none",
+  // Service-role only, like the batch form below: booleans and ids.
+  should_notify_help_request_creation: "none",
+  should_notify_help_request_creation_batch: {
+    "$[*].user_id": "none",
+    "$[*].class_id": "none",
+    "$[*].help_queue_id": "none",
+    "$[*].notify": "none"
+  },
   sis_sync_enrollment: "none",
+  skip_deadline_regrade: "none",
   soft_delete_survey: "none",
   store_discord_channel_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
   store_discord_role_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
+  submission_is_staged_preview: "none",
   // Service-role only. Returns a status word: "promoted", "already_active", "superseded", or "not_promotable".
   submission_promote_to_active: "none",
   submission_review_rubric_id_for_released_comment: "none",
@@ -3582,6 +3697,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   update_card_progress: "none",
   update_class_late_tokens_per_student: "none",
   update_class_section_name: "none",
+  update_class_section_time_zone: "none",
   update_gradebook_column_student_with_recalc: "none",
   update_gradebook_column_students_batch_with_recalc: "none",
   update_gradebook_row: "none",
@@ -3605,6 +3721,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   update_testing_center_desk_settings: { $table: "testing_centers" },
   upsert_assignment_leaderboard_entry: "none",
   upsert_github_deployment: "none",
+  // Service-role only: a boolean.
+  user_can_see_help_request: "none",
+  // Service-role only: a boolean.
+  user_can_see_regrade_request: "none",
   // DRAFT: new entry, review and remove this comment
   user_class_capabilities: { "$[*].capability": "none", "$[*].class_id": "none" },
   // DRAFT: new entry, review and remove this comment

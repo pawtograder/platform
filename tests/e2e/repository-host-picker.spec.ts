@@ -376,12 +376,15 @@ test.describe("Repository host picker and GitHub prompts", () => {
     await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments/${forgejoWithHandout.id}`);
     // No grader repo is set, so nothing is guessed from the course's GitHub org.
-    await expect(page.getByText("No grader repository").first()).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText("Solution:", { exact: true }).first()).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText("Not linked").first()).toBeVisible();
     await expect(page.getByText(/-solution-/)).toHaveCount(0);
     // The handout is on Forgejo, and this lane has no Forgejo account to find its host: the name shows, unlinked.
-    const handout = `e2e-ignore/fh-handout-${suffix}`;
-    await expect(page.getByText(handout).first()).toBeVisible();
+    const handoutShort = `fh-handout-${suffix}`;
+    const handout = `e2e-ignore/${handoutShort}`;
+    await expect(page.getByText(handoutShort).first()).toBeVisible();
     await expect(page.locator(`a[href="https://github.com/${handout}"]`)).toHaveCount(0);
+    await expect(page.getByRole("link", { name: new RegExp(handoutShort) })).toHaveCount(0);
   });
 
   test("Repository Status describes a Forgejo assignment's repos, not GitHub's", async ({ page }) => {

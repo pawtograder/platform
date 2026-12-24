@@ -2788,7 +2788,9 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             </Group>
           </Box>
         ) : (
-          <Flex flexDirection={{ base: "column", lg: "row" }} wrap="wrap">
+          // nowrap while stacked: a wrapping column sizes its line to the widest child, which
+          // pushed the page past 320px (WCAG 1.4.10).
+          <Flex flexDirection={{ base: "column", lg: "row" }} wrap={{ base: "nowrap", lg: "wrap" }}>
             <Box flex={{ base: "1 1 100%", lg: "1 1 0" }} minWidth={0} pr={{ base: 0, lg: 4 }} key={pathname}>
               {children}
             </Box>

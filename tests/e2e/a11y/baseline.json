@@ -1,0 +1,5 @@
+{
+  "recordedAt": "2026-12-22T15:44:00.341Z",
+  "note": "Known accessibility findings on student-facing routes. Empty: any finding fails the sweep. An entry is debt, not policy, and deleting one is the proof a defect was fixed.",
+  "entries": {}
+}

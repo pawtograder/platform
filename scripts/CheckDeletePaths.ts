@@ -110,6 +110,13 @@ const FOREIGN_KEYS: Record<
     onDelete: "set null",
     note: "deployment history outlives the repo row"
   },
+  deadline_regrade_candidates_repository_id_fkey: {
+    table: "deadline_regrade_candidates",
+    column: "repository_id",
+    target: "repositories",
+    onDelete: "no action",
+    note: "deleted by delete_repository_rows and delete_assignment_with_all_data"
+  },
   // ── into submissions ──
   grader_results_submission_id_fkey: {
     table: "grader_results",
@@ -285,6 +292,20 @@ const FOREIGN_KEYS: Record<
     target: "submissions",
     onDelete: "set null",
     note: "the scanned exam outlives the submission and can be matched again; chosen deliberately, not inherited"
+  },
+  deadline_regrade_candidates_current_submission_id_fkey: {
+    table: "deadline_regrade_candidates",
+    column: "current_submission_id",
+    target: "submissions",
+    onDelete: "no action",
+    note: "cleared by cleanup_individual_repositories_for_assignment and deleted by delete_assignment_with_all_data"
+  },
+  deadline_regrade_candidates_staged_submission_id_fkey: {
+    table: "deadline_regrade_candidates",
+    column: "staged_submission_id",
+    target: "submissions",
+    onDelete: "no action",
+    note: "cleared by cleanup_individual_repositories_for_assignment and deleted by delete_assignment_with_all_data"
   }
 };
 
@@ -310,7 +331,8 @@ const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: string[] }>
       "submission_regrade_requests",
       "submission_regrade_request_comments",
       "repository_check_runs",
-      "auto_assign_review_tombstones"
+      "auto_assign_review_tombstones",
+      "deadline_regrade_candidates"
     ]
   }
 };
