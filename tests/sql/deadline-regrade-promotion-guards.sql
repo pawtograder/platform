@@ -654,7 +654,7 @@ END $$;
 
 -- ---------------------------------------------------------------------------------------------
 -- 8. A preview is promotable only after autograder-submit-feedback finishes it
---    (regrade_finalize_preview_result). A failure keeps its most specific reason.
+--    (regrade_finalize_preview_result). A failure keeps its most specific reason, and has no score.
 -- ---------------------------------------------------------------------------------------------
 RESET ROLE;
 DO $$
@@ -751,6 +751,41 @@ BEGIN
   PERFORM pg_temp.ok(c.staged_error = 'The preview''s grading workflow ended with "failure" before it reported a result.'
                      AND c.staged_run_url = 'https://github.com/org/g-lee/actions/runs/9',
     'the synthetic result keeps the workflow''s reason and link');
+
+  -- Graded again, and this run posts no result without the workflow reporting a reason (its job
+  -- succeeded): the synthetic row's own message is the reason.
+  v_res := public.regrade_reserve_preview_run(993112, 'lee-late');
+  v_gen := (v_res->>'generation')::integer;
+  PERFORM public.regrade_claim_preview_run(993112, 'lee-late', v_gen);
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, repository_id, sha, run_number,
+                                  run_attempt, is_staged, staged_generation)
+  VALUES (993001, 993001, pg_temp.p('lee'), 'org/g-lee', 993112, 'lee-late', 2, 1, true, v_gen)
+  RETURNING id INTO v_sub;
+  INSERT INTO public.grader_results (submission_id, class_id, profile_id, score, max_score, lint_output,
+                                     lint_output_format, lint_passed, ret_code, errors)
+  VALUES (v_sub, 993001, pg_temp.p('lee'), 0, 100, '', 'text', false, 137,
+          '{"error": "The grading container failed to terminate cleanly."}');
+  SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = (v_res->>'candidate_id')::bigint;
+  PERFORM pg_temp.ok(c.staged_status = 'error' AND c.staged_score IS NULL
+                     AND c.staged_error = 'The grading container failed to terminate cleanly.'
+                     AND c.staged_run_url IS NULL,
+    'without a reason from the workflow, the synthetic row''s own message is shown');
+
+  -- A serialized exception in errors.error is not shown.
+  v_res := public.regrade_reserve_preview_run(993112, 'lee-late');
+  v_gen := (v_res->>'generation')::integer;
+  PERFORM public.regrade_claim_preview_run(993112, 'lee-late', v_gen);
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, repository_id, sha, run_number,
+                                  run_attempt, is_staged, staged_generation)
+  VALUES (993001, 993001, pg_temp.p('lee'), 'org/g-lee', 993112, 'lee-late', 3, 1, true, v_gen)
+  RETURNING id INTO v_sub;
+  INSERT INTO public.grader_results (submission_id, class_id, profile_id, score, max_score, lint_output,
+                                     lint_output_format, lint_passed, ret_code, errors)
+  VALUES (v_sub, 993001, pg_temp.p('lee'), 0, 100, '', 'text', false, 1,
+          '{"error": {"message": "duplicate key value violates unique constraint", "code": "23505"}}');
+  SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = (v_res->>'candidate_id')::bigint;
+  PERFORM pg_temp.ok(c.staged_status = 'error' AND c.staged_error = 'The preview''s feedback could not be recorded',
+    'an exception object in errors.error is not shown; the generic reason is');
 END $$;
 
 -- The review page shows no score for either failure: not the 0 on their result rows.

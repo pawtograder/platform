@@ -1748,10 +1748,17 @@ begin
         when NEW.errors is null then null
         -- The synthetic row recordMissingGraderResult inserts carries no
         -- user_visible_message; keep the reason regrade_fail_preview_run
-        -- stored from the workflow run instead of replacing it.
+        -- stored from the workflow run instead of replacing it. Without one,
+        -- use the row's own message: recordMissingGraderResult and
+        -- autograder-create-submission's missing-files row put a fixed or
+        -- file-list message in errors.error as a string. Only a string:
+        -- autograder-submit-feedback's catch-all stores a serialized
+        -- exception object there, which is not for display.
         else coalesce(
           left(NEW.errors->>'user_visible_message', 2000),
           c.staged_error,
+          case when json_typeof(NEW.errors->'error') = 'string'
+            then left(NEW.errors->>'error', 2000) end,
           'The preview''s feedback could not be recorded')
       end,
       staged_triggered_at = case
