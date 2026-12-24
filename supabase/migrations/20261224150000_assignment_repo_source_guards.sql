@@ -40,8 +40,9 @@
 -- Rollback: drop the trigger assignments_require_repo_source and the two RPCs. The queueing functions can stay.
 
 -- CREATE TRIGGER needs a SHARE ROW EXCLUSIVE lock on assignments, which waits for open writes and then queues
--- later ones behind it. Give up after 5 seconds and fail the deploy instead. A plain SET, reset at the end:
--- the supabase CLI runs a file outside a transaction block, where SET LOCAL does nothing.
+-- later ones behind it. Give up after 5 seconds and fail the deploy instead. Deploy
+-- (charts/pawtograder/images/migrations/migrate.sh) runs each file with psql --single-transaction, so SET LOCAL
+-- would work too. This is a plain SET, reset at the end of the file.
 SET lock_timeout = '5s';
 
 -- ---------------------------------------------------------------------------------------------
@@ -592,12 +593,17 @@ begin
     return null;
   end if;
   -- #1282: park the row with the reason instead of queueing a job that cannot succeed. Setting the handout later
-  -- queues it again (check_assignment_for_repo_creation), and so does Retry.
+  -- queues it again (check_assignment_for_repo_creation), and so does Retry. A fork is missing its source
+  -- assignment, not a handout; the assignments_source_assignment_iff_fork constraint keeps that from happening today.
   if not public.assignment_has_repo_source(r.repo_mode, r.template_repo, r.source_assignment_id) then
-    update public.repositories set creation_error =
-             'This assignment has no handout repository, so there is nothing to create this repository from. Set the handout repository on the assignment, or switch the assignment to a configuration without repositories.',
+    update public.repositories set creation_error = case when r.repo_mode = 'fork_from_prior_assignment' then
+             'This assignment forks student repositories from an earlier assignment, but no earlier assignment is chosen, so there is nothing to create this repository from. Choose the assignment to fork from, or switch the assignment to a configuration without repositories.'
+           else
+             'This assignment has no handout repository, so there is nothing to create this repository from. Set the handout repository on the assignment, or switch the assignment to a configuration without repositories.'
+           end,
            last_creation_attempt_at = now(), updated_at = now() where id = p_repository_id;
-    raise warning 'Repository % has no handout to be created from; parked', p_repository_id;
+    raise warning 'Repository % has no % to be created from; parked', p_repository_id,
+      case when r.repo_mode = 'fork_from_prior_assignment' then 'source assignment' else 'handout' end;
     return null;
   end if;
   v_creation_method := case when r.repo_mode = 'template_only_staff' then 'template' else 'fork' end;
@@ -1201,11 +1207,13 @@ begin
 end;
 $function$;
 
--- check_assignment_for_repo_creation: from 20250805215257_update-delete-assignment-workflow-cleanup.sql.
+-- check_assignment_for_repo_creation: from 20250805215257_update-delete-assignment-workflow-cleanup.sql, now with a
+-- search_path. Every name it uses is schema-qualified, and the functions it calls set their own.
 CREATE OR REPLACE FUNCTION public.check_assignment_for_repo_creation()
  RETURNS trigger
  LANGUAGE plpgsql
  SECURITY DEFINER
+ SET search_path TO 'public'
 AS $function$
 DECLARE
   now_time_utc timestamp with time zone;
@@ -1276,11 +1284,12 @@ END;
 $function$;
 
 -- check_assignment_release_dates: from 20250803015833_github-assignment-repo-triggers.sql. pg_cron runs it every
--- minute for the assignments released in the last one.
+-- minute for the assignments released in the last one. Now with a search_path, and its tables schema-qualified.
 CREATE OR REPLACE FUNCTION public.check_assignment_release_dates()
  RETURNS void
  LANGUAGE plpgsql
  SECURITY DEFINER
+ SET search_path TO 'public'
 AS $function$
 DECLARE
   assignment_record RECORD;
@@ -1301,8 +1310,8 @@ BEGIN
       c.time_zone,
       c.slug as class_slug,
       a.slug as assignment_slug
-    FROM assignments a
-    JOIN classes c ON a.class_id = c.id
+    FROM public.assignments a
+    JOIN public.classes c ON a.class_id = c.id
     WHERE a.release_date IS NOT NULL
       AND a.release_date AT TIME ZONE 'UTC' <= now_time_utc
       AND a.release_date AT TIME ZONE 'UTC' > now_time_utc - INTERVAL '1 minute'
@@ -1446,6 +1455,7 @@ begin
      and r.synced_repo_sha is null
      and (r.creation_error like 'Repository creation failed and the job was dead-lettered%'
           or r.creation_error like 'This assignment has no handout repository, so there is nothing to create%'
+          or r.creation_error like 'This assignment forks student repositories from an earlier assignment, but no earlier assignment is chosen, so there is nothing to create%'
           or r.creation_error like 'Cannot create %: the assignment has no handout or source repository%')
      and r.id::text <> all (v_queued)
      and not exists (select 1 from public.submissions s where s.repository_id = r.id)

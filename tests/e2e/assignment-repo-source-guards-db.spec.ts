@@ -535,7 +535,7 @@ test.describe("assignments without a repository source (#1282)", () => {
       expect(await repositoriesOf(assignment)).toHaveLength(1);
     });
 
-    test("the reconciler parks a stuck repository, and its permission syncs stop", async () => {
+    test("enqueue_create_repo_for_repository (the reconciler and Retry) parks a stuck repository, and its permission syncs stop", async () => {
       const assignment = await makeAssignment(course, { handout: null });
       const group = await addGroup(assignment);
       const stuck = await addRepository(assignment, { assignment_group_id: group.id });
