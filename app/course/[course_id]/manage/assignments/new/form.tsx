@@ -247,9 +247,10 @@ function GroupSettings({ form, capabilities, timezone }: SectionProps & { timezo
               onValueChange={(e) => e.value && field.onChange(e.value)}
               disabled={!!locked}
             >
-              <SegmentGroup.Indicator bg="fg" />
+              {/* No SegmentGroup.Indicator: it is measured, and in a copy of the page that was hidden it stays
+                  empty, leaving the selected label unreadable. */}
               <SegmentGroup.Items
-                css={{ "&[data-state=checked]": { color: "bg" } }}
+                css={{ "&[data-state=checked]": { bg: "fg", color: "bg" } }}
                 items={[
                   { value: "individual", label: "Individually" },
                   { value: "groups", label: "In groups" },
