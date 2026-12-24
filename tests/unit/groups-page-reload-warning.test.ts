@@ -67,6 +67,20 @@ describe("refreshGroupsAfterWrite", () => {
     );
   });
 
+  it("reports a failed reload to Sentry once", async () => {
+    const server = fakeGroupsServer([groupA(["s1"])]);
+    const groups = makeGroupsController(server);
+    try {
+      await groups.readyPromise;
+      server.failRequests(true);
+      await refreshGroupsAfterWrite({ assignmentGroupsWithMembers: groups }, true, pageOpen);
+      expect(captureException).toHaveBeenCalledTimes(1);
+      expect(create).toHaveBeenCalledTimes(1);
+    } finally {
+      groups.close();
+    }
+  });
+
   it("shows no warning when the controller closes while the reload is out", async () => {
     const server = fakeGroupsServer([groupA(["s1"])]);
     const groups = makeGroupsController(server);

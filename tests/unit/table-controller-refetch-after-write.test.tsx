@@ -136,6 +136,23 @@ describe("refetchAllAfterWrite", () => {
     }
   });
 
+  it("leaves reporting a failed reload to its caller, while refetchAll() still reports its own", async () => {
+    const captureException = jest.requireMock("@sentry/nextjs").captureException as jest.Mock;
+    const server = fakeGroupsServer([groupA(["s1"])]);
+    const controller = makeGroupsController(server);
+    try {
+      await controller.readyPromise;
+      server.failRequests(true);
+      captureException.mockClear();
+      await expect(controller.refetchAllAfterWrite()).rejects.toBeTruthy();
+      expect(captureException).not.toHaveBeenCalled();
+      await controller.refetchAll();
+      expect(captureException).toHaveBeenCalledTimes(1);
+    } finally {
+      controller.close();
+    }
+  });
+
   it("gives up on a stalled refetch after its time limit, and fetches nothing later", async () => {
     const server = fakeGroupsServer([groupA(["s1"])]);
     const controller = makeGroupsController(server);

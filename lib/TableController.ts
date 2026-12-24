@@ -1502,12 +1502,13 @@ export default class TableController<
         }
       }
     } catch (error) {
+      // A caller that asked for the error reports it itself, so it reaches Sentry once.
+      if (throwOnError) throw error;
       // An abort is the caller giving up (timeout or close), not a failure to report.
       if (!signal?.aborted) {
         Sentry.captureException(error);
         this._onError?.(error);
       }
-      if (throwOnError) throw error;
     } finally {
       // Set refetch state to false and notify listeners
       this._isRefetching = false;
@@ -1570,9 +1571,9 @@ export default class TableController<
    * in flight, which may have read before the write committed: it waits for that one (and for the
    * initial load) and then fetches every row, never only rows newer than the `updated_at`
    * watermark. It rejects if the fetch fails or if waiting and fetching take longer than
-   * `timeoutMs`, so the caller can warn that the page may be out of date. It resolves if the
-   * controller closes first. A timeout or close aborts the requests, and an aborted reload
-   * applies nothing.
+   * `timeoutMs`, so the caller can warn that the page may be out of date. The caller reports the
+   * failure; this controller does not. It resolves if the controller closes first. A timeout or
+   * close aborts the requests, and an aborted reload applies nothing.
    */
   async refetchAllAfterWrite(timeoutMs = 30_000): Promise<void> {
     if (this._closed) {
