@@ -36,7 +36,6 @@ function LateTokenButton({ assignment, compact = false }: { assignment: Assignme
     studentPrivateProfileId: private_profile_id,
     assignmentGroupId: assignment_group_id
   });
-  const hoursExtended = dueDate.hoursExtended;
   const requireTokensBeforeDueDate = (assignment as Assignment & { require_tokens_before_due_date: boolean })
     .require_tokens_before_due_date;
 
@@ -74,20 +73,38 @@ function LateTokenButton({ assignment, compact = false }: { assignment: Assignme
       </Text>
     );
 
-  if (!lateTokens || !dueDate) {
+  if (assignment_group_id && assignment.max_late_tokens > 0 && dueDate?.isGroupDeadlineError) {
+    return (
+      <HStack gap={1.5} display="inline-flex">
+        {note("Unable to verify group deadline or token usage.")}
+        <Button size="2xs" variant="outline" onClick={() => dueDate.retryGroupDueDate?.()}>
+          Retry
+        </Button>
+      </HStack>
+    );
+  }
+  if (
+    !lateTokens ||
+    !dueDate ||
+    (assignment_group_id && assignment.max_late_tokens > 0 && dueDate.isGroupTokensLoading)
+  ) {
     return <Skeleton height="20px" width="80px" />;
   }
   const lateTokensUsedByStudent = lateTokens.reduce((a, b) => a + b.tokens_consumed, 0);
-  const lateTokensAppliedToAssignment = lateTokens
+  const localLateTokensAppliedToAssignment = lateTokens
     .filter((e) => e.assignment_id === assignment.id)
     .map((e) => e.tokens_consumed)
     .reduce((a, b) => a + b, 0);
+  const lateTokensAppliedToAssignment =
+    assignment_group_id && typeof dueDate.lateTokensConsumed === "number"
+      ? dueDate.lateTokensConsumed
+      : localLateTokensAppliedToAssignment;
   // Gifted tokens are recorded as negative `tokens_consumed`, so a student in a course with no
   // allotment can still have a balance; only say the course gives none when that is all they have.
   if (course.late_tokens_per_student === 0 && lateTokensUsedByStudent >= 0) {
     return note("This course does not give late tokens. Contact your instructor if you need an extension.");
   }
-  if (hoursExtended && hoursExtended < 0) {
+  if (dueDate.isFinalizedEarly) {
     return note(`You may not extend the ${deadlineNoun} for this assignment as you finalized early`);
   }
   if (lateTokensUsedByStudent >= course.late_tokens_per_student) {
@@ -257,11 +274,31 @@ export function AssignmentDueDate({
   const { private_profile_id } = useClassProfiles();
   const ourAssignmentGroup = useAssignmentGroupForUser({ assignment_id: assignment.id });
   const showSuggestedDueDate = useSuggestedDueDateEmphasisEnabled();
-  const { dueDate, originalDueDate, hoursExtended, lateTokensConsumed } = useAssignmentDueDate(assignment, {
+  const {
+    dueDate,
+    originalDueDate,
+    hoursExtended,
+    lateTokensConsumed,
+    isGroupDueDateLoading,
+    isGroupDueDateError,
+    retryGroupDueDate
+  } = useAssignmentDueDate(assignment, {
     studentPrivateProfileId: private_profile_id,
     assignmentGroupId: ourAssignmentGroup?.id
   });
-  if (!dueDate || !originalDueDate) {
+  if (ourAssignmentGroup?.id && isGroupDueDateError) {
+    return (
+      <HStack gap={1.5} display="inline-flex">
+        <Text fontSize="sm" color="fg.muted">
+          Unable to verify group deadline
+        </Text>
+        <Button size="2xs" variant="outline" onClick={() => retryGroupDueDate?.()}>
+          Retry
+        </Button>
+      </HStack>
+    );
+  }
+  if (!dueDate || !originalDueDate || (ourAssignmentGroup?.id && isGroupDueDateLoading)) {
     return <Skeleton height="20px" width="80px" />;
   }
   return (

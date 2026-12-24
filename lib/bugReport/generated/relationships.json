@@ -88,6 +88,16 @@
       }
     ]
   },
+  "assignment_grading_policy_invalidations": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "assignment_grading_policy_invalidations_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments"
+      }
+    ]
+  },
   "assignment_group_invitations": {
     "kind": "table",
     "fks": [
@@ -1201,6 +1211,10 @@
       }
     ]
   },
+  "grading_automation_cron_cursor": {
+    "kind": "table",
+    "fks": []
+  },
   "grading_conflicts": {
     "kind": "table",
     "fks": [
@@ -1717,9 +1731,20 @@
       { "name": "notifications_user_id_fkey", "columns": ["user_id"], "ref": "users" }
     ]
   },
+  "pending_storage_deletions": { "kind": "table", "fks": [] },
   "permissions": { "kind": "table", "fks": [] },
   "pg_buffercache": { "kind": "view", "fks": [] },
   "pr_base_tree_cache": { "kind": "table", "fks": [] },
+  "pr_submission_ingestion_leases": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "pr_submission_ingestion_leases_submission_id_fkey",
+        "columns": ["submission_id"],
+        "ref": "submissions"
+      }
+    ]
+  },
   "proctor_check_in_events": {
     "kind": "table",
     "fks": [

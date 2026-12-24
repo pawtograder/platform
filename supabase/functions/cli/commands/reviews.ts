@@ -454,38 +454,6 @@ async function loadExistingCoverage(
  * `ctx.supabase` (the short-lived per-user client) rather than the service-role
  * admin client used for the read queries below.
  */
-/** Attempts a deadline restore this many times before giving up. */
-const DEADLINE_RESTORE_ATTEMPTS = 3;
-
-/**
- * Restores `due_date` on a batch of review assignments, retrying transient failures.
- * Returns the last error message, or null on success.
- */
-async function updateWithRetry(
-  supabase: ReturnType<typeof getAdminClient>,
-  ids: number[],
-  dueDate: string
-): Promise<string | null> {
-  let lastError = "unknown error";
-  for (let attempt = 1; attempt <= DEADLINE_RESTORE_ATTEMPTS; attempt++) {
-    const { error } = await supabase.from("review_assignments").update({ due_date: dueDate }).in("id", ids);
-    if (!error) return null;
-    lastError = error.message;
-    if (attempt < DEADLINE_RESTORE_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
-  }
-  return lastError;
-}
-
-/**
- * The row-id-to-deadline mapping an operator needs to finish the restore by hand.
- * Truncated, since the message goes into an error string.
- */
-function describeDeadlineRestore(deadlines: ReadonlyMap<number, string>): string {
-  const entries = [...deadlines].map(([id, dueDate]) => `${id}=${dueDate}`);
-  const shown = entries.slice(0, 25).join(", ");
-  return entries.length > 25 ? `${shown}, and ${entries.length - 25} more` : shown;
-}
-
 async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
   const p = params as unknown as ReviewsAssignParams;
   if (!p.class) throw new CLICommandError("class is required");
@@ -509,22 +477,34 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   const rubricId = await resolveRubricParam(supabase, assignment, p.rubric);
 
   // ── Staff pool ───────────────────────────────────────────────────────────
-  // bulk_assign_reviews rejects any assignee who is not a grader or instructor
-  // in the class, so the pool is drawn from those roles only.
-  // Paged: omitting --grader is documented to use every active grader and
+  // bulk_assign_reviews rejects any assignee who is not an active grader or
+  // instructor with the `grade_submissions` capability in the class, so filter
+  // the pool by both role and capability to match what can actually be committed.
+  // Paged: omitting --grader is documented to use every eligible grader and
   // instructor, so a truncated read would quietly balance across an arbitrary
   // subset of the staff.
-  const staffRoles = await pageAll<{ private_profile_id: string; role: string }>(
+  const { data: gradingRoleRows, error: gradingRoleErr } = await supabase
+    .from("class_roles")
+    .select("id, role_capabilities!inner(capability)")
+    .eq("class_id", classData.id)
+    .eq("role_capabilities.capability", "grade_submissions");
+  if (gradingRoleErr) {
+    throw new CLICommandError(`Failed to load grading role capabilities: ${gradingRoleErr.message}`, 500);
+  }
+  const gradingRoleIds = new Set((gradingRoleRows ?? []).map((r) => r.id));
+
+  const allStaffRoles = await pageAll<{ private_profile_id: string; role: string; class_role_id: number | null }>(
     () =>
       supabase
         .from("user_roles")
-        .select("private_profile_id, role")
+        .select("private_profile_id, role, class_role_id")
         .eq("class_id", classData.id)
         .eq("disabled", false)
         .in("role", ["grader", "instructor"])
         .order("id", { ascending: true }),
     "Failed to load class staff"
   );
+  const staffRoles = allStaffRoles.filter((r) => r.class_role_id != null && gradingRoleIds.has(r.class_role_id));
 
   const staffProfileIds = new Set(staffRoles.map((r) => r.private_profile_id));
 
@@ -539,10 +519,12 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   let retargetCount = 0;
   /** Stale rows left alone because the active submission is already covered. */
   let staleCollisionCount = 0;
+  /** Stale rows left alone because their assignee is disabled, lacks grade_submissions, or is conflicted. */
+  let staleIneligibleCount = 0;
   /** Submissions kept out of the pool, reported so the operator can see why. */
-  let submissionsExcluded = { stubs: 0, dropped_students: 0 };
-  /** review_assignment id -> deadline to restore after the RPC rewrites it. */
-  let deadlinesToRestore = new Map<number, string>();
+  let submissionsExcluded = { stubs: 0, dropped_students: 0, ingestion_pending: 0 };
+  /** Count of stale rows whose original due_date bulk_assign_reviews preserves transactionally. */
+  let preservedDeadlineCount = 0;
 
   if (p.drafts !== undefined && p.drafts !== null) {
     drafts = parseDraftManifest(p.drafts);
@@ -556,7 +538,7 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     );
     if (badAssignees.length > 0) {
       throw new CLICommandError(
-        `These assignees are not active graders/instructors in the class: ${badAssignees.join(", ")}`,
+        `These assignees are not active graders/instructors with grading permission in the class: ${badAssignees.join(", ")}`,
         400
       );
     }
@@ -564,14 +546,30 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     const submissionIds = [...new Set(drafts.map((d) => d.submission_id))];
     // Batched: an `.in()` of more than max_rows ids would come back truncated and
     // report perfectly good submissions as not belonging to the assignment.
-    const validSubmissions: Array<{ id: number; is_active: boolean }> = [];
+    const validSubmissions: Array<{
+      id: number;
+      is_active: boolean;
+      profile_id: string | null;
+      assignment_group_id: number | null;
+      ingestion_pending: boolean | null;
+      submitted_via: string | null;
+      run_number: number | null;
+    }> = [];
     for (let i = 0; i < submissionIds.length; i += 500) {
       const batch = submissionIds.slice(i, i + 500);
-      const rows = await pageAll<{ id: number; is_active: boolean }>(
+      const rows = await pageAll<{
+        id: number;
+        is_active: boolean;
+        profile_id: string | null;
+        assignment_group_id: number | null;
+        ingestion_pending: boolean | null;
+        submitted_via: string | null;
+        run_number: number | null;
+      }>(
         () =>
           supabase
             .from("submissions")
-            .select("id, is_active")
+            .select("id, is_active, profile_id, assignment_group_id, ingestion_pending, submitted_via, run_number")
             .eq("assignment_id", assignment.id)
             .in("id", batch)
             .order("id", { ascending: true }),
@@ -600,6 +598,34 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
         `These submissions have been superseded by a newer active submission and cannot be assigned: ` +
           `${supersededSubmissions.join(", ")}. Use the current submission id, or omit --file to let ` +
           "the command pick active submissions and repair stale assignments.",
+        400
+      );
+    }
+
+    // Reject obsolete pre-group individual submissions (students who joined an assignment group
+    // after submitting individually), matching bulk_assign_reviews, auto-assignment, and reminders.
+    const groupedProfileIds = await loadAssignmentGroupedProfileIds(supabase, assignment.id);
+    const obsoletePreGroupIds = validSubmissions
+      .filter(
+        (sub) => sub.assignment_group_id == null && sub.profile_id != null && groupedProfileIds.has(sub.profile_id)
+      )
+      .map((sub) => sub.id);
+    if (obsoletePreGroupIds.length > 0) {
+      throw new CLICommandError(
+        `These individual submissions belong to students who have since joined a group and cannot be assigned: ` +
+          `${obsoletePreGroupIds.join(", ")}. Assign the group's submission instead.`,
+        400
+      );
+    }
+
+    // Match the automation engine and reminder processor: reject submissions whose files
+    // are still syncing / failed ingestion, fileless upload rows, rejected push-direct rows,
+    // or owners with a live deferred replacement currently syncing.
+    const notReadySubmissions = await findUnreadySubmissionIds(supabase, assignment.id, validSubmissions);
+    if (notReadySubmissions.length > 0) {
+      throw new CLICommandError(
+        `These submissions are not ready for grading (file ingestion is still pending, failed, or rejected): ` +
+          `${notReadySubmissions.join(", ")}. Wait for ingestion to finish or re-run the submission before assigning.`,
         400
       );
     }
@@ -686,20 +712,29 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       throw new CLICommandError("No active graders or instructors in this class to assign work to", 400);
     }
 
-    const allActive = await pageAll<{
+    const allActiveRaw = await pageAll<{
       id: number;
       profile_id: string | null;
       assignment_group_id: number | null;
       submitted_via: string | null;
+      ingestion_pending: boolean | null;
+      run_number: number | null;
     }>(
       () =>
         supabase
           .from("submissions")
-          .select("id, profile_id, assignment_group_id, submitted_via")
+          .select("id, profile_id, assignment_group_id, submitted_via, ingestion_pending, run_number")
           .eq("assignment_id", assignment.id)
           .eq("is_active", true)
           .order("id", { ascending: true }),
       "Failed to load submissions"
+    );
+    const unreadyIds = new Set(await findUnreadySubmissionIds(supabase, assignment.id, allActiveRaw));
+    const groupedProfileIds = await loadAssignmentGroupedProfileIds(supabase, assignment.id);
+    const allActive = allActiveRaw.filter(
+      (s) =>
+        !unreadyIds.has(s.id) &&
+        !(s.assignment_group_id == null && s.profile_id != null && groupedProfileIds.has(s.profile_id))
     );
 
     const activeProfiles = new Set(
@@ -728,9 +763,17 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       excludeStubs: p.include_non_submitters !== true && assignment.repo_mode !== "no_submission"
     });
     const submissions = assignable.submissions;
-    submissionsExcluded = assignable.excluded;
+    submissionsExcluded = { ...assignable.excluded, ingestion_pending: unreadyIds.size };
 
     if (submissions.length === 0) {
+      if (unreadyIds.size > 0) {
+        throw new CLICommandError(
+          `Assignment ${assignment.id} has no ready active submissions to assign ` +
+            `(${unreadyIds.size} active submission(s) are still syncing files, failed ingestion, or were rejected). ` +
+            "Retry once file ingestion completes.",
+          409
+        );
+      }
       throw new CLICommandError(`Assignment ${assignment.id} has no active submissions to assign`, 400);
     }
 
@@ -782,12 +825,6 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     // carry the *stale* submission id — which the RPC accepts, since it validates
     // class and assignment membership without requiring is_active.
     const retargetDrafts: DraftAssignment[] = [];
-    // The RPC sets due_date = p_due_date on every assignment it *reuses*, and a
-    // repair draft reuses the stale row by design. Left alone, a rerun with a new
-    // deadline would silently reschedule exactly the stale assignments while
-    // leaving every other existing one untouched. Their original deadlines are
-    // captured here and restored after the write.
-    const staleDueDates = new Map<number, string>();
 
     // Flatten every existing assignment onto the rubric part it covers, then let
     // planStaleRetargets decide which stale rows can be repointed. That decision is
@@ -808,14 +845,34 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       }
     }
 
-    const plan = planStaleRetargets(flat);
+    const excludedBySubmission = await buildConflictExclusions(supabase, classData.id, submissions);
+
+    // Filter out stale rows whose assignee is no longer an active grader with `grade_submissions`
+    // capability or is conflicted/self-grading on the target active submission BEFORE planning
+    // retargets. Removing them upfront prevents an ineligible stale row from marking an eligible
+    // sibling stale row as contested AND omits its coverage so allocateRoundRobin assigns an
+    // eligible grader to the active submission, while still reporting them in
+    // `stale_ineligible_assignees`.
+    const ineligibleRowIds = new Set<number>();
+    const eligibleFlat: ExistingAssignmentRow[] = [];
+    for (const f of flat) {
+      const isStale = f.rawSubmissionId !== f.activeSubmissionId;
+      const isEligible =
+        !isStale ||
+        (staffProfileIds.has(f.assignee) && !excludedBySubmission.get(f.activeSubmissionId)?.has(f.assignee));
+      if (isEligible) {
+        eligibleFlat.push(f);
+      } else {
+        ineligibleRowIds.add(f.rowId);
+      }
+    }
+
+    const plan = planStaleRetargets(eligibleFlat);
     existing.push(...plan.existing);
     retargetDrafts.push(...plan.retargetDrafts);
-    for (const [rowId, dueDate] of plan.staleDueDates) staleDueDates.set(rowId, dueDate);
     // Counted in rows, which is what the operator has to go and clear.
     staleCollisionCount = plan.contestedRowIds.length;
-
-    const excludedBySubmission = await buildConflictExclusions(supabase, classData.id, submissions);
+    staleIneligibleCount = ineligibleRowIds.size;
 
     allocation = allocateRoundRobin({
       submissionIds: submissions.map((s) => s.id),
@@ -829,7 +886,7 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     drafts = [...retargetDrafts, ...allocation.drafts];
     newDrafts = allocation.drafts;
     retargetCount = retargetDrafts.length;
-    deadlinesToRestore = staleDueDates;
+    preservedDeadlineCount = plan.staleDueDates.size;
   }
 
   const response = {
@@ -849,6 +906,12 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
      * instead.
      */
     stale_collisions: staleCollisionCount,
+    /**
+     * Stale assignments left in place because their assignee is no longer an active
+     * staff member with grade_submissions capability (or is conflicted on the target
+     * submission). Reassign them instead.
+     */
+    stale_ineligible_assignees: staleIneligibleCount,
     unassignable: allocation?.unassignable ?? []
   };
 
@@ -867,6 +930,47 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
           "Widen --grader, or resolve the conflicts, and run again.",
         409
       );
+    }
+    if (staleIneligibleCount > 0) {
+      return {
+        success: true,
+        data: {
+          ...response,
+          dry_run: false,
+          result: null,
+          message:
+            `No assignments were updated: ${staleIneligibleCount} stale review assignment(s) could not be ` +
+            "repointed because their assignee is disabled, lacks grade_submissions permission, or has a " +
+            "conflict on the active submission. Reassign those review(s) first."
+        }
+      };
+    }
+    if (staleCollisionCount > 0) {
+      return {
+        success: true,
+        data: {
+          ...response,
+          dry_run: false,
+          result: null,
+          message:
+            `No assignments were updated: ${staleCollisionCount} stale review assignment(s) collided with ` +
+            "existing assignments on the active submission. Clear the stale ones instead."
+        }
+      };
+    }
+    if (submissionsExcluded.ingestion_pending > 0) {
+      return {
+        success: true,
+        data: {
+          ...response,
+          dry_run: false,
+          result: null,
+          message:
+            `No new assignments were created: ${submissionsExcluded.ingestion_pending} active submission(s) ` +
+            "were skipped because file ingestion is still pending, failed, or rejected. Wait for ingestion " +
+            "to complete or re-run those submission(s), then retry."
+        }
+      };
     }
     return {
       success: true,
@@ -899,7 +1003,12 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
 
   // The RPC traps its own exceptions and reports them in the payload, so a
   // missing PostgREST error does not mean the work succeeded.
-  const result = (rpcResult ?? {}) as { success?: boolean; error?: string; error_code?: string };
+  const result = (rpcResult ?? {}) as {
+    success?: boolean;
+    error?: string;
+    error_code?: string;
+    deadlines_preserved?: number;
+  };
   if (result.success !== true) {
     throw new CLICommandError(
       `bulk_assign_reviews reported failure: ${result.error ?? "unknown error"}${
@@ -909,41 +1018,13 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     );
   }
 
-  // Undo the deadline rewrite the RPC applied to repaired rows. Grouped by value
-  // so a large repair is a handful of updates rather than one per row.
-  let deadlinesRestored = 0;
-  if (deadlinesToRestore.size > 0) {
-    const idsByDueDate = new Map<string, number[]>();
-    for (const [id, dueDate] of deadlinesToRestore) {
-      const ids = idsByDueDate.get(dueDate) ?? [];
-      ids.push(id);
-      idsByDueDate.set(dueDate, ids);
-    }
-    for (const [dueDate, ids] of idsByDueDate) {
-      for (let i = 0; i < ids.length; i += 500) {
-        const batch = ids.slice(i, i + 500);
-        // Retried, because this write cannot be replayed by re-running the command:
-        // the RPC has already committed the retarget, so those rows no longer look
-        // stale and a second run will not revisit them. A transient error here is the
-        // one case where giving up loses data the operator cannot recover.
-        const restoreError = await updateWithRetry(supabase, batch, dueDate);
-        if (restoreError) {
-          throw new CLICommandError(
-            "Assignments were written, but restoring the original deadline on repaired rows failed after " +
-              `${DEADLINE_RESTORE_ATTEMPTS} attempts: ${restoreError}. Re-running will not retry them, ` +
-              "because the retarget is already committed and those rows are no longer stale. Restore by hand: " +
-              describeDeadlineRestore(deadlinesToRestore),
-            500
-          );
-        }
-      }
-    }
-    deadlinesRestored = deadlinesToRestore.size;
-  }
-
+  // bulk_assign_reviews preserves stale deadlines transactionally (never shortening a
+  // stale review's deadline when merging parts) and reports the actual count preserved.
+  const actualDeadlinesPreserved =
+    typeof result.deadlines_preserved === "number" ? result.deadlines_preserved : preservedDeadlineCount;
   return {
     success: true,
-    data: { ...response, dry_run: false, result: rpcResult, deadlines_preserved: deadlinesRestored }
+    data: { ...response, dry_run: false, result: rpcResult, deadlines_preserved: actualDeadlinesPreserved }
   };
 }
 
@@ -966,10 +1047,195 @@ function statusForRpcErrorCode(errorCode: string | undefined): number {
     case "23503": // foreign_key_violation
     case "P0001": // raise_exception — the RPC's bare RAISE EXCEPTION validations
       return 400;
+    // Raised deliberately: inactive/stale submission target, grading conflict,
+    // self-grading, or incomplete rubric coverage when narrowing an automated review.
+    case "23514": // check_violation
+      return 409;
     // Anything else is ours: statement timeout (57014), deadlock, a bug.
     default:
       return 500;
   }
+}
+
+/**
+ * Submission ids that are not ready for grading because file ingestion is still
+ * pending/failed, an upload submission has no recorded files, or a push-direct
+ * (`submitted_via = 'git'`, `run_number = 0`) submission has a recorded
+ * `workflow_run_error`. Mirrors the readiness predicates used by auto-assignment
+ * and grading reminders.
+ */
+async function findUnreadySubmissionIds(
+  supabase: ReturnType<typeof getAdminClient>,
+  assignmentId: number,
+  submissions: Array<{
+    id: number;
+    profile_id: string | null;
+    assignment_group_id: number | null;
+    ingestion_pending: boolean | null;
+    submitted_via: string | null;
+    run_number: number | null;
+  }>
+): Promise<number[]> {
+  const unready = new Set<number>();
+  const uploadIds: number[] = [];
+  const pushDirectIds: number[] = [];
+  const manualIds: number[] = [];
+
+  for (const s of submissions) {
+    if (s.ingestion_pending === true) {
+      unready.add(s.id);
+      continue;
+    }
+    if (s.submitted_via === "upload") {
+      uploadIds.push(s.id);
+    } else if (s.submitted_via === "git" && (s.run_number ?? 0) === 0) {
+      pushDirectIds.push(s.id);
+    } else if (s.submitted_via === "manual") {
+      manualIds.push(s.id);
+    }
+  }
+
+  const BATCH = 200;
+  if (uploadIds.length > 0) {
+    const withFiles = new Set<number>();
+    for (let i = 0; i < uploadIds.length; i += BATCH) {
+      const batch = uploadIds.slice(i, i + BATCH);
+      const rows = await pageAll<{ submission_id: number }>(
+        () =>
+          supabase
+            .from("submission_files")
+            .select("submission_id")
+            .in("submission_id", batch)
+            .order("id", { ascending: true }),
+        "Failed to verify uploaded submission files"
+      );
+      for (const r of rows) withFiles.add(r.submission_id);
+    }
+    for (const id of uploadIds) {
+      if (!withFiles.has(id)) unready.add(id);
+    }
+  }
+
+  if (pushDirectIds.length > 0) {
+    for (let i = 0; i < pushDirectIds.length; i += BATCH) {
+      const batch = pushDirectIds.slice(i, i + BATCH);
+      const rows = await pageAll<{ submission_id: number | null }>(
+        () =>
+          supabase
+            .from("workflow_run_error")
+            .select("submission_id")
+            .in("submission_id", batch)
+            .order("id", { ascending: true }),
+        "Failed to check submission workflow errors"
+      );
+      for (const r of rows) {
+        if (r.submission_id != null) unready.add(r.submission_id);
+      }
+    }
+  }
+
+  if (manualIds.length > 0) {
+    for (let i = 0; i < manualIds.length; i += BATCH) {
+      const batch = manualIds.slice(i, i + BATCH);
+      const rows = await pageAll<{ submission_id: number | null }>(
+        () =>
+          supabase
+            .from("exam_scanned_submissions")
+            .select("submission_id")
+            .in("submission_id", batch)
+            .is("finalized_at", null)
+            .order("id", { ascending: true }),
+        "Failed to check exam scan finalization status"
+      );
+      for (const r of rows) {
+        if (r.submission_id != null) unready.add(r.submission_id);
+      }
+    }
+  }
+
+  // Also exclude active submissions whose submitter (group or individual) currently has a
+  // live (< 15m) deferred-activation replacement submission syncing, matching auto-assignment
+  // and reminder deferral so obsolete active submissions are not assigned mid-sync.
+  if (submissions.length > 0) {
+    const liveCutoffIso = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+    const pendingReplacements = await pageAll<{
+      id: number;
+      profile_id: string | null;
+      assignment_group_id: number | null;
+    }>(
+      () =>
+        supabase
+          .from("submissions")
+          .select("id, profile_id, assignment_group_id")
+          .eq("assignment_id", assignmentId)
+          .eq("ingestion_pending", true)
+          .eq("activate_on_ingestion_complete", true)
+          .order("id", { ascending: true }),
+      "Failed to check deferred replacement submissions"
+    );
+    if (pendingReplacements.length > 0) {
+      const liveLeaseSubIds = new Set<number>();
+      for (let i = 0; i < pendingReplacements.length; i += BATCH) {
+        const batch = pendingReplacements.slice(i, i + BATCH).map((r) => r.id);
+        const leases = await pageAll<{ submission_id: number }>(
+          () =>
+            supabase
+              .from("pr_submission_ingestion_leases")
+              .select("submission_id")
+              .in("submission_id", batch)
+              .gt("leased_at", liveCutoffIso)
+              .order("submission_id", { ascending: true }),
+          "Failed to check deferred replacement ingestion leases"
+        );
+        for (const l of leases) liveLeaseSubIds.add(l.submission_id);
+      }
+      if (liveLeaseSubIds.size > 0) {
+        const deferredByGroup = new Map<number, Set<number>>();
+        const deferredByProfile = new Map<string, Set<number>>();
+        for (const rep of pendingReplacements) {
+          if (!liveLeaseSubIds.has(rep.id)) continue;
+          if (rep.assignment_group_id != null) {
+            const set = deferredByGroup.get(rep.assignment_group_id) ?? new Set<number>();
+            set.add(rep.id);
+            deferredByGroup.set(rep.assignment_group_id, set);
+          } else if (rep.profile_id != null) {
+            const set = deferredByProfile.get(rep.profile_id) ?? new Set<number>();
+            set.add(rep.id);
+            deferredByProfile.set(rep.profile_id, set);
+          }
+        }
+        for (const s of submissions) {
+          const repIds =
+            s.assignment_group_id != null
+              ? deferredByGroup.get(s.assignment_group_id)
+              : s.profile_id != null
+                ? deferredByProfile.get(s.profile_id)
+                : undefined;
+          if (repIds && [...repIds].some((repId) => repId !== s.id)) {
+            unready.add(s.id);
+          }
+        }
+      }
+    }
+  }
+
+  return submissions.filter((s) => unready.has(s.id)).map((s) => s.id);
+}
+
+async function loadAssignmentGroupedProfileIds(
+  supabase: ReturnType<typeof getAdminClient>,
+  assignmentId: number
+): Promise<Set<string>> {
+  const rows = await pageAll<{ profile_id: string }>(
+    () =>
+      supabase
+        .from("assignment_groups_members")
+        .select("profile_id")
+        .eq("assignment_id", assignmentId)
+        .order("id", { ascending: true }),
+    "Failed to load assignment group memberships"
+  );
+  return new Set(rows.map((r) => r.profile_id));
 }
 
 /**
@@ -1034,9 +1300,11 @@ async function buildConflictExclusions(
   const groupMembers = await loadGroupMembers(supabase, groupIds);
   for (const s of submissions) {
     const owners = new Set<string>();
-    if (s.profile_id) owners.add(s.profile_id);
-    if (s.assignment_group_id != null) {
-      for (const member of groupMembers.get(s.assignment_group_id) ?? []) owners.add(member);
+    const members = s.assignment_group_id != null ? (groupMembers.get(s.assignment_group_id) ?? []) : [];
+    if (s.assignment_group_id != null && members.length > 0) {
+      for (const member of members) owners.add(member);
+    } else if (s.profile_id) {
+      owners.add(s.profile_id);
     }
     submitters.set(s.id, owners);
   }
@@ -1093,7 +1361,11 @@ async function buildConflictExclusions(
       // is barred too, not just the profile the submission is filed under.
       for (const profile of siblingProfiles(owner)) {
         set.add(profile);
-        for (const grader of conflictsByStudent.get(profile) ?? []) set.add(grader);
+        for (const grader of conflictsByStudent.get(profile) ?? []) {
+          for (const graderProfile of siblingProfiles(grader)) {
+            set.add(graderProfile);
+          }
+        }
       }
     }
     if (set.size > 0) excluded.set(submissionId, set);

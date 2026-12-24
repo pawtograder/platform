@@ -6,7 +6,7 @@ import Link from "@/components/ui/link";
 import { PopoverBody, PopoverContent, PopoverRoot, PopoverTrigger } from "@/components/ui/popover";
 import { toaster } from "@/components/ui/toaster";
 import { useAssignmentController } from "@/hooks/useAssignment";
-import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
+import { useCapability, useClassProfiles, useIsAdmin, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useAssignmentDueDate, useCourse, useCourseController } from "@/hooks/useCourseController";
 import { activateSubmission } from "@/lib/edgeFunctions";
 import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
@@ -50,12 +50,36 @@ export type SubmissionHeaderRow = Pick<
 };
 
 export type SubmissionSwitcherRow = SubmissionHeaderRow &
-  Pick<SubmissionWithGraderResultsAndReview, "class_id" | "assignment_id" | "created_at"> & {
+  Pick<
+    SubmissionWithGraderResultsAndReview,
+    "class_id" | "assignment_id" | "created_at" | "ingestion_pending" | "submitted_via" | "run_number"
+  > & {
     grader_results?: Pick<
       NonNullable<SubmissionWithGraderResultsAndReview["grader_results"]>,
       "score" | "max_score" | "errors"
     > | null;
+    workflow_run_error?: Array<{ id: string }> | null;
+    submission_files?: Array<{ count: number }> | null;
   };
+
+function isRejectedPushDirectSubmission(row: SubmissionSwitcherRow): boolean {
+  return (
+    row.submitted_via === "git" &&
+    (row.run_number ?? 0) === 0 &&
+    Array.isArray(row.workflow_run_error) &&
+    row.workflow_run_error.length > 0
+  );
+}
+
+function isFilelessUploadSubmission(row: SubmissionSwitcherRow): boolean {
+  if (row.submitted_via !== "upload") {
+    return false;
+  }
+  const count = row.submission_files?.[0]?.count;
+  return typeof count === "number"
+    ? count === 0
+    : Array.isArray(row.submission_files) && row.submission_files.length === 0;
+}
 
 /**
  * Narrow column projections for the submission header and switcher. Neither selects `*` or
@@ -66,7 +90,7 @@ export const SUBMISSION_HEADER_SELECT =
   "id, ordinal, is_active, is_not_graded, submission_reviews!submissions_grading_review_id_fkey(completed_at, released, total_score, per_student_grading_totals, individual_scores)";
 
 export const SUBMISSION_SWITCHER_SELECT =
-  "id, class_id, assignment_id, ordinal, is_active, is_not_graded, created_at, grader_results!grader_results_submission_id_fkey(score, max_score, errors), submission_reviews!submissions_grading_review_id_fkey(completed_at, released, total_score, per_student_grading_totals, individual_scores)";
+  "id, class_id, assignment_id, ordinal, is_active, is_not_graded, ingestion_pending, submitted_via, run_number, created_at, grader_results!grader_results_submission_id_fkey(score, max_score, errors), submission_reviews!submissions_grading_review_id_fkey(completed_at, released, total_score, per_student_grading_totals, individual_scores), workflow_run_error!workflow_run_error_submission_id_fkey(id), submission_files!submission_files_submissions_id_fkey(count)";
 
 type SubmissionLike = Pick<SubmissionHeaderRow, "id" | "is_active" | "is_not_graded" | "submission_reviews">;
 
@@ -375,6 +399,34 @@ function SubmissionSwitcherList({
   const router = useRouter();
   const invalidate = useInvalidate();
   const [activatingId, setActivatingId] = useState<number | null>(null);
+  const needsOwnerGroupCheck = !submission.assignment_group_id && Boolean(submission.profile_id);
+  const [ownerInAssignmentGroup, setOwnerInAssignmentGroup] = useState<boolean>(needsOwnerGroupCheck);
+
+  useEffect(() => {
+    if (!needsOwnerGroupCheck || !submission.profile_id) {
+      setOwnerInAssignmentGroup(false);
+      return;
+    }
+    let cancelled = false;
+    setOwnerInAssignmentGroup(true);
+    void (async () => {
+      try {
+        const { data: membershipRows, error } = await createClient()
+          .from("assignment_groups_members")
+          .select("id")
+          .eq("assignment_id", submission.assignment_id)
+          .eq("profile_id", submission.profile_id!)
+          .limit(1);
+        if (cancelled) return;
+        setOwnerInAssignmentGroup(Boolean(error) || (membershipRows?.length ?? 0) > 0);
+      } catch {
+        if (!cancelled) setOwnerInAssignmentGroup(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [needsOwnerGroupCheck, submission.assignment_id, submission.profile_id]);
   const { data, isLoading } = useList<SubmissionSwitcherRow>({
     resource: "submissions",
     meta: {
@@ -458,20 +510,26 @@ function SubmissionSwitcherList({
                 </ReportBlock>
               )}
             </VStack>
-            {!row.is_active && !row.is_not_graded && canActivate && (
-              <Button
-                size="xs"
-                variant="outline"
-                colorPalette="blue"
-                loading={activatingId === row.id}
-                disabled={activatingId !== null}
-                onClick={() => activate(row, href)}
-                aria-label={`Make submission #${row.ordinal} active`}
-              >
-                <Icon as={FaCheckCircle} aria-hidden />
-                Make active
-              </Button>
-            )}
+            {!row.is_active &&
+              !row.is_not_graded &&
+              !row.ingestion_pending &&
+              !isRejectedPushDirectSubmission(row) &&
+              !isFilelessUploadSubmission(row) &&
+              !ownerInAssignmentGroup &&
+              canActivate && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  colorPalette="blue"
+                  loading={activatingId === row.id}
+                  disabled={activatingId !== null}
+                  onClick={() => activate(row, href)}
+                  aria-label={`Make submission #${row.ordinal} active`}
+                >
+                  <Icon as={FaCheckCircle} aria-hidden />
+                  Make active
+                </Button>
+              )}
           </HStack>
         );
       })}
@@ -499,15 +557,23 @@ export function SubmissionSwitcher({
   const { time_zone } = useCourse();
   const tz = time_zone || "America/New_York";
   const isStaff = useIsGraderOrInstructor();
+  const canGradeSubmissions = useCapability("grade_submissions");
+  const isAdmin = useIsAdmin();
   const { isReadOnly } = useClassProfiles();
   const [open, setOpen] = useState(false);
-  const { dueDate } = useAssignmentDueDate(assignment, {
-    studentPrivateProfileId: submission.profile_id || undefined,
+  const { dueDate, isGroupDueDateLoading, isGroupDueDateError, retryGroupDueDate } = useAssignmentDueDate(assignment, {
+    studentPrivateProfileId: submission.assignment_group_id ? undefined : submission.profile_id || undefined,
     assignmentGroupId: submission.assignment_group_id || undefined
   });
+  const isStudentGroupDeadlineLoading = Boolean(!isStaff && submission.assignment_group_id && isGroupDueDateLoading);
+  const isStudentGroupDeadlineError = Boolean(!isStaff && submission.assignment_group_id && isGroupDueDateError);
   const pastDue = Boolean(dueDate && TZDate.tz(tz).getTime() > dueDate.getTime());
-  // Students choose their graded submission only until the due date; staff can at any time.
-  const canActivate = isStaff || (!pastDue && !isReadOnly);
+  // Students choose their graded submission only until the verified due date; staff need grade_submissions (or admin) to override.
+  // Always honor isReadOnly (e.g., an admin previewing the course via view-as-student).
+  const canStaffActivate = !isReadOnly && ((isStaff && canGradeSubmissions) || isAdmin);
+  const canActivate =
+    !isReadOnly &&
+    (canStaffActivate || (!isStaff && !isStudentGroupDeadlineLoading && !isStudentGroupDeadlineError && !pastDue));
   const showAutograder = assignment?.repo_mode !== "none" && assignment?.repo_mode !== "no_submission";
 
   return (
@@ -554,13 +620,26 @@ export function SubmissionSwitcher({
             />
           )}
           <Box px={3} py={2} bg="bg.subtle">
-            <Text fontSize="xs" color="fg.muted">
-              {isStaff
-                ? "The active submission is the one that is graded."
-                : pastDue
-                  ? "The due date has passed, so your active submission can no longer be changed."
-                  : "Your active submission is the one that is graded. You can change it until the due date."}
-            </Text>
+            {isStudentGroupDeadlineError ? (
+              <HStack justify="space-between" gap={2} flexWrap="wrap">
+                <Text fontSize="xs" color="fg.muted">
+                  Unable to verify your group&apos;s due date right now.
+                </Text>
+                <Button size="2xs" variant="outline" onClick={() => retryGroupDueDate?.()}>
+                  Retry
+                </Button>
+              </HStack>
+            ) : (
+              <Text fontSize="xs" color="fg.muted">
+                {isStaff
+                  ? "The active submission is the one that is graded."
+                  : isStudentGroupDeadlineLoading
+                    ? "Verifying your group's due date…"
+                    : pastDue
+                      ? "The due date has passed, so your active submission can no longer be changed."
+                      : "Your active submission is the one that is graded. You can change it until the due date."}
+              </Text>
+            )}
           </Box>
         </PopoverBody>
       </PopoverContent>

@@ -23,6 +23,11 @@ import TableController, {
   useListTableControllerValues,
   useTableControllerTableValues
 } from "@/lib/TableController";
+import {
+  areNumberSetsEqual,
+  findUnreadyActiveSubmissionIds,
+  SubmissionReadinessCheckError
+} from "@/lib/gradingAutomation";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, ClassSection, LabSection, Rubric, RubricPart, Tag } from "@/utils/supabase/DatabaseTypes";
 import {
@@ -103,6 +108,15 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
   const [selectedRubric, setSelectedRubric] = useState<Rubric>();
   const rubricParts = useRubricParts(selectedRubric?.id);
   const [submissionsToDo, setSubmissionsToDo] = useState<SubmissionWithGrading[]>();
+  const [unreadySubmissionIds, setUnreadySubmissionIds] = useState<Set<number>>(() => new Set());
+  const [verifiedReadyPendingIds, setVerifiedReadyPendingIds] = useState<Set<number>>(() => new Set());
+  const [skippedUnreadyCount, setSkippedUnreadyCount] = useState<number>(0);
+  const [readinessRefreshTick, setReadinessRefreshTick] = useState<number>(0);
+  const [readinessCheckError, setReadinessCheckError] = useState<string | null>(null);
+  const triggerReadinessRefresh = useCallback(() => {
+    void assignmentController.submissions.refetchAll().catch(() => undefined);
+    setReadinessRefreshTick((t) => t + 1);
+  }, [assignmentController.submissions]);
   const [role, setRole] = useState<string>("Graders");
   const [draftReviews, setDraftReviews] = useState<DraftReviewAssignment[]>([]);
   const [dueDate, setDueDate] = useState<string>(addDays(assignment.due_date, 7).toISOString());
@@ -172,53 +186,98 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
 
   const courseController = useCourseController();
 
-  // Map of assignment_group_id -> member profile ids
+  // Track class_roles that grant `grade_submissions` so bulk-assignment candidate pools
+  // match bulk_assign_reviews's server-side capability validation. Surface lookup failures
+  // with a retry instead of silently collapsing the grader list to an empty set.
+  const [gradingRoleIds, setGradingRoleIds] = useState<Set<number> | null>(null);
+  const [gradingRolesError, setGradingRolesError] = useState<string | null>(null);
+  const [gradingRolesReloadKey, setGradingRolesReloadKey] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    setGradingRolesError(null);
+    const load = async () => {
+      const { data, error } = await supabase
+        .from("class_roles")
+        .select("id, role_capabilities!inner(capability)")
+        .eq("class_id", Number(course_id))
+        .eq("role_capabilities.capability", "grade_submissions");
+      if (cancelled) return;
+      if (error || !data) {
+        setGradingRoleIds(null);
+        setGradingRolesError(error?.message || "Failed to load grading permissions for this course.");
+        return;
+      }
+      setGradingRoleIds(new Set(data.map((r) => r.id)));
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [supabase, course_id, gradingRolesReloadKey]);
+
+  // Map of assignment_group_id -> member profile ids (all course assignments, used for reference/exclusion lookups too)
   const [groupMembersByGroupId, setGroupMembersByGroupId] = useState<Map<number, string[]>>(new Map());
+  // Profile IDs currently in an assignment group for THIS assignment only
+  const [currentAssignmentGroupedProfileIds, setCurrentAssignmentGroupedProfileIds] = useState<Set<string>>(
+    () => new Set()
+  );
   // Map of assignment_group_id -> mentor_profile_id (for grading by group mentors)
   const [groupMentorByGroupId, setGroupMentorByGroupId] = useState<Map<number, string>>(new Map());
   useEffect(() => {
+    const currentAssignmentId = Number(assignment_id);
     const buildMap = (
       rows: Array<{
         id: number;
+        assignment_id?: number;
         mentor_profile_id?: string | null;
         assignment_groups_members?: { profile_id: string }[];
       }>
     ) => {
       const memberMap = new Map<number, string[]>();
       const mentorMap = new Map<number, string>();
+      const currentAssignmentMembers = new Set<string>();
       for (const row of rows) {
         const members = row.assignment_groups_members?.map((m) => m.profile_id) ?? [];
         memberMap.set(row.id, members);
+        if (row.assignment_id === currentAssignmentId) {
+          for (const pid of members) {
+            currentAssignmentMembers.add(pid);
+          }
+        }
         if (row.mentor_profile_id) {
           mentorMap.set(row.id, row.mentor_profile_id);
         }
       }
-      return { memberMap, mentorMap };
+      return { memberMap, mentorMap, currentAssignmentMembers };
     };
     const { data, unsubscribe } = courseController.assignmentGroupsWithMembers.list(
       (
         rows: Array<{
           id: number;
+          assignment_id?: number;
           mentor_profile_id?: string | null;
           assignment_groups_members?: { profile_id: string }[];
         }>
       ) => {
-        const { memberMap, mentorMap } = buildMap(rows);
+        const { memberMap, mentorMap, currentAssignmentMembers } = buildMap(rows);
         setGroupMembersByGroupId(memberMap);
         setGroupMentorByGroupId(mentorMap);
+        setCurrentAssignmentGroupedProfileIds(currentAssignmentMembers);
       }
     );
-    const { memberMap, mentorMap } = buildMap(
+    const { memberMap, mentorMap, currentAssignmentMembers } = buildMap(
       data as Array<{
         id: number;
+        assignment_id?: number;
         mentor_profile_id?: string | null;
         assignment_groups_members?: { profile_id: string }[];
       }>
     );
     setGroupMembersByGroupId(memberMap);
     setGroupMentorByGroupId(mentorMap);
+    setCurrentAssignmentGroupedProfileIds(currentAssignmentMembers);
     return unsubscribe;
-  }, [courseController]);
+  }, [courseController, assignment_id]);
 
   // Use a separate TableController from the one in useAssignment, since it is scoped to the current user as assignee
   const [reviewAssignmentsController, setReviewAssignmentsController] = useState<
@@ -331,21 +390,104 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
   // Lab section leaders data
   const labSectionLeaders = useTableControllerTableValues(courseController.labSectionLeaders);
 
+  // Pre-index class profile <-> user_id mappings and grading conflicts once per roster/conflict
+  // change so expanding conflicts per grader stays linear instead of scanning all enrollments
+  // and conflicts for every staff member.
+  const classProfileUserIndex = useMemo(() => {
+    const userByProfile = new Map<string, string>();
+    const profilesByUser = new Map<string, string[]>();
+    for (const r of userRoles) {
+      if (r.private_profile_id && r.user_id) {
+        userByProfile.set(r.private_profile_id, r.user_id);
+        const list = profilesByUser.get(r.user_id);
+        if (list) {
+          list.push(r.private_profile_id);
+        } else {
+          profilesByUser.set(r.user_id, [r.private_profile_id]);
+        }
+      }
+    }
+    return { userByProfile, profilesByUser };
+  }, [userRoles]);
+
+  const conflictsByGraderProfile = useMemo(() => {
+    const map = new Map<string, (typeof gradingConflicts)[number][]>();
+    for (const gc of gradingConflicts) {
+      const list = map.get(gc.grader_profile_id);
+      if (list) {
+        list.push(gc);
+      } else {
+        map.set(gc.grader_profile_id, [gc]);
+      }
+    }
+    return map;
+  }, [gradingConflicts]);
+
+  // Expand grading conflicts and self-grading exclusions across all private profiles sharing a
+  // user_id in this class so standard bulk-assign, lab-leader, and group-mentor paths match
+  // bulk_assign_reviews's server-side user-level conflict validation.
+  const expandedConflictsForGrader = useCallback(
+    (graderProfileId: string, graderUserId: string | null | undefined) => {
+      const { userByProfile, profilesByUser } = classProfileUserIndex;
+      const siblings = (pid: string): string[] => {
+        const uid = userByProfile.get(pid);
+        return uid ? (profilesByUser.get(uid) ?? [pid]) : [pid];
+      };
+      const ownProfileIds = new Set<string>([
+        graderProfileId,
+        ...(graderUserId ? (profilesByUser.get(graderUserId) ?? []) : [])
+      ]);
+      const seenStudentIds = new Set<string>();
+      const out: GradingConflictWithPopulatedProfiles[] = [];
+      const addConflict = (studentProfileId: string, base?: (typeof gradingConflicts)[number]) => {
+        if (seenStudentIds.has(studentProfileId)) return;
+        seenStudentIds.add(studentProfileId);
+        out.push({
+          id: base?.id ?? -1,
+          class_id: base?.class_id ?? Number(course_id),
+          created_at: base?.created_at ?? "",
+          created_by_profile_id: base?.created_by_profile_id ?? graderProfileId,
+          grader_profile_id: graderProfileId,
+          student_profile_id: studentProfileId,
+          reason: base?.reason ?? "Self-grading exclusion"
+        } as unknown as GradingConflictWithPopulatedProfiles);
+      };
+      for (const pid of ownProfileIds) {
+        addConflict(pid);
+        const directConflicts = conflictsByGraderProfile.get(pid);
+        if (directConflicts) {
+          for (const gc of directConflicts) {
+            for (const studentSibling of siblings(gc.student_profile_id)) {
+              addConflict(studentSibling, gc);
+            }
+          }
+        }
+      }
+      return out;
+    },
+    [classProfileUserIndex, conflictsByGraderProfile, course_id]
+  );
+
   // Map of lab_section_id -> array of leader UserRoleWithConflictsAndName
   const labSectionLeadersMap = useMemo(() => {
     const map = new Map<number, UserRoleWithConflictsAndName[]>();
-    if (!labSectionLeaders || !userRoles || !gradingConflicts) return map;
+    if (!labSectionLeaders || !userRoles || !gradingConflicts || !gradingRoleIds) return map;
 
     // Build a map of profile_id -> UserRoleWithConflictsAndName for quick lookup
     const userRolesMap = new Map<string, UserRoleWithConflictsAndName>();
     for (const userRole of userRoles) {
-      if (userRole.role === "grader" || userRole.role === "instructor") {
+      if (
+        (userRole.role === "grader" || userRole.role === "instructor") &&
+        !userRole.disabled &&
+        userRole.class_role_id != null &&
+        gradingRoleIds.has(userRole.class_role_id)
+      ) {
         const enriched: UserRoleWithConflictsAndName = {
           ...(userRole as unknown as UserRoleWithConflictsAndName),
           profiles: {
             ...(userRole.profiles as unknown as UserRoleWithConflictsAndName["profiles"]),
             name: (userRole.profiles as unknown as UserRoleWithConflictsAndName["profiles"]).name,
-            grading_conflicts: gradingConflicts.filter((gc) => gc.grader_profile_id === userRole.private_profile_id)
+            grading_conflicts: expandedConflictsForGrader(userRole.private_profile_id, userRole.user_id)
           }
         };
         userRolesMap.set(userRole.private_profile_id, enriched);
@@ -365,7 +507,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     }
 
     return map;
-  }, [labSectionLeaders, userRoles, gradingConflicts]);
+  }, [labSectionLeaders, userRoles, gradingConflicts, gradingRoleIds, expandedConflictsForGrader]);
 
   // Reference/exclusion rubric and assignments (loaded table-by-table)
   const [referenceRubrics, setReferenceRubrics] = useState<RubricWithParts[] | undefined>(undefined);
@@ -514,19 +656,24 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
   // shuffled course staff to avoid those created first from consistently getting more assignments when
   // submissions / course_staff has a remainder
   const courseStaff = useMemo(() => {
+    if (!gradingRoleIds) return [];
     const staffBase = userRoles.filter(
-      (user) => (user.role === "grader" || user.role === "instructor") && !user.disabled
+      (user) =>
+        (user.role === "grader" || user.role === "instructor") &&
+        !user.disabled &&
+        user.class_role_id != null &&
+        gradingRoleIds.has(user.class_role_id)
     );
     const enriched: UserRoleWithConflictsAndName[] = staffBase.map((u) => ({
       ...(u as unknown as UserRoleWithConflictsAndName),
       profiles: {
         ...(u.profiles as unknown as UserRoleWithConflictsAndName["profiles"]),
         name: (u.profiles as unknown as UserRoleWithConflictsAndName["profiles"]).name,
-        grading_conflicts: gradingConflicts.filter((gc) => gc.grader_profile_id === u.private_profile_id)
+        grading_conflicts: expandedConflictsForGrader(u.private_profile_id, u.user_id)
       }
     }));
     return shuffle(enriched);
-  }, [userRoles, gradingConflicts]);
+  }, [userRoles, gradingRoleIds, expandedConflictsForGrader]);
 
   useEffect(() => {
     setSelectedRubricPartsForFilter(
@@ -556,12 +703,148 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     numGradersToSelect
   ]);
 
+  // Track active submissions that are not ready for grading (pending/failed ingestion,
+  // fileless uploads, rejected push-direct rows, or live deferred replacements) so a single
+  // unready submission never causes bulk_assign_reviews to reject an entire class batch.
+  // Preserve set identity when contents are unchanged, fail closed on lookup errors for all
+  // affected candidates, schedule bounded follow-up polls only after the active check settles
+  // (re-checking only previously unready candidates on follow-ups so permanently abandoned
+  // fileless uploads never re-paginate the whole class forever), and allow manual Re-check.
+  useEffect(() => {
+    let cancelled = false;
+    let pollTimer: number | undefined;
+    let pollAttempts = 0;
+    const MAX_POLL_ATTEMPTS = 6;
+    const assignmentSubs = allActiveSubmissions.filter((sub) => sub.assignment_id === Number(assignment_id));
+    if (assignmentSubs.length === 0) {
+      setReadinessCheckError(null);
+      setUnreadySubmissionIds((prev) => (prev.size === 0 ? prev : new Set()));
+      setVerifiedReadyPendingIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+
+    let lastVerifiedUnreadyIds: Set<number> | null = null;
+
+    const runCheck = async () => {
+      let shouldPoll = false;
+      const isCandidateOnlyPoll = lastVerifiedUnreadyIds !== null;
+      const targets = isCandidateOnlyPoll
+        ? assignmentSubs.filter((sub) => lastVerifiedUnreadyIds!.has(sub.id))
+        : assignmentSubs;
+      try {
+        const ids = await findUnreadyActiveSubmissionIds(supabase, targets, Number(assignment_id), {
+          recheckActiveStatus: isCandidateOnlyPoll
+        });
+        if (cancelled) return;
+        setReadinessCheckError(null);
+        const nextUnreadyToPoll = new Set<number>();
+        for (const sub of targets) {
+          if (ids.has(sub.id)) {
+            nextUnreadyToPoll.add(sub.id);
+          }
+        }
+        lastVerifiedUnreadyIds = nextUnreadyToPoll;
+        setUnreadySubmissionIds((prev) => {
+          const merged = isCandidateOnlyPoll ? new Set<number>(prev) : new Set<number>(ids);
+          if (isCandidateOnlyPoll) {
+            for (const sub of targets) {
+              if (ids.has(sub.id)) {
+                merged.add(sub.id);
+              } else {
+                merged.delete(sub.id);
+              }
+            }
+          }
+          return areNumberSetsEqual(prev, merged) ? prev : merged;
+        });
+        setVerifiedReadyPendingIds((prev) => {
+          const next = isCandidateOnlyPoll ? new Set<number>(prev) : new Set<number>();
+          for (const sub of targets) {
+            if (sub.ingestion_pending === true && !ids.has(sub.id)) {
+              next.add(sub.id);
+            } else {
+              next.delete(sub.id);
+            }
+          }
+          return areNumberSetsEqual(prev, next) ? prev : next;
+        });
+        shouldPoll = nextUnreadyToPoll.size > 0;
+      } catch (err) {
+        if (cancelled) return;
+        lastVerifiedUnreadyIds = null;
+        // Fail closed for every candidate affected by the failed readiness check (including
+        // all active submissions if deferred-replacement verification failed) while retaining
+        // any previously known remote exclusions until readiness is verified.
+        setReadinessCheckError(
+          "Could not verify submission ingestion readiness. Unverified submissions are temporarily excluded until readiness can be verified."
+        );
+        const failedUnready =
+          err instanceof SubmissionReadinessCheckError
+            ? err.unreadySubmissionIds
+            : new Set<number>(assignmentSubs.map((s) => s.id));
+        setUnreadySubmissionIds((prev) => {
+          const conservative = new Set<number>(failedUnready);
+          for (const id of prev) {
+            if (assignmentSubs.some((s) => s.id === id)) conservative.add(id);
+          }
+          return areNumberSetsEqual(prev, conservative) ? prev : conservative;
+        });
+        setVerifiedReadyPendingIds((prev) => {
+          const next = new Set<number>(prev);
+          for (const id of failedUnready) {
+            next.delete(id);
+          }
+          return areNumberSetsEqual(prev, next) ? prev : next;
+        });
+        shouldPoll = true;
+      }
+      if (!cancelled && shouldPoll && pollAttempts < MAX_POLL_ATTEMPTS) {
+        pollAttempts += 1;
+        pollTimer = window.setTimeout(() => {
+          void runCheck();
+        }, 10_000);
+      }
+    };
+
+    void runCheck();
+    return () => {
+      cancelled = true;
+      if (pollTimer !== undefined) {
+        window.clearTimeout(pollTimer);
+      }
+    };
+  }, [allActiveSubmissions, assignment_id, supabase, readinessRefreshTick]);
+
+  // Invalidate any generated draft reviews if one or more of their target submissions
+  // becomes unready (e.g., pending ingestion or a newly detected deferred replacement),
+  // so stale drafts are never sent to bulk_assign_reviews.
+  useEffect(() => {
+    const pendingById = new Set<number>(
+      allActiveSubmissions
+        .filter(
+          (sub) =>
+            sub.assignment_id === Number(assignment_id) &&
+            sub.ingestion_pending === true &&
+            !verifiedReadyPendingIds.has(sub.id)
+        )
+        .map((sub) => sub.id)
+    );
+    setDraftReviews((prev) => {
+      if (prev.length === 0) return prev;
+      const hasUnreadyTarget = prev.some(
+        (draft) => unreadySubmissionIds.has(draft.submission.id) || pendingById.has(draft.submission.id)
+      );
+      return hasUnreadyTarget ? [] : prev;
+    });
+  }, [unreadySubmissionIds, verifiedReadyPendingIds, allActiveSubmissions, assignment_id]);
+
   /**
    * Populate submissions to do for assigning grading
    */
   useEffect(() => {
     if (!selectedRubric) {
       setSubmissionsToDo([]);
+      setSkippedUnreadyCount(0);
       return;
     }
 
@@ -611,9 +894,13 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     // submission kind. With the toggle on, stubs are included like any other.
     const excludeStubs = !includeNonSubmitters && assignment.repo_mode !== "no_submission";
 
-    const filtered = allActiveSubmissions
+    const matchingCriteria = allActiveSubmissions
       .filter((sub) => sub.assignment_id === Number(assignment_id))
       .filter((sub) => !(excludeStubs && sub.submitted_via === "manual"))
+      .filter(
+        (sub) =>
+          !(sub.assignment_group_id == null && sub.profile_id && currentAssignmentGroupedProfileIds.has(sub.profile_id))
+      )
       .filter((sub) => !isAssignedForSelectedParts(sub.id))
       .filter((sub) => {
         if (gradersAndInstructors.some((gi) => gi.id === sub.profile_id)) {
@@ -651,6 +938,19 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
           userRoles.some((ur) => ur.private_profile_id === pid && !ur.disabled)
         );
         return anyActive;
+      });
+
+    let skippedUnready = 0;
+    const filtered = matchingCriteria
+      .filter((sub) => {
+        if (
+          (sub.ingestion_pending === true && !verifiedReadyPendingIds.has(sub.id)) ||
+          unreadySubmissionIds.has(sub.id)
+        ) {
+          skippedUnready += 1;
+          return false;
+        }
+        return true;
       })
       .map((sub) => {
         const memberIds = buildMemberIds(sub);
@@ -663,6 +963,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         } as SubmissionWithGrading;
       });
 
+    setSkippedUnreadyCount(skippedUnready);
     setSubmissionsToDo(filtered);
   }, [
     selectedRubric,
@@ -674,13 +975,16 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     tags,
     userRoles,
     groupMembersByGroupId,
+    currentAssignmentGroupedProfileIds,
     allActiveSubmissions,
     currentReviewAssignments,
     rubricParts,
     reviewAssignmentPartsById,
     assignment_id,
     includeNonSubmitters,
-    assignment.repo_mode
+    assignment.repo_mode,
+    unreadySubmissionIds,
+    verifiedReadyPendingIds
   ]);
 
   /**
@@ -1729,6 +2033,21 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         return false;
       }
 
+      const unreadyDraftExists = draftReviews.some((review) => {
+        if (unreadySubmissionIds.has(review.submission.id)) return true;
+        const liveSub = allActiveSubmissions.find((s) => s.id === review.submission.id);
+        return liveSub?.ingestion_pending === true && !verifiedReadyPendingIds.has(review.submission.id);
+      });
+      if (unreadyDraftExists) {
+        setDraftReviews([]);
+        toaster.error({
+          title: "Draft out of date",
+          description:
+            "One or more submissions in this draft are no longer ready for grading. Please regenerate the draft and try again."
+        });
+        return false;
+      }
+
       // Add Sentry breadcrumb for tracking
       Sentry.addBreadcrumb({
         message: "Starting bulk review assignment",
@@ -1905,6 +2224,16 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
 
   return (
     <VStack align="stretch" w="100%" gap={2}>
+      {gradingRolesError && (
+        <Alert status="error" title="Could not load eligible graders">
+          <Flex align="center" justify="space-between" gap={3} flexWrap="wrap" w="100%">
+            <Text fontSize="sm">{gradingRolesError}</Text>
+            <Button size="xs" variant="outline" onClick={() => setGradingRolesReloadKey((k) => k + 1)}>
+              Retry
+            </Button>
+          </Flex>
+        </Alert>
+      )}
       {/* Rubric Selection Section */}
       <Fieldset.Root borderColor="border.emphasized" borderWidth={1} borderRadius="md" p={2}>
         <Fieldset.Legend>
@@ -2078,6 +2407,30 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
                     ? `There are ${submissionsToDo.length} active submissions that match your criteria and are unassigned for at least one selected rubric part. Choose who to assign them to below.`
                     : `No submissions match your criteria or all submissions have been assigned for all selected rubric parts.`}
             </Alert>
+            {readinessCheckError && (
+              <Alert status="error" title="Could not verify submission readiness">
+                <HStack justify="space-between" gap={3} flexWrap="wrap">
+                  <Text>{readinessCheckError}</Text>
+                  <Button size="xs" variant="outline" onClick={triggerReadinessRefresh}>
+                    Retry
+                  </Button>
+                </HStack>
+              </Alert>
+            )}
+            {skippedUnreadyCount > 0 && !readinessCheckError && (
+              <Alert status="warning" title="Unready submissions skipped">
+                <HStack justify="space-between" gap={3} flexWrap="wrap">
+                  <Text>
+                    Skipped {skippedUnreadyCount} active submission{skippedUnreadyCount === 1 ? "" : "s"} whose file
+                    ingestion is still pending, failed, or rejected. Wait for ingestion to finish or re-run{" "}
+                    {skippedUnreadyCount === 1 ? "that submission" : "those submissions"} before assigning.
+                  </Text>
+                  <Button size="xs" variant="outline" onClick={triggerReadinessRefresh}>
+                    Re-check readiness
+                  </Button>
+                </HStack>
+              </Alert>
+            )}
           </VStack>
         </Fieldset.Content>
       </Fieldset.Root>

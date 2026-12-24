@@ -12,11 +12,12 @@ import {
 } from "@/components/ui/dialog";
 import { Field } from "@/components/ui/field";
 import { toaster } from "@/components/ui/toaster";
+import { createClient } from "@/utils/supabase/client";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 import { Box, Text, VStack, Input } from "@chakra-ui/react";
-import { HttpError, useList, useOne, useUpdate } from "@refinedev/core";
+import { HttpError, useOne, useUpdate } from "@refinedev/core";
 import { Select as ChakraReactSelect } from "chakra-react-select";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { FaPlus } from "react-icons/fa";
 import { PopulatedReviewAssignment } from "./ReviewsTable";
@@ -24,6 +25,8 @@ import { TZDate } from "@date-fns/tz";
 import { format } from "date-fns";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import { useCourse } from "@/hooks/useCourseController";
+import { dateTimeLocalToCourseIso } from "@/lib/gradingAutomation";
 
 type ReviewAssignmentRow = Database["public"]["Tables"]["review_assignments"]["Row"];
 type ProfileRow = Database["public"]["Tables"]["profiles"]["Row"];
@@ -67,6 +70,13 @@ export default function EditReviewAssignmentModal({
   isSelfReview = false
 }: EditReviewAssignmentModalProps) {
   const errorRole = useStaffErrorRole();
+  const { time_zone } = useCourse();
+  const courseTimeZone = time_zone || "America/New_York";
+  const initialFormattedDueDate = useMemo(
+    () => (initialData.due_date ? format(new TZDate(initialData.due_date, courseTimeZone), "yyyy-MM-dd'T'HH:mm") : ""),
+    [initialData.due_date, courseTimeZone]
+  );
+
   const {
     control,
     handleSubmit,
@@ -76,42 +86,149 @@ export default function EditReviewAssignmentModal({
   } = useForm<UpdateAssigneeData>({
     defaultValues: {
       assignee_profile_id: initialData.assignee_profile_id,
-      due_date: initialData.due_date ? format(new TZDate(initialData.due_date), "yyyy-MM-dd'T'HH:mm") : ""
+      due_date: initialFormattedDueDate
     }
   });
 
   useEffect(() => {
     reset({
       assignee_profile_id: initialData.assignee_profile_id,
-      due_date: initialData.due_date ? format(new TZDate(initialData.due_date), "yyyy-MM-dd'T'HH:mm") : ""
+      due_date: initialFormattedDueDate
     });
-  }, [initialData, reset]);
+  }, [initialData.assignee_profile_id, initialFormattedDueDate, reset]);
 
   const { mutateAsync: updateReviewAssignment } = useUpdate<ReviewAssignmentRow, HttpError, ReviewAssignmentUpdate>();
+  const supabaseClient = useMemo(() => createClient(), []);
 
-  // Load course users (graders and instructors)
-  const { data: courseUsersData, isLoading: isLoadingCourseUsers } = useList<UserRoleRow>({
-    resource: "user_roles",
-    filters: [
-      { field: "class_id", operator: "eq", value: courseId },
-      { field: "role", operator: "in", value: ["grader", "instructor"] }
-    ],
-    meta: { select: "private_profile_id, profiles!user_roles_private_profile_id_fkey!inner(id, name)" },
-    pagination: {
-      pageSize: 1000
-    },
-    queryOptions: { enabled: isOpen }
-  });
+  // Load all active course staff with grade_submissions capability and all grading conflicts
+  // (paginated in 1,000-row pages so large courses never miss eligible graders or conflicts).
+  // Fail closed if any page fails so incomplete conflict data can never present conflicted graders.
+  const [eligibleStaff, setEligibleStaff] = useState<UserRoleRow[]>([]);
+  const [gradingConflicts, setGradingConflicts] = useState<GradingConflictRow[]>([]);
+  const [classProfileUserMap, setClassProfileUserMap] = useState<{
+    userByProfile: Map<string, string>;
+    profilesByUser: Map<string, string[]>;
+  }>({ userByProfile: new Map(), profilesByUser: new Map() });
+  const [isLoadingCourseUsers, setIsLoadingCourseUsers] = useState(false);
+  const [isLoadingGradingConflicts, setIsLoadingGradingConflicts] = useState(false);
+  const [staffLoadError, setStaffLoadError] = useState<string | null>(null);
 
-  // Load grading conflicts to exclude conflicted graders
-  const { data: gradingConflictsData, isLoading: isLoadingGradingConflicts } = useList<GradingConflictRow>({
-    resource: "grading_conflicts",
-    filters: [{ field: "class_id", operator: "eq", value: courseId }],
-    pagination: {
-      pageSize: 1000
-    },
-    queryOptions: { enabled: isOpen }
-  });
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    setIsLoadingCourseUsers(true);
+    setIsLoadingGradingConflicts(true);
+    setStaffLoadError(null);
+
+    const load = async () => {
+      const PAGE_SIZE = 1000;
+      try {
+        const roleIds: number[] = [];
+        for (let from = 0; ; from += PAGE_SIZE) {
+          const { data, error } = await supabaseClient
+            .from("class_roles")
+            .select("id, role_capabilities!inner(capability)")
+            .eq("class_id", courseId)
+            .eq("role_capabilities.capability", "grade_submissions")
+            .order("id", { ascending: true })
+            .range(from, from + PAGE_SIZE - 1);
+          if (cancelled) return;
+          if (error || !data) {
+            throw new Error(error?.message || "Failed to load grading roles");
+          }
+          for (const row of data) {
+            roleIds.push(row.id);
+          }
+          if (data.length < PAGE_SIZE) break;
+        }
+
+        const allStaff: UserRoleRow[] = [];
+        if (roleIds.length > 0) {
+          for (let staffFrom = 0; ; staffFrom += PAGE_SIZE) {
+            const staffRes = await supabaseClient
+              .from("user_roles")
+              .select("private_profile_id, class_role_id, profiles!user_roles_private_profile_id_fkey!inner(id, name)")
+              .eq("class_id", courseId)
+              .eq("disabled", false)
+              .in("role", ["grader", "instructor"])
+              .in("class_role_id", roleIds)
+              .order("id", { ascending: true })
+              .range(staffFrom, staffFrom + PAGE_SIZE - 1);
+            if (cancelled) return;
+            if (staffRes.error || !staffRes.data) {
+              throw new Error(staffRes.error?.message || "Failed to load eligible graders");
+            }
+            allStaff.push(...(staffRes.data as unknown as UserRoleRow[]));
+            if (staffRes.data.length < PAGE_SIZE) break;
+          }
+        }
+
+        const allConflicts: GradingConflictRow[] = [];
+        for (let from = 0; ; from += PAGE_SIZE) {
+          const conflictRes = await supabaseClient
+            .from("grading_conflicts")
+            .select("*")
+            .eq("class_id", courseId)
+            .order("id", { ascending: true })
+            .range(from, from + PAGE_SIZE - 1);
+          if (cancelled) return;
+          if (conflictRes.error || !conflictRes.data) {
+            throw new Error(conflictRes.error?.message || "Failed to load grading conflicts");
+          }
+          allConflicts.push(...conflictRes.data);
+          if (conflictRes.data.length < PAGE_SIZE) break;
+        }
+
+        const userByProfile = new Map<string, string>();
+        const profilesByUser = new Map<string, string[]>();
+        for (let from = 0; ; from += PAGE_SIZE) {
+          const rolesRes = await supabaseClient
+            .from("user_roles")
+            .select("user_id, private_profile_id")
+            .eq("class_id", courseId)
+            .order("id", { ascending: true })
+            .range(from, from + PAGE_SIZE - 1);
+          if (cancelled) return;
+          if (rolesRes.error || !rolesRes.data) {
+            throw new Error(rolesRes.error?.message || "Failed to load class user profiles");
+          }
+          for (const row of rolesRes.data) {
+            if (!row.private_profile_id || !row.user_id) continue;
+            userByProfile.set(row.private_profile_id, row.user_id);
+            const list = profilesByUser.get(row.user_id) ?? [];
+            list.push(row.private_profile_id);
+            profilesByUser.set(row.user_id, list);
+          }
+          if (rolesRes.data.length < PAGE_SIZE) break;
+        }
+
+        if (!cancelled) {
+          setEligibleStaff(allStaff);
+          setGradingConflicts(allConflicts);
+          setClassProfileUserMap({ userByProfile, profilesByUser });
+          setIsLoadingCourseUsers(false);
+          setIsLoadingGradingConflicts(false);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        setEligibleStaff([]);
+        setGradingConflicts([]);
+        setClassProfileUserMap({ userByProfile: new Map(), profilesByUser: new Map() });
+        setStaffLoadError(
+          err instanceof Error
+            ? `Could not load eligible graders and grading conflicts: ${err.message}`
+            : "Could not load eligible graders and grading conflicts."
+        );
+        setIsLoadingCourseUsers(false);
+        setIsLoadingGradingConflicts(false);
+      }
+    };
+
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, courseId, supabaseClient]);
 
   // Load the specific submission for this assignment
   const { data: selectedSubmissionData, isLoading: isLoadingSelectedSubmission } = useOne<PopulatedSubmission>({
@@ -125,28 +242,43 @@ export default function EditReviewAssignmentModal({
   });
 
   const assigneeOptions = useMemo(() => {
-    if (!courseUsersData?.data) return [];
-
-    let availableAssignees = courseUsersData.data;
+    let availableAssignees = eligibleStaff;
 
     const selectedSubmission = selectedSubmissionData?.data;
-    if (selectedSubmission && gradingConflictsData?.data) {
+    if (selectedSubmission) {
       const studentIdsForSubmission: string[] = [];
-      if (selectedSubmission.profiles?.id) {
-        studentIdsForSubmission.push(selectedSubmission.profiles.id);
-      }
-      selectedSubmission.assignment_groups?.assignment_groups_members?.forEach((member) => {
-        if (member.profiles?.id) {
-          studentIdsForSubmission.push(member.profiles.id);
+      const groupMemberIds =
+        selectedSubmission.assignment_groups?.assignment_groups_members
+          ?.map((member) => member.profiles?.id)
+          .filter((id): id is string => Boolean(id)) ?? [];
+      if (selectedSubmission.assignment_group_id && groupMemberIds.length > 0) {
+        studentIdsForSubmission.push(...groupMemberIds);
+      } else {
+        const fallbackProfileId = selectedSubmission.profiles?.id ?? selectedSubmission.profile_id;
+        if (fallbackProfileId) {
+          studentIdsForSubmission.push(fallbackProfileId);
         }
-      });
+      }
 
       if (studentIdsForSubmission.length > 0) {
-        availableAssignees = courseUsersData.data.filter((userRole) => {
-          const isConflicted = gradingConflictsData.data.some(
+        const siblingProfiles = (pid: string): string[] => {
+          const uid = classProfileUserMap.userByProfile.get(pid);
+          return uid ? (classProfileUserMap.profilesByUser.get(uid) ?? [pid]) : [pid];
+        };
+        const expandedStudentIds = new Set<string>();
+        for (const sid of studentIdsForSubmission) {
+          for (const sib of siblingProfiles(sid)) {
+            expandedStudentIds.add(sib);
+          }
+        }
+        availableAssignees = availableAssignees.filter((userRole) => {
+          const graderProfiles = siblingProfiles(userRole.private_profile_id);
+          if (graderProfiles.some((gp) => expandedStudentIds.has(gp))) {
+            return false;
+          }
+          const isConflicted = gradingConflicts.some(
             (conflict) =>
-              conflict.grader_profile_id === userRole.private_profile_id &&
-              studentIdsForSubmission.includes(conflict.student_profile_id)
+              graderProfiles.includes(conflict.grader_profile_id) && expandedStudentIds.has(conflict.student_profile_id)
           );
           return !isConflicted;
         });
@@ -159,31 +291,60 @@ export default function EditReviewAssignmentModal({
         ? `${userRole.profiles.name}`
         : `Name Missing (User ID: ${userRole.private_profile_id})`
     }));
-  }, [courseUsersData, selectedSubmissionData, gradingConflictsData]);
+  }, [eligibleStaff, selectedSubmissionData, gradingConflicts, classProfileUserMap]);
 
   const onSubmitHandler = async (data: UpdateAssigneeData) => {
+    const dueDateChanged = data.due_date !== initialFormattedDueDate;
+    const assigneeChanged = !isSelfReview && data.assignee_profile_id !== initialData.assignee_profile_id;
+
+    // If neither due_date nor assignee changed, skip the write completely so concurrent
+    // automated deadline extensions and automation ownership are never overwritten.
+    if (!dueDateChanged && !assigneeChanged) {
+      onCloseAction();
+      return;
+    }
+
     try {
-      await updateReviewAssignment({
-        resource: "review_assignments",
-        id: initialData.id,
-        values: isSelfReview
-          ? { due_date: data.due_date }
-          : { assignee_profile_id: data.assignee_profile_id, due_date: data.due_date },
-        successNotification: false,
-        errorNotification: false
-      });
+      if (isSelfReview) {
+        await updateReviewAssignment({
+          resource: "review_assignments",
+          id: initialData.id,
+          values: { due_date: dateTimeLocalToCourseIso(data.due_date, courseTimeZone) },
+          successNotification: false,
+          errorNotification: false
+        });
+      } else {
+        // Route grading review edits through save_manual_review_assignment so advisory locks
+        // (pawtograder_auto_assign_reviews -> pawtograder_grader_eligibility) are acquired
+        // BEFORE locking the review row, avoiding lock-order inversions with group/role triggers.
+        // Omit p_assignee_profile_id or p_due_date when unchanged so concurrent reassignments and
+        // automated deadline extensions are preserved, and set p_preserve_rubric_parts so live
+        // rubric-part links are never overwritten from stale UI state.
+        const { error: saveError } = await supabaseClient.rpc("save_manual_review_assignment", {
+          p_class_id: courseId,
+          p_assignment_id: initialData.assignment_id,
+          p_submission_id: initialData.submission_id,
+          p_rubric_id: initialData.rubric_id,
+          p_assignee_profile_id: assigneeChanged ? data.assignee_profile_id : undefined,
+          p_due_date: dueDateChanged ? dateTimeLocalToCourseIso(data.due_date, courseTimeZone) : undefined,
+          p_review_assignment_id: initialData.id,
+          p_preserve_rubric_parts: true
+        });
+        if (saveError) {
+          throw saveError;
+        }
+      }
       toaster.success({
         title: "Review assignment updated",
         description: isSelfReview ? "Due date saved." : "Assignee and due date saved."
       });
       onSuccessAction();
+      onCloseAction();
     } catch (error) {
       toaster.error({
         title: "Error updating review assignment",
         description: getUserFacingErrorMessage(error, { role: errorRole })
       });
-    } finally {
-      onCloseAction();
     }
   };
 
@@ -245,7 +406,7 @@ export default function EditReviewAssignmentModal({
               </Field>
 
               {!isSelfReview ? (
-                <Field label="New Assignee" invalid={!!errors.assignee_profile_id}>
+                <Field label="New Assignee" invalid={!!errors.assignee_profile_id || !!staffLoadError}>
                   <Controller
                     name="assignee_profile_id"
                     control={control}
@@ -256,6 +417,7 @@ export default function EditReviewAssignmentModal({
                         inputId="assignee_profile_id_edit"
                         options={assigneeOptions}
                         isLoading={isLoadingCourseUsers || isLoadingGradingConflicts || isLoadingSelectedSubmission}
+                        isDisabled={isLoadingCourseUsers || isLoadingGradingConflicts || !!staffLoadError}
                         placeholder={"Select Assignee..."}
                         onChange={(option) => field.onChange(option?.value)}
                         value={assigneeOptions.find((opt) => opt.value === field.value)}
@@ -263,6 +425,11 @@ export default function EditReviewAssignmentModal({
                       />
                     )}
                   />
+                  {staffLoadError && (
+                    <Text color="red.500" fontSize="sm">
+                      {staffLoadError}
+                    </Text>
+                  )}
                   {errors.assignee_profile_id && (
                     <Text color="red.500" fontSize="sm">
                       {errors.assignee_profile_id.message}
@@ -285,7 +452,13 @@ export default function EditReviewAssignmentModal({
           <Button variant="ghost" colorPalette="red" mr={3} onClick={onCloseAction}>
             Cancel
           </Button>
-          <Button type="submit" form="edit-review-assignment-form" loading={isSubmitting} colorPalette="green">
+          <Button
+            type="submit"
+            form="edit-review-assignment-form"
+            loading={isSubmitting}
+            disabled={!isSelfReview && (isLoadingCourseUsers || isLoadingGradingConflicts || !!staffLoadError)}
+            colorPalette="green"
+          >
             Save Changes
           </Button>
         </DialogFooter>

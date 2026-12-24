@@ -15,6 +15,7 @@ import {
   MIN_UPCOMING_HOURS,
   REMINDER_CC_MODE_OPTIONS,
   type ReminderCcMode,
+  resolveReminderSettingsDraft,
   type StaffMemberOption,
   validateReminderSettingsDraft
 } from "@/lib/gradingAutomation";
@@ -78,6 +79,7 @@ export default function GradingRemindersTab({
   const [loading, setLoading] = useState(true);
   const [hydrated, setHydrated] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const [savedRow, setSavedRow] = useState<CourseGradingReminderSettingsRow | null>(null);
@@ -98,13 +100,13 @@ export default function GradingRemindersTab({
   const loadData = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
+    setSummaryError(null);
     try {
       const [settingsRes, summaryRes] = await Promise.all([
         supabase.from("course_grading_reminder_settings").select("*").eq("class_id", courseId).maybeSingle(),
         supabase.rpc("get_course_grading_reminder_summary", { p_class_id: courseId })
       ]);
       if (settingsRes.error) throw settingsRes.error;
-      if (summaryRes.error) throw summaryRes.error;
 
       const row = settingsRes.data;
       setSavedRow(row);
@@ -132,7 +134,15 @@ export default function GradingRemindersTab({
         setReplyToProfileId(null);
       }
 
-      setSummary((summaryRes.data as unknown as CourseReminderSummary | null) ?? null);
+      if (summaryRes.error) {
+        setSummary(null);
+        setSummaryError(
+          summaryRes.error.message ||
+            "Could not load reminder delivery summary. You can still edit and save reminder settings."
+        );
+      } else {
+        setSummary((summaryRes.data as unknown as CourseReminderSummary | null) ?? null);
+      }
       setHydrated(true);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to load reminder settings.");
@@ -182,17 +192,24 @@ export default function GradingRemindersTab({
 
     const parseStrictNumber = (raw: string) => (raw.trim() === "" ? Number.NaN : Number(raw.trim()));
 
-    const draft = {
-      upcoming_enabled: upcomingEnabled,
-      upcoming_hours_before: parseStrictNumber(upcomingHoursInput),
-      upcoming_cc_mode: upcomingCcMode,
-      overdue_enabled: overdueEnabled,
-      overdue_interval_hours: parseStrictNumber(overdueIntervalInput),
-      overdue_grace_hours: parseStrictNumber(overdueGraceInput),
-      overdue_cc_mode: overdueCcMode,
-      cc_staff_profile_ids: sanitizedCcIds,
-      reply_to_profile_id: sanitizedReplyTo
-    };
+    const draft = resolveReminderSettingsDraft(
+      {
+        upcoming_enabled: upcomingEnabled,
+        upcoming_hours_before: parseStrictNumber(upcomingHoursInput),
+        upcoming_cc_mode: upcomingCcMode,
+        overdue_enabled: overdueEnabled,
+        overdue_interval_hours: parseStrictNumber(overdueIntervalInput),
+        overdue_grace_hours: parseStrictNumber(overdueGraceInput),
+        overdue_cc_mode: overdueCcMode,
+        cc_staff_profile_ids: sanitizedCcIds,
+        reply_to_profile_id: sanitizedReplyTo
+      },
+      {
+        upcoming_hours_before: savedRow?.upcoming_hours_before ?? DEFAULT_SETTINGS.upcoming_hours_before,
+        overdue_interval_hours: savedRow?.overdue_interval_hours ?? DEFAULT_SETTINGS.overdue_interval_hours,
+        overdue_grace_hours: savedRow?.overdue_grace_hours ?? DEFAULT_SETTINGS.overdue_grace_hours
+      }
+    );
     const validationError = validateReminderSettingsDraft(draft);
     if (validationError) {
       toaster.error({ title: "Invalid reminder settings", description: validationError });
@@ -201,21 +218,67 @@ export default function GradingRemindersTab({
 
     setSaving(true);
     try {
-      const result = savedRow
-        ? await supabase
-            .from("course_grading_reminder_settings")
-            .update(draft)
-            .eq("class_id", courseId)
-            .select("class_id")
-            .maybeSingle()
-        : await supabase
-            .from("course_grading_reminder_settings")
-            .insert({ class_id: courseId, ...draft })
-            .select("class_id")
-            .maybeSingle();
-      if (result.error) throw result.error;
-      if (!result.data) {
-        throw new Error("Reminder settings could not be saved. Check that you have permission to manage reviews.");
+      if (savedRow) {
+        const changedFields: Partial<typeof draft> = {};
+        if (draft.upcoming_enabled !== savedRow.upcoming_enabled) {
+          changedFields.upcoming_enabled = draft.upcoming_enabled;
+        }
+        if (draft.upcoming_hours_before !== savedRow.upcoming_hours_before) {
+          changedFields.upcoming_hours_before = draft.upcoming_hours_before;
+        }
+        if (draft.upcoming_cc_mode !== savedRow.upcoming_cc_mode) {
+          changedFields.upcoming_cc_mode = draft.upcoming_cc_mode;
+        }
+        if (draft.overdue_enabled !== savedRow.overdue_enabled) {
+          changedFields.overdue_enabled = draft.overdue_enabled;
+        }
+        if (draft.overdue_interval_hours !== savedRow.overdue_interval_hours) {
+          changedFields.overdue_interval_hours = draft.overdue_interval_hours;
+        }
+        if (draft.overdue_grace_hours !== savedRow.overdue_grace_hours) {
+          changedFields.overdue_grace_hours = draft.overdue_grace_hours;
+        }
+        if (draft.overdue_cc_mode !== savedRow.overdue_cc_mode) {
+          changedFields.overdue_cc_mode = draft.overdue_cc_mode;
+        }
+        if ((draft.reply_to_profile_id ?? null) !== (savedRow.reply_to_profile_id ?? null)) {
+          changedFields.reply_to_profile_id = draft.reply_to_profile_id;
+        }
+        const savedCcSorted = [...(savedRow.cc_staff_profile_ids ?? [])].sort();
+        const draftCcSorted = [...draft.cc_staff_profile_ids].sort();
+        if (
+          savedCcSorted.length !== draftCcSorted.length ||
+          savedCcSorted.some((id, idx) => id !== draftCcSorted[idx])
+        ) {
+          changedFields.cc_staff_profile_ids = draft.cc_staff_profile_ids;
+        }
+
+        if (Object.keys(changedFields).length === 0) {
+          toaster.success({ title: "Grading reminder settings saved" });
+          await loadData();
+          return;
+        }
+
+        const result = await supabase
+          .from("course_grading_reminder_settings")
+          .update(changedFields)
+          .eq("class_id", courseId)
+          .select("class_id")
+          .maybeSingle();
+        if (result.error) throw result.error;
+        if (!result.data) {
+          throw new Error("Reminder settings could not be saved. Check that you have permission to manage reviews.");
+        }
+      } else {
+        const result = await supabase
+          .from("course_grading_reminder_settings")
+          .insert({ class_id: courseId, ...draft })
+          .select("class_id")
+          .maybeSingle();
+        if (result.error) throw result.error;
+        if (!result.data) {
+          throw new Error("Reminder settings could not be saved. Check that you have permission to manage reviews.");
+        }
       }
       toaster.success({ title: "Grading reminder settings saved" });
       await loadData();
@@ -273,6 +336,17 @@ export default function GradingRemindersTab({
         <Alert status="error" title="Could not load reminder settings">
           <HStack justify="space-between" w="100%">
             <Text fontSize="sm">{loadError}</Text>
+            <Button size="xs" variant="outline" onClick={() => void loadData()}>
+              Retry
+            </Button>
+          </HStack>
+        </Alert>
+      )}
+
+      {summaryError && (
+        <Alert status="warning" title="Could not load reminder summary">
+          <HStack justify="space-between" w="100%">
+            <Text fontSize="sm">{summaryError} Settings remain editable and can still be saved.</Text>
             <Button size="xs" variant="outline" onClick={() => void loadData()}>
               Retry
             </Button>
@@ -514,11 +588,12 @@ export default function GradingRemindersTab({
                     : "—"}
                 </Text>
                 {(summary?.disabled_grader_review_count ?? 0) > 0 && (
-                  <Alert status="warning" title="Disabled graders have open reviews">
+                  <Alert status="warning" title="Ineligible or conflicted graders have open reviews">
                     <Text fontSize="xs">
                       {summary?.disabled_grader_review_count} incomplete review
-                      {summary?.disabled_grader_review_count === 1 ? " is" : "s are"} assigned to disabled staff members
-                      and will not receive reminders. Reassign them from each assignment&rsquo;s Reviews tab.
+                      {summary?.disabled_grader_review_count === 1 ? " is" : "s are"} assigned to disabled staff, roles
+                      without grading permission, or graders with a conflict of interest and will not receive reminders.
+                      Reassign them from each assignment&rsquo;s Reviews tab.
                     </Text>
                   </Alert>
                 )}

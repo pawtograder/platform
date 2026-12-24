@@ -2008,6 +2008,150 @@ export function formatWithTimeZone(date: string, timeZone: string) {
   return `${dateObj.toLocaleString("en-US", { timeZone })} ${offsetStr}`;
 }
 
+type SharedGroupDueDateSnapshot = {
+  dueDateIso: string | null;
+  dueDateLoaded: boolean;
+  tokensUsed: number | null;
+  tokensLoaded: boolean;
+  hasSettled: boolean;
+};
+
+type SharedGroupDueDateEntry = {
+  key: string;
+  assignmentId: number;
+  assignmentGroupId: number;
+  studentPrivateProfileId: string | null;
+  snapshot: SharedGroupDueDateSnapshot;
+  inFlight: boolean;
+  listeners: Set<(snapshot: SharedGroupDueDateSnapshot) => void>;
+  cleanup?: () => void;
+};
+
+const sharedGroupDueDateEntries = new Map<string, SharedGroupDueDateEntry>();
+
+function fetchSharedGroupDueDate(entry: SharedGroupDueDateEntry) {
+  if (entry.inFlight) {
+    return;
+  }
+  entry.inFlight = true;
+  if (entry.snapshot.hasSettled && (!entry.snapshot.dueDateLoaded || !entry.snapshot.tokensLoaded)) {
+    entry.snapshot = {
+      ...entry.snapshot,
+      hasSettled: false
+    };
+    entry.listeners.forEach((listener) => listener(entry.snapshot));
+  }
+  const client = createClient();
+  void Promise.all([
+    client.rpc("calculate_final_due_date", {
+      assignment_id_param: entry.assignmentId,
+      student_profile_id_param: entry.studentPrivateProfileId as unknown as string,
+      assignment_group_id_param: entry.assignmentGroupId
+    }),
+    client.rpc("get_group_assignment_late_tokens_used", {
+      p_assignment_id: entry.assignmentId,
+      p_assignment_group_id: entry.assignmentGroupId
+    })
+  ])
+    .then(([dueRes, tokensRes]) => {
+      const dueDateIso = !dueRes.error && typeof dueRes.data === "string" ? dueRes.data : null;
+      const tokensUsed = !tokensRes.error && typeof tokensRes.data === "number" ? tokensRes.data : null;
+      entry.snapshot = {
+        dueDateIso: dueDateIso !== null ? dueDateIso : entry.snapshot.dueDateIso,
+        dueDateLoaded: dueDateIso !== null,
+        tokensUsed: tokensUsed !== null ? tokensUsed : entry.snapshot.tokensUsed,
+        tokensLoaded: tokensUsed !== null,
+        hasSettled: true
+      };
+      entry.listeners.forEach((listener) => listener(entry.snapshot));
+    })
+    .catch(() => {
+      entry.snapshot = {
+        ...entry.snapshot,
+        dueDateLoaded: false,
+        tokensLoaded: false,
+        hasSettled: true
+      };
+      entry.listeners.forEach((listener) => listener(entry.snapshot));
+    })
+    .finally(() => {
+      entry.inFlight = false;
+    });
+}
+
+function subscribeSharedGroupDueDate(
+  params: {
+    key: string;
+    assignmentId: number;
+    assignmentGroupId: number;
+    studentPrivateProfileId: string | null;
+  },
+  listener: (snapshot: SharedGroupDueDateSnapshot) => void
+): { initialSnapshot: SharedGroupDueDateSnapshot; unsubscribe: () => void } {
+  let entry = sharedGroupDueDateEntries.get(params.key);
+  if (!entry) {
+    entry = {
+      key: params.key,
+      assignmentId: params.assignmentId,
+      assignmentGroupId: params.assignmentGroupId,
+      studentPrivateProfileId: params.studentPrivateProfileId,
+      snapshot: { dueDateIso: null, dueDateLoaded: false, tokensUsed: null, tokensLoaded: false, hasSettled: false },
+      inFlight: false,
+      listeners: new Set()
+    };
+    const captured = entry;
+    const handleFocus = () => fetchSharedGroupDueDate(captured);
+    const handleVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        fetchSharedGroupDueDate(captured);
+      }
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", handleFocus);
+    }
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleVisibilityChange);
+    }
+    const intervalId =
+      typeof window !== "undefined"
+        ? window.setInterval(() => {
+            if (typeof document === "undefined" || document.visibilityState === "visible") {
+              fetchSharedGroupDueDate(captured);
+            }
+          }, 60_000)
+        : undefined;
+    entry.cleanup = () => {
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", handleFocus);
+        if (intervalId !== undefined) {
+          window.clearInterval(intervalId);
+        }
+      }
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+      }
+    };
+    sharedGroupDueDateEntries.set(params.key, entry);
+  }
+
+  entry.listeners.add(listener);
+  if (!entry.snapshot.hasSettled || !entry.snapshot.tokensLoaded || !entry.snapshot.dueDateLoaded) {
+    fetchSharedGroupDueDate(entry);
+  }
+
+  const activeEntry = entry;
+  return {
+    initialSnapshot: activeEntry.snapshot,
+    unsubscribe: () => {
+      activeEntry.listeners.delete(listener);
+      if (activeEntry.listeners.size === 0) {
+        activeEntry.cleanup?.();
+        sharedGroupDueDateEntries.delete(activeEntry.key);
+      }
+    }
+  };
+}
+
 export function useAssignmentDueDate(
   assignment: { id: number; due_date: string; minutes_due_after_lab: number | null },
   options?: { studentPrivateProfileId?: string; labSectionId?: number; assignmentGroupId?: number }
@@ -2025,24 +2169,132 @@ export function useAssignmentDueDate(
   // otherwise the lab-based due date stays stuck on the un-adjusted original due date.
   const userRoles = useTableControllerTableValues(controller.userRolesWithProfiles);
   const userRolesReady = useIsTableControllerReady(controller.userRolesWithProfiles);
+  const assignmentGroups = useTableControllerTableValues(controller.assignmentGroupsWithMembers);
+
+  const groupMemberIds = useMemo(() => {
+    if (!options?.assignmentGroupId) {
+      return [] as string[];
+    }
+    const group = assignmentGroups.find((g) => g.id === options.assignmentGroupId);
+    const ids = new Set<string>();
+    for (const member of group?.assignment_groups_members ?? []) {
+      if (member.profile_id) {
+        ids.add(member.profile_id);
+      }
+    }
+    if (options.studentPrivateProfileId) {
+      ids.add(options.studentPrivateProfileId);
+    }
+    return Array.from(ids);
+  }, [assignmentGroups, options?.assignmentGroupId, options?.studentPrivateProfileId]);
 
   const dueDateExceptionsFilter = useCallback(
     (e: AssignmentDueDateException) => {
+      if (e.assignment_id !== assignment.id) {
+        return false;
+      }
+      if (options?.assignmentGroupId) {
+        return (
+          e.assignment_group_id === options.assignmentGroupId ||
+          (e.student_id != null && groupMemberIds.includes(e.student_id))
+        );
+      }
       return Boolean(
-        (e.assignment_id === assignment.id &&
-          ((!options?.studentPrivateProfileId && !e.student_id) ||
-            (options?.studentPrivateProfileId && e.student_id === options.studentPrivateProfileId)) &&
-          !options?.assignmentGroupId &&
-          !e.assignment_group_id) ||
-          (options?.assignmentGroupId && e.assignment_group_id === options.assignmentGroupId)
+        ((!options?.studentPrivateProfileId && !e.student_id) ||
+          (options?.studentPrivateProfileId && e.student_id === options.studentPrivateProfileId)) &&
+          !e.assignment_group_id
       );
     },
-    [assignment.id, options?.studentPrivateProfileId, options?.assignmentGroupId]
+    [assignment.id, options?.studentPrivateProfileId, options?.assignmentGroupId, groupMemberIds]
   );
   const dueDateExceptions = useListTableControllerValues(
     controller.assignmentDueDateExceptions,
     dueDateExceptionsFilter
   );
+
+  // For group assignments, share ONE authoritative RPC subscription per (assignment, group,
+  // student, schedule/exception signature) across all mounted hook consumers (header, switcher,
+  // self-review, late-token button) so focus/visibility/60s refreshes never multiply requests.
+  const [serverGroupDueDateState, setServerGroupDueDateState] = useState<{
+    key: string;
+    dueDateIso: string | null;
+    dueDateLoaded: boolean;
+    tokensUsed: number | null;
+    tokensLoaded: boolean;
+    hasSettled: boolean;
+  } | null>(null);
+  const memberLabSectionsSignature = useMemo(() => {
+    if (!options?.assignmentGroupId || !userRolesReady) {
+      return "";
+    }
+    return groupMemberIds
+      .map((memberId) => {
+        const memberRole = userRoles.find((r) => r.private_profile_id === memberId);
+        return `${memberId}:${memberRole?.disabled ? 1 : 0}:${memberRole?.lab_section_id ?? controller.getStudentLabSectionId(memberId) ?? ""}`;
+      })
+      .sort()
+      .join(",");
+  }, [options?.assignmentGroupId, userRolesReady, groupMemberIds, controller, userRoles]);
+  const dueDateExceptionsSignature = useMemo(
+    () =>
+      (dueDateExceptions ?? [])
+        .map((e) => `${e.id}:${e.hours}:${e.minutes}:${e.tokens_consumed}:${e.created_at}`)
+        .sort()
+        .join(","),
+    [dueDateExceptions]
+  );
+  const labScheduleSignature = useMemo(() => {
+    if (!options?.assignmentGroupId) {
+      return "";
+    }
+    const sectionsSig = labSections
+      .map((s) => `${s.id}:${s.day_of_week ?? ""}:${s.start_time ?? ""}:${s.end_time ?? ""}`)
+      .sort()
+      .join(",");
+    const meetingsSig = labSectionMeetings
+      .map((m) => `${m.id}:${m.lab_section_id}:${m.meeting_date}:${m.cancelled ? 1 : 0}`)
+      .sort()
+      .join(",");
+    return `${sectionsSig}|${meetingsSig}`;
+  }, [options?.assignmentGroupId, labSections, labSectionMeetings]);
+  const groupDueDateKey = options?.assignmentGroupId
+    ? `${assignment.id}:${options.assignmentGroupId}:${options.studentPrivateProfileId ?? ""}:${assignment.due_date}:${assignment.minutes_due_after_lab ?? ""}:${time_zone}:${userRolesReady ? 1 : 0}:${memberLabSectionsSignature}:${dueDateExceptionsSignature}:${labScheduleSignature}`
+    : null;
+
+  useEffect(() => {
+    if (!options?.assignmentGroupId || !assignment.due_date || !groupDueDateKey) {
+      return;
+    }
+    const { initialSnapshot, unsubscribe } = subscribeSharedGroupDueDate(
+      {
+        key: groupDueDateKey,
+        assignmentId: assignment.id,
+        assignmentGroupId: options.assignmentGroupId,
+        studentPrivateProfileId: options.studentPrivateProfileId ?? null
+      },
+      (snapshot) => {
+        setServerGroupDueDateState({ key: groupDueDateKey, ...snapshot });
+      }
+    );
+    if (initialSnapshot.hasSettled) {
+      setServerGroupDueDateState({ key: groupDueDateKey, ...initialSnapshot });
+    }
+    return unsubscribe;
+  }, [
+    assignment.id,
+    assignment.due_date,
+    options?.assignmentGroupId,
+    options?.studentPrivateProfileId,
+    groupDueDateKey
+  ]);
+
+  const retryGroupDueDate = useCallback(() => {
+    if (!groupDueDateKey) return;
+    const entry = sharedGroupDueDateEntries.get(groupDueDateKey);
+    if (entry) {
+      fetchSharedGroupDueDate(entry);
+    }
+  }, [groupDueDateKey]);
 
   const ret = useMemo(() => {
     if (!assignment.due_date) {
@@ -2051,7 +2303,14 @@ export function useAssignmentDueDate(
         effectiveDueDate: undefined,
         dueDate: undefined,
         hoursExtended: undefined,
+        isFinalizedEarly: false,
+        hasReopenedFinalization: false,
         lateTokensConsumed: undefined,
+        isGroupDueDateLoading: false,
+        isGroupDueDateError: false,
+        isGroupTokensLoading: false,
+        isGroupDeadlineError: false,
+        retryGroupDueDate,
         hasLabScheduling: false,
         labSectionId: undefined,
         time_zone
@@ -2061,55 +2320,259 @@ export function useAssignmentDueDate(
     const originalDueDate = new TZDate(assignment.due_date, time_zone);
     const hasLabScheduling = assignment.minutes_due_after_lab !== null;
 
-    let effectiveDueDate = originalDueDate;
-    let labSectionId: number | null = null;
+    const computeEffectiveDueDateForLabSection = (targetLabSectionId: number | null) => {
+      if (!hasLabScheduling || !labSectionsReady || !labSectionMeetingsReady || !targetLabSectionId) {
+        return originalDueDate;
+      }
+      const labSection = labSections.find((section) => section.id === targetLabSectionId);
+      if (labSection && assignment.minutes_due_after_lab !== null) {
+        // Find the most recent lab section meeting that has ENDED by the assignment's original
+        // due date. Delegated to lib/labDueDate so this agrees with
+        // calculate_effective_due_date: filtering on the meeting's calendar date instead of its
+        // end timestamp used to select a lab that had not finished yet, showing a deadline a
+        // whole meeting cycle later than the one submission enforcement applies.
+        const assignmentDueDate = new Date(assignment.due_date);
+        const labBasedDueDate = calculateLabBasedDueDate({
+          meetings: labSectionMeetings.filter((meeting) => meeting.lab_section_id === targetLabSectionId),
+          endTime: labSection.end_time,
+          timeZone: time_zone,
+          assignmentDueDate,
+          minutesDueAfterLab: assignment.minutes_due_after_lab
+        });
+        if (labBasedDueDate) {
+          return new TZDate(labBasedDueDate, time_zone);
+        }
+      }
+      return originalDueDate;
+    };
 
-    // Only compute lab-based due date if data is ready and we have lab scheduling
+    const getActiveEarlyFinalizationAt = (exceptions: AssignmentDueDateException[]): TZDate | null => {
+      let latestNeg: AssignmentDueDateException | null = null;
+      for (const e of exceptions) {
+        if (e.hours < 0 || e.minutes < 0) {
+          if (
+            !latestNeg ||
+            e.created_at > latestNeg.created_at ||
+            (e.created_at === latestNeg.created_at && e.id > latestNeg.id)
+          ) {
+            latestNeg = e;
+          }
+        }
+      }
+      if (!latestNeg) return null;
+      const reopened = exceptions.some(
+        (e) =>
+          e.hours * 60 + e.minutes > 0 &&
+          (e.created_at > latestNeg!.created_at || (e.created_at === latestNeg!.created_at && e.id > latestNeg!.id))
+      );
+      return reopened ? null : new TZDate(latestNeg.created_at, time_zone);
+    };
+
+    // Group submissions use the authoritative server-computed member-aware deadline from
+    // calculate_final_due_date (falling back to client-visible member data only while loading,
+    // skipping teammates whose lab section is hidden by student RLS so an unknown lab section
+    // never substitutes the unadjusted assignment deadline). Keep hoursExtended derived strictly
+    // from actual exception rows so a teammate's later lab schedule is never misreported as a
+    // fictitious extension or early finalization.
+    if (options?.assignmentGroupId) {
+      let bestFinalDueDate: Date | null = null;
+      let bestHoursExtended = 0;
+      let maxActivePosIndivTokens = 0;
+      let ownIndivTokens = 0;
+      let bestLabSectionId: number | null = null;
+
+      const groupExceptions = (dueDateExceptions ?? []).filter(
+        (e) => e.assignment_group_id === options.assignmentGroupId
+      );
+      const groupHours = groupExceptions.reduce((acc, curr) => acc + curr.hours, 0);
+      const groupMinutes = groupExceptions.reduce((acc, curr) => acc + curr.minutes, 0);
+      const groupTokens = groupExceptions.reduce((acc, curr) => acc + curr.tokens_consumed, 0);
+      const groupFinalizedAt = getActiveEarlyFinalizationAt(groupExceptions);
+      const isFinalizedEarly = groupFinalizedAt !== null;
+      const hasReopenedFinalization = !isFinalizedEarly && groupExceptions.some((e) => e.hours < 0 || e.minutes < 0);
+
+      for (const memberId of groupMemberIds) {
+        const memberRole = userRolesReady ? userRoles.find((r) => r.private_profile_id === memberId) : undefined;
+        // Exclude disabled/dropped members (matching SQL _effective_submission_due_date and
+        // calculate_final_due_date). When lab scheduling is enabled, skip only teammates whose
+        // role is inaccessible due to student RLS (!memberRole) — keep visible teammates whose
+        // lab_section_id is legitimately null so they fall back to originalDueDate as SQL does.
+        if (memberRole?.disabled) {
+          continue;
+        }
+        if (hasLabScheduling && userRolesReady && !memberRole && memberId !== options.studentPrivateProfileId) {
+          continue;
+        }
+        const memberLabSectionId =
+          hasLabScheduling && userRolesReady
+            ? (memberRole?.lab_section_id ?? controller.getStudentLabSectionId(memberId))
+            : null;
+        const memberEffective = computeEffectiveDueDateForLabSection(memberLabSectionId);
+        // Match _effective_submission_due_date / calculate_final_due_date: sum a member's own
+        // individual exceptions first and clamp net individual delta at >= 0 so neither a prior
+        // individual early finalization nor a reopening offset (-24h + 24h) distorts the group.
+        const memberOwnExceptions = (dueDateExceptions ?? []).filter((e) => e.student_id === memberId);
+        const memberOwnTotalMinutes = memberOwnExceptions.reduce(
+          (acc, curr) => acc + curr.hours * 60 + curr.minutes,
+          0
+        );
+        const memberOwnTokens = memberOwnExceptions.reduce((acc, curr) => acc + curr.tokens_consumed, 0);
+        if (memberOwnTokens > maxActivePosIndivTokens) {
+          maxActivePosIndivTokens = memberOwnTokens;
+        }
+        if (memberId === options.studentPrivateProfileId) {
+          ownIndivTokens = memberOwnTokens;
+        }
+        const memberNetIndividualMinutes = Math.max(0, memberOwnTotalMinutes);
+        const memberTotalMinutes = groupHours * 60 + groupMinutes + memberNetIndividualMinutes;
+        const memberHours = Math.trunc(memberTotalMinutes / 60);
+        const memberFinal = addMinutes(memberEffective, memberTotalMinutes);
+
+        if (!bestFinalDueDate || memberFinal.getTime() > bestFinalDueDate.getTime()) {
+          bestFinalDueDate = memberFinal;
+          bestHoursExtended = memberHours;
+          bestLabSectionId = memberLabSectionId;
+        }
+      }
+
+      if (!bestFinalDueDate) {
+        bestHoursExtended = groupHours;
+        bestFinalDueDate = addMinutes(addHours(originalDueDate, groupHours), groupMinutes);
+      }
+
+      const authoritativeServerIso =
+        serverGroupDueDateState && serverGroupDueDateState.key === groupDueDateKey
+          ? serverGroupDueDateState.dueDateIso
+          : null;
+      const authoritativeServerTokensUsed =
+        serverGroupDueDateState && serverGroupDueDateState.key === groupDueDateKey
+          ? serverGroupDueDateState.tokensUsed
+          : null;
+      const fallbackFinalDueDate =
+        groupFinalizedAt && bestFinalDueDate.getTime() > groupFinalizedAt.getTime()
+          ? groupFinalizedAt
+          : bestFinalDueDate;
+      const finalDueDate = authoritativeServerIso
+        ? new TZDate(authoritativeServerIso, time_zone)
+        : fallbackFinalDueDate;
+      // Subtract only group-scoped exceptions from the uncapped group deadline so callers that
+      // re-apply group exceptions (such as AdjustDueDateDialogContent when reopening a finalized
+      // group or extending a group with a member's individual extension) calculate deltas against
+      // the underlying uncapped deadline that takes effect once a positive exception lifts the cap.
+      const uncappedGroupFinalDueDate =
+        authoritativeServerIso && !isFinalizedEarly ? new TZDate(authoritativeServerIso, time_zone) : bestFinalDueDate;
+      const effectiveDueDate = new TZDate(
+        addMinutes(addHours(uncappedGroupFinalDueDate, -groupHours), -groupMinutes),
+        time_zone
+      );
+
+      const fallbackGroupTokensConsumed =
+        groupTokens +
+        (ownIndivTokens < 0
+          ? ownIndivTokens + maxActivePosIndivTokens
+          : Math.max(ownIndivTokens, maxActivePosIndivTokens));
+      const lateTokensConsumed =
+        authoritativeServerTokensUsed !== null ? authoritativeServerTokensUsed : fallbackGroupTokensConsumed || 0;
+
+      // Track loading/error state for `calculate_final_due_date` independently of
+      // `get_group_assignment_late_tokens_used` so deadline displays (even on assignments without
+      // late tokens) can avoid silently showing an unverified local fallback when student RLS may
+      // hide teammates' extensions or lab schedules, while late-token controls wait for BOTH RPCs.
+      const isGroupDueDateLoading = Boolean(
+        groupDueDateKey &&
+          (!serverGroupDueDateState ||
+            serverGroupDueDateState.key !== groupDueDateKey ||
+            (!serverGroupDueDateState.dueDateLoaded && !serverGroupDueDateState.hasSettled))
+      );
+      const isGroupDueDateError = Boolean(
+        groupDueDateKey &&
+          serverGroupDueDateState &&
+          serverGroupDueDateState.key === groupDueDateKey &&
+          serverGroupDueDateState.hasSettled &&
+          !serverGroupDueDateState.dueDateLoaded
+      );
+      const isGroupTokensLoading = Boolean(
+        groupDueDateKey &&
+          (!serverGroupDueDateState ||
+            serverGroupDueDateState.key !== groupDueDateKey ||
+            !serverGroupDueDateState.tokensLoaded ||
+            !serverGroupDueDateState.dueDateLoaded)
+      );
+      const isGroupDeadlineError = Boolean(
+        groupDueDateKey &&
+          serverGroupDueDateState &&
+          serverGroupDueDateState.key === groupDueDateKey &&
+          serverGroupDueDateState.hasSettled &&
+          (!serverGroupDueDateState.tokensLoaded || !serverGroupDueDateState.dueDateLoaded)
+      );
+
+      // Suppress the locally derived extension label when the authoritative server deadline
+      // differs from our locally computed deadline (e.g. student RLS hid a teammate's longer
+      // individual extension or lab-section offset), so we never pair the correct server deadline
+      // with a shorter or missing local extension label.
+      const serverDiffersFromLocal =
+        authoritativeServerIso !== null && finalDueDate.getTime() !== fallbackFinalDueDate.getTime();
+
+      return {
+        originalDueDate,
+        effectiveDueDate,
+        dueDate: finalDueDate,
+        hoursExtended: serverDiffersFromLocal ? 0 : bestHoursExtended,
+        isFinalizedEarly,
+        hasReopenedFinalization,
+        lateTokensConsumed,
+        isGroupDueDateLoading,
+        isGroupDueDateError,
+        isGroupTokensLoading,
+        isGroupDeadlineError,
+        retryGroupDueDate,
+        hasLabScheduling,
+        labSectionId: bestLabSectionId,
+        time_zone
+      };
+    }
+
+    let labSectionId: number | null = null;
     if (hasLabScheduling && labSectionsReady && labSectionMeetingsReady) {
-      // Get student's lab section
       if (options?.studentPrivateProfileId) {
         labSectionId = userRolesReady ? controller.getStudentLabSectionId(options.studentPrivateProfileId) : null;
       } else if (options?.labSectionId) {
         labSectionId = options.labSectionId;
       }
-
-      if (labSectionId) {
-        const labSection = labSections.find((section) => section.id === labSectionId);
-        if (labSection && assignment.minutes_due_after_lab !== null) {
-          // Find the most recent lab section meeting that has ENDED by the assignment's original
-          // due date. Delegated to lib/labDueDate so this agrees with
-          // calculate_effective_due_date: filtering on the meeting's calendar date instead of its
-          // end timestamp used to select a lab that had not finished yet, showing a deadline a
-          // whole meeting cycle later than the one submission enforcement applies.
-          const assignmentDueDate = new Date(assignment.due_date);
-          const labBasedDueDate = calculateLabBasedDueDate({
-            meetings: labSectionMeetings.filter((meeting) => meeting.lab_section_id === labSectionId),
-            endTime: labSection.end_time,
-            timeZone: time_zone,
-            assignmentDueDate,
-            minutesDueAfterLab: assignment.minutes_due_after_lab
-          });
-          if (labBasedDueDate) {
-            effectiveDueDate = new TZDate(labBasedDueDate, time_zone);
-          }
-        }
-      }
     }
+    const effectiveDueDate = computeEffectiveDueDateForLabSection(labSectionId);
 
     // Calculate extensions
     const hoursExtended = dueDateExceptions?.reduce((acc, curr) => acc + curr.hours, 0) || 0;
     const minutesExtended = dueDateExceptions?.reduce((acc, curr) => acc + curr.minutes, 0) || 0;
     const lateTokensConsumed = dueDateExceptions?.reduce((acc, curr) => acc + curr.tokens_consumed, 0) || 0;
+    const individualFinalizedAt = getActiveEarlyFinalizationAt(dueDateExceptions ?? []);
+    const isFinalizedEarly = individualFinalizedAt !== null;
+    const hasReopenedFinalization =
+      !isFinalizedEarly && (dueDateExceptions ?? []).some((e) => e.hours < 0 || e.minutes < 0);
 
-    // Apply extensions on top of the effective due date
-    const finalDueDate = addMinutes(addHours(effectiveDueDate, hoursExtended), minutesExtended);
+    // Apply extensions on top of the effective due date, capping at the active early-finalization
+    // timestamp (matching calculate_final_due_date and _effective_submission_due_date) unless an
+    // instructor explicitly reopened submissions with a subsequent positive exception.
+    const rawFinalDueDate = addMinutes(addHours(effectiveDueDate, hoursExtended), minutesExtended);
+    const finalDueDate =
+      individualFinalizedAt && rawFinalDueDate.getTime() > individualFinalizedAt.getTime()
+        ? individualFinalizedAt
+        : rawFinalDueDate;
 
     return {
       originalDueDate,
       effectiveDueDate,
       dueDate: finalDueDate,
       hoursExtended,
+      isFinalizedEarly,
+      hasReopenedFinalization,
       lateTokensConsumed,
+      isGroupDueDateLoading: false,
+      isGroupDueDateError: false,
+      isGroupTokensLoading: false,
+      isGroupDeadlineError: false,
+      retryGroupDueDate,
       hasLabScheduling,
       labSectionId,
       time_zone
@@ -2122,6 +2585,10 @@ export function useAssignmentDueDate(
     labSectionMeetingsReady,
     userRoles,
     userRolesReady,
+    groupMemberIds,
+    groupDueDateKey,
+    serverGroupDueDateState,
+    retryGroupDueDate,
     assignment,
     controller,
     options,

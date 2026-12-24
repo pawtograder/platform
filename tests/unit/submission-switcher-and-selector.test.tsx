@@ -60,9 +60,16 @@ jest.mock("@/hooks/useAssignment", () => ({
   useMyReviewAssignments: () => []
 }));
 
+let mockIsGraderOrInstructor = false;
+let mockCapabilities = new Set<string>();
+let mockIsAdmin = false;
+let mockIsReadOnly = false;
+
 jest.mock("@/hooks/useClassProfiles", () => ({
-  useClassProfiles: () => ({ isReadOnly: false }),
-  useIsGraderOrInstructor: () => false
+  useClassProfiles: () => ({ isReadOnly: mockIsReadOnly }),
+  useIsGraderOrInstructor: () => mockIsGraderOrInstructor,
+  useCapability: (cap: string) => mockCapabilities.has(cap),
+  useIsAdmin: () => mockIsAdmin
 }));
 
 jest.mock("@/hooks/useSubmission", () => ({
@@ -96,8 +103,22 @@ jest.mock("@/lib/edgeFunctions", () => ({
   activateSubmission: jest.fn()
 }));
 
+const mockOwnerGroupMemberships = jest.fn(async () => ({ data: [] as Array<{ id: number }>, error: null }));
+
 jest.mock("@/utils/supabase/client", () => ({
-  createClient: jest.fn()
+  createClient: jest.fn(() => ({
+    from: (table: string) => {
+      if (table === "assignment_groups_members") {
+        const builder = {
+          select: () => builder,
+          eq: () => builder,
+          limit: () => mockOwnerGroupMemberships()
+        };
+        return builder;
+      }
+      throw new Error(`Unexpected supabase table in test: ${table}`);
+    }
+  }))
 }));
 
 const baseSubmission = {
@@ -233,6 +254,127 @@ describe("submission header & switcher query projections (#1486 R4 #2)", () => {
         meta: { select: SUBMISSION_SWITCHER_SELECT }
       })
     );
+  });
+
+  it("gates staff 'Make active' controls on grade_submissions capability (or admin)", async () => {
+    mockUseList.mockReturnValue({
+      data: {
+        data: [
+          {
+            id: 5,
+            class_id: 3,
+            assignment_id: 10,
+            ordinal: 2,
+            is_active: true,
+            is_not_graded: false,
+            created_at: "2026-12-01T12:00:00Z",
+            grader_results: null,
+            submission_reviews: null
+          },
+          {
+            id: 4,
+            class_id: 3,
+            assignment_id: 10,
+            ordinal: 1,
+            is_active: false,
+            is_not_graded: false,
+            created_at: "2026-12-01T10:00:00Z",
+            grader_results: null,
+            submission_reviews: null
+          }
+        ]
+      },
+      isLoading: false
+    });
+
+    const chipsFor = (sub: Parameters<typeof submissionStatusChips>[0]) =>
+      submissionStatusChips(sub, {
+        isStaff: true,
+        hideUnreleased: false,
+        scoreProfileId: "student-1",
+        totalPoints: 100
+      });
+
+    try {
+      // Staff member WITHOUT grade_submissions capability cannot activate student submissions
+      mockIsGraderOrInstructor = true;
+      mockCapabilities = new Set<string>();
+      mockIsAdmin = false;
+
+      const { unmount } = render(
+        <ChakraProvider value={defaultSystem}>
+          <SubmissionSwitcher
+            submission={baseSubmission}
+            hasNewSubmission={false}
+            chipsFor={chipsFor}
+            graderInterface={true}
+          />
+        </ChakraProvider>
+      );
+      fireEvent.click(screen.getByTestId("submission-switcher"));
+      await waitFor(() => screen.getByText("#1"));
+      expect(screen.queryByRole("button", { name: "Make submission #1 active" })).toBeNull();
+      unmount();
+
+      // Staff member WITH grade_submissions capability sees "Make active"
+      mockCapabilities = new Set(["grade_submissions"]);
+      const { unmount: unmountWithCap } = render(
+        <ChakraProvider value={defaultSystem}>
+          <SubmissionSwitcher
+            submission={baseSubmission}
+            hasNewSubmission={false}
+            chipsFor={chipsFor}
+            graderInterface={true}
+          />
+        </ChakraProvider>
+      );
+      fireEvent.click(screen.getByTestId("submission-switcher"));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Make submission #1 active" })).toBeTruthy());
+      unmountWithCap();
+
+      // Staff member WITH grade_submissions capability must NOT see "Make active" on an obsolete
+      // individual submission once the student has joined an assignment group
+      mockOwnerGroupMemberships.mockResolvedValueOnce({ data: [{ id: 77 }], error: null });
+      const { unmount: unmountInGroup } = render(
+        <ChakraProvider value={defaultSystem}>
+          <SubmissionSwitcher
+            submission={baseSubmission}
+            hasNewSubmission={false}
+            chipsFor={chipsFor}
+            graderInterface={true}
+          />
+        </ChakraProvider>
+      );
+      fireEvent.click(screen.getByTestId("submission-switcher"));
+      await waitFor(() => screen.getByText("#1"));
+      await waitFor(() => expect(mockOwnerGroupMemberships).toHaveBeenCalled());
+      expect(screen.queryByRole("button", { name: "Make submission #1 active" })).toBeNull();
+      unmountInGroup();
+
+      // Admin in read-only view-as-student mode must NOT see "Make active"
+      mockIsGraderOrInstructor = false;
+      mockCapabilities = new Set<string>();
+      mockIsAdmin = true;
+      mockIsReadOnly = true;
+      render(
+        <ChakraProvider value={defaultSystem}>
+          <SubmissionSwitcher
+            submission={baseSubmission}
+            hasNewSubmission={false}
+            chipsFor={chipsFor}
+            graderInterface={false}
+          />
+        </ChakraProvider>
+      );
+      fireEvent.click(screen.getByTestId("submission-switcher"));
+      await waitFor(() => screen.getByText("#1"));
+      expect(screen.queryByRole("button", { name: "Make submission #1 active" })).toBeNull();
+    } finally {
+      mockIsGraderOrInstructor = false;
+      mockCapabilities = new Set<string>();
+      mockIsAdmin = false;
+      mockIsReadOnly = false;
+    }
   });
 });
 

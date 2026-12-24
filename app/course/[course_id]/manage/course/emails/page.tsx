@@ -2,8 +2,6 @@
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import {
   Assignment,
-  AssignmentDueDateException,
-  AssignmentGroupMembersWithGroup,
   ClassSection,
   Course,
   Submission,
@@ -23,11 +21,12 @@ import { toaster } from "@/components/ui/toaster";
 import EmailPreviewAndSend from "./previewAndSend";
 import { useTimeZone } from "@/lib/TimeZoneProvider";
 import { TZDate } from "@date-fns/tz";
-import { addHours, addMinutes } from "date-fns";
+import { computeAuthoritativeAssignmentDueDate } from "@/lib/gradingAutomation";
 import HistoryPage from "./historyList";
 import { formatInTimeZone } from "date-fns-tz";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
+import { useIsTableControllerReady, useTableControllerTableValues } from "@/lib/TableController";
 import { LuCheck } from "react-icons/lu";
 import MdEditor from "@/components/ui/md-editor";
 /* types */
@@ -266,31 +265,40 @@ function EmailsInnerPage() {
     }
   });
 
-  const { data: dueDateExceptions } = useList<AssignmentDueDateException>({
-    resource: "assignment_due_date_exceptions",
-    meta: {
-      select: "*"
-    },
-    filters: [{ field: "class_id", operator: "eq", value: course_id }],
-    queryOptions: {
-      enabled: !!course_id
-    }
-  });
-
-  const { data: groups } = useList<AssignmentGroupMembersWithGroup>({
-    resource: "assignment_groups_members",
-    queryOptions: { enabled: !!assignment },
-    meta: { select: "*, assignment_groups(*)" },
-    pagination: { pageSize: 1000 },
-    filters: [{ field: "assignment_id", operator: "eq", value: assignment?.id }]
-  });
-
   const courseController = useCourseController();
+  // Read deadline exceptions, assignment groups, and enrollment roles through CourseController's
+  // paginated TableControllers (which fetch every 1,000-row page past PostgREST's max-rows cap)
+  // and wait for readiness before building assignment email previews so large courses never drop
+  // a teammate's extension, disabled status, early finalization, or group membership.
+  const allDueDateExceptions = useTableControllerTableValues(courseController.assignmentDueDateExceptions);
+  const allAssignmentGroups = useTableControllerTableValues(courseController.assignmentGroupsWithMembers);
+  const allUserRoles = useTableControllerTableValues(courseController.userRolesWithProfiles);
+  const exceptionsReady = useIsTableControllerReady(courseController.assignmentDueDateExceptions);
+  const groupsReady = useIsTableControllerReady(courseController.assignmentGroupsWithMembers);
+  const userRolesReady = useIsTableControllerReady(courseController.userRolesWithProfiles);
+  const labSectionsReady = useIsTableControllerReady(courseController.labSections);
+  const labSectionMeetingsReady = useIsTableControllerReady(courseController.labSectionMeetings);
+
+  const needsAssignmentDeadlineData =
+    Boolean(assignment) && (choice?.value === Audience.Submitted || choice?.value === Audience.NotSubmitted);
+  const deadlineDataReady =
+    !needsAssignmentDeadlineData ||
+    (exceptionsReady &&
+      groupsReady &&
+      userRolesReady &&
+      (assignment?.minutes_due_after_lab == null || (labSectionsReady && labSectionMeetingsReady)));
 
   /**
    * Adds all mail to the "preview" section based on the current values in form.
    */
   const prepareMail = () => {
+    if (!deadlineDataReady) {
+      toaster.warning({
+        title: "Still loading deadline data",
+        description: "Please wait a moment for groups, enrollments, and due-date exceptions to finish loading."
+      });
+      return;
+    }
     const batch = addBatch({
       subject: subjectLine,
       body: body,
@@ -321,9 +329,21 @@ function EmailsInnerPage() {
    * @returns text with {} template variables replaced with specific information
    */
   const replaceTemplateVariables = (text: string, user_id: string) => {
-    const profile_id = userRolesData?.data.find((role) => {
-      return role.user_id === user_id;
-    })?.private_profile_id;
+    const matchingRoles = [
+      ...allUserRoles.filter((role) => role.user_id === user_id),
+      ...(userRolesData?.data.filter((role) => role.user_id === user_id) ?? [])
+    ];
+    // For assignment-scoped templates, prefer the recipient's active student enrollment so
+    // multi-role users (e.g. student + grader) resolve their student group, extensions, and
+    // lab schedule instead of an arbitrary staff profile.
+    const recipientRole =
+      (assignment
+        ? (matchingRoles.find((role) => role.role === "student" && !role.disabled) ??
+          matchingRoles.find((role) => role.role === "student"))
+        : undefined) ??
+      matchingRoles.find((role) => !role.disabled) ??
+      matchingRoles[0];
+    const profile_id = recipientRole?.private_profile_id;
     const group = assignment && profile_id ? userGroup(profile_id) : null;
     const baseUrl = window.location.origin;
     const course_name = course?.data?.name;
@@ -332,12 +352,8 @@ function EmailsInnerPage() {
     const assignment_group_name = group?.name;
     const due_date = assignment && profile_id ? userDueDate(profile_id, group?.id) : null;
     const assignment_url = assignment ? `${baseUrl}/course/${course_id}/assignments/${assignment.id}` : null;
-    const class_section = classSectionsData?.data.find(
-      (section) => userRolesData?.data.find((user) => user.user_id === user_id)?.class_section_id === section.id
-    );
-    const lab_section = labSectionsData?.data.find(
-      (section) => userRolesData?.data.find((user) => user.user_id === user_id)?.lab_section_id === section.id
-    );
+    const class_section = classSectionsData?.data.find((section) => recipientRole?.class_section_id === section.id);
+    const lab_section = labSectionsData?.data.find((section) => recipientRole?.lab_section_id === section.id);
     let inserted_text = text;
     if (course_name) {
       inserted_text = inserted_text.replace(/{course_name}/g, course_name);
@@ -375,55 +391,79 @@ function EmailsInnerPage() {
   };
 
   /**
-   * Determines user's due date for assignment considering both lab-based scheduling and due date exceptions
+   * Determines user's due date for assignment considering lab-based scheduling, shared group
+   * deadlines (latest active member deadline + member/group exceptions), and early finalization.
+   * Mirrors SQL `calculate_final_due_date`.
    * @param profile_id user's private profile id
    * @param group_id user's group (if they're in one)
    * @returns due date in timezone OR null if no assignment
    */
   const userDueDate = (profile_id: string, group_id?: number) => {
-    if (!assignment || !dueDateExceptions || !userRolesData) {
+    if (!assignment || !exceptionsReady || !groupsReady || !userRolesReady) {
       return null;
     }
 
-    let effectiveDueDate: Date;
+    const labDataReady = labSectionsReady && labSectionMeetingsReady;
+    const knownLabSectionIds = labDataReady
+      ? new Set(courseController.labSections.list().data.map((section) => section.id))
+      : null;
 
-    // Calculate the lab-aware effective due date if CourseController is loaded
-    if (courseController.labSectionMeetings.ready) {
-      effectiveDueDate = courseController.calculateEffectiveDueDate(assignment, {
-        studentPrivateProfileId: profile_id
+    const getEffectiveDueDateForProfile = (memberProfileId: string): Date => {
+      if (!labDataReady) {
+        return new Date(assignment.due_date);
+      }
+      const memberRole = allUserRoles.find((role) => role.private_profile_id === memberProfileId);
+      const memberLabSectionId = memberRole?.lab_section_id ?? courseController.getStudentLabSectionId(memberProfileId);
+      if (memberLabSectionId != null && knownLabSectionIds && !knownLabSectionIds.has(memberLabSectionId)) {
+        return new Date(assignment.due_date);
+      }
+      return courseController.calculateEffectiveDueDate(assignment, {
+        studentPrivateProfileId: memberProfileId,
+        labSectionId: memberLabSectionId ?? undefined
       });
-    } else {
-      // Fallback to original due date if CourseController not loaded
-      effectiveDueDate = new Date(assignment.due_date);
-    }
+    };
 
-    // Apply due date exceptions on top of the lab-aware due date
-    const myExceptionsForAssignment = dueDateExceptions.data.filter((exception) => {
-      return (
-        (exception.student_id === profile_id || exception.assignment_group_id === group_id) &&
-        exception.assignment_id === assignment.id
-      );
+    const assignmentGroup =
+      group_id != null
+        ? allAssignmentGroups.find((g) => g.id === group_id && g.assignment_id === assignment.id)
+        : undefined;
+    const activeGroupMemberProfileIds =
+      group_id != null
+        ? (assignmentGroup?.assignment_groups_members ?? [])
+            .filter((member) => {
+              const memberRole = allUserRoles.find((role) => role.private_profile_id === member.profile_id);
+              return Boolean(memberRole && !memberRole.disabled);
+            })
+            .map((member) => member.profile_id)
+        : undefined;
+
+    const finalDueDate = computeAuthoritativeAssignmentDueDate({
+      assignmentId: assignment.id,
+      profileId: profile_id,
+      groupId: group_id ?? null,
+      activeGroupMemberProfileIds,
+      exceptions: allDueDateExceptions,
+      getEffectiveDueDateForProfile
     });
-    const hoursExtended = myExceptionsForAssignment.reduce((acc, curr) => acc + curr.hours, 0);
-    const minutesExtended = myExceptionsForAssignment.reduce((acc, curr) => acc + curr.minutes, 0);
 
-    const finalDueDate = addMinutes(addHours(effectiveDueDate, hoursExtended), minutesExtended);
     return new TZDate(finalDueDate);
   };
 
   /**
    * Determines the group the user is in for the assignment in useState
-   * @param user_id user
+   * @param profile_id user's private profile id
    * @returns group or null
    */
-  const userGroup = (user_id: string) => {
-    const myProfileId = userRolesData?.data.find((role) => {
-      return role.user_id === user_id;
-    })?.private_profile_id;
+  const userGroup = (profile_id: string) => {
+    if (!assignment) {
+      return null;
+    }
     return (
-      groups?.data.find((groupmember) => {
-        return groupmember.profile_id === myProfileId;
-      })?.assignment_groups ?? null
+      allAssignmentGroups.find(
+        (group) =>
+          group.assignment_id === assignment.id &&
+          (group.assignment_groups_members ?? []).some((member) => member.profile_id === profile_id)
+      ) ?? null
     );
   };
 
@@ -853,6 +893,7 @@ function EmailsInnerPage() {
                 !choice.value ||
                 !subjectLine ||
                 !body ||
+                !deadlineDataReady ||
                 (choice.value === Audience.Tag && !tag) ||
                 ((choice.value === Audience.Submitted || choice.value === Audience.NotSubmitted) && !assignment)
               }

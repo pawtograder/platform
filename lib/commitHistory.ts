@@ -44,6 +44,11 @@ export type SubmissionForCommitHistory = {
   created_at: string;
   is_active?: boolean | null;
   is_not_graded?: boolean | null;
+  ingestion_pending?: boolean | null;
+  ingestion_leased_at?: string | null;
+  submitted_via?: string | null;
+  run_number?: number | null;
+  workflow_run_error?: Array<{ id: string; data?: unknown }> | null;
   ordinal?: number | null;
   repository_check_run_id?: number | null;
   grader_results?:

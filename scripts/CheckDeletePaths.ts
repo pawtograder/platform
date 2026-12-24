@@ -202,6 +202,20 @@ const FOREIGN_KEYS: Record<
     onDelete: "no action",
     note: "commit history"
   },
+  auto_assign_review_tombstones_submission_id_fkey: {
+    table: "auto_assign_review_tombstones",
+    column: "submission_id",
+    target: "submissions",
+    onDelete: "no action",
+    note: "deleted explicitly after review_assignments in submission delete paths (AFTER DELETE on review_assignments inserts tombstones)"
+  },
+  pr_submission_ingestion_leases_submission_id_fkey: {
+    table: "pr_submission_ingestion_leases",
+    column: "submission_id",
+    target: "submissions",
+    onDelete: "no action",
+    note: "ephemeral PR file ingestion lease; deleted explicitly in SQL submission delete paths"
+  },
   review_assignments_submission_id_fkey: {
     table: "review_assignments",
     column: "submission_id",
@@ -283,7 +297,22 @@ const FOREIGN_KEYS: Record<
 const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: string[] }> = {
   delete_repository_rows: { targets: ["repositories"], leaves: ["submissions"] },
   cleanup_individual_repositories_for_assignment: { targets: ["submissions"] },
-  delete_assignment_with_all_data: { targets: ["submissions"] }
+  delete_assignment_with_all_data: { targets: ["submissions"] },
+  delete_rejected_submission_with_lease: {
+    targets: ["submissions"],
+    leaves: [
+      "grader_results",
+      "grader_result_tests",
+      "submission_comments",
+      "submission_file_comments",
+      "submission_artifact_comments",
+      "submission_artifacts",
+      "submission_regrade_requests",
+      "submission_regrade_request_comments",
+      "repository_check_runs",
+      "auto_assign_review_tombstones"
+    ]
+  }
 };
 
 /**
@@ -292,7 +321,6 @@ const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: string[] }>
  * path starts writing a new child table.
  */
 const TS_DELETE_PATHS: Record<string, string> = {
-  "supabase/functions/autograder-create-submission/index.ts": "safeCleanupRejectedSubmission",
   "supabase/functions/_shared/PushDirectSubmission.ts": "cleanupPushDirectSubmission"
 };
 

@@ -1,11 +1,17 @@
 "use client";
 
+import {
+  areNumberSetsEqual,
+  dateTimeLocalToCourseIso,
+  findUnreadyActiveSubmissionIds,
+  SubmissionReadinessCheckError
+} from "@/lib/gradingAutomation";
 import { createClient } from "@/utils/supabase/client";
 import { Input, Text, VStack } from "@chakra-ui/react";
-import { HttpError, useCreate, useList, useOne, useUpdate } from "@refinedev/core";
+import { useList, useOne } from "@refinedev/core";
 import { Select as ChakraReactSelect } from "chakra-react-select";
 import { format } from "date-fns";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { FaPlus } from "react-icons/fa";
 import { Button } from "@/components/ui/button";
@@ -23,13 +29,12 @@ import { toaster } from "@/components/ui/toaster";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 import { TZDate } from "@date-fns/tz";
 import { PopulatedReviewAssignment } from "./ReviewsTable";
-import { useCourseController } from "@/hooks/useCourseController";
+import { useCourse, useCourseController } from "@/hooks/useCourseController";
 import TableController from "@/lib/TableController";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 // Type definitions
-type ReviewAssignmentRow = Database["public"]["Tables"]["review_assignments"]["Row"];
 type ProfileRow = Database["public"]["Tables"]["profiles"]["Row"];
 type SubmissionRow = Database["public"]["Tables"]["submissions"]["Row"];
 type RubricRow = Database["public"]["Tables"]["rubrics"]["Row"];
@@ -80,6 +85,8 @@ export default function AssignReviewModal({
   isEditing
 }: AssignReviewModalProps) {
   const errorRole = useStaffErrorRole();
+  const { time_zone } = useCourse();
+  const courseTimeZone = time_zone || "America/New_York";
   const {
     reset: resetForm,
     control,
@@ -93,10 +100,12 @@ export default function AssignReviewModal({
             assignee_profile_id: initialData.assignee_profile_id,
             submission_id: initialData.submission_id,
             rubric_id: initialData.rubric_id,
-            due_date: initialData.due_date ? format(new TZDate(initialData.due_date), "yyyy-MM-dd'T'HH:mm") : "",
+            due_date: initialData.due_date
+              ? format(new TZDate(initialData.due_date, courseTimeZone), "yyyy-MM-dd'T'HH:mm")
+              : "",
             rubric_part_ids: initialData.review_assignment_rubric_parts?.map((p) => p.rubric_parts.id) || [],
             release_date: initialData.release_date
-              ? format(new Date(initialData.release_date), "yyyy-MM-dd'T'HH:mm")
+              ? format(new TZDate(initialData.release_date, courseTimeZone), "yyyy-MM-dd'T'HH:mm")
               : undefined,
             max_allowable_late_tokens: initialData.max_allowable_late_tokens ?? 0
           }
@@ -111,14 +120,6 @@ export default function AssignReviewModal({
           }
   });
 
-  const { mutateAsync: createReviewAssignment } = useCreate<ReviewAssignmentRow, HttpError, ReviewAssignmentFormData>();
-  const { mutateAsync: updateReviewAssignment } = useUpdate<ReviewAssignmentRow, HttpError, ReviewAssignmentFormData>();
-  const { mutateAsync: createReviewAssignmentRubricPart } = useCreate<
-    Database["public"]["Tables"]["review_assignment_rubric_parts"]["Row"],
-    HttpError,
-    Database["public"]["Tables"]["review_assignment_rubric_parts"]["Insert"]
-  >();
-
   const supabaseClient = createClient();
   const selectedRubricId = watch("rubric_id");
   const selectedRubricPartIds = watch("rubric_part_ids");
@@ -132,22 +133,132 @@ export default function AssignReviewModal({
   });
   const gradingRubricId = assignmentData?.data?.grading_rubric_id;
 
-  const { data: courseUsersData, isLoading: isLoadingCourseUsers } = useList<UserRoleRow>({
-    resource: "user_roles",
-    filters: [
-      { field: "class_id", operator: "eq", value: courseId },
-      // Add student when self-reviews are implemented
-      { field: "role", operator: "in", value: ["grader", "instructor"] }
-    ],
-    meta: { select: "private_profile_id, profiles!user_roles_private_profile_id_fkey!inner(id, name)" },
-    queryOptions: { enabled: isOpen }
-  });
+  const [eligibleStaff, setEligibleStaff] = useState<UserRoleRow[]>([]);
+  const [gradingConflicts, setGradingConflicts] = useState<GradingConflictRow[]>([]);
+  const [classProfileUserMap, setClassProfileUserMap] = useState<{
+    userByProfile: Map<string, string>;
+    profilesByUser: Map<string, string[]>;
+  }>({ userByProfile: new Map(), profilesByUser: new Map() });
+  const [isLoadingCourseUsers, setIsLoadingCourseUsers] = useState(false);
+  const [isLoadingGradingConflicts, setIsLoadingGradingConflicts] = useState(false);
+  const [staffLoadError, setStaffLoadError] = useState<string | null>(null);
 
-  const { data: gradingConflictsData, isLoading: isLoadingGradingConflicts } = useList<GradingConflictRow>({
-    resource: "grading_conflicts",
-    filters: [{ field: "class_id", operator: "eq", value: courseId }],
-    queryOptions: { enabled: isOpen }
-  });
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    setIsLoadingCourseUsers(true);
+    setIsLoadingGradingConflicts(true);
+    setStaffLoadError(null);
+
+    const load = async () => {
+      const PAGE_SIZE = 1000;
+      try {
+        const roleIds: number[] = [];
+        for (let from = 0; ; from += PAGE_SIZE) {
+          const { data, error } = await supabaseClient
+            .from("class_roles")
+            .select("id, role_capabilities!inner(capability)")
+            .eq("class_id", courseId)
+            .eq("role_capabilities.capability", "grade_submissions")
+            .order("id", { ascending: true })
+            .range(from, from + PAGE_SIZE - 1);
+          if (cancelled) return;
+          if (error || !data) {
+            throw new Error(error?.message || "Failed to load grading roles");
+          }
+          for (const row of data) {
+            roleIds.push(row.id);
+          }
+          if (data.length < PAGE_SIZE) break;
+        }
+
+        const allStaff: UserRoleRow[] = [];
+        if (roleIds.length > 0) {
+          for (let staffFrom = 0; ; staffFrom += PAGE_SIZE) {
+            const staffRes = await supabaseClient
+              .from("user_roles")
+              .select("private_profile_id, class_role_id, profiles!user_roles_private_profile_id_fkey!inner(id, name)")
+              .eq("class_id", courseId)
+              .eq("disabled", false)
+              .in("role", ["grader", "instructor"])
+              .in("class_role_id", roleIds)
+              .order("id", { ascending: true })
+              .range(staffFrom, staffFrom + PAGE_SIZE - 1);
+            if (cancelled) return;
+            if (staffRes.error || !staffRes.data) {
+              throw new Error(staffRes.error?.message || "Failed to load eligible graders");
+            }
+            allStaff.push(...(staffRes.data as unknown as UserRoleRow[]));
+            if (staffRes.data.length < PAGE_SIZE) break;
+          }
+        }
+
+        const allConflicts: GradingConflictRow[] = [];
+        for (let from = 0; ; from += PAGE_SIZE) {
+          const conflictRes = await supabaseClient
+            .from("grading_conflicts")
+            .select("*")
+            .eq("class_id", courseId)
+            .order("id", { ascending: true })
+            .range(from, from + PAGE_SIZE - 1);
+          if (cancelled) return;
+          if (conflictRes.error || !conflictRes.data) {
+            throw new Error(conflictRes.error?.message || "Failed to load grading conflicts");
+          }
+          allConflicts.push(...conflictRes.data);
+          if (conflictRes.data.length < PAGE_SIZE) break;
+        }
+
+        const userByProfile = new Map<string, string>();
+        const profilesByUser = new Map<string, string[]>();
+        for (let from = 0; ; from += PAGE_SIZE) {
+          const rolesRes = await supabaseClient
+            .from("user_roles")
+            .select("user_id, private_profile_id")
+            .eq("class_id", courseId)
+            .order("id", { ascending: true })
+            .range(from, from + PAGE_SIZE - 1);
+          if (cancelled) return;
+          if (rolesRes.error || !rolesRes.data) {
+            throw new Error(rolesRes.error?.message || "Failed to load class user profiles");
+          }
+          for (const row of rolesRes.data) {
+            if (!row.private_profile_id || !row.user_id) continue;
+            userByProfile.set(row.private_profile_id, row.user_id);
+            const list = profilesByUser.get(row.user_id) ?? [];
+            list.push(row.private_profile_id);
+            profilesByUser.set(row.user_id, list);
+          }
+          if (rolesRes.data.length < PAGE_SIZE) break;
+        }
+
+        if (!cancelled) {
+          setEligibleStaff(allStaff);
+          setGradingConflicts(allConflicts);
+          setClassProfileUserMap({ userByProfile, profilesByUser });
+          setIsLoadingCourseUsers(false);
+          setIsLoadingGradingConflicts(false);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        setEligibleStaff([]);
+        setGradingConflicts([]);
+        setClassProfileUserMap({ userByProfile: new Map(), profilesByUser: new Map() });
+        setStaffLoadError(
+          err instanceof Error
+            ? `Could not load eligible graders and grading conflicts: ${err.message}`
+            : "Could not load eligible graders and grading conflicts."
+        );
+        setIsLoadingCourseUsers(false);
+        setIsLoadingGradingConflicts(false);
+      }
+    };
+
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, courseId, supabaseClient]);
 
   const { classRealTimeController, client: supabase } = useCourseController();
 
@@ -215,30 +326,200 @@ export default function AssignReviewModal({
     return unsubscribe;
   }, [submissionsTableController]);
 
+  const [unreadySubmissionIds, setUnreadySubmissionIds] = useState<Set<number>>(() => new Set());
+  const [verifiedReadyPendingIds, setVerifiedReadyPendingIds] = useState<Set<number>>(() => new Set());
+  const [groupedStudentProfileIds, setGroupedStudentProfileIds] = useState<Set<string>>(() => new Set());
+  const [readinessRefreshTick, setReadinessRefreshTick] = useState<number>(0);
+  const [readinessCheckError, setReadinessCheckError] = useState<string | null>(null);
+  const triggerReadinessRefresh = useCallback(() => {
+    if (submissionsTableController) {
+      void submissionsTableController.refetchAll().catch(() => undefined);
+    }
+    setReadinessRefreshTick((t) => t + 1);
+  }, [submissionsTableController]);
+
+  // Load current assignment group memberships independently of submitted groups so obsolete
+  // pre-group individual submissions (which save_manual_review_assignment rejects) are hidden.
+  useEffect(() => {
+    if (!isOpen || !assignmentId) {
+      setGroupedStudentProfileIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+    let cancelled = false;
+    const PAGE_SIZE = 1000;
+    const loadGroupMemberships = async () => {
+      try {
+        const grouped = new Set<string>();
+        for (let from = 0; ; from += PAGE_SIZE) {
+          const { data, error } = await supabaseClient
+            .from("assignment_groups_members")
+            .select("profile_id")
+            .eq("assignment_id", assignmentId)
+            .order("id", { ascending: true })
+            .range(from, from + PAGE_SIZE - 1);
+          if (error) {
+            throw error;
+          }
+          const rows = data ?? [];
+          for (const row of rows) {
+            if (row.profile_id) grouped.add(row.profile_id);
+          }
+          if (rows.length < PAGE_SIZE) break;
+        }
+        if (cancelled) return;
+        setGroupedStudentProfileIds((prev) => {
+          if (prev.size === grouped.size && Array.from(grouped).every((id) => prev.has(id))) {
+            return prev;
+          }
+          return grouped;
+        });
+      } catch {
+        // Leave existing set intact; save_manual_review_assignment still enforces server-side.
+      }
+    };
+    void loadGroupMemberships();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, assignmentId, supabaseClient, readinessRefreshTick]);
+
+  useEffect(() => {
+    if (!isOpen || submissionsDataArray.length === 0) {
+      setReadinessCheckError(null);
+      setUnreadySubmissionIds((prev) => (prev.size === 0 ? prev : new Set()));
+      setVerifiedReadyPendingIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+    let cancelled = false;
+    let pollTimer: number | undefined;
+    let pollAttempts = 0;
+    const MAX_POLL_ATTEMPTS = 6;
+    let lastVerifiedUnreadyIds: Set<number> | null = null;
+
+    const runCheck = async () => {
+      let shouldPoll = false;
+      const isCandidateOnlyPoll = lastVerifiedUnreadyIds !== null;
+      const targets = isCandidateOnlyPoll
+        ? submissionsDataArray.filter((sub) => lastVerifiedUnreadyIds!.has(sub.id))
+        : submissionsDataArray;
+      try {
+        const ids = await findUnreadyActiveSubmissionIds(supabaseClient, targets, assignmentId, {
+          recheckActiveStatus: isCandidateOnlyPoll
+        });
+        if (cancelled) return;
+        setReadinessCheckError(null);
+        const nextUnreadyToPoll = new Set<number>();
+        for (const sub of targets) {
+          if (ids.has(sub.id)) {
+            nextUnreadyToPoll.add(sub.id);
+          }
+        }
+        lastVerifiedUnreadyIds = nextUnreadyToPoll;
+        setUnreadySubmissionIds((prev) => {
+          const merged = isCandidateOnlyPoll ? new Set<number>(prev) : new Set<number>(ids);
+          if (isCandidateOnlyPoll) {
+            for (const sub of targets) {
+              if (ids.has(sub.id)) {
+                merged.add(sub.id);
+              } else {
+                merged.delete(sub.id);
+              }
+            }
+          }
+          return areNumberSetsEqual(prev, merged) ? prev : merged;
+        });
+        setVerifiedReadyPendingIds((prev) => {
+          const next = isCandidateOnlyPoll ? new Set<number>(prev) : new Set<number>();
+          for (const sub of targets) {
+            if (sub.ingestion_pending === true && !ids.has(sub.id)) {
+              next.add(sub.id);
+            } else {
+              next.delete(sub.id);
+            }
+          }
+          return areNumberSetsEqual(prev, next) ? prev : next;
+        });
+        shouldPoll = nextUnreadyToPoll.size > 0;
+      } catch (err) {
+        if (cancelled) return;
+        lastVerifiedUnreadyIds = null;
+        setReadinessCheckError(
+          "Could not verify submission ingestion readiness. Unverified submissions are temporarily hidden."
+        );
+        const failedUnready =
+          err instanceof SubmissionReadinessCheckError
+            ? err.unreadySubmissionIds
+            : new Set<number>(submissionsDataArray.map((s) => s.id));
+        setUnreadySubmissionIds((prev) => {
+          const conservative = new Set<number>(failedUnready);
+          for (const id of prev) {
+            if (submissionsDataArray.some((s) => s.id === id)) conservative.add(id);
+          }
+          return areNumberSetsEqual(prev, conservative) ? prev : conservative;
+        });
+        setVerifiedReadyPendingIds((prev) => {
+          const next = new Set<number>(prev);
+          for (const id of failedUnready) {
+            next.delete(id);
+          }
+          return areNumberSetsEqual(prev, next) ? prev : next;
+        });
+        shouldPoll = true;
+      }
+      if (!cancelled && shouldPoll && pollAttempts < MAX_POLL_ATTEMPTS) {
+        pollAttempts += 1;
+        pollTimer = window.setTimeout(() => {
+          void runCheck();
+        }, 10_000);
+      }
+    };
+
+    void runCheck();
+    return () => {
+      cancelled = true;
+      if (pollTimer !== undefined) {
+        window.clearTimeout(pollTimer);
+      }
+    };
+  }, [isOpen, assignmentId, submissionsDataArray, supabaseClient, readinessRefreshTick]);
+
   const assigneeOptions = useMemo(() => {
-    if (!courseUsersData?.data) return [];
+    let availableAssignees = eligibleStaff;
 
-    let availableAssignees = courseUsersData.data;
-
-    if (selectedSubmissionId && submissionsDataArray && gradingConflictsData?.data) {
+    if (selectedSubmissionId && submissionsDataArray) {
       const selectedSubmission = submissionsDataArray.find((sub) => sub.id === selectedSubmissionId);
       if (selectedSubmission) {
         const studentIdsForSubmission: string[] = [];
-        if (selectedSubmission.profiles?.id) {
+        const groupMemberIds =
+          selectedSubmission.assignment_groups?.assignment_groups_members
+            ?.map((member) => member.profiles?.id)
+            .filter((id): id is string => Boolean(id)) ?? [];
+        if (selectedSubmission.assignment_group_id && groupMemberIds.length > 0) {
+          studentIdsForSubmission.push(...groupMemberIds);
+        } else if (selectedSubmission.profiles?.id) {
           studentIdsForSubmission.push(selectedSubmission.profiles.id);
         }
-        selectedSubmission.assignment_groups?.assignment_groups_members?.forEach((member) => {
-          if (member.profiles?.id) {
-            studentIdsForSubmission.push(member.profiles.id);
-          }
-        });
 
         if (studentIdsForSubmission.length > 0) {
-          availableAssignees = courseUsersData.data.filter((userRole) => {
-            const isConflicted = gradingConflictsData.data.some(
+          const siblingProfiles = (pid: string): string[] => {
+            const uid = classProfileUserMap.userByProfile.get(pid);
+            return uid ? (classProfileUserMap.profilesByUser.get(uid) ?? [pid]) : [pid];
+          };
+          const expandedStudentIds = new Set<string>();
+          for (const sid of studentIdsForSubmission) {
+            for (const sib of siblingProfiles(sid)) {
+              expandedStudentIds.add(sib);
+            }
+          }
+          availableAssignees = availableAssignees.filter((userRole) => {
+            const graderProfiles = siblingProfiles(userRole.private_profile_id);
+            if (graderProfiles.some((gp) => expandedStudentIds.has(gp))) {
+              return false;
+            }
+            const isConflicted = gradingConflicts.some(
               (conflict) =>
-                conflict.grader_profile_id === userRole.private_profile_id &&
-                studentIdsForSubmission.includes(conflict.student_profile_id)
+                graderProfiles.includes(conflict.grader_profile_id) &&
+                expandedStudentIds.has(conflict.student_profile_id)
             );
             return !isConflicted;
           });
@@ -252,7 +533,7 @@ export default function AssignReviewModal({
         ? `${userRole.profiles.name}`
         : `Name Missing (User ID: ${userRole.private_profile_id})`
     }));
-  }, [courseUsersData, selectedSubmissionId, submissionsDataArray, gradingConflictsData]);
+  }, [eligibleStaff, selectedSubmissionId, submissionsDataArray, gradingConflicts, classProfileUserMap]);
 
   // Review assignments to detect which submissions are already assigned (respecting selected rubric/parts)
   const reviewAssignmentsSelect = "id, submission_id, rubric_id, review_assignment_rubric_parts(rubric_part_id)";
@@ -323,8 +604,17 @@ export default function AssignReviewModal({
       return Array.from(partsToCheck).every((pid) => covered.has(pid));
     };
 
+    const editingSubmissionId = isEditing ? initialData?.submission_id : undefined;
+    const readySubmissions = submissionsDataArray.filter(
+      (sub) =>
+        sub.id === editingSubmissionId ||
+        (!(sub.assignment_group_id == null && sub.profile_id && groupedStudentProfileIds.has(sub.profile_id)) &&
+          (sub.ingestion_pending !== true || verifiedReadyPendingIds.has(sub.id)) &&
+          !unreadySubmissionIds.has(sub.id))
+    );
+
     const baseOptions =
-      submissionsDataArray.map((sub) => {
+      readySubmissions.map((sub) => {
         let label = `Submission ID: ${sub.id}`;
         if (sub.assignment_groups?.name) {
           label = `Group: ${sub.assignment_groups.name} (Submission ID: ${sub.id})`;
@@ -345,7 +635,34 @@ export default function AssignReviewModal({
       groups.push({ label: "Already assigned", options: assigned });
     }
     return groups;
-  }, [submissionsDataArray, reviewAssignments, selectedRubricId, selectedRubricPartIds]);
+  }, [
+    submissionsDataArray,
+    reviewAssignments,
+    selectedRubricId,
+    selectedRubricPartIds,
+    unreadySubmissionIds,
+    verifiedReadyPendingIds,
+    groupedStudentProfileIds,
+    isEditing,
+    initialData?.submission_id
+  ]);
+
+  const skippedUnreadySubmissionCount = useMemo(() => {
+    const editingSubmissionId = isEditing ? initialData?.submission_id : undefined;
+    return submissionsDataArray.filter(
+      (sub) =>
+        sub.id !== editingSubmissionId &&
+        !(sub.assignment_group_id == null && sub.profile_id && groupedStudentProfileIds.has(sub.profile_id)) &&
+        ((sub.ingestion_pending === true && !verifiedReadyPendingIds.has(sub.id)) || unreadySubmissionIds.has(sub.id))
+    ).length;
+  }, [
+    submissionsDataArray,
+    unreadySubmissionIds,
+    verifiedReadyPendingIds,
+    groupedStudentProfileIds,
+    isEditing,
+    initialData?.submission_id
+  ]);
 
   const rubricsFilters = useMemo(() => {
     if (isLoadingAssignment) return undefined;
@@ -360,6 +677,7 @@ export default function AssignReviewModal({
     resource: "rubrics",
     filters: rubricsFilters,
     meta: { select: "id, name, review_round" },
+    pagination: { pageSize: 1000 },
     queryOptions: {
       enabled: isOpen && !isLoadingAssignment && rubricsFilters !== undefined
     }
@@ -389,6 +707,7 @@ export default function AssignReviewModal({
   >({
     resource: "rubric_parts",
     filters: [{ field: "rubric_id", operator: "eq", value: selectedRubricId }],
+    pagination: { pageSize: 1000 },
     queryOptions: { enabled: !!selectedRubricId && isOpen }
   });
 
@@ -399,9 +718,7 @@ export default function AssignReviewModal({
 
   const onSubmitHandler = async (data: ReviewAssignmentFormData) => {
     const { rubric_part_ids, ...restOfData } = data;
-    let reviewAssignmentId: number | undefined = undefined;
-    let mainOperationSuccessful = false;
-    let rubricPartsOperationSuccessful = true; // Assume success unless proven otherwise
+    let operationSuccessful = false;
 
     // Validate required fields
     if (!restOfData.submission_id || !restOfData.rubric_id) {
@@ -412,203 +729,65 @@ export default function AssignReviewModal({
       return;
     }
 
-    // Resolve submission_review_id for this submission + rubric (required by DB)
-    let submissionReviewId: number | undefined;
+    const initialFormattedDueDate =
+      isEditing && initialData?.due_date
+        ? format(new TZDate(initialData.due_date, courseTimeZone), "yyyy-MM-dd'T'HH:mm")
+        : "";
+    const initialFormattedReleaseDate =
+      isEditing && initialData?.release_date
+        ? format(new TZDate(initialData.release_date, courseTimeZone), "yyyy-MM-dd'T'HH:mm")
+        : undefined;
+    // Omit p_due_date when editing without changing the due-date input so save_manual_review_assignment
+    // preserves the live database due_date (including any concurrent automated deadline extensions).
+    // Serialize any entered datetime-local string with the course's explicit IANA time zone.
+    const dueDateToSave =
+      isEditing && initialData?.due_date && restOfData.due_date === initialFormattedDueDate
+        ? undefined
+        : dateTimeLocalToCourseIso(restOfData.due_date, courseTimeZone);
+    const releaseDateToSave =
+      isEditing && initialData?.release_date && restOfData.release_date === initialFormattedReleaseDate
+        ? initialData.release_date
+        : dateTimeLocalToCourseIso(restOfData.release_date, courseTimeZone);
+
     try {
-      const { data: sr, error: selectError } = await supabaseClient
-        .from("submission_reviews")
-        .select("id")
-        .eq("submission_id", restOfData.submission_id)
-        .eq("rubric_id", restOfData.rubric_id)
-        .single();
-
-      if (sr?.id) {
-        submissionReviewId = Number(sr.id);
-      } else {
-        // Create the submission_review if it's missing
-        const rubricName = rubricsData?.data?.find((r) => r.id === restOfData.rubric_id)?.name || "Review";
-        const { data: created, error: insertError } = await supabaseClient
-          .from("submission_reviews")
-          .insert({
-            class_id: courseId,
-            submission_id: restOfData.submission_id,
-            rubric_id: restOfData.rubric_id,
-            name: rubricName,
-            total_score: 0,
-            total_autograde_score: 0,
-            tweak: 0,
-            released: false
-          })
-          .select("id")
-          .single();
-
-        if (created?.id) {
-          submissionReviewId = Number(created.id);
-        } else {
-          // Handle potential race: if insert failed due to conflict, try fetching again once
-          const { data: sr2 } = await supabaseClient
-            .from("submission_reviews")
-            .select("id")
-            .eq("submission_id", restOfData.submission_id)
-            .eq("rubric_id", restOfData.rubric_id)
-            .single();
-
-          if (sr2?.id) {
-            submissionReviewId = Number(sr2.id);
-          } else {
-            toaster.error({
-              title: "Error creating review assignment",
-              description:
-                insertError?.message ||
-                (selectError?.message ?? "Failed to find or create submission review for this submission and rubric.")
-            });
-            return;
-          }
-        }
-      }
-    } catch (e) {
-      toaster.error({
-        title: "Error creating review assignment",
-        description: e instanceof Error ? e.message : "Unable to look up or create submission review."
+      const { error: saveError } = await supabaseClient.rpc("save_manual_review_assignment", {
+        p_class_id: courseId,
+        p_assignment_id: assignmentId,
+        p_submission_id: Number(restOfData.submission_id),
+        p_rubric_id: Number(restOfData.rubric_id),
+        p_assignee_profile_id: restOfData.assignee_profile_id,
+        p_due_date: dueDateToSave,
+        p_rubric_part_ids: (rubric_part_ids ?? []).map(Number),
+        p_release_date: releaseDateToSave,
+        p_max_allowable_late_tokens:
+          restOfData.max_allowable_late_tokens === undefined || restOfData.max_allowable_late_tokens === null
+            ? 0
+            : Number(restOfData.max_allowable_late_tokens),
+        p_review_assignment_id: isEditing && initialData?.id ? initialData.id : undefined
       });
-      return;
-    }
 
-    const valuesToSubmit = {
-      ...restOfData,
-      class_id: courseId,
-      assignment_id: assignmentId,
-      submission_review_id: submissionReviewId,
-      due_date: restOfData.due_date,
-      release_date: restOfData.release_date || undefined,
-      max_allowable_late_tokens:
-        restOfData.max_allowable_late_tokens === undefined || restOfData.max_allowable_late_tokens === null
-          ? undefined
-          : Number(restOfData.max_allowable_late_tokens)
-    };
-
-    try {
-      if (isEditing && initialData?.id) {
-        reviewAssignmentId = initialData.id;
-        await updateReviewAssignment({
-          resource: "review_assignments",
-          id: reviewAssignmentId,
-          values: valuesToSubmit,
-          successNotification: {
-            message: "Review assignment updated successfully.",
-            type: "success"
-          },
-          errorNotification: {
-            message: "Error updating review assignment.",
-            type: "error"
-          }
+      if (saveError) {
+        toaster.error({
+          title: isEditing ? "Error updating review assignment" : "Error creating review assignment",
+          description: getUserFacingErrorMessage(saveError, { role: errorRole })
         });
-        mainOperationSuccessful = true; // If it doesn't throw, it's successful
       } else {
-        const createdReviewAssignment = await createReviewAssignment({
-          resource: "review_assignments",
-          values: valuesToSubmit,
-          successNotification: {
-            message: "Review assignment created successfully.",
-            type: "success"
-          },
-          errorNotification: {
-            message: "Error creating review assignment.",
-            type: "error"
-          }
+        operationSuccessful = true;
+        toaster.success({
+          title: isEditing ? "Review assignment updated" : "Review assignment created",
+          description: isEditing ? "Review assignment updated successfully." : "Review assignment created successfully."
         });
-        if (!createdReviewAssignment.data?.id) {
-          toaster.error({ title: "Error", description: "Failed to get ID of the created review assignment." });
-          rubricPartsOperationSuccessful = false;
-        } else {
-          reviewAssignmentId = createdReviewAssignment.data.id;
-          mainOperationSuccessful = true;
-        }
-      }
-
-      // Proceed with rubric parts only if main operation was successful and ID is available
-      if (mainOperationSuccessful && reviewAssignmentId !== undefined) {
-        const newSelectedRubricPartIds = rubric_part_ids || [];
-
-        if (supabaseClient) {
-          // 1. Delete existing review_assignment_rubric_parts
-          const { error: deleteError } = await supabaseClient
-            .from("review_assignment_rubric_parts")
-            .delete()
-            .eq("review_assignment_id", reviewAssignmentId);
-
-          if (deleteError) {
-            toaster.error({
-              title: "Error updating rubric parts",
-              description: `Could not remove old associations: ${deleteError.message}`
-            });
-            rubricPartsOperationSuccessful = false;
-          } else {
-            // 2. Insert the new ones if delete was successful
-            if (newSelectedRubricPartIds.length > 0) {
-              const partsToCreate = newSelectedRubricPartIds.map((partId) => ({
-                review_assignment_id: reviewAssignmentId!,
-                rubric_part_id: partId,
-                class_id: courseId
-              }));
-
-              let creationErrorsInLoop = false;
-              for (const partToCreate of partsToCreate) {
-                try {
-                  await createReviewAssignmentRubricPart({
-                    resource: "review_assignment_rubric_parts",
-                    values: partToCreate,
-                    successNotification: false,
-                    errorNotification: (error) => {
-                      creationErrorsInLoop = true;
-                      return {
-                        message: `Failed to associate rubric part (ID: ${partToCreate.rubric_part_id}): ${error?.message || "Unknown error"}`,
-                        type: "error"
-                      };
-                    }
-                  });
-                } catch (partCreateError) {
-                  creationErrorsInLoop = true;
-                  toaster.error({
-                    title: `Error associating rubric part (ID: ${partToCreate.rubric_part_id})`,
-                    description: `${getUserFacingErrorMessage(partCreateError, { role: errorRole })}`
-                  });
-                }
-              }
-              if (creationErrorsInLoop) {
-                rubricPartsOperationSuccessful = false;
-                toaster.error({
-                  id: "batch-rubric-part-error",
-                  title: "Error saving some rubric parts",
-                  description:
-                    "Not all rubric part associations could be saved. Please check notifications for details."
-                });
-              }
-            }
-          }
-        } else {
-          toaster.create({
-            title: "Configuration Warning",
-            description:
-              "Could not manage specific rubric parts due to a setup issue. Skipping delete/create of parts.",
-            type: "warning"
-          });
-          rubricPartsOperationSuccessful = false;
-        }
-      } else if (reviewAssignmentId === undefined && mainOperationSuccessful) {
-        rubricPartsOperationSuccessful = false;
       }
     } catch (error) {
-      mainOperationSuccessful = false;
       toaster.error({
         title: "Error in review assignment submission process",
-        description: error instanceof Error ? error.message : "An unknown error occurred during the main operation."
+        description: getUserFacingErrorMessage(error, { role: errorRole })
       });
     } finally {
-      if (mainOperationSuccessful && rubricPartsOperationSuccessful) {
+      if (operationSuccessful) {
         onSuccess();
+        onClose();
       }
-      onClose(); // Always close the modal
     }
   };
 
@@ -620,13 +799,15 @@ export default function AssignReviewModal({
             assignee_profile_id: initialData.assignee_profile_id,
             submission_id: initialData.submission_id,
             rubric_id: initialData.rubric_id ?? gradingRubricId,
-            due_date: initialData.due_date ? format(new TZDate(initialData.due_date), "yyyy-MM-dd'T'HH:mm") : "",
+            due_date: initialData.due_date
+              ? format(new TZDate(initialData.due_date, courseTimeZone), "yyyy-MM-dd'T'HH:mm")
+              : "",
             rubric_part_ids:
               initialData.review_assignment_rubric_parts
                 ?.map((p) => p.rubric_parts.id)
                 .filter((id): id is number => id !== null && id !== undefined) || [],
             release_date: initialData.release_date
-              ? format(new TZDate(initialData.release_date), "yyyy-MM-dd'T'HH:mm")
+              ? format(new TZDate(initialData.release_date, courseTimeZone), "yyyy-MM-dd'T'HH:mm")
               : undefined,
             max_allowable_late_tokens: initialData.max_allowable_late_tokens ?? 0
           }
@@ -640,7 +821,7 @@ export default function AssignReviewModal({
             release_date: undefined
           };
     resetForm(defaults as ReviewAssignmentFormData);
-  }, [isEditing, initialData, resetForm, assignmentData]);
+  }, [isEditing, initialData, resetForm, assignmentData, courseTimeZone]);
 
   return (
     <DialogRoot
@@ -683,6 +864,24 @@ export default function AssignReviewModal({
                     />
                   )}
                 />
+                {readinessCheckError && (
+                  <Text color="red.500" fontSize="xs" mt={1}>
+                    {readinessCheckError}{" "}
+                    <Button size="2xs" variant="ghost" onClick={triggerReadinessRefresh}>
+                      Retry
+                    </Button>
+                  </Text>
+                )}
+                {skippedUnreadySubmissionCount > 0 && !readinessCheckError && (
+                  <Text color="fg.muted" fontSize="xs" mt={1}>
+                    {skippedUnreadySubmissionCount} active submission
+                    {skippedUnreadySubmissionCount === 1 ? " is" : "s are"} hidden while file ingestion is pending,
+                    failed, or rejected.{" "}
+                    <Button size="2xs" variant="ghost" onClick={triggerReadinessRefresh}>
+                      Re-check
+                    </Button>
+                  </Text>
+                )}
                 {errors.submission_id && (
                   <Text color="red.500" fontSize="sm">
                     {errors.submission_id.message}
@@ -690,7 +889,7 @@ export default function AssignReviewModal({
                 )}
               </Field>
 
-              <Field label="Assignee" invalid={!!errors.assignee_profile_id}>
+              <Field label="Assignee" invalid={!!errors.assignee_profile_id || !!staffLoadError}>
                 <Controller
                   name="assignee_profile_id"
                   control={control}
@@ -708,13 +907,20 @@ export default function AssignReviewModal({
                       placeholder={
                         selectedSubmissionId ? "Select Assignee..." : "Select Submission first to see Assignees"
                       }
-                      isDisabled={!selectedSubmissionId || isLoadingCourseUsers || isLoadingGradingConflicts}
+                      isDisabled={
+                        !selectedSubmissionId || isLoadingCourseUsers || isLoadingGradingConflicts || !!staffLoadError
+                      }
                       onChange={(option) => field.onChange(option?.value)}
                       value={assigneeOptions.find((opt) => opt.value === field.value)}
                       chakraStyles={{ menu: (provided) => ({ ...provided, zIndex: 9999 }) }}
                     />
                   )}
                 />
+                {staffLoadError && (
+                  <Text color="red.500" fontSize="sm">
+                    {staffLoadError}
+                  </Text>
+                )}
                 {errors.assignee_profile_id && (
                   <Text color="red.500" fontSize="sm">
                     {errors.assignee_profile_id.message}
@@ -822,7 +1028,13 @@ export default function AssignReviewModal({
           <Button variant="ghost" colorPalette="red" mr={3} onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" form="review-assignment-form" loading={isSubmitting} colorPalette="green">
+          <Button
+            type="submit"
+            form="review-assignment-form"
+            loading={isSubmitting}
+            disabled={isLoadingCourseUsers || isLoadingGradingConflicts || !!staffLoadError}
+            colorPalette="green"
+          >
             {isEditing ? "Save Changes" : "Assign Review"}
           </Button>
         </DialogFooter>

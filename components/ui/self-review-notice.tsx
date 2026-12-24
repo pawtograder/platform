@@ -26,10 +26,12 @@ function SelfReviewNoticeInner({
 }) {
   const { course_id, assignment_id } = useParams();
   const ourAssignmentGroup = useAssignmentGroupForUser({ assignment_id: assignment.id });
-  const { dueDate } = useAssignmentDueDate(assignment, {
-    studentPrivateProfileId: enrollment.private_profile_id,
-    assignmentGroupId: ourAssignmentGroup?.id
-  });
+  const { dueDate, isFinalizedEarly, isGroupDueDateLoading, isGroupDueDateError, retryGroupDueDate } =
+    useAssignmentDueDate(assignment, {
+      studentPrivateProfileId: enrollment.private_profile_id,
+      assignmentGroupId: ourAssignmentGroup?.id
+    });
+  const groupDeadlineUnavailable = Boolean(ourAssignmentGroup?.id && (isGroupDueDateLoading || isGroupDueDateError));
   const myReviewAssignments = useMyReviewAssignments();
   const selfReviewRubric = useRubric("self-review");
   const selfReviewRubricId = assignment.self_review_rubric_id ?? selfReviewRubric?.id;
@@ -106,6 +108,23 @@ function SelfReviewNoticeInner({
           effectiveDueDate: dueDate,
           deadlineOffsetHours: review_settings.deadline_offset
         });
+    const hasFutureScheduledRelease = Boolean(
+      review_settings.release_at && new Date(review_settings.release_at).getTime() > Date.now()
+    );
+    // When an incomplete self-review already exists while submissions are still open (e.g.
+    // reopened via a positive extension OR by deleting the negative finalization exception, or
+    // extended after self-review assignment), allow re-finalizing early alongside completing the
+    // self-review once the authoritative group deadline (if grouped) has been verified.
+    const canRefinalizeReopened = Boolean(
+      review_settings.enabled &&
+        review_settings.allow_early &&
+        activeSubmission &&
+        dueDate &&
+        !groupDeadlineUnavailable &&
+        !isFinalizedEarly &&
+        dueDate.getTime() > Date.now() &&
+        !hasFutureScheduledRelease
+    );
 
     return (
       <VStack gap="1" alignItems="flex-start" w="100%">
@@ -128,15 +147,55 @@ function SelfReviewNoticeInner({
             To complete your self review assignment, press the button and answer a few short questions about your
             implementation.
           </Text>
-          <Button asChild colorPalette="green" variant="solid">
-            <Link href={reviewLink}>Complete Self Review</Link>
-          </Button>
+          <Flex gap="2" flexWrap="wrap" alignItems="center">
+            {ourAssignmentGroup?.id &&
+              isGroupDueDateError &&
+              review_settings.enabled &&
+              review_settings.allow_early &&
+              activeSubmission &&
+              !isFinalizedEarly &&
+              !hasFutureScheduledRelease && (
+                <Flex gap="1.5" alignItems="center">
+                  <Text fontSize="xs" color="fg.muted">
+                    Unable to verify group deadline
+                  </Text>
+                  <Button size="2xs" variant="outline" onClick={() => retryGroupDueDate?.()}>
+                    Retry
+                  </Button>
+                </Flex>
+              )}
+            {canRefinalizeReopened && (
+              <FinalizeSubmissionEarly
+                assignment={assignment}
+                private_profile_id={enrollment.private_profile_id}
+                enabled={Boolean(review_settings.allow_early)}
+                setLoading={setIsLoading}
+                loading={isLoading}
+              />
+            )}
+            <Button asChild colorPalette="green" variant="solid">
+              <Link href={reviewLink}>Complete Self Review</Link>
+            </Button>
+          </Flex>
         </Flex>
       </VStack>
     );
   }
 
-  if (!dueDate) {
+  if (ourAssignmentGroup?.id && isGroupDueDateError) {
+    return (
+      <Flex alignItems="center" gap="2" flexWrap="wrap">
+        <Text fontSize="sm" color="fg.muted">
+          Unable to verify group deadline for self review.
+        </Text>
+        <Button size="xs" variant="outline" onClick={() => retryGroupDueDate?.()}>
+          Retry
+        </Button>
+      </Flex>
+    );
+  }
+
+  if (!dueDate || (ourAssignmentGroup?.id && isGroupDueDateLoading)) {
     return <Skeleton height="20px" width="80px" />;
   }
 

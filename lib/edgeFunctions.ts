@@ -640,7 +640,7 @@ export type PrLinkConfirmResponse = { submission_id: number | null };
  * "which PR is your submission?" picker and by staff linking a PR manually.
  */
 export async function confirmPrLink(
-  params: { link_id: number },
+  params: { link_id: number; submission_id?: number },
   supabase: SupabaseClient<Database>
 ): Promise<PrLinkConfirmResponse> {
   return await invokeEdgeFunction<PrLinkConfirmResponse>(supabase, "pr-link-confirm", {

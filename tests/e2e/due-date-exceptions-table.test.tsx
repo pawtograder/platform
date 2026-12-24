@@ -289,25 +289,31 @@ test.describe("Due date exceptions table", () => {
     ]);
   });
 
-  test("bulk add extension skips a group when one member finalized on their own", async ({ page }) => {
-    // A member-level finalization (e.g. from before they joined) still counts: a group exception
-    // is added to the member's own, so extending the group would move that member's due date.
+  test("bulk add extension does not skip a group when a member only has a prior individual finalization", async ({
+    page
+  }) => {
+    // Only group-scoped negative exceptions finalize a group; a member's prior individual
+    // finalization from before joining the group does not finalize the group.
     await finalizeEarly(alpha);
     await openPage(page);
     await page.getByRole("button", { name: "All matching filters" }).click();
     await page.getByRole("button", { name: "Add extension" }).click();
     const dialog = page.getByRole("dialog");
-    await expect(dialog.getByTestId("bulk-finalized-warning")).toContainText("1 group has finalized early");
+    await expect(dialog.getByTestId("bulk-finalized-warning")).toHaveCount(0);
     await dialog.getByLabel("Hours Extended").fill("24");
     await dialog.getByRole("button", { name: "Add Due Date Exceptions" }).click();
 
-    await expect.poll(async () => (await exceptions()).length).toBe(1);
-    expect(await exceptions()).toEqual([
+    await expect.poll(async () => (await exceptions()).length).toBe(2);
+    const written = await exceptions();
+    expect(written).toContainEqual(
+      expect.objectContaining({ assignment_group_id: groupId, student_id: null, hours: 24 })
+    );
+    expect(written).toContainEqual(
       expect.objectContaining({ student_id: charlie.private_profile_id, assignment_group_id: null, hours: 24 })
-    ]);
+    );
   });
 
-  test("counts a group member's own exception and refuses one due date for a mixed group", async ({ page }) => {
+  test("counts a group member's own exception in the shared group deadline", async ({ page }) => {
     const { error } = await supabase.from("assignment_due_date_exceptions").insert({
       class_id: course.id,
       assignment_id: assignment.id,
@@ -319,13 +325,21 @@ test.describe("Due date exceptions table", () => {
     });
     expect(error).toBeNull();
     await openPage(page);
-    await expect(row(page, "Dde Bravo")).toContainText(formatInTimeZone(addHours(dueDate, 5), TZ, "MMM d, h:mm a"));
+    const sharedDeadline = formatInTimeZone(addHours(dueDate, 5), TZ, "MMM d, h:mm a");
+    await expect(row(page, "Dde Bravo")).toContainText(sharedDeadline);
+    await expect(row(page, "Dde Alpha")).toContainText(sharedDeadline);
 
     await selectStudent(page, "Dde Alpha");
     await page.getByRole("button", { name: "Set due date to..." }).click();
     const dialog = page.getByRole("dialog");
-    await expect(dialog).toContainText("members have different current due dates");
-    await expect(dialog.getByRole("button", { name: "Set Due Date" })).toBeDisabled();
+    const target = addHours(dueDate, 10).getTime();
+    await dialog.locator('input[type="datetime-local"]').fill(formatInTimeZone(target, TZ, "yyyy-MM-dd'T'HH:mm"));
+    await dialog.getByRole("button", { name: "Set Due Date" }).click();
+
+    await expect.poll(async () => (await exceptions()).length).toBe(2);
+    expect(await exceptions()).toContainEqual(
+      expect.objectContaining({ assignment_group_id: groupId, student_id: null, hours: 5, minutes: 0 })
+    );
   });
 
   test("set due date lands on or after the target when the current due date has seconds", async ({ page }) => {

@@ -1,5 +1,6 @@
 "use client";
 
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import Link from "@/components/ui/link";
 import TagDisplay from "@/components/ui/tag";
@@ -13,6 +14,11 @@ import TableController, {
   useTableControllerTableValues,
   PossiblyTentativeResult
 } from "@/lib/TableController";
+import {
+  areNumberSetsEqual,
+  findUnreadyActiveSubmissionIds,
+  SubmissionReadinessCheckError
+} from "@/lib/gradingAutomation";
 import { createClient } from "@/utils/supabase/client";
 import { RubricPart, Tag } from "@/utils/supabase/DatabaseTypes";
 import {
@@ -33,7 +39,7 @@ import { useInvalidate } from "@refinedev/core";
 import * as Sentry from "@sentry/nextjs";
 import { MultiValue, Select } from "chakra-react-select";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaArrowLeft } from "react-icons/fa";
 import { AssignmentResult, TAAssignmentSolver } from "../assignmentCalculator";
 import DragAndDropExample from "../dragAndDrop";
@@ -77,6 +83,15 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   const currentReviewAssignments = useTableControllerTableValues(assignmentController.allReviewAssignments);
   const [selectedRubric, setSelectedRubric] = useState<RubricWithParts>();
   const [submissionsToDo, setSubmissionsToDo] = useState<SubmissionWithGrading[]>();
+  const [unreadySubmissionIds, setUnreadySubmissionIds] = useState<Set<number>>(() => new Set());
+  const [verifiedReadyPendingIds, setVerifiedReadyPendingIds] = useState<Set<number>>(() => new Set());
+  const [skippedUnreadyCount, setSkippedUnreadyCount] = useState<number>(0);
+  const [readinessRefreshTick, setReadinessRefreshTick] = useState<number>(0);
+  const [readinessCheckError, setReadinessCheckError] = useState<string | null>(null);
+  const triggerReadinessRefresh = useCallback(() => {
+    void assignmentController.submissions.refetchAll().catch(() => undefined);
+    setReadinessRefreshTick((t) => t + 1);
+  }, [assignmentController.submissions]);
   const [role, setRole] = useState<string>("Graders");
   const [draftReviews, setDraftReviews] = useState<DraftReviewAssignment[]>([]);
   const [dueDate, setDueDate] = useState<string>(() => {
@@ -88,6 +103,8 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   const [selectedUser, setSelectedUser] = useState<UserRoleWithConflictsAndName>();
   const [baseOnAll, setBaseOnAll] = useState<boolean>(false);
   const [numToReassign, setNumToReassign] = useState<number>(0);
+  const lastInitializedReassignKeyRef = useRef<string | null>(null);
+  const hasCustomNumToReassignRef = useRef<boolean>(false);
   const [selectedTags, setSelectedTags] = useState<
     MultiValue<{
       label: string;
@@ -157,25 +174,42 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
 
   // Map of assignment_group_id -> member profile ids
   const [groupMembersByGroupId, setGroupMembersByGroupId] = useState<Map<number, string[]>>(new Map());
+  // Profile IDs currently in an assignment group for THIS assignment only
+  const [currentAssignmentGroupedProfileIds, setCurrentAssignmentGroupedProfileIds] = useState<Set<string>>(
+    () => new Set()
+  );
   useEffect(() => {
-    const buildMap = (rows: Array<{ id: number; assignment_groups_members?: { profile_id: string }[] }>) => {
+    const currentAssignmentId = Number(assignment_id);
+    const buildMap = (
+      rows: Array<{ id: number; assignment_id?: number; assignment_groups_members?: { profile_id: string }[] }>
+    ) => {
       const map = new Map<number, string[]>();
+      const currentAssignmentMembers = new Set<string>();
       for (const row of rows) {
         const members = row.assignment_groups_members?.map((m) => m.profile_id) ?? [];
         map.set(row.id, members);
+        if (row.assignment_id === currentAssignmentId) {
+          for (const pid of members) {
+            currentAssignmentMembers.add(pid);
+          }
+        }
       }
-      return map;
+      return { map, currentAssignmentMembers };
     };
     const { data, unsubscribe } = courseController.assignmentGroupsWithMembers.list(
-      (rows: Array<{ id: number; assignment_groups_members?: { profile_id: string }[] }>) => {
-        setGroupMembersByGroupId(buildMap(rows));
+      (rows: Array<{ id: number; assignment_id?: number; assignment_groups_members?: { profile_id: string }[] }>) => {
+        const { map, currentAssignmentMembers } = buildMap(rows);
+        setGroupMembersByGroupId(map);
+        setCurrentAssignmentGroupedProfileIds(currentAssignmentMembers);
       }
     );
-    setGroupMembersByGroupId(
-      buildMap(data as Array<{ id: number; assignment_groups_members?: { profile_id: string }[] }>)
+    const { map, currentAssignmentMembers } = buildMap(
+      data as Array<{ id: number; assignment_id?: number; assignment_groups_members?: { profile_id: string }[] }>
     );
+    setGroupMembersByGroupId(map);
+    setCurrentAssignmentGroupedProfileIds(currentAssignmentMembers);
     return unsubscribe;
-  }, [courseController]);
+  }, [courseController, assignment_id]);
 
   const { role: classRole } = useClassProfiles();
   const course = classRole.classes;
@@ -219,20 +253,301 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
     return shuffled;
   }
 
-  // shuffled course staff to avoid those created first from consistently getting more assignments when
-  // submissions / course_staff has a remainder
-  const courseStaff = shuffle(
-    (userRoles?.data as UserRoleWithConflictsAndName[]).filter((user: UserRoleWithConflictsAndName) => {
-      return user.role === "grader" || user.role === "instructor";
-    }) ?? []
+  // Track class_roles that grant `grade_submissions` AND all course grading_conflicts so
+  // replacement grader pools match bulk_assign_reviews's server-side eligibility and conflict
+  // validation. Keep the "reassign from" list unfiltered so instructors can still reassign open
+  // work away from disabled/ineligible staff.
+  const [gradingRoleIds, setGradingRoleIds] = useState<Set<number> | null>(null);
+  const [gradingConflicts, setGradingConflicts] = useState<
+    Array<{ grader_profile_id: string; student_profile_id: string; [key: string]: unknown }>
+  >([]);
+  const [gradingRolesError, setGradingRolesError] = useState<string | null>(null);
+  const [gradingRolesReloadKey, setGradingRolesReloadKey] = useState(0);
+  useEffect(() => {
+    let cancelled = false;
+    setGradingRolesError(null);
+    const loadRolesAndConflicts = async () => {
+      const PAGE_SIZE = 1000;
+      try {
+        const roleIds = new Set<number>();
+        for (let from = 0; ; from += PAGE_SIZE) {
+          const { data, error } = await supabase
+            .from("class_roles")
+            .select("id, role_capabilities!inner(capability)")
+            .eq("class_id", Number(course_id))
+            .eq("role_capabilities.capability", "grade_submissions")
+            .order("id", { ascending: true })
+            .range(from, from + PAGE_SIZE - 1);
+          if (cancelled) return;
+          if (error || !data) {
+            throw new Error(error?.message || "Failed to load grading permissions for this course.");
+          }
+          for (const row of data) roleIds.add(row.id);
+          if (data.length < PAGE_SIZE) break;
+        }
+
+        const allConflicts: Array<{ grader_profile_id: string; student_profile_id: string; [key: string]: unknown }> =
+          [];
+        for (let from = 0; ; from += PAGE_SIZE) {
+          const { data, error } = await supabase
+            .from("grading_conflicts")
+            .select("*")
+            .eq("class_id", Number(course_id))
+            .order("id", { ascending: true })
+            .range(from, from + PAGE_SIZE - 1);
+          if (cancelled) return;
+          if (error || !data) {
+            throw new Error(error?.message || "Failed to load grading conflicts for this course.");
+          }
+          allConflicts.push(...data);
+          if (data.length < PAGE_SIZE) break;
+        }
+
+        if (!cancelled) {
+          setGradingRoleIds(roleIds);
+          setGradingConflicts(allConflicts);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        setGradingRoleIds(null);
+        setGradingConflicts([]);
+        setGradingRolesError(
+          err instanceof Error ? err.message : "Failed to load grading permissions and conflicts for this course."
+        );
+      }
+    };
+    if (course_id) void loadRolesAndConflicts();
+    return () => {
+      cancelled = true;
+    };
+  }, [supabase, course_id, gradingRolesReloadKey]);
+
+  const allCourseStaff = useMemo(
+    () =>
+      (userRoles?.data as UserRoleWithConflictsAndName[]).filter(
+        (user: UserRoleWithConflictsAndName) => user.role === "grader" || user.role === "instructor"
+      ) ?? [],
+    [userRoles]
   );
 
+  // shuffled active course staff with grade_submissions capability, loaded grading conflicts,
+  // and self-grading exclusions (expanded by user_id across profiles in this class) so
+  // TAAssignmentSolver never assigns a grader to their own or their group's submission.
+  const courseStaff = useMemo(() => {
+    if (!gradingRoleIds) return [];
+    const allRoles = (userRoles?.data as UserRoleWithConflictsAndName[]) ?? [];
+    const userByProfile = new Map<string, string>();
+    const profileIdsByUserId = new Map<string, string[]>();
+    for (const r of allRoles) {
+      if (r.user_id && r.private_profile_id) {
+        userByProfile.set(r.private_profile_id, r.user_id);
+        const list = profileIdsByUserId.get(r.user_id) ?? [];
+        list.push(r.private_profile_id);
+        profileIdsByUserId.set(r.user_id, list);
+      }
+    }
+    const siblingProfiles = (pid: string): string[] => {
+      const uid = userByProfile.get(pid);
+      return uid ? (profileIdsByUserId.get(uid) ?? [pid]) : [pid];
+    };
+    const eligible = allCourseStaff
+      .filter((user) => !user.disabled && user.class_role_id != null && gradingRoleIds.has(user.class_role_id))
+      .map((u) => {
+        const ownProfileIds = new Set<string>([
+          u.private_profile_id,
+          ...(u.user_id ? (profileIdsByUserId.get(u.user_id) ?? []) : [])
+        ]);
+        const seenStudentIds = new Set<string>();
+        const expandedConflicts: Array<{
+          id: number;
+          class_id: number;
+          created_at: string;
+          created_by_profile_id: string;
+          grader_profile_id: string;
+          student_profile_id: string;
+          reason: string | null;
+        }> = [];
+        for (const pid of ownProfileIds) {
+          seenStudentIds.add(pid);
+          expandedConflicts.push({
+            id: -1,
+            class_id: Number(course_id),
+            created_at: "",
+            created_by_profile_id: u.private_profile_id,
+            grader_profile_id: u.private_profile_id,
+            student_profile_id: pid,
+            reason: "Self-grading exclusion"
+          });
+        }
+        for (const gc of gradingConflicts) {
+          if (ownProfileIds.has(gc.grader_profile_id)) {
+            for (const studentSibling of siblingProfiles(gc.student_profile_id)) {
+              if (seenStudentIds.has(studentSibling)) continue;
+              seenStudentIds.add(studentSibling);
+              expandedConflicts.push({
+                id: -1,
+                class_id: Number(course_id),
+                created_at: "",
+                created_by_profile_id: u.private_profile_id,
+                grader_profile_id: u.private_profile_id,
+                student_profile_id: studentSibling,
+                reason: null
+              });
+            }
+          }
+        }
+        return {
+          ...u,
+          profiles: {
+            ...u.profiles,
+            grading_conflicts: expandedConflicts
+          }
+        };
+      }) as unknown as UserRoleWithConflictsAndName[];
+    return shuffle(eligible);
+  }, [allCourseStaff, userRoles?.data, course_id, gradingRoleIds, gradingConflicts]);
+
   /**
-   * If any of the prior fields are changed, draft reviews should be cleared.
+   * If any of the prior selection fields are changed, draft reviews should be cleared.
    */
   useEffect(() => {
     setDraftReviews([]);
-  }, [selectedRubric, role, selectedUser, dueDate, selectedUsers, originalRubricParts]);
+  }, [selectedRubric, role, selectedUser, dueDate, selectedUsers]);
+
+  /**
+   * Invalidate prepared reassignment drafts only when one of their actual target submissions
+   * becomes ineligible (unready, completed, reassigned away, or its original rubric parts changed),
+   * so unrelated submissions finishing sync never discard an instructor's adjusted draft.
+   */
+  useEffect(() => {
+    setDraftReviews((prev) => {
+      if (prev.length === 0) return prev;
+      const partsBySubId = new Map<number, Set<number>>();
+      for (const draft of prev) {
+        const subId = draft.submission.id;
+        if (!originalRubricParts.has(subId)) {
+          return [];
+        }
+        const set = partsBySubId.get(subId) ?? new Set<number>();
+        if (draft.part?.id != null) {
+          set.add(draft.part.id);
+        }
+        partsBySubId.set(subId, set);
+      }
+      for (const [subId, draftPartIds] of partsBySubId) {
+        const liveParts = originalRubricParts.get(subId) ?? [];
+        if (liveParts.length !== draftPartIds.size) {
+          return [];
+        }
+        for (const lp of liveParts) {
+          if (!draftPartIds.has(lp.id)) {
+            return [];
+          }
+        }
+      }
+      return prev;
+    });
+  }, [originalRubricParts]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let pollTimer: number | undefined;
+    let pollAttempts = 0;
+    const MAX_POLL_ATTEMPTS = 6;
+    const subs = allActiveSubmissions || [];
+    if (subs.length === 0) {
+      setReadinessCheckError(null);
+      setUnreadySubmissionIds((prev) => (prev.size === 0 ? prev : new Set()));
+      setVerifiedReadyPendingIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+
+    let lastVerifiedUnreadyIds: Set<number> | null = null;
+
+    const runCheck = async () => {
+      let shouldPoll = false;
+      const isCandidateOnlyPoll = lastVerifiedUnreadyIds !== null;
+      const targets = isCandidateOnlyPoll ? subs.filter((sub) => lastVerifiedUnreadyIds!.has(sub.id)) : subs;
+      try {
+        const ids = await findUnreadyActiveSubmissionIds(supabase, targets, Number(assignment_id), {
+          recheckActiveStatus: isCandidateOnlyPoll
+        });
+        if (cancelled) return;
+        setReadinessCheckError(null);
+        const nextUnreadyToPoll = new Set<number>();
+        for (const sub of targets) {
+          if (ids.has(sub.id)) {
+            nextUnreadyToPoll.add(sub.id);
+          }
+        }
+        lastVerifiedUnreadyIds = nextUnreadyToPoll;
+        setUnreadySubmissionIds((prev) => {
+          const merged = isCandidateOnlyPoll ? new Set<number>(prev) : new Set<number>(ids);
+          if (isCandidateOnlyPoll) {
+            for (const sub of targets) {
+              if (ids.has(sub.id)) {
+                merged.add(sub.id);
+              } else {
+                merged.delete(sub.id);
+              }
+            }
+          }
+          return areNumberSetsEqual(prev, merged) ? prev : merged;
+        });
+        setVerifiedReadyPendingIds((prev) => {
+          const next = isCandidateOnlyPoll ? new Set<number>(prev) : new Set<number>();
+          for (const sub of targets) {
+            if (sub.ingestion_pending === true && !ids.has(sub.id)) {
+              next.add(sub.id);
+            } else {
+              next.delete(sub.id);
+            }
+          }
+          return areNumberSetsEqual(prev, next) ? prev : next;
+        });
+        shouldPoll = nextUnreadyToPoll.size > 0;
+      } catch (err) {
+        if (cancelled) return;
+        lastVerifiedUnreadyIds = null;
+        setReadinessCheckError(
+          "Could not verify submission ingestion readiness. Unverified submissions are temporarily excluded until readiness can be verified."
+        );
+        const failedUnready =
+          err instanceof SubmissionReadinessCheckError
+            ? err.unreadySubmissionIds
+            : new Set<number>(subs.map((s) => s.id));
+        setUnreadySubmissionIds((prev) => {
+          const conservative = new Set<number>(failedUnready);
+          for (const id of prev) {
+            if (subs.some((s) => s.id === id)) conservative.add(id);
+          }
+          return areNumberSetsEqual(prev, conservative) ? prev : conservative;
+        });
+        setVerifiedReadyPendingIds((prev) => {
+          const next = new Set<number>(prev);
+          for (const id of failedUnready) {
+            next.delete(id);
+          }
+          return areNumberSetsEqual(prev, next) ? prev : next;
+        });
+        shouldPoll = true;
+      }
+      if (!cancelled && shouldPoll && pollAttempts < MAX_POLL_ATTEMPTS) {
+        pollAttempts += 1;
+        pollTimer = window.setTimeout(() => {
+          void runCheck();
+        }, 10_000);
+      }
+    };
+
+    void runCheck();
+    return () => {
+      cancelled = true;
+      if (pollTimer !== undefined) {
+        window.clearTimeout(pollTimer);
+      }
+    };
+  }, [allActiveSubmissions, assignment_id, supabase, readinessRefreshTick]);
 
   /**
    * Populate submissions to do for reassigning grading
@@ -240,6 +555,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   useEffect(() => {
     if (!selectedUser || !selectedRubric) {
       setSubmissionsToDo([]);
+      setSkippedUnreadyCount(0);
       setOriginalRubricParts(new Map());
       return;
     }
@@ -262,8 +578,23 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       return submission.profile_id ? [submission.profile_id] : [];
     };
 
+    let skippedUnready = 0;
     const filteredSubmissions = (allActiveSubmissions || [])
       .filter((sub) => submissionIds.has(sub.id))
+      .filter(
+        (sub) =>
+          !(sub.assignment_group_id == null && sub.profile_id && currentAssignmentGroupedProfileIds.has(sub.profile_id))
+      )
+      .filter((sub) => {
+        if (
+          (sub.ingestion_pending === true && !verifiedReadyPendingIds.has(sub.id)) ||
+          unreadySubmissionIds.has(sub.id)
+        ) {
+          skippedUnready += 1;
+          return false;
+        }
+        return true;
+      })
       .map((sub) => {
         const memberIds = buildMemberIds(sub);
         return {
@@ -275,8 +606,18 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
         } as SubmissionWithGrading;
       });
 
+    setSkippedUnreadyCount(skippedUnready);
     setSubmissionsToDo(filteredSubmissions);
-    setNumToReassign(filteredSubmissions.length);
+    const selectionKey = `${selectedUser.private_profile_id}:${selectedRubric.id}`;
+    if (lastInitializedReassignKeyRef.current !== selectionKey) {
+      lastInitializedReassignKeyRef.current = selectionKey;
+      hasCustomNumToReassignRef.current = false;
+      setNumToReassign(filteredSubmissions.length);
+    } else if (hasCustomNumToReassignRef.current) {
+      setNumToReassign((prev) => Math.min(prev, filteredSubmissions.length));
+    } else {
+      setNumToReassign(filteredSubmissions.length);
+    }
 
     // Derive and preserve original parts for each submission (union across matching RAs)
     const rubricPartsMap = new Map<number, RubricPart[]>();
@@ -293,14 +634,27 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       const parts: RubricPart[] = selectedRubric.rubric_parts.filter((rp) => partIds.has(rp.id));
       rubricPartsMap.set(submission.id, parts);
     });
-    setOriginalRubricParts(rubricPartsMap);
+    setOriginalRubricParts((prev) => {
+      if (prev.size !== rubricPartsMap.size) return rubricPartsMap;
+      for (const [subId, nextParts] of rubricPartsMap) {
+        const prevParts = prev.get(subId);
+        if (!prevParts || prevParts.length !== nextParts.length) return rubricPartsMap;
+        for (let i = 0; i < nextParts.length; i += 1) {
+          if (prevParts[i].id !== nextParts[i].id) return rubricPartsMap;
+        }
+      }
+      return prev;
+    });
   }, [
     selectedUser,
     selectedRubric,
     currentReviewAssignments,
     reviewAssignmentPartsById,
     allActiveSubmissions,
-    groupMembersByGroupId
+    groupMembersByGroupId,
+    currentAssignmentGroupedProfileIds,
+    unreadySubmissionIds,
+    verifiedReadyPendingIds
   ]);
 
   /**
@@ -550,26 +904,6 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       return false;
     }
 
-    // Clear only the specific review assignments for submissions being reassigned
-    // (not all assignments for the user, since we're only reassigning a subset)
-    const submissionIdsToReassign = draftReviews.map((review) => review.submission.id);
-    if (submissionIdsToReassign.length > 0 && selectedUser) {
-      const { error: deleteError } = await supabase
-        .from("review_assignments")
-        .delete()
-        .eq("class_id", Number(course_id))
-        .eq("assignment_id", Number(assignment_id))
-        .eq("assignee_profile_id", selectedUser.private_profile_id)
-        .eq("rubric_id", selectedRubric.id)
-        .in("submission_id", submissionIdsToReassign)
-        .is("completed_at", null);
-
-      if (deleteError) {
-        toaster.error({ title: "Error clearing assignments", description: deleteError.message });
-        return false;
-      }
-    }
-
     // Build RPC payload from draftReviews
     const rpcDraftAssignments = (draftReviews ?? []).map((review: DraftReviewAssignment) => ({
       assignee_profile_id: review.assignee.private_profile_id,
@@ -582,13 +916,31 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       return false;
     }
 
-    // Call bulk_assign_reviews RPC
+    const unreadyDraftExists = (draftReviews ?? []).some((review: DraftReviewAssignment) => {
+      if (unreadySubmissionIds.has(review.submission.id)) return true;
+      const liveSub = (allActiveSubmissions || []).find((s) => s.id === review.submission.id);
+      return liveSub?.ingestion_pending === true && !verifiedReadyPendingIds.has(review.submission.id);
+    });
+    if (unreadyDraftExists) {
+      setDraftReviews([]);
+      toaster.error({
+        title: "Draft out of date",
+        description:
+          "One or more submissions in this draft are no longer ready for grading. Please regenerate the draft and try again."
+      });
+      return false;
+    }
+
+    // Atomically clear selectedUser's incomplete assignments for these submissions and create the
+    // replacement assignments in a single bulk_assign_reviews transaction so a validation failure
+    // never drops existing reviews or records manual-unassign tombstones.
     const { data: result, error: rpcError } = await supabase.rpc("bulk_assign_reviews", {
       p_class_id: Number(course_id),
       p_assignment_id: Number(assignment_id),
       p_rubric_id: selectedRubric.id,
       p_draft_assignments: rpcDraftAssignments,
-      p_due_date: new TZDate(dueDate, course.time_zone ?? "America/New_York").toISOString()
+      p_due_date: new TZDate(dueDate, course.time_zone ?? "America/New_York").toISOString(),
+      p_replace_assignee_profile_id: selectedUser?.private_profile_id
     });
 
     if (rpcError) {
@@ -649,6 +1001,8 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
     setSelectedTags([]);
     setSelectedUsers([]);
     setOriginalRubricParts(new Map());
+    lastInitializedReassignKeyRef.current = null;
+    hasCustomNumToReassignRef.current = false;
     setNumToReassign(0);
   }, []);
 
@@ -656,6 +1010,16 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
 
   return (
     <VStack align="stretch" w="100%">
+      {gradingRolesError && (
+        <Alert status="error" title="Could not load eligible replacement graders">
+          <Flex align="center" justify="space-between" gap={3} flexWrap="wrap" w="100%">
+            <Text fontSize="sm">{gradingRolesError}</Text>
+            <Button size="xs" variant="outline" onClick={() => setGradingRolesReloadKey((k) => k + 1)}>
+              Retry
+            </Button>
+          </Flex>
+        </Alert>
+      )}
       <Fieldset.Root maxW={"lg"}>
         <Fieldset.Content>
           <Field.Root>
@@ -665,7 +1029,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
               onChange={(e) => {
                 setSelectedUser(e?.value);
               }}
-              options={courseStaff
+              options={allCourseStaff
                 ?.map((staff) => {
                   return { label: staff.profiles.name, value: staff };
                 })
@@ -710,6 +1074,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
                   const value = parseInt(e.target.value);
                   const maxValue = submissionsToDo?.length ?? 0;
                   if (!isNaN(value)) {
+                    hasCustomNumToReassignRef.current = true;
                     setNumToReassign(Math.min(Math.max(0, value), maxValue));
                   }
                 }}
@@ -720,6 +1085,30 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
                 {selectedUser?.profiles.name || "the current grader"}.
               </Field.HelperText>
             </Field.Root>
+            {readinessCheckError && (
+              <Alert status="error" title="Could not verify submission readiness">
+                <HStack justify="space-between" gap={3} flexWrap="wrap">
+                  <Text>{readinessCheckError}</Text>
+                  <Button size="xs" variant="outline" onClick={triggerReadinessRefresh}>
+                    Retry
+                  </Button>
+                </HStack>
+              </Alert>
+            )}
+            {skippedUnreadyCount > 0 && !readinessCheckError && (
+              <Alert status="warning" title="Unready submissions skipped">
+                <HStack justify="space-between" gap={3} flexWrap="wrap">
+                  <Text>
+                    Skipped {skippedUnreadyCount} active submission{skippedUnreadyCount === 1 ? "" : "s"} whose file
+                    ingestion is still pending, failed, or rejected. Wait for ingestion to finish or re-run{" "}
+                    {skippedUnreadyCount === 1 ? "that submission" : "those submissions"} before reassigning.
+                  </Text>
+                  <Button size="xs" variant="outline" onClick={triggerReadinessRefresh}>
+                    Re-check readiness
+                  </Button>
+                </HStack>
+              </Alert>
+            )}
             {originalRubricParts.size > 0 && (
               <Text fontSize={"sm"} color="blue.600" fontStyle="italic">
                 Note: Original rubric part assignments will be preserved. The new graders will get the same rubric parts

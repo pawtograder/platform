@@ -10,7 +10,7 @@ import {
 import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useAssignmentDueDate, useAssignmentGroupForUser } from "@/hooks/useCourseController";
 import { useSubmissionMaybe, useWritableSubmissionReviews } from "@/hooks/useSubmission";
-import { HStack, Text, VStack } from "@chakra-ui/react";
+import { Button, HStack, Skeleton, Text, VStack } from "@chakra-ui/react";
 import { addHours } from "date-fns";
 import { useState } from "react";
 
@@ -48,28 +48,92 @@ export default function SelfReviewDueDateInformation({ variant = "full" }: { var
   // uses; outside a submission, fall back to the student's group for the assignment.
   const submission = useSubmissionMaybe();
   const myGroup = useAssignmentGroupForUser({ assignment_id: assignment.id });
+  const effectiveGroupId = (submission ? submission.assignment_group_id : myGroup?.id) ?? undefined;
   const dueDate = useAssignmentDueDate(assignment, {
     studentPrivateProfileId: private_profile_id,
-    assignmentGroupId: (submission ? submission.assignment_group_id : myGroup?.id) ?? undefined
+    assignmentGroupId: effectiveGroupId
   });
+  const isGroupDeadlineLoading = Boolean(effectiveGroupId && dueDate.isGroupDueDateLoading);
+  const isGroupDeadlineError = Boolean(effectiveGroupId && dueDate.isGroupDueDateError);
   const selfReviewDueDate = selfReviewDeadline({
     releaseAt: settings.release_at,
     effectiveDueDate: dueDate.dueDate,
     deadlineOffsetHours: settings.deadline_offset
   });
   const deadlineBasis = settings.release_at ? "the self-review release time" : "the coding assignment due date";
-  const selfReviewAssignment = myReviewAssignments.find((a) => a.rubric_id === selfReviewRubric?.id);
+  const selfReviewRubricId = assignment.self_review_rubric_id ?? selfReviewRubric?.id;
+  const selfReviewAssignment = [...myReviewAssignments]
+    .filter((a) => selfReviewRubricId != null && a.rubric_id === selfReviewRubricId)
+    .sort((a, b) => {
+      const aMatchesCurrent = Boolean(submission && a.submission_id === submission.id);
+      const bMatchesCurrent = Boolean(submission && b.submission_id === submission.id);
+      if (aMatchesCurrent !== bMatchesCurrent) return aMatchesCurrent ? -1 : 1;
+      const aTime = a.created_at ? new Date(a.created_at).getTime() : 0;
+      const bTime = b.created_at ? new Date(b.created_at).getTime() : 0;
+      if (aTime !== bTime) return bTime - aTime;
+      return (b.id ?? 0) - (a.id ?? 0);
+    })[0];
+  const displayedSelfReviewDueDate = selfReviewAssignment?.due_date
+    ? new Date(selfReviewAssignment.due_date)
+    : selfReviewDueDate;
+  const linkedSelfReview = selfReviewAssignment
+    ? myReviews?.find((r) => r.id === selfReviewAssignment.submission_review_id)
+    : undefined;
+  const selfReviewCompleted = Boolean(selfReviewAssignment?.completed_at || linkedSelfReview?.completed_at);
   const [isLoading, setIsLoading] = useState(false);
   const isGrader = useIsGraderOrInstructor();
+  const hasFutureScheduledRelease = Boolean(
+    settings?.release_at && new Date(settings.release_at).getTime() > Date.now()
+  );
+  // Allow early re-finalization whenever an incomplete self-review exists while submissions are
+  // still open and not currently finalized early (including after deleting a negative
+  // early-finalization exception, not only after adding a positive reopening exception), once
+  // any group deadline has been authoritatively verified.
+  const canRefinalizeReopened = Boolean(
+    selfReviewAssignment &&
+      !selfReviewCompleted &&
+      settings?.allow_early &&
+      dueDate.dueDate &&
+      !isGroupDeadlineLoading &&
+      !isGroupDeadlineError &&
+      !dueDate.isFinalizedEarly &&
+      dueDate.dueDate.getTime() > Date.now() &&
+      !hasFutureScheduledRelease
+  );
 
   if (!settings.enabled || !myReviews || !assignment || isGrader) {
     return <></>;
   }
-  if (!selfReviewAssignment && variant === "compact") {
+  const needsVerifiedGroupDeadline =
+    Boolean(effectiveGroupId) &&
+    ((!selfReviewAssignment && !settings.release_at) ||
+      Boolean(
+        selfReviewAssignment &&
+          !selfReviewCompleted &&
+          settings?.allow_early &&
+          !dueDate.isFinalizedEarly &&
+          !hasFutureScheduledRelease
+      ));
+  if (needsVerifiedGroupDeadline && isGroupDeadlineError) {
     return (
       <HStack gap={2} flexWrap="wrap" data-testid="self-review-header-action">
         <Text fontSize="sm" color="fg.muted">
-          Self-review due <TimeZoneAwareDate date={selfReviewDueDate} format="MMM d, h:mm a" />
+          Unable to verify group deadline for self-review.
+        </Text>
+        <Button size="2xs" variant="outline" onClick={() => dueDate.retryGroupDueDate?.()}>
+          Retry
+        </Button>
+      </HStack>
+    );
+  }
+  if (needsVerifiedGroupDeadline && isGroupDeadlineLoading) {
+    return <Skeleton height="20px" width="160px" />;
+  }
+  if ((!selfReviewAssignment || canRefinalizeReopened) && variant === "compact") {
+    return (
+      <HStack gap={2} flexWrap="wrap" data-testid="self-review-header-action">
+        <Text fontSize="sm" color="fg.muted">
+          Self-review due <TimeZoneAwareDate date={displayedSelfReviewDueDate} format="MMM d, h:mm a" />
         </Text>
         {settings.allow_early && (
           <FinalizeSubmissionEarly
@@ -84,7 +148,7 @@ export default function SelfReviewDueDateInformation({ variant = "full" }: { var
       </HStack>
     );
   }
-  if (!selfReviewAssignment) {
+  if (!selfReviewAssignment || canRefinalizeReopened) {
     if (settings.allow_early) {
       return (
         // Wraps so the finalize button drops below the text at narrow/zoomed widths (WCAG 1.4.10).
@@ -93,10 +157,16 @@ export default function SelfReviewDueDateInformation({ variant = "full" }: { var
         // the basis to the column instead made it ~20px narrower and broke the sentence early.
         <HStack flexWrap={{ base: "wrap", md: "nowrap" }}>
           <VStack justifyContent="start" alignItems="start" w="100%" minW={0}>
-            <Text>
-              A self review will be due at <TimeZoneAwareDate date={selfReviewDueDate} format="full" /> (
-              {settings.deadline_offset} hours after {deadlineBasis}).
-            </Text>
+            {selfReviewAssignment?.due_date ? (
+              <Text>
+                Your self review is due at <TimeZoneAwareDate date={displayedSelfReviewDueDate} format="full" />.
+              </Text>
+            ) : (
+              <Text>
+                A self review will be due at <TimeZoneAwareDate date={displayedSelfReviewDueDate} format="full" /> (
+                {settings.deadline_offset} hours after {deadlineBasis}).
+              </Text>
+            )}
             <Text fontSize="sm" color="fg.muted">
               If you are finished with the programming assignment, you can submit your self review early. However, once
               you begin the self review, you will not be able to change your submission.
@@ -114,7 +184,7 @@ export default function SelfReviewDueDateInformation({ variant = "full" }: { var
     }
     return (
       <Text>
-        A self-review will be due at <TimeZoneAwareDate date={selfReviewDueDate} format="full" /> (
+        A self-review will be due at <TimeZoneAwareDate date={displayedSelfReviewDueDate} format="full" /> (
         {settings.deadline_offset} hours after {deadlineBasis}).
       </Text>
     );

@@ -86,6 +86,7 @@ type StudentDueDateRow = {
   labSectionName: string | null;
   effectiveDueDate: Date | null;
   finalDueDate: Date | null;
+  uncappedFinalDueDate: Date | null;
   hoursExtended: number;
   minutesExtended: number;
   extensions: AssignmentDueDateException[];
@@ -128,10 +129,15 @@ function AdjustDueDateDialogContent({
 
   const extensions = useListTableControllerValues(assignmentDueDateExceptions, predicate);
 
-  // Calculate final due date with extensions
+  // Calculate reopening baseline (uncapped deadline that positive exceptions add onto) and
+  // actual enforced current due date (capped at early-finalization timestamp when active).
   const hoursExtended = extensions?.reduce((acc, exception) => acc + exception.hours, 0) || 0;
   const minutesExtended = extensions?.reduce((acc, exception) => acc + exception.minutes, 0) || 0;
   const finalDueDate = addMinutes(addHours(labBasedDueDate, hoursExtended), minutesExtended);
+  const displayedCurrentDueDate = dueDateInfo.dueDate ?? finalDueDate;
+  const isGroupDeadlineLoading = Boolean(group && dueDateInfo.isGroupDueDateLoading);
+  const isGroupDeadlineError = Boolean(group && dueDateInfo.isGroupDueDateError);
+  const isGroupDeadlineUnavailable = isGroupDeadlineLoading || isGroupDeadlineError;
 
   const {
     handleSubmit,
@@ -167,6 +173,15 @@ function AdjustDueDateDialogContent({
 
   const onSubmitCallback = useCallback(
     async (values: AdjustDueDateInsert) => {
+      if (isGroupDeadlineUnavailable && lastInputMethod.current === "date") {
+        toaster.error({
+          title: "Group deadline not yet verified",
+          description:
+            "Wait for the group's authoritative deadline to load before setting a target due date, or enter hours and minutes directly.",
+          type: "error"
+        });
+        return;
+      }
       if (targetDateError) {
         toaster.error({
           title: "Invalid target date",
@@ -225,7 +240,8 @@ function AdjustDueDateDialogContent({
       reset,
       setError,
       setOpen,
-      targetDateError
+      targetDateError,
+      isGroupDeadlineUnavailable
     ]
   );
 
@@ -393,19 +409,36 @@ function AdjustDueDateDialogContent({
               )}
             </Text>
             <Text mb={4}>
-              <strong>Current Final Due Date:</strong> <TimeZoneAwareDate date={finalDueDate} format="MMM d, h:mm a" />
-              {hoursExtended > 0 && (
+              <strong>Current Final Due Date:</strong>{" "}
+              <TimeZoneAwareDate date={displayedCurrentDueDate} format="MMM d, h:mm a" />
+              {dueDateInfo.isFinalizedEarly ? (
                 <Text as="span" color="orange.500" ml={2}>
-                  (with {formattedDuration} extension)
+                  (finalized early; adding an extension reopens relative to{" "}
+                  <TimeZoneAwareDate date={finalDueDate} format="MMM d, h:mm a" />)
                 </Text>
+              ) : (
+                hoursExtended > 0 && (
+                  <Text as="span" color="orange.500" ml={2}>
+                    (with {formattedDuration} extension)
+                  </Text>
+                )
               )}
             </Text>
           </>
         ) : (
           <Text mb={4}>
             The current due date for this {studentOrGroup} is{" "}
-            <TimeZoneAwareDate date={finalDueDate} format="MMM d, h:mm a" />
-            {hoursExtended > 0 && ` (an extension of ${formattedDuration})`}.
+            <TimeZoneAwareDate date={displayedCurrentDueDate} format="MMM d, h:mm a" />
+            {dueDateInfo.isFinalizedEarly ? (
+              <>
+                {" "}
+                (finalized early; adding an extension reopens relative to{" "}
+                <TimeZoneAwareDate date={finalDueDate} format="MMM d, h:mm a" />)
+              </>
+            ) : (
+              hoursExtended > 0 && ` (an extension of ${formattedDuration})`
+            )}
+            .
           </Text>
         )}
         You can manually adjust the due date for this {studentOrGroup} below, either by selecting a target date or by
@@ -420,17 +453,34 @@ function AdjustDueDateDialogContent({
               <Field
                 orientation="horizontal"
                 label="Target Due Date"
-                errorText={targetDateError}
-                invalid={!!targetDateError}
-                helperText="Select a specific date and time for the new due date. Hours and minutes will be calculated automatically."
+                errorText={
+                  targetDateError ||
+                  (isGroupDeadlineError
+                    ? "Unable to verify group deadline; retry or enter hours and minutes directly."
+                    : undefined)
+                }
+                invalid={!!targetDateError || isGroupDeadlineError}
+                helperText={
+                  isGroupDeadlineLoading
+                    ? "Loading authoritative group deadline…"
+                    : "Select a specific date and time for the new due date. Hours and minutes will be calculated automatically."
+                }
               >
-                <Input
-                  size="sm"
-                  type="datetime-local"
-                  value={targetDueDate}
-                  onChange={handleTargetDateChange}
-                  min={minDateTimeLocal}
-                />
+                <HStack gap={2} width="100%">
+                  <Input
+                    size="sm"
+                    type="datetime-local"
+                    value={targetDueDate}
+                    onChange={handleTargetDateChange}
+                    min={minDateTimeLocal}
+                    disabled={isGroupDeadlineUnavailable}
+                  />
+                  {isGroupDeadlineError && (
+                    <Button size="xs" variant="outline" onClick={() => dueDateInfo.retryGroupDueDate?.()}>
+                      Retry
+                    </Button>
+                  )}
+                </HStack>
               </Field>
               <Text fontSize="sm" color="fg.muted" mb={2}>
                 Or enter hours and minutes manually:
@@ -648,7 +698,7 @@ export function AdjustDueDateDialog({
   }
 
   return (
-    <Dialog.Root size="xl" open={open} onOpenChange={handleOpenChange} lazyMount>
+    <Dialog.Root size="xl" open={open} onOpenChange={handleOpenChange} lazyMount unmountOnExit>
       <Dialog.Trigger asChild>
         <Button size="xs" colorPalette="green" variant="subtle" aria-label={compact ? "Adjust Due Date" : undefined}>
           {compact ? "Adjust" : "Adjust Due Date"}
@@ -788,13 +838,118 @@ export default function DueDateExceptions() {
     });
     // The lab-based date depends only on the lab section.
     const effectiveDueDateByLab = new Map<number, TZDate | null>();
+    const timeZone = course.time_zone || "America/New_York";
+
+    const getEffectiveDueDateForRole = (role: (typeof studentRoles)[number]) => {
+      let effectiveDueDate = originalDueDate;
+      const labSectionId = role.lab_section_id;
+      if (hasLabScheduling && originalDueDate && assignment && labSectionId) {
+        if (!effectiveDueDateByLab.has(labSectionId)) {
+          try {
+            const calculatedDate = controller.calculateEffectiveDueDate(assignment, {
+              studentPrivateProfileId: role.profiles.id,
+              labSectionId
+            });
+            effectiveDueDateByLab.set(labSectionId, new TZDate(calculatedDate, timeZone));
+          } catch {
+            effectiveDueDateByLab.set(labSectionId, originalDueDate);
+          }
+        }
+        effectiveDueDate = effectiveDueDateByLab.get(labSectionId) ?? originalDueDate;
+      }
+      return effectiveDueDate;
+    };
+
+    const getActiveEarlyFinalizationAt = (exceptions: AssignmentDueDateException[]): TZDate | null => {
+      let latestNeg: AssignmentDueDateException | null = null;
+      for (const ext of exceptions) {
+        if (ext.hours < 0 || ext.minutes < 0) {
+          if (
+            !latestNeg ||
+            ext.created_at > latestNeg.created_at ||
+            (ext.created_at === latestNeg.created_at && ext.id > latestNeg.id)
+          ) {
+            latestNeg = ext;
+          }
+        }
+      }
+      if (!latestNeg) return null;
+      const reopened = exceptions.some(
+        (ext) =>
+          ext.hours * 60 + (ext.minutes || 0) > 0 &&
+          (ext.created_at > latestNeg!.created_at ||
+            (ext.created_at === latestNeg!.created_at && ext.id > latestNeg!.id))
+      );
+      return reopened ? null : new TZDate(latestNeg.created_at, timeZone);
+    };
+
+    // Match calculate_final_due_date / _effective_submission_due_date: every member of a group
+    // shares one authoritative group deadline (the latest member lab deadline + group exceptions +
+    // non-negative individual extensions across all group members, capped by any active
+    // non-reopened group early finalization).
+    const rolesByGroup = new Map<number, (typeof studentRoles)[number][]>();
+    for (const role of studentRoles) {
+      const grp = groupByStudent.get(role.profiles.id);
+      if (!grp) continue;
+      const list = rolesByGroup.get(grp.id);
+      if (list) list.push(role);
+      else rolesByGroup.set(grp.id, [role]);
+    }
+
+    const sharedGroupDeadline = new Map<
+      number,
+      { finalDueDate: Date | null; uncappedFinalDueDate: Date | null; hoursExtended: number; minutesExtended: number }
+    >();
+    for (const [groupId, memberRoles] of rolesByGroup.entries()) {
+      const groupExtensions = extensionsByGroup.get(groupId) ?? [];
+      const groupHours = groupExtensions.reduce((acc, ext) => acc + ext.hours, 0);
+      const groupMinutes = groupExtensions.reduce((acc, ext) => acc + (ext.minutes || 0), 0);
+      let bestFinal: Date | null = null;
+      let bestHours = groupHours;
+      let bestMinutes = groupMinutes;
+
+      for (const memberRole of memberRoles) {
+        const memberBase = getEffectiveDueDateForRole(memberRole);
+        if (!memberBase) continue;
+        // Match SQL: clamp each member's net individual extension at >= 0 so neither a prior
+        // individual early finalization nor its reopening offset (-24h + 24h) inflates the group.
+        const memberOwnTotalMinutes = (extensionsByStudent.get(memberRole.profiles.id) ?? []).reduce(
+          (acc, ext) => acc + ext.hours * 60 + (ext.minutes || 0),
+          0
+        );
+        const memberTotalMinutes = groupHours * 60 + groupMinutes + Math.max(0, memberOwnTotalMinutes);
+        const memberHours = Math.trunc(memberTotalMinutes / 60);
+        const memberMinutes = memberTotalMinutes - memberHours * 60;
+        const memberFinal = addMinutes(memberBase, memberTotalMinutes);
+        if (!bestFinal || memberFinal.getTime() > bestFinal.getTime()) {
+          bestFinal = memberFinal;
+          bestHours = memberHours;
+          bestMinutes = memberMinutes;
+        }
+      }
+
+      if (!bestFinal && originalDueDate) {
+        bestFinal = addMinutes(addHours(originalDueDate, groupHours), groupMinutes);
+      }
+
+      const uncappedFinal = bestFinal;
+      const groupFinalizedAt = getActiveEarlyFinalizationAt(groupExtensions);
+      if (bestFinal && groupFinalizedAt && bestFinal.getTime() > groupFinalizedAt.getTime()) {
+        bestFinal = groupFinalizedAt;
+      }
+
+      sharedGroupDeadline.set(groupId, {
+        finalDueDate: bestFinal,
+        uncappedFinalDueDate: uncappedFinal,
+        hoursExtended: bestHours,
+        minutesExtended: bestMinutes
+      });
+    }
 
     return studentRoles.map((role): StudentDueDateRow => {
       const student = role.profiles;
       const group = groupByStudent.get(student.id) ?? null;
 
-      // The student's own exceptions plus their group's, as calculate_final_due_date sums them.
-      // Group members can hold their own too (student-wide extensions are keyed by student_id).
       const ownExtensions = extensionsByStudent.get(student.id) ?? [];
       const groupExtensions = group ? (extensionsByGroup.get(group.id) ?? []) : [];
       // Merge in the controller's order (the most recent is shown last).
@@ -804,34 +959,32 @@ export default function DueDateExceptions() {
           )
         : ownExtensions;
 
-      // Calculate effective due date (lab-based if applicable). A student with no lab section
-      // keeps the original due date, as calculateEffectiveDueDate would return.
-      let effectiveDueDate = originalDueDate;
-      const labSectionId = role.lab_section_id;
-      if (hasLabScheduling && originalDueDate && assignment && labSectionId) {
-        if (!effectiveDueDateByLab.has(labSectionId)) {
-          try {
-            const calculatedDate = controller.calculateEffectiveDueDate(assignment, {
-              studentPrivateProfileId: student.id,
-              labSectionId
-            });
-            effectiveDueDateByLab.set(labSectionId, new TZDate(calculatedDate, course.time_zone || "America/New_York"));
-          } catch {
-            // Fallback to original due date if calculation fails
-            effectiveDueDateByLab.set(labSectionId, originalDueDate);
-          }
-        }
-        effectiveDueDate = effectiveDueDateByLab.get(labSectionId) ?? originalDueDate;
+      const effectiveDueDate = getEffectiveDueDateForRole(role);
+
+      let hoursExtended: number;
+      let minutesExtended: number;
+      let finalDueDate: Date | null;
+      let uncappedFinalDueDate: Date | null;
+
+      if (group) {
+        const shared = sharedGroupDeadline.get(group.id);
+        hoursExtended = shared?.hoursExtended ?? 0;
+        minutesExtended = shared?.minutesExtended ?? 0;
+        finalDueDate = shared?.finalDueDate ?? null;
+        uncappedFinalDueDate = shared?.uncappedFinalDueDate ?? null;
+      } else {
+        hoursExtended = extensions?.reduce((acc, ext) => acc + ext.hours, 0) || 0;
+        minutesExtended = extensions?.reduce((acc, ext) => acc + (ext.minutes || 0), 0) || 0;
+        const rawFinal = effectiveDueDate
+          ? addMinutes(addHours(effectiveDueDate, hoursExtended), minutesExtended)
+          : null;
+        uncappedFinalDueDate = rawFinal;
+        const studentFinalizedAt = getActiveEarlyFinalizationAt(ownExtensions);
+        finalDueDate =
+          rawFinal && studentFinalizedAt && rawFinal.getTime() > studentFinalizedAt.getTime()
+            ? studentFinalizedAt
+            : rawFinal;
       }
-
-      // Calculate total extensions
-      const hoursExtended = extensions?.reduce((acc, ext) => acc + ext.hours, 0) || 0;
-      const minutesExtended = extensions?.reduce((acc, ext) => acc + (ext.minutes || 0), 0) || 0;
-
-      // Calculate final due date with extensions
-      const finalDueDate = effectiveDueDate
-        ? addMinutes(addHours(effectiveDueDate, hoursExtended), minutesExtended)
-        : null;
 
       return {
         student,
@@ -841,6 +994,7 @@ export default function DueDateExceptions() {
         labSectionName: role.lab_section_id ? (labSectionNames.get(role.lab_section_id) ?? null) : null,
         effectiveDueDate,
         finalDueDate,
+        uncappedFinalDueDate,
         hoursExtended,
         minutesExtended,
         extensions: extensions || []
@@ -991,24 +1145,42 @@ export default function DueDateExceptions() {
       },
       {
         id: "final_due_date",
-        // Only extended rows show a final date, so sort on what is displayed.
-        accessorFn: (row) =>
-          row.hoursExtended === 0 && row.minutesExtended === 0 ? undefined : row.finalDueDate?.getTime(),
+        // Show final date when extended OR when a shared group deadline differs from this member's
+        // individual lab-based deadline (e.g. teammates in different lab sections with 0 extensions).
+        accessorFn: (row) => {
+          const differsFromEffective = Boolean(
+            row.effectiveDueDate && row.finalDueDate && row.finalDueDate.getTime() !== row.effectiveDueDate.getTime()
+          );
+          return row.hoursExtended === 0 && row.minutesExtended === 0 && !differsFromEffective
+            ? undefined
+            : row.finalDueDate?.getTime();
+        },
         header: "Final Due Date",
         sortUndefined: "last",
         cell: ({ row }) => {
-          const { finalDueDate: finalDate, hoursExtended, minutesExtended } = row.original;
+          const { finalDueDate: finalDate, effectiveDueDate, hoursExtended, minutesExtended } = row.original;
+          const differsFromEffective = Boolean(
+            effectiveDueDate && finalDate && finalDate.getTime() !== effectiveDueDate.getTime()
+          );
 
-          if (!finalDate || (hoursExtended === 0 && minutesExtended === 0)) return <Text></Text>;
+          if (!finalDate || (hoursExtended === 0 && minutesExtended === 0 && !differsFromEffective)) {
+            return <Text></Text>;
+          }
 
           return (
             <VStack align="start" gap={1}>
               <Text>
                 <TimeZoneAwareDate date={finalDate} format="MMM d, h:mm a" />
               </Text>
-              <Text fontSize="xs" color="orange.500">
-                (+{hoursExtended}h {minutesExtended}m)
-              </Text>
+              {hoursExtended !== 0 || minutesExtended !== 0 ? (
+                <Text fontSize="xs" color="orange.500">
+                  (+{hoursExtended}h {minutesExtended}m)
+                </Text>
+              ) : (
+                <Text fontSize="xs" color="blue.500">
+                  (shared group deadline)
+                </Text>
+              )}
             </VStack>
           );
         }
@@ -1152,7 +1324,7 @@ export default function DueDateExceptions() {
     for (const row of studentData) {
       if (!row.group) continue;
       const set = deadlines.get(row.group.id) ?? new Set<number | undefined>();
-      set.add(row.finalDueDate?.getTime());
+      set.add(row.uncappedFinalDueDate?.getTime());
       deadlines.set(row.group.id, set);
     }
     return deadlines;
@@ -1173,7 +1345,9 @@ export default function DueDateExceptions() {
           ? (memberIdsByGroup.get(original.group.id) ?? [original.student.id])
           : [original.student.id],
         assignment_group_id: original.group?.id ?? null,
-        currentFinalDueDate: original.finalDueDate,
+        // Use the uncapped deadline so reopening a finalized target computes the exact delta
+        // relative to the underlying deadline that takes effect once the cap is lifted.
+        currentFinalDueDate: original.uncappedFinalDueDate,
         hasMixedMemberDeadlines: (original.group ? (memberDeadlinesByGroup.get(original.group.id)?.size ?? 0) : 0) > 1
       });
     }

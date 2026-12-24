@@ -16,9 +16,11 @@
 --     planned `review_assignments` in a single statement per assignment (hitting the bulk realtime
 --     broadcast path), waits for lab-section deadlines, extensions, and automatic late-token
 --     windows to close, and records `next_check_at` to avoid rescanning pending extensions.
---   * `run_grading_automation_cron_proc()` is a `PROCEDURE` invoked by `pg_cron` via `CALL` that
---     commits per assignment and per class so row/advisory locks are released immediately and a
---     single timeout never rolls back the sweep.
+--   * `run_grading_auto_assign_cron_proc()` and `run_grading_reminders_cron_proc()` are separate
+--     `PROCEDURE`s invoked by independent `pg_cron` jobs via `CALL`, committing per assignment /
+--     per class so row and advisory locks are released immediately, using PostgreSQL 17
+--     `transaction_timeout` and `lock_timeout` per iteration plus a wall-clock sweep budget so
+--     slow auto-assignments and reminder sweeps cannot stall or cancel each other.
 --   * Course-level reminders (`course_grading_reminder_settings`) send per-grader digests for
 --     both upcoming (before-due, throttled per grader and including all open upcoming reviews)
 --     and overdue grading work. CC and Reply-To are restricted to active staff profiles in the
@@ -140,6 +142,7 @@ CREATE TABLE IF NOT EXISTS public.assignment_grading_policies (
   exclude_from_reminders boolean NOT NULL DEFAULT false,
   last_run_at timestamptz,
   next_check_at timestamptz,
+  invalidation_seq bigint NOT NULL DEFAULT 0,
   last_assigned_count integer NOT NULL DEFAULT 0,
   last_unassigned_count integer NOT NULL DEFAULT 0,
   last_error text,
@@ -174,6 +177,101 @@ CREATE INDEX IF NOT EXISTS idx_assignment_grading_policies_profile_id
 CREATE INDEX IF NOT EXISTS idx_assignment_grading_policies_next_check
   ON public.assignment_grading_policies (next_check_at)
   WHERE enabled = true AND next_check_at IS NOT NULL;
+
+-- Durable, append-only invalidation markers used when a trigger or RPC that already holds
+-- locks on review_assignments/submissions cannot acquire a row lock on assignment_grading_policies
+-- without risking lock-order inversion (for example, while an auto-assignment sweep holds the
+-- policy row lock before persisting a future next_check_at). Inserting a fresh row never contends
+-- with assignment_grading_policies, and _auto_assign_reviews_for_assignment / cron selection
+-- consume and honor these markers so concurrent invalidations are never lost.
+CREATE TABLE IF NOT EXISTS public.assignment_grading_policy_invalidations (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  assignment_id bigint NOT NULL REFERENCES public.assignments(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_agp_invalidations_assignment_id
+  ON public.assignment_grading_policy_invalidations (assignment_id, id);
+
+ALTER TABLE public.assignment_grading_policy_invalidations ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.assignment_grading_policy_invalidations FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE public.assignment_grading_policy_invalidations TO service_role;
+
+CREATE POLICY "Service role manages assignment grading policy invalidations"
+ON public.assignment_grading_policy_invalidations
+AS PERMISSIVE
+FOR ALL
+TO service_role
+USING (true)
+WITH CHECK (true);
+
+CREATE OR REPLACE FUNCTION public._invalidate_auto_assign_policy_nonblocking(p_assignment_id bigint)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_updated integer := 0;
+BEGIN
+  IF p_assignment_id IS NULL THEN
+    RETURN;
+  END IF;
+
+  -- Fast path: clear next_check_at and bump invalidation_seq in place without blocking.
+  UPDATE public.assignment_grading_policies
+  SET next_check_at = NULL,
+      invalidation_seq = invalidation_seq + 1,
+      updated_at = now()
+  WHERE assignment_id IN (
+    SELECT gp.assignment_id
+    FROM public.assignment_grading_policies gp
+    WHERE gp.assignment_id = p_assignment_id
+      AND gp.enabled = true
+      AND (
+        gp.next_check_at IS NOT NULL
+        OR NOT pg_try_advisory_xact_lock_shared(
+          hashtext('pawtograder_auto_assign_reviews'),
+          (p_assignment_id % 2147483647)::integer
+        )
+      )
+    FOR NO KEY UPDATE SKIP LOCKED
+  );
+
+  GET DIAGNOSTICS v_updated = ROW_COUNT;
+
+  -- Durable fallback: if an enabled policy row was locked by a concurrent sweep (SKIP LOCKED
+  -- updated 0 rows) or currently carries a last_error backoff (e.g., stale_blocked_count > 0),
+  -- record an append-only invalidation marker without locking assignment_grading_policies so
+  -- the active sweep or the next cron tick is guaranteed to re-evaluate promptly.
+  IF EXISTS (
+    SELECT 1
+    FROM public.assignment_grading_policies gp
+    JOIN public.assignments a ON a.id = gp.assignment_id
+    WHERE gp.assignment_id = p_assignment_id
+      AND gp.enabled = true
+      AND (
+        gp.last_error IS NOT NULL
+        OR (
+          v_updated = 0
+          AND (
+            gp.next_check_at IS NOT NULL
+            OR NOT pg_try_advisory_xact_lock_shared(
+              hashtext('pawtograder_auto_assign_reviews'),
+              (p_assignment_id % 2147483647)::integer
+            )
+          )
+        )
+      )
+  ) THEN
+    INSERT INTO public.assignment_grading_policy_invalidations (assignment_id)
+    VALUES (p_assignment_id);
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._invalidate_auto_assign_policy_nonblocking(bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._invalidate_auto_assign_policy_nonblocking(bigint) TO service_role;
 
 ALTER TABLE public.assignment_grading_policies ENABLE ROW LEVEL SECURITY;
 
@@ -252,6 +350,7 @@ BEGIN
     OR NEW.grader_subset_profile_ids IS DISTINCT FROM OLD.grader_subset_profile_ids
   ) THEN
     NEW.next_check_at := NULL;
+    NEW.invalidation_seq := OLD.invalidation_seq + 1;
   END IF;
 
   NEW.updated_at := now();
@@ -507,6 +606,10 @@ CREATE TABLE IF NOT EXISTS public.review_assignment_upcoming_reminders (
   class_id bigint NOT NULL REFERENCES public.classes(id) ON DELETE CASCADE,
   reminded_assignee_profile_id uuid NOT NULL REFERENCES public.profiles(id) ON DELETE CASCADE,
   reminded_due_date timestamptz NOT NULL,
+  reminded_submission_id bigint NOT NULL,
+  reminded_rubric_id bigint NOT NULL,
+  reminded_assignment_id bigint NOT NULL,
+  reminded_rubric_part_ids bigint[] NOT NULL DEFAULT '{}'::bigint[],
   sent_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -538,6 +641,7 @@ CREATE INDEX IF NOT EXISTS idx_review_assignments_incomplete_class_due
 CREATE TABLE IF NOT EXISTS public.auto_assigned_review_assignments (
   review_assignment_id bigint PRIMARY KEY REFERENCES public.review_assignments(id) ON DELETE CASCADE,
   class_id bigint NOT NULL REFERENCES public.classes(id) ON DELETE CASCADE,
+  review_due_hours integer CHECK (review_due_hours >= 0 AND review_due_hours <= 8760),
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -560,7 +664,7 @@ WITH CHECK (true);
 -- Prevents the 5-minute auto-assignment cron from recreating a review an instructor deliberately
 -- unassigned or cleared (e.g., via ReviewsTable delete or clear_unfinished_review_assignments).
 CREATE TABLE IF NOT EXISTS public.auto_assign_review_tombstones (
-  submission_id bigint NOT NULL REFERENCES public.submissions(id) ON DELETE CASCADE,
+  submission_id bigint NOT NULL REFERENCES public.submissions(id) ON DELETE NO ACTION,
   rubric_id bigint NOT NULL REFERENCES public.rubrics(id) ON DELETE CASCADE,
   assignment_id bigint NOT NULL REFERENCES public.assignments(id) ON DELETE CASCADE,
   class_id bigint NOT NULL REFERENCES public.classes(id) ON DELETE CASCADE,
@@ -593,6 +697,40 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 BEGIN
+  -- If deleting a stale review assignment on an inactive submission unblocks the same owner's
+  -- active submission for automatic grading, invalidate any deferred next_check_at / error
+  -- backoff non-blockingly (with a durable invalidation marker fallback if a concurrent sweep
+  -- currently holds the policy row lock) so the next cron tick assigns it promptly.
+  IF EXISTS (
+    SELECT 1
+    FROM public.submissions s_old
+    JOIN public.submissions s_act
+      ON s_act.assignment_id = OLD.assignment_id
+     AND s_act.class_id = OLD.class_id
+     AND s_act.is_active = true
+     AND s_act.id <> s_old.id
+     AND (
+       (s_old.assignment_group_id IS NOT NULL AND s_act.assignment_group_id = s_old.assignment_group_id)
+       OR (s_old.assignment_group_id IS NULL AND s_act.assignment_group_id IS NULL AND s_act.profile_id = s_old.profile_id)
+     )
+    WHERE s_old.id = OLD.submission_id
+      AND s_old.is_active = false
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.review_assignments ra_cur
+        WHERE ra_cur.submission_id = s_act.id
+          AND ra_cur.rubric_id = OLD.rubric_id
+      )
+  ) THEN
+    PERFORM public._invalidate_auto_assign_policy_nonblocking(OLD.assignment_id);
+  END IF;
+
+  -- Allow internal conflict-reassignment cleanups to remove unstarted conflicted auto-assigned
+  -- reviews without recording a manual-unassign tombstone so the next sweep reassigns cleanly.
+  IF pg_catalog.current_setting('pawtograder.suppress_auto_assign_tombstone', true) = '1' THEN
+    RETURN OLD;
+  END IF;
+
   -- Skip cascade deletes where the submission, rubric, or assignment is also being removed.
   IF EXISTS (SELECT 1 FROM public.submissions s WHERE s.id = OLD.submission_id)
      AND EXISTS (SELECT 1 FROM public.rubrics r WHERE r.id = OLD.rubric_id)
@@ -626,6 +764,496 @@ AFTER DELETE ON public.review_assignments
 FOR EACH ROW
 EXECUTE FUNCTION public._review_assignments_record_auto_assign_tombstone();
 
+-- Returns the timestamp of an active (non-reopened) early finalization for this submitter, or NULL
+-- if the submitter has not finalized early OR if an instructor explicitly reopened submissions by
+-- granting a positive due-date exception after the latest negative (early-finalization) exception.
+CREATE OR REPLACE FUNCTION public._active_early_finalization_at(
+  p_assignment_id bigint,
+  p_profile_id uuid,
+  p_assignment_group_id bigint
+)
+RETURNS timestamptz
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_fin_id bigint;
+  v_fin_at timestamptz;
+  v_reopened boolean := false;
+BEGIN
+  IF p_assignment_group_id IS NOT NULL THEN
+    SELECT ef.id, ef.created_at
+    INTO v_fin_id, v_fin_at
+    FROM public.assignment_due_date_exceptions ef
+    WHERE ef.assignment_id = p_assignment_id
+      AND ef.assignment_group_id = p_assignment_group_id
+      AND (COALESCE(ef.hours, 0) < 0 OR COALESCE(ef.minutes, 0) < 0)
+    ORDER BY ef.created_at DESC, ef.id DESC
+    LIMIT 1;
+
+    IF v_fin_id IS NULL THEN
+      RETURN NULL;
+    END IF;
+
+    SELECT EXISTS (
+      SELECT 1
+      FROM public.assignment_due_date_exceptions pe
+      WHERE pe.assignment_id = p_assignment_id
+        AND pe.assignment_group_id = p_assignment_group_id
+        AND (COALESCE(pe.hours, 0) * 60 + COALESCE(pe.minutes, 0)) > 0
+        AND (
+          pe.created_at > v_fin_at
+          OR (pe.created_at = v_fin_at AND pe.id > v_fin_id)
+        )
+    ) INTO v_reopened;
+
+    RETURN CASE WHEN v_reopened THEN NULL ELSE v_fin_at END;
+  ELSIF p_profile_id IS NOT NULL THEN
+    SELECT ef.id, ef.created_at
+    INTO v_fin_id, v_fin_at
+    FROM public.assignment_due_date_exceptions ef
+    WHERE ef.assignment_id = p_assignment_id
+      AND ef.student_id = p_profile_id
+      AND (COALESCE(ef.hours, 0) < 0 OR COALESCE(ef.minutes, 0) < 0)
+    ORDER BY ef.created_at DESC, ef.id DESC
+    LIMIT 1;
+
+    IF v_fin_id IS NULL THEN
+      RETURN NULL;
+    END IF;
+
+    SELECT EXISTS (
+      SELECT 1
+      FROM public.assignment_due_date_exceptions pe
+      WHERE pe.assignment_id = p_assignment_id
+        AND pe.student_id = p_profile_id
+        AND (COALESCE(pe.hours, 0) * 60 + COALESCE(pe.minutes, 0)) > 0
+        AND (
+          pe.created_at > v_fin_at
+          OR (pe.created_at = v_fin_at AND pe.id > v_fin_id)
+        )
+    ) INTO v_reopened;
+
+    RETURN CASE WHEN v_reopened THEN NULL ELSE v_fin_at END;
+  ELSE
+    RETURN NULL;
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._active_early_finalization_at(bigint, uuid, bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._active_early_finalization_at(bigint, uuid, bigint) TO service_role;
+
+-- Shared member-aware effective deadline helper used by review-deadline refresh triggers and
+-- auto-assign ready-window evaluation. Computes the latest member lab-adjusted deadline plus
+-- group exceptions and non-negative individual member extensions (excluding prior individual
+-- early finalizations), capped by any group-scoped early finalization timestamp so extending
+-- the assignment due date or lab schedule never extends a finalized group's deadline.
+CREATE OR REPLACE FUNCTION public._effective_submission_due_date(
+  p_assignment_id bigint,
+  p_assignment_due timestamptz,
+  p_profile_id uuid,
+  p_assignment_group_id bigint
+)
+RETURNS timestamptz
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_effective_due timestamptz;
+  v_finalized_at timestamptz;
+BEGIN
+  IF p_assignment_group_id IS NOT NULL THEN
+    SELECT COALESCE(
+      MAX(
+        public._calculate_effective_due_date(p_assignment_id, agm.profile_id)
+        + GREATEST(
+            interval '0',
+            COALESCE((
+              SELECT SUM(make_interval(hours => ei.hours, mins => ei.minutes))
+              FROM public.assignment_due_date_exceptions ei
+              WHERE ei.assignment_id = p_assignment_id
+                AND ei.student_id = agm.profile_id
+            ), interval '0')
+          )
+        + COALESCE((
+            SELECT SUM(make_interval(hours => eg.hours, mins => eg.minutes))
+            FROM public.assignment_due_date_exceptions eg
+            WHERE eg.assignment_id = p_assignment_id
+              AND eg.assignment_group_id = p_assignment_group_id
+          ), interval '0')
+      ),
+      p_assignment_due
+      + COALESCE((
+          SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.assignment_id = p_assignment_id
+            AND e.assignment_group_id = p_assignment_group_id
+        ), interval '0')
+    )
+    INTO v_effective_due
+    FROM public.assignment_groups_members agm
+    WHERE agm.assignment_group_id = p_assignment_group_id
+      AND agm.assignment_id = p_assignment_id
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.user_roles ur
+        WHERE ur.class_id = agm.class_id
+          AND ur.private_profile_id = agm.profile_id
+          AND ur.disabled = true
+      );
+
+    v_finalized_at := public._active_early_finalization_at(p_assignment_id, NULL, p_assignment_group_id);
+
+    IF v_finalized_at IS NOT NULL THEN
+      v_effective_due := LEAST(v_effective_due, v_finalized_at);
+    END IF;
+
+    RETURN v_effective_due;
+  ELSIF p_profile_id IS NOT NULL THEN
+    v_effective_due :=
+      public._calculate_effective_due_date(p_assignment_id, p_profile_id)
+      + COALESCE((
+          SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.assignment_id = p_assignment_id
+            AND e.student_id = p_profile_id
+        ), interval '0');
+
+    -- Preserve active (non-reopened) individual early finalization even if the instructor later
+    -- extends the assignment due date or lab schedule, while honoring explicit reopening via a
+    -- subsequent positive due-date exception.
+    v_finalized_at := public._active_early_finalization_at(p_assignment_id, p_profile_id, NULL);
+
+    IF v_finalized_at IS NOT NULL THEN
+      v_effective_due := LEAST(v_effective_due, v_finalized_at);
+    END IF;
+
+    RETURN v_effective_due;
+  ELSE
+    RETURN p_assignment_due;
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._effective_submission_due_date(bigint, timestamptz, uuid, bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._effective_submission_due_date(bigint, timestamptz, uuid, bigint) TO service_role;
+
+-- Recompute incomplete self-review deadlines for all members of an assignment group from the
+-- authoritative shared group deadline (latest active member deadline + member/group exceptions),
+-- preserving explicit release-date behavior (assignment_self_review_settings.release_at or
+-- review_assignments.release_date) and never shortening an existing self-review deadline.
+CREATE OR REPLACE FUNCTION public._sync_group_self_review_due_dates(
+  p_assignment_id bigint,
+  p_assignment_group_id bigint
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_assignment_due timestamptz;
+  v_self_review_rubric_id bigint;
+  v_deadline_offset integer;
+  v_release_at timestamptz;
+  v_group_due timestamptz;
+  v_recomputed_due timestamptz;
+BEGIN
+  IF p_assignment_id IS NULL OR p_assignment_group_id IS NULL THEN
+    RETURN;
+  END IF;
+
+  SELECT a.due_date, a.self_review_rubric_id, ars.deadline_offset, ars.release_at
+  INTO v_assignment_due, v_self_review_rubric_id, v_deadline_offset, v_release_at
+  FROM public.assignments a
+  LEFT JOIN public.assignment_self_review_settings ars
+    ON ars.id = a.self_review_setting_id
+  WHERE a.id = p_assignment_id;
+
+  IF NOT FOUND OR v_release_at IS NOT NULL THEN
+    RETURN;
+  END IF;
+
+  v_group_due := public._effective_submission_due_date(
+    p_assignment_id,
+    v_assignment_due,
+    NULL,
+    p_assignment_group_id
+  );
+
+  IF v_group_due IS NULL THEN
+    RETURN;
+  END IF;
+
+  v_recomputed_due := v_group_due + make_interval(hours => COALESCE(v_deadline_offset, 0));
+
+  UPDATE public.review_assignments ra
+  SET due_date = GREATEST(ra.due_date, v_recomputed_due)
+  FROM public.rubrics r
+  WHERE ra.assignment_id = p_assignment_id
+    AND r.id = ra.rubric_id
+    AND (ra.rubric_id = v_self_review_rubric_id OR r.review_round = 'self-review')
+    AND ra.completed_at IS NULL
+    AND ra.release_date IS NULL
+    AND ra.due_date < v_recomputed_due
+    AND (
+      EXISTS (
+        SELECT 1
+        FROM public.assignment_groups_members agm
+        WHERE agm.assignment_group_id = p_assignment_group_id
+          AND agm.assignment_id = p_assignment_id
+          AND agm.profile_id = ra.assignee_profile_id
+      )
+      OR EXISTS (
+        SELECT 1
+        FROM public.submissions s
+        WHERE s.id = ra.submission_id
+          AND s.assignment_group_id = p_assignment_group_id
+      )
+    );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._sync_group_self_review_due_dates(bigint, bigint) FROM PUBLIC, anon, authenticated;
+
+-- Recompute incomplete self-review deadlines for an individual student from their authoritative
+-- effective submission deadline, preserving explicit release-date behavior and never shortening an
+-- existing self-review deadline (nor double-adding an extension on top of a previously preserved
+-- deadline across repeated reopen/re-finalize cycles).
+CREATE OR REPLACE FUNCTION public._sync_individual_self_review_due_dates(
+  p_assignment_id bigint,
+  p_profile_id uuid
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_assignment_due timestamptz;
+  v_self_review_rubric_id bigint;
+  v_deadline_offset integer;
+  v_release_at timestamptz;
+  v_indiv_due timestamptz;
+  v_recomputed_due timestamptz;
+BEGIN
+  IF p_assignment_id IS NULL OR p_profile_id IS NULL THEN
+    RETURN;
+  END IF;
+
+  SELECT a.due_date, a.self_review_rubric_id, ars.deadline_offset, ars.release_at
+  INTO v_assignment_due, v_self_review_rubric_id, v_deadline_offset, v_release_at
+  FROM public.assignments a
+  LEFT JOIN public.assignment_self_review_settings ars
+    ON ars.id = a.self_review_setting_id
+  WHERE a.id = p_assignment_id;
+
+  IF NOT FOUND OR v_release_at IS NOT NULL THEN
+    RETURN;
+  END IF;
+
+  v_indiv_due := public._effective_submission_due_date(
+    p_assignment_id,
+    v_assignment_due,
+    p_profile_id,
+    NULL
+  );
+
+  IF v_indiv_due IS NULL THEN
+    RETURN;
+  END IF;
+
+  v_recomputed_due := v_indiv_due + make_interval(hours => COALESCE(v_deadline_offset, 0));
+
+  UPDATE public.review_assignments ra
+  SET due_date = GREATEST(ra.due_date, v_recomputed_due)
+  FROM public.rubrics r
+  WHERE ra.assignment_id = p_assignment_id
+    AND ra.assignee_profile_id = p_profile_id
+    AND r.id = ra.rubric_id
+    AND (ra.rubric_id = v_self_review_rubric_id OR r.review_round = 'self-review')
+    AND ra.completed_at IS NULL
+    AND ra.release_date IS NULL
+    AND ra.due_date < v_recomputed_due;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._sync_individual_self_review_due_dates(bigint, uuid) FROM PUBLIC, anon, authenticated;
+
+-- Keep existing self-review assignments synchronized when due-date exceptions are granted,
+-- expanded, or when negative early-finalization exceptions are reduced/deleted, including
+-- individual exceptions on a group member whose deadline raises the shared group deadline.
+-- Explicit release_at / release_date self-reviews are never shifted.
+CREATE OR REPLACE FUNCTION public.extend_review_assignments_on_due_date_exception()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_new_total_minutes integer;
+  v_old_total_minutes integer := 0;
+  v_delta_minutes integer;
+  v_owner_changed boolean := false;
+  extension_interval interval;
+  affected_student_ids uuid[];
+  v_group_id bigint;
+  v_old_group_id bigint;
+  v_self_review_rubric_id bigint;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    IF COALESCE(OLD.hours, 0) < 0 OR COALESCE(OLD.minutes, 0) < 0 THEN
+      IF OLD.assignment_group_id IS NOT NULL THEN
+        PERFORM public._sync_group_self_review_due_dates(OLD.assignment_id, OLD.assignment_group_id);
+      ELSIF OLD.student_id IS NOT NULL THEN
+        SELECT agm.assignment_group_id INTO v_group_id
+        FROM public.assignment_groups_members agm
+        WHERE agm.assignment_id = OLD.assignment_id
+          AND agm.profile_id = OLD.student_id
+        LIMIT 1;
+
+        IF v_group_id IS NOT NULL THEN
+          PERFORM public._sync_group_self_review_due_dates(OLD.assignment_id, v_group_id);
+        ELSE
+          PERFORM public._sync_individual_self_review_due_dates(OLD.assignment_id, OLD.student_id);
+        END IF;
+      END IF;
+    END IF;
+    RETURN OLD;
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    v_owner_changed :=
+      NEW.assignment_id IS DISTINCT FROM OLD.assignment_id
+      OR NEW.student_id IS DISTINCT FROM OLD.student_id
+      OR NEW.assignment_group_id IS DISTINCT FROM OLD.assignment_group_id;
+
+    -- Moving a negative (early-finalization) exception to a different student, group, or
+    -- assignment acts as removing it from OLD, restoring OLD's submission deadline; refresh OLD's
+    -- incomplete self-review deadlines before handling NEW.
+    IF v_owner_changed AND (COALESCE(OLD.hours, 0) < 0 OR COALESCE(OLD.minutes, 0) < 0) THEN
+      IF OLD.assignment_group_id IS NOT NULL THEN
+        PERFORM public._sync_group_self_review_due_dates(OLD.assignment_id, OLD.assignment_group_id);
+      ELSIF OLD.student_id IS NOT NULL THEN
+        SELECT agm.assignment_group_id INTO v_old_group_id
+        FROM public.assignment_groups_members agm
+        WHERE agm.assignment_id = OLD.assignment_id
+          AND agm.profile_id = OLD.student_id
+        LIMIT 1;
+
+        IF v_old_group_id IS NOT NULL THEN
+          PERFORM public._sync_group_self_review_due_dates(OLD.assignment_id, v_old_group_id);
+        ELSE
+          PERFORM public._sync_individual_self_review_due_dates(OLD.assignment_id, OLD.student_id);
+        END IF;
+      END IF;
+    END IF;
+  END IF;
+
+  v_new_total_minutes := COALESCE(NEW.hours, 0) * 60 + COALESCE(NEW.minutes, 0);
+
+  IF COALESCE(NEW.hours, 0) < 0 OR COALESCE(NEW.minutes, 0) < 0 OR v_new_total_minutes <= 0 THEN
+    -- Reducing or zeroing out a negative early-finalization exception on the same target can also
+    -- restore the submission deadline; recompute affected self-reviews without shortening existing ones.
+    IF TG_OP = 'UPDATE'
+       AND NOT v_owner_changed
+       AND (COALESCE(OLD.hours, 0) < 0 OR COALESCE(OLD.minutes, 0) < 0)
+       AND v_new_total_minutes > (COALESCE(OLD.hours, 0) * 60 + COALESCE(OLD.minutes, 0)) THEN
+      IF NEW.assignment_group_id IS NOT NULL THEN
+        PERFORM public._sync_group_self_review_due_dates(NEW.assignment_id, NEW.assignment_group_id);
+      ELSIF NEW.student_id IS NOT NULL THEN
+        SELECT agm.assignment_group_id INTO v_group_id
+        FROM public.assignment_groups_members agm
+        WHERE agm.assignment_id = NEW.assignment_id
+          AND agm.profile_id = NEW.student_id
+        LIMIT 1;
+
+        IF v_group_id IS NOT NULL THEN
+          PERFORM public._sync_group_self_review_due_dates(NEW.assignment_id, v_group_id);
+        ELSE
+          PERFORM public._sync_individual_self_review_due_dates(NEW.assignment_id, NEW.student_id);
+        END IF;
+      END IF;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'UPDATE' AND NOT v_owner_changed THEN
+    v_old_total_minutes := GREATEST(0, COALESCE(OLD.hours, 0) * 60 + COALESCE(OLD.minutes, 0));
+    v_delta_minutes := v_new_total_minutes - v_old_total_minutes;
+    IF v_delta_minutes <= 0 THEN
+      RETURN NEW;
+    END IF;
+  ELSE
+    v_delta_minutes := v_new_total_minutes;
+  END IF;
+
+  extension_interval := make_interval(mins => v_delta_minutes);
+
+  SELECT a.self_review_rubric_id
+  INTO v_self_review_rubric_id
+  FROM public.assignments a
+  WHERE a.id = NEW.assignment_id;
+
+  IF NEW.assignment_group_id IS NOT NULL THEN
+    v_group_id := NEW.assignment_group_id;
+    SELECT ARRAY_AGG(agm.profile_id) INTO affected_student_ids
+    FROM public.assignment_groups_members agm
+    WHERE agm.assignment_group_id = NEW.assignment_group_id
+      AND agm.assignment_id = NEW.assignment_id;
+  ELSIF NEW.student_id IS NOT NULL THEN
+    affected_student_ids := ARRAY[NEW.student_id];
+    SELECT agm.assignment_group_id INTO v_group_id
+    FROM public.assignment_groups_members agm
+    WHERE agm.assignment_id = NEW.assignment_id
+      AND agm.profile_id = NEW.student_id
+    LIMIT 1;
+  ELSE
+    RETURN NEW;
+  END IF;
+
+  IF v_group_id IS NOT NULL THEN
+    PERFORM public._sync_group_self_review_due_dates(NEW.assignment_id, v_group_id);
+  ELSIF NEW.student_id IS NOT NULL THEN
+    PERFORM public._sync_individual_self_review_due_dates(NEW.assignment_id, NEW.student_id);
+  END IF;
+
+  IF affected_student_ids IS NOT NULL AND array_length(affected_student_ids, 1) > 0 THEN
+    UPDATE public.review_assignments ra
+    SET due_date = ra.due_date + extension_interval
+    FROM public.rubrics r
+    WHERE ra.assignment_id = NEW.assignment_id
+      AND ra.assignee_profile_id = ANY(affected_student_ids)
+      AND r.id = ra.rubric_id
+      AND ra.rubric_id IS DISTINCT FROM v_self_review_rubric_id
+      AND r.review_round IS DISTINCT FROM 'self-review'
+      AND ra.completed_at IS NULL
+      AND ra.release_date IS NULL
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.auto_assigned_review_assignments aara
+        WHERE aara.review_assignment_id = ra.id
+      );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.extend_review_assignments_on_due_date_exception() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trigger_extend_review_assignments_on_due_date_exception ON public.assignment_due_date_exceptions;
+CREATE TRIGGER trigger_extend_review_assignments_on_due_date_exception
+AFTER INSERT OR UPDATE OF hours, minutes, student_id, assignment_group_id, assignment_id OR DELETE
+ON public.assignment_due_date_exceptions
+FOR EACH ROW
+EXECUTE FUNCTION public.extend_review_assignments_on_due_date_exception();
+
 -- When an auto-assigned review assignment is moved to a new active submission on resubmission,
 -- extend its due_date (never shorten it) so graders still receive at least `review_due_hours`
 -- from now / the new submission / the updated effective deadline.
@@ -646,36 +1274,60 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  IF NOT EXISTS (
-    SELECT 1
-    FROM public.auto_assigned_review_assignments aara
-    WHERE aara.review_assignment_id = OLD.id
-  ) THEN
+  -- Preserve explicitly supplied (including retained) deadlines during manual review edits
+  -- via save_manual_review_assignment, during bulk_assign_reviews stale-row repairs (where
+  -- Phase 2 moves an existing automated review onto the active submission without changing its
+  -- deadline or stripping auto_assigned_review_assignments), and whenever staff explicitly change
+  -- due_date or assignee_profile_id alongside submission_id. Automatic resubmission retargets
+  -- only update submission_id without setting those RPC flags or changing due_date/assignee_profile_id.
+  IF pg_catalog.current_setting('pawtograder.in_manual_review_assignment_rpc', true) = '1'
+     OR pg_catalog.current_setting('pawtograder.in_bulk_assign_reviews', true) = '1'
+     OR NEW.due_date IS DISTINCT FROM OLD.due_date
+     OR NEW.assignee_profile_id IS DISTINCT FROM OLD.assignee_profile_id THEN
     RETURN NEW;
   END IF;
 
-  SELECT * INTO v_policy
-  FROM public.assignment_grading_policies gp
-  WHERE gp.assignment_id = NEW.assignment_id
-    AND gp.enabled = true;
+  -- Skip only if the moved review assignment itself remains marked completed. Do not consult
+  -- submission_reviews.completed_at here because update_review_assignments_on_submission_deactivation
+  -- updates review_assignments (clearing completed_at) BEFORE relinking and reopening the
+  -- replacement submission_reviews row (including when reactivating a previously graded submission).
+  IF NEW.completed_at IS NOT NULL THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT aara.review_due_hours INTO v_due_hours
+  FROM public.auto_assigned_review_assignments aara
+  WHERE aara.review_assignment_id = OLD.id;
 
   IF NOT FOUND THEN
     RETURN NEW;
   END IF;
 
-  IF v_policy.profile_id IS NOT NULL THEN
-    SELECT p.review_due_hours INTO v_due_hours
-    FROM public.course_grading_profiles p
-    WHERE p.id = v_policy.profile_id
-      AND p.class_id = NEW.class_id;
+  IF v_due_hours IS NULL THEN
+    SELECT * INTO v_policy
+    FROM public.assignment_grading_policies gp
+    WHERE gp.assignment_id = NEW.assignment_id
+      AND gp.enabled = true;
+
     IF NOT FOUND THEN
       RETURN NEW;
     END IF;
-  ELSE
-    v_due_hours := v_policy.review_due_hours;
+
+    IF v_policy.profile_id IS NOT NULL THEN
+      SELECT p.review_due_hours INTO v_due_hours
+      FROM public.course_grading_profiles p
+      WHERE p.id = v_policy.profile_id
+        AND p.class_id = NEW.class_id;
+      IF NOT FOUND THEN
+        RETURN NEW;
+      END IF;
+    ELSE
+      v_due_hours := v_policy.review_due_hours;
+    END IF;
   END IF;
 
-  SELECT s.id, s.profile_id, s.assignment_group_id, s.created_at, a.due_date AS assignment_due_date
+  SELECT s.id, s.profile_id, s.assignment_group_id, s.created_at, s.ingestion_pending, s.submitted_via,
+         a.due_date AS assignment_due_date
   INTO v_sub
   FROM public.submissions s
   JOIN public.assignments a ON a.id = s.assignment_id
@@ -685,35 +1337,40 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  IF v_sub.assignment_group_id IS NOT NULL THEN
-    SELECT COALESCE(
-      MAX(
-        public._calculate_effective_due_date(NEW.assignment_id, agm.profile_id)
-        + COALESCE((
-            SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
-            FROM public.assignment_due_date_exceptions e
-            WHERE e.assignment_id = NEW.assignment_id
-              AND (e.student_id = agm.profile_id OR e.assignment_group_id = v_sub.assignment_group_id)
-          ), interval '0')
-      ),
-      v_sub.assignment_due_date
-    )
-    INTO v_effective_due
-    FROM public.assignment_groups_members agm
-    WHERE agm.assignment_group_id = v_sub.assignment_group_id
-      AND agm.assignment_id = NEW.assignment_id;
-  ELSIF v_sub.profile_id IS NOT NULL THEN
-    v_effective_due :=
-      public._calculate_effective_due_date(NEW.assignment_id, v_sub.profile_id)
-      + COALESCE((
-          SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
-          FROM public.assignment_due_date_exceptions e
-          WHERE e.assignment_id = NEW.assignment_id
-            AND e.student_id = v_sub.profile_id
-        ), interval '0');
-  ELSE
-    v_effective_due := v_sub.assignment_due_date;
+  -- Defer deadline extension while the replacement submission is still ingestion_pending (it
+  -- will be refreshed once ingestion completes) or while a two-phase upload submission has not
+  -- yet had its files attached (refreshed when the first submission_files rows arrive).
+  -- Likewise, if we are rolling back from a rejected pending submission to an older submission,
+  -- preserve the original deadline.
+  IF COALESCE(v_sub.ingestion_pending, false) = true THEN
+    RETURN NEW;
   END IF;
+
+  IF v_sub.submitted_via = 'upload'
+     AND NOT EXISTS (
+       SELECT 1
+       FROM public.submission_files sf
+       WHERE sf.submission_id = v_sub.id
+     ) THEN
+    RETURN NEW;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM public.submissions old_s
+    WHERE old_s.id = OLD.submission_id
+      AND COALESCE(old_s.ingestion_pending, false) = true
+      AND v_sub.id < old_s.id
+  ) THEN
+    RETURN NEW;
+  END IF;
+
+  v_effective_due := public._effective_submission_due_date(
+    NEW.assignment_id,
+    v_sub.assignment_due_date,
+    v_sub.profile_id,
+    v_sub.assignment_group_id
+  );
 
   v_new_due := GREATEST(now(), v_effective_due, v_sub.created_at) + make_interval(hours => v_due_hours);
   NEW.due_date := GREATEST(OLD.due_date, v_new_due);
@@ -730,11 +1387,484 @@ FOR EACH ROW
 WHEN (NEW.submission_id IS DISTINCT FROM OLD.submission_id)
 EXECUTE FUNCTION public._refresh_auto_assigned_review_due_date();
 
+-- Coordinate direct writes to assignment_due_date_exceptions (such as staff extension modals
+-- and token grants) with the same advisory lock used by apply_late_token_extension,
+-- finalize_submission_early, ingest_pr_submission, authorize_to_create_own_due_date_extension,
+-- and _auto_assign_reviews_for_assignment. Because group deadlines depend on both group-level
+-- exceptions and each member's individual exceptions, acquiring a group exception lock also
+-- locks every current member's individual exception key in strict ascending lock-key order so
+-- concurrent individual-member extensions and group token charges serialize without deadlocks.
+CREATE OR REPLACE FUNCTION public.acquire_assignment_due_date_exception_lock(
+  _assignment_id bigint,
+  _student_id uuid,
+  _assignment_group_id bigint
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_lock_key bigint;
+BEGIN
+  IF _assignment_group_id IS NOT NULL THEN
+    FOR v_lock_key IN
+      SELECT DISTINCT lk.lock_key
+      FROM (
+        SELECT public.assignment_due_date_exception_lock_key(_assignment_id, NULL, _assignment_group_id) AS lock_key
+        UNION ALL
+        SELECT public.assignment_due_date_exception_lock_key(_assignment_id, agm.profile_id, NULL) AS lock_key
+        FROM public.assignment_groups_members agm
+        WHERE agm.assignment_id = _assignment_id
+          AND agm.assignment_group_id = _assignment_group_id
+      ) lk
+      ORDER BY lk.lock_key ASC
+    LOOP
+      PERFORM pg_advisory_xact_lock(v_lock_key);
+    END LOOP;
+  ELSE
+    PERFORM pg_advisory_xact_lock(
+      public.assignment_due_date_exception_lock_key(_assignment_id, _student_id, NULL)
+    );
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.acquire_assignment_due_date_exception_lock(bigint, uuid, bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.acquire_assignment_due_date_exception_lock(bigint, uuid, bigint) TO service_role;
+
+CREATE OR REPLACE FUNCTION public._assignment_due_date_exceptions_acquire_lock()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_lock_key bigint;
+  v_now_clock timestamptz;
+  v_prev_max_at timestamptz;
+  v_prev_max_id bigint;
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    PERFORM public.acquire_assignment_due_date_exception_lock(
+      NEW.assignment_id,
+      NEW.student_id,
+      NEW.assignment_group_id
+    );
+    -- Preserve default now() when no newer serialized write committed while this transaction waited
+    -- on locks, so single-transaction queries comparing created_at <= now() remain consistent.
+    -- If a newer transaction committed on this target while this transaction waited for locks
+    -- (either at a later created_at, or at the exact same timestamp with a higher pre-allocated id),
+    -- advance created_at to the post-lock monotonic wall-clock time strictly past that write.
+    IF NEW.created_at = now() THEN
+      v_now_clock := clock_timestamp();
+      SELECT e.created_at, e.id
+      INTO v_prev_max_at, v_prev_max_id
+      FROM public.assignment_due_date_exceptions e
+      WHERE e.assignment_id = NEW.assignment_id
+        AND (
+          (NEW.assignment_group_id IS NOT NULL AND e.assignment_group_id = NEW.assignment_group_id)
+          OR (NEW.assignment_group_id IS NULL AND e.student_id = NEW.student_id AND e.assignment_group_id IS NULL)
+        )
+        AND e.created_at <= v_now_clock + interval '1 second'
+      ORDER BY e.created_at DESC, e.id DESC
+      LIMIT 1;
+
+      IF v_prev_max_at IS NOT NULL
+         AND (
+           v_prev_max_at > NEW.created_at
+           OR (v_prev_max_at = NEW.created_at AND v_prev_max_id >= NEW.id)
+         ) THEN
+        NEW.created_at := GREATEST(
+          v_now_clock,
+          v_prev_max_at + interval '1 microsecond'
+        );
+      END IF;
+    END IF;
+    RETURN NEW;
+  ELSIF TG_OP = 'DELETE' THEN
+    PERFORM public.acquire_assignment_due_date_exception_lock(
+      OLD.assignment_id,
+      OLD.student_id,
+      OLD.assignment_group_id
+    );
+    RETURN OLD;
+  ELSE
+    FOR v_lock_key IN
+      SELECT DISTINCT lk.lock_key
+      FROM (
+        SELECT public.assignment_due_date_exception_lock_key(OLD.assignment_id, OLD.student_id, OLD.assignment_group_id) AS lock_key
+        UNION ALL
+        SELECT public.assignment_due_date_exception_lock_key(OLD.assignment_id, agm.profile_id, NULL) AS lock_key
+        FROM public.assignment_groups_members agm
+        WHERE OLD.assignment_group_id IS NOT NULL
+          AND agm.assignment_id = OLD.assignment_id
+          AND agm.assignment_group_id = OLD.assignment_group_id
+        UNION ALL
+        SELECT public.assignment_due_date_exception_lock_key(NEW.assignment_id, NEW.student_id, NEW.assignment_group_id) AS lock_key
+        UNION ALL
+        SELECT public.assignment_due_date_exception_lock_key(NEW.assignment_id, agm.profile_id, NULL) AS lock_key
+        FROM public.assignment_groups_members agm
+        WHERE NEW.assignment_group_id IS NOT NULL
+          AND agm.assignment_id = NEW.assignment_id
+          AND agm.assignment_group_id = NEW.assignment_group_id
+      ) lk
+      ORDER BY lk.lock_key ASC
+    LOOP
+      PERFORM pg_advisory_xact_lock(v_lock_key);
+    END LOOP;
+    RETURN NEW;
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._assignment_due_date_exceptions_acquire_lock() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_assignment_due_date_exceptions_acquire_lock ON public.assignment_due_date_exceptions;
+CREATE TRIGGER trg_assignment_due_date_exceptions_acquire_lock
+BEFORE INSERT OR UPDATE OR DELETE ON public.assignment_due_date_exceptions
+FOR EACH ROW
+EXECUTE FUNCTION public._assignment_due_date_exceptions_acquire_lock();
+
+-- Batch-insert assignment_due_date_exceptions rows while acquiring ALL submitter and group-member
+-- advisory lock keys for the entire batch in strict ascending lock-key order BEFORE inserting any
+-- row, matching _auto_assign_reviews_for_assignment so concurrent bulk grants and automated
+-- grading sweeps cannot deadlock. When p_include_finalized is false, rechecks active early
+-- finalization under the acquired locks so a student/group who finalized after the UI filtered
+-- targets is never unintentionally reopened. SECURITY INVOKER preserves all caller RLS policies.
+CREATE OR REPLACE FUNCTION public.insert_assignment_due_date_exceptions_batch(
+  p_rows jsonb,
+  p_include_finalized boolean DEFAULT true
+)
+RETURNS bigint[]
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_lock_key bigint;
+  v_inserted_ids bigint[];
+BEGIN
+  IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' THEN
+    RAISE EXCEPTION 'p_rows must be a JSON array';
+  END IF;
+
+  FOR v_lock_key IN
+    WITH parsed AS (
+      SELECT
+        (elem->>'assignment_id')::bigint AS assignment_id,
+        NULLIF(elem->>'student_id', '')::uuid AS student_id,
+        NULLIF(elem->>'assignment_group_id', '')::bigint AS assignment_group_id
+      FROM jsonb_array_elements(p_rows) AS elem
+    ),
+    keys AS (
+      SELECT public.assignment_due_date_exception_lock_key(p.assignment_id, p.student_id, p.assignment_group_id) AS lock_key
+      FROM parsed p
+      WHERE p.assignment_id IS NOT NULL
+      UNION ALL
+      SELECT public.assignment_due_date_exception_lock_key(p.assignment_id, agm.profile_id, NULL) AS lock_key
+      FROM parsed p
+      JOIN public.assignment_groups_members agm
+        ON agm.assignment_id = p.assignment_id
+       AND agm.assignment_group_id = p.assignment_group_id
+      WHERE p.assignment_id IS NOT NULL
+        AND p.assignment_group_id IS NOT NULL
+    )
+    SELECT DISTINCT k.lock_key
+    FROM keys k
+    ORDER BY k.lock_key ASC
+  LOOP
+    PERFORM pg_advisory_xact_lock(v_lock_key);
+  END LOOP;
+
+  WITH parsed_rows AS (
+    SELECT
+      (elem->>'class_id')::bigint AS class_id,
+      (elem->>'assignment_id')::bigint AS assignment_id,
+      NULLIF(elem->>'student_id', '')::uuid AS student_id,
+      NULLIF(elem->>'assignment_group_id', '')::bigint AS assignment_group_id,
+      NULLIF(elem->>'creator_id', '')::uuid AS creator_id,
+      COALESCE((elem->>'hours')::integer, 0) AS hours,
+      COALESCE((elem->>'minutes')::integer, 0) AS minutes,
+      NULLIF(elem->>'target_due_date', '')::timestamptz AS target_due_date,
+      COALESCE((elem->>'tokens_consumed')::integer, 0) AS tokens_consumed,
+      elem->>'note' AS note
+    FROM jsonb_array_elements(p_rows) AS elem
+  ),
+  resolved_rows AS (
+    SELECT
+      pr.class_id,
+      pr.assignment_id,
+      pr.student_id,
+      pr.assignment_group_id,
+      pr.creator_id,
+      pr.tokens_consumed,
+      pr.note,
+      pr.target_due_date,
+      CASE
+        WHEN pr.target_due_date IS NOT NULL THEN
+          CEIL(
+            EXTRACT(
+              EPOCH FROM (
+                pr.target_due_date - (
+                  CASE
+                    WHEN pr.assignment_group_id IS NOT NULL THEN
+                      COALESCE(
+                        (
+                          SELECT MAX(
+                            public.calculate_effective_due_date(pr.assignment_id, agm.profile_id)
+                            + GREATEST(
+                                interval '0',
+                                COALESCE((
+                                  SELECT SUM(make_interval(hours => ei.hours, mins => ei.minutes))
+                                  FROM public.assignment_due_date_exceptions ei
+                                  WHERE ei.assignment_id = pr.assignment_id
+                                    AND ei.student_id = agm.profile_id
+                                ), interval '0')
+                              )
+                            + COALESCE((
+                                SELECT SUM(make_interval(hours => eg.hours, mins => eg.minutes))
+                                FROM public.assignment_due_date_exceptions eg
+                                WHERE eg.assignment_id = pr.assignment_id
+                                  AND eg.assignment_group_id = pr.assignment_group_id
+                              ), interval '0')
+                          )
+                          FROM public.assignment_groups_members agm
+                          WHERE agm.assignment_group_id = pr.assignment_group_id
+                            AND agm.assignment_id = pr.assignment_id
+                            AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.user_roles ur
+                              WHERE ur.class_id = agm.class_id
+                                AND ur.private_profile_id = agm.profile_id
+                                AND ur.disabled = true
+                            )
+                        ),
+                        (SELECT a.due_date FROM public.assignments a WHERE a.id = pr.assignment_id)
+                        + COALESCE((
+                            SELECT SUM(make_interval(hours => eg2.hours, mins => eg2.minutes))
+                            FROM public.assignment_due_date_exceptions eg2
+                            WHERE eg2.assignment_id = pr.assignment_id
+                              AND eg2.assignment_group_id = pr.assignment_group_id
+                          ), interval '0')
+                      )
+                    ELSE
+                      public.calculate_effective_due_date(pr.assignment_id, pr.student_id)
+                      + COALESCE((
+                          SELECT SUM(make_interval(hours => ei2.hours, mins => ei2.minutes))
+                          FROM public.assignment_due_date_exceptions ei2
+                          WHERE ei2.assignment_id = pr.assignment_id
+                            AND ei2.student_id = pr.student_id
+                            AND ei2.assignment_group_id IS NULL
+                        ), interval '0')
+                  END
+                )
+              )
+            ) / 60.0
+          )::integer
+        ELSE
+          (pr.hours * 60 + pr.minutes)
+      END AS resolved_total_minutes,
+      pr.hours AS raw_hours,
+      pr.minutes AS raw_minutes
+    FROM parsed_rows pr
+  ),
+  inserted AS (
+    INSERT INTO public.assignment_due_date_exceptions (
+      class_id,
+      assignment_id,
+      student_id,
+      assignment_group_id,
+      creator_id,
+      hours,
+      minutes,
+      tokens_consumed,
+      note
+    )
+    SELECT
+      rr.class_id,
+      rr.assignment_id,
+      rr.student_id,
+      rr.assignment_group_id,
+      rr.creator_id,
+      CASE WHEN rr.target_due_date IS NOT NULL THEN rr.resolved_total_minutes / 60 ELSE rr.raw_hours END,
+      CASE WHEN rr.target_due_date IS NOT NULL THEN rr.resolved_total_minutes % 60 ELSE rr.raw_minutes END,
+      rr.tokens_consumed,
+      rr.note
+    FROM resolved_rows rr
+    WHERE (rr.target_due_date IS NULL OR rr.resolved_total_minutes > 0)
+      AND (
+        COALESCE(p_include_finalized, true) = true
+       OR NOT EXISTS (
+         SELECT 1
+         FROM (
+           SELECT ef.id, ef.created_at
+           FROM public.assignment_due_date_exceptions ef
+           WHERE ef.assignment_id = rr.assignment_id
+             AND (
+               (rr.assignment_group_id IS NOT NULL AND ef.assignment_group_id = rr.assignment_group_id)
+               OR (rr.assignment_group_id IS NULL AND ef.student_id = rr.student_id)
+             )
+             AND (COALESCE(ef.hours, 0) < 0 OR COALESCE(ef.minutes, 0) < 0)
+           ORDER BY ef.created_at DESC, ef.id DESC
+           LIMIT 1
+         ) latest_neg
+         WHERE NOT EXISTS (
+           SELECT 1
+           FROM public.assignment_due_date_exceptions pos
+           WHERE pos.assignment_id = rr.assignment_id
+             AND (
+               (rr.assignment_group_id IS NOT NULL AND pos.assignment_group_id = rr.assignment_group_id)
+               OR (rr.assignment_group_id IS NULL AND pos.student_id = rr.student_id)
+             )
+             AND (COALESCE(pos.hours, 0) * 60 + COALESCE(pos.minutes, 0)) > 0
+             AND (
+               pos.created_at > latest_neg.created_at
+               OR (pos.created_at = latest_neg.created_at AND pos.id > latest_neg.id)
+             )
+         )
+       )
+      )
+    RETURNING id
+  )
+  SELECT COALESCE(array_agg(id ORDER BY id), '{}'::bigint[])
+  INTO v_inserted_ids
+  FROM inserted;
+
+  RETURN v_inserted_ids;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.insert_assignment_due_date_exceptions_batch(jsonb, boolean) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.insert_assignment_due_date_exceptions_batch(jsonb, boolean) TO authenticated, service_role;
+
 -- When a student/group receives a positive due-date extension after an automated review was
 -- already assigned, push the grader's review due_date forward (never shorten it) so graders
 -- aren't flagged overdue while the student still has time to submit.
--- Also clears `next_check_at` when a negative (early-finalization) exception arrives so the
--- next cron run picks up the finalized submission promptly.
+-- Shared helper for extending an incomplete auto-assigned review's due_date when a student's
+-- effective deadline moves later (or deferred ingestion/upload completes).
+-- Always locks review_assignments FIRST (FOR NO KEY UPDATE) to match the global ra -> aara lock
+-- order used by FK ON DELETE CASCADE, manual AFTER UPDATE ownership clearing,
+-- save_manual_review_assignment, and bulk_assign_reviews, then revalidates automation ownership
+-- (auto_assigned_review_assignments), linked submission_reviews completion, and active submission
+-- state in fresh READ COMMITTED statements so a concurrent manual deadline or assignee edit is
+-- never overwritten.
+CREATE OR REPLACE FUNCTION public._extend_auto_assigned_review_due_date(
+  p_review_assignment_id bigint,
+  p_assignment_due timestamptz,
+  p_fallback_due_hours integer,
+  p_use_now boolean DEFAULT false
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_ra record;
+  v_stored_due_hours integer;
+  v_due_hours integer;
+  v_sub record;
+  v_effective_due timestamptz;
+  v_new_due timestamptz;
+  v_prev_auto text;
+BEGIN
+  SELECT
+    ra.id,
+    ra.assignment_id,
+    ra.submission_id,
+    ra.submission_review_id,
+    ra.assignee_profile_id,
+    ra.due_date,
+    ra.completed_at
+  INTO v_ra
+  FROM public.review_assignments ra
+  WHERE ra.id = p_review_assignment_id
+  FOR NO KEY UPDATE;
+
+  IF NOT FOUND OR v_ra.completed_at IS NOT NULL THEN
+    RETURN;
+  END IF;
+
+  -- Fresh query AFTER locking review_assignments ensures READ COMMITTED observes any concurrent
+  -- manual edit that deleted auto_assigned_review_assignments before releasing ra's row lock.
+  SELECT aara.review_due_hours
+  INTO v_stored_due_hours
+  FROM public.auto_assigned_review_assignments aara
+  WHERE aara.review_assignment_id = v_ra.id;
+
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  v_due_hours := COALESCE(v_stored_due_hours, p_fallback_due_hours);
+  IF v_due_hours IS NULL THEN
+    RETURN;
+  END IF;
+
+  IF v_ra.submission_review_id IS NOT NULL AND EXISTS (
+    SELECT 1
+    FROM public.submission_reviews sr
+    WHERE sr.id = v_ra.submission_review_id
+      AND sr.completed_at IS NOT NULL
+      AND (
+        sr.grader IS NOT DISTINCT FROM v_ra.assignee_profile_id
+        OR NOT EXISTS (
+          SELECT 1
+          FROM public.review_assignment_rubric_parts rarp
+          WHERE rarp.review_assignment_id = v_ra.id
+        )
+      )
+  ) THEN
+    RETURN;
+  END IF;
+
+  SELECT s.profile_id, s.assignment_group_id, s.created_at
+  INTO v_sub
+  FROM public.submissions s
+  WHERE s.id = v_ra.submission_id
+    AND s.is_active = true;
+
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  v_effective_due := public._effective_submission_due_date(
+    v_ra.assignment_id,
+    p_assignment_due,
+    v_sub.profile_id,
+    v_sub.assignment_group_id
+  );
+
+  IF p_use_now THEN
+    v_new_due := GREATEST(now(), v_effective_due, v_sub.created_at) + make_interval(hours => v_due_hours);
+  ELSE
+    v_new_due := GREATEST(v_effective_due, v_sub.created_at) + make_interval(hours => v_due_hours);
+  END IF;
+
+  IF v_new_due > v_ra.due_date THEN
+    v_prev_auto := pg_catalog.current_setting('pawtograder.in_auto_assign_reviews', true);
+    BEGIN
+      PERFORM set_config('pawtograder.in_auto_assign_reviews', '1', true);
+      UPDATE public.review_assignments
+      SET due_date = GREATEST(due_date, v_new_due)
+      WHERE id = v_ra.id
+        AND due_date < v_new_due;
+      PERFORM set_config('pawtograder.in_auto_assign_reviews', COALESCE(v_prev_auto, '0'), true);
+    EXCEPTION WHEN OTHERS THEN
+      PERFORM set_config('pawtograder.in_auto_assign_reviews', COALESCE(v_prev_auto, '0'), true);
+      RAISE;
+    END;
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._extend_auto_assigned_review_due_date(bigint, timestamptz, integer, boolean) FROM PUBLIC, anon, authenticated;
+
+-- Also invalidates `next_check_at` whenever an exception is deleted, shortened, negative
+-- (early-finalization), or reduces remaining class/assignment late-token balance so the next
+-- cron sweep picks up newly ready submissions promptly.
 CREATE OR REPLACE FUNCTION public._refresh_auto_assigned_review_due_date_on_extension()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -748,121 +1878,248 @@ DECLARE
   v_ra record;
   v_effective_due timestamptz;
   v_new_due timestamptz;
+  v_owner_changed boolean := false;
+  v_old_target_assignment_id bigint := NULL;
+  v_old_target_student_id uuid := NULL;
+  v_old_target_group_id bigint := NULL;
+  v_new_target_assignment_id bigint := NULL;
+  v_new_target_student_id uuid := NULL;
+  v_new_target_group_id bigint := NULL;
+  v_target record;
 BEGIN
-  IF COALESCE(NEW.hours, 0) < 0 OR COALESCE(NEW.minutes, 0) < 0 THEN
-    UPDATE public.assignment_grading_policies
+  IF TG_OP = 'DELETE' THEN
+    UPDATE public.assignment_grading_policies gp
     SET next_check_at = NULL,
+        invalidation_seq = invalidation_seq + 1,
         updated_at = now()
-    WHERE assignment_id = NEW.assignment_id
-      AND enabled = true
-      AND next_check_at IS NOT NULL;
-    RETURN NEW;
-  END IF;
-
-  IF COALESCE(NEW.hours, 0) <= 0 AND COALESCE(NEW.minutes, 0) <= 0 THEN
-    RETURN NEW;
-  END IF;
-
-  SELECT * INTO v_policy
-  FROM public.assignment_grading_policies gp
-  WHERE gp.assignment_id = NEW.assignment_id
-    AND gp.enabled = true;
-
-  IF NOT FOUND THEN
-    RETURN NEW;
-  END IF;
-
-  IF v_policy.profile_id IS NOT NULL THEN
-    SELECT p.review_due_hours INTO v_due_hours
-    FROM public.course_grading_profiles p
-    WHERE p.id = v_policy.profile_id
-      AND p.class_id = v_policy.class_id;
-    IF NOT FOUND THEN
-      RETURN NEW;
-    END IF;
-  ELSE
-    v_due_hours := v_policy.review_due_hours;
-  END IF;
-
-  SELECT a.due_date INTO v_assignment_due
-  FROM public.assignments a
-  WHERE a.id = NEW.assignment_id;
-
-  IF NOT FOUND THEN
-    RETURN NEW;
-  END IF;
-
-  FOR v_ra IN
-    SELECT
-      ra.id AS review_assignment_id,
-      ra.due_date AS current_due_date,
-      s.profile_id,
-      s.assignment_group_id,
-      s.created_at AS submission_created_at
-    FROM public.review_assignments ra
-    JOIN public.auto_assigned_review_assignments aara
-      ON aara.review_assignment_id = ra.id
-    JOIN public.submissions s
-      ON s.id = ra.submission_id
-     AND s.is_active = true
-    WHERE ra.assignment_id = NEW.assignment_id
-      AND ra.completed_at IS NULL
+    FROM public.assignments a
+    WHERE a.id = gp.assignment_id
+      AND gp.enabled = true
       AND (
-        (NEW.student_id IS NOT NULL AND s.profile_id = NEW.student_id)
-        OR (NEW.assignment_group_id IS NOT NULL AND s.assignment_group_id = NEW.assignment_group_id)
+        gp.assignment_id = OLD.assignment_id
         OR (
-          NEW.student_id IS NOT NULL
-          AND s.assignment_group_id IS NOT NULL
-          AND EXISTS (
-            SELECT 1
-            FROM public.assignment_groups_members agm
-            WHERE agm.assignment_group_id = s.assignment_group_id
-              AND agm.assignment_id = NEW.assignment_id
-              AND agm.profile_id = NEW.student_id
-          )
+          COALESCE(OLD.tokens_consumed, 0) < 0
+          AND gp.class_id = OLD.class_id
+          AND COALESCE(a.require_tokens_before_due_date, true) = false
+          AND COALESCE(a.max_late_tokens, 0) > 0
         )
       )
-  LOOP
-    IF v_ra.assignment_group_id IS NOT NULL THEN
-      SELECT COALESCE(
-        MAX(
-          public._calculate_effective_due_date(NEW.assignment_id, agm.profile_id)
-          + COALESCE((
-              SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
-              FROM public.assignment_due_date_exceptions e
-              WHERE e.assignment_id = NEW.assignment_id
-                AND (e.student_id = agm.profile_id OR e.assignment_group_id = v_ra.assignment_group_id)
-            ), interval '0')
-        ),
-        v_assignment_due
-      )
-      INTO v_effective_due
-      FROM public.assignment_groups_members agm
-      WHERE agm.assignment_group_id = v_ra.assignment_group_id
-        AND agm.assignment_id = NEW.assignment_id;
-    ELSIF v_ra.profile_id IS NOT NULL THEN
-      v_effective_due :=
-        public._calculate_effective_due_date(NEW.assignment_id, v_ra.profile_id)
-        + COALESCE((
-            SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
-            FROM public.assignment_due_date_exceptions e
-            WHERE e.assignment_id = NEW.assignment_id
-              AND e.student_id = v_ra.profile_id
-          ), interval '0');
+      AND (
+        gp.next_check_at IS NOT NULL
+        OR NOT pg_try_advisory_xact_lock_shared(
+          hashtext('pawtograder_auto_assign_reviews'),
+          (gp.assignment_id % 2147483647)::integer
+        )
+      );
+
+    -- Deleting a negative (early-finalization) exception restores the student's later deadline,
+    -- so any incomplete automated review already assigned must also have its due_date extended.
+    IF (COALESCE(OLD.hours, 0) * 60 + COALESCE(OLD.minutes, 0)) < 0 THEN
+      v_old_target_assignment_id := OLD.assignment_id;
+      v_old_target_student_id := OLD.student_id;
+      v_old_target_group_id := OLD.assignment_group_id;
+    END IF;
+  ELSE
+    IF TG_OP = 'UPDATE' THEN
+      v_owner_changed :=
+        OLD.assignment_id IS DISTINCT FROM NEW.assignment_id
+        OR OLD.student_id IS DISTINCT FROM NEW.student_id
+        OR OLD.assignment_group_id IS DISTINCT FROM NEW.assignment_group_id
+        OR OLD.class_id IS DISTINCT FROM NEW.class_id;
+    END IF;
+
+    IF v_owner_changed THEN
+      -- Moving an extension to a different student, group, or assignment acts as removing it
+      -- from the old target and adding it to the new target.
+      UPDATE public.assignment_grading_policies gp
+      SET next_check_at = NULL,
+          invalidation_seq = invalidation_seq + 1,
+          updated_at = now()
+      FROM public.assignments a
+      WHERE a.id = gp.assignment_id
+        AND gp.enabled = true
+        AND (
+          gp.assignment_id = OLD.assignment_id
+          OR (
+            COALESCE(OLD.tokens_consumed, 0) < 0
+            AND gp.class_id = OLD.class_id
+            AND COALESCE(a.require_tokens_before_due_date, true) = false
+            AND COALESCE(a.max_late_tokens, 0) > 0
+          )
+          OR ((COALESCE(NEW.hours, 0) < 0 OR COALESCE(NEW.minutes, 0) < 0) AND gp.assignment_id = NEW.assignment_id)
+          OR (
+            COALESCE(NEW.tokens_consumed, 0) > 0
+            AND gp.class_id = NEW.class_id
+            AND COALESCE(a.require_tokens_before_due_date, true) = false
+            AND COALESCE(a.max_late_tokens, 0) > 0
+          )
+        )
+        AND (
+          gp.next_check_at IS NOT NULL
+          OR NOT pg_try_advisory_xact_lock_shared(
+            hashtext('pawtograder_auto_assign_reviews'),
+            (gp.assignment_id % 2147483647)::integer
+          )
+        );
+
+      IF (COALESCE(OLD.hours, 0) * 60 + COALESCE(OLD.minutes, 0)) < 0 THEN
+        v_old_target_assignment_id := OLD.assignment_id;
+        v_old_target_student_id := OLD.student_id;
+        v_old_target_group_id := OLD.assignment_group_id;
+      END IF;
+      IF (COALESCE(NEW.hours, 0) * 60 + COALESCE(NEW.minutes, 0)) > 0 THEN
+        v_new_target_assignment_id := NEW.assignment_id;
+        v_new_target_student_id := NEW.student_id;
+        v_new_target_group_id := NEW.assignment_group_id;
+      END IF;
     ELSE
-      v_effective_due := v_assignment_due;
+      IF (COALESCE(NEW.hours, 0) < 0 OR COALESCE(NEW.minutes, 0) < 0)
+         OR (
+           TG_OP = 'UPDATE'
+           AND (COALESCE(NEW.hours, 0) * 60 + COALESCE(NEW.minutes, 0))
+             < (COALESCE(OLD.hours, 0) * 60 + COALESCE(OLD.minutes, 0))
+         ) THEN
+        UPDATE public.assignment_grading_policies gp
+        SET next_check_at = NULL,
+            invalidation_seq = invalidation_seq + 1,
+            updated_at = now()
+        WHERE gp.assignment_id = NEW.assignment_id
+          AND gp.enabled = true
+          AND (
+            gp.next_check_at IS NOT NULL
+            OR NOT pg_try_advisory_xact_lock_shared(
+              hashtext('pawtograder_auto_assign_reviews'),
+              (gp.assignment_id % 2147483647)::integer
+            )
+          );
+      END IF;
+
+      -- Consuming late tokens (or reducing gifted tokens) shrinks a student's remaining class-wide
+      -- automatic late-token window; invalidate only policies on assignments with automatic late
+      -- tokens enabled (and only when a deferred check or active sweep exists) to avoid class-wide
+      -- write contention on unrelated assignments or bulk extensions.
+      IF (TG_OP = 'INSERT' AND COALESCE(NEW.tokens_consumed, 0) > 0)
+         OR (TG_OP = 'UPDATE' AND COALESCE(NEW.tokens_consumed, 0) > COALESCE(OLD.tokens_consumed, 0)) THEN
+        UPDATE public.assignment_grading_policies gp
+        SET next_check_at = NULL,
+            invalidation_seq = invalidation_seq + 1,
+            updated_at = now()
+        FROM public.assignments a
+        WHERE a.id = gp.assignment_id
+          AND gp.class_id = NEW.class_id
+          AND gp.enabled = true
+          AND COALESCE(a.require_tokens_before_due_date, true) = false
+          AND COALESCE(a.max_late_tokens, 0) > 0
+          AND (
+            gp.next_check_at IS NOT NULL
+            OR NOT pg_try_advisory_xact_lock_shared(
+              hashtext('pawtograder_auto_assign_reviews'),
+              (gp.assignment_id % 2147483647)::integer
+            )
+          );
+      END IF;
+
+      -- Only push existing review due_dates forward when the student's effective deadline actually
+      -- increased (positive INSERT, or UPDATE that strictly increased total extension minutes).
+      -- Reducing a positive extension (e.g. 48h -> 24h) or editing only tokens_consumed must not
+      -- grant a fresh full grading window on existing reviews.
+      IF (TG_OP = 'INSERT' AND (COALESCE(NEW.hours, 0) * 60 + COALESCE(NEW.minutes, 0)) > 0)
+         OR (
+           TG_OP = 'UPDATE'
+           AND (COALESCE(NEW.hours, 0) * 60 + COALESCE(NEW.minutes, 0))
+             > (COALESCE(OLD.hours, 0) * 60 + COALESCE(OLD.minutes, 0))
+         ) THEN
+        v_new_target_assignment_id := NEW.assignment_id;
+        v_new_target_student_id := NEW.student_id;
+        v_new_target_group_id := NEW.assignment_group_id;
+      END IF;
+    END IF;
+  END IF;
+
+  FOR v_target IN
+    SELECT * FROM (
+      VALUES
+        (v_old_target_assignment_id, v_old_target_student_id, v_old_target_group_id),
+        (v_new_target_assignment_id, v_new_target_student_id, v_new_target_group_id)
+    ) AS t(assignment_id, student_id, group_id)
+    WHERE t.assignment_id IS NOT NULL
+  LOOP
+    v_due_hours := NULL;
+    SELECT * INTO v_policy
+    FROM public.assignment_grading_policies gp
+    WHERE gp.assignment_id = v_target.assignment_id
+      AND gp.enabled = true;
+
+    IF FOUND THEN
+      IF v_policy.profile_id IS NOT NULL THEN
+        SELECT p.review_due_hours INTO v_due_hours
+        FROM public.course_grading_profiles p
+        WHERE p.id = v_policy.profile_id
+          AND p.class_id = v_policy.class_id;
+      ELSE
+        v_due_hours := v_policy.review_due_hours;
+      END IF;
     END IF;
 
-    v_new_due := GREATEST(now(), v_effective_due, v_ra.submission_created_at) + make_interval(hours => v_due_hours);
+    SELECT a.due_date INTO v_assignment_due
+    FROM public.assignments a
+    WHERE a.id = v_target.assignment_id;
 
-    IF v_new_due > v_ra.current_due_date THEN
-      UPDATE public.review_assignments
-      SET due_date = v_new_due
-      WHERE id = v_ra.review_assignment_id;
+    IF NOT FOUND THEN
+      CONTINUE;
     END IF;
+
+    FOR v_ra IN
+      SELECT ra.id AS review_assignment_id
+      FROM public.review_assignments ra
+      JOIN public.auto_assigned_review_assignments aara
+        ON aara.review_assignment_id = ra.id
+      JOIN public.submissions s
+        ON s.id = ra.submission_id
+       AND s.is_active = true
+      LEFT JOIN public.submission_reviews sr
+        ON sr.id = ra.submission_review_id
+      WHERE ra.assignment_id = v_target.assignment_id
+        AND ra.completed_at IS NULL
+        AND COALESCE(aara.review_due_hours, v_due_hours) IS NOT NULL
+        AND NOT (
+          sr.completed_at IS NOT NULL
+          AND (
+            sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+            OR NOT EXISTS (
+              SELECT 1
+              FROM public.review_assignment_rubric_parts rarp
+              WHERE rarp.review_assignment_id = ra.id
+            )
+          )
+        )
+        AND (
+          (v_target.student_id IS NOT NULL AND s.profile_id = v_target.student_id)
+          OR (v_target.group_id IS NOT NULL AND s.assignment_group_id = v_target.group_id)
+          OR (
+            v_target.student_id IS NOT NULL
+            AND s.assignment_group_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1
+              FROM public.assignment_groups_members agm
+              WHERE agm.assignment_group_id = s.assignment_group_id
+                AND agm.assignment_id = v_target.assignment_id
+                AND agm.profile_id = v_target.student_id
+            )
+          )
+        )
+      ORDER BY ra.id ASC
+    LOOP
+      PERFORM public._extend_auto_assigned_review_due_date(
+        v_ra.review_assignment_id,
+        v_assignment_due,
+        v_due_hours,
+        false
+      );
+    END LOOP;
   END LOOP;
 
-  RETURN NEW;
+  RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
 END;
 $$;
 
@@ -870,13 +2127,1741 @@ REVOKE ALL ON FUNCTION public._refresh_auto_assigned_review_due_date_on_extensio
 
 DROP TRIGGER IF EXISTS trg_refresh_auto_assigned_review_due_date_on_extension ON public.assignment_due_date_exceptions;
 CREATE TRIGGER trg_refresh_auto_assigned_review_due_date_on_extension
-AFTER INSERT OR UPDATE OF hours, minutes ON public.assignment_due_date_exceptions
+AFTER INSERT OR UPDATE OF hours, minutes, tokens_consumed, student_id, assignment_group_id, assignment_id, class_id OR DELETE
+ON public.assignment_due_date_exceptions
 FOR EACH ROW
 EXECUTE FUNCTION public._refresh_auto_assigned_review_due_date_on_extension();
+
+-- Invalidate cached `next_check_at` whenever deadline, lab-section, or late-token settings
+-- change so deferred submissions are re-evaluated promptly on the next cron tick.
+CREATE OR REPLACE FUNCTION public._invalidate_auto_assign_next_check_on_assignment()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_policy public.assignment_grading_policies%ROWTYPE;
+  v_due_hours integer;
+  v_ra record;
+  v_effective_due timestamptz;
+  v_new_due timestamptz;
+BEGIN
+  UPDATE public.assignment_grading_policies
+  SET next_check_at = NULL,
+      invalidation_seq = invalidation_seq + 1,
+      updated_at = now()
+  WHERE assignment_id = NEW.id
+    AND enabled = true;
+
+  -- When the assignment's base due date or lab-offset deadline changes in a way that can move
+  -- effective deadlines later (including moving base due_date earlier on a lab-based assignment,
+  -- which can disqualify a lab meeting and fall back to a later deadline), extend existing
+  -- incomplete auto-assigned review deadlines (never shortening them), even if auto-assignment
+  -- was later disabled or its linked grading profile was deleted.
+  IF (NEW.due_date > OLD.due_date)
+     OR (NEW.due_date IS DISTINCT FROM OLD.due_date AND NEW.minutes_due_after_lab IS NOT NULL)
+     OR (NEW.minutes_due_after_lab IS DISTINCT FROM OLD.minutes_due_after_lab) THEN
+    v_due_hours := NULL;
+    SELECT * INTO v_policy
+    FROM public.assignment_grading_policies gp
+    WHERE gp.assignment_id = NEW.id
+      AND gp.enabled = true;
+
+    IF FOUND THEN
+      IF v_policy.profile_id IS NOT NULL THEN
+        SELECT p.review_due_hours INTO v_due_hours
+        FROM public.course_grading_profiles p
+        WHERE p.id = v_policy.profile_id
+          AND p.class_id = v_policy.class_id;
+      ELSE
+        v_due_hours := v_policy.review_due_hours;
+      END IF;
+    END IF;
+
+    FOR v_ra IN
+      SELECT ra.id AS review_assignment_id
+      FROM public.review_assignments ra
+      JOIN public.auto_assigned_review_assignments aara
+        ON aara.review_assignment_id = ra.id
+      JOIN public.submissions s
+        ON s.id = ra.submission_id
+       AND s.is_active = true
+      LEFT JOIN public.submission_reviews sr
+        ON sr.id = ra.submission_review_id
+      WHERE ra.assignment_id = NEW.id
+        AND ra.completed_at IS NULL
+        AND COALESCE(aara.review_due_hours, v_due_hours) IS NOT NULL
+        AND NOT (
+          sr.completed_at IS NOT NULL
+          AND (
+            sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+            OR NOT EXISTS (
+              SELECT 1
+              FROM public.review_assignment_rubric_parts rarp
+              WHERE rarp.review_assignment_id = ra.id
+            )
+          )
+        )
+      ORDER BY ra.id ASC
+    LOOP
+      PERFORM public._extend_auto_assigned_review_due_date(
+        v_ra.review_assignment_id,
+        NEW.due_date,
+        v_due_hours,
+        false
+      );
+    END LOOP;
+  END IF;
+
+  -- When ONLY minutes_due_after_lab changes (without due_date changing in the same UPDATE —
+  -- when due_date also changes, trigger_shift_self_review_on_assignment_due_date_change applies
+  -- the single combined effective-deadline delta without double-extending), refresh incomplete
+  -- group and individual self-review deadlines (preserving explicit release_at / release_date
+  -- and active early finalizations, never shortening existing due dates), even when grading
+  -- automation is disabled.
+  IF NEW.minutes_due_after_lab IS DISTINCT FROM OLD.minutes_due_after_lab
+     AND NEW.due_date IS NOT DISTINCT FROM OLD.due_date THEN
+    FOR v_ra IN
+      SELECT DISTINCT COALESCE(
+        s.assignment_group_id,
+        (
+          SELECT agm.assignment_group_id
+          FROM public.assignment_groups_members agm
+          WHERE agm.assignment_id = NEW.id
+            AND agm.profile_id = ra.assignee_profile_id
+          LIMIT 1
+        )
+      ) AS group_id
+      FROM public.review_assignments ra
+      JOIN public.rubrics r
+        ON r.id = ra.rubric_id
+      LEFT JOIN public.submissions s
+        ON s.id = ra.submission_id
+      WHERE ra.assignment_id = NEW.id
+        AND (ra.rubric_id = NEW.self_review_rubric_id OR r.review_round = 'self-review')
+        AND ra.completed_at IS NULL
+        AND ra.release_date IS NULL
+    LOOP
+      IF v_ra.group_id IS NOT NULL THEN
+        PERFORM public._sync_group_self_review_due_dates(NEW.id, v_ra.group_id);
+      END IF;
+    END LOOP;
+
+    FOR v_ra IN
+      SELECT DISTINCT ra.assignee_profile_id
+      FROM public.review_assignments ra
+      JOIN public.rubrics r
+        ON r.id = ra.rubric_id
+      WHERE ra.assignment_id = NEW.id
+        AND (ra.rubric_id = NEW.self_review_rubric_id OR r.review_round = 'self-review')
+        AND ra.completed_at IS NULL
+        AND ra.release_date IS NULL
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm
+          WHERE agm.assignment_id = NEW.id
+            AND agm.profile_id = ra.assignee_profile_id
+        )
+    LOOP
+      PERFORM public._sync_individual_self_review_due_dates(NEW.id, v_ra.assignee_profile_id);
+    END LOOP;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._invalidate_auto_assign_next_check_on_assignment() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_invalidate_auto_assign_next_check_on_assignment ON public.assignments;
+CREATE TRIGGER trg_invalidate_auto_assign_next_check_on_assignment
+AFTER UPDATE OF due_date, minutes_due_after_lab, require_tokens_before_due_date, max_late_tokens, grading_rubric_id
+ON public.assignments
+FOR EACH ROW
+WHEN (
+  NEW.due_date IS DISTINCT FROM OLD.due_date
+  OR NEW.minutes_due_after_lab IS DISTINCT FROM OLD.minutes_due_after_lab
+  OR NEW.require_tokens_before_due_date IS DISTINCT FROM OLD.require_tokens_before_due_date
+  OR NEW.max_late_tokens IS DISTINCT FROM OLD.max_late_tokens
+  OR NEW.grading_rubric_id IS DISTINCT FROM OLD.grading_rubric_id
+)
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_assignment();
+
+CREATE OR REPLACE FUNCTION public._invalidate_auto_assign_next_check_on_class()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_ra record;
+  v_effective_due timestamptz;
+  v_new_due timestamptz;
+  v_coding_due timestamptz;
+  v_ready_base timestamptz;
+  v_sr_min_due timestamptz;
+BEGIN
+  UPDATE public.assignment_grading_policies
+  SET next_check_at = NULL,
+      invalidation_seq = invalidation_seq + 1,
+      updated_at = now()
+  WHERE class_id = NEW.id
+    AND enabled = true;
+
+  -- Changing course time_zone shifts lab-section meeting timestamps, which can move lab-based
+  -- effective deadlines later; extend any incomplete auto-assigned review deadlines accordingly,
+  -- even if auto-assignment was later disabled or its linked grading profile was deleted.
+  IF NEW.time_zone IS DISTINCT FROM OLD.time_zone THEN
+    FOR v_ra IN
+      SELECT
+        ra.id AS review_assignment_id,
+        a.due_date AS assignment_due_date,
+        CASE
+          WHEN gp.assignment_id IS NULL THEN NULL
+          WHEN gp.profile_id IS NOT NULL THEN prof.review_due_hours
+          ELSE gp.review_due_hours
+        END AS fallback_due_hours
+      FROM public.assignments a
+      LEFT JOIN public.assignment_grading_policies gp
+        ON gp.assignment_id = a.id
+       AND gp.enabled = true
+      LEFT JOIN public.course_grading_profiles prof
+        ON prof.id = gp.profile_id
+       AND prof.class_id = gp.class_id
+      JOIN public.review_assignments ra
+        ON ra.assignment_id = a.id
+       AND ra.completed_at IS NULL
+      JOIN public.auto_assigned_review_assignments aara
+        ON aara.review_assignment_id = ra.id
+      JOIN public.submissions s
+        ON s.id = ra.submission_id
+       AND s.is_active = true
+      LEFT JOIN public.submission_reviews sr
+        ON sr.id = ra.submission_review_id
+      WHERE a.class_id = NEW.id
+        AND a.minutes_due_after_lab IS NOT NULL
+        AND COALESCE(
+          aara.review_due_hours,
+          CASE
+            WHEN gp.assignment_id IS NULL THEN NULL
+            WHEN gp.profile_id IS NOT NULL THEN prof.review_due_hours
+            ELSE gp.review_due_hours
+          END
+        ) IS NOT NULL
+        AND NOT (
+          sr.completed_at IS NOT NULL
+          AND (
+            sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+            OR NOT EXISTS (
+              SELECT 1
+              FROM public.review_assignment_rubric_parts rarp
+              WHERE rarp.review_assignment_id = ra.id
+            )
+          )
+        )
+      ORDER BY ra.id ASC
+    LOOP
+      PERFORM public._extend_auto_assigned_review_due_date(
+        v_ra.review_assignment_id,
+        v_ra.assignment_due_date,
+        v_ra.fallback_due_hours,
+        false
+      );
+    END LOOP;
+
+    -- Also refresh incomplete group and individual self-review deadlines on lab-scheduled
+    -- assignments in this class (even when grading automation is disabled), matching the
+    -- lab-schedule trigger (preserving explicit release_at/release_date and active early
+    -- finalizations, never shortening existing due dates).
+    FOR v_ra IN
+      SELECT DISTINCT
+        a.id AS assignment_id,
+        COALESCE(
+          s.assignment_group_id,
+          (
+            SELECT agm.assignment_group_id
+            FROM public.assignment_groups_members agm
+            WHERE agm.assignment_id = a.id
+              AND agm.profile_id = ra.assignee_profile_id
+            LIMIT 1
+          )
+        ) AS group_id
+      FROM public.assignments a
+      JOIN public.review_assignments ra
+        ON ra.assignment_id = a.id
+       AND ra.completed_at IS NULL
+       AND ra.release_date IS NULL
+      JOIN public.rubrics r
+        ON r.id = ra.rubric_id
+      LEFT JOIN public.submissions s
+        ON s.id = ra.submission_id
+      WHERE a.class_id = NEW.id
+        AND a.archived_at IS NULL
+        AND a.minutes_due_after_lab IS NOT NULL
+        AND (ra.rubric_id = a.self_review_rubric_id OR r.review_round = 'self-review')
+    LOOP
+      IF v_ra.group_id IS NOT NULL THEN
+        PERFORM public._sync_group_self_review_due_dates(v_ra.assignment_id, v_ra.group_id);
+      END IF;
+    END LOOP;
+
+    FOR v_ra IN
+      SELECT DISTINCT
+        a.id AS assignment_id,
+        ra.assignee_profile_id
+      FROM public.assignments a
+      JOIN public.review_assignments ra
+        ON ra.assignment_id = a.id
+       AND ra.completed_at IS NULL
+       AND ra.release_date IS NULL
+      JOIN public.rubrics r
+        ON r.id = ra.rubric_id
+      WHERE a.class_id = NEW.id
+        AND a.archived_at IS NULL
+        AND a.minutes_due_after_lab IS NOT NULL
+        AND (ra.rubric_id = a.self_review_rubric_id OR r.review_round = 'self-review')
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm
+          WHERE agm.assignment_id = a.id
+            AND agm.profile_id = ra.assignee_profile_id
+        )
+    LOOP
+      PERFORM public._sync_individual_self_review_due_dates(v_ra.assignment_id, v_ra.assignee_profile_id);
+    END LOOP;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._invalidate_auto_assign_next_check_on_class() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_invalidate_auto_assign_next_check_on_class ON public.classes;
+CREATE TRIGGER trg_invalidate_auto_assign_next_check_on_class
+AFTER UPDATE OF late_tokens_per_student, time_zone ON public.classes
+FOR EACH ROW
+WHEN (
+  NEW.late_tokens_per_student IS DISTINCT FROM OLD.late_tokens_per_student
+  OR NEW.time_zone IS DISTINCT FROM OLD.time_zone
+)
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_class();
+
+CREATE OR REPLACE FUNCTION public._invalidate_auto_assign_next_check_on_lab_schedule()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_class_id bigint;
+  v_target_student_id uuid := NULL;
+  v_target_lab_section_ids bigint[] := NULL;
+  v_sec_id bigint;
+  v_ra record;
+  v_effective_due timestamptz;
+  v_new_due timestamptz;
+BEGIN
+  v_class_id := CASE WHEN TG_OP = 'DELETE' THEN OLD.class_id ELSE NEW.class_id END;
+  IF TG_TABLE_NAME = 'user_roles' THEN
+    v_target_student_id := NEW.private_profile_id;
+  ELSIF TG_TABLE_NAME = 'lab_sections' THEN
+    v_target_lab_section_ids := ARRAY[NEW.id];
+  ELSIF TG_TABLE_NAME = 'lab_section_meetings' THEN
+    IF TG_OP = 'UPDATE'
+       AND NEW.meeting_date IS NOT DISTINCT FROM OLD.meeting_date
+       AND NEW.cancelled IS NOT DISTINCT FROM OLD.cancelled
+       AND NEW.lab_section_id IS NOT DISTINCT FROM OLD.lab_section_id THEN
+      RETURN NULL;
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+      v_target_lab_section_ids := ARRAY[OLD.lab_section_id];
+    ELSIF TG_OP = 'UPDATE' AND OLD.lab_section_id IS DISTINCT FROM NEW.lab_section_id THEN
+      v_target_lab_section_ids := ARRAY[OLD.lab_section_id, NEW.lab_section_id];
+    ELSE
+      v_target_lab_section_ids := ARRAY[NEW.lab_section_id];
+    END IF;
+  END IF;
+
+  -- Coalesce repeated deferred trigger invocations within one transaction (e.g.
+  -- sync_lab_section_meetings deleting and re-inserting 15 meetings for a section) so the
+  -- policy invalidation and review-deadline recalculation run once per affected section.
+  IF TG_TABLE_NAME IN ('lab_sections', 'lab_section_meetings') THEN
+    SELECT COALESCE(array_agg(DISTINCT sec_id), ARRAY[]::bigint[])
+    INTO v_target_lab_section_ids
+    FROM unnest(v_target_lab_section_ids) AS sec_id
+    WHERE sec_id IS NOT NULL
+      AND current_setting('pawtograder.lab_sched_done_' || v_class_id || '_' || sec_id, true) IS DISTINCT FROM '1';
+
+    IF COALESCE(array_length(v_target_lab_section_ids, 1), 0) = 0 THEN
+      RETURN NULL;
+    END IF;
+
+    FOREACH v_sec_id IN ARRAY v_target_lab_section_ids LOOP
+      PERFORM set_config('pawtograder.lab_sched_done_' || v_class_id || '_' || v_sec_id, '1', true);
+    END LOOP;
+  END IF;
+
+  IF TG_TABLE_NAME NOT IN ('lab_sections', 'lab_section_meetings')
+     OR current_setting('pawtograder.lab_sched_policy_done_' || v_class_id, true) IS DISTINCT FROM '1' THEN
+    IF TG_TABLE_NAME IN ('lab_sections', 'lab_section_meetings') THEN
+      PERFORM set_config('pawtograder.lab_sched_policy_done_' || v_class_id, '1', true);
+    END IF;
+
+    UPDATE public.assignment_grading_policies gp
+    SET next_check_at = NULL,
+        invalidation_seq = invalidation_seq + 1,
+        updated_at = now()
+    FROM public.assignments a
+    WHERE a.id = gp.assignment_id
+      AND gp.class_id = v_class_id
+      AND gp.enabled = true
+      AND a.minutes_due_after_lab IS NOT NULL;
+  END IF;
+
+  -- Recalculate and extend (never shorten) incomplete auto-assigned review deadlines ONLY for
+  -- affected students/lab sections, using GREATEST(v_effective_due, submission_created_at) + due_hours
+  -- (not now()) so unrelated or already-overdue reviews whose effective student deadline did not
+  -- move later are never granted a fresh grading window, even if auto-assignment was later disabled.
+  FOR v_ra IN
+    SELECT
+      ra.id AS review_assignment_id,
+      a.due_date AS assignment_due_date,
+      CASE
+        WHEN gp.assignment_id IS NULL THEN NULL
+        WHEN gp.profile_id IS NOT NULL THEN prof.review_due_hours
+        ELSE gp.review_due_hours
+      END AS fallback_due_hours
+    FROM public.assignments a
+    LEFT JOIN public.assignment_grading_policies gp
+      ON gp.assignment_id = a.id
+     AND gp.enabled = true
+    LEFT JOIN public.course_grading_profiles prof
+      ON prof.id = gp.profile_id
+     AND prof.class_id = gp.class_id
+    JOIN public.review_assignments ra
+      ON ra.assignment_id = a.id
+     AND ra.completed_at IS NULL
+    JOIN public.auto_assigned_review_assignments aara
+      ON aara.review_assignment_id = ra.id
+    JOIN public.submissions s
+      ON s.id = ra.submission_id
+     AND s.is_active = true
+    LEFT JOIN public.submission_reviews sr
+      ON sr.id = ra.submission_review_id
+    WHERE a.class_id = v_class_id
+      AND a.minutes_due_after_lab IS NOT NULL
+      AND COALESCE(
+        aara.review_due_hours,
+        CASE
+          WHEN gp.assignment_id IS NULL THEN NULL
+          WHEN gp.profile_id IS NOT NULL THEN prof.review_due_hours
+          ELSE gp.review_due_hours
+        END
+      ) IS NOT NULL
+      AND NOT (
+        sr.completed_at IS NOT NULL
+        AND (
+          sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+          OR NOT EXISTS (
+            SELECT 1
+            FROM public.review_assignment_rubric_parts rarp
+            WHERE rarp.review_assignment_id = ra.id
+          )
+        )
+      )
+      AND (
+        (
+          v_target_student_id IS NOT NULL
+          AND (
+            s.profile_id = v_target_student_id
+            OR (
+              s.assignment_group_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm
+                WHERE agm.assignment_group_id = s.assignment_group_id
+                  AND agm.assignment_id = a.id
+                  AND agm.profile_id = v_target_student_id
+              )
+            )
+          )
+        )
+        OR (
+          v_target_lab_section_ids IS NOT NULL
+          AND (
+            (
+              s.profile_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.user_roles stu_ur
+                WHERE stu_ur.class_id = v_class_id
+                  AND stu_ur.private_profile_id = s.profile_id
+                  AND stu_ur.lab_section_id = ANY(v_target_lab_section_ids)
+              )
+            )
+            OR (
+              s.assignment_group_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm
+                JOIN public.user_roles stu_ur
+                  ON stu_ur.class_id = v_class_id
+                 AND stu_ur.private_profile_id = agm.profile_id
+                 AND stu_ur.lab_section_id = ANY(v_target_lab_section_ids)
+                WHERE agm.assignment_group_id = s.assignment_group_id
+                  AND agm.assignment_id = a.id
+              )
+            )
+          )
+        )
+      )
+    ORDER BY ra.id ASC
+  LOOP
+    PERFORM public._extend_auto_assigned_review_due_date(
+      v_ra.review_assignment_id,
+      v_ra.assignment_due_date,
+      v_ra.fallback_due_hours,
+      false
+    );
+  END LOOP;
+
+  -- Also keep existing incomplete group self-review deadlines synchronized for lab-scheduled
+  -- assignments (even when grading automation is disabled) when a teammate changes lab sections
+  -- or a lab meeting/section schedule moves later.
+  FOR v_ra IN
+    SELECT DISTINCT agm.assignment_id, agm.assignment_group_id
+    FROM public.assignments a
+    JOIN public.assignment_groups_members agm
+      ON agm.assignment_id = a.id
+     AND agm.class_id = v_class_id
+    WHERE a.class_id = v_class_id
+      AND a.minutes_due_after_lab IS NOT NULL
+      AND (
+        (v_target_student_id IS NOT NULL AND agm.profile_id = v_target_student_id)
+        OR (
+          v_target_lab_section_ids IS NOT NULL
+          AND EXISTS (
+            SELECT 1
+            FROM public.user_roles stu_ur
+            WHERE stu_ur.class_id = v_class_id
+              AND stu_ur.private_profile_id = agm.profile_id
+              AND stu_ur.lab_section_id = ANY(v_target_lab_section_ids)
+          )
+        )
+      )
+      AND EXISTS (
+        SELECT 1
+        FROM public.review_assignments ra
+        JOIN public.rubrics r ON r.id = ra.rubric_id
+        WHERE ra.assignment_id = a.id
+          AND (ra.rubric_id = a.self_review_rubric_id OR r.review_round = 'self-review')
+          AND ra.completed_at IS NULL
+          AND ra.release_date IS NULL
+      )
+  LOOP
+    PERFORM public._sync_group_self_review_due_dates(v_ra.assignment_id, v_ra.assignment_group_id);
+  END LOOP;
+
+  -- Also keep existing incomplete individual self-review deadlines synchronized for lab-scheduled
+  -- assignments (even when grading automation is disabled) when a student changes lab sections or
+  -- their lab section/meeting schedule moves later.
+  FOR v_ra IN
+    SELECT DISTINCT ra.assignment_id, ra.assignee_profile_id
+    FROM public.assignments a
+    JOIN public.review_assignments ra
+      ON ra.assignment_id = a.id
+     AND ra.class_id = v_class_id
+     AND ra.completed_at IS NULL
+     AND ra.release_date IS NULL
+    JOIN public.rubrics r
+      ON r.id = ra.rubric_id
+     AND (ra.rubric_id = a.self_review_rubric_id OR r.review_round = 'self-review')
+    WHERE a.class_id = v_class_id
+      AND a.minutes_due_after_lab IS NOT NULL
+      AND (
+        (v_target_student_id IS NOT NULL AND ra.assignee_profile_id = v_target_student_id)
+        OR (
+          v_target_lab_section_ids IS NOT NULL
+          AND EXISTS (
+            SELECT 1
+            FROM public.user_roles stu_ur
+            WHERE stu_ur.class_id = v_class_id
+              AND stu_ur.private_profile_id = ra.assignee_profile_id
+              AND stu_ur.lab_section_id = ANY(v_target_lab_section_ids)
+          )
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.assignment_groups_members agm
+        WHERE agm.assignment_id = a.id
+          AND agm.profile_id = ra.assignee_profile_id
+      )
+  LOOP
+    PERFORM public._sync_individual_self_review_due_dates(v_ra.assignment_id, v_ra.assignee_profile_id);
+  END LOOP;
+
+  RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._invalidate_auto_assign_next_check_on_lab_schedule() FROM PUBLIC, anon, authenticated;
+
+-- Defer lab_sections / lab_section_meetings schedule triggers until transaction commit so
+-- schedule rebuilds (e.g. sync_lab_section_meetings deleting all meetings before inserting the
+-- replacement schedule) never evaluate _calculate_effective_due_date against an empty meeting list.
+DROP TRIGGER IF EXISTS trg_invalidate_auto_assign_next_check_on_lab_section ON public.lab_sections;
+CREATE CONSTRAINT TRIGGER trg_invalidate_auto_assign_next_check_on_lab_section
+AFTER UPDATE ON public.lab_sections
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+WHEN (NEW.end_time IS DISTINCT FROM OLD.end_time)
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_lab_schedule();
+
+DROP TRIGGER IF EXISTS trg_invalidate_auto_assign_next_check_on_lab_meeting ON public.lab_section_meetings;
+CREATE CONSTRAINT TRIGGER trg_invalidate_auto_assign_next_check_on_lab_meeting
+AFTER INSERT OR UPDATE OR DELETE ON public.lab_section_meetings
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_lab_schedule();
+
+DROP TRIGGER IF EXISTS trg_invalidate_auto_assign_next_check_on_user_role_lab ON public.user_roles;
+CREATE TRIGGER trg_invalidate_auto_assign_next_check_on_user_role_lab
+AFTER UPDATE OF lab_section_id ON public.user_roles
+FOR EACH ROW
+WHEN (NEW.lab_section_id IS DISTINCT FROM OLD.lab_section_id AND NEW.role = 'student')
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_lab_schedule();
+
+-- Wake deferred automation when an older submission transitions to active/ingested, a student
+-- role is re-enabled, or group membership changes so newly eligible work is not stuck behind
+-- another student's future `next_check_at`.
+-- On submissions, take a non-blocking shared transaction-scoped advisory lock on the
+-- assignment's auto-assign key so concurrent pre-deadline submissions never block each other
+-- (and skip writing to the policy row when next_check_at is already NULL), while guaranteeing
+-- transactional synchronization with _auto_assign_reviews_for_assignment:
+--   * If pg_try_advisory_xact_lock_shared succeeds, no sweep can acquire the exclusive lock
+--     until this transaction commits and makes the submission visible.
+--   * If pg_try_advisory_xact_lock_shared returns false, a sweep is active right now, so we
+--     unconditionally bump invalidation_seq so the sweep cannot persist a stale next_check_at.
+CREATE OR REPLACE FUNCTION public._invalidate_auto_assign_next_check_on_submission_eligibility()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_ra record;
+  v_effective_due timestamptz;
+  v_new_due timestamptz;
+  v_coding_due timestamptz;
+  v_ready_base timestamptz;
+  v_sr_min_due timestamptz;
+BEGIN
+  UPDATE public.assignment_grading_policies
+  SET next_check_at = NULL,
+      invalidation_seq = invalidation_seq + 1,
+      updated_at = now()
+  WHERE assignment_id = NEW.assignment_id
+    AND enabled = true
+    AND (
+      next_check_at IS NOT NULL
+      OR NOT pg_try_advisory_xact_lock_shared(
+        hashtext('pawtograder_auto_assign_reviews'),
+        (NEW.assignment_id % 2147483647)::integer
+      )
+    );
+
+  -- When a pending resubmission finishes ingestion cleanly, extend any incomplete auto-assigned
+  -- review_assignments that were already moved onto it (deferred during ingestion_pending=true).
+  -- Skip when release_pr_submission_ingestion_lease is merely restoring a previously-completed
+  -- submission after an aborted duplicate-run preparation failure.
+  IF TG_OP = 'UPDATE'
+     AND NEW.is_active = true
+     AND COALESCE(NEW.ingestion_pending, false) = false
+     AND COALESCE(OLD.ingestion_pending, false) = true
+     AND current_setting('pawtograder.restoring_ingestion_pending', true) IS DISTINCT FROM '1' THEN
+    FOR v_ra IN
+      SELECT
+        ra.id AS review_assignment_id,
+        a.due_date AS assignment_due_date,
+        CASE
+          WHEN gp.assignment_id IS NULL THEN NULL
+          WHEN gp.profile_id IS NOT NULL THEN prof.review_due_hours
+          ELSE gp.review_due_hours
+        END AS fallback_due_hours
+      FROM public.review_assignments ra
+      JOIN public.auto_assigned_review_assignments aara
+        ON aara.review_assignment_id = ra.id
+      JOIN public.assignments a
+        ON a.id = ra.assignment_id
+      LEFT JOIN public.assignment_grading_policies gp
+        ON gp.assignment_id = ra.assignment_id
+       AND gp.enabled = true
+      LEFT JOIN public.course_grading_profiles prof
+        ON prof.id = gp.profile_id
+       AND prof.class_id = gp.class_id
+      WHERE ra.submission_id = NEW.id
+        AND ra.completed_at IS NULL
+        AND COALESCE(
+          aara.review_due_hours,
+          CASE
+            WHEN gp.assignment_id IS NULL THEN NULL
+            WHEN gp.profile_id IS NOT NULL THEN prof.review_due_hours
+            ELSE gp.review_due_hours
+          END
+        ) IS NOT NULL
+      ORDER BY ra.id ASC
+    LOOP
+      PERFORM public._extend_auto_assigned_review_due_date(
+        v_ra.review_assignment_id,
+        v_ra.assignment_due_date,
+        v_ra.fallback_due_hours,
+        true
+      );
+    END LOOP;
+
+    -- Also refresh incomplete self-reviews on this submission when in-place file repair
+    -- finishes after the coding deadline (e.g. a backfilled fileless submission repaired
+    -- after the deadline), preserving explicit release dates and never shortening existing
+    -- deadlines.
+    FOR v_ra IN
+      SELECT
+        ra.id AS review_assignment_id,
+        ra.assignee_profile_id,
+        ra.due_date,
+        ars.deadline_offset
+      FROM public.review_assignments ra
+      JOIN public.assignments a
+        ON a.id = ra.assignment_id
+      JOIN public.rubrics r
+        ON r.id = ra.rubric_id
+      LEFT JOIN public.assignment_self_review_settings ars
+        ON ars.id = a.self_review_setting_id
+      WHERE ra.submission_id = NEW.id
+        AND ra.completed_at IS NULL
+        AND ra.release_date IS NULL
+        AND ars.release_at IS NULL
+        AND (ra.rubric_id = a.self_review_rubric_id OR r.review_round = 'self-review')
+      ORDER BY ra.id ASC
+    LOOP
+      v_coding_due := public.calculate_final_due_date(
+        NEW.assignment_id,
+        CASE WHEN NEW.assignment_group_id IS NULL THEN v_ra.assignee_profile_id ELSE NULL END,
+        NEW.assignment_group_id
+      );
+      v_ready_base := public._self_review_readiness_baseline(NEW.id, v_coding_due);
+      IF v_coding_due IS NOT NULL AND v_ready_base IS NOT NULL AND v_ready_base > v_coding_due THEN
+        v_sr_min_due := v_ready_base + make_interval(hours => COALESCE(v_ra.deadline_offset, 0)::integer);
+        IF v_ra.due_date IS NULL OR v_ra.due_date < v_sr_min_due THEN
+          UPDATE public.review_assignments
+          SET due_date = GREATEST(COALESCE(due_date, v_sr_min_due), v_sr_min_due)
+          WHERE id = v_ra.review_assignment_id
+            AND submission_id = NEW.id
+            AND completed_at IS NULL
+            AND release_date IS NULL
+            AND (due_date IS NULL OR due_date < v_sr_min_due);
+        END IF;
+      END IF;
+    END LOOP;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._invalidate_auto_assign_next_check_on_submission_eligibility() FROM PUBLIC, anon, authenticated;
+
+-- Note: trg_invalidate_auto_assign_next_check_on_submission_eligibility is created below after
+-- ALTER TABLE public.submissions adds activate_on_ingestion_complete so the WHEN clause can also
+-- fire when deferred replacement activation is cancelled (true -> false).
+
+-- Also invalidate deferred policies / in-progress sweeps on newly inserted eligible submissions
+-- so a transaction that started before a sweep and commits after its scan cannot be skipped
+-- behind a future next_check_at (uses the same zero-contention guard inside the function).
+DROP TRIGGER IF EXISTS trg_invalidate_auto_assign_next_check_on_submission_insert ON public.submissions;
+CREATE TRIGGER trg_invalidate_auto_assign_next_check_on_submission_insert
+AFTER INSERT ON public.submissions
+FOR EACH ROW
+WHEN (NEW.is_active = true AND COALESCE(NEW.ingestion_pending, false) = false)
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_submission_eligibility();
+
+-- Also invalidate deferred policies / in-progress sweeps when an active upload submission first
+-- acquires persisted files so uploads committed after a sweep scan are not skipped behind a
+-- future next_check_at, AND extend any incomplete auto-assigned review_assignments that were
+-- already moved onto that two-phase upload before its first files arrived. Statement-level
+-- transition table processes each distinct submission ONCE per INSERT statement so large
+-- autograder/PR/push-direct bulk inserts avoid per-file lookups.
+CREATE OR REPLACE FUNCTION public._invalidate_auto_assign_next_check_on_upload_file_insert()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_assignment_id bigint;
+  v_sweep_active boolean;
+  v_sub record;
+  v_ra record;
+  v_effective_due timestamptz;
+  v_new_due timestamptz;
+  v_coding_due timestamptz;
+  v_ready_base timestamptz;
+  v_sr_min_due timestamptz;
+BEGIN
+  FOR v_assignment_id IN
+    SELECT DISTINCT s.assignment_id
+    FROM (SELECT DISTINCT submission_id FROM inserted_files) f
+    JOIN public.submissions s ON s.id = f.submission_id
+    WHERE s.is_active = true
+      AND s.submitted_via = 'upload'
+      AND COALESCE(s.ingestion_pending, false) = false
+  LOOP
+    v_sweep_active := NOT pg_try_advisory_xact_lock_shared(
+      hashtext('pawtograder_auto_assign_reviews'),
+      (v_assignment_id % 2147483647)::integer
+    );
+
+    UPDATE public.assignment_grading_policies
+    SET next_check_at = NULL,
+        invalidation_seq = invalidation_seq + 1,
+        updated_at = now()
+    WHERE assignment_id = v_assignment_id
+      AND enabled = true
+      AND (next_check_at IS NOT NULL OR v_sweep_active);
+  END LOOP;
+
+  -- For active upload submissions receiving their FIRST persisted files (no pre-existing rows
+  -- in submission_files outside this statement), extend any incomplete auto-assigned reviews
+  -- whose deadline refresh was deferred while the upload was still fileless.
+  FOR v_sub IN
+    SELECT DISTINCT
+      s.id,
+      s.assignment_id,
+      s.profile_id,
+      s.assignment_group_id,
+      s.created_at
+    FROM (SELECT DISTINCT submission_id FROM inserted_files) f
+    JOIN public.submissions s ON s.id = f.submission_id
+    WHERE s.is_active = true
+      AND s.submitted_via = 'upload'
+      AND COALESCE(s.ingestion_pending, false) = false
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.submission_files sf
+        WHERE sf.submission_id = s.id
+          AND sf.id NOT IN (SELECT id FROM inserted_files)
+      )
+  LOOP
+    FOR v_ra IN
+      SELECT
+        ra.id AS review_assignment_id,
+        a.due_date AS assignment_due_date,
+        CASE
+          WHEN gp.assignment_id IS NULL THEN NULL
+          WHEN gp.profile_id IS NOT NULL THEN prof.review_due_hours
+          ELSE gp.review_due_hours
+        END AS fallback_due_hours
+      FROM public.review_assignments ra
+      JOIN public.auto_assigned_review_assignments aara
+        ON aara.review_assignment_id = ra.id
+      JOIN public.assignments a
+        ON a.id = ra.assignment_id
+      LEFT JOIN public.assignment_grading_policies gp
+        ON gp.assignment_id = ra.assignment_id
+       AND gp.enabled = true
+      LEFT JOIN public.course_grading_profiles prof
+        ON prof.id = gp.profile_id
+       AND prof.class_id = gp.class_id
+      WHERE ra.submission_id = v_sub.id
+        AND ra.completed_at IS NULL
+        AND COALESCE(
+          aara.review_due_hours,
+          CASE
+            WHEN gp.assignment_id IS NULL THEN NULL
+            WHEN gp.profile_id IS NOT NULL THEN prof.review_due_hours
+            ELSE gp.review_due_hours
+          END
+        ) IS NOT NULL
+      ORDER BY ra.id ASC
+    LOOP
+      PERFORM public._extend_auto_assigned_review_due_date(
+        v_ra.review_assignment_id,
+        v_ra.assignment_due_date,
+        v_ra.fallback_due_hours,
+        true
+      );
+    END LOOP;
+  END LOOP;
+
+  -- Also refresh incomplete self-reviews on active upload submissions as their files arrive
+  -- after the coding deadline: two-phase uploads become active with ingestion_pending = false
+  -- before their files are inserted, so an existing self-review moved onto the upload would
+  -- otherwise keep a stale deadline while newly created ones use _self_review_readiness_baseline.
+  FOR v_ra IN
+    SELECT DISTINCT
+      ra.id AS review_assignment_id,
+      ra.submission_id,
+      ra.assignment_id,
+      ra.assignee_profile_id,
+      ra.due_date,
+      s.assignment_group_id,
+      ars.deadline_offset
+    FROM (SELECT DISTINCT submission_id FROM inserted_files) f
+    JOIN public.submissions s
+      ON s.id = f.submission_id
+    JOIN public.review_assignments ra
+      ON ra.submission_id = s.id
+    JOIN public.assignments a
+      ON a.id = ra.assignment_id
+    JOIN public.rubrics r
+      ON r.id = ra.rubric_id
+    LEFT JOIN public.assignment_self_review_settings ars
+      ON ars.id = a.self_review_setting_id
+    WHERE s.is_active = true
+      AND s.submitted_via = 'upload'
+      AND COALESCE(s.ingestion_pending, false) = false
+      AND ra.completed_at IS NULL
+      AND ra.release_date IS NULL
+      AND ars.release_at IS NULL
+      AND (ra.rubric_id = a.self_review_rubric_id OR r.review_round = 'self-review')
+    ORDER BY ra.id ASC
+  LOOP
+    v_coding_due := public.calculate_final_due_date(
+      v_ra.assignment_id,
+      CASE WHEN v_ra.assignment_group_id IS NULL THEN v_ra.assignee_profile_id ELSE NULL END,
+      v_ra.assignment_group_id
+    );
+    v_ready_base := public._self_review_readiness_baseline(v_ra.submission_id, v_coding_due);
+    IF v_coding_due IS NOT NULL AND v_ready_base IS NOT NULL AND v_ready_base > v_coding_due THEN
+      v_sr_min_due := v_ready_base + make_interval(hours => COALESCE(v_ra.deadline_offset, 0)::integer);
+      IF v_ra.due_date IS NULL OR v_ra.due_date < v_sr_min_due THEN
+        UPDATE public.review_assignments
+        SET due_date = GREATEST(COALESCE(due_date, v_sr_min_due), v_sr_min_due)
+        WHERE id = v_ra.review_assignment_id
+          AND submission_id = v_ra.submission_id
+          AND completed_at IS NULL
+          AND release_date IS NULL
+          AND (due_date IS NULL OR due_date < v_sr_min_due);
+      END IF;
+    END IF;
+  END LOOP;
+
+  RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._invalidate_auto_assign_next_check_on_upload_file_insert() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_invalidate_auto_assign_next_check_on_upload_file_insert ON public.submission_files;
+CREATE TRIGGER trg_invalidate_auto_assign_next_check_on_upload_file_insert
+AFTER INSERT ON public.submission_files
+REFERENCING NEW TABLE AS inserted_files
+FOR EACH STATEMENT
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_upload_file_insert();
+
+-- When an exam scan finishes copying page files/artifacts and stamps finalized_at, promptly
+-- invalidate assignment_grading_policies so auto-assignment picks up the finalized exam on the
+-- next cron tick.
+CREATE OR REPLACE FUNCTION public._invalidate_auto_assign_next_check_on_exam_scan_finalized()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_assignment_id bigint;
+BEGIN
+  IF TG_OP = 'UPDATE'
+     AND OLD.finalized_at IS NULL
+     AND NEW.finalized_at IS NOT NULL
+     AND NEW.submission_id IS NOT NULL THEN
+    SELECT s.assignment_id
+    INTO v_assignment_id
+    FROM public.submissions s
+    WHERE s.id = NEW.submission_id;
+
+    IF v_assignment_id IS NOT NULL THEN
+      PERFORM public._invalidate_auto_assign_policy_nonblocking(v_assignment_id);
+    END IF;
+  END IF;
+
+  RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._invalidate_auto_assign_next_check_on_exam_scan_finalized() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_invalidate_auto_assign_next_check_on_exam_scan_finalized ON public.exam_scanned_submissions;
+CREATE TRIGGER trg_invalidate_auto_assign_next_check_on_exam_scan_finalized
+AFTER UPDATE OF finalized_at ON public.exam_scanned_submissions
+FOR EACH ROW
+WHEN (OLD.finalized_at IS NULL AND NEW.finalized_at IS NOT NULL AND NEW.submission_id IS NOT NULL)
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_exam_scan_finalized();
+
+-- Single-source-of-truth self-grading & grading_conflicts check expanded through
+-- user_roles.user_id on both the grader and submitter sides, so a staff member who also has
+-- (or had) a student profile in the same class cannot grade their own / their group's
+-- submission, and conflicts recorded against any sibling profile apply consistently across
+-- triggers, auto-assignment, reminders, coverage summaries, and manual review RPCs.
+-- For group submissions, current assignment_groups_members is authoritative (falling back to
+-- p_sub_profile_id only if the group has no members) so a former uploader who left the group
+-- does not create inconsistent conflicts across assignment paths.
+CREATE OR REPLACE FUNCTION public._grader_has_submission_conflict(
+  p_class_id bigint,
+  p_assignment_id bigint,
+  p_grader_profile_id uuid,
+  p_sub_profile_id uuid,
+  p_sub_group_id bigint
+)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SET search_path = ''
+AS $$
+  WITH direct_submitters AS (
+    SELECT p_sub_profile_id AS pid
+    WHERE p_sub_profile_id IS NOT NULL
+      AND (
+        p_sub_group_id IS NULL
+        OR NOT EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm_any
+          WHERE agm_any.assignment_group_id = p_sub_group_id
+            AND agm_any.assignment_id = p_assignment_id
+        )
+      )
+    UNION
+    SELECT agm.profile_id AS pid
+    FROM public.assignment_groups_members agm
+    WHERE p_sub_group_id IS NOT NULL
+      AND agm.assignment_group_id = p_sub_group_id
+      AND agm.assignment_id = p_assignment_id
+  ),
+  submitter_profiles AS (
+    SELECT pid FROM direct_submitters
+    UNION
+    SELECT ur2.private_profile_id AS pid
+    FROM direct_submitters ds
+    JOIN public.user_roles ur1
+      ON ur1.class_id = p_class_id
+     AND ur1.private_profile_id = ds.pid
+     AND ur1.user_id IS NOT NULL
+    JOIN public.user_roles ur2
+      ON ur2.class_id = p_class_id
+     AND ur2.user_id = ur1.user_id
+     AND ur2.private_profile_id IS NOT NULL
+  ),
+  grader_profiles AS (
+    SELECT p_grader_profile_id AS pid WHERE p_grader_profile_id IS NOT NULL
+    UNION
+    SELECT ur2.private_profile_id AS pid
+    FROM public.user_roles ur1
+    JOIN public.user_roles ur2
+      ON ur2.class_id = p_class_id
+     AND ur2.user_id = ur1.user_id
+     AND ur2.private_profile_id IS NOT NULL
+    WHERE ur1.class_id = p_class_id
+      AND ur1.private_profile_id = p_grader_profile_id
+      AND ur1.user_id IS NOT NULL
+  )
+  SELECT
+    EXISTS (
+      SELECT 1
+      FROM grader_profiles gp
+      JOIN submitter_profiles sp ON sp.pid = gp.pid
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM public.grading_conflicts gc
+      JOIN grader_profiles gp ON gp.pid = gc.grader_profile_id
+      JOIN submitter_profiles sp ON sp.pid = gc.student_profile_id
+      WHERE gc.class_id = p_class_id
+    );
+$$;
+
+REVOKE ALL ON FUNCTION public._grader_has_submission_conflict(bigint, bigint, uuid, uuid, bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._grader_has_submission_conflict(bigint, bigint, uuid, uuid, bigint) TO service_role;
+
+CREATE OR REPLACE FUNCTION public._invalidate_auto_assign_next_check_on_group_member()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_ra record;
+  v_effective_due timestamptz;
+  v_new_due timestamptz;
+  v_class_id bigint;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    v_class_id := OLD.class_id;
+    -- Invalidate both the affected assignment AND any automatic-late-token assignment in the same
+    -- class because _auto_assign_submission_ready_window counts tokens across group memberships.
+    UPDATE public.assignment_grading_policies gp
+    SET next_check_at = NULL,
+        invalidation_seq = invalidation_seq + 1,
+        updated_at = now()
+    FROM public.assignments a
+    WHERE a.id = gp.assignment_id
+      AND gp.class_id = v_class_id
+      AND gp.enabled = true
+      AND (
+        gp.assignment_id = OLD.assignment_id
+        OR (COALESCE(a.require_tokens_before_due_date, true) = false AND COALESCE(a.max_late_tokens, 0) > 0)
+      );
+    RETURN OLD;
+  END IF;
+
+  v_class_id := NEW.class_id;
+  UPDATE public.assignment_grading_policies gp
+  SET next_check_at = NULL,
+      invalidation_seq = invalidation_seq + 1,
+      updated_at = now()
+  FROM public.assignments a
+  WHERE a.id = gp.assignment_id
+    AND gp.class_id = v_class_id
+    AND gp.enabled = true
+    AND (
+      gp.assignment_id = NEW.assignment_id
+      OR (TG_OP = 'UPDATE' AND OLD.assignment_id IS DISTINCT FROM NEW.assignment_id AND gp.assignment_id = OLD.assignment_id)
+      OR (COALESCE(a.require_tokens_before_due_date, true) = false AND COALESCE(a.max_late_tokens, 0) > 0)
+    );
+
+  -- Adding or moving a student into a group can introduce a grading conflict (or self-grading)
+  -- with an already auto-assigned review for that group's active submission. Unassign any
+  -- unstarted whole-rubric auto-assigned review that is now conflicted (without recording a
+  -- manual-unassign tombstone) ONLY when the assignment's auto-assignment policy is enabled and
+  -- eligible to reassign it on the next sweep (assignment/class unarchived, linked profile still
+  -- present, review on grading_rubric_id). When automation is off or ineligible, preserve the
+  -- review so the coverage warning flags it for manual reassignment instead of orphaning it.
+  FOR v_ra IN
+    SELECT
+      ra.id AS review_assignment_id,
+      ra.submission_id,
+      ra.rubric_id
+    FROM public.review_assignments ra
+    JOIN public.auto_assigned_review_assignments aara
+      ON aara.review_assignment_id = ra.id
+    JOIN public.assignment_grading_policies gp
+      ON gp.assignment_id = ra.assignment_id
+     AND gp.class_id = ra.class_id
+     AND gp.enabled = true
+    JOIN public.assignments a
+      ON a.id = ra.assignment_id
+     AND a.class_id = ra.class_id
+     AND a.archived_at IS NULL
+     AND a.grading_rubric_id = ra.rubric_id
+     AND a.grading_rubric_id IS DISTINCT FROM a.self_review_rubric_id
+    JOIN public.classes c
+      ON c.id = ra.class_id
+     AND COALESCE(c.archived, false) = false
+    JOIN public.submissions s
+      ON s.id = ra.submission_id
+     AND s.is_active = true
+     AND s.assignment_group_id = NEW.assignment_group_id
+    LEFT JOIN public.submission_reviews sr
+      ON sr.id = ra.submission_review_id
+    WHERE ra.assignment_id = NEW.assignment_id
+      AND ra.class_id = NEW.class_id
+      AND (
+        gp.profile_id IS NULL
+        OR EXISTS (
+          SELECT 1
+          FROM public.course_grading_profiles prof
+          WHERE prof.id = gp.profile_id
+            AND prof.class_id = gp.class_id
+        )
+      )
+      AND EXISTS (
+        SELECT 1
+        FROM public.rubric_checks rchk
+        WHERE rchk.rubric_id = ra.rubric_id
+      )
+      AND COALESCE(s.ingestion_pending, false) = false
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.auto_assign_review_tombstones t
+        WHERE t.submission_id = ra.submission_id
+          AND t.rubric_id = ra.rubric_id
+      )
+      AND ra.completed_at IS NULL
+      AND COALESCE(sr.completed_at IS NULL, true)
+      AND public._grader_has_submission_conflict(
+        NEW.class_id,
+        NEW.assignment_id,
+        ra.assignee_profile_id,
+        NULL,
+        NEW.assignment_group_id
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.review_assignment_rubric_parts rarp
+        WHERE rarp.review_assignment_id = ra.id
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.submission_comments sc
+        WHERE sc.submission_review_id = ra.submission_review_id
+          AND sc.author = ra.assignee_profile_id
+          AND sc.deleted_at IS NULL
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.submission_file_comments sfc
+        WHERE sfc.submission_review_id = ra.submission_review_id
+          AND sfc.author = ra.assignee_profile_id
+          AND sfc.deleted_at IS NULL
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.submission_artifact_comments sac
+        WHERE sac.submission_review_id = ra.submission_review_id
+          AND sac.author = ra.assignee_profile_id
+          AND sac.deleted_at IS NULL
+      )
+    ORDER BY ra.id ASC
+    FOR UPDATE OF ra
+  LOOP
+    -- Recheck automation ownership after locking ra so a concurrent manual adoption is preserved.
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.auto_assigned_review_assignments aara
+      WHERE aara.review_assignment_id = v_ra.review_assignment_id
+    ) THEN
+      CONTINUE;
+    END IF;
+
+    BEGIN
+      PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
+      DELETE FROM public.review_assignments
+      WHERE id = v_ra.review_assignment_id;
+      PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+    EXCEPTION WHEN OTHERS THEN
+      PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+      RAISE;
+    END;
+
+    DELETE FROM public.auto_assign_review_tombstones
+    WHERE submission_id = v_ra.submission_id
+      AND rubric_id = v_ra.rubric_id;
+  END LOOP;
+
+  -- Adding or moving a student with a later lab deadline or individual extension into a group
+  -- can move the group's effective deadline later; extend (never shorten) any incomplete
+  -- auto-assigned review deadlines for that group on NEW.assignment_id, even if auto-assignment
+  -- was later disabled or its linked grading profile was deleted.
+  FOR v_ra IN
+    SELECT
+      ra.id AS review_assignment_id,
+      a.due_date AS assignment_due_date,
+      CASE
+        WHEN gp.assignment_id IS NULL THEN NULL
+        WHEN gp.profile_id IS NOT NULL THEN prof.review_due_hours
+        ELSE gp.review_due_hours
+      END AS fallback_due_hours
+    FROM public.assignments a
+    LEFT JOIN public.assignment_grading_policies gp
+      ON gp.assignment_id = a.id
+     AND gp.enabled = true
+    LEFT JOIN public.course_grading_profiles prof
+      ON prof.id = gp.profile_id
+     AND prof.class_id = gp.class_id
+    JOIN public.review_assignments ra
+      ON ra.assignment_id = a.id
+     AND ra.completed_at IS NULL
+    JOIN public.auto_assigned_review_assignments aara
+      ON aara.review_assignment_id = ra.id
+    JOIN public.submissions s
+      ON s.id = ra.submission_id
+     AND s.is_active = true
+     AND s.assignment_group_id = NEW.assignment_group_id
+    LEFT JOIN public.submission_reviews sr
+      ON sr.id = ra.submission_review_id
+    WHERE a.id = NEW.assignment_id
+      AND COALESCE(
+        aara.review_due_hours,
+        CASE
+          WHEN gp.assignment_id IS NULL THEN NULL
+          WHEN gp.profile_id IS NOT NULL THEN prof.review_due_hours
+          ELSE gp.review_due_hours
+        END
+      ) IS NOT NULL
+      AND NOT (
+        sr.completed_at IS NOT NULL
+        AND (
+          sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+          OR NOT EXISTS (
+            SELECT 1
+            FROM public.review_assignment_rubric_parts rarp
+            WHERE rarp.review_assignment_id = ra.id
+          )
+        )
+      )
+    ORDER BY ra.id ASC
+  LOOP
+    PERFORM public._extend_auto_assigned_review_due_date(
+      v_ra.review_assignment_id,
+      v_ra.assignment_due_date,
+      v_ra.fallback_due_hours,
+      false
+    );
+  END LOOP;
+
+  PERFORM public._sync_group_self_review_due_dates(NEW.assignment_id, NEW.assignment_group_id);
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._invalidate_auto_assign_next_check_on_group_member() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_invalidate_auto_assign_next_check_on_group_member ON public.assignment_groups_members;
+CREATE TRIGGER trg_invalidate_auto_assign_next_check_on_group_member
+AFTER INSERT OR UPDATE OF assignment_id, assignment_group_id, profile_id OR DELETE ON public.assignment_groups_members
+FOR EACH ROW
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_group_member();
+
+CREATE OR REPLACE FUNCTION public._invalidate_auto_assign_next_check_on_student_reenabled()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_ra record;
+  v_effective_due timestamptz;
+  v_new_due timestamptz;
+  v_coding_due timestamptz;
+  v_ready_base timestamptz;
+  v_sr_min_due timestamptz;
+BEGIN
+  UPDATE public.assignment_grading_policies
+  SET next_check_at = NULL,
+      invalidation_seq = invalidation_seq + 1,
+      updated_at = now()
+  WHERE class_id = NEW.class_id
+    AND enabled = true;
+
+  -- When a student is re-enabled, their lab deadline or individual extension again contributes to
+  -- any group's effective deadline; extend (never shorten) incomplete auto-assigned review
+  -- deadlines for affected groups in this class, even if auto-assignment was later disabled.
+  IF NEW.role = 'student' AND NEW.disabled = false THEN
+    FOR v_ra IN
+      SELECT
+        ra.id AS review_assignment_id,
+        a.due_date AS assignment_due_date,
+        CASE
+          WHEN gp.assignment_id IS NULL THEN NULL
+          WHEN gp.profile_id IS NOT NULL THEN prof.review_due_hours
+          ELSE gp.review_due_hours
+        END AS fallback_due_hours
+      FROM public.assignments a
+      LEFT JOIN public.assignment_grading_policies gp
+        ON gp.assignment_id = a.id
+       AND gp.enabled = true
+      LEFT JOIN public.course_grading_profiles prof
+        ON prof.id = gp.profile_id
+       AND prof.class_id = gp.class_id
+      JOIN public.assignment_groups_members agm
+        ON agm.assignment_id = a.id
+       AND agm.profile_id = NEW.private_profile_id
+      JOIN public.review_assignments ra
+        ON ra.assignment_id = a.id
+       AND ra.completed_at IS NULL
+      JOIN public.auto_assigned_review_assignments aara
+        ON aara.review_assignment_id = ra.id
+      JOIN public.submissions s
+        ON s.id = ra.submission_id
+       AND s.is_active = true
+       AND s.assignment_group_id = agm.assignment_group_id
+      LEFT JOIN public.submission_reviews sr
+        ON sr.id = ra.submission_review_id
+      WHERE a.class_id = NEW.class_id
+        AND COALESCE(
+          aara.review_due_hours,
+          CASE
+            WHEN gp.assignment_id IS NULL THEN NULL
+            WHEN gp.profile_id IS NOT NULL THEN prof.review_due_hours
+            ELSE gp.review_due_hours
+          END
+        ) IS NOT NULL
+        AND NOT (
+          sr.completed_at IS NOT NULL
+          AND (
+            sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+            OR NOT EXISTS (
+              SELECT 1
+              FROM public.review_assignment_rubric_parts rarp
+              WHERE rarp.review_assignment_id = ra.id
+            )
+          )
+        )
+      ORDER BY ra.id ASC
+    LOOP
+      PERFORM public._extend_auto_assigned_review_due_date(
+        v_ra.review_assignment_id,
+        v_ra.assignment_due_date,
+        v_ra.fallback_due_hours,
+        false
+      );
+    END LOOP;
+
+    FOR v_ra IN
+      SELECT DISTINCT agm.assignment_id, agm.assignment_group_id
+      FROM public.assignment_groups_members agm
+      WHERE agm.class_id = NEW.class_id
+        AND agm.profile_id = NEW.private_profile_id
+    LOOP
+      PERFORM public._sync_group_self_review_due_dates(v_ra.assignment_id, v_ra.assignment_group_id);
+    END LOOP;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._invalidate_auto_assign_next_check_on_student_reenabled() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_invalidate_auto_assign_next_check_on_student_reenabled ON public.user_roles;
+CREATE TRIGGER trg_invalidate_auto_assign_next_check_on_student_reenabled
+AFTER UPDATE OF disabled, role ON public.user_roles
+FOR EACH ROW
+WHEN (
+  (
+    NEW.role = 'student'
+    AND NEW.disabled = false
+    AND (OLD.disabled IS DISTINCT FROM false OR OLD.role IS DISTINCT FROM 'student')
+  )
+  OR (
+    OLD.role = 'student'
+    AND NEW.disabled IS DISTINCT FROM OLD.disabled
+  )
+)
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_student_reenabled();
 
 -- ---------------------------------------------------------------------------------------------
 -- 4. Unified auto-assignment engine (bulk insert + late-token awareness + tombstones)
 -- ---------------------------------------------------------------------------------------------
+
+-- Single source of truth for a submission's effective deadline and auto-assignment readiness time
+-- (accounting for lab-section deadlines, due-date exceptions, early finalization, and remaining
+-- automatic late-token window). Used during both initial planning and post-lock revalidation.
+CREATE OR REPLACE FUNCTION public._auto_assign_submission_ready_window(
+  p_assignment_id bigint,
+  p_class_id bigint,
+  p_assignment_due timestamptz,
+  p_require_tokens_before_due boolean,
+  p_max_late_tokens integer,
+  p_class_late_tokens integer,
+  p_profile_id uuid,
+  p_assignment_group_id bigint,
+  OUT effective_due timestamptz,
+  OUT ready_at timestamptz
+)
+RETURNS record
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_finalized_early boolean := false;
+  v_group_finalized_at timestamptz;
+  v_tokens_used_assignment integer := 0;
+  v_tokens_used_class integer := 0;
+  v_remaining_auto_tokens integer := 0;
+BEGIN
+  effective_due := public._effective_submission_due_date(
+    p_assignment_id,
+    p_assignment_due,
+    p_profile_id,
+    p_assignment_group_id
+  );
+
+  ready_at := effective_due;
+
+  IF COALESCE(p_require_tokens_before_due, true) = false
+     AND COALESCE(p_max_late_tokens, 0) > 0 THEN
+    IF p_assignment_group_id IS NOT NULL THEN
+      -- Match autograder-create-submission's group finalization scope (only active non-reopened
+      -- group-scoped negative exceptions finalize a group submission; an individual negative
+      -- exception created before joining the group does not block group late-token submissions).
+      v_finalized_early := public._active_early_finalization_at(p_assignment_id, NULL, p_assignment_group_id) IS NOT NULL;
+
+      IF NOT COALESCE(v_finalized_early, false) THEN
+        -- Group late-token policy: it is OK if not all group members have enough tokens, as long
+        -- as at least one member has remaining assignment and course balance (matching the UI
+        -- policy and authorize_to_create_own_due_date_extension). All group members have a token
+        -- deducted when the group extension is recorded.
+        SELECT GREATEST(
+          0,
+          COALESCE(
+            MAX(
+              LEAST(
+                COALESCE(p_max_late_tokens, 0) - (
+                  group_assignment_used
+                  + CASE
+                      WHEN member_indiv_used < 0 THEN member_indiv_used + max_active_pos_indiv_used
+                      ELSE GREATEST(member_indiv_used, max_active_pos_indiv_used)
+                    END
+                ),
+                COALESCE(p_class_late_tokens, 0) - member_class_used
+              )
+            ),
+            LEAST(
+              COALESCE(p_max_late_tokens, 0) - (
+                SELECT COALESCE(SUM(e2.tokens_consumed), 0)::integer
+                FROM public.assignment_due_date_exceptions e2
+                WHERE e2.assignment_id = p_assignment_id
+                  AND e2.assignment_group_id = p_assignment_group_id
+              ),
+              COALESCE(p_class_late_tokens, 0) - (
+                SELECT COALESCE(SUM(e2.tokens_consumed), 0)::integer
+                FROM public.assignment_due_date_exceptions e2
+                WHERE e2.class_id = p_class_id
+                  AND e2.assignment_group_id = p_assignment_group_id
+              )
+            )
+          )
+        )::integer INTO v_remaining_auto_tokens
+        FROM (
+          SELECT
+            mb.*,
+            MAX(GREATEST(0, mb.member_indiv_used)) OVER () AS max_active_pos_indiv_used
+          FROM (
+            SELECT
+              m.profile_id,
+              COALESCE((
+                SELECT SUM(e.tokens_consumed)
+                FROM public.assignment_due_date_exceptions e
+                WHERE e.assignment_id = p_assignment_id
+                  AND e.assignment_group_id = p_assignment_group_id
+              ), 0)::integer AS group_assignment_used,
+              COALESCE((
+                SELECT SUM(e.tokens_consumed)
+                FROM public.assignment_due_date_exceptions e
+                WHERE e.assignment_id = p_assignment_id
+                  AND e.student_id = m.profile_id
+                  AND e.assignment_group_id IS NULL
+              ), 0)::integer AS member_indiv_used,
+              COALESCE((
+                SELECT SUM(e.tokens_consumed)
+                FROM public.assignment_due_date_exceptions e
+                WHERE e.class_id = p_class_id
+                  AND (
+                    e.student_id = m.profile_id
+                    OR EXISTS (
+                      SELECT 1
+                      FROM public.assignment_groups_members agm2
+                      WHERE agm2.assignment_group_id = e.assignment_group_id
+                        AND agm2.profile_id = m.profile_id
+                        AND agm2.class_id = p_class_id
+                    )
+                  )
+              ), 0)::integer AS member_class_used
+            FROM public.assignment_groups_members m
+            WHERE m.assignment_group_id = p_assignment_group_id
+              AND m.assignment_id = p_assignment_id
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.user_roles ur
+                WHERE ur.class_id = m.class_id
+                  AND ur.private_profile_id = m.profile_id
+                  AND ur.disabled = true
+              )
+          ) mb
+        ) member_balances;
+        ready_at := effective_due + make_interval(hours => v_remaining_auto_tokens * 24);
+      END IF;
+    ELSIF p_profile_id IS NOT NULL THEN
+      v_finalized_early := public._active_early_finalization_at(p_assignment_id, p_profile_id, NULL) IS NOT NULL;
+
+      IF NOT COALESCE(v_finalized_early, false) THEN
+        SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_assignment
+        FROM public.assignment_due_date_exceptions e
+        WHERE e.assignment_id = p_assignment_id
+          AND e.student_id = p_profile_id;
+
+        SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_class
+        FROM public.assignment_due_date_exceptions e
+        WHERE e.class_id = p_class_id
+          AND (
+            e.student_id = p_profile_id
+            OR EXISTS (
+              SELECT 1
+              FROM public.assignment_groups_members agm2
+              WHERE agm2.assignment_group_id = e.assignment_group_id
+                AND agm2.profile_id = p_profile_id
+                AND agm2.class_id = p_class_id
+            )
+          );
+
+        v_remaining_auto_tokens := GREATEST(
+          0,
+          LEAST(
+            COALESCE(p_max_late_tokens, 0) - v_tokens_used_assignment,
+            COALESCE(p_class_late_tokens, 0) - v_tokens_used_class
+          )
+        );
+        ready_at := effective_due + make_interval(hours => v_remaining_auto_tokens * 24);
+      END IF;
+    END IF;
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._auto_assign_submission_ready_window(bigint, bigint, timestamptz, boolean, integer, integer, uuid, bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._auto_assign_submission_ready_window(bigint, bigint, timestamptz, boolean, integer, integer, uuid, bigint) TO service_role;
+
+-- Align calculate_final_due_date with _auto_assign_submission_ready_window, ingest_pr_submission,
+-- and submission_set_active so autograder-create-submission, PushDirectSubmission, and
+-- apply_late_token_extension all evaluate the same member-aware group deadline (latest effective
+-- due date + member/group exceptions across all members of assignment_group_id_param).
+CREATE OR REPLACE FUNCTION public.calculate_final_due_date(
+  assignment_id_param bigint,
+  student_profile_id_param uuid,
+  assignment_group_id_param bigint DEFAULT NULL::bigint
+)
+RETURNS timestamp with time zone
+LANGUAGE plpgsql
+STABLE SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $function$
+DECLARE
+    effective_due_date timestamp with time zone;
+    v_group_finalized_at timestamp with time zone;
+    total_extension_hours integer := 0;
+    total_extension_minutes integer := 0;
+BEGIN
+    IF NOT public._due_date_lookup_allowed(assignment_id_param, student_profile_id_param, assignment_group_id_param) THEN
+        RAISE EXCEPTION 'Access denied: not your due date' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+
+    IF assignment_group_id_param IS NOT NULL THEN
+        SELECT COALESCE(
+            MAX(
+                public._calculate_effective_due_date(assignment_id_param, agm.profile_id)
+                + GREATEST(
+                    interval '0',
+                    COALESCE((
+                        SELECT SUM(make_interval(hours => ei.hours, mins => ei.minutes))
+                        FROM public.assignment_due_date_exceptions ei
+                        WHERE ei.assignment_id = assignment_id_param
+                          AND ei.student_id = agm.profile_id
+                    ), interval '0')
+                )
+                + COALESCE((
+                    SELECT SUM(make_interval(hours => eg.hours, mins => eg.minutes))
+                    FROM public.assignment_due_date_exceptions eg
+                    WHERE eg.assignment_id = assignment_id_param
+                      AND eg.assignment_group_id = assignment_group_id_param
+                ), interval '0')
+            ),
+            public._calculate_effective_due_date(assignment_id_param, student_profile_id_param)
+            + GREATEST(
+                interval '0',
+                COALESCE((
+                    SELECT SUM(make_interval(hours => ei.hours, mins => ei.minutes))
+                    FROM public.assignment_due_date_exceptions ei
+                    WHERE ei.assignment_id = assignment_id_param
+                      AND student_profile_id_param IS NOT NULL
+                      AND ei.student_id = student_profile_id_param
+                ), interval '0')
+            )
+            + COALESCE((
+                SELECT SUM(make_interval(hours => eg.hours, mins => eg.minutes))
+                FROM public.assignment_due_date_exceptions eg
+                WHERE eg.assignment_id = assignment_id_param
+                  AND eg.assignment_group_id = assignment_group_id_param
+            ), interval '0')
+        )
+        INTO effective_due_date
+        FROM public.assignment_groups_members agm
+        WHERE agm.assignment_group_id = assignment_group_id_param
+          AND agm.assignment_id = assignment_id_param
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.user_roles ur
+            WHERE ur.class_id = agm.class_id
+              AND ur.private_profile_id = agm.profile_id
+              AND ur.disabled = true
+          );
+
+        -- Preserve active (non-reopened) group early finalization even if a member has an
+        -- individual positive extension, while honoring explicit instructor reopening via a
+        -- subsequent group-scoped positive exception.
+        v_group_finalized_at := public._active_early_finalization_at(assignment_id_param, NULL, assignment_group_id_param);
+
+        IF v_group_finalized_at IS NOT NULL THEN
+            effective_due_date := LEAST(effective_due_date, v_group_finalized_at);
+        END IF;
+
+        RETURN effective_due_date;
+    END IF;
+
+    -- Get the effective due date (lab-based or regular)
+    effective_due_date := public._calculate_effective_due_date(assignment_id_param, student_profile_id_param);
+
+    -- Calculate total extensions for this student
+    SELECT
+        COALESCE(SUM(hours), 0),
+        COALESCE(SUM(minutes), 0)
+    INTO
+        total_extension_hours,
+        total_extension_minutes
+    FROM public.assignment_due_date_exceptions
+    WHERE assignment_id = assignment_id_param
+      AND student_id = student_profile_id_param;
+
+    -- Apply extensions to the effective due date and preserve active (non-reopened) individual
+    -- early finalization even if the instructor later extends the assignment due date or lab
+    -- schedule, while honoring explicit instructor reopening via a subsequent positive exception.
+    effective_due_date := effective_due_date
+           + (total_extension_hours * INTERVAL '1 hour')
+           + (total_extension_minutes * INTERVAL '1 minute');
+
+    v_group_finalized_at := public._active_early_finalization_at(assignment_id_param, student_profile_id_param, NULL);
+
+    IF v_group_finalized_at IS NOT NULL THEN
+        effective_due_date := LEAST(effective_due_date, v_group_finalized_at);
+    END IF;
+
+    RETURN effective_due_date;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.calculate_final_due_date(bigint, uuid, bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.calculate_final_due_date(bigint, uuid, bigint) TO authenticated, service_role;
+
+-- Serialize rubric_checks removal/reassignment against _auto_assign_reviews_for_assignment's
+-- commit-time rubric-check revalidation so an instructor deleting the last rubric check while
+-- a sweep is planning cannot produce review assignments on an empty rubric.
+CREATE OR REPLACE FUNCTION public._rubric_checks_acquire_lock_on_delete()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF OLD.rubric_id IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('rubric_checks:' || OLD.rubric_id::text, 0)
+    );
+  END IF;
+  RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._rubric_checks_acquire_lock_on_delete() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_rubric_checks_lock_before_delete ON public.rubric_checks;
+CREATE TRIGGER trg_rubric_checks_lock_before_delete
+BEFORE DELETE OR UPDATE OF rubric_id ON public.rubric_checks
+FOR EACH ROW
+EXECUTE FUNCTION public._rubric_checks_acquire_lock_on_delete();
 
 CREATE OR REPLACE FUNCTION public._auto_assign_reviews_for_assignment(p_assignment_id bigint)
 RETURNS jsonb
@@ -896,17 +3881,28 @@ DECLARE
   v_sub record;
   v_effective_due timestamptz;
   v_auto_assign_ready_at timestamptz;
+  v_deferred_lease_until timestamptz;
   v_earliest_pending_ready_at timestamptz := NULL;
-  v_finalized_early boolean;
-  v_tokens_used_assignment integer;
-  v_tokens_used_class integer;
-  v_remaining_auto_tokens integer;
+  v_recheck record;
+  v_lock_key bigint;
+  v_planned_rubric_id bigint;
+  v_planned_profile_id bigint;
+  v_initial_invalidation_seq bigint := 0;
+  v_recheck_policy public.assignment_grading_policies%ROWTYPE;
+  v_recheck_policy_locked boolean := false;
+  v_recheck_pool text;
+  v_recheck_subset uuid[];
+  v_recheck_due_hours integer;
+  v_invalidated_assignees integer := 0;
+  v_retry_next_tick boolean := false;
   v_review_due timestamptz;
   v_excluded uuid[];
   v_candidate uuid;
+  v_relinked_review_id bigint;
   v_assigned_count integer := 0;
   v_unassigned_count integer := 0;
   v_skipped_not_due integer := 0;
+  v_stale_blocked_count integer := 0;
   v_last_error text := NULL;
   v_has_any_graders boolean := false;
 BEGIN
@@ -915,6 +3911,20 @@ BEGIN
     hashtext('pawtograder_auto_assign_reviews'),
     (p_assignment_id % 2147483647)::integer
   );
+
+  -- Capture the policy and its invalidation sequence BEFORE reading assignment/class deadline
+  -- settings so any concurrent update to assignments, classes, or grading profiles advances
+  -- invalidation_seq past v_initial_invalidation_seq and prevents persisting a stale next_check_at.
+  SELECT * INTO v_policy
+  FROM public.assignment_grading_policies gp
+  WHERE gp.assignment_id = p_assignment_id
+    AND gp.enabled = true;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'skipped', 'reason', 'policy_disabled');
+  END IF;
+
+  v_initial_invalidation_seq := v_policy.invalidation_seq;
 
   SELECT * INTO v_assignment
   FROM public.assignments a
@@ -927,16 +3937,19 @@ BEGIN
 
   SELECT COALESCE(c.late_tokens_per_student, 0) INTO v_class_late_tokens
   FROM public.classes c
-  WHERE c.id = v_assignment.class_id;
-
-  SELECT * INTO v_policy
-  FROM public.assignment_grading_policies gp
-  WHERE gp.assignment_id = p_assignment_id
-    AND gp.enabled = true;
+  WHERE c.id = v_assignment.class_id
+    AND COALESCE(c.archived, false) = false;
 
   IF NOT FOUND THEN
-    RETURN jsonb_build_object('status', 'skipped', 'reason', 'policy_disabled');
+    RETURN jsonb_build_object('status', 'skipped', 'reason', 'class_archived');
   END IF;
+
+  -- Consume durable async invalidation markers committed before this sweep begins planning.
+  -- Any marker committed concurrently during or after planning remains in
+  -- assignment_grading_policy_invalidations and forces either next_check_at = NULL (if visible
+  -- before final policy update) or immediate selection on the next cron tick.
+  DELETE FROM public.assignment_grading_policy_invalidations
+  WHERE assignment_id = p_assignment_id;
 
   -- Resolve effective settings from linked profile (live) or inline custom override.
   IF v_policy.profile_id IS NOT NULL THEN
@@ -1086,6 +4099,29 @@ BEGIN
       AND s.is_active = true
       AND COALESCE(s.ingestion_pending, false) = false
       AND (
+        s.submitted_via IS DISTINCT FROM 'upload'
+        OR EXISTS (
+          SELECT 1
+          FROM public.submission_files sf
+          WHERE sf.submission_id = s.id
+        )
+      )
+      AND NOT (
+        s.submitted_via = 'git'
+        AND COALESCE(s.run_number, 0) = 0
+        AND EXISTS (
+          SELECT 1
+          FROM public.workflow_run_error wre
+          WHERE wre.submission_id = s.id
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.exam_scanned_submissions ess
+        WHERE ess.submission_id = s.id
+          AND ess.finalized_at IS NULL
+      )
+      AND (
         v_assignment.assignment_type::text <> 'code'
         OR v_assignment.repo_mode::text = 'no_submission'
         OR s.submitted_via IS DISTINCT FROM 'manual'
@@ -1116,6 +4152,12 @@ BEGIN
               AND ur_stu.role = 'student'
               AND ur_stu.disabled = false
           )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.assignment_groups_members agm_cur
+            WHERE agm_cur.assignment_id = v_assignment.id
+              AND agm_cur.profile_id = s.profile_id
+          )
         )
       )
       AND NOT EXISTS (
@@ -1123,6 +4165,22 @@ BEGIN
         FROM public.review_assignments ra
         WHERE ra.submission_id = s.id
           AND ra.rubric_id = v_assignment.grading_rubric_id
+      )
+      -- Do not duplicate work when a stale review_assignment for this owner still points at a
+      -- superseded submission on the same assignment & grading rubric.
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.review_assignments ra_prev
+        JOIN public.submissions s_prev
+          ON s_prev.id = ra_prev.submission_id
+        WHERE ra_prev.assignment_id = v_assignment.id
+          AND ra_prev.rubric_id = v_assignment.grading_rubric_id
+          AND s_prev.assignment_id = v_assignment.id
+          AND s_prev.id <> s.id
+          AND (
+            (s.assignment_group_id IS NOT NULL AND s_prev.assignment_group_id = s.assignment_group_id)
+            OR (s.assignment_group_id IS NULL AND s_prev.assignment_group_id IS NULL AND s_prev.profile_id = s.profile_id)
+          )
       )
       AND NOT EXISTS (
         SELECT 1
@@ -1139,107 +4197,20 @@ BEGIN
       )
     ORDER BY s.created_at ASC, s.id ASC
   LOOP
-    -- Compute effective due date (lab-section aware + due-date exceptions).
-    IF v_sub.assignment_group_id IS NOT NULL THEN
-      SELECT COALESCE(
-        MAX(
-          public._calculate_effective_due_date(v_assignment.id, agm.profile_id)
-          + COALESCE((
-              SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
-              FROM public.assignment_due_date_exceptions e
-              WHERE e.assignment_id = v_assignment.id
-                AND (e.student_id = agm.profile_id OR e.assignment_group_id = v_sub.assignment_group_id)
-            ), interval '0')
-        ),
-        v_assignment.due_date
-      )
-      INTO v_effective_due
-      FROM public.assignment_groups_members agm
-      WHERE agm.assignment_group_id = v_sub.assignment_group_id
-        AND agm.assignment_id = v_assignment.id;
-    ELSIF v_sub.profile_id IS NOT NULL THEN
-      v_effective_due :=
-        public._calculate_effective_due_date(v_assignment.id, v_sub.profile_id)
-        + COALESCE((
-            SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
-            FROM public.assignment_due_date_exceptions e
-            WHERE e.assignment_id = v_assignment.id
-              AND e.student_id = v_sub.profile_id
-          ), interval '0');
-    ELSE
-      v_effective_due := v_assignment.due_date;
-    END IF;
-
-    -- When automatic late tokens are enabled (`require_tokens_before_due_date = false`),
-    -- wait until the student's remaining auto-applicable late-token window closes (unless
-    -- they already finalized early with a negative due-date exception) so a late push does
-    -- not move an in-progress review and wipe completed grader work.
-    v_auto_assign_ready_at := v_effective_due;
-    IF COALESCE(v_assignment.require_tokens_before_due_date, true) = false
-       AND COALESCE(v_assignment.max_late_tokens, 0) > 0
-       AND v_class_late_tokens > 0 THEN
-      IF v_sub.assignment_group_id IS NOT NULL THEN
-        SELECT EXISTS (
-          SELECT 1
-          FROM public.assignment_due_date_exceptions e
-          WHERE e.assignment_id = v_assignment.id
-            AND (
-              e.assignment_group_id = v_sub.assignment_group_id
-              OR e.student_id IN (
-                SELECT agm.profile_id
-                FROM public.assignment_groups_members agm
-                WHERE agm.assignment_group_id = v_sub.assignment_group_id
-                  AND agm.assignment_id = v_assignment.id
-              )
-            )
-            AND (COALESCE(e.hours, 0) < 0 OR COALESCE(e.minutes, 0) < 0)
-        ) INTO v_finalized_early;
-
-        IF NOT COALESCE(v_finalized_early, false) THEN
-          SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_assignment
-          FROM public.assignment_due_date_exceptions e
-          WHERE e.assignment_id = v_assignment.id
-            AND e.assignment_group_id = v_sub.assignment_group_id;
-
-          SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_class
-          FROM public.assignment_due_date_exceptions e
-          WHERE e.class_id = v_assignment.class_id
-            AND e.assignment_group_id = v_sub.assignment_group_id;
-
-          v_remaining_auto_tokens := GREATEST(
-            0,
-            LEAST(v_assignment.max_late_tokens - v_tokens_used_assignment, v_class_late_tokens - v_tokens_used_class)
-          );
-          v_auto_assign_ready_at := v_effective_due + make_interval(hours => v_remaining_auto_tokens * 24);
-        END IF;
-      ELSIF v_sub.profile_id IS NOT NULL THEN
-        SELECT EXISTS (
-          SELECT 1
-          FROM public.assignment_due_date_exceptions e
-          WHERE e.assignment_id = v_assignment.id
-            AND e.student_id = v_sub.profile_id
-            AND (COALESCE(e.hours, 0) < 0 OR COALESCE(e.minutes, 0) < 0)
-        ) INTO v_finalized_early;
-
-        IF NOT COALESCE(v_finalized_early, false) THEN
-          SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_assignment
-          FROM public.assignment_due_date_exceptions e
-          WHERE e.assignment_id = v_assignment.id
-            AND e.student_id = v_sub.profile_id;
-
-          SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_class
-          FROM public.assignment_due_date_exceptions e
-          WHERE e.class_id = v_assignment.class_id
-            AND e.student_id = v_sub.profile_id;
-
-          v_remaining_auto_tokens := GREATEST(
-            0,
-            LEAST(v_assignment.max_late_tokens - v_tokens_used_assignment, v_class_late_tokens - v_tokens_used_class)
-          );
-          v_auto_assign_ready_at := v_effective_due + make_interval(hours => v_remaining_auto_tokens * 24);
-        END IF;
-      END IF;
-    END IF;
+    -- Compute effective due date and auto-assignment readiness window (lab-section aware,
+    -- due-date exceptions, early finalization, and automatic late-token grace window).
+    SELECT w.effective_due, w.ready_at
+    INTO v_effective_due, v_auto_assign_ready_at
+    FROM public._auto_assign_submission_ready_window(
+      v_assignment.id,
+      v_assignment.class_id,
+      v_assignment.due_date,
+      v_assignment.require_tokens_before_due_date,
+      v_assignment.max_late_tokens,
+      v_class_late_tokens,
+      v_sub.profile_id,
+      v_sub.assignment_group_id
+    ) w;
 
     -- Do not auto-assign a student/group before their effective deadline + auto-token window closes.
     IF v_auto_assign_ready_at > v_now THEN
@@ -1250,9 +4221,51 @@ BEGIN
       CONTINUE;
     END IF;
 
-    -- Collect submitter profiles and grading conflicts to exclude.
-    WITH submitter_profiles AS (
-      SELECT v_sub.profile_id AS pid WHERE v_sub.profile_id IS NOT NULL
+    -- Defer grading while a replacement submission for this submitter has a live (< 15m)
+    -- deferred-activation ingestion lease so we assign the replacement once sync finishes
+    -- instead of assigning the obsolete prior active version (if the worker crashes, the cron
+    -- retries automatically when the lease expires).
+    SELECT MAX(l.leased_at + interval '15 minutes')
+    INTO v_deferred_lease_until
+    FROM public.submissions s_rep
+    JOIN public.pr_submission_ingestion_leases l
+      ON l.submission_id = s_rep.id
+     AND l.leased_at > v_now - interval '15 minutes'
+    WHERE s_rep.assignment_id = v_assignment.id
+      AND s_rep.id <> v_sub.id
+      AND COALESCE(s_rep.ingestion_pending, false) = true
+      AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+      AND (
+        (v_sub.assignment_group_id IS NOT NULL AND s_rep.assignment_group_id = v_sub.assignment_group_id)
+        OR (v_sub.assignment_group_id IS NULL AND s_rep.profile_id = v_sub.profile_id AND s_rep.assignment_group_id IS NULL)
+      );
+
+    IF v_deferred_lease_until IS NOT NULL THEN
+      v_skipped_not_due := v_skipped_not_due + 1;
+      IF v_earliest_pending_ready_at IS NULL OR v_deferred_lease_until < v_earliest_pending_ready_at THEN
+        v_earliest_pending_ready_at := v_deferred_lease_until;
+      END IF;
+      CONTINUE;
+    END IF;
+
+    -- Collect submitter profiles and grading conflicts to exclude, using current group
+    -- members when the group has members (falling back to submissions.profile_id only for
+    -- individual submissions or empty groups) and expanding through user_roles.user_id so a
+    -- former student (even with a disabled enrollment) who is now a grader under another
+    -- profile in this class is excluded from grading their own / their group's submission,
+    -- and conflicts recorded against any profile of the same user_id apply.
+    WITH direct_submitters AS (
+      SELECT v_sub.profile_id AS pid
+      WHERE v_sub.profile_id IS NOT NULL
+        AND (
+          v_sub.assignment_group_id IS NULL
+          OR NOT EXISTS (
+            SELECT 1
+            FROM public.assignment_groups_members agm_any
+            WHERE agm_any.assignment_group_id = v_sub.assignment_group_id
+              AND agm_any.assignment_id = v_assignment.id
+          )
+        )
       UNION
       SELECT agm.profile_id AS pid
       FROM public.assignment_groups_members agm
@@ -1260,13 +4273,42 @@ BEGIN
         AND agm.assignment_group_id = v_sub.assignment_group_id
         AND agm.assignment_id = v_assignment.id
     ),
-    excluded AS (
+    submitter_users AS (
+      SELECT DISTINCT ur.user_id
+      FROM public.user_roles ur
+      JOIN direct_submitters ds ON ds.pid = ur.private_profile_id
+      WHERE ur.class_id = v_assignment.class_id
+        AND ur.user_id IS NOT NULL
+    ),
+    submitter_profiles AS (
+      SELECT pid FROM direct_submitters
+      UNION
+      SELECT ur.private_profile_id AS pid
+      FROM public.user_roles ur
+      JOIN submitter_users su ON su.user_id = ur.user_id
+      WHERE ur.class_id = v_assignment.class_id
+        AND ur.private_profile_id IS NOT NULL
+    ),
+    direct_conflicted_graders AS (
       SELECT pid FROM submitter_profiles
       UNION
       SELECT gc.grader_profile_id AS pid
       FROM public.grading_conflicts gc
       JOIN submitter_profiles sp ON sp.pid = gc.student_profile_id
       WHERE gc.class_id = v_assignment.class_id
+    ),
+    excluded AS (
+      SELECT pid FROM direct_conflicted_graders
+      UNION
+      SELECT ur2.private_profile_id AS pid
+      FROM public.user_roles ur1
+      JOIN direct_conflicted_graders dcg ON dcg.pid = ur1.private_profile_id
+      JOIN public.user_roles ur2
+        ON ur2.class_id = v_assignment.class_id
+       AND ur2.user_id = ur1.user_id
+      WHERE ur1.class_id = v_assignment.class_id
+        AND ur1.user_id IS NOT NULL
+        AND ur2.private_profile_id IS NOT NULL
     )
     SELECT COALESCE(array_agg(DISTINCT pid), '{}'::uuid[])
     INTO v_excluded
@@ -1275,7 +4317,17 @@ BEGIN
     -- Select the least-loaded eligible grader, breaking ties deterministically per assignment
     -- via md5(assignment_id || ':' || profile_id) so the same grader does not absorb every remainder.
     WITH submitter_profiles AS (
-      SELECT v_sub.profile_id AS pid WHERE v_sub.profile_id IS NOT NULL
+      SELECT v_sub.profile_id AS pid
+      WHERE v_sub.profile_id IS NOT NULL
+        AND (
+          v_sub.assignment_group_id IS NULL
+          OR NOT EXISTS (
+            SELECT 1
+            FROM public.assignment_groups_members agm_any
+            WHERE agm_any.assignment_group_id = v_sub.assignment_group_id
+              AND agm_any.assignment_id = v_assignment.id
+          )
+        )
       UNION
       SELECT agm.profile_id AS pid
       FROM public.assignment_groups_members agm
@@ -1297,6 +4349,8 @@ BEGIN
             JOIN public.user_roles stu_ur
               ON stu_ur.private_profile_id = sp.pid
              AND stu_ur.class_id = v_assignment.class_id
+             AND stu_ur.role = 'student'
+             AND stu_ur.disabled = false
              AND stu_ur.lab_section_id IS NOT NULL
             JOIN public.lab_section_leaders lsl
               ON lsl.lab_section_id = stu_ur.lab_section_id
@@ -1339,14 +4393,187 @@ BEGIN
     WHERE profile_id = v_candidate;
   END LOOP;
 
-  -- Lock all planned submissions in deterministic ID order and revalidate eligibility so
-  -- concurrent resubmissions, manual assignments, or deletions cannot race with our bulk insert.
+  -- Coordinate with grader-eligibility (shared per class, matching BEFORE triggers on
+  -- grading_conflicts / user_roles / role_capabilities / lab_section_leaders / assignment_groups)
+  -- and due-date-exception advisory locks FIRST (in strict global lock order), then lock planned
+  -- submissions in deterministic ID order, and revalidate both submission eligibility and deadlines
+  -- before bulk insert.
   IF EXISTS (SELECT 1 FROM _auto_assign_plan) THEN
+    PERFORM pg_advisory_xact_lock_shared(
+      hashtext('pawtograder_grader_eligibility'),
+      (v_assignment.class_id % 2147483647)::integer
+    );
+
+    FOR v_lock_key IN
+      SELECT DISTINCT lk.lock_key
+      FROM (
+        SELECT public.assignment_due_date_exception_lock_key(v_assignment.id, NULL, s.assignment_group_id) AS lock_key
+        FROM _auto_assign_plan p
+        JOIN public.submissions s ON s.id = p.submission_id
+        WHERE s.assignment_group_id IS NOT NULL
+        UNION ALL
+        SELECT public.assignment_due_date_exception_lock_key(v_assignment.id, agm.profile_id, NULL) AS lock_key
+        FROM _auto_assign_plan p
+        JOIN public.submissions s ON s.id = p.submission_id
+        JOIN public.assignment_groups_members agm
+          ON agm.assignment_group_id = s.assignment_group_id
+         AND agm.assignment_id = v_assignment.id
+        WHERE s.assignment_group_id IS NOT NULL
+        UNION ALL
+        SELECT public.assignment_due_date_exception_lock_key(v_assignment.id, s.profile_id, NULL) AS lock_key
+        FROM _auto_assign_plan p
+        JOIN public.submissions s ON s.id = p.submission_id
+        WHERE s.assignment_group_id IS NULL
+          AND s.profile_id IS NOT NULL
+      ) lk
+      ORDER BY lk.lock_key ASC
+    LOOP
+      PERFORM pg_advisory_xact_lock(v_lock_key);
+    END LOOP;
+
+    -- Lock and refresh class/assignment/profile/submission/policy state in strict global lock
+    -- order (classes -> assignments -> course_grading_profiles -> submissions ->
+    -- assignment_grading_policies) so concurrent deadline changes, policy disables, profile
+    -- edits/deletes, or submission transitions serialize cleanly without deadlock risk.
+    v_planned_rubric_id := v_assignment.grading_rubric_id;
+    v_planned_profile_id := v_policy.profile_id;
+
+    SELECT COALESCE(c.late_tokens_per_student, 0) INTO v_class_late_tokens
+    FROM public.classes c
+    WHERE c.id = v_assignment.class_id
+      AND COALESCE(c.archived, false) = false
+    FOR SHARE;
+
+    IF NOT FOUND THEN
+      DELETE FROM _auto_assign_plan;
+      RETURN jsonb_build_object('status', 'skipped', 'reason', 'class_archived');
+    END IF;
+
+    SELECT * INTO v_assignment
+    FROM public.assignments a
+    WHERE a.id = p_assignment_id
+      AND a.archived_at IS NULL
+    FOR SHARE;
+
+    IF NOT FOUND THEN
+      RETURN jsonb_build_object('status', 'skipped', 'reason', 'assignment_not_found_or_archived');
+    END IF;
+
+    IF v_planned_profile_id IS NOT NULL THEN
+      SELECT p.assignee_pool, p.grader_subset_profile_ids, p.review_due_hours
+      INTO v_recheck_pool, v_recheck_subset, v_recheck_due_hours
+      FROM public.course_grading_profiles p
+      WHERE p.id = v_planned_profile_id
+        AND p.class_id = v_assignment.class_id
+      FOR SHARE;
+
+      IF NOT FOUND THEN
+        DELETE FROM _auto_assign_plan;
+        RETURN jsonb_build_object('status', 'skipped', 'reason', 'policy_changed_concurrently');
+      END IF;
+    END IF;
+
+    -- Use FOR NO KEY UPDATE (not FOR UPDATE) so we still serialize with submission state updates
+    -- (is_active, ingestion_pending, grading_review_id) without conflicting with FOR KEY SHARE FK
+    -- locks taken by concurrent manual review assignments (bulk_assign_reviews -> review_assignments),
+    -- preventing any lock-order deadlock between submissions and submission_reviews.
     PERFORM s.id
     FROM public.submissions s
     JOIN _auto_assign_plan p ON p.submission_id = s.id
     ORDER BY s.id ASC
-    FOR UPDATE OF s;
+    FOR NO KEY UPDATE OF s;
+
+    SELECT * INTO v_recheck_policy
+    FROM public.assignment_grading_policies gp
+    WHERE gp.assignment_id = p_assignment_id
+      AND gp.enabled = true
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      DELETE FROM _auto_assign_plan;
+      RETURN jsonb_build_object('status', 'skipped', 'reason', 'policy_disabled');
+    END IF;
+    v_recheck_policy_locked := true;
+
+    IF v_recheck_policy.profile_id IS DISTINCT FROM v_planned_profile_id THEN
+      DELETE FROM _auto_assign_plan;
+      RETURN jsonb_build_object('status', 'skipped', 'reason', 'policy_changed_concurrently');
+    END IF;
+
+    IF v_recheck_policy.profile_id IS NULL THEN
+      v_recheck_pool := v_recheck_policy.assignee_pool;
+      v_recheck_subset := v_recheck_policy.grader_subset_profile_ids;
+      v_recheck_due_hours := v_recheck_policy.review_due_hours;
+    END IF;
+
+    IF v_recheck_pool IS DISTINCT FROM v_pool
+       OR v_recheck_subset IS DISTINCT FROM v_subset
+       OR v_recheck_due_hours IS DISTINCT FROM v_due_hours THEN
+      DELETE FROM _auto_assign_plan;
+      RETURN jsonb_build_object('status', 'skipped', 'reason', 'policy_changed_concurrently');
+    END IF;
+
+    IF v_assignment.grading_rubric_id IS DISTINCT FROM v_planned_rubric_id THEN
+      DELETE FROM _auto_assign_plan;
+    ELSIF v_assignment.grading_rubric_id IS NOT NULL THEN
+      -- Revalidate under the per-rubric advisory lock (shared with trg_rubric_checks_lock_before_delete)
+      -- that the grading rubric still has at least one rubric check before committing assignments.
+      PERFORM pg_advisory_xact_lock(
+        hashtextextended('rubric_checks:' || v_assignment.grading_rubric_id::text, 0)
+      );
+      IF NOT EXISTS (
+        SELECT 1
+        FROM public.rubric_checks rchk
+        WHERE rchk.rubric_id = v_assignment.grading_rubric_id
+      ) THEN
+        DELETE FROM _auto_assign_plan;
+        v_last_error := 'Grading rubric has no rubric checks configured yet. Will retry automatically once rubric checks are added.';
+        UPDATE public.assignment_grading_policies
+        SET last_run_at = v_now,
+            next_check_at = NULL,
+            last_assigned_count = 0,
+            last_unassigned_count = 0,
+            last_error = v_last_error,
+            updated_at = v_now
+        WHERE assignment_id = p_assignment_id;
+        RETURN jsonb_build_object('status', 'waiting_config', 'error', v_last_error);
+      END IF;
+    END IF;
+
+    -- Lock any existing grading submission_reviews rows in deterministic order with FOR NO KEY UPDATE
+    -- BEFORE checking completed_at so staff cannot concurrently complete an unassigned grading review
+    -- between this recheck and the bulk review_assignments INSERT below, while remaining compatible
+    -- with FOR KEY SHARE FK checks from concurrent review_assignments inserts.
+    PERFORM 1
+    FROM public.submission_reviews sr
+    WHERE sr.rubric_id = v_assignment.grading_rubric_id
+      AND sr.submission_id IN (SELECT p.submission_id FROM _auto_assign_plan p)
+    ORDER BY sr.id
+    FOR NO KEY UPDATE;
+
+    -- Capture the earliest retry time for any planned submission whose submitter acquired a live
+    -- deferred-activation lease concurrently during planning so it retries when the lease expires.
+    SELECT MIN(l.leased_at + interval '15 minutes')
+    INTO v_deferred_lease_until
+    FROM _auto_assign_plan p
+    JOIN public.submissions s ON s.id = p.submission_id
+    JOIN public.submissions s_rep
+      ON s_rep.assignment_id = v_assignment.id
+     AND s_rep.id <> s.id
+     AND COALESCE(s_rep.ingestion_pending, false) = true
+     AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+     AND (
+       (s.assignment_group_id IS NOT NULL AND s_rep.assignment_group_id = s.assignment_group_id)
+       OR (s.assignment_group_id IS NULL AND s_rep.profile_id = s.profile_id AND s_rep.assignment_group_id IS NULL)
+     )
+    JOIN public.pr_submission_ingestion_leases l
+      ON l.submission_id = s_rep.id
+     AND l.leased_at > now() - interval '15 minutes';
+
+    IF v_deferred_lease_until IS NOT NULL
+       AND (v_earliest_pending_ready_at IS NULL OR v_deferred_lease_until < v_earliest_pending_ready_at) THEN
+      v_earliest_pending_ready_at := v_deferred_lease_until;
+    END IF;
 
     DELETE FROM _auto_assign_plan p
     WHERE NOT EXISTS (
@@ -1355,6 +4582,83 @@ BEGIN
       WHERE s.id = p.submission_id
         AND s.is_active = true
         AND COALESCE(s.ingestion_pending, false) = false
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.submissions s_rep
+          JOIN public.pr_submission_ingestion_leases l
+            ON l.submission_id = s_rep.id
+           AND l.leased_at > now() - interval '15 minutes'
+          WHERE s_rep.assignment_id = v_assignment.id
+            AND s_rep.id <> s.id
+            AND COALESCE(s_rep.ingestion_pending, false) = true
+            AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+            AND (
+              (s.assignment_group_id IS NOT NULL AND s_rep.assignment_group_id = s.assignment_group_id)
+              OR (s.assignment_group_id IS NULL AND s_rep.profile_id = s.profile_id AND s_rep.assignment_group_id IS NULL)
+            )
+        )
+        AND (
+          s.submitted_via IS DISTINCT FROM 'upload'
+          OR EXISTS (
+            SELECT 1
+            FROM public.submission_files sf
+            WHERE sf.submission_id = s.id
+          )
+        )
+        AND NOT (
+          s.submitted_via = 'git'
+          AND COALESCE(s.run_number, 0) = 0
+          AND EXISTS (
+            SELECT 1
+            FROM public.workflow_run_error wre
+            WHERE wre.submission_id = s.id
+          )
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.exam_scanned_submissions ess
+          WHERE ess.submission_id = s.id
+            AND ess.finalized_at IS NULL
+        )
+        AND (
+          v_assignment.assignment_type::text <> 'code'
+          OR v_assignment.repo_mode::text = 'no_submission'
+          OR s.submitted_via IS DISTINCT FROM 'manual'
+        )
+        AND (
+          (
+            s.assignment_group_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1
+              FROM public.assignment_groups_members agm
+              JOIN public.user_roles ur_stu
+                ON ur_stu.private_profile_id = agm.profile_id
+               AND ur_stu.class_id = v_assignment.class_id
+               AND ur_stu.role = 'student'
+               AND ur_stu.disabled = false
+              WHERE agm.assignment_group_id = s.assignment_group_id
+                AND agm.assignment_id = v_assignment.id
+            )
+          )
+          OR (
+            s.assignment_group_id IS NULL
+            AND s.profile_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1
+              FROM public.user_roles ur_stu
+              WHERE ur_stu.private_profile_id = s.profile_id
+                AND ur_stu.class_id = v_assignment.class_id
+                AND ur_stu.role = 'student'
+                AND ur_stu.disabled = false
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.assignment_groups_members agm_cur
+              WHERE agm_cur.assignment_id = v_assignment.id
+                AND agm_cur.profile_id = s.profile_id
+            )
+          )
+        )
     )
     OR EXISTS (
       SELECT 1
@@ -1375,10 +4679,161 @@ BEGIN
       WHERE t.submission_id = p.submission_id
         AND t.rubric_id = v_assignment.grading_rubric_id
     );
+
+    -- Revalidate each planned submission's deadline while holding the due-date-exception locks
+    -- so any concurrent staff extension, early finalization, or late-token grant is observed.
+    FOR v_recheck IN
+      SELECT p.submission_id, s.profile_id, s.assignment_group_id, s.created_at
+      FROM _auto_assign_plan p
+      JOIN public.submissions s ON s.id = p.submission_id
+      ORDER BY p.submission_id ASC
+    LOOP
+      SELECT w.effective_due, w.ready_at
+      INTO v_effective_due, v_auto_assign_ready_at
+      FROM public._auto_assign_submission_ready_window(
+        v_assignment.id,
+        v_assignment.class_id,
+        v_assignment.due_date,
+        v_assignment.require_tokens_before_due_date,
+        v_assignment.max_late_tokens,
+        v_class_late_tokens,
+        v_recheck.profile_id,
+        v_recheck.assignment_group_id
+      ) w;
+
+      IF v_auto_assign_ready_at > v_now THEN
+        DELETE FROM _auto_assign_plan WHERE submission_id = v_recheck.submission_id;
+        v_skipped_not_due := v_skipped_not_due + 1;
+        IF v_earliest_pending_ready_at IS NULL OR v_auto_assign_ready_at < v_earliest_pending_ready_at THEN
+          v_earliest_pending_ready_at := v_auto_assign_ready_at;
+        END IF;
+      ELSE
+        UPDATE _auto_assign_plan
+        SET due_date = GREATEST(v_now, v_effective_due, v_recheck.created_at) + make_interval(hours => v_due_hours)
+        WHERE submission_id = v_recheck.submission_id;
+      END IF;
+    END LOOP;
+
+    -- Revalidate each planned grader's active staff eligibility, pool/subset membership,
+    -- non-self-grading, and absence of grading conflicts immediately before bulk insert while
+    -- holding the shared pawtograder_grader_eligibility advisory lock (serialized against BEFORE
+    -- triggers on grading_conflicts, user_roles, role_capabilities, lab_section_leaders, and
+    -- assignment_groups). Any invalidated candidates are dropped and retried on the next tick.
+    DELETE FROM _auto_assign_plan p
+    USING public.submissions s
+    WHERE s.id = p.submission_id
+      AND (
+        EXISTS (
+          SELECT 1
+          FROM public.review_assignments ra_cur
+          WHERE ra_cur.submission_id = s.id
+            AND ra_cur.rubric_id = v_assignment.grading_rubric_id
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM public.review_assignments ra_prev
+          JOIN public.submissions s_prev
+            ON s_prev.id = ra_prev.submission_id
+          WHERE ra_prev.assignment_id = v_assignment.id
+            AND ra_prev.rubric_id = v_assignment.grading_rubric_id
+            AND s_prev.assignment_id = v_assignment.id
+            AND s_prev.id <> s.id
+            AND (
+              (s.assignment_group_id IS NOT NULL AND s_prev.assignment_group_id = s.assignment_group_id)
+              OR (s.assignment_group_id IS NULL AND s_prev.assignment_group_id IS NULL AND s_prev.profile_id = s.profile_id)
+            )
+        )
+        OR NOT EXISTS (
+          SELECT 1
+          FROM public.user_roles ur
+          JOIN public.role_capabilities rc
+            ON rc.role_id = ur.class_role_id
+           AND rc.capability = 'grade_submissions'
+          WHERE ur.class_id = v_assignment.class_id
+            AND ur.private_profile_id = p.assignee_profile_id
+            AND ur.disabled = false
+            AND (
+              (v_pool = 'graders' AND ur.role = 'grader')
+              OR (v_pool = 'instructors' AND ur.role = 'instructor')
+              OR (v_pool IN ('instructors_and_graders', 'lab_leaders', 'group_mentors') AND ur.role IN ('grader', 'instructor'))
+            )
+            AND (
+              COALESCE(array_length(v_subset, 1), 0) = 0
+              OR ur.private_profile_id = ANY(v_subset)
+            )
+        )
+        OR (
+          v_pool = 'lab_leaders'
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.user_roles stu_ur
+            JOIN public.lab_section_leaders lsl
+              ON lsl.lab_section_id = stu_ur.lab_section_id
+             AND lsl.class_id = v_assignment.class_id
+             AND lsl.profile_id = p.assignee_profile_id
+            WHERE stu_ur.class_id = v_assignment.class_id
+              AND stu_ur.role = 'student'
+              AND stu_ur.disabled = false
+              AND stu_ur.lab_section_id IS NOT NULL
+              AND (
+                (
+                  s.profile_id IS NOT NULL
+                  AND stu_ur.private_profile_id = s.profile_id
+                  AND (
+                    s.assignment_group_id IS NULL
+                    OR NOT EXISTS (
+                      SELECT 1
+                      FROM public.assignment_groups_members agm_any
+                      WHERE agm_any.assignment_group_id = s.assignment_group_id
+                        AND agm_any.assignment_id = v_assignment.id
+                    )
+                  )
+                )
+                OR (
+                  s.assignment_group_id IS NOT NULL
+                  AND EXISTS (
+                    SELECT 1
+                    FROM public.assignment_groups_members agm
+                    WHERE agm.assignment_group_id = s.assignment_group_id
+                      AND agm.assignment_id = v_assignment.id
+                      AND agm.profile_id = stu_ur.private_profile_id
+                  )
+                )
+              )
+          )
+        )
+        OR (
+          v_pool = 'group_mentors'
+          AND (
+            s.assignment_group_id IS NULL
+            OR NOT EXISTS (
+              SELECT 1
+              FROM public.assignment_groups ag
+              WHERE ag.id = s.assignment_group_id
+                AND ag.class_id = v_assignment.class_id
+                AND ag.mentor_profile_id = p.assignee_profile_id
+            )
+          )
+        )
+        OR public._grader_has_submission_conflict(
+          v_assignment.class_id,
+          v_assignment.id,
+          p.assignee_profile_id,
+          s.profile_id,
+          s.assignment_group_id
+        )
+      );
+
+    GET DIAGNOSTICS v_invalidated_assignees = ROW_COUNT;
+    IF v_invalidated_assignees > 0 THEN
+      v_retry_next_tick := true;
+    END IF;
   END IF;
 
   IF EXISTS (SELECT 1 FROM _auto_assign_plan) THEN
-    -- 1. Bulk ensure submission_reviews exist without firing UPDATE triggers on existing reviews.
+    -- 1. Bulk ensure submission_reviews exist without firing UPDATE triggers on existing reviews,
+    -- except to unrelease an incomplete review that was previously released so students do not
+    -- see work-in-progress grading updates while the newly assigned grader works.
     INSERT INTO public.submission_reviews (
       submission_id,
       rubric_id,
@@ -1397,56 +4852,183 @@ BEGIN
       0,
       0
     FROM _auto_assign_plan p
-    ON CONFLICT (submission_id, rubric_id) DO NOTHING;
+    ON CONFLICT (submission_id, rubric_id) DO UPDATE
+      SET released = false
+      WHERE public.submission_reviews.released = true
+        AND public.submission_reviews.completed_at IS NULL;
 
-    -- 2. Bulk link submissions.grading_review_id when missing (e.g. rubric added after submission).
-    UPDATE public.submissions s
-    SET grading_review_id = sr.id
-    FROM _auto_assign_plan p
-    JOIN public.submission_reviews sr
-      ON sr.submission_id = p.submission_id
-     AND sr.rubric_id = v_assignment.grading_rubric_id
-    WHERE s.id = p.submission_id
-      AND s.grading_review_id IS NULL;
+    -- 2. Bulk link submissions.grading_review_id when missing or pointing to a superseded rubric
+    -- (e.g. rubric added or replaced on the assignment after the submission was created), and
+    -- recompute scores on those newly linked grading reviews so existing autograder test results
+    -- are immediately reflected in total_score / total_autograde_score.
+    FOR v_relinked_review_id IN
+      WITH relinked AS (
+        UPDATE public.submissions s
+        SET grading_review_id = sr.id
+        FROM _auto_assign_plan p
+        JOIN public.submission_reviews sr
+          ON sr.submission_id = p.submission_id
+         AND sr.rubric_id = v_assignment.grading_rubric_id
+        WHERE s.id = p.submission_id
+          AND s.grading_review_id IS DISTINCT FROM sr.id
+        RETURNING sr.id
+      )
+      SELECT id FROM relinked
+    LOOP
+      PERFORM public._submission_review_recompute_scores(v_relinked_review_id);
+    END LOOP;
 
     -- 3. Single bulk INSERT into review_assignments so statement-level broadcast triggers use the
     -- bulk path once per assignment instead of broadcasting once per row.
-    WITH inserted_ras AS (
-      INSERT INTO public.review_assignments (
-        assignee_profile_id,
-        submission_id,
-        submission_review_id,
-        assignment_id,
-        rubric_id,
-        class_id,
-        due_date,
-        completed_at
+    BEGIN
+      PERFORM set_config('pawtograder.in_auto_assign_reviews', '1', true);
+      WITH inserted_ras AS (
+        INSERT INTO public.review_assignments (
+          assignee_profile_id,
+          submission_id,
+          submission_review_id,
+          assignment_id,
+          rubric_id,
+          class_id,
+          due_date,
+          completed_at
+        )
+        SELECT
+          p.assignee_profile_id,
+          p.submission_id,
+          sr.id,
+          v_assignment.id,
+          v_assignment.grading_rubric_id,
+          v_assignment.class_id,
+          p.due_date,
+          NULL
+        FROM _auto_assign_plan p
+        JOIN public.submission_reviews sr
+          ON sr.submission_id = p.submission_id
+         AND sr.rubric_id = v_assignment.grading_rubric_id
+        ON CONFLICT DO NOTHING
+        RETURNING id
+      ),
+      tracked AS (
+        INSERT INTO public.auto_assigned_review_assignments (review_assignment_id, class_id, review_due_hours)
+        SELECT id, v_assignment.class_id, v_due_hours
+        FROM inserted_ras
+        ON CONFLICT (review_assignment_id) DO NOTHING
+        RETURNING review_assignment_id
       )
-      SELECT
-        p.assignee_profile_id,
-        p.submission_id,
-        sr.id,
-        v_assignment.id,
-        v_assignment.grading_rubric_id,
-        v_assignment.class_id,
-        p.due_date,
-        NULL
-      FROM _auto_assign_plan p
-      JOIN public.submission_reviews sr
-        ON sr.submission_id = p.submission_id
-       AND sr.rubric_id = v_assignment.grading_rubric_id
-      ON CONFLICT DO NOTHING
-      RETURNING id
-    ),
-    tracked AS (
-      INSERT INTO public.auto_assigned_review_assignments (review_assignment_id, class_id)
-      SELECT id, v_assignment.class_id
-      FROM inserted_ras
-      ON CONFLICT (review_assignment_id) DO NOTHING
-      RETURNING review_assignment_id
-    )
-    SELECT COUNT(*)::integer INTO v_assigned_count FROM tracked;
+      SELECT COUNT(*)::integer INTO v_assigned_count FROM tracked;
+      PERFORM set_config('pawtograder.in_auto_assign_reviews', '0', true);
+    EXCEPTION WHEN OTHERS THEN
+      PERFORM set_config('pawtograder.in_auto_assign_reviews', '0', true);
+      RAISE;
+    END;
   END IF;
+
+  -- Count active eligible submissions skipped specifically because a stale review_assignment for
+  -- the same student/group still points at a superseded submission on this grading rubric, so
+  -- staff get an actionable warning in last_error / Run Now instead of a silent "all assigned".
+  SELECT COUNT(*)::integer
+  INTO v_stale_blocked_count
+  FROM public.submissions s
+  WHERE s.assignment_id = v_assignment.id
+    AND s.class_id = v_assignment.class_id
+    AND s.is_active = true
+    AND COALESCE(s.ingestion_pending, false) = false
+    AND (
+      s.submitted_via IS DISTINCT FROM 'upload'
+      OR EXISTS (
+        SELECT 1
+        FROM public.submission_files sf
+        WHERE sf.submission_id = s.id
+      )
+    )
+    AND NOT (
+      s.submitted_via = 'git'
+      AND COALESCE(s.run_number, 0) = 0
+      AND EXISTS (
+        SELECT 1
+        FROM public.workflow_run_error wre
+        WHERE wre.submission_id = s.id
+      )
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.exam_scanned_submissions ess
+      WHERE ess.submission_id = s.id
+        AND ess.finalized_at IS NULL
+    )
+    AND (
+      v_assignment.assignment_type::text <> 'code'
+      OR v_assignment.repo_mode::text = 'no_submission'
+      OR s.submitted_via IS DISTINCT FROM 'manual'
+    )
+    AND (
+      (
+        s.assignment_group_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm
+          JOIN public.user_roles ur_stu
+            ON ur_stu.private_profile_id = agm.profile_id
+           AND ur_stu.class_id = v_assignment.class_id
+           AND ur_stu.role = 'student'
+           AND ur_stu.disabled = false
+          WHERE agm.assignment_group_id = s.assignment_group_id
+            AND agm.assignment_id = v_assignment.id
+        )
+      )
+      OR (
+        s.assignment_group_id IS NULL
+        AND s.profile_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM public.user_roles ur_stu
+          WHERE ur_stu.private_profile_id = s.profile_id
+            AND ur_stu.class_id = v_assignment.class_id
+            AND ur_stu.role = 'student'
+            AND ur_stu.disabled = false
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm_cur
+          WHERE agm_cur.assignment_id = v_assignment.id
+            AND agm_cur.profile_id = s.profile_id
+        )
+      )
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.review_assignments ra
+      WHERE ra.submission_id = s.id
+        AND ra.rubric_id = v_assignment.grading_rubric_id
+    )
+    AND EXISTS (
+      SELECT 1
+      FROM public.review_assignments ra_prev
+      JOIN public.submissions s_prev
+        ON s_prev.id = ra_prev.submission_id
+      WHERE ra_prev.assignment_id = v_assignment.id
+        AND ra_prev.rubric_id = v_assignment.grading_rubric_id
+        AND s_prev.assignment_id = v_assignment.id
+        AND s_prev.id <> s.id
+        AND (
+          (s.assignment_group_id IS NOT NULL AND s_prev.assignment_group_id = s.assignment_group_id)
+          OR (s.assignment_group_id IS NULL AND s_prev.assignment_group_id IS NULL AND s_prev.profile_id = s.profile_id)
+        )
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.submission_reviews sr
+      WHERE sr.submission_id = s.id
+        AND sr.rubric_id = v_assignment.grading_rubric_id
+        AND sr.completed_at IS NOT NULL
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.auto_assign_review_tombstones t
+      WHERE t.submission_id = s.id
+        AND t.rubric_id = v_assignment.grading_rubric_id
+    );
 
   IF v_unassigned_count > 0 THEN
     v_last_error := format(
@@ -1456,9 +5038,47 @@ BEGIN
     );
   END IF;
 
+  IF v_stale_blocked_count > 0 THEN
+    v_last_error := CONCAT_WS(
+      ' ',
+      v_last_error,
+      format(
+        '%s active submission(s) skipped because a review assignment for the same student/group still points to a superseded submission. Reassign or repair the stale review(s).',
+        v_stale_blocked_count
+      )
+    );
+  END IF;
+
+  -- Lock assignment_grading_policies if not already locked above (e.g., when all submissions
+  -- were deferred) so concurrent deadline/eligibility invalidations serialize cleanly with
+  -- persisting next_check_at. If invalidation_seq advanced during planning, do not persist a
+  -- potentially stale future next_check_at.
+  IF NOT v_recheck_policy_locked THEN
+    SELECT * INTO v_recheck_policy
+    FROM public.assignment_grading_policies gp
+    WHERE gp.assignment_id = p_assignment_id
+      AND gp.enabled = true
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      RETURN jsonb_build_object('status', 'skipped', 'reason', 'policy_disabled');
+    END IF;
+  END IF;
+
+  IF v_recheck_policy.invalidation_seq IS DISTINCT FROM v_initial_invalidation_seq
+     OR EXISTS (
+       SELECT 1
+       FROM public.assignment_grading_policy_invalidations inv
+       WHERE inv.assignment_id = p_assignment_id
+     ) THEN
+    v_retry_next_tick := true;
+  END IF;
+
+  -- Never defer next_check_at while unmatched eligible submissions still need an error-backoff
+  -- retry or a concurrent invalidation / assignee recheck requires a fresh sweep next tick.
   UPDATE public.assignment_grading_policies
   SET last_run_at = v_now,
-      next_check_at = v_earliest_pending_ready_at,
+      next_check_at = CASE WHEN v_unassigned_count > 0 OR v_retry_next_tick THEN NULL ELSE v_earliest_pending_ready_at END,
       last_assigned_count = v_assigned_count,
       last_unassigned_count = v_unassigned_count,
       last_error = v_last_error,
@@ -1466,11 +5086,12 @@ BEGIN
   WHERE assignment_id = p_assignment_id;
 
   RETURN jsonb_build_object(
-    'status', CASE WHEN v_unassigned_count > 0 THEN 'partial' ELSE 'ok' END,
+    'status', CASE WHEN v_unassigned_count > 0 OR v_stale_blocked_count > 0 THEN 'partial' ELSE 'ok' END,
     'assigned_count', v_assigned_count,
     'unassigned_count', v_unassigned_count,
+    'stale_blocked_count', v_stale_blocked_count,
     'skipped_not_due_count', v_skipped_not_due,
-    'next_check_at', v_earliest_pending_ready_at,
+    'next_check_at', CASE WHEN v_unassigned_count > 0 OR v_retry_next_tick THEN NULL ELSE v_earliest_pending_ready_at END,
     'error', v_last_error
   );
 END;
@@ -1528,6 +5149,7 @@ DECLARE
   v_assigned_count integer := 0;
   v_disabled_grader_count integer := 0;
   v_tombstoned_count integer := 0;
+  v_stale_blocked_count integer := 0;
   v_rubric_checks_count integer := 0;
 BEGIN
   SELECT a.id, a.class_id, a.grading_rubric_id, a.assignment_type::text AS assignment_type, a.repo_mode::text AS repo_mode
@@ -1553,12 +5175,35 @@ BEGIN
   END IF;
 
   WITH eligible_subs AS (
-    SELECT s.id
+    SELECT s.id, s.profile_id, s.assignment_group_id
     FROM public.submissions s
     WHERE s.assignment_id = v_assignment.id
       AND s.class_id = v_assignment.class_id
       AND s.is_active = true
       AND COALESCE(s.ingestion_pending, false) = false
+      AND (
+        s.submitted_via IS DISTINCT FROM 'upload'
+        OR EXISTS (
+          SELECT 1
+          FROM public.submission_files sf
+          WHERE sf.submission_id = s.id
+        )
+      )
+      AND NOT (
+        s.submitted_via = 'git'
+        AND COALESCE(s.run_number, 0) = 0
+        AND EXISTS (
+          SELECT 1
+          FROM public.workflow_run_error wre
+          WHERE wre.submission_id = s.id
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.exam_scanned_submissions ess
+        WHERE ess.submission_id = s.id
+          AND ess.finalized_at IS NULL
+      )
       AND (
         v_assignment.assignment_type <> 'code'
         OR v_assignment.repo_mode = 'no_submission'
@@ -1589,6 +5234,12 @@ BEGIN
               AND ur_stu.class_id = v_assignment.class_id
               AND ur_stu.role = 'student'
               AND ur_stu.disabled = false
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.assignment_groups_members agm_cur
+            WHERE agm_cur.assignment_id = v_assignment.id
+              AND agm_cur.profile_id = s.profile_id
           )
         )
       )
@@ -1622,33 +5273,99 @@ BEGIN
             AND t.rubric_id = v_assignment.grading_rubric_id
         )
       )::integer
+    END,
+    CASE
+      WHEN v_assignment.grading_rubric_id IS NULL THEN 0
+      ELSE COUNT(*) FILTER (
+        WHERE NOT EXISTS (
+          SELECT 1
+          FROM public.review_assignments ra
+          WHERE ra.submission_id = eligible_subs.id
+            AND ra.rubric_id = v_assignment.grading_rubric_id
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.auto_assign_review_tombstones t
+          WHERE t.submission_id = eligible_subs.id
+            AND t.rubric_id = v_assignment.grading_rubric_id
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.submission_reviews sr_done
+          WHERE sr_done.submission_id = eligible_subs.id
+            AND sr_done.rubric_id = v_assignment.grading_rubric_id
+            AND sr_done.completed_at IS NOT NULL
+        )
+        AND EXISTS (
+          SELECT 1
+          FROM public.review_assignments ra_prev
+          JOIN public.submissions s_prev
+            ON s_prev.id = ra_prev.submission_id
+          WHERE ra_prev.assignment_id = v_assignment.id
+            AND ra_prev.rubric_id = v_assignment.grading_rubric_id
+            AND s_prev.assignment_id = v_assignment.id
+            AND s_prev.id <> eligible_subs.id
+            AND (
+              (eligible_subs.assignment_group_id IS NOT NULL AND s_prev.assignment_group_id = eligible_subs.assignment_group_id)
+              OR (eligible_subs.assignment_group_id IS NULL AND s_prev.assignment_group_id IS NULL AND s_prev.profile_id = eligible_subs.profile_id)
+            )
+        )
+      )::integer
+    END,
+    CASE
+      WHEN v_assignment.grading_rubric_id IS NULL THEN 0
+      ELSE COALESCE((
+        SELECT COUNT(*)::integer
+        FROM public.review_assignments ra
+        JOIN eligible_subs es
+          ON es.id = ra.submission_id
+        LEFT JOIN public.user_roles ur
+          ON ur.private_profile_id = ra.assignee_profile_id
+         AND ur.class_id = ra.class_id
+        LEFT JOIN public.submission_reviews sr ON sr.id = ra.submission_review_id
+        WHERE ra.assignment_id = v_assignment.id
+          AND ra.class_id = v_assignment.class_id
+          AND ra.rubric_id = v_assignment.grading_rubric_id
+          AND ra.completed_at IS NULL
+          AND (
+            ur.id IS NULL
+            OR ur.disabled = true
+            OR ur.role NOT IN ('grader', 'instructor')
+            OR NOT EXISTS (
+              SELECT 1
+              FROM public.role_capabilities rc
+              WHERE rc.role_id = ur.class_role_id
+                AND rc.capability = 'grade_submissions'
+            )
+            OR public._grader_has_submission_conflict(
+              v_assignment.class_id,
+              v_assignment.id,
+              ra.assignee_profile_id,
+              es.profile_id,
+              es.assignment_group_id
+            )
+          )
+          AND NOT (
+            sr.completed_at IS NOT NULL
+            AND (
+              sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+              OR NOT EXISTS (
+                SELECT 1
+                FROM public.review_assignment_rubric_parts rarp
+                WHERE rarp.review_assignment_id = ra.id
+              )
+            )
+          )
+      ), 0)
     END
-  INTO v_eligible_count, v_assigned_count, v_tombstoned_count
+  INTO v_eligible_count, v_assigned_count, v_tombstoned_count, v_stale_blocked_count, v_disabled_grader_count
   FROM eligible_subs;
-
-  IF v_assignment.grading_rubric_id IS NOT NULL THEN
-    SELECT COUNT(*)::integer INTO v_disabled_grader_count
-    FROM public.review_assignments ra
-    JOIN public.submissions s
-      ON s.id = ra.submission_id
-     AND s.is_active = true
-     AND COALESCE(s.ingestion_pending, false) = false
-    JOIN public.user_roles ur
-      ON ur.private_profile_id = ra.assignee_profile_id
-     AND ur.class_id = ra.class_id
-     AND ur.disabled = true
-    LEFT JOIN public.submission_reviews sr ON sr.id = ra.submission_review_id
-    WHERE ra.assignment_id = v_assignment.id
-      AND ra.class_id = v_assignment.class_id
-      AND ra.rubric_id = v_assignment.grading_rubric_id
-      AND ra.completed_at IS NULL
-      AND sr.completed_at IS NULL;
-  END IF;
 
   RETURN jsonb_build_object(
     'eligible_submission_count', v_eligible_count,
     'assigned_submission_count', v_assigned_count,
     'tombstoned_submission_count', v_tombstoned_count,
+    'stale_blocked_submission_count', v_stale_blocked_count,
     'disabled_grader_review_count', v_disabled_grader_count,
     'rubric_checks_count', v_rubric_checks_count
   );
@@ -1720,6 +5437,12 @@ DECLARE
   v_overdue_sent integer := 0;
   v_batch_id bigint;
   v_rec record;
+  v_live_total integer;
+  v_live_needs_count integer;
+  v_live_summary_lines text;
+  v_live_included_reviews jsonb;
+  v_locked_sr_ids bigint[];
+  v_locked_ra_ids bigint[];
   v_cc_json jsonb;
   v_subject text;
   v_body text;
@@ -1729,9 +5452,13 @@ BEGIN
     (p_class_id % 2147483647)::integer
   );
 
+  -- Lock the class reminder settings row FOR SHARE for the duration of this dispatch transaction
+  -- so concurrent UI edits (e.g. disabling reminders or removing CC recipients) serialize cleanly
+  -- with email queuing rather than racing against an unlocked snapshot.
   SELECT * INTO v_settings
   FROM public.course_grading_reminder_settings s
-  WHERE s.class_id = p_class_id;
+  WHERE s.class_id = p_class_id
+  FOR SHARE;
 
   IF NOT FOUND OR (NOT v_settings.upcoming_enabled AND NOT v_settings.overdue_enabled) THEN
     RETURN jsonb_build_object('upcoming_sent', 0, 'overdue_sent', 0);
@@ -1776,6 +5503,16 @@ BEGIN
         SELECT
           ra.id AS review_assignment_id,
           ra.assignment_id,
+          ra.submission_id,
+          ra.rubric_id,
+          COALESCE(
+            (
+              SELECT array_agg(rarp.rubric_part_id ORDER BY rarp.rubric_part_id)
+              FROM public.review_assignment_rubric_parts rarp
+              WHERE rarp.review_assignment_id = ra.id
+            ),
+            '{}'::bigint[]
+          ) AS rubric_part_ids,
           a.title AS assignment_title,
           ra.assignee_profile_id,
           ur.user_id,
@@ -1784,12 +5521,46 @@ BEGIN
             ur_mark.review_assignment_id IS NULL
             OR ur_mark.reminded_due_date IS DISTINCT FROM ra.due_date
             OR ur_mark.reminded_assignee_profile_id IS DISTINCT FROM ra.assignee_profile_id
+            OR ur_mark.reminded_submission_id IS DISTINCT FROM ra.submission_id
+            OR ur_mark.reminded_rubric_id IS DISTINCT FROM ra.rubric_id
+            OR ur_mark.reminded_assignment_id IS DISTINCT FROM ra.assignment_id
+            OR ur_mark.reminded_rubric_part_ids IS DISTINCT FROM COALESCE(
+              (
+                SELECT array_agg(rarp.rubric_part_id ORDER BY rarp.rubric_part_id)
+                FROM public.review_assignment_rubric_parts rarp
+                WHERE rarp.review_assignment_id = ra.id
+              ),
+              '{}'::bigint[]
+            )
           ) AS needs_reminder
         FROM public.review_assignments ra
         JOIN public.submissions s
           ON s.id = ra.submission_id
          AND s.is_active = true
          AND COALESCE(s.ingestion_pending, false) = false
+         AND (
+           s.submitted_via IS DISTINCT FROM 'upload'
+           OR EXISTS (
+             SELECT 1
+             FROM public.submission_files sf
+             WHERE sf.submission_id = s.id
+           )
+         )
+         AND NOT (
+           s.submitted_via = 'git'
+           AND COALESCE(s.run_number, 0) = 0
+           AND EXISTS (
+             SELECT 1
+             FROM public.workflow_run_error wre
+             WHERE wre.submission_id = s.id
+           )
+         )
+         AND NOT EXISTS (
+           SELECT 1
+           FROM public.exam_scanned_submissions ess
+           WHERE ess.submission_id = s.id
+             AND ess.finalized_at IS NULL
+         )
         JOIN public.assignments a
           ON a.id = ra.assignment_id
          AND a.class_id = ra.class_id
@@ -1802,6 +5573,9 @@ BEGIN
          AND ur.class_id = ra.class_id
          AND ur.disabled = false
          AND ur.role IN ('grader', 'instructor')
+        JOIN public.role_capabilities rc
+          ON rc.role_id = ur.class_role_id
+         AND rc.capability = 'grade_submissions'
         LEFT JOIN public.submission_reviews sr
           ON sr.id = ra.submission_review_id
         LEFT JOIN public.assignment_grading_policies gp
@@ -1811,7 +5585,17 @@ BEGIN
         WHERE ra.class_id = p_class_id
           AND COALESCE(gp.exclude_from_reminders, false) = false
           AND ra.completed_at IS NULL
-          AND sr.completed_at IS NULL
+          AND NOT (
+            sr.completed_at IS NOT NULL
+            AND (
+              sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+              OR NOT EXISTS (
+                SELECT 1
+                FROM public.review_assignment_rubric_parts rarp
+                WHERE rarp.review_assignment_id = ra.id
+              )
+            )
+          )
           AND (ra.release_date IS NULL OR ra.release_date <= v_now)
           AND (
             (
@@ -1839,10 +5623,38 @@ BEGIN
                   AND ur_stu.role = 'student'
                   AND ur_stu.disabled = false
               )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm_cur
+                WHERE agm_cur.assignment_id = a.id
+                  AND agm_cur.profile_id = s.profile_id
+              )
             )
           )
           AND ra.due_date > v_now
           AND ra.due_date <= v_now + make_interval(hours => v_settings.upcoming_hours_before)
+          AND NOT public._grader_has_submission_conflict(
+            ra.class_id,
+            a.id,
+            ra.assignee_profile_id,
+            s.profile_id,
+            s.assignment_group_id
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.submissions s_rep
+            JOIN public.pr_submission_ingestion_leases l_rep
+              ON l_rep.submission_id = s_rep.id
+             AND l_rep.leased_at > v_now - interval '15 minutes'
+            WHERE s_rep.assignment_id = a.id
+              AND s_rep.id <> s.id
+              AND COALESCE(s_rep.ingestion_pending, false) = true
+              AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+              AND (
+                (s.assignment_group_id IS NOT NULL AND s_rep.assignment_group_id = s.assignment_group_id)
+                OR (s.assignment_group_id IS NULL AND s_rep.profile_id = s.profile_id AND s_rep.assignment_group_id IS NULL)
+              )
+          )
       ),
       graders_to_notify AS (
         SELECT DISTINCT u.assignee_profile_id, u.user_id
@@ -1854,6 +5666,14 @@ BEGIN
           AND (
             th.last_upcoming_reminded_at IS NULL
             OR th.last_upcoming_reminded_at <= v_now - make_interval(hours => v_upcoming_throttle_hours)
+            -- Defer the early-bypass exception until an unreminded review is actually close to its
+            -- deadline (within 15 minutes of due_date) AND would otherwise miss its before-due
+            -- reminder before the throttle expires, so staggered reviews entering a short lead
+            -- window batch into one digest instead of emailing every 5-minute sweep.
+            OR (
+              u.due_date <= v_now + interval '15 minutes'
+              AND u.due_date <= th.last_upcoming_reminded_at + make_interval(hours => v_upcoming_throttle_hours) + interval '10 minutes'
+            )
           )
       ),
       -- Include ALL open upcoming reviews for each notified grader (not just newly entering ones)
@@ -1877,7 +5697,13 @@ BEGIN
           jsonb_agg(
             jsonb_build_object(
               'review_assignment_id', u.review_assignment_id,
-              'due_date', u.due_date
+              'due_date', u.due_date,
+              'submission_id', u.submission_id,
+              'rubric_id', u.rubric_id,
+              'assignment_id', u.assignment_id,
+              'assignment_title', u.assignment_title,
+              'needs_reminder', u.needs_reminder,
+              'rubric_part_ids', to_jsonb(u.rubric_part_ids)
             )
             ORDER BY u.review_assignment_id
           ) AS included_reviews
@@ -1889,24 +5715,264 @@ BEGIN
       SELECT
         pa.assignee_profile_id,
         pa.user_id,
-        SUM(pa.remaining_count)::integer AS total_remaining,
-        string_agg(
-          format(
-            '- %s: %s incomplete review%s (earliest due %s %s)',
-            pa.assignment_title,
-            pa.remaining_count,
-            CASE WHEN pa.remaining_count = 1 THEN '' ELSE 's' END,
-            to_char(pa.earliest_due AT TIME ZONE v_time_zone, 'Mon DD, YYYY HH12:MI AM'),
-            v_time_zone
-          ),
-          E'\n'
-          ORDER BY pa.earliest_due ASC, pa.assignment_title ASC
-        ) AS summary_lines,
         ipg.included_reviews
       FROM per_assignment pa
       JOIN included_per_grader ipg ON ipg.assignee_profile_id = pa.assignee_profile_id
       GROUP BY pa.assignee_profile_id, pa.user_id, ipg.included_reviews
     LOOP
+      -- Lock candidate submission_reviews and review_assignments FOR SHARE SKIP LOCKED (in
+      -- submission_reviews -> review_assignments order, matching every review writer) BEFORE
+      -- revalidating live eligibility and queuing the digest email. Rows currently locked by a
+      -- concurrent review completion or reassignment are skipped cleanly (no deadlock, no UI
+      -- wait, retried on the next tick if rolled back), while included reviews stay locked FOR
+      -- SHARE until commit so completion/reassignment cannot race email insertion.
+      SELECT COALESCE(array_agg(sr_lock.id), '{}'::bigint[])
+      INTO v_locked_sr_ids
+      FROM (
+        SELECT sr.id
+        FROM public.submission_reviews sr
+        WHERE sr.id IN (
+          SELECT DISTINCT ra_cand.submission_review_id
+          FROM jsonb_array_elements(v_rec.included_reviews) AS elem
+          JOIN public.review_assignments ra_cand
+            ON ra_cand.id = (elem->>'review_assignment_id')::bigint
+          WHERE ra_cand.submission_review_id IS NOT NULL
+        )
+        ORDER BY sr.id ASC
+        FOR SHARE OF sr SKIP LOCKED
+      ) sr_lock;
+
+      SELECT COALESCE(array_agg(ra_lock.id), '{}'::bigint[])
+      INTO v_locked_ra_ids
+      FROM (
+        SELECT ra.id
+        FROM public.review_assignments ra
+        WHERE ra.id IN (
+          SELECT (elem->>'review_assignment_id')::bigint
+          FROM jsonb_array_elements(v_rec.included_reviews) AS elem
+        )
+          AND (ra.submission_review_id IS NULL OR ra.submission_review_id = ANY(v_locked_sr_ids))
+        ORDER BY ra.id ASC
+        FOR SHARE OF ra SKIP LOCKED
+      ) ra_lock;
+
+      IF COALESCE(array_length(v_locked_ra_ids, 1), 0) = 0 THEN
+        CONTINUE;
+      END IF;
+
+      -- Revalidate every locked candidate review against live review_assignments/submissions/
+      -- submission_reviews BEFORE building or inserting the digest email so reviews completed
+      -- or reassigned while a large sweep is running are never counted or emailed. Any review
+      -- skipped by SKIP LOCKED is omitted from this digest and remains unmarked for a later sweep.
+      WITH live_reviews AS (
+        SELECT
+          ra.id AS review_assignment_id,
+          ra.due_date,
+          ra.submission_id,
+          ra.rubric_id,
+          ra.assignment_id,
+          COALESCE(a.title, elem->>'assignment_title') AS assignment_title,
+          COALESCE((elem->>'needs_reminder')::boolean, false) AS needs_reminder,
+          COALESCE(
+            (
+              SELECT array_agg(x::bigint ORDER BY x::bigint)
+              FROM jsonb_array_elements_text(COALESCE(elem->'rubric_part_ids', '[]'::jsonb)) AS x
+            ),
+            '{}'::bigint[]
+          ) AS rubric_part_ids
+        FROM jsonb_array_elements(v_rec.included_reviews) AS elem
+        JOIN public.review_assignments ra
+          ON ra.id = (elem->>'review_assignment_id')::bigint
+         AND ra.id = ANY(v_locked_ra_ids)
+         AND (ra.submission_review_id IS NULL OR ra.submission_review_id = ANY(v_locked_sr_ids))
+         AND ra.assignee_profile_id = v_rec.assignee_profile_id
+         AND ra.due_date = (elem->>'due_date')::timestamptz
+         AND ra.submission_id = (elem->>'submission_id')::bigint
+         AND ra.rubric_id = (elem->>'rubric_id')::bigint
+         AND ra.assignment_id = (elem->>'assignment_id')::bigint
+         AND ra.completed_at IS NULL
+         AND (ra.release_date IS NULL OR ra.release_date <= v_now)
+         AND ra.due_date > v_now
+         AND ra.due_date <= v_now + make_interval(hours => v_settings.upcoming_hours_before)
+        JOIN public.submissions s
+          ON s.id = ra.submission_id
+         AND s.is_active = true
+         AND COALESCE(s.ingestion_pending, false) = false
+         AND (
+           s.submitted_via IS DISTINCT FROM 'upload'
+           OR EXISTS (
+             SELECT 1
+             FROM public.submission_files sf
+             WHERE sf.submission_id = s.id
+           )
+         )
+         AND NOT (
+           s.submitted_via = 'git'
+           AND COALESCE(s.run_number, 0) = 0
+           AND EXISTS (
+             SELECT 1
+             FROM public.workflow_run_error wre
+             WHERE wre.submission_id = s.id
+           )
+         )
+         AND NOT EXISTS (
+           SELECT 1
+           FROM public.exam_scanned_submissions ess
+           WHERE ess.submission_id = s.id
+             AND ess.finalized_at IS NULL
+         )
+        JOIN public.assignments a
+          ON a.id = ra.assignment_id
+         AND a.class_id = ra.class_id
+         AND a.archived_at IS NULL
+        JOIN public.rubrics rb
+          ON rb.id = ra.rubric_id
+         AND rb.review_round IS DISTINCT FROM 'self-review'
+        JOIN public.user_roles ur
+          ON ur.private_profile_id = ra.assignee_profile_id
+         AND ur.class_id = ra.class_id
+         AND ur.disabled = false
+         AND ur.role IN ('grader', 'instructor')
+        JOIN public.role_capabilities rc
+          ON rc.role_id = ur.class_role_id
+         AND rc.capability = 'grade_submissions'
+        LEFT JOIN public.submission_reviews sr
+          ON sr.id = ra.submission_review_id
+        LEFT JOIN public.assignment_grading_policies gp
+          ON gp.assignment_id = a.id
+        WHERE COALESCE(gp.exclude_from_reminders, false) = false
+          AND NOT (
+            sr.completed_at IS NOT NULL
+            AND (
+              sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+              OR NOT EXISTS (
+                SELECT 1
+                FROM public.review_assignment_rubric_parts rarp
+                WHERE rarp.review_assignment_id = ra.id
+              )
+            )
+          )
+          AND (
+            (
+              s.assignment_group_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm
+                JOIN public.user_roles ur_stu
+                  ON ur_stu.private_profile_id = agm.profile_id
+                 AND ur_stu.class_id = ra.class_id
+                 AND ur_stu.role = 'student'
+                 AND ur_stu.disabled = false
+                WHERE agm.assignment_group_id = s.assignment_group_id
+                  AND agm.assignment_id = a.id
+              )
+            )
+            OR (
+              s.assignment_group_id IS NULL
+              AND s.profile_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.user_roles ur_stu
+                WHERE ur_stu.private_profile_id = s.profile_id
+                  AND ur_stu.class_id = ra.class_id
+                  AND ur_stu.role = 'student'
+                  AND ur_stu.disabled = false
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm_cur
+                WHERE agm_cur.assignment_id = a.id
+                  AND agm_cur.profile_id = s.profile_id
+              )
+            )
+          )
+          AND NOT public._grader_has_submission_conflict(
+            ra.class_id,
+            a.id,
+            ra.assignee_profile_id,
+            s.profile_id,
+            s.assignment_group_id
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.submissions s_rep
+            JOIN public.pr_submission_ingestion_leases l_rep
+              ON l_rep.submission_id = s_rep.id
+             AND l_rep.leased_at > v_now - interval '15 minutes'
+            WHERE s_rep.assignment_id = a.id
+              AND s_rep.id <> s.id
+              AND COALESCE(s_rep.ingestion_pending, false) = true
+              AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+              AND (
+                (s.assignment_group_id IS NOT NULL AND s_rep.assignment_group_id = s.assignment_group_id)
+                OR (s.assignment_group_id IS NULL AND s_rep.profile_id = s.profile_id AND s_rep.assignment_group_id IS NULL)
+              )
+          )
+          AND COALESCE(
+            (
+              SELECT array_agg(rarp.rubric_part_id ORDER BY rarp.rubric_part_id)
+              FROM public.review_assignment_rubric_parts rarp
+              WHERE rarp.review_assignment_id = ra.id
+            ),
+            '{}'::bigint[]
+          ) = COALESCE(
+            (
+              SELECT array_agg(x::bigint ORDER BY x::bigint)
+              FROM jsonb_array_elements_text(COALESCE(elem->'rubric_part_ids', '[]'::jsonb)) AS x
+            ),
+            '{}'::bigint[]
+          )
+      ),
+      live_per_assignment AS (
+        SELECT
+          lr.assignment_id,
+          lr.assignment_title,
+          COUNT(*)::integer AS remaining_count,
+          MIN(lr.due_date) AS earliest_due
+        FROM live_reviews lr
+        GROUP BY lr.assignment_id, lr.assignment_title
+      )
+      SELECT
+        COALESCE((SELECT COUNT(*)::integer FROM live_reviews), 0),
+        COALESCE((SELECT COUNT(*)::integer FROM live_reviews WHERE needs_reminder = true), 0),
+        (
+          SELECT string_agg(
+            format(
+              '- %s: %s incomplete review%s (earliest due %s %s)',
+              lpa.assignment_title,
+              lpa.remaining_count,
+              CASE WHEN lpa.remaining_count = 1 THEN '' ELSE 's' END,
+              to_char(lpa.earliest_due AT TIME ZONE v_time_zone, 'Mon DD, YYYY HH12:MI AM'),
+              v_time_zone
+            ),
+            E'\n'
+            ORDER BY lpa.earliest_due ASC, lpa.assignment_title ASC
+          )
+          FROM live_per_assignment lpa
+        ),
+        COALESCE(
+          (
+            SELECT jsonb_agg(
+              jsonb_build_object(
+                'review_assignment_id', lr.review_assignment_id,
+                'due_date', lr.due_date,
+                'submission_id', lr.submission_id,
+                'rubric_id', lr.rubric_id,
+                'assignment_id', lr.assignment_id,
+                'rubric_part_ids', to_jsonb(lr.rubric_part_ids)
+              )
+              ORDER BY lr.review_assignment_id
+            )
+            FROM live_reviews lr
+          ),
+          '[]'::jsonb
+        )
+      INTO v_live_total, v_live_needs_count, v_live_summary_lines, v_live_included_reviews;
+
+      IF v_live_total = 0 OR v_live_needs_count = 0 THEN
+        CONTINUE;
+      END IF;
+
       IF v_batch_id IS NULL THEN
         INSERT INTO public.email_batches (subject, body, class_id, cc_emails, reply_to)
         VALUES (
@@ -1928,35 +5994,78 @@ BEGIN
 
       v_body := format(
         E'Hello,\n\nYou have %s incomplete grading review%s due within the next %s hour%s in %s:\n\n%s\n\nPlease visit Pawtograder to finish your remaining reviews before the deadline.',
-        v_rec.total_remaining,
-        CASE WHEN v_rec.total_remaining = 1 THEN '' ELSE 's' END,
+        v_live_total,
+        CASE WHEN v_live_total = 1 THEN '' ELSE 's' END,
         v_settings.upcoming_hours_before,
         CASE WHEN v_settings.upcoming_hours_before = 1 THEN '' ELSE 's' END,
         v_class_name,
-        v_rec.summary_lines
+        v_live_summary_lines
       );
 
       INSERT INTO public.emails (user_id, batch_id, class_id, subject, body, cc_emails, reply_to)
       VALUES (v_rec.user_id, v_batch_id, p_class_id, v_subject, v_body, v_cc_json, v_reply_to);
 
-      -- Mark every review assignment included in this digest and record the per-grader throttle.
+      -- Mark every live review assignment included in this digest, revalidating work identity
+      -- against the live review_assignments row and storing the reminded work identity
+      -- (submission_id, rubric_id, assignment_id, rubric_part_ids) so a concurrent
+      -- resubmission retarget or rubric-part change can never be suppressed by a stale mark.
       INSERT INTO public.review_assignment_upcoming_reminders (
         review_assignment_id,
         class_id,
         reminded_assignee_profile_id,
         reminded_due_date,
+        reminded_submission_id,
+        reminded_rubric_id,
+        reminded_assignment_id,
+        reminded_rubric_part_ids,
         sent_at
       )
       SELECT
-        (elem->>'review_assignment_id')::bigint,
+        ra.id,
         p_class_id,
         v_rec.assignee_profile_id,
         (elem->>'due_date')::timestamptz,
+        (elem->>'submission_id')::bigint,
+        (elem->>'rubric_id')::bigint,
+        (elem->>'assignment_id')::bigint,
+        COALESCE(
+          (
+            SELECT array_agg(x::bigint ORDER BY x::bigint)
+            FROM jsonb_array_elements_text(COALESCE(elem->'rubric_part_ids', '[]'::jsonb)) AS x
+          ),
+          '{}'::bigint[]
+        ),
         v_now
-      FROM jsonb_array_elements(v_rec.included_reviews) AS elem
+      FROM jsonb_array_elements(v_live_included_reviews) AS elem
+      JOIN public.review_assignments ra
+        ON ra.id = (elem->>'review_assignment_id')::bigint
+       AND ra.assignee_profile_id = v_rec.assignee_profile_id
+       AND ra.due_date = (elem->>'due_date')::timestamptz
+       AND ra.submission_id = (elem->>'submission_id')::bigint
+       AND ra.rubric_id = (elem->>'rubric_id')::bigint
+       AND ra.assignment_id = (elem->>'assignment_id')::bigint
+       AND ra.completed_at IS NULL
+      WHERE COALESCE(
+        (
+          SELECT array_agg(rarp.rubric_part_id ORDER BY rarp.rubric_part_id)
+          FROM public.review_assignment_rubric_parts rarp
+          WHERE rarp.review_assignment_id = ra.id
+        ),
+        '{}'::bigint[]
+      ) = COALESCE(
+        (
+          SELECT array_agg(x::bigint ORDER BY x::bigint)
+          FROM jsonb_array_elements_text(COALESCE(elem->'rubric_part_ids', '[]'::jsonb)) AS x
+        ),
+        '{}'::bigint[]
+      )
       ON CONFLICT (review_assignment_id) DO UPDATE
         SET reminded_assignee_profile_id = EXCLUDED.reminded_assignee_profile_id,
             reminded_due_date = EXCLUDED.reminded_due_date,
+            reminded_submission_id = EXCLUDED.reminded_submission_id,
+            reminded_rubric_id = EXCLUDED.reminded_rubric_id,
+            reminded_assignment_id = EXCLUDED.reminded_assignment_id,
+            reminded_rubric_part_ids = EXCLUDED.reminded_rubric_part_ids,
             sent_at = EXCLUDED.sent_at;
 
       INSERT INTO public.course_grading_reminder_throttle (
@@ -1985,6 +6094,8 @@ BEGIN
         SELECT
           ra.id AS review_assignment_id,
           ra.assignment_id,
+          ra.submission_id,
+          ra.rubric_id,
           a.title AS assignment_title,
           ra.assignee_profile_id,
           ur.user_id,
@@ -1994,6 +6105,29 @@ BEGIN
           ON s.id = ra.submission_id
          AND s.is_active = true
          AND COALESCE(s.ingestion_pending, false) = false
+         AND (
+           s.submitted_via IS DISTINCT FROM 'upload'
+           OR EXISTS (
+             SELECT 1
+             FROM public.submission_files sf
+             WHERE sf.submission_id = s.id
+           )
+         )
+         AND NOT (
+           s.submitted_via = 'git'
+           AND COALESCE(s.run_number, 0) = 0
+           AND EXISTS (
+             SELECT 1
+             FROM public.workflow_run_error wre
+             WHERE wre.submission_id = s.id
+           )
+         )
+         AND NOT EXISTS (
+           SELECT 1
+           FROM public.exam_scanned_submissions ess
+           WHERE ess.submission_id = s.id
+             AND ess.finalized_at IS NULL
+         )
         JOIN public.assignments a
           ON a.id = ra.assignment_id
          AND a.class_id = ra.class_id
@@ -2006,6 +6140,9 @@ BEGIN
          AND ur.class_id = ra.class_id
          AND ur.disabled = false
          AND ur.role IN ('grader', 'instructor')
+        JOIN public.role_capabilities rc
+          ON rc.role_id = ur.class_role_id
+         AND rc.capability = 'grade_submissions'
         LEFT JOIN public.submission_reviews sr
           ON sr.id = ra.submission_review_id
         LEFT JOIN public.assignment_grading_policies gp
@@ -2016,7 +6153,17 @@ BEGIN
         WHERE ra.class_id = p_class_id
           AND COALESCE(gp.exclude_from_reminders, false) = false
           AND ra.completed_at IS NULL
-          AND sr.completed_at IS NULL
+          AND NOT (
+            sr.completed_at IS NOT NULL
+            AND (
+              sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+              OR NOT EXISTS (
+                SELECT 1
+                FROM public.review_assignment_rubric_parts rarp
+                WHERE rarp.review_assignment_id = ra.id
+              )
+            )
+          )
           AND (ra.release_date IS NULL OR ra.release_date <= v_now)
           AND (
             (
@@ -2044,45 +6191,274 @@ BEGIN
                   AND ur_stu.role = 'student'
                   AND ur_stu.disabled = false
               )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm_cur
+                WHERE agm_cur.assignment_id = a.id
+                  AND agm_cur.profile_id = s.profile_id
+              )
             )
           )
           AND ra.due_date + make_interval(hours => v_settings.overdue_grace_hours) <= v_now
           AND ra.due_date >= v_now - make_interval(days => 30)
+          AND NOT public._grader_has_submission_conflict(
+            ra.class_id,
+            a.id,
+            ra.assignee_profile_id,
+            s.profile_id,
+            s.assignment_group_id
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.submissions s_rep
+            JOIN public.pr_submission_ingestion_leases l_rep
+              ON l_rep.submission_id = s_rep.id
+             AND l_rep.leased_at > v_now - interval '15 minutes'
+            WHERE s_rep.assignment_id = a.id
+              AND s_rep.id <> s.id
+              AND COALESCE(s_rep.ingestion_pending, false) = true
+              AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+              AND (
+                (s.assignment_group_id IS NOT NULL AND s_rep.assignment_group_id = s.assignment_group_id)
+                OR (s.assignment_group_id IS NULL AND s_rep.profile_id = s.profile_id AND s_rep.assignment_group_id IS NULL)
+              )
+          )
           AND (
             th.last_overdue_reminded_at IS NULL
             OR th.last_overdue_reminded_at <= v_now - make_interval(hours => v_settings.overdue_interval_hours)
           )
       ),
-      per_assignment AS (
+      included_per_grader AS (
         SELECT
           o.assignee_profile_id,
           o.user_id,
-          o.assignment_id,
-          o.assignment_title,
-          COUNT(*)::integer AS overdue_count,
-          MIN(o.due_date) AS oldest_due
+          jsonb_agg(
+            jsonb_build_object(
+              'review_assignment_id', o.review_assignment_id,
+              'due_date', o.due_date,
+              'submission_id', o.submission_id,
+              'rubric_id', o.rubric_id,
+              'assignment_id', o.assignment_id,
+              'assignment_title', o.assignment_title
+            )
+            ORDER BY o.review_assignment_id
+          ) AS included_reviews
         FROM overdue_ras o
-        GROUP BY o.assignee_profile_id, o.user_id, o.assignment_id, o.assignment_title
+        GROUP BY o.assignee_profile_id, o.user_id
       )
       SELECT
-        pa.assignee_profile_id,
-        pa.user_id,
-        SUM(pa.overdue_count)::integer AS total_overdue,
-        string_agg(
-          format(
-            '- %s: %s overdue review%s (oldest due %s %s)',
-            pa.assignment_title,
-            pa.overdue_count,
-            CASE WHEN pa.overdue_count = 1 THEN '' ELSE 's' END,
-            to_char(pa.oldest_due AT TIME ZONE v_time_zone, 'Mon DD, YYYY HH12:MI AM'),
-            v_time_zone
-          ),
-          E'\n'
-          ORDER BY pa.oldest_due ASC, pa.assignment_title ASC
-        ) AS summary_lines
-      FROM per_assignment pa
-      GROUP BY pa.assignee_profile_id, pa.user_id
+        ipg.assignee_profile_id,
+        ipg.user_id,
+        ipg.included_reviews
+      FROM included_per_grader ipg
     LOOP
+      -- Lock candidate submission_reviews and review_assignments FOR SHARE SKIP LOCKED (in
+      -- submission_reviews -> review_assignments order) before revalidating overdue eligibility
+      -- and queuing email so concurrent review completion or reassignment cannot race dispatch.
+      SELECT COALESCE(array_agg(sr_lock.id), '{}'::bigint[])
+      INTO v_locked_sr_ids
+      FROM (
+        SELECT sr.id
+        FROM public.submission_reviews sr
+        WHERE sr.id IN (
+          SELECT DISTINCT ra_cand.submission_review_id
+          FROM jsonb_array_elements(v_rec.included_reviews) AS elem
+          JOIN public.review_assignments ra_cand
+            ON ra_cand.id = (elem->>'review_assignment_id')::bigint
+          WHERE ra_cand.submission_review_id IS NOT NULL
+        )
+        ORDER BY sr.id ASC
+        FOR SHARE OF sr SKIP LOCKED
+      ) sr_lock;
+
+      SELECT COALESCE(array_agg(ra_lock.id), '{}'::bigint[])
+      INTO v_locked_ra_ids
+      FROM (
+        SELECT ra.id
+        FROM public.review_assignments ra
+        WHERE ra.id IN (
+          SELECT (elem->>'review_assignment_id')::bigint
+          FROM jsonb_array_elements(v_rec.included_reviews) AS elem
+        )
+          AND (ra.submission_review_id IS NULL OR ra.submission_review_id = ANY(v_locked_sr_ids))
+        ORDER BY ra.id ASC
+        FOR SHARE OF ra SKIP LOCKED
+      ) ra_lock;
+
+      IF COALESCE(array_length(v_locked_ra_ids, 1), 0) = 0 THEN
+        CONTINUE;
+      END IF;
+
+      -- Revalidate every locked candidate overdue review against live state before queuing email
+      -- so reviews completed or reassigned while the sweep is running are never emailed. Any
+      -- review skipped by SKIP LOCKED is omitted from this digest and retried on a later sweep.
+      WITH live_overdue AS (
+        SELECT
+          ra.id AS review_assignment_id,
+          ra.due_date,
+          ra.assignment_id,
+          COALESCE(a.title, elem->>'assignment_title') AS assignment_title
+        FROM jsonb_array_elements(v_rec.included_reviews) AS elem
+        JOIN public.review_assignments ra
+          ON ra.id = (elem->>'review_assignment_id')::bigint
+         AND ra.id = ANY(v_locked_ra_ids)
+         AND (ra.submission_review_id IS NULL OR ra.submission_review_id = ANY(v_locked_sr_ids))
+         AND ra.assignee_profile_id = v_rec.assignee_profile_id
+         AND ra.due_date = (elem->>'due_date')::timestamptz
+         AND ra.submission_id = (elem->>'submission_id')::bigint
+         AND ra.rubric_id = (elem->>'rubric_id')::bigint
+         AND ra.assignment_id = (elem->>'assignment_id')::bigint
+         AND ra.completed_at IS NULL
+         AND (ra.release_date IS NULL OR ra.release_date <= v_now)
+         AND ra.due_date + make_interval(hours => v_settings.overdue_grace_hours) <= v_now
+         AND ra.due_date >= v_now - make_interval(days => 30)
+        JOIN public.submissions s
+          ON s.id = ra.submission_id
+         AND s.is_active = true
+         AND COALESCE(s.ingestion_pending, false) = false
+         AND (
+           s.submitted_via IS DISTINCT FROM 'upload'
+           OR EXISTS (
+             SELECT 1
+             FROM public.submission_files sf
+             WHERE sf.submission_id = s.id
+           )
+         )
+         AND NOT (
+           s.submitted_via = 'git'
+           AND COALESCE(s.run_number, 0) = 0
+           AND EXISTS (
+             SELECT 1
+             FROM public.workflow_run_error wre
+             WHERE wre.submission_id = s.id
+           )
+         )
+         AND NOT EXISTS (
+           SELECT 1
+           FROM public.exam_scanned_submissions ess
+           WHERE ess.submission_id = s.id
+             AND ess.finalized_at IS NULL
+         )
+        JOIN public.assignments a
+          ON a.id = ra.assignment_id
+         AND a.class_id = ra.class_id
+         AND a.archived_at IS NULL
+        JOIN public.rubrics rb
+          ON rb.id = ra.rubric_id
+         AND rb.review_round IS DISTINCT FROM 'self-review'
+        JOIN public.user_roles ur
+          ON ur.private_profile_id = ra.assignee_profile_id
+         AND ur.class_id = ra.class_id
+         AND ur.disabled = false
+         AND ur.role IN ('grader', 'instructor')
+        JOIN public.role_capabilities rc
+          ON rc.role_id = ur.class_role_id
+         AND rc.capability = 'grade_submissions'
+        LEFT JOIN public.submission_reviews sr
+          ON sr.id = ra.submission_review_id
+        LEFT JOIN public.assignment_grading_policies gp
+          ON gp.assignment_id = a.id
+        WHERE COALESCE(gp.exclude_from_reminders, false) = false
+          AND NOT (
+            sr.completed_at IS NOT NULL
+            AND (
+              sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+              OR NOT EXISTS (
+                SELECT 1
+                FROM public.review_assignment_rubric_parts rarp
+                WHERE rarp.review_assignment_id = ra.id
+              )
+            )
+          )
+          AND (
+            (
+              s.assignment_group_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm
+                JOIN public.user_roles ur_stu
+                  ON ur_stu.private_profile_id = agm.profile_id
+                 AND ur_stu.class_id = ra.class_id
+                 AND ur_stu.role = 'student'
+                 AND ur_stu.disabled = false
+                WHERE agm.assignment_group_id = s.assignment_group_id
+                  AND agm.assignment_id = a.id
+              )
+            )
+            OR (
+              s.assignment_group_id IS NULL
+              AND s.profile_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.user_roles ur_stu
+                WHERE ur_stu.private_profile_id = s.profile_id
+                  AND ur_stu.class_id = ra.class_id
+                  AND ur_stu.role = 'student'
+                  AND ur_stu.disabled = false
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm_cur
+                WHERE agm_cur.assignment_id = a.id
+                  AND agm_cur.profile_id = s.profile_id
+              )
+            )
+          )
+          AND NOT public._grader_has_submission_conflict(
+            ra.class_id,
+            a.id,
+            ra.assignee_profile_id,
+            s.profile_id,
+            s.assignment_group_id
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.submissions s_rep
+            JOIN public.pr_submission_ingestion_leases l_rep
+              ON l_rep.submission_id = s_rep.id
+             AND l_rep.leased_at > v_now - interval '15 minutes'
+            WHERE s_rep.assignment_id = a.id
+              AND s_rep.id <> s.id
+              AND COALESCE(s_rep.ingestion_pending, false) = true
+              AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+              AND (
+                (s.assignment_group_id IS NOT NULL AND s_rep.assignment_group_id = s.assignment_group_id)
+                OR (s.assignment_group_id IS NULL AND s_rep.profile_id = s.profile_id AND s_rep.assignment_group_id IS NULL)
+              )
+          )
+      ),
+      live_per_assignment AS (
+        SELECT
+          lo.assignment_id,
+          lo.assignment_title,
+          COUNT(*)::integer AS overdue_count,
+          MIN(lo.due_date) AS oldest_due
+        FROM live_overdue lo
+        GROUP BY lo.assignment_id, lo.assignment_title
+      )
+      SELECT
+        COALESCE((SELECT COUNT(*)::integer FROM live_overdue), 0),
+        (
+          SELECT string_agg(
+            format(
+              '- %s: %s overdue review%s (oldest due %s %s)',
+              lpa.assignment_title,
+              lpa.overdue_count,
+              CASE WHEN lpa.overdue_count = 1 THEN '' ELSE 's' END,
+              to_char(lpa.oldest_due AT TIME ZONE v_time_zone, 'Mon DD, YYYY HH12:MI AM'),
+              v_time_zone
+            ),
+            E'\n'
+            ORDER BY lpa.oldest_due ASC, lpa.assignment_title ASC
+          )
+          FROM live_per_assignment lpa
+        )
+      INTO v_live_total, v_live_summary_lines;
+
+      IF v_live_total = 0 THEN
+        CONTINUE;
+      END IF;
+
       IF v_batch_id IS NULL THEN
         INSERT INTO public.email_batches (subject, body, class_id, cc_emails, reply_to)
         VALUES (
@@ -2104,10 +6480,10 @@ BEGIN
 
       v_body := format(
         E'Hello,\n\nYou have %s overdue grading review%s in %s:\n\n%s\n\nPlease visit Pawtograder to complete your overdue reviews as soon as possible.',
-        v_rec.total_overdue,
-        CASE WHEN v_rec.total_overdue = 1 THEN '' ELSE 's' END,
+        v_live_total,
+        CASE WHEN v_live_total = 1 THEN '' ELSE 's' END,
         v_class_name,
-        v_rec.summary_lines
+        v_live_summary_lines
       );
 
       INSERT INTO public.emails (user_id, batch_id, class_id, subject, body, cc_emails, reply_to)
@@ -2189,6 +6565,29 @@ BEGIN
     ON s.id = ra.submission_id
    AND s.is_active = true
    AND COALESCE(s.ingestion_pending, false) = false
+   AND (
+     s.submitted_via IS DISTINCT FROM 'upload'
+     OR EXISTS (
+       SELECT 1
+       FROM public.submission_files sf
+       WHERE sf.submission_id = s.id
+     )
+   )
+   AND NOT (
+     s.submitted_via = 'git'
+     AND COALESCE(s.run_number, 0) = 0
+     AND EXISTS (
+       SELECT 1
+       FROM public.workflow_run_error wre
+       WHERE wre.submission_id = s.id
+     )
+   )
+   AND NOT EXISTS (
+     SELECT 1
+     FROM public.exam_scanned_submissions ess
+     WHERE ess.submission_id = s.id
+       AND ess.finalized_at IS NULL
+   )
   JOIN public.assignments a
     ON a.id = ra.assignment_id
    AND a.class_id = ra.class_id
@@ -2201,12 +6600,25 @@ BEGIN
    AND ur.class_id = ra.class_id
    AND ur.disabled = false
    AND ur.role IN ('grader', 'instructor')
+  JOIN public.role_capabilities rc
+    ON rc.role_id = ur.class_role_id
+   AND rc.capability = 'grade_submissions'
   LEFT JOIN public.submission_reviews sr ON sr.id = ra.submission_review_id
   LEFT JOIN public.assignment_grading_policies gp ON gp.assignment_id = a.id
   WHERE ra.class_id = p_class_id
     AND COALESCE(gp.exclude_from_reminders, false) = false
     AND ra.completed_at IS NULL
-    AND sr.completed_at IS NULL
+    AND NOT (
+      sr.completed_at IS NOT NULL
+      AND (
+        sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+        OR NOT EXISTS (
+          SELECT 1
+          FROM public.review_assignment_rubric_parts rarp
+          WHERE rarp.review_assignment_id = ra.id
+        )
+      )
+    )
     AND (ra.release_date IS NULL OR ra.release_date <= v_now)
     AND (
       (
@@ -2234,10 +6646,38 @@ BEGIN
             AND ur_stu.role = 'student'
             AND ur_stu.disabled = false
         )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm_cur
+          WHERE agm_cur.assignment_id = a.id
+            AND agm_cur.profile_id = s.profile_id
+        )
       )
     )
     AND ra.due_date > v_now
-    AND ra.due_date <= v_now + make_interval(hours => v_upcoming_hours);
+    AND ra.due_date <= v_now + make_interval(hours => v_upcoming_hours)
+    AND NOT public._grader_has_submission_conflict(
+      ra.class_id,
+      a.id,
+      ra.assignee_profile_id,
+      s.profile_id,
+      s.assignment_group_id
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.submissions s_rep
+      JOIN public.pr_submission_ingestion_leases l_rep
+        ON l_rep.submission_id = s_rep.id
+       AND l_rep.leased_at > v_now - interval '15 minutes'
+      WHERE s_rep.assignment_id = a.id
+        AND s_rep.id <> s.id
+        AND COALESCE(s_rep.ingestion_pending, false) = true
+        AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+        AND (
+          (s.assignment_group_id IS NOT NULL AND s_rep.assignment_group_id = s.assignment_group_id)
+          OR (s.assignment_group_id IS NULL AND s_rep.profile_id = s.profile_id AND s_rep.assignment_group_id IS NULL)
+        )
+    );
 
   SELECT
     COUNT(DISTINCT ra.assignee_profile_id)::integer,
@@ -2249,6 +6689,29 @@ BEGIN
     ON s.id = ra.submission_id
    AND s.is_active = true
    AND COALESCE(s.ingestion_pending, false) = false
+   AND (
+     s.submitted_via IS DISTINCT FROM 'upload'
+     OR EXISTS (
+       SELECT 1
+       FROM public.submission_files sf
+       WHERE sf.submission_id = s.id
+     )
+   )
+   AND NOT (
+     s.submitted_via = 'git'
+     AND COALESCE(s.run_number, 0) = 0
+     AND EXISTS (
+       SELECT 1
+       FROM public.workflow_run_error wre
+       WHERE wre.submission_id = s.id
+     )
+   )
+   AND NOT EXISTS (
+     SELECT 1
+     FROM public.exam_scanned_submissions ess
+     WHERE ess.submission_id = s.id
+       AND ess.finalized_at IS NULL
+   )
   JOIN public.assignments a
     ON a.id = ra.assignment_id
    AND a.class_id = ra.class_id
@@ -2261,12 +6724,25 @@ BEGIN
    AND ur.class_id = ra.class_id
    AND ur.disabled = false
    AND ur.role IN ('grader', 'instructor')
+  JOIN public.role_capabilities rc
+    ON rc.role_id = ur.class_role_id
+   AND rc.capability = 'grade_submissions'
   LEFT JOIN public.submission_reviews sr ON sr.id = ra.submission_review_id
   LEFT JOIN public.assignment_grading_policies gp ON gp.assignment_id = a.id
   WHERE ra.class_id = p_class_id
     AND COALESCE(gp.exclude_from_reminders, false) = false
     AND ra.completed_at IS NULL
-    AND sr.completed_at IS NULL
+    AND NOT (
+      sr.completed_at IS NOT NULL
+      AND (
+        sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+        OR NOT EXISTS (
+          SELECT 1
+          FROM public.review_assignment_rubric_parts rarp
+          WHERE rarp.review_assignment_id = ra.id
+        )
+      )
+    )
     AND (ra.release_date IS NULL OR ra.release_date <= v_now)
     AND (
       (
@@ -2294,19 +6770,72 @@ BEGIN
             AND ur_stu.role = 'student'
             AND ur_stu.disabled = false
         )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm_cur
+          WHERE agm_cur.assignment_id = a.id
+            AND agm_cur.profile_id = s.profile_id
+        )
       )
     )
     AND ra.due_date + make_interval(hours => v_overdue_grace) <= v_now
-    AND ra.due_date >= v_now - make_interval(days => 30);
+    AND ra.due_date >= v_now - make_interval(days => 30)
+    AND NOT public._grader_has_submission_conflict(
+      ra.class_id,
+      a.id,
+      ra.assignee_profile_id,
+      s.profile_id,
+      s.assignment_group_id
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.submissions s_rep
+      JOIN public.pr_submission_ingestion_leases l_rep
+        ON l_rep.submission_id = s_rep.id
+       AND l_rep.leased_at > v_now - interval '15 minutes'
+      WHERE s_rep.assignment_id = a.id
+        AND s_rep.id <> s.id
+        AND COALESCE(s_rep.ingestion_pending, false) = true
+        AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+        AND (
+          (s.assignment_group_id IS NOT NULL AND s_rep.assignment_group_id = s.assignment_group_id)
+          OR (s.assignment_group_id IS NULL AND s_rep.profile_id = s.profile_id AND s_rep.assignment_group_id IS NULL)
+        )
+    );
 
-  -- Count incomplete reviews assigned to graders who have since been disabled so instructors
-  -- are explicitly alerted to reassign them.
+  -- Count incomplete reviews assigned to graders who are disabled or whose role no longer has
+  -- grade_submissions capability so instructors are explicitly alerted to reassign them. Apply
+  -- the same active-student & non-obsolete-individual submission eligibility predicates used by
+  -- reminder dispatch so dropped students or obsolete pre-group submissions do not trigger warnings.
   SELECT COUNT(*)::integer INTO v_disabled_grader_reviews
   FROM public.review_assignments ra
   JOIN public.submissions s
     ON s.id = ra.submission_id
    AND s.is_active = true
    AND COALESCE(s.ingestion_pending, false) = false
+   AND (
+     s.submitted_via IS DISTINCT FROM 'upload'
+     OR EXISTS (
+       SELECT 1
+       FROM public.submission_files sf
+       WHERE sf.submission_id = s.id
+     )
+   )
+   AND NOT (
+     s.submitted_via = 'git'
+     AND COALESCE(s.run_number, 0) = 0
+     AND EXISTS (
+       SELECT 1
+       FROM public.workflow_run_error wre
+       WHERE wre.submission_id = s.id
+     )
+   )
+   AND NOT EXISTS (
+     SELECT 1
+     FROM public.exam_scanned_submissions ess
+     WHERE ess.submission_id = s.id
+       AND ess.finalized_at IS NULL
+   )
   JOIN public.assignments a
     ON a.id = ra.assignment_id
    AND a.class_id = ra.class_id
@@ -2314,14 +6843,80 @@ BEGIN
   JOIN public.rubrics rb
     ON rb.id = ra.rubric_id
    AND rb.review_round IS DISTINCT FROM 'self-review'
-  JOIN public.user_roles ur
+  LEFT JOIN public.user_roles ur
     ON ur.private_profile_id = ra.assignee_profile_id
    AND ur.class_id = ra.class_id
-   AND ur.disabled = true
   LEFT JOIN public.submission_reviews sr ON sr.id = ra.submission_review_id
   WHERE ra.class_id = p_class_id
     AND ra.completed_at IS NULL
-    AND sr.completed_at IS NULL
+    AND (
+      ur.id IS NULL
+      OR ur.disabled = true
+      OR ur.role NOT IN ('grader', 'instructor')
+      OR NOT EXISTS (
+        SELECT 1
+        FROM public.role_capabilities rc
+        WHERE rc.role_id = ur.class_role_id
+          AND rc.capability = 'grade_submissions'
+      )
+      OR public._grader_has_submission_conflict(
+        ra.class_id,
+        a.id,
+        ra.assignee_profile_id,
+        s.profile_id,
+        s.assignment_group_id
+      )
+    )
+    AND (
+      a.assignment_type::text <> 'code'
+      OR a.repo_mode::text = 'no_submission'
+      OR s.submitted_via IS DISTINCT FROM 'manual'
+    )
+    AND (
+      (
+        s.assignment_group_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm
+          JOIN public.user_roles ur_stu
+            ON ur_stu.private_profile_id = agm.profile_id
+           AND ur_stu.class_id = ra.class_id
+           AND ur_stu.role = 'student'
+           AND ur_stu.disabled = false
+          WHERE agm.assignment_group_id = s.assignment_group_id
+            AND agm.assignment_id = a.id
+        )
+      )
+      OR (
+        s.assignment_group_id IS NULL
+        AND s.profile_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM public.user_roles ur_stu
+          WHERE ur_stu.private_profile_id = s.profile_id
+            AND ur_stu.class_id = ra.class_id
+            AND ur_stu.role = 'student'
+            AND ur_stu.disabled = false
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm_cur
+          WHERE agm_cur.assignment_id = a.id
+            AND agm_cur.profile_id = s.profile_id
+        )
+      )
+    )
+    AND NOT (
+      sr.completed_at IS NOT NULL
+      AND (
+        sr.grader IS NOT DISTINCT FROM ra.assignee_profile_id
+        OR NOT EXISTS (
+          SELECT 1
+          FROM public.review_assignment_rubric_parts rarp
+          WHERE rarp.review_assignment_id = ra.id
+        )
+      )
+    )
     AND (ra.release_date IS NULL OR ra.release_date <= v_now)
     AND ra.due_date >= v_now - make_interval(days => 30);
 
@@ -2344,19 +6939,61 @@ GRANT EXECUTE ON FUNCTION public.get_course_grading_reminder_summary(bigint) TO 
 -- 6. Periodic cron runner (per-assignment & per-class committing procedure + helper)
 -- ---------------------------------------------------------------------------------------------
 
+-- Lightweight persistent wrap-around cursor for _select_grading_automation_cron_assignments()
+-- so a bounded 15-second selection pass on very large deployments always advances past
+-- ineligible prefixes instead of rescanning the same prefix on every cron tick.
+CREATE TABLE IF NOT EXISTS public.grading_automation_cron_cursor (
+  cursor_name text PRIMARY KEY,
+  last_assignment_id bigint NOT NULL DEFAULT 0,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.grading_automation_cron_cursor ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.grading_automation_cron_cursor FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE public.grading_automation_cron_cursor TO service_role;
+
 CREATE OR REPLACE FUNCTION public._select_grading_automation_cron_assignments()
 RETURNS bigint[]
-LANGUAGE sql
-STABLE
+LANGUAGE plpgsql
+VOLATILE
 SECURITY DEFINER
 SET search_path = ''
 AS $$
-  SELECT COALESCE(array_agg(cand.assignment_id ORDER BY cand.sort_last_run ASC NULLS FIRST, cand.sort_due ASC, cand.assignment_id ASC), '{}'::bigint[])
-  FROM (
+DECLARE
+  v_started_at timestamptz := clock_timestamp();
+  v_result bigint[] := '{}'::bigint[];
+  v_checked integer := 0;
+  v_cursor_id bigint := 0;
+  v_last_inspected_id bigint := 0;
+  v_budget_hit boolean := false;
+  v_limit_hit boolean := false;
+  v_cand record;
+  v_eligible boolean;
+BEGIN
+  SELECT c.last_assignment_id
+  INTO v_cursor_id
+  FROM public.grading_automation_cron_cursor c
+  WHERE c.cursor_name = 'auto_assign';
+  v_cursor_id := COALESCE(v_cursor_id, 0);
+
+  -- Scan enabled policies with a recoverable 15-second wall-clock budget (unlike PG17
+  -- transaction_timeout, which terminates the session uncatchably). In normal operation
+  -- (v_cursor_id = 0), policies are scanned in priority order (oldest last_run_at first).
+  -- If a tick hits the 15-second budget before filling 100 ready assignments, persist a
+  -- monotonic assignment_id cursor so subsequent ticks continue strictly past the inspected
+  -- prefix until completing a full pass and resetting back to priority order (v_cursor_id = 0).
+  FOR v_cand IN
     SELECT
       gp.assignment_id,
-      gp.last_run_at AS sort_last_run,
-      a.due_date AS sort_due
+      gp.class_id,
+      gp.last_run_at,
+      gp.last_error,
+      gp.next_check_at,
+      a.due_date,
+      a.grading_rubric_id,
+      a.assignment_type::text AS assignment_type_text,
+      a.repo_mode::text AS repo_mode_text,
+      a.minutes_due_after_lab
     FROM public.assignment_grading_policies gp
     JOIN public.assignments a
       ON a.id = gp.assignment_id
@@ -2366,251 +7003,668 @@ AS $$
      AND COALESCE(c.archived, false) = false
     WHERE gp.enabled = true
       AND a.grading_rubric_id IS NOT NULL
-      AND EXISTS (
-        SELECT 1
-        FROM public.rubric_checks rchk
-        WHERE rchk.rubric_id = a.grading_rubric_id
-      )
       AND (
         gp.last_error IS NULL
         OR gp.last_run_at IS NULL
         OR gp.last_run_at <= now() - interval '15 minutes'
-      )
-      -- Do not re-scan every 5 minutes when the only remaining unassigned submissions are
-      -- waiting on a future extension or late-token window (`next_check_at > now()`), unless
-      -- a brand-new unassigned submission arrived after `last_run_at`.
-      AND (
-        gp.next_check_at IS NULL
-        OR gp.next_check_at <= now()
         OR EXISTS (
           SELECT 1
-          FROM public.submissions s_new
-          WHERE s_new.assignment_id = a.id
-            AND s_new.class_id = a.class_id
-            AND s_new.is_active = true
-            AND COALESCE(s_new.ingestion_pending, false) = false
-            AND (gp.last_run_at IS NULL OR s_new.created_at > gp.last_run_at)
+          FROM public.assignment_grading_policy_invalidations inv
+          WHERE inv.assignment_id = gp.assignment_id
+        )
+      )
+    ORDER BY
+      CASE WHEN v_cursor_id > 0 THEN (gp.assignment_id <= v_cursor_id) ELSE false END ASC,
+      CASE WHEN v_cursor_id > 0 THEN gp.assignment_id ELSE NULL END ASC,
+      gp.last_run_at ASC NULLS FIRST,
+      a.due_date ASC,
+      gp.assignment_id ASC
+  LOOP
+    IF COALESCE(array_length(v_result, 1), 0) >= 100 THEN
+      v_limit_hit := true;
+      EXIT;
+    END IF;
+    IF v_checked > 0 AND clock_timestamp() - v_started_at >= interval '15 seconds' THEN
+      v_budget_hit := true;
+      EXIT;
+    END IF;
+    v_checked := v_checked + 1;
+    v_last_inspected_id := v_cand.assignment_id;
+
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.rubric_checks rchk
+      WHERE rchk.rubric_id = v_cand.grading_rubric_id
+    ) THEN
+      CONTINUE;
+    END IF;
+
+    -- Do not re-scan every 5 minutes when the only remaining unassigned submissions are
+    -- waiting on a future extension or late-token window (`next_check_at > now()`), unless
+    -- a durable async invalidation marker was recorded or a brand-new unassigned submission
+    -- arrived after `last_run_at`.
+    IF v_cand.next_check_at IS NOT NULL AND v_cand.next_check_at > now() THEN
+      IF NOT EXISTS (
+        SELECT 1
+        FROM public.assignment_grading_policy_invalidations inv
+        WHERE inv.assignment_id = v_cand.assignment_id
+      ) AND NOT EXISTS (
+        SELECT 1
+        FROM public.submissions s_new
+        WHERE s_new.assignment_id = v_cand.assignment_id
+          AND s_new.class_id = v_cand.class_id
+          AND s_new.is_active = true
+          AND COALESCE(s_new.ingestion_pending, false) = false
+          AND (
+            s_new.submitted_via IS DISTINCT FROM 'upload'
+            OR EXISTS (
+              SELECT 1
+              FROM public.submission_files sf
+              WHERE sf.submission_id = s_new.id
+            )
+          )
+          AND NOT (
+            s_new.submitted_via = 'git'
+            AND COALESCE(s_new.run_number, 0) = 0
+            AND EXISTS (
+              SELECT 1
+              FROM public.workflow_run_error wre
+              WHERE wre.submission_id = s_new.id
+            )
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.exam_scanned_submissions ess
+            WHERE ess.submission_id = s_new.id
+              AND ess.finalized_at IS NULL
+          )
+          AND (
+            v_cand.last_run_at IS NULL
+            OR s_new.created_at > v_cand.last_run_at
+            OR (
+              s_new.submitted_via = 'upload'
+              AND EXISTS (
+                SELECT 1
+                FROM public.submission_files sf
+                WHERE sf.submission_id = s_new.id
+                  AND sf.created_at > v_cand.last_run_at
+              )
+            )
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.review_assignments ra
+            WHERE ra.submission_id = s_new.id
+              AND ra.rubric_id = v_cand.grading_rubric_id
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.auto_assign_review_tombstones t
+            WHERE t.submission_id = s_new.id
+              AND t.rubric_id = v_cand.grading_rubric_id
+          )
+      ) THEN
+        CONTINUE;
+      END IF;
+    END IF;
+
+    v_eligible := false;
+    IF v_cand.due_date <= now() THEN
+      IF v_cand.last_run_at IS NULL THEN
+        v_eligible := true;
+      ELSE
+        SELECT EXISTS (
+          SELECT 1
+          FROM public.submissions s
+          WHERE s.assignment_id = v_cand.assignment_id
+            AND s.class_id = v_cand.class_id
+            AND s.is_active = true
+            AND COALESCE(s.ingestion_pending, false) = false
+            AND (
+              s.submitted_via IS DISTINCT FROM 'upload'
+              OR EXISTS (
+                SELECT 1
+                FROM public.submission_files sf
+                WHERE sf.submission_id = s.id
+              )
+            )
+            AND NOT (
+              s.submitted_via = 'git'
+              AND COALESCE(s.run_number, 0) = 0
+              AND EXISTS (
+                SELECT 1
+                FROM public.workflow_run_error wre
+                WHERE wre.submission_id = s.id
+              )
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.exam_scanned_submissions ess
+              WHERE ess.submission_id = s.id
+                AND ess.finalized_at IS NULL
+            )
+            AND (v_cand.assignment_type_text <> 'code' OR v_cand.repo_mode_text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
+            AND (
+              (
+                s.assignment_group_id IS NOT NULL
+                AND EXISTS (
+                  SELECT 1
+                  FROM public.assignment_groups_members agm
+                  JOIN public.user_roles ur_stu
+                    ON ur_stu.private_profile_id = agm.profile_id
+                   AND ur_stu.class_id = v_cand.class_id
+                   AND ur_stu.role = 'student'
+                   AND ur_stu.disabled = false
+                  WHERE agm.assignment_group_id = s.assignment_group_id
+                    AND agm.assignment_id = v_cand.assignment_id
+                )
+              )
+              OR (
+                s.assignment_group_id IS NULL
+                AND s.profile_id IS NOT NULL
+                AND EXISTS (
+                  SELECT 1
+                  FROM public.user_roles ur_stu
+                  WHERE ur_stu.private_profile_id = s.profile_id
+                    AND ur_stu.class_id = v_cand.class_id
+                    AND ur_stu.role = 'student'
+                    AND ur_stu.disabled = false
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM public.assignment_groups_members agm_cur
+                  WHERE agm_cur.assignment_id = v_cand.assignment_id
+                    AND agm_cur.profile_id = s.profile_id
+                )
+              )
+            )
             AND NOT EXISTS (
               SELECT 1
               FROM public.review_assignments ra
-              WHERE ra.submission_id = s_new.id
-                AND ra.rubric_id = a.grading_rubric_id
+              WHERE ra.submission_id = s.id
+                AND ra.rubric_id = v_cand.grading_rubric_id
+            )
+            AND (
+              NOT EXISTS (
+                SELECT 1
+                FROM public.review_assignments ra_prev
+                JOIN public.submissions s_prev
+                  ON s_prev.id = ra_prev.submission_id
+                WHERE ra_prev.assignment_id = v_cand.assignment_id
+                  AND ra_prev.rubric_id = v_cand.grading_rubric_id
+                  AND s_prev.assignment_id = v_cand.assignment_id
+                  AND s_prev.id <> s.id
+                  AND (
+                    (s.assignment_group_id IS NOT NULL AND s_prev.assignment_group_id = s.assignment_group_id)
+                    OR (s.assignment_group_id IS NULL AND s_prev.assignment_group_id IS NULL AND s_prev.profile_id = s.profile_id)
+                  )
+              )
+              OR (
+                -- Allow a bounded diagnostic sweep for newly stale-blocked active submissions so
+                -- _auto_assign_reviews_for_assignment can populate stale_blocked_count / last_error,
+                -- without repeatedly rescanning unchanged stale blockers once reported.
+                v_cand.last_error IS NULL
+                OR v_cand.last_error NOT LIKE '%superseded submission%'
+                OR s.created_at > v_cand.last_run_at
+                OR (
+                  s.submitted_via = 'upload'
+                  AND EXISTS (
+                    SELECT 1
+                    FROM public.submission_files sf_blk
+                    WHERE sf_blk.submission_id = s.id
+                      AND sf_blk.created_at > v_cand.last_run_at
+                  )
+                )
+              )
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.submission_reviews sr
+              WHERE sr.submission_id = s.id
+                AND sr.rubric_id = v_cand.grading_rubric_id
+                AND sr.completed_at IS NOT NULL
             )
             AND NOT EXISTS (
               SELECT 1
               FROM public.auto_assign_review_tombstones t
-              WHERE t.submission_id = s_new.id
-                AND t.rubric_id = a.grading_rubric_id
+              WHERE t.submission_id = s.id
+                AND t.rubric_id = v_cand.grading_rubric_id
             )
-        )
-      )
-      AND (
-        (
-          a.due_date <= now()
+        ) INTO v_eligible;
+      END IF;
+    ELSIF v_cand.minutes_due_after_lab IS NOT NULL
+       OR EXISTS (
+         SELECT 1
+         FROM public.assignment_due_date_exceptions e
+         WHERE e.assignment_id = v_cand.assignment_id
+           AND (e.hours < 0 OR e.minutes < 0)
+       ) THEN
+      -- Lab-section deadlines and early-finalized submissions (negative due-date exceptions)
+      -- can become due before the assignment's base due_date.
+      SELECT EXISTS (
+        SELECT 1
+        FROM public.submissions s
+        WHERE s.assignment_id = v_cand.assignment_id
+          AND s.class_id = v_cand.class_id
+          AND s.is_active = true
+          AND COALESCE(s.ingestion_pending, false) = false
           AND (
-            gp.last_run_at IS NULL
+            s.submitted_via IS DISTINCT FROM 'upload'
             OR EXISTS (
               SELECT 1
-              FROM public.submissions s
-              WHERE s.assignment_id = a.id
-                AND s.class_id = a.class_id
-                AND s.is_active = true
-                AND COALESCE(s.ingestion_pending, false) = false
-                AND (a.assignment_type::text <> 'code' OR a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
-                AND (
-                  (
-                    s.assignment_group_id IS NOT NULL
-                    AND EXISTS (
-                      SELECT 1
-                      FROM public.assignment_groups_members agm
-                      JOIN public.user_roles ur_stu
-                        ON ur_stu.private_profile_id = agm.profile_id
-                       AND ur_stu.class_id = a.class_id
-                       AND ur_stu.role = 'student'
-                       AND ur_stu.disabled = false
-                      WHERE agm.assignment_group_id = s.assignment_group_id
-                        AND agm.assignment_id = a.id
-                    )
-                  )
-                  OR (
-                    s.assignment_group_id IS NULL
-                    AND s.profile_id IS NOT NULL
-                    AND EXISTS (
-                      SELECT 1
-                      FROM public.user_roles ur_stu
-                      WHERE ur_stu.private_profile_id = s.profile_id
-                        AND ur_stu.class_id = a.class_id
-                        AND ur_stu.role = 'student'
-                        AND ur_stu.disabled = false
-                    )
-                  )
-                )
-                AND NOT EXISTS (
-                  SELECT 1
-                  FROM public.review_assignments ra
-                  WHERE ra.submission_id = s.id
-                    AND ra.rubric_id = a.grading_rubric_id
-                )
-                AND NOT EXISTS (
-                  SELECT 1
-                  FROM public.submission_reviews sr
-                  WHERE sr.submission_id = s.id
-                    AND sr.rubric_id = a.grading_rubric_id
-                    AND sr.completed_at IS NOT NULL
-                )
-                AND NOT EXISTS (
-                  SELECT 1
-                  FROM public.auto_assign_review_tombstones t
-                  WHERE t.submission_id = s.id
-                    AND t.rubric_id = a.grading_rubric_id
-                )
+              FROM public.submission_files sf
+              WHERE sf.submission_id = s.id
             )
           )
-        )
-        OR (
-          -- Lab-section deadlines and early-finalized submissions (negative due-date exceptions)
-          -- can become due before the assignment's base due_date.
-          a.due_date > now()
-          AND (
-            a.minutes_due_after_lab IS NOT NULL
-            OR EXISTS (
+          AND NOT (
+            s.submitted_via = 'git'
+            AND COALESCE(s.run_number, 0) = 0
+            AND EXISTS (
               SELECT 1
-              FROM public.assignment_due_date_exceptions e
-              WHERE e.assignment_id = a.id
-                AND (e.hours < 0 OR e.minutes < 0)
+              FROM public.workflow_run_error wre
+              WHERE wre.submission_id = s.id
             )
           )
-          AND EXISTS (
+          AND NOT EXISTS (
             SELECT 1
-            FROM public.submissions s
-            WHERE s.assignment_id = a.id
-              AND s.class_id = a.class_id
-              AND s.is_active = true
-              AND COALESCE(s.ingestion_pending, false) = false
-              AND (a.assignment_type::text <> 'code' OR a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
-              AND (
-                (
-                  s.assignment_group_id IS NOT NULL
-                  AND EXISTS (
-                    SELECT 1
-                    FROM public.assignment_groups_members agm
-                    JOIN public.user_roles ur_stu
-                      ON ur_stu.private_profile_id = agm.profile_id
-                     AND ur_stu.class_id = a.class_id
-                     AND ur_stu.role = 'student'
-                     AND ur_stu.disabled = false
-                    WHERE agm.assignment_group_id = s.assignment_group_id
-                      AND agm.assignment_id = a.id
-                  )
-                )
-                OR (
-                  s.assignment_group_id IS NULL
-                  AND s.profile_id IS NOT NULL
-                  AND EXISTS (
-                    SELECT 1
-                    FROM public.user_roles ur_stu
-                    WHERE ur_stu.private_profile_id = s.profile_id
-                      AND ur_stu.class_id = a.class_id
-                      AND ur_stu.role = 'student'
-                      AND ur_stu.disabled = false
-                  )
-                )
-              )
-              AND NOT EXISTS (
-                SELECT 1
-                FROM public.review_assignments ra
-                WHERE ra.submission_id = s.id
-                  AND ra.rubric_id = a.grading_rubric_id
-              )
-              AND NOT EXISTS (
-                SELECT 1
-                FROM public.submission_reviews sr
-                WHERE sr.submission_id = s.id
-                  AND sr.rubric_id = a.grading_rubric_id
-                  AND sr.completed_at IS NOT NULL
-              )
-              AND NOT EXISTS (
-                SELECT 1
-                FROM public.auto_assign_review_tombstones t
-                WHERE t.submission_id = s.id
-                  AND t.rubric_id = a.grading_rubric_id
-              )
+            FROM public.exam_scanned_submissions ess
+            WHERE ess.submission_id = s.id
+              AND ess.finalized_at IS NULL
           )
-        )
-      )
-    ORDER BY gp.last_run_at ASC NULLS FIRST, a.due_date ASC, gp.assignment_id ASC
-    LIMIT 100
-  ) cand;
+          AND (v_cand.assignment_type_text <> 'code' OR v_cand.repo_mode_text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
+          AND (
+            (
+              s.assignment_group_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm
+                JOIN public.user_roles ur_stu
+                  ON ur_stu.private_profile_id = agm.profile_id
+                 AND ur_stu.class_id = v_cand.class_id
+                 AND ur_stu.role = 'student'
+                 AND ur_stu.disabled = false
+                WHERE agm.assignment_group_id = s.assignment_group_id
+                  AND agm.assignment_id = v_cand.assignment_id
+              )
+            )
+            OR (
+              s.assignment_group_id IS NULL
+              AND s.profile_id IS NOT NULL
+              AND EXISTS (
+                SELECT 1
+                FROM public.user_roles ur_stu
+                WHERE ur_stu.private_profile_id = s.profile_id
+                  AND ur_stu.class_id = v_cand.class_id
+                  AND ur_stu.role = 'student'
+                  AND ur_stu.disabled = false
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm_cur
+                WHERE agm_cur.assignment_id = v_cand.assignment_id
+                  AND agm_cur.profile_id = s.profile_id
+              )
+            )
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.review_assignments ra
+            WHERE ra.submission_id = s.id
+              AND ra.rubric_id = v_cand.grading_rubric_id
+          )
+          AND (
+            NOT EXISTS (
+              SELECT 1
+              FROM public.review_assignments ra_prev
+              JOIN public.submissions s_prev
+                ON s_prev.id = ra_prev.submission_id
+              WHERE ra_prev.assignment_id = v_cand.assignment_id
+                AND ra_prev.rubric_id = v_cand.grading_rubric_id
+                AND s_prev.assignment_id = v_cand.assignment_id
+                AND s_prev.id <> s.id
+                AND (
+                  (s.assignment_group_id IS NOT NULL AND s_prev.assignment_group_id = s.assignment_group_id)
+                  OR (s.assignment_group_id IS NULL AND s_prev.assignment_group_id IS NULL AND s_prev.profile_id = s.profile_id)
+                )
+            )
+            OR (
+              -- Allow a bounded diagnostic sweep for newly stale-blocked early/lab-due submissions
+              -- so _auto_assign_reviews_for_assignment can surface stale_blocked_count / last_error,
+              -- without repeatedly rescanning unchanged blockers once reported.
+              v_cand.last_run_at IS NULL
+              OR v_cand.last_error IS NULL
+              OR v_cand.last_error NOT LIKE '%superseded submission%'
+              OR s.created_at > v_cand.last_run_at
+              OR (
+                s.submitted_via = 'upload'
+                AND EXISTS (
+                  SELECT 1
+                  FROM public.submission_files sf_blk
+                  WHERE sf_blk.submission_id = s.id
+                    AND sf_blk.created_at > v_cand.last_run_at
+                )
+              )
+            )
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.submission_reviews sr
+            WHERE sr.submission_id = s.id
+              AND sr.rubric_id = v_cand.grading_rubric_id
+              AND sr.completed_at IS NOT NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.auto_assign_review_tombstones t
+            WHERE t.submission_id = s.id
+              AND t.rubric_id = v_cand.grading_rubric_id
+          )
+      ) INTO v_eligible;
+    END IF;
+
+    -- If a superseded-submission warning or an unmatched-grader ("could not be assigned")
+    -- warning was previously recorded in last_error and no matching blocker remains (e.g.
+    -- staff repaired the last stale review or manually assigned the last uncovered submission),
+    -- schedule one diagnostic sweep so _auto_assign_reviews_for_assignment clears (or trims)
+    -- the resolved warning.
+    IF NOT v_eligible
+       AND v_cand.last_error IS NOT NULL
+       AND (
+         v_cand.last_error LIKE '%could not be assigned%'
+         OR (
+           v_cand.last_error LIKE '%superseded submission%'
+           AND NOT EXISTS (
+             SELECT 1
+             FROM public.submissions s_blk
+             WHERE s_blk.assignment_id = v_cand.assignment_id
+               AND s_blk.class_id = v_cand.class_id
+               AND s_blk.is_active = true
+               AND COALESCE(s_blk.ingestion_pending, false) = false
+               AND (
+                 s_blk.submitted_via IS DISTINCT FROM 'upload'
+                 OR EXISTS (
+                   SELECT 1
+                   FROM public.submission_files sf_blk
+                   WHERE sf_blk.submission_id = s_blk.id
+                 )
+               )
+               AND NOT (
+                 s_blk.submitted_via = 'git'
+                 AND COALESCE(s_blk.run_number, 0) = 0
+                 AND EXISTS (
+                   SELECT 1
+                   FROM public.workflow_run_error wre_blk
+                   WHERE wre_blk.submission_id = s_blk.id
+                 )
+               )
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM public.exam_scanned_submissions ess_blk
+                 WHERE ess_blk.submission_id = s_blk.id
+                   AND ess_blk.finalized_at IS NULL
+               )
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM public.review_assignments ra_cur
+                 WHERE ra_cur.submission_id = s_blk.id
+                   AND ra_cur.rubric_id = v_cand.grading_rubric_id
+               )
+               AND EXISTS (
+                 SELECT 1
+                 FROM public.review_assignments ra_prev
+                 JOIN public.submissions s_prev
+                   ON s_prev.id = ra_prev.submission_id
+                 WHERE ra_prev.assignment_id = v_cand.assignment_id
+                   AND ra_prev.rubric_id = v_cand.grading_rubric_id
+                   AND s_prev.assignment_id = v_cand.assignment_id
+                   AND s_prev.id <> s_blk.id
+                   AND (
+                     (s_blk.assignment_group_id IS NOT NULL AND s_prev.assignment_group_id = s_blk.assignment_group_id)
+                     OR (s_blk.assignment_group_id IS NULL AND s_prev.assignment_group_id IS NULL AND s_prev.profile_id = s_blk.profile_id)
+                   )
+               )
+           )
+         )
+       ) THEN
+      v_eligible := true;
+    END IF;
+
+    IF v_eligible THEN
+      v_result := array_append(v_result, v_cand.assignment_id);
+    END IF;
+  END LOOP;
+
+  -- Persist cursor progression whenever the 15-second wall-clock budget was hit, OR keep
+  -- advancing an active cursor when the 100-candidate limit was reached before completing the
+  -- pass. Reset an active cursor back to 0 only after a full scan finishes within budget and
+  -- under the candidate limit.
+  IF v_budget_hit OR (v_cursor_id > 0 AND v_limit_hit) THEN
+    INSERT INTO public.grading_automation_cron_cursor (cursor_name, last_assignment_id, updated_at)
+    VALUES ('auto_assign', GREATEST(1, v_last_inspected_id), now())
+    ON CONFLICT (cursor_name) DO UPDATE
+      SET last_assignment_id = EXCLUDED.last_assignment_id,
+          updated_at = EXCLUDED.updated_at;
+  ELSIF v_cursor_id > 0 THEN
+    UPDATE public.grading_automation_cron_cursor
+    SET last_assignment_id = 0,
+        updated_at = now()
+    WHERE cursor_name = 'auto_assign';
+  END IF;
+
+  RETURN v_result;
+END;
 $$;
 
 REVOKE ALL ON FUNCTION public._select_grading_automation_cron_assignments() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public._select_grading_automation_cron_assignments() TO service_role;
 
--- Per-assignment / per-class committing cron procedure (invoked by pg_cron via CALL).
--- Must remain SECURITY INVOKER with no SET header so PostgreSQL permits COMMIT per unit of work,
--- releasing submission row locks and advisory locks after each assignment/class instead of holding
--- locks across the entire sweep.
-CREATE OR REPLACE PROCEDURE public.run_grading_automation_cron_proc()
+-- Per-assignment committing cron procedure (invoked by its own pg_cron job via CALL).
+-- Must remain SECURITY INVOKER with no SET header so PostgreSQL permits COMMIT per assignment,
+-- releasing submission row locks and advisory locks immediately. Uses PostgreSQL 17's
+-- transaction_timeout (which arms a real per-transaction timer inside a CALL, unlike
+-- statement_timeout) plus lock_timeout and a wall-clock sweep budget so a slow assignment
+-- cannot stall the sweep or starve other assignments.
+CREATE OR REPLACE PROCEDURE public.run_grading_auto_assign_cron_proc()
 LANGUAGE plpgsql
 AS $$
 DECLARE
-  v_assignment_ids bigint[];
-  v_class_ids bigint[];
+  v_started_at timestamptz;
+  v_has_tx_timeout boolean := current_setting('server_version_num')::integer >= 170000;
+  v_assignment_ids bigint[] := '{}'::bigint[];
   v_assignment_id bigint;
-  v_class_id bigint;
+  v_processed_count integer := 0;
+  v_selection_failed boolean := false;
+  v_claim_failed boolean := false;
 BEGIN
-  v_assignment_ids := public._select_grading_automation_cron_assignments();
-
-  SELECT COALESCE(array_agg(cand.class_id ORDER BY cand.sort_checked ASC NULLS FIRST, cand.class_id ASC), '{}'::bigint[])
-  INTO v_class_ids
-  FROM (
-    SELECT s.class_id, s.last_checked_at AS sort_checked
-    FROM public.course_grading_reminder_settings s
-    JOIN public.classes c
-      ON c.id = s.class_id
-     AND COALESCE(c.archived, false) = false
-    WHERE s.upcoming_enabled = true OR s.overdue_enabled = true
-    ORDER BY s.last_checked_at ASC NULLS FIRST, s.class_id ASC
-    LIMIT 200
-  ) cand;
-
+  -- Candidate selection enforces a recoverable 15-second wall-clock budget internally inside
+  -- _select_grading_automation_cron_assignments() (without arming PG17 transaction_timeout,
+  -- which terminates the session with FATAL rather than raising a catchable exception). Keep
+  -- lock_timeout bounded so a locked row falls back cleanly to the indexed due-policy scan.
+  BEGIN
+    PERFORM set_config('lock_timeout', '5000', true);
+    v_assignment_ids := public._select_grading_automation_cron_assignments();
+  EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'run_grading_auto_assign_cron_proc: candidate selection failed (%): falling back to due-policy scan', SQLERRM;
+    v_selection_failed := true;
+  END;
   COMMIT;
 
-  FOREACH v_assignment_id IN ARRAY v_assignment_ids LOOP
+  IF v_selection_failed THEN
     BEGIN
-      PERFORM set_config('statement_timeout', '180000', true);
+      PERFORM set_config('lock_timeout', '5000', true);
+      SELECT COALESCE(array_agg(cand.assignment_id ORDER BY cand.sort_run ASC NULLS FIRST, cand.assignment_id ASC), '{}'::bigint[])
+      INTO v_assignment_ids
+      FROM (
+        SELECT gp.assignment_id, gp.last_run_at AS sort_run
+        FROM public.assignment_grading_policies gp
+        JOIN public.assignments a
+          ON a.id = gp.assignment_id
+         AND a.archived_at IS NULL
+        JOIN public.classes c
+          ON c.id = gp.class_id
+         AND COALESCE(c.archived, false) = false
+        WHERE gp.enabled = true
+          AND (
+            gp.next_check_at IS NULL
+            OR gp.next_check_at <= now()
+            OR EXISTS (
+              SELECT 1
+              FROM public.assignment_grading_policy_invalidations inv
+              WHERE inv.assignment_id = gp.assignment_id
+            )
+          )
+        ORDER BY gp.last_run_at ASC NULLS FIRST, gp.assignment_id ASC
+        LIMIT 100
+      ) cand;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'run_grading_auto_assign_cron_proc: fallback candidate selection failed: %', SQLERRM;
+      v_assignment_ids := '{}'::bigint[];
+    END;
+    COMMIT;
+  END IF;
+
+  v_started_at := clock_timestamp();
+
+  FOREACH v_assignment_id IN ARRAY v_assignment_ids LOOP
+    EXIT WHEN v_processed_count > 0 AND clock_timestamp() - v_started_at >= interval '240 seconds';
+    v_processed_count := v_processed_count + 1;
+
+    -- Bounded pre-run claim: advance last_run_at and clear next_check_at so that even if a
+    -- runaway assignment hits transaction_timeout, remaining assignments run ahead of it on the
+    -- next tick. Uses bounded lock_timeout/transaction_timeout so a locked policy row cannot
+    -- stall unrelated assignments.
+    v_claim_failed := false;
+    BEGIN
+      IF v_has_tx_timeout THEN
+        PERFORM set_config('transaction_timeout', '15000', true);
+      END IF;
+      PERFORM set_config('lock_timeout', '5000', true);
+      UPDATE public.assignment_grading_policies
+      SET last_run_at = now(),
+          next_check_at = NULL,
+          updated_at = now()
+      WHERE assignment_id = v_assignment_id
+        AND enabled = true;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'run_grading_auto_assign_cron_proc: claim for assignment % failed: %', v_assignment_id, SQLERRM;
+      v_claim_failed := true;
+    END;
+    COMMIT;
+    IF v_claim_failed THEN
+      CONTINUE;
+    END IF;
+
+    BEGIN
+      IF v_has_tx_timeout THEN
+        PERFORM set_config('transaction_timeout', '180000', true);
+      END IF;
       PERFORM set_config('lock_timeout', '5000', true);
       PERFORM public._auto_assign_reviews_for_assignment(v_assignment_id);
     EXCEPTION WHEN OTHERS THEN
-      RAISE WARNING 'run_grading_automation_cron_proc: assignment % failed: %', v_assignment_id, SQLERRM;
-      UPDATE public.assignment_grading_policies
-      SET last_run_at = now(),
-          last_error = left('Cron error: ' || SQLERRM, 500),
-          updated_at = now()
-      WHERE assignment_id = v_assignment_id;
-    END;
-    COMMIT;
-  END LOOP;
-
-  FOREACH v_class_id IN ARRAY v_class_ids LOOP
-    BEGIN
-      PERFORM set_config('statement_timeout', '60000', true);
-      PERFORM set_config('lock_timeout', '5000', true);
-      PERFORM public.process_course_grading_reminders(v_class_id);
-    EXCEPTION WHEN OTHERS THEN
-      RAISE WARNING 'run_grading_automation_cron_proc: class % reminders failed: %', v_class_id, SQLERRM;
-      UPDATE public.course_grading_reminder_settings
-      SET last_checked_at = now(),
-          updated_at = now()
-      WHERE class_id = v_class_id;
+      RAISE WARNING 'run_grading_auto_assign_cron_proc: assignment % failed: %', v_assignment_id, SQLERRM;
+      BEGIN
+        PERFORM set_config('lock_timeout', '5000', true);
+        UPDATE public.assignment_grading_policies
+        SET last_run_at = now(),
+            last_error = left('Cron error: ' || SQLERRM, 500),
+            updated_at = now()
+        WHERE assignment_id = v_assignment_id;
+      EXCEPTION WHEN OTHERS THEN
+        RAISE WARNING 'run_grading_auto_assign_cron_proc: failed to record error for assignment %: %', v_assignment_id, SQLERRM;
+      END;
     END;
     COMMIT;
   END LOOP;
 END;
 $$;
 
-REVOKE ALL ON PROCEDURE public.run_grading_automation_cron_proc() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON PROCEDURE public.run_grading_automation_cron_proc() TO service_role;
+REVOKE ALL ON PROCEDURE public.run_grading_auto_assign_cron_proc() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON PROCEDURE public.run_grading_auto_assign_cron_proc() TO service_role;
+
+-- Per-class committing reminder cron procedure (invoked by its own pg_cron job via CALL,
+-- isolated from auto-assignment sweeps). Uses PostgreSQL 17's transaction_timeout plus
+-- lock_timeout and a wall-clock sweep budget.
+CREATE OR REPLACE PROCEDURE public.run_grading_reminders_cron_proc()
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_started_at timestamptz;
+  v_has_tx_timeout boolean := current_setting('server_version_num')::integer >= 170000;
+  v_class_ids bigint[] := '{}'::bigint[];
+  v_class_id bigint;
+  v_processed_count integer := 0;
+  v_claim_failed boolean := false;
+BEGIN
+  BEGIN
+    PERFORM set_config('lock_timeout', '5000', true);
+    SELECT COALESCE(array_agg(cand.class_id ORDER BY cand.sort_checked ASC NULLS FIRST, cand.class_id ASC), '{}'::bigint[])
+    INTO v_class_ids
+    FROM (
+      SELECT s.class_id, s.last_checked_at AS sort_checked
+      FROM public.course_grading_reminder_settings s
+      JOIN public.classes c
+        ON c.id = s.class_id
+       AND COALESCE(c.archived, false) = false
+      WHERE s.upcoming_enabled = true OR s.overdue_enabled = true
+      ORDER BY s.last_checked_at ASC NULLS FIRST, s.class_id ASC
+      LIMIT 200
+    ) cand;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE WARNING 'run_grading_reminders_cron_proc: candidate selection failed: %', SQLERRM;
+    v_class_ids := '{}'::bigint[];
+  END;
+  COMMIT;
+
+  v_started_at := clock_timestamp();
+
+  FOREACH v_class_id IN ARRAY v_class_ids LOOP
+    EXIT WHEN v_processed_count > 0 AND clock_timestamp() - v_started_at >= interval '120 seconds';
+    v_processed_count := v_processed_count + 1;
+
+    v_claim_failed := false;
+    BEGIN
+      IF v_has_tx_timeout THEN
+        PERFORM set_config('transaction_timeout', '15000', true);
+      END IF;
+      PERFORM set_config('lock_timeout', '5000', true);
+      UPDATE public.course_grading_reminder_settings
+      SET last_checked_at = now(),
+          updated_at = now()
+      WHERE class_id = v_class_id;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'run_grading_reminders_cron_proc: claim for class % failed: %', v_class_id, SQLERRM;
+      v_claim_failed := true;
+    END;
+    COMMIT;
+    IF v_claim_failed THEN
+      CONTINUE;
+    END IF;
+
+    BEGIN
+      IF v_has_tx_timeout THEN
+        PERFORM set_config('transaction_timeout', '60000', true);
+      END IF;
+      PERFORM set_config('lock_timeout', '5000', true);
+      PERFORM public.process_course_grading_reminders(v_class_id);
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'run_grading_reminders_cron_proc: class % reminders failed: %', v_class_id, SQLERRM;
+      BEGIN
+        PERFORM set_config('lock_timeout', '5000', true);
+        UPDATE public.course_grading_reminder_settings
+        SET last_checked_at = now(),
+            updated_at = now()
+        WHERE class_id = v_class_id;
+      EXCEPTION WHEN OTHERS THEN
+        RAISE WARNING 'run_grading_reminders_cron_proc: failed to record timestamp for class %: %', v_class_id, SQLERRM;
+      END;
+    END;
+    COMMIT;
+  END LOOP;
+END;
+$$;
+
+REVOKE ALL ON PROCEDURE public.run_grading_reminders_cron_proc() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON PROCEDURE public.run_grading_reminders_cron_proc() TO service_role;
 
 -- Single-transaction summary wrapper kept for service_role diagnostics and transactional SQL tests.
 CREATE OR REPLACE FUNCTION public.run_grading_automation_cron()
@@ -2690,12 +7744,9241 @@ BEGIN
     IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'run-grading-automation-every-5-minutes') THEN
       PERFORM cron.unschedule('run-grading-automation-every-5-minutes');
     END IF;
+    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'run-grading-auto-assign-every-5-minutes') THEN
+      PERFORM cron.unschedule('run-grading-auto-assign-every-5-minutes');
+    END IF;
+    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'run-grading-reminders-every-5-minutes') THEN
+      PERFORM cron.unschedule('run-grading-reminders-every-5-minutes');
+    END IF;
     PERFORM cron.schedule(
-      'run-grading-automation-every-5-minutes',
+      'run-grading-auto-assign-every-5-minutes',
       '*/5 * * * *',
-      $cron$CALL public.run_grading_automation_cron_proc();$cron$
+      $cron$CALL public.run_grading_auto_assign_cron_proc();$cron$
+    );
+    PERFORM cron.schedule(
+      'run-grading-reminders-every-5-minutes',
+      '*/5 * * * *',
+      $cron$CALL public.run_grading_reminders_cron_proc();$cron$
     );
   ELSE
-    RAISE NOTICE 'pg_cron extension not available - grading automation schedule not created';
+    RAISE NOTICE 'pg_cron extension not available - grading automation schedules not created';
   END IF;
 END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 7. Submission deletion paths: clear auto_assign_review_tombstones (NO ACTION FK to submissions)
+-- ---------------------------------------------------------------------------------------------
+-- Keep auto_assign_review_tombstones.submission_id as ON DELETE NO ACTION per scripts/CheckDeletePaths.ts
+-- and delete its rows explicitly right after deleting review_assignments (whose AFTER DELETE trigger
+-- inserts tombstones while submissions still exist).
+
+CREATE OR REPLACE FUNCTION public.cleanup_individual_repositories_for_assignment(p_class_id bigint, p_assignment_id bigint)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE
+    v_github_org text;
+    v_repo record;
+    v_org_name text;
+    v_repo_name text;
+    v_individual_repo_ids bigint[];
+    v_submission_ids bigint[];
+    v_enqueued integer := 0;
+    v_deleted_repos integer := 0;
+    v_repositories_skipped_unparseable integer := 0;
+    v_skipped_org_mismatch integer := 0;
+    v_skipped_org_mismatch_details jsonb := '[]'::jsonb;
+    v_forgejo_queued integer := 0;
+    v_skipped_not_in_group integer := 0;
+    v_kept_message text;
+BEGIN
+    IF auth.uid() IS NULL THEN
+        RAISE EXCEPTION 'Not authenticated';
+    END IF;
+    -- #1010: manage_student_repositories in p_class_id. The assignment check and every query below stay
+    -- inside that class.
+    IF p_class_id IS NULL OR p_class_id NOT IN (SELECT public.user_class_ids_with_capability('manage_student_repositories')) THEN
+        RAISE EXCEPTION 'Not authorized to clean up individual repositories in this class'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+
+    SELECT github_org INTO v_github_org
+    FROM public.classes
+    WHERE id = p_class_id;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM public.assignments a
+        WHERE a.id = p_assignment_id AND a.class_id = p_class_id
+    ) THEN
+        RAISE EXCEPTION 'Assignment not found for this course';
+    END IF;
+
+    -- Lock the membership that makes each Forgejo repo eligible. A concurrent leave either
+    -- happens first, preserving the repo, or waits until cleanup has finished.
+    SELECT coalesce(array_agg(r.id) FILTER (
+               WHERE r.git_provider <> 'forgejo' OR membership.found
+           ), '{}'),
+           count(*) FILTER (WHERE r.git_provider = 'forgejo' AND membership.found IS NULL)::integer
+    INTO v_individual_repo_ids, v_skipped_not_in_group
+    FROM public.repositories r
+    LEFT JOIN LATERAL (
+        SELECT true AS found
+        FROM public.assignment_groups_members m
+        WHERE r.git_provider = 'forgejo'
+          AND m.assignment_id = r.assignment_id AND m.profile_id = r.profile_id
+        LIMIT 1
+        FOR UPDATE OF m
+    ) membership ON true
+    WHERE r.class_id = p_class_id
+      AND r.assignment_id = p_assignment_id
+      AND r.assignment_group_id IS NULL
+      AND r.profile_id IS NOT NULL;
+
+    IF v_skipped_not_in_group > 0 THEN
+        v_kept_message := format(
+            'Kept %s Forgejo %s for students who are not in a group.',
+            v_skipped_not_in_group,
+            CASE WHEN v_skipped_not_in_group = 1 THEN 'repository' ELSE 'repositories' END
+        );
+    END IF;
+
+    IF cardinality(v_individual_repo_ids) = 0 THEN
+        RETURN jsonb_build_object(
+            'message', coalesce(v_kept_message, 'No individual repositories found for this assignment.'),
+            'summary', jsonb_build_object(
+                'repositories_enqueued_for_archive', 0,
+                'repositories_deleted', 0,
+                'submissions_deleted', 0,
+                'repositories_skipped_unparseable', 0,
+                'skipped_org_mismatch', 0,
+                'skipped_org_mismatch_details', '[]'::jsonb,
+                'forgejo_repositories_queued_for_archive', 0,
+                'skipped_not_in_group', v_skipped_not_in_group
+            )
+        );
+    END IF;
+
+    SELECT coalesce(array_agg(s.id), '{}')
+    INTO v_submission_ids
+    FROM public.submissions s
+    WHERE s.repository_id = ANY (v_individual_repo_ids);
+
+    -- Enqueue GitHub archive for each individual repo that exists on GitHub
+    FOR v_repo IN
+        SELECT r.id, r.repository, r.is_github_ready, r.git_provider
+        FROM public.repositories r
+        WHERE r.id = ANY (v_individual_repo_ids)
+    LOOP
+        -- A Forgejo repo is queued in forgejo_repo_archives by the repositories delete trigger below.
+        IF v_repo.git_provider = 'forgejo' THEN
+            IF v_repo.repository LIKE '%_/_%' THEN
+                v_forgejo_queued := v_forgejo_queued + 1;
+            END IF;
+            CONTINUE;
+        END IF;
+
+        -- Only GitHub cleanup requires a GitHub organization.
+        IF v_github_org IS NULL OR v_github_org = '' THEN
+            RAISE EXCEPTION 'Course has no GitHub organization configured';
+        END IF;
+
+        IF v_repo.repository IS NULL
+           OR v_repo.repository = ''
+           OR position('/' IN v_repo.repository) = 0
+        THEN
+            v_repositories_skipped_unparseable := v_repositories_skipped_unparseable + 1;
+            CONTINUE;
+        END IF;
+
+        v_org_name := split_part(v_repo.repository, '/', 1);
+        v_repo_name := split_part(v_repo.repository, '/', 2);
+
+        IF v_org_name IS NULL OR v_org_name = '' OR v_repo_name IS NULL OR v_repo_name = '' THEN
+            v_repositories_skipped_unparseable := v_repositories_skipped_unparseable + 1;
+            CONTINUE;
+        END IF;
+
+        IF v_org_name != v_github_org THEN
+            v_skipped_org_mismatch := v_skipped_org_mismatch + 1;
+            v_skipped_org_mismatch_details := v_skipped_org_mismatch_details || jsonb_build_array(
+                jsonb_build_object(
+                    'repository', v_repo.repository,
+                    'org_name', v_org_name
+                )
+            );
+            CONTINUE;
+        END IF;
+
+        IF coalesce(v_repo.is_github_ready, false) THEN
+            PERFORM public.enqueue_github_archive_repo(
+                p_class_id,
+                v_org_name,
+                v_repo_name,
+                'cleanup-individual-repos-' || v_repo.id::text,
+                'github'
+            );
+            v_enqueued := v_enqueued + 1;
+        END IF;
+    END LOOP;
+
+    -- Delete submission graph for affected submissions (subset of delete_assignment_with_all_data)
+    IF v_submission_ids IS NOT NULL AND cardinality(v_submission_ids) > 0 THEN
+        UPDATE public.repository_check_runs rcr
+        SET target_submission_id = NULL
+        WHERE rcr.target_submission_id = ANY (v_submission_ids);
+
+        UPDATE public.grader_results gr
+        SET rerun_for_submission_id = NULL
+        WHERE gr.rerun_for_submission_id = ANY (v_submission_ids);
+
+        UPDATE public.assignment_leaderboard al
+        SET submission_id = NULL
+        WHERE al.submission_id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_regrade_request_comments srrc
+        USING public.submission_regrade_requests srr
+        WHERE srrc.submission_regrade_request_id = srr.id
+          AND srr.submission_id = ANY (v_submission_ids);
+
+        UPDATE public.submission_comments sc
+        SET regrade_request_id = NULL
+        WHERE sc.regrade_request_id IN (
+            SELECT id FROM public.submission_regrade_requests
+            WHERE submission_id = ANY (v_submission_ids)
+        );
+
+        UPDATE public.submission_file_comments sfc
+        SET regrade_request_id = NULL
+        WHERE sfc.regrade_request_id IN (
+            SELECT id FROM public.submission_regrade_requests
+            WHERE submission_id = ANY (v_submission_ids)
+        );
+
+        UPDATE public.submission_artifact_comments sac
+        SET regrade_request_id = NULL
+        WHERE sac.regrade_request_id IN (
+            SELECT id FROM public.submission_regrade_requests
+            WHERE submission_id = ANY (v_submission_ids)
+        );
+
+        DELETE FROM public.submission_regrade_requests
+        WHERE submission_id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_artifact_comments sac
+        USING public.submission_artifacts sa
+        JOIN public.submissions s ON sa.submission_id = s.id
+        WHERE sac.submission_artifact_id = sa.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_artifacts sa
+        USING public.submissions s
+        WHERE sa.submission_id = s.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_file_comments sfc
+        USING public.submission_files sf
+        JOIN public.submissions s ON sf.submission_id = s.id
+        WHERE sfc.submission_file_id = sf.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_files sf
+        USING public.submissions s
+        WHERE sf.submission_id = s.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_comments sc
+        USING public.submissions s
+        WHERE sc.submission_id = s.id
+          AND s.id = ANY (v_submission_ids)
+          AND sc.regrade_request_id IS NULL;
+
+        DELETE FROM public.grader_result_test_output grto
+        USING public.grader_result_tests grt
+        JOIN public.grader_results gr ON grt.grader_result_id = gr.id
+        JOIN public.submissions s ON gr.submission_id = s.id
+        WHERE grto.grader_result_test_id = grt.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.grader_result_tests grt
+        USING public.grader_results gr
+        JOIN public.submissions s ON gr.submission_id = s.id
+        WHERE grt.grader_result_id = gr.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.grader_result_output gro
+        USING public.grader_results gr
+        JOIN public.submissions s ON gr.submission_id = s.id
+        WHERE gro.grader_result_id = gr.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.grader_results gr
+        USING public.submissions s
+        WHERE gr.submission_id = s.id
+          AND s.id = ANY (v_submission_ids);
+
+        UPDATE public.submissions s
+        SET grading_review_id = NULL
+        WHERE s.id = ANY (v_submission_ids)
+          AND s.grading_review_id IS NOT NULL;
+
+        DELETE FROM public.review_assignments ra
+        WHERE ra.submission_id = ANY (v_submission_ids);
+
+        DELETE FROM public.auto_assign_review_tombstones
+        WHERE submission_id = ANY (v_submission_ids);
+
+        DELETE FROM public.pr_submission_ingestion_leases
+        WHERE submission_id = ANY (v_submission_ids);
+
+        DELETE FROM public.submission_reviews sr
+        USING public.submissions s
+        WHERE sr.submission_id = s.id
+          AND s.id = ANY (v_submission_ids);
+
+        DELETE FROM public.submissions s
+        WHERE s.id = ANY (v_submission_ids);
+    END IF;
+
+    v_deleted_repos := public.delete_repository_rows(v_individual_repo_ids);
+
+    RETURN jsonb_build_object(
+        'message', format(
+            'Queued %s individual repositories for archival on GitHub and %s on Forgejo, and removed %s repository row(s) locally.',
+            v_enqueued,
+            v_forgejo_queued,
+            v_deleted_repos
+        ) || coalesce(' ' || v_kept_message, ''),
+        'summary', jsonb_build_object(
+            'repositories_enqueued_for_archive', v_enqueued,
+            'repositories_deleted', v_deleted_repos,
+            'submissions_deleted', coalesce(cardinality(v_submission_ids), 0)::integer,
+            'repositories_skipped_unparseable', v_repositories_skipped_unparseable,
+            'skipped_org_mismatch', v_skipped_org_mismatch,
+            'skipped_org_mismatch_details', v_skipped_org_mismatch_details,
+            'forgejo_repositories_queued_for_archive', v_forgejo_queued,
+            'skipped_not_in_group', v_skipped_not_in_group
+        )
+    );
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.cleanup_individual_repositories_for_assignment(p_class_id bigint, p_assignment_id bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.cleanup_individual_repositories_for_assignment(p_class_id bigint, p_assignment_id bigint) TO authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.delete_assignment_with_all_data(
+    p_assignment_id bigint,
+    p_class_id bigint,
+    p_enqueue_github_archives boolean DEFAULT false,
+    p_expected_repository_ids bigint[] DEFAULT NULL
+)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE
+    v_assignment_title text;
+    v_git_provider text;
+    v_forgejo_names text[];
+    v_forgejo_repositories jsonb := '[]'::jsonb;
+    v_template_repo text;
+    v_grader_repo text;
+    v_assignment_group_ids bigint[];
+    v_gradebook_column_id bigint;
+    v_repository_ids bigint[];
+    v_repository_names text[];
+    v_github_repositories jsonb := '[]'::jsonb;
+    v_target record;
+    v_index integer := 0;
+    v_archives_queued integer := 0;
+    v_sync_msg_ids bigint[];
+    v_low_priority_sync_msg_ids bigint[];
+    v_handout_sync_msg_ids bigint[];
+    v_syncs_in_flight integer := 0;
+    v_syncs_cancelled integer := 0;
+BEGIN
+    -- Only service_role and postgres may call this (the grants set by
+    -- 20261016120000_assignment_delete_atomic_archive.sql, which CREATE OR REPLACE keeps); authorization
+    -- of the human behind the request is the calling edge function's job.
+
+    -- Check if assignment exists and belongs to the specified class
+    SELECT title, template_repo, git_provider INTO v_assignment_title, v_template_repo, v_git_provider
+    FROM public.assignments
+    WHERE id = p_assignment_id AND class_id = p_class_id FOR UPDATE; -- Lock the assignment row
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Assignment not found or does not belong to this class'
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+
+    -- Check for released submission reviews (safety check)
+    IF EXISTS (
+        SELECT 1 FROM public.submission_reviews sr
+        JOIN public.submissions s ON sr.submission_id = s.id
+        WHERE s.assignment_id = p_assignment_id AND sr.released = true
+    ) THEN
+        RAISE EXCEPTION 'Cannot delete assignment: This assignment has released submission reviews. Delete cannot proceed.'
+            USING ERRCODE = 'check_violation';
+    END IF;
+
+    -- Read before the autograder row is deleted below.
+    SELECT grader_repo INTO v_grader_repo FROM public.autograder WHERE id = p_assignment_id;
+
+    -- Lock this assignment's repository rows before looking at the queue. The only producer of
+    -- handout syncs, queue_repository_syncs, locks the same rows (`FOR UPDATE OF r`, ordered by
+    -- id, as here) before it enqueues. So a sync press either committed before this point, and
+    -- its message is visible to the scan below, or it waits here and, once this transaction
+    -- commits, finds the rows deleted and queues nothing. Without this lock it could enqueue
+    -- after the scan and a worker could start on a repository this delete is about to archive.
+    SELECT array_agg(id ORDER BY id) INTO v_repository_ids
+      FROM (
+        SELECT id FROM public.repositories
+         WHERE assignment_id = p_assignment_id
+         ORDER BY id
+         FOR UPDATE
+      ) locked;
+
+    -- The repositories the caller ran its safety checks on (that each holds only template
+    -- commits). A row created since then, e.g. by a repository-creation job that committed in
+    -- between, has not been checked, and this call would archive it or, on the synchronous
+    -- path, the edge function would DELETE it from GitHub, student work included. Now that the
+    -- rows are locked the set cannot change, so compare it and let the caller re-check.
+    IF p_expected_repository_ids IS NOT NULL
+       AND COALESCE(v_repository_ids, ARRAY[]::bigint[])
+           IS DISTINCT FROM COALESCE(ARRAY(SELECT DISTINCT u FROM unnest(p_expected_repository_ids) u ORDER BY u), ARRAY[]::bigint[])
+    THEN
+        RAISE EXCEPTION 'Cannot delete assignment: its repositories changed while the delete was being checked. Try again.'
+            USING ERRCODE = 'serialization_failure';
+    END IF;
+
+    -- Handout syncs already queued for those repositories, on every queue a sync can be on:
+    -- async_calls and async_calls_low_priority (the edge worker) and handout_sync (the git
+    -- worker, 20261222130000, whose running test is different and is described at git_q).
+    -- An unclaimed one would write a sync branch into a repository that is about to be
+    -- archived, so it is cancelled. A RUNNING one (defined below) cannot be
+    -- stopped from here: deleting its queue row does not stop the worker holding the envelope,
+    -- which may be past its row check and mutating GitHub. So the delete refuses and the
+    -- caller retries once it finishes. FOR UPDATE keeps the answer true for the rest of this
+    -- transaction, because pgmq.read claims with FOR UPDATE SKIP LOCKED. (read_ct = 0 with a
+    -- future vt is a delayed requeue, not a claim.)
+    --
+    -- The refusal applies only to a caller that leaves GitHub cleanup to this function. A
+    -- caller passing p_enqueue_github_archives = false is an assignment-delete from before this
+    -- migration, which has ALREADY committed its archive jobs: refusing it would leave those
+    -- jobs archiving an assignment that stays live, the very failure this migration fixes. It
+    -- gets the old behaviour (delete, cancel only what is not running) during the rollout.
+    IF v_repository_ids IS NOT NULL THEN
+        -- What counts as RUNNING, not merely queued:
+        --   * a claimed message: read_ct > 0 and still invisible; or
+        --   * a message whose handler has planted its marker on the repository row. A handler
+        --     that outlives its visibility timeout (a batch of 4 has been measured at ~420s
+        --     against the chart's 300s default) has a message that LOOKS unclaimed again while
+        --     its worker is still mutating GitHub. Before any GitHub write the handler sets
+        --     sync_data = {status: in_progress, msg_id, ...} and overwrites it when it ends,
+        --     so the marker lasts exactly as long as the handler. Only markers whose message is
+        --     still in the queue count: one whose message has left it (archived when the
+        --     handler ended, dead-lettered, or replaced by a requeue under a new msg_id) is
+        --     stale, so a crashed worker cannot pin an assignment for good.
+        --   * a message some worker has read (read_ct > 0) while a drain lease for its org is
+        --     live. The marker is one value per repository, so two overlapping handlers for the
+        --     same repository (H2 and H3: queue_repository_syncs serializes nothing per
+        --     repository) share it, and the newer one can overwrite and then clear it while the
+        --     older one, past its timeout, is still running. What does last for every handler is
+        --     the org slot it runs under: a leaseholder renews async_worker_slots while it works
+        --     and releases it only after every in-flight message finishes. The org is the one
+        --     the slot allocator charges a sync to (claim_org_slot_and_read,
+        --     20260914120000_async_lease_pin_org.sql): the owner in args.repository_full_name,
+        --     lowercased, on the same queue. No new handler can pick these messages up while
+        --     this transaction holds them, so a live slot means one that already has may still
+        --     be running. It is coarse (any work for the org keeps the slot live), so it is
+        --     applied only to messages that have been read at least once.
+        --     With org slots disabled (orgSlotGlobalCap 0, the chart default) there is no lease
+        --     to consult and this arm never fires; production runs with them enabled.
+        -- The window before the marker is written needs no check: the worker plants it with a
+        -- guarded UPDATE of these repository rows, which this transaction holds locked; after
+        -- the commit that UPDATE matches nothing and the worker drops the job without touching
+        -- GitHub (retireStaleSync: "the repository row is gone").
+        --
+        -- One locked scan per queue (FOR UPDATE is not allowed under UNION, but is in a CTE).
+        --
+        -- The running tests use EXISTS against markers, never IN: an IN over a set holding a NULL
+        -- yields NULL for a non-match, and a NULL `running` matches neither `WHERE running` nor
+        -- `WHERE NOT running`, which would let the delete commit with that message still queued.
+        WITH raw_markers AS (
+            -- CASE, not a WHERE conjunct: SQL does not promise to test the pattern before
+            -- the cast, and a malformed marker must be ignored rather than fail the delete.
+            SELECT CASE WHEN sync_data->>'msg_id' ~ '^[0-9]{1,18}$' THEN (sync_data->>'msg_id')::bigint END AS msg_id
+              FROM public.repositories
+             WHERE id = ANY (v_repository_ids)
+               AND sync_data->>'status' = 'in_progress'
+        ), markers AS (
+            -- A missing or malformed msg_id marks nothing as running.
+            SELECT msg_id FROM raw_markers WHERE msg_id IS NOT NULL
+        ), main_q AS (
+            SELECT q.msg_id,
+                   (q.read_ct > 0 AND q.vt > clock_timestamp())
+                   OR EXISTS (SELECT 1 FROM markers m WHERE m.msg_id = q.msg_id)
+                   OR (q.read_ct > 0 AND EXISTS (
+                         SELECT 1 FROM public.async_worker_slots sl
+                          WHERE sl.queue_name = 'async_calls'
+                            AND sl.org = lower(split_part(q.message->'args'->>'repository_full_name', '/', 1))
+                            AND sl.expires_at > clock_timestamp())) AS running
+              FROM pgmq.q_async_calls q
+             WHERE q.message->>'method' = 'sync_repo_to_handout'
+               AND q.message->'args'->>'repository_id' = ANY (v_repository_ids::text[])
+               FOR UPDATE OF q
+        ), low_q AS (
+            SELECT q.msg_id,
+                   (q.read_ct > 0 AND q.vt > clock_timestamp())
+                   OR EXISTS (SELECT 1 FROM markers m WHERE m.msg_id = q.msg_id)
+                   OR (q.read_ct > 0 AND EXISTS (
+                         SELECT 1 FROM public.async_worker_slots sl
+                          WHERE sl.queue_name = 'async_calls_low_priority'
+                            AND sl.org = lower(split_part(q.message->'args'->>'repository_full_name', '/', 1))
+                            AND sl.expires_at > clock_timestamp())) AS running
+              FROM pgmq.q_async_calls_low_priority q
+             WHERE q.message->>'method' = 'sync_repo_to_handout'
+               AND q.message->'args'->>'repository_id' = ANY (v_repository_ids::text[])
+               FOR UPDATE OF q
+        ), git_q AS (
+            -- The git worker's queue (20261222130000). Its heartbeat keeps vt in the future for
+            -- as long as a job runs, so a claimed message is a running one and there is no org
+            -- slot to consult; the marker arm still covers a heartbeat that failed mid-job. A
+            -- shadow copy pushes nothing and writes nothing to the repository, so it is never
+            -- running and is always cancelled.
+            SELECT q.msg_id,
+                   q.message->'shadow' IS DISTINCT FROM 'true'::jsonb
+                   AND ((q.read_ct > 0 AND q.vt > clock_timestamp())
+                        OR EXISTS (SELECT 1 FROM markers m WHERE m.msg_id = q.msg_id)) AS running
+              FROM pgmq.q_handout_sync q
+             WHERE q.message->>'method' = 'sync_repo_to_handout'
+               AND q.message->'args'->>'repository_id' = ANY (v_repository_ids::text[])
+               FOR UPDATE OF q
+        )
+        SELECT (SELECT array_agg(msg_id) FROM main_q WHERE NOT running),
+               (SELECT array_agg(msg_id) FROM low_q WHERE NOT running),
+               (SELECT array_agg(msg_id) FROM git_q WHERE NOT running),
+               (SELECT count(*) FROM main_q WHERE running) + (SELECT count(*) FROM low_q WHERE running)
+                 + (SELECT count(*) FROM git_q WHERE running)
+          INTO v_sync_msg_ids, v_low_priority_sync_msg_ids, v_handout_sync_msg_ids, v_syncs_in_flight;
+
+        IF v_syncs_in_flight > 0 AND p_enqueue_github_archives THEN
+            RAISE EXCEPTION 'Cannot delete assignment: % handout sync(s) for its repositories are running right now. Try again in a few minutes.',
+                v_syncs_in_flight
+                USING ERRCODE = 'object_in_use';
+        END IF;
+
+        IF v_sync_msg_ids IS NOT NULL THEN
+            SELECT count(*) INTO v_syncs_cancelled FROM pgmq.delete('async_calls', v_sync_msg_ids);
+        END IF;
+        IF v_low_priority_sync_msg_ids IS NOT NULL THEN
+            v_syncs_cancelled := v_syncs_cancelled
+                + (SELECT count(*) FROM pgmq.delete('async_calls_low_priority', v_low_priority_sync_msg_ids));
+        END IF;
+        IF v_handout_sync_msg_ids IS NOT NULL THEN
+            v_syncs_cancelled := v_syncs_cancelled
+                + (SELECT count(*) FROM pgmq.delete('handout_sync', v_handout_sync_msg_ids));
+        END IF;
+    END IF;
+
+    -- Get assignment group IDs for this assignment
+    SELECT array_agg(id) INTO v_assignment_group_ids
+    FROM public.assignment_groups
+    WHERE assignment_id = p_assignment_id;
+
+    -- Get the gradebook column ID for this assignment
+    SELECT gradebook_column_id INTO v_gradebook_column_id
+    FROM public.assignments
+    WHERE id = p_assignment_id;
+
+    -- Start transaction
+    BEGIN
+        -- Remove gradebook column dependencies first (if this assignment has a gradebook column)
+        IF v_gradebook_column_id IS NOT NULL THEN
+            UPDATE public.gradebook_columns
+            SET dependencies = jsonb_set(
+                COALESCE(dependencies, '{}'::jsonb),
+                '{gradebook_columns}',
+                to_jsonb(
+                    array_remove(
+                        ARRAY(SELECT jsonb_array_elements_text(COALESCE(dependencies->'gradebook_columns', '[]'::jsonb)))::bigint[],
+                        v_gradebook_column_id
+                    )
+                )
+            )
+            WHERE class_id = p_class_id
+              AND id != v_gradebook_column_id
+              AND dependencies IS NOT NULL
+              AND dependencies->'gradebook_columns' IS NOT NULL
+              AND dependencies->'gradebook_columns' @> to_jsonb(ARRAY[v_gradebook_column_id]::bigint[]);
+        END IF;
+
+        -- Delete in order to respect foreign key constraints
+
+        -- Delete submission regrade request comments
+        DELETE FROM public.submission_regrade_request_comments srrc
+        USING public.submission_regrade_requests srr
+        WHERE srrc.submission_regrade_request_id = srr.id AND srr.assignment_id = p_assignment_id;
+
+        -- Handle circular FK constraints: clear regrade_request_id references first
+        UPDATE public.submission_comments
+        SET regrade_request_id = NULL
+        WHERE regrade_request_id IN (
+            SELECT id FROM public.submission_regrade_requests WHERE assignment_id = p_assignment_id
+        );
+
+        UPDATE public.submission_file_comments
+        SET regrade_request_id = NULL
+        WHERE regrade_request_id IN (
+            SELECT id FROM public.submission_regrade_requests WHERE assignment_id = p_assignment_id
+        );
+
+        UPDATE public.submission_artifact_comments
+        SET regrade_request_id = NULL
+        WHERE regrade_request_id IN (
+            SELECT id FROM public.submission_regrade_requests WHERE assignment_id = p_assignment_id
+        );
+
+        -- Delete submission regrade requests (now safe after clearing circular FK)
+        DELETE FROM public.submission_regrade_requests WHERE assignment_id = p_assignment_id;
+
+        -- Delete submission artifact comments first (before submission artifacts)
+        DELETE FROM public.submission_artifact_comments sac
+        USING public.submission_artifacts sa
+        JOIN public.submissions s ON sa.submission_id = s.id
+        WHERE sac.submission_artifact_id = sa.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete submission artifacts (before submission files due to FK constraint)
+        DELETE FROM public.submission_artifacts sa
+        USING public.submissions s
+        WHERE sa.submission_id = s.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete submission file comments
+        DELETE FROM public.submission_file_comments sfc
+        USING public.submission_files sf
+        JOIN public.submissions s ON sf.submission_id = s.id
+        WHERE sfc.submission_file_id = sf.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete submission files
+        DELETE FROM public.submission_files sf
+        USING public.submissions s
+        WHERE sf.submission_id = s.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete submission comments (only those that don't reference regrade requests)
+        DELETE FROM public.submission_comments sc
+        USING public.submissions s
+        WHERE sc.submission_id = s.id AND s.assignment_id = p_assignment_id
+          AND sc.regrade_request_id IS NULL;
+
+        -- Delete grader result test output first (before grader result tests)
+        DELETE FROM public.grader_result_test_output grto
+        USING public.grader_result_tests grt
+        JOIN public.grader_results gr ON grt.grader_result_id = gr.id
+        JOIN public.submissions s ON gr.submission_id = s.id
+        WHERE grto.grader_result_test_id = grt.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete grader result tests (before grader results)
+        DELETE FROM public.grader_result_tests grt
+        USING public.grader_results gr
+        JOIN public.submissions s ON gr.submission_id = s.id
+        WHERE grt.grader_result_id = gr.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete grader result output (before grader results)
+        DELETE FROM public.grader_result_output gro
+        USING public.grader_results gr
+        JOIN public.submissions s ON gr.submission_id = s.id
+        WHERE gro.grader_result_id = gr.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete grader results
+        DELETE FROM public.grader_results gr
+        USING public.submissions s
+        WHERE gr.submission_id = s.id AND s.assignment_id = p_assignment_id;
+
+        -- Clear grading_review_id references before deleting submission reviews
+        UPDATE public.submissions
+        SET grading_review_id = NULL
+        WHERE assignment_id = p_assignment_id AND grading_review_id IS NOT NULL;
+
+        -- Delete review assignments (before submission reviews due to FK constraint)
+        DELETE FROM public.review_assignments WHERE assignment_id = p_assignment_id;
+
+        -- Delete auto-assignment review tombstones created before or during review_assignments deletion
+        DELETE FROM public.auto_assign_review_tombstones WHERE assignment_id = p_assignment_id;
+
+        -- Delete any lingering PR ingestion leases referencing submissions of this assignment
+        DELETE FROM public.pr_submission_ingestion_leases l
+        USING public.submissions s
+        WHERE l.submission_id = s.id AND s.assignment_id = p_assignment_id;
+
+        -- Delete submission reviews
+        DELETE FROM public.submission_reviews sr
+        USING public.submissions s
+        WHERE sr.submission_id = s.id AND s.assignment_id = p_assignment_id;
+
+        -- A check run can reference a submission even if its own repository will be kept.
+        UPDATE public.repository_check_runs rcr
+        SET target_submission_id = NULL
+        FROM public.submissions s
+        WHERE s.id = rcr.target_submission_id AND s.assignment_id = p_assignment_id;
+
+        -- Delete submissions
+        DELETE FROM public.submissions WHERE assignment_id = p_assignment_id;
+
+        -- Capture cleanup targets from the locked rows. The shared delete helper fires the
+        -- repositories AFTER DELETE trigger, which queues Forgejo rows in the same transaction.
+        SELECT array_agg(repository ORDER BY id) FILTER (WHERE git_provider = 'github'),
+               array_agg(repository ORDER BY id) FILTER (WHERE git_provider = 'forgejo')
+          INTO v_repository_names, v_forgejo_names
+          FROM public.repositories
+         WHERE id = ANY (v_repository_ids);
+
+        PERFORM public.delete_repository_rows(v_repository_ids);
+
+        -- Delete assignment group members
+        DELETE FROM public.assignment_groups_members WHERE assignment_id = p_assignment_id;
+
+        -- Delete assignment group invitations for this assignment's groups
+        IF v_assignment_group_ids IS NOT NULL AND array_length(v_assignment_group_ids, 1) > 0 THEN
+            DELETE FROM public.assignment_group_invitations
+            WHERE assignment_group_id = ANY(v_assignment_group_ids);
+        END IF;
+
+        -- Delete assignment group join requests
+        DELETE FROM public.assignment_group_join_request WHERE assignment_id = p_assignment_id;
+
+        -- Delete assignment groups
+        DELETE FROM public.assignment_groups WHERE assignment_id = p_assignment_id;
+
+        -- Delete due date exceptions
+        DELETE FROM public.assignment_due_date_exceptions WHERE assignment_id = p_assignment_id;
+
+        -- Clear rubric references in assignments before deleting rubrics
+        UPDATE public.assignments
+        SET grading_rubric_id = NULL,
+            meta_grading_rubric_id = NULL,
+            self_review_rubric_id = NULL
+        WHERE id = p_assignment_id AND (
+            grading_rubric_id IS NOT NULL OR
+            meta_grading_rubric_id IS NOT NULL OR
+            self_review_rubric_id IS NOT NULL
+        );
+
+        -- Delete rubric-related data (in dependency order)
+        DELETE FROM public.rubric_checks rc
+        USING public.rubric_criteria rcrit
+        JOIN public.rubric_parts rp ON rcrit.rubric_part_id = rp.id
+        JOIN public.rubrics r ON rp.rubric_id = r.id
+        WHERE rc.rubric_criteria_id = rcrit.id AND r.assignment_id = p_assignment_id;
+
+        DELETE FROM public.rubric_criteria rcrit
+        USING public.rubric_parts rp
+        JOIN public.rubrics r ON rp.rubric_id = r.id
+        WHERE rcrit.rubric_part_id = rp.id AND r.assignment_id = p_assignment_id;
+
+        DELETE FROM public.rubric_parts rp
+        USING public.rubrics r
+        WHERE rp.rubric_id = r.id AND r.assignment_id = p_assignment_id;
+
+        DELETE FROM public.rubrics WHERE assignment_id = p_assignment_id;
+
+        -- Delete assignment handout commits (before assignment due to FK constraint)
+        DELETE FROM public.assignment_handout_commits WHERE assignment_id = p_assignment_id;
+
+        -- Delete autograder commits (before autograder due to FK constraint)
+        DELETE FROM public.autograder_commits ac
+        USING public.autograder a
+        WHERE ac.autograder_id = a.id AND a.id = p_assignment_id;
+
+        -- Delete autograder regression tests (before autograder due to FK constraint)
+        DELETE FROM public.autograder_regression_test art
+        USING public.autograder a
+        WHERE art.autograder_id = a.id AND a.id = p_assignment_id;
+
+        -- Delete autograder if exists
+        DELETE FROM public.autograder WHERE id = p_assignment_id;
+
+        -- Delete gradebook column students (before gradebook column due to FK constraint)
+        IF v_gradebook_column_id IS NOT NULL THEN
+            DELETE FROM public.gradebook_column_students
+            WHERE gradebook_column_id = v_gradebook_column_id;
+        END IF;
+
+        -- Delete gradebook column (using the assignment's gradebook_column_id)
+        DELETE FROM public.gradebook_columns
+        WHERE id = (SELECT gradebook_column_id FROM public.assignments WHERE id = p_assignment_id);
+
+        -- Finally, delete the assignment itself
+        DELETE FROM public.assignments
+        WHERE id = p_assignment_id AND class_id = p_class_id;
+
+        -- GitHub targets: students, then template, then solution, deduplicated case-insensitively
+        -- A Forgejo assignment's students and template are on Forgejo (handled below); its
+        -- solution (grader) repo stays on GitHub (D6), so it is still a GitHub target.
+        -- and limited to well-formed owner/repo names, matching collectGitHubRepoTargets in
+        -- supabase/functions/assignment-delete/repositoryCleanup.ts. Malformed student names are
+        -- skipped; the edge function rejects a malformed template/solution before calling.
+        FOR v_target IN
+            -- Parsed exactly like parseGitHubRepoFullName: trim ASCII spaces, split on '/', require
+            -- exactly two parts, trim each, and require GitHub's name characters in both. "Org /
+            -- repo" is Org/repo on both sides; a tab, newline or non-breaking space is invalid on
+            -- both sides. Any difference would let the edge function validate a target that this
+            -- loop drops or queues malformed.
+            WITH raw AS (
+                SELECT 'student'::text AS kind, name AS value, ord AS ord
+                  FROM unnest(COALESCE(v_repository_names, ARRAY[]::text[])) WITH ORDINALITY AS u(name, ord)
+                UNION ALL SELECT 'template', v_template_repo, 1000000001 WHERE v_git_provider = 'github'
+                UNION ALL SELECT 'solution', v_grader_repo, 1000000002
+            ), parts AS (
+                SELECT kind, ord, string_to_array(btrim(value, ' '), '/') AS p
+                  FROM raw WHERE btrim(value, ' ') <> ''
+            ), parsed AS (
+                SELECT kind, ord, btrim(p[1], ' ') AS org, btrim(p[2], ' ') AS repo
+                  FROM parts WHERE cardinality(p) = 2
+            ), valid AS (
+                SELECT kind, ord, org, repo, org || '/' || repo AS full_name,
+                       row_number() OVER (PARTITION BY lower(org || '/' || repo) ORDER BY ord) AS dup
+                  FROM parsed
+                 WHERE org ~ '^[A-Za-z0-9._-]+$' AND repo ~ '^[A-Za-z0-9._-]+$'
+            )
+            SELECT kind, full_name, org, repo
+              FROM valid WHERE dup = 1 ORDER BY ord
+        LOOP
+            v_github_repositories := v_github_repositories
+                || jsonb_build_object('kind', v_target.kind, 'full_name', v_target.full_name);
+            IF p_enqueue_github_archives THEN
+                -- Same debug_id shape as buildAssignmentDeleteArchiveDebugId.
+                PERFORM public.enqueue_github_archive_repo(
+                    p_class_id,
+                    v_target.org,
+                    v_target.repo,
+                    format('assignment-delete-%s-%s-%s-%s', p_assignment_id, v_target.kind, v_index + 1,
+                           left(regexp_replace(v_target.repo, '[^a-zA-Z0-9_.-]+', '-', 'g'), 80)),
+                    -- The GitHub row is already deleted, so the host can't be read back by name.
+                    p_git_provider => 'github'
+                );
+                v_archives_queued := v_archives_queued + 1;
+            END IF;
+            v_index := v_index + 1;
+        END LOOP;
+
+        -- Forgejo targets: students, then the template, in the same {kind, full_name} shape,
+        -- lowercased like every Forgejo name Pawtograder stores. All of them are queued for
+        -- forgejo-reconciler to archive, inside this transaction, whatever cleanup the caller
+        -- then does: the queue is the guarantee and an immediate delete only an optimisation,
+        -- as on GitHub. Students were queued by the trigger; ON CONFLICT makes this a no-op
+        -- for them. The template is queued here (and by the assignments AFTER DELETE trigger).
+        WITH raw AS (
+            SELECT 'student'::text AS kind, lower(btrim(name)) AS full_name, ord
+              FROM unnest(COALESCE(v_forgejo_names, ARRAY[]::text[])) WITH ORDINALITY AS u(name, ord)
+            UNION ALL
+            SELECT 'template', lower(btrim(v_template_repo)), 1000000001 WHERE v_git_provider = 'forgejo'
+        ), valid AS (
+            SELECT kind, full_name, ord,
+                   row_number() OVER (PARTITION BY full_name ORDER BY ord) AS dup
+              FROM raw
+             WHERE full_name ~ '^[a-z0-9._-]+/[a-z0-9._-]+$'
+        )
+        SELECT COALESCE(jsonb_agg(jsonb_build_object('kind', kind, 'full_name', full_name) ORDER BY ord), '[]'::jsonb)
+          INTO v_forgejo_repositories
+          FROM valid WHERE dup = 1;
+
+        PERFORM public.queue_forgejo_repo_archives(
+            ARRAY(SELECT p_class_id FROM jsonb_array_elements(v_forgejo_repositories)),
+            ARRAY(SELECT t->>'full_name' FROM jsonb_array_elements(v_forgejo_repositories) t)
+        );
+
+        RETURN jsonb_build_object(
+            'success', true,
+            'message', format('Assignment "%s" has been successfully deleted along with all related data.', v_assignment_title),
+            'assignment_id', p_assignment_id,
+            'class_id', p_class_id,
+            'github_repositories', v_github_repositories,
+            'github_archives_queued', v_archives_queued,
+            'forgejo_repositories', v_forgejo_repositories,
+            'handout_syncs_cancelled', v_syncs_cancelled
+        );
+
+    EXCEPTION
+        WHEN OTHERS THEN
+            RAISE;
+    END;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.delete_assignment_with_all_data(bigint, bigint, boolean, bigint[]) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.delete_assignment_with_all_data(bigint, bigint, boolean, bigint[]) TO service_role, postgres;
+
+-- ---------------------------------------------------------------------------------------------
+-- 8. PR-mode submission ingestion: mark new PR submissions ingestion_pending = true until
+--    ingestPrSubmissionFiles finishes writing submission_files (or confirms files exist)
+-- ---------------------------------------------------------------------------------------------
+-- Prevents grading automation from assigning a PR-mode submission before its files are fetched
+-- from the PR head fork (both in github-repo-webhook and pr-link-confirm).
+-- Persist the head SHA + event timestamp recorded from head-changing PR push events
+-- (opened / synchronize) so initial explicit confirmations are judged by when the commit was
+-- pushed rather than by later unrelated PR comment/edit activity on GitHub's pull_request.updated_at.
+ALTER TABLE public.submission_pr_links
+  ADD COLUMN IF NOT EXISTS last_head_sha text,
+  ADD COLUMN IF NOT EXISTS last_head_event_at timestamptz,
+  ADD COLUMN IF NOT EXISTS last_pr_state text;
+
+DROP FUNCTION IF EXISTS public.ingest_pr_submission(bigint, text, integer, text, text, text, uuid, bigint, boolean);
+
+CREATE OR REPLACE FUNCTION public.ingest_pr_submission(
+  p_assignment_id bigint,
+  p_pr_repo text,
+  p_pr_number integer,
+  p_base_sha text DEFAULT NULL,
+  p_head_sha text DEFAULT NULL,
+  p_pr_state text DEFAULT NULL,
+  p_profile_id uuid DEFAULT NULL,
+  p_assignment_group_id bigint DEFAULT NULL,
+  p_auto_confirm boolean DEFAULT true,
+  p_activate_existing boolean DEFAULT false,
+  p_is_staff boolean DEFAULT false,
+  p_expected_active_submission_id bigint DEFAULT NULL,
+  p_require_already_confirmed boolean DEFAULT false,
+  p_pr_updated_at timestamptz DEFAULT NULL,
+  p_verified_live_head boolean DEFAULT false,
+  p_base_sha_is_merge_base boolean DEFAULT false,
+  p_allow_auto_late_tokens boolean DEFAULT true,
+  p_expected_link_head_sha text DEFAULT NULL
+) RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_class_id bigint;
+  v_assignment_due timestamptz;
+  v_require_tokens_before_due boolean;
+  v_max_late_tokens integer;
+  v_class_late_tokens integer;
+  v_submitter text;
+  v_counter_group_id bigint;
+  v_counter_profile_id uuid;
+  v_link_id bigint;
+  v_link_confirmed boolean;
+  v_was_already_confirmed boolean := false;
+  v_link_head_sha text;
+  v_link_head_event_at timestamptz;
+  v_link_pr_state text;
+  v_candidate_event_at timestamptz;
+  v_effective_pr_state text;
+  v_total int;
+  v_confirmed int;
+  v_existing bigint;
+  v_existing_ordinal integer;
+  v_existing_is_active boolean;
+  v_existing_pending boolean;
+  v_existing_last_pr_event_updated_at timestamptz;
+  v_current_same_pr_active bigint;
+  v_current_same_pr_live_active bigint;
+  v_latest_pr_sub_id bigint;
+  v_latest_pr_event_updated_at timestamptz;
+  v_effective_verified_live_head boolean := false;
+  v_is_out_of_order_webhook boolean := false;
+  v_needs_live_head_reconciliation boolean := false;
+  v_effective_push_at timestamptz;
+  v_has_other_active boolean := false;
+  v_has_valid_other_active boolean := false;
+  v_has_competing_deferred boolean := false;
+  v_final_due_date timestamptz;
+  v_group_finalized_at timestamptz;
+  v_creator_profile_id uuid;
+  v_lock_profile_id uuid;
+  v_finalized_early boolean := false;
+  v_tokens_needed integer;
+  v_tokens_used_assignment integer;
+  v_tokens_used_class integer;
+  v_tokens_remaining integer;
+  v_submission_id bigint;
+  v_ordinal int;
+BEGIN
+  IF (p_profile_id IS NULL) = (p_assignment_group_id IS NULL) THEN
+    RAISE EXCEPTION 'Exactly one of p_profile_id or p_assignment_group_id must be provided';
+  END IF;
+  IF p_pr_repo IS NULL OR p_pr_number IS NULL THEN
+    RAISE EXCEPTION 'p_pr_repo and p_pr_number are required';
+  END IF;
+
+  SELECT a.class_id, a.due_date, a.require_tokens_before_due_date, a.max_late_tokens, c.late_tokens_per_student
+    INTO v_class_id, v_assignment_due, v_require_tokens_before_due, v_max_late_tokens, v_class_late_tokens
+    FROM public.assignments a
+    JOIN public.classes c ON c.id = a.class_id
+   WHERE a.id = p_assignment_id;
+  IF v_class_id IS NULL THEN
+    RAISE EXCEPTION 'Assignment % not found', p_assignment_id;
+  END IF;
+
+  -- Acquire the per-PR advisory lock FIRST (shared with set_pr_state) so concurrent PR lifecycle
+  -- updates (closed/merged) and PR synchronize/confirm deliveries serialize cleanly in a strict
+  -- global lock order: pr_state -> ingest_pr_submission -> promote_push_direct_submission ->
+  -- submission_ordinal_counters -> submission_pr_links -> due-date locks -> submissions.
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended(
+      format('pr_state:%s:%s:%s', p_assignment_id, p_pr_repo, p_pr_number),
+      0
+    )
+  );
+
+  -- Serialize concurrent ingests for this assignment + submitter so links and
+  -- submission ordinals stay consistent under rapid pushes / webhook retries.
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended(
+      format(
+        'ingest_pr_submission:%s:%s:%s',
+        p_assignment_id,
+        coalesce(p_assignment_group_id::text, ''),
+        coalesce(p_profile_id::text, '')
+      ),
+      0
+    )
+  );
+
+  -- Acquire the same global submitter locks as complete_pr_submission_ingestion_lease,
+  -- submission_set_active, and submissions_insert_hook_optimized BEFORE reading or updating any
+  -- submissions rows so concurrent PR confirmation and file-sync completion never deadlock.
+  v_submitter := coalesce('g' || p_assignment_group_id::text, 'p' || p_profile_id::text);
+  IF v_submitter IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('promote_push_direct_submission:' || p_assignment_id::text || ':' || v_submitter, 0)
+    );
+  END IF;
+
+  IF p_assignment_group_id IS NOT NULL THEN
+    v_counter_group_id := p_assignment_group_id;
+    v_counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+  ELSIF p_profile_id IS NOT NULL THEN
+    v_counter_group_id := 0;
+    v_counter_profile_id := p_profile_id;
+  END IF;
+
+  IF v_counter_profile_id IS NOT NULL THEN
+    INSERT INTO public.submission_ordinal_counters
+      (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+    VALUES (p_assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+    ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+
+    PERFORM 1
+    FROM public.submission_ordinal_counters
+    WHERE assignment_id = p_assignment_id
+      AND assignment_group_id = v_counter_group_id
+      AND profile_id = v_counter_profile_id
+    FOR UPDATE;
+  END IF;
+
+  -- Record (or no-op) the candidate link for this PR, capturing the head SHA and push timestamp
+  -- so initial confirmations can judge when this commit was pushed even if later PR comments
+  -- advance GitHub's pull_request.updated_at.
+  INSERT INTO public.submission_pr_links(
+    class_id, assignment_id, profile_id, assignment_group_id, pr_repo, pr_number, confirmed,
+    last_head_sha, last_head_event_at, last_pr_state
+  ) VALUES (
+    v_class_id, p_assignment_id, p_profile_id, p_assignment_group_id, p_pr_repo, p_pr_number, false,
+    p_head_sha,
+    CASE
+      WHEN p_head_sha IS NOT NULL AND COALESCE(p_allow_auto_late_tokens, true) THEN COALESCE(p_pr_updated_at, now())
+      ELSE NULL
+    END,
+    p_pr_state
+  )
+  ON CONFLICT (assignment_id, profile_id, assignment_group_id, pr_repo, pr_number) DO NOTHING;
+
+  SELECT id, confirmed, last_head_sha, last_head_event_at, last_pr_state
+    INTO v_link_id, v_link_confirmed, v_link_head_sha, v_link_head_event_at, v_link_pr_state
+    FROM public.submission_pr_links
+   WHERE assignment_id = p_assignment_id
+     AND profile_id IS NOT DISTINCT FROM p_profile_id
+     AND assignment_group_id IS NOT DISTINCT FROM p_assignment_group_id
+     AND pr_repo = p_pr_repo
+     AND pr_number = p_pr_number;
+
+  v_was_already_confirmed := COALESCE(v_link_confirmed, false);
+  -- Preserve terminal 'merged' state always, and preserve recorded 'closed' state against delayed
+  -- unverified webhooks (e.g. an on-time synchronize arriving after an unmerged close) while still
+  -- allowing verified live-PR reads or explicit confirmations to record a genuine reopen.
+  v_effective_pr_state := CASE
+    WHEN v_link_pr_state = 'merged' OR p_pr_state = 'merged' THEN 'merged'
+    WHEN v_link_pr_state = 'closed'
+         AND NOT COALESCE(p_verified_live_head, false)
+         AND NOT COALESCE(p_activate_existing, false) THEN 'closed'
+    ELSE COALESCE(p_pr_state, v_link_pr_state)
+  END;
+
+  IF v_effective_pr_state = 'merged' AND v_link_pr_state IS DISTINCT FROM 'merged' THEN
+    UPDATE public.submission_pr_links
+       SET last_pr_state = 'merged'
+     WHERE id = v_link_id;
+    v_link_pr_state := 'merged';
+  ELSIF v_link_pr_state = 'closed'
+        AND v_effective_pr_state IS DISTINCT FROM 'closed'
+        AND (COALESCE(p_verified_live_head, false) OR COALESCE(p_activate_existing, false)) THEN
+    UPDATE public.submission_pr_links
+       SET last_pr_state = v_effective_pr_state
+     WHERE id = v_link_id
+       AND last_pr_state IS DISTINCT FROM 'merged'
+    RETURNING last_pr_state INTO v_link_pr_state;
+
+    IF NOT FOUND THEN
+      SELECT last_pr_state
+        INTO v_link_pr_state
+        FROM public.submission_pr_links
+       WHERE id = v_link_id;
+      IF v_link_pr_state = 'merged' THEN
+        v_effective_pr_state := 'merged';
+      END IF;
+    END IF;
+  END IF;
+
+  -- Track candidate head SHA + push timestamp strictly from head-changing webhook events
+  -- (opened / synchronize, where p_allow_auto_late_tokens = true) so non-head lifecycle activity
+  -- (edited / ready_for_review / reopened) cannot push last_head_event_at past the due date AND
+  -- a newer force-push rollback to an earlier SHA A always advances last_head_event_at monotonically
+  -- (never backdated by an older delayed delivery of A).
+  IF NOT COALESCE(p_activate_existing, false)
+     AND COALESCE(p_allow_auto_late_tokens, true)
+     AND p_head_sha IS NOT NULL THEN
+    v_candidate_event_at := COALESCE(p_pr_updated_at, now());
+    IF v_link_head_sha IS NOT DISTINCT FROM p_head_sha THEN
+      IF v_link_head_event_at IS NULL OR v_candidate_event_at > v_link_head_event_at THEN
+        UPDATE public.submission_pr_links
+           SET last_head_event_at = v_candidate_event_at
+         WHERE id = v_link_id;
+        v_link_head_event_at := v_candidate_event_at;
+      END IF;
+    ELSIF v_link_head_event_at IS NULL OR v_candidate_event_at >= v_link_head_event_at THEN
+      UPDATE public.submission_pr_links
+         SET last_head_sha = p_head_sha,
+             last_head_event_at = v_candidate_event_at
+       WHERE id = v_link_id;
+      v_link_head_sha := p_head_sha;
+      v_link_head_event_at := v_candidate_event_at;
+    END IF;
+  END IF;
+
+  -- How many candidates does this submitter have, and is any confirmed?
+  SELECT count(*), count(*) FILTER (WHERE confirmed)
+    INTO v_total, v_confirmed
+    FROM public.submission_pr_links
+   WHERE assignment_id = p_assignment_id
+     AND profile_id IS NOT DISTINCT FROM p_profile_id
+     AND assignment_group_id IS NOT DISTINCT FROM p_assignment_group_id;
+
+  -- Reject stale individual explicit confirmations once the student is in an assignment group
+  -- BEFORE mutating submission_pr_links so the group's confirmed PR stays untouched.
+  IF COALESCE(p_activate_existing, false) AND p_assignment_group_id IS NULL AND p_profile_id IS NOT NULL THEN
+    IF EXISTS (
+      SELECT 1
+      FROM public.assignment_groups_members agm
+      WHERE agm.assignment_id = p_assignment_id
+        AND agm.profile_id = p_profile_id
+    ) THEN
+      RAISE EXCEPTION
+        'Cannot confirm individual pull request for profile % on assignment %: student is in an assignment group.',
+        p_profile_id, p_assignment_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+
+  -- Webhook rollback reconciliation passes p_require_already_confirmed = true so it NEVER
+  -- reconfirms a link that the student has already switched away from while GitHub API calls
+  -- were in flight; if the link is no longer confirmed under the submitter lock, return NULL.
+  IF COALESCE(p_require_already_confirmed, false) AND NOT v_link_confirmed THEN
+    RETURN NULL;
+  END IF;
+
+  -- Idempotent on webhook re-delivery: look up an existing version for this repo/PR/head BEFORE
+  -- mutating submission_pr_links so a superseded explicit confirmation or webhook reconciliation
+  -- can abort cleanly without flipping link confirmation state.
+  SELECT id, ordinal, is_active, ingestion_pending, last_pr_event_updated_at
+    INTO v_existing, v_existing_ordinal, v_existing_is_active, v_existing_pending, v_existing_last_pr_event_updated_at
+    FROM public.submissions
+   WHERE assignment_id = p_assignment_id
+     AND repository = p_pr_repo
+     AND pr_number = p_pr_number
+     AND head_sha = p_head_sha
+     AND (
+       (p_assignment_group_id IS NOT NULL AND assignment_group_id = p_assignment_group_id)
+       OR (p_assignment_group_id IS NULL AND profile_id = p_profile_id AND assignment_group_id IS NULL)
+     )
+   LIMIT 1;
+
+  -- Guard explicit confirmations and webhook reconciliations against concurrent changes on THIS
+  -- SAME PR (both already-active rows and still-pending deferred-activation webhook pushes)
+  -- occurring AFTER the caller observed p_expected_active_submission_id:
+  --  * If a different actionable row now leads this PR, return that winner.
+  --  * If the caller observed a non-null actionable row on this PR that has since disappeared
+  --    (e.g., staff/student manually activated a submission on another PR via submission_set_active,
+  --    clearing this PR's active and deferred flags), return NULL so stale reconciliation cannot
+  --    undo the manual selection.
+  -- Include v_existing in the latest-actionable lookup so confirming the latest deferred head B
+  -- (when A is active and expected = B) resolves to B instead of falsely falling back to A.
+  IF COALESCE(p_activate_existing, false) THEN
+    SELECT s.id INTO v_current_same_pr_active
+      FROM public.submissions s
+     WHERE s.assignment_id = p_assignment_id
+       AND s.repository = p_pr_repo
+       AND s.pr_number = p_pr_number
+       AND (s.is_active = true OR s.activate_on_ingestion_complete = true)
+       AND (
+         (p_assignment_group_id IS NOT NULL AND s.assignment_group_id = p_assignment_group_id)
+         OR (p_assignment_group_id IS NULL AND s.profile_id = p_profile_id AND s.assignment_group_id IS NULL)
+       )
+     ORDER BY s.last_pr_event_updated_at DESC NULLS LAST, s.ordinal DESC, s.id DESC
+     LIMIT 1;
+
+    IF v_current_same_pr_active IS NULL AND p_expected_active_submission_id IS NOT NULL THEN
+      RETURN NULL;
+    END IF;
+
+    IF v_current_same_pr_active IS NOT NULL
+       AND (v_existing IS NULL OR v_current_same_pr_active <> v_existing)
+       AND v_current_same_pr_active IS DISTINCT FROM p_expected_active_submission_id THEN
+      RETURN v_current_same_pr_active;
+    END IF;
+  END IF;
+
+  -- If an explicit confirmation targets an unconfirmed candidate link whose recorded head SHA
+  -- has already advanced to a newer push (or an ambiguous equal-second push that changed the
+  -- recorded head SHA after the caller snapshotted p_expected_link_head_sha), abort cleanly
+  -- (RETURN NULL) without confirming the link so the caller revalidates the live PR head before
+  -- committing confirmation.
+  IF COALESCE(p_activate_existing, false)
+     AND NOT COALESCE(p_require_already_confirmed, false)
+     AND NOT v_link_confirmed
+     AND v_link_head_sha IS NOT NULL
+     AND p_head_sha IS NOT NULL
+     AND v_link_head_sha IS DISTINCT FROM p_head_sha
+     AND v_link_head_event_at IS NOT NULL
+     AND p_pr_updated_at IS NOT NULL
+     AND (
+       v_link_head_event_at > p_pr_updated_at
+       OR (
+         v_link_head_event_at = p_pr_updated_at
+         AND v_link_head_sha IS DISTINCT FROM p_expected_link_head_sha
+       )
+     ) THEN
+    RETURN NULL;
+  END IF;
+
+  -- Explicit confirmation (p_activate_existing = true, p_require_already_confirmed = false)
+  -- confirms the link atomically inside this same transaction & advisory lock; if any downstream
+  -- validation (e.g. deadline check) fails, PostgreSQL rolls back the link change so the previous
+  -- confirmed PR remains confirmed.
+  IF COALESCE(p_activate_existing, false) AND NOT COALESCE(p_require_already_confirmed, false) AND NOT v_link_confirmed THEN
+    UPDATE public.submission_pr_links SET confirmed = true WHERE id = v_link_id;
+    v_link_confirmed := true;
+  ELSIF p_auto_confirm AND NOT v_link_confirmed AND v_confirmed = 0 AND v_total = 1 THEN
+    UPDATE public.submission_pr_links SET confirmed = true WHERE id = v_link_id;
+    v_link_confirmed := true;
+  END IF;
+
+  -- Nothing to ingest until this specific PR is the confirmed one.
+  IF NOT v_link_confirmed THEN
+    RETURN NULL;
+  END IF;
+
+  -- Serialize with due-date exceptions (including finalize_submission_early) BEFORE updating
+  -- public.submissions rows so our lock order matches _auto_assign_reviews_for_assignment and
+  -- complete_pr_submission_ingestion_lease (due-date-exception lock -> submissions row lock).
+  IF NOT COALESCE(p_is_staff, false)
+     AND (p_assignment_group_id IS NOT NULL OR p_profile_id IS NOT NULL) THEN
+    PERFORM public.acquire_assignment_due_date_exception_lock(
+      p_assignment_id,
+      CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id ELSE NULL END,
+      p_assignment_group_id
+    );
+  END IF;
+
+  -- Compute member-aware effective deadline (matching _auto_assign_submission_ready_window) for
+  -- all non-staff callers so both explicit PR confirmations and new webhook PR pushes honor group
+  -- lab deadlines and per-member extensions instead of falling back to the base assignment due_date.
+  IF NOT COALESCE(p_is_staff, false) THEN
+    v_final_due_date := public._effective_submission_due_date(
+      p_assignment_id,
+      v_assignment_due,
+      p_profile_id,
+      p_assignment_group_id
+    );
+  END IF;
+
+  IF v_existing IS NOT NULL THEN
+    -- Prevent delayed webhook rollback reconciliation (p_activate_existing + p_require_already_confirmed)
+    -- from overriding a more recent explicit manual selection via submission_set_active, OR (when
+    -- p_verified_live_head = false, e.g. a later post-deadline push was rejected) from overriding
+    -- any accepted sibling on this PR whose recorded event timestamp is at or after p_pr_updated_at.
+    IF COALESCE(p_activate_existing, false)
+       AND COALESCE(p_require_already_confirmed, false) THEN
+      IF NOT COALESCE(v_existing_is_active, false) THEN
+        IF p_assignment_group_id IS NOT NULL THEN
+          IF EXISTS (
+            SELECT 1
+            FROM public.submissions s
+            WHERE s.assignment_id = p_assignment_id
+              AND s.assignment_group_id = p_assignment_group_id
+              AND s.is_active = true
+              AND s.id <> v_existing
+              AND s.manually_activated_at IS NOT NULL
+              AND (p_pr_updated_at IS NULL OR s.manually_activated_at >= p_pr_updated_at)
+          ) THEN
+            RETURN NULL;
+          END IF;
+        ELSIF p_profile_id IS NOT NULL THEN
+          IF EXISTS (
+            SELECT 1
+            FROM public.submissions s
+            WHERE s.assignment_id = p_assignment_id
+              AND s.profile_id = p_profile_id
+              AND s.assignment_group_id IS NULL
+              AND s.is_active = true
+              AND s.id <> v_existing
+              AND s.manually_activated_at IS NOT NULL
+              AND (p_pr_updated_at IS NULL OR s.manually_activated_at >= p_pr_updated_at)
+          ) THEN
+            RETURN NULL;
+          END IF;
+        END IF;
+      END IF;
+
+      IF NOT COALESCE(p_verified_live_head, false) THEN
+        IF p_assignment_group_id IS NOT NULL THEN
+          IF p_pr_updated_at IS NULL OR EXISTS (
+            SELECT 1
+            FROM public.submissions s
+            WHERE s.assignment_id = p_assignment_id
+              AND s.assignment_group_id = p_assignment_group_id
+              AND s.repository = p_pr_repo
+              AND s.pr_number = p_pr_number
+              AND s.id <> v_existing
+              AND COALESCE(s.last_pr_event_updated_at, s.created_at) >= p_pr_updated_at
+          ) THEN
+            RETURN NULL;
+          END IF;
+        ELSIF p_profile_id IS NOT NULL THEN
+          IF p_pr_updated_at IS NULL OR EXISTS (
+            SELECT 1
+            FROM public.submissions s
+            WHERE s.assignment_id = p_assignment_id
+              AND s.profile_id = p_profile_id
+              AND s.assignment_group_id IS NULL
+              AND s.repository = p_pr_repo
+              AND s.pr_number = p_pr_number
+              AND s.id <> v_existing
+              AND COALESCE(s.last_pr_event_updated_at, s.created_at) >= p_pr_updated_at
+          ) THEN
+            RETURN NULL;
+          END IF;
+        END IF;
+      END IF;
+    END IF;
+
+    -- Preserve terminal 'merged' PR state so stale webhook redeliveries cannot revert a merged
+    -- PR back to open/draft. Only overwrite an existing base_sha when the caller resolved a
+    -- verified merge-base (p_base_sha_is_merge_base = true) so transient GitHub compare failures
+    -- falling back to the advancing base-branch tip never clobber a previously resolved merge-base.
+    UPDATE public.submissions
+       SET pr_state = CASE
+             WHEN pr_state = 'merged' OR v_effective_pr_state = 'merged' THEN 'merged'
+             ELSE coalesce(v_effective_pr_state, pr_state)
+           END,
+           base_sha = CASE
+             WHEN p_base_sha IS NULL THEN base_sha
+             WHEN base_sha IS NULL THEN p_base_sha
+             WHEN COALESCE(p_base_sha_is_merge_base, false) THEN p_base_sha
+             ELSE base_sha
+           END,
+           base_sha_resolved = CASE
+             WHEN p_base_sha IS NOT NULL AND COALESCE(p_base_sha_is_merge_base, false) THEN true
+             ELSE base_sha_resolved
+           END,
+           last_pr_event_updated_at = CASE
+             -- Explicit UI confirmations (pr-link-confirm: p_activate_existing = true,
+             -- p_require_already_confirmed = false) and non-head PR lifecycle webhooks
+             -- (merged/reopened/edited/ready_for_review, where p_allow_auto_late_tokens = false)
+             -- pass GitHub's current pull_request.updated_at rather than a commit push timestamp;
+             -- preserve the recorded push ordering timestamp on existing submissions so lifecycle
+             -- updates or reconfirmations cannot out-of-order a delayed on-time webhook push.
+             WHEN COALESCE(p_activate_existing, false) AND NOT COALESCE(p_require_already_confirmed, false) THEN last_pr_event_updated_at
+             WHEN NOT COALESCE(p_allow_auto_late_tokens, true) THEN last_pr_event_updated_at
+             WHEN p_pr_updated_at IS NULL THEN last_pr_event_updated_at
+             WHEN last_pr_event_updated_at IS NULL THEN p_pr_updated_at
+             ELSE GREATEST(last_pr_event_updated_at, p_pr_updated_at)
+           END,
+           needs_live_head_reconciliation = CASE
+             WHEN COALESCE(p_verified_live_head, false) OR COALESCE(p_activate_existing, false) THEN false
+             ELSE needs_live_head_reconciliation
+           END
+     WHERE id = v_existing;
+
+    -- On explicit reconfirmation / webhook head reconciliation (e.g. student switched PR A -> PR B
+    -- -> PR A, or force-pushed back to an earlier head), enforce the effective due date for
+    -- non-staff callers whenever either (a) the target row is not currently active OR (b) a
+    -- competing sibling row has deferred activation pending (so a post-deadline force-push back
+    -- to active A cannot cancel an on-time deferred push B).
+    IF COALESCE(p_activate_existing, false) THEN
+      IF NOT COALESCE(p_is_staff, false) THEN
+        IF p_assignment_group_id IS NOT NULL THEN
+          SELECT EXISTS (
+            SELECT 1
+            FROM public.submissions s
+            WHERE s.assignment_id = p_assignment_id
+              AND s.activate_on_ingestion_complete = true
+              AND s.id <> v_existing
+              AND (
+                s.assignment_group_id = p_assignment_group_id
+                OR (
+                  s.assignment_group_id IS NULL
+                  AND s.profile_id IN (
+                    SELECT agm.profile_id FROM public.assignment_groups_members agm
+                     WHERE agm.assignment_group_id = p_assignment_group_id
+                  )
+                )
+              )
+          ) INTO v_has_competing_deferred;
+        ELSE
+          SELECT EXISTS (
+            SELECT 1
+            FROM public.submissions s
+            WHERE s.assignment_id = p_assignment_id
+              AND s.activate_on_ingestion_complete = true
+              AND s.id <> v_existing
+              AND s.profile_id = p_profile_id
+              AND s.assignment_group_id IS NULL
+          ) INTO v_has_competing_deferred;
+        END IF;
+
+        v_effective_push_at := CASE
+          WHEN COALESCE(p_require_already_confirmed, false) THEN COALESCE(p_pr_updated_at, now())
+          ELSE now()
+        END;
+
+        -- Prevent delayed PR rollback webhooks or non-staff reconfirmations from displacing an
+        -- early-finalized active submission even if the webhook's older push timestamp predates
+        -- the finalization timestamp.
+        IF (NOT COALESCE(v_existing_is_active, false) OR v_has_competing_deferred)
+           AND public._active_early_finalization_at(
+             p_assignment_id,
+             CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id ELSE NULL END,
+             p_assignment_group_id
+           ) IS NOT NULL THEN
+          RAISE EXCEPTION 'Cannot switch active pull request submission after early finalization.'
+            USING ERRCODE = 'check_violation',
+                  DETAIL = 'pawtograder_pr_deadline_exceeded';
+        END IF;
+
+        -- Enforce the deadline whenever (a) activating an inactive row, (b) cancelling a competing
+        -- deferred sibling, OR (c) a verified webhook synchronize event would advance this already-
+        -- active row's last_pr_event_updated_at (so an ineligible post-deadline rollback back to
+        -- active A cannot advance A's timestamp and suppress a delayed on-time push B).
+        IF (
+          NOT COALESCE(v_existing_is_active, false)
+          OR v_has_competing_deferred
+          OR (
+            COALESCE(p_require_already_confirmed, false)
+            AND p_pr_updated_at IS NOT NULL
+            AND (
+              v_existing_last_pr_event_updated_at IS NULL
+              OR p_pr_updated_at > v_existing_last_pr_event_updated_at
+            )
+          )
+        )
+           AND v_final_due_date IS NOT NULL
+           AND v_effective_push_at > v_final_due_date THEN
+          -- Allow automatic late tokens ONLY on verified webhook synchronize rollbacks that
+          -- actually change the active submission or cancel a competing deferred sibling (e.g.
+          -- A -> B -> force-push back to A after the deadline). When target A is already active
+          -- with no competing deferred sibling, do not spend a student's late token just to
+          -- advance A's timestamp.
+          IF (NOT COALESCE(v_existing_is_active, false) OR v_has_competing_deferred)
+             AND COALESCE(p_require_already_confirmed, false)
+             AND COALESCE(p_verified_live_head, false)
+             AND COALESCE(p_allow_auto_late_tokens, true)
+             AND COALESCE(v_require_tokens_before_due, true) = false
+             AND COALESCE(v_max_late_tokens, 0) > 0 THEN
+            v_creator_profile_id := COALESCE(
+              p_profile_id,
+              (
+                SELECT agm.profile_id
+                FROM public.assignment_groups_members agm
+                WHERE agm.assignment_group_id = p_assignment_group_id
+                  AND agm.assignment_id = p_assignment_id
+                ORDER BY agm.profile_id
+                LIMIT 1
+              )
+            );
+
+            IF v_creator_profile_id IS NOT NULL THEN
+              PERFORM public.acquire_assignment_due_date_exception_lock(
+                p_assignment_id,
+                CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id ELSE NULL END,
+                p_assignment_group_id
+              );
+
+              -- Serialize class-wide late-token balance reads/debits across all affected students
+              -- in deterministic profile_id order (shared with apply_late_token_extension) so
+              -- concurrent late pushes across individual and group assignments cannot overspend.
+              IF p_assignment_group_id IS NOT NULL THEN
+                FOR v_lock_profile_id IN
+                  SELECT agm.profile_id
+                  FROM public.assignment_groups_members agm
+                  WHERE agm.assignment_group_id = p_assignment_group_id
+                    AND agm.assignment_id = p_assignment_id
+                  ORDER BY agm.profile_id
+                LOOP
+                  PERFORM pg_advisory_xact_lock(
+                    hashtextextended('class_late_tokens:' || v_class_id::text || ':p' || v_lock_profile_id::text, 0)
+                  );
+                END LOOP;
+              ELSIF p_profile_id IS NOT NULL THEN
+                PERFORM pg_advisory_xact_lock(
+                  hashtextextended('class_late_tokens:' || v_class_id::text || ':p' || p_profile_id::text, 0)
+                );
+              END IF;
+
+              v_final_due_date := public._effective_submission_due_date(
+                p_assignment_id,
+                v_assignment_due,
+                p_profile_id,
+                p_assignment_group_id
+              );
+
+              IF v_effective_push_at > v_final_due_date THEN
+                v_finalized_early := public._active_early_finalization_at(
+                  p_assignment_id,
+                  CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id ELSE NULL END,
+                  p_assignment_group_id
+                ) IS NOT NULL;
+
+                IF NOT COALESCE(v_finalized_early, false) THEN
+                  v_tokens_needed := GREATEST(1, CEIL(EXTRACT(EPOCH FROM (v_effective_push_at - v_final_due_date)) / 86400.0)::integer);
+
+                  IF p_assignment_group_id IS NOT NULL THEN
+                    SELECT COALESCE(
+                      MAX(
+                        LEAST(
+                          COALESCE(v_max_late_tokens, 0) - (
+                            group_assignment_used
+                            + CASE
+                                WHEN member_indiv_used < 0 THEN member_indiv_used + max_active_pos_indiv_used
+                                ELSE GREATEST(member_indiv_used, max_active_pos_indiv_used)
+                              END
+                          ),
+                          COALESCE(v_class_late_tokens, 0) - member_class_used
+                        )
+                      ),
+                      LEAST(
+                        COALESCE(v_max_late_tokens, 0) - (
+                          SELECT COALESCE(SUM(e2.tokens_consumed), 0)::integer
+                          FROM public.assignment_due_date_exceptions e2
+                          WHERE e2.assignment_id = p_assignment_id
+                            AND e2.assignment_group_id = p_assignment_group_id
+                        ),
+                        COALESCE(v_class_late_tokens, 0) - (
+                          SELECT COALESCE(SUM(e2.tokens_consumed), 0)::integer
+                          FROM public.assignment_due_date_exceptions e2
+                          WHERE e2.class_id = v_class_id
+                            AND e2.assignment_group_id = p_assignment_group_id
+                        )
+                      )
+                    )::integer INTO v_tokens_remaining
+                    FROM (
+                      SELECT
+                        mb.*,
+                        MAX(GREATEST(0, mb.member_indiv_used)) OVER () AS max_active_pos_indiv_used
+                      FROM (
+                        SELECT
+                          m.profile_id,
+                          COALESCE((
+                            SELECT SUM(e.tokens_consumed)
+                            FROM public.assignment_due_date_exceptions e
+                            WHERE e.assignment_id = p_assignment_id
+                              AND e.assignment_group_id = p_assignment_group_id
+                          ), 0)::integer AS group_assignment_used,
+                          COALESCE((
+                            SELECT SUM(e.tokens_consumed)
+                            FROM public.assignment_due_date_exceptions e
+                            WHERE e.assignment_id = p_assignment_id
+                              AND e.student_id = m.profile_id
+                              AND e.assignment_group_id IS NULL
+                          ), 0)::integer AS member_indiv_used,
+                          COALESCE((
+                            SELECT SUM(e.tokens_consumed)
+                            FROM public.assignment_due_date_exceptions e
+                            WHERE e.class_id = v_class_id
+                              AND (
+                                e.student_id = m.profile_id
+                                OR EXISTS (
+                                  SELECT 1
+                                  FROM public.assignment_groups_members agm2
+                                  WHERE agm2.assignment_group_id = e.assignment_group_id
+                                    AND agm2.profile_id = m.profile_id
+                                    AND agm2.class_id = v_class_id
+                                )
+                              )
+                          ), 0)::integer AS member_class_used
+                        FROM public.assignment_groups_members m
+                        WHERE m.assignment_group_id = p_assignment_group_id
+                          AND m.assignment_id = p_assignment_id
+                          AND NOT EXISTS (
+                            SELECT 1
+                            FROM public.user_roles ur
+                            WHERE ur.class_id = m.class_id
+                              AND ur.private_profile_id = m.profile_id
+                              AND ur.disabled = true
+                          )
+                      ) mb
+                    ) member_balances;
+                  ELSE
+                    SELECT COALESCE(SUM(tokens_consumed), 0) INTO v_tokens_used_assignment
+                    FROM public.assignment_due_date_exceptions
+                    WHERE assignment_id = p_assignment_id
+                      AND student_id = p_profile_id;
+
+                    SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_class
+                    FROM public.assignment_due_date_exceptions e
+                    WHERE e.class_id = v_class_id
+                      AND (
+                        e.student_id = p_profile_id
+                        OR EXISTS (
+                          SELECT 1
+                          FROM public.assignment_groups_members agm2
+                          WHERE agm2.assignment_group_id = e.assignment_group_id
+                            AND agm2.profile_id = p_profile_id
+                            AND agm2.class_id = v_class_id
+                        )
+                      );
+
+                    v_tokens_remaining := LEAST(
+                      COALESCE(v_max_late_tokens, 0) - v_tokens_used_assignment,
+                      COALESCE(v_class_late_tokens, 0) - v_tokens_used_class
+                    );
+                  END IF;
+
+                  IF v_tokens_needed <= v_tokens_remaining THEN
+                    INSERT INTO public.assignment_due_date_exceptions (
+                      assignment_id,
+                      student_id,
+                      assignment_group_id,
+                      class_id,
+                      creator_id,
+                      hours,
+                      minutes,
+                      tokens_consumed,
+                      note
+                    ) VALUES (
+                      p_assignment_id,
+                      CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id ELSE NULL END,
+                      p_assignment_group_id,
+                      v_class_id,
+                      v_creator_profile_id,
+                      v_tokens_needed * 24,
+                      0,
+                      v_tokens_needed,
+                      'Auto-applied on late submission'
+                    );
+
+                    v_final_due_date := v_final_due_date + make_interval(hours => v_tokens_needed * 24);
+                  END IF;
+                END IF;
+              END IF;
+            END IF;
+          END IF;
+
+          IF v_effective_push_at > v_final_due_date THEN
+            RAISE EXCEPTION 'Cannot switch active pull request submission after the assignment due date.'
+              USING ERRCODE = 'check_violation',
+                    DETAIL = 'pawtograder_pr_deadline_exceeded';
+          END IF;
+        END IF;
+      END IF;
+
+      -- Cancel any stale deferred auto-activation and pending same-second live-head
+      -- reconciliation on sibling rows so only this confirmed target (if pending) can promote.
+      IF p_assignment_group_id IS NOT NULL THEN
+        UPDATE public.submissions s
+           SET activate_on_ingestion_complete = false,
+               activation_expected_active_submission_id = NULL,
+               needs_live_head_reconciliation = false
+         WHERE s.assignment_id = p_assignment_id
+           AND (
+             s.activate_on_ingestion_complete = true
+             OR s.activation_expected_active_submission_id IS NOT NULL
+             OR s.needs_live_head_reconciliation = true
+           )
+           AND s.id <> v_existing
+           AND (
+             s.assignment_group_id = p_assignment_group_id
+             OR (
+               s.assignment_group_id IS NULL
+               AND s.profile_id IN (
+                 SELECT agm.profile_id FROM public.assignment_groups_members agm
+                  WHERE agm.assignment_group_id = p_assignment_group_id
+               )
+             )
+           );
+      ELSE
+        UPDATE public.submissions s
+           SET activate_on_ingestion_complete = false,
+               activation_expected_active_submission_id = NULL,
+               needs_live_head_reconciliation = false
+         WHERE s.assignment_id = p_assignment_id
+           AND (
+             s.activate_on_ingestion_complete = true
+             OR s.activation_expected_active_submission_id IS NOT NULL
+             OR s.needs_live_head_reconciliation = true
+           )
+           AND s.id <> v_existing
+           AND s.profile_id = p_profile_id
+           AND s.assignment_group_id IS NULL;
+      END IF;
+
+      IF NOT COALESCE(v_existing_is_active, false) AND COALESCE(v_existing_pending, false) THEN
+        -- Capture the currently active row on this same PR (if any) so deferred completion can
+        -- still replace that exact higher-ordinal row on an intentional rollback, even if a
+        -- pending deferred sibling had been the caller's latest snapshot.
+        SELECT s.id INTO v_current_same_pr_live_active
+          FROM public.submissions s
+         WHERE s.assignment_id = p_assignment_id
+           AND s.repository = p_pr_repo
+           AND s.pr_number = p_pr_number
+           AND s.is_active = true
+           AND s.id <> v_existing
+           AND (
+             (p_assignment_group_id IS NOT NULL AND s.assignment_group_id = p_assignment_group_id)
+             OR (p_assignment_group_id IS NULL AND s.profile_id = p_profile_id AND s.assignment_group_id IS NULL)
+           )
+         ORDER BY s.ordinal DESC, s.id DESC
+         LIMIT 1;
+
+        UPDATE public.submissions
+           SET activate_on_ingestion_complete = true,
+               activation_expected_active_submission_id = COALESCE(v_current_same_pr_live_active, p_expected_active_submission_id),
+               staff_triggered = staff_triggered OR COALESCE(p_is_staff, false)
+         WHERE id = v_existing;
+      ELSE
+        IF p_assignment_group_id IS NOT NULL THEN
+          UPDATE public.submissions s
+             SET is_active = false
+           WHERE s.assignment_id = p_assignment_id
+             AND s.is_active = true
+             AND s.id <> v_existing
+             AND (
+               s.assignment_group_id = p_assignment_group_id
+               OR (
+                 s.assignment_group_id IS NULL
+                 AND s.profile_id IN (
+                   SELECT agm.profile_id FROM public.assignment_groups_members agm
+                    WHERE agm.assignment_group_id = p_assignment_group_id
+                 )
+               )
+             );
+        ELSE
+          UPDATE public.submissions s
+             SET is_active = false
+           WHERE s.assignment_id = p_assignment_id
+             AND s.is_active = true
+             AND s.id <> v_existing
+             AND s.profile_id = p_profile_id
+             AND s.assignment_group_id IS NULL;
+        END IF;
+
+        UPDATE public.submissions
+           SET is_active = true,
+               activate_on_ingestion_complete = false,
+               activation_expected_active_submission_id = NULL,
+               manually_activated_at = NULL
+         WHERE id = v_existing
+           AND (
+             is_active = false
+             OR activate_on_ingestion_complete = true
+             OR activation_expected_active_submission_id IS NOT NULL
+             OR manually_activated_at IS NOT NULL
+           );
+      END IF;
+    END IF;
+
+    RETURN v_existing;
+  END IF;
+
+  -- Check whether an existing active submission (and specifically a valid, already-synced active
+  -- submission) exists for this submitter. Used for both post-deadline switch enforcement on
+  -- explicit confirmations and deferred activation on BOTH explicit confirmations and webhook pushes.
+  IF p_assignment_group_id IS NOT NULL THEN
+    SELECT
+      COALESCE(bool_or(true), false),
+      COALESCE(bool_or(COALESCE(s.ingestion_pending, false) = false), false)
+    INTO v_has_other_active, v_has_valid_other_active
+    FROM public.submissions s
+    WHERE s.assignment_id = p_assignment_id
+      AND s.is_active = true
+      AND (
+        s.assignment_group_id = p_assignment_group_id
+        OR (
+          s.assignment_group_id IS NULL
+          AND s.profile_id IN (
+            SELECT agm.profile_id FROM public.assignment_groups_members agm
+             WHERE agm.assignment_group_id = p_assignment_group_id
+          )
+        )
+      );
+  ELSE
+    SELECT
+      COALESCE(bool_or(true), false),
+      COALESCE(bool_or(COALESCE(s.ingestion_pending, false) = false), false)
+    INTO v_has_other_active, v_has_valid_other_active
+    FROM public.submissions s
+    WHERE s.assignment_id = p_assignment_id
+      AND s.is_active = true
+      AND (
+        (s.profile_id = p_profile_id AND s.assignment_group_id IS NULL)
+        OR s.assignment_group_id IN (
+          SELECT agm.assignment_group_id FROM public.assignment_groups_members agm
+           WHERE agm.profile_id = p_profile_id
+        )
+      );
+  END IF;
+
+  -- Detect delayed, same-second ambiguous, or legacy-history out-of-order webhook deliveries for
+  -- an unseen head SHA arriving AFTER an existing commit on this same PR was already recorded:
+  -- insert the delayed/unverified head inactive with activate_on_ingestion_complete = false unless
+  -- the caller explicitly verified via GitHub's live PR API (p_verified_live_head = true) AND the
+  -- latest submission row on this PR has NOT changed since the caller's preflight read
+  -- (p_expected_active_submission_id = v_latest_pr_sub_id). If a concurrent push inserted a newer
+  -- row between the GitHub API check and lock acquisition, treat the verification as stale and
+  -- mark needs_live_head_reconciliation = true so the webhook re-verifies post-insert.
+  IF NOT COALESCE(p_activate_existing, false) AND p_pr_updated_at IS NOT NULL THEN
+    SELECT s.id, s.last_pr_event_updated_at
+      INTO v_latest_pr_sub_id, v_latest_pr_event_updated_at
+      FROM public.submissions s
+     WHERE s.assignment_id = p_assignment_id
+       AND s.repository = p_pr_repo
+       AND s.pr_number = p_pr_number
+       AND (
+         (p_assignment_group_id IS NOT NULL AND s.assignment_group_id = p_assignment_group_id)
+         OR (p_assignment_group_id IS NULL AND s.profile_id = p_profile_id AND s.assignment_group_id IS NULL)
+       )
+     ORDER BY s.last_pr_event_updated_at DESC NULLS LAST, s.ordinal DESC, s.id DESC
+     LIMIT 1;
+
+    IF v_latest_pr_sub_id IS NOT NULL THEN
+      v_effective_verified_live_head :=
+        COALESCE(p_verified_live_head, false)
+        AND p_expected_active_submission_id IS NOT NULL
+        AND v_latest_pr_sub_id = p_expected_active_submission_id;
+
+      IF v_latest_pr_event_updated_at IS NOT NULL THEN
+        IF p_pr_updated_at < v_latest_pr_event_updated_at AND NOT v_effective_verified_live_head THEN
+          v_is_out_of_order_webhook := true;
+          IF COALESCE(p_verified_live_head, false) THEN
+            v_needs_live_head_reconciliation := true;
+          END IF;
+        ELSIF p_pr_updated_at = v_latest_pr_event_updated_at AND NOT v_effective_verified_live_head THEN
+          v_is_out_of_order_webhook := true;
+          v_needs_live_head_reconciliation := true;
+        END IF;
+      ELSIF NOT v_effective_verified_live_head THEN
+        v_is_out_of_order_webhook := true;
+        v_needs_live_head_reconciliation := true;
+      END IF;
+    END IF;
+  END IF;
+
+  -- Preserve explicit manual selection (submission_set_active) when a previously unseen PR push
+  -- webhook arrives late (its event timestamp is at or before manually_activated_at): still record
+  -- the commit in history, but keep it inactive with activate_on_ingestion_complete = false so
+  -- completing file ingestion cannot displace the student's newer manual selection. Applies to
+  -- both ordinary webhook calls (p_require_already_confirmed = false) and confirmed-only webhooks
+  -- while never blocking explicit UI pr-link-confirm calls (p_activate_existing = true).
+  IF NOT COALESCE(p_activate_existing, false) THEN
+    IF p_assignment_group_id IS NOT NULL THEN
+      IF EXISTS (
+        SELECT 1
+        FROM public.submissions s
+        WHERE s.assignment_id = p_assignment_id
+          AND s.assignment_group_id = p_assignment_group_id
+          AND s.is_active = true
+          AND s.manually_activated_at IS NOT NULL
+          AND (p_pr_updated_at IS NULL OR s.manually_activated_at >= p_pr_updated_at)
+      ) THEN
+        v_is_out_of_order_webhook := true;
+        v_needs_live_head_reconciliation := false;
+      END IF;
+    ELSIF p_profile_id IS NOT NULL THEN
+      IF EXISTS (
+        SELECT 1
+        FROM public.submissions s
+        WHERE s.assignment_id = p_assignment_id
+          AND s.profile_id = p_profile_id
+          AND s.assignment_group_id IS NULL
+          AND s.is_active = true
+          AND s.manually_activated_at IS NOT NULL
+          AND (p_pr_updated_at IS NULL OR s.manually_activated_at >= p_pr_updated_at)
+      ) THEN
+        v_is_out_of_order_webhook := true;
+        v_needs_live_head_reconciliation := false;
+      END IF;
+    END IF;
+  END IF;
+
+  -- Enforce the member-aware effective deadline for all non-staff callers creating a new PR
+  -- submission: explicit switches away from an existing active submission to a different PR cannot
+  -- happen after now() > v_final_due_date, and new webhook pushes (or initial confirmations / new
+  -- commits on an already-confirmed PR) cannot create a submission from a commit pushed after
+  -- v_final_due_date unless automatic late tokens (require_tokens_before_due_date = false) cover it.
+  -- For initial confirmations of an already-recorded candidate head SHA, prefer
+  -- submission_pr_links.last_head_event_at so later unrelated PR comments/edits on GitHub cannot
+  -- reject an on-time head.
+  IF NOT COALESCE(p_is_staff, false) AND v_final_due_date IS NOT NULL THEN
+    IF COALESCE(p_activate_existing, false) AND v_has_other_active AND NOT v_was_already_confirmed THEN
+      IF now() > v_final_due_date THEN
+        RAISE EXCEPTION 'Cannot switch active pull request submission after the assignment due date.'
+          USING ERRCODE = 'check_violation',
+                DETAIL = 'pawtograder_pr_deadline_exceeded';
+      END IF;
+    ELSE
+      IF COALESCE(p_activate_existing, false)
+         AND v_link_head_sha IS NOT DISTINCT FROM p_head_sha
+         AND v_link_head_event_at IS NOT NULL THEN
+        v_effective_push_at := v_link_head_event_at;
+      ELSE
+        v_effective_push_at := COALESCE(p_pr_updated_at, now());
+      END IF;
+
+      -- When automatic late tokens are enabled for this assignment and the push is genuinely new
+      -- (not an out-of-order stale webhook), mirror apply_late_token_extension atomically under
+      -- the due-date exception lock while refusing to undo an early finalization. Do not require
+      -- v_class_late_tokens > 0 so gifted tokens (negative tokens_consumed) in zero-allotment
+      -- classes are still honored, matching _auto_assign_submission_ready_window.
+      IF v_effective_push_at > v_final_due_date
+         AND NOT v_is_out_of_order_webhook
+         AND COALESCE(p_allow_auto_late_tokens, true)
+         AND COALESCE(v_require_tokens_before_due, true) = false
+         AND COALESCE(v_max_late_tokens, 0) > 0 THEN
+        v_creator_profile_id := COALESCE(
+          p_profile_id,
+          (
+            SELECT agm.profile_id
+            FROM public.assignment_groups_members agm
+            WHERE agm.assignment_group_id = p_assignment_group_id
+              AND agm.assignment_id = p_assignment_id
+            ORDER BY agm.profile_id
+            LIMIT 1
+          )
+        );
+
+        IF v_creator_profile_id IS NOT NULL THEN
+          PERFORM public.acquire_assignment_due_date_exception_lock(
+            p_assignment_id,
+            CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id ELSE NULL END,
+            p_assignment_group_id
+          );
+
+          -- Serialize class-wide late-token balance reads/debits across all affected students
+          -- in deterministic profile_id order (shared with apply_late_token_extension) so
+          -- concurrent late pushes across individual and group assignments cannot overspend.
+          IF p_assignment_group_id IS NOT NULL THEN
+            FOR v_lock_profile_id IN
+              SELECT agm.profile_id
+              FROM public.assignment_groups_members agm
+              WHERE agm.assignment_group_id = p_assignment_group_id
+                AND agm.assignment_id = p_assignment_id
+              ORDER BY agm.profile_id
+            LOOP
+              PERFORM pg_advisory_xact_lock(
+                hashtextextended('class_late_tokens:' || v_class_id::text || ':p' || v_lock_profile_id::text, 0)
+              );
+            END LOOP;
+          ELSIF p_profile_id IS NOT NULL THEN
+            PERFORM pg_advisory_xact_lock(
+              hashtextextended('class_late_tokens:' || v_class_id::text || ':p' || p_profile_id::text, 0)
+            );
+          END IF;
+
+          -- Recompute effective due date under the exception lock in case a concurrent extension
+          -- already covered this push.
+          v_final_due_date := public._effective_submission_due_date(
+            p_assignment_id,
+            v_assignment_due,
+            p_profile_id,
+            p_assignment_group_id
+          );
+
+          IF v_effective_push_at > v_final_due_date THEN
+            v_finalized_early := public._active_early_finalization_at(
+              p_assignment_id,
+              CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id ELSE NULL END,
+              p_assignment_group_id
+            ) IS NOT NULL;
+
+            IF NOT COALESCE(v_finalized_early, false) THEN
+              v_tokens_needed := GREATEST(1, CEIL(EXTRACT(EPOCH FROM (v_effective_push_at - v_final_due_date)) / 86400.0)::integer);
+
+              IF p_assignment_group_id IS NOT NULL THEN
+                SELECT COALESCE(
+                  MAX(
+                    LEAST(
+                      COALESCE(v_max_late_tokens, 0) - (
+                        group_assignment_used
+                        + CASE
+                            WHEN member_indiv_used < 0 THEN member_indiv_used + max_active_pos_indiv_used
+                            ELSE GREATEST(member_indiv_used, max_active_pos_indiv_used)
+                          END
+                      ),
+                      COALESCE(v_class_late_tokens, 0) - member_class_used
+                    )
+                  ),
+                  LEAST(
+                    COALESCE(v_max_late_tokens, 0) - (
+                      SELECT COALESCE(SUM(e2.tokens_consumed), 0)::integer
+                      FROM public.assignment_due_date_exceptions e2
+                      WHERE e2.assignment_id = p_assignment_id
+                        AND e2.assignment_group_id = p_assignment_group_id
+                    ),
+                    COALESCE(v_class_late_tokens, 0) - (
+                      SELECT COALESCE(SUM(e2.tokens_consumed), 0)::integer
+                      FROM public.assignment_due_date_exceptions e2
+                      WHERE e2.class_id = v_class_id
+                        AND e2.assignment_group_id = p_assignment_group_id
+                    )
+                  )
+                )::integer INTO v_tokens_remaining
+                FROM (
+                  SELECT
+                    mb.*,
+                    MAX(GREATEST(0, mb.member_indiv_used)) OVER () AS max_active_pos_indiv_used
+                  FROM (
+                    SELECT
+                      m.profile_id,
+                      COALESCE((
+                        SELECT SUM(e.tokens_consumed)
+                        FROM public.assignment_due_date_exceptions e
+                        WHERE e.assignment_id = p_assignment_id
+                          AND e.assignment_group_id = p_assignment_group_id
+                      ), 0)::integer AS group_assignment_used,
+                      COALESCE((
+                        SELECT SUM(e.tokens_consumed)
+                        FROM public.assignment_due_date_exceptions e
+                        WHERE e.assignment_id = p_assignment_id
+                          AND e.student_id = m.profile_id
+                          AND e.assignment_group_id IS NULL
+                      ), 0)::integer AS member_indiv_used,
+                      COALESCE((
+                        SELECT SUM(e.tokens_consumed)
+                        FROM public.assignment_due_date_exceptions e
+                        WHERE e.class_id = v_class_id
+                          AND (
+                            e.student_id = m.profile_id
+                            OR EXISTS (
+                              SELECT 1
+                              FROM public.assignment_groups_members agm2
+                              WHERE agm2.assignment_group_id = e.assignment_group_id
+                                AND agm2.profile_id = m.profile_id
+                                AND agm2.class_id = v_class_id
+                            )
+                          )
+                      ), 0)::integer AS member_class_used
+                    FROM public.assignment_groups_members m
+                    WHERE m.assignment_group_id = p_assignment_group_id
+                      AND m.assignment_id = p_assignment_id
+                      AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.user_roles ur
+                        WHERE ur.class_id = m.class_id
+                          AND ur.private_profile_id = m.profile_id
+                          AND ur.disabled = true
+                      )
+                  ) mb
+                ) member_balances;
+              ELSE
+                SELECT COALESCE(SUM(tokens_consumed), 0) INTO v_tokens_used_assignment
+                FROM public.assignment_due_date_exceptions
+                WHERE assignment_id = p_assignment_id
+                  AND student_id = p_profile_id;
+
+                SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_class
+                FROM public.assignment_due_date_exceptions e
+                WHERE e.class_id = v_class_id
+                  AND (
+                    e.student_id = p_profile_id
+                    OR EXISTS (
+                      SELECT 1
+                      FROM public.assignment_groups_members agm2
+                      WHERE agm2.assignment_group_id = e.assignment_group_id
+                        AND agm2.profile_id = p_profile_id
+                        AND agm2.class_id = v_class_id
+                    )
+                  );
+
+                v_tokens_remaining := LEAST(
+                  COALESCE(v_max_late_tokens, 0) - v_tokens_used_assignment,
+                  COALESCE(v_class_late_tokens, 0) - v_tokens_used_class
+                );
+              END IF;
+
+              IF v_tokens_needed <= v_tokens_remaining THEN
+                INSERT INTO public.assignment_due_date_exceptions (
+                  assignment_id,
+                  student_id,
+                  assignment_group_id,
+                  class_id,
+                  creator_id,
+                  hours,
+                  minutes,
+                  tokens_consumed,
+                  note
+                ) VALUES (
+                  p_assignment_id,
+                  CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id ELSE NULL END,
+                  p_assignment_group_id,
+                  v_class_id,
+                  v_creator_profile_id,
+                  v_tokens_needed * 24,
+                  0,
+                  v_tokens_needed,
+                  'Auto-applied on late submission'
+                );
+
+                v_final_due_date := v_final_due_date + make_interval(hours => v_tokens_needed * 24);
+              END IF;
+            END IF;
+          END IF;
+        END IF;
+      END IF;
+
+      IF v_effective_push_at > v_final_due_date THEN
+        RAISE EXCEPTION 'Cannot create pull request submission after the assignment due date.'
+          USING ERRCODE = 'check_violation',
+                DETAIL = 'pawtograder_pr_deadline_exceeded';
+      END IF;
+    END IF;
+  END IF;
+
+  IF COALESCE(p_activate_existing, false) THEN
+    -- Cancel stale deferred auto-activations and pending same-second live-head reconciliation on
+    -- any other pending rows for this submitter.
+    IF p_assignment_group_id IS NOT NULL THEN
+      UPDATE public.submissions s
+         SET activate_on_ingestion_complete = false,
+             activation_expected_active_submission_id = NULL,
+             needs_live_head_reconciliation = false
+       WHERE s.assignment_id = p_assignment_id
+         AND (
+           s.activate_on_ingestion_complete = true
+           OR s.activation_expected_active_submission_id IS NOT NULL
+           OR s.needs_live_head_reconciliation = true
+         )
+         AND (
+           s.assignment_group_id = p_assignment_group_id
+           OR (
+             s.assignment_group_id IS NULL
+             AND s.profile_id IN (
+               SELECT agm.profile_id FROM public.assignment_groups_members agm
+                WHERE agm.assignment_group_id = p_assignment_group_id
+             )
+           )
+         );
+    ELSE
+      UPDATE public.submissions s
+         SET activate_on_ingestion_complete = false,
+             activation_expected_active_submission_id = NULL,
+             needs_live_head_reconciliation = false
+       WHERE s.assignment_id = p_assignment_id
+         AND (
+           s.activate_on_ingestion_complete = true
+           OR s.activation_expected_active_submission_id IS NOT NULL
+           OR s.needs_live_head_reconciliation = true
+         )
+         AND s.profile_id = p_profile_id
+         AND s.assignment_group_id IS NULL;
+    END IF;
+  END IF;
+
+  -- Whenever a valid (non-pending) active submission already exists — OR when an out-of-order
+  -- delayed webhook for an earlier unseen head arrives after a newer head on the same PR — insert
+  -- inactive so the newer/valid submission is never displaced. Overlapping initial pending pushes
+  -- (when the prior active row is still ingestion_pending = true) intentionally preserve that
+  -- prior row's activate_on_ingestion_complete = true so complete_pr_submission_ingestion_lease
+  -- (which ignores pending newer rows via COALESCE(s.ingestion_pending, false) = false) still
+  -- promotes the earlier push to active if it finishes while the newer push fails. Out-of-order
+  -- delayed deliveries also leave activate_on_ingestion_complete = false so they never promote
+  -- over the newer head.
+  IF v_has_valid_other_active OR v_is_out_of_order_webhook THEN
+    SELECT coalesce(max(ordinal), 0) + 1 INTO v_ordinal
+      FROM public.submissions
+     WHERE assignment_id = p_assignment_id
+       AND (
+         (p_assignment_group_id IS NOT NULL AND assignment_group_id = p_assignment_group_id)
+         OR (p_assignment_group_id IS NULL AND profile_id = p_profile_id AND assignment_group_id IS NULL)
+       );
+
+    PERFORM pg_catalog.set_config('pawtograder.insert_inactive_submission', 'on', true);
+
+    INSERT INTO public.submissions(
+      assignment_id, class_id, profile_id, assignment_group_id,
+      repository, sha, head_sha, base_sha, base_sha_resolved, pr_number, pr_state,
+      run_attempt, run_number, ordinal, is_active, submitted_via,
+      ingestion_pending, activate_on_ingestion_complete, last_pr_event_updated_at,
+      needs_live_head_reconciliation, staff_triggered
+    ) VALUES (
+      p_assignment_id, v_class_id, p_profile_id, p_assignment_group_id,
+      p_pr_repo, p_head_sha, p_head_sha, p_base_sha, COALESCE(p_base_sha_is_merge_base, false), p_pr_number, v_effective_pr_state,
+      v_ordinal, 0, v_ordinal, false, 'pr',
+      true, NOT v_is_out_of_order_webhook,
+      CASE
+        WHEN COALESCE(p_activate_existing, false)
+             AND v_link_head_sha IS NOT DISTINCT FROM p_head_sha
+             AND v_link_head_event_at IS NOT NULL THEN v_link_head_event_at
+        ELSE p_pr_updated_at
+      END,
+      v_needs_live_head_reconciliation,
+      COALESCE(p_is_staff, false)
+    )
+    RETURNING id INTO v_submission_id;
+
+    PERFORM pg_catalog.set_config('pawtograder.insert_inactive_submission', '', true);
+
+    RETURN v_submission_id;
+  END IF;
+
+  -- New version: deactivate the submitter's current active submission, including
+  -- any active row in the *other* scope (per-profile vs per-group) so a student
+  -- never ends up with two active submissions on one assignment.
+  IF p_assignment_group_id IS NOT NULL THEN
+    UPDATE public.submissions s
+       SET is_active = false
+     WHERE s.assignment_id = p_assignment_id
+       AND s.is_active = true
+       AND (
+         s.assignment_group_id = p_assignment_group_id
+         OR (
+           s.assignment_group_id IS NULL
+           AND s.profile_id IN (
+             SELECT agm.profile_id FROM public.assignment_groups_members agm
+              WHERE agm.assignment_group_id = p_assignment_group_id
+           )
+         )
+       );
+  ELSE
+    UPDATE public.submissions s
+       SET is_active = false
+     WHERE s.assignment_id = p_assignment_id
+       AND s.is_active = true
+       AND (
+         (s.profile_id = p_profile_id AND s.assignment_group_id IS NULL)
+         OR s.assignment_group_id IN (
+           SELECT agm.assignment_group_id FROM public.assignment_groups_members agm
+            WHERE agm.profile_id = p_profile_id
+         )
+       );
+  END IF;
+
+  SELECT coalesce(max(ordinal), 0) + 1 INTO v_ordinal
+    FROM public.submissions
+   WHERE assignment_id = p_assignment_id
+     AND (
+       (p_assignment_group_id IS NOT NULL AND assignment_group_id = p_assignment_group_id)
+       OR (p_assignment_group_id IS NULL AND profile_id = p_profile_id AND assignment_group_id IS NULL)
+     );
+
+  INSERT INTO public.submissions(
+    assignment_id, class_id, profile_id, assignment_group_id,
+    repository, sha, head_sha, base_sha, base_sha_resolved, pr_number, pr_state,
+    run_attempt, run_number, ordinal, is_active, submitted_via,
+    ingestion_pending, activate_on_ingestion_complete, last_pr_event_updated_at,
+    staff_triggered
+  ) VALUES (
+    p_assignment_id, v_class_id, p_profile_id, p_assignment_group_id,
+    p_pr_repo, p_head_sha, p_head_sha, p_base_sha, COALESCE(p_base_sha_is_merge_base, false), p_pr_number, v_effective_pr_state,
+    v_ordinal, 0, v_ordinal, true, 'pr',
+    true, true, p_pr_updated_at,
+    COALESCE(p_is_staff, false)
+  )
+  RETURNING id INTO v_submission_id;
+
+  RETURN v_submission_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.ingest_pr_submission(bigint, text, integer, text, text, text, uuid, bigint, boolean, boolean, boolean, bigint, boolean, timestamptz, boolean, boolean, boolean, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.ingest_pr_submission(bigint, text, integer, text, text, text, uuid, bigint, boolean, boolean, boolean, bigint, boolean, timestamptz, boolean, boolean, boolean, text) TO service_role;
+
+-- Serialize class-wide late-token spending in apply_late_token_extension on the same
+-- class_late_tokens advisory lock used by ingest_pr_submission so concurrent late pushes across
+-- different assignments (Actions, push-direct, and PR mode) cannot overspend a student/group's
+-- remaining course token balance.
+CREATE OR REPLACE FUNCTION public.apply_late_token_extension(
+  p_assignment_id bigint,
+  p_student_id uuid,
+  p_assignment_group_id bigint,
+  p_class_id bigint,
+  p_creator_id uuid,
+  p_hours_late integer,
+  p_tokens_needed integer
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+DECLARE
+  v_max_tokens_assignment integer;
+  v_max_tokens_class integer;
+  v_tokens_used_assignment integer;
+  v_tokens_used_class integer;
+  v_tokens_remaining_assignment integer;
+  v_tokens_remaining_class integer;
+  v_tokens_remaining integer;
+  v_lock_profile_id uuid;
+  v_finalized_early boolean := false;
+BEGIN
+  -- Prevent concurrent RPC calls from same student on this assignment
+  PERFORM public.acquire_assignment_due_date_exception_lock(p_assignment_id, COALESCE(p_student_id, p_creator_id), p_assignment_group_id);
+
+  -- Serialize class-wide token balance reads/debits across all affected students in deterministic
+  -- profile_id order (shared with ingest_pr_submission) across individual and group assignments.
+  IF p_assignment_group_id IS NOT NULL THEN
+    FOR v_lock_profile_id IN
+      SELECT agm.profile_id
+      FROM public.assignment_groups_members agm
+      WHERE agm.assignment_group_id = p_assignment_group_id
+        AND agm.assignment_id = p_assignment_id
+      ORDER BY agm.profile_id
+    LOOP
+      PERFORM pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtextextended('class_late_tokens:' || p_class_id::text || ':p' || v_lock_profile_id::text, 0)
+      );
+    END LOOP;
+  ELSIF p_student_id IS NOT NULL THEN
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+      pg_catalog.hashtextextended('class_late_tokens:' || p_class_id::text || ':p' || p_student_id::text, 0)
+    );
+  END IF;
+
+  -- Recheck active (non-reopened) early finalization under the exception lock BEFORE checking
+  -- calculate_final_due_date (finalize_submission_early rounds up by up to 59s) so a concurrent
+  -- finalize_submission_early cannot be treated as on-time or charged late tokens for a submission
+  -- that deferred activation will refuse.
+  v_finalized_early := public._active_early_finalization_at(
+    p_assignment_id,
+    CASE WHEN p_assignment_group_id IS NULL THEN p_student_id ELSE NULL END,
+    p_assignment_group_id
+  ) IS NOT NULL;
+
+  IF COALESCE(v_finalized_early, false) THEN
+    RETURN jsonb_build_object(
+      'success', false,
+      'tokens_needed', p_tokens_needed,
+      'tokens_remaining', 0,
+      'reason', 'finalized_early'
+    );
+  END IF;
+
+  -- If the student is no longer late just return success they already have extension
+  IF NOW() <= public.calculate_final_due_date(p_assignment_id, COALESCE(p_student_id, p_creator_id), p_assignment_group_id) THEN
+    RETURN jsonb_build_object('success', true);
+  END IF;
+
+  IF p_tokens_needed <= 0 OR p_hours_late <= 0 THEN
+    RAISE EXCEPTION 'p_tokens_needed and p_hours_late must be positive, got % and %', p_tokens_needed, p_hours_late;
+  END IF;
+
+  -- Load limits from the same assignment/class pair so the RPC cannot mix contexts
+  SELECT
+    a.max_late_tokens,
+    c.late_tokens_per_student
+  INTO v_max_tokens_assignment, v_max_tokens_class
+  FROM public.assignments a
+  JOIN public.classes c
+    ON c.id = a.class_id
+  WHERE a.id = p_assignment_id
+    AND a.class_id = p_class_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Assignment % does not belong to class %', p_assignment_id, p_class_id;
+  END IF;
+
+  -- Group late-token policy: it is OK if not all group members have enough tokens, as long as
+  -- at least one member has remaining assignment and course balance (matching the student-facing
+  -- policy and authorize_to_create_own_due_date_extension). All group members have a token
+  -- deducted when the group extension is recorded.
+  IF p_assignment_group_id IS NOT NULL THEN
+    SELECT COALESCE(
+      MAX(
+        LEAST(
+          v_max_tokens_assignment - (
+            group_assignment_used
+            + CASE
+                WHEN member_indiv_used < 0 THEN member_indiv_used + max_active_pos_indiv_used
+                ELSE GREATEST(member_indiv_used, max_active_pos_indiv_used)
+              END
+          ),
+          v_max_tokens_class - member_class_used
+        )
+      ),
+      LEAST(
+        v_max_tokens_assignment - (
+          SELECT COALESCE(SUM(e2.tokens_consumed), 0)::integer
+          FROM public.assignment_due_date_exceptions e2
+          WHERE e2.assignment_id = p_assignment_id
+            AND e2.assignment_group_id = p_assignment_group_id
+        ),
+        v_max_tokens_class - (
+          SELECT COALESCE(SUM(e2.tokens_consumed), 0)::integer
+          FROM public.assignment_due_date_exceptions e2
+          WHERE e2.class_id = p_class_id
+            AND e2.assignment_group_id = p_assignment_group_id
+        )
+      )
+    )::integer INTO v_tokens_remaining
+    FROM (
+      SELECT
+        mb.*,
+        MAX(GREATEST(0, mb.member_indiv_used)) OVER () AS max_active_pos_indiv_used
+      FROM (
+        SELECT
+          m.profile_id,
+          COALESCE((
+            SELECT SUM(e.tokens_consumed)
+            FROM public.assignment_due_date_exceptions e
+            WHERE e.assignment_id = p_assignment_id
+              AND e.assignment_group_id = p_assignment_group_id
+          ), 0)::integer AS group_assignment_used,
+          COALESCE((
+            SELECT SUM(e.tokens_consumed)
+            FROM public.assignment_due_date_exceptions e
+            WHERE e.assignment_id = p_assignment_id
+              AND e.student_id = m.profile_id
+              AND e.assignment_group_id IS NULL
+          ), 0)::integer AS member_indiv_used,
+          COALESCE((
+            SELECT SUM(e.tokens_consumed)
+            FROM public.assignment_due_date_exceptions e
+            WHERE e.class_id = p_class_id
+              AND (
+                e.student_id = m.profile_id
+                OR EXISTS (
+                  SELECT 1
+                  FROM public.assignment_groups_members agm2
+                  WHERE agm2.assignment_group_id = e.assignment_group_id
+                    AND agm2.profile_id = m.profile_id
+                    AND agm2.class_id = p_class_id
+                )
+              )
+          ), 0)::integer AS member_class_used
+        FROM public.assignment_groups_members m
+        WHERE m.assignment_group_id = p_assignment_group_id
+          AND m.assignment_id = p_assignment_id
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.user_roles ur
+            WHERE ur.class_id = m.class_id
+              AND ur.private_profile_id = m.profile_id
+              AND ur.disabled = true
+          )
+      ) mb
+    ) member_balances;
+  ELSE
+    SELECT COALESCE(SUM(tokens_consumed), 0) INTO v_tokens_used_assignment
+    FROM public.assignment_due_date_exceptions
+    WHERE assignment_id = p_assignment_id
+      AND student_id = p_student_id;
+
+    SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_class
+    FROM public.assignment_due_date_exceptions e
+    WHERE e.class_id = p_class_id
+      AND (
+        e.student_id = p_student_id
+        OR EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm2
+          WHERE agm2.assignment_group_id = e.assignment_group_id
+            AND agm2.profile_id = p_student_id
+            AND agm2.class_id = p_class_id
+        )
+      );
+
+    v_tokens_remaining_assignment := v_max_tokens_assignment - v_tokens_used_assignment;
+    v_tokens_remaining_class := v_max_tokens_class - v_tokens_used_class;
+    v_tokens_remaining := LEAST(v_tokens_remaining_assignment, v_tokens_remaining_class);
+  END IF;
+
+  IF p_tokens_needed > v_tokens_remaining THEN
+    RETURN jsonb_build_object(
+      'success', false,
+      'tokens_needed', p_tokens_needed,
+      'tokens_remaining', GREATEST(0, v_tokens_remaining)
+    );
+  END IF;
+
+  INSERT INTO public.assignment_due_date_exceptions
+    (assignment_id, student_id, assignment_group_id, class_id, creator_id, hours, minutes, tokens_consumed, note)
+  VALUES
+    (p_assignment_id, p_student_id, p_assignment_group_id, p_class_id, p_creator_id, p_hours_late, 0, p_tokens_needed, 'Auto-applied on late submission');
+
+  RETURN jsonb_build_object('success', true);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.apply_late_token_extension(bigint, uuid, bigint, bigint, uuid, integer, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.apply_late_token_extension(bigint, uuid, bigint, bigint, uuid, integer, integer) TO service_role;
+
+-- Serialize student-requested due-date extensions (RLS policy path) on the exact same per-student
+-- class_late_tokens advisory lock used by ingest_pr_submission and apply_late_token_extension so
+-- concurrent student token redemptions and automatic late-token debits across different assignments
+-- cannot overspend a student's course allowance.
+CREATE OR REPLACE FUNCTION public.authorize_to_create_own_due_date_extension(
+  _student_id uuid,
+  _assignment_group_id bigint,
+  _assignment_id bigint,
+  _class_id bigint,
+  _creator_id uuid,
+  _hours_to_extend integer,
+  _tokens_consumed integer
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE SECURITY DEFINER
+SET search_path TO ''
+AS $function$
+declare
+  tokens_used_this_assignment int;
+  tokens_used_all_assignments int;
+  tokens_remaining int;
+  tokens_needed int;
+  max_tokens_for_assignment int;
+  v_require_tokens_before_due_date boolean;
+  private_profile_id uuid;
+  existing_negative_exception boolean;
+  v_lock_profile_id uuid;
+begin
+  -- Validate that the declared number of tokens consumed is correct
+  -- Use numeric division to avoid integer division truncation before ceil()
+  tokens_needed := ceil(_hours_to_extend::numeric / 24);
+  if tokens_needed != _tokens_consumed then
+    return false;
+  end if;
+
+  -- Resolve the caller's active profile matching _creator_id (supporting multi-role users who
+  -- hold both a student profile and a staff profile in the same class, consistent with
+  -- get_group_assignment_late_tokens_used).
+  select ur.private_profile_id
+  from public.user_roles ur
+  where ur.user_id = auth.uid()
+    and ur.class_id = _class_id
+    and ur.disabled = false
+    and ur.private_profile_id = _creator_id
+  limit 1
+  into private_profile_id;
+  -- Make sure student is in the class and the creator of the extension
+  if private_profile_id is null or private_profile_id != _creator_id then
+    return false;
+  end if;
+
+  -- Verify membership / ownership BEFORE acquiring advisory locks so an unauthorized caller cannot
+  -- contend on another student or group's locks.
+  if _assignment_group_id is not null then
+    if not exists (
+      select 1
+      from public.assignment_groups_members
+      where assignment_group_id = _assignment_group_id
+        and assignment_id = _assignment_id
+        and profile_id = private_profile_id
+    ) then
+      return false;
+    end if;
+  else
+    if private_profile_id != _student_id then
+      return false;
+    end if;
+    -- Once a student belongs to an assignment group for this assignment, reject individual
+    -- late-token requests so they cannot bypass the group's shared max_late_tokens cap.
+    if exists (
+      select 1
+      from public.assignment_groups_members
+      where assignment_id = _assignment_id
+        and profile_id = private_profile_id
+    ) then
+      return false;
+    end if;
+  end if;
+
+  -- Serialize checks for this assignment + group/profile tuple against concurrent inserts.
+  perform public.acquire_assignment_due_date_exception_lock(_assignment_id, _student_id, _assignment_group_id);
+
+  -- Serialize class-wide token balance reads/debits across all affected students in deterministic
+  -- profile_id order (same lock hierarchy as ingest_pr_submission and apply_late_token_extension).
+  if _assignment_group_id is not null then
+    for v_lock_profile_id in
+      select agm.profile_id
+      from public.assignment_groups_members agm
+      where agm.assignment_group_id = _assignment_group_id
+        and agm.assignment_id = _assignment_id
+      order by agm.profile_id
+    loop
+      perform pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtextextended('class_late_tokens:' || _class_id::text || ':p' || v_lock_profile_id::text, 0)
+      );
+    end loop;
+  elsif _student_id is not null then
+    perform pg_catalog.pg_advisory_xact_lock(
+      pg_catalog.hashtextextended('class_late_tokens:' || _class_id::text || ':p' || _student_id::text, 0)
+    );
+  end if;
+
+  -- Check if there's an active (non-reopened) early finalization for this student/assignment_group.
+  -- If an instructor explicitly reopened submissions with a subsequent positive exception, allow
+  -- late-token extensions consistent with _active_early_finalization_at, calculate_final_due_date,
+  -- and _auto_assign_submission_ready_window.
+  existing_negative_exception := public._active_early_finalization_at(
+    _assignment_id,
+    case when _assignment_group_id is null then _student_id else null end,
+    _assignment_group_id
+  ) is not null;
+
+  if existing_negative_exception then
+    return false;
+  end if;
+
+  select late_tokens_per_student from public.classes where id = _class_id into tokens_remaining;
+
+  if _assignment_group_id is not null then
+    -- Group late-token policy (matching the student-facing UI): it is OK if not all group members
+    -- have enough tokens, so course balance is evaluated against the requesting member's own
+    -- course balance (while deducting a token from all group members once applied). For the
+    -- per-assignment cap (max_late_tokens), also account for the highest positive individual token
+    -- usage among active group members since that member's individual token extension already
+    -- contributes to the group's shared deadline.
+    select (
+      coalesce((
+        select sum(e.tokens_consumed)
+        from public.assignment_due_date_exceptions e
+        where e.assignment_id = _assignment_id
+          and e.assignment_group_id = _assignment_group_id
+      ), 0)
+      + case
+          when own_indiv_used < 0 then own_indiv_used + max_active_pos_indiv_used
+          else greatest(own_indiv_used, max_active_pos_indiv_used)
+        end
+    )::integer
+    from (
+      select
+        coalesce((
+          select sum(e.tokens_consumed)
+          from public.assignment_due_date_exceptions e
+          where e.assignment_id = _assignment_id
+            and e.student_id = private_profile_id
+            and e.assignment_group_id is null
+        ), 0)::integer as own_indiv_used,
+        coalesce((
+          select max(greatest(0, member_indiv.cnt))
+          from (
+            select coalesce(sum(e_ind.tokens_consumed), 0)::integer as cnt
+            from public.assignment_groups_members agm_i
+            left join public.assignment_due_date_exceptions e_ind
+              on e_ind.assignment_id = _assignment_id
+             and e_ind.student_id = agm_i.profile_id
+             and e_ind.assignment_group_id is null
+            where agm_i.assignment_group_id = _assignment_group_id
+              and agm_i.assignment_id = _assignment_id
+              and not exists (
+                select 1
+                from public.user_roles ur_i
+                where ur_i.class_id = agm_i.class_id
+                  and ur_i.private_profile_id = agm_i.profile_id
+                  and ur_i.disabled = true
+              )
+            group by agm_i.profile_id
+          ) member_indiv
+        ), 0)::integer as max_active_pos_indiv_used
+    ) grp_asgn_usage
+    into tokens_used_this_assignment;
+
+    select coalesce(sum(adde.tokens_consumed), 0)::integer
+    from public.assignment_due_date_exceptions adde
+    where adde.class_id = _class_id
+      and (
+        adde.student_id = private_profile_id
+        or exists (
+          select 1
+          from public.assignment_groups_members agm
+          where agm.assignment_group_id = adde.assignment_group_id
+            and agm.profile_id = private_profile_id
+            and agm.class_id = _class_id
+        )
+      )
+    into tokens_used_all_assignments;
+  else
+    select coalesce(sum(tokens_consumed), 0)
+    from public.assignment_due_date_exceptions
+    where student_id = _student_id and assignment_id = _assignment_id
+    into tokens_used_this_assignment;
+
+    select coalesce(sum(adde.tokens_consumed), 0)::integer
+    from public.assignment_due_date_exceptions adde
+    where adde.class_id = _class_id
+      and (
+        adde.student_id = _student_id
+        or exists (
+          select 1
+          from public.assignment_groups_members agm
+          where agm.assignment_group_id = adde.assignment_group_id
+            and agm.profile_id = private_profile_id
+            and agm.class_id = _class_id
+        )
+      )
+    into tokens_used_all_assignments;
+  end if;
+
+  if tokens_used_all_assignments + tokens_needed > tokens_remaining then
+    return false;
+  end if;
+
+  -- Verify assignment exists and belongs to the specified class before checking max_late_tokens
+  select max_late_tokens, require_tokens_before_due_date
+  from public.assignments
+  where id = _assignment_id and class_id = _class_id
+  into max_tokens_for_assignment, v_require_tokens_before_due_date;
+
+  -- If assignment doesn't exist or class_id doesn't match, reject the request
+  if max_tokens_for_assignment IS NULL then
+    return false;
+  end if;
+
+  -- Enforce the authoritative deadline (including reopened deadlines) under the exception lock
+  -- when tokens must be requested before the due date passes.
+  if coalesce(v_require_tokens_before_due_date, false) then
+    if now() > public.calculate_final_due_date(_assignment_id, private_profile_id, _assignment_group_id) then
+      return false;
+    end if;
+  end if;
+
+  if tokens_used_this_assignment + tokens_needed > max_tokens_for_assignment then
+    return false;
+  end if;
+
+  return true;
+end;
+$function$;
+
+REVOKE ALL ON FUNCTION public.authorize_to_create_own_due_date_extension(uuid, bigint, bigint, bigint, uuid, integer, integer) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.authorize_to_create_own_due_date_extension(uuid, bigint, bigint, bigint, uuid, integer, integer) TO authenticated, service_role;
+
+-- Expose the authoritative group assignment late-token usage (matching
+-- authorize_to_create_own_due_date_extension's max_late_tokens cap across active group members'
+-- individual extensions + group extensions) to authenticated group members and staff so the
+-- student UI reflects the exact remaining per-assignment allowance even when student RLS hides
+-- teammates' individual exception rows.
+CREATE OR REPLACE FUNCTION public.get_group_assignment_late_tokens_used(
+  p_assignment_id bigint,
+  p_assignment_group_id bigint
+)
+RETURNS integer
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+DECLARE
+  v_class_id bigint;
+  v_caller_profile_id uuid;
+  v_is_staff boolean := false;
+  v_is_member boolean := false;
+  v_used integer := 0;
+BEGIN
+  SELECT ag.class_id INTO v_class_id
+  FROM public.assignment_groups ag
+  WHERE ag.id = p_assignment_group_id
+    AND ag.assignment_id = p_assignment_id;
+
+  IF v_class_id IS NULL THEN
+    RETURN 0;
+  END IF;
+
+  IF COALESCE(auth.role(), '') <> 'service_role' THEN
+    -- Prefer the caller's active group-member profile first so a multi-role user who holds both
+    -- a staff role and a student membership in this group still gets their student profile's
+    -- individual token accounting (including gifted tokens). Fall back to staff/admin access
+    -- only when the caller is not a member of this group.
+    SELECT ur.private_profile_id
+    INTO v_caller_profile_id
+    FROM public.user_roles ur
+    JOIN public.assignment_groups_members agm
+      ON agm.assignment_group_id = p_assignment_group_id
+     AND agm.assignment_id = p_assignment_id
+     AND agm.profile_id = ur.private_profile_id
+    WHERE ur.user_id = auth.uid()
+      AND ur.class_id = v_class_id
+      AND ur.disabled = false
+    ORDER BY (ur.role = 'student') DESC, ur.id ASC
+    LIMIT 1;
+
+    IF v_caller_profile_id IS NOT NULL THEN
+      v_is_member := true;
+      v_is_staff := false;
+    ELSE
+      SELECT ur.private_profile_id, true
+      INTO v_caller_profile_id, v_is_staff
+      FROM public.user_roles ur
+      WHERE ur.user_id = auth.uid()
+        AND ur.disabled = false
+        AND (
+          (ur.class_id = v_class_id AND ur.role IN ('instructor', 'grader'))
+          OR ur.role = 'admin'
+        )
+      ORDER BY (ur.class_id = v_class_id) DESC, ur.id ASC
+      LIMIT 1;
+
+      IF NOT COALESCE(v_is_staff, false) THEN
+        RAISE EXCEPTION 'Access denied: must be a member of this assignment group'
+          USING ERRCODE = 'insufficient_privilege';
+      END IF;
+    END IF;
+  END IF;
+
+  SELECT (
+    COALESCE((
+      SELECT SUM(e.tokens_consumed)
+      FROM public.assignment_due_date_exceptions e
+      WHERE e.assignment_id = p_assignment_id
+        AND e.assignment_group_id = p_assignment_group_id
+    ), 0)
+    + CASE
+        WHEN own_indiv_used < 0 THEN own_indiv_used + max_active_pos_indiv_used
+        ELSE GREATEST(own_indiv_used, max_active_pos_indiv_used)
+      END
+  )::integer
+  INTO v_used
+  FROM (
+    SELECT
+      CASE
+        WHEN v_caller_profile_id IS NULL OR v_is_staff THEN 0
+        ELSE COALESCE((
+          SELECT SUM(e.tokens_consumed)
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.assignment_id = p_assignment_id
+            AND e.student_id = v_caller_profile_id
+            AND e.assignment_group_id IS NULL
+        ), 0)::integer
+      END AS own_indiv_used,
+      COALESCE((
+        SELECT MAX(GREATEST(0, member_indiv.cnt))
+        FROM (
+          SELECT COALESCE(SUM(e_ind.tokens_consumed), 0)::integer AS cnt
+          FROM public.assignment_groups_members agm_i
+          LEFT JOIN public.assignment_due_date_exceptions e_ind
+            ON e_ind.assignment_id = p_assignment_id
+           AND e_ind.student_id = agm_i.profile_id
+           AND e_ind.assignment_group_id IS NULL
+          WHERE agm_i.assignment_group_id = p_assignment_group_id
+            AND agm_i.assignment_id = p_assignment_id
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.user_roles ur_i
+              WHERE ur_i.class_id = agm_i.class_id
+                AND ur_i.private_profile_id = agm_i.profile_id
+                AND ur_i.disabled = true
+            )
+          GROUP BY agm_i.profile_id
+        ) member_indiv
+      ), 0)::integer AS max_active_pos_indiv_used
+  ) grp_asgn_usage;
+
+  RETURN COALESCE(v_used, 0);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_group_assignment_late_tokens_used(bigint, bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_group_assignment_late_tokens_used(bigint, bigint) TO authenticated, service_role;
+
+-- Align finalize_submission_early with _active_early_finalization_at so students or groups whose
+-- submissions were explicitly reopened by an instructor (via a positive exception after an earlier
+-- negative finalization) can finalize their replacement submission early again, and a member's
+-- prior individual finalization before joining a group does not block group finalization.
+CREATE OR REPLACE FUNCTION public.finalize_submission_early(this_assignment_id bigint, this_profile_id uuid)
+RETURNS json
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    this_assignment public.assignments;
+    this_group_id bigint;
+    this_self_review_setting public.assignment_self_review_settings;
+    this_active_submission_id bigint;
+    this_active_ingestion_pending boolean := false;
+    this_active_submitted_via text;
+    has_pending_deferred_submission boolean := false;
+    existing_submission_review_id bigint;
+    existing_review_assignment_id bigint;
+    existing_ra_completed_at timestamp with time zone;
+    existing_sr_completed_at timestamp with time zone;
+    new_self_review_due timestamp with time zone;
+    v_submitter text;
+    v_counter_group_id bigint;
+    v_counter_profile_id uuid;
+    v_demoted_rec record;
+    total_minutes_to_subtract integer;
+    hours_to_subtract integer;
+    minutes_to_subtract integer;
+    utc_now TIMESTAMP WITH TIME ZONE := date_trunc('minute', now() + interval '59 second');
+    effective_due_date timestamp with time zone;
+BEGIN
+    SELECT * INTO this_assignment FROM public.assignments WHERE id = this_assignment_id;
+
+    IF this_assignment.id IS NULL THEN
+        RETURN json_build_object('success', false, 'error', 'Assignment not found');
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM public.user_roles
+        WHERE private_profile_id = this_profile_id
+        AND role = 'student'
+        AND class_id = this_assignment.class_id
+        AND user_id = auth.uid()
+    ) THEN
+        RETURN json_build_object('success', false, 'error', 'Not authorized');
+    END IF;
+
+    SELECT assignment_group_id INTO this_group_id
+    FROM public.assignment_groups_members
+    WHERE profile_id = this_profile_id
+    AND class_id = this_assignment.class_id
+    AND assignment_id = this_assignment.id
+    LIMIT 1;
+
+    -- Acquire the same global submitter + ordinal + due-date-exception lock order as
+    -- complete_pr_submission_ingestion_lease, ingest_pr_submission, and submission_set_active so
+    -- early finalization serializes cleanly with any in-flight deferred ingestion.
+    v_submitter := coalesce('g' || this_group_id::text, 'p' || this_profile_id::text);
+    IF v_submitter IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock(
+            hashtextextended('promote_push_direct_submission:' || this_assignment_id::text || ':' || v_submitter, 0)
+        );
+    END IF;
+
+    IF this_group_id IS NOT NULL THEN
+        v_counter_group_id := this_group_id;
+        v_counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+    ELSIF this_profile_id IS NOT NULL THEN
+        v_counter_group_id := 0;
+        v_counter_profile_id := this_profile_id;
+    END IF;
+
+    IF v_counter_profile_id IS NOT NULL THEN
+        INSERT INTO public.submission_ordinal_counters
+            (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+        VALUES (this_assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+        ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+
+        PERFORM 1
+        FROM public.submission_ordinal_counters
+        WHERE assignment_id = this_assignment_id
+          AND assignment_group_id = v_counter_group_id
+          AND profile_id = v_counter_profile_id
+        FOR UPDATE;
+    END IF;
+
+    PERFORM public.acquire_assignment_due_date_exception_lock(this_assignment_id, this_profile_id, this_group_id);
+
+    SELECT * INTO this_self_review_setting
+    FROM public.assignment_self_review_settings
+    WHERE id = this_assignment.self_review_setting_id;
+
+    IF this_self_review_setting.enabled IS NOT TRUE THEN
+        RETURN json_build_object('success', false, 'error', 'Self reviews not enabled for this assignment');
+    END IF;
+
+    IF this_self_review_setting.allow_early IS NOT TRUE THEN
+        RETURN json_build_object('success', false, 'error', 'Early self-review finalization is not enabled for this assignment');
+    END IF;
+
+    IF public._active_early_finalization_at(
+        this_assignment_id,
+        CASE WHEN this_group_id IS NULL THEN this_profile_id ELSE NULL END,
+        this_group_id
+    ) IS NOT NULL THEN
+        RETURN json_build_object('success', false, 'error', 'Submission already finalized');
+    END IF;
+
+    effective_due_date := public.calculate_final_due_date(this_assignment_id, this_profile_id, this_group_id);
+
+    IF utc_now >= effective_due_date THEN
+        RETURN json_build_object('success', false, 'error', 'Cannot finalize early after the due date has passed');
+    END IF;
+
+    -- Compute the total whole-minute offset once, then split with integer division/remainder so
+    -- PostgreSQL numeric->integer rounding cannot round hours up independently of minutes (e.g.
+    -- 1h 45m becoming -2h -45m and breaking immediate small reopening extensions).
+    total_minutes_to_subtract := CEIL(EXTRACT(EPOCH FROM (effective_due_date - utc_now)) / 60.0)::integer;
+    IF total_minutes_to_subtract <= 0 THEN
+        RETURN json_build_object('success', false, 'error', 'Cannot finalize early after the due date has passed');
+    END IF;
+    hours_to_subtract := -(total_minutes_to_subtract / 60);
+    minutes_to_subtract := -(total_minutes_to_subtract % 60);
+
+    -- When the student belongs to an assignment group, require an active group submission rather
+    -- than falling back to a stale individual submission created before joining the group.
+    SELECT id, COALESCE(ingestion_pending, false), submitted_via
+    INTO this_active_submission_id, this_active_ingestion_pending, this_active_submitted_via
+    FROM public.submissions
+    WHERE assignment_id = this_assignment_id
+      AND is_active = true
+      AND (
+          (this_group_id IS NOT NULL AND assignment_group_id = this_group_id)
+          OR (this_group_id IS NULL AND profile_id = this_profile_id AND assignment_group_id IS NULL)
+      )
+    LIMIT 1;
+
+    IF this_active_submission_id IS NULL THEN
+        RETURN json_build_object('success', false, 'error', 'No active submission found');
+    END IF;
+
+    -- Do not allow finalizing early while the active submission is still syncing OR while a newer
+    -- deferred submission has a live ingestion lease (actively syncing to replace it). Requiring a
+    -- live non-stale lease ensures failed/abandoned attempts or missing-required-files rejections
+    -- (whose lease has been released) never indefinitely block early finalization of a valid active
+    -- submission.
+    IF this_group_id IS NOT NULL THEN
+        SELECT EXISTS (
+            SELECT 1
+            FROM public.submissions s
+            JOIN public.pr_submission_ingestion_leases l
+              ON l.submission_id = s.id
+             AND l.leased_at > now() - interval '15 minutes'
+            WHERE s.assignment_id = this_assignment_id
+              AND s.assignment_group_id = this_group_id
+              AND COALESCE(s.ingestion_pending, false) = true
+              AND COALESCE(s.activate_on_ingestion_complete, false) = true
+        ) INTO has_pending_deferred_submission;
+    ELSE
+        SELECT EXISTS (
+            SELECT 1
+            FROM public.submissions s
+            JOIN public.pr_submission_ingestion_leases l
+              ON l.submission_id = s.id
+             AND l.leased_at > now() - interval '15 minutes'
+            WHERE s.assignment_id = this_assignment_id
+              AND s.profile_id = this_profile_id
+              AND s.assignment_group_id IS NULL
+              AND COALESCE(s.ingestion_pending, false) = true
+              AND COALESCE(s.activate_on_ingestion_complete, false) = true
+        ) INTO has_pending_deferred_submission;
+    END IF;
+
+    IF this_active_ingestion_pending OR has_pending_deferred_submission THEN
+        RETURN json_build_object(
+            'success', false,
+            'error', 'A submission is still syncing. Please wait for synchronization to finish before finalizing early.'
+        );
+    END IF;
+
+    -- Two-phase uploads (create_no_repo_submission -> attach_no_repo_submission_files) create an
+    -- active submission with ingestion_pending = false before files are registered. Reject early
+    -- finalization until at least one submission_files row exists so students cannot lock an
+    -- incomplete/abandoned upload and create an empty self-review.
+    IF this_active_submitted_via = 'upload'
+       AND NOT EXISTS (
+           SELECT 1
+           FROM public.submission_files sf
+           WHERE sf.submission_id = this_active_submission_id
+       ) THEN
+        RETURN json_build_object(
+            'success', false,
+            'error', 'Your upload submission has no files attached yet. Please finish uploading before finalizing early.'
+        );
+    END IF;
+
+    -- Lock and check the shared self-review submission_reviews row BEFORE checking or inserting
+    -- any negative due-date exception, independently of whether this specific caller already has
+    -- a review_assignments row (e.g., teammate A finalized and completed the shared group
+    -- self-review, then an instructor reopened submissions and teammate B tries to finalize again).
+    SELECT sr.id, sr.completed_at
+    INTO existing_submission_review_id, existing_sr_completed_at
+    FROM public.submission_reviews sr
+    WHERE sr.submission_id = this_active_submission_id
+      AND sr.rubric_id = this_assignment.self_review_rubric_id
+    ORDER BY sr.id ASC
+    LIMIT 1
+    FOR UPDATE;
+
+    IF existing_sr_completed_at IS NOT NULL THEN
+        RETURN json_build_object('success', false, 'error', 'Self review already completed');
+    END IF;
+
+    SELECT ra.id, COALESCE(existing_submission_review_id, ra.submission_review_id)
+    INTO existing_review_assignment_id, existing_submission_review_id
+    FROM public.review_assignments ra
+    WHERE ra.assignment_id = this_assignment.id
+      AND ra.assignee_profile_id = this_profile_id
+      AND ra.submission_id = this_active_submission_id
+      AND ra.rubric_id = this_assignment.self_review_rubric_id
+    LIMIT 1;
+
+    IF existing_review_assignment_id IS NOT NULL THEN
+        -- submission_reviews was already locked above (matching completion trigger order); lock
+        -- review_assignments and recheck completed_at before inserting the negative exception so a
+        -- concurrent self-review completion cannot race with re-finalization.
+        IF existing_submission_review_id IS NOT NULL AND existing_sr_completed_at IS NULL THEN
+            SELECT sr.completed_at
+            INTO existing_sr_completed_at
+            FROM public.submission_reviews sr
+            WHERE sr.id = existing_submission_review_id
+            FOR UPDATE;
+        END IF;
+
+        SELECT ra.completed_at
+        INTO existing_ra_completed_at
+        FROM public.review_assignments ra
+        WHERE ra.id = existing_review_assignment_id
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+            existing_review_assignment_id := NULL;
+        ELSIF existing_ra_completed_at IS NOT NULL OR existing_sr_completed_at IS NOT NULL THEN
+            RETURN json_build_object('success', false, 'error', 'Self review already completed');
+        END IF;
+
+        -- An incomplete self-review can already exist while submissions are open before the
+        -- effective due date (e.g. an instructor reopened a prior early finalization either by
+        -- granting a positive extension OR by deleting the negative finalization exception, or
+        -- extended the assignment deadline after self-reviews were assigned). Since
+        -- _active_early_finalization_at IS NULL and utc_now < effective_due_date were already
+        -- verified above, reuse the existing incomplete review assignment instead of blocking
+        -- re-finalization or creating a duplicate assignment.
+    END IF;
+
+    IF this_group_id IS NOT NULL THEN
+        INSERT INTO public.assignment_due_date_exceptions (
+            class_id,
+            assignment_id,
+            assignment_group_id,
+            creator_id,
+            hours,
+            minutes,
+            tokens_consumed
+        ) VALUES (
+            this_assignment.class_id,
+            this_assignment_id,
+            this_group_id,
+            this_profile_id,
+            hours_to_subtract,
+            minutes_to_subtract,
+            0
+        );
+    ELSE
+        INSERT INTO public.assignment_due_date_exceptions (
+            class_id,
+            assignment_id,
+            student_id,
+            creator_id,
+            hours,
+            minutes,
+            tokens_consumed
+        ) VALUES (
+            this_assignment.class_id,
+            this_assignment_id,
+            this_profile_id,
+            this_profile_id,
+            hours_to_subtract,
+            minutes_to_subtract,
+            0
+        );
+    END IF;
+
+    new_self_review_due := CASE
+        WHEN this_self_review_setting.release_at IS NOT NULL
+            THEN this_self_review_setting.release_at + (INTERVAL '1 hour' * this_self_review_setting.deadline_offset)
+        ELSE utc_now + (INTERVAL '1 hour' * this_self_review_setting.deadline_offset)
+    END;
+
+    IF existing_review_assignment_id IS NOT NULL THEN
+        UPDATE public.review_assignments
+        SET due_date = GREATEST(due_date, new_self_review_due),
+            release_date = COALESCE(release_date, this_self_review_setting.release_at)
+        WHERE id = existing_review_assignment_id
+          AND completed_at IS NULL;
+
+        RETURN json_build_object('success', true, 'message', 'Submission finalized and self review updated');
+    END IF;
+
+    SELECT id INTO existing_submission_review_id
+    FROM public.submission_reviews
+    WHERE submission_id = this_active_submission_id
+    AND class_id = this_assignment.class_id
+    AND rubric_id = this_assignment.self_review_rubric_id
+    LIMIT 1;
+
+    IF existing_submission_review_id IS NULL THEN
+        INSERT INTO public.submission_reviews (total_score, released, tweak, class_id, submission_id, name, rubric_id)
+        VALUES (0, false, 0, this_assignment.class_id, this_active_submission_id, 'Self Review', this_assignment.self_review_rubric_id)
+        RETURNING id INTO existing_submission_review_id;
+    END IF;
+
+    INSERT INTO public.review_assignments (
+        due_date,
+        release_date,
+        assignee_profile_id,
+        submission_id,
+        submission_review_id,
+        assignment_id,
+        rubric_id,
+        class_id
+    ) VALUES (
+        new_self_review_due,
+        this_self_review_setting.release_at,
+        this_profile_id,
+        this_active_submission_id,
+        existing_submission_review_id,
+        this_assignment.id,
+        this_assignment.self_review_rubric_id,
+        this_assignment.class_id
+    );
+
+    RETURN json_build_object('success', true, 'message', 'Submission finalized and self review assigned');
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.finalize_submission_early(bigint, uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.finalize_submission_early(bigint, uuid) TO authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.set_pr_state(
+  p_assignment_id bigint,
+  p_pr_repo text,
+  p_pr_number integer,
+  p_pr_state text
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_owner record;
+  v_submitter text;
+BEGIN
+  -- Serialize with ingest_pr_submission on the exact same lock order:
+  -- pr_state -> ingest_pr_submission -> promote_push_direct_submission ->
+  -- submission_pr_links -> submissions. This prevents deadlocks between concurrent close and
+  -- synchronize webhooks and guarantees newly ingested submissions for the same PR receive the
+  -- closed/merged state rather than being left 'open'.
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended(
+      format('pr_state:%s:%s:%s', p_assignment_id, p_pr_repo, p_pr_number),
+      0
+    )
+  );
+
+  FOR v_owner IN
+    SELECT assignment_group_id, profile_id
+    FROM (
+      SELECT l.assignment_group_id, l.profile_id
+      FROM public.submission_pr_links l
+      WHERE l.assignment_id = p_assignment_id
+        AND l.pr_number = p_pr_number
+        AND l.pr_repo = p_pr_repo
+      UNION
+      SELECT s.assignment_group_id, s.profile_id
+      FROM public.submissions s
+      WHERE s.assignment_id = p_assignment_id
+        AND s.pr_number = p_pr_number
+        AND s.repository = p_pr_repo
+    ) owners
+    WHERE assignment_group_id IS NOT NULL OR profile_id IS NOT NULL
+    ORDER BY
+      assignment_group_id NULLS FIRST,
+      profile_id NULLS FIRST
+  LOOP
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended(
+        format(
+          'ingest_pr_submission:%s:%s:%s',
+          p_assignment_id,
+          COALESCE(v_owner.assignment_group_id::text, ''),
+          COALESCE(v_owner.profile_id::text, '')
+        ),
+        0
+      )
+    );
+    v_submitter := COALESCE('g' || v_owner.assignment_group_id::text, 'p' || v_owner.profile_id::text);
+    IF v_submitter IS NOT NULL THEN
+      PERFORM pg_advisory_xact_lock(
+        hashtextextended('promote_push_direct_submission:' || p_assignment_id::text || ':' || v_submitter, 0)
+      );
+    END IF;
+  END LOOP;
+
+  -- Preserve terminal 'merged' PR state atomically in SQL on both submission_pr_links and
+  -- submissions (updating submission_pr_links BEFORE submissions, matching ingest_pr_submission's
+  -- table lock order) so a concurrent or delayed open/reopened/ready_for_review webhook cannot
+  -- revert or lose the merged PR state.
+  UPDATE public.submission_pr_links
+     SET last_pr_state = p_pr_state
+   WHERE assignment_id = p_assignment_id
+     AND pr_number = p_pr_number
+     AND pr_repo = p_pr_repo
+     AND last_pr_state IS DISTINCT FROM 'merged';
+
+  UPDATE public.submissions
+     SET pr_state = p_pr_state
+   WHERE assignment_id = p_assignment_id
+     AND pr_number = p_pr_number
+     AND repository = p_pr_repo
+     AND pr_state IS DISTINCT FROM 'merged';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.set_pr_state(bigint, text, integer, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.set_pr_state(bigint, text, integer, text) TO service_role;
+
+-- Durable flags distinguishing newly deferred submissions (eligible to activate upon first
+-- successful ingestion completion, even across lease crashes/retries) from previously completed
+-- submissions undergoing duplicate-run re-ingestion (which must never override manual selection
+-- or extend grading deadlines even across recoverable lease release + retry), plus optional
+-- expected-active submission ID so intentional PR head rollbacks survive deferred sync.
+ALTER TABLE public.submissions
+  ADD COLUMN IF NOT EXISTS activate_on_ingestion_complete boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS activation_expected_active_submission_id bigint,
+  ADD COLUMN IF NOT EXISTS ingestion_completed_once boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS ingestion_leased_at timestamptz,
+  ADD COLUMN IF NOT EXISTS last_pr_event_updated_at timestamptz,
+  ADD COLUMN IF NOT EXISTS needs_live_head_reconciliation boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS base_sha_resolved boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS manually_activated_at timestamptz,
+  ADD COLUMN IF NOT EXISTS staff_triggered boolean NOT NULL DEFAULT false;
+
+-- Invalidate deferred next_check_at (and extend incomplete auto-assigned reviews on pending
+-- resubmission completion) when a submission becomes active, finishes ingestion, or has its
+-- deferred replacement activation cancelled (so the prior valid active submission retries
+-- immediately instead of waiting up to 15 minutes for the replacement lease expiration).
+DROP TRIGGER IF EXISTS trg_invalidate_auto_assign_next_check_on_submission_eligibility ON public.submissions;
+CREATE TRIGGER trg_invalidate_auto_assign_next_check_on_submission_eligibility
+AFTER UPDATE OF is_active, ingestion_pending, activate_on_ingestion_complete ON public.submissions
+FOR EACH ROW
+WHEN (
+  (NEW.is_active = true AND OLD.is_active IS DISTINCT FROM true)
+  OR (COALESCE(NEW.ingestion_pending, false) = false AND COALESCE(OLD.ingestion_pending, false) = true)
+  OR (COALESCE(NEW.activate_on_ingestion_complete, false) = false AND COALESCE(OLD.activate_on_ingestion_complete, false) = true)
+)
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_submission_eligibility();
+
+-- Atomic per-submission lease for PR file ingestion (service_role only).
+-- Serializes concurrent webhook/confirm deliveries and stale-ingestion recovery so two workers
+-- never clean up or clear ingestion_pending out from under each other.
+CREATE TABLE IF NOT EXISTS public.pr_submission_ingestion_leases (
+  submission_id bigint PRIMARY KEY REFERENCES public.submissions(id) ON DELETE NO ACTION,
+  lease_token uuid NOT NULL,
+  leased_at timestamptz NOT NULL DEFAULT now(),
+  prior_ingestion_pending boolean NOT NULL DEFAULT true
+);
+
+ALTER TABLE public.pr_submission_ingestion_leases ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.pr_submission_ingestion_leases FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE public.pr_submission_ingestion_leases TO service_role;
+
+CREATE POLICY "Service role manages PR submission ingestion leases"
+ON public.pr_submission_ingestion_leases
+AS PERMISSIVE
+FOR ALL
+TO service_role
+USING (true)
+WITH CHECK (true);
+
+-- Durable outbox of binary Storage keys whose parent submission row was atomically deleted (e.g.
+-- rejected autograder submission cleanup). Recording keys in the SAME transaction as DB deletion
+-- guarantees that (1) a 23503 FK block rolls back without touching Storage blobs, and (2) a
+-- Storage removal failure after DB commit never loses the keys needed for retryable reaping.
+CREATE TABLE IF NOT EXISTS public.pending_storage_deletions (
+  id bigserial PRIMARY KEY,
+  submission_id_ref bigint NOT NULL,
+  bucket text NOT NULL,
+  storage_key text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_storage_deletions_submission_id_ref
+  ON public.pending_storage_deletions (submission_id_ref);
+
+CREATE INDEX IF NOT EXISTS idx_pending_storage_deletions_created_at
+  ON public.pending_storage_deletions (created_at);
+
+ALTER TABLE public.pending_storage_deletions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.pending_storage_deletions FROM PUBLIC, anon, authenticated;
+GRANT ALL ON TABLE public.pending_storage_deletions TO service_role;
+
+CREATE POLICY "Service role manages pending storage deletions"
+ON public.pending_storage_deletions
+AS PERMISSIVE
+FOR ALL
+TO service_role
+USING (true)
+WITH CHECK (true);
+
+-- Prevent manual activation (by students or staff) of incomplete/pending submissions
+-- (including newly deferred autograder submissions and missing-required-files rejections).
+CREATE OR REPLACE FUNCTION public.submission_set_active(_submission_id bigint)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    submission_record RECORD;
+    is_staff boolean;
+    final_due_date timestamp with time zone;
+    v_group_finalized_at timestamp with time zone;
+    v_submitter text;
+    v_counter_group_id bigint;
+    v_counter_profile_id uuid;
+    v_demoted_rec record;
+BEGIN
+    SELECT * INTO submission_record
+    FROM public.submissions
+    WHERE id = _submission_id;
+
+    IF NOT FOUND THEN
+        RETURN FALSE;
+    END IF;
+
+    SELECT (
+        EXISTS (
+            SELECT 1
+            FROM public.user_roles ur
+            JOIN public.role_capabilities rc
+              ON rc.role_id = ur.class_role_id
+             AND rc.capability = 'grade_submissions'
+            WHERE ur.user_id = auth.uid()
+              AND ur.class_id = submission_record.class_id
+              AND ur.disabled = false
+              AND ur.role IN ('instructor', 'grader')
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM public.user_roles ur
+            WHERE ur.user_id = auth.uid()
+              AND ur.role = 'admin'
+              AND ur.disabled = false
+        )
+    ) INTO is_staff;
+
+    IF NOT public.authorize_for_submission(_submission_id) AND NOT is_staff THEN
+        RETURN FALSE;
+    END IF;
+
+    -- Acquire the same global submitter + due-date-exception locks as
+    -- complete_pr_submission_ingestion_lease and ingest_pr_submission BEFORE evaluating
+    -- deadlines / early finalization or locking public.submissions so a concurrent
+    -- finalize_submission_early or in-flight deferred ingestion serializes cleanly with zero
+    -- deadlock risk.
+    v_submitter := coalesce('g' || submission_record.assignment_group_id::text, 'p' || submission_record.profile_id::text);
+    IF v_submitter IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock(
+            hashtextextended('promote_push_direct_submission:' || submission_record.assignment_id::text || ':' || v_submitter, 0)
+        );
+    END IF;
+
+    IF submission_record.assignment_group_id IS NOT NULL THEN
+        v_counter_group_id := submission_record.assignment_group_id;
+        v_counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+    ELSIF submission_record.profile_id IS NOT NULL THEN
+        v_counter_group_id := 0;
+        v_counter_profile_id := submission_record.profile_id;
+    END IF;
+
+    IF v_counter_profile_id IS NOT NULL THEN
+        INSERT INTO public.submission_ordinal_counters
+            (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+        VALUES (submission_record.assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+        ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+
+        PERFORM 1
+        FROM public.submission_ordinal_counters
+        WHERE assignment_id = submission_record.assignment_id
+          AND assignment_group_id = v_counter_group_id
+          AND profile_id = v_counter_profile_id
+        FOR UPDATE;
+    END IF;
+
+    IF NOT is_staff THEN
+        IF submission_record.assignment_group_id IS NOT NULL OR submission_record.profile_id IS NOT NULL THEN
+            PERFORM public.acquire_assignment_due_date_exception_lock(
+                submission_record.assignment_id,
+                CASE WHEN submission_record.assignment_group_id IS NULL THEN submission_record.profile_id ELSE NULL END,
+                submission_record.assignment_group_id
+            );
+        END IF;
+
+        IF public._active_early_finalization_at(
+            submission_record.assignment_id,
+            CASE WHEN submission_record.assignment_group_id IS NULL THEN submission_record.profile_id ELSE NULL END,
+            submission_record.assignment_group_id
+        ) IS NOT NULL THEN
+            RETURN FALSE;
+        END IF;
+
+        -- Use the same member-aware group/individual effective deadline as ingest_pr_submission
+        -- and _auto_assign_submission_ready_window under the exception lock.
+        final_due_date := public._effective_submission_due_date(
+            submission_record.assignment_id,
+            (SELECT a.due_date FROM public.assignments a WHERE a.id = submission_record.assignment_id),
+            submission_record.profile_id,
+            submission_record.assignment_group_id
+        );
+
+        IF final_due_date IS NOT NULL AND NOW() > final_due_date THEN
+            RETURN FALSE;
+        END IF;
+    END IF;
+
+    -- Re-read under lock so pending/not-graded checks see fresh state
+    SELECT * INTO submission_record
+    FROM public.submissions
+    WHERE id = _submission_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RETURN FALSE;
+    END IF;
+
+    -- Prevent NOT-GRADED, incomplete (ingestion_pending), fileless two-phase uploads, or rejected
+    -- push-direct submissions (recorded with workflow_run_error by record_rejected_push_submission
+    -- / deactivateRejectedSubmission) from becoming active.
+    IF submission_record.is_not_graded
+       OR COALESCE(submission_record.ingestion_pending, false)
+       OR (
+         submission_record.submitted_via = 'upload'
+         AND NOT EXISTS (
+           SELECT 1
+           FROM public.submission_files sf
+           WHERE sf.submission_id = submission_record.id
+         )
+       )
+       OR (
+         submission_record.submitted_via = 'git'
+         AND COALESCE(submission_record.run_number, 0) = 0
+         AND EXISTS (
+           SELECT 1
+           FROM public.workflow_run_error wre
+           WHERE wre.submission_id = submission_record.id
+         )
+       )
+       OR (
+         -- Reject reactivating an individual submission when the student currently belongs to
+         -- an assignment group on this assignment (consistent with complete_pr_submission_ingestion_lease
+         -- and grading auto-assignment), preventing dual active individual + group submissions.
+         submission_record.assignment_group_id IS NULL
+         AND submission_record.profile_id IS NOT NULL
+         AND EXISTS (
+           SELECT 1
+           FROM public.assignment_groups_members agm
+           WHERE agm.assignment_id = submission_record.assignment_id
+             AND agm.profile_id = submission_record.profile_id
+         )
+       ) THEN
+        RETURN FALSE;
+    END IF;
+
+    -- Deactivate sibling submissions AND cancel any in-flight deferred auto-activation or pending
+    -- same-second live-head reconciliation so an already-downloading or retrying submission does
+    -- not override this explicit manual selection. Record manually_activated_at on the selected
+    -- row so replayed same-second PR rollback webhooks cannot undo this manual activation.
+    IF submission_record.assignment_group_id IS NOT NULL THEN
+        UPDATE public.submissions
+        SET is_active = false,
+            activate_on_ingestion_complete = false,
+            activation_expected_active_submission_id = NULL,
+            needs_live_head_reconciliation = false,
+            manually_activated_at = NULL
+        WHERE assignment_id = submission_record.assignment_id
+          AND assignment_group_id = submission_record.assignment_group_id
+          AND id != _submission_id
+          AND (
+            is_active = true
+            OR activate_on_ingestion_complete = true
+            OR activation_expected_active_submission_id IS NOT NULL
+            OR needs_live_head_reconciliation = true
+            OR manually_activated_at IS NOT NULL
+          );
+
+        -- Demote any active individual submissions belonging to members of this group (consistent
+        -- with complete_pr_submission_ingestion_lease) and schedule gradebook recalculation so
+        -- activating a group submission never leaves a student with two active submissions.
+        FOR v_demoted_rec IN (
+          WITH demoted AS (
+            UPDATE public.submissions s
+            SET is_active = false,
+                activate_on_ingestion_complete = false,
+                activation_expected_active_submission_id = NULL,
+                needs_live_head_reconciliation = false,
+                manually_activated_at = NULL
+            FROM public.assignment_groups_members agm
+            WHERE agm.assignment_id = submission_record.assignment_id
+              AND agm.assignment_group_id = submission_record.assignment_group_id
+              AND s.assignment_id = submission_record.assignment_id
+              AND s.profile_id = agm.profile_id
+              AND s.assignment_group_id IS NULL
+              AND s.is_active = true
+            RETURNING s.profile_id
+          )
+          SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+          FROM demoted d
+          JOIN public.gradebook_column_students gcs ON gcs.student_id = d.profile_id
+          JOIN public.gradebook_columns gc
+            ON gc.id = gcs.gradebook_column_id
+           AND gc.dependencies->'assignments' @> to_jsonb(ARRAY[submission_record.assignment_id]::bigint[])
+        ) LOOP
+          PERFORM public.enqueue_gradebook_row_recalculation(
+            v_demoted_rec.class_id,
+            v_demoted_rec.gradebook_id,
+            v_demoted_rec.student_id,
+            v_demoted_rec.is_private,
+            'group_submission_demote_individual',
+            NULL
+          );
+        END LOOP;
+
+        UPDATE public.submissions s
+        SET activate_on_ingestion_complete = false,
+            activation_expected_active_submission_id = NULL,
+            needs_live_head_reconciliation = false,
+            manually_activated_at = NULL
+        WHERE s.assignment_id = submission_record.assignment_id
+          AND s.assignment_group_id IS NULL
+          AND (
+            s.activate_on_ingestion_complete = true
+            OR s.activation_expected_active_submission_id IS NOT NULL
+            OR s.needs_live_head_reconciliation = true
+            OR s.manually_activated_at IS NOT NULL
+          )
+          AND s.profile_id IN (
+              SELECT agm.profile_id
+              FROM public.assignment_groups_members agm
+              WHERE agm.assignment_group_id = submission_record.assignment_group_id
+          );
+    ELSE
+        UPDATE public.submissions
+        SET is_active = false,
+            activate_on_ingestion_complete = false,
+            activation_expected_active_submission_id = NULL,
+            needs_live_head_reconciliation = false,
+            manually_activated_at = NULL
+        WHERE assignment_id = submission_record.assignment_id
+          AND profile_id = submission_record.profile_id
+          AND assignment_group_id IS NULL
+          AND id != _submission_id
+          AND (
+            is_active = true
+            OR activate_on_ingestion_complete = true
+            OR activation_expected_active_submission_id IS NOT NULL
+            OR needs_live_head_reconciliation = true
+            OR manually_activated_at IS NOT NULL
+          );
+    END IF;
+
+    UPDATE public.submissions
+    SET is_active = true,
+        activate_on_ingestion_complete = false,
+        activation_expected_active_submission_id = NULL,
+        needs_live_head_reconciliation = false,
+        manually_activated_at = now()
+    WHERE id = _submission_id;
+
+    RETURN TRUE;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.submission_set_active(_submission_id bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.submission_set_active(_submission_id bigint) TO authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.create_submission_with_ingestion_lease(
+  p_assignment_id bigint,
+  p_class_id bigint,
+  p_repository text,
+  p_repository_id bigint,
+  p_sha text,
+  p_run_number bigint,
+  p_run_attempt bigint,
+  p_lease_token uuid,
+  p_profile_id uuid DEFAULT NULL,
+  p_assignment_group_id bigint DEFAULT NULL,
+  p_repository_check_run_id bigint DEFAULT NULL,
+  p_is_not_graded boolean DEFAULT false,
+  p_staff_triggered boolean DEFAULT false
+)
+RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_submission_id bigint;
+BEGIN
+  -- Reuse the existing pawtograder.insert_inactive_submission GUC supported by
+  -- submissions_insert_hook_optimized (20261213120400) to defer activation (is_active = false)
+  -- until complete_pr_submission_ingestion_lease confirms all ingestion & rejection checks passed.
+  PERFORM pg_catalog.set_config('pawtograder.insert_inactive_submission', 'on', true);
+
+  INSERT INTO public.submissions (
+    profile_id,
+    assignment_group_id,
+    assignment_id,
+    repository,
+    repository_id,
+    sha,
+    run_number,
+    run_attempt,
+    class_id,
+    repository_check_run_id,
+    is_not_graded,
+    is_active,
+    ingestion_pending,
+    ingestion_leased_at,
+    activate_on_ingestion_complete,
+    staff_triggered
+  ) VALUES (
+    p_profile_id,
+    p_assignment_group_id,
+    p_assignment_id,
+    p_repository,
+    p_repository_id,
+    p_sha,
+    p_run_number,
+    p_run_attempt,
+    p_class_id,
+    p_repository_check_run_id,
+    COALESCE(p_is_not_graded, false),
+    false,
+    true,
+    now(),
+    NOT COALESCE(p_is_not_graded, false),
+    COALESCE(p_staff_triggered, false)
+  )
+  RETURNING id INTO v_submission_id;
+
+  PERFORM pg_catalog.set_config('pawtograder.insert_inactive_submission', '', true);
+
+  INSERT INTO public.pr_submission_ingestion_leases (
+    submission_id,
+    lease_token,
+    leased_at,
+    prior_ingestion_pending
+  ) VALUES (
+    v_submission_id,
+    p_lease_token,
+    now(),
+    true
+  );
+
+  RETURN v_submission_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.create_submission_with_ingestion_lease(bigint, bigint, text, bigint, text, bigint, bigint, uuid, uuid, bigint, bigint, boolean, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_submission_with_ingestion_lease(bigint, bigint, text, bigint, text, bigint, bigint, uuid, uuid, bigint, bigint, boolean, boolean) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.claim_pr_submission_ingestion_lease(
+  p_submission_id bigint,
+  p_lease_token uuid,
+  p_stale_after_seconds integer DEFAULT 900,
+  p_allow_reingest boolean DEFAULT false,
+  p_max_completed_age_seconds integer DEFAULT NULL
+)
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_pending boolean;
+  v_created_at timestamptz;
+  v_existing_leased_at timestamptz;
+BEGIN
+  SELECT s.ingestion_pending, s.created_at
+  INTO v_pending, v_created_at
+  FROM public.submissions s
+  WHERE s.id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN 'missing';
+  END IF;
+
+  IF COALESCE(p_allow_reingest, false)
+     AND NOT COALESCE(v_pending, false)
+     AND p_max_completed_age_seconds IS NOT NULL
+     AND v_created_at < now() - make_interval(secs => GREATEST(0, p_max_completed_age_seconds)) THEN
+    RETURN 'too_old';
+  END IF;
+
+  IF NOT COALESCE(p_allow_reingest, false) AND NOT COALESCE(v_pending, false) THEN
+    -- Preserve retry recovery for legacy pre-migration PR submissions whose file download failed
+    -- before ingestion_pending was set: only treat ingestion_pending = false as complete if files exist.
+    IF EXISTS (
+      SELECT 1
+      FROM public.submission_files sf
+      WHERE sf.submission_id = p_submission_id
+    ) THEN
+      RETURN 'already_complete';
+    END IF;
+  END IF;
+
+  SELECT l.leased_at
+  INTO v_existing_leased_at
+  FROM public.pr_submission_ingestion_leases l
+  WHERE l.submission_id = p_submission_id
+  FOR UPDATE;
+
+  IF FOUND THEN
+    IF v_existing_leased_at > now() - make_interval(secs => GREATEST(1, COALESCE(p_stale_after_seconds, 900))) THEN
+      RETURN 'in_progress';
+    END IF;
+
+    UPDATE public.pr_submission_ingestion_leases
+    SET lease_token = p_lease_token,
+        leased_at = now()
+    WHERE submission_id = p_submission_id;
+
+    UPDATE public.submissions
+    SET ingestion_pending = true,
+        ingestion_leased_at = now(),
+        ingestion_completed_once = CASE
+          WHEN NOT COALESCE(v_pending, false) THEN ingestion_completed_once OR COALESCE(p_allow_reingest, false)
+          ELSE ingestion_completed_once
+        END
+    WHERE id = p_submission_id;
+
+    RETURN 'reclaimed';
+  END IF;
+
+  UPDATE public.submissions
+  SET ingestion_pending = true,
+      ingestion_leased_at = now(),
+      ingestion_completed_once = CASE
+        WHEN NOT COALESCE(v_pending, false) THEN ingestion_completed_once OR COALESCE(p_allow_reingest, false)
+        ELSE ingestion_completed_once
+      END
+  WHERE id = p_submission_id;
+
+  INSERT INTO public.pr_submission_ingestion_leases (
+    submission_id,
+    lease_token,
+    leased_at,
+    prior_ingestion_pending
+  )
+  VALUES (
+    p_submission_id,
+    p_lease_token,
+    now(),
+    CASE WHEN COALESCE(p_allow_reingest, false) THEN COALESCE(v_pending, false) ELSE true END
+  );
+
+  RETURN 'claimed';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.claim_pr_submission_ingestion_lease(bigint, uuid, integer, boolean, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_pr_submission_ingestion_lease(bigint, uuid, integer, boolean, integer) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.release_pr_submission_ingestion_lease(
+  p_submission_id bigint,
+  p_lease_token uuid,
+  p_restore_prior_pending boolean DEFAULT false
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_sub record;
+  v_prior_pending boolean;
+  v_sweep_active boolean;
+BEGIN
+  SELECT s.assignment_id, s.is_active, s.activate_on_ingestion_complete
+  INTO v_sub
+  FROM public.submissions s
+  WHERE s.id = p_submission_id
+  FOR UPDATE;
+
+  DELETE FROM public.pr_submission_ingestion_leases
+  WHERE submission_id = p_submission_id
+    AND lease_token = p_lease_token
+  RETURNING prior_ingestion_pending INTO v_prior_pending;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  IF COALESCE(p_restore_prior_pending, false) AND v_prior_pending = false THEN
+    PERFORM set_config('pawtograder.restoring_ingestion_pending', '1', true);
+    UPDATE public.submissions
+    SET ingestion_pending = false,
+        ingestion_leased_at = NULL
+    WHERE id = p_submission_id;
+    PERFORM set_config('pawtograder.restoring_ingestion_pending', '0', true);
+  ELSE
+    UPDATE public.submissions
+    SET ingestion_leased_at = NULL
+    WHERE id = p_submission_id
+      AND ingestion_leased_at IS NOT NULL;
+  END IF;
+
+  -- If releasing a lease for a deferred replacement submission that failed before completing,
+  -- immediately invalidate any scheduled auto-assign next_check_at (which may have been deferred
+  -- until this lease's 15-minute expiration) so the prior valid active submission is picked up on
+  -- the next cron tick instead of waiting up to 15 minutes.
+  IF v_sub.assignment_id IS NOT NULL
+     AND NOT COALESCE(v_sub.is_active, false)
+     AND COALESCE(v_sub.activate_on_ingestion_complete, false) = true THEN
+    v_sweep_active := NOT pg_try_advisory_xact_lock_shared(
+      hashtext('pawtograder_auto_assign_reviews'),
+      (v_sub.assignment_id % 2147483647)::integer
+    );
+
+    UPDATE public.assignment_grading_policies
+    SET next_check_at = NULL,
+        invalidation_seq = invalidation_seq + 1,
+        updated_at = now()
+    WHERE assignment_id = v_sub.assignment_id
+      AND enabled = true
+      AND (next_check_at IS NOT NULL OR v_sweep_active);
+  END IF;
+
+  RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.release_pr_submission_ingestion_lease(bigint, uuid, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.release_pr_submission_ingestion_lease(bigint, uuid, boolean) TO service_role;
+
+-- Atomically verify an active, non-expired ingestion lease and insert a submission_files row
+-- under the global submissions -> pr_submission_ingestion_leases lock hierarchy so a stalled
+-- worker whose lease was reclaimed can never insert rows into a replacement worker's snapshot.
+CREATE OR REPLACE FUNCTION public.insert_submission_file_with_lease(
+  p_submission_id bigint,
+  p_lease_token uuid,
+  p_name text,
+  p_class_id bigint,
+  p_is_binary boolean,
+  p_file_size bigint,
+  p_profile_id uuid DEFAULT NULL,
+  p_assignment_group_id bigint DEFAULT NULL,
+  p_contents text DEFAULT NULL,
+  p_mime_type text DEFAULT NULL,
+  p_storage_key text DEFAULT NULL,
+  p_stale_after_seconds integer DEFAULT 900
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_lease record;
+  v_sub_leased_at timestamptz;
+BEGIN
+  SELECT s.ingestion_leased_at
+  INTO v_sub_leased_at
+  FROM public.submissions s
+  WHERE s.id = p_submission_id
+  FOR NO KEY UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  SELECT l.lease_token, l.leased_at
+  INTO v_lease
+  FROM public.pr_submission_ingestion_leases l
+  WHERE l.submission_id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND
+     OR v_lease.lease_token IS DISTINCT FROM p_lease_token
+     OR v_lease.leased_at <= now() - make_interval(secs => GREATEST(COALESCE(p_stale_after_seconds, 900), 1)) THEN
+    RETURN false;
+  END IF;
+
+  -- Throttle lease-heartbeat writes to at most once every 30s so ingesting hundreds of files
+  -- does not trigger per-file UPDATEs (audit rows + realtime broadcasts) on public.submissions.
+  IF v_lease.leased_at < now() - interval '30 seconds' THEN
+    UPDATE public.pr_submission_ingestion_leases
+    SET leased_at = now()
+    WHERE submission_id = p_submission_id
+      AND lease_token = p_lease_token;
+  END IF;
+
+  IF v_sub_leased_at IS NULL OR v_sub_leased_at < now() - interval '30 seconds' THEN
+    UPDATE public.submissions
+    SET ingestion_leased_at = now()
+    WHERE id = p_submission_id;
+  END IF;
+
+  INSERT INTO public.submission_files (
+    submission_id,
+    name,
+    profile_id,
+    assignment_group_id,
+    contents,
+    class_id,
+    is_binary,
+    file_size,
+    mime_type,
+    storage_key
+  ) VALUES (
+    p_submission_id,
+    p_name,
+    p_profile_id,
+    p_assignment_group_id,
+    p_contents,
+    p_class_id,
+    p_is_binary,
+    p_file_size,
+    p_mime_type,
+    p_storage_key
+  );
+
+  RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.insert_submission_file_with_lease(bigint, uuid, text, bigint, boolean, bigint, uuid, bigint, text, text, text, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.insert_submission_file_with_lease(bigint, uuid, text, bigint, boolean, bigint, uuid, bigint, text, text, text, integer) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.delete_rejected_submission_with_lease(
+  p_submission_id bigint,
+  p_lease_token uuid,
+  p_check_only boolean DEFAULT false
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_sub record;
+  v_current_token uuid;
+  v_sweep_active boolean;
+BEGIN
+  SELECT s.assignment_id, s.profile_id, s.assignment_group_id, s.is_active, s.activate_on_ingestion_complete
+  INTO v_sub
+  FROM public.submissions s
+  WHERE s.id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  SELECT l.lease_token
+  INTO v_current_token
+  FROM public.pr_submission_ingestion_leases l
+  WHERE l.submission_id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_current_token IS DISTINCT FROM p_lease_token THEN
+    RAISE EXCEPTION 'Lost ingestion lease before deleting rejected submission %', p_submission_id;
+  END IF;
+
+  -- When p_check_only is true, run the full delete sequence inside a subtransaction and roll it
+  -- back upon success so safeCleanupRejectedSubmission can verify that no NO ACTION FK (23503)
+  -- blocks deletion BEFORE touching Storage, while still throwing on Storage delete failures with
+  -- DB rows intact for retryable cleanup.
+  BEGIN
+    -- Break circular reference submissions.grading_review_id -> submission_reviews.
+    -- New submissions created via create_submission_with_ingestion_lease have is_active = false
+    -- until ingestion completes, so this UPDATE does not fire deactivation triggers or disturb
+    -- any prior active submission's reviews/grades. If a previously-active reused row is ever
+    -- rejected, flush deferred triggers so its review_assignments migrate before deletion.
+    UPDATE public.submissions
+    SET grading_review_id = NULL,
+        is_active = false
+    WHERE id = p_submission_id;
+
+    IF v_sub.is_active THEN
+      SET CONSTRAINTS ALL IMMEDIATE;
+      SET CONSTRAINTS ALL DEFERRED;
+    END IF;
+
+    -- Clear only the child rows the create-submission path writes. Any unexpected child rows
+    -- (grades, comments, artifacts, regrade requests, check runs, tombstones) have NO ACTION FKs
+    -- and fail safe with 23503. Record any binary Storage keys into pending_storage_deletions in
+    -- the SAME transaction so Storage blobs are never touched before DB deletion commits and never
+    -- orphaned if Storage removal fails afterward.
+    INSERT INTO public.pending_storage_deletions (submission_id_ref, bucket, storage_key)
+    SELECT p_submission_id, 'submission-files', sf.storage_key
+    FROM public.submission_files sf
+    WHERE sf.submission_id = p_submission_id
+      AND sf.is_binary = true
+      AND sf.storage_key IS NOT NULL
+      AND length(sf.storage_key) > 0;
+
+    -- Refuse to delete a submission that already carries hand-grading data (completed/released
+    -- review, grader/checker attribution, manual tweak/notes, per-student tweaks/totals/notes,
+    -- rubric part student assignments, or non-zero scores) so a historical repair can never
+    -- discard grading work per AGENTS.md.
+    IF EXISTS (
+      SELECT 1
+      FROM public.submission_reviews sr
+      WHERE sr.submission_id = p_submission_id
+        AND (
+          sr.completed_at IS NOT NULL
+          OR sr.completed_by IS NOT NULL
+          OR sr.checked_at IS NOT NULL
+          OR sr.checked_by IS NOT NULL
+          OR sr.released = true
+          OR sr.grader IS NOT NULL
+          OR sr.meta_grader IS NOT NULL
+          OR COALESCE(sr.tweak, 0) <> 0
+          OR NULLIF(btrim(COALESCE(sr.tweak_note, '')), '') IS NOT NULL
+          OR COALESCE(sr.total_score, 0) <> 0
+          OR COALESCE(sr.total_autograde_score, 0) <> 0
+          OR (sr.per_student_tweaks IS NOT NULL AND sr.per_student_tweaks <> '{}'::jsonb AND sr.per_student_tweaks <> 'null'::jsonb)
+          OR (sr.per_student_tweak_notes IS NOT NULL AND sr.per_student_tweak_notes <> '{}'::jsonb AND sr.per_student_tweak_notes <> 'null'::jsonb)
+          OR (sr.individual_scores IS NOT NULL AND sr.individual_scores <> '{}'::jsonb AND sr.individual_scores <> 'null'::jsonb)
+          OR (sr.per_student_grading_totals IS NOT NULL AND sr.per_student_grading_totals <> '{}'::jsonb AND sr.per_student_grading_totals <> 'null'::jsonb)
+          OR sr.per_student_grading_shared_base IS NOT NULL
+          OR (sr.rubric_part_student_assignments IS NOT NULL AND sr.rubric_part_student_assignments <> '{}'::jsonb AND sr.rubric_part_student_assignments <> 'null'::jsonb)
+        )
+    ) THEN
+      RAISE EXCEPTION 'Refusing to delete submission % with existing grading review data', p_submission_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+
+    DELETE FROM public.submission_reviews
+    WHERE submission_id = p_submission_id;
+
+    DELETE FROM public.submission_files
+    WHERE submission_id = p_submission_id;
+
+    DELETE FROM public.pr_submission_ingestion_leases
+    WHERE submission_id = p_submission_id
+      AND lease_token = p_lease_token;
+
+    DELETE FROM public.submissions
+    WHERE id = p_submission_id;
+
+    IF COALESCE(p_check_only, false) THEN
+      SET CONSTRAINTS ALL IMMEDIATE;
+      SET CONSTRAINTS ALL DEFERRED;
+      RAISE EXCEPTION USING ERRCODE = 'P0099';
+    END IF;
+  EXCEPTION
+    WHEN SQLSTATE 'P0099' THEN
+      RETURN true;
+  END;
+
+  -- Deleting a rejected deferred replacement submission clears the lease that may have deferred
+  -- auto-assignment for the prior valid active submission; invalidate next_check_at immediately
+  -- (only after the actual delete commits past the p_check_only preflight branch).
+  IF v_sub.assignment_id IS NOT NULL
+     AND NOT COALESCE(v_sub.is_active, false)
+     AND COALESCE(v_sub.activate_on_ingestion_complete, false) = true THEN
+    v_sweep_active := NOT pg_try_advisory_xact_lock_shared(
+      hashtext('pawtograder_auto_assign_reviews'),
+      (v_sub.assignment_id % 2147483647)::integer
+    );
+
+    UPDATE public.assignment_grading_policies
+    SET next_check_at = NULL,
+        invalidation_seq = invalidation_seq + 1,
+        updated_at = now()
+    WHERE assignment_id = v_sub.assignment_id
+      AND enabled = true
+      AND (next_check_at IS NOT NULL OR v_sweep_active);
+  END IF;
+
+  RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.delete_rejected_submission_with_lease(bigint, uuid, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.delete_rejected_submission_with_lease(bigint, uuid, boolean) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.renew_pr_submission_ingestion_lease(
+  p_submission_id bigint,
+  p_lease_token uuid
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_updated integer := 0;
+BEGIN
+  -- Lock submissions before pr_submission_ingestion_leases (matching global lock order) so
+  -- updating ingestion_leased_at never inverts locks with claim/release/complete.
+  PERFORM 1
+  FROM public.submissions s
+  WHERE s.id = p_submission_id
+  FOR UPDATE;
+
+  UPDATE public.pr_submission_ingestion_leases
+  SET leased_at = now()
+  WHERE submission_id = p_submission_id
+    AND lease_token = p_lease_token;
+
+  GET DIAGNOSTICS v_updated = ROW_COUNT;
+  IF v_updated > 0 THEN
+    -- Throttle mirrored submissions.ingestion_leased_at writes to at most once every 30s so
+    -- frequent explicit renewals never generate redundant audit rows or realtime broadcasts.
+    UPDATE public.submissions
+    SET ingestion_leased_at = now()
+    WHERE id = p_submission_id
+      AND (ingestion_leased_at IS NULL OR ingestion_leased_at < now() - interval '30 seconds');
+  END IF;
+
+  RETURN v_updated > 0;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.renew_pr_submission_ingestion_lease(bigint, uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.renew_pr_submission_ingestion_lease(bigint, uuid) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.complete_pr_submission_ingestion_lease(
+  p_submission_id bigint,
+  p_lease_token uuid,
+  p_activate_if_latest boolean DEFAULT false,
+  p_bypass_early_finalization boolean DEFAULT false
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_sub record;
+  v_current_token uuid;
+  v_prior_pending boolean;
+  v_submitter text;
+  v_counter_group_id bigint;
+  v_counter_profile_id uuid;
+  v_in_group boolean := false;
+  v_pr_link_confirmed boolean := true;
+  v_finalized_early boolean := false;
+  v_newer_active_exists boolean := false;
+  r record;
+BEGIN
+  -- Unlocked read for submitter key so we can acquire the global submitter locks BEFORE locking
+  -- the submissions row when activation may occur (same lock order as submission_promote_to_active,
+  -- submission_set_active, and submissions_insert_hook_optimized).
+  SELECT s.assignment_id, s.profile_id, s.assignment_group_id, s.is_active, s.is_not_graded, s.ordinal,
+         s.activate_on_ingestion_complete, s.activation_expected_active_submission_id,
+         s.ingestion_completed_once, s.submitted_via, s.repository, s.pr_number, s.staff_triggered
+  INTO v_sub
+  FROM public.submissions s
+  WHERE s.id = p_submission_id;
+
+  IF NOT FOUND THEN
+    DELETE FROM public.pr_submission_ingestion_leases WHERE submission_id = p_submission_id;
+    RETURN false;
+  END IF;
+
+  IF COALESCE(p_activate_if_latest, false)
+     AND NOT COALESCE(v_sub.is_not_graded, false)
+     AND (NOT COALESCE(v_sub.is_active, false) OR v_sub.submitted_via = 'pr') THEN
+    v_submitter := coalesce('g' || v_sub.assignment_group_id::text, 'p' || v_sub.profile_id::text);
+    IF v_submitter IS NOT NULL THEN
+      PERFORM pg_advisory_xact_lock(
+        hashtextextended('promote_push_direct_submission:' || v_sub.assignment_id::text || ':' || v_submitter, 0)
+      );
+    END IF;
+
+    IF v_sub.assignment_group_id IS NOT NULL THEN
+      v_counter_group_id := v_sub.assignment_group_id;
+      v_counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+    ELSIF v_sub.profile_id IS NOT NULL THEN
+      v_counter_group_id := 0;
+      v_counter_profile_id := v_sub.profile_id;
+    END IF;
+
+    IF v_counter_profile_id IS NOT NULL THEN
+      INSERT INTO public.submission_ordinal_counters
+        (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+      VALUES (v_sub.assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+      ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+
+      PERFORM 1
+      FROM public.submission_ordinal_counters
+      WHERE assignment_id = v_sub.assignment_id
+        AND assignment_group_id = v_counter_group_id
+        AND profile_id = v_counter_profile_id
+      FOR UPDATE;
+    END IF;
+
+    -- Serialize deferred activation with finalize_submission_early / due-date exceptions BEFORE
+    -- locking public.submissions rows (matching _auto_assign_reviews_for_assignment's lock order:
+    -- due-date-exception lock -> submissions FOR UPDATE) so early finalization cannot race with
+    -- deferred promotion without any deadlock risk.
+    IF v_sub.assignment_group_id IS NOT NULL OR v_sub.profile_id IS NOT NULL THEN
+      PERFORM public.acquire_assignment_due_date_exception_lock(
+        v_sub.assignment_id,
+        CASE WHEN v_sub.assignment_group_id IS NULL THEN v_sub.profile_id ELSE NULL END,
+        v_sub.assignment_group_id
+      );
+    END IF;
+  END IF;
+
+  SELECT s.assignment_id, s.profile_id, s.assignment_group_id, s.is_active, s.is_not_graded, s.ordinal,
+         s.activate_on_ingestion_complete, s.activation_expected_active_submission_id,
+         s.ingestion_completed_once, s.submitted_via, s.repository, s.pr_number, s.staff_triggered
+  INTO v_sub
+  FROM public.submissions s
+  WHERE s.id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    DELETE FROM public.pr_submission_ingestion_leases WHERE submission_id = p_submission_id;
+    RETURN false;
+  END IF;
+
+  SELECT l.lease_token, l.prior_ingestion_pending
+  INTO v_current_token, v_prior_pending
+  FROM public.pr_submission_ingestion_leases l
+  WHERE l.submission_id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_current_token IS DISTINCT FROM p_lease_token THEN
+    RETURN false;
+  END IF;
+
+  DELETE FROM public.pr_submission_ingestion_leases
+  WHERE submission_id = p_submission_id;
+
+  -- Activate deferred submission atomically on completion ONLY when the row itself carries
+  -- activate_on_ingestion_complete = true (persisted across lease crashes/reclaims, cancelled by
+  -- manual submission_set_active, and never set on previously completed submissions being
+  -- re-ingested), unless a newer submission is already active, an individual submitter joined a
+  -- group, or (for PR submissions) the PR link is no longer confirmed.
+  IF COALESCE(p_activate_if_latest, false)
+     AND COALESCE(v_sub.activate_on_ingestion_complete, false) = true
+     AND NOT COALESCE(v_sub.is_active, false)
+     AND NOT COALESCE(v_sub.is_not_graded, false) THEN
+    IF v_sub.submitted_via = 'pr' THEN
+      SELECT EXISTS (
+        SELECT 1
+        FROM public.submission_pr_links l
+        WHERE l.assignment_id = v_sub.assignment_id
+          AND l.pr_repo = v_sub.repository
+          AND l.pr_number = v_sub.pr_number
+          AND l.confirmed = true
+          AND (
+            (v_sub.assignment_group_id IS NOT NULL AND l.assignment_group_id = v_sub.assignment_group_id)
+            OR (v_sub.assignment_group_id IS NULL AND l.profile_id = v_sub.profile_id AND l.assignment_group_id IS NULL)
+          )
+      ) INTO v_pr_link_confirmed;
+    END IF;
+
+    IF v_pr_link_confirmed THEN
+      IF v_sub.assignment_group_id IS NOT NULL THEN
+        IF NOT (COALESCE(p_bypass_early_finalization, false) OR COALESCE(v_sub.staff_triggered, false)) THEN
+          v_finalized_early := public._active_early_finalization_at(
+            v_sub.assignment_id,
+            NULL,
+            v_sub.assignment_group_id
+          ) IS NOT NULL;
+        END IF;
+
+        IF NOT v_finalized_early THEN
+          SELECT EXISTS (
+            SELECT 1
+            FROM public.submissions s
+            WHERE s.assignment_id = v_sub.assignment_id
+              AND s.assignment_group_id = v_sub.assignment_group_id
+              AND s.is_active = true
+              -- Only allow displacing a newer active submission while it is STILL pending AND
+              -- carries activate_on_ingestion_complete = true (so it will independently reconcile
+              -- activation via complete_pr_submission_ingestion_lease if it succeeds). Never
+              -- displace a newer active push-direct submission (activate_on_ingestion_complete = false)
+              -- whose completion path only clears ingestion_pending.
+              AND (
+                COALESCE(s.ingestion_pending, false) = false
+                OR COALESCE(s.activate_on_ingestion_complete, false) = false
+              )
+              AND s.id <> p_submission_id
+              AND (
+                v_sub.submitted_via IS DISTINCT FROM 'pr'
+                OR (
+                  s.repository = v_sub.repository
+                  AND s.pr_number = v_sub.pr_number
+                  AND (
+                    v_sub.activation_expected_active_submission_id IS NULL
+                    OR s.id IS DISTINCT FROM v_sub.activation_expected_active_submission_id
+                  )
+                )
+              )
+              AND (
+                COALESCE(s.ordinal, 0) > COALESCE(v_sub.ordinal, 0)
+                OR (COALESCE(s.ordinal, 0) = COALESCE(v_sub.ordinal, 0) AND s.id > p_submission_id)
+              )
+          ) INTO v_newer_active_exists;
+
+          IF NOT v_newer_active_exists THEN
+            UPDATE public.submissions
+            SET is_active = false
+            WHERE assignment_id = v_sub.assignment_id
+              AND assignment_group_id = v_sub.assignment_group_id
+              AND is_active = true
+              AND id <> p_submission_id;
+
+            -- Clear superseded deferred-activation flags (older ordinals on this submitter, plus
+            -- any other PR's pending rows when promoting the confirmed PR) so failed earlier pushes
+            -- do not continue showing "File sync pending" once a newer submission is active, while
+            -- preserving any even-newer in-flight deferred submission.
+            UPDATE public.submissions
+            SET activate_on_ingestion_complete = false,
+                activation_expected_active_submission_id = NULL
+            WHERE assignment_id = v_sub.assignment_id
+              AND assignment_group_id = v_sub.assignment_group_id
+              AND id <> p_submission_id
+              AND activation_expected_active_submission_id IS DISTINCT FROM p_submission_id
+              AND (activate_on_ingestion_complete = true OR activation_expected_active_submission_id IS NOT NULL)
+              AND (
+                COALESCE(ordinal, 0) < COALESCE(v_sub.ordinal, 0)
+                OR (COALESCE(ordinal, 0) = COALESCE(v_sub.ordinal, 0) AND id < p_submission_id)
+                OR (
+                  v_sub.submitted_via = 'pr'
+                  AND (repository IS DISTINCT FROM v_sub.repository OR pr_number IS DISTINCT FROM v_sub.pr_number)
+                )
+              );
+
+            FOR r IN (
+              WITH demoted AS (
+                UPDATE public.submissions s
+                SET is_active = false
+                FROM public.assignment_groups_members agm
+                WHERE agm.assignment_id = v_sub.assignment_id
+                  AND agm.assignment_group_id = v_sub.assignment_group_id
+                  AND s.assignment_id = v_sub.assignment_id
+                  AND s.profile_id = agm.profile_id
+                  AND s.assignment_group_id IS NULL
+                  AND s.is_active = true
+                RETURNING s.profile_id
+              )
+              SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+              FROM demoted d
+              JOIN public.gradebook_column_students gcs ON gcs.student_id = d.profile_id
+              JOIN public.gradebook_columns gc
+                ON gc.id = gcs.gradebook_column_id
+               AND gc.dependencies->'assignments' @> to_jsonb(ARRAY[v_sub.assignment_id]::bigint[])
+            ) LOOP
+              PERFORM public.enqueue_gradebook_row_recalculation(
+                r.class_id, r.gradebook_id, r.student_id, r.is_private, 'group_submission_demote_individual', NULL
+              );
+            END LOOP;
+
+            UPDATE public.submissions
+            SET ingestion_pending = false,
+                ingestion_leased_at = NULL,
+                ingestion_completed_once = true,
+                activate_on_ingestion_complete = false,
+                activation_expected_active_submission_id = NULL,
+                is_active = true
+            WHERE id = p_submission_id;
+
+            RETURN true;
+          END IF;
+        END IF;
+      ELSIF v_sub.profile_id IS NOT NULL THEN
+        SELECT EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm
+          WHERE agm.assignment_id = v_sub.assignment_id
+            AND agm.profile_id = v_sub.profile_id
+        ) INTO v_in_group;
+
+        IF NOT (COALESCE(p_bypass_early_finalization, false) OR COALESCE(v_sub.staff_triggered, false)) THEN
+          v_finalized_early := public._active_early_finalization_at(
+            v_sub.assignment_id,
+            v_sub.profile_id,
+            NULL
+          ) IS NOT NULL;
+        END IF;
+
+        IF NOT v_in_group AND NOT v_finalized_early THEN
+          SELECT EXISTS (
+            SELECT 1
+            FROM public.submissions s
+            WHERE s.assignment_id = v_sub.assignment_id
+              AND s.profile_id = v_sub.profile_id
+              AND s.assignment_group_id IS NULL
+              AND s.is_active = true
+              -- Only allow displacing a newer active submission while it is STILL pending AND
+              -- carries activate_on_ingestion_complete = true (so it will independently reconcile
+              -- activation via complete_pr_submission_ingestion_lease if it succeeds). Never
+              -- displace a newer active push-direct submission (activate_on_ingestion_complete = false)
+              -- whose completion path only clears ingestion_pending.
+              AND (
+                COALESCE(s.ingestion_pending, false) = false
+                OR COALESCE(s.activate_on_ingestion_complete, false) = false
+              )
+              AND s.id <> p_submission_id
+              AND (
+                v_sub.submitted_via IS DISTINCT FROM 'pr'
+                OR (
+                  s.repository = v_sub.repository
+                  AND s.pr_number = v_sub.pr_number
+                  AND (
+                    v_sub.activation_expected_active_submission_id IS NULL
+                    OR s.id IS DISTINCT FROM v_sub.activation_expected_active_submission_id
+                  )
+                )
+              )
+              AND (
+                COALESCE(s.ordinal, 0) > COALESCE(v_sub.ordinal, 0)
+                OR (COALESCE(s.ordinal, 0) = COALESCE(v_sub.ordinal, 0) AND s.id > p_submission_id)
+              )
+          ) INTO v_newer_active_exists;
+
+          IF NOT v_newer_active_exists THEN
+            UPDATE public.submissions
+            SET is_active = false
+            WHERE assignment_id = v_sub.assignment_id
+              AND profile_id = v_sub.profile_id
+              AND assignment_group_id IS NULL
+              AND is_active = true
+              AND id <> p_submission_id;
+
+            -- Clear superseded deferred-activation flags (older ordinals on this submitter, plus
+            -- any other PR's pending rows when promoting the confirmed PR) so failed earlier pushes
+            -- do not continue showing "File sync pending" once a newer submission is active, while
+            -- preserving any even-newer in-flight deferred submission.
+            UPDATE public.submissions
+            SET activate_on_ingestion_complete = false,
+                activation_expected_active_submission_id = NULL
+            WHERE assignment_id = v_sub.assignment_id
+              AND profile_id = v_sub.profile_id
+              AND assignment_group_id IS NULL
+              AND id <> p_submission_id
+              AND activation_expected_active_submission_id IS DISTINCT FROM p_submission_id
+              AND (activate_on_ingestion_complete = true OR activation_expected_active_submission_id IS NOT NULL)
+              AND (
+                COALESCE(ordinal, 0) < COALESCE(v_sub.ordinal, 0)
+                OR (COALESCE(ordinal, 0) = COALESCE(v_sub.ordinal, 0) AND id < p_submission_id)
+                OR (
+                  v_sub.submitted_via = 'pr'
+                  AND (repository IS DISTINCT FROM v_sub.repository OR pr_number IS DISTINCT FROM v_sub.pr_number)
+                )
+              );
+
+            UPDATE public.submissions
+            SET ingestion_pending = false,
+                ingestion_leased_at = NULL,
+                ingestion_completed_once = true,
+                activate_on_ingestion_complete = false,
+                activation_expected_active_submission_id = NULL,
+                is_active = true
+            WHERE id = p_submission_id;
+
+            RETURN true;
+          END IF;
+        END IF;
+      END IF;
+    END IF;
+  END IF;
+
+  -- When completing a duplicate-run re-ingestion of a previously completed submission
+  -- (prior_ingestion_pending = false OR ingestion_completed_once = true, which persists across
+  -- recoverable lease release + retry as well as stale reclaim), signal the submission-eligibility
+  -- trigger not to treat the pending -> complete restoration as a new submission or extend deadlines.
+  IF v_prior_pending = false OR COALESCE(v_sub.ingestion_completed_once, false) = true THEN
+    PERFORM set_config('pawtograder.restoring_ingestion_pending', '1', true);
+  END IF;
+
+  UPDATE public.submissions
+  SET ingestion_pending = false,
+      ingestion_leased_at = NULL,
+      ingestion_completed_once = true,
+      activate_on_ingestion_complete = false,
+      activation_expected_active_submission_id = NULL
+  WHERE id = p_submission_id
+    AND (
+      ingestion_pending = true
+      OR ingestion_completed_once = false
+      OR activate_on_ingestion_complete = true
+      OR activation_expected_active_submission_id IS NOT NULL
+    );
+
+  IF v_prior_pending = false OR COALESCE(v_sub.ingestion_completed_once, false) = true THEN
+    PERFORM set_config('pawtograder.restoring_ingestion_pending', '0', true);
+  END IF;
+
+  -- When an already-active PR submission completes syncing (e.g. overlapping initial push B inserted
+  -- active while push A was still pending), clear older superseded deferred-activation flags on
+  -- the same submitter ONLY if this completing PR is still the confirmed PR. If the student
+  -- confirmed another PR (PR B) while this active PR A was still syncing, PR A is no longer
+  -- confirmed and must NOT cancel PR B's deferred activation.
+  IF COALESCE(p_activate_if_latest, false)
+     AND COALESCE(v_sub.is_active, false) = true
+     AND v_sub.submitted_via = 'pr' THEN
+    SELECT EXISTS (
+      SELECT 1
+      FROM public.submission_pr_links l
+      WHERE l.assignment_id = v_sub.assignment_id
+        AND l.pr_repo = v_sub.repository
+        AND l.pr_number = v_sub.pr_number
+        AND l.confirmed = true
+        AND (
+          (v_sub.assignment_group_id IS NOT NULL AND l.assignment_group_id = v_sub.assignment_group_id)
+          OR (v_sub.assignment_group_id IS NULL AND l.profile_id = v_sub.profile_id AND l.assignment_group_id IS NULL)
+        )
+    ) INTO v_pr_link_confirmed;
+
+    IF v_pr_link_confirmed THEN
+      IF v_sub.assignment_group_id IS NOT NULL THEN
+        UPDATE public.submissions
+        SET activate_on_ingestion_complete = false,
+            activation_expected_active_submission_id = NULL
+        WHERE assignment_id = v_sub.assignment_id
+          AND assignment_group_id = v_sub.assignment_group_id
+          AND id <> p_submission_id
+          AND activation_expected_active_submission_id IS DISTINCT FROM p_submission_id
+          AND (activate_on_ingestion_complete = true OR activation_expected_active_submission_id IS NOT NULL)
+          AND (
+            COALESCE(ordinal, 0) < COALESCE(v_sub.ordinal, 0)
+            OR (COALESCE(ordinal, 0) = COALESCE(v_sub.ordinal, 0) AND id < p_submission_id)
+            OR repository IS DISTINCT FROM v_sub.repository
+            OR pr_number IS DISTINCT FROM v_sub.pr_number
+          );
+      ELSIF v_sub.profile_id IS NOT NULL THEN
+        UPDATE public.submissions
+        SET activate_on_ingestion_complete = false,
+            activation_expected_active_submission_id = NULL
+        WHERE assignment_id = v_sub.assignment_id
+          AND profile_id = v_sub.profile_id
+          AND assignment_group_id IS NULL
+          AND id <> p_submission_id
+          AND activation_expected_active_submission_id IS DISTINCT FROM p_submission_id
+          AND (activate_on_ingestion_complete = true OR activation_expected_active_submission_id IS NOT NULL)
+          AND (
+            COALESCE(ordinal, 0) < COALESCE(v_sub.ordinal, 0)
+            OR (COALESCE(ordinal, 0) = COALESCE(v_sub.ordinal, 0) AND id < p_submission_id)
+            OR repository IS DISTINCT FROM v_sub.repository
+            OR pr_number IS DISTINCT FROM v_sub.pr_number
+          );
+      END IF;
+    END IF;
+  END IF;
+
+  RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.complete_pr_submission_ingestion_lease(bigint, uuid, boolean, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.complete_pr_submission_ingestion_lease(bigint, uuid, boolean, boolean) TO service_role;
+
+-- Reconcile legacy fileless PR / unassigned workflow submissions when a previously archived
+-- assignment or class is unarchived (the one-time migration backfill is bounded to active
+-- courses/assignments to avoid scanning archived historical terms).
+CREATE OR REPLACE FUNCTION public._backfill_fileless_submissions_on_unarchive()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF TG_TABLE_NAME = 'assignments' THEN
+    UPDATE public.submissions s
+    SET ingestion_pending = true
+    WHERE s.assignment_id = NEW.id
+      AND s.ingestion_pending = false
+      AND (
+        s.submitted_via = 'pr'
+        OR (
+          NEW.assignment_type::text = 'code'
+          AND NEW.repo_mode::text IS DISTINCT FROM 'no_submission'
+          AND COALESCE(s.run_number, 0) > 0
+          AND s.submitted_via IS DISTINCT FROM 'manual'
+          AND s.submitted_via IS DISTINCT FROM 'upload'
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.submission_files sf
+        WHERE sf.submission_id = s.id
+      );
+  ELSIF TG_TABLE_NAME = 'classes' THEN
+    UPDATE public.submissions s
+    SET ingestion_pending = true
+    FROM public.assignments a
+    WHERE a.id = s.assignment_id
+      AND a.class_id = NEW.id
+      AND a.archived_at IS NULL
+      AND s.ingestion_pending = false
+      AND (
+        s.submitted_via = 'pr'
+        OR (
+          a.assignment_type::text = 'code'
+          AND a.repo_mode::text IS DISTINCT FROM 'no_submission'
+          AND COALESCE(s.run_number, 0) > 0
+          AND s.submitted_via IS DISTINCT FROM 'manual'
+          AND s.submitted_via IS DISTINCT FROM 'upload'
+        )
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.submission_files sf
+        WHERE sf.submission_id = s.id
+      );
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._backfill_fileless_submissions_on_unarchive() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_backfill_fileless_submissions_on_assignment_unarchive ON public.assignments;
+CREATE TRIGGER trg_backfill_fileless_submissions_on_assignment_unarchive
+AFTER UPDATE OF archived_at ON public.assignments
+FOR EACH ROW
+WHEN (OLD.archived_at IS NOT NULL AND NEW.archived_at IS NULL)
+EXECUTE FUNCTION public._backfill_fileless_submissions_on_unarchive();
+
+DROP TRIGGER IF EXISTS trg_backfill_fileless_submissions_on_class_unarchive ON public.classes;
+CREATE TRIGGER trg_backfill_fileless_submissions_on_class_unarchive
+AFTER UPDATE OF archived ON public.classes
+FOR EACH ROW
+WHEN (COALESCE(OLD.archived, false) = true AND COALESCE(NEW.archived, false) = false)
+EXECUTE FUNCTION public._backfill_fileless_submissions_on_unarchive();
+
+-- Atomically record a terminal missing-required-files rejection (grader_results ret_code = 101)
+-- and cancel deferred auto-activation on the submission in a single transaction while verifying
+-- lease ownership, so a failed grader_results insert can never clear activate_on_ingestion_complete
+-- and strand a subsequent retry inactive.
+CREATE OR REPLACE FUNCTION public.record_missing_required_files_rejection(
+  p_submission_id bigint,
+  p_lease_token uuid,
+  p_class_id bigint,
+  p_profile_id uuid,
+  p_assignment_group_id bigint,
+  p_error_message text
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_current_token uuid;
+BEGIN
+  PERFORM 1
+  FROM public.submissions s
+  WHERE s.id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Submission % not found when recording missing-required-files rejection', p_submission_id;
+  END IF;
+
+  SELECT l.lease_token
+  INTO v_current_token
+  FROM public.pr_submission_ingestion_leases l
+  WHERE l.submission_id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_current_token IS DISTINCT FROM p_lease_token THEN
+    RAISE EXCEPTION 'Lost ingestion lease before recording missing-required-files rejection for submission %', p_submission_id;
+  END IF;
+
+  INSERT INTO public.grader_results (
+    submission_id,
+    errors,
+    score,
+    ret_code,
+    lint_output,
+    lint_output_format,
+    lint_passed,
+    class_id,
+    profile_id,
+    assignment_group_id
+  ) VALUES (
+    p_submission_id,
+    jsonb_build_object('error', p_error_message),
+    0,
+    101,
+    '',
+    'text',
+    false,
+    p_class_id,
+    p_profile_id,
+    p_assignment_group_id
+  );
+
+  UPDATE public.submissions
+  SET activate_on_ingestion_complete = false
+  WHERE id = p_submission_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.record_missing_required_files_rejection(bigint, uuid, bigint, uuid, bigint, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.record_missing_required_files_rejection(bigint, uuid, bigint, uuid, bigint, text) TO service_role;
+
+-- Atomically insert a push-direct submission while serialized with finalize_submission_early
+-- under the global lock hierarchy (promote_push_direct_submission -> submission_ordinal_counters ->
+-- assignment_due_date_exception_lock -> submissions). Returns NULL without inserting or displacing
+-- the active submission if an active early finalization is in effect (unless staff/not-graded).
+CREATE OR REPLACE FUNCTION public.create_push_direct_submission_row(
+  p_assignment_id bigint,
+  p_class_id bigint,
+  p_repository text,
+  p_repository_id bigint,
+  p_sha text,
+  p_profile_id uuid DEFAULT NULL,
+  p_assignment_group_id bigint DEFAULT NULL,
+  p_is_not_graded boolean DEFAULT false,
+  p_bypass_early_finalization boolean DEFAULT false
+)
+RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_submitter text;
+  v_counter_group_id bigint;
+  v_counter_profile_id uuid;
+  v_submission_id bigint;
+BEGIN
+  v_submitter := COALESCE('g' || p_assignment_group_id::text, 'p' || p_profile_id::text);
+  IF v_submitter IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('promote_push_direct_submission:' || p_assignment_id::text || ':' || v_submitter, 0)
+    );
+  END IF;
+
+  IF p_assignment_group_id IS NOT NULL THEN
+    v_counter_group_id := p_assignment_group_id;
+    v_counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+  ELSIF p_profile_id IS NOT NULL THEN
+    v_counter_group_id := 0;
+    v_counter_profile_id := p_profile_id;
+  END IF;
+
+  IF v_counter_profile_id IS NOT NULL THEN
+    INSERT INTO public.submission_ordinal_counters
+      (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+    VALUES (p_assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+    ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+
+    PERFORM 1
+    FROM public.submission_ordinal_counters
+    WHERE assignment_id = p_assignment_id
+      AND assignment_group_id = v_counter_group_id
+      AND profile_id = v_counter_profile_id
+    FOR UPDATE;
+  END IF;
+
+  IF NOT COALESCE(p_bypass_early_finalization, false)
+     AND NOT COALESCE(p_is_not_graded, false)
+     AND (p_assignment_group_id IS NOT NULL OR p_profile_id IS NOT NULL) THEN
+    PERFORM public.acquire_assignment_due_date_exception_lock(
+      p_assignment_id,
+      CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id ELSE NULL END,
+      p_assignment_group_id
+    );
+
+    IF public._active_early_finalization_at(
+      p_assignment_id,
+      CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id ELSE NULL END,
+      p_assignment_group_id
+    ) IS NOT NULL THEN
+      RETURN NULL;
+    END IF;
+  END IF;
+
+  INSERT INTO public.submissions (
+    profile_id,
+    assignment_group_id,
+    assignment_id,
+    repository,
+    repository_id,
+    sha,
+    run_number,
+    run_attempt,
+    class_id,
+    submitted_via,
+    is_not_graded,
+    ingestion_pending
+  ) VALUES (
+    p_profile_id,
+    p_assignment_group_id,
+    p_assignment_id,
+    p_repository,
+    p_repository_id,
+    p_sha,
+    0,
+    0,
+    p_class_id,
+    'git',
+    COALESCE(p_is_not_graded, false),
+    true
+  )
+  RETURNING id INTO v_submission_id;
+
+  RETURN v_submission_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.create_push_direct_submission_row(bigint, bigint, text, bigint, text, uuid, bigint, boolean, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_push_direct_submission_row(bigint, bigint, text, bigint, text, uuid, bigint, boolean, boolean) TO service_role;
+
+-- Serialize push-direct promotions with finalize_submission_early under the global lock hierarchy
+-- so a delayed force-push delivery cannot displace an already-finalized submission.
+DROP FUNCTION IF EXISTS public.promote_push_direct_submission(bigint, bigint, bigint);
+CREATE OR REPLACE FUNCTION public.promote_push_direct_submission(
+  p_submission_id bigint,
+  p_newer_than_submission_id bigint,
+  p_expected_promotion_version bigint,
+  p_bypass_early_finalization boolean DEFAULT false
+) RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_sub public.submissions%ROWTYPE;
+  v_submitter text;
+  v_counter_group_id bigint;
+  v_counter_profile_id uuid;
+  v_version bigint;
+BEGIN
+  SELECT * INTO v_sub FROM public.submissions WHERE id = p_submission_id;
+  IF NOT FOUND THEN
+    RETURN 'missing';
+  END IF;
+  v_submitter := COALESCE('g' || v_sub.assignment_group_id::text, 'p' || v_sub.profile_id::text);
+
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended('promote_push_direct_submission:' || v_sub.assignment_id::text || ':' || v_submitter, 0)
+  );
+
+  IF v_sub.assignment_group_id IS NOT NULL THEN
+    v_counter_group_id := v_sub.assignment_group_id;
+    v_counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+  ELSIF v_sub.profile_id IS NOT NULL THEN
+    v_counter_group_id := 0;
+    v_counter_profile_id := v_sub.profile_id;
+  END IF;
+
+  IF v_counter_profile_id IS NOT NULL THEN
+    INSERT INTO public.submission_ordinal_counters
+      (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+    VALUES (v_sub.assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+    ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+
+    PERFORM 1
+    FROM public.submission_ordinal_counters
+    WHERE assignment_id = v_sub.assignment_id
+      AND assignment_group_id = v_counter_group_id
+      AND profile_id = v_counter_profile_id
+    FOR UPDATE;
+  END IF;
+
+  IF NOT COALESCE(p_bypass_early_finalization, false)
+     AND (v_sub.assignment_group_id IS NOT NULL OR v_sub.profile_id IS NOT NULL) THEN
+    PERFORM public.acquire_assignment_due_date_exception_lock(
+      v_sub.assignment_id,
+      CASE WHEN v_sub.assignment_group_id IS NULL THEN v_sub.profile_id ELSE NULL END,
+      v_sub.assignment_group_id
+    );
+
+    IF public._active_early_finalization_at(
+      v_sub.assignment_id,
+      CASE WHEN v_sub.assignment_group_id IS NULL THEN v_sub.profile_id ELSE NULL END,
+      v_sub.assignment_group_id
+    ) IS NOT NULL THEN
+      RETURN 'finalized_early';
+    END IF;
+  END IF;
+
+  SELECT * INTO v_sub FROM public.submissions WHERE id = p_submission_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN 'missing';
+  END IF;
+
+  SELECT v.version INTO v_version
+    FROM public.push_direct_promotion_versions v
+   WHERE v.assignment_id = v_sub.assignment_id AND v.submitter = v_submitter;
+  IF COALESCE(v_version, 0) <> COALESCE(p_expected_promotion_version, 0) THEN
+    RETURN 'superseded';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.submissions s
+    WHERE s.assignment_id = v_sub.assignment_id
+      AND s.id > p_newer_than_submission_id
+      AND s.id <> v_sub.id
+      AND (
+        (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
+        OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
+      )
+  ) THEN
+    RETURN 'superseded';
+  END IF;
+
+  UPDATE public.submissions s
+     SET is_active = false
+   WHERE s.assignment_id = v_sub.assignment_id
+     AND s.is_active
+     AND s.id <> v_sub.id
+     AND (
+       (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
+       OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
+     );
+
+  UPDATE public.submissions SET is_active = true WHERE id = v_sub.id AND NOT is_active;
+
+  INSERT INTO public.push_direct_promotion_versions (assignment_id, submitter, version)
+  VALUES (v_sub.assignment_id, v_submitter, 1)
+  ON CONFLICT (assignment_id, submitter) DO UPDATE
+    SET version = public.push_direct_promotion_versions.version + 1;
+  RETURN 'promoted';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.promote_push_direct_submission(bigint, bigint, bigint, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.promote_push_direct_submission(bigint, bigint, bigint, boolean) TO service_role;
+
+-- Schedule-parameterized mirror of _calculate_effective_due_date so triggers comparing OLD vs NEW
+-- assignment (due_date, minutes_due_after_lab) can compute exact effective-deadline deltas without
+-- overwriting manual per-student self-review due_date overrides.
+CREATE OR REPLACE FUNCTION public._calculate_effective_due_date_for_schedule(
+  p_class_id bigint,
+  p_due_date timestamptz,
+  p_minutes_due_after_lab integer,
+  p_student_profile_id uuid
+)
+RETURNS timestamptz
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_student_lab_section_id bigint;
+  v_lab_end_time time;
+  v_time_zone text;
+  v_most_recent_meeting_date date;
+BEGIN
+  IF p_minutes_due_after_lab IS NULL OR p_student_profile_id IS NULL THEN
+    RETURN p_due_date;
+  END IF;
+
+  SELECT ur.lab_section_id
+  INTO v_student_lab_section_id
+  FROM public.user_roles ur
+  WHERE ur.private_profile_id = p_student_profile_id
+    AND ur.class_id = p_class_id
+    AND ur.lab_section_id IS NOT NULL
+  LIMIT 1;
+
+  IF v_student_lab_section_id IS NULL THEN
+    RETURN p_due_date;
+  END IF;
+
+  SELECT COALESCE(ls.end_time, TIME '23:59:59')
+  INTO v_lab_end_time
+  FROM public.lab_sections ls
+  WHERE ls.id = v_student_lab_section_id;
+
+  IF NOT FOUND THEN
+    RETURN p_due_date;
+  END IF;
+
+  SELECT c.time_zone
+  INTO v_time_zone
+  FROM public.classes c
+  WHERE c.id = p_class_id;
+
+  IF v_time_zone IS NULL THEN
+    RETURN p_due_date;
+  END IF;
+
+  SELECT lsm.meeting_date
+  INTO v_most_recent_meeting_date
+  FROM public.lab_section_meetings lsm
+  WHERE lsm.lab_section_id = v_student_lab_section_id
+    AND ((lsm.meeting_date::text || ' ' || v_lab_end_time::text)::timestamp AT TIME ZONE v_time_zone) <= p_due_date
+    AND NOT lsm.cancelled
+  ORDER BY lsm.meeting_date DESC
+  LIMIT 1;
+
+  IF v_most_recent_meeting_date IS NULL THEN
+    RETURN p_due_date;
+  END IF;
+
+  RETURN ((v_most_recent_meeting_date::text || ' ' || v_lab_end_time::text)::timestamp AT TIME ZONE v_time_zone)
+    + (p_minutes_due_after_lab * INTERVAL '1 minute');
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._calculate_effective_due_date_for_schedule(bigint, timestamptz, integer, uuid) FROM PUBLIC, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public._effective_submission_due_date_for_schedule(
+  p_assignment_id bigint,
+  p_class_id bigint,
+  p_assignment_due timestamptz,
+  p_minutes_due_after_lab integer,
+  p_profile_id uuid,
+  p_assignment_group_id bigint
+)
+RETURNS timestamptz
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_effective_due timestamptz;
+BEGIN
+  IF p_assignment_group_id IS NOT NULL THEN
+    SELECT COALESCE(
+      MAX(
+        public._calculate_effective_due_date_for_schedule(p_class_id, p_assignment_due, p_minutes_due_after_lab, agm.profile_id)
+        + GREATEST(
+            interval '0',
+            COALESCE((
+              SELECT SUM(make_interval(hours => ei.hours, mins => ei.minutes))
+              FROM public.assignment_due_date_exceptions ei
+              WHERE ei.assignment_id = p_assignment_id
+                AND ei.student_id = agm.profile_id
+            ), interval '0')
+          )
+        + COALESCE((
+            SELECT SUM(make_interval(hours => eg.hours, mins => eg.minutes))
+            FROM public.assignment_due_date_exceptions eg
+            WHERE eg.assignment_id = p_assignment_id
+              AND eg.assignment_group_id = p_assignment_group_id
+          ), interval '0')
+      ),
+      p_assignment_due
+      + COALESCE((
+          SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.assignment_id = p_assignment_id
+            AND e.assignment_group_id = p_assignment_group_id
+        ), interval '0')
+    )
+    INTO v_effective_due
+    FROM public.assignment_groups_members agm
+    WHERE agm.assignment_group_id = p_assignment_group_id
+      AND agm.assignment_id = p_assignment_id
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.user_roles ur
+        WHERE ur.class_id = agm.class_id
+          AND ur.private_profile_id = agm.profile_id
+          AND ur.disabled = true
+      );
+
+    RETURN v_effective_due;
+  ELSIF p_profile_id IS NOT NULL THEN
+    RETURN public._calculate_effective_due_date_for_schedule(p_class_id, p_assignment_due, p_minutes_due_after_lab, p_profile_id)
+      + COALESCE((
+          SELECT SUM(make_interval(hours => e.hours, mins => e.minutes))
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.assignment_id = p_assignment_id
+            AND e.student_id = p_profile_id
+            AND e.assignment_group_id IS NULL
+        ), interval '0');
+  END IF;
+
+  RETURN p_assignment_due;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._effective_submission_due_date_for_schedule(bigint, bigint, timestamptz, integer, uuid, bigint) FROM PUBLIC, anon, authenticated;
+
+-- Shared readiness-adjusted baseline for self-review deadlines without an explicit release_at:
+-- when a submission was submitted before the coding deadline (or completed asynchronous file
+-- ingestion via complete_pr_submission_ingestion_lease) and its files arrived AFTER the coding
+-- deadline, anchor the self-review window at the file-readiness timestamp instead of creating or
+-- shifting from an already-elapsed coding deadline. Submissions already ready before the coding
+-- deadline (and pre-baked/non-delayed rows) keep p_coding_due unchanged.
+CREATE OR REPLACE FUNCTION public._self_review_readiness_baseline(
+  p_submission_id bigint,
+  p_coding_due timestamptz
+)
+RETURNS timestamptz
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  SELECT CASE
+    WHEN p_coding_due IS NULL THEN NULL
+    WHEN p_submission_id IS NULL THEN p_coding_due
+    ELSE COALESCE(
+      (
+        SELECT CASE
+          WHEN COALESCE(s.ingestion_completed_once, false) = true
+               OR s.created_at <= p_coding_due
+            THEN GREATEST(
+              p_coding_due,
+              COALESCE(
+                (SELECT MAX(sf.created_at) FROM public.submission_files sf WHERE sf.submission_id = s.id),
+                s.created_at
+              )
+            )
+          ELSE p_coding_due
+        END
+        FROM public.submissions s
+        WHERE s.id = p_submission_id
+      ),
+      p_coding_due
+    )
+  END;
+$$;
+
+REVOKE ALL ON FUNCTION public._self_review_readiness_baseline(bigint, timestamptz) FROM PUBLIC, anon, authenticated;
+
+-- Refresh an incomplete self-review's due_date whenever submission activation moves it onto a
+-- delayed-ingestion replacement submission (e.g. failed PR/Actions sync retried after the coding
+-- deadline), giving the student the same readiness-adjusted completion window while preserving
+-- explicit release dates and never shortening an existing deadline.
+CREATE OR REPLACE FUNCTION public._refresh_self_review_due_date_on_submission_move()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_self_review_rubric_id bigint;
+  v_deadline_offset integer;
+  v_release_at timestamptz;
+  v_review_round text;
+  v_sub_group_id bigint;
+  v_coding_due timestamptz;
+  v_ready_base timestamptz;
+  v_min_due timestamptz;
+BEGIN
+  IF TG_OP <> 'UPDATE'
+     OR NEW.submission_id IS NOT DISTINCT FROM OLD.submission_id
+     OR NEW.completed_at IS NOT NULL
+     OR NEW.release_date IS NOT NULL THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT a.self_review_rubric_id, ars.deadline_offset, ars.release_at
+  INTO v_self_review_rubric_id, v_deadline_offset, v_release_at
+  FROM public.assignments a
+  LEFT JOIN public.assignment_self_review_settings ars
+    ON ars.id = a.self_review_setting_id
+  WHERE a.id = NEW.assignment_id;
+
+  IF NOT FOUND OR v_release_at IS NOT NULL THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT r.review_round::text
+  INTO v_review_round
+  FROM public.rubrics r
+  WHERE r.id = NEW.rubric_id;
+
+  IF NEW.rubric_id IS DISTINCT FROM v_self_review_rubric_id
+     AND v_review_round IS DISTINCT FROM 'self-review' THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT s.assignment_group_id
+  INTO v_sub_group_id
+  FROM public.submissions s
+  WHERE s.id = NEW.submission_id;
+
+  IF NOT FOUND THEN
+    RETURN NEW;
+  END IF;
+
+  v_coding_due := public.calculate_final_due_date(
+    NEW.assignment_id,
+    CASE WHEN v_sub_group_id IS NULL THEN NEW.assignee_profile_id ELSE NULL END,
+    v_sub_group_id
+  );
+  v_ready_base := public._self_review_readiness_baseline(NEW.submission_id, v_coding_due);
+
+  IF v_coding_due IS NOT NULL AND v_ready_base IS NOT NULL AND v_ready_base > v_coding_due THEN
+    v_min_due := v_ready_base + make_interval(hours => COALESCE(v_deadline_offset, 0));
+    IF NEW.due_date IS NULL OR NEW.due_date < v_min_due THEN
+      NEW.due_date := v_min_due;
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._refresh_self_review_due_date_on_submission_move() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_refresh_self_review_due_date_on_submission_move ON public.review_assignments;
+CREATE TRIGGER trg_refresh_self_review_due_date_on_submission_move
+BEFORE UPDATE OF submission_id ON public.review_assignments
+FOR EACH ROW
+WHEN (NEW.submission_id IS DISTINCT FROM OLD.submission_id)
+EXECUTE FUNCTION public._refresh_self_review_due_date_on_submission_move();
+
+-- Align shift_self_review_assignments_on_assignment_due_date_change (issue #504) with explicit
+-- self-review release_at / release_date, active early finalizations, and delayed ingestion
+-- readiness: never shift explicit release-date self-reviews or students/groups whose deadline
+-- remains capped by an active (non-reopened) early finalization, and shift by the exact change
+-- in readiness-adjusted effective submission deadline (preserving manual per-student overrides).
+CREATE OR REPLACE FUNCTION public.shift_self_review_assignments_on_assignment_due_date_change()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  delta interval;
+  v_release_at timestamptz;
+  v_ra record;
+  v_old_eff_due timestamptz;
+  v_new_eff_due timestamptz;
+  v_eff_delta interval;
+BEGIN
+  IF TG_OP <> 'UPDATE' OR NEW.due_date IS NOT DISTINCT FROM OLD.due_date THEN
+    RETURN NEW;
+  END IF;
+
+  delta := NEW.due_date - OLD.due_date;
+  IF delta = interval '0' THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT ars.release_at
+  INTO v_release_at
+  FROM public.assignment_self_review_settings ars
+  WHERE ars.id = NEW.self_review_setting_id;
+
+  IF v_release_at IS NOT NULL THEN
+    RETURN NEW;
+  END IF;
+
+  FOR v_ra IN
+    SELECT
+      ra.id AS review_assignment_id,
+      ra.submission_id,
+      ra.assignee_profile_id,
+      COALESCE(
+        s.assignment_group_id,
+        (
+          SELECT agm.assignment_group_id
+          FROM public.assignment_groups_members agm
+          WHERE agm.assignment_id = NEW.id
+            AND agm.profile_id = ra.assignee_profile_id
+          LIMIT 1
+        )
+      ) AS effective_group_id
+    FROM public.review_assignments ra
+    JOIN public.rubrics r
+      ON r.id = ra.rubric_id
+    LEFT JOIN public.submissions s
+      ON s.id = ra.submission_id
+    WHERE ra.assignment_id = NEW.id
+      AND (ra.rubric_id = NEW.self_review_rubric_id OR r.review_round = 'self-review')
+      AND ra.completed_at IS NULL
+      AND ra.release_date IS NULL
+  LOOP
+    IF public._active_early_finalization_at(
+      NEW.id,
+      CASE WHEN v_ra.effective_group_id IS NULL THEN v_ra.assignee_profile_id ELSE NULL END,
+      v_ra.effective_group_id
+    ) IS NOT NULL THEN
+      CONTINUE;
+    END IF;
+
+    v_old_eff_due := public._self_review_readiness_baseline(
+      v_ra.submission_id,
+      public._effective_submission_due_date_for_schedule(
+        NEW.id,
+        NEW.class_id,
+        OLD.due_date,
+        OLD.minutes_due_after_lab,
+        CASE WHEN v_ra.effective_group_id IS NULL THEN v_ra.assignee_profile_id ELSE NULL END,
+        v_ra.effective_group_id
+      )
+    );
+    v_new_eff_due := public._self_review_readiness_baseline(
+      v_ra.submission_id,
+      public._effective_submission_due_date_for_schedule(
+        NEW.id,
+        NEW.class_id,
+        NEW.due_date,
+        NEW.minutes_due_after_lab,
+        CASE WHEN v_ra.effective_group_id IS NULL THEN v_ra.assignee_profile_id ELSE NULL END,
+        v_ra.effective_group_id
+      )
+    );
+    IF v_old_eff_due IS NOT NULL AND v_new_eff_due IS NOT NULL THEN
+      v_eff_delta := v_new_eff_due - v_old_eff_due;
+      IF v_eff_delta <> interval '0' THEN
+        UPDATE public.review_assignments
+        SET due_date = due_date + v_eff_delta
+        WHERE id = v_ra.review_assignment_id;
+      END IF;
+    END IF;
+  END LOOP;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.shift_self_review_assignments_on_assignment_due_date_change() FROM PUBLIC, anon, authenticated;
+
+-- Deduplicate missing submission_reviews inserts per (submission_id, rubric_id) when multiple
+-- group members become eligible at the shared group deadline in the same sweep, and link every
+-- eligible member to both newly inserted and pre-existing submission_reviews rows.
+CREATE OR REPLACE FUNCTION public.check_assignment_deadlines_passed()
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_class_rec record;
+BEGIN
+    -- Discover active-course eligible assignments once, grouped by class_id, so archived or
+    -- long-ended courses are never scanned and each per-class sweep satisfies the single-class
+    -- invariant enforced by broadcast_submission_reviews_statement().
+    FOR v_class_rec IN
+        SELECT
+            a.class_id,
+            ARRAY_AGG(a.id ORDER BY a.id ASC) AS assignment_ids
+        FROM public.assignments a
+        INNER JOIN public.classes c
+            ON c.id = a.class_id
+           AND COALESCE(c.archived, false) = false
+           AND (c.end_date IS NULL OR c.end_date >= (CURRENT_DATE - INTERVAL '90 days')::date)
+        INNER JOIN public.assignment_self_review_settings ars
+            ON ars.id = a.self_review_setting_id
+        WHERE a.archived_at IS NULL
+            AND ars.enabled = true
+            AND a.self_review_rubric_id IS NOT NULL
+            AND (
+                a.due_date BETWEEN (NOW() - INTERVAL '30 days') AND (NOW() + INTERVAL '7 days')
+                OR (
+                    ars.release_at IS NOT NULL
+                    AND ars.release_at BETWEEN (NOW() - INTERVAL '30 days') AND (NOW() + INTERVAL '7 days')
+                )
+                OR (
+                    a.due_date >= NOW() - INTERVAL '180 days'
+                    AND a.due_date < NOW() - INTERVAL '30 days'
+                    AND (ars.release_at IS NULL OR ars.release_at <= NOW())
+                    AND EXISTS (
+                        SELECT 1
+                        FROM public.submissions s_recent
+                        WHERE s_recent.assignment_id = a.id
+                            AND s_recent.is_active = true
+                            AND COALESCE(s_recent.ingestion_pending, false) = false
+                            AND (
+                                s_recent.submitted_via IS DISTINCT FROM 'upload'
+                                OR EXISTS (
+                                    SELECT 1
+                                    FROM public.submission_files sf_any
+                                    WHERE sf_any.submission_id = s_recent.id
+                                )
+                            )
+                            AND (
+                                s_recent.created_at >= NOW() - INTERVAL '30 days'
+                                OR EXISTS (
+                                    SELECT 1
+                                    FROM public.submission_files sf_recent
+                                    WHERE sf_recent.submission_id = s_recent.id
+                                        AND sf_recent.created_at >= NOW() - INTERVAL '30 days'
+                                )
+                            )
+                            AND (
+                                (
+                                    s_recent.assignment_group_id IS NULL
+                                    AND s_recent.profile_id IS NOT NULL
+                                    AND EXISTS (
+                                        SELECT 1
+                                        FROM public.user_roles ur_s
+                                        WHERE ur_s.class_id = a.class_id
+                                            AND ur_s.private_profile_id = s_recent.profile_id
+                                            AND ur_s.role = 'student'
+                                            AND ur_s.disabled = false
+                                    )
+                                    AND NOT EXISTS (
+                                        SELECT 1
+                                        FROM public.assignment_groups_members agm_cur
+                                        WHERE agm_cur.assignment_id = a.id
+                                            AND agm_cur.profile_id = s_recent.profile_id
+                                    )
+                                    AND NOT EXISTS (
+                                        SELECT 1
+                                        FROM public.review_assignments ra_sr
+                                        WHERE ra_sr.assignment_id = a.id
+                                            AND ra_sr.assignee_profile_id = s_recent.profile_id
+                                    )
+                                )
+                                OR (
+                                    s_recent.assignment_group_id IS NOT NULL
+                                    AND EXISTS (
+                                        SELECT 1
+                                        FROM public.assignment_groups_members agm_s
+                                        INNER JOIN public.user_roles ur_s
+                                            ON ur_s.class_id = a.class_id
+                                           AND ur_s.private_profile_id = agm_s.profile_id
+                                           AND ur_s.role = 'student'
+                                           AND ur_s.disabled = false
+                                        WHERE agm_s.assignment_id = a.id
+                                            AND agm_s.assignment_group_id = s_recent.assignment_group_id
+                                            AND NOT EXISTS (
+                                                SELECT 1
+                                                FROM public.review_assignments ra_sr
+                                                WHERE ra_sr.assignment_id = a.id
+                                                    AND ra_sr.assignee_profile_id = agm_s.profile_id
+                                            )
+                                    )
+                                )
+                            )
+                    )
+                )
+            )
+        GROUP BY a.class_id
+        ORDER BY a.class_id ASC
+    LOOP
+        WITH eligible_assignments AS MATERIALIZED (
+            SELECT
+                a.id AS assignment_id,
+                a.class_id,
+                a.self_review_rubric_id,
+                ars.deadline_offset,
+                ars.release_at,
+                (
+                    a.due_date BETWEEN (NOW() - INTERVAL '30 days') AND (NOW() + INTERVAL '7 days')
+                    OR (
+                        ars.release_at IS NOT NULL
+                        AND ars.release_at BETWEEN (NOW() - INTERVAL '30 days') AND (NOW() + INTERVAL '7 days')
+                    )
+                ) AS in_standard_window
+            FROM public.assignments a
+            INNER JOIN public.assignment_self_review_settings ars ON ars.id = a.self_review_setting_id
+            WHERE a.id = ANY(v_class_rec.assignment_ids)
+    ),
+    students_without_review_assignments AS MATERIALIZED (
+        SELECT DISTINCT
+            ur.private_profile_id AS student_profile_id,
+            ur.class_id,
+            ea.assignment_id,
+            ea.self_review_rubric_id,
+            ea.deadline_offset,
+            ea.release_at,
+            ea.in_standard_window
+        FROM public.user_roles ur
+        CROSS JOIN eligible_assignments ea
+        WHERE ur.role = 'student'
+            AND ur.disabled = false
+            AND ur.class_id = ea.class_id
+            AND NOT EXISTS (
+                SELECT 1 FROM public.review_assignments ra
+                WHERE ra.assignment_id = ea.assignment_id
+                    AND ra.assignee_profile_id = ur.private_profile_id
+            )
+    ),
+    students_past_deadline AS MATERIALIZED (
+        -- Individual submissions (matching finalize_submission_early readiness: exclude
+        -- ingestion-pending submissions, two-phase uploads with no files yet, submissions with a
+        -- live deferred-activation replacement lease, and stale pre-group individual submissions
+        -- for students currently in an assignment group).
+        SELECT DISTINCT
+            sw.assignment_id,
+            sw.class_id,
+            sw.self_review_rubric_id,
+            sw.deadline_offset,
+            sw.release_at,
+            sw.student_profile_id,
+            s.id AS submission_id,
+            NULL::bigint AS assignment_group_id,
+            COALESCE(
+                (SELECT MAX(sf.created_at) FROM public.submission_files sf WHERE sf.submission_id = s.id),
+                s.created_at
+            ) AS submission_ready_at
+        FROM students_without_review_assignments sw
+        INNER JOIN public.submissions s ON (
+            s.assignment_id = sw.assignment_id
+            AND s.profile_id = sw.student_profile_id
+            AND s.is_active = true
+            AND s.assignment_group_id IS NULL
+            AND COALESCE(s.ingestion_pending, false) = false
+            AND (
+                s.submitted_via IS DISTINCT FROM 'upload'
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.submission_files sf
+                    WHERE sf.submission_id = s.id
+                )
+            )
+        )
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM public.assignment_groups_members agm_cur
+            WHERE agm_cur.assignment_id = sw.assignment_id
+              AND agm_cur.profile_id = sw.student_profile_id
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM public.submissions s_rep
+            INNER JOIN public.pr_submission_ingestion_leases l
+                ON l.submission_id = s_rep.id
+               AND l.leased_at > NOW() - INTERVAL '15 minutes'
+            WHERE s_rep.assignment_id = sw.assignment_id
+              AND s_rep.profile_id = sw.student_profile_id
+              AND s_rep.assignment_group_id IS NULL
+              AND s_rep.id <> s.id
+              AND COALESCE(s_rep.ingestion_pending, false) = true
+              AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+        )
+        AND (
+            sw.in_standard_window
+            OR s.created_at >= NOW() - INTERVAL '30 days'
+            OR EXISTS (
+                SELECT 1
+                FROM public.submission_files sf_recent
+                WHERE sf_recent.submission_id = s.id
+                    AND sf_recent.created_at >= NOW() - INTERVAL '30 days'
+            )
+        )
+        AND (
+            (sw.release_at IS NOT NULL AND sw.release_at <= NOW())
+            OR (
+                sw.release_at IS NULL
+                AND public.calculate_final_due_date(sw.assignment_id, sw.student_profile_id, NULL) <= NOW()
+            )
+        )
+
+        UNION ALL
+
+        -- Group submissions (same readiness checks as individual branch and finalize_submission_early).
+        SELECT DISTINCT
+            sw.assignment_id,
+            sw.class_id,
+            sw.self_review_rubric_id,
+            sw.deadline_offset,
+            sw.release_at,
+            agm.profile_id AS student_profile_id,
+            s.id AS submission_id,
+            s.assignment_group_id,
+            COALESCE(
+                (SELECT MAX(sf.created_at) FROM public.submission_files sf WHERE sf.submission_id = s.id),
+                s.created_at
+            ) AS submission_ready_at
+        FROM students_without_review_assignments sw
+        INNER JOIN public.assignment_groups_members agm ON (
+            agm.profile_id = sw.student_profile_id
+            AND agm.assignment_id = sw.assignment_id
+        )
+        INNER JOIN public.submissions s ON (
+            s.assignment_group_id = agm.assignment_group_id
+            AND s.assignment_id = agm.assignment_id
+            AND s.is_active = true
+            AND COALESCE(s.ingestion_pending, false) = false
+            AND (
+                s.submitted_via IS DISTINCT FROM 'upload'
+                OR EXISTS (
+                    SELECT 1
+                    FROM public.submission_files sf
+                    WHERE sf.submission_id = s.id
+                )
+            )
+        )
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM public.submissions s_rep
+            INNER JOIN public.pr_submission_ingestion_leases l
+                ON l.submission_id = s_rep.id
+               AND l.leased_at > NOW() - INTERVAL '15 minutes'
+            WHERE s_rep.assignment_id = agm.assignment_id
+              AND s_rep.assignment_group_id = agm.assignment_group_id
+              AND s_rep.id <> s.id
+              AND COALESCE(s_rep.ingestion_pending, false) = true
+              AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+        )
+        AND (
+            sw.in_standard_window
+            OR s.created_at >= NOW() - INTERVAL '30 days'
+            OR EXISTS (
+                SELECT 1
+                FROM public.submission_files sf_recent
+                WHERE sf_recent.submission_id = s.id
+                    AND sf_recent.created_at >= NOW() - INTERVAL '30 days'
+            )
+        )
+        AND (
+            (sw.release_at IS NOT NULL AND sw.release_at <= NOW())
+            OR (
+                sw.release_at IS NULL
+                AND public.calculate_final_due_date(sw.assignment_id, agm.profile_id, s.assignment_group_id) <= NOW()
+            )
+        )
+    ),
+    missing_submission_reviews AS (
+        -- Create at most one missing submission_reviews row per (submission_id, rubric_id) even
+        -- when multiple group members become eligible in the same sweep at the shared deadline.
+        INSERT INTO public.submission_reviews (total_score, released, tweak, class_id, submission_id, name, rubric_id)
+        SELECT DISTINCT ON (spd.submission_id, spd.self_review_rubric_id)
+            0, false, 0,
+            spd.class_id,
+            spd.submission_id,
+            'Self Review',
+            spd.self_review_rubric_id
+        FROM students_past_deadline spd
+        WHERE NOT EXISTS (
+            SELECT 1 FROM public.submission_reviews sr
+            WHERE sr.submission_id = spd.submission_id
+                AND sr.rubric_id = spd.self_review_rubric_id
+        )
+        ORDER BY spd.submission_id, spd.self_review_rubric_id
+        ON CONFLICT (submission_id, rubric_id) DO NOTHING
+        RETURNING id, submission_id, rubric_id, class_id
+    ),
+    all_submission_reviews AS (
+        SELECT id, submission_id, rubric_id FROM missing_submission_reviews
+        UNION ALL
+        SELECT sr.id, sr.submission_id, sr.rubric_id
+        FROM public.submission_reviews sr
+        WHERE EXISTS (
+            SELECT 1 FROM students_past_deadline spd
+            WHERE spd.submission_id = sr.submission_id
+              AND spd.self_review_rubric_id = sr.rubric_id
+        )
+    )
+    INSERT INTO public.review_assignments (
+        due_date,
+        assignee_profile_id,
+        submission_id,
+        submission_review_id,
+        assignment_id,
+        rubric_id,
+        class_id
+    )
+    SELECT
+        CASE
+            WHEN spd.release_at IS NOT NULL
+                THEN spd.release_at + (INTERVAL '1 hour' * spd.deadline_offset)
+            ELSE public._self_review_readiness_baseline(
+                spd.submission_id,
+                public.calculate_final_due_date(spd.assignment_id, spd.student_profile_id, spd.assignment_group_id)
+            ) + (INTERVAL '1 hour' * spd.deadline_offset)
+        END,
+        spd.student_profile_id,
+        spd.submission_id,
+        sr.id,
+        spd.assignment_id,
+        spd.self_review_rubric_id,
+        spd.class_id
+        FROM students_past_deadline spd
+        INNER JOIN all_submission_reviews sr ON (
+            sr.submission_id = spd.submission_id
+            AND sr.rubric_id = spd.self_review_rubric_id
+        );
+    END LOOP;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.check_assignment_deadlines_passed() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.check_assignment_deadlines_passed() TO service_role;
+
+-- Fence partial submission_files (and optional retry grading-data) cleanup on an active
+-- ingestion lease token in PostgreSQL so a superseded ingestion worker whose lease was reclaimed
+-- can never delete files, artifacts, grader results, or workflow errors written by the replacement.
+-- When p_include_grading_data is true, recheck under the submissions row lock that no active state,
+-- grader_results, submission_artifacts, review_assignments, or hand-grading data appeared
+-- concurrently; if any exists, abort destructive cleanup (fail-safe deletion invariant).
+CREATE OR REPLACE FUNCTION public.delete_submission_files_with_lease(
+  p_submission_id bigint,
+  p_lease_token uuid,
+  p_include_grading_data boolean DEFAULT false
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_sub_is_active boolean;
+  v_has_grading_data boolean := false;
+BEGIN
+  SELECT s.is_active
+  INTO v_sub_is_active
+  FROM public.submissions s
+  WHERE s.id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  PERFORM 1
+  FROM public.pr_submission_ingestion_leases l
+  WHERE l.submission_id = p_submission_id
+    AND l.lease_token = p_lease_token
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  IF COALESCE(p_include_grading_data, false) THEN
+    v_has_grading_data :=
+      COALESCE(v_sub_is_active, false)
+      OR EXISTS (
+        SELECT 1 FROM public.grader_results gr WHERE gr.submission_id = p_submission_id
+      )
+      OR EXISTS (
+        SELECT 1 FROM public.submission_artifacts sa WHERE sa.submission_id = p_submission_id
+      )
+      OR EXISTS (
+        SELECT 1 FROM public.review_assignments ra WHERE ra.submission_id = p_submission_id
+      )
+      OR EXISTS (
+        SELECT 1
+        FROM public.submission_reviews sr
+        WHERE sr.submission_id = p_submission_id
+          AND (
+            sr.completed_at IS NOT NULL
+            OR sr.completed_by IS NOT NULL
+            OR sr.checked_at IS NOT NULL
+            OR sr.checked_by IS NOT NULL
+            OR sr.released = true
+            OR sr.grader IS NOT NULL
+            OR sr.meta_grader IS NOT NULL
+            OR COALESCE(sr.tweak, 0) <> 0
+            OR COALESCE(BTRIM(sr.tweak_note), '') <> ''
+            OR COALESCE(sr.total_score, 0) <> 0
+            OR COALESCE(sr.total_autograde_score, 0) <> 0
+            OR sr.per_student_grading_shared_base IS NOT NULL
+            OR (sr.per_student_tweaks IS NOT NULL AND sr.per_student_tweaks <> '{}'::jsonb AND sr.per_student_tweaks <> '[]'::jsonb)
+            OR (sr.per_student_tweak_notes IS NOT NULL AND sr.per_student_tweak_notes <> '{}'::jsonb AND sr.per_student_tweak_notes <> '[]'::jsonb)
+            OR (sr.individual_scores IS NOT NULL AND sr.individual_scores <> '{}'::jsonb AND sr.individual_scores <> '[]'::jsonb)
+            OR (sr.per_student_grading_totals IS NOT NULL AND sr.per_student_grading_totals <> '{}'::jsonb AND sr.per_student_grading_totals <> '[]'::jsonb)
+            OR (sr.rubric_part_student_assignments IS NOT NULL AND sr.rubric_part_student_assignments <> '{}'::jsonb AND sr.rubric_part_student_assignments <> '[]'::jsonb)
+          )
+      );
+
+    IF v_has_grading_data THEN
+      RAISE EXCEPTION 'Cannot delete grading data for submission % because existing grading data or active state is present', p_submission_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+
+  UPDATE public.pr_submission_ingestion_leases
+  SET leased_at = now()
+  WHERE submission_id = p_submission_id
+    AND lease_token = p_lease_token;
+
+  UPDATE public.submissions
+  SET ingestion_leased_at = now()
+  WHERE id = p_submission_id
+    AND (ingestion_leased_at IS NULL OR ingestion_leased_at < now() - interval '30 seconds');
+
+  DELETE FROM public.submission_files
+  WHERE submission_id = p_submission_id;
+
+  IF COALESCE(p_include_grading_data, false) THEN
+    DELETE FROM public.submission_artifacts
+    WHERE submission_id = p_submission_id;
+
+    DELETE FROM public.grader_results
+    WHERE submission_id = p_submission_id;
+
+    DELETE FROM public.workflow_run_error
+    WHERE submission_id = p_submission_id;
+  END IF;
+
+  RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.delete_submission_files_with_lease(bigint, uuid, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.delete_submission_files_with_lease(bigint, uuid, boolean) TO service_role;
+
+-- Serialize grader eligibility mutations (grading_conflicts, staff user_roles changes,
+-- role_capabilities, lab_section_leaders, assignment_groups.mentor_profile_id) with
+-- _auto_assign_reviews_for_assignment's shared pawtograder_grader_eligibility lock so an
+-- invalidated or conflicted grader can never receive new auto-assigned work mid-sweep.
+CREATE OR REPLACE FUNCTION public._acquire_grader_eligibility_lock()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_class_id bigint;
+  v_old_class_id bigint;
+BEGIN
+  IF TG_TABLE_NAME = 'role_capabilities' THEN
+    IF TG_OP = 'DELETE' THEN
+      SELECT cr.class_id INTO v_class_id FROM public.class_roles cr WHERE cr.id = OLD.role_id;
+    ELSIF TG_OP = 'INSERT' THEN
+      SELECT cr.class_id INTO v_class_id FROM public.class_roles cr WHERE cr.id = NEW.role_id;
+    ELSE
+      SELECT cr.class_id INTO v_old_class_id FROM public.class_roles cr WHERE cr.id = OLD.role_id;
+      SELECT cr.class_id INTO v_class_id FROM public.class_roles cr WHERE cr.id = NEW.role_id;
+    END IF;
+  ELSE
+    IF TG_OP = 'DELETE' THEN
+      v_class_id := OLD.class_id;
+    ELSIF TG_OP = 'INSERT' THEN
+      v_class_id := NEW.class_id;
+    ELSE
+      v_old_class_id := OLD.class_id;
+      v_class_id := NEW.class_id;
+    END IF;
+  END IF;
+
+  IF v_old_class_id IS NOT NULL AND v_old_class_id IS DISTINCT FROM v_class_id THEN
+    IF v_old_class_id < COALESCE(v_class_id, v_old_class_id + 1) THEN
+      PERFORM pg_advisory_xact_lock(
+        hashtext('pawtograder_grader_eligibility'),
+        (v_old_class_id % 2147483647)::integer
+      );
+      IF v_class_id IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock(
+          hashtext('pawtograder_grader_eligibility'),
+          (v_class_id % 2147483647)::integer
+        );
+      END IF;
+    ELSE
+      IF v_class_id IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock(
+          hashtext('pawtograder_grader_eligibility'),
+          (v_class_id % 2147483647)::integer
+        );
+      END IF;
+      PERFORM pg_advisory_xact_lock(
+        hashtext('pawtograder_grader_eligibility'),
+        (v_old_class_id % 2147483647)::integer
+      );
+    END IF;
+  ELSIF v_class_id IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(
+      hashtext('pawtograder_grader_eligibility'),
+      (v_class_id % 2147483647)::integer
+    );
+  END IF;
+
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._acquire_grader_eligibility_lock() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_grading_conflicts_acquire_eligibility_lock ON public.grading_conflicts;
+CREATE TRIGGER trg_grading_conflicts_acquire_eligibility_lock
+BEFORE INSERT OR UPDATE OR DELETE ON public.grading_conflicts
+FOR EACH ROW
+EXECUTE FUNCTION public._acquire_grader_eligibility_lock();
+
+DROP TRIGGER IF EXISTS trg_user_roles_acquire_eligibility_lock ON public.user_roles;
+CREATE TRIGGER trg_user_roles_acquire_eligibility_lock
+BEFORE UPDATE OF disabled, role, class_role_id, lab_section_id OR DELETE ON public.user_roles
+FOR EACH ROW
+EXECUTE FUNCTION public._acquire_grader_eligibility_lock();
+
+DROP TRIGGER IF EXISTS trg_role_capabilities_acquire_eligibility_lock ON public.role_capabilities;
+CREATE TRIGGER trg_role_capabilities_acquire_eligibility_lock
+BEFORE INSERT OR UPDATE OR DELETE ON public.role_capabilities
+FOR EACH ROW
+EXECUTE FUNCTION public._acquire_grader_eligibility_lock();
+
+DROP TRIGGER IF EXISTS trg_lab_section_leaders_acquire_eligibility_lock ON public.lab_section_leaders;
+CREATE TRIGGER trg_lab_section_leaders_acquire_eligibility_lock
+BEFORE INSERT OR UPDATE OR DELETE ON public.lab_section_leaders
+FOR EACH ROW
+EXECUTE FUNCTION public._acquire_grader_eligibility_lock();
+
+DROP TRIGGER IF EXISTS trg_assignment_groups_mentor_acquire_eligibility_lock ON public.assignment_groups;
+CREATE TRIGGER trg_assignment_groups_mentor_acquire_eligibility_lock
+BEFORE UPDATE OF mentor_profile_id ON public.assignment_groups
+FOR EACH ROW
+WHEN (OLD.mentor_profile_id IS DISTINCT FROM NEW.mentor_profile_id)
+EXECUTE FUNCTION public._acquire_grader_eligibility_lock();
+
+DROP TRIGGER IF EXISTS trg_assignment_groups_members_acquire_eligibility_lock ON public.assignment_groups_members;
+CREATE TRIGGER trg_assignment_groups_members_acquire_eligibility_lock
+BEFORE INSERT OR UPDATE OF assignment_id, assignment_group_id, profile_id OR DELETE ON public.assignment_groups_members
+FOR EACH ROW
+EXECUTE FUNCTION public._acquire_grader_eligibility_lock();
+
+-- Enforce active early finalization on student file uploads (create_no_repo_submission) under the
+-- same submitter + ordinal + due-date-exception lock order used by finalize_submission_early, so a
+-- student cannot upload a replacement submission after finalizing early (which may already have
+-- triggered grading auto-assignment). Staff uploads via create_submission_for_student continue to
+-- call create_no_repo_submission_internal directly and are unaffected.
+CREATE OR REPLACE FUNCTION public.create_no_repo_submission(
+  p_assignment_id bigint,
+  p_files jsonb
+) RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_user_id uuid := auth.uid();
+  v_class_id bigint;
+  v_repo_mode public.assignment_repo_mode;
+  v_assignment_type public.assignment_type;
+  v_release timestamptz;
+  v_profile_id uuid;
+  v_assignment_group_id bigint;
+  v_submitter text;
+  v_counter_group_id bigint;
+  v_counter_profile_id uuid;
+  v_submission_id bigint;
+BEGIN
+  IF v_user_id IS NULL THEN
+    RAISE EXCEPTION 'Must be authenticated' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT a.class_id, a.repo_mode, a.assignment_type, a.release_date
+    INTO v_class_id, v_repo_mode, v_assignment_type, v_release
+    FROM public.assignments a
+   WHERE a.id = p_assignment_id;
+
+  IF v_class_id IS NULL THEN
+    RAISE EXCEPTION 'Assignment % not found', p_assignment_id;
+  END IF;
+  IF v_repo_mode <> 'none' THEN
+    RAISE EXCEPTION 'Assignment % does not accept student uploads (repo_mode=%)', p_assignment_id, v_repo_mode;
+  END IF;
+  IF v_assignment_type <> 'code' THEN
+    RAISE EXCEPTION 'Assignment % is a % and does not accept student uploads', p_assignment_id, v_assignment_type
+      USING ERRCODE = '42501';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM public.user_roles ur
+    WHERE ur.user_id = v_user_id
+      AND ur.class_id = v_class_id
+      AND ur.role = 'student'
+      AND ur.disabled = false
+  ) THEN
+    RAISE EXCEPTION 'User is not an active student in class %', v_class_id;
+  END IF;
+
+  IF v_release IS NULL OR v_release > now() THEN
+    RAISE EXCEPTION 'Assignment % is not yet released', p_assignment_id;
+  END IF;
+
+  SELECT ur.private_profile_id INTO v_profile_id
+    FROM public.user_roles ur
+   WHERE ur.user_id = v_user_id AND ur.class_id = v_class_id AND ur.role = 'student' AND ur.disabled = false
+   LIMIT 1;
+
+  SELECT agm.assignment_group_id INTO v_assignment_group_id
+    FROM public.assignment_groups_members agm
+    JOIN public.assignment_groups ag ON ag.id = agm.assignment_group_id
+   WHERE ag.assignment_id = p_assignment_id AND agm.profile_id = v_profile_id
+   LIMIT 1;
+
+  IF p_files IS NOT NULL AND jsonb_array_length(p_files) > 0 THEN
+    RAISE EXCEPTION 'Pass files to attach_no_repo_submission_files after creating the submission, not to create_no_repo_submission'
+      USING ERRCODE = '22023';
+  END IF;
+
+  -- Acquire create_no_repo_submission's per-scope advisory lock FIRST so student uploads
+  -- (create_no_repo_submission) and staff uploads (create_submission_for_student ->
+  -- create_no_repo_submission_internal) acquire the exact same lock in the exact same order
+  -- (create_no_repo_submission -> promote_push_direct_submission -> submission_ordinal_counters ->
+  -- due-date-exception lock), avoiding deadlocks between concurrent student and staff uploads.
+  -- Normalize the profile component to '' for group-scoped uploads so student uploads (which
+  -- also carry v_profile_id) and staff group uploads (where p_profile_id IS NULL) serialize on
+  -- the same advisory key.
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended(
+      format(
+        'create_no_repo_submission:%s:%s:%s',
+        p_assignment_id,
+        coalesce(v_assignment_group_id::text, ''),
+        CASE WHEN v_assignment_group_id IS NOT NULL THEN '' ELSE coalesce(v_profile_id::text, '') END
+      ),
+      0
+    )
+  );
+
+  -- Serialize with finalize_submission_early and due-date exceptions using the global lock order
+  -- (create_no_repo_submission -> promote_push_direct_submission -> submission_ordinal_counters ->
+  -- due-date-exception lock).
+  v_submitter := coalesce('g' || v_assignment_group_id::text, 'p' || v_profile_id::text);
+  IF v_submitter IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('promote_push_direct_submission:' || p_assignment_id::text || ':' || v_submitter, 0)
+    );
+  END IF;
+
+  IF v_assignment_group_id IS NOT NULL THEN
+    v_counter_group_id := v_assignment_group_id;
+    v_counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+  ELSIF v_profile_id IS NOT NULL THEN
+    v_counter_group_id := 0;
+    v_counter_profile_id := v_profile_id;
+  END IF;
+
+  IF v_counter_profile_id IS NOT NULL THEN
+    INSERT INTO public.submission_ordinal_counters
+      (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+    VALUES (p_assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+    ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+
+    PERFORM 1
+    FROM public.submission_ordinal_counters
+    WHERE assignment_id = p_assignment_id
+      AND assignment_group_id = v_counter_group_id
+      AND profile_id = v_counter_profile_id
+    FOR UPDATE;
+  END IF;
+
+  PERFORM public.acquire_assignment_due_date_exception_lock(
+    p_assignment_id,
+    CASE WHEN v_assignment_group_id IS NULL THEN v_profile_id ELSE NULL END,
+    v_assignment_group_id
+  );
+
+  IF public._active_early_finalization_at(
+    p_assignment_id,
+    CASE WHEN v_assignment_group_id IS NULL THEN v_profile_id ELSE NULL END,
+    v_assignment_group_id
+  ) IS NOT NULL THEN
+    RAISE EXCEPTION 'Cannot submit after finalizing early for assignment %', p_assignment_id
+      USING ERRCODE = 'check_violation';
+  END IF;
+
+  v_submission_id := public.create_no_repo_submission_internal(p_assignment_id, v_profile_id, v_assignment_group_id);
+
+  RETURN v_submission_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.create_no_repo_submission(bigint, jsonb) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.create_no_repo_submission(bigint, jsonb) TO authenticated, service_role;
+
+-- Normalize the group-scoped advisory lock key in create_no_repo_submission_internal to match
+-- create_no_repo_submission (clearing the profile component whenever p_assignment_group_id IS
+-- NOT NULL), so concurrent student and staff group uploads serialize on the exact same key.
+CREATE OR REPLACE FUNCTION public.create_no_repo_submission_internal(
+  p_assignment_id bigint,
+  p_profile_id uuid,
+  p_assignment_group_id bigint
+) RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_class_id bigint;
+  v_submission_id bigint;
+  v_ordinal int;
+  v_submitter text;
+  v_counter_group_id bigint := 0;
+  v_counter_profile_id uuid := NULL;
+BEGIN
+  SELECT a.class_id INTO v_class_id FROM public.assignments a WHERE a.id = p_assignment_id;
+  IF v_class_id IS NULL THEN
+    RAISE EXCEPTION 'Assignment % not found', p_assignment_id;
+  END IF;
+
+  -- Serialize concurrent creates for this assignment + submitter scope so we
+  -- can't produce duplicate ordinals or end up with multiple active rows.
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended(
+      format(
+        'create_no_repo_submission:%s:%s:%s',
+        p_assignment_id,
+        coalesce(p_assignment_group_id::text, ''),
+        CASE WHEN p_assignment_group_id IS NOT NULL THEN '' ELSE coalesce(p_profile_id::text, '') END
+      ),
+      0
+    )
+  );
+
+  -- Acquire submitter and ordinal counter locks BEFORE demoting existing active submissions,
+  -- matching create_no_repo_submission and submission_set_active (create_no_repo_submission ->
+  -- promote_push_direct_submission -> submission_ordinal_counters -> submissions), so direct
+  -- staff uploads (create_submission_for_student) cannot invert lock order with submission_set_active.
+  v_submitter := coalesce('g' || p_assignment_group_id::text, 'p' || p_profile_id::text);
+  IF v_submitter IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('promote_push_direct_submission:' || p_assignment_id::text || ':' || v_submitter, 0)
+    );
+  END IF;
+
+  IF p_assignment_group_id IS NOT NULL THEN
+    v_counter_group_id := p_assignment_group_id;
+    v_counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+  ELSIF p_profile_id IS NOT NULL THEN
+    v_counter_group_id := 0;
+    v_counter_profile_id := p_profile_id;
+  END IF;
+
+  IF v_counter_profile_id IS NOT NULL THEN
+    INSERT INTO public.submission_ordinal_counters
+      (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+    VALUES (p_assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+    ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+
+    PERFORM 1
+    FROM public.submission_ordinal_counters
+    WHERE assignment_id = p_assignment_id
+      AND assignment_group_id = v_counter_group_id
+      AND profile_id = v_counter_profile_id
+    FOR UPDATE;
+  END IF;
+
+  UPDATE public.submissions
+     SET is_active = false
+   WHERE assignment_id = p_assignment_id
+     AND is_active = true
+     AND (
+       (p_assignment_group_id IS NOT NULL AND assignment_group_id = p_assignment_group_id)
+       OR (p_assignment_group_id IS NULL AND profile_id = p_profile_id AND assignment_group_id IS NULL)
+     );
+
+  -- Also deactivate any active submission in the *other* scope for the same
+  -- target, so a student can't end up with both a per-profile and a per-group
+  -- active submission on this assignment (mirrors create_manual_submission_internal
+  -- and ingest_pr_submission).
+  IF p_assignment_group_id IS NOT NULL THEN
+    UPDATE public.submissions s
+       SET is_active = false
+     WHERE s.assignment_id = p_assignment_id
+       AND s.is_active = true
+       AND s.assignment_group_id IS NULL
+       AND s.profile_id IN (
+         SELECT agm.profile_id
+           FROM public.assignment_groups_members agm
+          WHERE agm.assignment_group_id = p_assignment_group_id
+       );
+  ELSE
+    UPDATE public.submissions s
+       SET is_active = false
+     WHERE s.assignment_id = p_assignment_id
+       AND s.is_active = true
+       AND s.assignment_group_id IN (
+         SELECT agm.assignment_group_id
+           FROM public.assignment_groups_members agm
+          WHERE agm.profile_id = p_profile_id
+       );
+  END IF;
+
+  SELECT coalesce(max(ordinal), 0) + 1 INTO v_ordinal
+    FROM public.submissions
+   WHERE assignment_id = p_assignment_id
+     AND (
+       (p_assignment_group_id IS NOT NULL AND assignment_group_id = p_assignment_group_id)
+       OR (p_assignment_group_id IS NULL AND profile_id = p_profile_id)
+     );
+
+  INSERT INTO public.submissions(
+    assignment_id, class_id, profile_id, assignment_group_id,
+    repository, sha, run_attempt, run_number, ordinal, is_active, submitted_via
+  ) VALUES (
+    p_assignment_id, v_class_id, p_profile_id, p_assignment_group_id,
+    NULL, NULL, 1, v_ordinal, v_ordinal, true, 'upload'
+  )
+  RETURNING id INTO v_submission_id;
+
+  RETURN v_submission_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.create_no_repo_submission_internal(bigint, uuid, bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_no_repo_submission_internal(bigint, uuid, bigint) TO service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 17. Serialize manual review_assignments creation/retargeting with auto-assignment
+-- ---------------------------------------------------------------------------------------------
+-- _auto_assign_reviews_for_assignment holds pg_advisory_xact_lock(hashtext('pawtograder_auto_assign_reviews'),
+-- assignment_id % 2147483647) in EXCLUSIVE mode across its entire planning, coverage recheck,
+-- and bulk INSERT. Coordinating manual grading review_assignments creation (direct PostgREST
+-- inserts/updates from AssignReviewModal as well as bulk_assign_reviews) on the same per-assignment
+-- advisory lock in SHARED mode ensures manual inserts can run concurrently with each other while
+-- strictly serializing with auto-assignment (eliminating duplicate grading assignments when a
+-- manual insert races between auto-assignment's eligibility recheck and its bulk insert).
+-- Lock ordering: Level 1 (pawtograder_auto_assign_reviews) is acquired BEFORE any submission or
+-- submission_reviews locks in both bulk_assign_reviews and direct top-level PostgREST writes;
+-- nested triggers (submissions_insert_hook_optimized / reactivation hooks) and self-review
+-- inserts are excluded so they never invert locks.
+CREATE OR REPLACE FUNCTION public._serialize_manual_review_assignment_with_auto_assign()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_grading_rubric_id bigint;
+  v_self_review_rubric_id bigint;
+  v_auto_ra_id bigint;
+  v_sub record;
+BEGIN
+  IF pg_trigger_depth() > 1 THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT a.grading_rubric_id, a.self_review_rubric_id
+  INTO v_grading_rubric_id, v_self_review_rubric_id
+  FROM public.assignments a
+  WHERE a.id = NEW.assignment_id;
+
+  IF v_grading_rubric_id IS NOT NULL
+     AND NEW.rubric_id = v_grading_rubric_id
+     AND NEW.rubric_id IS DISTINCT FROM v_self_review_rubric_id THEN
+    PERFORM pg_advisory_xact_lock_shared(
+      hashtext('pawtograder_auto_assign_reviews'),
+      (NEW.assignment_id % 2147483647)::integer
+    );
+
+    -- On direct manual UPDATE:
+    -- 1) Whenever assignee_profile_id, submission_id, assignment_id, or rubric_id changes,
+    --    validate active grading capability, non-self-grading, and absence of grading conflicts
+    --    under Level 2 pawtograder_grader_eligibility SHARED BEFORE clearing automation ownership
+    --    or reconciling any target automated review.
+    -- 2) Reassigning assignee_profile_id or explicitly editing due_date transfers ownership from
+    --    automation to manual so later extensions or automatic deadline refreshes do not overwrite
+    --    manually chosen graders or deadlines (automatic deadline refreshes run inside nested
+    --    triggers with pg_trigger_depth() > 1 and bypass this trigger).
+    -- 3) Manually retargeting a whole-rubric review onto another submission/rubric reconciles any
+    --    unstarted whole-rubric auto-assigned review for a different grader on that target
+    --    (excluding OLD.id and preserving part-based or started reviews).
+    IF TG_OP = 'UPDATE' THEN
+      IF (
+        NEW.assignee_profile_id IS DISTINCT FROM OLD.assignee_profile_id
+        OR NEW.submission_id IS DISTINCT FROM OLD.submission_id
+        OR NEW.assignment_id IS DISTINCT FROM OLD.assignment_id
+        OR NEW.rubric_id IS DISTINCT FROM OLD.rubric_id
+      )
+      AND pg_catalog.current_setting('pawtograder.in_auto_assign_reviews', true) IS DISTINCT FROM '1'
+      AND pg_catalog.current_setting('pawtograder.in_bulk_assign_reviews', true) IS DISTINCT FROM '1'
+      AND pg_catalog.current_setting('pawtograder.in_manual_review_assignment_rpc', true) IS DISTINCT FROM '1' THEN
+        PERFORM pg_advisory_xact_lock_shared(
+          hashtext('pawtograder_grader_eligibility'),
+          (NEW.class_id % 2147483647)::integer
+        );
+
+        PERFORM 1
+        FROM public.user_roles ur
+        JOIN public.role_capabilities rc
+          ON rc.role_id = ur.class_role_id
+         AND rc.capability = 'grade_submissions'
+        WHERE ur.private_profile_id = NEW.assignee_profile_id
+          AND ur.class_id = NEW.class_id
+          AND ur.disabled = false
+          AND ur.role IN ('grader', 'instructor');
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'Assignee % is not an active staff member with grade_submissions permission for class %', NEW.assignee_profile_id, NEW.class_id
+            USING ERRCODE = 'insufficient_privilege';
+        END IF;
+
+        SELECT s.profile_id, s.assignment_group_id INTO v_sub
+        FROM public.submissions s
+        WHERE s.id = NEW.submission_id;
+
+        IF FOUND THEN
+          IF EXISTS (
+            SELECT 1
+            FROM (
+              SELECT v_sub.profile_id AS pid
+              WHERE v_sub.profile_id IS NOT NULL
+                AND (
+                  v_sub.assignment_group_id IS NULL
+                  OR NOT EXISTS (
+                    SELECT 1
+                    FROM public.assignment_groups_members agm_any
+                    WHERE agm_any.assignment_group_id = v_sub.assignment_group_id
+                      AND agm_any.assignment_id = NEW.assignment_id
+                  )
+                )
+              UNION
+              SELECT agm.profile_id AS pid
+              FROM public.assignment_groups_members agm
+              WHERE v_sub.assignment_group_id IS NOT NULL
+                AND agm.assignment_group_id = v_sub.assignment_group_id
+                AND agm.assignment_id = NEW.assignment_id
+            ) sp
+            WHERE sp.pid = NEW.assignee_profile_id
+               OR EXISTS (
+                 SELECT 1
+                 FROM public.user_roles ur_s
+                 JOIN public.user_roles ur_g
+                   ON ur_g.class_id = NEW.class_id
+                  AND ur_g.user_id = ur_s.user_id
+                  AND ur_g.private_profile_id = NEW.assignee_profile_id
+                 WHERE ur_s.class_id = NEW.class_id
+                   AND ur_s.private_profile_id = sp.pid
+                   AND ur_s.user_id IS NOT NULL
+               )
+          ) THEN
+            RAISE EXCEPTION 'Assignee % cannot be assigned to grade their own submission', NEW.assignee_profile_id
+              USING ERRCODE = 'check_violation';
+          END IF;
+
+          IF EXISTS (
+            SELECT 1
+            FROM public.grading_conflicts gc
+            WHERE gc.class_id = NEW.class_id
+              AND (
+                gc.grader_profile_id = NEW.assignee_profile_id
+                OR EXISTS (
+                  SELECT 1
+                  FROM public.user_roles ur_gcg
+                  JOIN public.user_roles ur_g
+                    ON ur_g.class_id = NEW.class_id
+                   AND ur_g.user_id = ur_gcg.user_id
+                   AND ur_g.private_profile_id = NEW.assignee_profile_id
+                  WHERE ur_gcg.class_id = NEW.class_id
+                    AND ur_gcg.private_profile_id = gc.grader_profile_id
+                    AND ur_gcg.user_id IS NOT NULL
+                )
+              )
+              AND EXISTS (
+                SELECT 1
+                FROM (
+                  SELECT v_sub.profile_id AS pid
+                  WHERE v_sub.profile_id IS NOT NULL
+                    AND (
+                      v_sub.assignment_group_id IS NULL
+                      OR NOT EXISTS (
+                        SELECT 1
+                        FROM public.assignment_groups_members agm_any
+                        WHERE agm_any.assignment_group_id = v_sub.assignment_group_id
+                          AND agm_any.assignment_id = NEW.assignment_id
+                      )
+                    )
+                  UNION
+                  SELECT agm.profile_id AS pid
+                  FROM public.assignment_groups_members agm
+                  WHERE v_sub.assignment_group_id IS NOT NULL
+                    AND agm.assignment_group_id = v_sub.assignment_group_id
+                    AND agm.assignment_id = NEW.assignment_id
+                ) sp
+                WHERE gc.student_profile_id = sp.pid
+                   OR EXISTS (
+                     SELECT 1
+                     FROM public.user_roles ur_s
+                     JOIN public.user_roles ur_gcs
+                       ON ur_gcs.class_id = NEW.class_id
+                      AND ur_gcs.user_id = ur_s.user_id
+                      AND ur_gcs.private_profile_id = gc.student_profile_id
+                     WHERE ur_s.class_id = NEW.class_id
+                       AND ur_s.private_profile_id = sp.pid
+                       AND ur_s.user_id IS NOT NULL
+                   )
+              )
+          ) THEN
+            RAISE EXCEPTION 'Assignee % has a grading conflict with the submitter of submission %', NEW.assignee_profile_id, NEW.submission_id
+              USING ERRCODE = 'check_violation';
+          END IF;
+        END IF;
+      END IF;
+
+      -- Retargeting a review off its original submission/rubric/assignment can leave the original
+      -- submission uncovered while assignment_grading_policies.next_check_at is deferred for another
+      -- student's future deadline. Because a BEFORE UPDATE row trigger runs after PostgreSQL has
+      -- already locked the target review_assignments row, locking assignment_grading_policies
+      -- blocking here would invert the global gp -> ra lock order and could deadlock with
+      -- _refresh_auto_assigned_review_due_date_on_extension. Delegate to the non-blocking helper
+      -- (SKIP LOCKED with a durable assignment_grading_policy_invalidations fallback) so this
+      -- invalidation never blocks and is never lost during a concurrent sweep.
+      IF (
+        OLD.submission_id IS DISTINCT FROM NEW.submission_id
+        OR OLD.rubric_id IS DISTINCT FROM NEW.rubric_id
+        OR OLD.assignment_id IS DISTINCT FROM NEW.assignment_id
+      )
+      AND pg_catalog.current_setting('pawtograder.in_auto_assign_reviews', true) IS DISTINCT FROM '1'
+      AND pg_catalog.current_setting('pawtograder.in_bulk_assign_reviews', true) IS DISTINCT FROM '1'
+      AND pg_catalog.current_setting('pawtograder.in_manual_review_assignment_rpc', true) IS DISTINCT FROM '1' THEN
+        PERFORM public._invalidate_auto_assign_policy_nonblocking(OLD.assignment_id);
+      END IF;
+
+      IF (NEW.submission_id IS DISTINCT FROM OLD.submission_id OR NEW.rubric_id IS DISTINCT FROM OLD.rubric_id)
+         AND pg_catalog.current_setting('pawtograder.in_auto_assign_reviews', true) IS DISTINCT FROM '1'
+         AND pg_catalog.current_setting('pawtograder.in_bulk_assign_reviews', true) IS DISTINCT FROM '1'
+         AND pg_catalog.current_setting('pawtograder.in_manual_review_assignment_rpc', true) IS DISTINCT FROM '1'
+         AND NOT EXISTS (
+           SELECT 1
+           FROM public.review_assignment_rubric_parts rarp
+           WHERE rarp.review_assignment_id = OLD.id
+         ) THEN
+        FOR v_auto_ra_id IN
+          SELECT ra.id
+          FROM public.review_assignments ra
+          JOIN public.auto_assigned_review_assignments aara
+            ON aara.review_assignment_id = ra.id
+          LEFT JOIN public.submission_reviews sr
+            ON sr.id = ra.submission_review_id
+          WHERE ra.id <> OLD.id
+            AND ra.submission_id = NEW.submission_id
+            AND ra.rubric_id = NEW.rubric_id
+            AND ra.assignee_profile_id IS DISTINCT FROM NEW.assignee_profile_id
+            AND ra.completed_at IS NULL
+            AND COALESCE(sr.completed_at IS NULL, true)
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.review_assignment_rubric_parts rarp
+              WHERE rarp.review_assignment_id = ra.id
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.submission_comments sc
+              WHERE sc.submission_review_id = ra.submission_review_id
+                AND sc.author = ra.assignee_profile_id
+                AND sc.deleted_at IS NULL
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.submission_file_comments sfc
+              WHERE sfc.submission_review_id = ra.submission_review_id
+                AND sfc.author = ra.assignee_profile_id
+                AND sfc.deleted_at IS NULL
+            )
+            AND NOT EXISTS (
+              SELECT 1
+              FROM public.submission_artifact_comments sac
+              WHERE sac.submission_review_id = ra.submission_review_id
+                AND sac.author = ra.assignee_profile_id
+                AND sac.deleted_at IS NULL
+            )
+          ORDER BY ra.id ASC
+          FOR UPDATE OF ra
+        LOOP
+          IF NOT EXISTS (
+            SELECT 1
+            FROM public.auto_assigned_review_assignments aara
+            WHERE aara.review_assignment_id = v_auto_ra_id
+          ) THEN
+            CONTINUE;
+          END IF;
+          BEGIN
+            PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
+            DELETE FROM public.review_assignments
+            WHERE id = v_auto_ra_id;
+            PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+          EXCEPTION WHEN OTHERS THEN
+            PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+            RAISE;
+          END;
+        END LOOP;
+      END IF;
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._serialize_manual_review_assignment_with_auto_assign() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_00_serialize_manual_review_assignment_with_auto_assign ON public.review_assignments;
+CREATE TRIGGER trg_00_serialize_manual_review_assignment_with_auto_assign
+BEFORE INSERT OR UPDATE OF submission_id, rubric_id, assignment_id, assignee_profile_id, due_date ON public.review_assignments
+FOR EACH ROW
+EXECUTE FUNCTION public._serialize_manual_review_assignment_with_auto_assign();
+
+-- Clear automation ownership AFTER PostgreSQL has already acquired the row lock on
+-- review_assignments so every code path acquires locks in strict ra -> aara order and
+-- concurrent deadline-refresh triggers (_extend_auto_assigned_review_due_date) waiting on ra
+-- reliably observe the deleted marker on a fresh READ COMMITTED snapshot.
+CREATE OR REPLACE FUNCTION public._clear_auto_assign_ownership_on_manual_review_update()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF pg_trigger_depth() = 1
+     AND (
+       NEW.assignee_profile_id IS DISTINCT FROM OLD.assignee_profile_id
+       OR (
+         NEW.due_date IS DISTINCT FROM OLD.due_date
+         AND pg_catalog.current_setting('pawtograder.in_auto_assign_reviews', true) IS DISTINCT FROM '1'
+       )
+     ) THEN
+    DELETE FROM public.auto_assigned_review_assignments
+    WHERE review_assignment_id = NEW.id;
+  END IF;
+
+  -- Whenever a review moves onto different work (manual retarget OR nested resubmission
+  -- retarget via update_review_assignments_on_submission_deactivation), clear any prior
+  -- upcoming reminder dedupe mark so the new work still receives a reminder even when
+  -- assignee_profile_id and due_date are unchanged.
+  IF (
+    NEW.submission_id IS DISTINCT FROM OLD.submission_id
+    OR NEW.rubric_id IS DISTINCT FROM OLD.rubric_id
+    OR NEW.assignment_id IS DISTINCT FROM OLD.assignment_id
+  )
+  AND pg_catalog.current_setting('pawtograder.in_auto_assign_reviews', true) IS DISTINCT FROM '1' THEN
+    DELETE FROM public.review_assignment_upcoming_reminders
+    WHERE review_assignment_id = NEW.id;
+  END IF;
+
+  RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._clear_auto_assign_ownership_on_manual_review_update() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_00_clear_auto_assign_ownership_on_manual_review_update ON public.review_assignments;
+CREATE TRIGGER trg_00_clear_auto_assign_ownership_on_manual_review_update
+AFTER UPDATE OF assignee_profile_id, due_date, submission_id, rubric_id, assignment_id ON public.review_assignments
+FOR EACH ROW
+EXECUTE FUNCTION public._clear_auto_assign_ownership_on_manual_review_update();
+
+-- Atomic single-review create/edit RPC for AssignReviewModal so submission_reviews lookup/create,
+-- whole-rubric vs part-based reconciliation against concurrent auto-assignment, manual ownership
+-- transfer, and review_assignment_rubric_parts replacement all happen in one serialized transaction.
+CREATE OR REPLACE FUNCTION public.save_manual_review_assignment(
+  p_class_id bigint,
+  p_assignment_id bigint,
+  p_submission_id bigint,
+  p_rubric_id bigint,
+  p_assignee_profile_id uuid DEFAULT NULL,
+  p_due_date timestamptz DEFAULT NULL,
+  p_rubric_part_ids bigint[] DEFAULT '{}'::bigint[],
+  p_release_date timestamptz DEFAULT NULL,
+  p_max_allowable_late_tokens integer DEFAULT 0,
+  p_review_assignment_id bigint DEFAULT NULL,
+  p_preserve_rubric_parts boolean DEFAULT false
+) RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_assignment record;
+  v_sub record;
+  v_rubric_name text;
+  v_submission_review_id bigint;
+  v_part_ids bigint[];
+  v_has_specific_parts boolean;
+  v_existing_ra record;
+  v_existing_part_ids bigint[];
+  v_work_changed boolean := false;
+  v_is_in_place_same_submission boolean := false;
+  v_auto_conflict_ra_id bigint;
+  v_result_id bigint;
+  v_invalid_part_count integer;
+BEGIN
+  IF COALESCE(auth.role(), '') <> 'service_role'
+     AND NOT (p_class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))) THEN
+    RAISE EXCEPTION 'Access denied: manage_review_assignments capability is required to manage review assignments'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  IF p_review_assignment_id IS NULL AND p_assignee_profile_id IS NULL THEN
+    RAISE EXCEPTION 'assignee_profile_id is required when creating a review assignment'
+      USING ERRCODE = 'not_null_violation';
+  END IF;
+
+  IF p_review_assignment_id IS NULL AND p_due_date IS NULL THEN
+    RAISE EXCEPTION 'due_date is required when creating a review assignment'
+      USING ERRCODE = 'not_null_violation';
+  END IF;
+
+  SELECT * INTO v_assignment
+  FROM public.assignments a
+  WHERE a.id = p_assignment_id
+    AND a.class_id = p_class_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Assignment % not found in class %', p_assignment_id, p_class_id;
+  END IF;
+
+  SELECT r.name INTO v_rubric_name
+  FROM public.rubrics r
+  WHERE r.id = p_rubric_id
+    AND r.assignment_id = p_assignment_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Rubric % not found for assignment %', p_rubric_id, p_assignment_id;
+  END IF;
+
+  SELECT COALESCE(array_agg(DISTINCT pid ORDER BY pid), '{}'::bigint[])
+  INTO v_part_ids
+  FROM unnest(COALESCE(p_rubric_part_ids, '{}'::bigint[])) AS pid
+  WHERE pid IS NOT NULL;
+  v_has_specific_parts := COALESCE(array_length(v_part_ids, 1), 0) > 0;
+
+  IF v_has_specific_parts THEN
+    SELECT COUNT(*)::integer INTO v_invalid_part_count
+    FROM unnest(v_part_ids) AS pid
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM public.rubric_parts rp
+      WHERE rp.id = pid
+        AND rp.rubric_id = p_rubric_id
+    );
+    IF v_invalid_part_count > 0 THEN
+      RAISE EXCEPTION 'One or more rubric parts do not belong to rubric %', p_rubric_id
+        USING ERRCODE = 'foreign_key_violation';
+    END IF;
+  END IF;
+
+  -- Acquire Level 1 (pawtograder_auto_assign_reviews) then Level 2 (pawtograder_grader_eligibility)
+  -- shared advisory locks BEFORE locking submissions / submission_reviews / review_assignments
+  -- so manual create/edit serializes cleanly with both _auto_assign_reviews_for_assignment and
+  -- concurrent role/capability/conflict mutations.
+  IF v_assignment.grading_rubric_id IS NOT NULL
+     AND p_rubric_id = v_assignment.grading_rubric_id
+     AND p_rubric_id IS DISTINCT FROM v_assignment.self_review_rubric_id THEN
+    PERFORM pg_advisory_xact_lock_shared(
+      hashtext('pawtograder_auto_assign_reviews'),
+      (p_assignment_id % 2147483647)::integer
+    );
+  END IF;
+
+  PERFORM pg_advisory_xact_lock_shared(
+    hashtext('pawtograder_grader_eligibility'),
+    (p_class_id % 2147483647)::integer
+  );
+
+  -- Lock the target submission FOR NO KEY UPDATE FIRST (matching the submissions -> gp lock
+  -- order used by _invalidate_auto_assign_next_check_on_submission_eligibility) and verify it is
+  -- still active and ingestion-ready for creates and submission retargets (allowing in-place
+  -- reassignment/due-date edits on an existing stale review so staff can clear disabled graders).
+  SELECT s.id, s.profile_id, s.assignment_group_id, s.is_active, s.ingestion_pending, s.submitted_via, s.run_number
+  INTO v_sub
+  FROM public.submissions s
+  WHERE s.id = p_submission_id
+    AND s.assignment_id = p_assignment_id
+    AND s.class_id = p_class_id
+  FOR NO KEY UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Invalid submission_id % for assignment % / class %', p_submission_id, p_assignment_id, p_class_id
+      USING ERRCODE = 'foreign_key_violation';
+  END IF;
+
+  IF p_review_assignment_id IS NOT NULL THEN
+    SELECT EXISTS (
+      SELECT 1
+      FROM public.review_assignments ra
+      WHERE ra.id = p_review_assignment_id
+        AND ra.class_id = p_class_id
+        AND ra.assignment_id = p_assignment_id
+        AND ra.submission_id = p_submission_id
+        AND ra.rubric_id = p_rubric_id
+        AND (
+          COALESCE(p_preserve_rubric_parts, false) = true
+          OR NOT EXISTS (
+            SELECT 1
+            FROM public.review_assignment_rubric_parts rarp_existing
+            WHERE rarp_existing.review_assignment_id = ra.id
+          )
+          OR (
+            v_has_specific_parts
+            AND NOT EXISTS (
+              SELECT 1
+              FROM unnest(v_part_ids) AS req_pid
+              WHERE NOT EXISTS (
+                SELECT 1
+                FROM public.review_assignment_rubric_parts rarp_existing
+                WHERE rarp_existing.review_assignment_id = ra.id
+                  AND rarp_existing.rubric_part_id = req_pid
+              )
+            )
+          )
+        )
+    ) INTO v_is_in_place_same_submission;
+  END IF;
+
+  IF NOT v_is_in_place_same_submission THEN
+    IF NOT v_sub.is_active THEN
+      RAISE EXCEPTION 'Submission % is no longer active; refresh and assign the current active submission instead', p_submission_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+    IF COALESCE(v_sub.ingestion_pending, false) = true THEN
+      RAISE EXCEPTION 'Submission % is still syncing files or failed ingestion; wait for ingestion to finish before assigning', p_submission_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+    IF v_sub.submitted_via = 'upload'
+       AND NOT EXISTS (
+         SELECT 1
+         FROM public.submission_files sf
+         WHERE sf.submission_id = v_sub.id
+       ) THEN
+      RAISE EXCEPTION 'Upload submission % has no files yet; wait for upload completion before assigning', p_submission_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+    IF v_sub.submitted_via = 'git'
+       AND COALESCE(v_sub.run_number, 0) = 0
+       AND EXISTS (
+         SELECT 1
+         FROM public.workflow_run_error wre
+         WHERE wre.submission_id = v_sub.id
+       ) THEN
+      RAISE EXCEPTION 'Submission % was rejected during push ingestion and cannot be assigned', p_submission_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+    IF EXISTS (
+      SELECT 1
+      FROM public.submissions s_rep
+      JOIN public.pr_submission_ingestion_leases l
+        ON l.submission_id = s_rep.id
+       AND l.leased_at > now() - interval '15 minutes'
+      WHERE s_rep.assignment_id = p_assignment_id
+        AND s_rep.id <> v_sub.id
+        AND COALESCE(s_rep.ingestion_pending, false) = true
+        AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+        AND (
+          (v_sub.assignment_group_id IS NOT NULL AND s_rep.assignment_group_id = v_sub.assignment_group_id)
+          OR (v_sub.assignment_group_id IS NULL AND s_rep.profile_id = v_sub.profile_id AND s_rep.assignment_group_id IS NULL)
+        )
+    ) THEN
+      RAISE EXCEPTION 'Submission % has a newer replacement submission currently syncing files; wait for ingestion to finish before assigning', p_submission_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+    IF EXISTS (
+      SELECT 1
+      FROM public.exam_scanned_submissions ess
+      WHERE ess.submission_id = v_sub.id
+        AND ess.finalized_at IS NULL
+    ) THEN
+      RAISE EXCEPTION 'Exam submission % is still finalizing scanned pages; wait for finalization to finish before assigning', p_submission_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+    IF v_sub.assignment_group_id IS NULL
+       AND v_sub.profile_id IS NOT NULL
+       AND EXISTS (
+         SELECT 1
+         FROM public.assignment_groups_members agm_cur
+         WHERE agm_cur.assignment_id = p_assignment_id
+           AND agm_cur.profile_id = v_sub.profile_id
+       ) THEN
+      RAISE EXCEPTION 'Submission % is an obsolete pre-group individual submission for a student who is now in a group; assign the group submission instead', p_submission_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+
+  -- When editing an existing review onto a different submission or rubric, invalidate any deferred
+  -- assignment_grading_policies.next_check_at non-blockingly (with a durable invalidation marker
+  -- fallback if a concurrent sweep holds the policy row lock) so this RPC never inverts lock order
+  -- and the previously covered submission is promptly evaluated on the next cron tick.
+  IF p_review_assignment_id IS NOT NULL THEN
+    IF EXISTS (
+      SELECT 1
+      FROM public.review_assignments ra
+      WHERE ra.id = p_review_assignment_id
+        AND ra.class_id = p_class_id
+        AND ra.assignment_id = p_assignment_id
+        AND (ra.submission_id IS DISTINCT FROM p_submission_id OR ra.rubric_id IS DISTINCT FROM p_rubric_id)
+    ) THEN
+      PERFORM public._invalidate_auto_assign_policy_nonblocking(p_assignment_id);
+    END IF;
+  END IF;
+
+  -- Revalidate active staff grading eligibility, non-self-grading, and absence of grading conflicts
+  -- under pawtograder_grader_eligibility SHARED whenever an explicit assignee is supplied so
+  -- disabled staff, roles lacking grade_submissions, or conflicted graders cannot be assigned or
+  -- adopt an existing automated review. Omitting p_assignee_profile_id on an in-place deadline-only
+  -- edit preserves the locked row's live assignee (including any concurrent reassignment).
+  IF p_assignee_profile_id IS NOT NULL THEN
+    PERFORM 1
+    FROM public.user_roles ur
+    JOIN public.role_capabilities rc
+      ON rc.role_id = ur.class_role_id
+     AND rc.capability = 'grade_submissions'
+    WHERE ur.private_profile_id = p_assignee_profile_id
+      AND ur.class_id = p_class_id
+      AND ur.disabled = false
+      AND ur.role IN ('grader', 'instructor');
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Assignee % is not an active staff member with grade_submissions permission for class %', p_assignee_profile_id, p_class_id
+        USING ERRCODE = 'insufficient_privilege';
+    END IF;
+
+    IF EXISTS (
+      SELECT 1
+      FROM (
+        SELECT v_sub.profile_id AS pid
+        WHERE v_sub.profile_id IS NOT NULL
+          AND (
+            v_sub.assignment_group_id IS NULL
+            OR NOT EXISTS (
+              SELECT 1
+              FROM public.assignment_groups_members agm_any
+              WHERE agm_any.assignment_group_id = v_sub.assignment_group_id
+                AND agm_any.assignment_id = p_assignment_id
+            )
+          )
+        UNION
+        SELECT agm.profile_id AS pid
+        FROM public.assignment_groups_members agm
+        WHERE v_sub.assignment_group_id IS NOT NULL
+          AND agm.assignment_group_id = v_sub.assignment_group_id
+          AND agm.assignment_id = p_assignment_id
+      ) sp
+      WHERE sp.pid = p_assignee_profile_id
+         OR EXISTS (
+           SELECT 1
+           FROM public.user_roles ur_s
+           JOIN public.user_roles ur_g
+             ON ur_g.class_id = p_class_id
+            AND ur_g.user_id = ur_s.user_id
+            AND ur_g.private_profile_id = p_assignee_profile_id
+           WHERE ur_s.class_id = p_class_id
+             AND ur_s.private_profile_id = sp.pid
+             AND ur_s.user_id IS NOT NULL
+         )
+    ) THEN
+      RAISE EXCEPTION 'Assignee % cannot be assigned to grade their own submission', p_assignee_profile_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+
+    IF EXISTS (
+      SELECT 1
+      FROM public.grading_conflicts gc
+      WHERE gc.class_id = p_class_id
+        AND (
+          gc.grader_profile_id = p_assignee_profile_id
+          OR EXISTS (
+            SELECT 1
+            FROM public.user_roles ur_gcg
+            JOIN public.user_roles ur_g
+              ON ur_g.class_id = p_class_id
+             AND ur_g.user_id = ur_gcg.user_id
+             AND ur_g.private_profile_id = p_assignee_profile_id
+            WHERE ur_gcg.class_id = p_class_id
+              AND ur_gcg.private_profile_id = gc.grader_profile_id
+              AND ur_gcg.user_id IS NOT NULL
+          )
+        )
+        AND EXISTS (
+          SELECT 1
+          FROM (
+            SELECT v_sub.profile_id AS pid
+            WHERE v_sub.profile_id IS NOT NULL
+              AND (
+                v_sub.assignment_group_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1
+                  FROM public.assignment_groups_members agm_any
+                  WHERE agm_any.assignment_group_id = v_sub.assignment_group_id
+                    AND agm_any.assignment_id = p_assignment_id
+                )
+              )
+            UNION
+            SELECT agm.profile_id AS pid
+            FROM public.assignment_groups_members agm
+            WHERE v_sub.assignment_group_id IS NOT NULL
+              AND agm.assignment_group_id = v_sub.assignment_group_id
+              AND agm.assignment_id = p_assignment_id
+          ) sp
+          WHERE gc.student_profile_id = sp.pid
+             OR EXISTS (
+               SELECT 1
+               FROM public.user_roles ur_s
+               JOIN public.user_roles ur_gcs
+                 ON ur_gcs.class_id = p_class_id
+                AND ur_gcs.user_id = ur_s.user_id
+                AND ur_gcs.private_profile_id = gc.student_profile_id
+               WHERE ur_s.class_id = p_class_id
+                 AND ur_s.private_profile_id = sp.pid
+                 AND ur_s.user_id IS NOT NULL
+             )
+        )
+    ) THEN
+      RAISE EXCEPTION 'Assignee % has a grading conflict with the submitter of submission %', p_assignee_profile_id, p_submission_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+
+  INSERT INTO public.submission_reviews (
+    submission_id,
+    rubric_id,
+    class_id,
+    name,
+    total_score,
+    total_autograde_score,
+    tweak,
+    released
+  ) VALUES (
+    p_submission_id,
+    p_rubric_id,
+    p_class_id,
+    COALESCE(v_rubric_name, 'Review'),
+    0,
+    0,
+    0,
+    false
+  )
+  ON CONFLICT (submission_id, rubric_id) DO UPDATE SET
+    tweak = public.submission_reviews.tweak
+  RETURNING id INTO v_submission_review_id;
+
+  -- When saving for the assignment's grading rubric, link submissions.grading_review_id if
+  -- missing or pointing to a superseded rubric (e.g. rubric added or replaced after the
+  -- submission was created) and recompute scores so existing autograder results are reflected.
+  IF v_assignment.grading_rubric_id IS NOT NULL
+     AND p_rubric_id = v_assignment.grading_rubric_id THEN
+    UPDATE public.submissions s
+    SET grading_review_id = v_submission_review_id
+    WHERE s.id = p_submission_id
+      AND s.grading_review_id IS DISTINCT FROM v_submission_review_id;
+    IF FOUND THEN
+      PERFORM public._submission_review_recompute_scores(v_submission_review_id);
+    END IF;
+  END IF;
+
+  IF p_review_assignment_id IS NOT NULL THEN
+    SELECT ra.id, ra.submission_id, ra.rubric_id, ra.assignee_profile_id, ra.due_date
+    INTO v_existing_ra
+    FROM public.review_assignments ra
+    WHERE ra.id = p_review_assignment_id
+      AND ra.class_id = p_class_id
+      AND ra.assignment_id = p_assignment_id
+    FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Review assignment % not found in assignment % / class %', p_review_assignment_id, p_assignment_id, p_class_id;
+    END IF;
+
+    SELECT COALESCE(array_agg(rarp.rubric_part_id ORDER BY rarp.rubric_part_id), '{}'::bigint[])
+    INTO v_existing_part_ids
+    FROM public.review_assignment_rubric_parts rarp
+    WHERE rarp.review_assignment_id = p_review_assignment_id;
+
+    -- When editing only assignee/due_date (e.g. EditReviewAssignmentModal), reject if another
+    -- instructor concurrently retargeted this review to a different submission or rubric, and
+    -- preserve the locked row's live rubric parts rather than overwriting from stale UI state.
+    IF COALESCE(p_preserve_rubric_parts, false) = true THEN
+      IF v_existing_ra.submission_id IS DISTINCT FROM p_submission_id
+         OR v_existing_ra.rubric_id IS DISTINCT FROM p_rubric_id THEN
+        RAISE EXCEPTION 'Review assignment % was retargeted to a different submission or rubric since this dialog opened; refresh and try again', p_review_assignment_id
+          USING ERRCODE = 'check_violation';
+      END IF;
+      v_part_ids := v_existing_part_ids;
+      v_has_specific_parts := COALESCE(array_length(v_part_ids, 1), 0) > 0;
+    END IF;
+
+    -- Reset completion when retargeting an existing review to a different submission, rubric,
+    -- or broader/different rubric parts so newly assigned work is never marked completed.
+    v_work_changed :=
+      (v_existing_ra.submission_id IS DISTINCT FROM p_submission_id)
+      OR (v_existing_ra.rubric_id IS DISTINCT FROM p_rubric_id)
+      OR (
+        COALESCE(array_length(v_existing_part_ids, 1), 0) > 0
+        AND (
+          NOT v_has_specific_parts
+          OR NOT (v_part_ids <@ v_existing_part_ids)
+        )
+      );
+
+    -- Guard against a concurrent edit narrowing/changing parts between the pre-lock readiness
+    -- exemption check and locking review_assignments FOR UPDATE: never skip readiness checks
+    -- when the locked edit expands or replaces work.
+    IF v_is_in_place_same_submission AND v_work_changed THEN
+      RAISE EXCEPTION 'Review assignment % changed concurrently; refresh and try again', p_review_assignment_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+
+    IF p_assignee_profile_id IS NULL AND v_work_changed THEN
+      RAISE EXCEPTION 'assignee_profile_id is required when retargeting or expanding a review assignment'
+        USING ERRCODE = 'not_null_violation';
+    END IF;
+
+    -- Preserve full rubric coverage when editing an automated whole-rubric review in place:
+    -- narrowing it to a subset of parts would clear its automation marker while leaving remaining
+    -- parts uncovered (and _auto_assign_reviews_for_assignment skips submissions that already have
+    -- any review assignment for the rubric). Require every rubric part to be covered either by
+    -- v_part_ids or by another review assignment on the same (submission_id, rubric_id).
+    IF v_has_specific_parts
+       AND v_existing_ra.submission_id = p_submission_id
+       AND v_existing_ra.rubric_id = p_rubric_id
+       AND COALESCE(array_length(v_existing_part_ids, 1), 0) = 0
+       AND EXISTS (
+         SELECT 1
+         FROM public.auto_assigned_review_assignments aara
+         WHERE aara.review_assignment_id = p_review_assignment_id
+       )
+       AND EXISTS (
+         SELECT 1
+         FROM public.rubric_parts rp
+         WHERE rp.rubric_id = p_rubric_id
+           AND NOT (rp.id = ANY(v_part_ids))
+           AND NOT EXISTS (
+             SELECT 1
+             FROM public.review_assignments ra_cov
+             WHERE ra_cov.submission_id = p_submission_id
+               AND ra_cov.rubric_id = p_rubric_id
+               AND ra_cov.id <> p_review_assignment_id
+               AND (
+                 NOT EXISTS (
+                   SELECT 1
+                   FROM public.review_assignment_rubric_parts rarp_any
+                   WHERE rarp_any.review_assignment_id = ra_cov.id
+                 )
+                 OR EXISTS (
+                   SELECT 1
+                   FROM public.review_assignment_rubric_parts rarp_cov
+                   WHERE rarp_cov.review_assignment_id = ra_cov.id
+                     AND rarp_cov.rubric_part_id = rp.id
+                 )
+               )
+           )
+       ) THEN
+      RAISE EXCEPTION 'Review assignment % is an automated whole-rubric review; assign all rubric parts or ensure remaining parts are covered by another grader before narrowing it', p_review_assignment_id
+        USING ERRCODE = 'check_violation';
+    END IF;
+  END IF;
+
+  -- Whole-rubric reconciliation ONLY when no specific rubric parts are selected (part-based
+  -- assignments always preserve existing whole-rubric automated reviews).
+  IF NOT v_has_specific_parts THEN
+    IF p_review_assignment_id IS NULL THEN
+      -- Adopt an unstarted whole-rubric auto-assigned review for the SAME grader (if automation
+      -- assigned the same grader while the modal was open), OR reassign an unstarted whole-rubric
+      -- auto-assigned review for a DIFFERENT grader when the requested grader has no existing row.
+      SELECT ra.id
+      INTO v_auto_conflict_ra_id
+      FROM public.review_assignments ra
+      JOIN public.auto_assigned_review_assignments aara
+        ON aara.review_assignment_id = ra.id
+      LEFT JOIN public.submission_reviews sr
+        ON sr.id = ra.submission_review_id
+      WHERE ra.submission_review_id = v_submission_review_id
+        AND (
+          ra.assignee_profile_id = p_assignee_profile_id
+          OR NOT EXISTS (
+            SELECT 1
+            FROM public.review_assignments ra_self
+            WHERE ra_self.assignee_profile_id = p_assignee_profile_id
+              AND ra_self.submission_review_id = v_submission_review_id
+          )
+        )
+        AND ra.completed_at IS NULL
+        AND COALESCE(sr.completed_at IS NULL, true)
+        AND NOT EXISTS (
+          SELECT 1 FROM public.review_assignment_rubric_parts rarp WHERE rarp.review_assignment_id = ra.id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM public.submission_comments sc
+          WHERE sc.submission_review_id = ra.submission_review_id AND sc.author = ra.assignee_profile_id AND sc.deleted_at IS NULL
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM public.submission_file_comments sfc
+          WHERE sfc.submission_review_id = ra.submission_review_id AND sfc.author = ra.assignee_profile_id AND sfc.deleted_at IS NULL
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM public.submission_artifact_comments sac
+          WHERE sac.submission_review_id = ra.submission_review_id AND sac.author = ra.assignee_profile_id AND sac.deleted_at IS NULL
+        )
+      ORDER BY (ra.assignee_profile_id = p_assignee_profile_id) DESC, ra.id ASC
+      LIMIT 1
+      FOR UPDATE OF ra;
+
+      IF v_auto_conflict_ra_id IS NOT NULL
+         AND EXISTS (
+           SELECT 1
+           FROM public.auto_assigned_review_assignments aara
+           WHERE aara.review_assignment_id = v_auto_conflict_ra_id
+         ) THEN
+        BEGIN
+          PERFORM set_config('pawtograder.in_manual_review_assignment_rpc', '1', true);
+          UPDATE public.review_assignments
+          SET assignee_profile_id = p_assignee_profile_id,
+              due_date = p_due_date,
+              release_date = p_release_date,
+              max_allowable_late_tokens = COALESCE(p_max_allowable_late_tokens, 0)
+          WHERE id = v_auto_conflict_ra_id;
+          PERFORM set_config('pawtograder.in_manual_review_assignment_rpc', '0', true);
+        EXCEPTION WHEN OTHERS THEN
+          PERFORM set_config('pawtograder.in_manual_review_assignment_rpc', '0', true);
+          RAISE;
+        END;
+
+        DELETE FROM public.auto_assigned_review_assignments
+        WHERE review_assignment_id = v_auto_conflict_ra_id;
+
+        -- Unrelease the shared submission_review when adopting an automated review for manual
+        -- grading work (consistent with the ordinary manual-create branch).
+        UPDATE public.submission_reviews
+        SET completed_at = NULL,
+            completed_by = NULL,
+            released = false
+        WHERE id = v_submission_review_id
+          AND (completed_at IS NOT NULL OR released = true);
+
+        v_result_id := v_auto_conflict_ra_id;
+      END IF;
+    ELSIF v_work_changed THEN
+      FOR v_auto_conflict_ra_id IN
+        SELECT ra.id
+        FROM public.review_assignments ra
+        JOIN public.auto_assigned_review_assignments aara
+          ON aara.review_assignment_id = ra.id
+        LEFT JOIN public.submission_reviews sr
+          ON sr.id = ra.submission_review_id
+        WHERE ra.id <> p_review_assignment_id
+          AND ra.submission_review_id = v_submission_review_id
+          AND ra.assignee_profile_id IS DISTINCT FROM p_assignee_profile_id
+          AND ra.completed_at IS NULL
+          AND COALESCE(sr.completed_at IS NULL, true)
+          AND NOT EXISTS (
+            SELECT 1 FROM public.review_assignment_rubric_parts rarp WHERE rarp.review_assignment_id = ra.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.submission_comments sc
+            WHERE sc.submission_review_id = ra.submission_review_id AND sc.author = ra.assignee_profile_id AND sc.deleted_at IS NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.submission_file_comments sfc
+            WHERE sfc.submission_review_id = ra.submission_review_id AND sfc.author = ra.assignee_profile_id AND sfc.deleted_at IS NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM public.submission_artifact_comments sac
+            WHERE sac.submission_review_id = ra.submission_review_id AND sac.author = ra.assignee_profile_id AND sac.deleted_at IS NULL
+          )
+        ORDER BY ra.id ASC
+        FOR UPDATE OF ra
+      LOOP
+        IF NOT EXISTS (
+          SELECT 1
+          FROM public.auto_assigned_review_assignments aara
+          WHERE aara.review_assignment_id = v_auto_conflict_ra_id
+        ) THEN
+          CONTINUE;
+        END IF;
+        BEGIN
+          PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
+          DELETE FROM public.review_assignments WHERE id = v_auto_conflict_ra_id;
+          PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+        EXCEPTION WHEN OTHERS THEN
+          PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+          RAISE;
+        END;
+      END LOOP;
+    END IF;
+  END IF;
+
+  BEGIN
+    PERFORM set_config('pawtograder.in_manual_review_assignment_rpc', '1', true);
+    IF p_review_assignment_id IS NOT NULL THEN
+      -- Clear the automation marker ONLY when the instructor actually changed the assignee,
+      -- explicitly supplied a different due_date, or changed the assigned submission/rubric/parts;
+      -- omitting p_assignee_profile_id or p_due_date (NULL) preserves concurrent reassignments /
+      -- automated deadline extensions and automation ownership when no change occurred.
+      IF (p_assignee_profile_id IS NOT NULL AND p_assignee_profile_id IS DISTINCT FROM v_existing_ra.assignee_profile_id)
+         OR (p_due_date IS NOT NULL AND p_due_date IS DISTINCT FROM v_existing_ra.due_date)
+         OR v_work_changed
+         OR (v_part_ids IS DISTINCT FROM v_existing_part_ids) THEN
+        DELETE FROM public.auto_assigned_review_assignments
+        WHERE review_assignment_id = p_review_assignment_id;
+      END IF;
+
+      UPDATE public.review_assignments
+      SET assignee_profile_id = COALESCE(p_assignee_profile_id, assignee_profile_id),
+          submission_id = p_submission_id,
+          submission_review_id = v_submission_review_id,
+          rubric_id = p_rubric_id,
+          due_date = COALESCE(p_due_date, due_date),
+          release_date = CASE WHEN COALESCE(p_preserve_rubric_parts, false) THEN release_date ELSE p_release_date END,
+          max_allowable_late_tokens = CASE
+            WHEN COALESCE(p_preserve_rubric_parts, false) THEN max_allowable_late_tokens
+            ELSE COALESCE(p_max_allowable_late_tokens, 0)
+          END,
+          completed_at = CASE WHEN v_work_changed THEN NULL ELSE completed_at END,
+          completed_by = CASE WHEN v_work_changed THEN NULL ELSE completed_by END
+      WHERE id = p_review_assignment_id;
+
+      -- Clear prior upcoming reminder dedupe mark and reopen/unrelease any completed target
+      -- submission_review (already locked FOR NO KEY UPDATE above) whenever assigned work
+      -- changes (retargeted submission/rubric OR broadened/different rubric parts) so reminders,
+      -- grading progress, and student grade visibility stay consistent while grading new work.
+      IF v_work_changed THEN
+        DELETE FROM public.review_assignment_upcoming_reminders
+        WHERE review_assignment_id = p_review_assignment_id;
+
+        UPDATE public.submission_reviews
+        SET completed_at = NULL,
+            completed_by = NULL,
+            released = false
+        WHERE id = v_submission_review_id
+          AND (completed_at IS NOT NULL OR released = true);
+      END IF;
+
+      v_result_id := p_review_assignment_id;
+    ELSIF v_result_id IS NULL THEN
+      INSERT INTO public.review_assignments (
+        assignee_profile_id,
+        submission_id,
+        submission_review_id,
+        assignment_id,
+        rubric_id,
+        class_id,
+        due_date,
+        release_date,
+        max_allowable_late_tokens,
+        completed_at
+      ) VALUES (
+        p_assignee_profile_id,
+        p_submission_id,
+        v_submission_review_id,
+        p_assignment_id,
+        p_rubric_id,
+        p_class_id,
+        p_due_date,
+        p_release_date,
+        COALESCE(p_max_allowable_late_tokens, 0),
+        NULL
+      )
+      RETURNING id INTO v_result_id;
+
+      -- Creating genuinely new incomplete grading work on a shared submission_review that was
+      -- previously completed or released must reopen and unrelease the shared review so grading
+      -- progress, reminders, and student grade visibility stay consistent.
+      UPDATE public.submission_reviews
+      SET completed_at = NULL,
+          completed_by = NULL,
+          released = false
+      WHERE id = v_submission_review_id
+        AND (completed_at IS NOT NULL OR released = true);
+    END IF;
+    PERFORM set_config('pawtograder.in_manual_review_assignment_rpc', '0', true);
+  EXCEPTION WHEN OTHERS THEN
+    PERFORM set_config('pawtograder.in_manual_review_assignment_rpc', '0', true);
+    RAISE;
+  END;
+
+  IF NOT (p_review_assignment_id IS NOT NULL AND COALESCE(p_preserve_rubric_parts, false) = true) THEN
+    DELETE FROM public.review_assignment_rubric_parts
+    WHERE review_assignment_id = v_result_id;
+
+    IF v_has_specific_parts THEN
+      INSERT INTO public.review_assignment_rubric_parts (
+        review_assignment_id,
+        rubric_part_id,
+        class_id
+      )
+      SELECT v_result_id, pid, p_class_id
+      FROM unnest(v_part_ids) AS pid;
+    END IF;
+  END IF;
+
+  RETURN v_result_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.save_manual_review_assignment(bigint, bigint, bigint, bigint, uuid, timestamptz, bigint[], timestamptz, integer, bigint, boolean) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.save_manual_review_assignment(bigint, bigint, bigint, bigint, uuid, timestamptz, bigint[], timestamptz, integer, bigint, boolean) TO authenticated, service_role;
+
+-- Update bulk_assign_reviews to acquire the shared pawtograder_auto_assign_reviews advisory lock
+-- BEFORE inserting/updating submission_reviews so it never deadlocks with
+-- _auto_assign_reviews_for_assignment (which acquires pawtograder_auto_assign_reviews EXCLUSIVE
+-- before locking submission_reviews FOR NO KEY UPDATE).
+DROP FUNCTION IF EXISTS public.bulk_assign_reviews(bigint, bigint, bigint, jsonb, timestamptz);
+
+CREATE OR REPLACE FUNCTION "public"."bulk_assign_reviews"(
+    "p_class_id" bigint,
+    "p_assignment_id" bigint,
+    "p_rubric_id" bigint,
+    "p_draft_assignments" "jsonb",
+    "p_due_date" timestamp with time zone,
+    "p_replace_assignee_profile_id" uuid DEFAULT NULL
+) RETURNS "jsonb"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO 'public'
+    SET statement_timeout TO '3min'
+AS $$
+DECLARE
+    v_result jsonb := jsonb_build_object('success', true);
+    v_assignment record;
+    v_assignments_created integer := 0;
+    v_assignments_updated integer := 0;
+    v_assignments_retargeted integer := 0;
+    v_assignments_reopened integer := 0;
+    v_parts_created integer := 0;
+    v_submission_reviews_created integer := 0;
+    v_current_review_assignment_id bigint;
+    v_draft_assignment jsonb;
+    v_submission_review_id bigint;
+    v_sr_was_inserted boolean := false;
+    v_assignee_profile_id uuid;
+    v_submission_id bigint;
+    v_rubric_part_id bigint;
+    v_has_specific_parts boolean;
+    v_review_assignment_ids bigint[] := '{}';
+    v_created_in_call_ra_ids bigint[] := '{}';
+    v_initial_auto_ra_ids bigint[] := '{}';
+    v_existing_completed_at timestamp with time zone;
+    v_existing_was_auto_assigned boolean := false;
+    v_preserve_existing_whole_rubric boolean := false;
+    v_auto_conflict_ra_id bigint;
+    v_narrowed_submission_id bigint;
+    v_reconcile_sub_id bigint;
+    v_locked_sub_ids bigint[] := '{}'::bigint[];
+    v_rep_sub record;
+    v_rep_sub_id bigint;
+    v_sub record;
+    v_owner_group_id bigint;
+    v_owner_profile_id uuid;
+    v_relinked_review_id bigint;
+    v_retarget_rec record;
+    v_dest_ra_id bigint;
+    v_merged_due_date timestamptz;
+    v_deadlines_preserved integer := 0;
+BEGIN
+    SET statement_timeout TO '3min';
+
+    -- Authorization check: only instructors can bulk assign reviews
+    IF NOT authorizeforclassinstructor(p_class_id) THEN
+        RAISE EXCEPTION 'Access denied: Only instructors can bulk assign reviews'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+
+    -- Validate that the assignment belongs to the class
+    SELECT * INTO v_assignment
+    FROM public.assignments
+    WHERE id = p_assignment_id AND class_id = p_class_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Assignment % not found in class %', p_assignment_id, p_class_id;
+    END IF;
+
+    -- Validate that the rubric exists and belongs to the assignment
+    IF NOT EXISTS (
+        SELECT 1 FROM public.rubrics
+        WHERE id = p_rubric_id AND assignment_id = p_assignment_id
+    ) THEN
+        RAISE EXCEPTION 'Rubric % not found for assignment %', p_rubric_id, p_assignment_id;
+    END IF;
+
+    -- Acquire Level 1 (pawtograder_auto_assign_reviews) then Level 2 (pawtograder_grader_eligibility)
+    -- shared locks BEFORE any submission_reviews / review_assignments writes so bulk manual
+    -- assignment serializes cleanly with both _auto_assign_reviews_for_assignment and concurrent
+    -- role/capability/conflict mutations.
+    IF v_assignment.grading_rubric_id IS NOT NULL
+       AND p_rubric_id = v_assignment.grading_rubric_id
+       AND p_rubric_id IS DISTINCT FROM v_assignment.self_review_rubric_id THEN
+        PERFORM pg_advisory_xact_lock_shared(
+            hashtext('pawtograder_auto_assign_reviews'),
+            (p_assignment_id % 2147483647)::integer
+        );
+    END IF;
+
+    PERFORM pg_advisory_xact_lock_shared(
+        hashtext('pawtograder_grader_eligibility'),
+        (p_class_id % 2147483647)::integer
+    );
+
+    -- Lock all distinct target submissions AND the active replacement submissions for any
+    -- inactive stale-repair targets in ascending id order (FOR NO KEY UPDATE), so concurrent
+    -- resubmissions cannot deactivate either a direct target or a stale-repair destination
+    -- before Phase 2 retargets onto it.
+    FOR v_sub IN
+        SELECT s.id
+        FROM public.submissions s
+        WHERE s.assignment_id = p_assignment_id
+          AND s.class_id = p_class_id
+          AND (
+              s.id IN (
+                  SELECT DISTINCT (elem->>'submission_id')::bigint
+                  FROM jsonb_array_elements(p_draft_assignments) AS elem
+              )
+              OR (
+                  s.is_active = true
+                  AND EXISTS (
+                      SELECT 1
+                      FROM public.submissions s_inact
+                      WHERE s_inact.id IN (
+                          SELECT DISTINCT (elem->>'submission_id')::bigint
+                          FROM jsonb_array_elements(p_draft_assignments) AS elem
+                      )
+                        AND s_inact.assignment_id = p_assignment_id
+                        AND s_inact.class_id = p_class_id
+                        AND s_inact.is_active = false
+                        AND (
+                          (s_inact.assignment_group_id IS NOT NULL AND s.assignment_group_id = s_inact.assignment_group_id)
+                          OR (s_inact.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = s_inact.profile_id)
+                        )
+                  )
+              )
+          )
+        ORDER BY s.id ASC
+        FOR NO KEY UPDATE
+    LOOP
+        v_locked_sub_ids := array_append(v_locked_sub_ids, v_sub.id);
+    END LOOP;
+
+    -- Validate all draft target submissions under the row locks acquired above. Preserve the
+    -- CLI's stale-assignment repair path: when p_replace_assignee_profile_id IS NULL, allow an
+    -- inactive submission ONLY if every draft targeting it matches an existing review_assignments
+    -- row for that grader/rubric AND we hold FOR NO KEY UPDATE on the submitter's current active
+    -- submission for Phase 2 to repoint onto.
+    FOR v_sub IN
+        SELECT s.id, s.is_active, s.profile_id, s.assignment_group_id
+        FROM public.submissions s
+        WHERE s.id IN (
+            SELECT DISTINCT (elem->>'submission_id')::bigint
+            FROM jsonb_array_elements(p_draft_assignments) AS elem
+        )
+          AND s.assignment_id = p_assignment_id
+          AND s.class_id = p_class_id
+        ORDER BY s.id ASC
+    LOOP
+        IF NOT v_sub.is_active THEN
+            IF p_replace_assignee_profile_id IS NOT NULL
+               OR EXISTS (
+                 SELECT 1
+                 FROM jsonb_array_elements(p_draft_assignments) AS elem
+                 WHERE (elem->>'submission_id')::bigint = v_sub.id
+                   AND NOT EXISTS (
+                     SELECT 1
+                     FROM public.review_assignments ra_stale
+                     WHERE ra_stale.submission_id = v_sub.id
+                       AND ra_stale.rubric_id = p_rubric_id
+                       AND ra_stale.assignee_profile_id = (elem->>'assignee_profile_id')::uuid
+                   )
+               ) THEN
+                RAISE EXCEPTION 'Submission % is no longer active; refresh and assign the current active submission instead', v_sub.id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            -- Lock (or re-lock) the submitter's active replacement submission so a concurrent
+            -- activation during our initial scan cannot leave the destination unlocked, and
+            -- verify it is ingestion-ready BEFORE modifying any reviews so a stale repair can
+            -- never leave the review un-retargeted on the superseded submission.
+            v_rep_sub_id := NULL;
+            SELECT s_act.id, s_act.profile_id, s_act.assignment_group_id, s_act.ingestion_pending, s_act.submitted_via, s_act.run_number
+            INTO v_rep_sub
+            FROM public.submissions s_act
+            WHERE s_act.assignment_id = p_assignment_id
+              AND s_act.class_id = p_class_id
+              AND s_act.is_active = true
+              AND (
+                (v_sub.assignment_group_id IS NOT NULL AND s_act.assignment_group_id = v_sub.assignment_group_id)
+                OR (v_sub.assignment_group_id IS NULL AND s_act.assignment_group_id IS NULL AND s_act.profile_id = v_sub.profile_id)
+              )
+            ORDER BY s_act.created_at DESC, s_act.id DESC
+            LIMIT 1
+            FOR NO KEY UPDATE;
+
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Submission % is no longer active; refresh and assign the current active submission instead', v_sub.id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            v_rep_sub_id := v_rep_sub.id;
+
+            IF COALESCE(v_rep_sub.ingestion_pending, false) = true THEN
+                RAISE EXCEPTION 'Active replacement submission % for stale submission % is still syncing files or failed ingestion; wait for ingestion to finish before repairing', v_rep_sub_id, v_sub.id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            IF v_rep_sub.submitted_via = 'upload'
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM public.submission_files sf_rep
+                 WHERE sf_rep.submission_id = v_rep_sub_id
+               ) THEN
+                RAISE EXCEPTION 'Active replacement upload submission % for stale submission % has no files yet; wait for upload completion before repairing', v_rep_sub_id, v_sub.id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            IF v_rep_sub.submitted_via = 'git'
+               AND COALESCE(v_rep_sub.run_number, 0) = 0
+               AND EXISTS (
+                 SELECT 1
+                 FROM public.workflow_run_error wre_rep
+                 WHERE wre_rep.submission_id = v_rep_sub_id
+               ) THEN
+                RAISE EXCEPTION 'Active replacement submission % for stale submission % was rejected during push ingestion and cannot be assigned', v_rep_sub_id, v_sub.id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            IF EXISTS (
+              SELECT 1
+              FROM public.submissions s_def
+              JOIN public.pr_submission_ingestion_leases l_def
+                ON l_def.submission_id = s_def.id
+               AND l_def.leased_at > now() - interval '15 minutes'
+              WHERE s_def.assignment_id = p_assignment_id
+                AND s_def.id <> v_rep_sub_id
+                AND COALESCE(s_def.ingestion_pending, false) = true
+                AND COALESCE(s_def.activate_on_ingestion_complete, false) = true
+                AND (
+                  (v_sub.assignment_group_id IS NOT NULL AND s_def.assignment_group_id = v_sub.assignment_group_id)
+                  OR (v_sub.assignment_group_id IS NULL AND s_def.profile_id = v_sub.profile_id AND s_def.assignment_group_id IS NULL)
+                )
+            ) THEN
+                RAISE EXCEPTION 'Active replacement submission % for stale submission % has a newer replacement currently syncing files; wait for ingestion to finish before repairing', v_rep_sub_id, v_sub.id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            IF EXISTS (
+              SELECT 1
+              FROM public.exam_scanned_submissions ess_rep
+              WHERE ess_rep.submission_id = v_rep_sub_id
+                AND ess_rep.finalized_at IS NULL
+            ) THEN
+                RAISE EXCEPTION 'Active replacement exam submission % for stale submission % is still finalizing scanned pages; wait for finalization to finish before repairing', v_rep_sub_id, v_sub.id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            IF v_rep_sub.assignment_group_id IS NULL
+               AND v_rep_sub.profile_id IS NOT NULL
+               AND EXISTS (
+                 SELECT 1
+                 FROM public.assignment_groups_members agm_rep
+                 WHERE agm_rep.assignment_id = p_assignment_id
+                   AND agm_rep.profile_id = v_rep_sub.profile_id
+               ) THEN
+                RAISE EXCEPTION 'Active replacement submission % for stale submission % is an obsolete pre-group individual submission for a student who is now in a group', v_rep_sub_id, v_sub.id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+
+            IF NOT (v_rep_sub_id = ANY(v_locked_sub_ids)) THEN
+                v_locked_sub_ids := array_append(v_locked_sub_ids, v_rep_sub_id);
+            END IF;
+        END IF;
+    END LOOP;
+
+    SELECT d_sub.submission_id AS requested_submission_id
+    INTO v_sub
+    FROM (
+        SELECT DISTINCT (elem->>'submission_id')::bigint AS submission_id
+        FROM jsonb_array_elements(p_draft_assignments) AS elem
+    ) d_sub
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM public.submissions s
+        WHERE s.id = d_sub.submission_id
+          AND s.assignment_id = p_assignment_id
+          AND s.class_id = p_class_id
+    )
+    ORDER BY d_sub.submission_id ASC
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'Invalid submission_id % for assignment % / class %', v_sub.requested_submission_id, p_assignment_id, p_class_id
+            USING ERRCODE = 'foreign_key_violation';
+    END IF;
+
+    -- Upfront order-independent coverage validation across the ENTIRE manifest BEFORE processing
+    -- any entries or removing automation markers: when NOT reassigning away from an existing
+    -- grader (during reassignment, v_preserve_existing_whole_rubric keeps any existing
+    -- whole-rubric review intact instead of narrowing it), if any existing automated
+    -- whole-rubric review receives a part-specific entry in p_draft_assignments, ensure every
+    -- part of p_rubric_id will still be covered in the resulting assignment state.
+    IF p_replace_assignee_profile_id IS NULL THEN
+        SELECT ra.submission_id
+        INTO v_narrowed_submission_id
+        FROM public.review_assignments ra
+        JOIN public.auto_assigned_review_assignments aara
+          ON aara.review_assignment_id = ra.id
+        WHERE ra.assignment_id = p_assignment_id
+          AND ra.rubric_id = p_rubric_id
+          AND NOT EXISTS (
+              SELECT 1
+              FROM public.review_assignment_rubric_parts rarp
+              WHERE rarp.review_assignment_id = ra.id
+          )
+          AND EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(p_draft_assignments) d_part
+              WHERE (d_part->>'submission_id')::bigint = ra.submission_id
+                AND (d_part->>'assignee_profile_id')::uuid = ra.assignee_profile_id
+                AND d_part->>'rubric_part_id' IS NOT NULL
+                AND d_part->>'rubric_part_id' <> 'null'
+          )
+          AND EXISTS (
+              SELECT 1
+              FROM public.rubric_parts rp
+              WHERE rp.rubric_id = p_rubric_id
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM jsonb_array_elements(p_draft_assignments) d_cov
+                    WHERE (d_cov->>'submission_id')::bigint = ra.submission_id
+                      AND (
+                          (
+                              d_cov->>'rubric_part_id' IS NOT NULL
+                              AND d_cov->>'rubric_part_id' <> 'null'
+                              AND (d_cov->>'rubric_part_id')::bigint = rp.id
+                          )
+                          OR (
+                              (d_cov->>'rubric_part_id' IS NULL OR d_cov->>'rubric_part_id' = 'null')
+                              AND (d_cov->>'assignee_profile_id')::uuid IS DISTINCT FROM ra.assignee_profile_id
+                              -- Count a whole-rubric draft for another assignee as covering rp.id
+                              -- whenever that assignee has no part-specific draft on this submission
+                              -- in the same manifest (the processing loop promotes any existing
+                              -- part-restricted review for that assignee to whole-rubric).
+                              AND NOT EXISTS (
+                                  SELECT 1
+                                  FROM jsonb_array_elements(p_draft_assignments) d_other_part
+                                  WHERE (d_other_part->>'submission_id')::bigint = ra.submission_id
+                                    AND (d_other_part->>'assignee_profile_id')::uuid = (d_cov->>'assignee_profile_id')::uuid
+                                    AND d_other_part->>'rubric_part_id' IS NOT NULL
+                                    AND d_other_part->>'rubric_part_id' <> 'null'
+                              )
+                          )
+                      )
+                )
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.review_assignments ra_cov
+                    WHERE ra_cov.submission_review_id = ra.submission_review_id
+                      AND ra_cov.id <> ra.id
+                      AND (
+                          (
+                              NOT EXISTS (
+                                  SELECT 1
+                                  FROM public.review_assignment_rubric_parts rarp_any
+                                  WHERE rarp_any.review_assignment_id = ra_cov.id
+                              )
+                              AND NOT EXISTS (
+                                  SELECT 1
+                                  FROM jsonb_array_elements(p_draft_assignments) d_cov_narrow
+                                  WHERE (d_cov_narrow->>'submission_id')::bigint = ra.submission_id
+                                    AND (d_cov_narrow->>'assignee_profile_id')::uuid = ra_cov.assignee_profile_id
+                                    AND d_cov_narrow->>'rubric_part_id' IS NOT NULL
+                                    AND d_cov_narrow->>'rubric_part_id' <> 'null'
+                              )
+                          )
+                          OR EXISTS (
+                              SELECT 1
+                              FROM public.review_assignment_rubric_parts rarp_cov
+                              WHERE rarp_cov.review_assignment_id = ra_cov.id
+                                AND rarp_cov.rubric_part_id = rp.id
+                          )
+                      )
+                )
+          )
+        LIMIT 1;
+
+        IF v_narrowed_submission_id IS NOT NULL THEN
+            RAISE EXCEPTION 'Submission % already has an automated whole-rubric review for this grader; refresh and assign all rubric parts or clear the existing review first', v_narrowed_submission_id
+                USING ERRCODE = 'check_violation';
+        END IF;
+    END IF;
+
+    -- When reassigning work away from an existing grader (Reassign page), first lock and verify
+    -- that EVERY targeted submission still has an incomplete source review for
+    -- p_replace_assignee_profile_id (rejecting stale drafts if the grader already completed or
+    -- another instructor already reassigned any submission), then delete those source reviews
+    -- INSIDE this transaction (with tombstones suppressed) so if any replacement grader fails
+    -- eligibility/conflict validation below, everything rolls back atomically.
+    IF p_replace_assignee_profile_id IS NOT NULL THEN
+        -- Lock affected submission_reviews FIRST in ascending id order (matching the global
+        -- submissions -> submission_reviews -> review_assignments lock hierarchy used by
+        -- complete_remaining_review_assignments) before locking source review_assignments.
+        PERFORM sr_src.id
+        FROM public.submission_reviews sr_src
+        WHERE sr_src.class_id = p_class_id
+          AND sr_src.rubric_id = p_rubric_id
+          AND sr_src.submission_id IN (
+              SELECT DISTINCT (elem->>'submission_id')::bigint
+              FROM jsonb_array_elements(p_draft_assignments) AS elem
+          )
+        ORDER BY sr_src.id ASC
+        FOR NO KEY UPDATE;
+
+        PERFORM ra_src.id
+        FROM public.review_assignments ra_src
+        WHERE ra_src.class_id = p_class_id
+          AND ra_src.assignment_id = p_assignment_id
+          AND ra_src.rubric_id = p_rubric_id
+          AND ra_src.assignee_profile_id = p_replace_assignee_profile_id
+          AND ra_src.submission_id IN (
+              SELECT DISTINCT (elem->>'submission_id')::bigint
+              FROM jsonb_array_elements(p_draft_assignments) AS elem
+          )
+        ORDER BY ra_src.id ASC
+        FOR UPDATE;
+
+        SELECT d_src.submission_id
+        INTO v_narrowed_submission_id
+        FROM (
+            SELECT DISTINCT (elem->>'submission_id')::bigint AS submission_id
+            FROM jsonb_array_elements(p_draft_assignments) AS elem
+        ) d_src
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM public.review_assignments ra_src
+            LEFT JOIN public.submission_reviews sr_src
+              ON sr_src.id = ra_src.submission_review_id
+            WHERE ra_src.class_id = p_class_id
+              AND ra_src.assignment_id = p_assignment_id
+              AND ra_src.rubric_id = p_rubric_id
+              AND ra_src.assignee_profile_id = p_replace_assignee_profile_id
+              AND ra_src.submission_id = d_src.submission_id
+              AND ra_src.completed_at IS NULL
+              AND NOT (
+                  sr_src.completed_at IS NOT NULL
+                  AND (
+                      (sr_src.grader IS NOT NULL AND sr_src.grader = ra_src.assignee_profile_id)
+                      OR (sr_src.completed_by IS NOT NULL AND sr_src.completed_by = ra_src.assignee_profile_id)
+                  )
+              )
+        )
+        ORDER BY d_src.submission_id ASC
+        LIMIT 1;
+
+        IF v_narrowed_submission_id IS NOT NULL THEN
+            RAISE EXCEPTION 'Review assignment for submission % is no longer incomplete for the selected grader; refresh and try again', v_narrowed_submission_id
+                USING ERRCODE = 'check_violation';
+        END IF;
+
+        -- Validate both directions of rubric-part coverage for locked source review(s):
+        -- 1. Every rubric part currently covered by ra_src must be covered by the replacement
+        --    manifest (rejecting drafts if parts were added/broadened since draft creation).
+        -- 2. Every rubric part covered by the replacement manifest must currently be covered by
+        --    ra_src (rejecting stale drafts if source coverage shrank because another instructor
+        --    already moved a part to another grader, which would otherwise duplicate grading work).
+        SELECT ra_src.submission_id
+        INTO v_narrowed_submission_id
+        FROM public.review_assignments ra_src
+        WHERE ra_src.class_id = p_class_id
+          AND ra_src.assignment_id = p_assignment_id
+          AND ra_src.rubric_id = p_rubric_id
+          AND ra_src.assignee_profile_id = p_replace_assignee_profile_id
+          AND ra_src.completed_at IS NULL
+          AND ra_src.submission_id IN (
+              SELECT DISTINCT (elem->>'submission_id')::bigint
+              FROM jsonb_array_elements(p_draft_assignments) AS elem
+          )
+          AND (
+              EXISTS (
+                  SELECT 1
+                  FROM public.rubric_parts rp_req
+                  WHERE rp_req.rubric_id = p_rubric_id
+                    AND (
+                        NOT EXISTS (
+                            SELECT 1
+                            FROM public.review_assignment_rubric_parts rarp_any
+                            WHERE rarp_any.review_assignment_id = ra_src.id
+                        )
+                        OR EXISTS (
+                            SELECT 1
+                            FROM public.review_assignment_rubric_parts rarp_src
+                            WHERE rarp_src.review_assignment_id = ra_src.id
+                              AND rarp_src.rubric_part_id = rp_req.id
+                        )
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM jsonb_array_elements(p_draft_assignments) d_rep
+                        WHERE (d_rep->>'submission_id')::bigint = ra_src.submission_id
+                          AND (
+                              (
+                                  d_rep->>'rubric_part_id' IS NOT NULL
+                                  AND d_rep->>'rubric_part_id' <> 'null'
+                                  AND (d_rep->>'rubric_part_id')::bigint = rp_req.id
+                              )
+                              OR (
+                                  (d_rep->>'rubric_part_id' IS NULL OR d_rep->>'rubric_part_id' = 'null')
+                                  AND NOT EXISTS (
+                                      SELECT 1
+                                      FROM jsonb_array_elements(p_draft_assignments) d_rep_part
+                                      WHERE (d_rep_part->>'submission_id')::bigint = ra_src.submission_id
+                                        AND (d_rep_part->>'assignee_profile_id')::uuid = (d_rep->>'assignee_profile_id')::uuid
+                                        AND d_rep_part->>'rubric_part_id' IS NOT NULL
+                                        AND d_rep_part->>'rubric_part_id' <> 'null'
+                                  )
+                              )
+                          )
+                    )
+              )
+              OR (
+                  EXISTS (
+                      SELECT 1
+                      FROM public.review_assignment_rubric_parts rarp_any
+                      WHERE rarp_any.review_assignment_id = ra_src.id
+                  )
+                  AND EXISTS (
+                      SELECT 1
+                      FROM jsonb_array_elements(p_draft_assignments) d_rep
+                      WHERE (d_rep->>'submission_id')::bigint = ra_src.submission_id
+                        AND (
+                            (
+                                d_rep->>'rubric_part_id' IS NOT NULL
+                                AND d_rep->>'rubric_part_id' <> 'null'
+                                AND NOT EXISTS (
+                                    SELECT 1
+                                    FROM public.review_assignment_rubric_parts rarp_src
+                                    WHERE rarp_src.review_assignment_id = ra_src.id
+                                      AND rarp_src.rubric_part_id = (d_rep->>'rubric_part_id')::bigint
+                                )
+                            )
+                            OR (
+                                (d_rep->>'rubric_part_id' IS NULL OR d_rep->>'rubric_part_id' = 'null')
+                                AND NOT EXISTS (
+                                    SELECT 1
+                                    FROM jsonb_array_elements(p_draft_assignments) d_rep_part
+                                    WHERE (d_rep_part->>'submission_id')::bigint = ra_src.submission_id
+                                      AND (d_rep_part->>'assignee_profile_id')::uuid = (d_rep->>'assignee_profile_id')::uuid
+                                      AND d_rep_part->>'rubric_part_id' IS NOT NULL
+                                      AND d_rep_part->>'rubric_part_id' <> 'null'
+                                )
+                                AND EXISTS (
+                                    SELECT 1
+                                    FROM public.rubric_parts rp_extra
+                                    WHERE rp_extra.rubric_id = p_rubric_id
+                                      AND NOT EXISTS (
+                                          SELECT 1
+                                          FROM public.review_assignment_rubric_parts rarp_src
+                                          WHERE rarp_src.review_assignment_id = ra_src.id
+                                            AND rarp_src.rubric_part_id = rp_extra.id
+                                      )
+                                )
+                            )
+                        )
+                  )
+              )
+          )
+        ORDER BY ra_src.submission_id ASC
+        LIMIT 1;
+
+        IF v_narrowed_submission_id IS NOT NULL THEN
+            RAISE EXCEPTION 'Review assignment for submission % changed rubric parts since this draft was created; refresh and try again', v_narrowed_submission_id
+                USING ERRCODE = 'check_violation';
+        END IF;
+
+        BEGIN
+            PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
+            DELETE FROM public.review_assignments
+            WHERE class_id = p_class_id
+              AND assignment_id = p_assignment_id
+              AND rubric_id = p_rubric_id
+              AND assignee_profile_id = p_replace_assignee_profile_id
+              AND completed_at IS NULL
+              AND submission_id IN (
+                  SELECT DISTINCT (elem->>'submission_id')::bigint
+                  FROM jsonb_array_elements(p_draft_assignments) AS elem
+              );
+            PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+        EXCEPTION WHEN OTHERS THEN
+            PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+            RAISE;
+        END;
+    END IF;
+
+    -- Snapshot original automation ownership on locked submissions BEFORE processing drafts
+    -- so mixed manifests like [A: whole, A: Part 1, B: Part 2] produce identical results
+    -- regardless of entry order (processing A: whole first must not strip A's automation marker
+    -- before A: Part 1 decides whether A is an automated whole-rubric review being split).
+    SELECT COALESCE(array_agg(ra.id), '{}'::bigint[])
+    INTO v_initial_auto_ra_ids
+    FROM public.review_assignments ra
+    JOIN public.auto_assigned_review_assignments aara
+      ON aara.review_assignment_id = ra.id
+    WHERE ra.class_id = p_class_id
+      AND ra.assignment_id = p_assignment_id
+      AND ra.rubric_id = p_rubric_id
+      AND ra.submission_id = ANY(v_locked_sub_ids);
+
+    -- Process each draft assignment
+    FOR v_draft_assignment IN SELECT * FROM jsonb_array_elements(p_draft_assignments)
+    LOOP
+        v_current_review_assignment_id := NULL;
+        v_existing_completed_at := NULL;
+        v_auto_conflict_ra_id := NULL;
+        v_assignee_profile_id := (v_draft_assignment->>'assignee_profile_id')::uuid;
+        v_submission_id := (v_draft_assignment->>'submission_id')::bigint;
+        v_rubric_part_id := CASE
+            WHEN v_draft_assignment->>'rubric_part_id' = 'null' OR v_draft_assignment->>'rubric_part_id' IS NULL
+            THEN NULL
+            ELSE (v_draft_assignment->>'rubric_part_id')::bigint
+        END;
+        v_has_specific_parts := v_rubric_part_id IS NOT NULL;
+
+        IF v_has_specific_parts THEN
+            PERFORM 1 FROM public.rubric_parts rp WHERE rp.id = v_rubric_part_id AND rp.rubric_id = p_rubric_id;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Rubric part % does not belong to rubric %', v_rubric_part_id, p_rubric_id
+                USING ERRCODE = 'foreign_key_violation';
+            END IF;
+        END IF;
+
+        SELECT s.id, s.profile_id, s.assignment_group_id, s.is_active, s.ingestion_pending, s.submitted_via, s.run_number
+        INTO v_sub
+        FROM public.submissions s
+        WHERE s.id = v_submission_id
+          AND s.assignment_id = p_assignment_id
+          AND s.class_id = p_class_id;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Invalid submission_id % for assignment % / class %', v_submission_id, p_assignment_id, p_class_id
+                USING ERRCODE = 'foreign_key_violation';
+        END IF;
+
+        -- Enforce ingestion readiness on active submission targets (inactive rows are only
+        -- accepted for CLI stale-review repair, whose Phase 2 target is checked separately).
+        IF v_sub.is_active THEN
+            IF COALESCE(v_sub.ingestion_pending, false) = true THEN
+                RAISE EXCEPTION 'Submission % is still syncing files or failed ingestion; wait for ingestion to finish before assigning', v_submission_id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            IF v_sub.submitted_via = 'upload'
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM public.submission_files sf
+                 WHERE sf.submission_id = v_sub.id
+               ) THEN
+                RAISE EXCEPTION 'Upload submission % has no files yet; wait for upload completion before assigning', v_submission_id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            IF v_sub.submitted_via = 'git'
+               AND COALESCE(v_sub.run_number, 0) = 0
+               AND EXISTS (
+                 SELECT 1
+                 FROM public.workflow_run_error wre
+                 WHERE wre.submission_id = v_sub.id
+               ) THEN
+                RAISE EXCEPTION 'Submission % was rejected during push ingestion and cannot be assigned', v_submission_id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            IF EXISTS (
+              SELECT 1
+              FROM public.submissions s_rep
+              JOIN public.pr_submission_ingestion_leases l
+                ON l.submission_id = s_rep.id
+               AND l.leased_at > now() - interval '15 minutes'
+              WHERE s_rep.assignment_id = p_assignment_id
+                AND s_rep.id <> v_sub.id
+                AND COALESCE(s_rep.ingestion_pending, false) = true
+                AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+                AND (
+                  (v_sub.assignment_group_id IS NOT NULL AND s_rep.assignment_group_id = v_sub.assignment_group_id)
+                  OR (v_sub.assignment_group_id IS NULL AND s_rep.profile_id = v_sub.profile_id AND s_rep.assignment_group_id IS NULL)
+                )
+            ) THEN
+                RAISE EXCEPTION 'Submission % has a newer replacement submission currently syncing files; wait for ingestion to finish before assigning', v_submission_id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            IF EXISTS (
+              SELECT 1
+              FROM public.exam_scanned_submissions ess
+              WHERE ess.submission_id = v_sub.id
+                AND ess.finalized_at IS NULL
+            ) THEN
+                RAISE EXCEPTION 'Exam submission % is still finalizing scanned pages; wait for finalization to finish before assigning', v_submission_id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+            IF v_sub.assignment_group_id IS NULL
+               AND v_sub.profile_id IS NOT NULL
+               AND EXISTS (
+                 SELECT 1
+                 FROM public.assignment_groups_members agm_cur
+                 WHERE agm_cur.assignment_id = p_assignment_id
+                   AND agm_cur.profile_id = v_sub.profile_id
+               ) THEN
+                RAISE EXCEPTION 'Submission % is an obsolete pre-group individual submission for a student who is now in a group; assign the group submission instead', v_submission_id
+                    USING ERRCODE = 'check_violation';
+            END IF;
+        END IF;
+
+        -- Validate active staff grading eligibility, non-self-grading, and absence of grading
+        -- conflicts under pawtograder_grader_eligibility SHARED for EVERY draft entry so an
+        -- ineligible or conflicted grader can never receive work (including when splitting or
+        -- transferring an existing automated review).
+        PERFORM 1
+        FROM public.user_roles ur
+        JOIN public.role_capabilities rc
+          ON rc.role_id = ur.class_role_id
+         AND rc.capability = 'grade_submissions'
+        WHERE ur.private_profile_id = v_assignee_profile_id
+          AND ur.class_id = p_class_id
+          AND ur.disabled = false
+          AND ur.role IN ('grader', 'instructor');
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Assignee % is not an active staff member with grade_submissions permission for class %', v_assignee_profile_id, p_class_id
+                USING ERRCODE = 'insufficient_privilege';
+        END IF;
+
+        -- Resolve authoritative submitter ownership for self-grading and conflict validation:
+        -- for CLI stale-review repairs (inactive target), validate against the locked active
+        -- replacement submission rather than stale uploader metadata on the superseded row; for
+        -- group submissions, use current group members (falling back to profile_id only if the
+        -- group has no members) so a former uploader who left the group never causes false conflicts.
+        v_owner_group_id := v_sub.assignment_group_id;
+        v_owner_profile_id := v_sub.profile_id;
+        IF NOT v_sub.is_active THEN
+            SELECT s_act.assignment_group_id, s_act.profile_id
+            INTO v_owner_group_id, v_owner_profile_id
+            FROM public.submissions s_act
+            WHERE s_act.assignment_id = p_assignment_id
+              AND s_act.class_id = p_class_id
+              AND s_act.is_active = true
+              AND (
+                  (v_sub.assignment_group_id IS NOT NULL AND s_act.assignment_group_id = v_sub.assignment_group_id)
+                  OR (v_sub.assignment_group_id IS NULL AND s_act.profile_id = v_sub.profile_id AND s_act.assignment_group_id IS NULL)
+              )
+            ORDER BY s_act.id DESC
+            LIMIT 1;
+            IF NOT FOUND THEN
+                v_owner_group_id := v_sub.assignment_group_id;
+                v_owner_profile_id := v_sub.profile_id;
+            END IF;
+        END IF;
+
+        IF EXISTS (
+          SELECT 1
+          FROM (
+            SELECT v_owner_profile_id AS pid
+            WHERE v_owner_profile_id IS NOT NULL
+              AND (
+                v_owner_group_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1
+                  FROM public.assignment_groups_members agm_any
+                  WHERE agm_any.assignment_group_id = v_owner_group_id
+                    AND agm_any.assignment_id = p_assignment_id
+                )
+              )
+            UNION
+            SELECT agm.profile_id AS pid
+            FROM public.assignment_groups_members agm
+            WHERE v_owner_group_id IS NOT NULL
+              AND agm.assignment_group_id = v_owner_group_id
+              AND agm.assignment_id = p_assignment_id
+          ) sp
+          WHERE sp.pid = v_assignee_profile_id
+             OR EXISTS (
+               SELECT 1
+               FROM public.user_roles ur_s
+               JOIN public.user_roles ur_g
+                 ON ur_g.class_id = p_class_id
+                AND ur_g.user_id = ur_s.user_id
+                AND ur_g.private_profile_id = v_assignee_profile_id
+               WHERE ur_s.class_id = p_class_id
+                 AND ur_s.private_profile_id = sp.pid
+                 AND ur_s.user_id IS NOT NULL
+             )
+        ) THEN
+            RAISE EXCEPTION 'Assignee % cannot be assigned to grade their own submission', v_assignee_profile_id
+                USING ERRCODE = 'check_violation';
+        END IF;
+
+        IF EXISTS (
+          SELECT 1
+          FROM public.grading_conflicts gc
+          WHERE gc.class_id = p_class_id
+            AND (
+              gc.grader_profile_id = v_assignee_profile_id
+              OR EXISTS (
+                SELECT 1
+                FROM public.user_roles ur_gcg
+                JOIN public.user_roles ur_g
+                  ON ur_g.class_id = p_class_id
+                 AND ur_g.user_id = ur_gcg.user_id
+                 AND ur_g.private_profile_id = v_assignee_profile_id
+                WHERE ur_gcg.class_id = p_class_id
+                  AND ur_gcg.private_profile_id = gc.grader_profile_id
+                  AND ur_gcg.user_id IS NOT NULL
+              )
+            )
+            AND EXISTS (
+              SELECT 1
+              FROM (
+                SELECT v_owner_profile_id AS pid
+                WHERE v_owner_profile_id IS NOT NULL
+                  AND (
+                    v_owner_group_id IS NULL
+                    OR NOT EXISTS (
+                      SELECT 1
+                      FROM public.assignment_groups_members agm_any
+                      WHERE agm_any.assignment_group_id = v_owner_group_id
+                        AND agm_any.assignment_id = p_assignment_id
+                    )
+                  )
+                UNION
+                SELECT agm.profile_id AS pid
+                FROM public.assignment_groups_members agm
+                WHERE v_owner_group_id IS NOT NULL
+                  AND agm.assignment_group_id = v_owner_group_id
+                  AND agm.assignment_id = p_assignment_id
+              ) sp
+              WHERE gc.student_profile_id = sp.pid
+                 OR EXISTS (
+                   SELECT 1
+                   FROM public.user_roles ur_s
+                   JOIN public.user_roles ur_gcs
+                     ON ur_gcs.class_id = p_class_id
+                    AND ur_gcs.user_id = ur_s.user_id
+                    AND ur_gcs.private_profile_id = gc.student_profile_id
+                   WHERE ur_s.class_id = p_class_id
+                     AND ur_s.private_profile_id = sp.pid
+                     AND ur_s.user_id IS NOT NULL
+                 )
+            )
+        ) THEN
+            RAISE EXCEPTION 'Assignee % has a grading conflict with the submitter of submission %', v_assignee_profile_id, v_submission_id
+                USING ERRCODE = 'check_violation';
+        END IF;
+
+        INSERT INTO public.submission_reviews (
+            submission_id,
+            rubric_id,
+            class_id,
+            name,
+            total_score,
+            total_autograde_score,
+            tweak
+        ) VALUES (
+            v_submission_id,
+            p_rubric_id,
+            p_class_id,
+            (SELECT name FROM public.rubrics WHERE id = p_rubric_id),
+            0,
+            0,
+            0
+        )
+        ON CONFLICT (submission_id, rubric_id) DO UPDATE SET
+            tweak = public.submission_reviews.tweak
+        RETURNING id, (xmax = 0) AS was_inserted INTO v_submission_review_id, v_sr_was_inserted;
+
+        IF v_sr_was_inserted THEN
+            v_submission_reviews_created := v_submission_reviews_created + 1;
+        END IF;
+
+        IF v_submission_review_id IS NULL THEN
+            SELECT id INTO v_submission_review_id
+            FROM public.submission_reviews
+            WHERE submission_id = v_submission_id AND rubric_id = p_rubric_id;
+        END IF;
+
+        IF v_submission_review_id IS NULL THEN
+            RAISE EXCEPTION 'Failed to create or retrieve submission_review for submission_id % and rubric_id %',
+                v_submission_id, p_rubric_id
+                USING ERRCODE = 'internal_error';
+        END IF;
+
+        SELECT id, completed_at
+        INTO v_current_review_assignment_id, v_existing_completed_at
+        FROM public.review_assignments
+        WHERE assignee_profile_id = v_assignee_profile_id
+          AND submission_review_id = v_submission_review_id;
+
+        -- Detect whether the target grader ALREADY holds a whole-rubric review BEFORE we strip
+        -- its automation marker. Preserve existing whole-rubric coverage when receiving a
+        -- part-specific draft for a manual whole-rubric review OR during reassignment
+        -- (p_replace_assignee_profile_id IS NOT NULL), so part-specific drafts/reassignments
+        -- never silently narrow a grader's broader whole-rubric coverage. Only an explicit
+        -- non-reassignment split of an automated whole-rubric review (already validated for full
+        -- rubric coverage upfront) is allowed to narrow into part-specific links.
+        v_existing_was_auto_assigned := false;
+        v_preserve_existing_whole_rubric := false;
+        IF v_current_review_assignment_id IS NOT NULL
+           AND NOT (v_current_review_assignment_id = ANY(v_created_in_call_ra_ids)) THEN
+            v_existing_was_auto_assigned := v_current_review_assignment_id = ANY(v_initial_auto_ra_ids);
+
+            IF v_has_specific_parts
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM public.review_assignment_rubric_parts rarp_cur
+                   WHERE rarp_cur.review_assignment_id = v_current_review_assignment_id
+               )
+               AND (NOT v_existing_was_auto_assigned OR p_replace_assignee_profile_id IS NOT NULL) THEN
+                v_preserve_existing_whole_rubric := true;
+            END IF;
+        END IF;
+
+        IF v_current_review_assignment_id IS NULL AND NOT v_has_specific_parts THEN
+            -- Reconcile any unstarted, whole-rubric auto-assigned review that won the race
+            -- while this manual bulk draft was being prepared, avoiding duplicate whole-rubric
+            -- grading assignments while preserving part-based, started, manual, or explicitly
+            -- requested assignees in the same bulk manifest (order-independent).
+            v_auto_conflict_ra_id := NULL;
+            SELECT ra.id
+            INTO v_auto_conflict_ra_id
+            FROM public.review_assignments ra
+            JOIN public.auto_assigned_review_assignments aara
+              ON aara.review_assignment_id = ra.id
+            LEFT JOIN public.submission_reviews sr
+              ON sr.id = ra.submission_review_id
+            WHERE ra.submission_review_id = v_submission_review_id
+              AND ra.assignee_profile_id IS DISTINCT FROM v_assignee_profile_id
+              AND ra.completed_at IS NULL
+              AND COALESCE(sr.completed_at IS NULL, true)
+              AND NOT EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(p_draft_assignments) d_req
+                WHERE (d_req->>'submission_id')::bigint = v_submission_id
+                  AND (d_req->>'assignee_profile_id')::uuid = ra.assignee_profile_id
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(p_draft_assignments) d_self_part
+                WHERE (d_self_part->>'submission_id')::bigint = v_submission_id
+                  AND (d_self_part->>'assignee_profile_id')::uuid = v_assignee_profile_id
+                  AND d_self_part->>'rubric_part_id' IS NOT NULL
+                  AND d_self_part->>'rubric_part_id' <> 'null'
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.review_assignment_rubric_parts rarp
+                WHERE rarp.review_assignment_id = ra.id
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.submission_comments sc
+                WHERE sc.submission_review_id = ra.submission_review_id
+                  AND sc.author = ra.assignee_profile_id
+                  AND sc.deleted_at IS NULL
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.submission_file_comments sfc
+                WHERE sfc.submission_review_id = ra.submission_review_id
+                  AND sfc.author = ra.assignee_profile_id
+                  AND sfc.deleted_at IS NULL
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.submission_artifact_comments sac
+                WHERE sac.submission_review_id = ra.submission_review_id
+                  AND sac.author = ra.assignee_profile_id
+                  AND sac.deleted_at IS NULL
+              )
+            ORDER BY ra.id ASC
+            LIMIT 1
+            FOR UPDATE OF ra;
+
+            IF v_auto_conflict_ra_id IS NOT NULL
+               AND EXISTS (
+                 SELECT 1
+                 FROM public.auto_assigned_review_assignments aara
+                 WHERE aara.review_assignment_id = v_auto_conflict_ra_id
+               ) THEN
+                UPDATE public.review_assignments
+                SET assignee_profile_id = v_assignee_profile_id,
+                    due_date = p_due_date
+                WHERE id = v_auto_conflict_ra_id;
+
+                DELETE FROM public.auto_assigned_review_assignments
+                WHERE review_assignment_id = v_auto_conflict_ra_id;
+
+                -- Unrelease the shared submission_review when adopting an automated review for
+                -- manual grading work (consistent with the ordinary create branch).
+                UPDATE public.submission_reviews
+                SET completed_at = NULL,
+                    completed_by = NULL,
+                    released = false
+                WHERE id = v_submission_review_id
+                  AND (completed_at IS NOT NULL OR released = true);
+
+                v_current_review_assignment_id := v_auto_conflict_ra_id;
+                v_assignments_updated := v_assignments_updated + 1;
+            END IF;
+        END IF;
+
+        IF v_current_review_assignment_id IS NOT NULL THEN
+            IF v_auto_conflict_ra_id IS NULL OR v_current_review_assignment_id IS DISTINCT FROM v_auto_conflict_ra_id THEN
+                -- When repairing a stale review on an inactive submission (CLI stale-row repair:
+                -- NOT v_sub.is_active AND p_replace_assignee_profile_id IS NULL), do NOT rewrite
+                -- due_date or strip auto_assigned_review_assignments: rewriting due_date would
+                -- fire _clear_auto_assign_ownership_on_manual_review_update before Phase 2 moves
+                -- the review onto the active submission, silently disabling future deadline
+                -- adjustments on extensions and resubmissions.
+                IF v_sub.is_active OR p_replace_assignee_profile_id IS NOT NULL THEN
+                    UPDATE public.review_assignments
+                    SET due_date = p_due_date
+                    WHERE id = v_current_review_assignment_id;
+
+                    -- Adopting an existing auto-assigned review manually removes its automation marker
+                    -- so subsequent drafts or automated sweeps treat it as an explicit manual assignment.
+                    DELETE FROM public.auto_assigned_review_assignments
+                    WHERE review_assignment_id = v_current_review_assignment_id;
+                END IF;
+
+                -- Whenever reassigning incomplete work from another grader onto an existing review
+                -- assignment (even when coverage is identical, e.g. whole-rubric -> whole-rubric or
+                -- Part A -> Part A), invalidate upcoming reminder deduplication and reopen/unrelease
+                -- completed review state so the transferred incomplete work is never silently dropped.
+                IF p_replace_assignee_profile_id IS NOT NULL THEN
+                    DELETE FROM public.review_assignment_upcoming_reminders
+                    WHERE review_assignment_id = v_current_review_assignment_id;
+
+                    UPDATE public.submission_reviews
+                    SET completed_at = NULL,
+                        completed_by = NULL,
+                        released = false
+                    WHERE id = v_submission_review_id
+                      AND (completed_at IS NOT NULL OR released = true);
+
+                    IF v_existing_completed_at IS NOT NULL THEN
+                        UPDATE public.review_assignments
+                        SET completed_at = NULL,
+                            completed_by = NULL
+                        WHERE id = v_current_review_assignment_id;
+
+                        v_existing_completed_at := NULL;
+                        v_assignments_reopened := v_assignments_reopened + 1;
+                    END IF;
+                END IF;
+
+                -- When a whole-rubric draft (rubric_part_id IS NULL, with no part-specific sibling
+                -- for the same grader/submission in this manifest) lands on a grader who already
+                -- holds a part-restricted review on this submission (e.g. reassigning A's whole-rubric
+                -- review to B who already held Part A), broaden B's review to whole-rubric so no
+                -- rubric parts are silently left uncovered, and reopen/unrelease completed state.
+                IF NOT v_has_specific_parts
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM jsonb_array_elements(p_draft_assignments) d_self_part
+                       WHERE (d_self_part->>'submission_id')::bigint = v_submission_id
+                         AND (d_self_part->>'assignee_profile_id')::uuid = v_assignee_profile_id
+                         AND d_self_part->>'rubric_part_id' IS NOT NULL
+                         AND d_self_part->>'rubric_part_id' <> 'null'
+                   )
+                   AND EXISTS (
+                       SELECT 1
+                       FROM public.review_assignment_rubric_parts rarp_cur
+                       WHERE rarp_cur.review_assignment_id = v_current_review_assignment_id
+                   ) THEN
+                    DELETE FROM public.review_assignment_rubric_parts
+                    WHERE review_assignment_id = v_current_review_assignment_id;
+
+                    DELETE FROM public.review_assignment_upcoming_reminders
+                    WHERE review_assignment_id = v_current_review_assignment_id;
+
+                    UPDATE public.submission_reviews
+                    SET completed_at = NULL,
+                        completed_by = NULL,
+                        released = false
+                    WHERE id = v_submission_review_id
+                      AND (completed_at IS NOT NULL OR released = true);
+
+                    IF v_existing_completed_at IS NOT NULL THEN
+                        UPDATE public.review_assignments
+                        SET completed_at = NULL,
+                            completed_by = NULL
+                        WHERE id = v_current_review_assignment_id;
+
+                        v_existing_completed_at := NULL;
+                        v_assignments_reopened := v_assignments_reopened + 1;
+                    END IF;
+
+                    -- Reconcile any unstarted whole-rubric auto-assigned review for another grader
+                    -- (not explicitly requested in p_draft_assignments) so promoting an existing
+                    -- part-restricted grader to whole-rubric does not leave duplicate whole-rubric work.
+                    FOR v_auto_conflict_ra_id IN
+                        SELECT ra.id
+                        FROM public.review_assignments ra
+                        JOIN public.auto_assigned_review_assignments aara
+                          ON aara.review_assignment_id = ra.id
+                        LEFT JOIN public.submission_reviews sr
+                          ON sr.id = ra.submission_review_id
+                        WHERE ra.submission_review_id = v_submission_review_id
+                          AND ra.id <> v_current_review_assignment_id
+                          AND ra.assignee_profile_id IS DISTINCT FROM v_assignee_profile_id
+                          AND ra.completed_at IS NULL
+                          AND COALESCE(sr.completed_at IS NULL, true)
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM jsonb_array_elements(p_draft_assignments) d_req
+                              WHERE (d_req->>'submission_id')::bigint = v_submission_id
+                                AND (d_req->>'assignee_profile_id')::uuid = ra.assignee_profile_id
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.review_assignment_rubric_parts rarp
+                              WHERE rarp.review_assignment_id = ra.id
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.submission_comments sc
+                              WHERE sc.submission_review_id = ra.submission_review_id
+                                AND sc.author = ra.assignee_profile_id
+                                AND sc.deleted_at IS NULL
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.submission_file_comments sfc
+                              WHERE sfc.submission_review_id = ra.submission_review_id
+                                AND sfc.author = ra.assignee_profile_id
+                                AND sfc.deleted_at IS NULL
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM public.submission_artifact_comments sac
+                              WHERE sac.submission_review_id = ra.submission_review_id
+                                AND sac.author = ra.assignee_profile_id
+                                AND sac.deleted_at IS NULL
+                          )
+                        ORDER BY ra.id ASC
+                        FOR UPDATE OF ra
+                    LOOP
+                        IF NOT EXISTS (
+                            SELECT 1
+                            FROM public.auto_assigned_review_assignments aara
+                            WHERE aara.review_assignment_id = v_auto_conflict_ra_id
+                        ) THEN
+                            CONTINUE;
+                        END IF;
+                        BEGIN
+                            PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
+                            DELETE FROM public.review_assignments
+                            WHERE id = v_auto_conflict_ra_id;
+                            PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+                        EXCEPTION WHEN OTHERS THEN
+                            PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+                            RAISE;
+                        END;
+                    END LOOP;
+                END IF;
+
+                v_assignments_updated := v_assignments_updated + 1;
+            END IF;
+        ELSE
+            BEGIN
+                PERFORM set_config('pawtograder.in_bulk_assign_reviews', '1', true);
+                INSERT INTO public.review_assignments (
+                    assignee_profile_id,
+                    submission_id,
+                    submission_review_id,
+                    assignment_id,
+                    rubric_id,
+                    class_id,
+                    due_date,
+                    completed_at
+                ) VALUES (
+                    v_assignee_profile_id,
+                    v_submission_id,
+                    v_submission_review_id,
+                    p_assignment_id,
+                    p_rubric_id,
+                    p_class_id,
+                    p_due_date,
+                    NULL
+                )
+                RETURNING id INTO v_current_review_assignment_id;
+
+                -- Creating genuinely new incomplete grading work on a shared submission_review
+                -- that was previously completed or released must reopen and unrelease it.
+                UPDATE public.submission_reviews
+                SET completed_at = NULL,
+                    completed_by = NULL,
+                    released = false
+                WHERE id = v_submission_review_id
+                  AND (completed_at IS NOT NULL OR released = true);
+
+                PERFORM set_config('pawtograder.in_bulk_assign_reviews', '0', true);
+            EXCEPTION WHEN OTHERS THEN
+                PERFORM set_config('pawtograder.in_bulk_assign_reviews', '0', true);
+                RAISE;
+            END;
+
+            v_assignments_created := v_assignments_created + 1;
+            v_created_in_call_ra_ids := array_append(v_created_in_call_ra_ids, v_current_review_assignment_id);
+        END IF;
+
+        v_review_assignment_ids := array_append(v_review_assignment_ids, v_current_review_assignment_id);
+
+        IF v_has_specific_parts THEN
+            IF v_preserve_existing_whole_rubric THEN
+                -- Keep the grader's existing whole-rubric coverage intact (do NOT insert a part
+                -- restriction that would silently narrow them from whole-rubric to a single part).
+                -- Reopening/unreleasing for p_replace_assignee_profile_id is already handled above.
+                NULL;
+            ELSIF NOT EXISTS (
+                SELECT 1 FROM public.review_assignment_rubric_parts
+                WHERE review_assignment_id = v_current_review_assignment_id
+                  AND rubric_part_id = v_rubric_part_id
+            ) THEN
+                INSERT INTO public.review_assignment_rubric_parts (
+                    review_assignment_id,
+                    rubric_part_id,
+                    class_id
+                ) VALUES (
+                    v_current_review_assignment_id,
+                    v_rubric_part_id,
+                    p_class_id
+                );
+
+                v_parts_created := v_parts_created + 1;
+
+                -- Broadening an existing review with a newly assigned rubric part invalidates any
+                -- prior upcoming reminder dedupe mark for that review even if due_date is unchanged,
+                -- and reopens/unreleases a completed submission_review even if review_assignments.completed_at
+                -- was already NULL.
+                DELETE FROM public.review_assignment_upcoming_reminders
+                WHERE review_assignment_id = v_current_review_assignment_id;
+
+                UPDATE public.submission_reviews
+                SET completed_at = NULL,
+                    completed_by = NULL,
+                    released = false
+                WHERE id = v_submission_review_id
+                  AND (completed_at IS NOT NULL OR released = true);
+
+                IF v_existing_completed_at IS NOT NULL THEN
+                    UPDATE public.review_assignments
+                    SET completed_at = NULL,
+                        completed_by = NULL
+                    WHERE id = v_current_review_assignment_id;
+
+                    v_assignments_reopened := v_assignments_reopened + 1;
+                END IF;
+            END IF;
+        END IF;
+    END LOOP;
+
+    -- Reconcile unstarted automated whole-rubric reviews that were fully superseded by a
+    -- part-by-part split in p_draft_assignments (e.g. automation assigned Grader A whole-rubric
+    -- while the bulk manifest assigns every rubric part of p_rubric_id across Graders B and C).
+    -- Only removes unstarted automated whole-rubric reviews for graders NOT requested in
+    -- p_draft_assignments on that submission, and ONLY when every part of p_rubric_id is covered
+    -- by p_draft_assignments on that submission (partial part-based assignments keep A intact).
+    IF EXISTS (SELECT 1 FROM public.rubric_parts rp WHERE rp.rubric_id = p_rubric_id) THEN
+        FOR v_reconcile_sub_id IN
+            SELECT DISTINCT (elem->>'submission_id')::bigint AS submission_id
+            FROM jsonb_array_elements(p_draft_assignments) AS elem
+            ORDER BY 1 ASC
+        LOOP
+            IF NOT EXISTS (
+                SELECT 1
+                FROM public.rubric_parts rp
+                WHERE rp.rubric_id = p_rubric_id
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM public.review_assignments ra_cov
+                      WHERE ra_cov.submission_id = v_reconcile_sub_id
+                        AND ra_cov.rubric_id = p_rubric_id
+                        AND EXISTS (
+                            SELECT 1
+                            FROM jsonb_array_elements(p_draft_assignments) AS d_req
+                            WHERE (d_req->>'submission_id')::bigint = v_reconcile_sub_id
+                              AND (d_req->>'assignee_profile_id')::uuid = ra_cov.assignee_profile_id
+                        )
+                        AND (
+                            NOT EXISTS (
+                                SELECT 1
+                                FROM public.review_assignment_rubric_parts rarp_any
+                                WHERE rarp_any.review_assignment_id = ra_cov.id
+                            )
+                            OR EXISTS (
+                                SELECT 1
+                                FROM public.review_assignment_rubric_parts rarp_cov
+                                WHERE rarp_cov.review_assignment_id = ra_cov.id
+                                  AND rarp_cov.rubric_part_id = rp.id
+                            )
+                        )
+                  )
+            ) THEN
+                FOR v_auto_conflict_ra_id IN
+                    SELECT ra.id
+                    FROM public.review_assignments ra
+                    JOIN public.auto_assigned_review_assignments aara
+                      ON aara.review_assignment_id = ra.id
+                    LEFT JOIN public.submission_reviews sr
+                      ON sr.id = ra.submission_review_id
+                    WHERE ra.submission_id = v_reconcile_sub_id
+                      AND ra.rubric_id = p_rubric_id
+                      AND ra.completed_at IS NULL
+                      AND COALESCE(sr.completed_at IS NULL, true)
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM jsonb_array_elements(p_draft_assignments) AS d_req
+                          WHERE (d_req->>'submission_id')::bigint = v_reconcile_sub_id
+                            AND (d_req->>'assignee_profile_id')::uuid = ra.assignee_profile_id
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM public.review_assignment_rubric_parts rarp
+                          WHERE rarp.review_assignment_id = ra.id
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM public.submission_comments sc
+                          WHERE sc.submission_review_id = ra.submission_review_id
+                            AND sc.author = ra.assignee_profile_id
+                            AND sc.deleted_at IS NULL
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM public.submission_file_comments sfc
+                          WHERE sfc.submission_review_id = ra.submission_review_id
+                            AND sfc.author = ra.assignee_profile_id
+                            AND sfc.deleted_at IS NULL
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM public.submission_artifact_comments sac
+                          WHERE sac.submission_review_id = ra.submission_review_id
+                            AND sac.author = ra.assignee_profile_id
+                            AND sac.deleted_at IS NULL
+                      )
+                    ORDER BY ra.id ASC
+                    FOR UPDATE OF ra
+                LOOP
+                    IF NOT EXISTS (
+                        SELECT 1
+                        FROM public.auto_assigned_review_assignments aara
+                        WHERE aara.review_assignment_id = v_auto_conflict_ra_id
+                    ) THEN
+                        CONTINUE;
+                    END IF;
+                    BEGIN
+                        PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
+                        DELETE FROM public.review_assignments
+                        WHERE id = v_auto_conflict_ra_id;
+                        PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+                    EXCEPTION WHEN OTHERS THEN
+                        PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+                        RAISE;
+                    END;
+                END LOOP;
+            END IF;
+        END LOOP;
+    END IF;
+
+    -- Run Phase 2 stale-row retargeting under pawtograder.in_bulk_assign_reviews = '1' so
+    -- _refresh_auto_assigned_review_due_date does not recalculate due_date (which would fire
+    -- _clear_auto_assign_ownership_on_manual_review_update and strip automation ownership on
+    -- repaired automated reviews). When the same grader already has a review assignment on the
+    -- active destination submission (e.g. CLI --by-part drafted a stale retarget for Part 1 AND
+    -- a new active assignment for Part 2 for the same grader), merge rubric-part coverage into
+    -- the destination review assignment and delete the merged stale row rather than failing on
+    -- the (assignee_profile_id, submission_review_id) unique constraint.
+    BEGIN
+        PERFORM set_config('pawtograder.in_bulk_assign_reviews', '1', true);
+        v_assignments_retargeted := 0;
+        FOR v_retarget_rec IN
+            WITH candidate_ra AS (
+                SELECT ra.id AS review_assignment_id,
+                       ra.rubric_id,
+                       ra.assignee_profile_id,
+                       ra.due_date,
+                       ra.submission_id AS old_submission_id,
+                       s_old.assignment_id,
+                       s_old.class_id,
+                       s_old.profile_id,
+                       s_old.assignment_group_id
+                FROM public.review_assignments ra
+                JOIN public.submissions s_old ON s_old.id = ra.submission_id
+                WHERE ra.id = ANY (v_review_assignment_ids)
+                  AND s_old.is_active = false
+            ), new_active AS (
+                SELECT cra.review_assignment_id,
+                       cra.rubric_id,
+                       cra.assignee_profile_id,
+                       cra.due_date,
+                       cra.old_submission_id,
+                       s_new.id AS new_submission_id
+                FROM candidate_ra cra
+                JOIN LATERAL (
+                    SELECT s2.id
+                    FROM public.submissions s2
+                    WHERE s2.assignment_id = cra.assignment_id
+                      AND s2.class_id = cra.class_id
+                      AND s2.is_active = true
+                      AND COALESCE(s2.ingestion_pending, false) = false
+                      AND (
+                        s2.submitted_via IS DISTINCT FROM 'upload'
+                        OR EXISTS (
+                          SELECT 1
+                          FROM public.submission_files sf2
+                          WHERE sf2.submission_id = s2.id
+                        )
+                      )
+                      AND NOT (
+                        s2.submitted_via = 'git'
+                        AND COALESCE(s2.run_number, 0) = 0
+                        AND EXISTS (
+                          SELECT 1
+                          FROM public.workflow_run_error wre2
+                          WHERE wre2.submission_id = s2.id
+                        )
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.exam_scanned_submissions ess2
+                        WHERE ess2.submission_id = s2.id
+                          AND ess2.finalized_at IS NULL
+                      )
+                      AND (
+                        s2.assignment_group_id IS NOT NULL
+                        OR s2.profile_id IS NULL
+                        OR NOT EXISTS (
+                          SELECT 1
+                          FROM public.assignment_groups_members agm_cur2
+                          WHERE agm_cur2.assignment_id = p_assignment_id
+                            AND agm_cur2.profile_id = s2.profile_id
+                        )
+                      )
+                      AND s2.id = ANY (v_locked_sub_ids)
+                      AND (
+                            (cra.assignment_group_id IS NOT NULL AND s2.assignment_group_id = cra.assignment_group_id)
+                         OR (cra.assignment_group_id IS NULL AND s2.assignment_group_id IS NULL AND s2.profile_id = cra.profile_id)
+                      )
+                    ORDER BY s2.created_at DESC, s2.id DESC
+                    LIMIT 1
+                ) s_new ON TRUE
+            ), ensured_sr AS (
+                INSERT INTO public.submission_reviews (
+                    submission_id,
+                    rubric_id,
+                    class_id,
+                    name,
+                    total_score,
+                    total_autograde_score,
+                    tweak
+                )
+                SELECT DISTINCT ON (na.new_submission_id, na.rubric_id)
+                       na.new_submission_id,
+                       na.rubric_id,
+                       p_class_id,
+                       (SELECT name FROM public.rubrics WHERE id = na.rubric_id),
+                       0,
+                       0,
+                       0
+                FROM new_active na
+                ORDER BY na.new_submission_id, na.rubric_id, na.review_assignment_id
+                ON CONFLICT (submission_id, rubric_id) DO UPDATE
+                SET completed_at = NULL,
+                    completed_by = NULL,
+                    released = false,
+                    tweak = public.submission_reviews.tweak
+                RETURNING submission_id, rubric_id, id
+            )
+            SELECT na.review_assignment_id,
+                   na.assignee_profile_id,
+                   na.due_date,
+                   na.new_submission_id,
+                   sr.id AS new_submission_review_id
+            FROM new_active na
+            JOIN ensured_sr sr
+              ON sr.submission_id = na.new_submission_id
+             AND sr.rubric_id = na.rubric_id
+            ORDER BY na.review_assignment_id ASC
+        LOOP
+            SELECT ra_dest.id
+            INTO v_dest_ra_id
+            FROM public.review_assignments ra_dest
+            WHERE ra_dest.assignee_profile_id = v_retarget_rec.assignee_profile_id
+              AND ra_dest.submission_review_id = v_retarget_rec.new_submission_review_id
+              AND ra_dest.id <> v_retarget_rec.review_assignment_id
+            FOR UPDATE;
+
+            IF v_dest_ra_id IS NOT NULL THEN
+                IF NOT EXISTS (
+                    SELECT 1
+                    FROM public.review_assignment_rubric_parts rarp_src
+                    WHERE rarp_src.review_assignment_id = v_retarget_rec.review_assignment_id
+                ) THEN
+                    DELETE FROM public.review_assignment_rubric_parts
+                    WHERE review_assignment_id = v_dest_ra_id;
+                ELSIF EXISTS (
+                    SELECT 1
+                    FROM public.review_assignment_rubric_parts rarp_dest
+                    WHERE rarp_dest.review_assignment_id = v_dest_ra_id
+                ) THEN
+                    INSERT INTO public.review_assignment_rubric_parts (
+                        review_assignment_id,
+                        rubric_part_id,
+                        class_id
+                    )
+                    SELECT v_dest_ra_id, rarp_src.rubric_part_id, p_class_id
+                    FROM public.review_assignment_rubric_parts rarp_src
+                    WHERE rarp_src.review_assignment_id = v_retarget_rec.review_assignment_id
+                    ON CONFLICT (review_assignment_id, rubric_part_id) DO NOTHING;
+                END IF;
+
+                UPDATE public.review_assignments
+                SET completed_at = NULL,
+                    completed_by = NULL,
+                    due_date = GREATEST(due_date, v_retarget_rec.due_date)
+                WHERE id = v_dest_ra_id
+                RETURNING due_date INTO v_merged_due_date;
+
+                IF v_merged_due_date = v_retarget_rec.due_date THEN
+                    v_deadlines_preserved := v_deadlines_preserved + 1;
+                END IF;
+
+                IF NOT (v_dest_ra_id = ANY(v_review_assignment_ids)) THEN
+                    v_review_assignment_ids := array_append(v_review_assignment_ids, v_dest_ra_id);
+                END IF;
+
+                BEGIN
+                    PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
+                    DELETE FROM public.review_assignments
+                    WHERE id = v_retarget_rec.review_assignment_id;
+                    PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+                EXCEPTION WHEN OTHERS THEN
+                    PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+                    RAISE;
+                END;
+            ELSE
+                UPDATE public.review_assignments ra
+                SET submission_id = v_retarget_rec.new_submission_id,
+                    submission_review_id = v_retarget_rec.new_submission_review_id,
+                    completed_at = NULL,
+                    completed_by = NULL
+                WHERE ra.id = v_retarget_rec.review_assignment_id;
+
+                v_deadlines_preserved := v_deadlines_preserved + 1;
+            END IF;
+
+            v_assignments_retargeted := v_assignments_retargeted + 1;
+        END LOOP;
+        PERFORM set_config('pawtograder.in_bulk_assign_reviews', '0', true);
+    EXCEPTION WHEN OTHERS THEN
+        PERFORM set_config('pawtograder.in_bulk_assign_reviews', '0', true);
+        RAISE;
+    END;
+
+    -- When assigning for the assignment's grading rubric, link submissions.grading_review_id
+    -- for any touched submission whose link is missing or points to a superseded rubric (e.g.
+    -- rubric added or replaced after the submission was created) and recompute scores so
+    -- existing autograder test results are reflected immediately.
+    IF v_assignment.grading_rubric_id IS NOT NULL
+       AND p_rubric_id = v_assignment.grading_rubric_id THEN
+        FOR v_relinked_review_id IN
+            WITH relinked AS (
+                UPDATE public.submissions s
+                SET grading_review_id = sr.id
+                FROM (
+                    SELECT DISTINCT ra.submission_id, ra.submission_review_id
+                    FROM public.review_assignments ra
+                    WHERE ra.id = ANY(v_review_assignment_ids)
+                ) touched
+                JOIN public.submission_reviews sr
+                  ON sr.id = touched.submission_review_id
+                 AND sr.rubric_id = v_assignment.grading_rubric_id
+                WHERE s.id = touched.submission_id
+                  AND s.grading_review_id IS DISTINCT FROM sr.id
+                RETURNING sr.id
+            )
+            SELECT id FROM relinked
+        LOOP
+            PERFORM public._submission_review_recompute_scores(v_relinked_review_id);
+        END LOOP;
+    END IF;
+
+    -- When stale reviews were repaired onto active submissions, record a non-blocking
+    -- invalidation so any superseded-submission warning in assignment_grading_policies.last_error
+    -- is refreshed/cleared promptly on the next cron tick.
+    IF v_assignments_retargeted > 0 THEN
+        PERFORM public._invalidate_auto_assign_policy_nonblocking(p_assignment_id);
+    END IF;
+
+    v_result := jsonb_build_object(
+        'success', true,
+        'assignments_created', v_assignments_created,
+        'assignments_updated', v_assignments_updated,
+        'assignments_retargeted', v_assignments_retargeted,
+        'assignments_reopened', v_assignments_reopened,
+        'deadlines_preserved', v_deadlines_preserved,
+        'parts_created', v_parts_created,
+        'submission_reviews_created', v_submission_reviews_created,
+        'total_processed', jsonb_array_length(p_draft_assignments)
+    );
+
+    RETURN v_result;
+
+EXCEPTION
+    WHEN OTHERS THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'error', SQLERRM,
+            'error_code', SQLSTATE
+        );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.bulk_assign_reviews(bigint, bigint, bigint, jsonb, timestamptz, uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.bulk_assign_reviews(bigint, bigint, bigint, jsonb, timestamptz, uuid) TO authenticated, service_role;
+
+-- Server-clock readiness helper matching the exact pr_submission_ingestion_leases predicate
+-- enforced by bulk_assign_reviews, save_manual_review_assignment, and auto-assignment so UI
+-- pre-flight checks are immune to browser clock skew and throttled ingestion_leased_at writes.
+CREATE OR REPLACE FUNCTION public.list_live_deferred_replacement_submissions(
+  p_assignment_id bigint
+)
+RETURNS TABLE (
+  id bigint,
+  profile_id uuid,
+  assignment_group_id bigint
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_class_id bigint;
+BEGIN
+  SELECT a.class_id
+  INTO v_class_id
+  FROM public.assignments a
+  WHERE a.id = p_assignment_id;
+
+  IF COALESCE(auth.role(), '') <> 'service_role'
+     AND (
+       v_class_id IS NULL
+       OR (
+         NOT public.authorizeforclassgrader(v_class_id)
+         AND NOT (v_class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')))
+       )
+     ) THEN
+    RAISE EXCEPTION 'Access denied: grader or manage_review_assignments permission is required'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  IF v_class_id IS NULL THEN
+    RETURN;
+  END IF;
+
+  RETURN QUERY
+  SELECT
+    s_rep.id,
+    s_rep.profile_id,
+    s_rep.assignment_group_id
+  FROM public.submissions s_rep
+  INNER JOIN public.pr_submission_ingestion_leases l
+    ON l.submission_id = s_rep.id
+   AND l.leased_at > now() - interval '15 minutes'
+  WHERE s_rep.assignment_id = p_assignment_id
+    AND COALESCE(s_rep.ingestion_pending, false) = true
+    AND COALESCE(s_rep.activate_on_ingestion_complete, false) = true
+  ORDER BY s_rep.id ASC;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.list_live_deferred_replacement_submissions(bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.list_live_deferred_replacement_submissions(bigint) TO authenticated, service_role;
+
+-- Suppress manual-unassignment tombstone creation when update_review_assignments_on_submission_deactivation
+-- deletes unstarted conflicting destination reviews while moving reviews to a reactivated submission.
+-- Otherwise reactivating a previously assigned submission leaves it tombstoned despite no manual unassignment,
+-- blocking later automatic conflict reconciliation.
+CREATE OR REPLACE FUNCTION public.update_review_assignments_on_submission_deactivation()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO public
+AS $$
+DECLARE
+    new_active_submission_id bigint;
+    successor_is_active boolean := false;
+    moved_rubric_ids bigint[] := '{}'::bigint[];
+    blocking_conflicts_count integer := 0;
+    deleted_conflicting_assignments integer := 0;
+    updated_assignments_count integer := 0;
+    updated_links_count integer := 0;
+    reset_submission_reviews_count integer := 0;
+    unreleased_grading_reviews_count integer := 0;
+    v_prev_suppress text;
+BEGIN
+    -- Only proceed if is_active changed from true to false.
+    IF OLD.is_active = true AND NEW.is_active = false THEN
+        -- Find the replacement submission for the same assignment and student/group.
+        -- Prefer currently-active successors, but fall back to the most recent submission
+        -- to support out-of-order activation/deactivation flows.
+        IF OLD.assignment_group_id IS NOT NULL THEN
+            SELECT id INTO new_active_submission_id
+            FROM public.submissions
+            WHERE assignment_id = OLD.assignment_id
+              AND assignment_group_id = OLD.assignment_group_id
+              AND is_active = true
+              AND id != OLD.id
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1;
+            successor_is_active := new_active_submission_id IS NOT NULL;
+
+            IF new_active_submission_id IS NULL THEN
+                SELECT id INTO new_active_submission_id
+                FROM public.submissions
+                WHERE assignment_id = OLD.assignment_id
+                  AND assignment_group_id = OLD.assignment_group_id
+                  AND id != OLD.id
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1;
+            END IF;
+        ELSE
+            SELECT id INTO new_active_submission_id
+            FROM public.submissions
+            WHERE assignment_id = OLD.assignment_id
+              AND profile_id = OLD.profile_id
+              AND is_active = true
+              AND id != OLD.id
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1;
+            successor_is_active := new_active_submission_id IS NOT NULL;
+
+            IF new_active_submission_id IS NULL THEN
+                SELECT id INTO new_active_submission_id
+                FROM public.submissions
+                WHERE assignment_id = OLD.assignment_id
+                  AND profile_id = OLD.profile_id
+                  AND id != OLD.id
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1;
+            END IF;
+        END IF;
+
+        IF new_active_submission_id IS NOT NULL THEN
+            -- Capture the rubrics used by assignments that are being moved.
+            SELECT COALESCE(array_agg(DISTINCT ra.rubric_id), '{}'::bigint[])
+            INTO moved_rubric_ids
+            FROM public.review_assignments ra
+            WHERE ra.submission_id = OLD.id;
+
+            -- Ensure a submission_reviews row exists for the new submission/rubric pairs.
+            INSERT INTO public.submission_reviews (
+                submission_id,
+                rubric_id,
+                class_id,
+                name,
+                total_score,
+                total_autograde_score,
+                tweak
+            )
+            SELECT
+                new_active_submission_id,
+                ra.rubric_id,
+                ra.class_id,
+                (SELECT name FROM public.rubrics WHERE id = ra.rubric_id),
+                0,
+                0,
+                0
+            FROM public.review_assignments ra
+            WHERE ra.submission_id = OLD.id
+            ON CONFLICT (submission_id, rubric_id) DO NOTHING;
+
+            -- Detect conflicting target assignments with existing progress to avoid data loss.
+            -- "Progress" includes completion or authored rubric comments on the target submission_review.
+            SELECT COUNT(*)
+            INTO blocking_conflicts_count
+            FROM public.review_assignments ra_target
+            WHERE ra_target.submission_id = new_active_submission_id
+              AND EXISTS (
+                  SELECT 1
+                  FROM public.review_assignments ra_old
+                  WHERE ra_old.submission_id = OLD.id
+                    AND ra_old.assignee_profile_id = ra_target.assignee_profile_id
+                    AND ra_old.rubric_id = ra_target.rubric_id
+              )
+              AND (
+                  ra_target.completed_at IS NOT NULL
+                  OR EXISTS (
+                      SELECT 1
+                      FROM public.submission_comments sc
+                      WHERE sc.submission_review_id = ra_target.submission_review_id
+                        AND sc.author = ra_target.assignee_profile_id
+                        AND sc.deleted_at IS NULL
+                      UNION ALL
+                      SELECT 1
+                      FROM public.submission_file_comments sfc
+                      WHERE sfc.submission_review_id = ra_target.submission_review_id
+                        AND sfc.author = ra_target.assignee_profile_id
+                        AND sfc.deleted_at IS NULL
+                      UNION ALL
+                      SELECT 1
+                      FROM public.submission_artifact_comments sac
+                      WHERE sac.submission_review_id = ra_target.submission_review_id
+                        AND sac.author = ra_target.assignee_profile_id
+                        AND sac.deleted_at IS NULL
+                  )
+              );
+
+            IF blocking_conflicts_count > 0 THEN
+                RAISE EXCEPTION
+                    'Cannot move review assignments from submission % to %: % conflicting target assignment(s) already have progress.',
+                    OLD.id,
+                    new_active_submission_id,
+                    blocking_conflicts_count;
+            END IF;
+
+            -- Delete only unstarted conflicting target assignments to avoid unique violations
+            -- when moving old assignments over, without recording a manual-unassignment tombstone.
+            v_prev_suppress := COALESCE(pg_catalog.current_setting('pawtograder.suppress_auto_assign_tombstone', true), '0');
+            BEGIN
+                PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
+                DELETE FROM public.review_assignments ra_target
+                WHERE ra_target.submission_id = new_active_submission_id
+                  AND ra_target.completed_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM public.submission_comments sc
+                      WHERE sc.submission_review_id = ra_target.submission_review_id
+                        AND sc.author = ra_target.assignee_profile_id
+                        AND sc.deleted_at IS NULL
+                      UNION ALL
+                      SELECT 1
+                      FROM public.submission_file_comments sfc
+                      WHERE sfc.submission_review_id = ra_target.submission_review_id
+                        AND sfc.author = ra_target.assignee_profile_id
+                        AND sfc.deleted_at IS NULL
+                      UNION ALL
+                      SELECT 1
+                      FROM public.submission_artifact_comments sac
+                      WHERE sac.submission_review_id = ra_target.submission_review_id
+                        AND sac.author = ra_target.assignee_profile_id
+                        AND sac.deleted_at IS NULL
+                  )
+                  AND EXISTS (
+                      SELECT 1
+                      FROM public.review_assignments ra_old
+                      WHERE ra_old.submission_id = OLD.id
+                        AND ra_old.assignee_profile_id = ra_target.assignee_profile_id
+                        AND ra_old.rubric_id = ra_target.rubric_id
+                  );
+                GET DIAGNOSTICS deleted_conflicting_assignments = ROW_COUNT;
+                PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', v_prev_suppress, true);
+            EXCEPTION WHEN OTHERS THEN
+                PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', v_prev_suppress, true);
+                RAISE;
+            END;
+
+            -- Move review assignments to the new active submission and reopen them.
+            UPDATE public.review_assignments
+            SET submission_id = new_active_submission_id,
+                completed_at = NULL,
+                completed_by = NULL
+            WHERE submission_id = OLD.id;
+            GET DIAGNOSTICS updated_assignments_count = ROW_COUNT;
+
+            -- Point moved review assignments at the corresponding new submission_review rows.
+            UPDATE public.review_assignments AS ra
+            SET submission_review_id = sr.id
+            FROM public.submission_reviews AS sr
+            WHERE ra.submission_id = new_active_submission_id
+              AND ra.rubric_id = ANY(moved_rubric_ids)
+              AND sr.submission_id = new_active_submission_id
+              AND sr.rubric_id = ra.rubric_id;
+            GET DIAGNOSTICS updated_links_count = ROW_COUNT;
+
+            -- Reopen the new submission_reviews for moved rubrics as well.
+            IF array_length(moved_rubric_ids, 1) > 0 THEN
+                UPDATE public.submission_reviews
+                SET completed_at = NULL,
+                    completed_by = NULL
+                WHERE submission_id = new_active_submission_id
+                  AND rubric_id = ANY(moved_rubric_ids);
+                GET DIAGNOSTICS reset_submission_reviews_count = ROW_COUNT;
+
+                -- A reopened grading review is a regrade in progress: take it back from the
+                -- student until staff release it again. Otherwise the student keeps seeing (and
+                -- the gradebook keeps counting) the total of a review that is being redone.
+                -- Only the grading review: self-review and other rounds keep their release state.
+                -- Only an active successor: the inactive fallback is inferred, not chosen, so it
+                -- may not be the submission that ends up active (see the header).
+                IF successor_is_active THEN
+                    UPDATE public.submission_reviews AS sr
+                    SET released = false
+                    FROM public.submissions AS s
+                    WHERE s.id = new_active_submission_id
+                      AND sr.id = s.grading_review_id
+                      AND sr.rubric_id = ANY(moved_rubric_ids)
+                      AND sr.released;
+                    GET DIAGNOSTICS unreleased_grading_reviews_count = ROW_COUNT;
+                END IF;
+            END IF;
+
+            -- Keep comments pinned to the old submission/submission_review.
+            -- No comment tables are updated here by design.
+            RAISE LOG 'Updated submission % -> % (successor active: %): deleted % conflicting assignments, moved % assignments, updated % submission_review links, reset % submission_reviews, unreleased % grading reviews. Comments intentionally left on old submission.',
+                OLD.id,
+                new_active_submission_id,
+                successor_is_active,
+                deleted_conflicting_assignments,
+                updated_assignments_count,
+                updated_links_count,
+                reset_submission_reviews_count,
+                unreleased_grading_reviews_count;
+        ELSE
+            RAISE LOG 'No new active submission found for deactivated submission_id %', OLD.id;
+        END IF;
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.update_review_assignments_on_submission_deactivation() FROM PUBLIC, anon, authenticated;

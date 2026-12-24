@@ -272,7 +272,10 @@ export const builder = (yargs: Argv) => {
           }
 
           const excluded = data.submissions_excluded;
-          if (excluded && (excluded.stubs > 0 || excluded.dropped_students > 0)) {
+          if (
+            excluded &&
+            (excluded.stubs > 0 || excluded.dropped_students > 0 || (excluded.ingestion_pending ?? 0) > 0)
+          ) {
             if (excluded.stubs > 0) {
               logger.info(
                 `Skipped ${excluded.stubs} placeholder stub(s) with no submission ` +
@@ -281,6 +284,11 @@ export const builder = (yargs: Argv) => {
             }
             if (excluded.dropped_students > 0) {
               logger.info(`Skipped ${excluded.dropped_students} submission(s) whose students are no longer enrolled`);
+            }
+            if ((excluded.ingestion_pending ?? 0) > 0) {
+              logger.warning(
+                `Skipped ${excluded.ingestion_pending} active submission(s) whose file ingestion is still pending, failed, or rejected. Retry once ingestion completes.`
+              );
             }
           }
 
@@ -293,6 +301,15 @@ export const builder = (yargs: Argv) => {
               `${data.stale_collisions} assignment(s) still point at a superseded submission whose ` +
                 "replacement is already assigned. Retargeting them would collide or duplicate the work — " +
                 "clear the stale ones instead."
+            );
+          }
+
+          if ((data.stale_ineligible_assignees ?? 0) > 0) {
+            logger.warning(
+              `${data.stale_ineligible_assignees} stale assignment(s) could not be repointed because their ` +
+                "assignee is disabled, lacks grade_submissions permission, or has a grading conflict on the " +
+                "active submission. Their active submission(s) were treated as uncovered for allocation — " +
+                "clear the stale assignment(s) instead."
             );
           }
 

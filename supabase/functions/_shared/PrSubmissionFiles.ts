@@ -25,9 +25,24 @@
  */
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
-import { END_TO_END_REPO_PREFIX } from "./GitHubWrapper.ts";
-import { ingestSubmissionFilesFromRepo } from "./SubmissionIngestion.ts";
+import { END_TO_END_REPO_PREFIX, getRepoToCloneConsideringE2E } from "./GitHubWrapper.ts";
+import { getGitProvider } from "./GitProvider.ts";
+import { ingestSubmissionFilesFromZip } from "./SubmissionIngestion.ts";
 import type { Database } from "./SupabaseTypes.d.ts";
+
+export class PrIngestionInProgressError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PrIngestionInProgressError";
+  }
+}
+
+export class PrSubmissionMissingError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PrSubmissionMissingError";
+  }
+}
 
 export type IngestPrFilesParams = {
   adminSupabase: SupabaseClient<Database>;
@@ -37,6 +52,7 @@ export type IngestPrFilesParams = {
   groupId: number | null;
   headRepo: string; // the PR head fork, "owner/name"
   headSha: string;
+  bypassEarlyFinalization?: boolean;
   scope?: Sentry.Scope;
 };
 
@@ -45,52 +61,336 @@ export type IngestPrFilesParams = {
  * for `submissionId`. No-op if the submission already has files.
  */
 export async function ingestPrSubmissionFiles(params: IngestPrFilesParams): Promise<void> {
-  const { adminSupabase, submissionId, classId, profileId, groupId, headRepo, headSha, scope } = params;
-
-  // Idempotency: a submission version maps to a single head sha; if its files
-  // are already present (re-delivery, or an existing version was returned),
-  // don't fetch or write again.
-  const { count: existingFiles } = await adminSupabase
-    .from("submission_files")
-    .select("id", { count: "exact", head: true })
-    .eq("submission_id", submissionId);
-  if ((existingFiles ?? 0) > 0) {
-    return;
-  }
-
-  // E2E fast path: under E2E_MOCK_GITHUB the head repo isn't a real GitHub repo,
-  // so bypass the fetch and write a single canned file (parallels the
-  // autograder-create-submission E2E mock) so the flow is end-to-end testable.
-  const e2eMock = Deno.env.get("E2E_MOCK_GITHUB") === "true" && headRepo.startsWith(END_TO_END_REPO_PREFIX);
-  if (e2eMock) {
-    const mockContents = `// PR submission mock for ${headRepo}@${headSha}\n`;
-    const { error } = await adminSupabase.from("submission_files").insert({
-      submission_id: submissionId,
-      name: "Main.java",
-      profile_id: profileId,
-      assignment_group_id: groupId,
-      contents: mockContents,
-      class_id: classId,
-      is_binary: false,
-      file_size: mockContents.length
-    });
-    if (error) {
-      Sentry.captureException(error, scope);
-      throw error;
-    }
-    return;
-  }
-
-  // Ingest the whole head tree (no fileFilter; pr-mode has no submissionFiles
-  // glob set). No empty-submission detection for pr-mode.
-  await ingestSubmissionFilesFromRepo({
+  const {
     adminSupabase,
     submissionId,
     classId,
     profileId,
     groupId,
-    repo: headRepo,
-    sha: headSha,
+    headRepo,
+    headSha,
+    bypassEarlyFinalization,
     scope
+  } = params;
+
+  // Acquire an atomic per-submission ingestion lease before downloading or writing files.
+  // A 15-minute lease TTL exceeds the Edge Function wall-clock ceiling so a live worker cannot
+  // be reclaimed mid-write, while recoverable errors release the lease immediately for instant
+  // retry and a 60s heartbeat keeps active leases fresh.
+  const PR_INGESTION_LEASE_SECONDS = 900;
+  const PR_INGESTION_HEARTBEAT_MS = 60_000;
+  const leaseToken = crypto.randomUUID();
+  const { data: leaseStatus, error: leaseError } = await adminSupabase.rpc("claim_pr_submission_ingestion_lease", {
+    p_submission_id: submissionId,
+    p_lease_token: leaseToken,
+    p_stale_after_seconds: PR_INGESTION_LEASE_SECONDS
   });
+  if (leaseError) {
+    Sentry.captureException(leaseError, scope);
+    throw leaseError;
+  }
+  if (leaseStatus === "already_complete") {
+    return;
+  }
+  if (leaseStatus === "missing") {
+    throw new PrSubmissionMissingError(`PR submission ${submissionId} (${headRepo}@${headSha}) no longer exists`);
+  }
+  if (leaseStatus === "in_progress") {
+    throw new PrIngestionInProgressError(
+      `PR submission ${submissionId} (${headRepo}@${headSha}) is still being ingested by another delivery; ` +
+        `rejecting this delivery so it is retried once that one finishes or its lease expires`
+    );
+  }
+
+  const releaseLease = async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { error: releaseError } = await adminSupabase.rpc("release_pr_submission_ingestion_lease", {
+          p_submission_id: submissionId,
+          p_lease_token: leaseToken
+        });
+        if (!releaseError) {
+          return;
+        }
+        console.error(
+          `Failed to release PR ingestion lease for submission ${submissionId} (attempt ${attempt + 1}):`,
+          releaseError
+        );
+        if (attempt === 1) {
+          Sentry.captureException(releaseError, scope);
+        }
+      } catch (releaseErr) {
+        console.error(
+          `Exception releasing PR ingestion lease for submission ${submissionId} (attempt ${attempt + 1}):`,
+          releaseErr
+        );
+        if (attempt === 1) {
+          Sentry.captureException(releaseErr, scope);
+        }
+      }
+    }
+  };
+
+  let leaseLost = false;
+  const assertLeaseOwned = async () => {
+    if (leaseLost) {
+      throw new Error(`Lost PR submission ingestion lease for submission ${submissionId}`);
+    }
+    const { data: renewed, error: renewError } = await adminSupabase.rpc("renew_pr_submission_ingestion_lease", {
+      p_submission_id: submissionId,
+      p_lease_token: leaseToken
+    });
+    if (renewError) {
+      Sentry.captureException(renewError, scope);
+      throw renewError;
+    }
+    if (!renewed) {
+      leaseLost = true;
+      const lostErr = new Error(`Lost PR submission ingestion lease for submission ${submissionId}`);
+      Sentry.captureException(lostErr, scope);
+      throw lostErr;
+    }
+  };
+
+  // Periodically renew our lease while large repositories download/upload so a live worker never
+  // loses ownership to a concurrent redelivery mid-write.
+  const heartbeat = setInterval(() => {
+    void (async () => {
+      try {
+        const { data: renewed, error: renewError } = await adminSupabase.rpc("renew_pr_submission_ingestion_lease", {
+          p_submission_id: submissionId,
+          p_lease_token: leaseToken
+        });
+        if (renewError) {
+          Sentry.captureException(renewError, scope);
+        } else if (renewed === false) {
+          leaseLost = true;
+        }
+      } catch (renewErr) {
+        Sentry.captureException(renewErr, scope);
+      }
+    })();
+  }, PR_INGESTION_HEARTBEAT_MS);
+
+  try {
+    const e2eMock = Deno.env.get("E2E_MOCK_GITHUB") === "true" && headRepo.startsWith(END_TO_END_REPO_PREFIX);
+
+    // Download the PR head zipball BEFORE touching any existing submission_files or storage keys,
+    // then synchronously re-verify and renew lease ownership right before the write critical section.
+    let zipBuffer: Buffer | null = null;
+    if (!e2eMock) {
+      const isE2E = headRepo.startsWith(END_TO_END_REPO_PREFIX);
+      zipBuffer = await getGitProvider().cloneRepository(
+        getRepoToCloneConsideringE2E(headRepo),
+        isE2E ? "HEAD" : headSha,
+        scope
+      );
+    }
+
+    await assertLeaseOwned();
+
+    // Remove any partial files/storage objects left behind by a previously crashed/stale attempt
+    // (safe because we just verified & renewed exclusive ownership of our 15-minute lease).
+    // Paginate deterministically by id so partial ingestions with >1,000 binary files never leave
+    // orphaned storage objects behind PostgREST's 1,000-row response cap, and remove storage keys
+    // in bounded batches before deleting the submission_files rows.
+    const PARTIAL_FILE_PAGE_SIZE = 500;
+    const STORAGE_REMOVE_BATCH_SIZE = 100;
+    let lastPartialFileId = 0;
+    // Collect any existing binary storage keys from both submission_files and the submission-scoped
+    // Storage prefix BEFORE mutating PostgreSQL so a transient Storage .list() failure leaves
+    // submission_files intact. Then delete submission_files in PostgreSQL BEFORE removing binary
+    // objects from Storage so a 23503 foreign_key_violation (grader comment on a partial file)
+    // never destroys Storage objects, while a retry after a failed .remove() still cleans up blobs.
+    const partialKeysSet = new Set<string>();
+    while (true) {
+      const { data: partialBinaryFiles, error: partialBinaryError } = await adminSupabase
+        .from("submission_files")
+        .select("id, storage_key")
+        .eq("submission_id", submissionId)
+        .eq("is_binary", true)
+        .gt("id", lastPartialFileId)
+        .order("id", { ascending: true })
+        .limit(PARTIAL_FILE_PAGE_SIZE);
+      if (partialBinaryError) {
+        Sentry.captureException(partialBinaryError, scope);
+        throw partialBinaryError;
+      }
+      if (!partialBinaryFiles || partialBinaryFiles.length === 0) {
+        break;
+      }
+      for (const row of partialBinaryFiles) {
+        if (row.storage_key != null && row.storage_key.length > 0) {
+          partialKeysSet.add(row.storage_key);
+        }
+      }
+      lastPartialFileId = partialBinaryFiles[partialBinaryFiles.length - 1].id;
+      if (partialBinaryFiles.length < PARTIAL_FILE_PAGE_SIZE) {
+        break;
+      }
+    }
+
+    const storageProfileKey = profileId || groupId;
+    if (storageProfileKey) {
+      const rootPrefix = `classes/${classId}/profiles/${storageProfileKey}/submissions/${submissionId}/files`;
+      const pendingDirs: string[] = [rootPrefix];
+      while (pendingDirs.length > 0) {
+        const dir = pendingDirs.pop()!;
+        let offset = 0;
+        const pageSize = 1000;
+        while (true) {
+          const { data: listed, error: listErr } = await adminSupabase.storage
+            .from("submission-files")
+            .list(dir, { limit: pageSize, offset });
+          if (listErr) {
+            Sentry.captureException(listErr, scope);
+            throw listErr;
+          }
+          if (!listed || listed.length === 0) {
+            break;
+          }
+          for (const item of listed) {
+            const fullPath = `${dir}/${item.name}`;
+            if (item.id === null) {
+              pendingDirs.push(fullPath);
+            } else {
+              partialKeysSet.add(fullPath);
+            }
+          }
+          if (listed.length < pageSize) {
+            break;
+          }
+          offset += listed.length;
+        }
+      }
+    }
+
+    // Re-verify lease ownership immediately before destructive cleanup (listing DB rows and
+    // Storage directories above can take noticeable time) and fence the DB delete with the lease
+    // token so a superseded worker can never delete files written by a replacement worker.
+    await assertLeaseOwned();
+    const { data: deletedPartial, error: deletePartialError } = await adminSupabase.rpc(
+      "delete_submission_files_with_lease",
+      {
+        p_submission_id: submissionId,
+        p_lease_token: leaseToken
+      }
+    );
+    if (deletePartialError) {
+      Sentry.captureException(deletePartialError, scope);
+      throw deletePartialError;
+    }
+    if (!deletedPartial) {
+      const lostErr = new Error(
+        `Lost PR submission ingestion lease before partial file cleanup for submission ${submissionId}`
+      );
+      Sentry.captureException(lostErr, scope);
+      throw lostErr;
+    }
+
+    const partialKeys = Array.from(partialKeysSet);
+    for (let i = 0; i < partialKeys.length; i += STORAGE_REMOVE_BATCH_SIZE) {
+      await assertLeaseOwned();
+      const batch = partialKeys.slice(i, i + STORAGE_REMOVE_BATCH_SIZE);
+      const { error: removeStorageError } = await adminSupabase.storage.from("submission-files").remove(batch);
+      if (removeStorageError) {
+        Sentry.captureException(removeStorageError, scope);
+        throw removeStorageError;
+      }
+    }
+
+    const completeLease = async () => {
+      // Stop scheduling new renewals before completion; complete_pr_submission_ingestion_lease
+      // atomically verifies and deletes our lease_token in PostgreSQL under FOR UPDATE, so a
+      // `completed === true` response is authoritative even if an in-flight heartbeat renewal
+      // reaches PostgreSQL after completion deleted the lease row and sets `leaseLost = true`.
+      clearInterval(heartbeat);
+      const { data: completed, error } = await adminSupabase.rpc("complete_pr_submission_ingestion_lease", {
+        p_submission_id: submissionId,
+        p_lease_token: leaseToken,
+        p_activate_if_latest: true,
+        p_bypass_early_finalization: Boolean(bypassEarlyFinalization)
+      });
+      if (error) {
+        Sentry.captureException(error, scope);
+        throw error;
+      }
+      if (!completed) {
+        const lostErr = new Error(
+          `Lost PR submission ingestion lease before completion for submission ${submissionId}`
+        );
+        Sentry.captureException(lostErr, scope);
+        throw lostErr;
+      }
+    };
+
+    // E2E fast path: under E2E_MOCK_GITHUB the head repo isn't a real GitHub repo,
+    // so bypass the fetch and write a single canned file (parallels the
+    // autograder-create-submission E2E mock) so the flow is end-to-end testable.
+    if (e2eMock) {
+      const mockContents = `// PR submission mock for ${headRepo}@${headSha}\n`;
+      const { data: inserted, error } = await adminSupabase.rpc("insert_submission_file_with_lease", {
+        p_submission_id: submissionId,
+        p_lease_token: leaseToken,
+        p_name: "Main.java",
+        p_profile_id: profileId ?? undefined,
+        p_assignment_group_id: groupId ?? undefined,
+        p_contents: mockContents,
+        p_class_id: classId,
+        p_is_binary: false,
+        p_file_size: mockContents.length,
+        p_mime_type: undefined,
+        p_storage_key: undefined
+      });
+      if (error) {
+        Sentry.captureException(error, scope);
+        throw error;
+      }
+      if (!inserted) {
+        throw new Error(`Lost PR submission ingestion lease before writing mock file for submission ${submissionId}`);
+      }
+      await completeLease();
+      return;
+    }
+
+    // Ingest the whole head tree (no fileFilter; pr-mode has no submissionFiles
+    // glob set). No empty-submission detection for pr-mode.
+    await ingestSubmissionFilesFromZip({
+      adminSupabase,
+      zipBuffer: zipBuffer!,
+      submissionId,
+      classId,
+      profileId,
+      groupId,
+      leaseToken,
+      scope
+    });
+
+    // Verify at least one file row was persisted before clearing ingestion_pending so an empty
+    // PR archive cannot leave a fileless submission eligible for automated grading.
+    const { data: persistedFile, error: persistedFileError } = await adminSupabase
+      .from("submission_files")
+      .select("id")
+      .eq("submission_id", submissionId)
+      .limit(1)
+      .maybeSingle();
+    if (persistedFileError) {
+      Sentry.captureException(persistedFileError, scope);
+      throw persistedFileError;
+    }
+    if (!persistedFile) {
+      throw new Error(
+        `Pull request archive for ${headRepo}@${headSha} contained no files to ingest; keeping submission pending until files are pushed.`
+      );
+    }
+
+    await completeLease();
+  } catch (err) {
+    // Release our lease immediately on recoverable failure (while keeping ingestion_pending=true)
+    // so an immediate webhook redelivery or pr-link-confirm retry can succeed without waiting.
+    await releaseLease();
+    throw err;
+  } finally {
+    clearInterval(heartbeat);
+  }
 }

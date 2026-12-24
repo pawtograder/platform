@@ -17,10 +17,12 @@ import safeRegex from "npm:safe-regex@2";
 import { Buffer } from "node:buffer";
 import { CheckRunStatus } from "../_shared/FunctionTypes.d.ts";
 import {
+  END_TO_END_REPO_PREFIX,
   getDefaultBranchHeadSha,
   getFileFromRepo,
   getOctoKit,
   getOrgMembershipIfExists,
+  getPullRequest,
   SecondaryRateLimitError,
   PrimaryRateLimitError,
   repoHasFileAtRef
@@ -36,7 +38,7 @@ import {
   type HandoutHashCaches
 } from "../_shared/handoutFileHashes.ts";
 import { GradedUnit, MutationTestUnit, PawtograderConfig, RegularTestUnit } from "../_shared/PawtograderYml.d.ts";
-import { ingestPrSubmissionFiles } from "../_shared/PrSubmissionFiles.ts";
+import { ingestPrSubmissionFiles, PrSubmissionMissingError } from "../_shared/PrSubmissionFiles.ts";
 import { prStateFromPullRequest } from "../_shared/PrState.ts";
 import {
   createPushDirectSubmission,
@@ -2379,6 +2381,11 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
   // One grep-able prefix (`[PR_INGEST]`) for the whole ingestion path; every
   // skip/return below logs why, so a silent no-op is diagnosable from logs alone.
   const ctx = `repo=${upstreamRepo} pr=#${prNumber} action=${action} base=${baseRef} head=${headRef} headRepo=${headRepo ?? "?"}`;
+  // Distinguish explicit PR deadline rejections from unrelated PostgreSQL 23514 check_violation
+  // errors (such as schema check constraints or group-membership mismatches) so unexpected
+  // constraint failures are surfaced and retried instead of silently skipped as post-deadline.
+  const isPrDeadlineRejection = (err: { code?: string; details?: string | null } | null | undefined): boolean =>
+    err?.code === "23514" && err?.details === "pawtograder_pr_deadline_exceeded";
 
   const adminSupabase = createClient<Database>(
     Deno.env.get("SUPABASE_URL") || "",
@@ -2424,16 +2431,46 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
   // stored PR state. set_pr_state is keyed by (assignment, repo, pr_number) and
   // no-ops where no submission exists, so the broadcast is safe.
   const isMerged = action === "closed" && pr.merged === true;
+  // In E2E mock mode, synthetic PR webhook fixtures use END_TO_END_REPO_PREFIX on the head fork
+  // (or upstream repo) with no real GitHub PR to query; return the webhook PR snapshot directly
+  // while keeping live GitHub verification unconditional in production.
+  const isE2EMockPr =
+    Deno.env.get("E2E_MOCK_GITHUB") === "true" &&
+    Boolean(
+      pr.head?.repo?.full_name?.startsWith(END_TO_END_REPO_PREFIX) || upstreamRepo.startsWith(END_TO_END_REPO_PREFIX)
+    );
+  const fetchLivePrOrMock = async () => {
+    if (isE2EMockPr) {
+      return {
+        state: pr.state,
+        draft: Boolean(pr.draft),
+        merged: Boolean(pr.merged),
+        merged_at: pr.merged_at ?? null,
+        updated_at: pr.updated_at ?? null,
+        head: pr.head,
+        base: pr.base
+      };
+    }
+    return await getPullRequest(upstreamRepo, prNumber, scope);
+  };
   if (action === "closed") {
+    // For unmerged close events, verify the live PR state on GitHub before writing 'closed' so a
+    // delayed close delivery arriving after a genuine 'reopened' event cannot revert the PR back
+    // to 'closed'. Merged state is terminal and needs no live verification.
+    let closedStateToApply = prState;
+    if (!isMerged) {
+      const livePr = await fetchLivePrOrMock();
+      closedStateToApply = prStateFromPullRequest(livePr);
+    }
     for (const target of assignments) {
       console.log(
-        `[PR_INGEST] assignment=${target.id}: action=closed -> set_pr_state '${prState}' (no new version) ${ctx}`
+        `[PR_INGEST] assignment=${target.id}: action=closed -> set_pr_state '${closedStateToApply}' (no new version) ${ctx}`
       );
       const { error: stateError } = await adminSupabase.rpc("set_pr_state", {
         p_assignment_id: target.id,
         p_pr_repo: upstreamRepo,
         p_pr_number: prNumber,
-        p_pr_state: prState
+        p_pr_state: closedStateToApply
       });
       if (stateError) {
         console.log(`[PR_INGEST] error assignment=${target.id}: set_pr_state failed: ${stateError.message} ${ctx}`);
@@ -2551,71 +2588,740 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
     return;
   }
 
-  // Resolve the diff base to the MERGE-BASE (where the student branched off the
-  // upstream), not pr.base.sha (the base-branch tip, which keeps advancing as the
-  // upstream gets new commits). get-pr-base-files clones the upstream at base_sha
-  // and diffs the full head tree against it; using the tip folds unrelated
-  // upstream commits into the grader's inline diff and can hide student edits that
-  // overlap upstream movement. Best-effort: a failed lookup falls back to the base
-  // tip so ingestion never breaks over it.
-  try {
-    const octokit = await getOctoKit(upstreamRepo, scope);
-    if (octokit) {
-      const [upOwner, upName] = upstreamRepo.split("/");
-      const headOwner = headRepo.split("/")[0];
-      // Cross-fork compare on the upstream repo, keyed by IMMUTABLE commit SHAs
-      // (pr.base.sha / pr.head.sha) rather than branch refs. Webhook delivery is
-      // async via EventBridge, so by the time this runs baseRef/headRef may have
-      // advanced or been deleted -- a branch-keyed compare would resolve the
-      // merge-base against a different head than the one we're ingesting. The
-      // compare endpoint accepts SHAs in basehead (head side prefixed with the
-      // fork owner so it resolves within the network).
-      const { data: cmp } = await octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
-        owner: upOwner,
-        repo: upName,
-        basehead: `${pr.base.sha}...${headOwner}:${headSha}`
-      });
-      if (cmp?.merge_base_commit?.sha) {
-        baseSha = cmp.merge_base_commit.sha;
-        console.log(`[PR_INGEST] resolved merge-base ${baseSha} (base tip was ${pr.base.sha}) ${ctx}`);
-      }
-    }
-  } catch (mergeBaseErr) {
+  // Check whether a submission for this exact (assignment, PR, head_sha, owner) already exists
+  // BEFORE calling ingest_pr_submission so EventBridge redeliveries of failed file-ingestion
+  // webhooks never replay stale lifecycle metadata (pr_state / base_sha) over newer state.
+  let existingSubQuery = adminSupabase
+    .from("submissions")
+    .select(
+      "id, ingestion_pending, pr_state, is_active, activate_on_ingestion_complete, needs_live_head_reconciliation, ordinal, base_sha, base_sha_resolved, created_at, last_pr_event_updated_at"
+    )
+    .eq("assignment_id", a.id)
+    .eq("repository", upstreamRepo)
+    .eq("pr_number", prNumber)
+    .eq("head_sha", headSha);
+  if (groupId) {
+    existingSubQuery = existingSubQuery.eq("assignment_group_id", groupId);
+  } else {
+    existingSubQuery = existingSubQuery.eq("profile_id", profileId!).is("assignment_group_id", null);
+  }
+  const { data: existingSub, error: existingSubError } = await existingSubQuery.limit(1).maybeSingle();
+  if (existingSubError) {
     console.log(
-      `[PR_INGEST] warn: merge-base lookup failed, using base tip ${pr.base.sha}: ${mergeBaseErr instanceof Error ? mergeBaseErr.message : String(mergeBaseErr)} ${ctx}`
+      `[PR_INGEST] error assignment=${a.id}: existing submission lookup failed: ${existingSubError.message} ${ctx}`
     );
-    Sentry.captureException(mergeBaseErr, scope);
+    Sentry.captureException(existingSubError, scope);
+    throw new Error(`existing submission lookup failed: ${existingSubError.message}`);
   }
 
-  // Closing/merging without a new head is handled up front; by here the action is
-  // an open/sync/reopen (or a merged 'closed' that was never ingested) that may
-  // create a new version.
-  const { data: submissionId, error: ingestError } = await adminSupabase.rpc("ingest_pr_submission", {
-    p_assignment_id: a.id,
-    p_profile_id: groupId ? undefined : (profileId ?? undefined),
-    p_assignment_group_id: groupId ?? undefined,
-    p_pr_repo: upstreamRepo,
-    p_pr_number: prNumber,
-    p_base_sha: baseSha,
-    p_head_sha: headSha,
-    p_pr_state: prState,
-    p_auto_confirm: a.pr_identification !== "manual"
-  });
-  if (ingestError) {
-    console.log(`[PR_INGEST] error assignment=${a.id}: ingest_pr_submission failed: ${ingestError.message} ${ctx}`);
-    Sentry.captureException(ingestError, scope);
-    // THROW (don't swallow): a transient ingest failure (advisory-lock
-    // contention, serialization failure, brief DB drop) must leave this webhook
-    // delivery INCOMPLETE so GitHub redelivers the same id. Swallowing here let
-    // the entry handler mark the delivery completed in Redis, after which the
-    // de-dup short-circuit rejects GitHub's redelivery as a duplicate and the
-    // submission is lost (auto-confirm mode has no reconciliation path).
-    // ingest_pr_submission is idempotent, so redelivery is safe.
-    throw new Error(`ingest_pr_submission failed: ${ingestError.message}`);
+  let submissionId: number | null = null;
+  if (existingSub && action !== "closed") {
+    // Verify this PR link is still confirmed before retrying or updating an existing submission
+    // (a student may have switched their confirmed PR while this delivery was retrying).
+    let linkQuery = adminSupabase
+      .from("submission_pr_links")
+      .select("confirmed")
+      .eq("assignment_id", a.id)
+      .eq("pr_repo", upstreamRepo)
+      .eq("pr_number", prNumber);
+    if (groupId) {
+      linkQuery = linkQuery.eq("assignment_group_id", groupId);
+    } else {
+      linkQuery = linkQuery.eq("profile_id", profileId!).is("assignment_group_id", null);
+    }
+    const { data: currentLink, error: currentLinkError } = await linkQuery.limit(1).maybeSingle();
+    if (currentLinkError) {
+      console.log(
+        `[PR_INGEST] error assignment=${a.id}: submission_pr_links lookup failed: ${currentLinkError.message} ${ctx}`
+      );
+      Sentry.captureException(currentLinkError, scope);
+      throw new Error(`submission_pr_links lookup failed: ${currentLinkError.message}`);
+    }
+    if (!currentLink?.confirmed) {
+      console.log(
+        `[PR_INGEST] skip assignment=${a.id}: PR link is not confirmed for existing submission_id=${existingSub.id} ${ctx}`
+      );
+      return;
+    }
+
+    // Submission row already exists for this exact head SHA.
+    // For opened/synchronize/title-only edited replays, never overwrite pr_state/base_sha with
+    // stale webhook metadata.
+    // For lifecycle transitions (reopened/ready_for_review/converted_to_draft) or PR base-branch
+    // retargets (edited with changes.base), fetch the live PR from GitHub first so delayed
+    // redeliveries cannot revert a newer closed/merged state or stale base branch.
+    submissionId = existingSub.id;
+    const isLifecycleTransition =
+      action === "reopened" || action === "ready_for_review" || action === "converted_to_draft";
+    const isBaseRetarget = action === "edited" && Boolean((payload as { changes?: { base?: unknown } }).changes?.base);
+
+    // On synchronize deliveries targeting an already-recorded head SHA:
+    // Compare GitHub's payload.pull_request.updated_at against the GitHub timestamp last recorded
+    // on this submission (same clock — zero cross-clock skew):
+    //  * Strictly newer updated_at proves a brand-new synchronize push (including A -> B -> A where
+    //    the return to active A arrives before delayed B!): verify the live GitHub head and call
+    //    ingest_pr_submission so both activation/deferred flags AND last_pr_event_updated_at are
+    //    updated atomically under the submitter lock.
+    //  * Equal-second updated_at can be either a retry of the same delivery OR a sub-second
+    //    force-push rollback back to an earlier head. Only reconcile equal-second events when
+    //    competing deferred rows exist OR when payload.before matches a strictly higher-ordinal
+    //    active head (never reactivating a higher-ordinal submission whose deferred activation was
+    //    cancelled by manual submission_set_active).
+    let cachedLivePr: Awaited<ReturnType<typeof getPullRequest>> | null = null;
+    const prUpdatedAtMs = pr.updated_at ? Date.parse(pr.updated_at) : NaN;
+    const recordedEventMs = existingSub.last_pr_event_updated_at
+      ? Date.parse(existingSub.last_pr_event_updated_at)
+      : Date.parse(existingSub.created_at);
+    const isNewPrSynchronizeEvent =
+      Number.isFinite(prUpdatedAtMs) && Number.isFinite(recordedEventMs) && prUpdatedAtMs > recordedEventMs;
+    const beforeSha = (payload as { before?: string }).before;
+    const needsLiveHeadReconciliation = Boolean(existingSub.needs_live_head_reconciliation);
+    const isSameSecondTransitionCandidate =
+      Number.isFinite(prUpdatedAtMs) &&
+      Number.isFinite(recordedEventMs) &&
+      prUpdatedAtMs === recordedEventMs &&
+      Boolean(beforeSha && beforeSha !== headSha);
+    if (
+      (action === "synchronize" && (isNewPrSynchronizeEvent || isSameSecondTransitionCandidate)) ||
+      needsLiveHeadReconciliation
+    ) {
+      let actionableQuery = adminSupabase
+        .from("submissions")
+        .select(
+          "id, is_active, activate_on_ingestion_complete, ordinal, head_sha, manually_activated_at, last_pr_event_updated_at, created_at"
+        )
+        .eq("assignment_id", a.id)
+        .eq("repository", upstreamRepo)
+        .eq("pr_number", prNumber)
+        .or("is_active.eq.true,activate_on_ingestion_complete.eq.true");
+      if (groupId) {
+        actionableQuery = actionableQuery.eq("assignment_group_id", groupId);
+      } else {
+        actionableQuery = actionableQuery.eq("profile_id", profileId!).is("assignment_group_id", null);
+      }
+      // Match ingest_pr_submission's event-time ordering: last_pr_event_updated_at DESC NULLS LAST,
+      // ordinal DESC, id DESC so an intentional rollback to an older pending submission outranks
+      // an earlier higher-ordinal active row without comparing delayed GitHub timestamps against
+      // DB created_at on legacy rows.
+      const { data: actionableRows, error: actionableError } = await actionableQuery
+        .order("last_pr_event_updated_at", { ascending: false, nullsFirst: false })
+        .order("ordinal", { ascending: false })
+        .order("id", { ascending: false });
+      if (actionableError) {
+        console.log(
+          `[PR_INGEST] error assignment=${a.id}: actionable submissions lookup failed: ${actionableError.message} ${ctx}`
+        );
+        Sentry.captureException(actionableError, scope);
+        throw new Error(`actionable submissions lookup failed: ${actionableError.message}`);
+      }
+
+      const rows = actionableRows ?? [];
+      const competingDeferred = rows.some((row) => row.id !== existingSub.id && row.activate_on_ingestion_complete);
+      const activeOther = rows.find((row) => row.is_active && row.id !== existingSub.id);
+      const activeOtherManuallyActivatedMs = activeOther?.manually_activated_at
+        ? Date.parse(activeOther.manually_activated_at)
+        : NaN;
+      // Do not let a delayed synchronize webhook (even one strictly newer than existingSub's old
+      // timestamp, such as a force-push rollback B -> A followed by manually re-selecting B before
+      // the webhook arrives) override a more recent explicit submission_set_active selection.
+      const supersededByManualActivation =
+        !existingSub.is_active &&
+        Number.isFinite(activeOtherManuallyActivatedMs) &&
+        (!Number.isFinite(prUpdatedAtMs) || activeOtherManuallyActivatedMs >= prUpdatedAtMs);
+      // Do not treat an equal-second replay as a same-second head transition when the currently
+      // active submission was explicitly selected via submission_set_active: replaying a
+      // previously processed synchronize delivery must not undo a subsequent manual activation.
+      // When activeOther was NOT manually activated, allow equal-second transitions to both
+      // lower- and higher-ordinal previously-ingested heads (e.g. B -> A -> B within the same
+      // second) and let GitHub's live head check below decide whether headSha is truly live.
+      const isSameSecondHeadTransition =
+        !existingSub.is_active &&
+        Boolean(activeOther && !activeOther.manually_activated_at && beforeSha && activeOther.head_sha === beforeSha);
+      // Strictly newer synchronize events ALWAYS verify the live head and reconcile unless
+      // superseded by a newer manual activation (covering A -> B -> A before delayed B AND
+      // A -> C -> B where intermediate C hasn't arrived yet). Equal-second events reconcile when
+      // a prior post-insert live-head check failed (needs_live_head_reconciliation), when competing
+      // deferred rows exist, or on a same-second head transition away from a non-manually-activated
+      // active row.
+      const shouldReconcile =
+        !supersededByManualActivation &&
+        (isNewPrSynchronizeEvent || competingDeferred || isSameSecondHeadTransition || needsLiveHeadReconciliation);
+
+      if (shouldReconcile) {
+        const expectedLatestId = rows[0]?.id;
+        cachedLivePr = await fetchLivePrOrMock();
+        const liveHeadMatches = cachedLivePr.head.sha === headSha;
+        const maxOtherEventMs = rows
+          .filter((r) => r.id !== existingSub.id)
+          .reduce((max, r) => {
+            const ts = Date.parse(r.last_pr_event_updated_at ?? r.created_at ?? "");
+            return Number.isFinite(ts) && ts > max ? ts : max;
+          }, -Infinity);
+        const isNewerThanRecordedActiveHeads =
+          isNewPrSynchronizeEvent && Number.isFinite(prUpdatedAtMs) && prUpdatedAtMs > maxOtherEventMs;
+        const liveHeadAlreadyAccepted = rows.some((r) => r.head_sha === cachedLivePr!.head.sha);
+        // Reconcile if this commit is the live head OR if it is a strictly newer on-time rollback
+        // ahead of all accepted heads on this PR while GitHub's live head is an unaccepted/rejected
+        // later push (preserving the student's last eligible submission when a subsequent
+        // post-deadline push was rejected).
+        if (!liveHeadMatches && !(isNewerThanRecordedActiveHeads && !liveHeadAlreadyAccepted)) {
+          if (needsLiveHeadReconciliation) {
+            const { error: clearReconcileError } = await adminSupabase
+              .from("submissions")
+              .update({ needs_live_head_reconciliation: false })
+              .eq("id", existingSub.id);
+            if (clearReconcileError) {
+              Sentry.captureException(clearReconcileError, scope);
+              throw new Error(`clear needs_live_head_reconciliation failed: ${clearReconcileError.message}`);
+            }
+          }
+          // Skip stale activation reconciliation, but if this accepted existing submission is still
+          // ingestion_pending (e.g., an on-time commit whose download failed before a later
+          // post-deadline push moved the live PR head), fall through so file ingestion completes
+          // for existingSub.id / headSha.
+          console.log(
+            `[PR_INGEST] skip stale synchronize reconciliation assignment=${a.id}: live head ${cachedLivePr.head.sha.slice(0, 7)} differs from event head ${headSha.slice(0, 7)} (pending=${existingSub.ingestion_pending}) ${ctx}`
+          );
+          if (!existingSub.ingestion_pending && !isLifecycleTransition && !isBaseRetarget) {
+            return;
+          }
+        } else {
+          const { data: reconciledId, error: reconcileError } = await adminSupabase.rpc("ingest_pr_submission", {
+            p_assignment_id: a.id,
+            p_profile_id: profileId ?? undefined,
+            p_assignment_group_id: groupId ?? undefined,
+            p_pr_repo: upstreamRepo,
+            p_pr_number: prNumber,
+            p_base_sha: existingSub.base_sha ?? undefined,
+            p_head_sha: headSha,
+            p_pr_state: prStateFromPullRequest(cachedLivePr),
+            p_auto_confirm: false,
+            p_activate_existing: true,
+            p_is_staff: false,
+            p_expected_active_submission_id: expectedLatestId,
+            p_require_already_confirmed: true,
+            p_pr_updated_at: pr.updated_at ?? undefined,
+            p_verified_live_head: liveHeadMatches,
+            p_base_sha_is_merge_base: false,
+            p_allow_auto_late_tokens: action === "opened" || action === "synchronize"
+          });
+          if (reconcileError) {
+            if (isPrDeadlineRejection(reconcileError)) {
+              console.log(
+                `[PR_INGEST] skip post-deadline rollback assignment=${a.id}: ${reconcileError.message} (pending=${existingSub.ingestion_pending}) ${ctx}`
+              );
+              if (!existingSub.ingestion_pending) {
+                return;
+              }
+            } else {
+              console.log(
+                `[PR_INGEST] error assignment=${a.id}: rollback reconcile failed: ${reconcileError.message} ${ctx}`
+              );
+              Sentry.captureException(reconcileError, scope);
+              throw new Error(`rollback reconcile failed: ${reconcileError.message}`);
+            }
+          } else if (reconciledId == null) {
+            console.log(
+              `[PR_INGEST] skip rollback reconcile assignment=${a.id}: PR link was unconfirmed or superseded concurrently ${ctx}`
+            );
+            if (!existingSub.ingestion_pending) {
+              return;
+            }
+          } else if (reconciledId !== existingSub.id) {
+            // A genuinely newer push arrived while we were fetching the live PR; keep submissionId
+            // pinned to existingSub.id so we only finish pending file sync for existingSub's own
+            // headSha (never writing headSha under reconciledId) or return if already synced.
+            console.log(
+              `[PR_INGEST] skip superseded rollback assignment=${a.id}: newer submission_id=${reconciledId} superseded ${existingSub.id} (pending=${existingSub.ingestion_pending}) ${ctx}`
+            );
+            if (!existingSub.ingestion_pending) {
+              return;
+            }
+          }
+        }
+      }
+    }
+
+    if (isLifecycleTransition || isBaseRetarget) {
+      const livePr = cachedLivePr ?? (await fetchLivePrOrMock());
+      if (isLifecycleTransition) {
+        const stateToApply = prStateFromPullRequest(livePr);
+        if (existingSub.pr_state !== "merged" && stateToApply !== existingSub.pr_state) {
+          const { error: stateError } = await adminSupabase.rpc("set_pr_state", {
+            p_assignment_id: a.id,
+            p_pr_repo: upstreamRepo,
+            p_pr_number: prNumber,
+            p_pr_state: stateToApply
+          });
+          if (stateError) {
+            console.log(`[PR_INGEST] error assignment=${a.id}: set_pr_state failed: ${stateError.message} ${ctx}`);
+            Sentry.captureException(stateError, scope);
+            throw new Error(`set_pr_state failed: ${stateError.message}`);
+          }
+        }
+      }
+      if (isBaseRetarget) {
+        let refreshedBaseSha = livePr.base.sha;
+        let retargetBaseShaResolved = false;
+        let retargetCompareErr: unknown = null;
+        try {
+          const octokit = await getOctoKit(upstreamRepo, scope);
+          if (octokit) {
+            const [upOwner, upName] = upstreamRepo.split("/");
+            const headOwner = headRepo.split("/")[0];
+            const { data: cmp } = await octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
+              owner: upOwner,
+              repo: upName,
+              basehead: `${livePr.base.sha}...${headOwner}:${headSha}`
+            });
+            if (cmp?.merge_base_commit?.sha) {
+              refreshedBaseSha = cmp.merge_base_commit.sha;
+              retargetBaseShaResolved = true;
+            }
+          }
+        } catch (mergeBaseErr) {
+          retargetCompareErr = mergeBaseErr;
+          console.log(
+            `[PR_INGEST] warn: retarget merge-base lookup failed for live base tip ${livePr.base.sha}: ${mergeBaseErr instanceof Error ? mergeBaseErr.message : String(mergeBaseErr)} ${ctx}`
+          );
+          Sentry.captureException(mergeBaseErr, scope);
+        }
+        // If this submission already has a recorded base_sha (whether explicitly marked resolved
+        // or a pre-migration legacy PR submission whose resolution status is unverified) and the
+        // retarget compare lookup failed transiently, do not overwrite the existing base with the
+        // advancing base-branch tip: throw so EventBridge retries the comparison rather than
+        // corrupting the grading diff.
+        if (!retargetBaseShaResolved && (existingSub.base_sha_resolved || existingSub.base_sha !== null)) {
+          throw new Error(
+            `retarget merge-base lookup failed while preserving existing base_sha: ${retargetCompareErr instanceof Error ? retargetCompareErr.message : "merge-base unavailable"}`
+          );
+        }
+        // Guard the retarget write with compare-and-set on the previously observed base_sha and
+        // base_sha_resolved (without advancing last_pr_event_updated_at, which stays dedicated to
+        // head-commit ordering so metadata-only retargets never make delayed synchronize events
+        // appear out of order). If a concurrent retarget changed the row while our compare was in
+        // flight, throw a retryable error so EventBridge retries cleanly against the live PR.
+        if (
+          refreshedBaseSha !== existingSub.base_sha ||
+          retargetBaseShaResolved !== Boolean(existingSub.base_sha_resolved)
+        ) {
+          let baseUpdateQuery = adminSupabase
+            .from("submissions")
+            .update({
+              base_sha: refreshedBaseSha,
+              base_sha_resolved: retargetBaseShaResolved
+            })
+            .eq("id", existingSub.id)
+            .eq("base_sha_resolved", Boolean(existingSub.base_sha_resolved));
+          if (existingSub.base_sha !== null) {
+            baseUpdateQuery = baseUpdateQuery.eq("base_sha", existingSub.base_sha);
+          } else {
+            baseUpdateQuery = baseUpdateQuery.is("base_sha", null);
+          }
+          const { data: updatedBaseRows, error: baseUpdateError } = await baseUpdateQuery.select("id");
+          if (baseUpdateError) {
+            console.log(
+              `[PR_INGEST] error assignment=${a.id}: retarget base_sha update failed: ${baseUpdateError.message} ${ctx}`
+            );
+            Sentry.captureException(baseUpdateError, scope);
+            throw new Error(`retarget base_sha update failed: ${baseUpdateError.message}`);
+          }
+          if (!updatedBaseRows || updatedBaseRows.length === 0) {
+            const { data: latestSub, error: latestSubError } = await adminSupabase
+              .from("submissions")
+              .select("base_sha, base_sha_resolved")
+              .eq("id", existingSub.id)
+              .maybeSingle();
+            if (latestSubError) {
+              Sentry.captureException(latestSubError, scope);
+              throw new Error(`retarget base_sha conflict reload failed: ${latestSubError.message}`);
+            }
+            if (
+              latestSub &&
+              (latestSub.base_sha !== refreshedBaseSha ||
+                Boolean(latestSub.base_sha_resolved) !== retargetBaseShaResolved)
+            ) {
+              throw new Error("concurrent retarget base_sha update detected; retrying against live PR");
+            }
+          }
+        }
+      }
+    }
+    const storedProvisionalBaseSha = existingSub.base_sha;
+    if (!isBaseRetarget && existingSub.base_sha_resolved === false && storedProvisionalBaseSha) {
+      // Initial merge-base compare failed (or a prior retarget compare failed) and stored a
+      // provisional base-branch tip. Retry the immutable-SHA compare against the STORED
+      // provisional base (never an incoming delivery's potentially pre-retarget pr.base.sha) and
+      // condition the update on that stored base remaining unchanged.
+      try {
+        const octokit = await getOctoKit(upstreamRepo, scope);
+        if (octokit) {
+          const [upOwner, upName] = upstreamRepo.split("/");
+          const headOwner = headRepo.split("/")[0];
+          const { data: cmp } = await octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
+            owner: upOwner,
+            repo: upName,
+            basehead: `${storedProvisionalBaseSha}...${headOwner}:${headSha}`
+          });
+          if (cmp?.merge_base_commit?.sha) {
+            const { error: repairBaseError } = await adminSupabase
+              .from("submissions")
+              .update({ base_sha: cmp.merge_base_commit.sha, base_sha_resolved: true })
+              .eq("id", existingSub.id)
+              .eq("base_sha_resolved", false)
+              .eq("base_sha", storedProvisionalBaseSha);
+            if (repairBaseError) {
+              console.log(
+                `[PR_INGEST] warn: merge-base repair update failed for submission_id=${existingSub.id}: ${repairBaseError.message} ${ctx}`
+              );
+              Sentry.captureException(repairBaseError, scope);
+            }
+          }
+        }
+      } catch (mergeBaseRetryErr) {
+        console.log(
+          `[PR_INGEST] warn: retry merge-base lookup failed for submission_id=${existingSub.id}: ${mergeBaseRetryErr instanceof Error ? mergeBaseRetryErr.message : String(mergeBaseRetryErr)} ${ctx}`
+        );
+        Sentry.captureException(mergeBaseRetryErr, scope);
+      }
+    }
+    // Always let ingestPrSubmissionFiles -> claim_pr_submission_ingestion_lease decide whether
+    // files are already complete, preserving retry recovery for legacy fileless PRs that still
+    // have ingestion_pending=false (e.g. previously assigned before the backfill).
+    console.log(
+      `[PR_INGEST] assignment=${a.id}: existing submission_id=${existingSub.id} (pending=${existingSub.ingestion_pending}); checking/retrying file ingest without replaying stale metadata ${ctx}`
+    );
+  } else {
+    // Resolve the diff base to the MERGE-BASE (where the student branched off the
+    // upstream), not pr.base.sha (the base-branch tip, which keeps advancing as the
+    // upstream gets new commits). get-pr-base-files clones the upstream at base_sha
+    // and diffs the full head tree against it; using the tip folds unrelated
+    // upstream commits into the grader's inline diff and can hide student edits that
+    // overlap upstream movement. Best-effort: a failed lookup falls back to the base
+    // tip so ingestion never breaks over it.
+    let baseShaResolved = false;
+    try {
+      const octokit = await getOctoKit(upstreamRepo, scope);
+      if (octokit) {
+        const [upOwner, upName] = upstreamRepo.split("/");
+        const headOwner = headRepo.split("/")[0];
+        // Cross-fork compare on the upstream repo, keyed by IMMUTABLE commit SHAs
+        // (pr.base.sha / pr.head.sha) rather than branch refs. Webhook delivery is
+        // async via EventBridge, so by the time this runs baseRef/headRef may have
+        // advanced or been deleted -- a branch-keyed compare would resolve the
+        // merge-base against a different head than the one we're ingesting. The
+        // compare endpoint accepts SHAs in basehead (head side prefixed with the
+        // fork owner so it resolves within the network).
+        const { data: cmp } = await octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
+          owner: upOwner,
+          repo: upName,
+          basehead: `${pr.base.sha}...${headOwner}:${headSha}`
+        });
+        if (cmp?.merge_base_commit?.sha) {
+          baseSha = cmp.merge_base_commit.sha;
+          baseShaResolved = true;
+          console.log(`[PR_INGEST] resolved merge-base ${baseSha} (base tip was ${pr.base.sha}) ${ctx}`);
+        }
+      }
+    } catch (mergeBaseErr) {
+      console.log(
+        `[PR_INGEST] warn: merge-base lookup failed, using base tip ${pr.base.sha}: ${mergeBaseErr instanceof Error ? mergeBaseErr.message : String(mergeBaseErr)} ${ctx}`
+      );
+      Sentry.captureException(mergeBaseErr, scope);
+    }
+
+    // If another submission on this PR already exists with either a timestamp >= this event's
+    // updated_at (out-of-order delivery OR two distinct pushes within the same 1-second GitHub
+    // timestamp) OR a legacy pre-migration NULL last_pr_event_updated_at, OR if this PR was
+    // previously recorded as closed (or this is a reopen), query the live PR from GitHub so we
+    // reconcile both live head ownership and live open/closed/merged state cleanly.
+    let verifiedLiveHead = false;
+    let liveHeadChecked = false;
+    let observedLatestPrSubId: number | undefined;
+    let effectivePrState = prState;
+    if (pr.updated_at || action === "reopened") {
+      let latestEventQuery = adminSupabase
+        .from("submissions")
+        .select("id, last_pr_event_updated_at")
+        .eq("assignment_id", a.id)
+        .eq("repository", upstreamRepo)
+        .eq("pr_number", prNumber);
+      if (groupId) {
+        latestEventQuery = latestEventQuery.eq("assignment_group_id", groupId);
+      } else {
+        latestEventQuery = latestEventQuery.eq("profile_id", profileId!).is("assignment_group_id", null);
+      }
+      let linkStateQuery = adminSupabase
+        .from("submission_pr_links")
+        .select("last_pr_state")
+        .eq("assignment_id", a.id)
+        .eq("pr_repo", upstreamRepo)
+        .eq("pr_number", prNumber);
+      if (groupId) {
+        linkStateQuery = linkStateQuery.eq("assignment_group_id", groupId);
+      } else {
+        linkStateQuery = linkStateQuery.eq("profile_id", profileId!).is("assignment_group_id", null);
+      }
+      const [
+        { data: latestEventRow, error: latestEventError },
+        { data: existingLinkStateRow, error: existingLinkStateError }
+      ] = await Promise.all([
+        latestEventQuery
+          .order("last_pr_event_updated_at", { ascending: false, nullsFirst: false })
+          .order("ordinal", { ascending: false })
+          .order("id", { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        linkStateQuery.limit(1).maybeSingle()
+      ]);
+      if (latestEventError) {
+        console.log(
+          `[PR_INGEST] error assignment=${a.id}: latest PR event lookup failed: ${latestEventError.message} ${ctx}`
+        );
+        Sentry.captureException(latestEventError, scope);
+        throw new Error(`latest PR event lookup failed: ${latestEventError.message}`);
+      }
+      if (existingLinkStateError) {
+        console.log(
+          `[PR_INGEST] error assignment=${a.id}: PR link state lookup failed: ${existingLinkStateError.message} ${ctx}`
+        );
+        Sentry.captureException(existingLinkStateError, scope);
+        throw new Error(`PR link state lookup failed: ${existingLinkStateError.message}`);
+      }
+      observedLatestPrSubId = latestEventRow?.id;
+      const incomingMs = pr.updated_at ? Date.parse(pr.updated_at) : NaN;
+      const latestMs = latestEventRow?.last_pr_event_updated_at
+        ? Date.parse(latestEventRow.last_pr_event_updated_at)
+        : NaN;
+      const hasOnlyLegacyRows = Boolean(latestEventRow && latestEventRow.last_pr_event_updated_at === null);
+      const needsLiveStateCheck = action === "reopened" || existingLinkStateRow?.last_pr_state === "closed";
+      if (
+        needsLiveStateCheck ||
+        hasOnlyLegacyRows ||
+        (Number.isFinite(incomingMs) && Number.isFinite(latestMs) && incomingMs <= latestMs)
+      ) {
+        const livePr = await fetchLivePrOrMock();
+        liveHeadChecked = true;
+        verifiedLiveHead = livePr.head.sha === headSha;
+        effectivePrState = prStateFromPullRequest(livePr);
+      }
+    }
+
+    // Only head-changing webhook actions (opened / synchronize) may debit automatic late tokens:
+    // if an on-time synchronize delivery is delayed and a post-deadline lifecycle update (edited,
+    // ready_for_review, converted_to_draft, reopened, or merged closed) arrives first, its
+    // pull_request.updated_at reflects the lifecycle action rather than when the commit was pushed.
+    const isHeadChangingAction = action === "opened" || action === "synchronize";
+
+    // Closing/merging without a new head is handled up front; by here the action is
+    // an open/sync/reopen (or a merged 'closed' that was never ingested) that may
+    // create a new version.
+    const { data: ingestedId, error: ingestError } = await adminSupabase.rpc("ingest_pr_submission", {
+      p_assignment_id: a.id,
+      p_profile_id: groupId ? undefined : (profileId ?? undefined),
+      p_assignment_group_id: groupId ?? undefined,
+      p_pr_repo: upstreamRepo,
+      p_pr_number: prNumber,
+      p_base_sha: baseSha,
+      p_head_sha: headSha,
+      p_pr_state: effectivePrState,
+      p_auto_confirm: a.pr_identification !== "manual",
+      p_expected_active_submission_id: verifiedLiveHead ? observedLatestPrSubId : undefined,
+      p_pr_updated_at: pr.updated_at ?? undefined,
+      p_verified_live_head: verifiedLiveHead,
+      p_base_sha_is_merge_base: baseShaResolved,
+      p_allow_auto_late_tokens: isHeadChangingAction
+    });
+    if (ingestError) {
+      if (isPrDeadlineRejection(ingestError)) {
+        // If a merged PR webhook arrived after the deadline ahead of a delayed on-time push,
+        // persist last_pr_state='merged' on submission_pr_links so when the delayed on-time push
+        // creates the submission it inherits the terminal 'merged' state instead of stale 'open'.
+        if (isMerged) {
+          let mergedLinkQuery = adminSupabase
+            .from("submission_pr_links")
+            .select("id")
+            .eq("assignment_id", a.id)
+            .eq("pr_repo", upstreamRepo)
+            .eq("pr_number", prNumber);
+          if (groupId) {
+            mergedLinkQuery = mergedLinkQuery.eq("assignment_group_id", groupId);
+          } else {
+            mergedLinkQuery = mergedLinkQuery.eq("profile_id", profileId!).is("assignment_group_id", null);
+          }
+          const { data: existingMergedLink, error: existingMergedLinkError } = await mergedLinkQuery
+            .limit(1)
+            .maybeSingle();
+          if (existingMergedLinkError) {
+            Sentry.captureException(existingMergedLinkError, scope);
+            throw new Error(`merged PR link lookup failed: ${existingMergedLinkError.message}`);
+          }
+          if (existingMergedLink) {
+            // Update BOTH submissions (in case a delayed on-time synchronize raced in after the
+            // initial set_pr_state call) and submission_pr_links atomically via set_pr_state.
+            const { error: updateMergedStateError } = await adminSupabase.rpc("set_pr_state", {
+              p_assignment_id: a.id,
+              p_pr_repo: upstreamRepo,
+              p_pr_number: prNumber,
+              p_pr_state: "merged"
+            });
+            if (updateMergedStateError) {
+              Sentry.captureException(updateMergedStateError, scope);
+              throw new Error(`merged PR state update failed: ${updateMergedStateError.message}`);
+            }
+          } else {
+            const { error: insertMergedLinkError } = await adminSupabase.from("submission_pr_links").insert({
+              class_id: a.class_id,
+              assignment_id: a.id,
+              profile_id: groupId ? null : profileId,
+              assignment_group_id: groupId,
+              pr_repo: upstreamRepo,
+              pr_number: prNumber,
+              confirmed: false,
+              last_pr_state: "merged"
+            });
+            if (insertMergedLinkError) {
+              if (insertMergedLinkError.code === "23505") {
+                const { error: retryStateError } = await adminSupabase.rpc("set_pr_state", {
+                  p_assignment_id: a.id,
+                  p_pr_repo: upstreamRepo,
+                  p_pr_number: prNumber,
+                  p_pr_state: "merged"
+                });
+                if (retryStateError) {
+                  Sentry.captureException(retryStateError, scope);
+                  throw new Error(`merged PR state retry failed: ${retryStateError.message}`);
+                }
+              } else {
+                Sentry.captureException(insertMergedLinkError, scope);
+                throw new Error(`merged PR link insert failed: ${insertMergedLinkError.message}`);
+              }
+            }
+          }
+        }
+        console.log(`[PR_INGEST] skip post-deadline PR submission assignment=${a.id}: ${ingestError.message} ${ctx}`);
+        return;
+      }
+      console.log(`[PR_INGEST] error assignment=${a.id}: ingest_pr_submission failed: ${ingestError.message} ${ctx}`);
+      Sentry.captureException(ingestError, scope);
+      // THROW (don't swallow): a transient ingest failure (advisory-lock
+      // contention, serialization failure, brief DB drop) must leave this webhook
+      // delivery INCOMPLETE so GitHub redelivers the same id. Swallowing here let
+      // the entry handler mark the delivery completed in Redis, after which the
+      // de-dup short-circuit rejects GitHub's redelivery as a duplicate and the
+      // submission is lost (auto-confirm mode has no reconciliation path).
+      // ingest_pr_submission is idempotent, so redelivery is safe.
+      throw new Error(`ingest_pr_submission failed: ${ingestError.message}`);
+    }
+    submissionId = (ingestedId as number | null) ?? null;
+    console.log(
+      `[PR_INGEST] ingested assignment=${a.id} submission_id=${submissionId ?? "null"} group=${groupId ?? "none"} ${ctx}`
+    );
+
+    // If two distinct pushes within the same 1-second GitHub timestamp, a legacy-history PR, or a
+    // concurrent newer push between preflight live-head verification and SQL lock acquisition left
+    // this newly inserted row inactive with activate_on_ingestion_complete = false and
+    // needs_live_head_reconciliation = true, resolve it now:
+    //  * If preflight already proved this commit is NOT the live head (liveHeadChecked && !verifiedLiveHead),
+    //    clear needs_live_head_reconciliation immediately and finish syncing its files inactive.
+    //  * Otherwise, re-check the live PR head against the current actionable row. If superseded or
+    //    rejected after deadline, clear needs_live_head_reconciliation and still finish syncing this
+    //    historical submission's files so it never stays permanently ingestion_pending = true.
+    if (pr.updated_at && submissionId !== null) {
+      const { data: insertedState, error: insertedStateError } = await adminSupabase
+        .from("submissions")
+        .select("is_active, activate_on_ingestion_complete, needs_live_head_reconciliation")
+        .eq("id", submissionId)
+        .maybeSingle();
+      if (insertedStateError) {
+        Sentry.captureException(insertedStateError, scope);
+        throw new Error(`inserted submission state lookup failed: ${insertedStateError.message}`);
+      }
+      if (
+        insertedState &&
+        !insertedState.is_active &&
+        !insertedState.activate_on_ingestion_complete &&
+        insertedState.needs_live_head_reconciliation
+      ) {
+        let shouldClearReconcileFlag = false;
+        if (liveHeadChecked && !verifiedLiveHead) {
+          shouldClearReconcileFlag = true;
+        } else {
+          let latestActionableQuery = adminSupabase
+            .from("submissions")
+            .select("id")
+            .eq("assignment_id", a.id)
+            .eq("repository", upstreamRepo)
+            .eq("pr_number", prNumber)
+            .or("is_active.eq.true,activate_on_ingestion_complete.eq.true");
+          if (groupId) {
+            latestActionableQuery = latestActionableQuery.eq("assignment_group_id", groupId);
+          } else {
+            latestActionableQuery = latestActionableQuery.eq("profile_id", profileId!).is("assignment_group_id", null);
+          }
+          const { data: latestActionable, error: latestActionableError } = await latestActionableQuery
+            .order("last_pr_event_updated_at", { ascending: false, nullsFirst: false })
+            .order("ordinal", { ascending: false })
+            .order("id", { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (latestActionableError) {
+            Sentry.captureException(latestActionableError, scope);
+            throw new Error(`post-insert actionable lookup failed: ${latestActionableError.message}`);
+          }
+          const livePr = await fetchLivePrOrMock();
+          if (livePr.head.sha === headSha) {
+            const { data: reconciledId, error: reconcileError } = await adminSupabase.rpc("ingest_pr_submission", {
+              p_assignment_id: a.id,
+              p_profile_id: groupId ? undefined : (profileId ?? undefined),
+              p_assignment_group_id: groupId ?? undefined,
+              p_pr_repo: upstreamRepo,
+              p_pr_number: prNumber,
+              p_base_sha: baseSha,
+              p_head_sha: headSha,
+              p_pr_state: prStateFromPullRequest(livePr),
+              p_auto_confirm: false,
+              p_activate_existing: true,
+              p_is_staff: false,
+              p_expected_active_submission_id: latestActionable?.id,
+              p_require_already_confirmed: true,
+              p_pr_updated_at: pr.updated_at,
+              p_verified_live_head: true,
+              p_base_sha_is_merge_base: baseShaResolved,
+              p_allow_auto_late_tokens: isHeadChangingAction
+            });
+            if (reconcileError) {
+              if (isPrDeadlineRejection(reconcileError)) {
+                console.log(
+                  `[PR_INGEST] skip post-deadline same-second reconcile assignment=${a.id}: ${reconcileError.message} ${ctx}`
+                );
+                shouldClearReconcileFlag = true;
+              } else {
+                Sentry.captureException(reconcileError, scope);
+                throw new Error(`post-insert same-second reconcile failed: ${reconcileError.message}`);
+              }
+            } else if (reconciledId == null || reconciledId !== submissionId) {
+              // Superseded by a newer push or manual selection — keep original submissionId so
+              // ingestPrSubmissionFiles finishes syncing this historical version without activating it.
+              shouldClearReconcileFlag = true;
+            }
+          } else {
+            shouldClearReconcileFlag = true;
+          }
+        }
+        if (shouldClearReconcileFlag) {
+          const { error: clearReconcileError } = await adminSupabase
+            .from("submissions")
+            .update({ needs_live_head_reconciliation: false })
+            .eq("id", submissionId);
+          if (clearReconcileError) {
+            Sentry.captureException(clearReconcileError, scope);
+            throw new Error(`clear needs_live_head_reconciliation failed: ${clearReconcileError.message}`);
+          }
+        }
+      }
+    }
   }
-  console.log(
-    `[PR_INGEST] ingested assignment=${a.id} submission_id=${submissionId ?? "null"} group=${groupId ?? "none"} ${ctx}`
-  );
 
   // ingest_pr_submission only creates the submission row; fetch the PR head
   // fork's files into submission_files so graders have something to view/diff.
@@ -2637,12 +3343,19 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
         `[PR_INGEST] files ingested assignment=${a.id} submission_id=${submissionId} headRepo=${headRepo} ${ctx}`
       );
     } catch (filesError) {
-      // Don't fail the webhook delivery over a file-ingest hiccup; the row
-      // exists and a re-delivery (or confirm) will retry idempotently.
-      console.log(
-        `[PR_INGEST] warn assignment=${a.id}: file ingest failed (row still created): ${filesError instanceof Error ? filesError.message : String(filesError)} ${ctx}`
-      );
-      Sentry.captureException(filesError, scope);
+      if (filesError instanceof PrSubmissionMissingError) {
+        console.log(
+          `[PR_INGEST] assignment=${a.id}: submission_id=${submissionId} was removed before file ingestion; skipping redelivery ${ctx}`
+        );
+      } else {
+        // Propagate the file-ingestion error so the pull_request handler does not mark this
+        // delivery completed in Redis; GitHub redelivers and ingestPrSubmissionFiles retries cleanly.
+        console.error(
+          `[PR_INGEST] error assignment=${a.id}: file ingest failed (row stays ingestion_pending=true for redelivery): ${filesError instanceof Error ? filesError.message : String(filesError)} ${ctx}`
+        );
+        Sentry.captureException(filesError, scope);
+        throw filesError;
+      }
     }
   } else {
     console.log(`[PR_INGEST] assignment=${a.id}: skipped file ingest (submission_id=null — unconfirmed link) ${ctx}`);

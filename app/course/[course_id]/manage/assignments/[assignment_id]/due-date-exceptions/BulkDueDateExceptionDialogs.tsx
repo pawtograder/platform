@@ -57,26 +57,46 @@ function useInsertExceptions(assignment: Assignment) {
   return useCallback(
     async (
       rows: { target: BulkExceptionTarget; totalMinutes: number }[],
-      { note, tokensConsumed }: { note: string; tokensConsumed: number }
+      {
+        note,
+        tokensConsumed,
+        includeFinalized,
+        targetDueDate
+      }: { note: string; tokensConsumed: number; includeFinalized: boolean; targetDueDate?: Date | null }
     ) => {
-      const inserts: DueDateExceptionInsert[] = rows.map(({ target, totalMinutes }) => ({
-        ...splitMinutes(totalMinutes),
-        tokens_consumed: tokensConsumed,
-        note: note.trim() || null,
-        class_id: assignment.class_id,
-        assignment_id: assignment.id,
-        student_id: target.assignment_group_id ? null : target.student_id,
-        assignment_group_id: target.assignment_group_id,
-        creator_id: private_profile_id!
-      }));
-      // One insert so the batch is all-or-nothing.
-      const { data, error } = await supabase.from("assignment_due_date_exceptions").insert(inserts).select("id");
+      const targetDueDateIso = targetDueDate ? targetDueDate.toISOString() : undefined;
+      const inserts: (DueDateExceptionInsert & { target_due_date?: string })[] = rows.map(
+        ({ target, totalMinutes }) => ({
+          ...splitMinutes(totalMinutes),
+          tokens_consumed: tokensConsumed,
+          note: note.trim() || null,
+          class_id: assignment.class_id,
+          assignment_id: assignment.id,
+          student_id: target.assignment_group_id ? null : target.student_id,
+          assignment_group_id: target.assignment_group_id,
+          creator_id: private_profile_id!,
+          ...(targetDueDateIso ? { target_due_date: targetDueDateIso } : {})
+        })
+      );
+      // Insert the full batch via an RPC that acquires every target's advisory lock key (and
+      // every group member's individual key) in strict ascending order matching
+      // _auto_assign_reviews_for_assignment so concurrent grading sweeps cannot deadlock,
+      // rechecks early finalization under the locks when `includeFinalized` is false, and
+      // recomputes target-date offsets under the locks so concurrent late-token redemptions
+      // cannot cause a bulk Set Due Date to overshoot the requested deadline.
+      const { data, error } = await supabase.rpc("insert_assignment_due_date_exceptions_batch", {
+        p_rows: inserts,
+        p_include_finalized: includeFinalized
+      });
       if (error) throw error;
+      const insertedIds = data ?? [];
       // Pull the new rows in now rather than waiting on the realtime broadcast. The rows are
       // already saved, so a failed refresh must not report failure and invite a duplicate retry;
       // the realtime broadcast still delivers them.
-      await assignmentDueDateExceptions.refetchByIds(data.map((row) => row.id)).catch(() => {});
-      return data.length;
+      if (insertedIds.length > 0) {
+        await assignmentDueDateExceptions.refetchByIds(insertedIds).catch(() => {});
+      }
+      return insertedIds.length;
     },
     [supabase, assignmentDueDateExceptions, assignment.class_id, assignment.id, private_profile_id]
   );
@@ -141,36 +161,71 @@ const isValidTokenCount = (tokens: number) => Number.isInteger(tokens) && tokens
 const MAX_NAMED_FINALIZED = 5;
 
 /**
- * Split targets into those a bulk action writes for and those skipped because they finalized
- * early. `finalize_submission_early` records finalization as a negative exception on the student,
- * or on the group for a group member, and the autograder only honors it once the due date has
- * passed. An extension moves the due date back out, so it would silently reopen submissions.
- * A group target also counts as finalized when any member holds their own negative exception
- * (for example, one recorded before they joined the group): calculate_final_due_date adds the
- * group's exceptions to the member's own, so a group extension would move that member's due date.
+ * Split targets into those a bulk action writes for and those skipped because they currently have
+ * an active (non-reopened) early finalization. Matches `_active_early_finalization_at` in SQL:
+ * - A positive exception inserted after the latest negative exception reopens submissions, so that
+ *   student or group is no longer treated as finalized.
+ * - For group targets, only group-scoped negative exceptions finalize the group (a member's prior
+ *   individual negative exception from before joining the group does not finalize the group).
  */
+function hasActiveEarlyFinalization(exceptions: AssignmentDueDateException[]): boolean {
+  let latestNeg: AssignmentDueDateException | null = null;
+  for (const ext of exceptions) {
+    if (ext.hours < 0 || ext.minutes < 0) {
+      if (
+        !latestNeg ||
+        ext.created_at > latestNeg.created_at ||
+        (ext.created_at === latestNeg.created_at && ext.id > latestNeg.id)
+      ) {
+        latestNeg = ext;
+      }
+    }
+  }
+  if (!latestNeg) return false;
+  return !exceptions.some(
+    (ext) =>
+      ext.hours * 60 + (ext.minutes || 0) > 0 &&
+      (ext.created_at > latestNeg!.created_at || (ext.created_at === latestNeg!.created_at && ext.id > latestNeg!.id))
+  );
+}
+
 function useFinalizedTargets(targets: BulkExceptionTarget[], assignmentId: number, includeFinalized: boolean) {
   const { assignmentDueDateExceptions } = useCourseController();
   const predicate = useCallback(
-    (exception: AssignmentDueDateException) =>
-      exception.assignment_id === assignmentId && (exception.hours < 0 || exception.minutes < 0),
+    (exception: AssignmentDueDateException) => exception.assignment_id === assignmentId,
     [assignmentId]
   );
-  const negativeExceptions = useListTableControllerValues(assignmentDueDateExceptions, predicate);
+  const assignmentExceptions = useListTableControllerValues(assignmentDueDateExceptions, predicate);
   return useMemo(() => {
-    const students = new Set<string>();
-    const groups = new Set<number>();
-    for (const exception of negativeExceptions) {
-      if (exception.assignment_group_id) groups.add(exception.assignment_group_id);
-      else if (exception.student_id) students.add(exception.student_id);
+    const byStudent = new Map<string, AssignmentDueDateException[]>();
+    const byGroup = new Map<number, AssignmentDueDateException[]>();
+    for (const exception of assignmentExceptions) {
+      if (exception.assignment_group_id) {
+        const list = byGroup.get(exception.assignment_group_id);
+        if (list) list.push(exception);
+        else byGroup.set(exception.assignment_group_id, [exception]);
+      } else if (exception.student_id) {
+        const list = byStudent.get(exception.student_id);
+        if (list) list.push(exception);
+        else byStudent.set(exception.student_id, [exception]);
+      }
+    }
+    const finalizedStudents = new Set<string>();
+    for (const [studentId, list] of byStudent.entries()) {
+      if (hasActiveEarlyFinalization(list)) finalizedStudents.add(studentId);
+    }
+    const finalizedGroups = new Set<number>();
+    for (const [groupId, list] of byGroup.entries()) {
+      if (hasActiveEarlyFinalization(list)) finalizedGroups.add(groupId);
     }
     const isFinalized = (t: BulkExceptionTarget) =>
-      (!!t.assignment_group_id && groups.has(t.assignment_group_id)) ||
-      t.member_student_ids.some((id) => students.has(id));
+      t.assignment_group_id
+        ? finalizedGroups.has(t.assignment_group_id)
+        : Boolean(t.student_id && finalizedStudents.has(t.student_id));
     const finalized = targets.filter(isFinalized);
     const eligible = includeFinalized ? targets : targets.filter((t) => !isFinalized(t));
     return { finalized, eligible };
-  }, [negativeExceptions, targets, includeFinalized]);
+  }, [assignmentExceptions, targets, includeFinalized]);
 }
 
 function TargetName({ target }: { target: BulkExceptionTarget }) {
@@ -296,13 +351,12 @@ export function BulkAddExtensionDialog({
   const onSubmit = async () => {
     setIsSubmitting(true);
     try {
-      const count = await insertExceptions(
-        eligible.map((target) => ({ target, totalMinutes: safeHours * 60 + safeMinutes })),
-        { note, tokensConsumed }
-      );
+      const batchRows = eligible.map((target) => ({ target, totalMinutes: safeHours * 60 + safeMinutes }));
+      const count = await insertExceptions(batchRows, { note, tokensConsumed, includeFinalized });
+      const totalSkippedFinalized = skippedFinalized + Math.max(0, batchRows.length - count);
       toaster.create({
         title: "Due date exceptions added",
-        description: appliedDescription(count, skippedFinalized),
+        description: appliedDescription(count, totalSkippedFinalized),
         type: "success"
       });
       onApplied();
@@ -519,12 +573,20 @@ export function BulkSetDeadlineDialog({
     }
     setIsSubmitting(true);
     try {
-      const count = await insertExceptions(plan, { note, tokensConsumed });
-      const skippedFinalized = targets.length - eligible.length;
+      const count = await insertExceptions(plan, { note, tokensConsumed, includeFinalized, targetDueDate: targetDate });
+      const clientSkippedFinalized = targets.length - eligible.length;
+      const serverSkipped = Math.max(0, plan.length - count);
+      const serverSkippedNote =
+        serverSkipped > 0
+          ? includeFinalized
+            ? ` Skipped ${serverSkipped} already at or past the target due date.`
+            : ` Skipped ${serverSkipped} that finalized early or already reached the target due date.`
+          : "";
       toaster.create({
         title: "Due date exceptions added",
         description:
-          appliedDescription(count, skippedFinalized) +
+          appliedDescription(count, clientSkippedFinalized) +
+          serverSkippedNote +
           (undatedCount > 0 ? ` Skipped ${undatedCount} with no current due date.` : ""),
         type: "success"
       });
