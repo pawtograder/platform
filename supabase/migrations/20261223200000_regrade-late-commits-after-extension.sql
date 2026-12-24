@@ -2048,6 +2048,16 @@ as $$
 $$;
 
 -- The active submission a promotion for this student or group would replace.
+--
+-- Hand grading leaves out the autograder's annotations. autograder-submit-feedback
+-- (insertComments) writes them as grading comments by the author the grader
+-- names: a profile of that name in the class, or a new private profile that no
+-- user holds. A person's comment always has an author they hold
+-- (authorizeforprofile(author) in the comment insert policies), so a comment
+-- whose author no user_roles row holds is the autograder's. Annotations by an
+-- author named like an enrolled person still count as hand grading. So would a
+-- staff member's comments after their user_roles row is deleted (an enrollment
+-- sync that removes them), which then count as the autograder's.
 create or replace function public._deadline_regrade_active_state(
   p_assignment_id bigint, p_profile_id uuid, p_assignment_group_id bigint
 ) returns table (
@@ -2056,7 +2066,9 @@ create or replace function public._deadline_regrade_active_state(
   autograder_score numeric,
   released boolean,
   completed boolean,
+  -- The review total less the autograder's tests and annotations.
   hand_points numeric,
+  -- Grading comments, not counting the autograder's annotations.
   comment_count integer,
   pushed_at timestamptz,
   hand_graded boolean,
@@ -2065,7 +2077,7 @@ create or replace function public._deadline_regrade_active_state(
   -- What the instructor confirms: changes whenever the review, its release or
   -- completion, its total or adjustments, a group member's line or which
   -- member an assign-to-student part belongs to, or any grading comment
-  -- changes.
+  -- changes (annotations included).
   -- apply_deadline_regrade compares it with the one the page showed.
   state_token text,
   -- Each group member's released line (per_student_grading_totals).
@@ -2075,6 +2087,39 @@ language sql
 stable
 set search_path = public, pg_temp
 as $$
+  with active as (
+    select s.id
+    from public.submissions s
+    where s.assignment_id = p_assignment_id
+      and s.is_active
+      and (
+        (p_assignment_group_id is not null and s.assignment_group_id = p_assignment_group_id)
+        or (p_assignment_group_id is null and s.profile_id = p_profile_id and s.assignment_group_id is null)
+      )
+    order by s.id desc
+    limit 1
+  ),
+  comments as (
+    select x.*,
+           not exists (
+             select 1 from public.user_roles ur
+             where ur.private_profile_id = x.author or ur.public_profile_id = x.author
+           ) as by_autograder
+    from active a
+    cross join lateral (
+      select c.author, c.submission_review_id, c.rubric_check_id, c.points, c.deleted_at,
+             greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at) as changed_at
+      from public.submission_comments c where c.submission_id = a.id
+      union all
+      select c.author, c.submission_review_id, c.rubric_check_id, c.points, c.deleted_at,
+             greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at)
+      from public.submission_file_comments c where c.submission_id = a.id
+      union all
+      select c.author, c.submission_review_id, c.rubric_check_id, c.points, c.deleted_at,
+             greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at)
+      from public.submission_artifact_comments c where c.submission_id = a.id
+    ) x
+  )
   select
     s.id,
     public._deadline_regrade_submission_score(s.id),
@@ -2083,7 +2128,7 @@ as $$
      order by gr.id desc limit 1),
     coalesce(sr.released, false),
     sr.completed_at is not null,
-    sr.total_score - sr.total_autograde_score,
+    sr.total_score - sr.total_autograde_score - ag.points,
     cm.n,
     public._deadline_regrade_submission_pushed_at(s.id),
     coalesce(sr.released, false) or sr.completed_at is not null or cm.n > 0 or coalesce(sr.tweak, 0) <> 0
@@ -2092,26 +2137,45 @@ as $$
     md5(format('%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s',
       s.id, sr.id, coalesce(sr.released, false), sr.completed_at, sr.total_score, sr.tweak,
       sr.per_student_tweaks, sr.per_student_grading_totals, sr.rubric_part_student_assignments,
-      cm.n, cm.last_change)),
+      cm.n_all, cm.last_change)),
     sr.per_student_grading_totals
-  from public.submissions s
+  from active a
+  join public.submissions s on s.id = a.id
   left join public.submission_reviews sr on sr.id = s.grading_review_id
   cross join lateral (
-    select sum(x.n)::integer as n, max(x.last_change) as last_change
-    from (
-      select count(*) filter (where c.deleted_at is null) as n,
-             max(greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at)) as last_change
-      from public.submission_comments c where c.submission_id = s.id
-      union all
-      select count(*) filter (where c.deleted_at is null),
-             max(greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at))
-      from public.submission_file_comments c where c.submission_id = s.id
-      union all
-      select count(*) filter (where c.deleted_at is null),
-             max(greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at))
-      from public.submission_artifact_comments c where c.submission_id = s.id
-    ) x
+    select count(*) filter (where x.deleted_at is null and not x.by_autograder)::integer as n,
+           count(*) filter (where x.deleted_at is null)::integer as n_all,
+           max(x.changed_at) as last_change
+    from comments x
   ) cm
+  -- What the annotations add to the review total: each criterion's score with
+  -- every comment, less its score without the annotations, scored the way
+  -- _submission_review_recompute_scores scores a criterion. (The total's cap
+  -- at the assignment's points and floor at 0 are not taken into account.)
+  cross join lateral (
+    select coalesce(sum(
+      case
+        when cr.is_deduction_only then greatest(-p.all_points, -cr.total_points)
+        when cr.is_additive then least(p.all_points, cr.total_points)
+        else greatest(cr.total_points - p.all_points, 0)
+      end
+      - case
+        when cr.is_deduction_only then greatest(-p.hand_points, -cr.total_points)
+        when cr.is_additive then least(p.hand_points, cr.total_points)
+        else greatest(cr.total_points - p.hand_points, 0)
+      end), 0) as points
+    from (
+      select ch.rubric_criteria_id,
+             sum(x.points) as all_points,
+             coalesce(sum(x.points) filter (where not x.by_autograder), 0) as hand_points
+      from comments x
+      join public.rubric_checks ch on ch.id = x.rubric_check_id
+      where x.submission_review_id = sr.id and x.deleted_at is null and x.points is not null
+      group by ch.rubric_criteria_id
+      having bool_or(x.by_autograder)
+    ) p
+    join public.rubric_criteria cr on cr.id = p.rubric_criteria_id and cr.rubric_id = sr.rubric_id
+  ) ag
   -- The recompute adds every map entry that casts to a finite number; count
   -- the ones that change a score (not empty, not zero, not junk).
   cross join lateral (
@@ -2120,15 +2184,7 @@ as $$
                          then sr.per_student_tweaks else '{}'::jsonb end) e
     where trim(e.value #>> '{}') ~ '^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$'
       and trim(e.value #>> '{}') !~ '^[+-]?0*[.]?0*([eE][+-]?[0-9]+)?$'
-  ) tw
-  where s.assignment_id = p_assignment_id
-    and s.is_active
-    and (
-      (p_assignment_group_id is not null and s.assignment_group_id = p_assignment_group_id)
-      or (p_assignment_group_id is null and s.profile_id = p_profile_id and s.assignment_group_id is null)
-    )
-  order by s.id desc
-  limit 1;
+  ) tw;
 $$;
 
 revoke all on function public._deadline_regrade_group_member(bigint) from public, anon, authenticated;

@@ -30,7 +30,7 @@ CREATE FUNCTION pg_temp.u(p_name text) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
       WHEN 'instructor' THEN '11' WHEN 'grace' THEN '12' WHEN 'alice' THEN '13' WHEN 'bob' THEN '14'
       WHEN 'carol' THEN '15' WHEN 'dan' THEN '16' WHEN 'erin' THEN '17' WHEN 'frank' THEN '18'
       WHEN 'gina' THEN '19' WHEN 'hal' THEN '20' WHEN 'ivy' THEN '21' WHEN 'jay' THEN '22' WHEN 'kim' THEN '23'
-      WHEN 'lee' THEN '24' WHEN 'mia' THEN '25'
+      WHEN 'lee' THEN '24' WHEN 'mia' THEN '25' WHEN 'ned' THEN '26'
     END, 12, '0'))::uuid
 $$;
 CREATE FUNCTION pg_temp.p(p_name text) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
@@ -47,13 +47,13 @@ GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_temp TO authenticated;
 
 -- ---------------------------------------------------------------------------------------------
 -- Fixtures: an instructor, a grader (grace), students alice, bob, erin, frank, gina, hal, ivy, lee,
--- mia with their own repositories, and groups cd (carol + dan) and jk (jay + kim). Repository ids:
--- alice 993101, bob 993102, erin 993105, frank 993106, gina 993107, hal 993108, ivy 993109,
--- lee 993112, mia 993113, group cd 993110, group jk 993111.
+-- mia, ned with their own repositories, and groups cd (carol + dan) and jk (jay + kim). Repository
+-- ids: alice 993101, bob 993102, erin 993105, frank 993106, gina 993107, hal 993108, ivy 993109,
+-- lee 993112, mia 993113, ned 993114, group cd 993110, group jk 993111.
 -- ---------------------------------------------------------------------------------------------
 CREATE TEMP TABLE people (n text PRIMARY KEY) ON COMMIT DROP;
 INSERT INTO people VALUES ('instructor'), ('grace'), ('alice'), ('bob'), ('carol'), ('dan'), ('erin'), ('frank'),
-  ('gina'), ('hal'), ('ivy'), ('jay'), ('kim'), ('lee'), ('mia');
+  ('gina'), ('hal'), ('ivy'), ('jay'), ('kim'), ('lee'), ('mia'), ('ned');
 INSERT INTO auth.users (id, email)
 SELECT pg_temp.u(n), 'guards-' || n || '@example.test' FROM people;
 INSERT INTO public.classes (id, name, slug, time_zone) VALUES (993001, 'Regrade guards', 'regrade-993001', 'UTC');
@@ -116,6 +116,7 @@ VALUES (993101, 993001, 993001, pg_temp.p('alice'), NULL, 'org/g-alice'),
        (993109, 993001, 993001, pg_temp.p('ivy'), NULL, 'org/g-ivy'),
        (993112, 993001, 993001, pg_temp.p('lee'), NULL, 'org/g-lee'),
        (993113, 993001, 993001, pg_temp.p('mia'), NULL, 'org/g-mia'),
+       (993114, 993001, 993001, pg_temp.p('ned'), NULL, 'org/g-ned'),
        (993110, 993001, 993001, NULL, 993010, 'org/g-cd'),
        (993111, 993001, 993001, NULL, 993011, 'org/g-jk');
 
@@ -866,6 +867,122 @@ BEGIN
   PERFORM pg_temp.ok(v_res->>'status' = 'active_changed', 'a preview score 0.01 off is still a change');
   v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'mia_cand'), false, v_page);
   PERFORM pg_temp.ok(v_res->>'status' = 'applied', 'the scores the page read are the scores in the database');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 11. The autograder's annotations are not hand grading. autograder-submit-feedback writes them as
+--     grading comments by a profile that no user holds (a person can only comment as a profile
+--     they hold). ned's on-time submission scored 80 on the tests, and the grader annotated it:
+--     +3 on the additive Style criterion and two 1-point warnings on a deduction-only Lint
+--     criterion, so the review totals 81.
+-- ---------------------------------------------------------------------------------------------
+RESET ROLE;
+DO $$
+DECLARE v_s1 bigint; v_rev bigint; v_rubric bigint;
+BEGIN
+  PERFORM pg_temp.as_service();
+  -- Deduction-only, so it adds nothing to a review without comments (sections above are unaffected).
+  SELECT grading_rubric_id INTO v_rubric FROM public.assignments WHERE id = 993001;
+  INSERT INTO public.rubric_criteria (id, rubric_id, name, total_points, is_additive, is_deduction_only, class_id,
+                                      rubric_part_id, assignment_id)
+  VALUES (993210, v_rubric, 'Lint', 5, false, true, 993001, 993201, 993001);
+  INSERT INTO public.rubric_checks (id, rubric_criteria_id, name, ordinal, is_annotation, points, class_id, assignment_id,
+                                    rubric_id)
+  VALUES (993211, 993210, 'Lint warning', 1, true, 1, 993001, 993001, v_rubric);
+  -- The author the grader names: a profile in the class that no user_roles row holds.
+  INSERT INTO public.profiles (id, class_id, is_private_profile, name)
+  VALUES ('00000000-0000-4000-b000-000000000001', 993001, true, 'Checkstyle');
+
+  PERFORM pg_temp.push(993114, 'ned-ontime', interval '-1 hour');
+  v_s1 := pg_temp.graded_submission(993114, 'ned-ontime', pg_temp.d0() - interval '1 hour', 80);
+  SELECT grading_review_id INTO v_rev FROM public.submissions WHERE id = v_s1;
+  INSERT INTO public.submission_comments (submission_id, author, comment, class_id, points, rubric_check_id,
+                                          submission_review_id, released)
+  VALUES (v_s1, '00000000-0000-4000-b000-000000000001', 'Well structured', 993001, 3, 993203, v_rev, true),
+         (v_s1, '00000000-0000-4000-b000-000000000001', 'Unused import', 993001, 1, 993211, v_rev, true),
+         (v_s1, '00000000-0000-4000-b000-000000000001', 'Line too long', 993001, 1, 993211, v_rev, true),
+         (v_s1, '00000000-0000-4000-b000-000000000001', 'Checkstyle ran', 993001, NULL, NULL, v_rev, true);
+  PERFORM public._submission_review_recompute_scores(v_rev);
+  PERFORM pg_temp.ok((SELECT total_score = 81 AND total_autograde_score = 80 FROM public.submission_reviews WHERE id = v_rev),
+    'fixture: ned''s review totals 81 (80 tests, +3 Style, -2 Lint, all from the grader)');
+  PERFORM pg_temp.push(993114, 'ned-late', interval '1 hour');
+  INSERT INTO ids VALUES ('ned_s1', v_s1), ('ned_rev', v_rev), ('ned_exc', pg_temp.grant_exception('ned', NULL, 24));
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  INSERT INTO ids VALUES ('batch9', public.enumerate_exception_regrade_candidates(ARRAY[(SELECT ids.v FROM ids WHERE k = 'ned_exc')]));
+END $$;
+RESET ROLE;
+DO $$ BEGIN INSERT INTO ids VALUES ('ned_cand', pg_temp.preview(993114, 'ned-late', 84)); END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v jsonb; v_res jsonb;
+BEGIN
+  v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'ned_cand'));
+  PERFORM pg_temp.ok((v->>'current_score')::numeric = 81, 'the page shows the review total, 81');
+  PERFORM pg_temp.ok((v->>'current_comment_count')::integer = 0, 'the grader''s annotations are not grading comments');
+  PERFORM pg_temp.ok((v->>'current_hand_points')::numeric = 0, 'nor are their points hand-graded points');
+  PERFORM pg_temp.ok(NOT (v->>'needs_acknowledgement')::boolean, 'so Promote needs no acknowledgement');
+  INSERT INTO seen VALUES ('ned', v);
+  -- Promote goes ahead without one (undone here, to keep the candidate for the checks below).
+  BEGIN
+    v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'ned_cand'));
+    PERFORM pg_temp.ok(v_res->>'status' = 'applied', 'Promote over annotations alone goes ahead without acknowledgement');
+    RAISE EXCEPTION 'undo the promotion' USING ERRCODE = 'P0099';
+  EXCEPTION WHEN SQLSTATE 'P0099' THEN NULL;
+  END;
+END $$;
+-- The grader posts another annotation; a grader (grace) adds 2 draft points on Style.
+RESET ROLE;
+DO $$
+DECLARE v_s1 bigint := (SELECT ids.v FROM ids WHERE k = 'ned_s1'); v_rev bigint := (SELECT ids.v FROM ids WHERE k = 'ned_rev');
+BEGIN
+  PERFORM pg_temp.as_service();
+  INSERT INTO public.submission_comments (submission_id, author, comment, class_id, points, rubric_check_id,
+                                          submission_review_id, released)
+  VALUES (v_s1, '00000000-0000-4000-b000-000000000001', 'Missing Javadoc', 993001, NULL, NULL, v_rev, true);
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v jsonb;
+BEGIN
+  v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'ned_cand'));
+  PERFORM pg_temp.ok((v->>'current_comment_count')::integer = 0 AND NOT (v->>'needs_acknowledgement')::boolean,
+    'fixture: another annotation is still not hand grading');
+  PERFORM pg_temp.ok(v->>'current_state' IS DISTINCT FROM (SELECT seen.v->>'current_state' FROM seen WHERE k = 'ned'),
+    'but it changes what the instructor confirmed');
+END $$;
+RESET ROLE;
+DO $$
+DECLARE v_s1 bigint := (SELECT ids.v FROM ids WHERE k = 'ned_s1'); v_rev bigint := (SELECT ids.v FROM ids WHERE k = 'ned_rev');
+BEGIN
+  PERFORM pg_temp.as_service();
+  INSERT INTO public.submission_comments (submission_id, author, comment, class_id, points, rubric_check_id,
+                                          submission_review_id, released)
+  VALUES (v_s1, pg_temp.p('grace'), 'Good naming', 993001, 2, 993203, v_rev, false);
+  PERFORM public._submission_review_recompute_scores(v_rev);
+  PERFORM pg_temp.ok((SELECT total_score = 83 FROM public.submission_reviews WHERE id = v_rev),
+    'fixture: with grace''s 2 points the review totals 83');
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v jsonb; v_res jsonb;
+BEGIN
+  v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'ned_cand'));
+  PERFORM pg_temp.ok((v->>'current_comment_count')::integer = 1, 'grace''s comment is a grading comment');
+  PERFORM pg_temp.ok((v->>'current_hand_points')::numeric = 2, 'and her 2 points are the hand-graded points');
+  PERFORM pg_temp.ok((v->>'needs_acknowledgement')::boolean, 'Promote now needs an acknowledgement');
+  v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'ned_cand'));
+  PERFORM pg_temp.ok(v_res->>'status' = 'needs_acknowledgement' AND (v_res->>'old_comment_count')::integer = 1
+                     AND (v_res->>'old_hand_points')::numeric = 2,
+    'Promote without acknowledgement is refused and names only grace''s grading');
+  v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'ned_cand'), true);
+  PERFORM pg_temp.ok(v_res->>'status' = 'applied', 'with the acknowledgement it is promoted');
 END $$;
 
 RESET ROLE;
