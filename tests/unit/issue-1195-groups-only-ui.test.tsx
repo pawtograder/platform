@@ -239,6 +239,50 @@ describe("Issue #1195: Groups-only student UI without an individual repository",
     expect(screen.getByRole("button", { name: "This is my submission" })).toBeInTheDocument();
   });
 
+  it("waits for the student's group in PrSubmissionPanel before blocking or listing individual PRs", () => {
+    mockPrLinksData = [
+      {
+        id: 78,
+        class_id: 1,
+        assignment_id: 42,
+        profile_id: "student-priv-1",
+        assignment_group_id: null,
+        pr_repo: "org/upstream",
+        pr_number: 13,
+        confirmed: false
+      }
+    ];
+
+    const { rerender } = render(
+      <ChakraProvider value={defaultSystem}>
+        <PrSubmissionPanel
+          assignment={makeAssignment({ submission_mode: "pr", group_config: "groups" })}
+          assignmentGroupId={undefined}
+          groupLoaded={false}
+          profileId="student-priv-1"
+        />
+      </ChakraProvider>
+    );
+
+    // Groups still loading: a grouped student must not see the block, nor their individual PR links.
+    expect(screen.queryByText("Group membership required")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "This is my submission" })).not.toBeInTheDocument();
+    expect(screen.getByText("Loading your pull requests…")).toBeInTheDocument();
+
+    // Loaded with no group: now the block shows.
+    rerender(
+      <ChakraProvider value={defaultSystem}>
+        <PrSubmissionPanel
+          assignment={makeAssignment({ submission_mode: "pr", group_config: "groups" })}
+          assignmentGroupId={undefined}
+          groupLoaded={true}
+          profileId="student-priv-1"
+        />
+      </ChakraProvider>
+    );
+    expect(screen.getByText("Group membership required")).toBeInTheDocument();
+  });
+
   it("directs ungrouped students to contact instructor after group formation deadline for upload mode too", () => {
     const pastDeadlineUpload = getGroupsOnlySubmissionGuidance(
       { allow_student_formed_groups: true, group_formation_deadline: "2020-01-01T00:00:00Z" },

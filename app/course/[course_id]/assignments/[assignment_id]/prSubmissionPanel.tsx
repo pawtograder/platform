@@ -28,11 +28,17 @@ import { getGroupsOnlySubmissionGuidance } from "./manageGroupWidget";
 export default function PrSubmissionPanel({
   assignment,
   assignmentGroupId,
+  groupLoaded = true,
   profileId,
   onConfirmed
 }: {
   assignment: Assignment;
   assignmentGroupId?: number;
+  /**
+   * Whether the viewer's group for this assignment has loaded. Until it has, a missing
+   * `assignmentGroupId` does not yet mean the viewer has no group.
+   */
+  groupLoaded?: boolean;
   profileId?: string;
   onConfirmed?: () => void;
 }) {
@@ -40,9 +46,13 @@ export default function PrSubmissionPanel({
   const { role } = useClassProfiles();
   const { time_zone } = useCourse();
   const [confirmingId, setConfirmingId] = useState<number | null>(null);
+  // On a groups-only assignment, wait for the viewer's group before deciding anything: until it
+  // loads, a grouped student would see the block below, or their individual PR links.
+  const awaitingGroup = assignment.group_config === "groups" && !groupLoaded;
   // Ungrouped students on a groups-only assignment cannot submit or confirm individual PRs;
   // staff remain allowed for Instructor Test Assignment.
-  const blockedByGroupsOnly = assignment.group_config === "groups" && !assignmentGroupId && role?.role === "student";
+  const blockedByGroupsOnly =
+    assignment.group_config === "groups" && groupLoaded && !assignmentGroupId && role?.role === "student";
 
   const filters = useMemo(() => {
     const f: CrudFilter[] = [{ field: "assignment_id", operator: "eq", value: assignment.id }];
@@ -63,7 +73,7 @@ export default function PrSubmissionPanel({
     filters,
     pagination: { pageSize: 100 },
     sorters: [{ field: "created_at", order: "asc" }],
-    queryOptions: { enabled: !!profileId || !!assignmentGroupId }
+    queryOptions: { enabled: !awaitingGroup && (!!profileId || !!assignmentGroupId) }
   });
 
   const links = linksData?.data ?? [];
@@ -121,7 +131,7 @@ export default function PrSubmissionPanel({
           <Alert.Title>Group membership required</Alert.Title>
           <Alert.Description>{getGroupsOnlySubmissionGuidance(assignment, "pr", time_zone)}</Alert.Description>
         </Alert.Root>
-      ) : isLoading ? (
+      ) : isLoading || awaitingGroup ? (
         <HStack color="fg.muted">
           <Spinner size="sm" /> <Text>Loading your pull requests…</Text>
         </HStack>
