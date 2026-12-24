@@ -2143,10 +2143,12 @@ as $$
     coalesce(sr.released, false) or sr.completed_at is not null or cm.n > 0 or coalesce(sr.tweak, 0) <> 0
       or tw.n > 0,
     tw.n,
+    -- Times as epoch seconds: format('%s') of a timestamptz depends on the
+    -- session's TimeZone and DateStyle.
     md5(format('%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s',
-      s.id, sr.id, coalesce(sr.released, false), sr.completed_at, sr.total_score, sr.tweak,
+      s.id, sr.id, coalesce(sr.released, false), extract(epoch from sr.completed_at), sr.total_score, sr.tweak,
       sr.per_student_tweaks, sr.per_student_grading_totals, sr.rubric_part_student_assignments,
-      cm.n_all, cm.last_change)),
+      cm.n_all, extract(epoch from cm.last_change))),
     sr.per_student_grading_totals
   from active a
   join public.submissions s on s.id = a.id

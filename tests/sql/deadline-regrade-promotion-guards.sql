@@ -241,7 +241,7 @@ END $$;
 SET LOCAL ROLE authenticated;
 SELECT pg_temp.as_user(pg_temp.u('instructor'));
 DO $$
-DECLARE v jsonb; v_res jsonb; c record;
+DECLARE v jsonb; v_res jsonb; c record; v_tz text; v_ds text;
 BEGIN
   v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'alice_cand'));
   PERFORM pg_temp.ok((v->>'current_score')::numeric = 95, 'the page compares against the review total, 95');
@@ -249,6 +249,15 @@ BEGIN
   PERFORM pg_temp.ok((v->>'current_hand_points')::numeric = 10, 'the page knows 10 points were hand-graded');
   PERFORM pg_temp.ok((v->>'staged_score')::numeric = 90, 'the preview becomes 90');
   PERFORM pg_temp.ok((v->>'needs_acknowledgement')::boolean, 'promoting needs an acknowledgement');
+  -- What the instructor confirms does not depend on the session's time zone or date style.
+  v_tz := current_setting('TimeZone');
+  v_ds := current_setting('DateStyle');
+  PERFORM set_config('TimeZone', 'Pacific/Auckland', true);
+  PERFORM set_config('DateStyle', 'SQL, DMY', true);
+  PERFORM pg_temp.ok(pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'alice_cand'))->>'current_state' = v->>'current_state',
+    'the confirmed state is the same in another session time zone');
+  PERFORM set_config('TimeZone', v_tz, true);
+  PERFORM set_config('DateStyle', v_ds, true);
 
   v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'alice_cand'));
   PERFORM pg_temp.ok(v_res->>'status' = 'needs_acknowledgement', 'Promote without acknowledgement is refused');
