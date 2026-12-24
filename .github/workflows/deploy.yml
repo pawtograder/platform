@@ -814,6 +814,27 @@ jobs:
               < "$suite"
           done
 
+      # Grading automation (#1530): the auto-assignment engine, tombstones, late-token windows, the
+      # cron selector, reminder digests and the registered delete paths. Self-contained: creates its
+      # own rows in one transaction and rolls back. Run once on chromium-1, skipped (with a notice)
+      # on a checkout cut before the migration.
+      - name: Run grading automation SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration="$(compgen -G 'supabase/migrations/*_grading_automation_profiles_and_reminders.sql' | head -n 1 || true)"
+          if [ -z "$migration" ]; then
+            echo "::notice::Skipping the grading automation SQL tests: this checkout predates the grading automation migration."
+            exit 0
+          fi
+          suite=tests/sql/grading-automation.sql
+          if [ ! -f "$suite" ]; then
+            echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
+            exit 1
+          fi
+          docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            < "$suite"
+
       # The course credential specs (tests/e2e/course-gemini-key-*.spec.ts) connect as postgres to
       # compare stored Vault values and inject faults, and refuse any database that does not carry a
       # disposable-database marker. Mark this job's fresh database and export its identity; only the
