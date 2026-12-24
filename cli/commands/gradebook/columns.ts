@@ -256,6 +256,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           }
           const deps = (data.matched_column_dependencies ?? []) as string[];
           if (deps.length > 0) logger.info(`Column dependencies: ${deps.join(", ")}`);
+          for (const w of (data.warnings ?? []) as string[]) logger.warning(w);
         } catch (error) {
           handleError(error);
         }
@@ -343,6 +344,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           } else {
             logger.success(`Updated ${changedKeys.join(", ")} on "${args.column}"`);
           }
+          for (const w of (data.warnings ?? []) as string[]) logger.warning(w);
         } catch (error) {
           handleError(error);
         }
@@ -746,6 +748,7 @@ export function buildColumnsCommands(yargs: Argv): Argv {
           }
           if (scoreRes.parseError) logger.error(`Score parse error: ${scoreRes.parseError}`);
           for (const err of (scoreRes.dependencyErrors ?? []) as string[]) logger.error(`Dependency error: ${err}`);
+          for (const w of (scoreRes.warnings ?? []) as string[]) logger.warning(w);
           if (renderRes.error) logger.error(`Render parse error: ${renderRes.error}`);
 
           const matchedCols = (scoreRes.matchedColumnSlugs ?? []) as string[];

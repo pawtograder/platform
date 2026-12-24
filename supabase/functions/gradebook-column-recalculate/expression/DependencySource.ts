@@ -17,6 +17,7 @@ import {
 } from "./shared.ts";
 import {
   assignmentDependencyValues,
+  assignmentReleasedResult,
   assignmentRoundValue,
   type AssignmentReviewsByRoundRow,
   gradebookColumnDependencyValue,
@@ -169,6 +170,10 @@ abstract class DependencySourceBase implements DependencySource {
 
   abstract expandKey({ key, class_id }: { key: string; class_id: number }): string[];
 
+  protected valuesFor(student_id: PrivateProfileId): ResolvedExprDependencyInstance[] | undefined {
+    return this.valuesMap.get(student_id);
+  }
+
   execute({
     context,
     key,
@@ -186,7 +191,7 @@ abstract class DependencySourceBase implements DependencySource {
 
 class AssignmentsDependencySource extends DependencySourceBase {
   getFunctionNames(): string[] {
-    return ["assignments"];
+    return ["assignments", "assignment_released"];
   }
   expandKey({ key, class_id }: { key: string; class_id: number }): string[] {
     const matchingAssignments = Array.from(this.assignmentMap.values()).filter(
@@ -198,6 +203,7 @@ class AssignmentsDependencySource extends DependencySourceBase {
 
   // Execute with optional review round argument. Defaults to 'grading-review'.
   override execute({
+    function_name,
     context,
     key,
     class_id,
@@ -209,6 +215,9 @@ class AssignmentsDependencySource extends DependencySourceBase {
     class_id: number;
     args?: unknown[];
   }): unknown {
+    if (function_name === "assignment_released") {
+      return assignmentReleasedResult(this.valuesFor(context.student_id), key, class_id, args);
+    }
     const coerceRoundValue = (val: unknown): number | undefined => assignmentRoundValue(val, args);
     const raw = super.execute({ function_name: "assignments", context, key, class_id });
     if (Array.isArray(raw)) {

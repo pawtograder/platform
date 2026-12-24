@@ -555,6 +555,9 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "discord_membership_status.user_id": "none",
   "discord_messages.class_id": "none",
   "discord_messages.created_at": "none",
+  "discord_messages.delete_failed_at": "none",
+  // Discord HTTP status, error code and classifier reason; no personal data.
+  "discord_messages.delete_failed_reason": "none",
   "discord_messages.discord_channel_id": "none",
   "discord_messages.discord_message_id": "none",
   "discord_messages.id": "none",
@@ -1230,6 +1233,13 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "help_queue_assignments.started_at": "none",
   "help_queue_assignments.ta_profile_id": "none",
   "help_queue_assignments.updated_at": "none",
+  "help_queue_notification_overrides.class_id": "none",
+  "help_queue_notification_overrides.created_at": "none",
+  "help_queue_notification_overrides.help_queue_id": "none",
+  "help_queue_notification_overrides.id": "none",
+  "help_queue_notification_overrides.setting": "none",
+  "help_queue_notification_overrides.updated_at": "none",
+  "help_queue_notification_overrides.user_id": "none",
   "help_queues.available": "none",
   "help_queues.class_id": "none",
   "help_queues.closing_at": "none",
@@ -3065,6 +3075,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   // UNCERTAIN: tags (jsonb) and account come from llm_inference_usage; assumed to be system tags and API account labels, not personal data
   get_llm_tags_breakdown: "none",
+  // The caller's own class-wide setting: an enum value.
+  get_my_help_request_creation_notification_setting: "none",
+  // The caller's own regrade request setting: an enum value.
+  get_my_regrade_request_notification_setting: "none",
   get_rubric_check_application_stats: "none",
   get_rubric_report_cohort_members: "none",
   // Self-review status per student on one assignment (#1052): one object,
@@ -3193,8 +3207,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   github_org_invite_window_open: "none",
   // UNCERTAIN: Pure slug helper; output is only PII when the input is built from usernames (team names), marked handle to be safe
   github_team_slugify: "handle",
+  gradebook_assignment_release_summary: "none",
   gradebook_auto_layout: "none",
   gradebook_auto_layout_inner: "none",
+  gradebook_column_clear_public_cells: "none",
   gradebook_column_family_display_name: "none",
   gradebook_column_group_create: "none",
   gradebook_column_move_left: { $table: "gradebook_columns" },
@@ -3206,6 +3222,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_columns_compact_groups: "none",
   gradebook_columns_reorder: "none",
   gradebook_columns_reorder_inner: "none",
+  gradebook_columns_set_dependencies_and_recalculate: "none",
   gradebook_columns_set_group: "none",
   gradebook_columns_set_topic: "none",
   gradebook_common_name_prefix: "none",
@@ -3220,6 +3237,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_topics_apply_suggestion: "none",
   gradebook_topics_suggest: "none",
   help_request_caller_profile: "none",
+  // Service-role only. An enum value: "all", "only_active_queue" or "none".
+  help_request_creation_notification_setting: "none",
   help_request_is_private: "none",
   help_request_notification: "none",
   import_gradebook_scores: "none",
@@ -3287,6 +3306,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   metrics_workflow_run_percentiles: { "$[*].class_id": "none", "$[*].p50": "none", "$[*].p95": "none" },
   metrics_workflow_runs_by_conclusion: { "$[*].class_id": "none", "$[*].conclusion": "none", "$[*].count": "none" },
+  // Service-role only. An enum value: "all" or "none".
+  notification_setting_default: "none",
   // Queue names are course content (see the decision in PRIVACY_REVIEW.md); the rest are counts and times.
   office_hours_queue_health: {
     "$[*].helping": "none",
@@ -3360,6 +3381,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   record_rejected_push_submission: "none",
   recount_discussion_thread_children: "none",
   refresh_realtime_subscription: "none",
+  // Service-role only. An enum value: "all", "only_active_queue" or "none".
+  regrade_request_notification_setting: "none",
   register_realtime_subscription: "none",
   release_all_grading_reviews_for_assignment: "none",
   // DRAFT: new entry, review and remove this comment
@@ -3401,7 +3424,17 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   set_course_gemini_key: "none",
   set_discussion_thread_topic: "none",
   set_discussion_thread_visibility: "none",
+  set_gradebook_column_students_released: "none",
+  set_help_queue_notification_override: "none",
   set_pr_state: "none",
+  // Service-role only, like the batch form below: booleans and ids.
+  should_notify_help_request_creation: "none",
+  should_notify_help_request_creation_batch: {
+    "$[*].user_id": "none",
+    "$[*].class_id": "none",
+    "$[*].help_queue_id": "none",
+    "$[*].notify": "none"
+  },
   sis_sync_enrollment: "none",
   soft_delete_survey: "none",
   store_discord_channel_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
@@ -3477,6 +3510,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   update_testing_center_desk_settings: { $table: "testing_centers" },
   upsert_assignment_leaderboard_entry: "none",
   upsert_github_deployment: "none",
+  // Service-role only: a boolean.
+  user_can_see_help_request: "none",
+  // Service-role only: a boolean.
+  user_can_see_regrade_request: "none",
   // DRAFT: new entry, review and remove this comment
   user_class_capabilities: { "$[*].capability": "none", "$[*].class_id": "none" },
   // DRAFT: new entry, review and remove this comment
