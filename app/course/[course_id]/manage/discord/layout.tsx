@@ -1,7 +1,7 @@
 export const metadata = {
-  title: "Discord Integration"
+  title: "Integrations"
 };
 
-export default function DiscordLayout({ children }: { children: React.ReactNode }) {
+export default function IntegrationsLayout({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }

@@ -3,7 +3,8 @@
 import { Button } from "@/components/ui/button";
 import { toaster } from "@/components/ui/toaster";
 import { Tooltip } from "@/components/ui/tooltip";
-import { useCourseController } from "@/hooks/useCourseController";
+import { SectionTimeZoneOptions } from "@/components/ui/section-time-zone-options";
+import { useCourse, useCourseController } from "@/hooks/useCourseController";
 import { useCapability, useIsInstructor } from "@/hooks/useClassProfiles";
 import useModalManager from "@/hooks/useModalManager";
 import {
@@ -12,6 +13,7 @@ import {
   useTableControllerTableValues
 } from "@/lib/TableController";
 import { ClassSection, UserRoleWithPrivateProfileAndUser } from "@/utils/supabase/DatabaseTypes";
+import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
 import { createClient } from "@/utils/supabase/client";
 import {
   Alert,
@@ -22,6 +24,7 @@ import {
   Heading,
   HStack,
   Input,
+  NativeSelect,
   Portal,
   Spinner,
   Table,
@@ -38,7 +41,7 @@ import {
 } from "@tanstack/react-table";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
-import { FaEdit } from "react-icons/fa";
+import { FaClock, FaEdit } from "react-icons/fa";
 
 interface RenameClassSectionData {
   name: string;
@@ -187,6 +190,113 @@ function RenameClassSectionModal({
   );
 }
 
+interface ClassSectionTimeZoneData {
+  // IANA name, or "" for the course time zone (stored as NULL).
+  time_zone: string;
+}
+
+function ClassSectionTimeZoneModal({
+  isOpen,
+  onClose,
+  onSuccess,
+  section
+}: {
+  isOpen: boolean;
+  onClose: () => void;
+  onSuccess: () => void;
+  section: ClassSection | undefined;
+}) {
+  const supabase = createClient();
+  const { time_zone: courseTimeZone } = useCourse();
+  const [isLoading, setIsLoading] = useState(false);
+
+  const { register, handleSubmit, reset, watch } = useForm<ClassSectionTimeZoneData>();
+
+  useEffect(() => {
+    reset({ time_zone: section?.time_zone ?? "" });
+  }, [section, isOpen, reset]);
+
+  const onSubmit = useCallback(
+    async (data: ClassSectionTimeZoneData) => {
+      if (!section) {
+        return;
+      }
+      if ((data.time_zone || null) === (section.time_zone ?? null)) {
+        onClose();
+        return;
+      }
+
+      setIsLoading(true);
+      try {
+        // Blank clears the section's own zone; the RPC stores it as NULL.
+        const { error } = await supabase.rpc("update_class_section_time_zone", {
+          p_class_section_id: section.id,
+          p_time_zone: data.time_zone
+        });
+        if (error) {
+          throw new Error(error.message);
+        }
+        toaster.success({ title: "Class section time zone saved" });
+        onSuccess();
+        onClose();
+      } catch (error) {
+        toaster.error({
+          title: "Error saving class section time zone",
+          description: error instanceof Error ? error.message : "An unknown error occurred"
+        });
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [section, supabase, onSuccess, onClose]
+  );
+
+  return (
+    <Portal>
+      <Dialog.Root open={isOpen} onOpenChange={({ open }) => !open && onClose()}>
+        <Dialog.Backdrop />
+        <Dialog.Positioner>
+          <Dialog.Content>
+            <Dialog.Header>
+              <Dialog.Title>Class Section Time Zone</Dialog.Title>
+            </Dialog.Header>
+            <Dialog.Body>
+              <form onSubmit={handleSubmit(onSubmit)}>
+                <VStack gap={4} align="stretch">
+                  <Text fontWeight="medium">{section?.name}</Text>
+                  <Field.Root>
+                    <Field.Label>Time Zone</Field.Label>
+                    <NativeSelect.Root>
+                      <NativeSelect.Field aria-label="Time Zone" {...register("time_zone")}>
+                        <SectionTimeZoneOptions courseTimeZone={courseTimeZone} currentValue={watch("time_zone")} />
+                      </NativeSelect.Field>
+                    </NativeSelect.Root>
+                    <Field.HelperText>
+                      The time zone of this section&apos;s meeting times
+                      {section?.meeting_times ? ` (${section.meeting_times})` : ""}. Calendar exports use it to place
+                      the section&apos;s meetings. Change it only for a section that meets somewhere else, such as on
+                      another campus.
+                    </Field.HelperText>
+                  </Field.Root>
+
+                  <HStack justify="flex-end" gap={2}>
+                    <Button type="button" variant="outline" onClick={onClose} disabled={isLoading}>
+                      Cancel
+                    </Button>
+                    <Button type="submit" loading={isLoading}>
+                      Save
+                    </Button>
+                  </HStack>
+                </VStack>
+              </form>
+            </Dialog.Body>
+          </Dialog.Content>
+        </Dialog.Positioner>
+      </Dialog.Root>
+    </Portal>
+  );
+}
+
 type ClassSectionRow = ClassSection & {
   studentCount: number;
 };
@@ -205,6 +315,14 @@ function ClassSectionsTable() {
     openModal: openRenameModal,
     closeModal: closeRenameModal
   } = useModalManager<ClassSection | undefined>();
+
+  const {
+    isOpen: isTimeZoneModalOpen,
+    modalData: timeZoneClassSection,
+    openModal: openTimeZoneModal,
+    closeModal: closeTimeZoneModal
+  } = useModalManager<ClassSection | undefined>();
+  const { time_zone: courseTimeZone } = useCourse();
 
   const unsortedClassSections = useTableControllerTableValues(controller.classSections);
   const classSections = useMemo(
@@ -237,11 +355,12 @@ function ClassSectionsTable() {
     [classSections, studentCountByClassSection]
   );
 
-  // The rename goes through the update_class_section_name RPC rather than the
-  // TableController, so there is no optimistic local write to rely on. The
-  // broadcast trigger on class_sections normally lands the change first, but
-  // refetch so the row is correct even if the realtime channel is asleep.
-  const handleRenamed = useCallback(async () => {
+  // Renames and time zones go through RPCs (update_class_section_name and
+  // update_class_section_time_zone) rather than the TableController, so there
+  // is no optimistic local write to rely on. The broadcast trigger on
+  // class_sections normally lands the change first, but refetch so the row is
+  // correct even if the realtime channel is asleep.
+  const handleSectionUpdated = useCallback(async () => {
     await controller.classSections.refetchAll();
   }, [controller]);
 
@@ -264,6 +383,22 @@ function ClassSectionsTable() {
         header: "Meeting Times",
         accessorKey: "meeting_times",
         cell: ({ row }) => <Text>{row.original.meeting_times || "—"}</Text>
+      },
+      {
+        id: "time_zone",
+        header: "Time Zone",
+        accessorKey: "time_zone",
+        cell: ({ row }) =>
+          row.original.time_zone ? (
+            <Text>
+              {row.original.time_zone}
+              {sectionTimeZoneLabel(row.original.time_zone, courseTimeZone)
+                ? ` (${sectionTimeZoneLabel(row.original.time_zone, courseTimeZone)})`
+                : ""}
+            </Text>
+          ) : (
+            <Text color="fg.muted">Course ({courseTimeZone})</Text>
+          )
       },
       {
         id: "meeting_location",
@@ -293,23 +428,39 @@ function ClassSectionsTable() {
           // The Box is the tooltip trigger, not the Button: a disabled button emits no
           // pointer events, so a tooltip attached to it would never reach a grader --
           // who is exactly the person needing to be told why it is disabled.
-          <Tooltip content={canRename ? "Rename class section" : "Your role can't rename class sections"}>
-            <Box display="inline-block">
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={!canRename}
-                aria-label={`Rename ${row.original.name}`}
-                onClick={() => openRenameModal(row.original)}
-              >
-                <FaEdit />
-              </Button>
-            </Box>
-          </Tooltip>
+          <HStack gap={0}>
+            <Tooltip content={canRename ? "Rename class section" : "Your role can't rename class sections"}>
+              <Box display="inline-block">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={!canRename}
+                  aria-label={`Rename ${row.original.name}`}
+                  onClick={() => openRenameModal(row.original)}
+                >
+                  <FaEdit />
+                </Button>
+              </Box>
+            </Tooltip>
+            {/* Same permission as renaming: update_class_section_time_zone checks manage_roster too. */}
+            <Tooltip content={canRename ? "Set time zone" : "Your role can't change class sections"}>
+              <Box display="inline-block">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={!canRename}
+                  aria-label={`Set time zone for ${row.original.name}`}
+                  onClick={() => openTimeZoneModal(row.original)}
+                >
+                  <FaClock />
+                </Button>
+              </Box>
+            </Tooltip>
+          </HStack>
         )
       }
     ],
-    [canRename, openRenameModal]
+    [canRename, openRenameModal, openTimeZoneModal, courseTimeZone]
   );
 
   const table = useReactTable({
@@ -339,7 +490,8 @@ function ClassSectionsTable() {
           <Alert.Content>
             <Alert.Description>
               Class sections are created when the roster is imported, and their meeting times, location and campus are
-              refreshed from SIS every hour. Names are not: rename a section here and the name sticks.
+              refreshed from SIS every hour. Names and time zones are not: rename a section or set its time zone here
+              and the change sticks. Set a time zone only for a section that meets outside the course time zone.
             </Alert.Description>
           </Alert.Content>
         </Alert.Root>
@@ -426,8 +578,15 @@ function ClassSectionsTable() {
       <RenameClassSectionModal
         isOpen={isRenameModalOpen}
         onClose={closeRenameModal}
-        onSuccess={handleRenamed}
+        onSuccess={handleSectionUpdated}
         section={editingClassSection}
+      />
+
+      <ClassSectionTimeZoneModal
+        isOpen={isTimeZoneModalOpen}
+        onClose={closeTimeZoneModal}
+        onSuccess={handleSectionUpdated}
+        section={timeZoneClassSection}
       />
     </>
   );

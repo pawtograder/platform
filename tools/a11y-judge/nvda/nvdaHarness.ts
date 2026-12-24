@@ -45,7 +45,8 @@
  *    itself an accessibility finding:
  *      −1  foreground guard (OS-level SendKeys needs Chromium foreground)
  *       0a probe: is DOM focus already a usable text field? → type immediately
- *       0b AT-native focus routing (moveToReviewPosition, then a SYMMETRIC
+ *       0b AT-native focus routing (edit-field quick-nav and Enter when the
+ *          field announces the plan's name, then moveToReviewPosition, then a SYMMETRIC
  *          browse/focus-mode toggle that undoes itself if it did not help)
  *       0c single-character safety valve (never spray 68 quick-nav keys)
  *       1  pure-AT type of the remaining characters
@@ -476,6 +477,24 @@ const CURSOR_ORACLE_MAX_MILESTONE_WORDS = 8;
  * VO port was short enough to read focus BEFORE it moved.
  */
 const NVDA_FOCUS_SETTLE_MS = 400;
+
+/**
+ * Does this quick-nav announcement name an edit field called `milestone`?
+ * "main landmark, What is your name?, edit, required" does. A search box, a
+ * combo box, or an edit field with another name does not.
+ */
+export function announcesEditField(said: string, milestone: string): boolean {
+  const parts = said.split(",").map((part) => clean(part));
+  if (!parts.includes("edit") || parts.includes("combo box")) return false;
+  const wanted = clean(milestone);
+  return wanted.length >= MIN_LABEL_CANDIDATE_CHARS && parts.some((part) => part === wanted);
+}
+
+/** How long typed or pasted text may take to reach the field, and how often to look. */
+const TYPED_TEXT_LAND_MS = 3_000;
+const TYPED_TEXT_POLL_MS = 100;
+/** How long Enter on an edit field may take to move DOM focus into it. */
+const EDIT_FIELD_FOCUS_MS = 2_000;
 
 /** Per-gesture ceiling for the internal focus-routing rungs. Small on purpose:
  *  these sit inside the type command's own budget (see the deadline in
@@ -1975,6 +1994,22 @@ export class NvdaHarness implements AtDriver {
    * of P, `P + text + text` has a whole extra `text` left over once P is out.
    */
   private async typedTextLanded(text: string, expectRoutedTarget = false, allowedPrefill = ""): Promise<LandedCheck> {
+    // nvda.type() and nvda.press() resolve once the keys are SENT, not once the
+    // page has them. Run 51195189498 read an empty field right after Control+V,
+    // moved on to rung 4, and then the paste arrived: "Ada LovelaceAda Lovelace".
+    // So give the text time to land before calling it missing. A match returns
+    // immediately, which keeps a healthy step as fast as it was.
+    const started = Date.now();
+    let check = await this.readTypedText(text, expectRoutedTarget, allowedPrefill);
+    while (!check.landed && Date.now() - started < TYPED_TEXT_LAND_MS) {
+      await settle(TYPED_TEXT_POLL_MS);
+      check = await this.readTypedText(text, expectRoutedTarget, allowedPrefill);
+    }
+    this.debug("type: landed check", { landed: check.landed, reason: check.reason, waitedMs: Date.now() - started });
+    return check;
+  }
+
+  private async readTypedText(text: string, expectRoutedTarget: boolean, allowedPrefill: string): Promise<LandedCheck> {
     if (!this.hostEval) return { landed: true, reason: "no-host-channel", detail: "" };
     const raw = await this.hostEval(
       `(() => {
@@ -2180,8 +2215,9 @@ export class NvdaHarness implements AtDriver {
    * moveKeyboardFocusToCursor, called unconditionally before every type — had
    * no NVDA counterpart at all; these are it.
    *
-   * There is deliberately NO Enter/act() rung. "Enter on an edit field focuses
-   * it" is only true if the review cursor IS on an edit field, and we cannot
+   * There is deliberately no BLIND Enter/act() rung; 0b.0 presses Enter only on
+   * an edit field that has just announced itself by the wanted name. "Enter on
+   * an edit field focuses it" is only true if the review cursor IS on an edit field, and we cannot
    * know that: itemText() is lastSpokenPhrase(), and any regex over recent
    * speech is close to always-true (NVDA_TEXT_ENTRY_CONTEXT matches "Edited" on
    * discussion posts and "credit" on grade pages) — and it would describe where
@@ -2191,7 +2227,7 @@ export class NvdaHarness implements AtDriver {
    * steps) and links (navigate away). Rung 2's host-assisted focus covers the
    * same ground without gambling the task.
    */
-  private async routeFocusForTyping(expired: (where: string) => boolean): Promise<FocusRouting> {
+  private async routeFocusForTyping(expired: (where: string) => boolean, milestone?: string): Promise<FocusRouting> {
     if (!this.hostEval) {
       // No host channel = no probe and no verification; the plan's preceding
       // `interact` is all the focus routing we can honestly claim.
@@ -2224,6 +2260,53 @@ export class NvdaHarness implements AtDriver {
       this.debug("type: focus rung result", { rung: name, verdict: probe.verdict, activeElement: probe.detail });
       return probe.verdict;
     };
+    // 0b.0 — what an NVDA user does: E to the edit field, then Enter. The plan's
+    // milestone is often the field's visible label or heading, which sits just
+    // before the field in browse mode. In run 51406348277 the probe typed this
+    // way 3 of 3 times on the survey, and rungs 0b.1 and 0b.2 never worked.
+    //
+    // Enter is safe HERE, unlike the blind Enter ruled out above: the quick-nav's
+    // own announcement must name an edit field AND the field the plan asked for.
+    // Shift+E covers a cursor that already sat on the field, where E overshoots.
+    if (milestone) {
+      let found = false;
+      for (const [name, command] of [
+        ["next", kc.moveToNextEditField],
+        ["previous", kc.moveToPreviousEditField]
+      ] as const) {
+        if (expired("rung 0b.0")) return { ok: false, rung: "0b-expired", detail: probe.detail };
+        const said = await this.withTimeout(
+          "type:0b.0 edit field quick-nav",
+          this.nvda.perform(command, { capture: "initial" }),
+          FOCUS_RUNG_TIMEOUT_MS
+        )
+          .then(() => this.itemTextSafe(ITEM_TEXT_PROBE_MS))
+          .catch(() => "");
+        found = announcesEditField(said, milestone);
+        this.debug("type: rung 0b.0 — edit field quick-nav", { to: name, said: said.slice(0, 160), milestone, found });
+        if (found) break;
+      }
+      // The cursor has moved, so 0b.1 and 0b.2 would act on some other control.
+      // Rung 2 finds the field by its label and does not use the cursor.
+      if (!found) return { ok: false, rung: "0b.0-field-not-found", detail: probe.detail };
+      await this.withTimeout(
+        "type:0b.0 Enter",
+        this.nvda.press("Enter", { capture: false }),
+        FOCUS_RUNG_TIMEOUT_MS
+      ).catch((e) => this.debug("type: focus rung threw", { rung: "0b.0", error: String(e) }));
+      // Focus reaches the field about 450ms after Enter, on a plain page too
+      // (probe, run 51422638580). NVDA also has to switch to focus mode: that run
+      // typed as soon as the field had focus and lost the first letter all three
+      // times. The probe settled after focus arrived and lost none.
+      const giveUpAt = Date.now() + EDIT_FIELD_FOCUS_MS;
+      do {
+        await settle(TYPED_TEXT_POLL_MS);
+        probe = await this.hostFocusCanTakeText(true);
+      } while (probe.verdict === "no" && Date.now() < giveUpAt);
+      await settle(NVDA_FOCUS_SETTLE_MS);
+      this.debug("type: focus rung result", { rung: "0b.0", verdict: probe.verdict, activeElement: probe.detail });
+      if (probe.verdict === "yes") return { ok: true, rung: "0b.0 edit field quick-nav", detail: probe.detail };
+    }
     // 0b.1 — NVDA+Shift+NumPadMinus: "moves the System focus to the current
     // navigator object", the closest analogue to VO+Cmd+F5.
     if (expired("rung 0b.1")) return { ok: false, rung: "0b-expired", detail: probe.detail };
@@ -3185,7 +3268,20 @@ export class NvdaHarness implements AtDriver {
         // control. Enter there does nothing on some widgets and works fine on
         // others, so the Enter goes FIRST and the retarget is the fallback for
         // when it demonstrably did nothing (see retargetActToControl).
-        if (!(await this.actNeedsNoOpCheck(context?.milestone))) return nvda.act(opts);
+        if (!(await this.actNeedsNoOpCheck(context?.milestone))) {
+          const focusBefore = await this.hostFocusCanTakeText(true);
+          await nvda.act(opts);
+          // Some buttons open a text box and focus it (the discussion Reply).
+          // NVDA is then in focus mode, where the arrow and quick-nav keys the
+          // replay searches with are typed into the box. Ask NVDA to name the
+          // focused field, so the next milestone can match without a search.
+          if (focusBefore.verdict !== "no") return;
+          await settle(NVDA_FOCUS_SETTLE_MS);
+          const focusAfter = await this.hostFocusCanTakeText(true);
+          if (focusAfter.verdict !== "yes") return;
+          this.debug("act: opened a focused text field — asking NVDA to report it", { field: focusAfter.detail });
+          return nvda.perform(kc.reportCurrentFocus, opts);
+        }
         const signature = () => this.hostEval!(actStateSignatureJs()).catch(() => "");
         const before = await signature();
         await nvda.act(opts);
@@ -3328,7 +3424,7 @@ export class NvdaHarness implements AtDriver {
         await this.ensureBrowserForeground(expired); // rung −1
         const route = expired("rungs 0a/0b")
           ? { ok: false, rung: "expired", detail: "" }
-          : await this.routeFocusForTyping(expired); // rungs 0a + 0b
+          : await this.routeFocusForTyping(expired, context?.milestone); // rungs 0a + 0b
         // Fidelity bookkeeping (observational only — it changes no rung and no
         // ordering). Every exit from the ladder below records exactly one
         // TypeStepFidelity: WHICH rung wrote the text, whether rung 4 bypassed
@@ -3518,9 +3614,27 @@ export class NvdaHarness implements AtDriver {
                       }
                     );
                   }
-                  await nvda.type(text, { capture: false });
-                  carriedBy = "2";
-                  check = await this.typedTextLanded(text, routed, allowedPrefill);
+                  // element.focus() does not put NVDA in focus mode. In browse
+                  // mode this string is quick-nav keys: run 51406348277 sent
+                  // "Great course overall" that way, which left "ll," in the
+                  // name field and changed a radio answer. Send one character,
+                  // and the rest only if it arrived.
+                  await nvda.type(text[0], { capture: false });
+                  const first = await this.typedTextLanded(text[0], routed, allowedPrefill);
+                  if (first.landed) {
+                    if (text.length > 1) await nvda.type(text.slice(1), { capture: false });
+                    carriedBy = "2";
+                    check = await this.typedTextLanded(text, routed, allowedPrefill);
+                  } else {
+                    this.debug(
+                      "type: rung 2 retype STOPPED — the first character did not arrive, so NVDA is in browse mode",
+                      {
+                        reason: first.reason,
+                        detail: first.detail.slice(0, 120)
+                      }
+                    );
+                    check = first;
+                  }
                 }
               }
             }

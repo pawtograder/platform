@@ -2,6 +2,14 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import { emailTemplates } from "./emailTemplates.ts";
+import {
+  allowedDigestPairs,
+  decisionFailureKind,
+  digestDecisionPairs,
+  filterDigestItems,
+  isHelpRequestEmailExpired
+} from "./helpRequestDigestFilter.ts";
+import { classifyArchiveResult, type ArchiveOutcome } from "./queueArchive.ts";
 import type { DiscussionThreadNotification, Notification, NotificationEnvelope } from "../_shared/FunctionTypes.d.ts";
 import nodemailer from "npm:nodemailer";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
@@ -476,10 +484,7 @@ function classifyNotification(
   body: NotificationEnvelope,
   userId: string,
   classId: number,
-  notificationPreferences?: Map<
-    string,
-    { discussion_notification?: string; help_request_creation_notification?: string }
-  >
+  notificationPreferences?: Map<string, { discussion_notification?: string }>
 ): "help_request_created" | "discussion_digest" | "skip" | "standard" {
   // Skip system notifications - they should not generate emails
   if (body.type === "system") {
@@ -489,12 +494,8 @@ function classifyNotification(
   if (body.type === "help_request") {
     const action = (body as unknown as { action?: string }).action;
     if (action === "created") {
-      // Check if user has disabled help request notifications
-      const prefs = notificationPreferences?.get(`${userId}|${classId}`);
-      const helpPref = prefs?.help_request_creation_notification || "all";
-      if (helpPref === "none") {
-        return "skip";
-      }
+      // The recipient's help request preferences (per queue, #1015) are checked when the digest is
+      // sent, through should_notify_help_request_creation_batch.
       return "help_request_created";
     }
     return "skip";
@@ -572,21 +573,23 @@ async function archiveMessage(
   adminSupabase: SupabaseClient<Database>,
   msgId: number,
   scope: Sentry.Scope
-): Promise<boolean> {
+): Promise<ArchiveOutcome> {
   try {
     // The `error` FIELD, not just a throw. supabase-js resolves RPC failures rather than rejecting,
     // so the try/catch alone never saw them: every archive "succeeded", the disabled-email path
     // logged that it had archived the whole batch and returned work-done, and the messages were
-    // still in the queue with vt pushed out an hour. Returning a boolean rather than swallowing it
-    // is what lets the caller tell a real suppression from a failed one.
-    const { error } = await adminSupabase.schema("pgmq_public").rpc("archive", {
+    // still in the queue with vt pushed out an hour. Returning the outcome rather than swallowing it
+    // is what lets the caller tell a real suppression from a failed one. The RPC's own result
+    // matters too: false means the message was no longer in the queue, so this call archived
+    // nothing ("absent", not a failure).
+    const { data, error } = await adminSupabase.schema("pgmq_public").rpc("archive", {
       queue_name: "notification_emails",
       message_id: msgId
     });
     if (error) {
       throw error;
     }
-    return true;
+    return classifyArchiveResult({ data, error });
   } catch (error) {
     // Clone before annotating. Callers pass long-lived scopes -- runBatchHandler's `scope` lives
     // for the isolate, and `emailScope` spans a whole batch -- so setting `archive_error` on the
@@ -603,7 +606,7 @@ async function archiveMessage(
     });
     Sentry.captureException(error, archiveScope);
     console.error(`Failed to archive message ${msgId}: ${error}`);
-    return false;
+    return "failed";
   }
 }
 
@@ -841,7 +844,7 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
     const archiveResults = await Promise.all(
       pendingNotifications.map((n) => archiveMessage(adminSupabase, n.msg_id, scope))
     );
-    const archiveFailures = archiveResults.filter((ok) => !ok).length;
+    const archiveFailures = archiveResults.filter((outcome) => outcome === "failed").length;
     if (archiveFailures > 0) {
       // Reported as a failure, not folded into the success log. These messages are still in the
       // queue with vt pushed an hour out, so claiming the batch was suppressed hides a backlog
@@ -1066,11 +1069,12 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
         return Array.from(allClassIds).some((classId) => activeUserClassSet.has(`${email.user_id}|${classId}`));
       }) || [];
 
-    // Fetch notification preferences for discussion digest mode and help request filtering
+    // Fetch notification preferences for discussion digest mode. Help request creation preferences
+    // are applied per queue by should_notify_help_request_creation_batch below.
     const { data: notificationPrefs, error: notificationPrefsError } = await adminSupabase
       .schema("public")
       .from("notification_preferences")
-      .select("user_id, class_id, discussion_notification, help_request_creation_notification")
+      .select("user_id, class_id, discussion_notification")
       .in(
         "user_id",
         Array.from(allUserIds).filter((email) => email)
@@ -1092,15 +1096,11 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
     }
 
     // Build map of notification preferences for quick lookup
-    const notificationPrefsMap = new Map<
-      string,
-      { discussion_notification?: string; help_request_creation_notification?: string }
-    >();
+    const notificationPrefsMap = new Map<string, { discussion_notification?: string }>();
     for (const pref of notificationPrefs || []) {
       const key = `${pref.user_id}|${pref.class_id}`;
       notificationPrefsMap.set(key, {
-        discussion_notification: pref.discussion_notification,
-        help_request_creation_notification: pref.help_request_creation_notification
+        discussion_notification: pref.discussion_notification
       });
     }
 
@@ -1153,8 +1153,24 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
       request_body?: string;
       help_request_url?: string;
     };
+    // A help request email is worth sending for a short while only (HELP_REQUEST_EMAIL_MAX_AGE_MS).
+    // Older messages, whatever kept them in the queue, are archived unsent.
+    const nowMs = Date.now();
+    const expiredHelp = helpCreated.filter((n) => isHelpRequestEmailExpired(n.enqueued_at, nowMs));
+    const freshHelp = helpCreated.filter((n) => !isHelpRequestEmailExpired(n.enqueued_at, nowMs));
+    if (expiredHelp.length > 0) {
+      const outcomes = await Promise.all(expiredHelp.map((n) => archiveMessage(adminSupabase, n.msg_id, scope)));
+      // Only archives this call made: "absent" means another worker already took the message.
+      const archivedCount = outcomes.filter((outcome) => outcome === "archived").length;
+      if (archivedCount > 0) {
+        console.warn(
+          `Archived ${archivedCount} help request email(s) unsent: older than the help request email expiry`
+        );
+      }
+    }
+
     const digests = new Map<string, { user_id: string; class_id: number; items: DigestItem[]; msg_ids: number[] }>();
-    for (const n of helpCreated) {
+    for (const n of freshHelp) {
       const body = n.message.body as unknown as NotificationEnvelope & {
         action: string;
         help_request_id: number;
@@ -1199,91 +1215,64 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
       return filteredEmails?.find((e) => e.user_id === userId) || null;
     };
 
-    // For users with "only_active_queue" preference, fetch their active queue assignments
-    // to filter digest items to only queues they're currently working
-    const usersNeedingQueueCheck = new Set<string>();
-    const queueIdsToCheck = new Set<number>();
-    for (const { user_id, class_id, items } of digests.values()) {
-      const prefs = notificationPrefsMap.get(`${user_id}|${class_id}`);
-      if (prefs?.help_request_creation_notification === "only_active_queue") {
-        usersNeedingQueueCheck.add(user_id);
-        for (const item of items) {
-          if (item.help_queue_id) queueIdsToCheck.add(item.help_queue_id);
-        }
+    // Ask the database, at send time, which (user, queue) pairs still want a help request creation
+    // notification: the per-queue override, else the class-wide preference, else the default, and
+    // for only_active_queue whether the user is working that queue now (#1015). This is the rule
+    // create_help_request_notification applied when it created the rows; asking again drops items
+    // for anyone who turned notifications off, or stopped working a queue, since then.
+    let allowedPairs = new Set<string>();
+    let decisionsFailed = false;
+    const decisionPairs = digestDecisionPairs(digests.values());
+    if (decisionPairs.p_user_ids.length > 0) {
+      const askForDecisions = () =>
+        adminSupabase.schema("public").rpc("should_notify_help_request_creation_batch", decisionPairs);
+      let { data: decisions, error: decisionsError } = await askForDecisions();
+      // A transient failure gets one immediate second try. A missing function (PGRST202) does not:
+      // it stays missing until the migration runs.
+      if (decisionsError && decisionFailureKind(decisionsError) === "transient") {
+        ({ data: decisions, error: decisionsError } = await askForDecisions());
       }
-    }
-
-    // Fetch active queue assignments for users with "only_active_queue" preference
-    // help_queue_assignments uses ta_profile_id (profile ID), so we need to map to user_id via user_roles
-    let activeQueueAssignments: { user_id: string; help_queue_id: number }[] = [];
-    if (usersNeedingQueueCheck.size > 0 && queueIdsToCheck.size > 0) {
-      // First get the profile_id -> user_id mapping for users we care about
-      const { data: userProfileMappings, error: mappingError } = await adminSupabase
-        .schema("public")
-        .from("user_roles")
-        .select("user_id, private_profile_id")
-        .in("user_id", Array.from(usersNeedingQueueCheck))
-        .not("private_profile_id", "is", null)
-        .limit(1000);
-
-      if (mappingError) {
-        scope.setContext("user_profile_mapping_error", {
-          error: mappingError.message,
-          users_count: usersNeedingQueueCheck.size
+      if (decisionsError) {
+        decisionsFailed = true;
+        // Fail closed: without the decisions a muted queue, or a recipient who is no longer staff,
+        // cannot be told apart, so nothing is sent. The messages are not archived: they come back
+        // when the read's visibility timeout (one hour) runs out, until they pass the help request
+        // email expiry above. Retries are bounded by age, not by read_ct, which also counts failed
+        // sends and context fetches.
+        const kind = decisionFailureKind(decisionsError);
+        const freshMessageCount = freshHelp.length;
+        scope.setTag("help_request_digest_decisions_failure", kind);
+        scope.setContext("help_request_digest_decisions_error", {
+          error: decisionsError.message,
+          code: decisionsError.code,
+          kind,
+          triples_count: decisionPairs.p_user_ids.length,
+          left_for_retry: freshMessageCount
         });
-        Sentry.captureException(mappingError, scope);
-        console.error(`Error fetching user profile mappings: ${mappingError.message}`);
-        // Continue without filtering - will send all notifications
-      } else if (userProfileMappings && userProfileMappings.length > 0) {
-        // Build profile_id -> user_id map
-        const profileToUserMap = new Map<string, string>();
-        for (const mapping of userProfileMappings) {
-          if (mapping.private_profile_id) {
-            profileToUserMap.set(mapping.private_profile_id, mapping.user_id);
-          }
+        if (kind === "not_deployed") {
+          // Functions deployed ahead of the migration that defines the batch function (#1015).
+          Sentry.captureMessage(
+            "should_notify_help_request_creation_batch is missing: the notification migration has not been applied",
+            scope
+          );
+          console.error(
+            `Help request notification decisions unavailable: should_notify_help_request_creation_batch is not deployed (PGRST202); ` +
+              `${freshMessageCount} message(s) held until it is, or until they expire`
+          );
+        } else {
+          Sentry.captureException(decisionsError, scope);
+          console.error(
+            `Error fetching help request notification decisions after a retry: ${decisionsError.message}; ` +
+              `${freshMessageCount} message(s) left for the next read`
+          );
         }
-        const profileIds = Array.from(profileToUserMap.keys());
-
-        // Now fetch active queue assignments for these profiles
-        const { data: assignments, error: assignmentsError } = await adminSupabase
-          .schema("public")
-          .from("help_queue_assignments")
-          .select("ta_profile_id, help_queue_id")
-          .in("help_queue_id", Array.from(queueIdsToCheck))
-          .in("ta_profile_id", profileIds)
-          .eq("is_active", true)
-          .is("ended_at", null)
-          .limit(1000);
-
-        if (assignmentsError) {
-          scope.setContext("queue_assignments_fetch_error", {
-            error: assignmentsError.message,
-            profiles_count: profileIds.length,
-            queues_count: queueIdsToCheck.size
-          });
-          Sentry.captureException(assignmentsError, scope);
-          console.error(`Error fetching queue assignments: ${assignmentsError.message}`);
-          // Continue without filtering - will send all notifications
-        } else if (assignments) {
-          // Map profile_id back to user_id
-          activeQueueAssignments = assignments
-            .filter((a) => profileToUserMap.has(a.ta_profile_id))
-            .map((a) => ({
-              user_id: profileToUserMap.get(a.ta_profile_id)!,
-              help_queue_id: a.help_queue_id
-            }));
-        }
+      } else {
+        allowedPairs = allowedDigestPairs(decisions ?? []);
       }
     }
 
-    // Build a set of active user+queue combinations for quick lookup
-    const activeUserQueueSet = new Set<string>();
-    for (const assignment of activeQueueAssignments) {
-      activeUserQueueSet.add(`${assignment.user_id}|${assignment.help_queue_id}`);
-    }
-
-    // Send digests
-    for (const { user_id, class_id, items, msg_ids } of digests.values()) {
+    // Send digests (none when the decisions could not be fetched; see above)
+    for (const { user_id, class_id, items, msg_ids } of decisionsFailed ? [] : digests.values()) {
       const recipient = recipientByUserId(user_id, class_id);
       const course = courses?.find((c) => c.id === class_id);
       type MaybeClonableScope = { clone?: () => Sentry.Scope };
@@ -1302,23 +1291,15 @@ export async function processBatch(adminSupabase: ReturnType<typeof createClient
         continue;
       }
 
-      // For users with "only_active_queue" preference, filter items to only queues they're currently working
-      const prefs = notificationPrefsMap.get(`${user_id}|${class_id}`);
-      let filteredItems = items;
-      if (prefs?.help_request_creation_notification === "only_active_queue") {
-        filteredItems = items.filter((item) => {
-          if (!item.help_queue_id) return false;
-          return activeUserQueueSet.has(`${user_id}|${item.help_queue_id}`);
+      // Keep only the items whose queue this recipient still wants notifications for.
+      const filteredItems = filterDigestItems(user_id, class_id, items, allowedPairs);
+      if (filteredItems.length === 0) {
+        emailScope.setContext("skip_reason", {
+          reason: "help_request_notifications_off_for_queues",
+          original_count: items.length
         });
-        // If no items remain after filtering, archive and skip
-        if (filteredItems.length === 0) {
-          emailScope.setContext("skip_reason", {
-            reason: "only_active_queue_no_active_items",
-            original_count: items.length
-          });
-          await Promise.all(msg_ids.map((id) => archiveMessage(adminSupabase, id, emailScope)));
-          continue;
-        }
+        await Promise.all(msg_ids.map((id) => archiveMessage(adminSupabase, id, emailScope)));
+        continue;
       }
 
       const subject = `${course?.name || "Course"} - Help requests digest (${filteredItems.length})`;

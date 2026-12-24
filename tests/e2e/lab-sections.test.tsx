@@ -207,6 +207,41 @@ test.describe("Lab Sections Page", () => {
     // The edited description is rendered back in the table for that section.
     await expect(row.getByText(updatedDescription)).toBeVisible();
   });
+  test("Instructors can set a lab section's time zone (#986)", async ({ page }) => {
+    // "<Lab Section 17>" (16:00-17:00, seeded with no time zone) is not a substring of any other
+    // seeded section name.
+    const sectionName = "<Lab Section 17>";
+    const row = page.getByRole("row").filter({ hasText: sectionName });
+    await expect(row).toBeVisible();
+    // Same zone as the course: no label.
+    await expect(row.getByText("4:00 PM - 5:00 PM", { exact: true })).toBeVisible();
+
+    await row.getByRole("button", { name: "Edit lab section" }).click();
+    await expect(page.getByText("Edit Lab Section")).toBeVisible();
+    const picker = page.getByLabel("Time Zone", { exact: true });
+    await expect(picker).toHaveValue("");
+    await picker.selectOption("America/Los_Angeles");
+    await page.getByRole("button", { name: "Update" }).click();
+    await expect(page.getByText("Edit Lab Section")).toBeHidden();
+
+    // The times are kept as entered and now carry the section's zone.
+    await expect(row.getByText("4:00 PM - 5:00 PM PT", { exact: true })).toBeVisible();
+    await expect
+      .poll(async () => {
+        const { data } = await supabase
+          .from("lab_sections")
+          .select("time_zone, start_time, end_time")
+          .eq("class_id", course.id)
+          .eq("name", sectionName)
+          .single();
+        return data;
+      })
+      .toEqual({ time_zone: "America/Los_Angeles", start_time: "16:00:00", end_time: "17:00:00" });
+
+    // Reopening the dialog shows the saved zone.
+    await row.getByRole("button", { name: "Edit lab section" }).click();
+    await expect(page.getByLabel("Time Zone", { exact: true })).toHaveValue("America/Los_Angeles");
+  });
   test("Instructors can delete a lab section", async ({ page }) => {
     // Regression test for "instructors unable to delete a lab section":
     // TableController.delete() soft-deletes via `UPDATE ... SET deleted_at`, but
