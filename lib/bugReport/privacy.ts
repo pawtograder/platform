@@ -2482,6 +2482,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _due_date_lookup_allowed: "none",
   _eval_rubric_report_filter: "none",
   _grade_targets_for_submission: "none",
+  // Whether a grader_results.errors payload is a failure; returns a boolean only.
+  _grader_result_errors_indicate_failure: "none",
   _help_request_public_payload: { $: "none", "$.data": { $table: "help_requests" } },
   _materialize_bare_check_regrade_comment: "none",
   _rubric_check_application_stats: "none",
@@ -2696,6 +2698,9 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   check_no_submission_release_dates: "none",
   check_required_check_satisfied_for_uncovered: "none",
+  // Self Review filter check (#1052): { submission_ids: [...], mismatches: [{ submission_id,
+  // student_profile_id, status }] }. Ids and status labels only.
+  check_self_review_filter_for_submissions: "none",
   check_unified_realtime_authorization: "none",
   claim_assignment_repo_setup: "none",
   claim_discord_guild: {
@@ -2933,6 +2938,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   get_all_class_metrics: "none",
   // UNCERTAIN: Returns a vault secret (hashing pepper), not personal data; no 'secret' kind exists, so marked free_text so it is always redacted
   get_assessment_export_pepper: "free_text",
+  // Ids of assignments whose grading rubric has checks; no personal data.
+  get_assignment_ids_with_hand_grading: "none",
   get_assignment_llm_metrics: "none",
   // UNCERTAIN: grader_result_score: score-like name; grade or configuration?; grading_total_score: score-like name; grade or configuration?
   get_assignments_for_student_dashboard: {
@@ -2956,6 +2963,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].grader_result_id": "none",
     "$[*].grader_result_max_score": "none",
     "$[*].grader_result_score": "grade",
+    "$[*].grader_run_failed": "none",
     "$[*].grading_rubric_id": "none",
     "$[*].grading_submission_review_completed_at": "none",
     "$[*].grading_submission_review_id": "none",
@@ -3149,6 +3157,9 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   get_my_regrade_request_notification_setting: "none",
   get_rubric_check_application_stats: "none",
   get_rubric_report_cohort_members: "none",
+  // Self-review status per student on one assignment (#1052): one object,
+  // { "<student private profile id>": "<self-review progress status>" }. Ids and statuses only; no dates.
+  get_self_review_status_for_assignment: "none",
   // UNCERTAIN: detail: error or sync message; free_text assumes upstream errors can echo usernames or emails
   get_stuck_discord_membership_alerts: {
     "$[*].affected_users": "none",
@@ -3459,6 +3470,9 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // DRAFT: new entry, review and remove this comment
   release_code_walk_reviews_for_assignment: "none",
   release_grading_reviews_for_submissions: "none",
+  // { affected: <row count>, mismatches: [{ submission_id, student_profile_id, status }] } (#1052).
+  // A count, ids and status labels only.
+  release_grading_reviews_if_self_review_matches: "none",
   release_instructor_only_gradebook_column: "none",
   remove_course_gemini_key: "none",
   reorder_surveys_in_series: "none",
@@ -3487,6 +3501,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   save_forgejo_group_repo: "none",
   // DRAFT: new entry, review and remove this comment
   seed_default_class_roles: "none",
+  // Internal: not executable by clients (#1052). Profile ids and status labels only.
+  self_review_statuses: { "$[*].status": "none", "$[*].student_profile_id": "none" },
   send_signup_welcome_message: "none",
   set_class_template_overrides: "none",
   set_course_gemini_key: "none",
@@ -3550,6 +3566,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // DRAFT: new entry, review and remove this comment
   unrelease_code_walk_reviews_for_assignment: "none",
   unrelease_grading_reviews_for_submissions: "none",
+  // Same shape as release_grading_reviews_if_self_review_matches.
+  unrelease_grading_reviews_if_self_review_matches: "none",
   update_api_gateway_call: "none",
   update_card_progress: "none",
   update_class_late_tokens_per_student: "none",

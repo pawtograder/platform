@@ -140,7 +140,8 @@ type SubmissionContextType = {
   submissionController: SubmissionController;
 };
 
-const SubmissionContext = createContext<SubmissionContextType | null>(null);
+/** Exported so tests can supply a minimal controller; components use SubmissionProvider. */
+export const SubmissionContext = createContext<SubmissionContextType | null>(null);
 
 export function SubmissionProvider({
   submission_id: initial_submission_id,
@@ -922,24 +923,29 @@ export function useSubmissionReviewForRubric(rubricId?: number | null): Submissi
   const reviews = useSubmissionReviews();
   const isReadOnly = useIsReadOnly();
 
-  const [submissionReview, setSubmissionReview] = useState<SubmissionReview | undefined>(undefined);
-
+  // Derived during render, so the first render already has the review when the list is loaded.
+  // Setting it from an effect left one render without it, and the rubric sidebar flashed a
+  // criterion's worth ("20 pts") before the tally of a released review replaced it.
+  const desiredReview = useMemo(
+    () =>
+      rubricId && submission && controller
+        ? reviews?.find((review) => review.submission_id === submission.id && review.rubric_id === rubricId)
+        : undefined,
+    [rubricId, submission, controller, reviews]
+  );
+  // Updates to that row arrive through getById; they win over the list's copy of the same row.
+  const [live, setLive] = useState<{ id: number; review: SubmissionReview } | undefined>(undefined);
+  const desiredReviewId = desiredReview?.id;
   useEffect(() => {
-    if (!rubricId || !submission || !controller) {
-      setSubmissionReview(undefined);
+    if (desiredReviewId === undefined || !controller) {
       return;
     }
-    const desiredReview = reviews?.find(
-      (review) => review.submission_id === submission.id && review.rubric_id === rubricId
-    );
-    if (desiredReview) {
-      setSubmissionReview(desiredReview);
-      const { unsubscribe } = controller.submission_reviews.getById(desiredReview.id, (updatedReview) => {
-        setSubmissionReview(updatedReview);
-      });
-      return () => unsubscribe();
-    }
-  }, [rubricId, submission, controller, reviews]);
+    const { unsubscribe } = controller.submission_reviews.getById(desiredReviewId, (updatedReview) => {
+      if (updatedReview) setLive({ id: desiredReviewId, review: updatedReview });
+    });
+    return () => unsubscribe();
+  }, [desiredReviewId, controller]);
+  const submissionReview = live && live.id === desiredReviewId ? live.review : desiredReview;
 
   // Mirror the same release gate the singular review hooks already apply: a real student
   // wouldn't see an unreleased review row, so the rubric sidebar's per-rubric review (and
@@ -949,6 +955,30 @@ export function useSubmissionReviewForRubric(rubricId?: number | null): Submissi
     return undefined;
   }
   return submissionReview;
+}
+
+/**
+ * Whether this submission's reviews have loaded, so "no review for this rubric" can be told apart
+ * from "not loaded yet". True outside a submission (nothing to wait for).
+ */
+export function useSubmissionReviewsLoaded(): boolean {
+  const ctx = useContext(SubmissionContext);
+  const table = ctx?.submissionController?.submission_reviews;
+  const [loadedTable, setLoadedTable] = useState<unknown>(() => (table?.ready ? table : undefined));
+  useEffect(() => {
+    if (!table || table.ready) {
+      return;
+    }
+    let cancelled = false;
+    table.readyPromise.then(() => {
+      if (!cancelled) setLoadedTable(table);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [table]);
+  if (!table) return true;
+  return table.ready || loadedTable === table;
 }
 export function useWritableReferencingRubricChecks(rubric_check_id: number | null | undefined) {
   const referencingChecks = useReferencingRubricChecks(rubric_check_id);

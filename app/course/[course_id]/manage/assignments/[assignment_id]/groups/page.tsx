@@ -36,12 +36,13 @@ import {
 } from "@chakra-ui/react";
 import { useShow } from "@refinedev/core";
 import { useParams } from "next/navigation";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaArrowRight, FaCopy, FaEdit, FaRegTimesCircle, FaDownload } from "react-icons/fa";
 import BulkAssignGroup from "./bulkCreateGroupModal";
 import BulkModifyGroup from "./bulkModifyGroup";
 import CreateNewGroup from "./createNewGroupModal";
 import { findGroupForProfileOnAssignment } from "./groupMembershipUtils";
+import { refreshGroupsAfterWrite } from "./refreshGroupsAfterWrite";
 import { GroupCreateData, GroupManagementProvider, useGroupManagement } from "./GroupManagementContext";
 import useTags from "@/hooks/useTags";
 import TagDisplay from "@/components/ui/tag";
@@ -106,14 +107,29 @@ type CopyGroupsResult = {
   groups_preserved?: number;
 };
 
+/** A function that says whether the calling component is still mounted. */
+function useIsMounted(): () => boolean {
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  return useCallback(() => mounted.current, []);
+}
+
 function CopyGroupsFromAssignmentDialog({
   assignment,
   course_id,
-  sourceAssignments
+  sourceAssignments,
+  pageIsOpen
 }: {
   assignment: Assignment;
   course_id: number;
   sourceAssignments: Assignment[];
+  /** Whether Manage Groups is still on screen; see refreshGroupsAfterWrite. */
+  pageIsOpen: () => boolean;
 }) {
   const errorRole = useStaffErrorRole();
   const courseController = useCourseController();
@@ -144,11 +160,6 @@ function CopyGroupsFromAssignmentDialog({
         supabase
       )) as CopyGroupsResult;
 
-      await Promise.all([
-        courseController.assignmentGroupsWithMembers.refetchAll(),
-        courseController.userRolesWithProfiles.refetchAll()
-      ]);
-
       const parts = [
         `${result.groups_processed ?? 0} group(s) copied`,
         `${result.members_copied ?? 0} member(s) assigned`
@@ -170,6 +181,7 @@ function CopyGroupsFromAssignmentDialog({
       });
       setOpen(false);
       setSourceAssignmentId("");
+      await refreshGroupsAfterWrite(courseController, true, pageIsOpen);
     } catch (error) {
       Sentry.captureException(error);
       toaster.create({
@@ -252,6 +264,8 @@ function CopyGroupsFromAssignmentDialog({
 function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignment; course_id: number }) {
   const errorRole = useStaffErrorRole();
   const courseController = useCourseController();
+  // Publish and Copy can outlast the page; their reload warning is for this page only.
+  const pageIsOpen = useIsMounted();
   // Staging group changes and publishing them need publish_groups (#1010).
   const canEditGroups = useCapability("publish_groups");
   // Copy Groups writes the groups at once, without staging, so it needs manage_groups.
@@ -327,6 +341,8 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
    */
   const publishChanges = async () => {
     setLoading(true);
+    // True once every staged change was published without errors.
+    let saved = false;
     try {
       const { data, error } = await (supabase.rpc as CallableFunction)("publish_assignment_group_changes", {
         p_class_id: course_id,
@@ -404,6 +420,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
 
         clearGroupsToCreate();
         clearMovesToFulfill();
+        saved = true;
       }
     } catch (e) {
       console.error(e);
@@ -419,14 +436,9 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
         type: "error"
       });
     } finally {
-      try {
-        await Promise.all([
-          courseController.assignmentGroupsWithMembers.refetchAll(),
-          courseController.userRolesWithProfiles.refetchAll()
-        ]);
-      } catch (refetchErr) {
-        Sentry.captureException(refetchErr);
-      }
+      // Reload even after an error: a publish that reported errors, or whose response was lost,
+      // may still have changed groups.
+      await refreshGroupsAfterWrite(courseController, saved, pageIsOpen);
       setLoading(false);
     }
   };
@@ -467,6 +479,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
             assignment={assignment}
             course_id={course_id}
             sourceAssignments={orderedSourceAssignments}
+            pageIsOpen={pageIsOpen}
           />
         )}
       </Flex>
