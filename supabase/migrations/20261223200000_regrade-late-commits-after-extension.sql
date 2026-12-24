@@ -2136,10 +2136,10 @@ $$;
 -- names: a profile of that name in the class, or a new private profile that no
 -- user holds. A person's comment always has an author they hold
 -- (authorizeforprofile(author) in the comment insert policies), so a comment
--- whose author no user_roles row holds is the autograder's. Annotations by an
--- author named like an enrolled person still count as hand grading. So would a
--- staff member's comments after their user_roles row is deleted (an enrollment
--- sync that removes them), which then count as the autograder's.
+-- whose author no user_roles row holds is the autograder's. Two cases come out
+-- wrong: annotations by an author named like an enrolled person still count as
+-- hand grading, and a staff member's comments count as the autograder's once
+-- their user_roles row is deleted (an enrollment sync that removes them).
 create or replace function public._deadline_regrade_active_state(
   p_assignment_id bigint, p_profile_id uuid, p_assignment_group_id bigint
 ) returns table (
