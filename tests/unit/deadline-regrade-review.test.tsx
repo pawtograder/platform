@@ -223,6 +223,39 @@ describe("deadline regrade helpers", () => {
     ).toBe("idle");
   });
 
+  it("says why a preview still marked in flight no longer counts", () => {
+    const now = Date.parse("2026-12-20T12:00:00Z");
+    const base = { decision: "pending" as const, preview_in_flight: true };
+    expect(
+      lib.lostPreview(
+        { ...base, staged_triggered_at: "2026-12-20T09:00:00Z", staged_started_at: "2026-12-20T11:00:00Z" },
+        now
+      )
+    ).toBe("timed_out");
+    expect(
+      lib.lostPreview({ ...base, staged_triggered_at: "2026-12-19T11:00:00Z", staged_started_at: null }, now)
+    ).toBe("never_started");
+    // Still within its limits, finished, or decided: nothing is lost.
+    expect(
+      lib.lostPreview(
+        { ...base, staged_triggered_at: "2026-12-20T09:00:00Z", staged_started_at: "2026-12-20T11:45:00Z" },
+        now
+      )
+    ).toBeNull();
+    expect(
+      lib.lostPreview(
+        { ...base, preview_in_flight: false, staged_triggered_at: "2026-12-19T11:00:00Z", staged_started_at: null },
+        now
+      )
+    ).toBeNull();
+    expect(
+      lib.lostPreview(
+        { ...base, decision: "skipped", staged_triggered_at: "2026-12-19T11:00:00Z", staged_started_at: null },
+        now
+      )
+    ).toBeNull();
+  });
+
   it("stages all rows, stopping at an error that would repeat for every row", async () => {
     const stage = jest.fn(async (n: number) => {
       if (n === 2) throw new Error("GitHub API secondary rate limit exceeded");
@@ -437,6 +470,30 @@ describe("regrade-late-commits page", () => {
       expect(mockToasterCreate).toHaveBeenCalledWith(expect.objectContaining({ title: "Preview cancelled" }))
     );
     await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel preview" })).toBeNull());
+    expect((screen.getByRole("button", { name: "Finish review" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("says when a preview run timed out or never started, and offers grading it again", async () => {
+    const lostRow = { staged_status: "grading" as const, staged_submission_id: null, preview_in_flight: true };
+    setRows(
+      [
+        candidate(1, {
+          ...lostRow,
+          staged_triggered_at: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
+          staged_started_at: null
+        }),
+        candidate(2, {
+          ...lostRow,
+          staged_triggered_at: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+          staged_started_at: new Date(Date.now() - 45 * 60 * 1000).toISOString()
+        })
+      ],
+      [1, 2].map((id) => comparison(id, { staged_submission_id: null, staged_score: null }))
+    );
+    renderPage();
+    expect(await screen.findByText("preview run never started")).toBeTruthy();
+    expect(screen.getByText("preview run timed out")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Retry grading" })).toHaveLength(2);
     expect((screen.getByRole("button", { name: "Finish review" }) as HTMLButtonElement).disabled).toBe(false);
   });
 

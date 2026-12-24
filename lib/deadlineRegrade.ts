@@ -249,6 +249,19 @@ export function previewProgress(
 }
 
 /**
+ * Why a preview the database still marks in flight no longer counts (previewProgress is idle): its
+ * run started more than 30 minutes ago and never reported ("timed_out"), or it waited a day for a
+ * runner and never started ("never_started"). Null for any other candidate.
+ */
+export function lostPreview(
+  c: Pick<DeadlineRegradeCandidate, "decision" | "preview_in_flight" | "staged_triggered_at" | "staged_started_at">,
+  now: number = Date.now()
+): "timed_out" | "never_started" | null {
+  if (c.decision !== "pending" || !c.preview_in_flight || previewProgress(c, now) !== "idle") return null;
+  return c.staged_started_at ? "timed_out" : "never_started";
+}
+
+/**
  * The grade Promote replaces and what it becomes, in one line, for example
  * "95, released, includes 10 hand-graded points, 2 grading comments, becomes 90, unreleased".
  */

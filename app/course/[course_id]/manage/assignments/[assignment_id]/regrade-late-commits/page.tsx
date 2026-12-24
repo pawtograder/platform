@@ -19,6 +19,7 @@ import {
   fetchRegradeCandidates,
   fetchRegradeComparisons,
   isReviewReplacedError,
+  lostPreview,
   previewProgress,
   REVIEW_REPLACED_MESSAGE,
   RegradeComparison,
@@ -48,6 +49,8 @@ function isActivelyGrading(c: DeadlineRegradeCandidate): boolean {
 
 /** What the Promote confirmation is about: hand grading it replaces, a lower score, or both. */
 type PromoteConfirmation = { candidate: DeadlineRegradeCandidate; comparison: RegradeComparison };
+
+const LOST_PREVIEW_TEXT = { timed_out: "timed out", never_started: "never started" } as const;
 
 function scoreText(s: number | null): string {
   return s === null || s === undefined ? "—" : `${s}`;
@@ -574,6 +577,7 @@ export default function RegradeLateCommitsPage() {
             const isSkipped = c.decision === "skipped";
             const progress = previewProgress(c);
             const grading = progress !== "idle";
+            const lost = lostPreview(c);
             const stagedId = cmp?.staged_submission_id ?? c.staged_submission_id;
             const graded = c.staged_status === "graded" && stagedId !== null;
             const failed = c.staged_status === "error" && !grading;
@@ -656,6 +660,12 @@ export default function RegradeLateCommitsPage() {
                       <ReportBlock>
                         <Link href={`${submissionsBase}/${stagedId}/files`}>{scoreText(newScore)}</Link>
                       </ReportBlock>
+                      {/* A retry of a graded preview was lost; the earlier result above is still the one Promote uses. */}
+                      {lost && (
+                        <Text fontSize="xs" color="fg.muted">
+                          grading again {LOST_PREVIEW_TEXT[lost]}
+                        </Text>
+                      )}
                       {/* A retry of a graded preview failed; the earlier result above is still the one Promote uses. */}
                       {c.staged_error && !grading && (
                         <>
@@ -674,6 +684,13 @@ export default function RegradeLateCommitsPage() {
                           )}
                         </>
                       )}
+                    </VStack>
+                  ) : lost ? (
+                    <VStack align="start" gap={0}>
+                      <Text color="fg.muted">—</Text>
+                      <Text fontSize="xs" color="fg.muted">
+                        preview run {LOST_PREVIEW_TEXT[lost]}
+                      </Text>
                     </VStack>
                   ) : (
                     <Text color="fg.muted">—</Text>
