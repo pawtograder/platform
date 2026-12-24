@@ -54,8 +54,8 @@ jest.mock("@/lib/deadlineRegrade", () => ({
 }));
 
 const lib = jest.requireActual("@/lib/deadlineRegrade") as typeof import("@/lib/deadlineRegrade");
-// eslint-disable-next-line @typescript-eslint/no-require-imports
 const RegradeLateCommitsPage =
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
   require("@/app/course/[course_id]/manage/assignments/[assignment_id]/regrade-late-commits/page")
     .default as React.ComponentType;
 
