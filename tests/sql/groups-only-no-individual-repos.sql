@@ -1,8 +1,13 @@
--- Regression proof harness for 20261224170000_groups_only_no_individual_repos.sql (#1195).
+-- Disposable-database checks for supabase/migrations/20261224170000_groups_only_no_individual_repos.sql
+-- (#1195): no individual repositories or manual stubs on groups-only assignments, and no individual
+-- submissions there.
 --
--- Makes its own fixtures and ends in ROLLBACK. Run against local Supabase PG17:
---
---   psql postgresql://postgres:postgres@127.0.0.1:54322/postgres -v ON_ERROR_STOP=1 -f tests/manual/groups_only_no_individual_repos.sql
+-- Run against a fully migrated, disposable Supabase database, never production:
+--   docker exec -i supabase_db_<project> psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
+--     < tests/sql/groups-only-no-individual-repos.sql
+-- CI runs it in the "Run groups-only repository SQL tests" step of .github/workflows/deploy.yml.
+-- Everything runs in one transaction that is rolled back. Prints a PASS/FAIL line per check, then
+-- "groups-only-no-individual-repos: all checks passed"; any failed check raises at the end.
 --
 -- Scenarios:
 --   1. create_all_repos_for_assignment_internal:
@@ -27,14 +32,26 @@
 --      - 'both': accepts ungrouped student profile
 --   8. get_assignments_for_student_dashboard:
 --      - ungrouped student on a 'groups' assignment with NO repository gets 1 row cleanly with NULL repository columns
+--   9. _deadline_regrade_enumerate (#815's late-commit regrade):
+--      - 'groups': an ungrouped student's leftover personal repo is NOT a candidate; the group repo is
+--      - 'both': the same personal repo IS a candidate
+--  10. create_all_repos_for_assignment_internal keeps #1538's source guards (20261224150000) under the #1195 gating:
+--      - no handout: warns and returns (no exception, no repositories), even with a group formed
+--      - fork_from_prior_assignment: a source repo whose creation failed is not forked, individual or group
+--  11. Group loops are not gated on group_config: an assignment switched from groups to individual after its
+--      groups formed still gives the group a repository (and, for no_submission, a stub)
 
 \set ON_ERROR_STOP on
+\set QUIET on
 \timing off
+-- Discard the result rows of the fixture and helper SELECTs; failures are collected in t_result.
+\o /dev/null
+set client_min_messages = error;
 begin;
 
-create temp table t_result(name text, ok boolean, detail text);
+create temp table t_result(seq serial, name text, ok boolean, detail text);
 create or replace function pg_temp.check(p_name text, p_ok boolean, p_detail text default null) returns void
-language sql as $$ insert into t_result values (p_name, coalesce(p_ok, false), p_detail) $$;
+language sql as $$ insert into t_result (name, ok, detail) values (p_name, coalesce(p_ok, false), p_detail) $$;
 
 create temp table fx_class(id bigint, slug text);
 with c as (
@@ -78,12 +95,14 @@ create or replace function pg_temp.mk_assignment(
   p_slug text,
   p_group public.assignment_group_mode,
   p_repo_mode public.assignment_repo_mode default 'template_only_staff',
-  p_sub_mode public.submission_mode default 'push'
+  p_sub_mode public.submission_mode default 'push',
+  -- fork_from_prior_assignment only: the assignment whose repositories are forked.
+  p_source bigint default null
 ) returns bigint language sql as $$
   with s as (insert into public.assignment_self_review_settings (class_id) values (pg_temp.cls()) returning id)
   insert into public.assignments (
     class_id, title, slug, due_date, release_date,
-    group_config, repo_mode, submission_mode, template_repo,
+    group_config, repo_mode, submission_mode, template_repo, source_assignment_id,
     protect_block_force_push,
     git_provider, self_review_setting_id
   )
@@ -91,7 +110,9 @@ create or replace function pg_temp.mk_assignment(
     pg_temp.cls(), p_slug, p_slug,
     now() + interval '7 days', now() + interval '1 day',
     p_group, p_repo_mode, p_sub_mode,
-    case when p_repo_mode in ('none', 'no_submission') then null else 'test-org-1195/handout-' || p_slug end,
+    case when p_repo_mode in ('none', 'no_submission', 'fork_from_prior_assignment') then null
+         else 'test-org-1195/handout-' || p_slug end,
+    p_source,
     case when p_repo_mode in ('none', 'no_submission') then false else true end,
     'github', s.id
   from s returning id
@@ -347,9 +368,184 @@ select pg_temp.check(
     where id = pg_temp.a('grp_repo') and repository_id is null and repository is null) = 1
 );
 
-select case when ok then 'PASS' else 'FAIL' end as result, name, coalesce(detail, '') as detail
-  from t_result order by name;
-select count(*) filter (where not ok) as failures, count(*) as checks from t_result;
-do $$ begin if exists (select 1 from t_result where not ok) then raise exception 'groups_only_no_individual_repos checks failed'; end if; end $$;
+-- ============================================================================
+-- 9. _deadline_regrade_enumerate (#815): late-commit candidates on groups vs both
+-- ============================================================================
+-- Each assignment has TeamAlpha (s1 + s2) with its group repository, and a personal repository
+-- for ungrouped s3 left from before #1195 (inserted directly: release no longer creates it on
+-- 'groups'). Both repositories have a push inside the window a class-wide extension opens, from
+-- one day before the due date to the due date. The assignments stay unreleased so that no trigger
+-- creates repositories; the enumeration does not look at the release date.
+select set_config('request.jwt.claims', '', true);
+insert into fx_a values
+  ('grp_regrade',  pg_temp.mk_assignment('grp-regrade',  'groups', 'template_only_staff', 'push')),
+  ('both_regrade', pg_temp.mk_assignment('both-regrade', 'both',   'template_only_staff', 'push'));
 
+-- Groups by (assignment, name), for the assignments below that have more than one.
+create or replace function pg_temp.gn(p_a text, p_name text) returns bigint language sql as $$
+  select ag.id from public.assignment_groups ag where ag.assignment_id = pg_temp.a(p_a) and ag.name = p_name
+$$;
+create or replace function pg_temp.mk_group(p_a text, p_name text, p_members text[]) returns bigint language plpgsql as $$
+declare v_id bigint;
+begin
+  insert into public.assignment_groups (assignment_id, class_id, name)
+  values (pg_temp.a(p_a), pg_temp.cls(), p_name) returning id into v_id;
+  insert into public.assignment_groups_members (assignment_group_id, assignment_id, class_id, profile_id, added_by)
+  select v_id, pg_temp.a(p_a), pg_temp.cls(), pg_temp.priv(m), pg_temp.priv('instr') from unnest(p_members) m;
+  return v_id;
+end $$;
+create or replace function pg_temp.mk_repo(
+  p_a text, p_name text, p_profile uuid, p_group bigint,
+  p_ready boolean default true, p_error text default null
+) returns bigint language sql as $$
+  insert into public.repositories (class_id, assignment_id, profile_id, assignment_group_id, repository,
+                                   is_github_ready, creation_error)
+  values (pg_temp.cls(), pg_temp.a(p_a), p_profile, p_group, 'test-org-1195/' || p_name, p_ready, p_error)
+  returning id
+$$;
+create or replace function pg_temp.late_push(p_a text, p_repo bigint, p_sha text) returns void language sql as $$
+  insert into public.repository_check_runs (class_id, repository_id, sha, commit_message, created_at, status)
+  select pg_temp.cls(), p_repo, p_sha, 'late work', a.due_date - interval '2 hours',
+         jsonb_build_object('created_by', 'github push by student', 'commit_date', a.due_date - interval '2 hours')
+    from public.assignments a where a.id = pg_temp.a(p_a)
+$$;
+
+create temp table fx_r(name text primary key, id bigint);
+select pg_temp.mk_group('grp_regrade', 'TeamAlpha', array['s1', 's2']);
+select pg_temp.mk_group('both_regrade', 'TeamAlpha', array['s1', 's2']);
+insert into fx_r values
+  ('grp_regrade_group', pg_temp.mk_repo('grp_regrade', 'grp-regrade-group-TeamAlpha', null, pg_temp.gn('grp_regrade', 'TeamAlpha'))),
+  ('grp_regrade_s3',    pg_temp.mk_repo('grp_regrade', 'grp-regrade-s3', pg_temp.priv('s3'), null)),
+  ('both_regrade_group', pg_temp.mk_repo('both_regrade', 'both-regrade-group-TeamAlpha', null, pg_temp.gn('both_regrade', 'TeamAlpha'))),
+  ('both_regrade_s3',   pg_temp.mk_repo('both_regrade', 'both-regrade-s3', pg_temp.priv('s3'), null));
+create or replace function pg_temp.r(n text) returns bigint language sql as $$ select id from fx_r where name = n $$;
+
+select pg_temp.late_push('grp_regrade', pg_temp.r('grp_regrade_group'), 'grp-group-late');
+select pg_temp.late_push('grp_regrade', pg_temp.r('grp_regrade_s3'), 'grp-s3-late');
+select pg_temp.late_push('both_regrade', pg_temp.r('both_regrade_group'), 'both-group-late');
+select pg_temp.late_push('both_regrade', pg_temp.r('both_regrade_s3'), 'both-s3-late');
+
+select set_config('request.jwt.claims', json_build_object('sub', pg_temp.uid('instr')::text, 'role', 'authenticated')::text, true);
+create temp table fx_batch(a_name text primary key, id bigint);
+-- The class-wide due date moved one day later: the same call enumerate_deadline_regrade_candidates makes.
+insert into fx_batch
+select f.name, public._deadline_regrade_enumerate(a.id, a.class_id, a.due_date - interval '1 day', null, '{}'::bigint[])
+  from fx_a f join public.assignments a on a.id = f.id
+ where f.name in ('grp_regrade', 'both_regrade');
+create or replace function pg_temp.is_candidate(p_a text, p_repo text) returns boolean language sql as $$
+  select exists (select 1 from public.deadline_regrade_candidates c
+                  where c.batch_id = (select id from fx_batch where a_name = p_a) and c.repository_id = pg_temp.r(p_repo))
+$$;
+
+select pg_temp.check(
+  '9a groups-only regrade lists the group repo but NOT an ungrouped student''s leftover personal repo',
+  pg_temp.is_candidate('grp_regrade', 'grp_regrade_group') and not pg_temp.is_candidate('grp_regrade', 'grp_regrade_s3'),
+  'group=' || pg_temp.is_candidate('grp_regrade', 'grp_regrade_group') || ' s3=' || pg_temp.is_candidate('grp_regrade', 'grp_regrade_s3')
+);
+select pg_temp.check(
+  '9b both regrade lists the group repo AND the ungrouped student''s personal repo',
+  pg_temp.is_candidate('both_regrade', 'both_regrade_group') and pg_temp.is_candidate('both_regrade', 'both_regrade_s3'),
+  'group=' || pg_temp.is_candidate('both_regrade', 'both_regrade_group') || ' s3=' || pg_temp.is_candidate('both_regrade', 'both_regrade_s3')
+);
+
+-- ============================================================================
+-- 10. create_all_repos_for_assignment_internal keeps #1538's source guards
+-- ============================================================================
+-- 10a. No handout on a groups-only assignment with a group formed: #1538 warns and returns
+-- instead of raising (the raise used to undo group changes and stop the release cron). Unreleased,
+-- so assignments_require_repo_source allows clearing the handout.
+select set_config('request.jwt.claims', '', true);
+insert into fx_a values ('grp_nosrc', pg_temp.mk_assignment('grp-nosrc', 'groups', 'template_only_staff', 'push'));
+update public.assignments set template_repo = null where id = pg_temp.a('grp_nosrc');
+select pg_temp.mk_group('grp_nosrc', 'TeamAlpha', array['s1', 's2']);
+do $$
+begin
+  perform public.create_all_repos_for_assignment_internal(pg_temp.cls(), pg_temp.a('grp_nosrc'), false);
+  perform pg_temp.check(
+    '10a no handout: create_all_repos warns and returns, creating no repositories',
+    (select count(*) from public.repositories where assignment_id = pg_temp.a('grp_nosrc')) = 0,
+    'repos=' || (select count(*) from public.repositories where assignment_id = pg_temp.a('grp_nosrc'))
+  );
+exception when others then
+  perform pg_temp.check('10a no handout: create_all_repos warns and returns, creating no repositories', false,
+    'raised ' || sqlstate || ': ' || sqlerrm);
+end $$;
+
+-- 10b. fork_from_prior_assignment, individual: s1's source repository failed to create, s3's is
+-- ready. Only s3 is forked; s2 and s4 have no source at all.
+insert into fx_a values ('fork_src', pg_temp.mk_assignment('fork-src', 'individual', 'template_only_staff', 'push'));
+insert into fx_a values
+  ('fork_ind', pg_temp.mk_assignment('fork-ind', 'individual', 'fork_from_prior_assignment', 'push', pg_temp.a('fork_src')));
+select pg_temp.mk_repo('fork_src', 'fork-src-s1', pg_temp.priv('s1'), null, false, 'creation failed');
+select pg_temp.mk_repo('fork_src', 'fork-src-s3', pg_temp.priv('s3'), null);
+select public.create_all_repos_for_assignment_internal(pg_temp.cls(), pg_temp.a('fork_ind'), false);
+select pg_temp.check(
+  '10b individual fork: a ready source repo is forked, one whose creation failed is not',
+  (select count(*) from public.repositories where assignment_id = pg_temp.a('fork_ind') and profile_id = pg_temp.priv('s3')) = 1
+  and (select count(*) from public.repositories where assignment_id = pg_temp.a('fork_ind') and profile_id <> pg_temp.priv('s3')) = 0,
+  'repos=' || (select string_agg(repository, ',') from public.repositories where assignment_id = pg_temp.a('fork_ind'))
+);
+
+-- 10c. fork_from_prior_assignment, groups-only: the source's TeamAlpha repository failed to
+-- create, TeamBeta's is ready. Only TeamBeta is forked, and no one gets a personal repository.
+insert into fx_a values ('fork_src_grp', pg_temp.mk_assignment('fork-src-grp', 'groups', 'template_only_staff', 'push'));
+insert into fx_a values
+  ('fork_grp', pg_temp.mk_assignment('fork-grp', 'groups', 'fork_from_prior_assignment', 'push', pg_temp.a('fork_src_grp')));
+insert into public.assignment_groups (assignment_id, class_id, name)
+values (pg_temp.a('fork_src_grp'), pg_temp.cls(), 'TeamAlpha'), (pg_temp.a('fork_src_grp'), pg_temp.cls(), 'TeamBeta');
+select pg_temp.mk_repo('fork_src_grp', 'fork-src-grp-TeamAlpha', null, pg_temp.gn('fork_src_grp', 'TeamAlpha'), false, 'creation failed');
+select pg_temp.mk_repo('fork_src_grp', 'fork-src-grp-TeamBeta', null, pg_temp.gn('fork_src_grp', 'TeamBeta'));
+select pg_temp.mk_group('fork_grp', 'TeamAlpha', array['s1', 's2']);
+select pg_temp.mk_group('fork_grp', 'TeamBeta', array['s3']);
+select public.create_all_repos_for_assignment_internal(pg_temp.cls(), pg_temp.a('fork_grp'), false);
+select pg_temp.check(
+  '10c group fork: a ready source group repo is forked, one whose creation failed is not, and no personal repos',
+  (select count(*) from public.repositories where assignment_id = pg_temp.a('fork_grp') and assignment_group_id = pg_temp.gn('fork_grp', 'TeamBeta')) = 1
+  and (select count(*) from public.repositories where assignment_id = pg_temp.a('fork_grp') and assignment_group_id = pg_temp.gn('fork_grp', 'TeamAlpha')) = 0
+  and (select count(*) from public.repositories where assignment_id = pg_temp.a('fork_grp') and profile_id is not null) = 0,
+  'repos=' || (select string_agg(repository, ',') from public.repositories where assignment_id = pg_temp.a('fork_grp'))
+);
+
+-- ============================================================================
+-- 11. Group loops are not gated on group_config
+-- ============================================================================
+-- Groups formed while the assignment was 'groups', then staff switched it to 'individual' before
+-- any submission. The individual loops skip group members, so the group loops must still run.
+insert into fx_a values
+  ('switch_repo',  pg_temp.mk_assignment('switch-repo',  'groups', 'template_only_staff', 'push')),
+  ('switch_nosub', pg_temp.mk_assignment('switch-nosub', 'groups', 'no_submission', 'push'));
+select pg_temp.mk_group('switch_repo', 'TeamAlpha', array['s1', 's2']);
+select pg_temp.mk_group('switch_nosub', 'TeamAlpha', array['s1', 's2']);
+update public.assignments set group_config = 'individual' where id in (pg_temp.a('switch_repo'), pg_temp.a('switch_nosub'));
+select public.create_all_repos_for_assignment_internal(pg_temp.cls(), pg_temp.a('switch_repo'), false);
+select public.create_all_manual_submissions_for_assignment(pg_temp.cls(), pg_temp.a('switch_nosub'));
+select pg_temp.check(
+  '11a groups switched to individual: the group still gets its repo, ungrouped s3 and s4 get personal repos',
+  (select count(*) from public.repositories where assignment_id = pg_temp.a('switch_repo') and assignment_group_id = pg_temp.gn('switch_repo', 'TeamAlpha')) = 1
+  and (select count(*) from public.repositories where assignment_id = pg_temp.a('switch_repo') and profile_id in (pg_temp.priv('s3'), pg_temp.priv('s4'))) = 2
+  and (select count(*) from public.repositories where assignment_id = pg_temp.a('switch_repo') and profile_id in (pg_temp.priv('s1'), pg_temp.priv('s2'))) = 0,
+  'repos=' || (select string_agg(repository, ',') from public.repositories where assignment_id = pg_temp.a('switch_repo'))
+);
+select pg_temp.check(
+  '11b no_submission switched to individual: the group still gets its stub, ungrouped s3 and s4 get personal stubs',
+  (select count(*) from public.submissions where assignment_id = pg_temp.a('switch_nosub') and assignment_group_id = pg_temp.gn('switch_nosub', 'TeamAlpha')) = 1
+  and (select count(*) from public.submissions where assignment_id = pg_temp.a('switch_nosub') and assignment_group_id is null
+         and profile_id in (pg_temp.priv('s3'), pg_temp.priv('s4'))) = 2
+  and (select count(*) from public.submissions where assignment_id = pg_temp.a('switch_nosub') and assignment_group_id is null
+         and profile_id in (pg_temp.priv('s1'), pg_temp.priv('s2'))) = 0
+);
+
+\o
+select case when ok then 'PASS' else 'FAIL' end as result, name, coalesce(detail, '') as detail
+  from t_result order by seq;
+\o /dev/null
+do $$
+begin
+  if exists (select 1 from t_result where not ok) then
+    raise exception 'groups-only-no-individual-repos: % of % checks failed',
+      (select count(*) from t_result where not ok), (select count(*) from t_result);
+  end if;
+end $$;
+\o
+\echo groups-only-no-individual-repos: all checks passed
 rollback;
