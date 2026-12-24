@@ -2136,10 +2136,27 @@ $$;
 -- names: a profile of that name in the class, or a new private profile that no
 -- user holds. A person's comment always has an author they hold
 -- (authorizeforprofile(author) in the comment insert policies), so a comment
--- whose author no user_roles row holds is the autograder's. Two cases come out
--- wrong: annotations by an author named like an enrolled person still count as
--- hand grading, and a staff member's comments count as the autograder's once
--- their user_roles row is deleted (an enrollment sync that removes them).
+-- whose author no user_roles row holds is the autograder's.
+--
+-- An annotation a person has acted on is hand grading, because the preview's
+-- grader posts it again as it was: one a person deleted (the grading page and
+-- a CLI comment import in sync mode set only deleted_at), or one with a regrade
+-- request past draft (resolving it can change its points). Deleting a rubric
+-- check deletes every comment on it in one statement that also sets edited_at
+-- to the same time and clears rubric_check_id; the check is gone for the
+-- preview too, so those deletions are not hand grading. Hand-graded points
+-- count what a person changed: a deleted annotation's points, and a regraded
+-- one's change from its initial points.
+--
+-- Three cases come out wrong:
+--  * Editing an annotation's points or check on the grading page leaves no
+--    mark. Those writes set no edited_at or edited_by, and updated_at also
+--    moves on release, on regrade-request links and on rubric point changes,
+--    so the edit still counts as the autograder's.
+--  * Annotations by an author named like an enrolled person count as hand
+--    grading.
+--  * A staff member's comments count as the autograder's once their
+--    user_roles row is deleted (an enrollment sync that removes them).
 create or replace function public._deadline_regrade_active_state(
   p_assignment_id bigint, p_profile_id uuid, p_assignment_group_id bigint
 ) returns table (
@@ -2151,7 +2168,8 @@ create or replace function public._deadline_regrade_active_state(
   -- The review total less the autograder's tests and annotations: hand grading,
   -- tweak and individual adjustments.
   hand_points numeric,
-  -- Grading comments, not counting the autograder's annotations.
+  -- Grading comments, not counting the autograder's annotations unless a
+  -- person deleted one or a regrade request was opened on it.
   comment_count integer,
   pushed_at timestamptz,
   hand_graded boolean,
@@ -2187,21 +2205,38 @@ as $$
            not exists (
              select 1 from public.user_roles ur
              where ur.private_profile_id = x.author or ur.public_profile_id = x.author
-           ) as by_autograder
+           ) as annotation,
+           rr.regraded is not null as regraded,
+           rr.initial_points
     from active a
     cross join lateral (
-      select c.author, c.submission_review_id, c.rubric_check_id, c.points, c.deleted_at,
-             greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at) as changed_at
+      select c.author, c.submission_review_id, c.rubric_check_id, c.points, c.deleted_at, c.edited_at,
+             c.regrade_request_id, greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at) as changed_at
       from public.submission_comments c where c.submission_id = a.id
       union all
-      select c.author, c.submission_review_id, c.rubric_check_id, c.points, c.deleted_at,
-             greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at)
+      select c.author, c.submission_review_id, c.rubric_check_id, c.points, c.deleted_at, c.edited_at,
+             c.regrade_request_id, greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at)
       from public.submission_file_comments c where c.submission_id = a.id
       union all
-      select c.author, c.submission_review_id, c.rubric_check_id, c.points, c.deleted_at,
-             greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at)
+      select c.author, c.submission_review_id, c.rubric_check_id, c.points, c.deleted_at, c.edited_at,
+             c.regrade_request_id, greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at)
       from public.submission_artifact_comments c where c.submission_id = a.id
     ) x
+    left join lateral (
+      select true as regraded, r.initial_points
+      from public.submission_regrade_requests r
+      where r.id = x.regrade_request_id and r.status <> 'draft'
+    ) rr on true
+  ),
+  classified as (
+    select c.*,
+           c.annotation and (
+             c.regraded
+             -- Deleted, but not by deleting its rubric check.
+             or (c.deleted_at is not null
+                 and not (c.rubric_check_id is null and c.edited_at is not distinct from c.deleted_at))
+           ) as touched
+    from comments c
   )
   select
     s.id,
@@ -2228,13 +2263,15 @@ as $$
   join public.submissions s on s.id = a.id
   left join public.submission_reviews sr on sr.id = s.grading_review_id
   cross join lateral (
-    select count(*) filter (where x.deleted_at is null and not x.by_autograder)::integer as n,
+    select count(*) filter (where (x.deleted_at is null and not x.annotation) or x.touched)::integer as n,
            count(*) filter (where x.deleted_at is null)::integer as n_all,
            max(x.changed_at) as last_change
-    from comments x
+    from classified x
   ) cm
-  -- What the annotations add to the review total: each criterion's score with
-  -- every comment, less its score without the annotations, scored the way
+  -- What the annotations add to the review total as the autograder posted
+  -- them: each criterion's score with the people's comments and the
+  -- annotations (a deleted one included, a regraded one at its initial
+  -- points), less its score with the people's comments alone, scored the way
   -- _submission_review_recompute_scores scores a criterion. (The total's cap
   -- at the assignment's points and floor at 0 are not taken into account.)
   cross join lateral (
@@ -2251,13 +2288,14 @@ as $$
       end), 0) as points
     from (
       select ch.rubric_criteria_id,
-             sum(x.points) as all_points,
-             coalesce(sum(x.points) filter (where not x.by_autograder), 0) as hand_points
-      from comments x
+             coalesce(sum(case when x.touched then coalesce(x.initial_points, x.points) else x.points end), 0)
+               as all_points,
+             coalesce(sum(x.points) filter (where not x.annotation), 0) as hand_points
+      from classified x
       join public.rubric_checks ch on ch.id = x.rubric_check_id
-      where x.submission_review_id = sr.id and x.deleted_at is null and x.points is not null
+      where x.submission_review_id = sr.id and (x.deleted_at is null or x.touched)
       group by ch.rubric_criteria_id
-      having bool_or(x.by_autograder)
+      having bool_or(x.annotation)
     ) p
     join public.rubric_criteria cr on cr.id = p.rubric_criteria_id and cr.rubric_id = sr.rubric_id
   ) ag

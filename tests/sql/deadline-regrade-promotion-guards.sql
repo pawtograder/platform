@@ -936,7 +936,8 @@ END $$;
 --     grading comments by a profile that no user holds (a person can only comment as a profile
 --     they hold). ned's on-time submission scored 80 on the tests, and the grader annotated it:
 --     +3 on the additive Style criterion and two 1-point warnings on a deduction-only Lint
---     criterion, so the review totals 81.
+--     criterion, so the review totals 81. An annotation a person deleted, or one with a regrade
+--     request past draft, is hand grading; one deleted with its rubric check is not.
 -- ---------------------------------------------------------------------------------------------
 RESET ROLE;
 DO $$
@@ -1017,6 +1018,116 @@ BEGIN
     'fixture: another annotation is still not hand grading');
   PERFORM pg_temp.ok(v->>'current_state' IS DISTINCT FROM (SELECT seen.v->>'current_state' FROM seen WHERE k = 'ned'),
     'but it changes what the instructor confirmed');
+END $$;
+-- Deleting the Lint check deletes its comments in one statement (update_rubric_full_with_report):
+-- deleted_at and edited_at set to the same time, rubric_check_id cleared. The check is gone for the
+-- preview too, so that is not hand grading.
+RESET ROLE;
+DO $$
+DECLARE v_s1 bigint := (SELECT ids.v FROM ids WHERE k = 'ned_s1');
+BEGIN
+  PERFORM pg_temp.as_service();
+  UPDATE public.submission_comments SET deleted_at = now(), edited_at = now(), rubric_check_id = NULL
+  WHERE submission_id = v_s1 AND comment = 'Line too long';
+  PERFORM pg_temp.ok((SELECT total_score = 82 FROM public.submission_reviews
+                      WHERE id = (SELECT ids.v FROM ids WHERE k = 'ned_rev')),
+    'fixture: without that warning the review totals 82');
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v jsonb;
+BEGIN
+  v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'ned_cand'));
+  PERFORM pg_temp.ok((v->>'current_comment_count')::integer = 0 AND (v->>'current_hand_points')::numeric = 0
+                     AND NOT (v->>'needs_acknowledgement')::boolean,
+    'an annotation deleted with its rubric check is not hand grading');
+END $$;
+-- The instructor deletes one of the two Lint warnings on the grading page (which sets only
+-- deleted_at). The preview's grader would post it again, so Promote must name it.
+RESET ROLE;
+DO $$
+DECLARE v_s1 bigint := (SELECT ids.v FROM ids WHERE k = 'ned_s1');
+BEGIN
+  PERFORM pg_temp.as_service();
+  UPDATE public.submission_comments SET deleted_at = NULL, edited_at = NULL, rubric_check_id = 993211
+  WHERE submission_id = v_s1 AND comment = 'Line too long';
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v_s1 bigint := (SELECT ids.v FROM ids WHERE k = 'ned_s1'); v jsonb; v_res jsonb;
+BEGIN
+  UPDATE public.submission_comments SET deleted_at = now() WHERE submission_id = v_s1 AND comment = 'Unused import';
+  PERFORM pg_temp.ok((SELECT total_score = 82 FROM public.submission_reviews
+                      WHERE id = (SELECT ids.v FROM ids WHERE k = 'ned_rev')),
+    'fixture: the instructor''s deletion takes the review to 82');
+  v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'ned_cand'));
+  PERFORM pg_temp.ok((v->>'current_comment_count')::integer = 1, 'an annotation a person deleted is a grading comment');
+  PERFORM pg_temp.ok((v->>'current_hand_points')::numeric = 1, 'and the point it gave back is hand-graded');
+  PERFORM pg_temp.ok((v->>'needs_acknowledgement')::boolean, 'so Promote needs an acknowledgement');
+  v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'ned_cand'));
+  PERFORM pg_temp.ok(v_res->>'status' = 'needs_acknowledgement' AND (v_res->>'old_comment_count')::integer = 1
+                     AND (v_res->>'old_hand_points')::numeric = 1,
+    'Promote without acknowledgement is refused and names the deletion');
+END $$;
+-- ned asks for a regrade of that warning. A draft request is not yet hand grading; resolved to 0
+-- points it is.
+RESET ROLE;
+DO $$
+DECLARE v_s1 bigint := (SELECT ids.v FROM ids WHERE k = 'ned_s1'); v_comment bigint; v_req bigint;
+BEGIN
+  PERFORM pg_temp.as_service();
+  UPDATE public.submission_comments SET deleted_at = NULL
+  WHERE submission_id = v_s1 AND comment = 'Unused import' RETURNING id INTO v_comment;
+  INSERT INTO public.submission_regrade_requests (submission_id, class_id, assignment_id, created_by, assignee, status,
+                                                  submission_comment_id, initial_points)
+  VALUES (v_s1, 993001, 993001, pg_temp.p('ned'), '00000000-0000-4000-b000-000000000001', 'draft', v_comment, 1)
+  RETURNING id INTO v_req;
+  UPDATE public.submission_comments SET regrade_request_id = v_req WHERE id = v_comment;
+  INSERT INTO ids VALUES ('ned_comment', v_comment), ('ned_req', v_req);
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v jsonb;
+BEGIN
+  v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'ned_cand'));
+  PERFORM pg_temp.ok((v->>'current_score')::numeric = 81 AND (v->>'current_comment_count')::integer = 0
+                     AND NOT (v->>'needs_acknowledgement')::boolean,
+    'a draft regrade request on an annotation is not hand grading');
+END $$;
+RESET ROLE;
+DO $$
+BEGIN
+  PERFORM pg_temp.as_service();
+  UPDATE public.submission_regrade_requests SET status = 'resolved', resolved_points = 0, resolved_at = now(),
+                                                resolved_by = pg_temp.p('instructor')
+  WHERE id = (SELECT ids.v FROM ids WHERE k = 'ned_req');
+  UPDATE public.submission_comments SET points = 0 WHERE id = (SELECT ids.v FROM ids WHERE k = 'ned_comment');
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v jsonb;
+BEGIN
+  v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'ned_cand'));
+  PERFORM pg_temp.ok((v->>'current_score')::numeric = 82, 'fixture: the resolved regrade takes the review to 82');
+  PERFORM pg_temp.ok((v->>'current_comment_count')::integer = 1 AND (v->>'current_hand_points')::numeric = 1
+                     AND (v->>'needs_acknowledgement')::boolean,
+    'a regraded annotation is a grading comment, and its change from the initial points is hand-graded');
+END $$;
+-- Back to the grader's annotations alone.
+RESET ROLE;
+DO $$
+DECLARE v_comment bigint := (SELECT ids.v FROM ids WHERE k = 'ned_comment');
+BEGIN
+  PERFORM pg_temp.as_service();
+  UPDATE public.submission_comments SET points = 1, regrade_request_id = NULL WHERE id = v_comment;
+  DELETE FROM public.submission_regrade_requests WHERE id = (SELECT ids.v FROM ids WHERE k = 'ned_req');
+  PERFORM pg_temp.ok((SELECT total_score = 81 FROM public.submission_reviews
+                      WHERE id = (SELECT ids.v FROM ids WHERE k = 'ned_rev')),
+    'fixture: ned''s review is back to 81');
 END $$;
 RESET ROLE;
 DO $$
