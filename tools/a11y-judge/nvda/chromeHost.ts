@@ -17,7 +17,8 @@
  * waitForJs / setClipboard / closeAllWindows.
  */
 import { spawn } from "node:child_process";
-import type { Browser, BrowserContext, Page } from "@playwright/test";
+import type { Browser, BrowserContext, Page, Request } from "@playwright/test";
+import { describeFailedRequest, type FailedRequest } from "./failedRequests";
 
 export class ChromeHostError extends Error {}
 
@@ -31,10 +32,17 @@ const LAUNCH_ARGS = [
   "--no-default-browser-check"
 ];
 
+/** Enough to see a pattern without filling the log. */
+const MAX_REPORTED_FAILURES = 60;
+
 export class ChromeHost {
   private browser: Browser | null = null;
   private context: BrowserContext | null = null;
   private pageRef: Page | null = null;
+  private readonly reportedFailures = new Set<string>();
+
+  /** `onFailedRequest` gets each distinct failed request once, up to a limit. */
+  constructor(private readonly onFailedRequest?: (failed: FailedRequest) => void) {}
 
   /** Launch a headed Chromium. Cookies live in the context and survive the
    *  per-task page churn that closeAllWindows()/openUrl() perform. */
@@ -47,7 +55,39 @@ export class ChromeHost {
     } catch {
       /* best effort */
     }
+    if (this.onFailedRequest) this.watchRequests(this.context);
     this.pageRef = await this.context.newPage();
+  }
+
+  private watchRequests(context: BrowserContext): void {
+    const report = async (request: Request, outcome: string, body = ""): Promise<void> => {
+      const authorization = (await request.allHeaders().catch(() => ({}) as Record<string, string>))["authorization"];
+      const failed = describeFailedRequest({
+        method: request.method(),
+        url: request.url(),
+        outcome,
+        authorization,
+        body
+      });
+      const key = JSON.stringify(failed);
+      if (this.reportedFailures.has(key) || this.reportedFailures.size >= MAX_REPORTED_FAILURES) return;
+      this.reportedFailures.add(key);
+      this.onFailedRequest?.(failed);
+    };
+    context.on("response", (response) => {
+      if (response.status() < 400) return;
+      void response
+        .text()
+        .catch(() => "")
+        .then((body) => report(response.request(), String(response.status()), body))
+        .catch(() => {});
+    });
+    context.on("requestfailed", (request) => {
+      const error = request.failure()?.errorText ?? "failed";
+      // Navigating away cancels requests in flight; that is not a failure.
+      if (error === "net::ERR_ABORTED") return;
+      void report(request, error).catch(() => {});
+    });
   }
 
   private get page(): Page {

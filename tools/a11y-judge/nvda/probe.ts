@@ -84,7 +84,7 @@ export async function main(): Promise<void> {
   };
 
   const seed = await seedAgentPages();
-  const chrome = new ChromeHost();
+  const chrome = new ChromeHost((failed) => console.log(`[probe] request failed ${JSON.stringify(failed)}`));
   const harness = new NvdaHarness({
     hostEval: (js) => chrome.evalJs(js),
     hostSetClipboard: (text) => chrome.setClipboard(text),
@@ -121,6 +121,9 @@ export async function main(): Promise<void> {
           await sleep(1_000);
           if (route === "user") {
             await nvda.perform(kc.exitFocusMode, { capture: false });
+            // Escape followed at once by Control+Home can reach Windows as
+            // Control+Escape, which opens the Start menu and takes the keyboard.
+            await sleep(300);
             await nvda.press("Control+Home", { capture: false });
             await sleep(500);
             const hops: string[] = [];
