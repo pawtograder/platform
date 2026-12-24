@@ -1,4 +1,5 @@
 "use client";
+import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { hasHandout } from "@/lib/assignmentFormMatrix";
@@ -119,7 +120,7 @@ export function MissingRepoSourceBanner({
       </Text>
       {lastError && (
         <Text mt={2} overflowWrap="anywhere">
-          The last attempt to create the handout failed: {lastError}
+          The last attempt to create the handout failed: <ReportBlock>{lastError}</ReportBlock>
         </Text>
       )}
       <HStack mt={3} gap={2} wrap="wrap">

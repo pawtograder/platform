@@ -554,7 +554,10 @@ describe("an assignment that can't create its repositories (#1282)", () => {
   test("shows why the handout failed, and stays quiet while it is being created", async () => {
     mockSetupRows = { handout: { kind: "handout", state: "failed", last_error: "Repository name is taken" } };
     const { unmount } = render(wrap(<EditAssignment />));
-    expect(await screen.findByText(/last attempt.*Repository name is taken/)).toBeInTheDocument();
+    const reason = await screen.findByText("Repository name is taken");
+    expect(reason.parentElement).toHaveTextContent(/last attempt.*Repository name is taken/);
+    // The message can hold anything, so bug-report recordings must leave it out.
+    expect(reason).toHaveAttribute("data-report-block");
     unmount();
 
     mockRpc.mockClear();
