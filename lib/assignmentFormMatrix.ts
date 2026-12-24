@@ -165,10 +165,10 @@ export const LOCK_REASONS = {
   slugOnEdit: "Slug cannot be changed when editing an assignment",
   submissionsLoading: "Checking whether this assignment has submissions…",
   submissionsCheckError: "Could not check whether this assignment has submissions, so this setting is locked.",
-  groupConfigAfterSubmissions: "Submission type cannot be changed after submissions exist.",
-  repoModeAfterSubmissions: "Repository configuration cannot be changed after submissions exist.",
-  sourceAssignmentAfterSubmissions: "Source assignment cannot be changed after submissions exist.",
-  submissionModeAfterSubmissions: "Submission mode cannot be changed after submissions exist.",
+  groupConfigAfterSubmissions: "Can't change now that students have submitted.",
+  repoModeAfterSubmissions: "Can't change now that students have submitted.",
+  sourceAssignmentAfterSubmissions: "Can't change now that students have submitted.",
+  submissionModeAfterSubmissions: "Can't change now that students have submitted.",
   autograderNoRepo:
     "The autograder runs as a GitHub Actions workflow in the student repository, so it is unavailable for assignments with no repository.",
   autograderPrMode:
@@ -176,7 +176,7 @@ export const LOCK_REASONS = {
   branchProtectionNoSubmission:
     "Branch protection is unavailable: this assignment has no repository and no student submission.",
   branchProtectionNoRepo: "Branch protection is unavailable when the assignment has no repository.",
-  leaderboardRequiresAutograder: "Enable the autograder above to show an autograder leaderboard to students."
+  leaderboardRequiresAutograder: "Needs the autograder."
 } as const;
 
 export function normalizeAssignmentType(value: string | null | undefined): AssignmentType {

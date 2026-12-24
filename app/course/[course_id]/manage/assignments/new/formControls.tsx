@@ -1,13 +1,13 @@
 "use client";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Field } from "@/components/ui/field";
 import { toDateTimeLocalValue } from "@/lib/utils";
 import { Assignment } from "@/utils/supabase/DatabaseTypes";
-import { Box, Checkbox, Collapsible, Flex, Heading, HStack, Icon, Input, Text, VisuallyHidden } from "@chakra-ui/react";
+import { Box, Collapsible, Flex, Heading, HStack, Icon, Input, Text, VisuallyHidden } from "@chakra-ui/react";
 import { UseFormReturnType } from "@refinedev/react-hook-form";
 import { useId, type ElementType, type ReactNode } from "react";
 import { Controller, type FieldPath, type RegisterOptions } from "react-hook-form";
-import { LuCheck } from "react-icons/lu";
 
 export type AssignmentUseForm = UseFormReturnType<Assignment>;
 type FieldName = FieldPath<Assignment> | "eval_config" | "deadline_offset" | "allow_early" | "self_review_release_at";
@@ -123,18 +123,15 @@ export function CheckboxField({
       control={form.control}
       render={({ field }) => (
         <Field helperText={helperText} disabled={disabled}>
-          <Checkbox.Root
+          <Checkbox
             name={field.name}
             checked={shownChecked ? shownChecked(field.value) : field.value === true}
             disabled={disabled}
             onCheckedChange={(e) => field.onChange(!!e.checked)}
+            inputProps={{ onBlur: field.onBlur }}
           >
-            <Checkbox.HiddenInput onBlur={field.onBlur} />
-            <Checkbox.Control>
-              <LuCheck />
-            </Checkbox.Control>
-            <Checkbox.Label>{label}</Checkbox.Label>
-          </Checkbox.Root>
+            {label}
+          </Checkbox>
         </Field>
       )}
     />

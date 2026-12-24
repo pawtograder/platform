@@ -78,8 +78,7 @@ export function MissingRepoSourceBanner({
       <Alert status="info" title="Save changes to finish">
         <Text>
           This assignment will stop creating repositories.
-          {unfinished > 0 &&
-            ` Saving also clears ${unfinished} that ${unfinished === 1 ? "was" : "were"} never created.`}
+          {unfinished > 0 && " Saving also clears the repositories that were never created."}
         </Text>
       </Alert>
     );
