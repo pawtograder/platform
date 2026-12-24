@@ -1,5 +1,5 @@
 -- Disposable-database checks for what Promote may replace and how a preview's reservation ages
--- (supabase/migrations/20261223133000_regrade-late-commits-after-extension.sql). Companion to
+-- (supabase/migrations/20261223200000_regrade-late-commits-after-extension.sql). Companion to
 -- deadline-regrade-windows.sql, which covers which commits are selected.
 --
 -- Run against a fully migrated, disposable Supabase database, never production:

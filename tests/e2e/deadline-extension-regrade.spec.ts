@@ -15,7 +15,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 
 // End-to-end coverage for the "re-grade late commits after a deadline extension"
-// feature (migration 20261223133000). Exercises the RPC lifecycle + the staging
+// feature (migration 20261223200000). Exercises the RPC lifecycle + the staging
 // trigger + the grader_results backfill trigger + notifications at the data
 // layer. One magic-link auth flow total (the instructor); each test gets a
 // fresh student + repository so tests are fully isolated.
