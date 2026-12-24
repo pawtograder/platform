@@ -22,6 +22,11 @@
 --      (PR-mode ingest) did not reject individual submissions from ungrouped
 --      students when `group_config = 'groups'`.
 --
+-- Only the individual loops are gated. The group loops are not: an assignment
+-- switched from groups to individual after its groups formed still gives those
+-- groups their repository or stub, as before, because the individual loops skip
+-- their members.
+--
 -- Fail-safe-deletes: this migration modifies functions only and NEVER deletes
 -- existing production repositories or submissions.
 
@@ -325,14 +330,13 @@ begin
     end loop;
   end if;
 
-  -- Group stubs (groups and both modes only).
-  if v_group_config in ('groups', 'both') then
-    for r_group_id in
-      select ag.id from public.assignment_groups ag where ag.assignment_id = p_assignment_id
-    loop
-      perform public.create_manual_submission_internal(p_assignment_id, null, r_group_id);
-    end loop;
-  end if;
+  -- Group stubs. Not gated on group_config: an assignment switched from groups to individual after its
+  -- groups formed still gives those groups a stub, since the loop above skips their members.
+  for r_group_id in
+    select ag.id from public.assignment_groups ag where ag.assignment_id = p_assignment_id
+  loop
+    perform public.create_manual_submission_internal(p_assignment_id, null, r_group_id);
+  end loop;
 end;
 $$;
 
