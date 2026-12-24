@@ -1069,6 +1069,10 @@ $function$;
 -- create_all_repos_for_assignment skips every student and group that has a repositories row, including rows whose
 -- creation failed because there was no handout. This queues those again. It runs once the assignment is
 -- released and has its handout, never before release: the worker gives students access as it creates.
+--
+-- A student's own row is queued only if create_all_repos_for_assignment_internal would create it today. So not on a
+-- groups-only assignment, not for a student who has since joined a group for it, and not for a student who has
+-- dropped the class or whose enrollment is disabled. Such a row keeps its error.
 create or replace function public.requeue_uncreated_repositories(p_assignment_id bigint)
 returns void
 language plpgsql
@@ -1088,9 +1092,17 @@ begin
   for v_repository_id in
     -- synced_repo_sha is set once a repository has been created, so a row with one is a different problem.
     select r.id from public.repositories r
+      join public.assignments a on a.id = r.assignment_id
      where r.assignment_id = p_assignment_id and r.git_provider = 'github'
        and not r.is_github_ready and r.synced_repo_sha is null
        and r.id::text <> all (v_queued)
+       and (r.profile_id is null or (
+             a.group_config <> 'groups'
+             and not exists (select 1 from public.assignment_groups_members agm
+                               join public.assignment_groups ag on ag.id = agm.assignment_group_id
+                              where ag.assignment_id = r.assignment_id and agm.profile_id = r.profile_id)
+             and exists (select 1 from public.user_roles ur
+                          where ur.private_profile_id = r.profile_id and ur.class_id = r.class_id and not ur.disabled)))
     -- The caller holds the assignment. reconcile_stuck_repo_creations() locks repositories and then the assignment, so
     -- waiting for a row it holds could deadlock. A row another transaction holds is in use, by the reconciler or the
     -- worker, so it is skipped, as cleanup_unprovisioned_repositories() does. Retry queues it if it is left stuck.
@@ -1109,7 +1121,7 @@ end;
 $$;
 
 comment on function public.requeue_uncreated_repositories(bigint) is
-  'Queue again the GitHub repositories of a released assignment that have a row but were never created. Internal: called at release and when the handout is set.';
+  'Queue again the GitHub repositories of a released assignment that have a row but were never created. Skips a student''s own row on a groups-only assignment, or when the student is in a group for the assignment or is no longer enrolled. Internal: called at release and when the handout is set.';
 
 revoke all on function public.requeue_uncreated_repositories(bigint) from public, anon, authenticated;
 

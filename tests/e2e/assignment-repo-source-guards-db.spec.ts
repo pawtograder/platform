@@ -587,6 +587,46 @@ test.describe("assignments without a repository source (#1282)", () => {
     expect(await jobsQueued(course, "create_repo")).toBe(3);
   });
 
+  test("the catch-up leaves a student's own row that would no longer get a repository", async () => {
+    const assignment = await makeAssignment(course, { handout: null, groups: "both" });
+    const [alone, grouped, disabled] = [
+      await makeStudent(course),
+      await makeStudent(course),
+      await makeStudent(course)
+    ];
+    // Each student's own row failed for lack of a handout. Then one joined a group and one was disabled.
+    const own = async (target: Assignment, student: TestingUser) =>
+      (await addRepository(target, { profile_id: student.private_profile_id, creation_error: DEAD_LETTERED })).id;
+    const rows = {
+      alone: await own(assignment, alone),
+      grouped: await own(assignment, grouped),
+      disabled: await own(assignment, disabled)
+    };
+    await addMember(assignment, (await addGroup(assignment)).id, grouped);
+    await ok(
+      supabase
+        .from("user_roles")
+        .update({ disabled: true })
+        .eq("private_profile_id", disabled.private_profile_id)
+        .eq("class_id", course.id)
+    );
+    // On a groups-only assignment, nobody gets their own repository.
+    const groupsOnly = await makeAssignment(course, { handout: null, groups: "groups" });
+    const onGroupsOnly = await own(groupsOnly, alone);
+
+    for (const target of [assignment, groupsOnly]) {
+      await ok(update(target.id, { template_repo: TEST_HANDOUT_REPO }, instructorClient));
+    }
+    const errors = async (target: Assignment) =>
+      Object.fromEntries((await repositoriesOf(target)).map((r) => [r.id, r.creation_error]));
+    expect(await errors(assignment)).toMatchObject({
+      [rows.alone]: null,
+      [rows.grouped]: DEAD_LETTERED,
+      [rows.disabled]: DEAD_LETTERED
+    });
+    expect(await errors(groupsOnly)).toMatchObject({ [onGroupsOnly]: DEAD_LETTERED });
+  });
+
   for (const path of ["the release check", "moving the release date"] as const) {
     test(`groups formed before the handout existed get their repositories at release (${path})`, async () => {
       const assignment = await makeAssignment(course, { mode: "no_submission", released: false });
