@@ -2,6 +2,7 @@
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Field } from "@/components/ui/field";
 import Link from "@/components/ui/link";
 import { RadioCardItem, RadioCardRoot } from "@/components/ui/radio-card";
@@ -53,13 +54,11 @@ import { Assignment, LabSection, LabSectionMeeting } from "@/utils/supabase/Data
 import {
   Badge,
   Box,
-  Checkbox,
   Grid,
   GridItem,
   Heading,
   Input,
-  NativeSelectField,
-  NativeSelectRoot,
+  NativeSelect,
   SegmentGroup,
   SimpleGrid,
   Table,
@@ -83,7 +82,6 @@ import {
   FiUserCheck,
   FiUsers
 } from "react-icons/fi";
-import { LuCheck } from "react-icons/lu";
 import { CheckboxField, DateTimeField, FormSection, SettingsRow } from "./formControls";
 import { AssignmentKindPicker, LockedAssignmentKind } from "./kindPicker";
 import { AssignmentPlanSummary, SidePanel } from "./planPanel";
@@ -247,8 +245,9 @@ function GroupSettings({ form, capabilities, timezone }: SectionProps & { timezo
               onValueChange={(e) => e.value && field.onChange(e.value)}
               disabled={!!locked}
             >
-              <SegmentGroup.Indicator />
+              <SegmentGroup.Indicator bg="fg" />
               <SegmentGroup.Items
+                css={{ "&[data-state=checked]": { color: "bg" } }}
                 items={[
                   { value: "individual", label: "Individually" },
                   { value: "groups", label: "In groups" },
@@ -296,8 +295,8 @@ function GroupSettings({ form, capabilities, timezone }: SectionProps & { timezo
               render={({ field }) => (
                 // The select has no empty option, so anything other than `true` shows as Instructors,
                 // matching how the rest of the app reads this column.
-                <NativeSelectRoot>
-                  <NativeSelectField
+                <NativeSelect.Root>
+                  <NativeSelect.Field
                     name={field.name}
                     ref={field.ref}
                     value={field.value === true ? "true" : "false"}
@@ -306,8 +305,9 @@ function GroupSettings({ form, capabilities, timezone }: SectionProps & { timezo
                   >
                     <option value="false">Instructors</option>
                     <option value="true">Students</option>
-                  </NativeSelectField>
-                </NativeSelectRoot>
+                  </NativeSelect.Field>
+                  <NativeSelect.Indicator />
+                </NativeSelect.Root>
               )}
             />
           </Field>
@@ -342,7 +342,7 @@ function LabDueDateSettings({ form, timezone }: { form: UseFormReturnType<Assign
   return (
     <VStack align="stretch" gap={4} mt={4}>
       <Field helperText="For example, 60 minutes after the student's own lab ends.">
-        <Checkbox.Root
+        <Checkbox
           checked={open}
           onCheckedChange={(e) => {
             setOpen(!!e.checked);
@@ -352,12 +352,8 @@ function LabDueDateSettings({ form, timezone }: { form: UseFormReturnType<Assign
             });
           }}
         >
-          <Checkbox.HiddenInput />
-          <Checkbox.Control>
-            <LuCheck />
-          </Checkbox.Control>
-          <Checkbox.Label>Set the due time from each student&apos;s lab section</Checkbox.Label>
-        </Checkbox.Root>
+          Set the due time from each student&apos;s lab section
+        </Checkbox>
       </Field>
       {open && (
         <>
@@ -491,8 +487,8 @@ function RepositorySettings({ form, capabilities, kind }: SectionProps & { kind:
           required
           disabled={sourceLocked}
         >
-          <NativeSelectRoot disabled={sourceLocked}>
-            <NativeSelectField
+          <NativeSelect.Root disabled={sourceLocked}>
+            <NativeSelect.Field
               {...register("source_assignment_id", {
                 validate: (value: unknown) => {
                   if (!Number(value)) return "Choose the assignment students continue from";
@@ -510,8 +506,9 @@ function RepositorySettings({ form, capabilities, kind }: SectionProps & { kind:
                   {a.title}
                 </option>
               ))}
-            </NativeSelectField>
-          </NativeSelectRoot>
+            </NativeSelect.Field>
+            <NativeSelect.Indicator />
+          </NativeSelect.Root>
         </Field>
       )}
 
@@ -596,13 +593,14 @@ function PullRequestSettings({ form, capabilities }: SectionProps) {
           <Input placeholder="main" {...register("upstream_base_branch")} />
         </Field>
         <Field label="How to find a student's pull request">
-          <NativeSelectRoot>
-            <NativeSelectField {...register("pr_identification")}>
+          <NativeSelect.Root>
+            <NativeSelect.Field {...register("pr_identification")}>
               <option value="base_branch">By base branch (ask if there is more than one)</option>
               <option value="branch_convention">By the name of the student&apos;s branch</option>
               <option value="manual">Staff link it by hand</option>
-            </NativeSelectField>
-          </NativeSelectRoot>
+            </NativeSelect.Field>
+            <NativeSelect.Indicator />
+          </NativeSelect.Root>
         </Field>
         {capabilities.sections.prBranchConvention && (
           <Field
@@ -775,17 +773,13 @@ function SelfEvaluationSettings({ form, capabilities, timezone }: SectionProps &
               ready ? "Students evaluate their own work after the deadline." : "Loading self-evaluation settings…"
             }
           >
-            <Checkbox.Root
+            <Checkbox
               checked={(field.value as unknown) === "use_eval"}
               disabled={!ready}
               onCheckedChange={(e) => field.onChange(e.checked ? "use_eval" : "base_only")}
             >
-              <Checkbox.HiddenInput />
-              <Checkbox.Control>
-                <LuCheck />
-              </Checkbox.Control>
-              <Checkbox.Label>Require a self-evaluation</Checkbox.Label>
-            </Checkbox.Root>
+              Require a self-evaluation
+            </Checkbox>
           </Field>
         )}
       />

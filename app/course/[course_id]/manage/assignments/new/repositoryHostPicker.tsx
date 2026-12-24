@@ -15,7 +15,7 @@ import {
 } from "@/lib/gitProviderOptions";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
-import { Fieldset, NativeSelectField, NativeSelectRoot, Text } from "@chakra-ui/react";
+import { Fieldset, NativeSelect, Text } from "@chakra-ui/react";
 import { UseFormReturnType } from "@refinedev/react-hook-form";
 import { useEffect, useRef, useState } from "react";
 import { Controller } from "react-hook-form";
@@ -162,11 +162,11 @@ export default function RepositoryHostPicker({ form }: { form: UseFormReturnType
             }
             errorText={fieldState.error?.message}
             invalid={!!fieldState.error}
-            // Field.Root passes disabled down to the select element; NativeSelectRoot alone doesn't.
+            // Field.Root passes disabled down to the select element; NativeSelect.Root alone doesn't.
             disabled={!!lockReason}
           >
-            <NativeSelectRoot>
-              <NativeSelectField
+            <NativeSelect.Root>
+              <NativeSelect.Field
                 name={field.name}
                 ref={field.ref}
                 value={field.value ?? "github"}
@@ -179,8 +179,9 @@ export default function RepositoryHostPicker({ form }: { form: UseFormReturnType
                   {GIT_PROVIDER_LABELS.forgejo}
                   {forgejoReason ? ` (${forgejoReason})` : ""}
                 </option>
-              </NativeSelectField>
-            </NativeSelectRoot>
+              </NativeSelect.Field>
+              <NativeSelect.Indicator />
+            </NativeSelect.Root>
           </Field>
         )}
       />

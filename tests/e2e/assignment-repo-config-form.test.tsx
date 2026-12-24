@@ -61,7 +61,8 @@ async function savedAssignment(title: string) {
 }
 
 test.describe("Assignment repo configuration form", () => {
-  test.describe.configure({ mode: "serial" });
+  // Each test makes its own assignment, so one failure does not skip the rest.
+  test.describe.configure({ mode: "default" });
 
   test.beforeAll(async () => {
     course = await createClass({ name: `Repo Config ${RUN_PREFIX}` });
@@ -135,11 +136,13 @@ test.describe("Assignment repo configuration form", () => {
 
       const repoBacked = columns.repo_mode !== "none" && columns.repo_mode !== "no_submission";
       const plan = page.getByTestId("assignment-plan");
-      await expect(plan.getByText(/^Creates .*student repositor/)).toHaveCount(repoBacked ? 1 : 0);
+      await expect(plan.getByText(/^Creates (a repository for each|\d+ student repositor)/)).toHaveCount(repoBacked ? 1 : 0);
 
       await createButton(page).click();
       const created = await savedAssignment(title);
       expect(created).toMatchObject(columns);
+      // Saving moves on to the new assignment. Leave only after that, or the two navigations collide.
+      await expect(page).not.toHaveURL(/\/manage\/assignments\/new$/, { timeout: 60_000 });
 
       await page.goto(`/course/${course.id}/manage/assignments/${created.id}/edit`);
       await waitForEditFormLoaded(page, title);
