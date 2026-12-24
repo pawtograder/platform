@@ -12,6 +12,7 @@
 --   4. When the handout is set on a released assignment, repositories that were skipped or failed are queued. Set
 --      earlier, they are queued at release. Most of this existed (check_assignment_for_repo_creation and
 --      check_assignment_release_dates); its gaps are closed.
+--      Retry now locks the assignment first, so that it can't deadlock with this.
 --   5. get_assignment_config_health() and cleanup_unprovisioned_repositories() for the assignment form.
 --
 -- Forgejo needs no definition of its own: forgejo_repos_needed and forgejo_group_repos_needed also create
@@ -1107,6 +1108,82 @@ comment on function public.requeue_uncreated_repositories(bigint) is
 
 revoke all on function public.requeue_uncreated_repositories(bigint) from public, anon, authenticated;
 
+-- retry_repository_creation: from 20261124150100_repository_status_forgejo_guards.sql, plus the assignment lock.
+CREATE OR REPLACE FUNCTION public.retry_repository_creation(p_repository_id bigint)
+ RETURNS bigint
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+declare
+  v_class_id bigint;
+  v_assignment_id bigint;
+  v_git_provider text;
+  v_msg_id bigint;
+begin
+  select class_id, assignment_id, git_provider into v_class_id, v_assignment_id, v_git_provider
+    from public.repositories where id = p_repository_id;
+  if not found then
+    raise exception 'Repository % not found', p_repository_id;
+  end if;
+  -- #1010: manage_student_repositories in the repository's own class (loaded above, not passed in).
+  if v_class_id not in (select public.user_class_ids_with_capability('manage_student_repositories')) then
+    raise exception 'Not authorized to retry repository creation for this class'
+      using errcode = 'insufficient_privilege';
+  end if;
+
+  -- #1282: lock the assignment before the repository. A save that releases the assignment or sets its handout holds
+  -- the assignment while requeue_uncreated_repositories() updates its repositories, so the other order deadlocks.
+  -- Waiting here also means the source check below sees the handout that save set.
+  perform 1 from public.assignments where id = v_assignment_id for share;
+
+  update public.repositories
+     set creation_error = null
+   where id = p_repository_id;
+
+  if v_git_provider = 'forgejo' then
+    -- forgejo-reconciler retries every not-ready Forgejo repo on each pass; the kick starts one now
+    -- rather than at the next hourly run. Nothing is queued here, so there is no message id.
+    perform public.kick_forgejo_reconciler();
+    return null;
+  end if;
+
+  v_msg_id := public.enqueue_create_repo_for_repository(p_repository_id);
+
+  if v_msg_id is null then
+    -- Nothing was queued, so clearing the error above would strand the row: it would sit
+    -- at is_github_ready = false with no error, which the UI reads as "creation pending"
+    -- and which hides the Retry button, while the reconciler skips it too. That is the
+    -- same dead end this migration keeps closing, reached through the Retry button.
+    --
+    -- enqueue_create_repo_for_repository returns null in two cases. For repo_mode 'none'
+    -- and 'no_submission' it queues nothing because those assignments never get a
+    -- repository -- most likely a leftover row from before the mode was changed, which an
+    -- instructor should be told about rather than left to click Retry forever. For an
+    -- unresolvable fork source it has already written its own, more specific error, so
+    -- coalesce keeps that rather than overwriting it with this generic one.
+    update public.repositories
+       set creation_error = coalesce(
+             creation_error,
+             'This assignment no longer creates GitHub repositories, so this leftover repository row cannot be created. It can be removed.')
+     where id = p_repository_id;
+    return null;
+  end if;
+
+  -- Zero the counter AFTER the enqueue, not before: enqueue_create_repo_for_repository
+  -- increments it, so resetting first would leave the instructor with seven automatic
+  -- retries rather than the full budget. A deliberate manual retry states that the
+  -- underlying problem is fixed, so it does not spend an automatic attempt. The
+  -- updated_at bump from the enqueue survives (this write refreshes it again), so the
+  -- reconciler's stale window still keeps a second job from racing this one.
+  update public.repositories
+     set creation_attempts = 0
+   where id = p_repository_id;
+
+  return v_msg_id;
+end;
+$function$;
+
 -- check_assignment_for_repo_creation: from 20250805215257_update-delete-assignment-workflow-cleanup.sql.
 CREATE OR REPLACE FUNCTION public.check_assignment_for_repo_creation()
  RETURNS trigger
@@ -1319,8 +1396,8 @@ begin
   end if;
 
   -- Lock first, then choose in a new statement: a submission or a finished job that got there before the lock
-  -- is visible to it. SKIP LOCKED, because Retry locks the repository before the assignment, so waiting here
-  -- could deadlock. A row that is locked is in use, so it stays.
+  -- is visible to it. SKIP LOCKED, because reconcile_stuck_repo_creations() locks repositories before the
+  -- assignment, so waiting here could deadlock. A row that is locked is in use, so it stays.
   select array_agg(l.id) into v_locked
     from (select r.id from public.repositories r where r.assignment_id = p_assignment_id for update skip locked) l;
 
