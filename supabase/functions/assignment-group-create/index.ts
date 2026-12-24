@@ -5,7 +5,7 @@ import { AssignmentGroupCreateRequest } from "../_shared/FunctionTypes.d.ts";
 import { IllegalArgumentError, SecurityError, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { sanitizeRepoNameComponent } from "../_shared/repoNames.ts";
-import { groupRepoEnqueueArgs, resolveGroupRepoStrategy } from "../_shared/groupRepoCreation.ts";
+import { repoSourceEnqueueArgs, resolveGroupRepoStrategy } from "../_shared/assignmentRepoSource.ts";
 import { assignmentProvisionsRepositories } from "../_shared/repoCreationStrategy.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
@@ -268,7 +268,7 @@ async function createAutograderGroup(req: Request, scope: Sentry.Scope): Promise
     console.error(strategyError);
     Sentry.captureException(strategyError, scope);
     throw new UserVisibleError(
-      "Your group was created, but we could not start creating the team repository. Your instructor can create it from the assignment's repositories page."
+      "Your group was created, but we could not start creating the team repository. Your instructor can create it with Sync permissions, under Diagnose GitHub errors on the Enrollments page."
     );
   }
   if (repoStrategy.kind === "skip") {
@@ -289,7 +289,7 @@ async function createAutograderGroup(req: Request, scope: Sentry.Scope): Promise
       p_class_id: assignment.class_id!,
       p_org: profile.classes!.github_org!,
       p_repo_name: repoName,
-      ...groupRepoEnqueueArgs(assignment, repoStrategy),
+      ...repoSourceEnqueueArgs(assignment, repoStrategy),
       p_course_slug: profile.classes!.slug!,
       p_github_usernames: githubUsernames,
       p_is_template_repo: false,

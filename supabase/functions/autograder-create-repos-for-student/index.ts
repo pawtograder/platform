@@ -45,7 +45,7 @@ async function fetchSourceAssignmentRepos(
   }
   const { data, error } = await adminSupabase
     .from("repositories")
-    .select("repository, profile_id, assignment_group_id, assignment_groups(name)")
+    .select("repository, profile_id, assignment_group_id, is_github_ready, creation_error, assignment_groups(name)")
     .eq("assignment_id", assignment.source_assignment_id)
     .limit(2000);
   if (error) {
@@ -55,7 +55,9 @@ async function fetchSourceAssignmentRepos(
     repository: r.repository,
     profile_id: r.profile_id,
     assignment_group_id: r.assignment_group_id,
-    group_name: r.assignment_groups?.name ?? null
+    group_name: r.assignment_groups?.name ?? null,
+    is_github_ready: r.is_github_ready,
+    creation_error: r.creation_error
   }));
 }
 

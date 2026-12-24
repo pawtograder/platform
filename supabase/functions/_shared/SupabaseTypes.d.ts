@@ -16967,6 +16967,7 @@ export type Database = {
         }[];
       };
       repo_ids_with_queued_create: { Args: never; Returns: string[] };
+      repo_source_name: { Args: { p_name: string }; Returns: string };
       request_discord_reinvite: {
         Args: { p_class_id: number; p_user_id?: string };
         Returns: {
@@ -16974,6 +16975,10 @@ export type Database = {
           queued: number;
           roles_repaired: number;
         }[];
+      };
+      requeue_uncreated_repositories: {
+        Args: { p_assignment_id: number };
+        Returns: undefined;
       };
       reserve_github_staff_repo: {
         Args: {

@@ -167,6 +167,14 @@ async function ensureExistingRepoCreated({
             .eq("id", repo.id);
           return;
         }
+        // From here on the repository may exist on GitHub, even if a later step fails. An error recorded by an
+        // earlier attempt would let cleanup_unprovisioned_repositories() remove the row as never created. If the
+        // request is denied or dies, reconcile_stuck_repo_creations() picks the row up again.
+        const { error: attemptError } = await adminSupabase
+          .from("repositories")
+          .update({ creation_error: null, last_creation_attempt_at: new Date().toISOString() })
+          .eq("id", repo.id);
+        if (attemptError) throw attemptError;
         // Create the repository via template-generate or fork as configured.
         const headSha = await getGitProvider().createRepo(
           org,
@@ -290,7 +298,7 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
   if (assignment.repo_mode === "fork_from_prior_assignment" && assignment.source_assignment_id) {
     const { data: priorRepos, error: priorReposError } = await adminSupabase
       .from("repositories")
-      .select("repository, profile_id, assignment_group_id, assignment_groups(name)")
+      .select("repository, profile_id, assignment_group_id, is_github_ready, creation_error, assignment_groups(name)")
       .eq("assignment_id", assignment.source_assignment_id)
       .limit(2000);
     if (priorReposError) {
@@ -300,7 +308,9 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
       repository: r.repository,
       profile_id: r.profile_id,
       assignment_group_id: r.assignment_group_id,
-      group_name: r.assignment_groups?.name ?? null
+      group_name: r.assignment_groups?.name ?? null,
+      is_github_ready: r.is_github_ready,
+      creation_error: r.creation_error
     }));
     scope.setTag("source_assignment_repo_count", String(sourceAssignmentRepos.length));
   }

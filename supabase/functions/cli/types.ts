@@ -141,8 +141,6 @@ export interface CopyStatus {
   handoutRepoCreated: boolean;
   solutionRepoCreated: boolean;
   surveysCopied: boolean;
-  /** The copy has no handout and its release date had passed, so it was left without a release date (#1282). */
-  releaseDateCleared?: boolean;
   errors: { step: string; error: string }[];
 }
 

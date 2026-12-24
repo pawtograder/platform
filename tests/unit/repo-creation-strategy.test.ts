@@ -67,7 +67,7 @@ describe("resolveRepoCreationStrategy", () => {
     "treats a blank handout as none in %s",
     (mode) => {
       const result = resolveRepoCreationStrategy(
-        { ...baseAssignment, repo_mode: mode, template_repo: "  " },
+        { ...baseAssignment, repo_mode: mode, template_repo: " \t\n" },
         { profile_id: "p-1" }
       );
       expect(result).toMatchObject({ kind: "skip", reason: "missing_source" });

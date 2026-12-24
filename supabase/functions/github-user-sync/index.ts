@@ -11,6 +11,12 @@ import {
   wrapRequestHandler
 } from "../_shared/HandlerUtils.ts";
 import { sanitizeRepoNameComponent } from "../_shared/repoNames.ts";
+import type { RepoCreationStrategy } from "../_shared/repoCreationStrategy.ts";
+import {
+  createRepoOptions,
+  resolveGroupRepoStrategy,
+  resolveStudentRepoStrategy
+} from "../_shared/assignmentRepoSource.ts";
 import { shouldSkipRealGithubForE2eFixture } from "../_shared/e2eGithubGuard.ts";
 import { isOrgInviteWindowKnownClosed } from "../_shared/orgInviteWindow.ts";
 import type {
@@ -294,8 +300,9 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
     // the instructor has archived.
     .is("archived_at", null)
     .eq("git_provider", "github")
-    .not("template_repo", "is", "null")
-    .not("template_repo", "eq", "")
+    // No filter on template_repo: fork_from_prior_assignment needs none. What to create from is resolved per
+    // assignment below.
+    .not("repo_mode", "in", "(none,no_submission)")
     .lte("release_date", TZDate.tz(classes[0].classes.time_zone!).toISOString())
     .limit(1000);
   if (assignmentsError) {
@@ -304,7 +311,6 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
   }
   const assignments = allAssignments.filter(
     (a) =>
-      a.template_repo?.includes("/") &&
       // Skip assignments in classes that aren't GitHub-ready (no org, or slug still NULL): the repo
       // name is built from `${slug}-...` and the row from `${github_org}/...`, so a partially
       // configured class would produce bogus `null-*` repos. Mirrors the invite-loop guard above.
@@ -326,14 +332,29 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
       return c!.profiles!.assignment_groups_members!.flatMap(async (groupMembership) => {
         const group = groupMembership.assignment_groups;
         const assignment = groupMembership.assignments;
-        if (!assignment.template_repo?.includes("/")) {
-          return;
-        }
         // This fan-out CREATES a repo whenever the group has none, and it reads its assignment from
         // its own embed rather than from `allAssignments` — so the `archived_at` filter on that
         // query does not reach here. Without this guard, "Fix GitHub" would still manufacture a
         // fresh group repo for an assignment the instructor has retired.
         if (assignment.archived_at || assignment.git_provider !== "github") {
+          return;
+        }
+        // What to create the group's repo from, when it has none.
+        let strategy: RepoCreationStrategy | null = null;
+        if (group.repositories.length === 0) {
+          try {
+            strategy = await resolveGroupRepoStrategy(adminSupabase, assignment, group.name);
+          } catch (e) {
+            Sentry.captureException(e, scope);
+            errorMessages.push(`Error creating repo for group ${group.name}`);
+            return assignment;
+          }
+          // Nothing to create it from yet (#1282). Returning the assignment keeps the individual pass below from
+          // giving a student who works in a group a repository of their own.
+          if (strategy.kind === "skip" || !strategy.sourceRepo.includes("/")) {
+            return assignment;
+          }
+        } else if (!assignment.template_repo?.includes("/")) {
           return;
         }
         const repoName = `${c.classes!.slug}-${assignment.slug}-group-${sanitizeRepoNameComponent(group.name)}`;
@@ -357,7 +378,7 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
           level: "info"
         });
         // Make sure that the repo exists
-        if (groupMembership.assignment_groups.repositories.length === 0) {
+        if (strategy) {
           // madeChanges covers the row we are about to insert, which is a real change even if GitHub
           // then fails. The repair KIND is recorded only once the repository is ready — the catch
           // below turns a failure into an error message, so tagging here would report a successful
@@ -408,8 +429,8 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
             const headSha = await getGitProvider().createRepo(
               c.classes!.github_org!,
               repoName,
-              assignment.template_repo!,
-              {},
+              strategy.sourceRepo,
+              createRepoOptions(assignment, strategy),
               jobScope
             );
             const { error: updateRepoError } = await adminSupabase
@@ -484,14 +505,6 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
       if (!userProfileID) {
         throw new UserVisibleError(`User profile ID not found for class ${assignment.class_id}`);
       }
-      if (!assignment.template_repo) {
-        Sentry.addBreadcrumb({
-          category: "github",
-          message: `No template repo for assignment ${assignment.id}`,
-          level: "info"
-        });
-        return;
-      }
       //Is it a group assignment?
       const courseSlug = assignment.classes!.slug;
       const repoName = `${courseSlug}-${assignment.slug}-${githubUsername}`;
@@ -504,6 +517,22 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
         jobScope?.addBreadcrumb({
           category: "github",
           message: `Repo ${repoName} already exists...`,
+          level: "info"
+        });
+        return;
+      }
+      let strategy;
+      try {
+        strategy = await resolveStudentRepoStrategy(adminSupabase, assignment, userProfileID);
+      } catch (e) {
+        Sentry.captureException(e, jobScope);
+        errorMessages.push(`Error creating repo: ${repoName}`);
+        return;
+      }
+      if (strategy.kind === "skip" || !strategy.sourceRepo.includes("/")) {
+        jobScope?.addBreadcrumb({
+          category: "github",
+          message: `No repository to create ${repoName} from`,
           level: "info"
         });
         return;
@@ -551,8 +580,8 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
         const new_repo_sha = await getGitProvider().createRepo(
           assignment.classes!.github_org!,
           repoName,
-          assignment.template_repo,
-          {},
+          strategy.sourceRepo,
+          createRepoOptions(assignment, strategy),
           jobScope
         );
         await getGitProvider().syncRepoPermissions(
