@@ -651,6 +651,20 @@ begin
        or (p_assignment_group_id is null and profile_id = p_profile_id and assignment_group_id is null)
      );
 
+  -- run_number / run_attempt mean "GitHub Actions run number / attempt" everywhere
+  -- else (views, exports, the workflow-runs UI). PR-mode submissions are not backed
+  -- by an Actions run, so run_number is 0 -- the same sentinel the push-direct path
+  -- (`createPushDirectSubmission` in github-repo-webhook) uses. The PR number lives
+  -- solely in the dedicated `pr_number` column; never overload run_number with it.
+  --
+  -- run_attempt carries the per-submitter version ordinal (NOT 0). In PR mode the
+  -- repository is the shared UPSTREAM repo (not a per-student repo), so uniqueness
+  -- is keyed per submitter by the `submissions_pr_repository_sha_run_unique` partial
+  -- index (20260605010000_pr_submission_ingest.sql, Step 5): (repository, sha, run_number, run_attempt, profile_id,
+  -- assignment_group_id). Keying run_attempt to the ordinal keeps successive
+  -- versions of ONE submitter distinct (e.g. close a PR, reopen a new one from the
+  -- same branch tip) without resurrecting the PR-number overload, while the submitter
+  -- columns in the index keep DIFFERENT students from colliding on a shared head sha.
   insert into public.submissions(
     assignment_id, class_id, profile_id, assignment_group_id,
     repository, sha, head_sha, base_sha, pr_number, pr_state,
