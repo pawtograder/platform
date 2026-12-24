@@ -25,8 +25,9 @@ import {
 } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
 import {
+  GROUPS_ONLY_EXEMPT_OWNER_ROLES,
   GROUPS_ONLY_SUBMISSION_ERROR_MESSAGE,
-  isGroupsOnlyIndividualSubmissionRejected
+  isGroupsOnlyRepositoryRunRejected
 } from "../_shared/groupSubmissionPolicy.ts";
 import { parsePreviewTagRef, previewFailureReason } from "../_shared/GradingTag.ts";
 import { hasActiveRepositoryEnrollment } from "../_shared/RepoPush.ts";
@@ -1181,14 +1182,36 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         // Groups-only assignments reject submissions from individual student repositories
         // before due-date / late-token checks so ungrouped students cannot submit via a stray
         // individual repo or burn late tokens on a push that cannot be graded (#1195).
-        // Staff-triggered runs (including Instructor Test Assignment) bypass this block via
-        // the enclosing `!isStaffTriggeredSubmission` guard.
+        // Staff-triggered runs skip this whole block (the enclosing `!isStaffTriggeredSubmission`
+        // guard). A repository owned by course staff is exempt too, whoever ran the workflow: an
+        // Instructor Test Assignment `#submit` push dispatched as pawtograder[bot] has no staff
+        // actor, but it is still the instructor's own test repository.
         if (
-          isGroupsOnlyIndividualSubmissionRejected({
-            groupConfig: repoData.assignments.group_config,
-            assignmentGroupId: repoData.assignment_group_id,
-            isStaffBypass: isStaffTriggeredSubmission
-          })
+          await isGroupsOnlyRepositoryRunRejected(
+            {
+              groupConfig: repoData.assignments.group_config,
+              repository: repoData,
+              isStaffTriggered: isStaffTriggeredSubmission
+            },
+            async (classId, profileId) => {
+              const { data: ownerStaffRole, error: ownerStaffRoleError } = await adminSupabase
+                .from("user_roles")
+                .select("id")
+                .eq("class_id", classId)
+                .eq("private_profile_id", profileId)
+                .in("role", [...GROUPS_ONLY_EXEMPT_OWNER_ROLES])
+                .eq("disabled", false)
+                .limit(1)
+                .maybeSingle();
+              if (ownerStaffRoleError) {
+                Sentry.captureException(ownerStaffRoleError, scope);
+                throw new UserVisibleError(
+                  `Failed to look up the repository owner's role: ${ownerStaffRoleError.message}`
+                );
+              }
+              return ownerStaffRole !== null;
+            }
+          )
         ) {
           scope?.setTag("skipped_reason", "groups_only_individual_repo");
           if (repoData.profile_id) {

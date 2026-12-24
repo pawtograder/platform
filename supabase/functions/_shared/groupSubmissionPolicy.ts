@@ -31,3 +31,38 @@ export function isGroupsOnlyIndividualSubmissionRejected({
   }
   return groupConfig === "groups" && (assignmentGroupId === null || assignmentGroupId === undefined);
 }
+
+/** Roles whose own individual repository may submit on a groups-only assignment (Instructor Test Assignment). */
+export const GROUPS_ONLY_EXEMPT_OWNER_ROLES = ["instructor", "grader", "admin"] as const;
+
+export type GroupsOnlyRepositoryRunInput = {
+  groupConfig: string | null | undefined;
+  repository: { class_id: number; profile_id: string | null; assignment_group_id: number | null };
+  /** Staff triggered the run (staff actor, `triggered_by`, or a claimed regrade preview). */
+  isStaffTriggered: boolean;
+};
+
+/**
+ * The groups-only decision for a grading-workflow run (autograder-create-submission).
+ *
+ * Staff are exempt by who OWNS the repository as well as by who triggered the run, as in the
+ * push-direct, PR webhook, pr-link-confirm and ingest_pr_submission paths. The workflow actor alone
+ * is not enough: a `#submit` push dispatched as pawtograder[bot] resolves to no user, yet the
+ * repository is still an instructor's Instructor Test Assignment repo.
+ *
+ * `isActiveStaffProfile` answers whether a private profile holds an active
+ * {@link GROUPS_ONLY_EXEMPT_OWNER_ROLES} role in the class. It is called only for an individual
+ * repository that would otherwise be rejected, so other runs cost no extra query.
+ */
+export async function isGroupsOnlyRepositoryRunRejected(
+  { groupConfig, repository, isStaffTriggered }: GroupsOnlyRepositoryRunInput,
+  isActiveStaffProfile: (classId: number, profileId: string) => Promise<boolean>
+): Promise<boolean> {
+  const input = { groupConfig, assignmentGroupId: repository.assignment_group_id };
+  if (!isGroupsOnlyIndividualSubmissionRejected({ ...input, isStaffBypass: isStaffTriggered })) {
+    return false;
+  }
+  const repoOwnerIsStaff =
+    repository.profile_id !== null && (await isActiveStaffProfile(repository.class_id, repository.profile_id));
+  return isGroupsOnlyIndividualSubmissionRejected({ ...input, isStaffBypass: isStaffTriggered || repoOwnerIsStaff });
+}
