@@ -212,6 +212,7 @@ Deno.test("acceptStudentRepoPush drops pushes Pawtograder doesn't act on", async
     ["repo_mode none", { repo_mode: "none" }, push],
     ["repo_mode no_submission", { repo_mode: "no_submission" }, push],
     ["submission tag", {}, { ...push, ref: "refs/tags/pawtograder-submit/1" }],
+    ["preview tag", {}, { ...push, ref: "refs/tags/pawtograder-preview/2/deadbeef" }],
     ["no head commit", {}, { ...push, headCommit: null }]
   ];
   for (const [label, assignment, input] of cases) {

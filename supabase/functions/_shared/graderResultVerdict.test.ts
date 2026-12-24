@@ -1,6 +1,7 @@
 import { assertEquals } from "jsr:@std/assert@^1";
 import {
   hasGradeableContent,
+  isFailedEmptyRun,
   resolveGraderResultConflictVerdict,
   type GraderResultConflictInputs
 } from "./graderResultVerdict.ts";
@@ -100,4 +101,18 @@ Deno.test("conflict: a missing ret_code is not read as failure", () => {
   // than having its writes silently dropped.
   assertEquals(verdict({ retCode: undefined, gradeable: false }), "overwrite");
   assertEquals(verdict({ retCode: null, gradeable: false }), "overwrite");
+});
+
+Deno.test("isFailedEmptyRun: only a reported failure with nothing gradeable", () => {
+  // The crashed action's fallback payload.
+  assertEquals(isFailedEmptyRun(1, hasGradeableContent({ score: 0, tests: [] })), true);
+  // A real 0: the run exited cleanly, or reported tests that scored nothing.
+  assertEquals(isFailedEmptyRun(0, hasGradeableContent({ score: 0, tests: [] })), false);
+  assertEquals(isFailedEmptyRun(1, hasGradeableContent({ score: 0, tests: [{ name: "t", score: 0 }] })), false);
+  // A nonzero exit that still carries gradeable feedback.
+  assertEquals(isFailedEmptyRun(2, hasGradeableContent({ score: 40, tests: [] })), false);
+  assertEquals(isFailedEmptyRun(2, hasGradeableContent({ tests: [], annotations: [{}] })), false);
+  // No ret_code: not read as a failure.
+  assertEquals(isFailedEmptyRun(undefined, false), false);
+  assertEquals(isFailedEmptyRun(null, false), false);
 });
