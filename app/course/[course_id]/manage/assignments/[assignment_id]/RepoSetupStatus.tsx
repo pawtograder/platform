@@ -34,6 +34,7 @@ import { useCapability } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
 import { useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import {
+  isHandoutMissing,
   isRepoSetupPending,
   isRepoSetupRetryable,
   NO_REPO_MODES,
@@ -45,7 +46,7 @@ import {
   type RepoSetupChecks
 } from "@/lib/assignmentRepoReadiness";
 import { assignmentCreateHandoutRepo } from "@/lib/edgeFunctions";
-import TableController, { useTableControllerTableValues } from "@/lib/TableController";
+import TableController, { useIsTableControllerReady, useTableControllerTableValues } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import {
@@ -85,6 +86,8 @@ export type { RepoSetupChecks };
 type RepoSetupContextValue = {
   controller: TableController<"assignment_repo_setup"> | undefined;
   rows: Partial<Record<SetupKind, SetupRow>>;
+  /** Whether `rows` has finished loading, so that an absent row means there is none. */
+  rowsLoaded: boolean;
   checks: RepoSetupChecks | null;
   checksError: string | null;
   refreshChecks: () => void;
@@ -122,6 +125,7 @@ export function AssignmentRepoSetupProvider({
   }, [assignmentId, classRealTimeController]);
 
   const values = useTableControllerTableValues(controller);
+  const rowsLoaded = useIsTableControllerReady(controller);
   const rows = useMemo(() => {
     const byKind: Partial<Record<SetupKind, SetupRow>> = {};
     for (const row of values) byKind[row.kind] = row;
@@ -160,8 +164,8 @@ export function AssignmentRepoSetupProvider({
   }, [assignmentId, rowsVersion, refreshToken]);
 
   const value = useMemo(
-    () => ({ controller, rows, checks, checksError, refreshChecks }),
-    [controller, rows, checks, checksError, refreshChecks]
+    () => ({ controller, rows, rowsLoaded, checks, checksError, refreshChecks }),
+    [controller, rows, rowsLoaded, checks, checksError, refreshChecks]
   );
   return <RepoSetupContext.Provider value={value}>{children}</RepoSetupContext.Provider>;
 }
@@ -278,7 +282,14 @@ export function AssignmentRepoSetupAlert() {
   if (isAssignmentHome) return null;
 
   const hasAutograder = assignment.has_autograder !== false;
+  // The edit form explains a missing handout itself, with ways to fix it (#1282).
+  const explainedByEditForm =
+    pathname?.replace(/\/$/, "") === `${overviewHref}/edit` &&
+    assignment.repo_mode !== "fork_from_prior_assignment" &&
+    !assignment.template_repo &&
+    !isRepoSetupPending(rows.handout?.state);
   const blocking = KINDS.filter((k) => {
+    if (k === "handout" && explainedByEditForm) return false;
     const row = rows[k];
     return row && row.state !== "ready" && row.state !== "skipped" && repoKindMatters(k, hasAutograder);
   });
@@ -365,7 +376,7 @@ function DrawerRepoCard({
   gitProvider,
   repoHost,
   repoFullName,
-  missingForgejoHandout
+  missingHandout
 }: {
   assignmentId: number;
   classId: number;
@@ -374,11 +385,11 @@ function DrawerRepoCard({
   gitProvider?: string | null;
   repoHost: string | undefined;
   repoFullName: string | null | undefined;
-  missingForgejoHandout?: boolean;
+  missingHandout?: boolean;
 }) {
   const { rows } = useAssignmentRepoSetup();
   const row = rows[kind];
-  const showRetry = canRetry && isRepoSetupRetryable({ kind, row, missingForgejoHandout });
+  const showRetry = canRetry && isRepoSetupRetryable({ kind, row, missingHandout });
   const effectiveRepoName =
     repoFullName || (row?.state === "ready" || row?.state === "skipped" ? row.repo_full_name : null);
 
@@ -568,7 +579,7 @@ function ReadinessToneIcon({ tone }: { tone: ReadinessTone }) {
  */
 export function AssignmentReposAndReadinessBar() {
   const { assignment } = useAssignmentController();
-  const { controller, rows, checks, checksError, refreshChecks } = useAssignmentRepoSetup();
+  const { controller, rows, rowsLoaded, checks, checksError, refreshChecks } = useAssignmentRepoSetup();
   const canManageAssignments = useCapability("manage_assignments");
   const handoutHost = useRepoWebHost(assignment?.git_provider);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -607,11 +618,13 @@ export function AssignmentReposAndReadinessBar() {
   const hasAutograder = assignment.has_autograder !== false;
   const graderRepo = checks?.grader_repo ?? null;
   const isForkFromPrior = assignment.repo_mode === "fork_from_prior_assignment";
-  const missingForgejoHandout =
-    isForgejo &&
-    !assignment.template_repo &&
-    rows.handout?.state !== "skipped" &&
-    !isRepoSetupPending(rows.handout?.state);
+  const missingHandout = isHandoutMissing({
+    repoMode: assignment.repo_mode,
+    isForgejo,
+    hasTemplateRepo: !!assignment.template_repo,
+    handoutRow: rows.handout,
+    rowsLoaded
+  });
 
   const summary = summarizeRepoReadiness({
     rows,
@@ -622,6 +635,7 @@ export function AssignmentReposAndReadinessBar() {
     isForgejo,
     hasTemplateRepo: !!assignment.template_repo,
     releaseDate: assignment.release_date,
+    rowsLoaded,
     nowMs
   });
 
@@ -781,7 +795,7 @@ export function AssignmentReposAndReadinessBar() {
                     gitProvider={assignment.git_provider}
                     repoHost={handoutHost}
                     repoFullName={assignment.template_repo}
-                    missingForgejoHandout={missingForgejoHandout}
+                    missingHandout={missingHandout}
                   />
                   <DrawerRepoCard
                     assignmentId={assignment.id}

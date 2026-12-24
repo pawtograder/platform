@@ -163,6 +163,11 @@ describe("assignmentKindUnavailableReason", () => {
     expect(reason("handout", nothing, { edit: true, saved, released: true })).toMatch(/release date/);
     expect(reason("handout", nothing, { edit: true, saved, released: false })).toBeNull();
     expect(reason("upload", nothing, { edit: true, saved, released: true })).toBeNull();
+    // Continuing a prior assignment brings its own source, and a saved handout is enough on its own.
+    expect(reason("prior", nothing, { edit: true, saved, released: true })).toBeNull();
+    expect(
+      reason("handout", nothing, { edit: true, saved: { ...saved, template_repo: "org/h" }, released: true })
+    ).toBeNull();
   });
 });
 
