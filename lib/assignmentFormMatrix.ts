@@ -169,6 +169,7 @@ export const LOCK_REASONS = {
   repoModeAfterSubmissions: "Can't change now that students have submitted.",
   sourceAssignmentAfterSubmissions: "Can't change now that students have submitted.",
   submissionModeAfterSubmissions: "Can't change now that students have submitted.",
+  sourceAssignmentWithHandout: "Can't change now that this assignment shares the prior assignment's handout.",
   autograderNoRepo:
     "The autograder runs as a GitHub Actions workflow in the student repository, so it is unavailable for assignments with no repository.",
   autograderPrMode:
@@ -204,6 +205,65 @@ export function normalizeGroupConfig(value: string | null | undefined): Assignme
     return value;
   }
   return "individual";
+}
+
+/** Whether a saved row names a handout. The database trims the name, so blank text doesn't count. */
+export function hasHandout(saved: Pick<SavedHostValues, "template_repo"> | null | undefined): boolean {
+  return !!saved?.template_repo?.trim();
+}
+
+/** The handout belongs to the prior assignment, and nothing moves this one to a different handout. */
+function sharesPriorHandout(saved: SavedHostValues | null | undefined): boolean {
+  return saved?.repo_mode === "fork_from_prior_assignment" && hasHandout(saved);
+}
+
+/**
+ * Whether saving `next` would leave a released assignment with no handout to copy. Mirrors the
+ * `assignments_require_repo_source` trigger, including its exception for an assignment that was
+ * already released that way, so other settings on it can still be edited.
+ */
+export function releasesWithoutHandout({
+  saved,
+  assignmentType,
+  repoMode,
+  release,
+  now = new Date()
+}: {
+  saved: (SavedHostValues & { release_date?: string | null; source_assignment_id?: number | null }) | null | undefined;
+  assignmentType: string | null | undefined;
+  repoMode: string | null | undefined;
+  release: Date | null;
+  now?: Date;
+}): boolean {
+  if (!saved || hasHandout(saved)) return false;
+  if (normalizeAssignmentType(assignmentType) !== "code") return false;
+  if (repoMode !== "template_only_staff" && repoMode !== "template_with_student_forks") return false;
+  if (!release || release > now) return false;
+  const wasReleased = !saved.release_date || new Date(saved.release_date) <= now;
+  const lackedSource =
+    saved.repo_mode === "template_only_staff" ||
+    saved.repo_mode === "template_with_student_forks" ||
+    (saved.repo_mode === "fork_from_prior_assignment" && !saved.source_assignment_id);
+  return !(wasReleased && lackedSource);
+}
+
+/** Why students can't continue from `source`, or null when they can. */
+export function priorAssignmentProblem({
+  source,
+  hasAutograder
+}: {
+  source: { title: string; template_repo?: string | null; has_autograder?: boolean | null };
+  /** The autograder setting this assignment will be saved with. */
+  hasAutograder: boolean;
+}): string | null {
+  if (!hasHandout(source)) {
+    return `"${source.title}" doesn't have a handout yet, so students can't continue from it. Finish its setup first, or choose another assignment.`;
+  }
+  const sourceHasAutograder = source.has_autograder !== false;
+  if (sourceHasAutograder !== hasAutograder) {
+    return `"${source.title}" has the autograder ${sourceHasAutograder ? "on" : "off"}. Both assignments use the same handout, so this one needs the same setting.`;
+  }
+  return null;
 }
 
 function resolvePostSubmissionLock(
@@ -360,12 +420,12 @@ export function resolveAssignmentFormCapabilities(input: AssignmentFormCapabilit
         )
       : null,
     source_assignment_id: showSourceAssignment
-      ? resolvePostSubmissionLock(
+      ? (resolvePostSubmissionLock(
           mode,
           hasSubmissions,
           input.submissionLockStatus,
           LOCK_REASONS.sourceAssignmentAfterSubmissions
-        )
+        ) ?? (mode === "edit" && sharesPriorHandout(input.saved) ? LOCK_REASONS.sourceAssignmentWithHandout : null))
       : null,
     submission_mode: showSubmissionMode
       ? resolvePostSubmissionLock(
@@ -587,6 +647,13 @@ export function applyAssignmentModeInvariants(
       }
     } else {
       // Code with a repository.
+      // The database only accepts 0 to 5 here, so a count left behind in the hidden field, or a
+      // cleared one (NaN), must not reach it. A row already on Forgejo keeps what it has (#1091).
+      if ("protect_required_reviewers" in assignmentValues && saved?.git_provider !== "forgejo") {
+        const reviewers = Number(assignmentValues.protect_required_reviewers);
+        assignmentValues.protect_required_reviewers =
+          assignmentValues.protect_require_pull_request === true && reviewers > 0 ? reviewers : 0;
+      }
       if (assignmentValues.repo_mode !== "fork_from_prior_assignment") {
         assignmentValues.source_assignment_id = null;
       }
@@ -747,19 +814,62 @@ export function buildAssignmentCreatePayload({
 }
 
 /**
+ * Columns the server fills in after the assignment is created. The edit form carries them along
+ * because it loads the whole row, but has no field for them.
+ */
+const SERVER_MANAGED_COLUMNS = [
+  "archived_at",
+  "autograder_points",
+  "created_at",
+  "gradebook_column_id",
+  "grading_rubric_id",
+  "handout_url",
+  "latest_template_sha",
+  "meta_grading_rubric_id",
+  "self_review_rubric_id",
+  "self_review_setting_id",
+  "skip_repo_setup",
+  "student_repo_prefix",
+  "template_repo",
+  "updated_at",
+  "upstream_repo"
+] as const;
+
+/**
+ * The columns an edit should write: everything except server-managed columns this save didn't
+ * change. A page opened before the handout finished setting up holds `template_repo: null`, and
+ * writing that back would detach the handout created in the meantime. Switching to a kind without
+ * repositories still clears the handout, whatever the page loaded with.
+ */
+export function assignmentColumnsToWrite(
+  values: Record<string, unknown>,
+  loaded: Record<string, unknown> | null | undefined
+): Record<string, unknown> {
+  const columns = { ...values };
+  if (!loaded) return columns;
+  const detachesHandout = columns.repo_mode === "none" || columns.repo_mode === "no_submission";
+  for (const key of SERVER_MANAGED_COLUMNS) {
+    if (detachesHandout && (key === "template_repo" || key === "upstream_repo")) continue;
+    if (key in columns && (columns[key] ?? null) === (loaded[key] ?? null)) delete columns[key];
+  }
+  return columns;
+}
+
+/**
  * Pure normalization for the Edit Assignment save path (`edit/page.tsx`).
  *
  * Documented coercion rules (every coercion below exists for a DB constraint or runtime invariant;
  * untouched fields outside these rules are preserved as saved):
  *
  * 1. **Self-review extraction**: Extracts `selfReviewValues` ONLY when `selfReviewSettingFetched`
- *    is true and `values.eval_config !== undefined` (prevents silently disabling self-review if
+ *    (the settings row was actually read) is true and `values.eval_config !== undefined` (prevents silently disabling self-review if
  *    Save is clicked before the secondary settings query resolves). Always strips the four
  *    non-column self-review fields from `assignmentValues`.
  * 2. **Edit locks**: Pins `assignment_type` and `slug` to `saved` when present. When
  *    `hasSubmissions` is true on a code assignment, also pins `group_config`, `repo_mode`,
  *    `source_assignment_id`, and `submission_mode` to `saved` so structural modes cannot change
- *    under existing submissions.
+ *    under existing submissions. `source_assignment_id` is also pinned once the assignment shares
+ *    the prior assignment's handout.
  * 3. **Non-code assignments (`exam`, `quiz`, `survey`)**:
  *    - Coerces group fields to `individual` / `null` / `false` (DB trigger rejects grouped students
  *      on non-code submission RPCs).
@@ -786,6 +896,7 @@ export function buildAssignmentCreatePayload({
  * 5. **Code repo-backed modes**:
  *    - Clears `source_assignment_id = null` unless `repo_mode === "fork_from_prior_assignment"`.
  *    - Forces `submission_mode = "push"` when `repo_mode` does not support forks (`template_only_staff`).
+ *    - `protect_required_reviewers` is 0 unless pull requests are required, and when it is blank.
  *    - In `pr` mode: coerces `has_autograder = false`, `allow_not_graded_submissions = false`,
  *      `show_leaderboard = false`, syncs `upstream_repo = template_repo ?? null`, trims
  *      `pr_branch_convention`, and falls back `pr_identification` from `branch_convention` to
@@ -866,6 +977,9 @@ export function normalizeAssignmentEditPayload({
     if (saved.submission_mode !== undefined && saved.submission_mode !== null) {
       assignmentValues.submission_mode = saved.submission_mode;
     }
+  }
+  if (sharesPriorHandout(saved) && assignmentValues.repo_mode === "fork_from_prior_assignment") {
+    assignmentValues.source_assignment_id = saved?.source_assignment_id;
   }
 
   const isForgejo = ((assignmentValues.git_provider ?? saved?.git_provider) as string | undefined) === "forgejo";

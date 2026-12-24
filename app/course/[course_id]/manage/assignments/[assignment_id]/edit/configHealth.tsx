@@ -1,6 +1,7 @@
 "use client";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { hasHandout } from "@/lib/assignmentFormMatrix";
 import { formatPlanDate } from "@/lib/assignmentFormPlan";
 import { isRepoSetupPending, summarizeRepoReadiness } from "@/lib/assignmentRepoReadiness";
 import { createClient } from "@/utils/supabase/client";
@@ -52,6 +53,25 @@ export function useAssignmentConfigHealth(assignmentId: number): {
 }
 
 /**
+ * Whether an assignment creates repositories but has nothing to create them from. Read from the row
+ * the form loaded, so the banner shows even when the counts can't be read.
+ */
+export function lacksRepoSource(
+  assignment: Pick<Assignment, "assignment_type" | "repo_mode" | "template_repo" | "source_assignment_id">
+): boolean {
+  if ((assignment.assignment_type ?? "code") !== "code") return false;
+  switch (assignment.repo_mode) {
+    case "template_only_staff":
+    case "template_with_student_forks":
+      return !hasHandout(assignment);
+    case "fork_from_prior_assignment":
+      return !assignment.source_assignment_id;
+    default:
+      return false;
+  }
+}
+
+/**
  * Shown when an assignment is set to create repositories but has nothing to create them from
  * (#1282). Offers both ways out.
  */
@@ -59,27 +79,28 @@ export function MissingRepoSourceBanner({
   assignment,
   health,
   switchPending,
+  canSwitch,
   onSwitchToNothing
 }: {
   assignment: Assignment;
-  health: AssignmentConfigHealth;
+  health: AssignmentConfigHealth | null;
   /** True once the form has been switched to a kind without repositories, but not saved. */
   switchPending: boolean;
+  /** Whether the kind can still change. The same check that locks the picker below the banner. */
+  canSwitch: boolean;
   onSwitchToNothing: () => void;
 }) {
-  const { rows } = useAssignmentRepoSetup();
+  const { rows, rowsLoaded } = useAssignmentRepoSetup();
   // Still being created. The alert at the top of the page shows the progress.
-  if (isRepoSetupPending(rows.handout?.state)) return null;
+  if (!rowsLoaded || isRepoSetupPending(rows.handout?.state)) return null;
   const lastError = rows.handout?.state === "failed" ? rows.handout.last_error : null;
-  const unfinished = health.repos_failed + health.repos_pending;
+  const unfinished = health ? health.repos_failed + health.repos_pending : 0;
+  const released = !assignment.release_date || new Date(assignment.release_date).getTime() <= Date.now();
   const isFork = assignment.repo_mode === "fork_from_prior_assignment";
   if (switchPending) {
     return (
       <Alert status="info" title="Save changes to finish">
-        <Text>
-          This assignment will stop creating repositories.
-          {unfinished > 0 && " Saving also clears the repositories that were never created."}
-        </Text>
+        <Text>This assignment will stop creating repositories.</Text>
       </Alert>
     );
   }
@@ -88,13 +109,13 @@ export function MissingRepoSourceBanner({
       ? `${unfinished} ${unfinished === 1 ? "repository" : "repositories"} can't be created`
       : "Repositories can't be created for this assignment";
   return (
-    <Alert status={health.released || unfinished > 0 ? "error" : "warning"} title={title}>
+    <Alert status={released || unfinished > 0 ? "error" : "warning"} title={title}>
       <Text>
         {isFork
           ? "Students are set to continue a prior assignment, but no usable prior assignment is chosen."
           : "This assignment gives students a copy of a handout, but it has no handout repository."}{" "}
         Choose how to fix it.
-        {health.submission_count === 0 && " No student work is affected."}
+        {health?.submission_count === 0 && " No student work is affected."}
       </Text>
       {lastError && (
         <Text mt={2} overflowWrap="anywhere">
@@ -111,7 +132,7 @@ export function MissingRepoSourceBanner({
             label="Create the handout"
           />
         )}
-        {health.submission_count === 0 && (
+        {canSwitch && (
           <Button type="button" size="xs" variant="outline" onClick={onSwitchToNothing}>
             Change to &quot;Nothing to submit&quot;
           </Button>

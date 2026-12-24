@@ -1,4 +1,5 @@
 import type { AssignmentKind } from "@/lib/assignmentKinds";
+import { COURSE_FEATURES } from "@/lib/courseFeatures";
 import { Course } from "@/utils/supabase/DatabaseTypes";
 import { TZDate } from "@date-fns/tz";
 import { addDays } from "date-fns";
@@ -21,6 +22,7 @@ import {
   getTestRunPrefix,
   insertAssignment,
   loginAsUser,
+  setCourseFeature,
   supabase,
   TestingUser
 } from "./TestingUtils";
@@ -66,6 +68,8 @@ test.describe("Assignment repo configuration form", () => {
 
   test.beforeAll(async () => {
     course = await createClass({ name: `Repo Config ${RUN_PREFIX}` });
+    // Paper exams are off by default, which disables their card.
+    await setCourseFeature(course.id, COURSE_FEATURES.EXAMS, true);
     instructor = await createUserInClass({
       role: "instructor",
       class_id: course.id,
@@ -136,11 +140,16 @@ test.describe("Assignment repo configuration form", () => {
 
       const repoBacked = columns.repo_mode !== "none" && columns.repo_mode !== "no_submission";
       const plan = page.getByTestId("assignment-plan");
-      await expect(plan.getByText(/^Creates (a repository for each|\d+ student repositor)/)).toHaveCount(repoBacked ? 1 : 0);
+      await expect(plan.getByText(/^Creates (a repository for each|\d+ student repositor)/)).toHaveCount(
+        repoBacked ? 1 : 0
+      );
 
       await createButton(page).click();
       const created = await savedAssignment(title);
-      expect(created).toMatchObject(columns);
+      expect(created).toMatchObject({
+        ...columns,
+        source_assignment_id: kind === "prior" ? priorRepoStaff!.id : null
+      });
       // Saving moves on to the new assignment. Leave only after that, or the two navigations collide.
       await expect(page).not.toHaveURL(/\/manage\/assignments\/new$/, { timeout: 60_000 });
 
@@ -156,7 +165,12 @@ test.describe("Assignment repo configuration form", () => {
       const renamed = `${title} edited`;
       await onScreen(page.locator('input[name="title"]')).fill(renamed);
       await saveButton(page).click();
-      expect(await savedAssignment(renamed)).toMatchObject({ id: created.id, ...columns });
+      expect(await savedAssignment(renamed)).toMatchObject({
+        id: created.id,
+        ...columns,
+        source_assignment_id: created.source_assignment_id,
+        has_autograder: created.has_autograder
+      });
     });
   }
 
@@ -321,7 +335,13 @@ test.describe("Assignment repo configuration form", () => {
     );
     // The kind of a code assignment can change until someone submits, but it can't become a quiz.
     await expect(kindRadio(page, "quiz")).toBeDisabled();
+    // Nor can it trade the handout it has for a prior assignment's.
+    await expect(kindRadio(page, "prior")).toBeDisabled();
 
+    const noHandout = { template_repo: null, release_date: futureRelease.toUTCString() };
+    expect((await supabase.from("assignments").update(noHandout).eq("id", seeded.id)).error).toBeNull();
+    await page.reload();
+    await waitForEditFormLoaded(page, seeded.title);
     await chooseKind(page, "prior");
     await openSettingsRow(page, "Repositories");
     const options = onScreen(page.getByLabel(/^Prior assignment/)).locator("option");

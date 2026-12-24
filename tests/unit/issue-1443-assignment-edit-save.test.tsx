@@ -31,6 +31,13 @@ let mockSelfReviewData: Record<string, unknown> = {
   release_at: null
 };
 let mockSelfReviewFetched = true;
+let mockSelfReviewFailed = false;
+const mockSelfReviewRefetch = jest.fn();
+const mockRefetch = jest.fn();
+let mockChecks: Record<string, unknown> | null = null;
+let mockHealthError: { message: string } | null = null;
+let mockSubmissionError: { message: string } | null = null;
+let mockSources: Record<string, unknown>[] = [];
 let mockSubmissionCount = 0;
 const HEALTHY = {
   missing_repo_source: false,
@@ -100,10 +107,12 @@ jest.mock("@/lib/edgeFunctions", () => ({
   assignmentSyncAutograderWorkflow: (...args: unknown[]) => mockAssignmentSyncAutograderWorkflow(...args)
 }));
 jest.mock("@refinedev/core", () => ({
-  useList: () => STABLE_EMPTY_LIST,
+  useList: () => (mockSources.length ? { data: { data: mockSources } } : STABLE_EMPTY_LIST),
   useOne: () => ({
     data: mockSelfReviewFetched ? { data: mockSelfReviewData } : undefined,
-    isFetched: mockSelfReviewFetched
+    isFetched: mockSelfReviewFetched || mockSelfReviewFailed,
+    isError: mockSelfReviewFailed,
+    refetch: mockSelfReviewRefetch
   }),
   useUpdate: () => ({
     mutate: jest.fn(),
@@ -116,13 +125,14 @@ jest.mock("@refinedev/react-hook-form", () => {
   return {
     useForm: (opts: Record<string, unknown>) => {
       const form = rhf.useForm(opts);
+      const row = mockQueryData;
       const refineCore = React.useMemo(
         () => ({
-          query: { data: { data: mockQueryData }, error: null },
-          queryResult: { data: { data: mockQueryData } },
+          query: { data: { data: row }, error: null, refetch: mockRefetch },
+          queryResult: { data: { data: row } },
           onFinish: (...args: unknown[]) => mockRefineOnFinish(...args)
         }),
-        []
+        [row]
       );
       return Object.assign(form, { refineCore });
     }
@@ -130,26 +140,31 @@ jest.mock("@refinedev/react-hook-form", () => {
 });
 jest.mock("@/app/course/[course_id]/manage/assignments/[assignment_id]/RepoSetupStatus", () => ({
   RetrySetupButton: ({ label }: { label: string }) => <button type="button">{label}</button>,
-  useAssignmentRepoSetup: () => ({ rows: mockSetupRows, rowsLoaded: true, checks: null, checksError: null })
+  useAssignmentRepoSetup: () => ({ rows: mockSetupRows, rowsLoaded: true, checks: mockChecks, checksError: null })
 }));
 jest.mock("@/utils/supabase/client", () => ({
   createClient: () => ({
     rpc: (name: string, args: unknown) => {
       mockRpc(name, args);
-      return Promise.resolve({ data: name === "get_assignment_config_health" ? mockHealth : 0, error: null });
+      if (name === "get_assignment_config_health") {
+        return Promise.resolve({ data: mockHealthError ? null : mockHealth, error: mockHealthError });
+      }
+      return Promise.resolve({ data: 0, error: null });
     },
     from: (table: string) => {
       if (table === "submissions") {
         return {
           select: () => ({
-            eq: () => Promise.resolve({ count: mockSubmissionCount, error: null })
+            eq: () =>
+              Promise.resolve({ count: mockSubmissionError ? null : mockSubmissionCount, error: mockSubmissionError })
           })
         };
       }
       if (table === "assignments") {
         return {
           select: () => ({
-            eq: () => ({
+            eq: (_column: string, id: number) => ({
+              maybeSingle: () => Promise.resolve({ data: mockSources.find((s) => s.id === id) ?? null, error: null }),
               neq: () => ({
                 limit: () => Promise.resolve({ data: [], error: null })
               })
@@ -180,6 +195,15 @@ const chooseKind = (kind: string) =>
     fireEvent.click(kindRadio(kind));
   });
 
+const submit = () =>
+  act(async () => {
+    fireEvent.submit(screen.getByRole("button", { name: "Save changes" }).closest("form")!);
+  });
+const save = async () => {
+  await submit();
+  await waitFor(() => expect(mockRefineOnFinish).toHaveBeenCalledTimes(1));
+};
+
 beforeAll(() => {
   // jsdom has no ResizeObserver, which the "How students work" control measures itself with.
   global.ResizeObserver ??= class {
@@ -198,6 +222,11 @@ beforeEach(() => {
   mockHealth = HEALTHY;
   mockSetupRows = {};
   mockSelfReviewFetched = true;
+  mockSelfReviewFailed = false;
+  mockChecks = null;
+  mockHealthError = null;
+  mockSubmissionError = null;
+  mockSources = [];
   mockSelfReviewData = {
     id: 50,
     enabled: false,
@@ -471,6 +500,8 @@ describe("an assignment that can't create its repositories (#1282)", () => {
       group_config: "groups",
       min_group_size: 2,
       max_group_size: 4,
+      max_late_tokens: 0,
+      require_tokens_before_due_date: true,
       template_repo: null,
       has_autograder: true,
       self_review_setting_id: 50
@@ -525,8 +556,251 @@ describe("an assignment that can't create its repositories (#1282)", () => {
 
   test("a healthy assignment shows no warning", async () => {
     mockHealth = HEALTHY;
+    mockQueryData = { ...mockQueryData, template_repo: "org/groups-handout" };
     render(wrap(<EditAssignment />));
     await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("get_assignment_config_health", { p_assignment_id: 77 }));
     expect(screen.queryByText(/can't be created/)).not.toBeInTheDocument();
+  });
+
+  test("still warns when the counts can't be read", async () => {
+    mockHealthError = { message: "offline" };
+    render(wrap(<EditAssignment />));
+    expect(await screen.findByText("Repositories can't be created for this assignment")).toBeInTheDocument();
+  });
+
+  test("doesn't offer to switch while the submission check has failed", async () => {
+    mockSubmissionError = { message: "offline" };
+    render(wrap(<EditAssignment />));
+    expect(await screen.findByText("6 repositories can't be created")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create the handout" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Change to "Nothing to submit"/ })).not.toBeInTheDocument();
+  });
+
+  test("leaves the stuck repositories alone when the instructor unticks the box", async () => {
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(kindRadio("nothing")).not.toBeDisabled());
+    expect(screen.queryByRole("checkbox", { name: /could never be created/ })).not.toBeInTheDocument();
+    await chooseKind("nothing");
+    const clear = await screen.findByRole("checkbox", { name: /could never be created/ });
+    expect(clear).toBeChecked();
+    await act(async () => fireEvent.click(clear));
+    await save();
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ repo_mode: "no_submission" });
+    expect(mockRpc).not.toHaveBeenCalledWith("cleanup_unprovisioned_repositories", expect.anything());
+  });
+
+  test("a release date can't move into the past before the handout exists", async () => {
+    mockQueryData = { ...mockQueryData, release_date: "2099-01-01T14:00:00Z", due_date: "2099-02-01T14:00:00Z" };
+    render(wrap(<EditAssignment />));
+    const release = screen.getByLabelText(/^Release/);
+    await waitFor(() => expect((release as HTMLInputElement).value).not.toBe(""));
+    fireEvent.change(release, { target: { value: "2020-01-01T09:00" } });
+    await submit();
+    expect(await screen.findByText(/no handout yet/)).toBeInTheDocument();
+    expect(mockRefineOnFinish).not.toHaveBeenCalled();
+  });
+
+  test("an assignment already released without a handout can still be renamed", async () => {
+    render(wrap(<EditAssignment />));
+    const title = screen.getByLabelText(/^Title/);
+    await waitFor(() => expect((title as HTMLInputElement).value).toBe("Project groups"));
+    fireEvent.change(title, { target: { value: "Renamed" } });
+    await save();
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ title: "Renamed" });
+  });
+
+  test("when the handout is created while the page is open, unsaved changes stay and the save doesn't detach it", async () => {
+    mockQueryData = { ...mockQueryData, release_date: "2099-01-01T14:00:00Z", due_date: "2099-02-01T14:00:00Z" };
+    mockChecks = { template_repo: null };
+    const { rerender } = render(wrap(<EditAssignment />));
+    const title = () => screen.getByLabelText(/^Title/) as HTMLInputElement;
+    await waitFor(() => expect(title().value).toBe("Project groups"));
+    fireEvent.change(title(), { target: { value: "Typed before setup finished" } });
+    expect(mockRefetch).not.toHaveBeenCalled();
+    mockRpc.mockClear();
+
+    // The job finishes. The page has not read the new row yet.
+    mockChecks = { template_repo: "org/groups-handout" };
+    rerender(wrap(<EditAssignment />));
+    await waitFor(() => expect(mockRefetch).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("get_assignment_config_health", { p_assignment_id: 77 }));
+    await save();
+    const written = mockRefineOnFinish.mock.calls[0][0];
+    expect(written).toMatchObject({ title: "Typed before setup finished", repo_mode: "template_only_staff" });
+    expect(written).not.toHaveProperty("template_repo");
+    expect(written).not.toHaveProperty("latest_template_sha");
+  });
+
+  test("a new copy of the row keeps unsaved changes and drops the warning", async () => {
+    const { rerender } = render(wrap(<EditAssignment />));
+    const title = () => screen.getByLabelText(/^Title/) as HTMLInputElement;
+    await waitFor(() => expect(title().value).toBe("Project groups"));
+    fireEvent.change(title(), { target: { value: "Typed" } });
+    mockQueryData = { ...mockQueryData, template_repo: "org/groups-handout", updated_at: "later" };
+    rerender(wrap(<EditAssignment />));
+    await waitFor(() => expect(screen.queryByText(/can't be created/)).not.toBeInTheDocument());
+    expect(title().value).toBe("Typed");
+  });
+});
+
+describe("settings that are easy to change by accident (#1282)", () => {
+  const CODE = {
+    id: 77,
+    class_id: 156,
+    title: "HW 3",
+    slug: "hw3",
+    total_points: 10,
+    assignment_type: "code",
+    release_date: "2099-02-01T14:00:00Z",
+    due_date: "2099-02-10T23:59:00Z",
+    repo_mode: "template_only_staff",
+    submission_mode: "push",
+    group_config: "individual",
+    template_repo: "org/hw3-handout",
+    has_autograder: true,
+    protect_block_force_push: true,
+    protect_require_pull_request: false,
+    max_late_tokens: 0,
+    require_tokens_before_due_date: true,
+    protect_required_reviewers: 0,
+    self_review_setting_id: 50
+  };
+  const A = { id: 1, title: "HW A", repo_mode: "template_only_staff", template_repo: "org/a", has_autograder: true };
+  const B = { ...A, id: 2, title: "HW B", template_repo: "org/b", has_autograder: false };
+  const C = { ...A, id: 3, title: "HW C", template_repo: null };
+  const source = () => screen.getByLabelText(/^Prior assignment/) as HTMLSelectElement;
+  const autograder = () => screen.getByRole("checkbox", { name: "Run the autograder", hidden: true });
+
+  test("looking at another prior assignment and going back leaves the autograder on", async () => {
+    mockSources = [A, B, C];
+    mockQueryData = { ...CODE, repo_mode: "fork_from_prior_assignment", source_assignment_id: 1, template_repo: null };
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(source()).not.toBeDisabled());
+    expect(autograder()).toBeChecked();
+    await act(async () => fireEvent.change(source(), { target: { value: "2" } }));
+    expect(autograder()).not.toBeChecked();
+    await act(async () => fireEvent.change(source(), { target: { value: "1" } }));
+    expect(autograder()).toBeChecked();
+    await save();
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ source_assignment_id: 1, has_autograder: true });
+    expect(mockAssignmentSyncAutograderWorkflow).not.toHaveBeenCalled();
+  });
+
+  test("a new prior assignment brings its autograder setting", async () => {
+    mockSources = [A, B, C];
+    mockQueryData = { ...CODE, repo_mode: "fork_from_prior_assignment", source_assignment_id: 1, template_repo: null };
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(source()).not.toBeDisabled());
+    expect(screen.getByRole("option", { name: "HW C (no handout yet)", hidden: true })).toBeDisabled();
+    await act(async () => fireEvent.change(source(), { target: { value: "2" } }));
+    await save();
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ source_assignment_id: 2, has_autograder: false });
+  });
+
+  test("a file upload can become a continuation of an autograded assignment", async () => {
+    mockSources = [A, B];
+    mockQueryData = { ...CODE, repo_mode: "none", template_repo: null, has_autograder: false };
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(kindRadio("prior")).not.toBeDisabled());
+    await chooseKind("prior");
+    await act(async () => fireEvent.change(source(), { target: { value: "1" } }));
+    // The save queues the setup that creates the solution repository, so having none yet is fine.
+    await save();
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({
+      repo_mode: "fork_from_prior_assignment",
+      source_assignment_id: 1,
+      has_autograder: true
+    });
+  });
+
+  test("the prior assignment is fixed once its handout is shared, and stays when saving", async () => {
+    mockSources = [A, B];
+    mockQueryData = {
+      ...CODE,
+      repo_mode: "fork_from_prior_assignment",
+      source_assignment_id: 1,
+      template_repo: "org/a"
+    };
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(kindRadio("nothing")).not.toBeDisabled());
+    expect(source()).toBeDisabled();
+    expect(kindRadio("handout")).toBeDisabled();
+    await save();
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ source_assignment_id: 1 });
+  });
+
+  test("a failed read of the self-evaluation settings says so and never overwrites them", async () => {
+    mockSelfReviewFetched = false;
+    mockSelfReviewFailed = true;
+    mockQueryData = CODE;
+    render(wrap(<EditAssignment />));
+    expect(await screen.findByText("Self-evaluation settings couldn't be loaded")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Try again", hidden: true }));
+    expect(mockSelfReviewRefetch).toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText(/^Title/), { target: { value: "HW 3 renamed" } });
+    await save();
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ title: "HW 3 renamed" });
+    expect(mockUpdateAsync).not.toHaveBeenCalled();
+  });
+
+  test("self-evaluation settings that arrive late keep a typed title, and Discard brings back both", async () => {
+    mockSelfReviewFetched = false;
+    mockSelfReviewData = { id: 50, enabled: true, deadline_offset: 48, allow_early: true, release_at: null };
+    mockQueryData = CODE;
+    const { rerender } = render(wrap(<EditAssignment />));
+    const title = () => screen.getByLabelText(/^Title/) as HTMLInputElement;
+    await waitFor(() => expect(title().value).toBe("HW 3"));
+    fireEvent.change(title(), { target: { value: "Typed" } });
+    mockSelfReviewFetched = true;
+    rerender(wrap(<EditAssignment />));
+    const hours = () => screen.getByLabelText(/^Hours to finish/) as HTMLInputElement;
+    await waitFor(() => expect(hours().value).toBe("48"));
+    expect(title().value).toBe("Typed");
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Discard changes" })));
+    expect(title().value).toBe("HW 3");
+    expect(hours().value).toBe("48");
+
+    fireEvent.change(title(), { target: { value: "Second" } });
+    await save();
+    expect(mockUpdateAsync).toHaveBeenCalledWith(
+      expect.objectContaining({ values: expect.objectContaining({ enabled: true, deadline_offset: 48 }) })
+    );
+  });
+
+  test("a saved short name that today's rules refuse doesn't block other changes", async () => {
+    mockQueryData = { ...CODE, slug: "Homework-Three-Old-Name" };
+    render(wrap(<EditAssignment />));
+    const title = screen.getByLabelText(/^Title/);
+    await waitFor(() => expect((title as HTMLInputElement).value).toBe("HW 3"));
+    await save();
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ slug: "Homework-Three-Old-Name" });
+  });
+
+  test("an unused number of reviews is saved as 0", async () => {
+    mockQueryData = { ...CODE, protect_required_reviewers: 6 };
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect((screen.getByLabelText(/^Title/) as HTMLInputElement).value).toBe("HW 3"));
+    await save();
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ protect_required_reviewers: 0 });
+  });
+
+  test("finding pull requests by branch name needs a valid pattern", async () => {
+    mockQueryData = {
+      ...CODE,
+      repo_mode: "template_with_student_forks",
+      submission_mode: "pr",
+      has_autograder: false,
+      pr_identification: "branch_convention",
+      pr_branch_convention: "("
+    };
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect((screen.getByLabelText(/^Title/) as HTMLInputElement).value).toBe("HW 3"));
+    await submit();
+    expect(await screen.findByText("This isn't a valid regular expression")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/^Branch name pattern/), { target: { value: " " } });
+    await submit();
+    expect(await screen.findByText(/This is required to find pull requests/)).toBeInTheDocument();
+    expect(mockRefineOnFinish).not.toHaveBeenCalled();
   });
 });

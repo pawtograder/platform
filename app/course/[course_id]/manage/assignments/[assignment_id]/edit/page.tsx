@@ -12,7 +12,10 @@ import {
 import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/lib/edgeFunctions";
 import {
   assertAssignmentRepoSource,
+  assignmentColumnsToWrite,
+  hasHandout,
   normalizeAssignmentEditPayload,
+  priorAssignmentProblem,
   type SavedAssignmentSnapshot,
   type SubmissionLockStatus
 } from "@/lib/assignmentFormMatrix";
@@ -22,14 +25,22 @@ import { NO_REPO_MODES } from "@/lib/assignmentRepoReadiness";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, SelfReviewSettings } from "@/utils/supabase/DatabaseTypes";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Field } from "@/components/ui/field";
 import { Box, Heading, Skeleton } from "@chakra-ui/react";
 import { useOne, useUpdate } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { FieldValues } from "react-hook-form";
 import AssignmentForm from "../../new/form";
-import { AssignmentStatusSummary, MissingRepoSourceBanner, useAssignmentConfigHealth } from "./configHealth";
+import {
+  AssignmentStatusSummary,
+  lacksRepoSource,
+  MissingRepoSourceBanner,
+  useAssignmentConfigHealth
+} from "./configHealth";
+import { useAssignmentRepoSetup } from "../RepoSetupStatus";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -37,47 +48,51 @@ export default function EditAssignment() {
   const errorRole = useStaffErrorRole();
   const { course_id, assignment_id } = useParams();
   const form = useForm<Assignment>({
-    refineCoreProps: { resource: "assignments", action: "edit", id: Number.parseInt(assignment_id as string) }
+    refineCoreProps: { resource: "assignments", action: "edit", id: Number.parseInt(assignment_id as string) },
+    // The form moves focus to the first problem itself, after opening the row it is in.
+    shouldFocusError: false
   });
   const { reset, setValue, refineCore } = form;
   const queryData = refineCore.query?.data?.data;
   const { mutateAsync: updateAsync } = useUpdate();
 
-  useEffect(() => {
-    if (queryData) {
-      reset(queryData);
-    }
-  }, [queryData, reset]);
-
   const selfReviewSettingId = queryData?.self_review_setting_id;
-  const { data: selfReviewSetting, isFetched: selfReviewSettingFetched } = useOne<SelfReviewSettings>({
+  const {
+    data: selfReviewSetting,
+    isError: selfReviewSettingFailed,
+    refetch: refetchSelfReviewSetting
+  } = useOne<SelfReviewSettings>({
     resource: "assignment_self_review_settings",
     id: selfReviewSettingId,
     queryOptions: { enabled: selfReviewSettingId !== undefined }
   });
+  // Only the row itself counts. A query that finished by failing has nothing to seed the form with.
+  const selfReviewSettingLoaded = !!selfReviewSetting?.data;
+  // Set by a save, so that the row it refetches replaces the whole form. Any other new copy of the
+  // row, such as one read after the handout is created, keeps the instructor's unsaved changes.
+  const savedRef = useRef(false);
   useEffect(() => {
-    // Wait for the settings query to settle before seeding these fields: the
-    // form renders while it is still in flight, and writing the "no settings"
-    // fallbacks (base_only, null offsets, cleared release time) in the meantime
-    // would silently disable an assignment's self review if the user saved
-    // before the real values arrived.
-    if (queryData && selfReviewSettingFetched) {
-      // Through `reset`, not `setValue`, so these are part of what "Discard changes" goes back to.
-      reset(
-        {
-          ...queryData,
+    if (!queryData) return;
+    const keepDirtyValues = !savedRef.current;
+    savedRef.current = false;
+    // Leave the self-evaluation fields out until their settings have been read. Seeding them with
+    // "no settings" values (base_only, null offsets, cleared release time) would silently disable an
+    // assignment's self review if the user saved before the real values arrived, or after the
+    // query failed.
+    const selfReviewValues = selfReviewSettingLoaded
+      ? {
           eval_config: selfReviewSetting?.data?.enabled ? "use_eval" : "base_only",
           deadline_offset: selfReviewSetting?.data?.deadline_offset,
           allow_early: selfReviewSetting?.data?.allow_early,
           self_review_release_at: selfReviewSetting?.data?.release_at ?? null
-        } as Assignment,
-        { keepDirtyValues: true }
-      );
-    }
+        }
+      : {};
+    // Through `reset`, not `setValue`, so these are part of what "Discard changes" goes back to.
+    reset({ ...queryData, ...selfReviewValues } as Assignment, { keepDirtyValues });
   }, [
     queryData,
     reset,
-    selfReviewSettingFetched,
+    selfReviewSettingLoaded,
     selfReviewSetting?.data?.allow_early,
     selfReviewSetting?.data?.deadline_offset,
     selfReviewSetting?.data?.enabled,
@@ -88,6 +103,20 @@ export default function EditAssignment() {
   const parsedAssignmentId = Number.parseInt(assignment_id as string, 10);
   const { health, refresh: refreshHealth } = useAssignmentConfigHealth(parsedAssignmentId);
   const course = useCourse();
+  // The handout can be created while this page is open. Read the counts and the row again when the
+  // setup checks change, so the page stops reporting a missing handout.
+  const { checks: setupChecks } = useAssignmentRepoSetup();
+  const lastSetupChecks = useRef(setupChecks);
+  const refetchAssignment = refineCore.query?.refetch;
+  const handoutCreatedSinceLoad = !!queryData && !hasHandout(queryData) && !!setupChecks?.template_repo;
+  useEffect(() => {
+    if (lastSetupChecks.current && lastSetupChecks.current !== setupChecks) refreshHealth();
+    lastSetupChecks.current = setupChecks;
+  }, [setupChecks, refreshHealth]);
+  useEffect(() => {
+    if (handoutCreatedSinceLoad) void refetchAssignment?.();
+  }, [handoutCreatedSinceLoad, refetchAssignment]);
+  const [clearUnfinished, setClearUnfinished] = useState(true);
   const [submissionLockState, setSubmissionLockState] = useState<{
     status: SubmissionLockStatus;
     hasSubmissions: boolean;
@@ -212,10 +241,26 @@ export default function EditAssignment() {
           saved: savedSnapshot,
           classId: course_id as string,
           selfReviewSettingId,
-          selfReviewSettingFetched,
+          selfReviewSettingFetched: selfReviewSettingLoaded,
           hasSubmissions: lockStructuralFields
         });
         assertAssignmentRepoSource(values);
+        if (
+          values.source_assignment_id &&
+          Number(values.source_assignment_id) !== Number(savedSnapshot?.source_assignment_id || 0)
+        ) {
+          const { data: source, error: sourceError } = await supabase
+            .from("assignments")
+            .select("title, template_repo, has_autograder")
+            .eq("id", Number(values.source_assignment_id))
+            .maybeSingle();
+          if (sourceError || !source) {
+            throw new Error("The prior assignment could not be read, so nothing was changed. Please try again.");
+          }
+          const problem = priorAssignmentProblem({ source, hasAutograder: values.has_autograder !== false });
+          if (problem) throw new Error(problem);
+        }
+        const columns = assignmentColumnsToWrite(values, queryData as unknown as Record<string, unknown> | undefined);
         const isNoRepo = capabilities.isNoRepo;
         // Switching an assignment that HAS a handout to a no-repo mode has to clean up the handout
         // BEFORE the pointer to it is discarded.
@@ -328,6 +373,11 @@ export default function EditAssignment() {
         // the mode change and all — over a flag those very coercions were about to clear.
         //
         // Forgejo too: its grader repo stays on GitHub (D6), so the same validation reads it.
+        //
+        // An assignment that had no repositories is different: this save queues the setup that
+        // creates its solution repository, exactly as for a new assignment.
+        const setupCreatesGraderRepo =
+          !isNoRepo && NO_REPO_MODES.has(savedSnapshot?.repo_mode ?? "") && (!isForgejo || !!course?.github_org);
         if (values.has_autograder === true && queryData?.has_autograder === false) {
           const { data: graderRow } = await supabase
             .from("autograder")
@@ -362,7 +412,7 @@ export default function EditAssignment() {
               );
             }
           }
-          if (!graderRow?.grader_repo) {
+          if (!graderRow?.grader_repo && !setupCreatesGraderRepo) {
             throw new Error(
               "This assignment has no grader repository configured, so the autograder cannot be enabled here. " +
                 "Set it up on the assignment's Autograder page first, which creates and validates the grader repo."
@@ -372,9 +422,11 @@ export default function EditAssignment() {
         // Marker from this write's response: a separate read could capture a concurrent save's marker.
         let savedRowUpdatedAt: string | null = null;
         try {
-          const saveResult = await form.refineCore.onFinish(values);
+          savedRef.current = true;
+          const saveResult = await form.refineCore.onFinish(columns);
           savedRowUpdatedAt = saveResult?.data?.updated_at ?? null;
         } catch (saveError) {
+          savedRef.current = false;
           // Compensate the pre-detach cleanup, which is the one step already committed to GitHub
           // by the time this row write runs. Without this the outer catch reports "Failed to
           // update the assignment" over an assignment that is STILL attached to its handout in
@@ -611,7 +663,7 @@ export default function EditAssignment() {
             const priorValues: Record<string, unknown> = {};
             if (queryData) {
               const loadedRow = queryData as unknown as Record<string, unknown>;
-              for (const key of [...Object.keys(values), "latest_template_sha"]) {
+              for (const key of [...Object.keys(columns), "latest_template_sha"]) {
                 if (key in loadedRow) priorValues[key] = loadedRow[key];
               }
             }
@@ -638,7 +690,7 @@ export default function EditAssignment() {
               try {
                 const writtenValues: Record<string, unknown> = {};
                 for (const key of Object.keys(priorValues)) {
-                  if (key in values) writtenValues[key] = (values as Record<string, unknown>)[key];
+                  if (key in columns) writtenValues[key] = columns[key];
                 }
                 // Built with .eq()/.is() rather than .match(). postgrest-js renders every
                 // .match() entry as `col=eq.<value>`, so a null becomes the literal
@@ -794,22 +846,22 @@ export default function EditAssignment() {
             forgejoSyncResult?.has_autograder ?? values.has_autograder
           );
         }
-        // Repositories that were never created are leftovers once the assignment has none (#1282).
-        // The database keeps any row with a real repository or a submission.
-        if (isNoRepo && savedSnapshot?.repo_mode && !NO_REPO_MODES.has(savedSnapshot.repo_mode)) {
+        // Offered next to the kind (#1282). The database only removes repositories that failed because
+        // there was nothing to create them from.
+        if (clearUnfinished && isNoRepo && savedSnapshot?.repo_mode && !NO_REPO_MODES.has(savedSnapshot.repo_mode)) {
           const { data: removed, error: cleanupError } = await supabase.rpc("cleanup_unprovisioned_repositories", {
             p_assignment_id: parsedAssignmentId
           });
           if (cleanupError) {
             toaster.create({
-              title: "Unfinished repositories were not cleared",
+              title: "Repository records were not cleared",
               description: `Your changes were saved. ${getUserFacingErrorMessage(cleanupError, { role: errorRole })}`,
               type: "warning"
             });
           } else if (removed) {
             toaster.create({
-              title: `Cleared ${removed} unfinished ${removed === 1 ? "repository" : "repositories"}`,
-              description: "They were never created, so no student work was affected.",
+              title: `Cleared ${removed} ${removed === 1 ? "repository" : "repositories"} that failed to be created`,
+              description: "They never existed, so no student work was affected.",
               type: "info"
             });
           }
@@ -845,12 +897,14 @@ export default function EditAssignment() {
       parsedAssignmentId,
       course_id,
       selfReviewSettingId,
-      selfReviewSettingFetched,
+      selfReviewSettingLoaded,
       submissionLockState,
+      clearUnfinished,
       updateAsync,
       queryData,
       refineCore.queryResult?.data?.data,
       revalidateServerCaches,
+      course?.github_org,
       refreshHealth,
       errorRole
     ]
@@ -869,6 +923,10 @@ export default function EditAssignment() {
     );
   }
   const chosenRepoMode = form.watch("repo_mode") as string | undefined;
+  const stopsCreatingRepositories =
+    (queryData.assignment_type ?? "code") === "code" &&
+    !NO_REPO_MODES.has(queryData.repo_mode ?? "") &&
+    NO_REPO_MODES.has(chosenRepoMode ?? "");
   return (
     <Box>
       <Heading size="md" mb={4}>
@@ -879,13 +937,31 @@ export default function EditAssignment() {
         onSubmit={onFinish}
         hasSubmissions={submissionLockState.hasSubmissions}
         submissionLockStatus={submissionLockState.status}
-        selfReviewReady={selfReviewSettingId === undefined || selfReviewSettingFetched}
+        selfReviewReady={selfReviewSettingId === undefined || selfReviewSettingLoaded}
+        onRetrySelfReview={
+          selfReviewSettingFailed && !selfReviewSettingLoaded ? () => void refetchSelfReviewSetting() : undefined
+        }
+        kindNote={
+          stopsCreatingRepositories &&
+          health !== null &&
+          health.repos_failed + health.repos_pending > 0 && (
+            <Field
+              mt={4}
+              helperText="Only removes records of repositories that failed because there was nothing to copy. Repositories that exist, and any still being created, are kept."
+            >
+              <Checkbox checked={clearUnfinished} onCheckedChange={(e) => setClearUnfinished(!!e.checked)}>
+                Clear repositories that could never be created
+              </Checkbox>
+            </Field>
+          )
+        }
         banner={
-          health?.missing_repo_source && (
+          lacksRepoSource(queryData) && (
             <MissingRepoSourceBanner
               assignment={queryData}
               health={health}
-              switchPending={NO_REPO_MODES.has(chosenRepoMode ?? "")}
+              switchPending={stopsCreatingRepositories}
+              canSwitch={submissionLockState.status === "loaded" && !submissionLockState.hasSubmissions}
               onSwitchToNothing={() => {
                 setValue("repo_mode", "no_submission", { shouldDirty: true });
                 setValue("submission_mode", "push", { shouldDirty: true });

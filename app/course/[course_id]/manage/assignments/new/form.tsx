@@ -13,6 +13,8 @@ import { useFeatureEnabled, useSuggestedDueDateEmphasisEnabled } from "@/hooks/u
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 import { SETTINGS_ROW_FIELDS, summarizeInvalidFields, type AssignmentSettingsRowId } from "@/lib/assignmentFormErrors";
 import {
+  hasHandout,
+  releasesWithoutHandout,
   resolveAssignmentFormCapabilities,
   validateAssignmentMaxLateTokens,
   validateAssignmentReleaseDate,
@@ -381,26 +383,32 @@ function LabDueDateSettings({ form, timezone }: { form: UseFormReturnType<Assign
   );
 }
 
-/** Where student repositories come from, who hosts them, and whether pushes are autograded. */
-function RepositorySettings({ form, capabilities, kind }: SectionProps & { kind: AssignmentKind }) {
+type PriorAssignment = {
+  /** Assignments students could continue from. Undefined while loading. */
+  sources: Assignment[] | undefined;
+  /** The chosen one, once the list has loaded. */
+  source: Assignment | undefined;
+  /**
+   * The autograder setting a newly chosen source decides, or null when the instructor decides. An
+   * assignment and the one it continues from share a handout, so they share this setting too. It is
+   * applied on save instead of being written to the form, so looking at another source and going back
+   * leaves the instructor's own choice alone.
+   */
+  autograder: boolean | null;
+};
+
+function usePriorAssignment(form: UseFormReturnType<Assignment>): PriorAssignment {
   const { course_id } = useParams();
-  const {
-    register,
-    control,
-    watch,
-    setValue,
-    getValues,
-    formState: { errors }
-  } = form;
+  const { watch, getValues } = form;
   const provider = useSelectedGitProvider(form);
   const saved = useSavedAssignment(form);
-  const isForgejo = capabilities.gitProvider === "forgejo";
+  const enabled = assignmentKindOf(watch()) === "prior";
 
   // Filtered here because @refinedev/supabase emits a malformed PostgREST filter for `nin`.
   const currentId = getValues("id");
   const { data: priorAssignments } = useList<Assignment>({
     resource: "assignments",
-    queryOptions: { enabled: !!course_id && capabilities.sections.sourceAssignment },
+    queryOptions: { enabled: !!course_id && enabled },
     filters: [{ field: "class_id", operator: "eq", value: Number.parseInt(course_id as string) }],
     pagination: { pageSize: 1000 }
   });
@@ -413,19 +421,34 @@ function RepositorySettings({ form, capabilities, kind }: SectionProps & { kind:
       (a.git_provider ?? "github") === provider
   );
   const sourceId = watch("source_assignment_id");
-  const source = capabilities.sections.sourceAssignment ? sources?.find((a) => a.id === Number(sourceId)) : undefined;
+  const source = enabled ? sources?.find((a) => a.id === Number(sourceId)) : undefined;
+  const isSaved = !!source && saved?.source_assignment_id === source.id;
+  return { sources, source, autograder: source && !isSaved ? source.has_autograder !== false : null };
+}
+
+/** Where student repositories come from, who hosts them, and whether pushes are autograded. */
+function RepositorySettings({
+  form,
+  capabilities,
+  kind,
+  prior
+}: SectionProps & { kind: AssignmentKind; prior: PriorAssignment }) {
+  const {
+    register,
+    control,
+    formState: { errors }
+  } = form;
+  const provider = useSelectedGitProvider(form);
+  const saved = useSavedAssignment(form);
+  const isForgejo = capabilities.gitProvider === "forgejo";
+  const { sources, source } = prior;
   const sourceAutograder = source ? source.has_autograder !== false : null;
-  // An assignment and the one it continues from share a handout, so they share this setting too.
-  // Follow a source chosen here instead of letting the two disagree and refusing the save. An edit
-  // form that still has its saved source keeps the saved setting.
   const sourceLocked = !!capabilities.locks.source_assignment_id;
-  const sourceIsSaved = !!source && saved?.source_assignment_id === source.id;
-  useEffect(() => {
-    if (sourceAutograder === null || sourceIsSaved || sourceLocked || capabilities.isPrMode) return;
-    if ((getValues("has_autograder") !== false) !== sourceAutograder) {
-      setValue("has_autograder", sourceAutograder, { shouldDirty: true });
-    }
-  }, [sourceAutograder, sourceIsSaved, sourceLocked, capabilities.isPrMode, getValues, setValue]);
+  // An assignment that already continues from this one keeps it, so other settings can still be saved.
+  const isSavedSource = (a: Assignment) => saved?.source_assignment_id === a.id;
+  const sourceHasNoHandout = !!source && !isSavedSource(source) && !hasHandout(source);
+  const sourceHasNoHandoutRef = useRef(sourceHasNoHandout);
+  sourceHasNoHandoutRef.current = sourceHasNoHandout;
   // Pull-request work is graded without the autograder, so its source can't have one either.
   const prSourceConflict = capabilities.isPrMode && sourceAutograder === true;
   const prSourceConflictRef = useRef(prSourceConflict);
@@ -492,6 +515,8 @@ function RepositorySettings({ form, capabilities, kind }: SectionProps & { kind:
               {...register("source_assignment_id", {
                 validate: (value: unknown) => {
                   if (!Number(value)) return "Choose the assignment students continue from";
+                  if (sourceHasNoHandoutRef.current)
+                    return "This assignment doesn't have a handout yet. Choose another";
                   return (
                     !prSourceConflictRef.current ||
                     "This assignment has the autograder on, which pull requests can't use. Choose another, or submit by push."
@@ -502,8 +527,8 @@ function RepositorySettings({ form, capabilities, kind }: SectionProps & { kind:
             >
               <option value="">Select an assignment...</option>
               {sources?.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.title}
+                <option key={a.id} value={a.id} disabled={!isSavedSource(a) && !hasHandout(a)}>
+                  {!isSavedSource(a) && !hasHandout(a) ? `${a.title} (no handout yet)` : a.title}
                 </option>
               ))}
             </NativeSelect.Field>
@@ -557,12 +582,23 @@ function RepositorySettings({ form, capabilities, kind }: SectionProps & { kind:
               ? isForgejo
                 ? "Adds the grading workflow (grade.yml) to repositories. Student pushes run it."
                 : "Adds the grading workflow (grade.yml) to repositories. A push with #submit in the commit message runs it."
-              : "No grading workflow. Each push to a student repository is a submission for you to grade by hand.")
+              : "No grading workflow. Each push to the default branch is a submission for you to grade by hand.")
         }
       />
       <RepositoryHostPicker form={form} />
     </VStack>
   );
+}
+
+function validateBranchPattern(value: string | null | undefined): true | string {
+  const pattern = value?.trim();
+  if (!pattern) return "This is required to find pull requests by branch name";
+  try {
+    new RegExp(pattern);
+    return true;
+  } catch {
+    return "This isn't a valid regular expression";
+  }
 }
 
 function PullRequestSettings({ form, capabilities }: SectionProps) {
@@ -608,8 +644,12 @@ function PullRequestSettings({ form, capabilities }: SectionProps) {
             helperText="A regular expression, such as ^submission/.+$"
             errorText={errors.pr_branch_convention?.message?.toString()}
             invalid={!!errors.pr_branch_convention}
+            required
           >
-            <Input placeholder="^submission/.+$" {...register("pr_branch_convention")} />
+            <Input
+              placeholder="^submission/.+$"
+              {...register("pr_branch_convention", { validate: validateBranchPattern })}
+            />
           </Field>
         )}
       </SimpleGrid>
@@ -698,7 +738,11 @@ function LateWorkSettings({
           form={form}
           name="allow_not_graded_submissions"
           label="Allow ungraded submissions after the deadline"
-          helperText="A push with #NOT-GRADED in the commit message still gets autograder feedback, but no grade."
+          helperText={
+            capabilities.effectiveHasAutograder
+              ? "A push with #NOT-GRADED in the commit message still gets autograder feedback, but no grade."
+              : "A push with #NOT-GRADED in the commit message is accepted, but gets no grade."
+          }
         />
       )}
     </VStack>
@@ -754,13 +798,28 @@ function BranchSettings({ form, capabilities, forceOff }: SectionProps & { force
   );
 }
 
-function SelfEvaluationSettings({ form, capabilities, timezone }: SectionProps & { timezone: string }) {
+function SelfEvaluationSettings({
+  form,
+  capabilities,
+  timezone,
+  onRetry
+}: SectionProps & { timezone: string; onRetry?: () => void }) {
   const {
     register,
     control,
     formState: { errors }
   } = form;
   const ready = capabilities.requiredFields.eval_config;
+  if (onRetry) {
+    return (
+      <Alert status="warning" title="Self-evaluation settings couldn't be loaded">
+        <Text>Saving other changes leaves them as they are.</Text>
+        <Button type="button" size="xs" variant="outline" mt={2} onClick={onRetry}>
+          Try again
+        </Button>
+      </Alert>
+    );
+  }
   return (
     <VStack align="stretch" gap={4}>
       <Controller
@@ -883,6 +942,8 @@ export default function AssignmentForm({
   hasSubmissions = false,
   submissionLockStatus,
   selfReviewReady = true,
+  onRetrySelfReview,
+  kindNote,
   banner,
   status
 }: {
@@ -891,6 +952,10 @@ export default function AssignmentForm({
   hasSubmissions?: boolean;
   submissionLockStatus?: SubmissionLockStatus;
   selfReviewReady?: boolean;
+  /** Given when the self-evaluation settings could not be read. */
+  onRetrySelfReview?: () => void;
+  /** Shown under the choice of kind. */
+  kindNote?: ReactNode;
   /** Shown above the form, for example when an existing assignment has a problem to fix. */
   banner?: ReactNode;
   /** Replaces the plan in the side panel for an existing assignment. */
@@ -918,6 +983,8 @@ export default function AssignmentForm({
   const timezone = course.time_zone || "America/New_York";
   const showSuggestedDueDate = useSuggestedDueDateEmphasisEnabled();
   const saved = useSavedAssignment(form);
+  const savedAssignmentRef = useRef(saved);
+  savedAssignmentRef.current = saved;
   const isEditing = !!getValues("id") || !!saved?.id;
   // #1196: a paper exam in a course that hasn't turned exams on leads to pages that don't open.
   const examsEnabled = useFeatureEnabled(COURSE_FEATURES.EXAMS);
@@ -934,6 +1001,7 @@ export default function AssignmentForm({
   const kind = assignmentKindOf(kindColumns);
   const releaseAt = parseZonedFormDate(toDateTimeLocalValue(values.release_date, timezone), timezone);
   const isReleased = !!releaseAt && releaseAt.getTime() <= Date.now();
+  const prior = usePriorAssignment(form);
   const labMinutes = values.minutes_due_after_lab as unknown;
 
   const capabilities = resolveAssignmentFormCapabilities({
@@ -943,7 +1011,7 @@ export default function AssignmentForm({
     submissionMode: kindColumns.submission_mode,
     groupConfig: values.group_config as string | undefined,
     gitProvider: provider,
-    hasAutograder: values.has_autograder as boolean | undefined,
+    hasAutograder: prior.autograder ?? (values.has_autograder as boolean | undefined),
     selfReviewEnabled: (values as Record<string, unknown>).eval_config === "use_eval",
     selfReviewReady,
     withLabDueDate: labMinutes !== null && labMinutes !== undefined && labMinutes !== "",
@@ -957,6 +1025,21 @@ export default function AssignmentForm({
   // react-hook-form keeps the first `validate` callback it is given, so those read this ref.
   const capabilitiesRef = useRef(capabilities);
   capabilitiesRef.current = capabilities;
+  const priorAutograderRef = useRef(prior.autograder);
+  priorAutograderRef.current = prior.autograder;
+  const validateRelease = (value: string): true | string => {
+    const valid = validateAssignmentReleaseDate(value, timezone, capabilitiesRef.current);
+    if (valid !== true) return valid;
+    const current = getValues();
+    return (
+      !releasesWithoutHandout({
+        saved: savedAssignmentRef.current,
+        assignmentType: current.assignment_type,
+        repoMode: current.repo_mode,
+        release: parseZonedFormDate(toDateTimeLocalValue(value, timezone), timezone)
+      }) || "Choose a future date. This assignment has no handout yet, so students' repositories can't be created."
+    );
+  };
 
   const setRowOpen = useCallback((row: AssignmentSettingsRowId, open: boolean) => {
     setOpenRows((current) => {
@@ -990,7 +1073,7 @@ export default function AssignmentForm({
     });
     // Wait a frame so a row that just opened is visible.
     requestAnimationFrame(() => {
-      const firstInvalid = formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
+      const firstInvalid = formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]:not(:disabled)');
       firstInvalid?.scrollIntoView({ behavior: "smooth", block: "center" });
       firstInvalid?.focus({ preventScroll: true });
     });
@@ -1018,6 +1101,7 @@ export default function AssignmentForm({
       // The inputs hold wall-clock times in the course time zone.
       const withDates = {
         ...submitted,
+        has_autograder: priorAutograderRef.current ?? submitted.has_autograder,
         release_date: appendTimezoneOffset(submitted.release_date, timezone),
         due_date: appendTimezoneOffset(submitted.due_date, timezone),
         suggested_due_date: submitted.suggested_due_date
@@ -1052,7 +1136,8 @@ export default function AssignmentForm({
       timeZone: timezone,
       courseSlug: liveCourse?.slug,
       studentCount,
-      createsSolutionRepo: provider !== "forgejo" || !!liveCourse?.github_org
+      createsSolutionRepo: provider !== "forgejo" || !!liveCourse?.github_org,
+      missingGitHubOrg: provider !== "forgejo" && !!liveCourse && !liveCourse.github_org?.trim()
     });
 
   const settings = values as AssignmentSettingsValues;
@@ -1067,7 +1152,7 @@ export default function AssignmentForm({
       ? capabilities.locks.repo_mode
       : "Can't change after creation.";
   const repositories = kind && capabilities.isRepoBacked && (
-    <RepositorySettings form={form} capabilities={capabilities} kind={kind} />
+    <RepositorySettings form={form} capabilities={capabilities} kind={kind} prior={prior} />
   );
 
   const row = (id: AssignmentSettingsRowId) => ({
@@ -1117,6 +1202,7 @@ export default function AssignmentForm({
                   You can switch until the first submission.
                 </Text>
               )}
+              {kindNote}
             </Box>
 
             {kind && (
@@ -1143,14 +1229,21 @@ export default function AssignmentForm({
                       required
                     >
                       <Input
-                        {...register("slug", {
-                          required: "This is required",
-                          pattern: {
-                            value: /^[a-z0-9_-]+$/,
-                            message: "Use only lowercase letters, numbers, underscores and hyphens"
-                          },
-                          maxLength: { value: 16, message: "Use at most 16 characters" }
-                        })}
+                        // An older assignment can have a name these rules refuse. It can't change now,
+                        // so checking it would only block the save.
+                        {...register(
+                          "slug",
+                          isEditing
+                            ? {}
+                            : {
+                                required: "This is required",
+                                pattern: {
+                                  value: /^[a-z0-9_-]+$/,
+                                  message: "Use only lowercase letters, numbers, underscores and hyphens"
+                                },
+                                maxLength: { value: 16, message: "Use at most 16 characters" }
+                              }
+                        )}
                         disabled={!!capabilities.locks.slug}
                       />
                     </Field>
@@ -1193,10 +1286,7 @@ export default function AssignmentForm({
                           ? "Can be in the past, for work already done on paper."
                           : undefined
                       }
-                      rules={{
-                        validate: (value: string) =>
-                          validateAssignmentReleaseDate(value, timezone, capabilitiesRef.current)
-                      }}
+                      rules={{ validate: validateRelease }}
                     />
                     <DateTimeField
                       form={form}
@@ -1327,10 +1417,20 @@ export default function AssignmentForm({
                   <SettingsRow
                     icon={FiUserCheck}
                     title="Self-evaluation"
-                    summary={summary("self_evaluation", selfEvaluationSummary(settings, capabilities, selfReviewReady))}
+                    summary={summary(
+                      "self_evaluation",
+                      onRetrySelfReview
+                        ? "Couldn't be loaded."
+                        : selfEvaluationSummary(settings, capabilities, selfReviewReady)
+                    )}
                     {...row("self_evaluation")}
                   >
-                    <SelfEvaluationSettings form={form} capabilities={capabilities} timezone={timezone} />
+                    <SelfEvaluationSettings
+                      form={form}
+                      capabilities={capabilities}
+                      timezone={timezone}
+                      onRetry={onRetrySelfReview}
+                    />
                   </SettingsRow>
                   <SettingsRow
                     icon={FiSliders}

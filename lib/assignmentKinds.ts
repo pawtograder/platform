@@ -6,7 +6,8 @@
  * groups-only assignment that still created repositories. A kind sets all three together, so only
  * combinations the rest of the system supports can be chosen.
  */
-import { normalizeAssignmentType, type AssignmentFormCapabilities } from "@/lib/assignmentFormMatrix";
+import { hasHandout, normalizeAssignmentType, type AssignmentFormCapabilities } from "@/lib/assignmentFormMatrix";
+import { NO_REPO_MODES } from "@/lib/assignmentRepoReadiness";
 import {
   repoModeUnavailableReason,
   submissionModeUnavailableReason,
@@ -148,10 +149,17 @@ export function assignmentKindUnavailableReason({
   if (capabilities.mode === "edit") {
     if (target.assignment_type !== capabilities.assignmentType) return "Needs a new assignment.";
     if (capabilities.locks.repo_mode) return capabilities.locks.repo_mode;
+    // One kind copies this assignment's own handout and the other copies the prior assignment's.
+    // Nothing swaps one for the other once a handout exists.
+    const samePlace =
+      (saved?.repo_mode === "fork_from_prior_assignment") === (target.repo_mode === "fork_from_prior_assignment");
+    if (hasHandout(saved) && target.repo_mode && !NO_REPO_MODES.has(target.repo_mode) && !samePlace) {
+      return "Needs a new assignment, because this one already has a handout.";
+    }
     // The handout is created after this save, too late for an assignment students can already see.
     // The database refuses the same change (assignments_require_repo_source).
     const startsUsingHandout = !usesHandout(saved?.repo_mode) && usesHandout(target.repo_mode);
-    if (released && startsUsingHandout && !saved?.template_repo) {
+    if (released && startsUsingHandout && !hasHandout(saved)) {
       return "Move the release date to the future first, so the handout can be created.";
     }
   }

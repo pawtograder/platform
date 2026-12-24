@@ -1,8 +1,10 @@
 /** #1282: the kinds the form offers, what each one writes, and the plan the side panel shows. */
 import {
   assertAssignmentRepoSource,
+  assignmentColumnsToWrite,
   AssignmentConfigurationError,
   buildAssignmentCreatePayload,
+  releasesWithoutHandout,
   resolveAssignmentFormCapabilities,
   type AssignmentFormCapabilityInput
 } from "@/lib/assignmentFormMatrix";
@@ -171,6 +173,75 @@ describe("assignmentKindUnavailableReason", () => {
   });
 });
 
+describe("an assignment that already has a handout", () => {
+  const reason = (kind: AssignmentKind, current: AssignmentKindColumns, saved: Record<string, unknown>) =>
+    assignmentKindUnavailableReason({
+      kind,
+      current,
+      capabilities: capabilitiesFor(current, { mode: "edit", submissionLockStatus: "loaded", saved }),
+      provider: "github",
+      saved,
+      examsEnabled: true,
+      released: false
+    });
+  const handout = { ...columnsForAssignmentKind("handout", {}), template_repo: "org/h" };
+  const prior = { ...columnsForAssignmentKind("prior", {}), template_repo: "org/h", source_assignment_id: 1 };
+
+  test("can't swap its handout for a prior assignment's, or the reverse", () => {
+    expect(reason("prior", handout, handout)).toMatch(/already has a handout/);
+    expect(reason("handout", prior, prior)).toMatch(/already has a handout/);
+    expect(reason("pull_request", prior, prior)).toMatch(/already has a handout/);
+    // Decided by what is saved, not by what is picked at the moment.
+    expect(reason("prior", columnsForAssignmentKind("upload", {}), handout)).toMatch(/already has a handout/);
+    expect(reason("prior", columnsForAssignmentKind("upload", {}), prior)).toBeNull();
+  });
+  test("can still change to kinds that use the same handout, or none", () => {
+    expect(reason("pull_request", handout, handout)).toBeNull();
+    expect(reason("nothing", prior, prior)).toBeNull();
+  });
+  test("a blank handout name counts as none, as it does in the database", () => {
+    expect(reason("prior", handout, { ...handout, template_repo: "  " })).toBeNull();
+  });
+});
+
+describe("releasesWithoutHandout", () => {
+  const now = new Date("2027-01-10T00:00:00Z");
+  const past = "2027-01-01T00:00:00Z";
+  const future = "2027-02-01T00:00:00Z";
+  const check = (saved: Record<string, unknown>, repoMode: string, release: string) =>
+    releasesWithoutHandout({ saved, assignmentType: "code", repoMode, release: new Date(release), now });
+  const HANDOUT = "template_only_staff";
+
+  test("refuses only a save that newly leaves a released assignment without a handout", () => {
+    expect(check({ repo_mode: HANDOUT, template_repo: null, release_date: future }, HANDOUT, past)).toBe(true);
+    expect(check({ repo_mode: "none", template_repo: null, release_date: past }, HANDOUT, past)).toBe(true);
+    expect(check({ repo_mode: HANDOUT, template_repo: " ", release_date: future }, HANDOUT, past)).toBe(true);
+  });
+  test("allows everything the database allows", () => {
+    expect(check({ repo_mode: HANDOUT, template_repo: null, release_date: past }, HANDOUT, past)).toBe(false);
+    expect(check({ repo_mode: HANDOUT, template_repo: null, release_date: null }, HANDOUT, past)).toBe(false);
+    expect(check({ repo_mode: HANDOUT, template_repo: "org/h", release_date: future }, HANDOUT, past)).toBe(false);
+    expect(check({ repo_mode: HANDOUT, template_repo: null, release_date: future }, HANDOUT, future)).toBe(false);
+    expect(check({ repo_mode: "none", template_repo: null, release_date: past }, "no_submission", past)).toBe(false);
+  });
+});
+
+describe("assignmentColumnsToWrite", () => {
+  const loaded = { title: "T", template_repo: null, latest_template_sha: "a", upstream_repo: null };
+  test("leaves out server-managed columns this save didn't change", () => {
+    expect(assignmentColumnsToWrite({ ...loaded, title: "New", repo_mode: "template_only_staff" }, loaded)).toEqual({
+      title: "New",
+      repo_mode: "template_only_staff"
+    });
+  });
+  test("writes them when the save changes them, or detaches the handout", () => {
+    expect(assignmentColumnsToWrite({ ...loaded, upstream_repo: "org/h" }, loaded)).toMatchObject({
+      upstream_repo: "org/h"
+    });
+    expect(assignmentColumnsToWrite({ ...loaded, repo_mode: "none" }, loaded)).toMatchObject({ template_repo: null });
+  });
+});
+
 describe("buildAssignmentPlan", () => {
   const values = {
     slug: "hw4",
@@ -179,7 +250,7 @@ describe("buildAssignmentPlan", () => {
     due_date: "2027-02-05T23:59",
     max_late_tokens: 2
   };
-  const plan = (kind: AssignmentKind, extra: Partial<AssignmentFormCapabilityInput> = {}, v = {}) =>
+  const plan = (kind: AssignmentKind, extra: Partial<AssignmentFormCapabilityInput> = {}, v = {}, course = {}) =>
     buildAssignmentPlan({
       kind,
       capabilities: capabilitiesFor(columnsForAssignmentKind(kind, {}), extra),
@@ -187,7 +258,8 @@ describe("buildAssignmentPlan", () => {
       timeZone: TZ,
       courseSlug: "cs200",
       studentCount: 142,
-      createsSolutionRepo: true
+      createsSolutionRepo: true,
+      ...course
     });
   const text = (p: ReturnType<typeof plan>) => p.steps.flatMap((s) => s.items).join("\n");
 
@@ -200,6 +272,24 @@ describe("buildAssignmentPlan", () => {
     expect(p.steps[1].when).toMatch(/Mon, Jan 25.*9:00/);
     expect(p.steps[1].items).toContain("Creates 142 student repositories");
     expect(p.steps[2].items).toEqual(["Submissions close", "Up to 2 days later with late tokens"]);
+  });
+
+  test("doesn't promise a repository for every student when they continue earlier work", () => {
+    expect(text(plan("prior"))).toMatch(/Creates a repository for each student with earlier work to continue/);
+    expect(text(plan("prior", { groupConfig: "groups" }))).toMatch(/for each group with earlier work/);
+    expect(text(plan("prior"))).not.toMatch(/142/);
+  });
+
+  test("promises no repositories in a course with no GitHub organization, and says what to do", () => {
+    const p = plan("handout", {}, {}, { missingGitHubOrg: true });
+    expect(text(p)).not.toMatch(/Creates/);
+    expect(p.todo[0]).toMatch(/GitHub organization/);
+    expect(plan("upload", {}, {}, { missingGitHubOrg: true }).todo.join()).not.toMatch(/GitHub/);
+  });
+
+  test("lab-based due dates: the date only decides which lab meeting counts", () => {
+    const p = plan("handout", { withLabDueDate: true }, { minutes_due_after_lab: 60 });
+    expect(p.steps[2].items[0]).toMatch(/last lab before this/);
   });
 
   test("groups only: says that no repositories are created", () => {

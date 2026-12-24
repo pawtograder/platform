@@ -105,6 +105,10 @@ jest.mock("@refinedev/core", () => ({
   })
 }));
 
+jest.mock("@/app/course/[course_id]/manage/assignments/[assignment_id]/RepoSetupStatus", () => ({
+  RetrySetupButton: () => null,
+  useAssignmentRepoSetup: () => ({ rows: {}, rowsLoaded: true, checks: null, checksError: null })
+}));
 jest.mock("@/app/course/[course_id]/manage/assignments/new/form", () => {
   return function MockAssignmentForm({ onSubmit }: { onSubmit: (values: Record<string, unknown>) => void }) {
     return (

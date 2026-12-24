@@ -46,7 +46,16 @@ export function formatPlanDate(date: Date, timeZone: string): string {
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-function repositoriesCreatedText(capabilities: AssignmentFormCapabilities, studentCount: number | null): string {
+function repositoriesCreatedText(
+  kind: AssignmentKind,
+  capabilities: AssignmentFormCapabilities,
+  studentCount: number | null
+): string {
+  if (kind === "prior") {
+    // Students with no repository on the prior assignment are skipped, so this can't promise a count.
+    const who = { individual: "student", groups: "group", both: "student or group" }[capabilities.effectiveGroupConfig];
+    return `Creates a repository for each ${who} with earlier work to continue`;
+  }
   if (capabilities.effectiveGroupConfig === "groups") return "Creates a repository for each group";
   if (capabilities.effectiveGroupConfig === "both") {
     return "Creates a repository for each group, and for each student without one";
@@ -63,7 +72,8 @@ export function buildAssignmentPlan({
   timeZone,
   courseSlug,
   studentCount,
-  createsSolutionRepo
+  createsSolutionRepo,
+  missingGitHubOrg = false
 }: {
   kind: AssignmentKind;
   capabilities: AssignmentFormCapabilities;
@@ -74,8 +84,11 @@ export function buildAssignmentPlan({
   studentCount: number | null;
   /** False for a Forgejo assignment in a course with no GitHub organization. */
   createsSolutionRepo: boolean;
+  /** True when repositories go on GitHub but the course has no GitHub organization to hold them. */
+  missingGitHubOrg?: boolean;
 }): AssignmentPlan {
-  const { isRepoBacked, isPaperExam, isNoSubmission } = capabilities;
+  const { isPaperExam, isNoSubmission } = capabilities;
+  const isRepoBacked = capabilities.isRepoBacked && !missingGitHubOrg;
   const slug = values.slug?.trim();
   const repoName = (part: string) => (courseSlug && slug ? `${courseSlug}-${part}-${slug}` : null);
 
@@ -112,7 +125,7 @@ export function buildAssignmentPlan({
   const onRelease = [
     isPaperExam ? "Students see the exam or worksheet" : "Students see the assignment",
     ...(studentsFormGroups ? ["Students can form groups"] : []),
-    ...(isRepoBacked ? [repositoriesCreatedText(capabilities, studentCount)] : [])
+    ...(isRepoBacked ? [repositoriesCreatedText(kind, capabilities, studentCount)] : [])
   ];
   add("release", formDate(values.release_date, timeZone), "On the release date", onRelease);
 
@@ -129,7 +142,11 @@ export function buildAssignmentPlan({
   if (isPaperExam) onDue.push("Students take the exam, or hand in the worksheet");
   else if (isNoSubmission) onDue.push("Due date shown on the course schedule");
   else {
-    onDue.push(usesLab ? "Latest due date. Each lab section is due after its own lab" : "Submissions close");
+    onDue.push(
+      usesLab
+        ? "Last day a lab meeting counts. Each section's work is due after its last lab before this"
+        : "Submissions close"
+    );
     if (lateTokens > 0) onDue.push(`Up to ${plural(lateTokens, "day")} later with late tokens`);
   }
   if (capabilities.sections.selfEvaluationDetails && !values.self_review_release_at) {
@@ -143,6 +160,11 @@ export function buildAssignmentPlan({
   dated.sort((a, b) => a.at - b.at);
 
   const todo: string[] = [];
+  if (capabilities.isRepoBacked && missingGitHubOrg) {
+    todo.push(
+      "Ask a Pawtograder admin to add a GitHub organization to this course. Until then, no repositories can be created"
+    );
+  }
   if (isRepoBacked && kind !== "prior") todo.push("Add starter code to the handout");
   if (capabilities.effectiveHasAutograder) todo.push("Set up the autograder tests");
   if (kind === "quiz") todo.push("Add the questions");
