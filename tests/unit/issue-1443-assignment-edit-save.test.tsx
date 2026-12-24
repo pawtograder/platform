@@ -42,6 +42,7 @@ const HEALTHY = {
   submission_count: 0
 };
 let mockHealth: Record<string, unknown> = HEALTHY;
+let mockSetupRows: Record<string, unknown> = {};
 const mockRpc = jest.fn();
 
 const STABLE_PARAMS = { course_id: "156", assignment_id: "77" };
@@ -129,7 +130,7 @@ jest.mock("@refinedev/react-hook-form", () => {
 });
 jest.mock("@/app/course/[course_id]/manage/assignments/[assignment_id]/RepoSetupStatus", () => ({
   RetrySetupButton: ({ label }: { label: string }) => <button type="button">{label}</button>,
-  useAssignmentRepoSetup: () => ({ rows: [], checks: null, checksError: false })
+  useAssignmentRepoSetup: () => ({ rows: mockSetupRows, rowsLoaded: true, checks: null, checksError: null })
 }));
 jest.mock("@/utils/supabase/client", () => ({
   createClient: () => ({
@@ -195,6 +196,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   mockSubmissionCount = 0;
   mockHealth = HEALTHY;
+  mockSetupRows = {};
   mockSelfReviewFetched = true;
   mockSelfReviewData = {
     id: 50,
@@ -505,6 +507,20 @@ describe("an assignment that can't create its repositories (#1282)", () => {
     await waitFor(() =>
       expect(mockRpc).toHaveBeenCalledWith("cleanup_unprovisioned_repositories", { p_assignment_id: 77 })
     );
+  });
+
+  test("shows why the handout failed, and stays quiet while it is being created", async () => {
+    mockSetupRows = { handout: { kind: "handout", state: "failed", last_error: "Repository name is taken" } };
+    const { unmount } = render(wrap(<EditAssignment />));
+    expect(await screen.findByText(/last attempt.*Repository name is taken/)).toBeInTheDocument();
+    unmount();
+
+    mockRpc.mockClear();
+    mockSetupRows = { handout: { kind: "handout", state: "in_progress", last_error: null } };
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(mockRpc).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.queryByText(/can't be created/)).not.toBeInTheDocument();
   });
 
   test("a healthy assignment shows no warning", async () => {

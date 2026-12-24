@@ -121,7 +121,8 @@ export function columnsForAssignmentKind(
   }
 }
 
-const isNoRepoMode = (mode: string | null | undefined) => mode === "none" || mode === "no_submission";
+const usesHandout = (mode: string | null | undefined) =>
+  mode === "template_only_staff" || mode === "template_with_student_forks";
 
 /** Why `kind` can't be chosen, or null when it can. The current kind is always available. */
 export function assignmentKindUnavailableReason({
@@ -147,11 +148,11 @@ export function assignmentKindUnavailableReason({
   if (capabilities.mode === "edit") {
     if (target.assignment_type !== capabilities.assignmentType) return "Needs a new assignment.";
     if (capabilities.locks.repo_mode) return capabilities.locks.repo_mode;
-    // Students get their repositories at release, so the handout has to exist by then. It is created
-    // after this save, which is too late for an assignment students can already see.
-    const addsRepositories = isNoRepoMode(saved?.repo_mode) && !isNoRepoMode(target.repo_mode);
-    if (released && addsRepositories && !saved?.template_repo) {
-      return "Move the release date to the future first, so the repositories can be set up.";
+    // The handout is created after this save, too late for an assignment students can already see.
+    // The database refuses the same change (assignments_require_repo_source).
+    const startsUsingHandout = !usesHandout(saved?.repo_mode) && usesHandout(target.repo_mode);
+    if (released && startsUsingHandout && !saved?.template_repo) {
+      return "Move the release date to the future first, so the handout can be created.";
     }
   }
   if (kind === "exam" && !examsEnabled) {

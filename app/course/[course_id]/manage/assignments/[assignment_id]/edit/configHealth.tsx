@@ -2,7 +2,7 @@
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { formatPlanDate } from "@/lib/assignmentFormPlan";
-import { summarizeRepoReadiness } from "@/lib/assignmentRepoReadiness";
+import { isRepoSetupPending, summarizeRepoReadiness } from "@/lib/assignmentRepoReadiness";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment } from "@/utils/supabase/DatabaseTypes";
 import { Box, Heading, HStack, Icon, Text, VStack } from "@chakra-ui/react";
@@ -67,6 +67,10 @@ export function MissingRepoSourceBanner({
   switchPending: boolean;
   onSwitchToNothing: () => void;
 }) {
+  const { rows } = useAssignmentRepoSetup();
+  // Still being created. The alert at the top of the page shows the progress.
+  if (isRepoSetupPending(rows.handout?.state)) return null;
+  const lastError = rows.handout?.state === "failed" ? rows.handout.last_error : null;
   const unfinished = health.repos_failed + health.repos_pending;
   const isFork = assignment.repo_mode === "fork_from_prior_assignment";
   if (switchPending) {
@@ -93,6 +97,11 @@ export function MissingRepoSourceBanner({
         Choose how to fix it.
         {health.submission_count === 0 && " No student work is affected."}
       </Text>
+      {lastError && (
+        <Text mt={2} overflowWrap="anywhere">
+          The last attempt to create the handout failed: {lastError}
+        </Text>
+      )}
       <HStack mt={3} gap={2} wrap="wrap">
         {!isFork && (
           <RetrySetupButton
@@ -141,7 +150,7 @@ export function AssignmentStatusSummary({
   health: AssignmentConfigHealth | null;
   timeZone: string;
 }) {
-  const { rows, checks, checksError } = useAssignmentRepoSetup();
+  const { rows, rowsLoaded, checks, checksError } = useAssignmentRepoSetup();
   const now = Date.now();
   const release = assignment.release_date ? new Date(assignment.release_date) : null;
   const due = assignment.due_date ? new Date(assignment.due_date) : null;
@@ -154,7 +163,8 @@ export function AssignmentStatusSummary({
     hasAutograder: assignment.has_autograder !== false,
     isForgejo: assignment.git_provider === "forgejo",
     hasTemplateRepo: !!assignment.template_repo,
-    releaseDate: assignment.release_date
+    releaseDate: assignment.release_date,
+    rowsLoaded
   });
   const repoTotal = health ? health.repos_ready + health.repos_failed + health.repos_pending : 0;
   const required = readiness.items.filter((item) => item.required);
