@@ -52,6 +52,13 @@ type PromoteConfirmation = { candidate: DeadlineRegradeCandidate; comparison: Re
 
 const LOST_PREVIEW_TEXT = { timed_out: "timed out", never_started: "never started" } as const;
 
+/** A failed row action's toast text: the replaced-review explanation when that is why it failed. */
+function rowErrorText(e: unknown, message: string): string {
+  return isReviewReplacedError(e instanceof Error ? e.message : "") || isReviewReplacedError(message)
+    ? REVIEW_REPLACED_MESSAGE
+    : message;
+}
+
 function scoreText(s: number | null): string {
   return s === null || s === undefined ? "—" : `${s}`;
 }
@@ -234,13 +241,9 @@ export default function RegradeLateCommitsPage() {
         });
         await refresh(batch, { names: false });
       } catch (e) {
-        const message = getUserFacingErrorMessage(e, { role: errorRole });
         toaster.error({
           title: "Could not start grading",
-          description:
-            isReviewReplacedError(e instanceof Error ? e.message : "") || isReviewReplacedError(message)
-              ? REVIEW_REPLACED_MESSAGE
-              : message
+          description: rowErrorText(e, getUserFacingErrorMessage(e, { role: errorRole }))
         });
         // The dispatch may still have gone out (a later step failed, or the
         // response was lost) with the candidate reserved as grading, so reload
@@ -339,26 +342,30 @@ export default function RegradeLateCommitsPage() {
     async (c: DeadlineRegradeCandidate) => {
       setRowBusy(c.id, "cancelling");
       try {
-        const res = await cancelRegradePreview(supabase, c);
-        if (res.status === "cancelled") {
-          toaster.create({
-            title: "Preview cancelled",
-            description: `${nameFor(c)}: grade the commit again to start a new preview.`,
-            type: "info"
-          });
-        } else if (res.status === "started") {
-          toaster.create({
-            title: "The preview is already running",
-            description: `${nameFor(c)}'s preview run has started. It finishes, or times out after 30 minutes.`,
-            type: "warning"
+        try {
+          const res = await cancelRegradePreview(supabase, c);
+          if (res.status === "cancelled") {
+            toaster.create({
+              title: "Preview cancelled",
+              description: `${nameFor(c)}: grade the commit again to start a new preview.`,
+              type: "info"
+            });
+          } else if (res.status === "started") {
+            toaster.create({
+              title: "The preview is already running",
+              description: `${nameFor(c)}'s preview run has started. It finishes, or times out after 30 minutes.`,
+              type: "warning"
+            });
+          }
+        } catch (e) {
+          toaster.error({
+            title: "Could not cancel the preview",
+            description: rowErrorText(e, getUserFacingErrorMessage(e, { role: errorRole }))
           });
         }
-        await refresh(batch, { names: false });
-      } catch (e) {
-        toaster.error({
-          title: "Could not cancel the preview",
-          description: getUserFacingErrorMessage(e, { role: errorRole })
-        });
+        // Reload whatever happened (cancelled, already started, or the review replaced). A failed
+        // reload is not a failed cancel; the next poll loads the row again.
+        await refresh(batch, { names: false }).catch(() => undefined);
       } finally {
         setRowBusy(c.id, undefined);
       }

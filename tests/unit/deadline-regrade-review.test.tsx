@@ -473,6 +473,50 @@ describe("regrade-late-commits page", () => {
     expect((screen.getByRole("button", { name: "Finish review" }) as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it("does not report a cancel as failed when only the reload after it failed", async () => {
+    const queued = candidate(1, {
+      staged_status: "grading",
+      staged_submission_id: null,
+      preview_in_flight: true,
+      staged_triggered_at: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString()
+    });
+    setRows([queued], [comparison(1, { staged_submission_id: null, staged_score: null })]);
+    mockCancel.mockResolvedValue({ status: "cancelled" });
+    renderPage();
+    expect(await screen.findByText("waiting for a runner…")).toBeTruthy();
+    mockFetchCandidates.mockRejectedValueOnce(new Error("Failed to fetch"));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel preview" }));
+    await waitFor(() =>
+      expect(mockToasterCreate).toHaveBeenCalledWith(expect.objectContaining({ title: "Preview cancelled" }))
+    );
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: "Cancel preview" }) as HTMLButtonElement).disabled).toBe(false)
+    );
+    expect(mockToasterError).not.toHaveBeenCalled();
+  });
+
+  it("says a cancel failed because the review was replaced, and reloads", async () => {
+    const queued = candidate(1, {
+      staged_status: "grading",
+      staged_submission_id: null,
+      preview_in_flight: true,
+      staged_triggered_at: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString()
+    });
+    setRows([queued], [comparison(1, { staged_submission_id: null, staged_score: null })]);
+    mockCancel.mockRejectedValue(new Error("This regrade review was replaced or closed; open the current review"));
+    renderPage();
+    expect(await screen.findByText("waiting for a runner…")).toBeTruthy();
+    const loads = mockFetchCandidates.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Cancel preview" }));
+    await waitFor(() =>
+      expect(mockToasterError).toHaveBeenCalledWith({
+        title: "Could not cancel the preview",
+        description: lib.REVIEW_REPLACED_MESSAGE
+      })
+    );
+    await waitFor(() => expect(mockFetchCandidates.mock.calls.length).toBeGreaterThan(loads));
+  });
+
   it("says when a preview run timed out or never started, and offers grading it again", async () => {
     const lostRow = { staged_status: "grading" as const, staged_submission_id: null, preview_in_flight: true };
     setRows(
