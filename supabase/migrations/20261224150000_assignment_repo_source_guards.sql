@@ -1091,6 +1091,10 @@ begin
      where r.assignment_id = p_assignment_id and r.git_provider = 'github'
        and not r.is_github_ready and r.synced_repo_sha is null
        and r.id::text <> all (v_queued)
+    -- The caller holds the assignment. reconcile_stuck_repo_creations() locks repositories and then the assignment, so
+    -- waiting for a row it holds could deadlock. A row another transaction holds is in use, by the reconciler or the
+    -- worker, so it is skipped, as cleanup_unprovisioned_repositories() does. Retry queues it if it is left stuck.
+    for update of r skip locked
   loop
     begin
       update public.repositories set creation_error = null, creation_attempts = 0 where id = v_repository_id;
