@@ -1741,7 +1741,8 @@ begin
   -- (_deadline_regrade_preview_busy) and the instructor can grade it again.
   update public.deadline_regrade_candidates c
   set staged_submission_id = v_sub.id,
-      staged_score = NEW.score,
+      -- A failed result's score (0) is not a grade.
+      staged_score = case when NEW.errors is null then NEW.score end,
       staged_status = case when NEW.errors is null then 'grading' else 'error' end,
       staged_error = case
         when NEW.errors is null then null
@@ -2241,7 +2242,10 @@ begin
     a.student_tweak_count,
     a.state_token,
     c.staged_submission_id,
-    case when c.staged_submission_id is not null
+    -- A failed preview has no score. Its result row says 0 (the synthetic
+    -- missing-result row, or a run that crashed before grading anything), and
+    -- that is not a grade.
+    case when c.staged_submission_id is not null and c.staged_status <> 'error'
       then public._deadline_regrade_submission_score(c.staged_submission_id) end,
     coalesce(a.hand_graded, false),
     coalesce(a.pushed_at > coalesce(c.pushed_at, c.commit_date), false)

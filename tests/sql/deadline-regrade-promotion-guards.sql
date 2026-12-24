@@ -720,6 +720,7 @@ BEGIN
   SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = (SELECT ids.v FROM ids WHERE k = 'ivy_cand');
   PERFORM pg_temp.ok(c.staged_status = 'error' AND NOT c.preview_in_flight AND c.staged_error = 'Failed to insert test results',
     'a feedback failure ends the preview with its message');
+  PERFORM pg_temp.ok(c.staged_score IS NULL, 'and the failed preview has no score');
   PERFORM pg_temp.ok(NOT public.regrade_finalize_preview_result(v_gr), 'a failed result is not finished');
 END $$;
 DO $$
@@ -743,10 +744,27 @@ BEGIN
   VALUES (v_sub, 993001, pg_temp.p('lee'), 0, 100, '', 'text', false, 137,
           '{"error": "The grading container failed to terminate cleanly."}');
   SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = (v_res->>'candidate_id')::bigint;
+  INSERT INTO ids VALUES ('lee_cand', c.id);
   PERFORM pg_temp.ok(c.staged_status = 'error' AND NOT c.preview_in_flight, 'the missing result leaves the preview failed');
+  PERFORM pg_temp.ok(c.staged_submission_id = v_sub AND c.staged_score IS NULL,
+    'the synthetic result is attached, without its score of 0');
   PERFORM pg_temp.ok(c.staged_error = 'The preview''s grading workflow ended with "failure" before it reported a result.'
                      AND c.staged_run_url = 'https://github.com/org/g-lee/actions/runs/9',
     'the synthetic result keeps the workflow''s reason and link');
+END $$;
+
+-- The review page shows no score for either failure: not the 0 on their result rows.
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v jsonb;
+BEGIN
+  v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'ivy_cand'));
+  PERFORM pg_temp.ok(v->>'staged_submission_id' IS NOT NULL AND v->'staged_score' = 'null'::jsonb,
+    'a preview whose feedback failed has no score in the comparison');
+  v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'lee_cand'));
+  PERFORM pg_temp.ok(v->>'staged_submission_id' IS NOT NULL AND v->'staged_score' = 'null'::jsonb,
+    'nor does a run that ended in the synthetic missing-result row');
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
