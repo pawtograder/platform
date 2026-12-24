@@ -223,6 +223,7 @@ jest.mock("@/hooks/useSubmission", () => ({
     submission_file_comments: { update: jest.fn(), delete: jest.fn() },
     submission_artifact_comments: { update: jest.fn(), delete: jest.fn() }
   }),
+  useSubmissionReviewsLoaded: () => true,
   useSubmissionReviewForRubric: (rubricId?: number) =>
     mockState.hasSubmission && rubricId != null ? mockState.reviewsByRubric[rubricId] : undefined,
   useSubmissionReviewOrGradingReview: (reviewId?: number) =>

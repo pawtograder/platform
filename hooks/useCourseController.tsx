@@ -1113,7 +1113,11 @@ export class CourseController {
         selectForSingleRow:
           "*, assignment_groups_members(*), mentor:profiles!assignment_groups_mentor_profile_id_fkey(name)",
         classRealTimeController: this.classRealTimeController,
-        initialData: this._initialData?.assignmentGroupsWithMembers
+        initialData: this._initialData?.assignmentGroupsWithMembers,
+        // Staff receive group and membership broadcasts. assignment_groups has no updated_at, so
+        // without this a staff channel reconnect would not refetch and changes broadcast while
+        // disconnected would be lost.
+        enableAutoRefetch: this.isStaff
       });
     }
     return this._assignmentGroupsWithMembers;
