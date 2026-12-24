@@ -1,4 +1,4 @@
--- 20261223190000_self_review_status_and_hand_grading.sql:
+-- 20261224110000_self_review_status_and_hand_grading.sql:
 --   get_self_review_status_for_assignment, the per-student self-review status behind Assignment
 --   Home's "Self Review" column (#1052); release_/unrelease_grading_reviews_if_self_review_matches
 --   and check_self_review_filter_for_submissions, the all-or-nothing bulk release under a Self
