@@ -2800,6 +2800,8 @@ export type Database = {
         Row: {
           class_id: number;
           created_at: string;
+          delete_failed_at: string | null;
+          delete_failed_reason: string | null;
           discord_channel_id: string;
           discord_message_id: string;
           id: number;
@@ -2810,6 +2812,8 @@ export type Database = {
         Insert: {
           class_id: number;
           created_at?: string;
+          delete_failed_at?: string | null;
+          delete_failed_reason?: string | null;
           discord_channel_id: string;
           discord_message_id: string;
           id?: number;
@@ -2820,6 +2824,8 @@ export type Database = {
         Update: {
           class_id?: number;
           created_at?: string;
+          delete_failed_at?: string | null;
+          delete_failed_reason?: string | null;
           discord_channel_id?: string;
           discord_message_id?: string;
           id?: number;
