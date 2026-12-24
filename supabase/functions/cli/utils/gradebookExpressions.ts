@@ -18,8 +18,7 @@
  * and Deno both load it.
  */
 
-import { all, create, isDenseMatrix, type ConstantNode, type FunctionNode, type MathNode, type Matrix } from "mathjs";
-import { minimatch } from "minimatch";
+import { all, create, isDenseMatrix, type Matrix } from "mathjs";
 import {
   assignmentDependencyValues,
   evaluateScoreExpressionForRow,
@@ -27,6 +26,12 @@ import {
   type AssignmentReviewsByRoundRow,
   type ResolvedDependencyValue
 } from "../../gradebook-column-recalculate/expression/rowEvaluation.ts";
+import {
+  collectExpressionDependencies,
+  dependencyCycleToSelf,
+  isReleasedArgumentWarnings,
+  type CollectedExpressionDependencies
+} from "../../gradebook-column-recalculate/expression/dependencies.ts";
 
 const SECURITY_FUNCTIONS = ["import", "createUnit", "evaluate", "parse", "simplify", "derivative", "resolve"] as const;
 
@@ -56,6 +61,9 @@ export interface ColumnDependencyCandidate {
   id: number;
   slug: string;
   dependencies?: { gradebook_columns?: number[]; assignments?: number[] } | null;
+  /** For the is_released warning: is_released is always false on calculated and staff-only columns. */
+  score_expression?: string | null;
+  instructor_only?: boolean | null;
 }
 
 export interface AssignmentDependencyCandidate {
@@ -75,6 +83,13 @@ export interface DependencyValidationResult {
   dependencyErrors: string[];
   matchedColumnSlugs: string[];
   matchedAssignmentSlugs: string[];
+  /** Not errors: the expression saves. See isReleasedArgumentWarnings. */
+  warnings: string[];
+  /**
+   * What the prefix's other statements read (collectExpressionDependencies). Not dependencies, but
+   * evaluation runs the whole prefix, so a preview must load them as the recalculation does.
+   */
+  prefixOnlyDependencies: ExtractedDependencies | null;
 }
 
 export interface RenderCellInput {
@@ -96,6 +111,10 @@ export interface StudentCellForEval {
   is_droppable: boolean;
   is_private: boolean;
   instructor_only?: boolean;
+  /** The column's score_expression; is_released(...) is false for calculated columns. */
+  score_expression?: string | null;
+  /** The cell's raw `released` flag; is_released(...) reads it only for normal columns. */
+  released?: boolean;
 }
 
 export interface ExpressionEvalResult {
@@ -183,6 +202,31 @@ export function normalizeExpression(expr: string | null | undefined): string | n
  *
  * Pass `currentColumnId = -1` when validating a brand-new column.
  */
+function sortedDependencies(deps: {
+  assignments?: number[];
+  gradebook_columns?: number[];
+}): ExtractedDependencies | null {
+  const out: ExtractedDependencies = {};
+  if (deps.gradebook_columns?.length) out.gradebook_columns = [...deps.gradebook_columns].sort((a, b) => a - b);
+  if (deps.assignments?.length) out.assignments = [...deps.assignments].sort((a, b) => a - b);
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * The column and assignment ids a preview of the expression must load: its dependencies plus what
+ * the prefix's other statements read, because evaluation runs the whole prefix (as the
+ * recalculation does, see prefixReadDependencies in gradebook-column-recalculate).
+ */
+export function previewLoadIds(result: Pick<DependencyValidationResult, "dependencies" | "prefixOnlyDependencies">): {
+  gradebook_columns: number[];
+  assignments: number[];
+} {
+  const union = (key: "gradebook_columns" | "assignments") => [
+    ...new Set([...(result.dependencies?.[key] ?? []), ...(result.prefixOnlyDependencies?.[key] ?? [])])
+  ];
+  return { gradebook_columns: union("gradebook_columns"), assignments: union("assignments") };
+}
+
 export function extractAndValidateDependencies(
   expr: string | null | undefined,
   currentColumnId: number,
@@ -198,15 +242,17 @@ export function extractAndValidateDependencies(
       parseError: null,
       dependencyErrors: [],
       matchedColumnSlugs: [],
-      matchedAssignmentSlugs: []
+      matchedAssignmentSlugs: [],
+      warnings: [],
+      prefixOnlyDependencies: null
     };
   }
 
   const math = createBaseMath();
   const fullExpr = expressionPrefix?.trim() ? `${expressionPrefix}\n${normalized}` : normalized;
-  let exprNode: MathNode;
+  // Parse the prefix and expression together first so a syntax error reads as it always has.
   try {
-    exprNode = math.parse(fullExpr);
+    math.parse(fullExpr);
   } catch (err) {
     return {
       valid: false,
@@ -214,97 +260,56 @@ export function extractAndValidateDependencies(
       parseError: err instanceof Error ? err.message : String(err),
       dependencyErrors: [],
       matchedColumnSlugs: [],
-      matchedAssignmentSlugs: []
+      matchedAssignmentSlugs: [],
+      warnings: [],
+      prefixOnlyDependencies: null
     };
   }
 
-  const colDeps = new Set<number>();
-  const assignDeps = new Set<number>();
-  const matchedColSlugs = new Set<string>();
-  const matchedAssignSlugs = new Set<string>();
-  const dependencyErrors: string[] = [];
-
-  exprNode.traverse((node: MathNode) => {
-    if (node.type !== "FunctionNode") return;
-    const fnNode = node as FunctionNode;
-    const functionName = fnNode.fn?.name;
-    if (functionName !== "gradebook_columns" && functionName !== "assignments") return;
-
-    // Dependencies are resolved statically from the first argument, so anything other than a
-    // string literal (a variable, a computed string, a number) would record no dependency and
-    // evaluate against nothing. Reject it rather than persist an expression without its deps.
-    const firstArg = fnNode.args?.[0];
-    const literal: unknown = firstArg?.type === "ConstantNode" ? (firstArg as ConstantNode).value : undefined;
-    if (typeof literal !== "string") {
-      const shown = firstArg ? firstArg.toString() : "";
-      dependencyErrors.push(
-        `${functionName}(${shown}) must name its dependency with a string literal slug or glob, e.g. ${functionName}("hw-*")`
-      );
-      return;
-    }
-    const pattern = literal;
-
-    // Evaluation expands a key only when it contains `*` (instrumentScoreExpression); any other
-    // key, including one with `?`, `[...]` or `{...}`, is looked up as an exact slug. Match the
-    // same way so a slug such as "quiz-?" can be referenced, and a pattern-looking key that names
-    // no column fails with "matched no".
-    const isGlob = pattern.includes("*");
-    const matches = (slug: string) => (isGlob ? minimatch(slug, pattern) : slug === pattern);
-
-    if (functionName === "gradebook_columns") {
-      const matching = columns.filter((c) => matches(c.slug));
-      if (matching.length === 0) {
-        dependencyErrors.push(`Invalid dependency: "${pattern}" matched no gradebook_columns`);
-      } else {
-        for (const m of matching) {
-          colDeps.add(m.id);
-          matchedColSlugs.add(m.slug);
-        }
-      }
-    } else {
-      const matching = assignments.filter((a) => a.slug !== null && matches(a.slug));
-      if (matching.length === 0) {
-        dependencyErrors.push(`Invalid dependency: "${pattern}" matched no assignments`);
-      } else {
-        for (const m of matching) {
-          assignDeps.add(m.id);
-          if (m.slug) matchedAssignSlugs.add(m.slug);
-        }
-      }
-    }
-  });
-
-  const columnById = new Map<number, ColumnDependencyCandidate>();
-  for (const c of columns) columnById.set(c.id, c);
-
-  if (colDeps.size > 0 && currentColumnId >= 0) {
-    const visited = new Set<number>();
-    const hasCycleToSelf = (colId: number): boolean => {
-      if (colId === currentColumnId) return true;
-      if (visited.has(colId)) return false;
-      visited.add(colId);
-      const col = columnById.get(colId);
-      const nextDeps = col?.dependencies?.gradebook_columns ?? [];
-      for (const depId of nextDeps) {
-        if (hasCycleToSelf(depId)) return true;
-      }
-      return false;
+  // The same prefix-aware extraction the web editor and gradebook-column-inserted use: only prefix
+  // helpers the expression (or an eager prefix statement) reaches contribute dependencies.
+  let collected: CollectedExpressionDependencies;
+  try {
+    collected = collectExpressionDependencies({
+      parse: (e) => math.parse(e),
+      expr: normalized,
+      columns,
+      assignments,
+      expressionPrefix
+    });
+  } catch (err) {
+    return {
+      valid: false,
+      dependencies: null,
+      parseError: err instanceof Error ? err.message : String(err),
+      dependencyErrors: [],
+      matchedColumnSlugs: [],
+      matchedAssignmentSlugs: [],
+      warnings: [],
+      prefixOnlyDependencies: null
     };
+  }
 
-    for (const depId of colDeps) {
-      if (hasCycleToSelf(depId)) {
-        dependencyErrors.push("Cycle detected in score expression");
-        break;
-      }
-    }
+  // Dependencies are resolved statically from the first argument, so anything other than a string
+  // literal would record no dependency and evaluate against nothing; it is rejected rather than
+  // persisted without its deps. A key matches as a glob only when it contains `*`.
+  const dependencyErrors: string[] = collected.problems.map((p) =>
+    p.kind === "non_literal"
+      ? `${p.functionName}(${p.shown}) must name its dependency with a string literal slug or glob, e.g. ${p.functionName}("hw-*")`
+      : `Invalid dependency: "${p.pattern}" matched no ${p.dependencyKey}`
+  );
+
+  const colDeps = collected.dependencies.gradebook_columns ?? [];
+  if (colDeps.length > 0 && dependencyCycleToSelf(currentColumnId, colDeps, columns)) {
+    dependencyErrors.push("Cycle detected in score expression");
   }
 
   const dependencies: ExtractedDependencies = {};
-  if (colDeps.size > 0) {
-    dependencies.gradebook_columns = Array.from(colDeps).sort((a, b) => a - b);
+  if (colDeps.length > 0) {
+    dependencies.gradebook_columns = [...colDeps].sort((a, b) => a - b);
   }
-  if (assignDeps.size > 0) {
-    dependencies.assignments = Array.from(assignDeps).sort((a, b) => a - b);
+  if (collected.dependencies.assignments?.length) {
+    dependencies.assignments = [...collected.dependencies.assignments].sort((a, b) => a - b);
   }
 
   return {
@@ -312,8 +317,15 @@ export function extractAndValidateDependencies(
     dependencies: Object.keys(dependencies).length > 0 ? dependencies : null,
     parseError: null,
     dependencyErrors,
-    matchedColumnSlugs: Array.from(matchedColSlugs).sort(),
-    matchedAssignmentSlugs: Array.from(matchedAssignSlugs).sort()
+    matchedColumnSlugs: collected.matchedSlugs.gradebook_columns,
+    matchedAssignmentSlugs: collected.matchedSlugs.assignments,
+    warnings: isReleasedArgumentWarnings({
+      parse: (e) => math.parse(e),
+      expr: normalized,
+      expressionPrefix,
+      columns
+    }),
+    prefixOnlyDependencies: sortedDependencies(collected.prefixOnlyDependencies)
   };
 }
 
@@ -425,9 +437,15 @@ export function evaluateScoreExpressionForStudent(
         is_missing: c.is_missing,
         is_excused: c.is_excused,
         is_droppable: c.is_droppable,
-        is_private: c.is_private
+        is_private: c.is_private,
+        released: c.released ?? false
       },
-      { slug: c.column_slug, max_score: c.max_score }
+      {
+        slug: c.column_slug,
+        max_score: c.max_score,
+        score_expression: c.score_expression ?? null,
+        instructor_only: c.instructor_only ?? false
+      }
     )
   }));
   const assignmentSlugById = new Map((options.assignments ?? []).map((a) => [a.id, a.slug]));
