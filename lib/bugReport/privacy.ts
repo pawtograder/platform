@@ -2676,6 +2676,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   can_follow_up_help_request: "none",
   can_manage_survey_in_class: "none",
   can_respond_to_survey: "none",
+  cancel_deadline_regrade_preview: "none",
   cbtf_hid_config_is_valid: "none",
   cbtf_json_is_int_between: "none",
   cbtf_locations_config_is_valid: "none",

@@ -35,6 +35,7 @@ jest.mock("@/utils/supabase/client", () => ({
 
 const mockApply = jest.fn();
 const mockStage = jest.fn();
+const mockCancel = jest.fn();
 const mockFetchBatch = jest.fn();
 const mockFetchOpenBatch = jest.fn();
 const mockFetchCandidates = jest.fn();
@@ -43,6 +44,7 @@ jest.mock("@/lib/deadlineRegrade", () => ({
   ...jest.requireActual("@/lib/deadlineRegrade"),
   applyDeadlineRegrade: (...args: unknown[]) => mockApply(...args),
   stageCandidate: (...args: unknown[]) => mockStage(...args),
+  cancelRegradePreview: (...args: unknown[]) => mockCancel(...args),
   fetchRegradeBatchById: (...args: unknown[]) => mockFetchBatch(...args),
   fetchOpenRegradeBatch: (...args: unknown[]) => mockFetchOpenBatch(...args),
   fetchRegradeCandidates: (...args: unknown[]) => mockFetchCandidates(...args),
@@ -409,6 +411,51 @@ describe("regrade-late-commits page", () => {
     );
     renderPage();
     expect(await screen.findByText("waiting for a runner…")).toBeTruthy();
+  });
+
+  it("cancels a preview that is waiting for a runner, bound to the reservation it shows", async () => {
+    const queued = candidate(1, {
+      staged_status: "grading",
+      staged_submission_id: null,
+      preview_in_flight: true,
+      reservation_generation: 41,
+      staged_triggered_at: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString()
+    });
+    setRows([queued], [comparison(1, { staged_submission_id: null, staged_score: null })]);
+    mockCancel.mockResolvedValue({ status: "cancelled" });
+    renderPage();
+    expect(await screen.findByText("waiting for a runner…")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Finish review" }) as HTMLButtonElement).disabled).toBe(true);
+    // After the cancel the row is no longer in flight.
+    mockFetchCandidates.mockResolvedValue([
+      { ...queued, staged_status: "none", preview_in_flight: false, reservation_generation: 42 }
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel preview" }));
+    await waitFor(() => expect(mockCancel).toHaveBeenCalledTimes(1));
+    expect(mockCancel.mock.calls[0][1]).toMatchObject({ id: 1, reservation_generation: 41 });
+    await waitFor(() =>
+      expect(mockToasterCreate).toHaveBeenCalledWith(expect.objectContaining({ title: "Preview cancelled" }))
+    );
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel preview" })).toBeNull());
+    expect((screen.getByRole("button", { name: "Finish review" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("offers no cancel once a preview's run has started", async () => {
+    setRows(
+      [
+        candidate(1, {
+          staged_status: "grading",
+          staged_submission_id: null,
+          preview_in_flight: true,
+          staged_triggered_at: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
+          staged_started_at: new Date(Date.now() - 5 * 60 * 1000).toISOString()
+        })
+      ],
+      [comparison(1, { staged_submission_id: null, staged_score: null })]
+    );
+    renderPage();
+    expect(await screen.findByText("grading…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Cancel preview" })).toBeNull();
   });
 
   it("notices on its next poll that a newer deadline change replaced the review", async () => {

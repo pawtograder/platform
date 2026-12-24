@@ -1071,6 +1071,100 @@ BEGIN
     'an assignment with a group''s due date exception is deleted with its exception and group');
 END $$;
 
+-- ---------------------------------------------------------------------------------------------
+-- 13. An instructor can cancel a preview whose run never started (its dispatch failed
+--     ambiguously, or the request died before dispatching), and a late run of it is ignored.
+--     frank's reservation from section 5 was never claimed; later reviews carried it forward.
+-- ---------------------------------------------------------------------------------------------
+RESET ROLE;
+DO $$
+DECLARE c record;
+BEGIN
+  SELECT c2.* INTO c FROM public.deadline_regrade_candidates c2
+  JOIN public.deadline_regrade_batches b ON b.id = c2.batch_id AND b.status = 'open'
+  WHERE c2.repository_id = 993106 AND c2.sha = 'frank-late';
+  PERFORM pg_temp.ok(c.preview_in_flight AND c.staged_started_at IS NULL AND c.decision = 'pending',
+    'fixture: frank''s preview is reserved and no run has started');
+  PERFORM pg_temp.ok((SELECT count(*) > 1 FROM public.deadline_regrade_candidates
+                      WHERE reservation_generation = c.reservation_generation AND preview_in_flight),
+    'fixture: replaced reviews carry copies of the reservation');
+  INSERT INTO ids VALUES ('frank_cand', c.id), ('frank_gen', c.reservation_generation);
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('grace'));
+DO $$
+DECLARE v_state text;
+BEGIN
+  BEGIN
+    PERFORM public.cancel_deadline_regrade_preview((SELECT ids.v FROM ids WHERE k = 'frank_cand'),
+                                                   (SELECT ids.v FROM ids WHERE k = 'frank_gen')::integer);
+  EXCEPTION WHEN OTHERS THEN v_state := SQLSTATE;
+  END;
+  PERFORM pg_temp.ok(v_state = '42501', 'a grader cannot cancel a preview');
+END $$;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v_cand bigint := (SELECT ids.v FROM ids WHERE k = 'frank_cand');
+        v_gen integer := (SELECT ids.v FROM ids WHERE k = 'frank_gen');
+        v_res jsonb; c record;
+BEGIN
+  v_res := public.cancel_deadline_regrade_preview(v_cand, v_gen + 1000000);
+  PERFORM pg_temp.ok(v_res->>'status' = 'changed', 'a page showing another reservation cancels nothing');
+  v_res := public.cancel_deadline_regrade_preview(v_cand, v_gen);
+  PERFORM pg_temp.ok(v_res->>'status' = 'cancelled', 'the instructor cancels the unstarted preview');
+  SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = v_cand;
+  PERFORM pg_temp.ok(NOT c.preview_in_flight AND c.staged_status = 'none' AND c.reservation_generation <> v_gen,
+    'the preview is no longer in flight and the candidate has left the cancelled generation');
+  PERFORM pg_temp.ok(NOT public._deadline_regrade_preview_busy(c.preview_in_flight, c.staged_triggered_at, c.staged_started_at),
+    'so Retry and Finish no longer wait for it');
+  v_res := public.cancel_deadline_regrade_preview(v_cand, v_gen);
+  PERFORM pg_temp.ok(v_res->>'status' = 'changed', 'cancelling twice changes nothing');
+END $$;
+RESET ROLE;
+DO $$
+DECLARE v_cand bigint := (SELECT ids.v FROM ids WHERE k = 'frank_cand');
+        v_gen integer := (SELECT ids.v FROM ids WHERE k = 'frank_gen');
+        v_sub bigint; v_gr bigint; c record; v_res jsonb;
+BEGIN
+  PERFORM pg_temp.as_service();
+  PERFORM pg_temp.ok(NOT EXISTS (SELECT 1 FROM public.deadline_regrade_candidates
+                                 WHERE reservation_generation = v_gen AND preview_in_flight),
+    'the carried copies are not in flight either');
+  PERFORM pg_temp.ok(public.regrade_claim_preview_run(993106, 'frank-late', v_gen) IS NULL,
+    'a run of the cancelled reservation that starts late is not claimed');
+  -- A run claimed in the instant before the cancel still records its result on a staged row of the
+  -- cancelled generation: it attaches nowhere, cannot be finished, and its failure ends nothing.
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, repository_id, sha, run_number,
+                                  run_attempt, is_staged, staged_generation)
+  VALUES (993001, 993001, pg_temp.p('frank'), 'org/g-frank', 993106, 'frank-late', 5, 1, true, v_gen)
+  RETURNING id INTO v_sub;
+  INSERT INTO public.grader_results (submission_id, class_id, profile_id, score, max_score, lint_output,
+                                     lint_output_format, lint_passed)
+  VALUES (v_sub, 993001, pg_temp.p('frank'), 77, 100, '', 'text', true) RETURNING id INTO v_gr;
+  PERFORM pg_temp.ok(NOT public.regrade_finalize_preview_result(v_gr), 'the cancelled run''s result cannot be finished');
+  PERFORM public.regrade_fail_preview_run(993106, 'frank-late', v_gen, 'The run was cancelled', 'https://example.test/run');
+  SELECT * INTO c FROM public.deadline_regrade_candidates WHERE id = v_cand;
+  PERFORM pg_temp.ok(c.staged_submission_id IS NULL AND c.staged_status = 'none' AND NOT c.preview_in_flight
+                     AND c.staged_error IS NULL,
+    'the cancelled run''s result and failure leave the candidate as it was');
+  -- Grading it again starts a new reservation, and a run that has started cannot be cancelled.
+  v_res := public.regrade_reserve_preview_run(993106, 'frank-late');
+  PERFORM pg_temp.ok(public.regrade_claim_preview_run(993106, 'frank-late', (v_res->>'generation')::integer) = v_cand,
+    'a retry after the cancel is claimed');
+  INSERT INTO ids VALUES ('frank_gen2', (v_res->>'generation')::integer);
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v_res jsonb;
+BEGIN
+  v_res := public.cancel_deadline_regrade_preview((SELECT ids.v FROM ids WHERE k = 'frank_cand'),
+                                                  (SELECT ids.v FROM ids WHERE k = 'frank_gen2')::integer);
+  PERFORM pg_temp.ok(v_res->>'status' = 'started', 'a preview whose run has started is not cancelled');
+  PERFORM pg_temp.ok((SELECT preview_in_flight FROM public.deadline_regrade_candidates
+                      WHERE id = (SELECT ids.v FROM ids WHERE k = 'frank_cand')), 'and stays in flight');
+END $$;
+
 RESET ROLE;
 \echo deadline-regrade-promotion-guards: all checks passed
 ROLLBACK;

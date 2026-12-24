@@ -9,6 +9,7 @@ import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import {
   applyDeadlineRegrade,
+  cancelRegradePreview,
   DeadlineRegradeBatch,
   DeadlineRegradeCandidate,
   describeReplacedGrade,
@@ -32,7 +33,7 @@ import { formatInTimeZone } from "date-fns-tz";
 import { useParams, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-type Busy = Record<number, "staging" | "applying" | "skipping" | undefined>;
+type Busy = Record<number, "staging" | "applying" | "skipping" | "cancelling" | undefined>;
 
 // While a preview is queued or running, poll for its result. Otherwise poll
 // slowly, so an open page notices when a newer deadline change replaces this
@@ -327,6 +328,39 @@ export default function RegradeLateCommitsPage() {
       }
     },
     [supabase, batch, refresh, errorRole]
+  );
+
+  // A preview whose run never started (an ambiguous dispatch error kept its reservation) would hold
+  // the row for up to a day; cancelling frees it, and the database ignores a run that starts later.
+  const handleCancelPreview = useCallback(
+    async (c: DeadlineRegradeCandidate) => {
+      setRowBusy(c.id, "cancelling");
+      try {
+        const res = await cancelRegradePreview(supabase, c);
+        if (res.status === "cancelled") {
+          toaster.create({
+            title: "Preview cancelled",
+            description: `${nameFor(c)}: grade the commit again to start a new preview.`,
+            type: "info"
+          });
+        } else if (res.status === "started") {
+          toaster.create({
+            title: "The preview is already running",
+            description: `${nameFor(c)}'s preview run has started. It finishes, or times out after 30 minutes.`,
+            type: "warning"
+          });
+        }
+        await refresh(batch, { names: false });
+      } catch (e) {
+        toaster.error({
+          title: "Could not cancel the preview",
+          description: getUserFacingErrorMessage(e, { role: errorRole })
+        });
+      } finally {
+        setRowBusy(c.id, undefined);
+      }
+    },
+    [supabase, batch, refresh, nameFor, errorRole]
   );
 
   const handleStageAll = useCallback(async () => {
@@ -672,6 +706,18 @@ export default function RegradeLateCommitsPage() {
                           onClick={() => handleStage(c)}
                         >
                           {c.staged_status === "none" ? "Grade" : "Retry grading"}
+                        </Button>
+                      )}
+                      {progress === "queued" && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          loading={rowBusy === "cancelling"}
+                          disabled={stagingAll}
+                          title="Stop waiting for this preview's run. A run that starts later is ignored."
+                          onClick={() => handleCancelPreview(c)}
+                        >
+                          Cancel preview
                         </Button>
                       )}
                       {graded && (

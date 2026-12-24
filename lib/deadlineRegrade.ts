@@ -196,6 +196,34 @@ export async function applyDeadlineRegrade(
   return data as unknown as ApplyDeadlineRegradeResult;
 }
 
+export type CancelRegradePreviewResult = {
+  /**
+   * cancelled: the preview no longer holds the row, and a run of it that starts later is ignored.
+   * started: a run has claimed it; it finishes, or times out after 30 minutes.
+   * changed: the row is no longer waiting on that reservation (finished, failed, retried or decided).
+   */
+  status: "cancelled" | "started" | "changed";
+};
+
+/**
+ * Cancel a candidate's preview whose run has not started (cancel_deadline_regrade_preview), for
+ * example after a dispatch that failed without saying whether GitHub created the run. Bound to
+ * the reservation the page showed.
+ */
+export async function cancelRegradePreview(
+  supabase: AnyClient,
+  candidate: Pick<DeadlineRegradeCandidate, "id" | "reservation_generation">
+): Promise<CancelRegradePreviewResult> {
+  const { data, error } = await supabase.rpc("cancel_deadline_regrade_preview", {
+    p_candidate_id: candidate.id,
+    p_generation: candidate.reservation_generation
+  });
+  if (error) {
+    throw new Error(error.message);
+  }
+  return data as unknown as CancelRegradePreviewResult;
+}
+
 /** How long a started preview run may take before it counts as stuck (the database's limit). */
 export const PREVIEW_RUN_LIMIT_MS = 30 * 60 * 1000;
 /** How long a dispatched preview may wait for a runner before it counts as lost. */

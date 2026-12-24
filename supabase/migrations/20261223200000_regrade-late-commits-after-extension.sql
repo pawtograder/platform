@@ -1677,6 +1677,80 @@ grant execute on function public.regrade_release_preview_run(bigint, integer) to
 grant execute on function public.regrade_claim_preview_run(bigint, text, integer) to service_role;
 grant execute on function public.regrade_fail_preview_run(bigint, text, integer, text, text) to service_role;
 
+-- The instructor's way out of a preview whose run never started. A dispatch
+-- that failed ambiguously keeps its reservation (GitHub may have created the
+-- run), and a request that died between the reservation and the dispatch never
+-- released it. Either holds the candidate for a day
+-- (_deadline_regrade_preview_busy): Retry is refused and Finish waits.
+-- Only a reservation no run has claimed (staged_started_at is null) can be
+-- cancelled; a started run finishes or times out in 30 minutes. The candidate
+-- moves to a generation no run was dispatched with, so a late run of the
+-- cancelled one is ignored at every step: regrade_claim_preview_run does not
+-- find it (create-submission refuses the run), and if it was claimed just
+-- before the cancel, its result (regrade_backfill_staged_result), finish
+-- (regrade_finalize_preview_result) and failure (regrade_fail_preview_run)
+-- all bind to a generation no candidate has.
+-- Returns status 'cancelled', 'started' (a run has claimed it), or 'changed'
+-- (the candidate is no longer waiting on p_generation: it finished, failed,
+-- was retried or decided).
+create or replace function public.cancel_deadline_regrade_preview(
+  p_candidate_id bigint,
+  -- The reservation the page showed (deadline_regrade_candidates.reservation_generation).
+  p_generation integer
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_batch_id bigint;
+  v_class_id bigint;
+  v_assignment_id bigint;
+  v_cand record;
+begin
+  -- Authorize before taking any lock (see apply_deadline_regrade).
+  select c.batch_id, c.class_id, c.assignment_id into v_batch_id, v_class_id, v_assignment_id
+  from public.deadline_regrade_candidates c where c.id = p_candidate_id;
+  if v_batch_id is null then
+    raise exception 'Regrade candidate % not found', p_candidate_id;
+  end if;
+  if not public.authorizeforclassinstructor(v_class_id) then
+    raise exception 'Only instructors can cancel a regrade preview' using errcode = 'insufficient_privilege';
+  end if;
+
+  -- The lock order of the other regrade RPCs: the settle lock (shared), the
+  -- batch, then the candidate.
+  perform public._deadline_regrade_settle_lock(v_assignment_id);
+  perform 1 from public.deadline_regrade_batches b where b.id = v_batch_id and b.status = 'open' for update;
+  if not found then
+    raise exception 'This regrade review was replaced or closed; open the current review';
+  end if;
+  select * into v_cand from public.deadline_regrade_candidates where id = p_candidate_id for update;
+  if v_cand.decision <> 'pending' or not v_cand.preview_in_flight
+     or v_cand.reservation_generation is distinct from p_generation then
+    return jsonb_build_object('status', 'changed');
+  end if;
+  if v_cand.staged_started_at is not null then
+    return jsonb_build_object('status', 'started');
+  end if;
+
+  -- Copies a replaced review carried forward share the generation; end
+  -- theirs too, as regrade_release_preview_run does.
+  update public.deadline_regrade_candidates c
+  set preview_in_flight = false,
+      staged_status = case when c.staged_status = 'grading' then 'none' else c.staged_status end,
+      reservation_generation = nextval('public.deadline_regrade_reservation_seq'),
+      updated_at = now()
+  where c.reservation_generation = p_generation
+    and c.preview_in_flight
+    and c.staged_started_at is null;
+  return jsonb_build_object('status', 'cancelled');
+end;
+$$;
+
+revoke all on function public.cancel_deadline_regrade_preview(bigint, integer) from public, anon;
+grant execute on function public.cancel_deadline_regrade_preview(bigint, integer) to authenticated, service_role;
+
 -- =====================================================================
 -- 6. Backfill staged result when grading completes
 -- =====================================================================

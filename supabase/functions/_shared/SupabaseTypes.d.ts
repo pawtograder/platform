@@ -14982,6 +14982,10 @@ export type Database = {
         Args: { p_profile_id: string; p_survey_id: string };
         Returns: boolean;
       };
+      cancel_deadline_regrade_preview: {
+        Args: { p_candidate_id: number; p_generation: number };
+        Returns: Json;
+      };
       cbtf_hid_config_is_valid: { Args: { cfg: Json }; Returns: boolean };
       cbtf_json_is_int_between: {
         Args: { hi: number; lo: number; v: Json };
