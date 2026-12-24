@@ -190,7 +190,7 @@ export function RepoSetupStateBadge({ row }: { row: SetupRow | undefined }) {
   }
 }
 
-function RetrySetupButton({
+export function RetrySetupButton({
   assignmentId,
   classId,
   kind,
@@ -248,7 +248,7 @@ function RetrySetupButton({
     }
   }, [assignmentId, classId, kind, isForgejoHandout, controller, refreshChecks]);
   return (
-    <Button size="xs" variant="outline" colorPalette="orange" onClick={retry} loading={busy}>
+    <Button type="button" size="xs" variant="outline" colorPalette="orange" onClick={retry} loading={busy}>
       <Icon as={RefreshCw} aria-hidden="true" />
       {label}
     </Button>

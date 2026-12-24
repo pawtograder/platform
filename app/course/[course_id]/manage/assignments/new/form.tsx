@@ -1,29 +1,16 @@
 "use client";
-import { Field as BaseField, type FieldProps } from "@/components/ui/field";
-import {
-  Accordion,
-  Box,
-  CardBody,
-  CardHeader,
-  CardRoot,
-  CardTitle,
-  Checkbox,
-  Field as CkField,
-  Fieldset,
-  Input,
-  NativeSelectField,
-  NativeSelectRoot,
-  Table,
-  Text,
-  VStack
-} from "@chakra-ui/react";
-import { Controller, FieldErrors, FieldValues } from "react-hook-form";
-
+import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Field } from "@/components/ui/field";
 import Link from "@/components/ui/link";
+import { RadioCardItem, RadioCardRoot } from "@/components/ui/radio-card";
 import { toaster } from "@/components/ui/toaster";
-import { summarizeInvalidFields } from "@/lib/assignmentFormErrors";
+import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useAllStudentRoles, useCourse, useCourseController } from "@/hooks/useCourseController";
+import { useFeatureEnabled, useSuggestedDueDateEmphasisEnabled } from "@/hooks/useCourseFeatures";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import { SETTINGS_ROW_FIELDS, summarizeInvalidFields, type AssignmentSettingsRowId } from "@/lib/assignmentFormErrors";
 import {
   resolveAssignmentFormCapabilities,
   validateAssignmentMaxLateTokens,
@@ -32,74 +19,80 @@ import {
   type AssignmentFormCapabilities,
   type SubmissionLockStatus
 } from "@/lib/assignmentFormMatrix";
-import { calculateSectionLabDueDate } from "@/lib/labDueDate";
-import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
-import { appendTimezoneOffset, parseZonedFormDate, toDateTimeLocalValue } from "@/lib/utils";
-import { Assignment } from "@/utils/supabase/DatabaseTypes";
-import { TZDate } from "@date-fns/tz";
-import { addMinutes } from "date-fns";
-import { UseFormReturnType } from "@refinedev/react-hook-form";
-import { useList } from "@refinedev/core";
-import { useParams } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { LuCheck } from "react-icons/lu";
-import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
-import { useClassProfiles } from "@/hooks/useClassProfiles";
-import { useCourse, useCourseController } from "@/hooks/useCourseController";
-import { LabSection, LabSectionMeeting } from "@/utils/supabase/DatabaseTypes";
-import { useFeatureEnabled, useSuggestedDueDateEmphasisEnabled } from "@/hooks/useCourseFeatures";
+import {
+  branchRulesSummary,
+  buildAssignmentPlan,
+  dueDateChange,
+  gradingOptionsSummary,
+  groupsSummary,
+  lateWorkSummary,
+  pullRequestSummary,
+  repositoriesSummary,
+  selfEvaluationSummary,
+  type AssignmentPlanValues,
+  type AssignmentSettingsValues
+} from "@/lib/assignmentFormPlan";
+import {
+  assignmentKindOf,
+  assignmentKindUnavailableReason,
+  columnsForAssignmentKind,
+  type AssignmentKind
+} from "@/lib/assignmentKinds";
 import { COURSE_FEATURES } from "@/lib/courseFeatures";
-import { useTableControllerTableValues } from "@/lib/TableController";
 import {
   forgejoSettingState,
   repoModeUnavailableReason,
   submissionModeUnavailableReason
 } from "@/lib/gitProviderOptions";
-import RepositoryHostPicker, { useSavedAssignment, useSelectedGitProvider } from "./repositoryHostPicker";
+import { calculateSectionLabDueDate } from "@/lib/labDueDate";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
-import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import { useTableControllerTableValues } from "@/lib/TableController";
+import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
+import { appendTimezoneOffset, parseZonedFormDate, toDateTimeLocalValue } from "@/lib/utils";
+import { Assignment, LabSection, LabSectionMeeting } from "@/utils/supabase/DatabaseTypes";
+import {
+  Badge,
+  Box,
+  Checkbox,
+  Grid,
+  GridItem,
+  Heading,
+  Input,
+  NativeSelectField,
+  NativeSelectRoot,
+  SegmentGroup,
+  SimpleGrid,
+  Table,
+  Text,
+  VStack
+} from "@chakra-ui/react";
+import { TZDate } from "@date-fns/tz";
+import { useList } from "@refinedev/core";
+import { UseFormReturnType } from "@refinedev/react-hook-form";
+import { addMinutes } from "date-fns";
+import { useParams } from "next/navigation";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { Controller, FieldErrors, FieldValues } from "react-hook-form";
+import {
+  FiClock,
+  FiGitBranch,
+  FiGitPullRequest,
+  FiGlobe,
+  FiShield,
+  FiSliders,
+  FiUserCheck,
+  FiUsers
+} from "react-icons/fi";
+import { LuCheck } from "react-icons/lu";
+import { CheckboxField, DateTimeField, FormSection, SettingsRow } from "./formControls";
+import { AssignmentKindPicker, LockedAssignmentKind } from "./kindPicker";
+import { AssignmentPlanSummary, SidePanel } from "./planPanel";
+import RepositoryHostPicker, { useSavedAssignment, useSelectedGitProvider } from "./repositoryHostPicker";
 
-/**
- * Form-local Field wrapper. For `orientation="horizontal"` it lays the field out as a
- * 3-column grid — label | control | helper/error — so that across every field in a section
- * the labels, inputs, and helper text line up in consistent columns. Vertical fields (e.g.
- * checkboxes) fall through to the shared Field unchanged. Scoped to this form so the shared
- * `@/components/ui/field` (used elsewhere) is untouched.
- */
-function Field({ orientation, ...props }: FieldProps) {
-  if (orientation !== "horizontal") {
-    return <BaseField orientation={orientation} {...props} />;
-  }
-  const { label, children, helperText, errorText, optionalText, required, invalid, ...rest } = props;
-  return (
-    <CkField.Root
-      required={required}
-      invalid={invalid}
-      display="grid"
-      gridTemplateColumns={{ base: "1fr", md: "minmax(150px, 220px) minmax(0, 1fr) minmax(0, 1.1fr)" }}
-      alignItems="start"
-      columnGap={4}
-      rowGap={1}
-      {...rest}
-    >
-      {label ? (
-        <CkField.Label m={0} pt={2}>
-          {label}
-          <CkField.RequiredIndicator fallback={optionalText} />
-        </CkField.Label>
-      ) : (
-        <span />
-      )}
-      <Box minW={0} w="100%">
-        {children}
-      </Box>
-      <Box minW={0} gridColumn={{ base: "1", md: "3" }}>
-        {helperText ? <CkField.HelperText mt={0}>{helperText}</CkField.HelperText> : null}
-        {errorText ? <CkField.ErrorText>{errorText}</CkField.ErrorText> : null}
-      </Box>
-    </CkField.Root>
-  );
-}
+type SectionProps = {
+  form: UseFormReturnType<Assignment>;
+  capabilities: AssignmentFormCapabilities;
+};
 
 // Helper function to calculate effective due date for a lab section.
 // Delegates to lib/labDueDate, the single implementation shared with useAssignmentDueDate,
@@ -227,932 +220,789 @@ export function LabDueDatePreview({ form, timezone }: { form: UseFormReturnType<
   );
 }
 
-function GroupConfigurationSubform({
-  form,
-  timezone,
-  capabilities
-}: {
-  form: UseFormReturnType<Assignment>;
-  timezone: string;
-  capabilities: AssignmentFormCapabilities;
-}) {
+/** How students work: alone, in groups, or either, and how groups are formed. */
+function GroupSettings({ form, capabilities, timezone }: SectionProps & { timezone: string }) {
   const {
     register,
     control,
     formState: { errors }
   } = form;
-
-  const withGroups = capabilities.sections.groupDetails;
-  const groupConfigLocked = !!capabilities.locks.group_config;
-  const { onChange: onGroupConfigChange, ...groupConfigRegisterRest } = register("group_config", {
-    required: capabilities.requiredFields.group_config
-  });
+  const locked = capabilities.locks.group_config;
 
   return (
-    <CardRoot>
-      <CardHeader>
-        <CardTitle>Groups</CardTitle>
-        <Text fontSize="sm" color="fg.muted">
-          Whether students submit individually or as a group, group size limits, and how groups are formed.
-        </Text>
-      </CardHeader>
-      <CardBody gap="5px">
-        <Fieldset.Content>
+    <VStack align="stretch" gap={4}>
+      <Controller
+        name="group_config"
+        control={control}
+        rules={{ required: capabilities.requiredFields.group_config ? "This is required" : false }}
+        render={({ field }) => (
           <Field
-            orientation="horizontal"
-            label="Submission type"
-            helperText={capabilities.locks.group_config ?? "Choose whether students submit individually or as a group."}
+            helperText={locked ?? undefined}
             errorText={errors.group_config?.message?.toString()}
-            invalid={errors.group_config ? true : false}
-            required={capabilities.requiredFields.group_config}
-            disabled={groupConfigLocked}
+            invalid={!!errors.group_config}
           >
-            <NativeSelectRoot disabled={groupConfigLocked}>
-              <NativeSelectField
-                {...groupConfigRegisterRest}
-                onChange={(e) => {
-                  onGroupConfigChange(e);
-                }}
-              >
-                <option value="individual">Individual Submissions Only</option>
-                <option value="groups">Group Submissions Only</option>
-                <option value="both">Individual or Group Submissions</option>
-              </NativeSelectField>
-            </NativeSelectRoot>
+            <SegmentGroup.Root
+              aria-label="How students work"
+              value={field.value ?? "individual"}
+              onValueChange={(e) => e.value && field.onChange(e.value)}
+              disabled={!!locked}
+            >
+              <SegmentGroup.Indicator />
+              <SegmentGroup.Items
+                items={[
+                  { value: "individual", label: "Individually" },
+                  { value: "groups", label: "In groups" },
+                  { value: "both", label: "Either" }
+                ]}
+              />
+            </SegmentGroup.Root>
           </Field>
-        </Fieldset.Content>
-        {withGroups && (
-          <>
-            <Fieldset.Content>
-              <Field
-                orientation="horizontal"
-                label="Minimum group size"
-                helperText="The minimum number of students allowed in a group"
-                errorText={errors.min_group_size?.message?.toString()}
-                invalid={errors.min_group_size ? true : false}
-                required={capabilities.requiredFields.min_group_size}
-              >
-                <Input
-                  type="number"
-                  {...register("min_group_size", {
-                    required: capabilities.requiredFields.min_group_size
-                      ? "This is required for group assignments"
-                      : false,
-                    min: { value: 1, message: "Minimum group size must be at least 1" }
-                  })}
-                />
-              </Field>
-            </Fieldset.Content>
-            <Fieldset.Content>
-              <Field
-                orientation="horizontal"
-                label="Maximum group size"
-                helperText="The maximum number of students allowed in a group"
-                errorText={errors.max_group_size?.message?.toString()}
-                invalid={errors.max_group_size ? true : false}
-                required={capabilities.requiredFields.max_group_size}
-              >
-                <Input
-                  type="number"
-                  {...register("max_group_size", {
-                    required: capabilities.requiredFields.max_group_size
-                      ? "This is required for group assignments"
-                      : false,
-                    min: { value: 1, message: "Maximum group size must be at least 1" }
-                  })}
-                />
-              </Field>
-            </Fieldset.Content>
-            <Fieldset.Content>
-              <Field
-                orientation="horizontal"
-                label="Group formation method"
-                helperText="Choose whether students can form their own groups or if all groups will be assigned by instructors"
-                errorText={errors.allow_student_formed_groups?.message?.toString()}
-                invalid={errors.allow_student_formed_groups ? true : false}
-                required={withGroups}
-              >
-                <Controller
-                  name="allow_student_formed_groups"
-                  control={control}
-                  render={({ field }) => (
-                    // The select has no empty option, so an unset value (new
-                    // assignment, or a legacy row with null) must still render a
-                    // concrete choice. Treat anything other than `true` as
-                    // "Instructor only" — matching how the rest of the app reads
-                    // this column (`allow_student_formed_groups !== true`). A null
-                    // value is therefore valid (= instructor-formed), so no
-                    // required validation is needed.
-                    <NativeSelectRoot>
-                      <NativeSelectField
-                        name={field.name}
-                        ref={field.ref}
-                        value={field.value === true ? "true" : "false"}
-                        onBlur={field.onBlur}
-                        onChange={(e) => field.onChange(e.target.value === "true")}
-                      >
-                        <option value="true">Students can form groups</option>
-                        <option value="false">Instructor only</option>
-                      </NativeSelectField>
-                    </NativeSelectRoot>
-                  )}
-                />
-              </Field>
-            </Fieldset.Content>
-            <Fieldset.Content>
-              <Field
-                orientation="horizontal"
-                label="Group formation deadline"
-                helperText="Optional: the deadline by which groups must be formed. If set, students will not be able to change groups after this deadline; leave empty for no deadline."
-                errorText={errors.group_formation_deadline?.message?.toString()}
-                invalid={errors.group_formation_deadline ? true : false}
-              >
-                <Controller
-                  name="group_formation_deadline"
-                  control={control}
-                  rules={{ required: false }}
-                  render={({ field }) => {
-                    const localValue = toDateTimeLocalValue(field.value, timezone);
-                    return (
-                      <Input
-                        type="datetime-local"
-                        value={localValue || ""}
-                        onChange={field.onChange}
-                        onBlur={field.onBlur}
-                      />
-                    );
-                  }}
-                />
-              </Field>
-            </Fieldset.Content>
-          </>
         )}
-      </CardBody>
-    </CardRoot>
+      />
+      {capabilities.sections.groupDetails && (
+        <SimpleGrid columns={{ base: 1, sm: 2 }} gap={4}>
+          <Field
+            label="Smallest group"
+            errorText={errors.min_group_size?.message?.toString()}
+            invalid={!!errors.min_group_size}
+            required
+          >
+            <Input
+              type="number"
+              {...register("min_group_size", {
+                required: capabilities.requiredFields.min_group_size ? "This is required for group assignments" : false,
+                min: { value: 1, message: "Groups need at least 1 student" }
+              })}
+            />
+          </Field>
+          <Field
+            label="Largest group"
+            errorText={errors.max_group_size?.message?.toString()}
+            invalid={!!errors.max_group_size}
+            required
+          >
+            <Input
+              type="number"
+              {...register("max_group_size", {
+                required: capabilities.requiredFields.max_group_size ? "This is required for group assignments" : false,
+                min: { value: 1, message: "Groups need at least 1 student" }
+              })}
+            />
+          </Field>
+          <Field label="Who forms groups">
+            <Controller
+              name="allow_student_formed_groups"
+              control={control}
+              render={({ field }) => (
+                // The select has no empty option, so anything other than `true` shows as Instructors,
+                // matching how the rest of the app reads this column.
+                <NativeSelectRoot>
+                  <NativeSelectField
+                    name={field.name}
+                    ref={field.ref}
+                    value={field.value === true ? "true" : "false"}
+                    onBlur={field.onBlur}
+                    onChange={(e) => field.onChange(e.target.value === "true")}
+                  >
+                    <option value="false">Instructors</option>
+                    <option value="true">Students</option>
+                  </NativeSelectField>
+                </NativeSelectRoot>
+              )}
+            />
+          </Field>
+          <DateTimeField
+            form={form}
+            name="group_formation_deadline"
+            label="Groups lock on"
+            helperText="Students can't change groups after this."
+            timezone={timezone}
+          />
+        </SimpleGrid>
+      )}
+    </VStack>
   );
 }
 
-function LabDueDateSubform({ form }: { form: UseFormReturnType<Assignment> }) {
-  const [withLabDueDate, setWithLabDueDate] = useState<boolean>(() => {
-    const minutesDueAfterLab = form.getValues("minutes_due_after_lab");
-    return minutesDueAfterLab !== null && minutesDueAfterLab !== undefined;
-  });
-
-  const { role: classRole } = useClassProfiles();
-  const course = classRole.classes;
-  const timezone = course.time_zone || "America/New_York";
-
+function LabDueDateSettings({ form, timezone }: { form: UseFormReturnType<Assignment>; timezone: string }) {
   const {
     register,
     watch,
     formState: { errors }
   } = form;
-
-  // Watch for changes to minutes_due_after_lab to handle form reset/loading
+  const minutes = watch("minutes_due_after_lab") as unknown;
+  const hasMinutes = minutes !== null && minutes !== undefined && minutes !== "";
+  // Clearing the number while typing a new one must not close the section.
+  const [open, setOpen] = useState(hasMinutes);
   useEffect(() => {
-    const subscription = watch((value, { name }) => {
-      if (name === "minutes_due_after_lab" || !name) {
-        const minutesDueAfterLab = value.minutes_due_after_lab;
-        setWithLabDueDate(minutesDueAfterLab !== null && minutesDueAfterLab !== undefined && minutesDueAfterLab !== "");
-      }
-    });
-    return () => subscription.unsubscribe();
-  }, [watch]);
+    if (hasMinutes) setOpen(true);
+    else if (minutes === null) setOpen(false);
+  }, [hasMinutes, minutes]);
 
   return (
-    <>
-      <Fieldset.Content>
-        <Field helperText="When enabled, the assignment due date will be calculated as a number of minutes after the student's most recent lab section meeting before the original due date. This allows for flexible due dates that align with each student's lab schedule.">
-          <Checkbox.Root
-            checked={withLabDueDate}
-            onCheckedChange={(checked) => {
-              setWithLabDueDate(!!checked.checked);
-              if (!checked.checked) {
-                // Clear the minutes_due_after_lab field when unchecked
-                form.setValue("minutes_due_after_lab", null, { shouldDirty: true });
-              } else {
-                // Set a default value when checked - use string since valueAsNumber will convert it
-                form.setValue("minutes_due_after_lab", "60", { shouldValidate: true, shouldDirty: true });
-              }
-            }}
-          >
-            <Checkbox.HiddenInput />
-            <Checkbox.Control>
-              <LuCheck />
-            </Checkbox.Control>
-            <Checkbox.Label>Custom due date based on lab meeting time</Checkbox.Label>
-          </Checkbox.Root>
-        </Field>
-      </Fieldset.Content>
-      {withLabDueDate && (
-        <Fieldset.Content>
+    <VStack align="stretch" gap={4} mt={4}>
+      <Field helperText="For example, 60 minutes after the student's own lab ends.">
+        <Checkbox.Root
+          checked={open}
+          onCheckedChange={(e) => {
+            setOpen(!!e.checked);
+            form.setValue("minutes_due_after_lab", (e.checked ? 60 : null) as never, {
+              shouldValidate: !!e.checked,
+              shouldDirty: true
+            });
+          }}
+        >
+          <Checkbox.HiddenInput />
+          <Checkbox.Control>
+            <LuCheck />
+          </Checkbox.Control>
+          <Checkbox.Label>Set the due time from each student&apos;s lab section</Checkbox.Label>
+        </Checkbox.Root>
+      </Field>
+      {open && (
+        <>
           <Field
-            orientation="horizontal"
-            label="Minutes due after lab meeting"
-            helperText="The number of minutes after the lab meeting ends when the assignment becomes due. For example, 60 minutes means the assignment is due 1 hour after the lab meeting ends."
+            label="Minutes after lab ends"
+            helperText="Counted from the student's last lab before the due date above."
             errorText={errors.minutes_due_after_lab?.message?.toString()}
-            invalid={errors.minutes_due_after_lab ? true : false}
-            required={withLabDueDate}
+            invalid={!!errors.minutes_due_after_lab}
+            required
+            maxW="xs"
           >
             <Input
               type="number"
               {...register("minutes_due_after_lab", {
-                required: withLabDueDate ? "This is required when using lab-based due dates" : false,
+                required: "This is required when using lab-based due dates",
                 min: { value: 0, message: "Minutes must be at least 0" },
                 valueAsNumber: true
               })}
             />
           </Field>
-        </Fieldset.Content>
-      )}
-      {withLabDueDate && (
-        <Fieldset.Content>
           <LabDueDatePreview form={form} timezone={timezone} />
-        </Fieldset.Content>
+        </>
       )}
-    </>
+    </VStack>
   );
 }
 
-function SelfEvaluationSubform({
-  form,
-  timezone,
-  capabilities
-}: {
-  form: UseFormReturnType<Assignment>;
-  timezone: string;
-  capabilities: AssignmentFormCapabilities;
-}) {
-  const [allowEarly, setAllowEarly] = useState<boolean>(form.getValues("allow_early") == true);
-
-  const {
-    register,
-    watch,
-    control,
-    formState: { errors }
-  } = form;
-
-  const withEval = capabilities.sections.selfEvaluationDetails;
-
-  useEffect(() => {
-    const subscription = watch((value, { name }) => {
-      if (name === "allow_early" || !name) {
-        setAllowEarly(value.allow_early);
-      }
-    });
-    return () => subscription.unsubscribe();
-  }, [watch]);
-
-  return (
-    <CardRoot>
-      <CardHeader>
-        <CardTitle>Self-evaluation</CardTitle>
-        <Text fontSize="sm" color="fg.muted">
-          Optionally require students to complete a self-evaluation after this assignment&apos;s deadline.
-        </Text>
-      </CardHeader>
-      <CardBody gap="5px">
-        <Fieldset.Content>
-          <Field
-            orientation="horizontal"
-            label="Require self-evaluation"
-            helperText={capabilities.requiredFields.eval_config ? undefined : "Loading self-evaluation settings…"}
-            errorText={errors.eval_config?.message?.toString()}
-            invalid={errors.eval_config ? true : false}
-            required={capabilities.requiredFields.eval_config}
-            disabled={!capabilities.requiredFields.eval_config}
-          >
-            <NativeSelectRoot disabled={!capabilities.requiredFields.eval_config}>
-              <NativeSelectField {...register("eval_config", { required: capabilities.requiredFields.eval_config })}>
-                <option value="base_only">Assignment only</option>
-                <option value="use_eval">Assignment and self-evaluation</option>
-              </NativeSelectField>
-            </NativeSelectRoot>
-          </Field>
-        </Fieldset.Content>
-        {withEval && (
-          <>
-            <Fieldset.Content>
-              <Field
-                orientation="horizontal"
-                label="Hours due after this assignment"
-                helperText="The number of hours between this assignment's deadline and when the self-evaluation is due"
-                errorText={errors.deadline_offset?.message?.toString()}
-                invalid={errors.deadline_offset ? true : false}
-                required={capabilities.requiredFields.deadline_offset}
-              >
-                <Input
-                  type="number"
-                  {...register("deadline_offset", {
-                    required: capabilities.requiredFields.deadline_offset
-                      ? "This is required for self evaluation assignments"
-                      : false,
-                    min: { value: 0, message: "Offset must be a positive number" }
-                  })}
-                />
-              </Field>
-            </Fieldset.Content>
-            <Field
-              helperText="Students can submit the self-evaluation before this assignment's deadline"
-              required={withEval}
-            >
-              <Checkbox.Root {...register("allow_early")} checked={allowEarly}>
-                <Checkbox.HiddenInput />
-                <Checkbox.Control>
-                  {" "}
-                  <LuCheck />
-                </Checkbox.Control>
-                <Checkbox.Label>Allow early submission</Checkbox.Label>
-              </Checkbox.Root>
-            </Field>
-            <Fieldset.Content>
-              <Field
-                orientation="horizontal"
-                label={`Release self-evaluation at (${timezone}, optional)`}
-                helperText="If set, the self-evaluation is released to all students at this wall-clock time, ignoring per-student due-date exceptions. Leave blank to release when this assignment's due date passes."
-              >
-                <Controller
-                  name="self_review_release_at"
-                  control={control}
-                  render={({ field }) => {
-                    const raw = field.value as string | null | undefined;
-                    const localValue = toDateTimeLocalValue(raw, timezone);
-                    return (
-                      <Input
-                        type="datetime-local"
-                        value={localValue}
-                        onChange={(e) => field.onChange(e.target.value || null)}
-                        onBlur={field.onBlur}
-                      />
-                    );
-                  }}
-                />
-              </Field>
-            </Fieldset.Content>
-          </>
-        )}
-      </CardBody>
-    </CardRoot>
-  );
-}
-
-function RepositoryConfigurationSubform({
-  form,
-  capabilities
-}: {
-  form: UseFormReturnType<Assignment>;
-  capabilities: AssignmentFormCapabilities;
-}) {
+/** Where student repositories come from, who hosts them, and whether pushes are autograded. */
+function RepositorySettings({ form, capabilities, kind }: SectionProps & { kind: AssignmentKind }) {
   const { course_id } = useParams();
   const {
     register,
     control,
     watch,
+    setValue,
+    getValues,
     formState: { errors }
   } = form;
-
-  // Forgejo (#1091) disables what staging only does on GitHub. A saved Forgejo assignment keeps
-  // showing its stored values instead of having them changed here.
   const provider = useSelectedGitProvider(form);
   const saved = useSavedAssignment(form);
-  const forgejoSetting = forgejoSettingState(provider, saved);
-  const repoModeOption = (mode: string, label: string) => {
-    const reason = repoModeUnavailableReason(provider, mode, saved);
-    return (
-      <option value={mode} disabled={!!reason}>
-        {label}
-        {reason ? ` (${reason})` : ""}
-      </option>
-    );
-  };
+  const isForgejo = capabilities.gitProvider === "forgejo";
 
-  // Source assignment options for the fork-from-prior mode (issue #700).
-  // Exclude the current assignment when editing to prevent self-references,
-  // and exclude any assignment that doesn't have per-student repos to fork.
-  // We filter the no-repo modes client-side because @refinedev/supabase emits
-  // a malformed PostgREST filter for `operator: "nin"` (missing parens around
-  // the value list), which PostgREST then rejects with a parse error.
-  const currentId = form.getValues("id");
+  // Filtered here because @refinedev/supabase emits a malformed PostgREST filter for `nin`.
+  const currentId = getValues("id");
   const { data: priorAssignments } = useList<Assignment>({
     resource: "assignments",
     queryOptions: { enabled: !!course_id && capabilities.sections.sourceAssignment },
     filters: [{ field: "class_id", operator: "eq", value: Number.parseInt(course_id as string) }],
     pagination: { pageSize: 1000 }
   });
-  // The provider trigger refuses a fork source on another host (#1091).
-  const eligibleSourceAssignments = priorAssignments?.data?.filter(
-    (a) => a.repo_mode !== "none" && a.repo_mode !== "no_submission" && (a.git_provider ?? "github") === provider
+  const sources = priorAssignments?.data?.filter(
+    (a) =>
+      a.id !== currentId &&
+      a.repo_mode !== "none" &&
+      a.repo_mode !== "no_submission" &&
+      // The provider trigger refuses a source on another host (#1091).
+      (a.git_provider ?? "github") === provider
   );
+  const sourceId = watch("source_assignment_id");
+  const source = capabilities.sections.sourceAssignment ? sources?.find((a) => a.id === Number(sourceId)) : undefined;
+  const sourceAutograder = source ? source.has_autograder !== false : null;
+  // An assignment and the one it continues from share a handout, so they share this setting too.
+  // Follow a source chosen here instead of letting the two disagree and refusing the save. An edit
+  // form that still has its saved source keeps the saved setting.
+  const sourceLocked = !!capabilities.locks.source_assignment_id;
+  const sourceIsSaved = !!source && saved?.source_assignment_id === source.id;
+  useEffect(() => {
+    if (sourceAutograder === null || sourceIsSaved || sourceLocked || capabilities.isPrMode) return;
+    if ((getValues("has_autograder") !== false) !== sourceAutograder) {
+      setValue("has_autograder", sourceAutograder, { shouldDirty: true });
+    }
+  }, [sourceAutograder, sourceIsSaved, sourceLocked, capabilities.isPrMode, getValues, setValue]);
+  // Pull-request work is graded without the autograder, so its source can't have one either.
+  const prSourceConflict = capabilities.isPrMode && sourceAutograder === true;
+  const prSourceConflictRef = useRef(prSourceConflict);
+  prSourceConflictRef.current = prSourceConflict;
 
-  const repoModeLocked = !!capabilities.locks.repo_mode;
-  const sourceAssignmentLocked = !!capabilities.locks.source_assignment_id;
-  const protectionDisabled = !!capabilities.locks.branch_protection;
-  const autograderDisabled = !!capabilities.locks.has_autograder;
-  // Shown as unchecked while a no-repo or PR mode is selected, WITHOUT writing the form
-  // value. Forcing the value to false in an effect was a one-way door: flipping repo_mode
-  // to 'none' and back left it false with the checkbox re-enabled and unchecked, silently
-  // turning a mode experiment into a repo-only assignment. Both save paths already coerce
-  // the persisted value, so display is all that is needed here.
-  const autograderChecked = capabilities.effectiveHasAutograder;
-  // Forgejo runs grade.yml in Forgejo Actions (#1239), so the GitHub wording below doesn't apply.
-  const isForgejo = capabilities.gitProvider === "forgejo";
-  // fork-from-prior adopts the SOURCE assignment's handout repo and forks each
-  // student's source-assignment repo, so the two assignments share one handout
-  // and cannot disagree about the autograder. Surface the clash here rather than
-  // letting assignment-create-handout-repo reject the save.
-  const sourceAssignmentId = watch("source_assignment_id");
-  const selectedSource =
-    capabilities.sections.sourceAssignment && sourceAssignmentId
-      ? eligibleSourceAssignments?.find((a) => a.id === Number(sourceAssignmentId))
-      : undefined;
-  const forkAutograderMismatch = !!selectedSource && (selectedSource.has_autograder !== false) !== autograderChecked;
+  const repoModeLock = capabilities.locks.repo_mode;
+  const submissionModeLock = capabilities.locks.submission_mode;
+  const forkReason = repoModeUnavailableReason(provider, "template_with_student_forks", saved);
+  const prReason = submissionModeUnavailableReason(provider, "pr", saved);
+  const autograderLock = capabilities.locks.has_autograder;
+  // A saved pair that disagrees stays editable, so it can be put right.
+  const autograderFollowsSource =
+    kind === "prior" && !!source && sourceAutograder === capabilities.effectiveHasAutograder;
 
   return (
-    <CardRoot>
-      <CardHeader>
-        <CardTitle>Student Repositories</CardTitle>
-      </CardHeader>
-      <CardBody gap="5px">
-        <RepositoryHostPicker form={form} />
-        <Fieldset.Content>
-          <Field
-            label="Repository configuration"
-            helperText={
-              capabilities.locks.repo_mode ??
-              "How student repositories are created and what they can see of the handout."
-            }
-            errorText={errors.repo_mode?.message?.toString()}
-            invalid={errors.repo_mode ? true : false}
-            required={capabilities.requiredFields.repo_mode}
-            disabled={repoModeLocked}
-          >
-            <NativeSelectRoot disabled={repoModeLocked}>
-              <NativeSelectField {...register("repo_mode", { required: capabilities.requiredFields.repo_mode })}>
-                <option value="template_only_staff">Template repo (staff-only) — students get fresh copies</option>
-                {repoModeOption(
-                  "template_with_student_forks",
-                  "Template repo (visible to students) — students fork it"
-                )}
-                {repoModeOption("fork_from_prior_assignment", "Fork from prior assignment — multi-checkpoint workflow")}
-                {repoModeOption("none", "No repository — students upload submission files directly")}
-                {repoModeOption(
-                  "no_submission",
-                  "No submission — graded manually, no artifact (e.g. presentations, oral exams)"
-                )}
-              </NativeSelectField>
-            </NativeSelectRoot>
-          </Field>
-        </Fieldset.Content>
-        {capabilities.sections.sourceAssignment && (
-          <Fieldset.Content>
-            <Field
-              label="Source assignment"
-              helperText={
-                capabilities.locks.source_assignment_id ??
-                "Each student's repository on this assignment will be a fork of their own repository on the chosen source assignment."
-              }
-              errorText={errors.source_assignment_id?.message?.toString()}
-              invalid={errors.source_assignment_id ? true : false}
-              required={capabilities.requiredFields.source_assignment_id}
-              disabled={sourceAssignmentLocked}
-            >
-              <NativeSelectRoot disabled={sourceAssignmentLocked}>
-                <NativeSelectField
-                  {...register("source_assignment_id", {
-                    required: capabilities.requiredFields.source_assignment_id
-                      ? "Required when forking from a prior assignment"
-                      : false,
-                    valueAsNumber: true
-                  })}
-                >
-                  <option value="">Select an assignment...</option>
-                  {eligibleSourceAssignments
-                    ?.filter((a) => a.id !== currentId)
-                    .map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.title}
-                      </option>
-                    ))}
-                </NativeSelectField>
-              </NativeSelectRoot>
-            </Field>
-          </Fieldset.Content>
-        )}
-        <Box mt={3}>
-          <Text fontWeight="medium" mb={1} color={autograderDisabled ? "fg.subtle" : "fg.default"}>
-            Autograder
-          </Text>
-          <Text fontSize="sm" color="fg.muted" mb={3}>
-            {capabilities.locks.has_autograder ??
-              (isForgejo
-                ? "Whether student pushes are graded automatically."
-                : "Whether student pushes are graded automatically by GitHub Actions.")}
-          </Text>
-          <Fieldset.Content>
-            <Field
-              helperText={
-                autograderDisabled
-                  ? undefined
-                  : isForgejo
-                    ? autograderChecked
-                      ? "Handout and student repositories include the grading workflow (.github/workflows/grade.yml), and student pushes run it in Forgejo Actions."
-                      : "Handout and student repositories are created WITHOUT the grading workflow, so no Forgejo Actions run. Each push to the default branch of a student repository creates a submission for you to grade by hand."
-                    : autograderChecked
-                      ? "Handout and student repositories include the grading workflow (.github/workflows/grade.yml), and a push with #submit in the commit message runs it."
-                      : "Handout and student repositories are created WITHOUT the grading workflow, so no GitHub Actions run and students never see a failing check. Every push to the student repository creates a submission for you to grade by hand — no #submit needed. A solution repository is still created for your reference solution and grading notes."
-              }
-            >
-              {forkAutograderMismatch && (
-                <Text fontSize="sm" color="fg.error" mb={2}>
-                  This assignment forks from &quot;{selectedSource?.title}&quot;, so both share that assignment&apos;s
-                  handout repository and must have the same autograder setting. &quot;{selectedSource?.title}&quot; has
-                  the autograder {selectedSource?.has_autograder === false ? "disabled" : "enabled"}
-                  {autograderDisabled
-                    ? ", and this assignment cannot have one in its current mode. Pick a different source assignment, or a repository configuration that gives this assignment its own handout."
-                    : ", so this assignment must too. Saving will fail until they match."}
-                </Text>
-              )}
-              <Controller
-                name="has_autograder"
-                control={control}
-                render={({ field }) => (
-                  <Checkbox.Root
-                    checked={autograderChecked}
-                    disabled={autograderDisabled}
-                    onCheckedChange={(checked) => field.onChange(!!checked.checked)}
-                  >
-                    <Checkbox.HiddenInput />
-                    <Checkbox.Control>
-                      <LuCheck />
-                    </Checkbox.Control>
-                    <Checkbox.Label>
-                      {isForgejo ? "Enable autograder" : "Enable autograder (GitHub Actions)"}
-                    </Checkbox.Label>
-                  </Checkbox.Root>
-                )}
-              />
-            </Field>
-          </Fieldset.Content>
-        </Box>
-        <Box mt={3}>
-          <Text fontWeight="medium" mb={1} color={protectionDisabled ? "fg.subtle" : "fg.default"}>
-            Branch Protection
-          </Text>
-          <Text fontSize="sm" color="fg.muted" mb={3}>
-            {capabilities.locks.branch_protection ??
-              "Rules applied to the default branch of every student/group repository for this assignment."}
-          </Text>
-          <Fieldset.Content>
-            <Field helperText="Block force-pushes (non-fast-forward updates) to the default branch.">
-              <Controller
-                name="protect_block_force_push"
-                control={control}
-                render={({ field }) => (
-                  <Checkbox.Root
-                    checked={!forgejoSetting.forceOff && field.value !== false}
-                    disabled={protectionDisabled}
-                    onCheckedChange={(checked) => field.onChange(!!checked.checked)}
-                  >
-                    <Checkbox.HiddenInput />
-                    <Checkbox.Control>
-                      <LuCheck />
-                    </Checkbox.Control>
-                    <Checkbox.Label>Block force-push to default branch</Checkbox.Label>
-                  </Checkbox.Root>
-                )}
-              />
-            </Field>
-          </Fieldset.Content>
-          <Fieldset.Content>
-            <Field helperText="Require changes to the default branch to go through a pull request.">
-              <Controller
-                name="protect_require_pull_request"
-                control={control}
-                render={({ field }) => (
-                  <Checkbox.Root
-                    checked={!forgejoSetting.forceOff && field.value === true}
-                    disabled={protectionDisabled}
-                    onCheckedChange={(checked) => field.onChange(!!checked.checked)}
-                  >
-                    <Checkbox.HiddenInput />
-                    <Checkbox.Control>
-                      <LuCheck />
-                    </Checkbox.Control>
-                    <Checkbox.Label>Require pull request to update default branch</Checkbox.Label>
-                  </Checkbox.Root>
-                )}
-              />
-            </Field>
-          </Fieldset.Content>
-          {capabilities.sections.requiredReviewers && (
-            <Fieldset.Content>
-              <Field
-                label="Required reviewers"
-                helperText="Minimum number of approving reviews before a pull request can be merged (0 = no minimum)."
-                errorText={errors.protect_required_reviewers?.message?.toString()}
-                invalid={errors.protect_required_reviewers ? true : false}
+    <VStack align="stretch" gap={5}>
+      {kind === "handout" && (
+        <Controller
+          name="repo_mode"
+          control={control}
+          render={({ field }) => (
+            <Field label="How students get the code" helperText={repoModeLock ?? undefined}>
+              <RadioCardRoot
+                aria-label="How students get the code"
+                value={field.value}
+                onValueChange={(e) => e.value && field.onChange(e.value)}
+                disabled={!!repoModeLock}
+                size="sm"
+                w="100%"
               >
-                <Input
-                  type="number"
-                  min={0}
-                  max={5}
-                  {...register("protect_required_reviewers", {
-                    valueAsNumber: true,
-                    min: { value: 0, message: "Must be at least 0" },
-                    max: { value: 5, message: "Must be at most 5" }
-                  })}
-                />
-              </Field>
-            </Fieldset.Content>
+                <SimpleGrid columns={{ base: 1, md: 2 }} gap={3}>
+                  <RadioCardItem
+                    value="template_only_staff"
+                    label="Fresh copy"
+                    description="Students can't see the handout repository itself."
+                  />
+                  <RadioCardItem
+                    value="template_with_student_forks"
+                    label="Fork of the handout"
+                    description={forkReason ?? "Students can see the handout and pull in later changes."}
+                    disabled={!!repoModeLock || !!forkReason}
+                  />
+                </SimpleGrid>
+              </RadioCardRoot>
+            </Field>
           )}
-        </Box>
-      </CardBody>
-    </CardRoot>
+        />
+      )}
+
+      {capabilities.sections.sourceAssignment && (
+        <Field
+          label="Prior assignment"
+          helperText={
+            capabilities.locks.source_assignment_id ??
+            "Each repository is a fork of the student's own repository on this assignment."
+          }
+          errorText={errors.source_assignment_id?.message?.toString()}
+          invalid={!!errors.source_assignment_id}
+          required
+          disabled={sourceLocked}
+        >
+          <NativeSelectRoot disabled={sourceLocked}>
+            <NativeSelectField
+              {...register("source_assignment_id", {
+                validate: (value: unknown) => {
+                  if (!Number(value)) return "Choose the assignment students continue from";
+                  return (
+                    !prSourceConflictRef.current ||
+                    "This assignment has the autograder on, which pull requests can't use. Choose another, or submit by push."
+                  );
+                },
+                setValueAs: (value: unknown) => (value ? Number(value) : null)
+              })}
+            >
+              <option value="">Select an assignment...</option>
+              {sources?.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.title}
+                </option>
+              ))}
+            </NativeSelectField>
+          </NativeSelectRoot>
+        </Field>
+      )}
+
+      {kind === "prior" && (
+        <Controller
+          name="submission_mode"
+          control={control}
+          render={({ field }) => (
+            <Field label="How students submit" helperText={submissionModeLock ?? undefined}>
+              <RadioCardRoot
+                aria-label="How students submit"
+                value={field.value === "pr" ? "pr" : "push"}
+                onValueChange={(e) => e.value && field.onChange(e.value)}
+                disabled={!!submissionModeLock}
+                size="sm"
+                w="100%"
+              >
+                <SimpleGrid columns={{ base: 1, md: 2 }} gap={3}>
+                  <RadioCardItem value="push" label="Push" description="Students push to their repository." />
+                  <RadioCardItem
+                    value="pr"
+                    label="Pull request"
+                    description={prReason ?? "Students open a pull request against the handout."}
+                    disabled={!!submissionModeLock || !!prReason}
+                  />
+                </SimpleGrid>
+              </RadioCardRoot>
+            </Field>
+          )}
+        />
+      )}
+
+      <CheckboxField
+        form={form}
+        name="has_autograder"
+        label="Run the autograder"
+        disabled={!!autograderLock || autograderFollowsSource}
+        // Shown off in pull-request mode without changing the stored choice, so switching back
+        // restores it. Both save paths write what is shown.
+        shownChecked={() => capabilities.effectiveHasAutograder}
+        helperText={
+          autograderLock ??
+          (autograderFollowsSource
+            ? `Same as ${source.title}, because both use one handout.`
+            : capabilities.effectiveHasAutograder
+              ? isForgejo
+                ? "Adds the grading workflow (grade.yml) to repositories. Student pushes run it."
+                : "Adds the grading workflow (grade.yml) to repositories. A push with #submit in the commit message runs it."
+              : "No grading workflow. Each push to a student repository is a submission for you to grade by hand.")
+        }
+      />
+      <RepositoryHostPicker form={form} />
+    </VStack>
+  );
+}
+
+function PullRequestSettings({ form, capabilities }: SectionProps) {
+  const {
+    register,
+    watch,
+    formState: { errors }
+  } = form;
+  const templateRepo = watch("template_repo");
+  return (
+    <VStack align="stretch" gap={4}>
+      <Text fontSize="sm" color="fg.muted">
+        {templateRepo ? (
+          <>
+            Students open pull requests against the handout, <strong>{templateRepo}</strong>.
+          </>
+        ) : (
+          "Students open pull requests against the handout repository, which is created when you save."
+        )}
+      </Text>
+      <SimpleGrid columns={{ base: 1, md: 2 }} gap={4}>
+        <Field
+          label="Base branch"
+          helperText="Only pull requests into this branch count."
+          errorText={errors.upstream_base_branch?.message?.toString()}
+          invalid={!!errors.upstream_base_branch}
+        >
+          <Input placeholder="main" {...register("upstream_base_branch")} />
+        </Field>
+        <Field label="How to find a student's pull request">
+          <NativeSelectRoot>
+            <NativeSelectField {...register("pr_identification")}>
+              <option value="base_branch">By base branch (ask if there is more than one)</option>
+              <option value="branch_convention">By the name of the student&apos;s branch</option>
+              <option value="manual">Staff link it by hand</option>
+            </NativeSelectField>
+          </NativeSelectRoot>
+        </Field>
+        {capabilities.sections.prBranchConvention && (
+          <Field
+            label="Branch name pattern"
+            helperText="A regular expression, such as ^submission/.+$"
+            errorText={errors.pr_branch_convention?.message?.toString()}
+            invalid={!!errors.pr_branch_convention}
+          >
+            <Input placeholder="^submission/.+$" {...register("pr_branch_convention")} />
+          </Field>
+        )}
+      </SimpleGrid>
+      <CheckboxField
+        form={form}
+        name="require_pr_open"
+        label="Require an open pull request"
+        helperText="Having an open, confirmed pull request is graded."
+      />
+    </VStack>
+  );
+}
+
+function LateWorkSettings({
+  form,
+  capabilities,
+  capabilitiesRef,
+  courseId,
+  classLateTokensPerStudent
+}: SectionProps & {
+  capabilitiesRef: { current: AssignmentFormCapabilities };
+  courseId: number;
+  classLateTokensPerStudent: number | null | undefined;
+}) {
+  const {
+    register,
+    watch,
+    getValues,
+    formState: { errors }
+  } = form;
+  const maxLateTokens = Number(watch("max_late_tokens") ?? 0);
+  const requireBefore = watch("require_tokens_before_due_date") !== false;
+  return (
+    <VStack align="stretch" gap={4}>
+      {classLateTokensPerStudent === 0 && maxLateTokens > 0 && (
+        <Alert status="warning" title="Students in this course have no late tokens">
+          <Text>
+            This setting only limits how many of their course-wide tokens a student may spend here.
+            {requireBefore
+              ? ""
+              : capabilities.isRepoBacked && !capabilities.isPrMode
+                ? " Pushes after the deadline will be rejected."
+                : " Submissions after the deadline will be rejected."}{" "}
+            Give students tokens under{" "}
+            <Link href={`/course/${courseId}/manage/course/due-date-extensions`}>
+              Course Settings → Due Date Extensions
+            </Link>
+            .
+          </Text>
+        </Alert>
+      )}
+      <Field
+        label="Most late tokens per student"
+        helperText={
+          <>
+            0 means no late tokens.{" "}
+            <Link href="https://docs.pawtograder.com/staff/assignments/configuration#late-tokens" target="_blank">
+              Read the documentation
+            </Link>
+          </>
+        }
+        invalid={!!errors.max_late_tokens}
+        errorText={errors.max_late_tokens?.message?.toString()}
+        maxW="xs"
+      >
+        <Input
+          type="number"
+          {...register("max_late_tokens", {
+            validate: (value) =>
+              validateAssignmentMaxLateTokens(
+                value,
+                getValues("require_tokens_before_due_date"),
+                capabilitiesRef.current
+              )
+          })}
+        />
+      </Field>
+      <CheckboxField
+        form={form}
+        name="require_tokens_before_due_date"
+        label="Students must apply late tokens before the due date"
+        helperText="When off, a token is applied automatically when a student submits late."
+      />
+      {capabilities.sections.allowNotGradedSubmissions && (
+        <CheckboxField
+          form={form}
+          name="allow_not_graded_submissions"
+          label="Allow ungraded submissions after the deadline"
+          helperText="A push with #NOT-GRADED in the commit message still gets autograder feedback, but no grade."
+        />
+      )}
+    </VStack>
+  );
+}
+
+function BranchSettings({ form, capabilities, forceOff }: SectionProps & { forceOff: boolean }) {
+  const {
+    register,
+    formState: { errors }
+  } = form;
+  const lock = capabilities.locks.branch_protection;
+  return (
+    <VStack align="stretch" gap={4}>
+      <Text fontSize="sm" color="fg.muted">
+        {lock ?? "Rules for the default branch of every student and group repository."}
+      </Text>
+      <CheckboxField
+        form={form}
+        name="protect_block_force_push"
+        label="Block force pushes"
+        disabled={!!lock}
+        shownChecked={(value) => !forceOff && value !== false}
+      />
+      <CheckboxField
+        form={form}
+        name="protect_require_pull_request"
+        label="Require a pull request to change it"
+        disabled={!!lock}
+        shownChecked={(value) => !forceOff && value === true}
+      />
+      {capabilities.sections.requiredReviewers && (
+        <Field
+          label="Reviews needed"
+          helperText="Approving reviews before a pull request can merge, from 0 to 5."
+          errorText={errors.protect_required_reviewers?.message?.toString()}
+          invalid={!!errors.protect_required_reviewers}
+          maxW="xs"
+        >
+          <Input
+            type="number"
+            min={0}
+            max={5}
+            {...register("protect_required_reviewers", {
+              valueAsNumber: true,
+              min: { value: 0, message: "Must be at least 0" },
+              max: { value: 5, message: "Must be at most 5" }
+            })}
+          />
+        </Field>
+      )}
+    </VStack>
+  );
+}
+
+function SelfEvaluationSettings({ form, capabilities, timezone }: SectionProps & { timezone: string }) {
+  const {
+    register,
+    control,
+    formState: { errors }
+  } = form;
+  const ready = capabilities.requiredFields.eval_config;
+  return (
+    <VStack align="stretch" gap={4}>
+      <Controller
+        name={"eval_config" as never}
+        control={control}
+        render={({ field }) => (
+          <Field
+            disabled={!ready}
+            helperText={
+              ready ? "Students evaluate their own work after the deadline." : "Loading self-evaluation settings…"
+            }
+          >
+            <Checkbox.Root
+              checked={(field.value as unknown) === "use_eval"}
+              disabled={!ready}
+              onCheckedChange={(e) => field.onChange(e.checked ? "use_eval" : "base_only")}
+            >
+              <Checkbox.HiddenInput />
+              <Checkbox.Control>
+                <LuCheck />
+              </Checkbox.Control>
+              <Checkbox.Label>Require a self-evaluation</Checkbox.Label>
+            </Checkbox.Root>
+          </Field>
+        )}
+      />
+      {capabilities.sections.selfEvaluationDetails && (
+        <>
+          <SimpleGrid columns={{ base: 1, md: 2 }} gap={4}>
+            <Field
+              label="Hours to finish the self-evaluation"
+              helperText="Counted from this assignment's due date."
+              errorText={errors.deadline_offset?.message?.toString()}
+              invalid={!!errors.deadline_offset}
+              required
+            >
+              <Input
+                type="number"
+                {...register("deadline_offset", {
+                  required: capabilities.requiredFields.deadline_offset
+                    ? "This is required when self-evaluation is on"
+                    : false,
+                  min: { value: 0, message: "Must be at least 0" }
+                })}
+              />
+            </Field>
+            <DateTimeField
+              form={form}
+              name="self_review_release_at"
+              label="Opens on"
+              helperText="Opens for everyone at this time, whatever extensions they have. Leave blank to open it when the assignment is due."
+              timezone={timezone}
+            />
+          </SimpleGrid>
+          <CheckboxField
+            form={form}
+            name="allow_early"
+            label="Allow students to submit it early"
+            helperText="Students can finish the self-evaluation before the assignment is due."
+          />
+        </>
+      )}
+    </VStack>
+  );
+}
+
+function GradingSettings({
+  form,
+  capabilities,
+  timezone,
+  forceAnalyticsOff
+}: SectionProps & { timezone: string; forceAnalyticsOff: boolean }) {
+  return (
+    <VStack align="stretch" gap={4}>
+      <Box maxW="xs">
+        <DateTimeField
+          form={form}
+          name="regrade_deadline"
+          label="Regrade requests close"
+          helperText="Leave blank for no deadline."
+          timezone={timezone}
+        />
+      </Box>
+      <CheckboxField
+        form={form}
+        name="grader_pseudonymous_mode"
+        label="Hide grader names from students"
+        helperText="Students see a pseudonym. Staff still see the real name."
+      />
+      {capabilities.sections.leaderboard && (
+        <CheckboxField
+          form={form}
+          name="show_leaderboard"
+          label="Show students an autograder leaderboard"
+          disabled={!!capabilities.locks.show_leaderboard}
+          shownChecked={(value) => !capabilities.locks.show_leaderboard && value === true}
+          helperText={capabilities.locks.show_leaderboard ?? "Shows the top autograder scores under pseudonyms."}
+        />
+      )}
+      {capabilities.sections.repoAnalytics && (
+        <CheckboxField
+          form={form}
+          name="enable_repo_analytics"
+          label="Collect repository analytics"
+          disabled={!!capabilities.locks.enable_repo_analytics}
+          shownChecked={(value) => !forceAnalyticsOff && value === true}
+          helperText={
+            capabilities.locks.enable_repo_analytics ??
+            "Shows staff the commits, pull requests, issues and comments on each submission."
+          }
+        />
+      )}
+    </VStack>
   );
 }
 
 /**
- * How a submission is produced (push vs PR). For PR mode the upstream repo PRs
- * target IS the assignment's handout repo (template_repo) — kept equal so the
- * two can't drift — so it is shown read-only rather than typed/installation-checked.
- *
- * The available choices depend on the repo mode (Student Repositories):
- *   - no repository (none / no_submission): there is nothing to push to or PR
- *     against, so this whole section is hidden.
- *   - template-only (template_only_staff): students get fresh copies of the
- *     handout, so a push to their repo is the only kind of submission.
- *   - fork modes (template_with_student_forks / fork_from_prior_assignment):
- *     students have a fork, so they can push to it OR open a PR against the
- *     upstream — PR is offered only here.
+ * The New and Edit Assignment form (#1282). The first question picks the kind of assignment, and
+ * only the settings that kind uses are shown. `lib/assignmentFormMatrix.ts` decides what those are.
  */
-function SubmissionModeSubform({
-  form,
-  capabilities
-}: {
-  form: UseFormReturnType<Assignment>;
-  capabilities: AssignmentFormCapabilities;
-}) {
-  const {
-    register,
-    control,
-    watch,
-    formState: { errors }
-  } = form;
-
-  // Option A: for pr-mode the upstream repo IS the handout repo (template_repo) —
-  // students fork the handout and PR back to it. It is set automatically (the
-  // handout-creation edge function points upstream_repo at the handout), shown
-  // read-only here, so there is no separate upstream to type or install-check.
-  const templateRepo = watch("template_repo");
-
-  const canPr = capabilities.canUsePrSubmission;
-  const isPr = capabilities.sections.prConfiguration;
-  const submissionModeLocked = !!capabilities.locks.submission_mode;
-  const provider = useSelectedGitProvider(form);
-  const saved = useSavedAssignment(form);
-  const prUnavailableReason = submissionModeUnavailableReason(provider, "pr", saved);
-
-  // No repository → no push and no PR; nothing to configure here.
-  if (!capabilities.sections.submissionMode) {
-    return null;
-  }
-
-  return (
-    <CardRoot>
-      <CardHeader>
-        <CardTitle>Submission mode</CardTitle>
-        <Text fontSize="sm" color="fg.muted">
-          {canPr
-            ? "Whether a submission is a push to the student repository or a pull request against an upstream repository."
-            : "Students get a fresh copy of the handout, so a push to their repository is the submission."}
-        </Text>
-      </CardHeader>
-      <CardBody gap="5px">
-        <Fieldset.Content>
-          <Field
-            orientation="horizontal"
-            label="Submission mode"
-            helperText={
-              capabilities.locks.submission_mode ??
-              (canPr
-                ? "Push: a push to the student repo is the submission (today's default). Pull request: a PR against an upstream/class repo is the submission."
-                : "A push to the student repo is the submission. Pull-request mode requires a fork-based repository configuration.")
-            }
-            disabled={submissionModeLocked}
-          >
-            <NativeSelectRoot disabled={submissionModeLocked}>
-              <NativeSelectField {...register("submission_mode")}>
-                <option value="push">Push to student repository</option>
-                {canPr && (
-                  <option value="pr" disabled={!!prUnavailableReason}>
-                    Pull request against an upstream repository
-                    {prUnavailableReason ? ` (${prUnavailableReason})` : ""}
-                  </option>
-                )}
-              </NativeSelectField>
-            </NativeSelectRoot>
-          </Field>
-        </Fieldset.Content>
-        {isPr && (
-          <>
-            <Fieldset.Content>
-              <Field
-                orientation="horizontal"
-                label="Upstream repository (= handout)"
-                helperText="PRs target this assignment's handout repository — the handout IS the upstream (students fork it and open PRs back), so it's set automatically and can't drift. ⚠ Changing the handout repository after student repos exist will orphan their forks; set it before students start."
-              >
-                {templateRepo ? (
-                  <Input value={templateRepo} readOnly disabled />
-                ) : (
-                  <Text fontSize="sm" color="fg.muted">
-                    The handout repository (created when you save) will be the upstream students PR against.
-                  </Text>
-                )}
-              </Field>
-            </Fieldset.Content>
-            <Fieldset.Content>
-              <Field
-                orientation="horizontal"
-                label="Upstream base branch"
-                helperText="PRs must target this branch to count as a submission."
-                errorText={errors.upstream_base_branch?.message?.toString()}
-                invalid={!!errors.upstream_base_branch}
-              >
-                <Input placeholder="main" {...register("upstream_base_branch")} />
-              </Field>
-            </Fieldset.Content>
-            <Fieldset.Content>
-              <Field
-                orientation="horizontal"
-                label="PR identification"
-                helperText="How the submission PR is identified among a student's PRs."
-              >
-                <NativeSelectRoot>
-                  <NativeSelectField {...register("pr_identification")}>
-                    <option value="base_branch">By base branch (confirm if more than one)</option>
-                    <option value="branch_convention">By head branch name convention</option>
-                    <option value="manual">Manually linked</option>
-                  </NativeSelectField>
-                </NativeSelectRoot>
-              </Field>
-            </Fieldset.Content>
-            {capabilities.sections.prBranchConvention && (
-              <Fieldset.Content>
-                <Field
-                  orientation="horizontal"
-                  label="Head branch convention"
-                  helperText="Regex the PR's head branch name must match (e.g. ^submission/.+$)."
-                  errorText={errors.pr_branch_convention?.message?.toString()}
-                  invalid={!!errors.pr_branch_convention}
-                >
-                  <Input placeholder="^submission/.+$" {...register("pr_branch_convention")} />
-                </Field>
-              </Fieldset.Content>
-            )}
-            <Fieldset.Content>
-              <Field helperText="When enabled, having an open (confirmed) PR is itself a graded condition.">
-                <Controller
-                  name="require_pr_open"
-                  control={control}
-                  render={({ field }) => (
-                    <Checkbox.Root
-                      checked={field.value === true}
-                      onCheckedChange={(checked) => field.onChange(!!checked.checked)}
-                    >
-                      <Checkbox.HiddenInput />
-                      <Checkbox.Control>
-                        <LuCheck />
-                      </Checkbox.Control>
-                      <Checkbox.Label>Require an open pull request</Checkbox.Label>
-                    </Checkbox.Root>
-                  )}
-                />
-              </Field>
-            </Fieldset.Content>
-          </>
-        )}
-      </CardBody>
-    </CardRoot>
-  );
-}
-
 export default function AssignmentForm({
   form,
   onSubmit,
   hasSubmissions = false,
   submissionLockStatus,
-  selfReviewReady = true
+  selfReviewReady = true,
+  banner,
+  status
 }: {
   form: UseFormReturnType<Assignment>;
   onSubmit: (values: FieldValues) => void;
   hasSubmissions?: boolean;
   submissionLockStatus?: SubmissionLockStatus;
   selfReviewReady?: boolean;
+  /** Shown above the form, for example when an existing assignment has a problem to fix. */
+  banner?: ReactNode;
+  /** Replaces the plan in the side panel for an existing assignment. */
+  status?: ReactNode;
 }) {
   const errorRole = useStaffErrorRole();
   const {
     handleSubmit,
     register,
-    control,
     watch,
     setValue,
+    getValues,
     clearErrors,
-    // refineCore: {
-    //     onFinish
-    // },
-    formState: { errors }
+    reset,
+    formState: { errors, dirtyFields }
   } = form;
 
   const { role: classRole } = useClassProfiles();
   const course = classRole.classes;
+  // Read live, not from the role snapshot, so a change in Course Settings shows after navigating back.
+  const liveCourse = useCourse();
+  const studentCount = useAllStudentRoles().length || null;
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [allowNotGradedSubmissions, setAllowNotGradedSubmissions] = useState<boolean>(
-    form.getValues("allow_not_graded_submissions") == true
-  );
-  const [requireTokensBeforeDueDate, setRequireTokensBeforeDueDate] = useState<boolean>(
-    form.getValues("require_tokens_before_due_date") == true
-  );
+  const [openRows, setOpenRows] = useState<ReadonlySet<AssignmentSettingsRowId>>(new Set());
   const timezone = course.time_zone || "America/New_York";
-  // The class-wide allotment caps every per-assignment limit, so read it live: an instructor who
-  // fixes it in Course Settings and navigates back should see the warning below go away.
-  const classLateTokensPerStudent = useCourse().late_tokens_per_student;
-  const maxLateTokens = Number(watch("max_late_tokens") ?? 0);
-  // Read through the course controller, not `role.classes`: that role snapshot is fetched once per
-  // page load and has no realtime subscription, so an instructor who toggles the flag in Course
-  // Settings and soft-navigates here would keep seeing the pre-toggle helper text. `useCourse()`
-  // merges `classes` realtime updates. Both routes that render this form sit under
-  // `CourseControllerProvider` (LabDueDatePreview in this file already calls useCourseController).
   const showSuggestedDueDate = useSuggestedDueDateEmphasisEnabled();
   const saved = useSavedAssignment(form);
-  const isEditing = !!form.getValues("id") || !!saved?.id;
-  // #1196. The type can't be changed after creation, so a Paper exam created in a course that
-  // hasn't opted in is stuck: every exam route it links to renders the "not enabled" notice and
-  // there is no way back. Offer the type only where it leads somewhere. An assignment that
-  // already exists keeps its option, so the disabled select still shows its own value if the
-  // course later turns the flag off.
+  const isEditing = !!getValues("id") || !!saved?.id;
+  // #1196: a paper exam in a course that hasn't turned exams on leads to pages that don't open.
   const examsEnabled = useFeatureEnabled(COURSE_FEATURES.EXAMS);
-  const examTypeAvailable = isEditing || examsEnabled;
   const provider = useSelectedGitProvider(form);
   const forgejoSetting = forgejoSettingState(provider, saved);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
 
-  const watchedMinutesDueAfterLab = watch("minutes_due_after_lab");
-  const watchedSubmissionMode = watch("submission_mode");
-  const withLabDueDate =
-    watchedMinutesDueAfterLab !== null &&
-    watchedMinutesDueAfterLab !== undefined &&
-    (watchedMinutesDueAfterLab as unknown) !== "";
+  const values = watch();
+  const kindColumns = {
+    assignment_type: values.assignment_type as string | undefined,
+    repo_mode: values.repo_mode as string | undefined,
+    submission_mode: values.submission_mode as string | undefined
+  };
+  const kind = assignmentKindOf(kindColumns);
+  const releaseAt = parseZonedFormDate(toDateTimeLocalValue(values.release_date, timezone), timezone);
+  const isReleased = !!releaseAt && releaseAt.getTime() <= Date.now();
+  const labMinutes = values.minutes_due_after_lab as unknown;
 
   const capabilities = resolveAssignmentFormCapabilities({
     mode: isEditing ? "edit" : "create",
-    assignmentType: watch("assignment_type") as string | undefined,
-    repoMode: watch("repo_mode") as string | undefined,
-    submissionMode: watchedSubmissionMode as string | undefined,
-    groupConfig: watch("group_config") as string | undefined,
+    assignmentType: kindColumns.assignment_type,
+    repoMode: kindColumns.repo_mode,
+    submissionMode: kindColumns.submission_mode,
+    groupConfig: values.group_config as string | undefined,
     gitProvider: provider,
-    hasAutograder: watch("has_autograder") as boolean | undefined,
-    selfReviewEnabled: watch("eval_config") === "use_eval",
+    hasAutograder: values.has_autograder as boolean | undefined,
+    selfReviewEnabled: (values as Record<string, unknown>).eval_config === "use_eval",
     selfReviewReady,
-    withLabDueDate,
-    protectRequirePullRequest: watch("protect_require_pull_request") === true,
-    prIdentification: watch("pr_identification") as string | undefined,
+    withLabDueDate: labMinutes !== null && labMinutes !== undefined && labMinutes !== "",
+    protectRequirePullRequest: values.protect_require_pull_request === true,
+    prIdentification: values.pr_identification as string | undefined,
     hasSubmissions,
     submissionLockStatus,
     saved
   });
 
-  // Always read the latest capabilities inside react-hook-form `validate` callbacks, which
-  // `Controller` captures on mount.
+  // react-hook-form keeps the first `validate` callback it is given, so those read this ref.
   const capabilitiesRef = useRef(capabilities);
   capabilitiesRef.current = capabilities;
 
-  // Called by react-hook-form when Save is pressed but validation fails. Without
-  // this the submit handler never runs and the only signal is inline error text
-  // that is usually scrolled off-screen, so the page appears to do nothing.
+  const setRowOpen = useCallback((row: AssignmentSettingsRowId, open: boolean) => {
+    setOpenRows((current) => {
+      const next = new Set(current);
+      if (open) next.add(row);
+      else next.delete(row);
+      return next;
+    });
+  }, []);
+
+  const chooseKind = useCallback(
+    (next: AssignmentKind) => {
+      const columns = columnsForAssignmentKind(next, getValues() as never);
+      for (const [name, value] of Object.entries(columns)) {
+        setValue(name as keyof Assignment, value as never, { shouldDirty: true });
+      }
+    },
+    [getValues, setValue]
+  );
+
+  // Without this, a save that fails validation looks like nothing happened: the inline message is
+  // often off screen or inside a closed row.
   const onInvalid = useCallback((formErrors: FieldErrors<Assignment>) => {
     const invalidKeys = Object.keys(formErrors);
     if (invalidKeys.length === 0) return;
-    const { names, hasAdvancedError } = summarizeInvalidFields(invalidKeys);
-    // Reveal the Advanced section if a hidden field is the problem.
-    if (hasAdvancedError) {
-      setAdvancedOpen(true);
-    }
+    const { names, rows } = summarizeInvalidFields(invalidKeys);
+    setOpenRows((current) => new Set([...current, ...rows]));
     toaster.error({
       title: "Couldn't save — please fix the highlighted fields",
       description: `Check: ${names.join(", ")}`
     });
-    // Defer to the next frame so a just-expanded Advanced field is in the DOM, and
-    // scope the query to this form so we never grab an unrelated invalid input elsewhere.
+    // Wait a frame so a row that just opened is visible.
     requestAnimationFrame(() => {
-      const firstInvalid = formRef.current?.querySelector('[aria-invalid="true"]');
+      const firstInvalid = formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
       firstInvalid?.scrollIntoView({ behavior: "smooth", block: "center" });
+      firstInvalid?.focus({ preventScroll: true });
     });
   }, []);
 
-  // Clear stale validation errors on fields hidden by the current matrix state without
-  // wiping their values, so switching types/modes preserves what the instructor typed and
-  // hidden sections can never block save.
+  // A hidden field must never block a save. Its value stays, so switching kinds back restores it.
   const hiddenFieldKeySig = capabilities.hiddenFieldKeys.join(",");
   useEffect(() => {
     if (hiddenFieldKeySig) {
@@ -1166,64 +1016,28 @@ export default function AssignmentForm({
     }
   }, [capabilities.allowPastReleaseDate, clearErrors]);
 
-  // Keep submission_mode consistent even when SubmissionModeSubform is unmounted (e.g. switching
-  // from a fork+PR config to `none` or `no_submission`, then choosing Forgejo in RepositoryHostPicker).
-  useEffect(() => {
-    if (
-      capabilities.isCode &&
-      !capabilities.locks.submission_mode &&
-      !capabilities.canUsePrSubmission &&
-      watchedSubmissionMode === "pr"
-    ) {
-      setValue("submission_mode", "push", { shouldDirty: true });
-    }
-  }, [
-    capabilities.isCode,
-    capabilities.locks.submission_mode,
-    capabilities.canUsePrSubmission,
-    watchedSubmissionMode,
-    setValue
-  ]);
+  const minReleaseLocal = new TZDate(addMinutes(TZDate.tz(timezone), 1), timezone).toISOString().slice(0, -13);
 
-  // Keep checkbox state synced with form value
-  useEffect(() => {
-    const subscription = watch((value, { name }) => {
-      if (name === "allow_not_graded_submissions" || !name) {
-        setAllowNotGradedSubmissions(value.allow_not_graded_submissions);
-      }
-      if (name === "require_tokens_before_due_date" || !name) {
-        setRequireTokensBeforeDueDate(value.require_tokens_before_due_date);
-      }
-    });
-    return () => subscription.unsubscribe();
-  }, [watch]);
-  // Enforce that release date must be strictly in the future
-  const nowPlusOneMinute = addMinutes(TZDate.tz(timezone), 1);
-  const minReleaseLocal = new TZDate(nowPlusOneMinute, timezone).toISOString().slice(0, -13);
   const onSubmitWrapper = useCallback(
-    async (values: FieldValues) => {
+    async (submitted: FieldValues) => {
       setIsSubmitting(true);
-      // Convert the release and due dates to UTC
-      const valuesWithDates = {
-        ...values,
-        release_date: appendTimezoneOffset(values.release_date, timezone),
-        due_date: appendTimezoneOffset(values.due_date, timezone),
-        suggested_due_date: values.suggested_due_date
-          ? appendTimezoneOffset(values.suggested_due_date, timezone)
+      // The inputs hold wall-clock times in the course time zone.
+      const withDates = {
+        ...submitted,
+        release_date: appendTimezoneOffset(submitted.release_date, timezone),
+        due_date: appendTimezoneOffset(submitted.due_date, timezone),
+        suggested_due_date: submitted.suggested_due_date
+          ? appendTimezoneOffset(submitted.suggested_due_date, timezone)
           : null,
-        group_formation_deadline: appendTimezoneOffset(values.group_formation_deadline, timezone),
-        regrade_deadline: appendTimezoneOffset(values.regrade_deadline, timezone),
-        self_review_release_at: values.self_review_release_at
-          ? appendTimezoneOffset(values.self_review_release_at, timezone)
+        group_formation_deadline: appendTimezoneOffset(submitted.group_formation_deadline, timezone),
+        regrade_deadline: appendTimezoneOffset(submitted.regrade_deadline, timezone),
+        self_review_release_at: submitted.self_review_release_at
+          ? appendTimezoneOffset(submitted.self_review_release_at, timezone)
           : null
       };
       try {
-        await onSubmit(valuesWithDates);
+        await onSubmit(withDates);
       } catch (error) {
-        toaster.error({
-          title: "Changes not saved",
-          description: "An error occurred while saving the assignment. Please try again."
-        });
         toaster.error({
           title: isEditing ? "Error updating assignment" : "Error creating assignment",
           description: getUserFacingErrorMessage(error, { role: errorRole })
@@ -1235,450 +1049,346 @@ export default function AssignmentForm({
     [errorRole, isEditing, onSubmit, timezone]
   );
 
+  const plan =
+    kind &&
+    buildAssignmentPlan({
+      kind,
+      capabilities,
+      values: values as AssignmentPlanValues,
+      timeZone: timezone,
+      courseSlug: liveCourse?.slug,
+      studentCount,
+      createsSolutionRepo: provider !== "forgejo" || !!liveCourse?.github_org
+    });
+
+  const settings = values as AssignmentSettingsValues;
+  const dueChange = isEditing ? dueDateChange(saved?.due_date, values.due_date, timezone) : null;
+  const unsaved = Object.keys(dirtyFields).length > 0;
+  // The assignment layout mounts the edit page twice, so fixed ids would repeat.
+  const kindHeadingId = useId();
+  const otherHeadingId = useId();
+  const kindLocked = !isEditing
+    ? null
+    : capabilities.isCode
+      ? capabilities.locks.repo_mode
+      : "Can't change after creation.";
+  const repositories = kind && capabilities.isRepoBacked && (
+    <RepositorySettings form={form} capabilities={capabilities} kind={kind} />
+  );
+
+  const row = (id: AssignmentSettingsRowId) => ({
+    open: openRows.has(id),
+    onOpenChange: (open: boolean) => setRowOpen(id, open)
+  });
+  const rowHasError = (id: AssignmentSettingsRowId) => SETTINGS_ROW_FIELDS[id].some((field) => field in errors);
+  const summary = (id: AssignmentSettingsRowId, text: string) =>
+    rowHasError(id) ? "Something here needs fixing." : text;
+
   return (
-    <div>
-      <form ref={formRef} onSubmit={handleSubmit(onSubmitWrapper, onInvalid)}>
-        <Fieldset.Root>
-          <VStack align="stretch" gap={6} w="100%">
-            <CardRoot>
-              <CardHeader>
-                <CardTitle>Basics</CardTitle>
-                <Text fontSize="sm" color="fg.muted">
-                  The assignment&apos;s title, its short URL identifier, and the total points possible.
+    <form ref={formRef} onSubmit={handleSubmit(onSubmitWrapper, onInvalid)} noValidate>
+      <Grid
+        templateColumns={{ base: "minmax(0, 1fr)", xl: `minmax(0, 1fr) ${isEditing ? "288px" : "336px"}` }}
+        gap={5}
+        alignItems="start"
+      >
+        <GridItem>
+          <VStack align="stretch" gap={5}>
+            {banner}
+            <Box as="section" aria-labelledby={kindHeadingId} borderWidth="1px" borderColor="border" p={5}>
+              <Heading as="h3" id={kindHeadingId} fontSize="md" fontWeight="semibold" mb={4}>
+                {isEditing ? "What students turn in" : "What will students turn in?"}
+              </Heading>
+              {kindLocked && kind ? (
+                <LockedAssignmentKind kind={kind} reason={kindLocked} />
+              ) : (
+                <AssignmentKindPicker
+                  value={kind}
+                  onChange={chooseKind}
+                  labelledBy={kindHeadingId}
+                  unavailableReason={(candidate) =>
+                    assignmentKindUnavailableReason({
+                      kind: candidate,
+                      current: kindColumns,
+                      capabilities,
+                      provider,
+                      saved,
+                      examsEnabled,
+                      released: isReleased
+                    })
+                  }
+                />
+              )}
+              {isEditing && !kindLocked && (
+                <Text fontSize="sm" color="fg.muted" mt={3}>
+                  You can switch until the first submission.
                 </Text>
-              </CardHeader>
-              <CardBody gap="5px">
-                <Fieldset.Content>
-                  <Field
-                    orientation="horizontal"
-                    label="Assignment type"
-                    helperText={
-                      capabilities.locks.assignment_type ??
-                      (examTypeAvailable
-                        ? "Code: Git repository + autograder. Quiz: in-app questions, objective answers auto-graded. Paper exam: printable + scan/OCR. Survey: completion earns credit."
-                        : "Code: Git repository + autograder. Quiz: in-app questions, objective answers auto-graded. Survey: completion earns credit. Paper exam needs Paper exams turned on under Course Settings › Feature flags.")
-                    }
-                    disabled={!!capabilities.locks.assignment_type}
-                  >
-                    <NativeSelectRoot disabled={!!capabilities.locks.assignment_type}>
-                      <NativeSelectField {...register("assignment_type")}>
-                        <option value="code">Code (Git repository + autograder)</option>
-                        <option value="quiz">Quiz / worksheet (in-app)</option>
-                        <option value="exam" disabled={!examTypeAvailable}>
-                          Paper exam (scan &amp; OCR)
-                        </option>
-                        <option value="survey">Required survey</option>
-                      </NativeSelectField>
-                    </NativeSelectRoot>
-                  </Field>
-                </Fieldset.Content>
-                <Fieldset.Content>
-                  <Field
-                    orientation="horizontal"
-                    label="Title"
-                    errorText={errors.title?.message?.toString()}
-                    invalid={errors.title ? true : false}
-                    required={true}
-                  >
-                    <Input {...register("title", { required: "This is required" })} />
-                  </Field>
-                </Fieldset.Content>
-                <Fieldset.Content>
-                  <Field
-                    orientation="horizontal"
-                    label="Slug"
-                    helperText={
-                      capabilities.locks.slug ??
-                      "A short identifier for the assignment, e.g. 'hw1' or 'project2'. Must contain only lowercase letters, numbers, underscores, and hyphens, and be less than 16 characters."
-                    }
-                    errorText={errors.slug?.message?.toString()}
-                    invalid={errors.slug ? true : false}
-                    required={true}
-                  >
-                    <Input
-                      {...register("slug", {
-                        required: "This is required",
-                        pattern: {
-                          value: /^[a-z0-9_-]+$/,
-                          message: "Slug must contain only lowercase letters, numbers, underscores, and hyphens"
-                        },
-                        maxLength: { value: 16, message: "Slug must be less than 16 characters" }
-                      })}
-                      disabled={!!capabilities.locks.slug}
-                    />
-                  </Field>
-                </Fieldset.Content>
-                <Fieldset.Content>
-                  <Field
-                    orientation="horizontal"
-                    label="Points possible"
-                    errorText={errors.total_points?.message?.toString()}
-                    invalid={!!errors.total_points}
-                    required={true}
-                  >
-                    <Input
-                      type="number"
-                      {...register("total_points", {
-                        required: "This is required",
-                        min: { value: 0, message: "Points possible must be at least 0" }
-                      })}
-                    />
-                  </Field>
-                </Fieldset.Content>
-              </CardBody>
-            </CardRoot>
-            <CardRoot>
-              <CardHeader>
-                <CardTitle>Schedule</CardTitle>
-                <Text fontSize="sm" color="fg.muted">
-                  {capabilities.copy.scheduleSubtitle} All times are in <strong>{course.time_zone}</strong> — students
-                  see this time zone by default, or times converted to their own local time.
-                </Text>
-              </CardHeader>
-              <CardBody gap="5px">
-                <Fieldset.Content>
-                  <Field
-                    orientation="horizontal"
-                    label="Release date"
-                    helperText={capabilities.copy.releaseDateHelper}
-                    errorText={errors.release_date?.message?.toString()}
-                    invalid={errors.release_date ? true : false}
-                    required={true}
-                  >
-                    <Controller
+              )}
+            </Box>
+
+            {kind && (
+              <>
+                <FormSection title="Basics">
+                  <Grid templateColumns={{ base: "1fr", md: "2.2fr 1.2fr 0.8fr" }} gap={4}>
+                    <Field
+                      label="Title"
+                      errorText={errors.title?.message?.toString()}
+                      invalid={!!errors.title}
+                      required
+                    >
+                      <Input {...register("title", { required: "This is required" })} />
+                    </Field>
+                    <Field
+                      label="Short name"
+                      helperText={
+                        isEditing
+                          ? "Can't change after creation."
+                          : `${capabilities.isRepoBacked ? "Used in repository names, such as hw1. " : "Such as hw1. "}Can't change later.`
+                      }
+                      errorText={errors.slug?.message?.toString()}
+                      invalid={!!errors.slug}
+                      required
+                    >
+                      <Input
+                        {...register("slug", {
+                          required: "This is required",
+                          pattern: {
+                            value: /^[a-z0-9_-]+$/,
+                            message: "Use only lowercase letters, numbers, underscores and hyphens"
+                          },
+                          maxLength: { value: 16, message: "Use at most 16 characters" }
+                        })}
+                        disabled={!!capabilities.locks.slug}
+                      />
+                    </Field>
+                    <Field
+                      label="Points"
+                      errorText={errors.total_points?.message?.toString()}
+                      invalid={!!errors.total_points}
+                      required
+                    >
+                      <Input
+                        type="number"
+                        {...register("total_points", {
+                          required: "This is required",
+                          min: { value: 0, message: "Must be at least 0" }
+                        })}
+                      />
+                    </Field>
+                  </Grid>
+                </FormSection>
+
+                <FormSection
+                  title="Dates"
+                  aside={
+                    <Badge variant="subtle" size="md">
+                      <FiGlobe aria-hidden="true" />
+                      {timezone}
+                    </Badge>
+                  }
+                >
+                  <SimpleGrid columns={{ base: 1, md: capabilities.sections.suggestedDueDate ? 3 : 2 }} gap={4}>
+                    <DateTimeField
+                      form={form}
                       name="release_date"
-                      control={control}
+                      label="Release"
+                      required
+                      timezone={timezone}
+                      min={capabilities.allowPastReleaseDate ? undefined : minReleaseLocal}
+                      helperText={
+                        !isEditing && capabilities.isPaperExam
+                          ? "Can be in the past, for work already done on paper."
+                          : undefined
+                      }
                       rules={{
-                        required: "This is required",
                         validate: (value: string) =>
                           validateAssignmentReleaseDate(value, timezone, capabilitiesRef.current)
                       }}
-                      render={({ field }) => {
-                        const localValue = toDateTimeLocalValue(field.value, timezone);
-                        return (
-                          <Input
-                            type="datetime-local"
-                            min={capabilities.allowPastReleaseDate ? undefined : minReleaseLocal}
-                            value={localValue || ""}
-                            onChange={field.onChange}
-                            onBlur={field.onBlur}
-                          />
-                        );
-                      }}
                     />
-                  </Field>
-                </Fieldset.Content>
-                {capabilities.sections.suggestedDueDate && (
-                  <Fieldset.Content>
-                    {/* The field stays visible even when the course flag is off, so staff can set the
-                        date ahead of opting in and can still see and edit one an earlier term left
-                        behind. The helper text carries the flag state instead, so nobody sets a date
-                        expecting students to see it. */}
-                    <Field
-                      orientation="horizontal"
-                      label="Suggested due date"
+                    <DateTimeField
+                      form={form}
+                      name="due_date"
+                      label="Due"
+                      required
+                      timezone={timezone}
                       helperText={
-                        showSuggestedDueDate
-                          ? "Optional. Shown to students as the assignment's due date; the Due Date below is presented as the end of the resubmission window."
-                          : "Optional. Not shown to students - turn on the 'Suggested due dates' feature flag in Course Settings to display it."
+                        capabilities.isPaperExam
+                          ? "When students do it. Shown on the course schedule."
+                          : capabilities.isNoSubmission
+                            ? "Shown on the course schedule."
+                            : undefined
                       }
-                      errorText={errors.suggested_due_date?.message?.toString()}
-                      invalid={errors.suggested_due_date ? true : false}
-                    >
-                      <Controller
+                      // Moving this date earlier can break the suggested-date rule, so check that too.
+                      rules={{ required: "This is required", deps: ["suggested_due_date"] }}
+                    />
+                    {capabilities.sections.suggestedDueDate && (
+                      // Shown even when the course flag is off, so staff can set it ahead of time or
+                      // clear one left from an earlier term. The helper says whether students see it.
+                      <DateTimeField
+                        form={form}
                         name="suggested_due_date"
-                        control={control}
+                        label="Suggested due"
+                        timezone={timezone}
+                        helperText={
+                          showSuggestedDueDate
+                            ? "Students see this as the due date. The Due date ends the resubmission window."
+                            : "Students don't see this. Turn on Suggested due dates in Course Settings to show it."
+                        }
                         rules={{
                           validate: (value: string) =>
                             validateAssignmentSuggestedDueDate(
                               value,
-                              form.getValues("due_date"),
+                              getValues("due_date"),
                               timezone,
                               capabilitiesRef.current
                             ),
                           deps: ["due_date"]
                         }}
-                        render={({ field }) => {
-                          const localValue = toDateTimeLocalValue(field.value, timezone);
-                          return (
-                            <Input
-                              type="datetime-local"
-                              value={localValue || ""}
-                              onChange={field.onChange}
-                              onBlur={field.onBlur}
-                            />
-                          );
-                        }}
                       />
-                    </Field>
-                  </Fieldset.Content>
-                )}
-                <Fieldset.Content>
-                  <Field
-                    orientation="horizontal"
-                    label="Due date"
-                    helperText={capabilities.copy.dueDateHelper}
-                    errorText={errors.due_date?.message?.toString()}
-                    invalid={errors.due_date ? true : false}
-                    required={true}
-                  >
-                    <Controller
-                      name="due_date"
-                      control={control}
-                      // `deps` re-validates the listed fields when THIS one changes, so the
-                      // suggested-vs-due rule has to be re-run from here too: without it, moving
-                      // the due date earlier than an already-set suggested date passes client
-                      // validation and only trips the DB CHECK.
-                      rules={{ required: "This is required", deps: ["suggested_due_date"] }}
-                      render={({ field }) => {
-                        const localValue = toDateTimeLocalValue(field.value, timezone);
-                        return (
-                          <Input
-                            type="datetime-local"
-                            value={localValue || ""}
-                            onChange={field.onChange}
-                            onBlur={field.onBlur}
-                          />
-                        );
-                      }}
-                    />
-                  </Field>
-                </Fieldset.Content>
-                {capabilities.sections.labDueDate && <LabDueDateSubform form={form} />}
-              </CardBody>
-            </CardRoot>
-            {capabilities.sections.lateSubmissions && (
-              <CardRoot>
-                <CardHeader>
-                  <CardTitle>Late submissions</CardTitle>
-                  <Text fontSize="sm" color="fg.muted">
-                    {capabilities.copy.lateSubmissionsSubtitle}{" "}
-                    <Link
-                      href="https://docs.pawtograder.com/staff/assignments/configuration#late-tokens"
-                      target="_blank"
-                    >
-                      Read the documentation
-                    </Link>
-                    .
-                  </Text>
-                </CardHeader>
-                <CardBody gap="5px">
-                  {classLateTokensPerStudent === 0 && maxLateTokens > 0 && (
-                    <Alert status="warning" title="Students in this course have no late tokens" mb={2}>
+                    )}
+                  </SimpleGrid>
+                  {capabilities.sections.labDueDate && <LabDueDateSettings form={form} timezone={timezone} />}
+                  {dueChange && (
+                    <Alert status="info" title={dueChange.title} mt={4}>
                       <Text>
-                        Late Tokens Per Student is set to 0 for this course, so students cannot use a late token on this
-                        assignment. Max late tokens only limits how many of their course-wide tokens a student may spend
-                        here; it does not give them any.
-                        {requireTokensBeforeDueDate
-                          ? ""
-                          : capabilities.isRepoBacked && !capabilities.isPrMode
-                            ? " Pushes after the deadline will be rejected instead of automatically applying a token."
-                            : " Submissions after the deadline will be rejected instead of automatically applying a token."}{" "}
-                        Set the allotment under{" "}
-                        <Link href={`/course/${course.id}/manage/course/due-date-extensions`}>
-                          Course Settings → Due Date Extensions
-                        </Link>
-                        .
+                        It was {dueChange.previous}. Extensions students already have are added to the new date.
                       </Text>
                     </Alert>
                   )}
-                  <Fieldset.Content>
-                    <Field
-                      orientation="horizontal"
-                      label="Max late tokens"
-                      helperText="The maximum number of late tokens a student can use for this assignment (0 means no late tokens are allowed)"
-                      invalid={!!errors.max_late_tokens}
-                      errorText={errors.max_late_tokens?.message?.toString()}
+                </FormSection>
+
+                {repositories && !isEditing && (
+                  <FormSection title="Repositories" description="Pawtograder creates these for you.">
+                    {repositories}
+                  </FormSection>
+                )}
+
+                {capabilities.sections.groups && !kindLocked && (
+                  <FormSection title="Working together">
+                    <GroupSettings form={form} capabilities={capabilities} timezone={timezone} />
+                  </FormSection>
+                )}
+
+                <Box as="section" aria-labelledby={otherHeadingId} borderWidth="1px" borderColor="border">
+                  <Box px={5} py={3} bg="bg.subtle">
+                    <Heading as="h3" id={otherHeadingId} fontSize="md" fontWeight="semibold">
+                      Other settings
+                    </Heading>
+                  </Box>
+                  {repositories && isEditing && (
+                    <SettingsRow
+                      icon={FiGitBranch}
+                      title="Repositories"
+                      summary={summary("repositories", repositoriesSummary(capabilities))}
+                      {...row("repositories")}
                     >
-                      <Input
-                        type="number"
-                        defaultValue={0}
-                        {...register("max_late_tokens", {
-                          required: false,
-                          validate: (value) =>
-                            validateAssignmentMaxLateTokens(
-                              value,
-                              form.getValues("require_tokens_before_due_date"),
-                              capabilitiesRef.current
-                            )
-                        })}
-                      />
-                    </Field>
-                  </Fieldset.Content>
-                  <Fieldset.Content>
-                    <Field helperText="When checked, students must apply late tokens manually before the original due date. When unchecked, a late token is applied automatically when a student submits after the deadline.">
-                      <Checkbox.Root
-                        {...register("require_tokens_before_due_date")}
-                        checked={requireTokensBeforeDueDate}
-                      >
-                        <Checkbox.HiddenInput />
-                        <Checkbox.Control>
-                          <LuCheck />
-                        </Checkbox.Control>
-                        <Checkbox.Label>
-                          Require students to apply late tokens before the original due date
-                        </Checkbox.Label>
-                      </Checkbox.Root>
-                    </Field>
-                  </Fieldset.Content>
-                  {capabilities.sections.allowNotGradedSubmissions && (
-                    <Fieldset.Content>
-                      <Field helperText="Allow students to submit after the deadline by including #NOT-GRADED in their commit message. These submissions will not be graded and cannot become active, but students can still see autograder feedback.">
-                        <Checkbox.Root
-                          {...register("allow_not_graded_submissions")}
-                          checked={allowNotGradedSubmissions}
-                        >
-                          <Checkbox.HiddenInput />
-                          <Checkbox.Control>
-                            <LuCheck />
-                          </Checkbox.Control>
-                          <Checkbox.Label>Allow NOT-GRADED submissions after deadline</Checkbox.Label>
-                        </Checkbox.Root>
-                      </Field>
-                    </Fieldset.Content>
+                      {repositories}
+                    </SettingsRow>
                   )}
-                </CardBody>
-              </CardRoot>
+                  {capabilities.sections.groups && kindLocked && (
+                    <SettingsRow
+                      icon={FiUsers}
+                      title="Working together"
+                      summary={summary("groups", groupsSummary(capabilities, values))}
+                      {...row("groups")}
+                    >
+                      <GroupSettings form={form} capabilities={capabilities} timezone={timezone} />
+                    </SettingsRow>
+                  )}
+                  {capabilities.sections.prConfiguration && (
+                    <SettingsRow
+                      icon={FiGitPullRequest}
+                      title="Pull requests"
+                      summary={summary("pull_request", pullRequestSummary(settings))}
+                      {...row("pull_request")}
+                    >
+                      <PullRequestSettings form={form} capabilities={capabilities} />
+                    </SettingsRow>
+                  )}
+                  {capabilities.sections.lateSubmissions && (
+                    <SettingsRow
+                      icon={FiClock}
+                      title="Late work"
+                      summary={summary("late", lateWorkSummary(settings, capabilities))}
+                      {...row("late")}
+                    >
+                      <LateWorkSettings
+                        form={form}
+                        capabilities={capabilities}
+                        capabilitiesRef={capabilitiesRef}
+                        courseId={course.id}
+                        classLateTokensPerStudent={liveCourse?.late_tokens_per_student}
+                      />
+                    </SettingsRow>
+                  )}
+                  {capabilities.isRepoBacked && (
+                    <SettingsRow
+                      icon={FiShield}
+                      title="Branch rules"
+                      summary={summary("branch", branchRulesSummary(settings, forgejoSetting.forceOff))}
+                      {...row("branch")}
+                    >
+                      <BranchSettings form={form} capabilities={capabilities} forceOff={forgejoSetting.forceOff} />
+                    </SettingsRow>
+                  )}
+                  <SettingsRow
+                    icon={FiUserCheck}
+                    title="Self-evaluation"
+                    summary={summary("self_evaluation", selfEvaluationSummary(settings, capabilities, selfReviewReady))}
+                    {...row("self_evaluation")}
+                  >
+                    <SelfEvaluationSettings form={form} capabilities={capabilities} timezone={timezone} />
+                  </SettingsRow>
+                  <SettingsRow
+                    icon={FiSliders}
+                    title="Grading options"
+                    summary={summary("grading", gradingOptionsSummary(settings, capabilities, timezone))}
+                    {...row("grading")}
+                  >
+                    <GradingSettings
+                      form={form}
+                      capabilities={capabilities}
+                      timezone={timezone}
+                      forceAnalyticsOff={forgejoSetting.forceOff}
+                    />
+                  </SettingsRow>
+                </Box>
+              </>
             )}
-            {capabilities.sections.groups && (
-              <GroupConfigurationSubform form={form} timezone={timezone} capabilities={capabilities} />
-            )}
-            {capabilities.sections.studentRepositories && (
-              <RepositoryConfigurationSubform form={form} capabilities={capabilities} />
-            )}
-            {capabilities.sections.submissionMode && <SubmissionModeSubform form={form} capabilities={capabilities} />}
-            <SelfEvaluationSubform form={form} timezone={timezone} capabilities={capabilities} />
-            <CardRoot>
-              <Accordion.Root
-                collapsible
-                value={advancedOpen ? ["advanced"] : []}
-                onValueChange={(details) => setAdvancedOpen(details.value.includes("advanced"))}
-              >
-                <Accordion.Item value="advanced">
-                  <Accordion.ItemTrigger p={4}>
-                    <Box flex="1" textAlign="left">
-                      <CardTitle>Advanced settings</CardTitle>
-                      <Text fontSize="sm" color="fg.muted">
-                        {capabilities.copy.advancedSettingsSubtitle}
-                      </Text>
-                    </Box>
-                    <Accordion.ItemIndicator />
-                  </Accordion.ItemTrigger>
-                  <Accordion.ItemContent>
-                    <Box px={4} pb={4}>
-                      <Fieldset.Content>
-                        <Field
-                          orientation="horizontal"
-                          label={`Regrade Request Deadline (${course.time_zone})`}
-                          helperText="The deadline after which students cannot submit new regrade requests. Leave empty for no deadline."
-                          errorText={errors.regrade_deadline?.message?.toString()}
-                          invalid={!!errors.regrade_deadline}
-                        >
-                          <Controller
-                            name="regrade_deadline"
-                            control={control}
-                            rules={{ required: false }}
-                            render={({ field }) => {
-                              const localValue = toDateTimeLocalValue(field.value, timezone);
-                              return (
-                                <Input
-                                  type="datetime-local"
-                                  value={localValue || ""}
-                                  onChange={field.onChange}
-                                  onBlur={field.onBlur}
-                                />
-                              );
-                            }}
-                          />
-                        </Field>
-                      </Fieldset.Content>
-                      <Fieldset.Content>
-                        <Field helperText="When enabled, graders' names will appear as pseudonyms to students. Staff members will still see the real name of the grader.">
-                          <Controller
-                            name="grader_pseudonymous_mode"
-                            control={control}
-                            render={({ field }) => (
-                              <Checkbox.Root
-                                checked={field.value || false}
-                                onCheckedChange={(checked) => field.onChange(!!checked.checked)}
-                              >
-                                <Checkbox.HiddenInput />
-                                <Checkbox.Control>
-                                  <LuCheck />
-                                </Checkbox.Control>
-                                <Checkbox.Label>Anonymous grading (show grader pseudonyms to students)</Checkbox.Label>
-                              </Checkbox.Root>
-                            )}
-                          />
-                        </Field>
-                      </Fieldset.Content>
-                      {capabilities.sections.leaderboard && (
-                        <Fieldset.Content>
-                          <Field
-                            helperText={
-                              capabilities.locks.show_leaderboard ??
-                              "When enabled, students can see a leaderboard showing top autograder scores using pseudonyms."
-                            }
-                          >
-                            <Controller
-                              name="show_leaderboard"
-                              control={control}
-                              render={({ field }) => (
-                                <Checkbox.Root
-                                  checked={!capabilities.locks.show_leaderboard && (field.value || false)}
-                                  disabled={!!capabilities.locks.show_leaderboard}
-                                  onCheckedChange={(checked) => field.onChange(!!checked.checked)}
-                                >
-                                  <Checkbox.HiddenInput />
-                                  <Checkbox.Control>
-                                    <LuCheck />
-                                  </Checkbox.Control>
-                                  <Checkbox.Label>Show autograder leaderboard to students</Checkbox.Label>
-                                </Checkbox.Root>
-                              )}
-                            />
-                          </Field>
-                        </Fieldset.Content>
-                      )}
-                      {capabilities.sections.repoAnalytics && (
-                        <Fieldset.Content>
-                          <Field
-                            helperText={
-                              capabilities.locks.enable_repo_analytics ??
-                              "When enabled, GitHub repository analytics (commits, PRs, issues, comments) will be collected and visible to graders/instructors on each submission."
-                            }
-                          >
-                            <Controller
-                              name="enable_repo_analytics"
-                              control={control}
-                              render={({ field }) => (
-                                <Checkbox.Root
-                                  checked={!forgejoSetting.forceOff && (field.value || false)}
-                                  disabled={!!capabilities.locks.enable_repo_analytics}
-                                  onCheckedChange={(checked) => field.onChange(!!checked.checked)}
-                                >
-                                  <Checkbox.HiddenInput />
-                                  <Checkbox.Control>
-                                    <LuCheck />
-                                  </Checkbox.Control>
-                                  <Checkbox.Label>Enable repository analytics</Checkbox.Label>
-                                </Checkbox.Root>
-                              )}
-                            />
-                          </Field>
-                        </Fieldset.Content>
-                      )}
-                    </Box>
-                  </Accordion.ItemContent>
-                </Accordion.Item>
-              </Accordion.Root>
-            </CardRoot>
-            <Button type="submit" loading={isSubmitting} colorPalette="green" formNoValidate alignSelf="flex-start">
-              Save
-            </Button>
           </VStack>
-        </Fieldset.Root>
-      </form>
-    </div>
+        </GridItem>
+
+        <SidePanel
+          footer={
+            <>
+              <Button type="submit" loading={isSubmitting} disabled={!kind} colorPalette="green" formNoValidate>
+                {isEditing ? "Save changes" : "Create assignment"}
+              </Button>
+              {isEditing && (
+                <>
+                  {unsaved && (
+                    <Button type="button" variant="ghost" onClick={() => reset()} disabled={isSubmitting}>
+                      Discard changes
+                    </Button>
+                  )}
+                  <Text fontSize="xs" color="fg.muted" textAlign="center" role="status">
+                    {unsaved ? "You have unsaved changes" : "No unsaved changes"}
+                  </Text>
+                </>
+              )}
+            </>
+          }
+        >
+          {isEditing && status ? (
+            status
+          ) : plan ? (
+            <AssignmentPlanSummary plan={plan} />
+          ) : (
+            <Text p={5} fontSize="sm" color="fg.muted">
+              Choose what students will turn in to see what Pawtograder will set up.
+            </Text>
+          )}
+        </SidePanel>
+      </Grid>
+    </form>
   );
 }
