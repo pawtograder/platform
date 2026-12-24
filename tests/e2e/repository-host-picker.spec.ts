@@ -184,7 +184,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
     const autograderLabel = page.getByText("Run the autograder", { exact: true });
     await autograderLabel.click();
     await expect(autograder).not.toBeChecked();
-    await expect(page.getByText(/Each push to a student repository is a submission/)).toBeVisible();
+    await expect(page.getByText(/Each push to the default branch is a submission/)).toBeVisible();
     await autograderLabel.click();
     await expect(autograder).toBeChecked();
     await autograderLabel.click();
