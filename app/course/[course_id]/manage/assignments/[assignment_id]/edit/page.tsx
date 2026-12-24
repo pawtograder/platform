@@ -11,21 +11,25 @@ import {
 } from "@/lib/autograderSyncRetry";
 import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/lib/edgeFunctions";
 import {
+  assertAssignmentRepoSource,
   normalizeAssignmentEditPayload,
   type SavedAssignmentSnapshot,
   type SubmissionLockStatus
 } from "@/lib/assignmentFormMatrix";
 import { FORGEJO_DETACH_REASON } from "@/lib/gitProviderOptions";
+import { useCourse } from "@/hooks/useCourseController";
+import { NO_REPO_MODES } from "@/lib/assignmentRepoReadiness";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, SelfReviewSettings } from "@/utils/supabase/DatabaseTypes";
-import { Box, Heading } from "@chakra-ui/react";
+import { Box, Heading, Skeleton } from "@chakra-ui/react";
 import { useOne, useUpdate } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import { FieldValues } from "react-hook-form";
 import AssignmentForm from "../../new/form";
+import { AssignmentStatusSummary, MissingRepoSourceBanner, useAssignmentConfigHealth } from "./configHealth";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -58,14 +62,21 @@ export default function EditAssignment() {
     // would silently disable an assignment's self review if the user saved
     // before the real values arrived.
     if (queryData && selfReviewSettingFetched) {
-      setValue("eval_config", selfReviewSetting?.data?.enabled ? "use_eval" : "base_only");
-      setValue("deadline_offset", selfReviewSetting?.data?.deadline_offset);
-      setValue("allow_early", selfReviewSetting?.data?.allow_early);
-      setValue("self_review_release_at", selfReviewSetting?.data?.release_at ?? null);
+      // Through `reset`, not `setValue`, so these are part of what "Discard changes" goes back to.
+      reset(
+        {
+          ...queryData,
+          eval_config: selfReviewSetting?.data?.enabled ? "use_eval" : "base_only",
+          deadline_offset: selfReviewSetting?.data?.deadline_offset,
+          allow_early: selfReviewSetting?.data?.allow_early,
+          self_review_release_at: selfReviewSetting?.data?.release_at ?? null
+        } as Assignment,
+        { keepDirtyValues: true }
+      );
     }
   }, [
     queryData,
-    setValue,
+    reset,
     selfReviewSettingFetched,
     selfReviewSetting?.data?.allow_early,
     selfReviewSetting?.data?.deadline_offset,
@@ -75,6 +86,8 @@ export default function EditAssignment() {
 
   const revalidateServerCaches = useRevalidateServerCaches(Number.parseInt(course_id as string, 10));
   const parsedAssignmentId = Number.parseInt(assignment_id as string, 10);
+  const { health, refresh: refreshHealth } = useAssignmentConfigHealth(parsedAssignmentId);
+  const course = useCourse();
   const [submissionLockState, setSubmissionLockState] = useState<{
     status: SubmissionLockStatus;
     hasSubmissions: boolean;
@@ -183,7 +196,7 @@ export default function EditAssignment() {
               setSubmissionLockState({ status: "loaded", hasSubmissions: true });
               restoreSavedStructuralFields();
               throw new Error(
-                "A submission now exists for this assignment, so group configuration, repository configuration, and submission mode can no longer be changed."
+                "A submission now exists for this assignment, so what students turn in, their groups and their repositories can no longer be changed."
               );
             }
           }
@@ -202,6 +215,7 @@ export default function EditAssignment() {
           selfReviewSettingFetched,
           hasSubmissions: lockStructuralFields
         });
+        assertAssignmentRepoSource(values);
         const isNoRepo = capabilities.isNoRepo;
         // Switching an assignment that HAS a handout to a no-repo mode has to clean up the handout
         // BEFORE the pointer to it is discarded.
@@ -780,6 +794,27 @@ export default function EditAssignment() {
             forgejoSyncResult?.has_autograder ?? values.has_autograder
           );
         }
+        // Repositories that were never created are leftovers once the assignment has none (#1282).
+        // The database keeps any row with a real repository or a submission.
+        if (isNoRepo && savedSnapshot?.repo_mode && !NO_REPO_MODES.has(savedSnapshot.repo_mode)) {
+          const { data: removed, error: cleanupError } = await supabase.rpc("cleanup_unprovisioned_repositories", {
+            p_assignment_id: parsedAssignmentId
+          });
+          if (cleanupError) {
+            toaster.create({
+              title: "Unfinished repositories were not cleared",
+              description: `Your changes were saved. ${getUserFacingErrorMessage(cleanupError, { role: errorRole })}`,
+              type: "warning"
+            });
+          } else if (removed) {
+            toaster.create({
+              title: `Cleared ${removed} unfinished ${removed === 1 ? "repository" : "repositories"}`,
+              description: "They were never created, so no student work was affected.",
+              type: "info"
+            });
+          }
+        }
+        refreshHealth();
         if (!selfReviewUpdateFailed) {
           toaster.create({
             title: "Assignment Updated",
@@ -816,6 +851,7 @@ export default function EditAssignment() {
       queryData,
       refineCore.queryResult?.data?.data,
       revalidateServerCaches,
+      refreshHealth,
       errorRole
     ]
   );
@@ -823,15 +859,47 @@ export default function EditAssignment() {
   if (form.refineCore.query?.error) {
     return <div>Error: {form.refineCore.query.error.message}</div>;
   }
+  if (!queryData) {
+    // The form decides between "new" and "edit" from this row, so don't show it half-loaded.
+    return (
+      <Box>
+        <Heading size="md">Edit Assignment</Heading>
+        <Skeleton height="96" mt={4} aria-label="Loading assignment" />
+      </Box>
+    );
+  }
+  const chosenRepoMode = form.watch("repo_mode") as string | undefined;
   return (
     <Box>
-      <Heading size="md">Edit Assignment</Heading>
+      <Heading size="md" mb={4}>
+        Edit Assignment
+      </Heading>
       <AssignmentForm
         form={form}
         onSubmit={onFinish}
         hasSubmissions={submissionLockState.hasSubmissions}
         submissionLockStatus={submissionLockState.status}
         selfReviewReady={selfReviewSettingId === undefined || selfReviewSettingFetched}
+        banner={
+          health?.missing_repo_source && (
+            <MissingRepoSourceBanner
+              assignment={queryData}
+              health={health}
+              switchPending={NO_REPO_MODES.has(chosenRepoMode ?? "")}
+              onSwitchToNothing={() => {
+                setValue("repo_mode", "no_submission", { shouldDirty: true });
+                setValue("submission_mode", "push", { shouldDirty: true });
+              }}
+            />
+          )
+        }
+        status={
+          <AssignmentStatusSummary
+            assignment={queryData}
+            health={health}
+            timeZone={course?.time_zone || "America/New_York"}
+          />
+        }
       />
     </Box>
   );

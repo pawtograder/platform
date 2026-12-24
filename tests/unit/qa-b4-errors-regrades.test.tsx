@@ -48,7 +48,8 @@ jest.mock("@/utils/supabase/server", () => ({
 
 jest.mock("@/utils/supabase/client", () => ({
   createClient: jest.fn(() => ({
-    from: jest.fn()
+    from: jest.fn(),
+    rpc: jest.fn(async () => ({ data: null, error: null }))
   }))
 }));
 
@@ -77,12 +78,14 @@ let mockQueryData: Record<string, unknown> = {
   has_autograder: false,
   git_provider: "github",
   assignment_type: "code",
-  repo_mode: "repo"
+  repo_mode: "template_only_staff"
 };
 jest.mock("@refinedev/react-hook-form", () => ({
   useForm: () => ({
     reset: jest.fn(),
     setValue: jest.fn(),
+    watch: jest.fn(() => ({})),
+    getValues: jest.fn(),
     refineCore: {
       query: { data: { data: mockQueryData }, error: null },
       queryResult: { data: { data: mockQueryData } },
@@ -115,7 +118,7 @@ jest.mock("@/app/course/[course_id]/manage/assignments/new/form", () => {
             allow_early: true,
             self_review_release_at: null,
             assignment_type: "code",
-            repo_mode: "repo",
+            repo_mode: "template_only_staff",
             template_repo: mockQueryData.template_repo ?? null,
             has_autograder: false
           })
@@ -147,6 +150,7 @@ jest.mock("@/app/course/[course_id]/manage/gradebook/GradebookLayoutClient", () 
 let mockFindTableValue: unknown = undefined;
 let mockUserProfile: { name: string; real_name?: string } | undefined = undefined;
 jest.mock("@/hooks/useCourseController", () => ({
+  useCourse: () => ({ id: 159, time_zone: "America/New_York" }),
   useCourseController: () => ({
     userRolesWithProfiles: {}
   }),

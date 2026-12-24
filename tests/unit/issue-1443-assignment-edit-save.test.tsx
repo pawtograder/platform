@@ -12,7 +12,7 @@
  */
 
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const mockRefineOnFinish = jest.fn();
 const mockUpdateAsync = jest.fn();
@@ -32,6 +32,17 @@ let mockSelfReviewData: Record<string, unknown> = {
 };
 let mockSelfReviewFetched = true;
 let mockSubmissionCount = 0;
+const HEALTHY = {
+  missing_repo_source: false,
+  released: true,
+  group_count: 0,
+  repos_ready: 0,
+  repos_failed: 0,
+  repos_pending: 0,
+  submission_count: 0
+};
+let mockHealth: Record<string, unknown> = HEALTHY;
+const mockRpc = jest.fn();
 
 const STABLE_PARAMS = { course_id: "156", assignment_id: "77" };
 const STABLE_CLASS_PROFILES = {
@@ -73,6 +84,7 @@ jest.mock("@/hooks/useClassProfiles", () => ({
 }));
 jest.mock("@/hooks/useCourseController", () => ({
   useCourse: () => STABLE_COURSE,
+  useAllStudentRoles: () => STABLE_EMPTY_ARRAY,
   useCourseController: () => STABLE_COURSE_CONTROLLER
 }));
 jest.mock("@/hooks/useCourseFeatures", () => ({
@@ -115,8 +127,16 @@ jest.mock("@refinedev/react-hook-form", () => {
     }
   };
 });
+jest.mock("@/app/course/[course_id]/manage/assignments/[assignment_id]/RepoSetupStatus", () => ({
+  RetrySetupButton: ({ label }: { label: string }) => <button type="button">{label}</button>,
+  useAssignmentRepoSetup: () => ({ rows: [], checks: null, checksError: false })
+}));
 jest.mock("@/utils/supabase/client", () => ({
   createClient: () => ({
+    rpc: (name: string, args: unknown) => {
+      mockRpc(name, args);
+      return Promise.resolve({ data: name === "get_assignment_config_health" ? mockHealth : 0, error: null });
+    },
     from: (table: string) => {
       if (table === "submissions") {
         return {
@@ -151,7 +171,21 @@ import EditAssignment from "@/app/course/[course_id]/manage/assignments/[assignm
 
 const wrap = (ui: React.ReactElement) => <ChakraProvider value={defaultSystem}>{ui}</ChakraProvider>;
 
+const kindRadio = (kind: string) =>
+  within(screen.getByTestId(`assignment-kind-${kind}`)).getByRole("radio", { hidden: true });
+// Chakra's radios report a change one tick after the click.
+const chooseKind = (kind: string) =>
+  act(async () => {
+    fireEvent.click(kindRadio(kind));
+  });
+
 beforeAll(() => {
+  // jsdom has no ResizeObserver, which the "How students work" control measures itself with.
+  global.ResizeObserver ??= class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
   if (!Element.prototype.scrollIntoView) {
     Element.prototype.scrollIntoView = jest.fn();
   }
@@ -160,6 +194,7 @@ beforeAll(() => {
 beforeEach(() => {
   jest.clearAllMocks();
   mockSubmissionCount = 0;
+  mockHealth = HEALTHY;
   mockSelfReviewFetched = true;
   mockSelfReviewData = {
     id: 50,
@@ -206,15 +241,15 @@ describe("EditAssignment save path integration (#1443 / #1272)", () => {
     render(wrap(<EditAssignment />));
 
     // Code-only and late-submission sections are hidden.
-    expect(screen.queryByText("Groups")).not.toBeInTheDocument();
-    expect(screen.queryByText("Student Repositories")).not.toBeInTheDocument();
-    expect(screen.queryByText("Late submissions")).not.toBeInTheDocument();
+    expect(screen.queryByText("Working together")).not.toBeInTheDocument();
+    expect(screen.queryByText("Repositories")).not.toBeInTheDocument();
+    expect(screen.queryByText("Late work")).not.toBeInTheDocument();
 
     const titleInput = screen.getByLabelText(/^Title/i);
     await waitFor(() => expect((titleInput as HTMLInputElement).value).toBe("Midterm 1"));
     fireEvent.change(titleInput, { target: { value: "Midterm 1 (Final)" } });
 
-    const formEl = screen.getByRole("button", { name: "Save" }).closest("form")!;
+    const formEl = screen.getByRole("button", { name: "Save changes" }).closest("form")!;
     await act(async () => fireEvent.submit(formEl));
 
     await waitFor(() => expect(mockRefineOnFinish).toHaveBeenCalledTimes(1));
@@ -270,16 +305,15 @@ describe("EditAssignment save path integration (#1443 / #1272)", () => {
 
     render(wrap(<EditAssignment />));
 
-    await waitFor(() => {
-      expect(screen.getByLabelText(/Submission type/i)).toBeDisabled();
-      expect(screen.getByLabelText(/Repository configuration/i)).toBeDisabled();
-      expect(screen.getByLabelText(/Submission mode/i)).toBeDisabled();
-    });
-    expect(screen.getByLabelText(/Assignment type/i)).toBeDisabled();
-    expect(screen.getByLabelText(/^Slug/i)).toBeDisabled();
+    // The kind sets assignment_type and submission_mode, and most of repo_mode.
+    expect(await screen.findByTestId("assignment-kind-locked")).toHaveTextContent("Code from a handout");
+    expect(screen.queryByTestId("assignment-kind-nothing")).not.toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Individually", hidden: true })).toBeDisabled();
+    expect(screen.getByRole("radio", { name: /Fork of the handout/, hidden: true })).toBeDisabled();
+    expect(screen.getByLabelText(/^Short name/i)).toBeDisabled();
 
     fireEvent.change(screen.getByLabelText(/^Title/i), { target: { value: "HW 1 (Updated)" } });
-    const formEl = screen.getByRole("button", { name: "Save" }).closest("form")!;
+    const formEl = screen.getByRole("button", { name: "Save changes" }).closest("form")!;
     await act(async () => fireEvent.submit(formEl));
 
     await waitFor(() => expect(mockRefineOnFinish).toHaveBeenCalledTimes(1));
@@ -318,14 +352,13 @@ describe("EditAssignment save path integration (#1443 / #1272)", () => {
 
     render(wrap(<EditAssignment />));
 
-    const repoSelect = screen.getByLabelText(/Repository configuration/i);
-    await waitFor(() => expect(repoSelect).not.toBeDisabled());
-    fireEvent.change(repoSelect, { target: { value: "no_submission" } });
+    await waitFor(() => expect(kindRadio("nothing")).not.toBeDisabled());
+    await chooseKind("nothing");
 
-    expect(screen.queryByText("Late submissions")).not.toBeInTheDocument();
-    expect(screen.queryByText("Submission mode")).not.toBeInTheDocument();
+    expect(screen.queryByText("Late work")).not.toBeInTheDocument();
+    expect(screen.queryByText("Repositories")).not.toBeInTheDocument();
 
-    const formEl = screen.getByRole("button", { name: "Save" }).closest("form")!;
+    const formEl = screen.getByRole("button", { name: "Save changes" }).closest("form")!;
     await act(async () => fireEvent.submit(formEl));
 
     await waitFor(() => expect(mockRefineOnFinish).toHaveBeenCalledTimes(1));
@@ -365,7 +398,7 @@ describe("EditAssignment save path integration (#1443 / #1272)", () => {
     const titleInput = screen.getByLabelText(/^Title/i);
     await waitFor(() => expect((titleInput as HTMLInputElement).value).toBe("Quiz 1"));
 
-    const formEl = screen.getByRole("button", { name: "Save" }).closest("form")!;
+    const formEl = screen.getByRole("button", { name: "Save changes" }).closest("form")!;
     await act(async () => fireEvent.submit(formEl));
 
     await waitFor(() => expect(mockRefineOnFinish).toHaveBeenCalledTimes(1));
@@ -394,15 +427,13 @@ describe("EditAssignment save path integration (#1443 / #1272)", () => {
     };
 
     render(wrap(<EditAssignment />));
-    const repoSelect = screen.getByLabelText(/Repository configuration/i);
-    await waitFor(() => expect(repoSelect).not.toBeDisabled());
-
-    fireEvent.change(repoSelect, { target: { value: "no_submission" } });
+    await waitFor(() => expect(kindRadio("nothing")).not.toBeDisabled());
+    await chooseKind("nothing");
 
     // A student submits after the edit page mounted, before Save is clicked.
     mockSubmissionCount = 1;
 
-    const formEl = screen.getByRole("button", { name: "Save" }).closest("form")!;
+    const formEl = screen.getByRole("button", { name: "Save changes" }).closest("form")!;
     await act(async () => fireEvent.submit(formEl));
 
     await waitFor(() =>
@@ -416,7 +447,70 @@ describe("EditAssignment save path integration (#1443 / #1272)", () => {
     );
     expect(mockRefineOnFinish).not.toHaveBeenCalled();
     expect(mockAssignmentSyncAutograderWorkflow).not.toHaveBeenCalled();
-    expect(repoSelect).toBeDisabled();
-    expect((repoSelect as HTMLSelectElement).value).toBe("template_only_staff");
+    expect(mockRpc).not.toHaveBeenCalledWith("cleanup_unprovisioned_repositories", expect.anything());
+    // The form goes back to the saved kind and locks it.
+    expect(await screen.findByTestId("assignment-kind-locked")).toHaveTextContent("Code from a handout");
+  });
+});
+
+describe("an assignment that can't create its repositories (#1282)", () => {
+  beforeEach(() => {
+    mockQueryData = {
+      id: 77,
+      class_id: 156,
+      title: "Project groups",
+      slug: "groups",
+      total_points: 10,
+      assignment_type: "code",
+      release_date: "2020-02-01T14:00:00Z",
+      due_date: "2020-02-10T23:59:00Z",
+      repo_mode: "template_only_staff",
+      submission_mode: "push",
+      group_config: "groups",
+      min_group_size: 2,
+      max_group_size: 4,
+      template_repo: null,
+      has_autograder: true,
+      self_review_setting_id: 50
+    };
+    mockHealth = { ...HEALTHY, missing_repo_source: true, group_count: 6, repos_failed: 5, repos_pending: 1 };
+  });
+
+  test("says how many are stuck, and offers both ways out", async () => {
+    render(wrap(<EditAssignment />));
+    expect(await screen.findByText("6 repositories can't be created")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create the handout" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Change to "Nothing to submit"/ })).toBeInTheDocument();
+  });
+
+  test("changing to nothing to submit saves no_submission and clears the stuck repositories", async () => {
+    render(wrap(<EditAssignment />));
+    const change = await screen.findByRole("button", { name: /Change to "Nothing to submit"/ });
+    // Wait for the submission count: until then the kind is locked, and a change to it is undone.
+    await waitFor(() => expect(kindRadio("nothing")).not.toBeDisabled());
+    fireEvent.click(change);
+    expect(await screen.findByText("Save changes to finish")).toBeInTheDocument();
+    expect(mockRpc).not.toHaveBeenCalledWith("cleanup_unprovisioned_repositories", expect.anything());
+
+    const formEl = screen.getByRole("button", { name: "Save changes" }).closest("form")!;
+    await act(async () => fireEvent.submit(formEl));
+
+    await waitFor(() => expect(mockRefineOnFinish).toHaveBeenCalledTimes(1));
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({
+      repo_mode: "no_submission",
+      group_config: "groups",
+      min_group_size: 2,
+      max_group_size: 4
+    });
+    await waitFor(() =>
+      expect(mockRpc).toHaveBeenCalledWith("cleanup_unprovisioned_repositories", { p_assignment_id: 77 })
+    );
+  });
+
+  test("a healthy assignment shows no warning", async () => {
+    mockHealth = HEALTHY;
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(mockRpc).toHaveBeenCalledWith("get_assignment_config_health", { p_assignment_id: 77 }));
+    expect(screen.queryByText(/can't be created/)).not.toBeInTheDocument();
   });
 });

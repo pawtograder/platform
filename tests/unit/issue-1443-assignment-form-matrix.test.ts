@@ -15,7 +15,6 @@
 
 import {
   buildAssignmentCreatePayload,
-  getCreateAssignmentIntroCopy,
   LOCK_REASONS,
   normalizeAssignmentEditPayload,
   resolveAssignmentFormCapabilities,
@@ -611,34 +610,6 @@ describe("resolveAssignmentFormCapabilities matrix", () => {
     });
     expect(caps.sections.leaderboard).toBe(true);
     expect(caps.locks.show_leaderboard).toBe(LOCK_REASONS.leaderboardRequiresAutograder);
-  });
-
-  test("intro copy matches every type and no-repo code mode", () => {
-    const check = (input: AssignmentFormCapabilityInput, pattern: RegExp, forbidden?: RegExp) => {
-      const caps = resolveAssignmentFormCapabilities(input);
-      const copy = getCreateAssignmentIntroCopy({
-        capabilities: caps,
-        cloudWorkspacesOn: false,
-        courseGitHubOrg: "org"
-      });
-      expect(copy).toMatch(pattern);
-      if (forbidden) expect(copy).not.toMatch(forbidden);
-    };
-
-    check({ mode: "create", assignmentType: "exam" }, /paper exam/i, /GitHub repository/i);
-    check({ mode: "create", assignmentType: "quiz" }, /in-app quiz/i, /GitHub repository/i);
-    check({ mode: "create", assignmentType: "survey" }, /required survey/i, /GitHub repository/i);
-    check(
-      { mode: "create", assignmentType: "code", repoMode: "no_submission" },
-      /manual assignment/i,
-      /GitHub repository/i
-    );
-    check(
-      { mode: "create", assignmentType: "code", repoMode: "none" },
-      /file-upload assignment/i,
-      /GitHub repository/i
-    );
-    check({ mode: "create", assignmentType: "code", repoMode: "template_only_staff" }, /GitHub repository/i);
   });
 });
 

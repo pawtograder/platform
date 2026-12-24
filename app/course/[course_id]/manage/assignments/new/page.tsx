@@ -2,11 +2,7 @@
 import { toaster } from "@/components/ui/toaster";
 import { useCourse } from "@/hooks/useCourseController";
 import { assignmentCreateHandoutRepo } from "@/lib/edgeFunctions";
-import {
-  buildAssignmentCreatePayload,
-  getCreateAssignmentIntroCopy,
-  resolveAssignmentFormCapabilities
-} from "@/lib/assignmentFormMatrix";
+import { buildAssignmentCreatePayload } from "@/lib/assignmentFormMatrix";
 import { cloudWorkspacesEnabled, defaultGitProviderForCourse } from "@/lib/gitProviderOptions";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
@@ -18,7 +14,7 @@ import { useParams } from "next/navigation";
 import { useCallback } from "react";
 import type { FieldValues } from "react-hook-form";
 import CreateAssignment from "./form";
-import { useSelectedGitProvider, useSyncCourseDefaultGitProvider } from "./repositoryHostPicker";
+import { useSyncCourseDefaultGitProvider } from "./repositoryHostPicker";
 import { Box, Heading, Text } from "@chakra-ui/react";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
@@ -31,8 +27,13 @@ export default function NewAssignmentPage() {
   const courseDefaultProvider = defaultGitProviderForCourse(course);
   const form = useForm<Assignment>({
     refineCoreProps: { resource: "assignments", action: "create" },
+    // No assignment_type or repo_mode: the instructor chooses the kind of assignment first (#1282).
+    // A default here once gave a groups-only assignment repositories that could never be created.
     defaultValues: {
-      assignment_type: "code",
+      group_config: "individual",
+      submission_mode: "push",
+      max_late_tokens: 0,
+      eval_config: "base_only",
       allow_not_graded_submissions: true,
       permit_empty_submissions: false,
       require_tokens_before_due_date: true,
@@ -41,7 +42,6 @@ export default function NewAssignmentPage() {
       // value. `false` = instructor-formed groups, matching how the rest of the
       // app treats an unset value (`allow_student_formed_groups !== true`).
       allow_student_formed_groups: false,
-      repo_mode: "template_only_staff",
       git_provider: courseDefaultProvider,
       has_autograder: true,
       protect_block_force_push: true,
@@ -260,23 +260,11 @@ export default function NewAssignmentPage() {
     },
     [cloudWorkspacesOn, course?.github_org, errorRole, course_id, getValues, mutateAsync, revalidateServerCaches]
   );
-  const selectedGitProvider = useSelectedGitProvider(form);
-  const introCapabilities = resolveAssignmentFormCapabilities({
-    mode: "create",
-    assignmentType: form.watch("assignment_type") as string | undefined,
-    repoMode: form.watch("repo_mode") as string | undefined,
-    gitProvider: selectedGitProvider
-  });
-  const introCopy = getCreateAssignmentIntroCopy({
-    capabilities: introCapabilities,
-    cloudWorkspacesOn,
-    courseGitHubOrg: course?.github_org
-  });
   return (
     <Box p={4}>
-      <Heading size="lg">Create New Assignment</Heading>
-      <Text fontSize="sm" color="fg.muted" maxW="4xl">
-        {introCopy}
+      <Heading size="lg">New Assignment</Heading>
+      <Text fontSize="sm" color="fg.muted" mb={5}>
+        Only the settings that apply to your choice are shown.
       </Text>
       <CreateAssignment form={form} onSubmit={onSubmit} />
     </Box>
