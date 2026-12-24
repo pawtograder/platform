@@ -45,6 +45,7 @@ import {
   type ReadinessTone,
   type RepoSetupChecks
 } from "@/lib/assignmentRepoReadiness";
+import { hasHandout } from "@/lib/assignmentFormMatrix";
 import { assignmentCreateHandoutRepo } from "@/lib/edgeFunctions";
 import TableController, { useIsTableControllerReady, useTableControllerTableValues } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
@@ -286,7 +287,7 @@ export function AssignmentRepoSetupAlert() {
   const explainedByEditForm =
     pathname?.replace(/\/$/, "") === `${overviewHref}/edit` &&
     assignment.repo_mode !== "fork_from_prior_assignment" &&
-    !assignment.template_repo &&
+    !hasHandout(assignment) &&
     !isRepoSetupPending(rows.handout?.state);
   const blocking = KINDS.filter((k) => {
     if (k === "handout" && explainedByEditForm) return false;

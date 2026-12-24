@@ -82,6 +82,7 @@ export function DateTimeField({
           <Input
             type="datetime-local"
             name={field.name}
+            ref={field.ref}
             min={min}
             value={toDateTimeLocalValue(field.value as string | null | undefined, timezone) || ""}
             onChange={(e) => field.onChange(e.target.value || null)}

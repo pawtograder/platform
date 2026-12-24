@@ -2,7 +2,7 @@
 import { toaster } from "@/components/ui/toaster";
 import { useCourse } from "@/hooks/useCourseController";
 import { assignmentCreateHandoutRepo } from "@/lib/edgeFunctions";
-import { buildAssignmentCreatePayload } from "@/lib/assignmentFormMatrix";
+import { buildAssignmentCreatePayload, hasHandout, priorAssignmentProblem } from "@/lib/assignmentFormMatrix";
 import { cloudWorkspacesEnabled, defaultGitProviderForCourse } from "@/lib/gitProviderOptions";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
@@ -27,6 +27,8 @@ export default function NewAssignmentPage() {
   const courseDefaultProvider = defaultGitProviderForCourse(course);
   const form = useForm<Assignment>({
     refineCoreProps: { resource: "assignments", action: "create" },
+    // The form moves focus to the first problem itself, after opening the row it is in.
+    shouldFocusError: false,
     // No assignment_type or repo_mode: the instructor chooses the kind of assignment first (#1282).
     // A default here once gave a groups-only assignment repositories that could never be created.
     defaultValues: {
@@ -63,7 +65,8 @@ export default function NewAssignmentPage() {
     async (values: FieldValues) => {
       async function create() {
         const classId = Number.parseInt(course_id as string);
-        const formValues = getValues() as unknown as Record<string, unknown>;
+        // `has_autograder` comes from the submitted values, which follow a chosen prior assignment.
+        const formValues: Record<string, unknown> = { ...getValues(), has_autograder: values.has_autograder };
         const { capabilities, selfReviewPayload, assignmentPayload, willCreateRepos, isForgejo } =
           buildAssignmentCreatePayload({
             values: values as Record<string, unknown>,
@@ -85,7 +88,7 @@ export default function NewAssignmentPage() {
             const supabase = createClient();
             const { data: source, error: sourceError } = await supabase
               .from("assignments")
-              .select("title, has_autograder")
+              .select("title, has_autograder, template_repo")
               .eq("id", Number(sourceId))
               .maybeSingle();
             // Fail CLOSED on a failed or empty lookup. Ignoring the error left `source`
@@ -98,6 +101,13 @@ export default function NewAssignmentPage() {
                   `This assignment forks from another assignment, but that assignment could not be read` +
                   `${sourceError ? `: ${sourceError.message}` : " (not found, or not visible to you)"}. ` +
                   `Nothing was created — please re-select the source assignment and try again.`
+              });
+              return;
+            }
+            if (!hasHandout(source)) {
+              toaster.error({
+                title: "The prior assignment isn't ready",
+                description: `${priorAssignmentProblem({ source, hasAutograder: false })} Nothing was created.`
               });
               return;
             }

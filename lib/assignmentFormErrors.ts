@@ -47,6 +47,8 @@ export const FIELD_LABELS: Record<string, string> = {
   allow_student_formed_groups: "Who forms groups",
   group_formation_deadline: "Groups lock on",
   source_assignment_id: "Prior assignment",
+  upstream_base_branch: "Base branch",
+  pr_branch_convention: "Branch name pattern",
   protect_required_reviewers: "Reviews needed",
   eval_config: "Self-evaluation",
   deadline_offset: "Hours to finish the self-evaluation",
