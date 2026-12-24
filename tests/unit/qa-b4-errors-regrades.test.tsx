@@ -31,7 +31,13 @@ jest.mock("@/components/ui/toaster", () => ({
 const mockRedirect = jest.fn();
 jest.mock("next/navigation", () => ({
   redirect: (...args: unknown[]) => mockRedirect(...args),
-  useParams: () => ({ course_id: "159", assignment_id: "105" })
+  useParams: () => ({ course_id: "159", assignment_id: "105" }),
+  useRouter: () => ({ push: jest.fn() })
+}));
+// The assignment editor reads the instructor flag for its late-commit re-grade prompt.
+jest.mock("@/hooks/useClassProfiles", () => ({
+  ...jest.requireActual("@/hooks/useClassProfiles"),
+  useIsInstructor: () => true
 }));
 
 const mockUserHasClassCapability = jest.fn();

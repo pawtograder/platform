@@ -1,6 +1,6 @@
 /**
  * #1282: an assignment that creates repositories but has nothing to create them from (no handout, or no source
- * assignment). Covers migration 20261223210000: the trigger that refuses getting into that state, the queueing
+ * assignment). Covers migration 20261224150000: the trigger that refuses getting into that state, the queueing
  * functions that skip repository work while it lasts, the catch-up once the handout is set, and the two RPCs the
  * assignment form calls.
  *

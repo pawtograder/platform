@@ -72,7 +72,8 @@ const STABLE_EMPTY_LIST = { data: { data: [] } };
 const STABLE_EMPTY_ARRAY: unknown[] = [];
 
 jest.mock("next/navigation", () => ({
-  useParams: () => STABLE_PARAMS
+  useParams: () => STABLE_PARAMS,
+  useRouter: () => ({ push: jest.fn() })
 }));
 jest.mock("@/hooks/useStaffErrorRole", () => ({ useStaffErrorRole: () => "instructor" }));
 jest.mock("@/hooks/useRevalidateServerCaches", () => ({
@@ -89,7 +90,8 @@ jest.mock("@/components/ui/toaster", () => ({
   }
 }));
 jest.mock("@/hooks/useClassProfiles", () => ({
-  useClassProfiles: () => STABLE_CLASS_PROFILES
+  useClassProfiles: () => STABLE_CLASS_PROFILES,
+  useIsInstructor: () => true
 }));
 jest.mock("@/hooks/useCourseController", () => ({
   useCourse: () => STABLE_COURSE,
