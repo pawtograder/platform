@@ -91,7 +91,7 @@ export function resolveRepoCreationStrategy(
       return { kind: "skip", reason: "no_repo_mode" };
 
     case "template_only_staff":
-      if (!assignment.template_repo) {
+      if (!assignment.template_repo?.trim()) {
         return {
           kind: "skip",
           reason: "missing_source",
@@ -105,7 +105,7 @@ export function resolveRepoCreationStrategy(
       };
 
     case "template_with_student_forks":
-      if (!assignment.template_repo) {
+      if (!assignment.template_repo?.trim()) {
         return {
           kind: "skip",
           reason: "missing_source",

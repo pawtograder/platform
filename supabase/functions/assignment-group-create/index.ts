@@ -5,6 +5,7 @@ import { AssignmentGroupCreateRequest } from "../_shared/FunctionTypes.d.ts";
 import { IllegalArgumentError, SecurityError, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { sanitizeRepoNameComponent } from "../_shared/repoNames.ts";
+import { groupRepoEnqueueArgs, resolveGroupRepoStrategy } from "../_shared/groupRepoCreation.ts";
 import { assignmentProvisionsRepositories } from "../_shared/repoCreationStrategy.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
@@ -258,8 +259,22 @@ async function createAutograderGroup(req: Request, scope: Sentry.Scope): Promise
     );
   }
 
-  //Enqueue async repo creation for the group, unless this assignment never provisions one
-  if (providesRepositories) {
+  //Enqueue async repo creation for the group, unless this assignment never provisions one or has nothing to create it
+  //from. The group is what the student asked for, so a missing handout must not fail it.
+  let repoStrategy;
+  try {
+    repoStrategy = await resolveGroupRepoStrategy(adminSupabase, assignment, trimmedName);
+  } catch (strategyError) {
+    console.error(strategyError);
+    Sentry.captureException(strategyError, scope);
+    throw new UserVisibleError(
+      "Your group was created, but we could not start creating the team repository. Your instructor can create it from the assignment's repositories page."
+    );
+  }
+  if (repoStrategy.kind === "skip") {
+    scope.setTag("repo_creation_skipped", repoStrategy.reason);
+    console.log(`No repository queued for group ${newGroup.id}: ${repoStrategy.reason}`);
+  } else {
     //Sanitize the group-name component the same way every other repo-name derivation does, or this group's repository
     //is named differently here than in github-user-sync and assignment-create-all-repos
     const repoName = `${profile.classes!.slug}-${assignment.slug}-group-${sanitizeRepoNameComponent(trimmedName)}`;
@@ -274,7 +289,7 @@ async function createAutograderGroup(req: Request, scope: Sentry.Scope): Promise
       p_class_id: assignment.class_id!,
       p_org: profile.classes!.github_org!,
       p_repo_name: repoName,
-      p_template_repo: assignment.template_repo!,
+      ...groupRepoEnqueueArgs(assignment, repoStrategy),
       p_course_slug: profile.classes!.slug!,
       p_github_usernames: githubUsernames,
       p_is_template_repo: false,
