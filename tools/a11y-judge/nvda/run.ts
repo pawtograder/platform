@@ -262,7 +262,7 @@ async function main(): Promise<void> {
   const taskContext = makeTaskContext(seed.seedValues);
 
   const debug = new NvdaDebugLog(runId);
-  const chrome = new ChromeHost();
+  const chrome = new ChromeHost((failed) => debug.log("page request failed", { ...failed }));
   const harness = new NvdaHarness({
     commandTimeoutMs: PER_COMMAND_TIMEOUT_MS,
     fullCapture: process.env.A11Y_NVDA_CAPTURE === "full",
