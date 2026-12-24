@@ -1,40 +1,44 @@
+import type { AssignmentKind } from "@/lib/assignmentKinds";
+import { COURSE_FEATURES } from "@/lib/courseFeatures";
 import { Course } from "@/utils/supabase/DatabaseTypes";
 import { TZDate } from "@date-fns/tz";
 import { addDays } from "date-fns";
 import { expect, test } from "../global-setup";
-import type { Page } from "@playwright/test";
+import {
+  chooseKind,
+  createButton,
+  fillBasics,
+  kindCard,
+  kindRadio,
+  onScreen,
+  openNewAssignment,
+  openSettingsRow,
+  saveButton,
+  waitForEditFormLoaded
+} from "./assignmentFormHelpers";
 import {
   createClass,
   createUserInClass,
   getTestRunPrefix,
   insertAssignment,
   loginAsUser,
+  setCourseFeature,
   supabase,
   TestingUser
 } from "./TestingUtils";
 
-// E2E coverage for the per-assignment Student Repositories subform introduced in PR #781
-// (app/course/[course_id]/manage/assignments/new/form.tsx lines 545-712).
-//
-// Selector strategy:
-//   - Use the chakra NativeSelectField `name=` attribute via locator('select[name="repo_mode"]')
-//     for the two dropdowns; the underlying element is a real <select> so selectOption() works.
-//   - For the protection checkboxes, target by Checkbox.Label text via
-//     getByText(...).locator(near root) — chakra Checkbox.Root renders a real
-//     hidden <input> + a styled control, so role="checkbox" works on the hidden input.
-//   - Helper text strings come straight from the form source, so the assertions encode the
-//     exact form copy and will break loudly if the copy changes (intentional — copy
-//     differences for the two no-repo modes are part of the contract under test).
+// The New / Edit Assignment form (#1282): each kind of assignment creates and edits correctly, and the
+// settings that depend on the kind appear, validate and save.
 
 const RUN_PREFIX = getTestRunPrefix();
-// Date-bearing prefix is unsafe in emails / slugs (contains / : #). Clean id below.
+// The prefix is unsafe in emails and short names (it contains / : #), so those use this id.
 const SAFE_ID = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+const slugFor = (prefix: string) => `${prefix}-${SAFE_ID.slice(-8)}`;
 
 let course: Course;
 let instructor: TestingUser | undefined;
 
-// Sibling assignments used by the source-assignment-picker filtering test.
-// Created once at suite startup; titles unique to this run so other workers' rows don't bleed in.
+// Sibling assignments used by the prior-assignment picker's filtering test.
 let priorRepoStaff: { id: number; title: string } | undefined;
 let priorRepoForks: { id: number; title: string } | undefined;
 let priorNoRepo: { id: number; title: string } | undefined;
@@ -44,38 +48,28 @@ const futureRelease = addDays(new TZDate(new Date(), "America/New_York"), 1);
 futureRelease.setHours(9, 0, 0, 0);
 const futureDue = addDays(new TZDate(new Date(), "America/New_York"), 14);
 futureDue.setHours(9, 0, 0, 0);
+const DATES = { release: futureRelease, due: futureDue };
 
-// Local <input type="datetime-local"> string in the instructor's class timezone (America/New_York).
-function toDateTimeLocal(date: Date): string {
-  return new TZDate(date, "America/New_York").toISOString().slice(0, -13);
-}
-
-// Fill the minimum non-repo-config fields the form requires before Save will accept it.
-// Slug must be unique per test (E2E parallel) so we accept one. Title is filled by caller.
-async function fillBaselineAssignmentFields(page: Page, slug: string) {
-  await page.getByLabel("Slug", { exact: false }).fill(slug);
-  // Select date inputs by label rather than positionally: the form has three
-  // datetime-local inputs (Release, the optional Suggested due date from #791,
-  // then Due) so positional .first()/.nth() are order-fragile. Anchor the
-  // regex so "Due date" does not also match "Suggested due date".
-  await page.getByLabel(/^Release date/i).fill(toDateTimeLocal(futureRelease));
-  await page.getByLabel(/^Due date/i).fill(toDateTimeLocal(futureDue));
-  await page.getByLabel("Points possible", { exact: false }).fill("100");
-}
-
-// Click a chakra Checkbox by its visible label text. The label markup is
-// Checkbox.Label which renders as a <label> sibling — clicking the label toggles
-// the underlying input.
-async function toggleCheckboxByLabel(page: Page, labelText: string) {
-  // The label string is inside the .chakra-checkbox descendant; click it directly.
-  await page.getByText(labelText, { exact: true }).click();
+/** Reads the saved row once it exists. Repository setup needs GitHub, so tests don't wait for it. */
+async function savedAssignment(title: string) {
+  let row: Record<string, unknown> | null = null;
+  await expect(async () => {
+    const r = await supabase.from("assignments").select("*").eq("class_id", course.id).eq("title", title).maybeSingle();
+    expect(r.error).toBeNull();
+    expect(r.data).not.toBeNull();
+    row = r.data;
+  }).toPass({ timeout: 30_000 });
+  return row! as Record<string, unknown> & { id: number };
 }
 
 test.describe("Assignment repo configuration form", () => {
-  test.describe.configure({ mode: "serial" });
+  // Each test makes its own assignment, so one failure does not skip the rest.
+  test.describe.configure({ mode: "default" });
 
   test.beforeAll(async () => {
     course = await createClass({ name: `Repo Config ${RUN_PREFIX}` });
+    // Paper exams are off by default, which disables their card.
+    await setCourseFeature(course.id, COURSE_FEATURES.EXAMS, true);
     instructor = await createUserInClass({
       role: "instructor",
       class_id: course.id,
@@ -85,7 +79,7 @@ test.describe("Assignment repo configuration form", () => {
     });
 
     // Scenario 3 fixtures — sibling assignments with all four repo_mode shapes so
-    // we can prove the picker filter at form.tsx:561-569 includes the two with-repo
+    // we can prove the picker's filter includes the two with-repo
     // assignments and excludes the two no-repo ones.
     priorRepoStaff = await insertAssignment({
       class_id: course.id,
@@ -121,293 +115,207 @@ test.describe("Assignment repo configuration form", () => {
     await logMagicLinksOnFailure([instructor]);
   });
 
-  // ---------------------------------------------------------------------------
-  // Scenario 1 — conditional rendering of source picker + branch protection panel
-  // ---------------------------------------------------------------------------
-  test("repo_mode toggles source picker and branch-protection enabled state", async ({ page }) => {
+  // What each kind is stored as. The columns decide everything downstream, so they are the contract.
+  const KINDS: [AssignmentKind, Record<string, unknown>][] = [
+    ["handout", { assignment_type: "code", repo_mode: "template_only_staff", submission_mode: "push" }],
+    ["prior", { assignment_type: "code", repo_mode: "fork_from_prior_assignment", submission_mode: "push" }],
+    ["pull_request", { assignment_type: "code", repo_mode: "template_with_student_forks", submission_mode: "pr" }],
+    ["upload", { assignment_type: "code", repo_mode: "none", submission_mode: "push" }],
+    ["quiz", { assignment_type: "quiz", repo_mode: "none", submission_mode: "push" }],
+    ["exam", { assignment_type: "exam", repo_mode: "none", submission_mode: "push" }],
+    ["survey", { assignment_type: "survey", repo_mode: "none", submission_mode: "push" }],
+    ["nothing", { assignment_type: "code", repo_mode: "no_submission", submission_mode: "push" }]
+  ];
+  for (const [kind, columns] of KINDS) {
+    test(`${kind}: creates, then edits, without changing kind`, async ({ page }) => {
+      const title = `Kind ${kind} ${RUN_PREFIX}`;
+      await loginAsUser(page, instructor!, course);
+      await openNewAssignment(page, course.id, kind);
+      await fillBasics(page, { title, slug: slugFor(kind.slice(0, 3)), ...DATES });
+      if (kind === "prior") {
+        const source = page.getByLabel(/^Prior assignment/);
+        await expect(source.locator("option", { hasText: priorRepoStaff!.title })).toBeAttached({ timeout: 30_000 });
+        await source.selectOption({ label: priorRepoStaff!.title });
+      }
+
+      const repoBacked = columns.repo_mode !== "none" && columns.repo_mode !== "no_submission";
+      const plan = page.getByTestId("assignment-plan");
+      await expect(plan.getByText(/^Creates (a repository for each|\d+ student repositor)/)).toHaveCount(
+        repoBacked ? 1 : 0
+      );
+
+      await createButton(page).click();
+      const created = await savedAssignment(title);
+      expect(created).toMatchObject({
+        ...columns,
+        source_assignment_id: kind === "prior" ? priorRepoStaff!.id : null
+      });
+      // Saving moves on to the new assignment. Leave only after that, or the two navigations collide.
+      await expect(page).not.toHaveURL(/\/manage\/assignments\/new$/, { timeout: 60_000 });
+
+      await page.goto(`/course/${course.id}/manage/assignments/${created.id}/edit`);
+      await waitForEditFormLoaded(page, title);
+      if (columns.assignment_type === "code") {
+        await expect(kindRadio(page, kind)).toBeChecked();
+      } else {
+        await expect(onScreen(page.getByTestId("assignment-kind-locked"))).toContainText(
+          "Can't change after creation."
+        );
+      }
+      const renamed = `${title} edited`;
+      await onScreen(page.locator('input[name="title"]')).fill(renamed);
+      await saveButton(page).click();
+      expect(await savedAssignment(renamed)).toMatchObject({
+        id: created.id,
+        ...columns,
+        source_assignment_id: created.source_assignment_id,
+        has_autograder: created.has_autograder
+      });
+    });
+  }
+
+  test("nothing is chosen at first, and nothing can be saved until a kind is", async ({ page }) => {
     await loginAsUser(page, instructor!, course);
-    await page.goto(`/course/${course.id}/manage/assignments/new`);
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
-
-    const modeSelect = page.locator('select[name="repo_mode"]');
-    await expect(modeSelect).toBeVisible();
-    // Default per page.tsx:28
-    await expect(modeSelect).toHaveValue("template_only_staff");
-
-    const sourcePicker = page.locator('select[name="source_assignment_id"]');
-    const forcePushCheckbox = page.getByRole("checkbox", { name: /Block force-push to default branch/i });
-    const requirePRCheckbox = page.getByRole("checkbox", { name: /Require pull request to update default branch/i });
-    const reviewersInput = page.getByLabel("Required reviewers", { exact: false });
-
-    // template_only_staff (default)
-    await expect(sourcePicker).toHaveCount(0);
-    await expect(forcePushCheckbox).toBeEnabled();
-    await expect(requirePRCheckbox).toBeEnabled();
-    await expect(reviewersInput).toHaveCount(0); // requirePR unchecked => hidden
-
-    // template_with_student_forks
-    await modeSelect.selectOption("template_with_student_forks");
-    await expect(sourcePicker).toHaveCount(0);
-    await expect(forcePushCheckbox).toBeEnabled();
-    await expect(requirePRCheckbox).toBeEnabled();
-
-    // fork_from_prior_assignment — source picker should appear
-    await modeSelect.selectOption("fork_from_prior_assignment");
-    await expect(sourcePicker).toBeVisible();
-    await expect(forcePushCheckbox).toBeEnabled();
-    await expect(requirePRCheckbox).toBeEnabled();
-
-    // none — protection disabled, source picker gone, "no repository" copy
-    await modeSelect.selectOption("none");
-    await expect(sourcePicker).toHaveCount(0);
-    await expect(forcePushCheckbox).toBeDisabled();
-    await expect(requirePRCheckbox).toBeDisabled();
-    await expect(
-      page.getByText("Branch protection is unavailable when the assignment has no repository.")
-    ).toBeVisible();
-
-    // no_submission — protection still disabled, but distinct copy
-    await modeSelect.selectOption("no_submission");
-    await expect(forcePushCheckbox).toBeDisabled();
-    await expect(requirePRCheckbox).toBeDisabled();
-    await expect(
-      page.getByText("Branch protection is unavailable: this assignment has no repository and no student submission.")
-    ).toBeVisible();
-
-    // Re-select staff — everything re-enables
-    await modeSelect.selectOption("template_only_staff");
-    await expect(forcePushCheckbox).toBeEnabled();
-    await expect(requirePRCheckbox).toBeEnabled();
+    await openNewAssignment(page, course.id);
+    for (const [kind] of KINDS) await expect(kindRadio(page, kind)).not.toBeChecked();
+    await expect(page.getByLabel(/^Title/)).toHaveCount(0);
+    await expect(createButton(page)).toBeDisabled();
+    await chooseKind(page, "nothing");
+    await expect(page.getByLabel(/^Title/)).toBeVisible();
+    await expect(createButton(page)).toBeEnabled();
   });
 
-  // ---------------------------------------------------------------------------
-  // Scenario 1b — submission mode options are gated by repo_mode
-  //   - no repository (none / no_submission): the section is hidden
-  //   - template-only: push is the only option (no PR)
-  //   - fork modes: push OR PR
-  // ---------------------------------------------------------------------------
-  test("submission mode options depend on repo_mode (PR only for fork modes; hidden for no-repo)", async ({ page }) => {
+  test("a kind shows only the settings it uses", async ({ page }) => {
     await loginAsUser(page, instructor!, course);
-    await page.goto(`/course/${course.id}/manage/assignments/new`);
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
+    await openNewAssignment(page, course.id, "handout");
+    const repositories = page.getByRole("heading", { name: "Repositories", exact: true });
+    const row = (name: string) => page.getByRole("group", { name, exact: true });
 
-    const modeSelect = page.locator('select[name="repo_mode"]');
-    const submissionMode = page.locator('select[name="submission_mode"]');
-    const PUSH = "Push to student repository";
-    const PR = "Pull request against an upstream repository";
+    await expect(repositories).toBeVisible();
+    await expect(row("Branch rules")).toBeVisible();
+    await expect(row("Pull requests")).toHaveCount(0);
 
-    // template_only_staff (default): the section shows, but push is the only
-    // option — non-fork repos can't PR.
-    await expect(modeSelect).toHaveValue("template_only_staff");
-    await expect(submissionMode).toBeVisible();
-    await expect(submissionMode.locator("option")).toHaveText([PUSH]);
+    await chooseKind(page, "prior");
+    await expect(page.getByLabel(/^Prior assignment/)).toBeVisible();
+    await expect(row("Branch rules")).toBeVisible();
 
-    // template_with_student_forks: PR becomes available.
-    await modeSelect.selectOption("template_with_student_forks");
-    await expect(submissionMode.locator("option")).toHaveText([PUSH, PR]);
+    await chooseKind(page, "pull_request");
+    await expect(page.getByLabel(/^Prior assignment/)).toHaveCount(0);
+    await expect(row("Pull requests")).toBeVisible();
 
-    // fork_from_prior_assignment: PR available too.
-    await modeSelect.selectOption("fork_from_prior_assignment");
-    await expect(submissionMode.locator("option")).toHaveText([PUSH, PR]);
-
-    // none — no repository, so the whole Submission mode section is hidden.
-    await modeSelect.selectOption("none");
-    await expect(submissionMode).toHaveCount(0);
-
-    // no_submission — also hidden.
-    await modeSelect.selectOption("no_submission");
-    await expect(submissionMode).toHaveCount(0);
-
-    // Back to a fork mode — the PR option returns.
-    await modeSelect.selectOption("template_with_student_forks");
-    await expect(submissionMode.locator("option")).toHaveText([PUSH, PR]);
+    for (const kind of ["upload", "nothing"] as const) {
+      await chooseKind(page, kind);
+      await expect(repositories).toHaveCount(0);
+      await expect(row("Branch rules")).toHaveCount(0);
+      await expect(row("Pull requests")).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "Working together" })).toBeVisible();
+    }
+    await chooseKind(page, "exam");
+    await expect(page.getByRole("heading", { name: "Working together" })).toHaveCount(0);
+    await expect(row("Late work")).toHaveCount(0);
   });
 
-  // ---------------------------------------------------------------------------
-  // Scenario 2 — reviewer count conditional + range validation
-  // ---------------------------------------------------------------------------
-  test("Required reviewers input appears only when Require PR is checked, and validates 0..5", async ({ page }) => {
-    await loginAsUser(page, instructor!, course);
-    await page.goto(`/course/${course.id}/manage/assignments/new`);
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
-
-    // Title + baseline so submission can be attempted
-    const title = `Reviewers Validation ${RUN_PREFIX}`;
-    await page.getByLabel("Title", { exact: false }).fill(title);
-    await fillBaselineAssignmentFields(page, `rv-${RUN_PREFIX.slice(-6)}`);
-
-    const reviewersInput = page.getByLabel("Required reviewers", { exact: false });
-    await expect(reviewersInput).toHaveCount(0);
-
-    // Check Require PR — input appears (form.tsx:687 — requirePR && !protectionDisabled)
-    await toggleCheckboxByLabel(page, "Require pull request to update default branch");
-    await expect(reviewersInput).toBeVisible();
-
-    // Out-of-range high — react-hook-form's max validator returns "Must be at most 5"
-    await reviewersInput.fill("7");
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByText(/Must be at most 5/i)).toBeVisible();
-
-    // Out-of-range low — "Must be at least 0"
-    await reviewersInput.fill("-1");
-    await page.getByRole("button", { name: "Save" }).click();
-    await expect(page.getByText(/Must be at least 0/i)).toBeVisible();
-
-    // Valid value clears the error
-    await reviewersInput.fill("2");
-    await expect(page.getByText(/Must be at most 5/i)).toHaveCount(0);
-    await expect(page.getByText(/Must be at least 0/i)).toHaveCount(0);
-  });
-
-  // ---------------------------------------------------------------------------
-  // Scenario 3 — source assignment picker filtering (issue #700 invariant)
-  // ---------------------------------------------------------------------------
-  test("Source assignment picker excludes none/no_submission siblings", async ({ page }) => {
-    await loginAsUser(page, instructor!, course);
-    await page.goto(`/course/${course.id}/manage/assignments/new`);
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
-
-    await page.locator('select[name="repo_mode"]').selectOption("fork_from_prior_assignment");
-    const sourcePicker = page.locator('select[name="source_assignment_id"]');
-    await expect(sourcePicker).toBeVisible();
-
-    // Wait for the useList query to finish populating options. Use a polling
-    // expect so we don't race the React-Query fetch. Allow extra time on dev-mode
-    // builds (Refine fetches on first render of the picker).
-    await expect(async () => {
-      const optionTexts = await sourcePicker.locator("option").allTextContents();
-      expect(optionTexts).toContain(priorRepoStaff!.title);
-      expect(optionTexts).toContain(priorRepoForks!.title);
-    }).toPass({ timeout: 30_000 });
-
-    const optionTexts = await sourcePicker.locator("option").allTextContents();
-    expect(optionTexts).not.toContain(priorNoRepo!.title);
-    expect(optionTexts).not.toContain(priorNoSubmission!.title);
-  });
-
-  // ---------------------------------------------------------------------------
-  // Scenario 4 — round-trip persistence on create
-  // ---------------------------------------------------------------------------
-  test("Create saves repo_mode + branch protection columns to the assignment row", async ({ page }) => {
-    await loginAsUser(page, instructor!, course);
-    await page.goto(`/course/${course.id}/manage/assignments/new`);
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
-
-    const title = `Create Persistence ${RUN_PREFIX}`;
-    const slug = `cp-${RUN_PREFIX.slice(-6)}`;
-    await page.getByLabel("Title", { exact: false }).fill(title);
-    await fillBaselineAssignmentFields(page, slug);
-
-    // Mode: template_with_student_forks
-    await page.locator('select[name="repo_mode"]').selectOption("template_with_student_forks");
-
-    // Force-push is checked by default (defaultValues protect_block_force_push: true);
-    // ensure it remains checked.
-    const forcePushCheckbox = page.getByRole("checkbox", { name: /Block force-push to default branch/i });
-    await expect(forcePushCheckbox).toBeChecked();
-
-    // Toggle Require PR — input appears — set 2 reviewers.
-    await toggleCheckboxByLabel(page, "Require pull request to update default branch");
-    const reviewersInput = page.getByLabel("Required reviewers", { exact: false });
-    await reviewersInput.fill("2");
-
-    // Submit. Page.tsx pushes to .../assignments/{id}/autograder on success,
-    // but the redirect step depends on assignment-create-handout-repo succeeding,
-    // which calls GitHub. Verify persistence directly via the admin client
-    // instead of waiting for the redirect — the form contract is "Save persists
-    // repo-config fields", not "redirect happens when GitHub is up".
-    await page.getByRole("button", { name: "Save" }).click();
-
-    // Poll for the assignment row to appear with our title.
-    type Row = {
-      id: number;
-      repo_mode: string;
-      protect_block_force_push: boolean;
-      protect_require_pull_request: boolean;
-      protect_required_reviewers: number;
-      source_assignment_id: number | null;
-    };
-    let data: Row | null = null;
-    await expect(async () => {
-      const r = await supabase
-        .from("assignments")
-        .select(
-          "id, repo_mode, protect_block_force_push, protect_require_pull_request, protect_required_reviewers, source_assignment_id"
-        )
-        .eq("class_id", course.id)
-        .eq("title", title)
-        .maybeSingle();
-      expect(r.error).toBeNull();
-      expect(r.data).not.toBeNull();
-      data = r.data as unknown as Row;
-    }).toPass({ timeout: 30_000 });
-    expect(data).toBeTruthy();
-    expect(data!.repo_mode).toBe("template_with_student_forks");
-    expect(data!.protect_block_force_push).toBe(true);
-    expect(data!.protect_require_pull_request).toBe(true);
-    expect(data!.protect_required_reviewers).toBe(2);
-    expect(data!.source_assignment_id).toBeNull();
-  });
-
-  test("Group submissions: formation method has a default selection and saves without a formation deadline", async ({
+  test("the reviews field appears when pull requests are required, and a closed row opens on its error", async ({
     page
   }) => {
     await loginAsUser(page, instructor!, course);
-    await page.goto(`/course/${course.id}/manage/assignments/new`);
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
+    await openNewAssignment(page, course.id, "handout");
+    await fillBasics(page, { title: `Reviewers ${RUN_PREFIX}`, slug: slugFor("rv"), ...DATES });
 
-    const title = `Group No Deadline ${RUN_PREFIX}`;
-    const slug = `gnd-${RUN_PREFIX.slice(-6)}`;
-    await page.getByLabel("Title", { exact: false }).fill(title);
-    await fillBaselineAssignmentFields(page, slug);
-    // repo_mode='none' keeps this focused on the group fields (no GitHub on save).
-    await page.locator('select[name="repo_mode"]').selectOption("none");
+    const branch = await openSettingsRow(page, "Branch rules");
+    const reviews = page.getByLabel(/^Reviews needed/);
+    await expect(reviews).toHaveCount(0);
+    await page.getByText("Require a pull request to change it", { exact: true }).click();
+    await reviews.fill("7");
+    await branch.getByRole("button", { name: "Close Branch rules" }).click();
+    await expect(reviews).toBeHidden();
 
-    // Reveal the group subform.
-    await page.locator('select[name="group_config"]').selectOption("groups");
+    await createButton(page).click();
+    await expect(page.getByText("Must be at most 5")).toBeVisible();
+    await expect(reviews).toBeFocused();
 
-    // Bug 1: the "Group formation method" select must reflect a real default
-    // (instructor-formed = "false"), not an empty/unselected value.
-    const formationMethod = page.getByLabel("Group formation method", { exact: false });
-    await expect(formationMethod).toHaveValue("false");
-
-    await page.getByLabel("Minimum group size", { exact: false }).fill("2");
-    await page.getByLabel("Maximum group size", { exact: false }).fill("4");
-
-    // Bug 2: the group formation deadline is optional — saving without it succeeds.
-    await page.getByRole("button", { name: "Save" }).click();
-
-    type Row = {
-      group_config: string;
-      allow_student_formed_groups: boolean | null;
-      group_formation_deadline: string | null;
-      min_group_size: number | null;
-      max_group_size: number | null;
-    };
-    let data: Row | null = null;
-    await expect(async () => {
-      const r = await supabase
-        .from("assignments")
-        .select("group_config, allow_student_formed_groups, group_formation_deadline, min_group_size, max_group_size")
-        .eq("class_id", course.id)
-        .eq("title", title)
-        .maybeSingle();
-      expect(r.error).toBeNull();
-      expect(r.data).not.toBeNull();
-      data = r.data as unknown as Row;
-    }).toPass({ timeout: 30_000 });
-    expect(data!.group_config).toBe("groups");
-    expect(data!.allow_student_formed_groups).toBe(false);
-    expect(data!.group_formation_deadline).toBeNull();
-    expect(data!.min_group_size).toBe(2);
-    expect(data!.max_group_size).toBe(4);
+    await reviews.fill("-1");
+    await createButton(page).click();
+    await expect(page.getByText("Must be at least 0")).toBeVisible();
+    await reviews.fill("2");
+    await expect(page.getByText(/Must be at (most|least)/)).toHaveCount(0);
   });
 
-  // ---------------------------------------------------------------------------
-  // Scenario 5 — edit-form round-trip + self-exclusion in the source picker
-  // ---------------------------------------------------------------------------
-  test("Edit form pre-populates repo config and source picker excludes self", async ({ page }) => {
-    // Seed an assignment directly so this test does not depend on Scenario 4's order.
+  test("the prior assignment list leaves out assignments without repositories, and one must be chosen", async ({
+    page
+  }) => {
+    const title = `Prior Missing ${RUN_PREFIX}`;
+    await loginAsUser(page, instructor!, course);
+    await openNewAssignment(page, course.id, "prior");
+    const options = page.getByLabel(/^Prior assignment/).locator("option");
+    await expect(options.filter({ hasText: priorRepoStaff!.title })).toHaveCount(1, { timeout: 30_000 });
+    await expect(options.filter({ hasText: priorRepoForks!.title })).toHaveCount(1);
+    await expect(options.filter({ hasText: priorNoRepo!.title })).toHaveCount(0);
+    await expect(options.filter({ hasText: priorNoSubmission!.title })).toHaveCount(0);
+
+    await fillBasics(page, { title, slug: slugFor("fns"), ...DATES });
+    await createButton(page).click();
+    await expect(page.getByText("Choose the assignment students continue from")).toBeVisible();
+    const { data } = await supabase.from("assignments").select("id").eq("class_id", course.id).eq("title", title);
+    expect(data ?? []).toHaveLength(0);
+  });
+
+  test("a visible handout and branch rules are saved", async ({ page }) => {
+    const title = `Create Persistence ${RUN_PREFIX}`;
+    await loginAsUser(page, instructor!, course);
+    await openNewAssignment(page, course.id, "handout");
+    await fillBasics(page, { title, slug: slugFor("cp"), ...DATES });
+    await page.getByText("Fork of the handout", { exact: true }).click();
+
+    await openSettingsRow(page, "Branch rules");
+    await expect(page.getByRole("checkbox", { name: "Block force pushes" })).toBeChecked();
+    await page.getByText("Require a pull request to change it", { exact: true }).click();
+    await page.getByLabel(/^Reviews needed/).fill("2");
+    await createButton(page).click();
+
+    expect(await savedAssignment(title)).toMatchObject({
+      repo_mode: "template_with_student_forks",
+      submission_mode: "push",
+      protect_block_force_push: true,
+      protect_require_pull_request: true,
+      protect_required_reviewers: 2,
+      source_assignment_id: null
+    });
+  });
+
+  test("groups only: saves the group settings and creates no repositories", async ({ page }) => {
+    const title = `Groups Only ${RUN_PREFIX}`;
+    await loginAsUser(page, instructor!, course);
+    await openNewAssignment(page, course.id, "nothing");
+    await fillBasics(page, { title, slug: slugFor("gnd"), ...DATES });
+    await page.getByText("In groups", { exact: true }).click();
+    // Staff form the groups unless the instructor says otherwise, and the lock date is optional.
+    await expect(page.getByLabel("Who forms groups")).toHaveValue("false");
+    await page.getByLabel(/^Smallest group/).fill("2");
+    await page.getByLabel(/^Largest group/).fill("4");
+    await expect(page.getByText("No repositories are created, even when groups are published")).toBeVisible();
+    await createButton(page).click();
+
+    const saved = await savedAssignment(title);
+    expect(saved).toMatchObject({
+      repo_mode: "no_submission",
+      group_config: "groups",
+      allow_student_formed_groups: false,
+      group_formation_deadline: null,
+      min_group_size: 2,
+      max_group_size: 4
+    });
+    const { count, error } = await supabase
+      .from("repositories")
+      .select("id", { count: "exact", head: true })
+      .eq("assignment_id", saved.id);
+    expect(error).toBeNull();
+    expect(count).toBe(0);
+  });
+
+  test("the edit form shows the saved settings, and the prior assignment list leaves out the assignment itself", async ({
+    page
+  }) => {
     const seeded = await insertAssignment({
       class_id: course.id,
       name: `Edit Persistence ${RUN_PREFIX}`,
@@ -418,278 +326,124 @@ test.describe("Assignment repo configuration form", () => {
       protect_require_pull_request: true,
       protect_required_reviewers: 2
     });
-
     await loginAsUser(page, instructor!, course);
     await page.goto(`/course/${course.id}/manage/assignments/${seeded.id}/edit`);
-    await expect(page.getByRole("heading", { name: "Edit Assignment" })).toBeVisible();
+    await waitForEditFormLoaded(page, seeded.title);
+    await expect(kindRadio(page, "handout")).toBeChecked();
+    await expect(onScreen(page.getByRole("group", { name: "Branch rules", exact: true }))).toContainText(
+      "Force pushes blocked. Pull requests required, with 2 reviews."
+    );
+    // The kind of a code assignment can change until someone submits, but it can't become a quiz.
+    await expect(kindRadio(page, "quiz")).toBeDisabled();
+    // Nor can it trade the handout it has for a prior assignment's.
+    await expect(kindRadio(page, "prior")).toBeDisabled();
 
-    // The edit-page layout (ManageAssignmentNav.tsx) renders {children} twice
-    // for responsive desktop/mobile variants — both are in the DOM, only one is
-    // visible. React-hook-form's `register` binds its DOM ref to the
-    // last-mounted instance, so user-input events on the visible form don't
-    // necessarily reach RHF state. For pre-population assertions either form
-    // works (state is shared); for state-changing actions, mirror on both.
-    const allModeSelects = page.locator('select[name="repo_mode"]');
-    const modeSelect = allModeSelects.first();
-    await expect(modeSelect).toHaveValue("template_with_student_forks");
-    await expect(page.getByRole("checkbox", { name: /Block force-push/i }).first()).toBeChecked();
-    await expect(page.getByRole("checkbox", { name: /Require pull request/i }).first()).toBeChecked();
-    await expect(page.getByLabel("Required reviewers", { exact: false }).first()).toHaveValue("2");
-
-    // Switch to fork mode → picker must NOT list the current assignment (form.tsx:622-623).
-    // Update BOTH select instances so whichever DOM ref RHF is bound to receives the change.
-    // The hidden (mobile) variant has display:none, so use force:true to dispatch the change.
-    const modeCount = await allModeSelects.count();
-    for (let i = 0; i < modeCount; i++) {
-      await allModeSelects.nth(i).selectOption("fork_from_prior_assignment", { force: true });
-    }
-    const sourcePicker = page.locator('select[name="source_assignment_id"]').first();
-    await expect(sourcePicker).toBeVisible();
-    await expect(async () => {
-      const optionTexts = await sourcePicker.locator("option").allTextContents();
-      expect(optionTexts).toContain(priorRepoStaff!.title);
-      expect(optionTexts).toContain(priorRepoForks!.title);
-    }).toPass({ timeout: 30_000 });
-    const optionTexts = await sourcePicker.locator("option").allTextContents();
-    expect(optionTexts).not.toContain(seeded.title); // self-exclusion
-    expect(optionTexts).not.toContain(priorNoRepo!.title);
-    expect(optionTexts).not.toContain(priorNoSubmission!.title);
-
-    // NOTE: an end-to-end save round-trip from the edit page is not reliable
-    // under Playwright because ManageAssignmentNav.tsx renders the form twice
-    // (responsive desktop+mobile variants) and react-hook-form's `register`
-    // binds its DOM ref to whichever instance mounted last — so dispatching
-    // change events on the visible form does not reliably update the form
-    // state. The save round-trip is exercised by Scenario 4 (create) against
-    // the new-assignment page, which renders the form once. Here we limit the
-    // assertions to (a) pre-population (DB → form) and (b) the source-picker
-    // self-exclusion + filtering logic, both of which only need read-only
-    // reflection of form state.
+    const noHandout = { template_repo: null, release_date: futureRelease.toUTCString() };
+    expect((await supabase.from("assignments").update(noHandout).eq("id", seeded.id)).error).toBeNull();
+    await page.reload();
+    await waitForEditFormLoaded(page, seeded.title);
+    await chooseKind(page, "prior");
+    await openSettingsRow(page, "Repositories");
+    const options = onScreen(page.getByLabel(/^Prior assignment/)).locator("option");
+    await expect(options.filter({ hasText: priorRepoStaff!.title })).toHaveCount(1, { timeout: 30_000 });
+    await expect(options.filter({ hasText: seeded.title })).toHaveCount(0);
+    await expect(options.filter({ hasText: priorNoRepo!.title })).toHaveCount(0);
   });
 
-  // ---------------------------------------------------------------------------
-  // Scenario 6 — submitting fork_from_prior_assignment with no source is rejected
-  // ---------------------------------------------------------------------------
-  test("fork_from_prior_assignment without a source is rejected with the form error", async ({ page }) => {
-    await loginAsUser(page, instructor!, course);
-    await page.goto(`/course/${course.id}/manage/assignments/new`);
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
-
-    const title = `Fork No Source ${RUN_PREFIX}`;
-    await page.getByLabel("Title", { exact: false }).fill(title);
-    await fillBaselineAssignmentFields(page, `fns-${RUN_PREFIX.slice(-6)}`);
-
-    await page.locator('select[name="repo_mode"]').selectOption("fork_from_prior_assignment");
-    // Leave the picker on the empty option ("Select an assignment...") then submit.
-    await page.getByRole("button", { name: "Save" }).click();
-
-    // Error message comes straight from form.tsx:617.
-    await expect(page.getByText("Required when forking from a prior assignment")).toBeVisible();
-
-    // And no row was inserted with that title.
-    const { data } = await supabase.from("assignments").select("id").eq("class_id", course.id).eq("title", title);
-    expect(data ?? []).toHaveLength(0);
-  });
-
-  // ---------------------------------------------------------------------------
-  // Scenario 7 — switching to `none` must clear protect_* columns to satisfy
-  // the assignments_no_protection_when_no_repo DB constraint.
-  //
-  // The form (form.tsx:545-712) renders the protect_* checkboxes as disabled
-  // when repo_mode is none/no_submission but does NOT actively reset their
-  // values in the react-hook-form state. The new-assignment route compensates
-  // (page.tsx:123-126: `repoMode === "none" ? false : ...`), but the EDIT
-  // route (edit/page.tsx) hands form values straight to refineCore.onFinish.
-  // If the edit path doesn't also coerce these on save, the DB will reject
-  // the update with check constraint assignments_no_protection_when_no_repo.
-  // This test documents the expected outcome and will fail loudly if the bug
-  // is present — failure indicates a real defect in the PR that should be
-  // fixed before merge.
-  // ---------------------------------------------------------------------------
-  test("Switching an existing assignment from staff template to none coerces protect_* to defaults", async ({
+  test("switching an existing assignment to a file upload clears the settings that need a repository", async ({
     page
   }) => {
-    // Seed an assignment with protection enabled.
     const seeded = await insertAssignment({
       class_id: course.id,
       name: `Cross Mode ${RUN_PREFIX}`,
       assignment_slug: `xm-${SAFE_ID}`,
       due_date: futureDue.toUTCString(),
       repo_mode: "template_only_staff",
-      protect_block_force_push: true,
-      protect_require_pull_request: false,
-      protect_required_reviewers: 0
+      protect_block_force_push: true
     });
+    // No handout, so saving doesn't call GitHub to detach one. Unreleased, so that is allowed.
+    expect(
+      (
+        await supabase
+          .from("assignments")
+          .update({ release_date: futureRelease.toUTCString(), template_repo: null })
+          .eq("id", seeded.id)
+      ).error
+    ).toBeNull();
 
     await loginAsUser(page, instructor!, course);
     await page.goto(`/course/${course.id}/manage/assignments/${seeded.id}/edit`);
-    await expect(page.getByRole("heading", { name: "Edit Assignment" })).toBeVisible();
-
-    // Verify the form picks up the seeded mode (sanity check).
-    const modeSelect = page.locator('select[name="repo_mode"]').first();
-    await expect(modeSelect).toHaveValue("template_only_staff");
-
-    // We can't exercise the edit-page save round-trip via the UI here because
-    // ManageAssignmentNav.tsx renders the form twice (responsive variants) and
-    // react-hook-form's `register` ref-binding makes UI-driven saves unreliable
-    // (see Scenario 5). Instead, simulate the exact payload the edit page
-    // would build by exercising its onFinish coercion path directly through
-    // Supabase: set repo_mode='none' with the protect_* values left at their
-    // seeded (true/false/0) values, and confirm the edit page's coercion
-    // (edit/page.tsx) does its job before the DB constraint fires.
-    //
-    // The edit page's onFinish (app/.../[assignment_id]/edit/page.tsx) calls
-    //   refineCore.onFinish(values)
-    // after coercing protect_* when isNoRepo. Refine maps that to a Supabase
-    // update. The closest E2E we can do without the form is: a direct update
-    // with values that match what the form would send AFTER coercion.
-    const update = await supabase
-      .from("assignments")
-      .update({
+    await waitForEditFormLoaded(page, seeded.title);
+    await chooseKind(page, "upload");
+    await saveButton(page).click();
+    await expect(async () => {
+      expect(await savedAssignment(seeded.title)).toMatchObject({
         repo_mode: "none",
-        template_repo: null,
+        has_autograder: false,
         protect_block_force_push: false,
         protect_require_pull_request: false,
-        protect_required_reviewers: 0,
-        source_assignment_id: null
-      })
-      .eq("id", seeded.id);
-    // The update must NOT violate assignments_no_protection_when_no_repo.
-    expect(update.error).toBeNull();
+        protect_required_reviewers: 0
+      });
+    }).toPass({ timeout: 30_000 });
 
-    const { data, error } = await supabase
-      .from("assignments")
-      .select("repo_mode, protect_block_force_push, protect_require_pull_request, protect_required_reviewers")
-      .eq("id", seeded.id)
-      .single();
-    expect(error).toBeNull();
-    expect(data!.repo_mode).toBe("none");
-    expect(data!.protect_block_force_push).toBe(false);
-    expect(data!.protect_require_pull_request).toBe(false);
-    expect(data!.protect_required_reviewers).toBe(0);
-
-    // Additionally exercise the case the form must guard against: trying to
-    // save repo_mode='none' WITHOUT coercing protect_* should be rejected by
-    // the DB. This is the negative case the edit page's onFinish handles.
-    const seededB = await insertAssignment({
-      class_id: course.id,
-      name: `Cross Mode B ${RUN_PREFIX}`,
-      assignment_slug: `xmb-${SAFE_ID}`,
-      due_date: futureDue.toUTCString(),
-      repo_mode: "template_only_staff",
-      protect_block_force_push: true
-    });
-    const bad = await supabase
-      .from("assignments")
-      .update({ repo_mode: "none" }) // protect_block_force_push stays true → violation
-      .eq("id", seededB.id);
-    expect(bad.error).not.toBeNull();
+    // The form must clear them itself: the database refuses branch rules without a repository.
+    const bad = await supabase.from("assignments").update({ protect_block_force_push: true }).eq("id", seeded.id);
     expect(bad.error?.message).toMatch(/assignments_no_protection_when_no_repo/);
   });
 
-  // ---------------------------------------------------------------------------
-  // Scenario 8 — Submission mode = PR (form.tsx SubmissionModeSubform).
-  //
-  // PR submission mode is only offered for fork-based repo configs (the student
-  // has a fork to open a PR from), so these tests select
-  // `template_with_student_forks` before switching submission_mode to 'pr'. The
-  // upstream repo IS the handout (template_repo), shown read-only — there is no
-  // free-text upstream and no live install-check anymore.
-  //
-  // Save with a fork mode triggers assignment-create-handout-repo, which calls
-  // GitHub and isn't deterministic on the local stack, so (as in the repo_mode
-  // persistence scenario) we verify the saved row directly via the admin client
-  // rather than waiting for the post-save redirect.
-  // ---------------------------------------------------------------------------
+  test("an assignment that can't create its repositories says so, and can be changed to nothing to submit", async ({
+    page
+  }) => {
+    const seeded = await insertAssignment({
+      class_id: course.id,
+      name: `Stuck Groups ${RUN_PREFIX}`,
+      assignment_slug: `stk-${SAFE_ID}`,
+      due_date: futureDue.toUTCString(),
+      release_date: futureRelease.toUTCString(),
+      group_config: "groups",
+      min_group_size: 2,
+      max_group_size: 4
+    });
+    expect((await supabase.from("assignments").update({ template_repo: null }).eq("id", seeded.id)).error).toBeNull();
 
-  test("PR submission mode shows the upstream is the (read-only) handout repo", async ({ page }) => {
     await loginAsUser(page, instructor!, course);
-    await page.goto(`/course/${course.id}/manage/assignments/new`);
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
-
-    const modeSelect = page.locator('select[name="submission_mode"]');
-    await expect(modeSelect).toBeVisible();
-    // Default is push (page.tsx leaves submission_mode unset -> form defaults "push").
-    await expect(modeSelect).toHaveValue("push");
-
-    const baseBranchInput = page.getByLabel("Upstream base branch", { exact: false });
-    // Push mode: the PR-only fields are hidden.
-    await expect(baseBranchInput).toHaveCount(0);
-    await expect(page.getByText("Upstream repository (= handout)")).toHaveCount(0);
-
-    // PR mode is only offered for fork-based repo configs; switch to one so the
-    // 'pr' option becomes available.
-    await page.locator('select[name="repo_mode"]').selectOption("template_with_student_forks");
-
-    // Switch to PR mode: base branch, PR-identification, and the "Require an open
-    // pull request" toggle appear.
-    await modeSelect.selectOption("pr");
-    await expect(baseBranchInput).toBeVisible();
-    await expect(page.locator('select[name="pr_identification"]')).toBeVisible();
-    await expect(page.getByText("Require an open pull request")).toBeVisible();
-
-    // The upstream repo is the handout, shown read-only — NOT a free-text input
-    // with an install check. A brand-new assignment has no handout yet, so the
-    // "created when you save" note shows, and there is no Re-check button.
-    await expect(page.getByText("Upstream repository (= handout)")).toBeVisible();
-    await expect(page.getByText(/handout repository.*created when you save/i)).toBeVisible();
-    await expect(page.getByRole("button", { name: /Re-check installation/i })).toHaveCount(0);
+    await page.goto(`/course/${course.id}/manage/assignments/${seeded.id}/edit`);
+    await waitForEditFormLoaded(page, seeded.title);
+    await expect(onScreen(page.getByText("Repositories can't be created for this assignment"))).toBeVisible();
+    await expect(kindCard(page, "nothing")).toBeVisible();
+    await onScreen(page.getByRole("button", { name: /Change to "Nothing to submit"/ })).click();
+    await expect(onScreen(page.getByText("Save changes to finish"))).toBeVisible();
+    await saveButton(page).click();
+    await expect(async () => {
+      expect(await savedAssignment(seeded.title)).toMatchObject({ repo_mode: "no_submission", group_config: "groups" });
+    }).toPass({ timeout: 30_000 });
+    await expect(onScreen(page.getByText("Save changes to finish"))).toHaveCount(0);
   });
 
-  test("PR mode: PR columns round-trip on save and upstream follows the handout", async ({ page }) => {
-    await loginAsUser(page, instructor!, course);
-    await page.goto(`/course/${course.id}/manage/assignments/new`);
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
-
+  test("pull request settings are saved", async ({ page }) => {
     const title = `PR Round Trip ${RUN_PREFIX}`;
-    await page.getByLabel("Title", { exact: false }).fill(title);
-    await fillBaselineAssignmentFields(page, `prr-${RUN_PREFIX.slice(-6)}`);
-    // PR mode requires a fork-based repo config (the student PRs from their fork).
-    // The upstream is the handout, not a free-text repo, so there is nothing to
-    // type or install-check here.
-    await page.locator('select[name="repo_mode"]').selectOption("template_with_student_forks");
+    await loginAsUser(page, instructor!, course);
+    await openNewAssignment(page, course.id, "pull_request");
+    await fillBasics(page, { title, slug: slugFor("prr"), ...DATES });
+    // Pull requests are graded without the autograder.
+    await expect(page.getByRole("checkbox", { name: "Run the autograder" })).not.toBeChecked();
+    await expect(page.getByRole("checkbox", { name: "Run the autograder" })).toBeDisabled();
 
-    await page.locator('select[name="submission_mode"]').selectOption("pr");
-    // The PR-config fields the form still owns:
-    await page.getByLabel("Upstream base branch", { exact: false }).fill("develop");
-    await page.locator('select[name="pr_identification"]').selectOption("branch_convention");
-    await page.getByLabel("Head branch convention", { exact: false }).fill("^submission/.+$");
-    await toggleCheckboxByLabel(page, "Require an open pull request");
+    await openSettingsRow(page, "Pull requests");
+    await expect(page.getByText(/handout repository, which is created when you save/)).toBeVisible();
+    await page.getByLabel(/^Base branch/).fill("develop");
+    await page.getByLabel("How to find a student's pull request").selectOption("branch_convention");
+    await page.getByLabel(/^Branch name pattern/).fill("^submission/.+$");
+    await page.getByText("Require an open pull request", { exact: true }).click();
+    await createButton(page).click();
 
-    await page.getByRole("button", { name: "Save" }).click();
-
-    type Row = {
-      submission_mode: string;
-      upstream_repo: string | null;
-      template_repo: string | null;
-      upstream_base_branch: string | null;
-      pr_identification: string;
-      pr_branch_convention: string | null;
-      require_pr_open: boolean;
-    };
-    let data: Row | null = null;
-    await expect(async () => {
-      const r = await supabase
-        .from("assignments")
-        .select(
-          "submission_mode, upstream_repo, template_repo, upstream_base_branch, pr_identification, pr_branch_convention, require_pr_open"
-        )
-        .eq("class_id", course.id)
-        .eq("title", title)
-        .maybeSingle();
-      expect(r.error).toBeNull();
-      expect(r.data).not.toBeNull();
-      data = r.data as unknown as Row;
-    }).toPass({ timeout: 30_000 });
-    expect(data!.submission_mode).toBe("pr");
-    // Option A: the upstream repo IS the handout (template_repo), set when the
-    // handout is created — not written directly by the form. We don't assert their
-    // values here: handout creation calls GitHub, which is non-deterministic on the
-    // local stack, so this test scopes itself to the PR-config columns the form owns.
-    // The PR-config columns the form still owns round-trip.
-    expect(data!.upstream_base_branch).toBe("develop");
-    expect(data!.pr_identification).toBe("branch_convention");
-    expect(data!.pr_branch_convention).toBe("^submission/.+$");
-    expect(data!.require_pr_open).toBe(true);
+    expect(await savedAssignment(title)).toMatchObject({
+      submission_mode: "pr",
+      has_autograder: false,
+      upstream_base_branch: "develop",
+      pr_identification: "branch_convention",
+      pr_branch_convention: "^submission/.+$",
+      require_pr_open: true
+    });
   });
 });

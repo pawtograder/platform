@@ -304,7 +304,7 @@ describe("summarizeRepoReadiness", () => {
     });
     expect(summary.tone).toBe("error");
     expect(summary.retryableKinds).toEqual(["handout"]);
-    expect(isRepoSetupRetryable({ kind: "handout", row: undefined, missingForgejoHandout: true })).toBe(true);
+    expect(isRepoSetupRetryable({ kind: "handout", row: undefined, missingHandout: true })).toBe(true);
   });
 
   it("ignores failed solution row when hasAutograder is false", () => {
@@ -378,5 +378,40 @@ describe("summarizeRepoReadiness", () => {
     expect(summary.missingGradedParts).toBe(true);
     expect(summary.showInlineBanner).toBe(true);
     expect(summary.issueMessage).toContain("no graded parts");
+  });
+});
+
+describe("an assignment that creates repositories without a handout (#1282)", () => {
+  const summarize = (over: Partial<Parameters<typeof summarizeRepoReadiness>[0]> = {}) =>
+    summarizeRepoReadiness({
+      rows: {},
+      rowsLoaded: true,
+      checks: makeChecks({ template_repo: null }),
+      repoMode: "template_only_staff",
+      hasAutograder: true,
+      isForgejo: false,
+      hasTemplateRepo: false,
+      releaseDate: "2026-01-01T00:00:00Z",
+      ...over
+    });
+
+  it("is flagged on Assignment Home, with a way to create the handout", () => {
+    expect(summarize()).toMatchObject({
+      tone: "error",
+      label: "No handout",
+      showInlineBanner: true,
+      retryableKinds: ["handout"]
+    });
+  });
+
+  it("is not flagged before the setup rows load, or when setup has a row of its own", () => {
+    expect(summarize({ rowsLoaded: false }).label).not.toBe("No handout");
+    expect(
+      summarize({ rows: { handout: makeRow("handout", { state: "queued", repo_full_name: null }) } }).label
+    ).not.toBe("No handout");
+  });
+
+  it("is not flagged when repositories come from a prior assignment", () => {
+    expect(summarize({ repoMode: "fork_from_prior_assignment" }).label).not.toBe("No handout");
   });
 });

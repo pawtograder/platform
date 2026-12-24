@@ -11,8 +11,9 @@
  * - Edit-mode locks (always-locked identity fields + post-submission structural locks)
  *
  * Used by:
- * - `app/course/[course_id]/manage/assignments/new/form.tsx` (visibility, validation, locking, copy)
- * - `app/course/[course_id]/manage/assignments/new/page.tsx` (intro copy, create payload normalization)
+ * - `lib/assignmentKinds.ts` (the eight kinds the form offers, as combinations of the columns above)
+ * - `app/course/[course_id]/manage/assignments/new/form.tsx` (visibility, validation, locking)
+ * - `app/course/[course_id]/manage/assignments/new/page.tsx` (create payload normalization)
  * - `app/course/[course_id]/manage/assignments/[assignment_id]/edit/page.tsx` (edit payload normalization)
  *
  * Design invariants:
@@ -131,14 +132,6 @@ export type AssignmentFormLocks = {
   enable_repo_analytics: string | null;
 };
 
-export type AssignmentFormCopy = {
-  scheduleSubtitle: string;
-  releaseDateHelper: string;
-  dueDateHelper: string;
-  lateSubmissionsSubtitle: string;
-  advancedSettingsSubtitle: string;
-};
-
 export type AssignmentFormCapabilities = {
   mode: AssignmentFormMode;
   assignmentType: AssignmentType;
@@ -165,7 +158,6 @@ export type AssignmentFormCapabilities = {
   requiredFields: AssignmentFormRequiredFields;
   locks: AssignmentFormLocks;
   hiddenFieldKeys: readonly string[];
-  copy: AssignmentFormCopy;
 };
 
 export const LOCK_REASONS = {
@@ -173,10 +165,11 @@ export const LOCK_REASONS = {
   slugOnEdit: "Slug cannot be changed when editing an assignment",
   submissionsLoading: "Checking whether this assignment has submissions…",
   submissionsCheckError: "Could not check whether this assignment has submissions, so this setting is locked.",
-  groupConfigAfterSubmissions: "Submission type cannot be changed after submissions exist.",
-  repoModeAfterSubmissions: "Repository configuration cannot be changed after submissions exist.",
-  sourceAssignmentAfterSubmissions: "Source assignment cannot be changed after submissions exist.",
-  submissionModeAfterSubmissions: "Submission mode cannot be changed after submissions exist.",
+  groupConfigAfterSubmissions: "Can't change now that students have submitted.",
+  repoModeAfterSubmissions: "Can't change now that students have submitted.",
+  sourceAssignmentAfterSubmissions: "Can't change now that students have submitted.",
+  submissionModeAfterSubmissions: "Can't change now that students have submitted.",
+  sourceAssignmentWithHandout: "Can't change now that this assignment shares the prior assignment's handout.",
   autograderNoRepo:
     "The autograder runs as a GitHub Actions workflow in the student repository, so it is unavailable for assignments with no repository.",
   autograderPrMode:
@@ -184,7 +177,7 @@ export const LOCK_REASONS = {
   branchProtectionNoSubmission:
     "Branch protection is unavailable: this assignment has no repository and no student submission.",
   branchProtectionNoRepo: "Branch protection is unavailable when the assignment has no repository.",
-  leaderboardRequiresAutograder: "Enable the autograder above to show an autograder leaderboard to students."
+  leaderboardRequiresAutograder: "Needs the autograder."
 } as const;
 
 export function normalizeAssignmentType(value: string | null | undefined): AssignmentType {
@@ -212,6 +205,78 @@ export function normalizeGroupConfig(value: string | null | undefined): Assignme
     return value;
   }
   return "individual";
+}
+
+/** Whether a saved row names a handout. The database trims the name, so blank text doesn't count. */
+export function hasHandout(saved: Pick<SavedHostValues, "template_repo"> | null | undefined): boolean {
+  return !!saved?.template_repo?.trim();
+}
+
+/** The handout belongs to the prior assignment, and nothing moves this one to a different handout. */
+function sharesPriorHandout(saved: SavedHostValues | null | undefined): boolean {
+  return saved?.repo_mode === "fork_from_prior_assignment" && hasHandout(saved);
+}
+
+/**
+ * Whether `repoMode` would trade the handout a saved assignment has for a different owner's. One
+ * mode uses the prior assignment's handout and the others use the assignment's own, and nothing
+ * moves an assignment from one to the other.
+ */
+export function swapsHandoutOwner(
+  saved: SavedHostValues | null | undefined,
+  repoMode: string | null | undefined
+): boolean {
+  if (!hasHandout(saved) || !repoMode || repoMode === "none" || repoMode === "no_submission") return false;
+  return (saved?.repo_mode === "fork_from_prior_assignment") !== (repoMode === "fork_from_prior_assignment");
+}
+
+/**
+ * Whether saving `next` would leave a released assignment with no handout to copy. Mirrors the
+ * `assignments_require_repo_source` trigger, including its exception for an assignment that was
+ * already released that way, so other settings on it can still be edited.
+ */
+export function releasesWithoutHandout({
+  saved,
+  assignmentType,
+  repoMode,
+  release,
+  now = new Date()
+}: {
+  saved: (SavedHostValues & { release_date?: string | null; source_assignment_id?: number | null }) | null | undefined;
+  assignmentType: string | null | undefined;
+  repoMode: string | null | undefined;
+  release: Date | null;
+  now?: Date;
+}): boolean {
+  if (!saved || hasHandout(saved)) return false;
+  if (normalizeAssignmentType(assignmentType) !== "code") return false;
+  if (repoMode !== "template_only_staff" && repoMode !== "template_with_student_forks") return false;
+  if (!release || release > now) return false;
+  const wasReleased = !saved.release_date || new Date(saved.release_date) <= now;
+  const lackedSource =
+    saved.repo_mode === "template_only_staff" ||
+    saved.repo_mode === "template_with_student_forks" ||
+    (saved.repo_mode === "fork_from_prior_assignment" && !saved.source_assignment_id);
+  return !(wasReleased && lackedSource);
+}
+
+/** Why students can't continue from `source`, or null when they can. */
+export function priorAssignmentProblem({
+  source,
+  hasAutograder
+}: {
+  source: { title: string; template_repo?: string | null; has_autograder?: boolean | null };
+  /** The autograder setting this assignment will be saved with. */
+  hasAutograder: boolean;
+}): string | null {
+  if (!hasHandout(source)) {
+    return `"${source.title}" doesn't have a handout yet, so students can't continue from it. Finish its setup first, or choose another assignment.`;
+  }
+  const sourceHasAutograder = source.has_autograder !== false;
+  if (sourceHasAutograder !== hasAutograder) {
+    return `"${source.title}" has the autograder ${sourceHasAutograder ? "on" : "off"}. Both assignments use the same handout, so this one needs the same setting.`;
+  }
+  return null;
 }
 
 function resolvePostSubmissionLock(
@@ -368,12 +433,12 @@ export function resolveAssignmentFormCapabilities(input: AssignmentFormCapabilit
         )
       : null,
     source_assignment_id: showSourceAssignment
-      ? resolvePostSubmissionLock(
+      ? (resolvePostSubmissionLock(
           mode,
           hasSubmissions,
           input.submissionLockStatus,
           LOCK_REASONS.sourceAssignmentAfterSubmissions
-        )
+        ) ?? (mode === "edit" && sharesPriorHandout(input.saved) ? LOCK_REASONS.sourceAssignmentWithHandout : null))
       : null,
     submission_mode: showSubmissionMode
       ? resolvePostSubmissionLock(
@@ -426,33 +491,6 @@ export function resolveAssignmentFormCapabilities(input: AssignmentFormCapabilit
   if (!showLeaderboard) hiddenFieldKeys.push("show_leaderboard");
   if (!showRepoAnalytics) hiddenFieldKeys.push("enable_repo_analytics");
 
-  // Contextual copy
-  const advancedParts = ["Regrade deadline", "anonymous grading"];
-  if (showLeaderboard) advancedParts.push("leaderboard");
-  if (showRepoAnalytics) advancedParts.push("repository analytics");
-
-  const copy: AssignmentFormCopy = {
-    scheduleSubtitle: isPaperExam
-      ? "When students can see the exam and when it takes place."
-      : isNoSubmission
-        ? "When students can see this assignment and its scheduled due date."
-        : "When students can see and submit the assignment, including optional lab-based due dates.",
-    releaseDateHelper: isRepoBacked
-      ? "Date that students can see the assignment. Student repositories will be created at the release date. Ensure all handout materials are in place before this time."
-      : isPaperExam
-        ? "Date that students can see the exam. Past dates are allowed for exams already administered on paper."
-        : "Date that students can see the assignment.",
-    dueDateHelper: isPaperExam
-      ? "Date and time of the exam (shown to students on the course schedule)."
-      : isNoSubmission
-        ? "Target due date shown to students on the course schedule (no online student submission is collected)."
-        : "No submissions accepted after this time unless late submissions are allowed",
-    lateSubmissionsSubtitle: showAllowNotGradedSubmissions
-      ? "How work submitted after the due date is handled — late tokens and ungraded late submissions."
-      : "How work submitted after the due date is handled using late tokens.",
-    advancedSettingsSubtitle: advancedParts.join(", ")
-  };
-
   return {
     mode,
     assignmentType,
@@ -478,53 +516,8 @@ export function resolveAssignmentFormCapabilities(input: AssignmentFormCapabilit
     sections,
     requiredFields,
     locks,
-    hiddenFieldKeys,
-    copy
+    hiddenFieldKeys
   };
-}
-
-/**
- * Intro copy shown at the top of `/manage/assignments/new`, kept in lockstep with the matrix.
- */
-export function getCreateAssignmentIntroCopy({
-  capabilities,
-  cloudWorkspacesOn,
-  courseGitHubOrg
-}: {
-  capabilities: AssignmentFormCapabilities;
-  cloudWorkspacesOn: boolean;
-  courseGitHubOrg?: string | null;
-}): string {
-  if (capabilities.isPaperExam) {
-    return "Create a new paper exam for your course, and a new gradebook column will be created to track grades. After creating the assignment, you will upload the exam template, define question regions, and upload scanned student exams for OCR and grading.";
-  }
-  if (capabilities.isQuiz) {
-    return "Create a new in-app quiz or worksheet for your course, and a new gradebook column will be created to track grades. After creating the assignment, you will build questions and configure objective answer keys and grading.";
-  }
-  if (capabilities.isSurvey) {
-    return "Create a new required survey assignment for your course, and a new gradebook column will be created to track grades. After creating the assignment, you will configure and link the survey.";
-  }
-  if (capabilities.isNoSubmission) {
-    return "Create a new manual assignment for your course, and a new gradebook column will be created to track grades. Students do not submit files or use a repository; staff record grades directly using the rubric.";
-  }
-  if (capabilities.isFileUpload) {
-    return "Create a new file-upload assignment for your course, and a new gradebook column will be created to track grades. Students will upload submission files directly in Pawtograder without a Git repository.";
-  }
-  const isForgejoSelected = cloudWorkspacesOn && capabilities.gitProvider === "forgejo";
-  const base =
-    `Create a new programming assignment for your course. Each student will automatically have a ` +
-    `${isForgejoSelected ? "Forgejo" : "GitHub"} repository created for them to submit their work, and a new ` +
-    `gradebook column will be created to track grades. After creating the assignment, you will be able to ` +
-    `customize the grading configuration further and edit the handout and grader repositories.`;
-  if (!isForgejoSelected) {
-    return base;
-  }
-  return (
-    base +
-    (courseGitHubOrg
-      ? ` The grader repository stays on GitHub and is created in ${courseGitHubOrg}.`
-      : " The grader repository stays on GitHub, and you choose it on the Autograder page.")
-  );
 }
 
 // ---------------------------------------------------------------------------
@@ -588,6 +581,129 @@ export type SelfReviewSavePayload = {
   class_id: string | number;
 };
 
+/** A combination of settings that can't be saved, worded for the instructor. */
+export class AssignmentConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AssignmentConfigurationError";
+  }
+}
+
+/**
+ * Checks the settings that decide where student repositories come from. Create and edit both call
+ * this before they write anything. The database refuses the same combinations.
+ */
+export function assertAssignmentRepoSource(values: Record<string, unknown>): void {
+  if (normalizeAssignmentType(values.assignment_type as string | undefined) !== "code") return;
+  if (!values.repo_mode) {
+    throw new AssignmentConfigurationError("Choose what students will turn in before saving.");
+  }
+  if (values.repo_mode === "fork_from_prior_assignment" && !values.source_assignment_id) {
+    throw new AssignmentConfigurationError("Choose the prior assignment that students continue from.");
+  }
+}
+
+/**
+ * Clears every column the chosen kind of assignment doesn't use, in place. The create and edit save
+ * paths both go through here (#1282), so the two can't drift apart on what a valid row looks like.
+ * Rules 3 to 5 on `normalizeAssignmentEditPayload` document each group.
+ */
+export function applyAssignmentModeInvariants(
+  assignmentValues: Record<string, unknown>,
+  capabilities: AssignmentFormCapabilities,
+  saved?: SavedAssignmentSnapshot | null
+): void {
+  // Quizzes, exams and surveys.
+  if (!capabilities.isCode) {
+    assignmentValues.group_config = "individual";
+    assignmentValues.min_group_size = null;
+    assignmentValues.max_group_size = null;
+    assignmentValues.allow_student_formed_groups = false;
+    assignmentValues.group_formation_deadline = null;
+    assignmentValues.repo_mode = "none";
+    assignmentValues.source_assignment_id = null;
+    assignmentValues.template_repo = null;
+    assignmentValues.has_autograder = false;
+    assignmentValues.protect_block_force_push = false;
+    assignmentValues.protect_require_pull_request = false;
+    assignmentValues.protect_required_reviewers = 0;
+    assignmentValues.submission_mode = "push";
+    assignmentValues.upstream_repo = null;
+    assignmentValues.pr_branch_convention = null;
+    assignmentValues.require_pr_open = false;
+    assignmentValues.allow_not_graded_submissions = false;
+    assignmentValues.show_leaderboard = false;
+    assignmentValues.enable_repo_analytics = false;
+    if (capabilities.isPaperExam) {
+      assignmentValues.max_late_tokens = 0;
+      assignmentValues.require_tokens_before_due_date = true;
+    }
+  } else {
+    // Code without a repository (`none` / `no_submission`).
+    if (capabilities.isNoRepo) {
+      assignmentValues.protect_block_force_push = false;
+      assignmentValues.protect_require_pull_request = false;
+      assignmentValues.protect_required_reviewers = 0;
+      assignmentValues.template_repo = null;
+      assignmentValues.has_autograder = false;
+      assignmentValues.source_assignment_id = null;
+      assignmentValues.submission_mode = "push";
+      assignmentValues.upstream_repo = null;
+      assignmentValues.pr_branch_convention = null;
+      assignmentValues.require_pr_open = false;
+      assignmentValues.allow_not_graded_submissions = false;
+      assignmentValues.show_leaderboard = false;
+      assignmentValues.enable_repo_analytics = false;
+      if (capabilities.isNoSubmission) {
+        assignmentValues.max_late_tokens = 0;
+        assignmentValues.require_tokens_before_due_date = true;
+      }
+    } else {
+      // Code with a repository.
+      // The database only accepts 0 to 5 here, so a count left behind in the hidden field, or a
+      // cleared one (NaN), must not reach it. A row already on Forgejo keeps what it has (#1091).
+      if ("protect_required_reviewers" in assignmentValues && saved?.git_provider !== "forgejo") {
+        const reviewers = Number(assignmentValues.protect_required_reviewers);
+        assignmentValues.protect_required_reviewers =
+          assignmentValues.protect_require_pull_request === true && reviewers > 0 ? reviewers : 0;
+      }
+      if (assignmentValues.repo_mode !== "fork_from_prior_assignment") {
+        assignmentValues.source_assignment_id = null;
+      }
+      // Moving to Forgejo (#1091) writes the settings the form shows off and disabled for it.
+      // An assignment ALREADY saved on Forgejo preserves its stored values untouched.
+      if (assignmentValues.git_provider === "forgejo" && saved?.git_provider !== "forgejo") {
+        assignmentValues.protect_block_force_push = false;
+        assignmentValues.protect_require_pull_request = false;
+        assignmentValues.protect_required_reviewers = 0;
+        assignmentValues.enable_repo_analytics = false;
+      }
+      // Enforce submission_mode consistency: template_only_staff cannot use PR mode.
+      if (!capabilities.canUsePrSubmission && assignmentValues.submission_mode === "pr") {
+        assignmentValues.submission_mode = "push";
+      }
+      if (assignmentValues.submission_mode === "pr") {
+        assignmentValues.has_autograder = false;
+        assignmentValues.allow_not_graded_submissions = false;
+        assignmentValues.show_leaderboard = false;
+        assignmentValues.upstream_repo = assignmentValues.template_repo ?? null;
+        const convention = ((assignmentValues.pr_branch_convention as string | null | undefined) ?? "").trim();
+        assignmentValues.pr_branch_convention = convention || null;
+        if (assignmentValues.pr_identification === "branch_convention" && !convention) {
+          assignmentValues.pr_identification = "base_branch";
+        }
+      } else {
+        assignmentValues.upstream_repo = null;
+        assignmentValues.pr_branch_convention = null;
+        assignmentValues.require_pr_open = false;
+        if (assignmentValues.has_autograder === false && "show_leaderboard" in assignmentValues) {
+          assignmentValues.show_leaderboard = false;
+        }
+      }
+    }
+  }
+}
+
 /**
  * Builds the exact insert payloads for `assignments` and `assignment_self_review_settings`
  * on create, enforcing every matrix invariant in one place.
@@ -611,6 +727,7 @@ export function buildAssignmentCreatePayload({
   willCreateRepos: boolean;
   isForgejo: boolean;
 } {
+  assertAssignmentRepoSource(formValues);
   const rawProvider = cloudWorkspacesOn ? (formValues.git_provider as string | null | undefined) : "github";
   const isSelfReviewEnabled = formValues.eval_config === "use_eval";
   const rawMinutesAfterLab = formValues.minutes_due_after_lab;
@@ -633,17 +750,7 @@ export function buildAssignmentCreatePayload({
 
   const isForgejo = capabilities.isCode && cloudWorkspacesOn && capabilities.gitProvider === "forgejo";
   const willCreateRepos = capabilities.isRepoBacked;
-  const isFork = capabilities.effectiveRepoMode === "fork_from_prior_assignment";
   const isPr = capabilities.isPrMode;
-
-  const prBranchConvention = isPr
-    ? ((formValues.pr_branch_convention as string | undefined) || "").trim() || null
-    : null;
-  const prIdentification = isPr
-    ? formValues.pr_identification === "branch_convention" && !prBranchConvention
-      ? "base_branch"
-      : (formValues.pr_identification as string | undefined) || "base_branch"
-    : "base_branch";
 
   const selfReviewPayload: SelfReviewSavePayload = {
     enabled: isSelfReviewEnabled,
@@ -671,10 +778,9 @@ export function buildAssignmentCreatePayload({
       : false,
     permit_empty_submissions: false,
     total_points: formValues.total_points,
-    template_repo: capabilities.isNoRepo ? null : formValues.template_repo,
+    template_repo: formValues.template_repo,
     submission_files: formValues.submission_files,
     assignment_type: capabilities.assignmentType,
-    // Coerced to false for no-repo and PR modes (mirrors assignments_coerce_has_autograder_trg).
     has_autograder: capabilities.effectiveHasAutograder,
     has_handgrader: true,
     class_id: classId,
@@ -698,23 +804,18 @@ export function buildAssignmentCreatePayload({
       ? (values.group_formation_deadline as string) || null
       : null,
     repo_mode: capabilities.effectiveRepoMode,
-    source_assignment_id: isFork ? formValues.source_assignment_id || null : null,
-    // DB constraint `assignments_no_protection_when_no_repo` rejects non-default protect_* on no-repo modes.
-    // Forgejo shows branch protection off and disabled on create, so write what it shows.
-    protect_block_force_push:
-      capabilities.isNoRepo || isForgejo ? false : formValues.protect_block_force_push !== false,
-    protect_require_pull_request:
-      capabilities.isNoRepo || isForgejo ? false : formValues.protect_require_pull_request === true,
-    protect_required_reviewers:
-      capabilities.isNoRepo || isForgejo ? 0 : Number(formValues.protect_required_reviewers || 0),
+    source_assignment_id: formValues.source_assignment_id || null,
+    protect_block_force_push: formValues.protect_block_force_push !== false,
+    protect_require_pull_request: formValues.protect_require_pull_request === true,
+    protect_required_reviewers: Number(formValues.protect_required_reviewers || 0),
     submission_mode: capabilities.effectiveSubmissionMode,
-    upstream_repo: isPr ? formValues.template_repo || null : null,
     upstream_base_branch: isPr ? (formValues.upstream_base_branch as string) || "main" : "main",
-    pr_identification: prIdentification,
-    pr_branch_convention: prBranchConvention,
-    require_pr_open: isPr ? formValues.require_pr_open === true : false,
+    pr_identification: isPr ? (formValues.pr_identification as string | undefined) || "base_branch" : "base_branch",
+    pr_branch_convention: formValues.pr_branch_convention,
+    require_pr_open: formValues.require_pr_open === true,
     ...(isForgejo ? { git_provider: "forgejo" } : {})
   };
+  applyAssignmentModeInvariants(assignmentPayload, capabilities);
 
   return {
     capabilities,
@@ -726,19 +827,62 @@ export function buildAssignmentCreatePayload({
 }
 
 /**
+ * Columns the server fills in after the assignment is created. The edit form carries them along
+ * because it loads the whole row, but has no field for them.
+ */
+const SERVER_MANAGED_COLUMNS = [
+  "archived_at",
+  "autograder_points",
+  "created_at",
+  "gradebook_column_id",
+  "grading_rubric_id",
+  "handout_url",
+  "latest_template_sha",
+  "meta_grading_rubric_id",
+  "self_review_rubric_id",
+  "self_review_setting_id",
+  "skip_repo_setup",
+  "student_repo_prefix",
+  "template_repo",
+  "updated_at",
+  "upstream_repo"
+] as const;
+
+/**
+ * The columns an edit should write: everything except server-managed columns this save didn't
+ * change. A page opened before the handout finished setting up holds `template_repo: null`, and
+ * writing that back would detach the handout created in the meantime. Switching to a kind without
+ * repositories still clears the handout, whatever the page loaded with.
+ */
+export function assignmentColumnsToWrite(
+  values: Record<string, unknown>,
+  loaded: Record<string, unknown> | null | undefined
+): Record<string, unknown> {
+  const columns = { ...values };
+  if (!loaded) return columns;
+  const detachesHandout = columns.repo_mode === "none" || columns.repo_mode === "no_submission";
+  for (const key of SERVER_MANAGED_COLUMNS) {
+    if (detachesHandout && (key === "template_repo" || key === "upstream_repo")) continue;
+    if (key in columns && (columns[key] ?? null) === (loaded[key] ?? null)) delete columns[key];
+  }
+  return columns;
+}
+
+/**
  * Pure normalization for the Edit Assignment save path (`edit/page.tsx`).
  *
  * Documented coercion rules (every coercion below exists for a DB constraint or runtime invariant;
  * untouched fields outside these rules are preserved as saved):
  *
  * 1. **Self-review extraction**: Extracts `selfReviewValues` ONLY when `selfReviewSettingFetched`
- *    is true and `values.eval_config !== undefined` (prevents silently disabling self-review if
+ *    (the settings row was actually read) is true and `values.eval_config !== undefined` (prevents silently disabling self-review if
  *    Save is clicked before the secondary settings query resolves). Always strips the four
  *    non-column self-review fields from `assignmentValues`.
  * 2. **Edit locks**: Pins `assignment_type` and `slug` to `saved` when present. When
  *    `hasSubmissions` is true on a code assignment, also pins `group_config`, `repo_mode`,
  *    `source_assignment_id`, and `submission_mode` to `saved` so structural modes cannot change
- *    under existing submissions.
+ *    under existing submissions. `source_assignment_id` is also pinned once the assignment shares
+ *    the prior assignment's handout.
  * 3. **Non-code assignments (`exam`, `quiz`, `survey`)**:
  *    - Coerces group fields to `individual` / `null` / `false` (DB trigger rejects grouped students
  *      on non-code submission RPCs).
@@ -765,6 +909,7 @@ export function buildAssignmentCreatePayload({
  * 5. **Code repo-backed modes**:
  *    - Clears `source_assignment_id = null` unless `repo_mode === "fork_from_prior_assignment"`.
  *    - Forces `submission_mode = "push"` when `repo_mode` does not support forks (`template_only_staff`).
+ *    - `protect_required_reviewers` is 0 unless pull requests are required, and when it is blank.
  *    - In `pr` mode: coerces `has_autograder = false`, `allow_not_graded_submissions = false`,
  *      `show_leaderboard = false`, syncs `upstream_repo = template_repo ?? null`, trims
  *      `pr_branch_convention`, and falls back `pr_identification` from `branch_convention` to
@@ -846,6 +991,9 @@ export function normalizeAssignmentEditPayload({
       assignmentValues.submission_mode = saved.submission_mode;
     }
   }
+  if (sharesPriorHandout(saved) && assignmentValues.repo_mode === "fork_from_prior_assignment") {
+    assignmentValues.source_assignment_id = saved?.source_assignment_id;
+  }
 
   const isForgejo = ((assignmentValues.git_provider ?? saved?.git_provider) as string | undefined) === "forgejo";
 
@@ -870,88 +1018,8 @@ export function normalizeAssignmentEditPayload({
     assignmentValues.minutes_due_after_lab = null;
   }
 
-  // 4. Non-code assignment invariant coercions.
-  if (!capabilities.isCode) {
-    assignmentValues.group_config = "individual";
-    assignmentValues.min_group_size = null;
-    assignmentValues.max_group_size = null;
-    assignmentValues.allow_student_formed_groups = false;
-    assignmentValues.group_formation_deadline = null;
-    assignmentValues.repo_mode = "none";
-    assignmentValues.source_assignment_id = null;
-    assignmentValues.template_repo = null;
-    assignmentValues.has_autograder = false;
-    assignmentValues.protect_block_force_push = false;
-    assignmentValues.protect_require_pull_request = false;
-    assignmentValues.protect_required_reviewers = 0;
-    assignmentValues.submission_mode = "push";
-    assignmentValues.upstream_repo = null;
-    assignmentValues.pr_branch_convention = null;
-    assignmentValues.require_pr_open = false;
-    assignmentValues.allow_not_graded_submissions = false;
-    assignmentValues.show_leaderboard = false;
-    assignmentValues.enable_repo_analytics = false;
-    if (capabilities.isPaperExam) {
-      assignmentValues.max_late_tokens = 0;
-      assignmentValues.require_tokens_before_due_date = true;
-    }
-  } else {
-    // 4. Code no-repo modes (`none` / `no_submission`).
-    if (capabilities.isNoRepo) {
-      assignmentValues.protect_block_force_push = false;
-      assignmentValues.protect_require_pull_request = false;
-      assignmentValues.protect_required_reviewers = 0;
-      assignmentValues.template_repo = null;
-      assignmentValues.has_autograder = false;
-      assignmentValues.source_assignment_id = null;
-      assignmentValues.submission_mode = "push";
-      assignmentValues.upstream_repo = null;
-      assignmentValues.pr_branch_convention = null;
-      assignmentValues.require_pr_open = false;
-      assignmentValues.allow_not_graded_submissions = false;
-      assignmentValues.show_leaderboard = false;
-      assignmentValues.enable_repo_analytics = false;
-      if (capabilities.isNoSubmission) {
-        assignmentValues.max_late_tokens = 0;
-        assignmentValues.require_tokens_before_due_date = true;
-      }
-    } else {
-      // 5. Code repo-backed modes.
-      if (assignmentValues.repo_mode !== "fork_from_prior_assignment") {
-        assignmentValues.source_assignment_id = null;
-      }
-      // Moving to Forgejo (#1091) writes the settings the form shows off and disabled for it.
-      // An assignment ALREADY saved on Forgejo preserves its stored values untouched.
-      if (assignmentValues.git_provider === "forgejo" && saved?.git_provider !== "forgejo") {
-        assignmentValues.protect_block_force_push = false;
-        assignmentValues.protect_require_pull_request = false;
-        assignmentValues.protect_required_reviewers = 0;
-        assignmentValues.enable_repo_analytics = false;
-      }
-      // Enforce submission_mode consistency: template_only_staff cannot use PR mode.
-      if (!capabilities.canUsePrSubmission && assignmentValues.submission_mode === "pr") {
-        assignmentValues.submission_mode = "push";
-      }
-      if (assignmentValues.submission_mode === "pr") {
-        assignmentValues.has_autograder = false;
-        assignmentValues.allow_not_graded_submissions = false;
-        assignmentValues.show_leaderboard = false;
-        assignmentValues.upstream_repo = assignmentValues.template_repo ?? null;
-        const convention = ((assignmentValues.pr_branch_convention as string | null | undefined) ?? "").trim();
-        assignmentValues.pr_branch_convention = convention || null;
-        if (assignmentValues.pr_identification === "branch_convention" && !convention) {
-          assignmentValues.pr_identification = "base_branch";
-        }
-      } else {
-        assignmentValues.upstream_repo = null;
-        assignmentValues.pr_branch_convention = null;
-        assignmentValues.require_pr_open = false;
-        if (assignmentValues.has_autograder === false && "show_leaderboard" in assignmentValues) {
-          assignmentValues.show_leaderboard = false;
-        }
-      }
-    }
-  }
+  // 4 and 5. Everything the chosen kind doesn't use, shared with the create path.
+  applyAssignmentModeInvariants(assignmentValues, capabilities, saved);
 
   return {
     assignmentValues,

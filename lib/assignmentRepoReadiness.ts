@@ -89,16 +89,40 @@ export function isRepoSetupPending(state: RepoSetupState | undefined): boolean {
 export function isRepoSetupRetryable({
   kind,
   row,
-  missingForgejoHandout
+  missingHandout
 }: {
   kind: RepoSetupKind;
   row: RepoSetupRowLike | undefined;
-  missingForgejoHandout?: boolean;
+  missingHandout?: boolean;
 }): boolean {
   if (row?.state === "failed") return true;
   if (row?.state === "skipped" && !row.repo_full_name) return true;
-  if (kind === "handout" && !row && !!missingForgejoHandout) return true;
+  if (kind === "handout" && !row && !!missingHandout) return true;
   return false;
+}
+
+/**
+ * Whether an assignment gives students a handout but has none, with no setup row to say so (#1282).
+ * On GitHub that is an assignment older than setup rows. On Forgejo the handout is created directly,
+ * so a row may never exist. An explicit skip is reported on its own.
+ */
+export function isHandoutMissing({
+  repoMode,
+  isForgejo,
+  hasTemplateRepo,
+  handoutRow,
+  rowsLoaded
+}: {
+  repoMode: string | null | undefined;
+  isForgejo: boolean;
+  hasTemplateRepo: boolean;
+  handoutRow: RepoSetupRowLike | undefined;
+  rowsLoaded: boolean;
+}): boolean {
+  if (hasTemplateRepo || NO_REPO_MODES.has(repoMode ?? "")) return false;
+  if (isForgejo) return handoutRow?.state !== "skipped" && !isRepoSetupPending(handoutRow?.state);
+  // A fork of a prior assignment records its handout from that assignment.
+  return rowsLoaded && !handoutRow && repoMode !== "fork_from_prior_assignment";
 }
 
 export function getAssignmentLifecycleStatus(
@@ -229,6 +253,7 @@ export function summarizeRepoReadiness({
   isForgejo,
   hasTemplateRepo,
   releaseDate,
+  rowsLoaded = false,
   nowMs = Date.now()
 }: {
   rows: Partial<Record<RepoSetupKind, RepoSetupRowLike>>;
@@ -239,6 +264,8 @@ export function summarizeRepoReadiness({
   isForgejo: boolean;
   hasTemplateRepo: boolean;
   releaseDate?: string | null;
+  /** Whether `rows` has finished loading, so that an absent row means there is none. */
+  rowsLoaded?: boolean;
   nowMs?: number;
 }): RepoReadinessSummary {
   if (NO_REPO_MODES.has(repoMode ?? "")) {
@@ -258,16 +285,20 @@ export function summarizeRepoReadiness({
     };
   }
 
-  // Respect explicit skip_repo_setup rows (state === "skipped") on Forgejo instead of treating them as failures.
-  const missingForgejoHandout =
-    isForgejo && !hasTemplateRepo && rows.handout?.state !== "skipped" && !isRepoSetupPending(rows.handout?.state);
+  const missingHandout = isHandoutMissing({
+    repoMode,
+    isForgejo,
+    hasTemplateRepo: hasTemplateRepo || !!checks?.template_repo,
+    handoutRow: rows.handout,
+    rowsLoaded
+  });
 
   const relevantKinds: RepoSetupKind[] = hasAutograder ? ["handout", "solution"] : ["handout"];
   const retryableKinds = relevantKinds.filter((kind) =>
     isRepoSetupRetryable({
       kind,
       row: rows[kind],
-      missingForgejoHandout: kind === "handout" ? missingForgejoHandout : false
+      missingHandout: kind === "handout" ? missingHandout : false
     })
   );
 
@@ -283,17 +314,32 @@ export function summarizeRepoReadiness({
   const releasingSoon =
     releaseMs !== null && Number.isFinite(releaseMs) && releaseMs > nowMs && releaseMs - nowMs <= 24 * 60 * 60 * 1000;
 
-  const failedKinds = relevantKinds.filter(
-    (k) => rows[k]?.state === "failed" || (k === "handout" && missingForgejoHandout)
-  );
+  const failedKinds = relevantKinds.filter((k) => rows[k]?.state === "failed" || (k === "handout" && missingHandout));
   const retryingKinds = relevantKinds.filter((k) => rows[k]?.state === "queued" && !!rows[k]?.last_error);
   const pendingKinds = relevantKinds.filter((k) => isRepoSetupPending(rows[k]?.state));
   const blockingKinds = relevantKinds.filter((k) => {
-    if (k === "handout" && missingForgejoHandout) return true;
+    if (k === "handout" && missingHandout) return true;
     const row = rows[k];
     return row && row.state !== "ready" && row.state !== "skipped";
   });
   const skippedWithoutRepoKinds = relevantKinds.filter((k) => rows[k]?.state === "skipped" && !rows[k]?.repo_full_name);
+
+  if (missingHandout && !rows.handout && !isForgejo) {
+    return {
+      applicable: true,
+      tone: "error",
+      label: "No handout",
+      issueTitle: "This assignment creates repositories but has no handout.",
+      issueMessage: "Create the handout from setup details, or edit the assignment to change what students turn in.",
+      showInlineBanner: true,
+      passedCount,
+      totalCount,
+      missingGradedParts,
+      checksLoadFailed: false,
+      items,
+      retryableKinds
+    };
+  }
 
   if (failedKinds.length > 0) {
     return {

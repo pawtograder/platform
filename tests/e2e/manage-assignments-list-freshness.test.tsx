@@ -3,6 +3,7 @@ import { TZDate } from "@date-fns/tz";
 import { addDays } from "date-fns";
 import { expect, test } from "../global-setup";
 import type { Page } from "@playwright/test";
+import { chooseKind, createButton, fillBasics } from "./assignmentFormHelpers";
 import { createClass, createUserInClass, getTestRunPrefix, loginAsUser, TestingUser } from "./TestingUtils";
 
 // Regression coverage for issue #937: after creating an assignment, navigating back to Manage
@@ -28,10 +29,6 @@ const futureRelease = addDays(new TZDate(new Date(), "America/New_York"), 1);
 futureRelease.setHours(9, 0, 0, 0);
 const futureDue = addDays(new TZDate(new Date(), "America/New_York"), 14);
 futureDue.setHours(9, 0, 0, 0);
-
-function toDateTimeLocal(date: Date): string {
-  return new TZDate(date, "America/New_York").toISOString().slice(0, -13);
-}
 
 /**
  * Selects by href rather than accessible name: the mobile and desktop navs are both in the DOM,
@@ -77,17 +74,13 @@ test.describe("Manage Assignments list freshness", () => {
 
     // 2. Client-side navigation away, so the list payload stays cached.
     await page.getByRole("link", { name: "New Assignment" }).click();
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "New Assignment" })).toBeVisible();
 
-    // 3. Create. repo_mode "none" keeps the flow off GitHub, so the redirect to the autograder
+    // 3. Create. A file upload keeps the flow off GitHub, so the redirect to the autograder
     //    tab is not gated on handout-repo creation.
-    await page.getByLabel("Title", { exact: false }).fill(title);
-    await page.getByLabel("Slug", { exact: false }).fill(slug);
-    await page.getByLabel(/^Release date/i).fill(toDateTimeLocal(futureRelease));
-    await page.getByLabel(/^Due date/i).fill(toDateTimeLocal(futureDue));
-    await page.getByLabel("Points possible", { exact: false }).fill("100");
-    await page.locator('select[name="repo_mode"]').selectOption("none");
-    await page.getByRole("button", { name: "Save" }).click();
+    await chooseKind(page, "upload");
+    await fillBasics(page, { title, slug, release: futureRelease, due: futureDue });
+    await createButton(page).click();
 
     await expect(page).toHaveURL(/\/manage\/assignments\/\d+\/autograder/, { timeout: 60_000 });
 
