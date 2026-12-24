@@ -2558,6 +2558,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   apply_autograder_solution_config: "none",
   apply_late_token_extension: { $: "none", "$.tokens_needed": "grade", "$.tokens_remaining": "grade" },
   assignment_due_date_exception_lock_key: "none",
+  assignment_has_repo_source: "none",
   assignment_repo_setup_jobs_dead_lettered: {
     "$[*].assignment_id": "none",
     "$[*].dead_lettered_at": "none",
@@ -2655,6 +2656,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     $: "none",
     "$.summary.skipped_org_mismatch_details[*].repository": "handle"
   },
+  cleanup_unprovisioned_repositories: "none",
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe. Its raised messages contain only ids.
   clear_all_incomplete_review_assignments: { $: "none", "$.error": "free_text" },
   clear_discord_tracking_for_class: "none",
@@ -2923,6 +2925,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].title": "none",
     "$[*].total_points": "none"
   },
+  // Staff-only: booleans and counts.
+  get_assignment_config_health: "none",
   // Staff-only readiness metadata (staff repo names, SHAs, booleans, graded-parts count); no personal data.
   get_assignment_repo_setup_checks: "none",
   get_async_github_metrics: {

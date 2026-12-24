@@ -76,6 +76,8 @@ test.describe("Repository host picker and GitHub prompts", () => {
     repoRowAssignment = await insertAssignment({
       class_id: flagOn.id,
       due_date: due,
+      // Unreleased, because a released assignment can't lose its handout (#1282).
+      release_date: addDays(new Date(), 7).toISOString(),
       name: `Repo Row HW ${suffix}`,
       assignment_slug: `rr-${suffix}`
     });

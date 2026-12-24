@@ -14378,6 +14378,14 @@ export type Database = {
         };
         Returns: number;
       };
+      assignment_has_repo_source: {
+        Args: {
+          p_repo_mode: Database["public"]["Enums"]["assignment_repo_mode"];
+          p_source_assignment_id: number;
+          p_template_repo: string;
+        };
+        Returns: boolean;
+      };
       assignment_repo_setup_jobs_dead_lettered: {
         Args: never;
         Returns: {
@@ -14720,6 +14728,10 @@ export type Database = {
       cleanup_individual_repositories_for_assignment: {
         Args: { p_assignment_id: number; p_class_id: number };
         Returns: Json;
+      };
+      cleanup_unprovisioned_repositories: {
+        Args: { p_assignment_id: number };
+        Returns: number;
       };
       clear_all_incomplete_review_assignments: {
         Args: { p_assignment_id: number; p_class_id: number };
@@ -15596,6 +15608,10 @@ export type Database = {
       generate_anon_name: { Args: never; Returns: string };
       get_all_class_metrics: { Args: never; Returns: Json };
       get_assessment_export_pepper: { Args: never; Returns: string };
+      get_assignment_config_health: {
+        Args: { p_assignment_id: number };
+        Returns: Json;
+      };
       get_assignment_llm_metrics: { Args: never; Returns: Json };
       get_assignment_repo_setup_checks: {
         Args: { p_assignment_id: number };

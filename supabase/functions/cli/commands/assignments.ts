@@ -14,6 +14,7 @@ import { copyLinkedSurveysForAssignment, fetchLatestLinkedSurveysForAssignment }
 import { copyRubricStructure, copyRubricCheckReferencesForAssignment } from "../utils/rubric.ts";
 import { repoExistsOnGitHub } from "../utils/github.ts";
 import { CLICommandError } from "../errors.ts";
+import { assignmentProvisionsRepositories } from "../../_shared/repoCreationStrategy.ts";
 import type {
   CLIResponse,
   AssignmentsListParams,
@@ -616,14 +617,25 @@ async function copySingleAssignment(
       newSelfReviewSettingId = await getOrCreateDefaultSelfReviewSetting(supabase, targetClass.id);
     }
 
+    const releaseDate =
+      resolveScheduleDate(options.releaseDateOverride, targetClass.time_zone, "release_date") ??
+      sourceAssignment.release_date;
+    // No handout will be created for this copy, so releasing it would leave students without repositories and no
+    // sign why (#1282). Leave it unreleased until the instructor sets a handout.
+    const willCreateHandout = !options.skipRepos && !!targetClass.github_org && !!sourceAssignment.template_repo;
+    const holdRelease =
+      assignmentProvisionsRepositories(sourceAssignment.repo_mode) &&
+      !willCreateHandout &&
+      releaseDate !== null &&
+      new Date(releaseDate) <= new Date();
+    if (holdRelease) status.releaseDateCleared = true;
+
     const newAssignmentData = {
       class_id: targetClass.id,
       title: sourceAssignment.title,
       slug: sourceAssignment.slug,
       description: sourceAssignment.description,
-      release_date:
-        resolveScheduleDate(options.releaseDateOverride, targetClass.time_zone, "release_date") ??
-        sourceAssignment.release_date,
+      release_date: holdRelease ? null : releaseDate,
       due_date:
         resolveScheduleDate(options.dueDateOverride, targetClass.time_zone, "due_date") ?? sourceAssignment.due_date,
       total_points: sourceAssignment.total_points,
@@ -643,6 +655,17 @@ async function copySingleAssignment(
       grading_rubric_id: null,
       self_review_rubric_id: null,
       meta_grading_rubric_id: null,
+      // Without this a copy of an assignment that has no repositories (a group-forming assignment, an exam) would
+      // get the column default, template_only_staff, with no handout. The no-repo modes require branch
+      // protection to be off. The other modes still copy as template_only_staff with their own handout.
+      ...(assignmentProvisionsRepositories(sourceAssignment.repo_mode)
+        ? {}
+        : {
+            repo_mode: sourceAssignment.repo_mode,
+            protect_block_force_push: false,
+            protect_require_pull_request: false,
+            protect_required_reviewers: 0
+          }),
       template_repo: null,
       student_repo_prefix: null,
       // Inserting an assignment queues its handout and solution repo creation server-side. The
@@ -848,7 +871,7 @@ async function copySingleAssignment(
     mark("autograder_config_done", { copied: status.autograderConfigCopied });
   }
 
-  if (!options.skipRepos && targetClass.github_org) {
+  if (!options.skipRepos && targetClass.github_org && assignmentProvisionsRepositories(newAssignment.repo_mode)) {
     mark("repos_start", { github_org: targetClass.github_org });
 
     // Handout repo: ensure an empty target exists; do not copy contents here — the CLI does it locally via SSH git.

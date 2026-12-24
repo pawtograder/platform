@@ -63,6 +63,17 @@ describe("resolveRepoCreationStrategy", () => {
     }
   });
 
+  it.each(["template_only_staff", "template_with_student_forks"] as const)(
+    "treats a blank handout as none in %s",
+    (mode) => {
+      const result = resolveRepoCreationStrategy(
+        { ...baseAssignment, repo_mode: mode, template_repo: "  " },
+        { profile_id: "p-1" }
+      );
+      expect(result).toMatchObject({ kind: "skip", reason: "missing_source" });
+    }
+  );
+
   it("surfaces missing template_repo as an actionable skip in mode 2", () => {
     const result = resolveRepoCreationStrategy(
       { ...baseAssignment, repo_mode: "template_with_student_forks", template_repo: null },
