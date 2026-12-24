@@ -5,6 +5,7 @@
 import {
   compileRenderExpression,
   evaluateScoreExpressionForStudent,
+  previewLoadIds,
   extractAndValidateDependencies,
   normalizeExpression,
   validateRenderExpression,
@@ -134,6 +135,41 @@ describe("gradebookExpressions", () => {
       expect(blocked({ score: 50, score_override: null, is_missing: false, max_score: 100 })).toBe(
         "Expression evaluation error"
       );
+    });
+  });
+
+  describe("previewLoadIds", () => {
+    // Review of c8d0a93a: `validate-expression` loaded only the expression's dependencies, so a
+    // prefix statement reading another column evaluated against nothing and the preview failed.
+    const prefix = 'hw = gradebook_columns("hw-1").score';
+    const expr = 'gradebook_columns("quiz-1").score';
+    const cell = (column_id: number, column_slug: string, score: number): StudentCellForEval => ({
+      column_id,
+      column_slug,
+      max_score: 100,
+      score,
+      score_override: null,
+      is_missing: false,
+      is_excused: false,
+      is_droppable: true,
+      is_private: true
+    });
+    const cellsById = new Map([
+      [1, cell(1, "hw-1", 80)],
+      [3, cell(3, "quiz-1", 7)]
+    ]);
+
+    it("loads what unused prefix statements read, so the preview evaluates", () => {
+      const res = extractAndValidateDependencies(expr, -1, columns, assignments, prefix);
+      expect(res.valid).toBe(true);
+      expect(res.dependencies).toEqual({ gradebook_columns: [3] });
+      expect(res.prefixOnlyDependencies).toEqual({ gradebook_columns: [1] });
+      const ids = previewLoadIds(res);
+      expect(ids).toEqual({ gradebook_columns: [3, 1], assignments: [] });
+      const loaded = ids.gradebook_columns.map((id) => cellsById.get(id)!);
+      expect(evaluateScoreExpressionForStudent(expr, loaded, prefix)).toMatchObject({ score: 7, error: null });
+      // Loading only the dependencies, as before, fails on the prefix.
+      expect(evaluateScoreExpressionForStudent(expr, [cellsById.get(3)!], prefix).error).not.toBeNull();
     });
   });
 
@@ -277,6 +313,180 @@ describe("gradebookExpressions", () => {
       expect(globRound.score).toBe(6);
     });
 
+    // #339: assignment_released(slug, round?) answers "can the student see this grade yet?", so an
+    // instructor can hold an unreleased assignment at full credit in a running total.
+    describe("assignment_released", () => {
+      const row = (slug: string, id: number, publicScores: Record<string, number | null>) => ({
+        assignment_id: id,
+        class_id: 7,
+        student_private_profile_id: "s1",
+        assignment_slug: slug,
+        scores_by_round_private: { "grading-review": 40, "self-review": 3 },
+        scores_by_round_public: publicScores,
+        individual_scores: null,
+        per_student_grading_totals: null
+      });
+      const options = {
+        class_id: 7,
+        student_id: "s1",
+        assignments: [
+          { id: 10, slug: "lab-1" },
+          { id: 11, slug: "lab-2" },
+          { id: 12, slug: "lab-3" }
+        ],
+        assignmentRows: [
+          // lab-1: grading review released.
+          row("lab-1", 10, { "grading-review": 40 }),
+          // lab-2: graded but nothing released.
+          row("lab-2", 11, {}),
+          // lab-3: only the self review released.
+          row("lab-3", 12, { "self-review": 3 })
+        ]
+      };
+      const evalExpr = (expr: string) => evaluateScoreExpressionForStudent(expr, [], null, options);
+
+      it("is true once the grading review is released, false before", () => {
+        expect(evalExpr('assignment_released("lab-1") ? 1 : 0').score).toBe(1);
+        expect(evalExpr('assignment_released("lab-2") ? 1 : 0').score).toBe(0);
+      });
+
+      it("takes a review round, defaulting to grading-review", () => {
+        expect(evalExpr('assignment_released("lab-3") ? 1 : 0').score).toBe(0);
+        expect(evalExpr('assignment_released("lab-3", "self-review") ? 1 : 0').score).toBe(1);
+      });
+
+      it("is false for a student with no submission row", () => {
+        const noRows = evaluateScoreExpressionForStudent('assignment_released("lab-1") ? 1 : 0', [], null, {
+          ...options,
+          assignmentRows: []
+        });
+        expect(noRows).toEqual({ score: 0, missing_columns: [], error: null });
+      });
+
+      it("reads the student's view even in the staff (private) calculation", () => {
+        // The preview evaluates the private row, whose lab-2 score is 40; the student sees nothing
+        // yet, so the case_when takes the full-credit branch, as the student calculation would.
+        const res = evalExpr('case_when([assignment_released("lab-2"), assignments("lab-2"); true, 100])');
+        expect(res).toEqual({ score: 100, missing_columns: [], error: null });
+        const released = evalExpr('case_when([assignment_released("lab-1"), assignments("lab-1"); true, 100])');
+        expect(released.score).toBe(40);
+      });
+
+      // assignment_released is false for a student with no submission (there is no review to
+      // release), so `case_when([assignment_released("lab-1"), assignments("lab-1"); true, 100])`
+      // keeps a non-submitter at 100 for good. The documented pattern adds a normal column the
+      // instructor releases once the reviews are out (per section if needed); after that a student
+      // with no released review gets 0.
+      it("the documented pattern gives non-submitters 0 once the instructor releases the switch column", () => {
+        const pattern =
+          'case_when([assignment_released("lab-1"), assignments("lab-1"); is_released(gradebook_columns("lab-1-graded")), 0; true, 100])';
+        const switchCell = (released: boolean): StudentCellForEval => ({
+          column_id: 50,
+          column_slug: "lab-1-graded",
+          max_score: 1,
+          score: null,
+          score_override: null,
+          is_missing: false,
+          is_excused: false,
+          is_droppable: false,
+          is_private: true,
+          released,
+          instructor_only: false,
+          score_expression: null
+        });
+        const forStudent = (released: boolean, rows: typeof options.assignmentRows) =>
+          evaluateScoreExpressionForStudent(pattern, [switchCell(released)], null, { ...options, assignmentRows: rows })
+            .score;
+        const submitted = [row("lab-1", 10, { "grading-review": 40 })];
+        const unreleased = [row("lab-1", 10, {})];
+        // Released review: the score, whatever the switch says.
+        expect(forStudent(false, submitted)).toBe(40);
+        expect(forStudent(true, submitted)).toBe(40);
+        // Before the switch: full credit, submitted or not.
+        expect(forStudent(false, unreleased)).toBe(100);
+        expect(forStudent(false, [])).toBe(100);
+        // After the switch: a student with no submission gets 0, not 100.
+        expect(forStudent(true, [])).toBe(0);
+        // The naive form keeps the non-submitter at 100.
+        expect(
+          evaluateScoreExpressionForStudent(
+            'case_when([assignment_released("lab-1"), assignments("lab-1"); true, 100])',
+            [],
+            null,
+            {
+              ...options,
+              assignmentRows: []
+            }
+          ).score
+        ).toBe(100);
+      });
+
+      it("records an assignment dependency and takes an exact slug, not a glob", () => {
+        const deps = extractAndValidateDependencies('assignment_released("lab-1")', -1, columns, assignments);
+        expect(deps.valid).toBe(true);
+        expect(deps.dependencies).toEqual({ assignments: [10] });
+        expect(deps.matchedAssignmentSlugs).toEqual(["lab-1"]);
+
+        const glob = extractAndValidateDependencies('assignment_released("lab-*")', -1, columns, assignments);
+        expect(glob.valid).toBe(false);
+        expect(glob.dependencyErrors[0]).toContain("lab-*");
+      });
+    });
+
+    it("is_released reads each cell's release flag", () => {
+      const cells: StudentCellForEval[] = [
+        { ...studentCells[0], released: true },
+        { ...studentCells[1], released: false }
+      ];
+      const one = (expr: string) => evaluateScoreExpressionForStudent(expr, cells).score;
+      expect(one('is_released(gradebook_columns("hw-1")) ? 1 : 0')).toBe(1);
+      expect(one('is_released(gradebook_columns("hw-2")) ? 1 : 0')).toBe(0);
+      expect(one('is_released(gradebook_columns("hw-*")) ? 1 : 0')).toBe(0);
+      expect(one('case_when([is_released(gradebook_columns("hw-2")), gradebook_columns("hw-2"); true, 100])')).toBe(
+        100
+      );
+      // A cell without the flag (e.g. an older caller) counts as unreleased.
+      expect(
+        evaluateScoreExpressionForStudent('is_released(gradebook_columns("hw-1")) ? 1 : 0', studentCells).score
+      ).toBe(0);
+    });
+
+    it("warns, without failing validation, when is_released reads a calculated or staff-only column", () => {
+      // Review of #809: is_released on these columns is always false, so the branch never runs.
+      const cols = [
+        { id: 1, slug: "hw-1", score_expression: null, instructor_only: false },
+        { id: 2, slug: "hw-total", score_expression: 'assignments("hw")', instructor_only: false },
+        { id: 3, slug: "secret", score_expression: null, instructor_only: true }
+      ];
+      const check = (expr: string, prefix?: string) => extractAndValidateDependencies(expr, -1, cols, [], prefix);
+      const total = check('is_released(gradebook_columns("hw-total")) ? 1 : 0');
+      expect(total.valid).toBe(true);
+      expect(total.warnings).toEqual([
+        'is_released(gradebook_columns("hw-total")) is always false for hw-total is calculated: it reports only normal (manual or imported) columns that are not staff-only. For an assignment\'s grade, use assignment_released("assignment-slug").'
+      ]);
+      expect(check('is_released(gradebook_columns("secret")) ? 1 : 0').warnings[0]).toContain("secret is staff-only");
+      expect(check('is_released(gradebook_columns("hw-*")) ? 1 : 0').warnings[0]).toContain("hw-total is calculated");
+      // Through a prefix helper too.
+      expect(check("ok() ? 1 : 0", 'ok() = is_released(gradebook_columns("secret"))').warnings).toHaveLength(1);
+      expect(check('is_released(gradebook_columns("hw-1")) ? 1 : 0').warnings).toEqual([]);
+      // Through a prefix value bound to the lookup.
+      expect(check("is_released(totals) ? 1 : 0", 'totals = gradebook_columns("hw-total")').warnings[0]).toContain(
+        "hw-total is calculated"
+      );
+      expect(check("is_released(manual) ? 1 : 0", 'manual = gradebook_columns("hw-1")').warnings).toEqual([]);
+    });
+
+    it("is_released is false for staff-only and calculated cells even when their flag is set", () => {
+      // Review on #809, item 1: the preview must take the branch the student calculation takes.
+      const cells: StudentCellForEval[] = [
+        { ...studentCells[0], released: true, instructor_only: true, score_expression: 'assignments("hw")' },
+        { ...studentCells[1], released: true, score_expression: 'assignments("hw")' }
+      ];
+      const one = (expr: string) => evaluateScoreExpressionForStudent(expr, cells).score;
+      expect(one('is_released(gradebook_columns("hw-1")) ? gradebook_columns("hw-1") : 100')).toBe(100);
+      expect(one('is_released(gradebook_columns("hw-2")) ? gradebook_columns("hw-2") : 100')).toBe(100);
+    });
+
     it("blocks evaluate() in previews", () => {
       const res = evaluateScoreExpressionForStudent('evaluate("1+1")', []);
       expect(res.score).toBeNull();
@@ -368,6 +578,27 @@ describe("gradebookExpressions", () => {
       const res = extractAndValidateDependencies('sum(gradebook_columns("hw-[12]*"))', -1, columns, assignments);
       expect(res.valid).toBe(true);
       expect(res.dependencies).toEqual({ gradebook_columns: [1, 2] });
+    });
+  });
+
+  // Review on #809, item 7: the CLI resolves dependencies with the same prefix-aware walk as the
+  // web editor and gradebook-column-inserted.
+  describe("prefix-aware dependency extraction", () => {
+    const prefix = 'shown(s) = assignment_released("lab-1")\nunused() = gradebook_columns("quiz-1")';
+    it("keeps a dependency that lives in an invoked prefix helper", () => {
+      const res = extractAndValidateDependencies("shown(1) ? 1 : 0", -1, columns, assignments, prefix);
+      expect(res.valid).toBe(true);
+      expect(res.dependencies).toEqual({ assignments: [10] });
+    });
+    it("does not record dependencies of prefix helpers the expression never calls", () => {
+      const res = extractAndValidateDependencies('gradebook_columns("hw-1")', -1, columns, assignments, prefix);
+      expect(res.dependencies).toEqual({ gradebook_columns: [1] });
+      expect(res.matchedColumnSlugs).toEqual(["hw-1"]);
+    });
+    it("still reports an unmatched slug with the CLI wording", () => {
+      const res = extractAndValidateDependencies('gradebook_columns("nope")', -1, columns, assignments);
+      expect(res.valid).toBe(false);
+      expect(res.dependencyErrors).toEqual(['Invalid dependency: "nope" matched no gradebook_columns']);
     });
   });
 });

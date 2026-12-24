@@ -267,6 +267,56 @@ test.describe("gradebook changes follow manage_gradebook (#1010)", () => {
       .eq("id", instructorOnlyColumnId)
       .single();
     expect(io).toEqual({ instructor_only: true, released: false });
+
+    // Per-student release (#809) is a column release, so it needs manage_gradebook too.
+    expectRefused(
+      await client.rpc("set_gradebook_column_students_released", {
+        p_column_id: columnId,
+        p_student_ids: [student.private_profile_id],
+        p_released: true
+      }),
+      "per-student release"
+    );
+    const { data: released } = await supabase
+      .from("gradebook_column_students")
+      .select("released")
+      .eq("gradebook_column_id", columnId)
+      .eq("student_id", student.private_profile_id);
+    expect(released ?? [], "both of the student's cells").toHaveLength(2);
+    expect(
+      (released ?? []).every((r) => r.released === false),
+      "per-student release changed nothing"
+    ).toBe(true);
+  });
+
+  test("a Head TA with manage_gradebook can release a column to some students", async () => {
+    const client = await createAuthenticatedClient(headTa);
+    const releasedColumnId = await insertColumn("per-student-release");
+    const cellsReleased = async () => {
+      const { data, error } = await supabase
+        .from("gradebook_column_students")
+        .select("released")
+        .eq("gradebook_column_id", releasedColumnId)
+        .eq("student_id", student.private_profile_id);
+      expect(error).toBeNull();
+      expect(data ?? [], "both of the student's cells").toHaveLength(2);
+      return (data ?? []).map((r) => r.released);
+    };
+
+    expect(await cellsReleased()).toEqual([false, false]);
+    const { error } = await client.rpc("set_gradebook_column_students_released", {
+      p_column_id: releasedColumnId,
+      p_student_ids: [student.private_profile_id],
+      p_released: true
+    });
+    expect(error).toBeNull();
+    expect(await cellsReleased()).toEqual([true, true]);
+    const { data: column } = await supabase
+      .from("gradebook_columns")
+      .select("released")
+      .eq("id", releasedColumnId)
+      .single();
+    expect(column!.released, "the column-level flag is left alone").toBe(false);
   });
 
   test("a default grader can't see or change students' scores", async () => {

@@ -1288,6 +1288,18 @@
       }
     ]
   },
+  "help_queue_notification_overrides": {
+    "kind": "table",
+    "fks": [
+      { "name": "help_queue_notification_overrides_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "help_queue_notification_overrides_queue_fkey",
+        "columns": ["help_queue_id", "class_id"],
+        "ref": "help_queues"
+      },
+      { "name": "help_queue_notification_overrides_user_id_fkey", "columns": ["user_id"], "ref": "users" }
+    ]
+  },
   "help_queues": {
     "kind": "table",
     "fks": [{ "name": "help_queues_class_fkey", "columns": ["class_id"], "ref": "classes" }]

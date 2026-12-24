@@ -4,6 +4,7 @@ import { toaster } from "@/components/ui/toaster";
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import { isDiscussionTeaserVisibleToStudent } from "@/lib/viewAsStudentDataMask";
 import { calculateSectionLabDueDate } from "@/lib/labDueDate";
+import { sameStudentRoster } from "@/lib/studentRoster";
 import { useViewAsStudentDataMask } from "@/hooks/useViewAsStudentDataMask";
 import TableController, {
   useFindTableControllerValue,
@@ -171,14 +172,7 @@ export function useAllStudentRoles() {
   useEffect(() => {
     const { data, unsubscribe } = controller.list((data) => {
       const students = data.filter((r) => r.role === "student" && !r.disabled);
-      setRoles((old) => {
-        if (old && old.length == students.length) {
-          if (old.every((r) => students.some((s) => s.id === r.id))) {
-            return old;
-          }
-        }
-        return students;
-      });
+      setRoles((old) => (old && sameStudentRoster(old, students) ? old : students));
     });
     setRoles(data.filter((r) => r.role === "student" && !r.disabled));
     // Consumers of this hook (e.g., the bulk/create-group modals) need an

@@ -21,7 +21,12 @@ import * as mathjs from "mathjs";
 import { minimatch } from "minimatch";
 
 import { evaluateForStudent, formatValueForOverlay, type IntermediateValue } from "@/lib/gradebookExpressionTester";
-import { extractAndValidateExpressionDependencies } from "@/lib/gradebookExpressionDependencies";
+import {
+  collectExpressionDependencies,
+  extractAndValidateExpressionDependencies
+} from "@/lib/gradebookExpressionDependencies";
+import { extractDependenciesFromExpression } from "@/supabase/functions/gradebook-column-inserted/dependencies";
+import { extractAndValidateDependencies } from "@/supabase/functions/cli/utils/gradebookExpressions";
 import type { GradebookColumnStudent } from "@/utils/supabase/DatabaseTypes";
 
 type ColumnSpec = {
@@ -1529,7 +1534,226 @@ GOOD = T * 2`;
           assignments: [10],
           gradebook_columns: [3]
         });
+
+        // assignment_released("slug") records the assignment it checks, by exact slug only.
+        expect(
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: 'case_when([assignment_released("lab-2"), assignments("lab-2"); true, 100])',
+            columnId: -1,
+            columns: cols,
+            assignments: assigns
+          })
+        ).toEqual({ assignments: [11] });
+        expect(() =>
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: 'assignment_released("lab-*")',
+            columnId: -1,
+            columns: cols,
+            assignments: assigns
+          })
+        ).toThrow(/Invalid dependency: lab-\* for function assignment_released/);
+        expect(() =>
+          extractAndValidateExpressionDependencies({
+            parse: (s) => mathjs.parse(s),
+            expr: "assignment_released(slug)",
+            columnId: -1,
+            columns: cols,
+            assignments: assigns
+          })
+        ).toThrow(/must name its assignment with a string literal slug/);
       });
     });
+  });
+});
+
+// Review on #809, items 7 and 9: the shared extraction keeps prefix dependencies (also in the
+// gradebook-column-inserted hook) and reports the review rounds each assignment call reads.
+describe("shared dependency extraction", () => {
+  const cols = [
+    { id: 1, slug: "hw-1" },
+    { id: 2, slug: "total" }
+  ];
+  const assigns = [
+    { id: 10, slug: "lab-1" },
+    { id: 11, slug: "lab-2" }
+  ];
+  const prefix = 'shown(s) = assignment_released("lab-1")';
+
+  it("gradebook-column-inserted keeps a dependency that lives in an expression_prefix helper", () => {
+    expect(extractDependenciesFromExpression("shown(1) ? 1 : 0", prefix, assigns, cols)).toEqual({ assignments: [10] });
+    // Without the prefix (the old behavior) the dependency was erased.
+    expect(extractDependenciesFromExpression("shown(1) ? 1 : 0", null, assigns, cols)).toBeNull();
+  });
+
+  it("gradebook-column-inserted keeps the stored dependencies when the prefix does not parse", () => {
+    expect(extractDependenciesFromExpression('assignments("lab-1")', "f(x = ", assigns, cols)).toBeUndefined();
+  });
+
+  it("reports the review round each assignment call reads", () => {
+    const collected = collectExpressionDependencies({
+      parse: (src) => mathjs.parse(src),
+      expr: 'assignments("lab-1") + assignments("lab-2", "self-review") + assignments("lab-2", round)',
+      columns: cols,
+      assignments: assigns
+    });
+    expect(collected.assignmentRounds).toEqual([
+      { assignment_id: 10, round: "grading-review" },
+      { assignment_id: 11, round: "self-review" },
+      { assignment_id: 11, round: null }
+    ]);
+  });
+});
+
+// Review on #809, item 8: the expression tester previews assignment_released per student.
+describe("Expression Builder — assignment_released preview", () => {
+  const controller = createFakeController({
+    columns: [],
+    assignments: [{ id: 10, slug: "lab-1", total_points: 10 }],
+    entries: {}
+  });
+  const run = (assignmentRelease?: Map<string, Record<string, number | undefined>>) =>
+    evaluateForStudent({
+      math: mathjs,
+      gradebookController: controller as unknown as Parameters<typeof evaluateForStudent>[0]["gradebookController"],
+      expression: 'assignment_released("lab-1") ? 1 : 0',
+      studentId: "s1",
+      editingColumnId: null,
+      assignmentRelease
+    }).evaluation;
+
+  it("is false for a student whose review is unreleased, and before the release data loads", () => {
+    expect(run(new Map([["lab-1", {}]]))?.rawResult).toBe(0);
+    expect(run(undefined)?.rawResult).toBe(0);
+  });
+
+  it("is true once the student's grading review is released", () => {
+    expect(run(new Map([["lab-1", { "grading-review": 7 }]]))?.rawResult).toBe(1);
+  });
+});
+
+// Review of #809: a prefix value binding (`labs = gradebook_columns("lab-*")`) is a dependency
+// only of the columns whose expression reads it, directly or through helpers and other values.
+// Walking it for every column made calculated labs depend on each other (a false cycle, and the
+// worker fell back to sort order). A name the prefix rebinds to a value is not its helper.
+describe("prefix value bindings", () => {
+  const cols = [
+    { id: 1, slug: "lab-1", dependencies: null },
+    { id: 2, slug: "lab-2", dependencies: null },
+    { id: 3, slug: "hw-1", dependencies: null },
+    { id: 4, slug: "total", dependencies: null }
+  ];
+  const parse = (src: string) => mathjs.parse(src);
+  const labsPrefix = 'labs = gradebook_columns("lab-*")';
+  const validate = (expr: string, columnId: number, expressionPrefix: string, columns = cols) =>
+    extractAndValidateExpressionDependencies({ parse, expr, columnId, columns, assignments: [], expressionPrefix });
+
+  it("adds nothing to a column that doesn't read the value", () => {
+    expect(
+      extractDependenciesFromExpression('assignments("lab-1")', labsPrefix, [{ id: 9, slug: "lab-1" }], cols)
+    ).toEqual({
+      assignments: [9]
+    });
+    expect(validate("10", 1, labsPrefix)).toBeNull();
+    expect(extractAndValidateDependencies("10", 1, cols, [], labsPrefix).dependencies).toBeNull();
+  });
+
+  it("makes a column that reads it depend on every match, directly, through a helper or another value", () => {
+    expect(extractDependenciesFromExpression("sum(labs)", labsPrefix, [], cols)).toEqual({ gradebook_columns: [1, 2] });
+    expect(validate("total()", 4, `${labsPrefix}\ntotal() = sum(labs)`)).toEqual({ gradebook_columns: [1, 2] });
+    expect(validate("half", 4, `${labsPrefix}\nhalf = sum(labs) / 2`)).toEqual({ gradebook_columns: [1, 2] });
+  });
+
+  it("two calculated labs and a total: no cycle between the labs", () => {
+    // lab-1 and lab-2 are assignment-backed; the stored dependencies are what the hook writes.
+    const stored = [
+      { id: 4, slug: "total", dependencies: extractDependenciesFromExpression("sum(labs)", labsPrefix, [], cols) },
+      {
+        id: 1,
+        slug: "lab-1",
+        dependencies: extractDependenciesFromExpression('assignments("a1")', labsPrefix, [{ id: 7, slug: "a1" }], cols)
+      },
+      {
+        id: 2,
+        slug: "lab-2",
+        dependencies: extractDependenciesFromExpression('assignments("a2")', labsPrefix, [{ id: 8, slug: "a2" }], cols)
+      }
+    ];
+    expect(stored.map((c) => c.dependencies)).toEqual([
+      { gradebook_columns: [1, 2] },
+      { assignments: [7] },
+      { assignments: [8] }
+    ]);
+    // Saving lab-1 no longer reports a cycle through lab-2.
+    expect(
+      extractAndValidateExpressionDependencies({
+        parse,
+        expr: 'assignments("a1")',
+        columnId: 1,
+        columns: stored,
+        assignments: [{ id: 7, slug: "a1" }],
+        expressionPrefix: labsPrefix
+      })
+    ).toEqual({ assignments: [7] });
+  });
+
+  it("still reports a self reference the expression reaches through the prefix as a cycle", () => {
+    expect(() => validate("own + 1", 1, 'own = gradebook_columns("lab-1")')).toThrow(
+      "Cycle detected in score expression"
+    );
+    expect(() => validate("sum(labs)", 1, labsPrefix)).toThrow("Cycle detected in score expression");
+    expect(() => validate("total()", 1, `${labsPrefix}\ntotal() = sum(labs)`)).toThrow(
+      "Cycle detected in score expression"
+    );
+    expect(
+      extractAndValidateDependencies("own + 1", 1, cols, [], 'own = gradebook_columns("lab-1")').dependencyErrors
+    ).toEqual(["Cycle detected in score expression"]);
+    // Unused, it passes.
+    expect(validate("1", 1, 'own = gradebook_columns("lab-1")')).toBeNull();
+  });
+
+  it("returns what unused prefix statements read separately, and still reports one that names nothing", () => {
+    // Every column evaluates the whole prefix, so the recalculation loads these values
+    // (prefixReadDependencies) without making them dependencies.
+    const prefix = `${labsPrefix}\nhw = gradebook_columns("hw-1").score\nf() = gradebook_columns("total")`;
+    const collected = collectExpressionDependencies({
+      parse,
+      expr: "sum(labs)",
+      columns: cols,
+      assignments: [],
+      expressionPrefix: prefix
+    });
+    expect(collected.dependencies).toEqual({ gradebook_columns: [1, 2] });
+    // The helper f is never called, so it is not read at all.
+    expect(collected.prefixOnlyDependencies).toEqual({ gradebook_columns: [3] });
+    expect(collected.problems).toEqual([]);
+    expect(
+      collectExpressionDependencies({ parse, expr: "0", columns: cols, assignments: [], expressionPrefix: prefix })
+        .prefixOnlyDependencies
+    ).toEqual({ gradebook_columns: [1, 2, 3] });
+    // A value naming no column would fail every column at evaluation, used or not.
+    expect(() => validate("1", 4, 'x = gradebook_columns("absent").score')).toThrow(
+      "Invalid dependency: absent for function gradebook_columns"
+    );
+  });
+
+  it("takes the dependencies of every binding of a name the prefix binds more than once", () => {
+    // Review of 881deece: `saved` reads the helper f before f is rebound to a value. Following only
+    // the last binding dropped hw-1, so saved's grade could go stale without any error.
+    const rebound = 'f(t) = gradebook_columns("hw-1").score\nsaved = f(1)\nf = 4';
+    expect(extractDependenciesFromExpression("saved", rebound, [], cols)).toEqual({ gradebook_columns: [3] });
+    expect(validate("saved", 4, rebound)).toEqual({ gradebook_columns: [3] });
+    // Over-counted on purpose, whichever binding the read sees.
+    expect(extractDependenciesFromExpression("x + 1", 'x(t) = gradebook_columns("hw-1")\nx = 4', [], cols)).toEqual({
+      gradebook_columns: [3]
+    });
+    expect(extractDependenciesFromExpression("x(1)", 'x = 4\nx(t) = gradebook_columns("hw-1")', [], cols)).toEqual({
+      gradebook_columns: [3]
+    });
+    // Known limit: an overwritten self read on lab-1 reports a cycle although the value is 4.
+    expect(() => validate("x + 1", 1, 'x = gradebook_columns("lab-1").score\nx = 4')).toThrow(
+      "Cycle detected in score expression"
+    );
   });
 });

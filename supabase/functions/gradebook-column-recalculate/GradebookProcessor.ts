@@ -12,6 +12,7 @@ import {
 } from "./expression/DependencySource.ts";
 import { extractFinalScore } from "./expression/commonMathFunctions.ts";
 import { instrumentScoreExpression } from "./expression/rowEvaluation.ts";
+import { collectExpressionDependencies } from "./expression/dependencies.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 
 const DEBUG_LOG = Boolean(Deno.env.get("DEBUG_GRADEBOOK_CALCULATION")) || false;
@@ -327,7 +328,46 @@ export type RowUpdate = {
   incomplete_values?: unknown | null;
 };
 
-function topoSortColumns(columns: ColumnWithPrefix[]): number[] {
+/**
+ * The columns and assignments the gradebook's expression_prefix reads in its top-level statements.
+ * A prefix value counts as a dependency only of the columns that read it
+ * (collectExpressionDependencies), but every column evaluates the whole prefix, so the
+ * recalculation loads these too: otherwise `x = gradebook_columns("hw-1").score`, read by no column,
+ * would fail every column's evaluation. Exported for tests.
+ */
+export async function prefixReadDependencies(
+  adminSupabase: SupabaseClient<Database>,
+  class_id: number,
+  columns: Pick<ColumnWithPrefix, "id" | "slug" | "gradebooks">[]
+): Promise<{ gradebook_columns: number[]; assignments: number[] }> {
+  const none = { gradebook_columns: [], assignments: [] };
+  const prefix = columns[0]?.gradebooks?.expression_prefix ?? "";
+  if (!prefix.trim()) return none;
+  let assignments: { id: number; slug: string | null }[] = [];
+  if (/\bassignments?(_released)?\s*\(/.test(prefix)) {
+    const { data, error } = await adminSupabase.from("assignments").select("id, slug").eq("class_id", class_id);
+    if (error) throw error;
+    assignments = data ?? [];
+  }
+  const math = create(all, {});
+  let read: ReturnType<typeof collectExpressionDependencies>["prefixOnlyDependencies"];
+  try {
+    read = collectExpressionDependencies({
+      parse: (e) => math.parse(e),
+      expr: "0",
+      expressionPrefix: prefix,
+      columns,
+      assignments
+    }).prefixOnlyDependencies;
+  } catch {
+    // A prefix that does not parse fails each column's own compile below.
+    return none;
+  }
+  return { gradebook_columns: read.gradebook_columns ?? [], assignments: read.assignments ?? [] };
+}
+
+/** Evaluation order of calculated columns from their stored dependencies (exported for tests). */
+export function topoSortColumns(columns: Pick<ColumnWithPrefix, "id" | "dependencies">[]): number[] {
   const idSet = new Set(columns.map((c) => c.id));
   const inDegree = new Map<number, number>();
   const graph = new Map<number, Set<number>>();
@@ -427,6 +467,10 @@ export async function processGradebookRowCalculation(
         keys.push({ class_id, student_id, key: String(dep) });
       }
     }
+  }
+  const prefixReads = await prefixReadDependencies(adminSupabase, class_id, columns as unknown as ColumnWithPrefix[]);
+  for (const dep of [...prefixReads.gradebook_columns, ...prefixReads.assignments]) {
+    keys.push({ class_id, student_id, key: String(dep) });
   }
 
   await addDependencySourceFunctions({ math, keys, supabase: adminSupabase });
@@ -689,6 +733,12 @@ export async function processGradebookRowsCalculation(
       if (deps.assignments) {
         for (const dep of deps.assignments) keys.push({ class_id, student_id: r.student_id, key: String(dep) });
       }
+    }
+  }
+  const prefixReads = await prefixReadDependencies(adminSupabase, class_id, columns as unknown as ColumnWithPrefix[]);
+  for (const r of rows) {
+    for (const dep of [...prefixReads.gradebook_columns, ...prefixReads.assignments]) {
+      keys.push({ class_id, student_id: r.student_id, key: String(dep) });
     }
   }
 

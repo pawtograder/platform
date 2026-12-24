@@ -3106,6 +3106,8 @@ export type Database = {
         Row: {
           class_id: number;
           created_at: string;
+          delete_failed_at: string | null;
+          delete_failed_reason: string | null;
           discord_channel_id: string;
           discord_message_id: string;
           id: number;
@@ -3116,6 +3118,8 @@ export type Database = {
         Insert: {
           class_id: number;
           created_at?: string;
+          delete_failed_at?: string | null;
+          delete_failed_reason?: string | null;
           discord_channel_id: string;
           discord_message_id: string;
           id?: number;
@@ -3126,6 +3130,8 @@ export type Database = {
         Update: {
           class_id?: number;
           created_at?: string;
+          delete_failed_at?: string | null;
+          delete_failed_reason?: string | null;
           discord_channel_id?: string;
           discord_message_id?: string;
           id?: number;
@@ -6301,6 +6307,58 @@ export type Database = {
           }
         ];
       };
+      help_queue_notification_overrides: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          help_queue_id: number;
+          id: number;
+          setting: Database["public"]["Enums"]["help_request_creation_notification"];
+          updated_at: string;
+          user_id: string;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          help_queue_id: number;
+          id?: number;
+          setting: Database["public"]["Enums"]["help_request_creation_notification"];
+          updated_at?: string;
+          user_id: string;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          help_queue_id?: number;
+          id?: number;
+          setting?: Database["public"]["Enums"]["help_request_creation_notification"];
+          updated_at?: string;
+          user_id?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "help_queue_notification_overrides_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "help_queue_notification_overrides_queue_fkey";
+            columns: ["help_queue_id", "class_id"];
+            isOneToOne: false;
+            referencedRelation: "help_queues";
+            referencedColumns: ["id", "class_id"];
+          },
+          {
+            foreignKeyName: "help_queue_notification_overrides_user_id_fkey";
+            columns: ["user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          }
+        ];
+      };
       help_queues: {
         Row: {
           available: boolean;
@@ -8310,9 +8368,9 @@ export type Database = {
           created_at: string;
           discussion_discord_notification: Database["public"]["Enums"]["discussion_discord_notification_type"];
           discussion_notification: Database["public"]["Enums"]["discussion_notification_type"];
-          help_request_creation_notification: Database["public"]["Enums"]["help_request_creation_notification"];
+          help_request_creation_notification: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           id: number;
-          regrade_request_notification: Database["public"]["Enums"]["help_request_creation_notification"];
+          regrade_request_notification: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           updated_at: string;
           user_id: string;
         };
@@ -8321,9 +8379,9 @@ export type Database = {
           created_at?: string;
           discussion_discord_notification?: Database["public"]["Enums"]["discussion_discord_notification_type"];
           discussion_notification?: Database["public"]["Enums"]["discussion_notification_type"];
-          help_request_creation_notification: Database["public"]["Enums"]["help_request_creation_notification"];
+          help_request_creation_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           id?: number;
-          regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"];
+          regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           updated_at?: string;
           user_id: string;
         };
@@ -8332,9 +8390,9 @@ export type Database = {
           created_at?: string;
           discussion_discord_notification?: Database["public"]["Enums"]["discussion_discord_notification_type"];
           discussion_notification?: Database["public"]["Enums"]["discussion_notification_type"];
-          help_request_creation_notification?: Database["public"]["Enums"]["help_request_creation_notification"];
+          help_request_creation_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           id?: number;
-          regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"];
+          regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           updated_at?: string;
           user_id?: string;
         };
@@ -16266,6 +16324,14 @@ export type Database = {
         }[];
       };
       get_llm_tags_breakdown: { Args: never; Returns: Json };
+      get_my_help_request_creation_notification_setting: {
+        Args: { p_class_id: number };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
+      };
+      get_my_regrade_request_notification_setting: {
+        Args: { p_class_id: number };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
+      };
       get_rubric_check_application_stats: {
         Args: {
           p_assignment_id: number;
@@ -16554,6 +16620,15 @@ export type Database = {
         Returns: boolean;
       };
       github_team_slugify: { Args: { p_value: string }; Returns: string };
+      gradebook_assignment_release_summary: {
+        Args: { p_class_id: number };
+        Returns: {
+          assignment_id: number;
+          graded_count: number;
+          released_count: number;
+          review_round: string;
+        }[];
+      };
       gradebook_auto_layout: {
         Args: { p_gradebook_id: number };
         Returns: undefined;
@@ -16561,6 +16636,15 @@ export type Database = {
       gradebook_auto_layout_inner: {
         Args: { p_gradebook_id: number };
         Returns: undefined;
+      };
+      gradebook_column_clear_public_cells: {
+        Args: {
+          p_class_id: number;
+          p_column_id: number;
+          p_queue_dependents: boolean;
+          p_student_ids: string[];
+        };
+        Returns: string[];
       };
       gradebook_column_family_display_name: {
         Args: { p_family: string };
@@ -16662,6 +16746,10 @@ export type Database = {
         Args: { p_ordered_column_ids: number[] };
         Returns: undefined;
       };
+      gradebook_columns_set_dependencies_and_recalculate: {
+        Args: { p_columns: Json; p_gradebook_id: number };
+        Returns: number;
+      };
       gradebook_columns_set_group: {
         Args: { p_column_ids: number[]; p_group_id: number };
         Returns: undefined;
@@ -16726,6 +16814,10 @@ export type Database = {
       help_request_caller_profile: {
         Args: { p_class_id: number };
         Returns: string;
+      };
+      help_request_creation_notification_setting: {
+        Args: { p_class_id: number; p_help_queue_id: number; p_user_id: string };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
       };
       help_request_is_private: {
         Args: { p_help_request_id: number };
@@ -16980,6 +17072,10 @@ export type Database = {
           conclusion: string;
           count: number;
         }[];
+      };
+      notification_setting_default: {
+        Args: { p_class_id: number; p_user_id: string };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
       };
       office_hours_queue_health: {
         Args: { p_class_id: number };
@@ -17276,6 +17372,10 @@ export type Database = {
         Args: { p_candidate_id: number; p_generation: number };
         Returns: undefined;
       };
+      regrade_request_notification_setting: {
+        Args: { p_class_id: number; p_user_id: string };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
+      };
       regrade_reserve_preview_run: {
         Args: { p_batch_id?: number; p_repository_id: number; p_sha: string };
         Returns: Json;
@@ -17426,6 +17526,17 @@ export type Database = {
         Args: { p_instructors_only: boolean; p_thread_id: number };
         Returns: undefined;
       };
+      set_gradebook_column_students_released: {
+        Args: { p_column_id: number; p_released: boolean; p_student_ids: Json };
+        Returns: undefined;
+      };
+      set_help_queue_notification_override: {
+        Args: {
+          p_help_queue_id: number;
+          p_setting?: Database["public"]["Enums"]["help_request_creation_notification"];
+        };
+        Returns: undefined;
+      };
       set_pr_state: {
         Args: {
           p_assignment_id: number;
@@ -17434,6 +17545,23 @@ export type Database = {
           p_pr_state: string;
         };
         Returns: undefined;
+      };
+      should_notify_help_request_creation: {
+        Args: { p_class_id: number; p_help_queue_id: number; p_user_id: string };
+        Returns: boolean;
+      };
+      should_notify_help_request_creation_batch: {
+        Args: {
+          p_class_ids: number[];
+          p_help_queue_ids: number[];
+          p_user_ids: string[];
+        };
+        Returns: {
+          class_id: number;
+          help_queue_id: number;
+          notify: boolean;
+          user_id: string;
+        }[];
       };
       sis_sync_enrollment: {
         Args: { p_class_id: number; p_roster_data: Json; p_sync_options?: Json };
@@ -17749,6 +17877,14 @@ export type Database = {
           p_target_url?: string;
         };
         Returns: number;
+      };
+      user_can_see_help_request: {
+        Args: { p_help_request_id: number; p_user_id: string };
+        Returns: boolean;
+      };
+      user_can_see_regrade_request: {
+        Args: { p_regrade_request_id: number; p_user_id: string };
+        Returns: boolean;
       };
       user_class_capabilities: {
         Args: never;
