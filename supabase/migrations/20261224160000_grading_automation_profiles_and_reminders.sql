@@ -2326,8 +2326,9 @@ REVOKE ALL ON FUNCTION public._auto_assign_reviews_for_assignment(bigint) FROM P
 GRANT EXECUTE ON FUNCTION public._auto_assign_reviews_for_assignment(bigint) TO service_role;
 
 -- Staff-facing wrapper for "Run Auto-Assign Now" on Assignment -> Reviews -> Auto-Assignment.
--- Uses a 3-minute statement_timeout matching bulk_assign_reviews so large-class sweeps don't
--- hit PostgREST's default timeout.
+-- The SET statement_timeout clause matches bulk_assign_reviews. It does not lengthen the timeout
+-- PostgREST has already started for the request, so a sweep has to fit the authenticated role's
+-- budget; a 1,000-submission sweep took about 0.5 s when this was written.
 CREATE OR REPLACE FUNCTION public.run_auto_assign_reviews_for_assignment(p_assignment_id bigint)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -3396,6 +3397,10 @@ GRANT EXECUTE ON FUNCTION public._select_grading_automation_cron_assignments() T
 -- Must remain SECURITY INVOKER with no SET header so PostgreSQL permits COMMIT per unit of work,
 -- releasing submission row locks and advisory locks after each assignment/class instead of holding
 -- locks across the entire sweep.
+-- lock_timeout is set per unit because PostgreSQL reads it each time a lock wait starts. A
+-- statement_timeout cannot be: the server arms that timer once, when the CALL starts, so setting
+-- it inside the procedure has no effect. A timeout on the CALL itself stops the sweep but keeps
+-- every unit already committed.
 CREATE OR REPLACE PROCEDURE public.run_grading_automation_cron_proc()
 LANGUAGE plpgsql
 AS $$
@@ -3424,7 +3429,6 @@ BEGIN
 
   FOREACH v_assignment_id IN ARRAY v_assignment_ids LOOP
     BEGIN
-      PERFORM set_config('statement_timeout', '180000', true);
       PERFORM set_config('lock_timeout', '5000', true);
       PERFORM public._auto_assign_reviews_for_assignment(v_assignment_id);
     EXCEPTION WHEN OTHERS THEN
@@ -3440,7 +3444,6 @@ BEGIN
 
   FOREACH v_class_id IN ARRAY v_class_ids LOOP
     BEGIN
-      PERFORM set_config('statement_timeout', '60000', true);
       PERFORM set_config('lock_timeout', '5000', true);
       PERFORM public.process_course_grading_reminders(v_class_id);
     EXCEPTION WHEN OTHERS THEN
