@@ -2497,10 +2497,19 @@ begin
   -- page loaded, and the decision was made on the page's numbers. Either
   -- submission can also have been re-scored (a workflow retry rewrites its
   -- grader result), which changes the comparison just as much.
+  -- Scores less than 0.000001 apart are the same score. A review total is the
+  -- exact numeric sum of its tests' scores (three tests at 10/3 store
+  -- 10.0000000000000005), but the page reads it as a JavaScript number and
+  -- sends back the nearest double (10). Exact comparison would then refuse
+  -- every retry. The rounding error is many orders of magnitude smaller than
+  -- this tolerance, and any change to the active review's total also changes
+  -- state_token, which is compared exactly.
   if v_old_sub_id is distinct from p_expected_current_submission_id
-     or v_old_score is distinct from p_expected_current_score
+     or coalesce(abs(v_old_score - p_expected_current_score) > 0.000001,
+                 (v_old_score is null) <> (p_expected_current_score is null))
      or v_state.state_token is distinct from p_expected_current_state
-     or v_new_score is distinct from p_expected_staged_score then
+     or coalesce(abs(v_new_score - p_expected_staged_score) > 0.000001,
+                 (v_new_score is null) <> (p_expected_staged_score is null)) then
     update public.deadline_regrade_candidates
     set current_submission_id = v_old_sub_id, current_score = v_old_score, updated_at = now()
     where id = p_candidate_id;

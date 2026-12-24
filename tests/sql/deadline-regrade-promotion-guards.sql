@@ -30,7 +30,7 @@ CREATE FUNCTION pg_temp.u(p_name text) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
       WHEN 'instructor' THEN '11' WHEN 'grace' THEN '12' WHEN 'alice' THEN '13' WHEN 'bob' THEN '14'
       WHEN 'carol' THEN '15' WHEN 'dan' THEN '16' WHEN 'erin' THEN '17' WHEN 'frank' THEN '18'
       WHEN 'gina' THEN '19' WHEN 'hal' THEN '20' WHEN 'ivy' THEN '21' WHEN 'jay' THEN '22' WHEN 'kim' THEN '23'
-      WHEN 'lee' THEN '24'
+      WHEN 'lee' THEN '24' WHEN 'mia' THEN '25'
     END, 12, '0'))::uuid
 $$;
 CREATE FUNCTION pg_temp.p(p_name text) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
@@ -46,14 +46,14 @@ GRANT SELECT, INSERT ON fx, ids, seen TO authenticated;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_temp TO authenticated;
 
 -- ---------------------------------------------------------------------------------------------
--- Fixtures: an instructor, a grader (grace), students alice, bob, erin, frank, gina, hal, ivy, lee
--- with their own repositories, and groups cd (carol + dan) and jk (jay + kim). Repository ids:
+-- Fixtures: an instructor, a grader (grace), students alice, bob, erin, frank, gina, hal, ivy, lee,
+-- mia with their own repositories, and groups cd (carol + dan) and jk (jay + kim). Repository ids:
 -- alice 993101, bob 993102, erin 993105, frank 993106, gina 993107, hal 993108, ivy 993109,
--- lee 993112, group cd 993110, group jk 993111.
+-- lee 993112, mia 993113, group cd 993110, group jk 993111.
 -- ---------------------------------------------------------------------------------------------
 CREATE TEMP TABLE people (n text PRIMARY KEY) ON COMMIT DROP;
 INSERT INTO people VALUES ('instructor'), ('grace'), ('alice'), ('bob'), ('carol'), ('dan'), ('erin'), ('frank'),
-  ('gina'), ('hal'), ('ivy'), ('jay'), ('kim'), ('lee');
+  ('gina'), ('hal'), ('ivy'), ('jay'), ('kim'), ('lee'), ('mia');
 INSERT INTO auth.users (id, email)
 SELECT pg_temp.u(n), 'guards-' || n || '@example.test' FROM people;
 INSERT INTO public.classes (id, name, slug, time_zone) VALUES (993001, 'Regrade guards', 'regrade-993001', 'UTC');
@@ -115,6 +115,7 @@ VALUES (993101, 993001, 993001, pg_temp.p('alice'), NULL, 'org/g-alice'),
        (993108, 993001, 993001, pg_temp.p('hal'), NULL, 'org/g-hal'),
        (993109, 993001, 993001, pg_temp.p('ivy'), NULL, 'org/g-ivy'),
        (993112, 993001, 993001, pg_temp.p('lee'), NULL, 'org/g-lee'),
+       (993113, 993001, 993001, pg_temp.p('mia'), NULL, 'org/g-mia'),
        (993110, 993001, 993001, NULL, 993010, 'org/g-cd'),
        (993111, 993001, 993001, NULL, 993011, 'org/g-jk');
 
@@ -776,6 +777,95 @@ BEGIN
     'anon learns nothing from submission_is_staged_preview');
   PERFORM pg_temp.ok(NOT public.grader_result_is_staged_preview((SELECT ids.v FROM ids WHERE k = 'staged_gr')),
     'anon learns nothing from grader_result_is_staged_preview');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 10. Promote compares the scores the page sends back at the page's precision. mia's on-time
+--     submission has three tests at 10/3 each: its review total is their exact sum,
+--     10.0000000000000005, which the page reads as the JavaScript number 10. Her preview's tests
+--     sum to 11.1111111111111115, which the page also reads as the nearest double.
+-- ---------------------------------------------------------------------------------------------
+RESET ROLE;
+-- Replace a submission's tests with p_scores, as the grader reports them (JavaScript numbers).
+-- grader_results.score is their sum in double precision, as autograder-submit-feedback adds them.
+CREATE FUNCTION pg_temp.set_tests(p_sub bigint, p_scores numeric[]) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE r record;
+BEGIN
+  SELECT gr.id, gr.profile_id, gr.assignment_group_id INTO r FROM public.grader_results gr WHERE gr.submission_id = p_sub;
+  DELETE FROM public.grader_result_tests WHERE grader_result_id = r.id;
+  INSERT INTO public.grader_result_tests (grader_result_id, class_id, student_id, assignment_group_id, submission_id,
+                                          name, score, max_score, is_released)
+  SELECT r.id, 993001, r.profile_id, r.assignment_group_id, p_sub, 'test ' || t.n, t.x, 10, true
+  FROM unnest(p_scores) WITH ORDINALITY AS t(x, n);
+  UPDATE public.grader_results
+  SET score = (SELECT sum(t.x::float8) FROM unnest(p_scores) AS t(x))::text::numeric
+  WHERE id = r.id;
+  PERFORM public._submission_review_recompute_scores(s.grading_review_id)
+  FROM public.submissions s WHERE s.id = p_sub AND s.grading_review_id IS NOT NULL;
+END $$;
+-- What the page sends back for a score it read: JSON.parse's nearest double, printed in shortest
+-- round-trip form, which float8's text output also uses.
+CREATE FUNCTION pg_temp.js(p numeric) RETURNS numeric LANGUAGE sql IMMUTABLE SET extra_float_digits = 1 AS $$
+  SELECT p::float8::text::numeric
+$$;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_temp TO authenticated;
+DO $$
+DECLARE v_s1 bigint;
+BEGIN
+  PERFORM pg_temp.push(993113, 'mia-ontime', interval '-1 hour');
+  v_s1 := pg_temp.graded_submission(993113, 'mia-ontime', pg_temp.d0() - interval '1 hour', 0);
+  PERFORM pg_temp.set_tests(v_s1, ARRAY[3.3333333333333335, 3.3333333333333335, 3.3333333333333335]);
+  PERFORM pg_temp.ok((SELECT sr.total_score = 10.0000000000000005 AND gr.score = 10
+                      FROM public.submissions s
+                      JOIN public.submission_reviews sr ON sr.id = s.grading_review_id
+                      JOIN public.grader_results gr ON gr.submission_id = s.id
+                      WHERE s.id = v_s1),
+    'fixture: the review total is the exact sum, 10.0000000000000005, and the grader stored 10');
+  PERFORM pg_temp.push(993113, 'mia-late', interval '1 hour');
+  INSERT INTO ids VALUES ('mia_s1', v_s1), ('mia_exc', pg_temp.grant_exception('mia', NULL, 24));
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  INSERT INTO ids VALUES ('batch8', public.enumerate_exception_regrade_candidates(ARRAY[(SELECT ids.v FROM ids WHERE k = 'mia_exc')]));
+END $$;
+RESET ROLE;
+DO $$
+DECLARE v_cand bigint; v_sub bigint;
+BEGIN
+  v_cand := pg_temp.preview(993113, 'mia-late', 0, 0, false);
+  SELECT staged_submission_id INTO v_sub FROM public.deadline_regrade_candidates WHERE id = v_cand;
+  PERFORM pg_temp.set_tests(v_sub, ARRAY[7.777777777777778, 3.3333333333333335]);
+  PERFORM pg_temp.as_service();
+  PERFORM pg_temp.ok(public.regrade_finalize_preview_result(
+    (SELECT gr.id FROM public.grader_results gr WHERE gr.submission_id = v_sub)), 'fixture: the preview is finished');
+  INSERT INTO ids VALUES ('mia_cand', v_cand);
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+DECLARE v jsonb; v_page jsonb; v_res jsonb;
+BEGIN
+  v := pg_temp.cmp((SELECT ids.v FROM ids WHERE k = 'mia_cand'));
+  PERFORM pg_temp.ok((v->>'current_score')::numeric = 10.0000000000000005
+                     AND (v->>'staged_score')::numeric = 11.1111111111111115,
+    'fixture: the comparison reports the exact totals');
+  PERFORM pg_temp.ok(NOT (v->>'needs_acknowledgement')::boolean, 'fixture: nothing is hand-graded');
+  -- The comparison as the page holds it after JSON.parse, and sends it back.
+  v_page := v || jsonb_build_object('current_score', pg_temp.js((v->>'current_score')::numeric),
+                                    'staged_score', pg_temp.js((v->>'staged_score')::numeric));
+  PERFORM pg_temp.ok((v_page->>'current_score')::numeric = 10
+                     AND (v_page->>'staged_score')::numeric <> (v->>'staged_score')::numeric,
+    'fixture: neither score survives the round trip through a double exactly');
+  v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'mia_cand'), false,
+                           v_page || jsonb_build_object('current_score', 10.01));
+  PERFORM pg_temp.ok(v_res->>'status' = 'active_changed', 'a current score 0.01 off is still a change');
+  v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'mia_cand'), false,
+                           v_page || jsonb_build_object('staged_score', (v_page->>'staged_score')::numeric + 0.01));
+  PERFORM pg_temp.ok(v_res->>'status' = 'active_changed', 'a preview score 0.01 off is still a change');
+  v_res := pg_temp.promote((SELECT ids.v FROM ids WHERE k = 'mia_cand'), false, v_page);
+  PERFORM pg_temp.ok(v_res->>'status' = 'applied', 'the scores the page read are the scores in the database');
 END $$;
 
 RESET ROLE;
