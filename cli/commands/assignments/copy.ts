@@ -120,12 +120,6 @@ export async function copyAssignmentsHandler(args: ArgumentsCamelCase<CopyOption
           }
         }
       }
-      if (r.status?.releaseDateCleared) {
-        logger.warning(
-          `  No release date set for ${r.source_title}: it creates student repositories but the copy has no handout yet. ` +
-            `Set the handout repository, then the release date.`
-        );
-      }
     }
 
     const serverCopyHadFailures =

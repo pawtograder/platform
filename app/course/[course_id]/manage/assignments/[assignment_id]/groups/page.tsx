@@ -387,7 +387,13 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
         if (result.syncs_enqueued > 0) parts.push(`${result.syncs_enqueued} permission sync(s) queued`);
         if (result.repos_deferred > 0) parts.push(`${result.repos_deferred} repo(s) will be created at release`);
         if (result.repos_skipped > 0) {
-          parts.push(`${result.repos_skipped} group(s) have no repo because there is nothing to create it from`);
+          parts.push(
+            assignment.repo_mode === "fork_from_prior_assignment"
+              ? `${result.repos_skipped} group(s) have no repo because the group has none on the earlier assignment. ` +
+                  `Once it does, open Diagnose GitHub errors for one member of each group on the Enrollments page and click Sync permissions`
+              : `${result.repos_skipped} group(s) have no repo because the assignment has no handout. ` +
+                  `They are created when the handout is set and the assignment is released`
+          );
         }
 
         toaster.create({

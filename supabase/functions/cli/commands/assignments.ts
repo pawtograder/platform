@@ -362,6 +362,8 @@ async function handleAssignmentsCopy(ctx: MCPAuthContext, params: Record<string,
     throw new CLICommandError("No assignments to copy");
   }
 
+  await assertCopiesCanBeReleased(supabase, assignmentsToCopy, targetClass, skipRepos);
+
   if (dryRun) {
     if (copyDebug) {
       const { log } = createAssignmentCopyDebugLog({
@@ -478,6 +480,42 @@ async function handleAssignmentsCopy(ctx: MCPAuthContext, params: Record<string,
       }
     }
   };
+}
+
+/**
+ * Refuses the whole command, before anything is written, when a copy would be released with no handout to create
+ * student repositories from (#1282). Students see an assignment without a release date, so that counts as released.
+ */
+async function assertCopiesCanBeReleased(
+  supabase: SupabaseClient<Database>,
+  specs: CopySpec[],
+  targetClass: ClassRow,
+  skipRepos: boolean
+) {
+  const now = new Date();
+  const blocked = specs.filter(({ assignment, releaseDateOverride }) => {
+    // Forgejo copies are refused on their own, with their own reason.
+    if (assignment.git_provider !== "github" || !assignmentProvisionsRepositories(assignment.repo_mode)) return false;
+    if (!skipRepos && targetClass.github_org && assignment.template_repo) return false;
+    const releaseDate =
+      resolveScheduleDate(releaseDateOverride, targetClass.time_zone, "release_date") ?? assignment.release_date;
+    return !releaseDate || new Date(releaseDate) <= now;
+  });
+  if (blocked.length === 0) return;
+
+  // An assignment that is already in the target class is updated in place and keeps its own release date.
+  const { data: existing, error } = await supabase.from("assignments").select("slug").eq("class_id", targetClass.id);
+  if (error) throw new CLICommandError(`Failed to look up assignments in the target class: ${error.message}`, 500);
+  const existingSlugs = new Set((existing ?? []).map((a) => a.slug));
+  const refused = blocked.filter(({ assignment }) => !assignment.slug || !existingSlugs.has(assignment.slug));
+  if (refused.length === 0) return;
+
+  const names = refused.map(({ assignment }) => `"${assignment.slug ?? assignment.title}"`).join(", ");
+  throw new CLICommandError(
+    `Nothing was copied. These copies would be released without a handout, so students would get no repositories: ${names}. ` +
+      `Give each one a release_date in the future with --schedule` +
+      (skipRepos ? `, or copy without --skip-repos if the source assignment has a handout.` : `.`)
+  );
 }
 
 async function getOrCreateDefaultSelfReviewSetting(
@@ -617,25 +655,14 @@ async function copySingleAssignment(
       newSelfReviewSettingId = await getOrCreateDefaultSelfReviewSetting(supabase, targetClass.id);
     }
 
-    const releaseDate =
-      resolveScheduleDate(options.releaseDateOverride, targetClass.time_zone, "release_date") ??
-      sourceAssignment.release_date;
-    // No handout will be created for this copy, so releasing it would leave students without repositories and no
-    // sign why (#1282). Leave it unreleased until the instructor sets a handout.
-    const willCreateHandout = !options.skipRepos && !!targetClass.github_org && !!sourceAssignment.template_repo;
-    const holdRelease =
-      assignmentProvisionsRepositories(sourceAssignment.repo_mode) &&
-      !willCreateHandout &&
-      releaseDate !== null &&
-      new Date(releaseDate) <= new Date();
-    if (holdRelease) status.releaseDateCleared = true;
-
     const newAssignmentData = {
       class_id: targetClass.id,
       title: sourceAssignment.title,
       slug: sourceAssignment.slug,
       description: sourceAssignment.description,
-      release_date: holdRelease ? null : releaseDate,
+      release_date:
+        resolveScheduleDate(options.releaseDateOverride, targetClass.time_zone, "release_date") ??
+        sourceAssignment.release_date,
       due_date:
         resolveScheduleDate(options.dueDateOverride, targetClass.time_zone, "due_date") ?? sourceAssignment.due_date,
       total_points: sourceAssignment.total_points,

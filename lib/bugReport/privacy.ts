@@ -3386,7 +3386,9 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   reorder_surveys_in_series: "none",
   repo_ids_with_dead_lettered_create: { "$[*].dead_lettered_at": "none", "$[*].repo_id": "none" },
   repo_ids_with_queued_create: "none",
+  repo_source_name: "handle",
   request_discord_reinvite: { "$[*].channels_repaired": "none", "$[*].queued": "none", "$[*].roles_repaired": "none" },
+  requeue_uncreated_repositories: "none",
   // DRAFT: new entry, review and remove this comment
   reserve_github_staff_repo: "none",
   reset_all_flashcard_progress: "none",

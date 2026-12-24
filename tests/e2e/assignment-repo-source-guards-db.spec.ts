@@ -9,6 +9,7 @@
  * the github-async-worker cron.
  */
 import { randomBytes } from "node:crypto";
+import { Client } from "pg";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Assignment, Course } from "@/utils/supabase/DatabaseTypes";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
@@ -19,7 +20,6 @@ import {
   createClass,
   createUserInClass,
   getAuthTokenForUser,
-  insertAssignment,
   supabase,
   TEST_HANDOUT_REPO,
   type TestingUser
@@ -28,6 +28,12 @@ import {
 type Mode = Database["public"]["Enums"]["assignment_repo_mode"];
 type AssignmentUpdate = Database["public"]["Tables"]["assignments"]["Update"];
 type RepositoryInsert = Database["public"]["Tables"]["repositories"]["Insert"];
+
+const DB_URL =
+  process.env.SUPABASE_DB_URL ?? process.env.DATABASE_URL ?? "postgresql://postgres:postgres@127.0.0.1:54322/postgres";
+/** What reconcile_stuck_repo_creations() records on a row whose create_repo job was dead-lettered. */
+const DEAD_LETTERED =
+  "Repository creation failed and the job was dead-lettered, so automatic retries have stopped. Check the assignment template repository and GitHub org configuration (a private template needs org permission to be forked), then use Retry.";
 
 const SAFE = `${Date.now().toString(36)}${randomBytes(4).toString("hex")}`;
 let counter = 0;
@@ -54,7 +60,8 @@ async function makeAssignment(
   course: Course,
   opts: {
     handout?: string | null;
-    released?: boolean;
+    /** null: no release date. */
+    released?: boolean | null;
     mode?: Mode;
     source?: number;
     groups?: "groups" | "individual" | "both";
@@ -83,7 +90,7 @@ async function makeAssignment(
         title: unique("Repo source"),
         slug: unique("rs"),
         due_date: addDays(new Date(), 30).toISOString(),
-        release_date: released ? past() : future(),
+        release_date: released === null ? null : released ? past() : future(),
         group_config: groups,
         min_group_size: 1,
         max_group_size: 4,
@@ -153,6 +160,20 @@ const addRepository = (assignment: Assignment, values: Partial<RepositoryInsert>
 const repositoriesOf = (assignment: Assignment) =>
   ok(supabase.from("repositories").select("*").eq("assignment_id", assignment.id).order("id"));
 
+/** The worker's record of a create_repo job that ended in the dead-letter queue. */
+const deadLetter = (row: { id: number; class_id: number }, templateRepo: string | null, error: string) =>
+  supabase
+    .from("async_worker_dlq_messages")
+    .insert({
+      method: "create_repo",
+      class_id: row.class_id,
+      error_message: error,
+      error_type: "TypeError",
+      retry_count: 5,
+      envelope: { method: "create_repo", class_id: row.class_id, repo_id: row.id, args: { templateRepo } }
+    })
+    .then(({ error: insertError }) => expect(insertError).toBeNull());
+
 async function jobsQueued(course: Course, method: "create_repo" | "sync_repo_permissions") {
   const rows = await ok(supabase.from("api_gateway_calls").select("id").eq("class_id", course.id).eq("method", method));
   return rows.length;
@@ -181,7 +202,7 @@ test.describe("assignments without a repository source (#1282)", () => {
       expect(release.error?.message).toContain("has no handout repository, so it can't be released");
       expect(release.error?.message).toContain("move the release date to the future, save, and release");
 
-      for (const blank of [null, "", "   "]) {
+      for (const blank of [null, "", "   ", "\t\r\n \u00a0"]) {
         const cleared = await update(released.id, { template_repo: blank }, instructorClient);
         expect(cleared.error?.code, `template_repo ${JSON.stringify(blank)}`).toBe("23514");
       }
@@ -194,6 +215,18 @@ test.describe("assignments without a repository source (#1282)", () => {
       expect((await ok(supabase.from("assignments").select("*").eq("id", released.id).single())).template_repo).toBe(
         TEST_HANDOUT_REPO
       );
+    });
+
+    test("counts an assignment without a release date as released, as the student pages do", async () => {
+      const assignment = await makeAssignment(course, { released: false });
+      const cleared = await update(assignment.id, { release_date: null, template_repo: null }, instructorClient);
+      expect(cleared.error?.code).toBe("23514");
+      await ok(update(assignment.id, { template_repo: null }, instructorClient));
+      expect((await update(assignment.id, { release_date: null }, instructorClient)).error?.code).toBe("23514");
+
+      // Already in the state, so it stays editable.
+      const broken = await makeAssignment(course, { handout: null, released: null });
+      await ok(update(broken.id, { release_date: past() }, instructorClient));
     });
 
     test("allows it before release, with or without groups", async () => {
@@ -278,62 +311,100 @@ test.describe("assignments without a repository source (#1282)", () => {
       expect(await jobsQueued(course, "create_repo")).toBe(0);
     });
 
+    test("publishing before release tells a missing handout from a repository that waits for the release", async () => {
+      const publish = async (assignment: Assignment) =>
+        (await ok(
+          instructorClient.rpc("publish_assignment_group_changes", {
+            p_class_id: course.id,
+            p_assignment_id: assignment.id,
+            p_groups_to_create: [{ name: "team", member_ids: [(await makeStudent(course)).private_profile_id] }]
+          })
+        )) as Record<string, unknown>;
+      expect(await publish(await makeAssignment(course, { handout: null, released: false }))).toMatchObject({
+        groups_created: 1,
+        repos_skipped: 1,
+        repos_deferred: 0
+      });
+      expect(await publish(await makeAssignment(course, { released: false }))).toMatchObject({
+        groups_created: 1,
+        repos_skipped: 0,
+        repos_deferred: 1
+      });
+    });
+
     test("publishing in fork mode creates a group that has no repository to fork", async () => {
       const source = await makeAssignment(course);
       const sourceGroup = await addGroup(source, "returning");
-      const sourceRepo = await addRepository(source, { assignment_group_id: sourceGroup.id, is_github_ready: true });
+      await addRepository(source, { assignment_group_id: sourceGroup.id, is_github_ready: true });
+      // Its creation failed, so there is no repository behind the row to fork.
+      const failedGroup = await addGroup(source, "failed-before");
+      await addRepository(source, { assignment_group_id: failedGroup.id, creation_error: "failed" });
       const target = await makeAssignment(course, {
         mode: "fork_from_prior_assignment",
         source: source.id,
         handout: null
       });
-      const [a, b] = [await makeStudent(course), await makeStudent(course)];
+      const [a, b, c] = [await makeStudent(course), await makeStudent(course), await makeStudent(course)];
       const result = (await ok(
         instructorClient.rpc("publish_assignment_group_changes", {
           p_class_id: course.id,
           p_assignment_id: target.id,
           p_groups_to_create: [
             { name: "returning", member_ids: [a.private_profile_id] },
-            { name: "brand-new", member_ids: [b.private_profile_id] }
+            { name: "brand-new", member_ids: [b.private_profile_id] },
+            { name: "failed-before", member_ids: [c.private_profile_id] }
           ]
         })
       )) as Record<string, unknown>;
-      expect(result).toMatchObject({ groups_created: 2, repos_skipped: 1, syncs_enqueued: 1, errors: [] });
-      expect(sourceRepo.is_github_ready).toBe(true);
+      expect(result).toMatchObject({ groups_created: 3, repos_skipped: 2, syncs_enqueued: 1, errors: [] });
       expect(await repositoriesOf(target)).toHaveLength(1);
       expect(await jobsQueued(course, "create_repo")).toBe(1);
     });
 
-    test("the group edge functions create the group and queue nothing", async () => {
-      const assignment = await makeAssignment(course, { handout: null });
-      const student = await makeStudent(course);
+    // Forks, because that is where the functions themselves decide: they used to pass the assignment's own handout, so
+    // a group with nothing to fork got a repository made from the wrong source, and one with a source got none.
+    test("the group edge functions fork the group's earlier repository, and queue nothing without one", async () => {
+      // Group changes also create repositories for students who have no group, so only group rows count here.
+      const groupRepositories = async (assignment: Assignment) =>
+        (await repositoriesOf(assignment)).filter((row) => row.assignment_group_id !== null);
+      const source = await makeAssignment(course);
       const calls: [string, TestingUser, Record<string, unknown>][] = [
         ["assignment-group-instructor-create", instructor, {}],
-        ["assignment-group-create", student, { invitees: [] }]
+        ["assignment-group-create", await makeStudent(course), { invitees: [] }]
       ];
       for (const [name, user, extra] of calls) {
-        const { data, error } = await supabase.functions.invoke(name, {
-          headers: { Authorization: `Bearer ${await getAuthTokenForUser(user)}` },
-          body: { course_id: course.id, assignment_id: assignment.id, name: name.slice(-20), ...extra }
-        });
-        expect(error, name).toBeNull();
-        expect(data, name).toMatchObject({ message: expect.stringContaining("created successfully") });
+        const create = async (assignment: Assignment, group: string) => {
+          const { data, error } = await supabase.functions.invoke(name, {
+            headers: { Authorization: `Bearer ${await getAuthTokenForUser(user)}` },
+            body: { course_id: course.id, assignment_id: assignment.id, name: group, ...extra }
+          });
+          expect(error, name).toBeNull();
+          expect(data, name).toMatchObject({ message: expect.stringContaining("created successfully") });
+        };
+        const fork = { mode: "fork_from_prior_assignment", source: source.id } as const;
+        const inheritsHandout = await makeAssignment(course, fork);
+        await create(inheritsHandout, "brand-new");
+        expect(await groupRepositories(inheritsHandout), name).toHaveLength(0);
+
+        const returning = await addGroup(source);
+        await addRepository(source, { assignment_group_id: returning.id, is_github_ready: true });
+        const noHandout = await makeAssignment(course, { ...fork, handout: null });
+        await create(noHandout, returning.name);
+        expect(await groupRepositories(noHandout), name).toHaveLength(1);
       }
-      const groups = await ok(supabase.from("assignment_groups").select("id").eq("assignment_id", assignment.id));
-      expect(groups).toHaveLength(2);
-      expect(await repositoriesOf(assignment)).toHaveLength(0);
-      expect(await jobsQueued(course, "create_repo")).toBe(0);
     });
 
-    test("a group edge function still queues the repository when there is a handout", async () => {
-      const assignment = await makeAssignment(course);
+    test("the group edge functions create the group when there is no handout", async () => {
+      const assignment = await makeAssignment(course, { handout: null });
       const { error } = await supabase.functions.invoke("assignment-group-instructor-create", {
         headers: { Authorization: `Bearer ${await getAuthTokenForUser(instructor)}` },
-        body: { course_id: course.id, assignment_id: assignment.id, name: "with-handout" }
+        body: { course_id: course.id, assignment_id: assignment.id, name: "no-handout" }
       });
       expect(error).toBeNull();
-      expect(await repositoriesOf(assignment)).toHaveLength(1);
-      expect(await jobsQueued(course, "create_repo")).toBe(1);
+      expect(await ok(supabase.from("assignment_groups").select("id").eq("assignment_id", assignment.id))).toHaveLength(
+        1
+      );
+      expect(await repositoriesOf(assignment)).toHaveLength(0);
     });
 
     test("assignment-wide creation and membership changes skip instead of failing", async () => {
@@ -366,7 +437,7 @@ test.describe("assignments without a repository source (#1282)", () => {
         p_assignment_id: assignment.id,
         p_assignment_group_id: group.id
       };
-      for (const blank of [null, "", "  "]) {
+      for (const blank of [null, "", "  ", "\t\n"]) {
         const queued = await supabase.rpc("enqueue_github_create_repo", {
           ...args,
           p_template_repo: blank as string,
@@ -425,7 +496,7 @@ test.describe("assignments without a repository source (#1282)", () => {
     // The state #1282 left behind: a row whose creation failed for lack of a handout.
     const stuck = await addRepository(assignment, {
       profile_id: failed.private_profile_id,
-      creation_error: "Cannot read properties of null (reading 'split')"
+      creation_error: DEAD_LETTERED
     });
     // Released seconds ago, and the release date moves in the same save: neither may stop the catch-up.
     await ok(
@@ -444,31 +515,53 @@ test.describe("assignments without a repository source (#1282)", () => {
     expect(await jobsQueued(course, "create_repo")).toBe(3);
   });
 
-  test("groups formed before the assignment had a handout get their repositories at release", async () => {
-    const assignment = await makeAssignment(course, { mode: "no_submission", released: false });
-    const [first, second] = [await makeStudent(course), await makeStudent(course)];
-    const early = await addGroup(assignment);
-    await addMember(assignment, early.id, first);
+  for (const path of ["the release check", "moving the release date"] as const) {
+    test(`groups formed before the handout existed get their repositories at release (${path})`, async () => {
+      const assignment = await makeAssignment(course, { mode: "no_submission", released: false });
+      const [first, second, third] = [await makeStudent(course), await makeStudent(course), await makeStudent(course)];
+      const early = await addGroup(assignment);
+      await addMember(assignment, early.id, first);
 
-    // The mode change is saved first. The handout is created by a job that runs after it.
-    await ok(update(assignment.id, { repo_mode: "template_only_staff" }, instructorClient));
-    const late = await addGroup(assignment);
-    await addMember(assignment, late.id, second);
-    // A row left over from a creation that failed while there was no handout.
-    const failedGroup = await addGroup(assignment);
-    const failed = await addRepository(assignment, { assignment_group_id: failedGroup.id, creation_error: "failed" });
-    expect(await repositoriesOf(assignment)).toHaveLength(1);
-    expect(await jobsQueued(course, "create_repo")).toBe(0);
+      // The mode change is saved first. The handout is created by a job that runs after it.
+      await ok(update(assignment.id, { repo_mode: "template_only_staff" }, instructorClient));
+      const late = await addGroup(assignment);
+      await addMember(assignment, late.id, second);
+      const failedGroup = await addGroup(assignment);
+      await addMember(assignment, failedGroup.id, third);
+      const failed = await addRepository(assignment, {
+        assignment_group_id: failedGroup.id,
+        creation_error: DEAD_LETTERED
+      });
 
-    // Before release, setting the handout queues only the row that already asked for a repository.
-    await ok(update(assignment.id, { template_repo: TEST_HANDOUT_REPO }));
-    expect((await repositoriesOf(assignment)).map((r) => [r.id, r.creation_error])).toEqual([[failed.id, null]]);
-    expect(await jobsQueued(course, "create_repo")).toBe(1);
+      // Creating a repository also gives the group access, so nothing is queued before release.
+      await ok(update(assignment.id, { template_repo: TEST_HANDOUT_REPO }));
+      expect((await repositoriesOf(assignment)).map((r) => [r.id, r.creation_error])).toEqual([
+        [failed.id, DEAD_LETTERED]
+      ]);
+      expect(await jobsQueued(course, "create_repo")).toBe(0);
 
+      if (path === "the release check") {
+        // Too recent for the trigger, which leaves the last minute to the check pg_cron runs.
+        await ok(update(assignment.id, { release_date: new Date(Date.now() - 2_000).toISOString() }, instructorClient));
+        await ok(supabase.rpc("check_assignment_release_dates"));
+      } else {
+        await ok(update(assignment.id, { release_date: past() }, instructorClient));
+      }
+      const repositories = await repositoriesOf(assignment);
+      expect(repositories.map((r) => r.assignment_group_id).sort()).toEqual([early.id, late.id, failedGroup.id].sort());
+      expect(repositories.find((r) => r.id === failed.id)?.creation_error).toBeNull();
+      expect(await jobsQueued(course, "create_repo")).toBe(3);
+    });
+  }
+
+  test("a handout and then a release date, saved separately on an assignment without one, create the repositories", async () => {
+    const assignment = await makeAssignment(course, { handout: null, released: null });
+    const group = await addGroup(assignment);
+    await addMember(assignment, group.id, await makeStudent(course));
+    await ok(update(assignment.id, { template_repo: TEST_HANDOUT_REPO }, instructorClient));
     await ok(update(assignment.id, { release_date: past() }, instructorClient));
-    const groupIds = (await repositoriesOf(assignment)).map((r) => r.assignment_group_id).sort();
-    expect(groupIds).toEqual([early.id, late.id, failedGroup.id].sort());
-    expect(await jobsQueued(course, "create_repo")).toBe(3);
+    expect((await repositoriesOf(assignment)).map((r) => r.assignment_group_id)).toEqual([group.id]);
+    expect(await jobsQueued(course, "create_repo")).toBe(1);
   });
 
   test.describe("the form's RPCs", () => {
@@ -502,6 +595,8 @@ test.describe("assignments without a repository source (#1282)", () => {
       });
       await ok(update(assignment.id, { repo_mode: "none", ...NO_PROTECTION, release_date: future() }));
       expect(await ok(health())).toMatchObject({ missing_repo_source: false, released: false });
+      await ok(update(assignment.id, { release_date: null }));
+      expect(await ok(health())).toMatchObject({ released: true });
     });
 
     test("both RPCs refuse anyone without manage_assignments in the class", async () => {
@@ -522,24 +617,53 @@ test.describe("assignments without a repository source (#1282)", () => {
       }
     });
 
-    test("cleanup_unprovisioned_repositories removes only repositories that were never created", async () => {
+    test("cleanup_unprovisioned_repositories removes only rows whose creation never reached GitHub", async () => {
       const assignment = await makeAssignment(course, { groups: "both" });
       const cleanup = () =>
         instructorClient.rpc("cleanup_unprovisioned_repositories", { p_assignment_id: assignment.id });
+      const TYPE_ERROR = "Cannot read properties of null (reading 'split')";
+      /** A row whose jobs all died because there was nothing to create it from. */
+      const sourceless = async (creation_error: string, extra: Partial<RepositoryInsert> = {}) => {
+        const row = await addRepository(assignment, { creation_error, last_creation_attempt_at: past(), ...extra });
+        await deadLetter(row, null, TYPE_ERROR);
+        return row;
+      };
 
-      const failed = await addRepository(assignment, { creation_error: "failed" });
-      const abandoned = await addRepository(assignment, { last_creation_attempt_at: past() });
-      const ready = await addRepository(assignment, { is_github_ready: true });
-      // Created once, then lost: the row says so through synced_repo_sha.
-      const existed = await addRepository(assignment, { creation_error: "missing", synced_repo_sha: "a".repeat(40) });
-      // Just added by an edge function that creates the repository itself.
-      const beingCreated = await addRepository(assignment, {});
-      // Failed on paper, but a submission points at it.
-      const student = await makeStudent(course);
-      const submitted = await addRepository(assignment, {
-        profile_id: student.private_profile_id,
-        creation_error: "failed"
+      const removable = [
+        await sourceless(DEAD_LETTERED),
+        await sourceless(
+          "This assignment has no handout repository, so there is nothing to create this repository from. Set it."
+        ),
+        await sourceless("Cannot create org/x: the assignment has no handout or source repository to create it from.")
+      ];
+
+      // Everything below may exist on GitHub.
+      const reachedGitHub = await addRepository(assignment, {
+        creation_error: DEAD_LETTERED,
+        last_creation_attempt_at: past()
       });
+      await deadLetter(reachedGitHub, TEST_HANDOUT_REPO, "could not record is_github_ready");
+      const retriedWithHandout = await sourceless(DEAD_LETTERED);
+      await deadLetter(retriedWithHandout, TEST_HANDOUT_REPO, "could not record is_github_ready");
+      const keep = [
+        reachedGitHub,
+        retriedWithHandout,
+        // Parked for lack of a handout now, which says nothing about an earlier attempt.
+        await addRepository(assignment, {
+          creation_error:
+            "This assignment has no handout repository, so there is nothing to create this repository from."
+        }),
+        // "Sync GitHub Repos" started creating it directly and never finished, so it cleared the error.
+        await sourceless(DEAD_LETTERED, { creation_error: null }),
+        // What a direct creation that died before recording anything looks like.
+        await addRepository(assignment, { created_at: past() }),
+        await addRepository(assignment, { creation_error: "The template repository is empty" }),
+        await sourceless(DEAD_LETTERED, { is_github_ready: true }),
+        await sourceless(DEAD_LETTERED, { synced_repo_sha: "a".repeat(40) })
+      ];
+      // Removable by its history, but a submission points at it.
+      const student = await makeStudent(course);
+      const submitted = await sourceless(DEAD_LETTERED, { profile_id: student.private_profile_id });
       const submission = await ok(
         supabase
           .from("submissions")
@@ -556,8 +680,9 @@ test.describe("assignments without a repository source (#1282)", () => {
           .select("id")
           .single()
       );
-      // A job still queued for it, as when the mode changes right after groups were published.
+      // Removable by its history, but a job is queued for it, as when Retry was clicked before the mode changed.
       const group = await addGroup(assignment);
+      const inFlight = await sourceless(DEAD_LETTERED, { assignment_group_id: group.id });
       await ok(
         supabase.rpc("enqueue_github_create_repo", {
           p_class_id: course.id,
@@ -570,21 +695,40 @@ test.describe("assignments without a repository source (#1282)", () => {
           p_assignment_group_id: group.id
         })
       );
-      const inFlight = (await repositoriesOf(assignment)).find((r) => r.assignment_group_id === group.id)!;
+      keep.push(submitted, inFlight);
 
       const refused = await cleanup();
       expect(refused.error?.code).toBe("23514");
       expect(refused.error?.message).toContain("still creates repositories");
-      expect(await repositoriesOf(assignment)).toHaveLength(7);
+      expect(await repositoriesOf(assignment)).toHaveLength(removable.length + keep.length);
 
       await ok(update(assignment.id, { repo_mode: "none", template_repo: null, ...NO_PROTECTION }));
-      expect(await ok(cleanup())).toBe(2);
-      const left = (await repositoriesOf(assignment)).map((r) => r.id);
-      expect(left).not.toContain(failed.id);
-      expect(left).not.toContain(abandoned.id);
-      expect(left).toEqual([ready.id, existed.id, beingCreated.id, submitted.id, inFlight.id]);
+      expect(await ok(cleanup())).toBe(removable.length);
+      expect((await repositoriesOf(assignment)).map((r) => r.id)).toEqual(keep.map((r) => r.id).sort((a, b) => a - b));
       expect(await ok(supabase.from("submissions").select("id").eq("id", submission.id))).toHaveLength(1);
       expect(await ok(cleanup())).toBe(0);
+    });
+
+    test("cleanup_unprovisioned_repositories leaves a row another transaction holds instead of waiting for it", async () => {
+      const assignment = await makeAssignment(course, { mode: "none" });
+      const row = await addRepository(assignment, { creation_error: DEAD_LETTERED });
+      await deadLetter(row, null, "Cannot read properties of null (reading 'split')");
+      const cleanup = () =>
+        instructorClient.rpc("cleanup_unprovisioned_repositories", { p_assignment_id: assignment.id });
+
+      // Retry locks the repository, then the assignment. Cleanup holds the assignment, so waiting would deadlock.
+      const retry = new Client({ connectionString: DB_URL });
+      await retry.connect();
+      try {
+        await retry.query("BEGIN");
+        await retry.query("UPDATE public.repositories SET creation_error = creation_error WHERE id = $1", [row.id]);
+        expect(await ok(cleanup())).toBe(0);
+        await retry.query("SELECT 1 FROM public.assignments WHERE id = $1 FOR SHARE", [assignment.id]);
+        await retry.query("ROLLBACK");
+      } finally {
+        await retry.end();
+      }
+      expect(await ok(cleanup())).toBe(1);
     });
   });
 });

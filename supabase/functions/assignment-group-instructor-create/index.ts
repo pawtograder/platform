@@ -7,7 +7,7 @@ import {
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { sanitizeRepoNameComponent } from "../_shared/repoNames.ts";
-import { groupRepoEnqueueArgs, resolveGroupRepoStrategy } from "../_shared/groupRepoCreation.ts";
+import { repoSourceEnqueueArgs, resolveGroupRepoStrategy } from "../_shared/assignmentRepoSource.ts";
 import { assignmentProvisionsRepositories } from "../_shared/repoCreationStrategy.ts";
 import {
   SecurityError,
@@ -135,7 +135,7 @@ async function instructorCreateAutograderGroup(
   } catch (strategyError) {
     Sentry.captureException(strategyError, scope);
     throw new UserVisibleError(
-      "The group was created, but we could not start creating its repository. Create it from the assignment's repositories page."
+      "The group was created, but we could not start creating its repository. Once it has a member, create it with Sync permissions, under Diagnose GitHub errors on the Enrollments page."
     );
   }
   if (repoStrategy.kind === "skip") {
@@ -150,7 +150,7 @@ async function instructorCreateAutograderGroup(
       p_class_id: assignment.class_id!,
       p_org: profile.classes!.github_org!,
       p_repo_name: repoName,
-      ...groupRepoEnqueueArgs(assignment, repoStrategy),
+      ...repoSourceEnqueueArgs(assignment, repoStrategy),
       p_course_slug: profile.classes!.slug!,
       p_github_usernames: [],
       p_is_template_repo: false,

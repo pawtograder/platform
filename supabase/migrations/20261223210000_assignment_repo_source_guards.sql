@@ -9,9 +9,9 @@
 --   2. A trigger on assignments that refuses an update that newly leaves a released assignment without a source.
 --   3. The queueing functions skip repository work when there is no source. The group change, release or
 --      publish they run in still succeeds.
---   4. When the handout is set on a released assignment, repositories that were skipped are queued. Set earlier,
---      they are queued at release. Rows whose creation failed are queued again as soon as the handout is set.
---      Most of this existed (check_assignment_for_repo_creation); its gaps are closed.
+--   4. When the handout is set on a released assignment, repositories that were skipped or failed are queued. Set
+--      earlier, they are queued at release. Most of this existed (check_assignment_for_repo_creation and
+--      check_assignment_release_dates); its gaps are closed.
 --   5. get_assignment_config_health() and cleanup_unprovisioned_repositories() for the assignment form.
 --
 -- Forgejo needs no definition of its own: forgejo_repos_needed and forgejo_group_repos_needed also create
@@ -19,7 +19,8 @@
 -- leave Forgejo assignments to forgejo-reconciler.
 --
 -- Before deploying, list the assignments that are already in this state, or will be at release and have groups
--- waiting (read-only). They stay editable, and nothing here changes them:
+-- waiting (read-only). They stay editable, and nothing here changes them. Students see an assignment without a
+-- release date, so it counts as released:
 --
 --   select a.id, a.class_id, c.name as class_name, a.title, a.repo_mode, a.git_provider, a.release_date,
 --          (select count(*) from public.assignment_groups g where g.assignment_id = a.id) as groups,
@@ -29,8 +30,8 @@
 --     join public.classes c on c.id = a.class_id
 --    where a.repo_mode not in ('none', 'no_submission')
 --      and case when a.repo_mode = 'fork_from_prior_assignment' then a.source_assignment_id is null
---               else btrim(coalesce(a.template_repo, '')) = '' end
---      and (a.release_date <= now()
+--               else coalesce(a.template_repo, '') !~ '\S' end
+--      and (a.release_date is null or a.release_date <= now()
 --           or exists (select 1 from public.assignment_groups g where g.assignment_id = a.id))
 --    order by a.class_id, a.id;
 --
@@ -44,6 +45,24 @@ SET lock_timeout = '5s';
 -- ---------------------------------------------------------------------------------------------
 -- 1. The definition
 -- ---------------------------------------------------------------------------------------------
+-- What JavaScript's trim() leaves of a repository name, or null. github-async-worker and the edge functions decide
+-- with trim() whether there is a source, and btrim(text) alone strips only spaces, so a tab or a newline
+-- passed here and failed there.
+create or replace function public.repo_source_name(p_name text)
+returns text
+language sql
+immutable
+set search_path = ''
+as $$
+  select nullif(btrim(p_name, E' \t\n\r\f\u000b\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'), '');
+$$;
+
+comment on function public.repo_source_name(text) is
+  'A repository name without surrounding whitespace, or null when nothing is left. Strips the same characters as JavaScript trim().';
+
+revoke all on function public.repo_source_name(text) from public, anon;
+grant execute on function public.repo_source_name(text) to authenticated, service_role;
+
 create or replace function public.assignment_has_repo_source(
   p_repo_mode public.assignment_repo_mode,
   p_template_repo text,
@@ -60,7 +79,7 @@ as $$
     -- Each student's or group's repo is forked from its own repo on the source assignment. One without a repo
     -- there is skipped on its own, wherever repos are queued.
     when 'fork_from_prior_assignment' then p_source_assignment_id is not null
-    else btrim(coalesce(p_template_repo, '')) <> ''
+    else public.repo_source_name(p_template_repo) is not null
   end;
 $$;
 
@@ -75,6 +94,9 @@ grant execute on function public.assignment_has_repo_source(public.assignment_re
 -- ---------------------------------------------------------------------------------------------
 -- Each body below is the latest definition, taken from pg_get_functiondef, with the changes marked #1282.
 -- CREATE OR REPLACE keeps the grants.
+--
+-- A fork's source row is used only if its repository exists or is still being created. One with a creation_error
+-- that is not ready has nothing to fork.
 
 -- enqueue_github_create_repo: from 20261118140100_repository_names_per_provider.sql.
 CREATE OR REPLACE FUNCTION public.enqueue_github_create_repo(p_class_id bigint, p_org text, p_repo_name text, p_template_repo text, p_course_slug text, p_github_usernames text[], p_is_template_repo boolean DEFAULT false, p_debug_id text DEFAULT NULL::text, p_assignment_id bigint DEFAULT NULL::bigint, p_profile_id uuid DEFAULT NULL::uuid, p_assignment_group_id bigint DEFAULT NULL::bigint, p_latest_template_sha text DEFAULT NULL::text, p_creation_method text DEFAULT 'template'::text, p_source_repo text DEFAULT NULL::text, p_branch_protection jsonb DEFAULT NULL::jsonb, p_student_team_permission text DEFAULT NULL::text)
@@ -87,8 +109,8 @@ declare
   log_id bigint; message_id bigint; repo_id bigint; full_repo_name text; v_repo_name text;
   v_existing_name text; v_args jsonb;
   -- A blank name is no name. github-async-worker forks or generates from sourceRepo, else templateRepo.
-  v_template_repo text := nullif(btrim(p_template_repo), '');
-  v_source_repo text := nullif(btrim(p_source_repo), '');
+  v_template_repo text := public.repo_source_name(p_template_repo);
+  v_source_repo text := public.repo_source_name(p_source_repo);
 begin
   -- Take the same parent lock as repository insertion before checking the chosen host.
   perform 1 from public.assignments where id = p_assignment_id for share;
@@ -295,6 +317,7 @@ begin
         from public.repositories r
        where r.assignment_id = v_source_assignment_id
          and r.profile_id = r_profile_id
+         and (r.is_github_ready or r.creation_error is null)
        limit 1;
       if r_source_repo is null then
         raise warning 'No source repository for profile % on assignment %; skipping', r_profile_id, v_source_assignment_id;
@@ -353,6 +376,7 @@ begin
         join public.assignment_groups ag on ag.id = r.assignment_group_id
        where r.assignment_id = v_source_assignment_id
          and ag.name = r_group_name
+         and (r.is_github_ready or r.creation_error is null)
        limit 1;
       if r_source_repo is null then
         raise warning 'No source repository for group % on assignment %; skipping', r_group_name, v_source_assignment_id;
@@ -416,6 +440,132 @@ begin
 end;
 $function$;
 
+-- create_repos_for_student: from 20260909170000_org_join_sync_skips_archived_assignments.sql. Only the blank check
+-- and the fork source changed.
+CREATE OR REPLACE FUNCTION public.create_repos_for_student(user_id uuid, class_id integer DEFAULT NULL::integer, p_force boolean DEFAULT false)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+declare
+  v_username text;
+  v_user_id uuid := user_id;
+  v_class_id integer := class_id;
+  r_assignment_id bigint;
+  r_assignment_slug text;
+  r_template_repo text;
+  r_course_id bigint;
+  r_course_slug text;
+  r_github_org text;
+  r_latest_template_sha text;
+  r_profile_id uuid;
+  r_repo_mode public.assignment_repo_mode;
+  r_source_assignment_id bigint;
+  r_branch_protection jsonb;
+  r_creation_method text;
+  r_source_repo text;
+begin
+  if user_id is null then
+    raise warning 'create_repos_for_student called with NULL user_id, skipping';
+    return;
+  end if;
+
+  select u.github_username into v_username from public.users u where u.user_id = v_user_id;
+  if v_username is null or v_username = '' then
+    raise exception 'User % has no GitHub username linked', user_id;
+  end if;
+
+  if p_force then
+    if auth.uid() is not null then
+      if class_id is null then
+        raise exception 'Force create for all classes requires service role';
+      end if;
+      if not exists (
+        select 1 from public.user_privileges up
+        where up.user_id = auth.uid()
+          and (up.role = 'admin' or (up.class_id = v_class_id::bigint and up.role = 'instructor'))
+      ) then
+        raise exception 'Access denied: Only instructors can force-create repos for class %', class_id;
+      end if;
+    end if;
+  end if;
+
+  for r_assignment_id, r_assignment_slug, r_template_repo, r_course_id, r_course_slug, r_github_org,
+      r_latest_template_sha, r_profile_id, r_repo_mode, r_source_assignment_id, r_branch_protection in
+    select a.id, a.slug, a.template_repo, c.id, c.slug, c.github_org, a.latest_template_sha,
+           ur.private_profile_id, a.repo_mode, a.source_assignment_id,
+           jsonb_build_object(
+             'blockForcePush', coalesce(a.protect_block_force_push, true),
+             'requirePullRequest', coalesce(a.protect_require_pull_request, false),
+             'requiredReviewers', coalesce(a.protect_required_reviewers, 0)
+           )
+    from public.assignments a
+    join public.classes c on c.id = a.class_id
+    join public.user_roles ur on ur.class_id = c.id
+    where ur.user_id = v_user_id
+      and ur.private_profile_id is not null                  -- safety check for NULL profiles
+      and ur.disabled = false                                -- skip disabled/dropped students
+      and (v_class_id is null or c.id = v_class_id)
+      and c.github_org is not null and c.github_org <> ''    -- skip classes with no GitHub org configured
+      and a.release_date is not null and a.release_date <= now()  -- only create repos for released assignments
+      and a.archived_at is null                              -- an archived assignment is over; do not create repos for it
+      and a.repo_mode not in ('none', 'no_submission')
+      and a.group_config <> 'groups'
+      and (
+        a.repo_mode = 'fork_from_prior_assignment'
+        or public.repo_source_name(a.template_repo) is not null
+      )
+      and (
+        p_force
+        or not exists (
+          select 1 from public.repositories r
+          where r.assignment_id = a.id and r.profile_id = ur.private_profile_id
+        )
+      )
+  loop
+    if r_repo_mode = 'fork_from_prior_assignment' then
+      select r.repository into r_source_repo
+        from public.repositories r
+       where r.assignment_id = r_source_assignment_id
+         and r.profile_id = r_profile_id
+         and (r.is_github_ready or r.creation_error is null)
+       limit 1;
+      if r_source_repo is null then
+        raise warning 'No source repository for profile % on assignment %; skipping', r_profile_id, r_source_assignment_id;
+        continue;
+      end if;
+      r_creation_method := 'fork';
+    elsif r_repo_mode = 'template_with_student_forks' then
+      r_source_repo := r_template_repo;
+      r_creation_method := 'fork';
+    else
+      r_source_repo := r_template_repo;
+      r_creation_method := 'template';
+    end if;
+
+    perform public.enqueue_github_create_repo(
+      r_course_id,
+      r_github_org,
+      r_course_slug || '-' || r_assignment_slug || '-' || v_username,
+      coalesce(r_template_repo, r_source_repo),
+      r_course_slug,
+      array[v_username],
+      false,
+      null,
+      r_assignment_id,
+      r_profile_id,
+      null,
+      r_latest_template_sha,
+      r_creation_method,
+      r_source_repo,
+      r_branch_protection,
+      null
+    );
+  end loop;
+end;
+$function$;
+
 -- enqueue_create_repo_for_repository: from 20261020150000_assignment_git_provider.sql. The reconciler and Retry
 -- both use it.
 CREATE OR REPLACE FUNCTION public.enqueue_create_repo_for_repository(p_repository_id bigint)
@@ -459,7 +609,7 @@ begin
     if r.repo_mode = 'fork_from_prior_assignment' then
       select pr.repository into v_source_repo from public.repositories pr join public.assignment_groups ag on ag.id = pr.assignment_group_id
         join public.assignment_groups cur on cur.id = r.assignment_group_id where pr.assignment_id = r.source_assignment_id
-         and ag.name = cur.name limit 1;
+         and ag.name = cur.name and (pr.is_github_ready or pr.creation_error is null) limit 1;
     else
       v_source_repo := r.template_repo;
     end if;
@@ -468,7 +618,7 @@ begin
      where ur.private_profile_id = r.profile_id and ur.disabled = false and u.github_username is not null limit 1;
     if r.repo_mode = 'fork_from_prior_assignment' then
       select pr.repository into v_source_repo from public.repositories pr where pr.assignment_id = r.source_assignment_id
-         and pr.profile_id = r.profile_id limit 1;
+         and pr.profile_id = r.profile_id and (pr.is_github_ready or pr.creation_error is null) limit 1;
     else
       v_source_repo := r.template_repo;
     end if;
@@ -693,6 +843,7 @@ begin
                       join public.assignment_groups ag on ag.id = r.assignment_group_id
                      where r.assignment_id = v_source_assignment_id
                        and ag.name = v_group_name
+                       and (r.is_github_ready or r.creation_error is null)
                      limit 1;
                     v_creation_method := 'fork';
                 elsif v_repo_mode = 'template_with_student_forks' then
@@ -710,18 +861,19 @@ begin
 
             v_groups_created := v_groups_created + 1;
 
+            -- Nothing to create it from comes first: release would skip it too (#1282).
+            if v_creation_method is not null
+               and public.repo_source_name(v_group_source_repo) is null then
+                v_repos_skipped := v_repos_skipped + 1;
             -- Before release, leave the repo to the release fan-out so it starts on the
             -- latest template commit and students get no access early (#1174). Fork
             -- mode is excluded: the release cron filters on template_repo and never
             -- reaches it.
-            if v_creation_method is not null
+            elsif v_creation_method is not null
                and v_release_date is not null
                and v_release_date > now()
                and v_repo_mode <> 'fork_from_prior_assignment' then
                 v_repos_deferred := v_repos_deferred + 1;
-            elsif v_creation_method is not null
-               and btrim(coalesce(v_group_source_repo, '')) = '' then
-                v_repos_skipped := v_repos_skipped + 1;
             -- enqueue repo creation per repo_mode (empty usernames; permission sync below)
             elsif v_creation_method is not null
                and v_github_org is not null then
@@ -910,8 +1062,51 @@ end;
 $function$;
 
 -- ---------------------------------------------------------------------------------------------
--- 3. The handout arrives after release
+-- 3. The handout arrives late
 -- ---------------------------------------------------------------------------------------------
+-- create_all_repos_for_assignment skips every student and group that has a repositories row, including rows whose
+-- creation failed because there was no handout. This queues those again. It runs once the assignment is
+-- released and has its handout, never before release: the worker gives students access as it creates.
+create or replace function public.requeue_uncreated_repositories(p_assignment_id bigint)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_repository_id bigint;
+  v_queued text[];
+begin
+  if not exists (select 1 from public.assignments a
+                  where a.id = p_assignment_id and a.git_provider = 'github' and a.repo_mode not in ('none', 'no_submission')
+                    and public.assignment_has_repo_source(a.repo_mode, a.template_repo, a.source_assignment_id)) then
+    return;
+  end if;
+  v_queued := public.repo_ids_with_queued_create();
+  for v_repository_id in
+    -- synced_repo_sha is set once a repository has been created, so a row with one is a different problem.
+    select r.id from public.repositories r
+     where r.assignment_id = p_assignment_id and r.git_provider = 'github'
+       and not r.is_github_ready and r.synced_repo_sha is null
+       and r.id::text <> all (v_queued)
+  loop
+    begin
+      update public.repositories set creation_error = null, creation_attempts = 0 where id = v_repository_id;
+      perform public.enqueue_create_repo_for_repository(v_repository_id);
+    exception when others then
+      -- One bad row must not undo the instructor's save, or the release of other assignments. The
+      -- subtransaction restores its error, so Retry stays.
+      raise warning 'Could not queue repository % of assignment %: %', v_repository_id, p_assignment_id, sqlerrm;
+    end;
+  end loop;
+end;
+$$;
+
+comment on function public.requeue_uncreated_repositories(bigint) is
+  'Queue again the GitHub repositories of a released assignment that have a row but were never created. Internal: called at release and when the handout is set.';
+
+revoke all on function public.requeue_uncreated_repositories(bigint) from public, anon, authenticated;
+
 -- check_assignment_for_repo_creation: from 20250805215257_update-delete-assignment-workflow-cleanup.sql.
 CREATE OR REPLACE FUNCTION public.check_assignment_for_repo_creation()
  RETURNS trigger
@@ -921,58 +1116,56 @@ AS $function$
 DECLARE
   now_time_utc timestamp with time zone;
   should_create_repos boolean := false;
-  handout_added boolean := false;
-  stuck_repository_id bigint;
-  queued_repository_ids text[];
 BEGIN
   -- Get current time in UTC for consistent timezone handling
   now_time_utc := NOW() AT TIME ZONE 'UTC';
-  
+
   -- Handle INSERT: check if assignment has past release date
   IF TG_OP = 'INSERT' THEN
-    IF NEW.release_date IS NOT NULL 
+    IF NEW.release_date IS NOT NULL
        AND NEW.release_date AT TIME ZONE 'UTC' <= now_time_utc - INTERVAL '1 minute'
-       AND NEW.template_repo IS NOT NULL
-       AND NEW.template_repo != '' THEN
-      
+       AND public.repo_source_name(NEW.template_repo) IS NOT NULL THEN
+
       should_create_repos := true;
-      RAISE NOTICE 'New assignment inserted with past release date: assignment_id=%, class_id=%, release_date=% (UTC: %)', 
+      RAISE NOTICE 'New assignment inserted with past release date: assignment_id=%, class_id=%, release_date=% (UTC: %)',
         NEW.id, NEW.class_id, NEW.release_date, NEW.release_date AT TIME ZONE 'UTC';
     END IF;
-    
+
   -- Handle UPDATE: check if release date changed from future/recent to past OR template repo was added
   ELSIF TG_OP = 'UPDATE' THEN
     -- Case 1: Release date changed and now qualifies for repo creation
-    IF NEW.release_date IS NOT NULL 
+    IF NEW.release_date IS NOT NULL
        AND NEW.release_date AT TIME ZONE 'UTC' <= now_time_utc - INTERVAL '1 minute'
-       AND NEW.template_repo IS NOT NULL
-       AND NEW.template_repo != '' 
-       AND NEW.release_date != OLD.release_date THEN
-      
+       AND public.repo_source_name(NEW.template_repo) IS NOT NULL
+       AND NEW.release_date IS DISTINCT FROM OLD.release_date THEN
+
       -- Only create repos if the OLD release_date was either:
       -- 1. NULL (no previous release date)
-      -- 2. In the future 
+      -- 2. In the future
       -- 3. Within the last minute (hasn't had repos created yet)
-      IF OLD.release_date IS NULL 
+      IF OLD.release_date IS NULL
          OR OLD.release_date AT TIME ZONE 'UTC' > now_time_utc
          OR OLD.release_date AT TIME ZONE 'UTC' > now_time_utc - INTERVAL '1 minute' THEN
-        
+
         should_create_repos := true;
-        RAISE NOTICE 'Assignment updated with past release date: assignment_id=%, class_id=%, old_release_date=% (UTC: %), new_release_date=% (UTC: %)', 
-          NEW.id, NEW.class_id, 
+        RAISE NOTICE 'Assignment updated with past release date: assignment_id=%, class_id=%, old_release_date=% (UTC: %), new_release_date=% (UTC: %)',
+          NEW.id, NEW.class_id,
           OLD.release_date, OLD.release_date AT TIME ZONE 'UTC',
           NEW.release_date, NEW.release_date AT TIME ZONE 'UTC';
       END IF;
     END IF;
-    
+
     -- Case 2: Template repo was added to an already released assignment. No one-minute allowance here, unlike
     -- case 1: the release check looks at a release once, in the minute after it, so a handout that
     -- arrived just after that check used to create nothing. The same save may also move the release
     -- date. Repositories that exist are skipped, so running twice is harmless.
-    handout_added := btrim(coalesce(NEW.template_repo, '')) <> '' AND btrim(coalesce(OLD.template_repo, '')) = '';
-    IF handout_added AND NEW.release_date IS NOT NULL AND NEW.release_date <= now() THEN
+    IF NEW.release_date IS NOT NULL
+       AND NEW.release_date <= now()
+       AND public.repo_source_name(NEW.template_repo) IS NOT NULL
+       AND public.repo_source_name(OLD.template_repo) IS NULL THEN
+
       should_create_repos := true;
-      RAISE NOTICE 'Assignment updated with template repo added to already released assignment: assignment_id=%, class_id=%, release_date=% (UTC: %), old_template_repo=%, new_template_repo=%', 
+      RAISE NOTICE 'Assignment updated with template repo added to already released assignment: assignment_id=%, class_id=%, release_date=% (UTC: %), old_template_repo=%, new_template_repo=%',
         NEW.id, NEW.class_id, NEW.release_date, NEW.release_date AT TIME ZONE 'UTC',
         OLD.template_repo, NEW.template_repo;
     END IF;
@@ -981,31 +1174,61 @@ BEGIN
   -- Create repos if needed
   IF should_create_repos THEN
     PERFORM public.create_all_repos_for_assignment(NEW.class_id, NEW.id);
-  END IF;
-
-  -- #1282: create_all_repos_for_assignment skips every student and group that has a repositories row, including
-  -- rows whose creation failed because there was no handout. Now there is one, so queue those again,
-  -- before release too: the release itself would skip them the same way.
-  -- synced_repo_sha is set once a repository has been created, so a row with one is a different problem.
-  IF handout_added AND NEW.git_provider = 'github' AND NEW.repo_mode NOT IN ('none', 'no_submission') THEN
-    queued_repository_ids := public.repo_ids_with_queued_create();
-    FOR stuck_repository_id IN
-      SELECT r.id FROM public.repositories r
-       WHERE r.assignment_id = NEW.id AND r.git_provider = 'github'
-         AND NOT r.is_github_ready AND r.synced_repo_sha IS NULL
-         AND r.id::text <> ALL (queued_repository_ids)
-    LOOP
-      BEGIN
-        UPDATE public.repositories SET creation_error = NULL, creation_attempts = 0 WHERE id = stuck_repository_id;
-        PERFORM public.enqueue_create_repo_for_repository(stuck_repository_id);
-      EXCEPTION WHEN OTHERS THEN
-        -- One bad row must not undo the instructor's save. The subtransaction restores its error, so Retry stays.
-        RAISE WARNING 'Could not queue repository % after its handout was set: %', stuck_repository_id, SQLERRM;
-      END;
-    END LOOP;
+    PERFORM public.requeue_uncreated_repositories(NEW.id);
   END IF;
 
   RETURN NEW;
+END;
+$function$;
+
+-- check_assignment_release_dates: from 20250803015833_github-assignment-repo-triggers.sql. pg_cron runs it every
+-- minute for the assignments released in the last one.
+CREATE OR REPLACE FUNCTION public.check_assignment_release_dates()
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+AS $function$
+DECLARE
+  assignment_record RECORD;
+  now_time_utc timestamp with time zone;
+BEGIN
+  -- Get current time in UTC for consistent timezone handling
+  now_time_utc := NOW() AT TIME ZONE 'UTC';
+
+  RAISE NOTICE 'Checking for assignments that just passed their release date at % (UTC)', now_time_utc;
+
+  -- Find assignments that have a release_date that just passed (within the last minute)
+  -- Use explicit timezone conversion to UTC for consistent comparison
+  FOR assignment_record IN
+    SELECT
+      a.id as assignment_id,
+      a.class_id as course_id,
+      a.release_date,
+      c.time_zone,
+      c.slug as class_slug,
+      a.slug as assignment_slug
+    FROM assignments a
+    JOIN classes c ON a.class_id = c.id
+    WHERE a.release_date IS NOT NULL
+      AND a.release_date AT TIME ZONE 'UTC' <= now_time_utc
+      AND a.release_date AT TIME ZONE 'UTC' > now_time_utc - INTERVAL '1 minute'
+      AND public.repo_source_name(a.template_repo) IS NOT NULL
+  LOOP
+    RAISE NOTICE 'Found assignment that just passed release date: % (class: %, assignment: %, release_date UTC: %)',
+      assignment_record.assignment_id,
+      assignment_record.class_slug,
+      assignment_record.assignment_slug,
+      assignment_record.release_date AT TIME ZONE 'UTC';
+
+    -- Call the edge function to create all repos for this assignment
+    PERFORM public.create_all_repos_for_assignment(
+      assignment_record.course_id,
+      assignment_record.assignment_id
+    );
+    PERFORM public.requeue_uncreated_repositories(assignment_record.assignment_id);
+  END LOOP;
+
+  RAISE NOTICE 'Finished checking assignment release dates';
 END;
 $function$;
 
@@ -1042,7 +1265,8 @@ begin
     select jsonb_build_object(
       'missing_repo_source',
         not public.assignment_has_repo_source(v_a.repo_mode, v_a.template_repo, v_a.source_assignment_id),
-      'released', coalesce(v_a.release_date <= now(), false),
+      -- Students see an assignment without a release date.
+      'released', coalesce(v_a.release_date <= now(), true),
       'group_count', (select count(*) from public.assignment_groups g where g.assignment_id = v_a.id),
       'repos_ready', count(*) filter (where r.is_github_ready),
       'repos_failed', count(*) filter (where not r.is_github_ready and r.creation_error is not null),
@@ -1071,6 +1295,7 @@ declare
   v_class_id bigint;
   v_repo_mode public.assignment_repo_mode;
   v_queued text[];
+  v_locked bigint[];
   v_ids bigint[];
 begin
   select a.class_id into v_class_id from public.assignments a where a.id = p_assignment_id;
@@ -1094,25 +1319,42 @@ begin
   end if;
 
   -- Lock first, then choose in a new statement: a submission or a finished job that got there before the lock
-  -- is visible to it.
-  perform 1 from public.repositories r where r.assignment_id = p_assignment_id order by r.id for update;
+  -- is visible to it. SKIP LOCKED, because Retry locks the repository before the assignment, so waiting here
+  -- could deadlock. A row that is locked is in use, so it stays.
+  select array_agg(l.id) into v_locked
+    from (select r.id from public.repositories r where r.assignment_id = p_assignment_id for update skip locked) l;
 
-  -- Only rows with no sign that the repository was ever created. Left alone:
-  --   * a row whose create_repo job is still queued or running. The worker would create the repository on GitHub
-  --     with no row pointing at it. Once the job ends the row is either ready or removable.
-  --   * a row added in the last hour by an edge function that creates the repository itself instead of queueing a
-  --     job (such as github-user-sync): it has neither an attempt time nor an error yet.
-  --   * Forgejo rows. forgejo-reconciler adds the row before the repository and keeps no job to look for.
+  -- "Not ready" does not mean "not on GitHub". The worker creates the repository and gives the student access
+  -- before it records is_github_ready and synced_repo_sha, and that last write can fail. Such a row looks like
+  -- any other failed one, and it is the only link to a repository that may hold student work.
+  --
+  -- So a row is removed only when creation cannot have reached GitHub:
+  --   * every create_repo job that ended for it had no source. The worker files each dead-lettered job, and a
+  --     job that succeeds sets synced_repo_sha. This is the proof.
+  --   * the recorded error still says so. The null template of #1282 was a TypeError ("Cannot read properties of
+  --     null (reading 'split')"), which the worker files with the job only. The row gets the reconciler's
+  --     dead-letter text. Code that creates the repository without a job clears the error first.
+  -- A row with no attempt and no error stays too: the functions that call GitHub directly insert the row without
+  -- an attempt time, so that is what their half-finished creations look like.
+  -- Forgejo rows stay: forgejo-reconciler adds the row before the repository and files no job.
   v_queued := public.repo_ids_with_queued_create();
   select array_agg(r.id) into v_ids
     from public.repositories r
-   where r.assignment_id = p_assignment_id
+    join (select d.envelope->>'repo_id' as repo_id
+            from public.async_worker_dlq_messages d
+           where d.class_id = v_class_id and d.method = 'create_repo'
+           group by 1
+          having bool_and(public.repo_source_name(
+                   coalesce(d.envelope->'args'->>'sourceRepo', d.envelope->'args'->>'templateRepo')) is null)
+         ) sourceless on sourceless.repo_id = r.id::text
+   where r.id = any (v_locked)
      and r.git_provider = 'github'
      and not r.is_github_ready
      and r.synced_repo_sha is null
+     and (r.creation_error like 'Repository creation failed and the job was dead-lettered%'
+          or r.creation_error like 'This assignment has no handout repository, so there is nothing to create%'
+          or r.creation_error like 'Cannot create %: the assignment has no handout or source repository%')
      and r.id::text <> all (v_queued)
-     and (r.last_creation_attempt_at is not null or r.creation_error is not null
-          or r.created_at < now() - interval '1 hour')
      and not exists (select 1 from public.submissions s where s.repository_id = r.id)
      and not exists (select 1 from public.repository_check_runs c where c.repository_id = r.id)
      and not exists (select 1 from public.workflow_events w where w.repository_id = r.id);
@@ -1126,7 +1368,7 @@ end;
 $$;
 
 comment on function public.cleanup_unprovisioned_repositories(bigint) is
-  'Remove the GitHub repositories rows of an assignment that no longer creates repositories, for repositories that were never created. Keeps any row with a submission, with a sign that its repository exists, or with a create_repo job still in a queue. Requires manage_assignments and repo_mode none/no_submission. Returns the number removed.';
+  'Remove the GitHub repositories rows of an assignment that no longer creates repositories, where every creation job failed for lack of a handout or source repository. Keeps every other row, because its repository may exist on GitHub. Requires manage_assignments and repo_mode none/no_submission. Returns the number removed.';
 
 revoke all on function public.cleanup_unprovisioned_repositories(bigint) from public, anon;
 grant execute on function public.cleanup_unprovisioned_repositories(bigint) to authenticated;
@@ -1135,7 +1377,8 @@ grant execute on function public.cleanup_unprovisioned_repositories(bigint) to a
 -- 5. Refuse an update that newly leaves an assignment without a source
 -- ---------------------------------------------------------------------------------------------
 -- Refused when the row after the update has no source and is released, unless that was already true before it. So
--- a broken assignment can still be edited and repaired.
+-- a broken assignment can still be edited and repaired. Students see an assignment without a release date, so it
+-- counts as released.
 --
 -- Groups don't matter here. An instructor may form groups first and switch to a handout later, and the handout is
 -- created by a job that runs after that switch is saved.
@@ -1150,12 +1393,12 @@ language plpgsql
 set search_path = ''
 as $$
 begin
-  if new.release_date is null or new.release_date > now()
+  if new.release_date > now()
      or public.assignment_has_repo_source(new.repo_mode, new.template_repo, new.source_assignment_id) then
     return new;
   end if;
   -- Already released without a source.
-  if old.release_date <= now()
+  if (old.release_date is null or old.release_date <= now())
      and not public.assignment_has_repo_source(old.repo_mode, old.template_repo, old.source_assignment_id) then
     return new;
   end if;
