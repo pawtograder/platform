@@ -216,6 +216,27 @@ describe("CLI command authorization audit", () => {
     }
   });
 
+  it("gates every command that calls bulk_assign_reviews on manage_review_assignments", () => {
+    // The RPC requires manage_review_assignments (#1010), so a command gated on the instructor
+    // role would refuse a Head TA the database lets through. The check comes before the
+    // service-role reads, so a caller without it learns nothing about the assignment.
+    const callers = allCommands.filter(({ mod, handler }) =>
+      mod.functions.get(handler)!.includes('.rpc("bulk_assign_reviews"')
+    );
+    expect(callers.map((c) => c.name)).toEqual(["reviews.assign"]);
+    for (const { mod, handler } of callers) {
+      const body = mod.functions.get(handler)!;
+      const check = body.indexOf(
+        'await assertUserHasClassCapability(ctx.userId, classData.id, "manage_review_assignments")'
+      );
+      expect(check).toBeGreaterThanOrEqual(0);
+      expect(body).not.toContain("assertUserIsClassInstructor(");
+      for (const operation of ["await resolveAssignment(", '.rpc("bulk_assign_reviews"']) {
+        expect(body.indexOf(operation)).toBeGreaterThan(check);
+      }
+    }
+  });
+
   it("scopes classes.list to the caller's classes instead of asserting", () => {
     const entry = allCommands.find((c) => c.name === "classes.list")!;
     expect(entry.mod.functions.get(entry.handler)).toContain("listAccessibleClassIds");

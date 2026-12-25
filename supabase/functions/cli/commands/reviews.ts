@@ -20,7 +20,7 @@ import {
   resolveRubricIdForType,
   RUBRIC_TYPES
 } from "../utils/resolvers.ts";
-import { assertUserCanAccessClass, assertUserIsClassInstructor } from "../utils/auth.ts";
+import { assertUserCanAccessClass, assertUserHasClassCapability } from "../utils/auth.ts";
 import {
   activeSubmissionFor,
   allocateRoundRobin,
@@ -449,10 +449,12 @@ async function loadExistingCoverage(
  * The RPC does the heavy lifting: it validates assignment/rubric/part/submission
  * relationships, upserts `submission_reviews`, reuses existing
  * `review_assignments` rather than duplicating them, and retargets assignments
- * that point at superseded submissions. It also enforces instructor access via
- * `authorizeforclassinstructor`, which needs the caller's identity — hence
- * `ctx.supabase` (the short-lived per-user client) rather than the service-role
- * admin client used for the read queries below.
+ * that point at superseded submissions. It also requires the caller to hold
+ * `manage_review_assignments` in the class (#1010, docs/capabilities.md), which
+ * needs the caller's identity, so it is called on a client minted for the user
+ * rather than the service-role admin client used for the read queries below.
+ * The handler checks the same capability up front, so a caller without it is
+ * refused before any of those reads.
  */
 /** Attempts a deadline restore this many times before giving up. */
 const DEADLINE_RESTORE_ATTEMPTS = 3;
@@ -494,7 +496,7 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
 
   const supabase = getAdminClient();
   const classData = await resolveClass(supabase, p.class);
-  await assertUserIsClassInstructor(supabase, ctx.userId, classData.id);
+  await assertUserHasClassCapability(ctx.userId, classData.id, "manage_review_assignments");
 
   // Resolved after the class, because a date-only deadline has to be read in the
   // class's time zone. Parsing it as UTC put a New York course's deadline on the
@@ -958,7 +960,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
  */
 function statusForRpcErrorCode(errorCode: string | undefined): number {
   switch (errorCode) {
-    // Raised deliberately: assignee or caller lacks the required role.
+    // Raised deliberately: an assignee is not a grader or instructor of the class,
+    // or the caller lacks manage_review_assignments.
     case "42501": // insufficient_privilege
       return 403;
     // Raised deliberately: a submission, rubric part, or assignment does not
