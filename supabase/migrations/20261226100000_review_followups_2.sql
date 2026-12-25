@@ -13,6 +13,9 @@
 -- #1541, _deadline_regrade_active_state: an autograder annotation deleted with its rubric check counts as hand grading
 -- again when its regrade request is escalated, since deleting the check does not resolve an escalated request.
 --
+-- #1541, auto_resolve_regrade_on_comment_delete: a regrade request resolved because its comment was deleted names who
+-- deleted the comment, not whoever last edited it.
+--
 -- Every function below is redefined from its newest body on staging, named above it.
 --
 -- CREATE OR REPLACE FUNCTION takes no lock on a table. Deploy (charts/pawtograder/images/migrations/migrate.sh)
@@ -744,3 +747,102 @@ as $$
 $$;
 
 revoke all on function public._deadline_regrade_active_state(bigint, uuid, bigint) from public, anon, authenticated;
+
+-- ---------------------------------------------------------------------------------------------
+-- 3. A regrade request resolved by deleting its comment names who deleted it
+-- ---------------------------------------------------------------------------------------------
+-- auto_resolve_regrade_on_comment_delete: from 20260520130000_regrade-unapplied-checks-and-dangling.sql. (#1541 review
+-- L2) It recorded resolved_by as coalesce(NEW.edited_by, assignee). Until stamp_comment_edit (20261225100000),
+-- edited_by was set only by the rubric editor, which deletes and stamps in one statement, so it named the deleter.
+-- Now a person's edit stamps it too, and the grading page's delete sets deleted_at alone: when instructor A edits an
+-- annotation's points and grader B later deletes it, the request was resolved in A's name, and the student's
+-- notification named A. edited_by counts only when edited_at equals deleted_at (the rubric editor's delete); then
+-- comes the signed-in user's profile in the class, then the assignee as before. The trigger and its ACL are
+-- unchanged: trigger functions need no EXECUTE grant.
+CREATE OR REPLACE FUNCTION public.auto_resolve_regrade_on_comment_delete()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+declare
+    affected record;
+begin
+    if NEW.regrade_request_id is not null
+       and OLD.deleted_at is null
+       and NEW.deleted_at is not null then
+        -- Only auto-resolve requests that have NOT yet reached an instructor. An
+        -- 'escalated' request is in the instructor queue awaiting final review; deleting
+        -- the backing comment must not silently pull it back out of that queue.
+        --
+        -- Resolved in the name of who deleted the comment. The rubric editor deletes with
+        -- edited_at equal to deleted_at and edited_by its actor, so edited_by is the deleter only
+        -- then; a grading-page delete sets deleted_at alone, and edited_by still names whoever
+        -- last edited the comment (stamp_comment_edit). Otherwise the signed-in user's profile in
+        -- the class, as stamp_comment_edit finds it, and last the request's assignee (a delete
+        -- by the service role, which has no user).
+        update public.submission_regrade_requests
+        set status = 'resolved',
+            resolved_by = coalesce(
+                case when NEW.edited_at is not distinct from NEW.deleted_at then NEW.edited_by end,
+                (select ur.private_profile_id
+                   from public.user_roles ur
+                  where ur.user_id = auth.uid() and ur.class_id = NEW.class_id and not ur.disabled
+                  order by ur.id
+                  limit 1),
+                assignee),
+            resolved_at = now(),
+            resolved_points = initial_points,
+            resolution_reason = 'comment_deleted',
+            last_updated_at = now()
+        where id = NEW.regrade_request_id
+          and status in ('draft', 'opened')
+        returning class_id, submission_id, assignment_id, resolved_by
+        into affected;
+
+        -- Notify the submission's student(s). Best-effort: a notification failure must
+        -- never abort the comment soft-delete that triggered this.
+        if found then
+            begin
+                insert into public.notifications (class_id, subject, body, style, user_id)
+                select
+                    affected.class_id,
+                    '{}'::jsonb as subject,
+                    jsonb_build_object(
+                        'type', 'regrade_request',
+                        'action', 'auto_resolved',
+                        'regrade_request_id', NEW.regrade_request_id,
+                        'submission_id', affected.submission_id,
+                        'assignment_id', affected.assignment_id,
+                        'resolution_reason', 'comment_deleted',
+                        'resolved_by', affected.resolved_by,
+                        'resolved_by_name', (select name from public.profiles where id = affected.resolved_by)
+                    ) as body,
+                    'info' as style,
+                    ur.user_id
+                from public.user_roles ur
+                where ur.class_id = affected.class_id
+                  and ur.role = 'student'
+                  and ur.private_profile_id in (
+                    select s.profile_id
+                    from public.submissions s
+                    where s.id = affected.submission_id
+
+                    union
+
+                    select agm.profile_id
+                    from public.submissions s
+                    inner join public.assignment_groups_members agm
+                        on agm.assignment_group_id = s.assignment_group_id
+                    where s.id = affected.submission_id
+                      and s.assignment_group_id is not null
+                  );
+            exception when others then
+                -- Non-critical: swallow so the grader's delete/re-grade still succeeds.
+                null;
+            end;
+        end if;
+    end if;
+    return NEW;
+end;
+$function$;

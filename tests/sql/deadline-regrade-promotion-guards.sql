@@ -1531,6 +1531,42 @@ BEGIN
   DELETE FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req2');
   PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
 END $$;
+
+-- 14g. The instructor re-points a3, ned opens a regrade request on it, and grace then deletes a3.
+--      Deleting the comment resolves the request in grace's name, not in the name of the
+--      instructor who last edited it. (#1541 review L2, 20261226100000.) The grading page sets only
+--      deleted_at, from the browser's clock, so it differs from the edit's edited_at; the test uses
+--      clock_timestamp() for that. The review is released, so the API lets only a release_grades
+--      holder update the comment: the delete runs as the database owner with grace's JWT, which is
+--      what the trigger reads.
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  UPDATE public.submission_comments SET points = 2 WHERE id = pg_temp.n14('a3');
+END $$;
+SELECT pg_temp.as_user(pg_temp.u('ned'));
+DO $$
+DECLARE v_req bigint;
+BEGIN
+  v_req := public.create_regrade_request(pg_temp.p('ned'), NULL, pg_temp.n14('a3'), NULL);
+  INSERT INTO ids VALUES ('n14_req3', v_req);
+  PERFORM public.update_regrade_request_status(v_req, 'opened', pg_temp.p('ned'));
+END $$;
+RESET ROLE;
+SELECT pg_temp.as_user(pg_temp.u('grace'));
+DO $$
+DECLARE r record;
+BEGIN
+  PERFORM pg_temp.ok((SELECT edited_by = pg_temp.p('instructor') FROM public.submission_comments WHERE id = pg_temp.n14('a3')),
+    'fixture: the instructor''s edit of a3 is stamped');
+  UPDATE public.submission_comments SET deleted_at = clock_timestamp() WHERE id = pg_temp.n14('a3');
+  SELECT * INTO r FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req3');
+  PERFORM pg_temp.ok(r.status = 'resolved' AND r.resolution_reason = 'comment_deleted',
+    'fixture: deleting a3 resolved ned''s request');
+  PERFORM pg_temp.ok(r.resolved_by = pg_temp.p('grace'),
+    'a request resolved by deleting its comment names who deleted it, not who last edited the comment');
+END $$;
 RESET ROLE;
 \echo deadline-regrade-promotion-guards: all checks passed
 ROLLBACK;
