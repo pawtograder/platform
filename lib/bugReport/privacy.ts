@@ -2567,10 +2567,15 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _select_grading_automation_cron_assignments: "none",
   // service_role internal cron reminder class selector (returns class IDs)
   _select_grading_reminder_cron_classes: "none",
+  // service_role internal: a self-review's start time (a timestamp)
+  _self_review_readiness_baseline: "none",
   // internal: profile ids of graders with a grading conflict with a submission's students
   _submission_conflicted_grader_profile_ids: "none",
   _submission_review_is_completable: "none",
   _submission_review_recompute_scores: "none",
+  // service_role internal self-review due date resyncs (void)
+  _sync_group_self_review_due_dates: "none",
+  _sync_individual_self_review_due_dates: "none",
   // rubric part names (course content) in a fixed error message
   _unassigned_assign_to_student_message: "none",
   // rubric part names (course content)
