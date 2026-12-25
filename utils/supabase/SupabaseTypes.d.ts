@@ -8778,6 +8778,30 @@ export type Database = {
           }
         ];
       };
+      pending_storage_deletions: {
+        Row: {
+          bucket: string;
+          created_at: string;
+          id: number;
+          storage_key: string;
+          submission_id_ref: number;
+        };
+        Insert: {
+          bucket: string;
+          created_at?: string;
+          id?: number;
+          storage_key: string;
+          submission_id_ref: number;
+        };
+        Update: {
+          bucket?: string;
+          created_at?: string;
+          id?: number;
+          storage_key?: string;
+          submission_id_ref?: number;
+        };
+        Relationships: [];
+      };
       permissions: {
         Row: {
           created_at: string;
@@ -11657,6 +11681,50 @@ export type Database = {
           }
         ];
       };
+      submission_ingestion_leases: {
+        Row: {
+          lease_token: string;
+          leased_at: string;
+          submission_id: number;
+        };
+        Insert: {
+          lease_token: string;
+          leased_at?: string;
+          submission_id: number;
+        };
+        Update: {
+          lease_token?: string;
+          leased_at?: string;
+          submission_id?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "submission_ingestion_leases_submission_id_fkey";
+            columns: ["submission_id"];
+            isOneToOne: true;
+            referencedRelation: "submissions";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      submission_ingestion_pending_backfill: {
+        Row: {
+          marked_at: string;
+          migration: string;
+          submission_id: number;
+        };
+        Insert: {
+          marked_at?: string;
+          migration: string;
+          submission_id: number;
+        };
+        Update: {
+          marked_at?: string;
+          migration?: string;
+          submission_id?: number;
+        };
+        Relationships: [];
+      };
       submission_ordinal_counters: {
         Row: {
           assignment_group_id: number;
@@ -12340,6 +12408,7 @@ export type Database = {
       };
       submissions: {
         Row: {
+          activate_on_ingestion_complete: boolean;
           assignment_group_id: number | null;
           assignment_id: number;
           base_sha: string | null;
@@ -12348,6 +12417,7 @@ export type Database = {
           grading_review_id: number | null;
           head_sha: string | null;
           id: number;
+          ingestion_leased_at: string | null;
           ingestion_pending: boolean;
           is_active: boolean;
           is_empty_submission: boolean;
@@ -12364,10 +12434,12 @@ export type Database = {
           run_attempt: number;
           run_number: number;
           sha: string | null;
+          staff_triggered: boolean;
           staged_generation: number | null;
           submitted_via: string | null;
         };
         Insert: {
+          activate_on_ingestion_complete?: boolean;
           assignment_group_id?: number | null;
           assignment_id: number;
           base_sha?: string | null;
@@ -12376,6 +12448,7 @@ export type Database = {
           grading_review_id?: number | null;
           head_sha?: string | null;
           id?: number;
+          ingestion_leased_at?: string | null;
           ingestion_pending?: boolean;
           is_active?: boolean;
           is_empty_submission?: boolean;
@@ -12392,10 +12465,12 @@ export type Database = {
           run_attempt: number;
           run_number: number;
           sha?: string | null;
+          staff_triggered?: boolean;
           staged_generation?: number | null;
           submitted_via?: string | null;
         };
         Update: {
+          activate_on_ingestion_complete?: boolean;
           assignment_group_id?: number | null;
           assignment_id?: number;
           base_sha?: string | null;
@@ -12404,6 +12479,7 @@ export type Database = {
           grading_review_id?: number | null;
           head_sha?: string | null;
           id?: number;
+          ingestion_leased_at?: string | null;
           ingestion_pending?: boolean;
           is_active?: boolean;
           is_empty_submission?: boolean;
@@ -12420,6 +12496,7 @@ export type Database = {
           run_attempt?: number;
           run_number?: number;
           sha?: string | null;
+          staff_triggered?: boolean;
           staged_generation?: number | null;
           submitted_via?: string | null;
         };
@@ -14605,6 +14682,10 @@ export type Database = {
             };
             Returns: string;
           };
+      _backfill_pending_fileless_submissions: {
+        Args: { p_limit?: number };
+        Returns: number;
+      };
       _class_review_assignee_profile_ids: {
         Args: { p_class_id: number };
         Returns: string[];
@@ -15526,6 +15607,14 @@ export type Database = {
         };
         Returns: boolean;
       };
+      claim_submission_ingestion_lease: {
+        Args: {
+          p_lease_token: string;
+          p_stale_after_seconds?: number;
+          p_submission_id: number;
+        };
+        Returns: string;
+      };
       class_team_member_usernames: {
         Args: { p_class_id: number; p_kind: string };
         Returns: string[];
@@ -15712,6 +15801,14 @@ export type Database = {
         Args: { p_assignment_id: number };
         Returns: number;
       };
+      complete_submission_ingestion_lease: {
+        Args: {
+          p_activate_if_latest?: boolean;
+          p_lease_token: string;
+          p_submission_id: number;
+        };
+        Returns: boolean;
+      };
       consume_proctor_rate_limit: {
         Args: {
           p_actor_user_id: string;
@@ -15885,6 +15982,26 @@ export type Database = {
         };
         Returns: number;
       };
+      create_submission_with_ingestion_lease: {
+        Args: {
+          p_assignment_group_id?: number;
+          p_assignment_id: number;
+          p_class_id: number;
+          p_is_not_graded?: boolean;
+          p_is_staged?: boolean;
+          p_lease_token: string;
+          p_profile_id?: string;
+          p_repository: string;
+          p_repository_check_run_id?: number;
+          p_repository_id: number;
+          p_run_attempt: number;
+          p_run_number: number;
+          p_sha: string;
+          p_staff_triggered?: boolean;
+          p_staged_generation?: number;
+        };
+        Returns: number;
+      };
       create_survey_assignments: {
         Args: { p_profile_ids: string[]; p_survey_id: string };
         Returns: undefined;
@@ -15993,9 +16110,21 @@ export type Database = {
         Args: { p_class_id: number };
         Returns: number;
       };
+      delete_rejected_submission_with_lease: {
+        Args: { p_lease_token: string; p_submission_id: number };
+        Returns: boolean;
+      };
       delete_repository_rows: {
         Args: { p_repository_ids: number[] };
         Returns: number;
+      };
+      delete_submission_files_with_lease: {
+        Args: {
+          p_clear_workflow_run_errors?: boolean;
+          p_lease_token: string;
+          p_submission_id: number;
+        };
+        Returns: boolean;
       };
       delete_system_notifications_by_campaign: {
         Args: { p_campaign_id: string; p_deleted_by?: string };
@@ -17324,6 +17453,22 @@ export type Database = {
         };
         Returns: undefined;
       };
+      insert_submission_file_with_lease: {
+        Args: {
+          p_assignment_group_id?: number;
+          p_class_id: number;
+          p_contents?: string;
+          p_file_size: number;
+          p_is_binary: boolean;
+          p_lease_token: string;
+          p_mime_type?: string;
+          p_name: string;
+          p_profile_id?: string;
+          p_storage_key?: string;
+          p_submission_id: number;
+        };
+        Returns: boolean;
+      };
       invoke_bug_report_retention_purge_background_task: {
         Args: never;
         Returns: undefined;
@@ -17392,6 +17537,14 @@ export type Database = {
       leave_forgejo_assignment_group: {
         Args: { p_membership_id: number };
         Returns: boolean;
+      };
+      list_live_deferred_replacement_submissions: {
+        Args: { p_assignment_id: number };
+        Returns: {
+          assignment_group_id: number | null;
+          id: number;
+          profile_id: string | null;
+        }[];
       };
       lock_submission_review_for_comment: {
         Args: { p_submission_review_id: number };
@@ -17773,6 +17926,14 @@ export type Database = {
         Args: { p_error_data: Json; p_method: string; p_org: string };
         Returns: undefined;
       };
+      record_missing_required_files_rejection: {
+        Args: {
+          p_error_message: string;
+          p_lease_token: string;
+          p_submission_id: number;
+        };
+        Returns: undefined;
+      };
       record_rejected_push_submission: {
         Args: {
           p_assignment_group_id?: number;
@@ -17864,7 +18025,15 @@ export type Database = {
         Args: { p_column_id: number };
         Returns: undefined;
       };
+      release_submission_ingestion_lease: {
+        Args: { p_lease_token: string; p_submission_id: number };
+        Returns: boolean;
+      };
       remove_course_gemini_key: { Args: { p_class_id: number }; Returns: Json };
+      renew_submission_ingestion_lease: {
+        Args: { p_lease_token: string; p_submission_id: number };
+        Returns: boolean;
+      };
       reorder_surveys_in_series: {
         Args: { p_ordinal_updates: Json; p_series_id: string };
         Returns: undefined;
