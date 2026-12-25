@@ -1,5 +1,6 @@
 "use client";
 
+import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import Link from "@/components/ui/link";
 import TagDisplay from "@/components/ui/tag";
@@ -35,7 +36,7 @@ import { useInvalidate } from "@refinedev/core";
 import * as Sentry from "@sentry/nextjs";
 import { MultiValue, Select } from "chakra-react-select";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaArrowLeft } from "react-icons/fa";
 import { AssignmentResult, TAAssignmentSolver } from "../assignmentCalculator";
 import DragAndDropExample from "../dragAndDrop";
@@ -44,8 +45,17 @@ import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import {
   canBeAssignedReviews,
   describeBulkAssignSkips,
+  describeUnreadyDraftRemoval,
+  EMPTY_SUBMISSION_READINESS,
+  findUnreadyActiveSubmissionIds,
   GRADING_CONFLICT_PAIR_SELECT,
-  gradingRoleIdsFrom
+  gradingRoleIdsFrom,
+  isSubmissionKnownUnready,
+  isSubmissionReadinessVerified,
+  submissionReadinessCandidatesFromKey,
+  submissionReadinessKey,
+  watchSubmissionReadiness,
+  type SubmissionReadiness
 } from "@/lib/gradingAutomation";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -85,6 +95,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   const currentReviewAssignments = useTableControllerTableValues(assignmentController.allReviewAssignments);
   const [selectedRubric, setSelectedRubric] = useState<RubricWithParts>();
   const [submissionsToDo, setSubmissionsToDo] = useState<SubmissionWithGrading[]>();
+  const [skippedUnreadyCount, setSkippedUnreadyCount] = useState(0);
   const [role, setRole] = useState<string>("Graders");
   const [draftReviews, setDraftReviews] = useState<DraftReviewAssignment[]>([]);
   const [dueDate, setDueDate] = useState<string>(() => {
@@ -96,6 +107,10 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   const [selectedUser, setSelectedUser] = useState<UserRoleWithConflictsAndName>();
   const [baseOnAll, setBaseOnAll] = useState<boolean>(false);
   const [numToReassign, setNumToReassign] = useState<number>(0);
+  // The grader and rubric numToReassign was last initialized for, and whether the instructor has
+  // since typed a number, so later refreshes of the submission list clamp it instead of resetting it.
+  const lastInitializedReassignKeyRef = useRef<string | null>(null);
+  const hasCustomNumToReassignRef = useRef(false);
   const [selectedTags, setSelectedTags] = useState<
     MultiValue<{
       label: string;
@@ -110,7 +125,37 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   >([]);
   const [originalRubricParts, setOriginalRubricParts] = useState<Map<number, RubricPart[]>>(new Map());
   const [isGeneratingReviews, setIsGeneratingReviews] = useState(false);
+  const [isReassigning, setIsReassigning] = useState(false);
   const supabase = useMemo(() => createClient(), []);
+
+  // Readiness of the active submissions (see findUnreadyActiveSubmissionIds). bulk_assign_reviews
+  // does not check it, so only ready submissions are offered for reassignment, and only after a
+  // check has covered all of them. The watch restarts when a field the check reads changes, not on
+  // every realtime update.
+  const [readiness, setReadiness] = useState<SubmissionReadiness>(EMPTY_SUBMISSION_READINESS);
+  const [readinessRecheckCount, setReadinessRecheckCount] = useState(0);
+  const readinessKey = useMemo(() => submissionReadinessKey(allActiveSubmissions ?? []), [allActiveSubmissions]);
+  const readinessCandidates = useMemo(() => submissionReadinessCandidatesFromKey(readinessKey), [readinessKey]);
+  const readinessCandidateById = useMemo(
+    () => new Map(readinessCandidates.map((candidate) => [candidate.id, candidate])),
+    [readinessCandidates]
+  );
+  const readinessVerified = isSubmissionReadinessVerified(readinessCandidates, readiness);
+  useEffect(
+    () =>
+      watchSubmissionReadiness({
+        supabase,
+        assignmentId: Number(assignment_id),
+        candidates: readinessCandidates,
+        onChange: setReadiness
+      }),
+    // readinessRecheckCount restarts the watch when the instructor asks for a re-check.
+    [supabase, assignment_id, readinessCandidates, readinessRecheckCount]
+  );
+  const recheckReadiness = useCallback(() => {
+    void assignmentController.submissions.refetchAll().catch(() => undefined);
+    setReadinessRecheckCount((count) => count + 1);
+  }, [assignmentController.submissions]);
 
   // Map of review_assignment_id -> assigned rubric_part_ids
   const [reviewAssignmentPartsById, setReviewAssignmentPartsById] = useState<Map<number, number[]>>(new Map());
@@ -288,7 +333,57 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
    */
   useEffect(() => {
     setDraftReviews([]);
-  }, [selectedRubric, role, selectedUser, dueDate, selectedUsers, originalRubricParts]);
+  }, [selectedRubric, role, selectedUser, dueDate, selectedUsers]);
+
+  /**
+   * When a drafted submission stops being ready, or the selected grader's unfinished review of it
+   * changes (completed, moved, or given other rubric parts), drop only its rows and say so; the
+   * rest of the draft, edits included, stays. Not while a reassignment is being saved: its own
+   * realtime updates would look like changes.
+   */
+  useEffect(() => {
+    if (isReassigning) return;
+    const draftPartIdsBySubmission = new Map<number, Set<number>>();
+    for (const draft of draftReviews) {
+      const partIds = draftPartIdsBySubmission.get(draft.submission.id) ?? new Set<number>();
+      if (draft.part?.id != null) partIds.add(draft.part.id);
+      draftPartIdsBySubmission.set(draft.submission.id, partIds);
+    }
+    const unreadyIds = new Set<number>();
+    const changedIds = new Set<number>();
+    for (const [submissionId, draftPartIds] of draftPartIdsBySubmission) {
+      const live = readinessCandidateById.get(submissionId);
+      if (live && isSubmissionKnownUnready(live, readiness)) {
+        unreadyIds.add(submissionId);
+        continue;
+      }
+      const originalParts = originalRubricParts.get(submissionId);
+      if (
+        !originalParts ||
+        originalParts.length !== draftPartIds.size ||
+        originalParts.some((part) => !draftPartIds.has(part.id))
+      ) {
+        changedIds.add(submissionId);
+      }
+    }
+    if (unreadyIds.size === 0 && changedIds.size === 0) return;
+    const rowsFor = (ids: Set<number>) => draftReviews.filter((draft) => ids.has(draft.submission.id)).length;
+    const descriptions: string[] = [];
+    if (unreadyIds.size > 0) {
+      descriptions.push(describeUnreadyDraftRemoval(rowsFor(unreadyIds), unreadyIds.size));
+    }
+    if (changedIds.size > 0) {
+      const rows = rowsFor(changedIds);
+      descriptions.push(
+        `Removed ${rows} draft assignment${rows === 1 ? "" : "s"} for ${changedIds.size} submission` +
+          `${changedIds.size === 1 ? " whose" : "s whose"} unfinished review by the selected grader changed.`
+      );
+    }
+    setDraftReviews((prev) =>
+      prev.filter((draft) => !unreadyIds.has(draft.submission.id) && !changedIds.has(draft.submission.id))
+    );
+    toaster.create({ title: "Draft updated", description: descriptions.join(" "), type: "warning" });
+  }, [draftReviews, readiness, readinessCandidateById, originalRubricParts, isReassigning]);
 
   /**
    * Populate submissions to do for reassigning grading
@@ -296,6 +391,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   useEffect(() => {
     if (!selectedUser || !selectedRubric) {
       setSubmissionsToDo([]);
+      setSkippedUnreadyCount(0);
       setOriginalRubricParts(new Map());
       return;
     }
@@ -318,8 +414,16 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       return submission.profile_id ? [submission.profile_id] : [];
     };
 
+    let skippedUnready = 0;
     const filteredSubmissions = (allActiveSubmissions || [])
       .filter((sub) => submissionIds.has(sub.id))
+      .filter((sub) => {
+        if (isSubmissionKnownUnready(sub, readiness)) {
+          skippedUnready += 1;
+          return false;
+        }
+        return true;
+      })
       .map((sub) => {
         const memberIds = buildMemberIds(sub);
         return {
@@ -331,8 +435,18 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
         } as SubmissionWithGrading;
       });
 
+    setSkippedUnreadyCount(skippedUnready);
     setSubmissionsToDo(filteredSubmissions);
-    setNumToReassign(filteredSubmissions.length);
+    const selectionKey = `${selectedUser.private_profile_id}:${selectedRubric.id}`;
+    if (lastInitializedReassignKeyRef.current !== selectionKey) {
+      lastInitializedReassignKeyRef.current = selectionKey;
+      hasCustomNumToReassignRef.current = false;
+      setNumToReassign(filteredSubmissions.length);
+    } else if (hasCustomNumToReassignRef.current) {
+      setNumToReassign((prev) => Math.min(prev, filteredSubmissions.length));
+    } else {
+      setNumToReassign(filteredSubmissions.length);
+    }
 
     // Derive and preserve original parts for each submission (union across matching RAs)
     const rubricPartsMap = new Map<number, RubricPart[]>();
@@ -356,7 +470,8 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
     currentReviewAssignments,
     reviewAssignmentPartsById,
     allActiveSubmissions,
-    groupMembersByGroupId
+    groupMembersByGroupId,
+    readiness
   ]);
 
   /**
@@ -618,6 +733,14 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
    * Creates the review assignments based on the draft reviews.
    */
   const assignReviews = async () => {
+    setIsReassigning(true);
+    try {
+      return await reassignDraftReviews();
+    } finally {
+      setIsReassigning(false);
+    }
+  };
+  const reassignDraftReviews = async () => {
     if (!selectedRubric) {
       toaster.error({ title: "Error creating review assignments", description: "Failed to find rubric" });
       return false;
@@ -640,6 +763,35 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
 
     if (rpcDraftAssignments.length === 0) {
       toaster.error({ title: "Error", description: "No valid reviews to assign" });
+      return false;
+    }
+
+    // bulk_assign_reviews does not check readiness, and a drafted submission may have stopped
+    // being ready since the last check, so check the drafted submissions again first.
+    const draftSubmissions = Array.from(
+      new Map(draftReviews.map((review) => [review.submission.id, review.submission])).values()
+    );
+    let unreadyDraftIds: Set<number>;
+    try {
+      unreadyDraftIds = await findUnreadyActiveSubmissionIds(supabase, draftSubmissions, Number(assignment_id), {
+        recheckActiveStatus: true
+      });
+    } catch (err) {
+      Sentry.captureException(err);
+      toaster.error({
+        title: "Could not verify submission readiness",
+        description: "Nothing was reassigned. Try again in a moment."
+      });
+      return false;
+    }
+    if (unreadyDraftIds.size > 0) {
+      const removedRows = draftReviews.filter((review) => unreadyDraftIds.has(review.submission.id)).length;
+      setDraftReviews((prev) => prev.filter((review) => !unreadyDraftIds.has(review.submission.id)));
+      recheckReadiness();
+      toaster.error({
+        title: "Nothing was reassigned",
+        description: describeUnreadyDraftRemoval(removedRows, unreadyDraftIds.size)
+      });
       return false;
     }
 
@@ -723,6 +875,8 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
     setSelectedTags([]);
     setSelectedUsers([]);
     setOriginalRubricParts(new Map());
+    lastInitializedReassignKeyRef.current = null;
+    hasCustomNumToReassignRef.current = false;
     setNumToReassign(0);
   }, []);
 
@@ -784,6 +938,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
                   const value = parseInt(e.target.value);
                   const maxValue = submissionsToDo?.length ?? 0;
                   if (!isNaN(value)) {
+                    hasCustomNumToReassignRef.current = true;
                     setNumToReassign(Math.min(Math.max(0, value), maxValue));
                   }
                 }}
@@ -794,6 +949,33 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
                 {selectedUser?.profiles.name || "the current grader"}.
               </Field.HelperText>
             </Field.Root>
+            {readiness.checkFailed ? (
+              <Alert status="error" title="Could not verify submission readiness">
+                <HStack justify="space-between" gap={3} flexWrap="wrap">
+                  <Text>Submissions whose readiness could not be checked are left out until a check succeeds.</Text>
+                  <Button size="xs" variant="outline" onClick={recheckReadiness}>
+                    Retry
+                  </Button>
+                </HStack>
+              </Alert>
+            ) : !readinessVerified ? (
+              <Text fontSize="sm" color="fg.muted">
+                Checking which submissions are ready for grading…
+              </Text>
+            ) : skippedUnreadyCount > 0 ? (
+              <Alert status="warning" title="Submissions not ready for grading">
+                <HStack justify="space-between" gap={3} flexWrap="wrap">
+                  <Text>
+                    Left out {skippedUnreadyCount} submission{skippedUnreadyCount === 1 ? "" : "s"} whose files are
+                    still syncing, missing or rejected, whose exam scan is not finalized, or whose submitter has a newer
+                    submission syncing. They stay with {selectedUser?.profiles.name || "the current grader"}.
+                  </Text>
+                  <Button size="xs" variant="outline" onClick={recheckReadiness}>
+                    Re-check
+                  </Button>
+                </HStack>
+              </Alert>
+            ) : null}
             {originalRubricParts.size > 0 && (
               <Text fontSize={"sm"} color="blue.600" fontStyle="italic">
                 Note: Original rubric part assignments will be preserved. The new graders will get the same rubric parts
@@ -954,7 +1136,8 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
                   !role ||
                   !selectedUser ||
                   submissionsToDo?.length === 0 ||
-                  numToReassign === 0
+                  numToReassign === 0 ||
+                  !readinessVerified
                 }
               >
                 Prepare Reassignments
@@ -982,7 +1165,14 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
             allActiveSubmissions={allActiveSubmissions}
             groupMembersByGroupId={groupMembersByGroupId}
           />
-          <Button maxWidth={"md"} variant="subtle" onClick={() => assignReviews()} float={"right"}>
+          <Button
+            maxWidth={"md"}
+            variant="subtle"
+            onClick={() => assignReviews()}
+            float={"right"}
+            loading={isReassigning}
+            disabled={!readinessVerified}
+          >
             Reassign
           </Button>
         </Flex>
