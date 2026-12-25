@@ -7,7 +7,8 @@
 --   * What the instructor confirms (state_token) includes the count of grading comments, which opening a regrade
 --     request on an annotation changes without changing the comment.
 --   * An annotation deleted with its rubric check is not hand grading even if it had a regrade request: deleting the
---     check resolves the request, which made the annotation count and asked for an acknowledgement.
+--     check resolves an open request, which made the annotation count and asked for an acknowledgement. (An
+--     escalated request is not resolved by the deletion and no longer counts either.)
 --   * A comment by someone assigned to review the submission (review_assignments) is a person's, even after their
 --     user_roles row is deleted.
 --   * create_regrade_request keeps a comment's fractional points as the request's initial points.
@@ -99,7 +100,8 @@ revoke all on function public.stamp_comment_edit() from public, anon, authentica
 -- Deleting a rubric check deletes every comment on it in one statement that
 -- also sets edited_at to the same time and clears rubric_check_id; the check is
 -- gone for the preview too, so those deletions are not hand grading, even of an
--- annotation with a regrade request (the deletion resolves it). Hand-graded
+-- annotation with a regrade request (the deletion resolves an open one; an
+-- escalated one stays open and no longer counts). Hand-graded
 -- points count what a person changed: a deleted annotation's points, and a
 -- regraded one's change from its initial points.
 --
@@ -595,11 +597,9 @@ GRANT EXECUTE ON FUNCTION public.reconcile_stuck_repo_creations(integer) TO serv
 --
 -- A student's own row is now queued when the student is enrolled as a student, the enrollment is not disabled, the
 -- assignment is not groups-only, and the student is in no group for it. That is what
--- create_all_repos_for_assignment_internal requires, with two differences:
---   * On staging it still creates a student's own repository on a groups-only assignment; #1537 stops that. Until
---     #1537 lands, such an assignment can show failed own rows left by this next to new ones create_all made.
---   * It also requires the student's GitHub username. This doesn't, and enqueue_create_repo_for_repository queues
---     the row with no collaborator, as it did before 20261224150000.
+-- create_all_repos_for_assignment_internal requires (with #1537's groups-only rule), with one difference: it also
+-- requires the student's GitHub username. This doesn't, and enqueue_create_repo_for_repository queues the row with no
+-- collaborator, as it did before 20261224150000.
 create or replace function public.requeue_uncreated_repositories(p_assignment_id bigint)
 returns void
 language plpgsql
