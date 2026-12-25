@@ -765,6 +765,55 @@ test.describe("assignments without a repository source (#1282)", () => {
     expect(await repositoriesOf(assignment)).toMatchObject([{ id: row.id, creation_error: null }]);
   });
 
+  test("the reconciler waits for a save that sets the handout instead of parking the row the save queues", async () => {
+    const student = await makeStudent(course);
+    const assignment = await makeAssignment(course, { handout: null, groups: "individual" });
+    // Never created and stale. The reconciler runs below with a staleness no other test's row reaches.
+    const row = await addRepository(assignment, {
+      profile_id: student.private_profile_id,
+      updated_at: addDays(new Date(), -30).toISOString()
+    });
+
+    const save = new Client({ connectionString: DB_URL });
+    const reconciler = new Client({ connectionString: DB_URL });
+    await save.connect();
+    await reconciler.connect();
+    try {
+      // The save holds the assignment, and has queued the row, when the reconciler picks the row up.
+      await save.query("BEGIN");
+      await save.query("UPDATE public.assignments SET template_repo = $2 WHERE id = $1", [
+        assignment.id,
+        TEST_HANDOUT_REPO
+      ]);
+      const reconcilerPid = (await reconciler.query("SELECT pg_backend_pid() AS pid")).rows[0].pid as number;
+      // In a transaction that is rolled back: the reconciler also looks at other tests' rows.
+      await reconciler.query("BEGIN");
+      const reconciled = reconciler
+        .query("SELECT public.reconcile_stuck_repo_creations($1)", [14 * 24 * 60])
+        .then(() => null)
+        .catch((error: Error) => error.message);
+      await expect
+        .poll(async () => {
+          const { rows } = await save.query("SELECT pg_backend_pid() = ANY (pg_blocking_pids($1)) AS blocked", [
+            reconcilerPid
+          ]);
+          return rows[0].blocked as boolean;
+        })
+        .toBe(true);
+      await save.query("COMMIT");
+      expect(await reconciled).toBeNull();
+      const { rows } = await reconciler.query("SELECT creation_error FROM public.repositories WHERE id = $1", [row.id]);
+      expect(rows, "the reconciler left the row the save queued").toEqual([{ creation_error: null }]);
+    } finally {
+      await reconciler.query("ROLLBACK").catch(() => undefined);
+      await save.query("ROLLBACK").catch(() => undefined);
+      await save.end();
+      await reconciler.end();
+    }
+    expect(await repositoriesOf(assignment)).toMatchObject([{ id: row.id, creation_error: null }]);
+    expect(await jobsQueued(course, "create_repo")).toBe(1);
+  });
+
   test.describe("the form's RPCs", () => {
     test("get_assignment_config_health reports the state to staff who can edit the assignment", async () => {
       const assignment = await makeAssignment(course, { handout: null });

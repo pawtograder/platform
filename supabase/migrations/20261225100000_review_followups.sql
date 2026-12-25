@@ -14,6 +14,7 @@
 --
 -- #1538 (20261224150000_assignment_repo_source_guards.sql), assignments without a repository source:
 --   * A released Forgejo assignment may switch from no repositories to template_only_staff again.
+--   * reconcile_stuck_repo_creations waits for a save of the assignment in flight before it parks or queues a row.
 --
 -- #1531: two comments in 20261224100000_assignment_groups_realtime.sql are wrong, and an applied migration cannot be
 -- edited (migrate.sh refuses to deploy when an applied file's hash changes). Nothing here changes; the corrections:
@@ -508,6 +509,80 @@ comment on function public.assignments_require_repo_source() is
   'Refuses an assignments update that newly leaves a released assignment set to create repositories with no handout or source assignment and no handout coming (#1282). Inserts, updates to an assignment already in that state, a switch from no repositories to a template mode that queues the GitHub handout job, and a Forgejo switch from no repositories to template_only_staff (its handout comes from the Retry button) are allowed.';
 
 revoke all on function public.assignments_require_repo_source() from public, anon, authenticated;
+
+-- ---------------------------------------------------------------------------------------------
+-- 4. The reconciler waits for a save that sets the handout
+-- ---------------------------------------------------------------------------------------------
+-- reconcile_stuck_repo_creations: from 20261020150000_assignment_git_provider.sql. A save that sets the handout or the
+-- release date holds the assignment while requeue_uncreated_repositories() (20261224150000) queues its never-created
+-- rows, and it skips a row another transaction has locked. The reconciler read the assignment without a lock, inside
+-- enqueue_create_repo_for_repository. Running during such a save, it could read the assignment from before it, park a
+-- row with a "no handout" error that the save had just made untrue, and hold the row so that the save's requeue
+-- skipped it. The row then stayed failed, with a wrong message, until someone clicked Retry.
+--
+-- Now each stale row first takes FOR SHARE on its assignment, the lock enqueue_github_create_repo takes anyway, which
+-- waits for the save to commit. Then the row is read again: a row the save queued has a new updated_at, so it is no
+-- longer stale and is left to its job. The save never waits on the reconciler's rows, so there is no lock cycle.
+--
+-- One window remains. The two bulk UPDATEs at the start park rows that ran out of attempts or whose job was
+-- dead-lettered, and hold them until the reconciler commits. A save that sets the handout meanwhile skips them, so
+-- they keep that error until Retry. Since 20261224150000 a row without a source is parked rather than queued, so it
+-- no longer runs out of attempts or reaches the dead-letter queue for lack of a handout: apart from rows left from
+-- before that migration, a row those UPDATEs park failed for another reason.
+create or replace function public.reconcile_stuck_repo_creations(p_stale_minutes integer default 15)
+returns integer language plpgsql security definer set search_path = public as $$
+declare
+  r record; v_count integer := 0; v_max_attempts constant integer := 8;
+  v_max_backoff_doublings constant integer := 5;  -- caps the interval at 32x p_stale_minutes
+  v_inflight_repo_ids text[];
+begin
+  v_inflight_repo_ids := public.repo_ids_with_queued_create();
+  update public.repositories rp set creation_error = format(
+           'Repository creation did not succeed after %s automatic attempts. Check the assignment template repository and GitHub org configuration, then use Retry.',
+           v_max_attempts) from public.assignments a where a.id = rp.assignment_id and rp.is_github_ready = false
+     and rp.git_provider = 'github' and rp.creation_error is null and rp.creation_attempts >= v_max_attempts
+     and rp.id::text <> all (v_inflight_repo_ids) and rp.updated_at < now() - make_interval(
+           mins => p_stale_minutes * (2 ^ least(rp.creation_attempts, v_max_backoff_doublings))::int )
+     and a.repo_mode not in ('none', 'no_submission');
+  update public.repositories rp
+     set creation_error = 'Repository creation failed and the job was dead-lettered, so automatic retries have stopped. Check the assignment template repository and GitHub org configuration (a private template needs org permission to be forked), then use Retry.'
+    from public.assignments a where a.id = rp.assignment_id and rp.is_github_ready = false and rp.git_provider = 'github'
+     and rp.creation_error is null and rp.last_creation_attempt_at is not null and rp.id::text <> all (v_inflight_repo_ids)
+     and a.repo_mode not in ('none', 'no_submission') and exists ( select 1 from public.repo_ids_with_dead_lettered_create() d
+            where d.repo_id = rp.id::text and d.dead_lettered_at >= rp.last_creation_attempt_at );
+  for r in
+    select rp.id, rp.assignment_id from public.repositories rp join public.assignments a on a.id = rp.assignment_id
+      join public.classes c on c.id = rp.class_id where rp.is_github_ready = false and rp.git_provider = 'github'
+       and rp.creation_error is null and rp.creation_attempts < v_max_attempts and a.repo_mode not in ('none', 'no_submission') and (
+         public.is_class_active(c.archived, c.end_date) or rp.last_creation_attempt_at > now() - interval '7 days' )
+       and rp.id::text <> all (v_inflight_repo_ids) and rp.updated_at < now() - make_interval(
+             mins => p_stale_minutes * (2 ^ least(rp.creation_attempts, v_max_backoff_doublings))::int )
+  loop
+    begin
+      -- Wait for a save of the assignment that is in flight, then look at the row again (see above).
+      perform 1 from public.assignments where id = r.assignment_id for share;
+      if not exists (
+        select 1 from public.repositories rp
+         where rp.id = r.id and rp.is_github_ready = false and rp.creation_error is null
+           and rp.creation_attempts < v_max_attempts
+           and rp.updated_at < now() - make_interval(
+                 mins => p_stale_minutes * (2 ^ least(rp.creation_attempts, v_max_backoff_doublings))::int )) then
+        continue;
+      end if;
+      perform public.enqueue_create_repo_for_repository(r.id);
+      v_count := v_count + 1;
+    exception
+      when others then
+        raise warning 'reconcile: failed to enqueue repository %: %', r.id, sqlerrm;
+    end;
+  end loop;
+  return v_count;
+end;
+$$;
+
+
+REVOKE ALL ON FUNCTION public.reconcile_stuck_repo_creations(integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.reconcile_stuck_repo_creations(integer) TO service_role;
 
 -- ---------------------------------------------------------------------------------------------
 -- Triggers last: their locks are held until the deploy commits.
