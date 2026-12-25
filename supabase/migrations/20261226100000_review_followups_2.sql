@@ -19,6 +19,9 @@
 -- #1541, reconcile_stuck_repo_creations: the re-check of a stale row locks it (SKIP LOCKED), so a Retry in flight is not
 -- followed by a second create job.
 --
+-- #1537, check_assignment_for_repo_creation: switching a released assignment from groups-only to both or individual
+-- creates the ungrouped students' repositories, as release would have.
+--
 -- Every function below is redefined from its newest body on staging, named above it.
 --
 -- CREATE OR REPLACE FUNCTION takes no lock on a table. Deploy (charts/pawtograder/images/migrations/migrate.sh)
@@ -919,3 +922,102 @@ $$;
 
 REVOKE ALL ON FUNCTION public.reconcile_stuck_repo_creations(integer) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.reconcile_stuck_repo_creations(integer) TO service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 5. Switching a released assignment away from groups-only creates the personal repositories
+-- ---------------------------------------------------------------------------------------------
+-- check_assignment_for_repo_creation: from 20261224150000_assignment_repo_source_guards.sql (#1537 did not redefine
+-- it). (#1537 review L6) Since #1537, releasing a groups-only assignment creates no personal repositories. Switching
+-- it to both or individual afterwards created none either: this trigger reacts to the release date and the handout
+-- only, so ungrouped students had no repository until staff ran "create all repos". A third case does that when an
+-- update moves a released assignment's group_config off 'groups'. Its ACL is unchanged: trigger functions need no
+-- EXECUTE grant.
+CREATE OR REPLACE FUNCTION public.check_assignment_for_repo_creation()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE
+  now_time_utc timestamp with time zone;
+  should_create_repos boolean := false;
+BEGIN
+  -- Get current time in UTC for consistent timezone handling
+  now_time_utc := NOW() AT TIME ZONE 'UTC';
+
+  -- Handle INSERT: check if assignment has past release date
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.release_date IS NOT NULL
+       AND NEW.release_date AT TIME ZONE 'UTC' <= now_time_utc - INTERVAL '1 minute'
+       AND public.repo_source_name(NEW.template_repo) IS NOT NULL THEN
+
+      should_create_repos := true;
+      RAISE NOTICE 'New assignment inserted with past release date: assignment_id=%, class_id=%, release_date=% (UTC: %)',
+        NEW.id, NEW.class_id, NEW.release_date, NEW.release_date AT TIME ZONE 'UTC';
+    END IF;
+
+  -- Handle UPDATE: check if release date changed from future/recent to past OR template repo was added
+  ELSIF TG_OP = 'UPDATE' THEN
+    -- Case 1: Release date changed and now qualifies for repo creation
+    IF NEW.release_date IS NOT NULL
+       AND NEW.release_date AT TIME ZONE 'UTC' <= now_time_utc - INTERVAL '1 minute'
+       AND public.repo_source_name(NEW.template_repo) IS NOT NULL
+       AND NEW.release_date IS DISTINCT FROM OLD.release_date THEN
+
+      -- Only create repos if the OLD release_date was either:
+      -- 1. NULL (no previous release date)
+      -- 2. In the future
+      -- 3. Within the last minute (hasn't had repos created yet)
+      IF OLD.release_date IS NULL
+         OR OLD.release_date AT TIME ZONE 'UTC' > now_time_utc
+         OR OLD.release_date AT TIME ZONE 'UTC' > now_time_utc - INTERVAL '1 minute' THEN
+
+        should_create_repos := true;
+        RAISE NOTICE 'Assignment updated with past release date: assignment_id=%, class_id=%, old_release_date=% (UTC: %), new_release_date=% (UTC: %)',
+          NEW.id, NEW.class_id,
+          OLD.release_date, OLD.release_date AT TIME ZONE 'UTC',
+          NEW.release_date, NEW.release_date AT TIME ZONE 'UTC';
+      END IF;
+    END IF;
+
+    -- Case 2: Template repo was added to an already released assignment. No one-minute allowance here, unlike
+    -- case 1: the release check looks at a release once, in the minute after it, so a handout that
+    -- arrived just after that check used to create nothing. The same save may also move the release
+    -- date. Repositories that exist are skipped, so running twice is harmless.
+    IF NEW.release_date IS NOT NULL
+       AND NEW.release_date <= now()
+       AND public.repo_source_name(NEW.template_repo) IS NOT NULL
+       AND public.repo_source_name(OLD.template_repo) IS NULL THEN
+
+      should_create_repos := true;
+      RAISE NOTICE 'Assignment updated with template repo added to already released assignment: assignment_id=%, class_id=%, release_date=% (UTC: %), old_template_repo=%, new_template_repo=%',
+        NEW.id, NEW.class_id, NEW.release_date, NEW.release_date AT TIME ZONE 'UTC',
+        OLD.template_repo, NEW.template_repo;
+    END IF;
+
+    -- Case 3 (#1537 review L6): a released assignment switched away from groups-only. Its release made
+    -- repositories for the groups only (#1195), so its ungrouped students have none; make them now, as
+    -- release would have. Modes that create no repositories, and an assignment with nothing to create
+    -- them from, are left alone. Repositories that exist are skipped.
+    IF NEW.release_date IS NOT NULL
+       AND NEW.release_date <= now()
+       AND OLD.group_config = 'groups'
+       AND NEW.group_config IS DISTINCT FROM 'groups'
+       AND NEW.repo_mode NOT IN ('none', 'no_submission')
+       AND public.assignment_has_repo_source(NEW.repo_mode, NEW.template_repo, NEW.source_assignment_id) THEN
+
+      should_create_repos := true;
+      RAISE NOTICE 'Released assignment switched from groups-only to %: assignment_id=%, class_id=%',
+        NEW.group_config, NEW.id, NEW.class_id;
+    END IF;
+  END IF;
+
+  -- Create repos if needed
+  IF should_create_repos THEN
+    PERFORM public.create_all_repos_for_assignment(NEW.class_id, NEW.id);
+    PERFORM public.requeue_uncreated_repositories(NEW.id);
+  END IF;
+
+  RETURN NEW;
+END;
+$function$;
