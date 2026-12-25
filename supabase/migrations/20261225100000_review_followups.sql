@@ -16,6 +16,7 @@
 --   * A released Forgejo assignment may switch from no repositories to template_only_staff again.
 --   * reconcile_stuck_repo_creations waits for a save of the assignment in flight before it parks or queues a row.
 --   * requeue_uncreated_repositories leaves the own row of someone no longer enrolled as a student.
+--   * retry_repository_creation queues nothing when a create job for the row is still queued.
 --
 -- #1531: two comments in 20261224100000_assignment_groups_realtime.sql are wrong, and an applied migration cannot be
 -- edited (migrate.sh refuses to deploy when an applied file's hash changes). Nothing here changes; the corrections:
@@ -651,6 +652,100 @@ comment on function public.requeue_uncreated_repositories(bigint) is
   'Queue again the GitHub repositories of a released assignment that have a row but were never created. Skips a student''s own row on a groups-only assignment, when the student is in a group for the assignment, and when their enrollment is gone, disabled or no longer a student''s. Internal: called at release and when the handout is set.';
 
 revoke all on function public.requeue_uncreated_repositories(bigint) from public, anon, authenticated;
+
+-- ---------------------------------------------------------------------------------------------
+-- 6. Retry does not queue a second job for a row whose job is still queued
+-- ---------------------------------------------------------------------------------------------
+-- retry_repository_creation: from 20261224150000_assignment_repo_source_guards.sql. Retry queued a create job even
+-- when one was still queued for the row. Since 20261224150000 it waits for a save that releases the assignment or
+-- sets its handout, and that save queues the row through requeue_uncreated_repositories(), so a Retry clicked during
+-- the save queued it a second time. Retry now clears the error and returns null, as it does when it queues nothing,
+-- when the row's id is in repo_ids_with_queued_create(). That reads both async queues, once per click.
+CREATE OR REPLACE FUNCTION public.retry_repository_creation(p_repository_id bigint)
+ RETURNS bigint
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+declare
+  v_class_id bigint;
+  v_assignment_id bigint;
+  v_git_provider text;
+  v_msg_id bigint;
+begin
+  select class_id, assignment_id, git_provider into v_class_id, v_assignment_id, v_git_provider
+    from public.repositories where id = p_repository_id;
+  if not found then
+    raise exception 'Repository % not found', p_repository_id;
+  end if;
+  -- #1010: manage_student_repositories in the repository's own class (loaded above, not passed in).
+  if v_class_id not in (select public.user_class_ids_with_capability('manage_student_repositories')) then
+    raise exception 'Not authorized to retry repository creation for this class'
+      using errcode = 'insufficient_privilege';
+  end if;
+
+  -- #1282: lock the assignment before the repository. A save that releases the assignment or sets its handout holds
+  -- the assignment while requeue_uncreated_repositories() updates its repositories, so the other order deadlocks.
+  -- Waiting here also means the source check below sees the handout that save set.
+  perform 1 from public.assignments where id = v_assignment_id for share;
+
+  update public.repositories
+     set creation_error = null
+   where id = p_repository_id;
+
+  if v_git_provider = 'forgejo' then
+    -- forgejo-reconciler retries every not-ready Forgejo repo on each pass; the kick starts one now
+    -- rather than at the next hourly run. Nothing is queued here, so there is no message id.
+    perform public.kick_forgejo_reconciler();
+    return null;
+  end if;
+
+  -- A create job for this row is still queued: the release or the new handout queued it while this waited for the
+  -- assignment, or an earlier Retry did. Clearing the error is enough. A second job could reach GitHub while the
+  -- first one's repository is still empty, and createRepo then deletes it and generates it again.
+  if p_repository_id::text = any (public.repo_ids_with_queued_create()) then
+    return null;
+  end if;
+
+  v_msg_id := public.enqueue_create_repo_for_repository(p_repository_id);
+
+  if v_msg_id is null then
+    -- Nothing was queued, so clearing the error above would strand the row: it would sit
+    -- at is_github_ready = false with no error, which the UI reads as "creation pending"
+    -- and which hides the Retry button, while the reconciler skips it too. That is the
+    -- same dead end this migration keeps closing, reached through the Retry button.
+    --
+    -- enqueue_create_repo_for_repository returns null in two cases. For repo_mode 'none'
+    -- and 'no_submission' it queues nothing because those assignments never get a
+    -- repository -- most likely a leftover row from before the mode was changed, which an
+    -- instructor should be told about rather than left to click Retry forever. For an
+    -- unresolvable fork source it has already written its own, more specific error, so
+    -- coalesce keeps that rather than overwriting it with this generic one.
+    update public.repositories
+       set creation_error = coalesce(
+             creation_error,
+             'This assignment no longer creates GitHub repositories, so this leftover repository row cannot be created. It can be removed.')
+     where id = p_repository_id;
+    return null;
+  end if;
+
+  -- Zero the counter AFTER the enqueue, not before: enqueue_create_repo_for_repository
+  -- increments it, so resetting first would leave the instructor with seven automatic
+  -- retries rather than the full budget. A deliberate manual retry states that the
+  -- underlying problem is fixed, so it does not spend an automatic attempt. The
+  -- updated_at bump from the enqueue survives (this write refreshes it again), so the
+  -- reconciler's stale window still keeps a second job from racing this one.
+  update public.repositories
+     set creation_attempts = 0
+   where id = p_repository_id;
+
+  return v_msg_id;
+end;
+$function$;
+
+
+REVOKE ALL ON FUNCTION public.retry_repository_creation(bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.retry_repository_creation(bigint) TO authenticated, service_role;
 
 -- ---------------------------------------------------------------------------------------------
 -- Triggers last: their locks are held until the deploy commits.

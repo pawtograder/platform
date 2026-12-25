@@ -729,7 +729,7 @@ test.describe("assignments without a repository source (#1282)", () => {
     expect(await jobsQueued(course, "create_repo")).toBe(1);
   });
 
-  test("Retry during a release does not deadlock with the release queueing the same repository", async () => {
+  test("Retry during a release does not deadlock with the release queueing the same repository, or queue it again", async () => {
     const student = await makeStudent(course);
     const assignment = await makeAssignment(course, { released: false, groups: "individual" });
     const row = await addRepository(assignment, {
@@ -767,13 +767,15 @@ test.describe("assignments without a repository source (#1282)", () => {
         .toBe(1);
       await release.query("UPDATE public.assignments SET release_date = $2 WHERE id = $1", [assignment.id, past()]);
       await release.query("COMMIT");
-      expect(await retried).toMatch(/^\d+$/);
+      // The release queued the row while Retry waited, so Retry only clears the error and queues no second job.
+      expect(await retried).toBeNull();
       expect(deadlocks).toEqual([]);
     } finally {
       await release.end();
       await retry.end();
     }
     expect(await repositoriesOf(assignment)).toMatchObject([{ id: row.id, creation_error: null }]);
+    expect(await jobsQueued(course, "create_repo")).toBe(1);
   });
 
   test("the reconciler waits for a save that sets the handout instead of parking the row the save queues", async () => {
