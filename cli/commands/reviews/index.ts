@@ -372,6 +372,14 @@ export const builder = (yargs: Argv) => {
                   "the command ran. Run it again to assign that work to someone else."
               );
             }
+            if (data.skipped_auto_assigned > 0) {
+              const ids = (data.skipped_auto_assigned_submission_ids ?? []) as number[];
+              logger.warning(
+                `${data.skipped_auto_assigned} draft(s) were skipped because grading automation assigned their ` +
+                  `submission to another grader while the command ran (submission ${ids.slice(0, 10).join(", ")}` +
+                  `${ids.length > 10 ? ", …" : ""}). That work is already assigned.`
+              );
+            }
             const unverified = (data.retarget_unverified ?? []) as number[];
             if (unverified.length > 0) {
               logger.warning(

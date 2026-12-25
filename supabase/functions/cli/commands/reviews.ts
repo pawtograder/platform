@@ -953,6 +953,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     error_code?: string;
     skipped_conflicts?: number;
     skipped_conflict_submission_ids?: number[];
+    skipped_auto_assigned?: number;
+    skipped_auto_assigned_submission_ids?: number[];
   };
   if (result.success !== true) {
     throw new CLICommandError(
@@ -1036,6 +1038,12 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       retarget_unverified: retargetOutcome.unverifiedRowIds,
       /** Drafts bulk_assign_reviews skipped for a grading conflict recorded after the plan was built. */
       skipped_conflicts: result.skipped_conflicts ?? 0,
+      /**
+       * Drafts bulk_assign_reviews skipped because grading automation gave the submission to
+       * another grader after the plan was built (the plan drafts only unassigned submissions).
+       */
+      skipped_auto_assigned: result.skipped_auto_assigned ?? 0,
+      skipped_auto_assigned_submission_ids: result.skipped_auto_assigned_submission_ids ?? [],
       result: rpcResult,
       deadlines_preserved: deadlinesRestored
     }
