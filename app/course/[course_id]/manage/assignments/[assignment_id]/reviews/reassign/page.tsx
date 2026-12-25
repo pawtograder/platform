@@ -419,6 +419,15 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       );
   }, [selectedGraders, selectedUsers, courseStaff, gradingRoleIds]);
 
+  // Picked graders who can no longer be given reviews (disabled, or their role lost
+  // grade_submissions since they were picked). finalSelectedUsers leaves them out; the picker says so.
+  const unassignablePicks = roleCapabilitiesReady
+    ? selectedUsers.filter((option) => {
+        const staff = courseStaff.find((s) => s.private_profile_id === option.value.private_profile_id);
+        return !staff || !canBeAssignedReviews(staff, gradingRoleIds);
+      })
+    : [];
+
   /**
    * Auto-populate selectedUsers when the available users change based on role/tag filters
    * Only auto-populate if no users are selected and it's not due to a manual clear
@@ -858,8 +867,14 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
               <Field.HelperText>
                 {selectedUsers.length === 0
                   ? `All available ${role.toLowerCase()} will be assigned work`
-                  : `Only ${selectedUsers.length} selected ${role.toLowerCase()} will be assigned work`}
+                  : `Only ${selectedUsers.length - unassignablePicks.length} selected ${role.toLowerCase()} will be assigned work`}
               </Field.HelperText>
+              {unassignablePicks.length > 0 && (
+                <Text fontSize="sm" color="fg.warning">
+                  Left out: {unassignablePicks.map((option) => option.label).join(", ")}. They can no longer be assigned
+                  reviews (disabled, or their role no longer has grade_submissions). Remove them from the selection.
+                </Text>
+              )}
             </Field.Root>
 
             <Separator my={2} />

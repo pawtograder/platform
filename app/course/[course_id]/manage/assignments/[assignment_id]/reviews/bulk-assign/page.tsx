@@ -52,7 +52,7 @@ import * as Sentry from "@sentry/nextjs";
 import { MultiValue, Select } from "chakra-react-select";
 import { addDays } from "date-fns";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaArrowLeft } from "react-icons/fa";
 import { GradingConflictWithPopulatedProfiles } from "../../../../course/grading-conflicts/gradingConflictsTable";
 import { AssignmentResult, TAAssignmentSolver } from "../assignmentCalculator";
@@ -826,12 +826,36 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     return [...selectedUsers].sort(compareAssigneeOptions);
   }, [selectedUsers]);
 
+  // The selection as last rendered, for the effect below: reading selectedUsers there directly
+  // would re-run it, and regenerate a random selection, after every pick.
+  const selectedUsersRef = useRef(selectedUsers);
+  useEffect(() => {
+    selectedUsersRef.current = selectedUsers;
+  }, [selectedUsers]);
+
   /**
    * Auto-populate selectedUsers when the available users change based on role/tag filters
    * or when numGradersToSelect changes
    */
   useEffect(() => {
     const availableUsers = selectedGraders();
+
+    // A picked grader who can no longer be given reviews (disabled, or their role lost
+    // grade_submissions) is taken out of the selection by name, and the other picks are kept.
+    // Regenerating below would replace the whole selection with a random one without notice.
+    if (roleCapabilitiesReady) {
+      const eligibleIds = new Set(courseStaff.map((staff) => staff.private_profile_id));
+      const picked = selectedUsersRef.current;
+      const ineligible = picked.filter((option) => !eligibleIds.has(option.value.private_profile_id));
+      if (ineligible.length > 0) {
+        setSelectedUsers(picked.filter((option) => eligibleIds.has(option.value.private_profile_id)));
+        toaster.warning({
+          title: `Removed from the selected ${role.toLowerCase()}`,
+          description: `${ineligible.map((option) => option.label).join(", ")} can no longer be assigned reviews: disabled, or their role no longer has grade_submissions.`
+        });
+        return;
+      }
+    }
 
     // Set default number of graders to select to all available users
     if (numGradersToSelect === 0 || numGradersToSelect > availableUsers.length) {
@@ -849,7 +873,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     const shuffledUsers = shuffle(userOptions);
     const selectedSubset = shuffledUsers.slice(0, numToSelect);
     setSelectedUsers(selectedSubset);
-  }, [selectedGraders, numGradersToSelect]);
+  }, [selectedGraders, numGradersToSelect, roleCapabilitiesReady, courseStaff, role]);
 
   /**
    * Reset grader list expansion when selected users change
