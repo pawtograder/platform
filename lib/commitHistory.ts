@@ -44,6 +44,11 @@ export type SubmissionForCommitHistory = {
   created_at: string;
   is_active?: boolean | null;
   is_not_graded?: boolean | null;
+  ingestion_pending?: boolean | null;
+  ingestion_leased_at?: string | null;
+  submitted_via?: string | null;
+  run_number?: number | null;
+  workflow_run_error?: Array<{ id: string; data?: unknown }> | null;
   ordinal?: number | null;
   repository_check_run_id?: number | null;
   grader_results?:
@@ -214,6 +219,21 @@ export function getCommitHistorySourceLabel(source: CommitHistoryEntry["source"]
     return "Recorded by webhook + GitHub";
   }
   return "Recorded by webhook";
+}
+
+/**
+ * A push-direct submission (submitted_via 'git', run_number 0) that the webhook rejected and
+ * recorded a workflow_run_error for, e.g. a push after the deadline. It never becomes active.
+ */
+export function isRejectedPushDirectSubmission(
+  submission: Pick<SubmissionForCommitHistory, "submitted_via" | "run_number" | "workflow_run_error">
+): boolean {
+  return (
+    submission.submitted_via === "git" &&
+    (submission.run_number ?? 0) === 0 &&
+    Array.isArray(submission.workflow_run_error) &&
+    submission.workflow_run_error.length > 0
+  );
 }
 
 export function getSubmissionAutograderLabel(submission: SubmissionForCommitHistory, fallbackMaxScore?: number | null) {
