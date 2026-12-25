@@ -20,10 +20,10 @@ import { useEffect, useMemo } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { FaPlus } from "react-icons/fa";
 import { PopulatedReviewAssignment } from "./ReviewsTable";
-import { TZDate } from "@date-fns/tz";
-import { format } from "date-fns";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import { useCourse } from "@/hooks/useCourseController";
+import { appendTimezoneOffset, toDateTimeLocalValue } from "@/lib/utils";
 
 type ReviewAssignmentRow = Database["public"]["Tables"]["review_assignments"]["Row"];
 type ProfileRow = Database["public"]["Tables"]["profiles"]["Row"];
@@ -67,6 +67,11 @@ export default function EditReviewAssignmentModal({
   isSelfReview = false
 }: EditReviewAssignmentModalProps) {
   const errorRole = useStaffErrorRole();
+  // The due date is shown and entered in the course's time zone, not the browser's: the input's
+  // wall clock was read in the browser's zone and saved without an offset, so staff away from the
+  // course's zone moved the deadline by the difference.
+  const { time_zone } = useCourse();
+  const courseTimeZone = time_zone || "America/New_York";
   const {
     control,
     handleSubmit,
@@ -76,16 +81,16 @@ export default function EditReviewAssignmentModal({
   } = useForm<UpdateAssigneeData>({
     defaultValues: {
       assignee_profile_id: initialData.assignee_profile_id,
-      due_date: initialData.due_date ? format(new TZDate(initialData.due_date), "yyyy-MM-dd'T'HH:mm") : ""
+      due_date: toDateTimeLocalValue(initialData.due_date, courseTimeZone)
     }
   });
 
   useEffect(() => {
     reset({
       assignee_profile_id: initialData.assignee_profile_id,
-      due_date: initialData.due_date ? format(new TZDate(initialData.due_date), "yyyy-MM-dd'T'HH:mm") : ""
+      due_date: toDateTimeLocalValue(initialData.due_date, courseTimeZone)
     });
-  }, [initialData, reset]);
+  }, [initialData, reset, courseTimeZone]);
 
   const { mutateAsync: updateReviewAssignment } = useUpdate<ReviewAssignmentRow, HttpError, ReviewAssignmentUpdate>();
 
@@ -163,12 +168,13 @@ export default function EditReviewAssignmentModal({
 
   const onSubmitHandler = async (data: UpdateAssigneeData) => {
     try {
+      const dueDate = appendTimezoneOffset(data.due_date, courseTimeZone) ?? data.due_date;
       await updateReviewAssignment({
         resource: "review_assignments",
         id: initialData.id,
         values: isSelfReview
-          ? { due_date: data.due_date }
-          : { assignee_profile_id: data.assignee_profile_id, due_date: data.due_date },
+          ? { due_date: dueDate }
+          : { assignee_profile_id: data.assignee_profile_id, due_date: dueDate },
         successNotification: false,
         errorNotification: false
       });
@@ -231,7 +237,7 @@ export default function EditReviewAssignmentModal({
                 <Text>{rubricPartsText}</Text>
               </Box>
 
-              <Field label="Due Date" invalid={!!errors.due_date}>
+              <Field label={`Due Date (${courseTimeZone})`} invalid={!!errors.due_date}>
                 <Input
                   id="due_date"
                   type="datetime-local"
