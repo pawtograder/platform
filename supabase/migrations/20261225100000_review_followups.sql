@@ -4,6 +4,8 @@
 --   * A person's edit of a grading comment's points, rubric check or text now stamps edited_at and edited_by
 --     (stamp_comment_edit), and _deadline_regrade_active_state counts an autograder annotation a person edited as
 --     hand grading. The preview's grader posts the annotation again as it was, so the edit would be lost.
+--   * What the instructor confirms (state_token) includes the count of grading comments, which opening a regrade
+--     request on an annotation changes without changing the comment.
 --
 -- Every function below is redefined from its newest body on staging, named above it.
 --
@@ -109,8 +111,8 @@ create or replace function public._deadline_regrade_active_state(
   student_tweak_count integer,
   -- What the instructor confirms: changes whenever the review, its release or
   -- completion, its total or adjustments, a group member's line or which
-  -- member an assign-to-student part belongs to, or any grading comment
-  -- changes (annotations included).
+  -- member an assign-to-student part belongs to, any grading comment
+  -- changes (annotations included), or the count of grading comments does.
   -- apply_deadline_regrade compares it with the one the page showed.
   state_token text,
   -- Each group member's released line (per_student_grading_totals).
@@ -188,10 +190,12 @@ as $$
     tw.n,
     -- Times as epoch seconds: format('%s') of a timestamptz depends on the
     -- session's TimeZone and DateStyle.
-    md5(format('%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s',
+    -- cm.n: opening a regrade request on an annotation makes it hand grading
+    -- without changing the comment.
+    md5(format('%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s',
       s.id, sr.id, coalesce(sr.released, false), extract(epoch from sr.completed_at), sr.total_score, sr.tweak,
       sr.per_student_tweaks, sr.per_student_grading_totals, sr.rubric_part_student_assignments,
-      cm.n_all, extract(epoch from cm.last_change))),
+      cm.n_all, extract(epoch from cm.last_change), cm.n)),
     sr.per_student_grading_totals
   from active a
   join public.submissions s on s.id = a.id

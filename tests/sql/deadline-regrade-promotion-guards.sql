@@ -1378,6 +1378,33 @@ BEGIN
   PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
 END $$;
 
+-- 14b. ned asks for a regrade of a1 and opens the request. Opening it makes a1 hand grading
+--      without changing the comment, so what the instructor confirmed must change too.
+--      (#815 review, L1.)
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('ned'));
+DO $$
+BEGIN
+  INSERT INTO ids VALUES ('n14_req1', public.create_regrade_request(pg_temp.p('ned'), NULL, pg_temp.n14('a1'), NULL));
+END $$;
+RESET ROLE;
+DO $$ BEGIN INSERT INTO seen VALUES ('n14_draft', pg_temp.ned_state()); END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('ned'));
+DO $$
+BEGIN
+  PERFORM public.update_regrade_request_status(pg_temp.n14('req1'), 'opened', pg_temp.p('ned'));
+END $$;
+RESET ROLE;
+DO $$
+DECLARE v jsonb := pg_temp.ned_state(); v_draft jsonb := (SELECT seen.v FROM seen WHERE k = 'n14_draft');
+BEGIN
+  PERFORM pg_temp.ok((v_draft->>'comment_count')::integer = 0, 'a draft regrade request on an annotation is not hand grading');
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 1 AND (v->>'hand_graded')::boolean, 'an opened one is');
+  PERFORM pg_temp.ok(v->>'state_token' IS DISTINCT FROM v_draft->>'state_token',
+    'and opening it changes what the instructor confirms');
+END $$;
+
 RESET ROLE;
 \echo deadline-regrade-promotion-guards: all checks passed
 ROLLBACK;
