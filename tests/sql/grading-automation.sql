@@ -181,6 +181,29 @@ BEGIN
     'outsider cannot probe staff profile via course_grading_reminder_settings BEFORE trigger'
   );
 
+  -- A missing assignment id and an existing one in a class the caller cannot manage give the same
+  -- error, so these RPCs do not reveal which ids exist.
+  PERFORM pg_temp.expect_state(
+    'SELECT public.run_auto_assign_reviews_for_assignment(-991101)',
+    '42501',
+    'run_auto_assign_reviews_for_assignment gives 42501, not "not found", for a missing id'
+  );
+  PERFORM pg_temp.expect_state(
+    'SELECT public.get_assignment_auto_assign_coverage(-991101)',
+    '42501',
+    'get_assignment_auto_assign_coverage gives 42501, not "not found", for a missing id'
+  );
+  PERFORM pg_temp.expect_state(
+    'SELECT public.clear_auto_assign_review_tombstones(-991101)',
+    '42501',
+    'clear_auto_assign_review_tombstones gives 42501, not "not found", for a missing id'
+  );
+  PERFORM pg_temp.expect_state(
+    format('SELECT public.get_assignment_auto_assign_coverage(%s)', v_a_main),
+    '42501',
+    'outsider cannot read get_assignment_auto_assign_coverage for an existing assignment'
+  );
+
   PERFORM pg_temp.as_user(pg_temp.u('s1'));
   PERFORM pg_temp.expect_state(
     format('SELECT public.run_auto_assign_reviews_for_assignment(%s)', v_a_main),

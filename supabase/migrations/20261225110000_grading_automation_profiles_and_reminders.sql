@@ -2411,18 +2411,23 @@ SET search_path = public, pg_temp
 SET statement_timeout = '3min'
 AS $$
 DECLARE
+  v_is_service boolean := COALESCE(auth.role(), '') = 'service_role';
   v_class_id bigint;
 BEGIN
+  -- One lookup scoped to the caller's classes, so a missing id and another course's id give the
+  -- same error and the RPC cannot be used to probe which assignment ids exist.
   SELECT a.class_id INTO v_class_id
   FROM public.assignments a
-  WHERE a.id = p_assignment_id;
+  WHERE a.id = p_assignment_id
+    AND (
+      v_is_service
+      OR a.class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))
+    );
 
   IF v_class_id IS NULL THEN
-    RAISE EXCEPTION 'Assignment % not found', p_assignment_id;
-  END IF;
-
-  IF COALESCE(auth.role(), '') <> 'service_role'
-     AND NOT (v_class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))) THEN
+    IF v_is_service THEN
+      RAISE EXCEPTION 'Assignment % not found', p_assignment_id;
+    END IF;
     RAISE EXCEPTION 'Access denied: manage_review_assignments capability required'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
@@ -2444,6 +2449,7 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
+  v_is_service boolean := COALESCE(auth.role(), '') = 'service_role';
   v_assignment record;
   v_eligible_count integer := 0;
   v_assigned_count integer := 0;
@@ -2451,17 +2457,21 @@ DECLARE
   v_tombstoned_count integer := 0;
   v_rubric_checks_count integer := 0;
 BEGIN
+  -- Scoped to the caller's classes like run_auto_assign_reviews_for_assignment: missing and
+  -- foreign ids fail alike.
   SELECT a.id, a.class_id, a.grading_rubric_id, a.assignment_type::text AS assignment_type, a.repo_mode::text AS repo_mode
   INTO v_assignment
   FROM public.assignments a
-  WHERE a.id = p_assignment_id;
+  WHERE a.id = p_assignment_id
+    AND (
+      v_is_service
+      OR a.class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))
+    );
 
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'Assignment % not found', p_assignment_id;
-  END IF;
-
-  IF COALESCE(auth.role(), '') <> 'service_role'
-     AND NOT (v_assignment.class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))) THEN
+    IF v_is_service THEN
+      RAISE EXCEPTION 'Assignment % not found', p_assignment_id;
+    END IF;
     RAISE EXCEPTION 'Access denied: manage_review_assignments capability required'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
