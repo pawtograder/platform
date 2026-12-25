@@ -12,8 +12,10 @@
 --   docker exec -i supabase_db_pawtograder-platform psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 --     < tests/sql/self-review-due-date-sync.sql
 -- Everything runs in one transaction and is rolled back. Prints "self-review-due-date-sync: all
--- checks passed" at the end; any failed check raises and stops the script. The cron is called
+-- checks passed" at the end; any failed check raises and stops the script (ON_ERROR_STOP is set
+-- here, so the message cannot follow a failure even without -v ON_ERROR_STOP=1). The cron is called
 -- directly, so it also processes whatever else the database holds; those writes roll back too.
+\set ON_ERROR_STOP on
 \set QUIET on
 SET client_min_messages = error;
 BEGIN;
