@@ -550,24 +550,9 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       return false;
     }
 
-    // Clear only the specific review assignments for submissions being reassigned
-    // (not all assignments for the user, since we're only reassigning a subset)
-    const submissionIdsToReassign = draftReviews.map((review) => review.submission.id);
-    if (submissionIdsToReassign.length > 0 && selectedUser) {
-      const { error: deleteError } = await supabase
-        .from("review_assignments")
-        .delete()
-        .eq("class_id", Number(course_id))
-        .eq("assignment_id", Number(assignment_id))
-        .eq("assignee_profile_id", selectedUser.private_profile_id)
-        .eq("rubric_id", selectedRubric.id)
-        .in("submission_id", submissionIdsToReassign)
-        .is("completed_at", null);
-
-      if (deleteError) {
-        toaster.error({ title: "Error clearing assignments", description: deleteError.message });
-        return false;
-      }
+    if (!selectedUser) {
+      toaster.error({ title: "Error creating review assignments", description: "Select the grader to reassign from" });
+      return false;
     }
 
     // Build RPC payload from draftReviews
@@ -582,13 +567,15 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       return false;
     }
 
-    // Call bulk_assign_reviews RPC
+    // The RPC removes the selected grader's unfinished reviews of these submissions and creates
+    // their replacements in one transaction, so a failure leaves the original assignments intact.
     const { data: result, error: rpcError } = await supabase.rpc("bulk_assign_reviews", {
       p_class_id: Number(course_id),
       p_assignment_id: Number(assignment_id),
       p_rubric_id: selectedRubric.id,
       p_draft_assignments: rpcDraftAssignments,
-      p_due_date: new TZDate(dueDate, course.time_zone ?? "America/New_York").toISOString()
+      p_due_date: new TZDate(dueDate, course.time_zone ?? "America/New_York").toISOString(),
+      p_replace_assignee_profile_id: selectedUser.private_profile_id
     });
 
     if (rpcError) {
@@ -600,6 +587,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       success: boolean;
       assignments_created: number;
       assignments_updated: number;
+      assignments_replaced?: number;
       parts_created: number;
       submission_reviews_created: number;
       total_processed: number;
@@ -613,7 +601,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
 
     toaster.success({
       title: "Reviews Reassigned",
-      description: `Created ${typed.assignments_created} and updated ${typed.assignments_updated} assignments`
+      description: `Removed ${typed.assignments_replaced ?? 0}, created ${typed.assignments_created} and updated ${typed.assignments_updated} assignments`
     });
 
     handleReviewAssignmentChange();

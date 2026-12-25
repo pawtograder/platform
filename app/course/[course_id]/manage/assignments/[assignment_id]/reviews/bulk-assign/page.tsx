@@ -1783,6 +1783,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         parts_created: number;
         submission_reviews_created: number;
         total_processed: number;
+        skipped_auto_assigned?: number;
       };
       await exclusionReviewAssignmentsController?.refetchAll();
       await referenceReviewAssignmentsController?.refetchAll();
@@ -1813,7 +1814,8 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
           assignments_updated: typedResult.assignments_updated,
           parts_created: typedResult.parts_created,
           submission_reviews_created: typedResult.submission_reviews_created,
-          total_processed: typedResult.total_processed
+          total_processed: typedResult.total_processed,
+          skipped_auto_assigned: typedResult.skipped_auto_assigned ?? 0
         },
         level: "info"
       });
@@ -1830,6 +1832,17 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         title: "Reviews Assigned Successfully",
         description: `Created ${details.join(", ")} from ${typedResult.total_processed} draft assignments`
       });
+
+      // Grading automation can assign a submission while this draft is open. The RPC skips those
+      // drafts rather than giving the submission a second grader.
+      const skippedAutoAssigned = typedResult.skipped_auto_assigned ?? 0;
+      if (skippedAutoAssigned > 0) {
+        toaster.create({
+          title: "Some drafts were skipped",
+          description: `${skippedAutoAssigned} draft assignment${skippedAutoAssigned === 1 ? " was" : "s were"} skipped because grading automation had already assigned the submission to another grader. Use Reassign to move those reviews.`,
+          type: "warning"
+        });
+      }
 
       handleReviewAssignmentChange();
       clearStateData();
