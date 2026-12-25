@@ -837,9 +837,11 @@ jobs:
           done
 
       # Grading automation (#1530): the auto-assignment engine, tombstones, late-token windows, the
-      # cron selector, reminder digests and the registered delete paths. Self-contained: creates its
-      # own rows in one transaction and rolls back. Run once on chromium-1, skipped (with a notice)
-      # on a checkout cut before the migration.
+      # cron selector and units, manual bulk assignment, reminder digests and the registered delete
+      # paths. Self-contained: creates its own rows in one transaction and rolls back, then CALLs the
+      # cron procedure once at top level as pg_cron does. That sweep commits only what the scheduled
+      # job would do to this database anyway. Run once on chromium-1, skipped (with a notice) on a
+      # checkout cut before the migration.
       - name: Run grading automation SQL tests
         if: matrix.argos_index == 1
         run: |

@@ -2558,8 +2558,13 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _resolve_course_staff_cc_emails: { $: "none", "$.emails[*]": "email" },
   _rubric_check_application_stats: "none",
   _rubric_report_cohort_member_ids: "none",
+  // service_role cron units: return 'ok', 'busy' or 'error'
+  _run_grading_automation_cron_assignment: "none",
+  _run_grading_automation_cron_reminders: "none",
   // service_role internal cron assignment candidate selector (returns assignment IDs)
   _select_grading_automation_cron_assignments: "none",
+  // service_role internal cron reminder class selector (returns class IDs)
+  _select_grading_reminder_cron_classes: "none",
   _submission_review_is_completable: "none",
   _submission_review_recompute_scores: "none",
   // rubric part names (course content) in a fixed error message
@@ -3574,8 +3579,6 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   rubric_check_options_non_negative: "none",
   // staff-authorized auto-assign run summary (counts + status)
   run_auto_assign_reviews_for_assignment: "none",
-  // service_role cron summary counts
-  run_grading_automation_cron: "none",
   safe_broadcast: "none",
   safe_regex_match: "none",
   // UNCERTAIN: pure helper; output is a sanitized fragment of a repo name (group name, slug, or possibly username)

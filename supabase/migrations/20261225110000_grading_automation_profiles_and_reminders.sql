@@ -3970,10 +3970,98 @@ $$;
 REVOKE ALL ON FUNCTION public._select_grading_automation_cron_assignments() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public._select_grading_automation_cron_assignments() TO service_role;
 
+-- Classes whose reminders the cron sweep processes, least recently checked first.
+CREATE OR REPLACE FUNCTION public._select_grading_reminder_cron_classes()
+RETURNS bigint[]
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT COALESCE(array_agg(cand.class_id ORDER BY cand.sort_checked ASC NULLS FIRST, cand.class_id ASC), '{}'::bigint[])
+  FROM (
+    SELECT s.class_id, s.last_checked_at AS sort_checked
+    FROM public.course_grading_reminder_settings s
+    JOIN public.classes c
+      ON c.id = s.class_id
+     AND COALESCE(c.archived, false) = false
+    WHERE s.upcoming_enabled = true OR s.overdue_enabled = true
+    ORDER BY s.last_checked_at ASC NULLS FIRST, s.class_id ASC
+    LIMIT 200
+  ) cand;
+$$;
+
+REVOKE ALL ON FUNCTION public._select_grading_reminder_cron_classes() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._select_grading_reminder_cron_classes() TO service_role;
+
+-- One unit of the cron sweep: auto-assignment for one assignment. The procedure below commits
+-- after each call. These are functions so the suite can run every unit inside its transaction.
+-- SECURITY INVOKER like the procedure, so a unit runs with the caller's rights (pg_cron's job
+-- owner), exactly as the same code did inline in the procedure.
+-- Returns 'ok', 'busy' or 'error':
+--   * 'busy': a lock wait passed lock_timeout, normally because Run Now holds this assignment's
+--     advisory lock. Nothing is recorded, so Run Now's result stands and the next sweep retries.
+--   * 'error': any other failure is recorded in last_error, and the selector then backs off for
+--     15 minutes.
+CREATE OR REPLACE FUNCTION public._run_grading_automation_cron_assignment(p_assignment_id bigint)
+RETURNS text
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+  PERFORM pg_catalog.set_config('lock_timeout', '5000', true);
+  PERFORM public._auto_assign_reviews_for_assignment(p_assignment_id);
+  RETURN 'ok';
+EXCEPTION
+  WHEN lock_not_available THEN
+    RAISE WARNING 'run_grading_automation_cron_proc: assignment % busy: %', p_assignment_id, SQLERRM;
+    RETURN 'busy';
+  WHEN OTHERS THEN
+    RAISE WARNING 'run_grading_automation_cron_proc: assignment % failed: %', p_assignment_id, SQLERRM;
+    UPDATE public.assignment_grading_policies
+    SET last_run_at = pg_catalog.now(),
+        last_error = pg_catalog.left('Cron error: ' || SQLERRM, 500),
+        updated_at = pg_catalog.now()
+    WHERE assignment_id = p_assignment_id;
+    RETURN 'error';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._run_grading_automation_cron_assignment(bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._run_grading_automation_cron_assignment(bigint) TO service_role;
+
+-- One unit of the cron sweep: one class's reminders. 'busy' leaves last_checked_at alone so the
+-- class stays at the front of the queue; an error moves it to the back.
+CREATE OR REPLACE FUNCTION public._run_grading_automation_cron_reminders(p_class_id bigint)
+RETURNS text
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+  PERFORM pg_catalog.set_config('lock_timeout', '5000', true);
+  PERFORM public.process_course_grading_reminders(p_class_id);
+  RETURN 'ok';
+EXCEPTION
+  WHEN lock_not_available THEN
+    RAISE WARNING 'run_grading_automation_cron_proc: class % reminders busy: %', p_class_id, SQLERRM;
+    RETURN 'busy';
+  WHEN OTHERS THEN
+    RAISE WARNING 'run_grading_automation_cron_proc: class % reminders failed: %', p_class_id, SQLERRM;
+    UPDATE public.course_grading_reminder_settings
+    SET last_checked_at = pg_catalog.now(),
+        updated_at = pg_catalog.now()
+    WHERE class_id = p_class_id;
+    RETURN 'error';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._run_grading_automation_cron_reminders(bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._run_grading_automation_cron_reminders(bigint) TO service_role;
+
 -- Per-assignment / per-class committing cron procedure (invoked by pg_cron via CALL).
 -- Must remain SECURITY INVOKER with no SET header so PostgreSQL permits COMMIT per unit of work,
 -- releasing submission row locks and advisory locks after each assignment/class instead of holding
--- locks across the entire sweep.
+-- locks across the entire sweep. All work is in the functions above; this only loops and commits.
 -- lock_timeout is set per unit because PostgreSQL reads it each time a lock wait starts. A
 -- statement_timeout cannot be: the server arms that timer once, when the CALL starts, so setting
 -- it inside the procedure has no effect. A timeout on the CALL itself stops the sweep but keeps
@@ -3988,48 +4076,16 @@ DECLARE
   v_class_id bigint;
 BEGIN
   v_assignment_ids := public._select_grading_automation_cron_assignments();
-
-  SELECT COALESCE(array_agg(cand.class_id ORDER BY cand.sort_checked ASC NULLS FIRST, cand.class_id ASC), '{}'::bigint[])
-  INTO v_class_ids
-  FROM (
-    SELECT s.class_id, s.last_checked_at AS sort_checked
-    FROM public.course_grading_reminder_settings s
-    JOIN public.classes c
-      ON c.id = s.class_id
-     AND COALESCE(c.archived, false) = false
-    WHERE s.upcoming_enabled = true OR s.overdue_enabled = true
-    ORDER BY s.last_checked_at ASC NULLS FIRST, s.class_id ASC
-    LIMIT 200
-  ) cand;
-
+  v_class_ids := public._select_grading_reminder_cron_classes();
   COMMIT;
 
   FOREACH v_assignment_id IN ARRAY v_assignment_ids LOOP
-    BEGIN
-      PERFORM set_config('lock_timeout', '5000', true);
-      PERFORM public._auto_assign_reviews_for_assignment(v_assignment_id);
-    EXCEPTION WHEN OTHERS THEN
-      RAISE WARNING 'run_grading_automation_cron_proc: assignment % failed: %', v_assignment_id, SQLERRM;
-      UPDATE public.assignment_grading_policies
-      SET last_run_at = now(),
-          last_error = left('Cron error: ' || SQLERRM, 500),
-          updated_at = now()
-      WHERE assignment_id = v_assignment_id;
-    END;
+    PERFORM public._run_grading_automation_cron_assignment(v_assignment_id);
     COMMIT;
   END LOOP;
 
   FOREACH v_class_id IN ARRAY v_class_ids LOOP
-    BEGIN
-      PERFORM set_config('lock_timeout', '5000', true);
-      PERFORM public.process_course_grading_reminders(v_class_id);
-    EXCEPTION WHEN OTHERS THEN
-      RAISE WARNING 'run_grading_automation_cron_proc: class % reminders failed: %', v_class_id, SQLERRM;
-      UPDATE public.course_grading_reminder_settings
-      SET last_checked_at = now(),
-          updated_at = now()
-      WHERE class_id = v_class_id;
-    END;
+    PERFORM public._run_grading_automation_cron_reminders(v_class_id);
     COMMIT;
   END LOOP;
 END;
@@ -4038,77 +4094,10 @@ $$;
 REVOKE ALL ON PROCEDURE public.run_grading_automation_cron_proc() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON PROCEDURE public.run_grading_automation_cron_proc() TO service_role;
 
--- Single-transaction summary wrapper kept for service_role diagnostics and transactional SQL tests.
-CREATE OR REPLACE FUNCTION public.run_grading_automation_cron()
-RETURNS jsonb
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public, pg_temp
-AS $$
-DECLARE
-  v_assignment_ids bigint[];
-  v_assignment_id bigint;
-  v_row record;
-  v_res jsonb;
-  v_assignments_processed integer := 0;
-  v_reviews_assigned integer := 0;
-  v_courses_reminded integer := 0;
-  v_upcoming_sent integer := 0;
-  v_overdue_sent integer := 0;
-BEGIN
-  v_assignment_ids := public._select_grading_automation_cron_assignments();
-
-  FOREACH v_assignment_id IN ARRAY v_assignment_ids LOOP
-    BEGIN
-      v_res := public._auto_assign_reviews_for_assignment(v_assignment_id);
-      v_assignments_processed := v_assignments_processed + 1;
-      v_reviews_assigned := v_reviews_assigned + COALESCE((v_res->>'assigned_count')::integer, 0);
-    EXCEPTION WHEN OTHERS THEN
-      RAISE WARNING 'run_grading_automation_cron: assignment % failed: %', v_assignment_id, SQLERRM;
-      UPDATE public.assignment_grading_policies
-      SET last_run_at = now(),
-          last_error = left('Cron error: ' || SQLERRM, 500),
-          updated_at = now()
-      WHERE assignment_id = v_assignment_id;
-    END;
-  END LOOP;
-
-  FOR v_row IN
-    SELECT s.class_id
-    FROM public.course_grading_reminder_settings s
-    JOIN public.classes c
-      ON c.id = s.class_id
-     AND COALESCE(c.archived, false) = false
-    WHERE s.upcoming_enabled = true OR s.overdue_enabled = true
-    ORDER BY s.last_checked_at ASC NULLS FIRST, s.class_id ASC
-    LIMIT 200
-  LOOP
-    BEGIN
-      v_res := public.process_course_grading_reminders(v_row.class_id);
-      v_courses_reminded := v_courses_reminded + 1;
-      v_upcoming_sent := v_upcoming_sent + COALESCE((v_res->>'upcoming_sent')::integer, 0);
-      v_overdue_sent := v_overdue_sent + COALESCE((v_res->>'overdue_sent')::integer, 0);
-    EXCEPTION WHEN OTHERS THEN
-      RAISE WARNING 'run_grading_automation_cron: class % reminders failed: %', v_row.class_id, SQLERRM;
-      UPDATE public.course_grading_reminder_settings
-      SET last_checked_at = now(),
-          updated_at = now()
-      WHERE class_id = v_row.class_id;
-    END;
-  END LOOP;
-
-  RETURN jsonb_build_object(
-    'assignments_processed', v_assignments_processed,
-    'reviews_assigned', v_reviews_assigned,
-    'courses_reminded', v_courses_reminded,
-    'upcoming_sent', v_upcoming_sent,
-    'overdue_sent', v_overdue_sent
-  );
-END;
-$$;
-
-REVOKE ALL ON FUNCTION public.run_grading_automation_cron() FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.run_grading_automation_cron() TO service_role;
+-- An earlier revision of this migration (applied to preview databases as 20261224160000) also
+-- created a single-transaction wrapper, run_grading_automation_cron(). Nothing called it, and
+-- holding every unit's locks in one transaction is what the procedure exists to avoid.
+DROP FUNCTION IF EXISTS public.run_grading_automation_cron();
 
 DO $$
 BEGIN

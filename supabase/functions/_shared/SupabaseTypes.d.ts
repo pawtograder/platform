@@ -14733,7 +14733,19 @@ export type Database = {
         Args: { p_assignment_id: number; p_filter: Json; p_rubric_id: number };
         Returns: number[];
       };
+      _run_grading_automation_cron_assignment: {
+        Args: { p_assignment_id: number };
+        Returns: string;
+      };
+      _run_grading_automation_cron_reminders: {
+        Args: { p_class_id: number };
+        Returns: string;
+      };
       _select_grading_automation_cron_assignments: {
+        Args: never;
+        Returns: number[];
+      };
+      _select_grading_reminder_cron_classes: {
         Args: never;
         Returns: number[];
       };
@@ -17925,10 +17937,6 @@ export type Database = {
       };
       run_auto_assign_reviews_for_assignment: {
         Args: { p_assignment_id: number };
-        Returns: Json;
-      };
-      run_grading_automation_cron: {
-        Args: never;
         Returns: Json;
       };
       safe_broadcast: {

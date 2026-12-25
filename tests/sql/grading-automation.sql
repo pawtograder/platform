@@ -5,9 +5,12 @@
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i <supabase_db_container> psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 --     < tests/sql/grading-automation.sql
--- Everything runs in one transaction and is rolled back. Prints "grading-automation: all checks
--- passed" at the end; any failed check raises and stops the script.
+-- The checks run in one transaction that is rolled back. After it, the suite CALLs the cron
+-- procedure once at top level, as pg_cron does, which sweeps only what the database already
+-- holds, the same as the scheduled job; then it checks the pg_cron job's command. Prints
+-- "grading-automation: all checks passed" at the end; any failed check raises and stops the script.
 \set QUIET on
+\set ON_ERROR_STOP on
 SET client_min_messages = error;
 BEGIN;
 DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
@@ -879,7 +882,142 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
--- 10. Registered submission delete paths clear tombstones. auto_assign_review_tombstones references
+-- 10. The cron sweep's units, run inside this transaction: the selectors, an assignment unit that
+--     assigns, reports a lock timeout as 'busy' without recording it, and records any other error
+--     and backs off; the reminders unit likewise; and the procedure's own definition. The CALL
+--     itself runs after the ROLLBACK at the end.
+-- ---------------------------------------------------------------------------------------------
+CREATE FUNCTION public.ga_test_inject_error() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'injected by tests/sql/grading-automation.sql'
+    USING ERRCODE = current_setting('ga_test.errcode');
+END $$;
+
+DO $$
+DECLARE
+  v_srs bigint;
+  v_a bigint;
+  v_rubric_id bigint;
+  v_part_id bigint;
+  v_crit_id bigint;
+  v_sub bigint;
+  v_unit text;
+  v_pol record;
+BEGIN
+  INSERT INTO public.assignment_self_review_settings (class_id) VALUES (991101) RETURNING id INTO v_srs;
+  INSERT INTO public.assignments (
+    class_id, title, slug, description, release_date, due_date, total_points, autograder_points,
+    group_config, self_review_setting_id, max_late_tokens, require_tokens_before_due_date, skip_repo_setup
+  ) VALUES (
+    991101, 'HW Cron', 'hw-cron-991101', 'desc',
+    now() - interval '5 days', now() - interval '1 day', 100, 0,
+    'individual', v_srs, 0, true, true
+  ) RETURNING id INTO v_a;
+
+  SELECT grading_rubric_id INTO v_rubric_id FROM public.assignments WHERE id = v_a;
+  IF v_rubric_id IS NULL THEN
+    INSERT INTO public.rubrics (assignment_id, class_id, name, review_round)
+    VALUES (v_a, 991101, 'Grading Rubric', 'grading-review')
+    RETURNING id INTO v_rubric_id;
+    UPDATE public.assignments SET grading_rubric_id = v_rubric_id WHERE id = v_a;
+  END IF;
+  INSERT INTO public.rubric_parts (assignment_id, rubric_id, class_id, name, ordinal) VALUES (v_a, v_rubric_id, 991101, 'P1', 1) RETURNING id INTO v_part_id;
+  INSERT INTO public.rubric_criteria (assignment_id, rubric_id, rubric_part_id, class_id, name, ordinal, total_points, is_additive) VALUES (v_a, v_rubric_id, v_part_id, 991101, 'C1', 1, 10, true) RETURNING id INTO v_crit_id;
+  INSERT INTO public.rubric_checks (assignment_id, rubric_id, rubric_criteria_id, class_id, name, ordinal, points, is_annotation, is_comment_required, is_required) VALUES (v_a, v_rubric_id, v_crit_id, 991101, 'K1', 1, 10, false, false, false);
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES (v_a, 991101, pg_temp.p(11), 'org/cron', 'shacron', 1, 1, true, now() - interval '2 days')
+  RETURNING id INTO v_sub;
+
+  PERFORM pg_temp.ok(v_a = ANY (public._select_grading_automation_cron_assignments()),
+    'the cron selector picks an assignment with a due, unassigned submission');
+
+  -- A lock timeout (normally Run Now holding the assignment's advisory lock) is 'busy': nothing is
+  -- recorded, so the next sweep retries and a concurrent Run Now's result is not overwritten.
+  PERFORM set_config('ga_test.errcode', '55P03', true);
+  CREATE TRIGGER ga_test_inject_error BEFORE INSERT ON public.review_assignments
+    FOR EACH ROW EXECUTE FUNCTION public.ga_test_inject_error();
+  v_unit := public._run_grading_automation_cron_assignment(v_a);
+  SELECT * INTO v_pol FROM public.assignment_grading_policies WHERE assignment_id = v_a;
+  PERFORM pg_temp.ok(
+    v_unit = 'busy' AND v_pol.last_run_at IS NULL AND v_pol.last_error IS NULL
+    AND NOT EXISTS (SELECT 1 FROM public.review_assignments WHERE submission_id = v_sub),
+    'a lock timeout in an assignment unit returns busy and records nothing: ' || v_unit
+  );
+
+  -- Any other failure is rolled back, recorded in last_error, and backs the assignment off.
+  PERFORM set_config('ga_test.errcode', 'P0001', true);
+  v_unit := public._run_grading_automation_cron_assignment(v_a);
+  SELECT * INTO v_pol FROM public.assignment_grading_policies WHERE assignment_id = v_a;
+  PERFORM pg_temp.ok(
+    v_unit = 'error' AND v_pol.last_run_at IS NOT NULL
+    AND v_pol.last_error LIKE 'Cron error: injected by tests/sql/grading-automation.sql%'
+    AND NOT EXISTS (SELECT 1 FROM public.review_assignments WHERE submission_id = v_sub),
+    'a failing assignment unit records the error and creates nothing: ' || v_unit || ' / ' || coalesce(v_pol.last_error, 'NULL')
+  );
+  PERFORM pg_temp.ok(NOT (v_a = ANY (public._select_grading_automation_cron_assignments())),
+    'the cron selector backs off an assignment whose last run failed');
+
+  DROP TRIGGER ga_test_inject_error ON public.review_assignments;
+  v_unit := public._run_grading_automation_cron_assignment(v_a);
+  SELECT * INTO v_pol FROM public.assignment_grading_policies WHERE assignment_id = v_a;
+  PERFORM pg_temp.ok(
+    v_unit = 'ok' AND v_pol.last_error IS NULL
+    AND EXISTS (SELECT 1 FROM public.review_assignments WHERE submission_id = v_sub),
+    'a healthy assignment unit assigns the submission and clears last_error: ' || v_unit
+  );
+END $$;
+
+DO $$
+DECLARE
+  v_unit text;
+  v_emails bigint;
+BEGIN
+  PERFORM pg_temp.ok(991101 = ANY (public._select_grading_reminder_cron_classes()),
+    'the reminder selector picks a class with reminders enabled');
+
+  -- Clear the throttles so the next pass would send g2 an overdue digest, then make that insert fail.
+  DELETE FROM public.course_grading_reminder_throttle WHERE class_id = 991101;
+  UPDATE public.course_grading_reminder_settings SET last_checked_at = NULL WHERE class_id = 991101;
+  SELECT count(*) INTO v_emails FROM public.emails WHERE class_id = 991101;
+  CREATE TRIGGER ga_test_inject_error BEFORE INSERT ON public.emails
+    FOR EACH ROW EXECUTE FUNCTION public.ga_test_inject_error();
+
+  PERFORM set_config('ga_test.errcode', '55P03', true);
+  v_unit := public._run_grading_automation_cron_reminders(991101);
+  PERFORM pg_temp.ok(
+    v_unit = 'busy'
+    AND (SELECT last_checked_at FROM public.course_grading_reminder_settings WHERE class_id = 991101) IS NULL,
+    'a lock timeout in a reminders unit returns busy and leaves the class at the front of the queue: ' || v_unit
+  );
+
+  PERFORM set_config('ga_test.errcode', 'P0001', true);
+  v_unit := public._run_grading_automation_cron_reminders(991101);
+  PERFORM pg_temp.ok(
+    v_unit = 'error'
+    AND (SELECT last_checked_at FROM public.course_grading_reminder_settings WHERE class_id = 991101) IS NOT NULL
+    AND (SELECT count(*) FROM public.emails WHERE class_id = 991101) = v_emails,
+    'a failing reminders unit sends nothing and moves the class to the back of the queue: ' || v_unit
+  );
+
+  DROP TRIGGER ga_test_inject_error ON public.emails;
+  v_unit := public._run_grading_automation_cron_reminders(991101);
+  PERFORM pg_temp.ok(
+    v_unit = 'ok' AND (SELECT count(*) FROM public.emails WHERE class_id = 991101) > v_emails,
+    'a healthy reminders unit sends the digest: ' || v_unit
+  );
+
+  PERFORM pg_temp.ok(
+    (SELECT p.prokind = 'p' AND NOT p.prosecdef AND p.proconfig IS NULL
+     FROM pg_catalog.pg_proc p
+     WHERE p.oid = 'public.run_grading_automation_cron_proc()'::regprocedure),
+    'run_grading_automation_cron_proc is a SECURITY INVOKER procedure with no SET clause, so it may COMMIT'
+  );
+  PERFORM pg_temp.ok(to_regprocedure('public.run_grading_automation_cron()') IS NULL,
+    'the single-transaction run_grading_automation_cron() wrapper is gone');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 11. Registered submission delete paths clear tombstones. auto_assign_review_tombstones references
 --    submissions with NO ACTION, and both paths delete review_assignments (which records
 --    tombstones) before deleting submissions, so a path that missed the table would fail with 23503.
 -- ---------------------------------------------------------------------------------------------
@@ -971,4 +1109,24 @@ BEGIN
 END $$;
 
 ROLLBACK;
+
+-- The production entry point, run the way pg_cron runs it: a top-level CALL in its own
+-- transaction, where its COMMITs are legal. The fixtures above are gone, so it sweeps only what
+-- the database already holds, as the scheduled job does every five minutes.
+CALL public.run_grading_automation_cron_proc();
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_cron') THEN
+    IF NOT EXISTS (
+      SELECT 1
+      FROM cron.job
+      WHERE jobname = 'run-grading-automation-every-5-minutes'
+        AND command = 'CALL public.run_grading_automation_cron_proc();'
+    ) THEN
+      RAISE EXCEPTION 'FAIL: pg_cron job run-grading-automation-every-5-minutes does not CALL public.run_grading_automation_cron_proc()';
+    END IF;
+  END IF;
+END $$;
+
 \echo grading-automation: all checks passed
