@@ -556,6 +556,27 @@ export function useIsTableControllerReady<
   return ready;
 }
 
+/**
+ * Whether the controller's initial load failed. Its readyPromise then rejects and never resolves,
+ * so useIsTableControllerReady stays false and useFindTableControllerValue stays undefined; a page
+ * that waits on either can show an error instead of loading forever.
+ */
+export function useTableControllerLoadFailed(controller?: { readonly readyPromise: Promise<void> }): boolean {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+    if (!controller) return;
+    let cleanedUp = false;
+    controller.readyPromise.catch(() => {
+      if (!cleanedUp) setFailed(true);
+    });
+    return () => {
+      cleanedUp = true;
+    };
+  }, [controller]);
+  return failed;
+}
+
 export function useTableControllerTableValues<
   T extends TablesThatHaveAnIDField,
   Query extends string = "*",

@@ -29,6 +29,7 @@ export default function PrSubmissionPanel({
   assignment,
   assignmentGroupId,
   groupLoaded = true,
+  groupLoadFailed = false,
   profileId,
   onConfirmed
 }: {
@@ -39,6 +40,8 @@ export default function PrSubmissionPanel({
    * `assignmentGroupId` does not yet mean the viewer has no group.
    */
   groupLoaded?: boolean;
+  /** Whether loading the viewer's group failed, so `groupLoaded` will not become true. */
+  groupLoadFailed?: boolean;
   profileId?: string;
   onConfirmed?: () => void;
 }) {
@@ -130,6 +133,14 @@ export default function PrSubmissionPanel({
         <Alert.Root status="info">
           <Alert.Title>Group membership required</Alert.Title>
           <Alert.Description>{getGroupsOnlySubmissionGuidance(assignment, "pr", time_zone)}</Alert.Description>
+        </Alert.Root>
+      ) : awaitingGroup && groupLoadFailed ? (
+        <Alert.Root status="error">
+          <Alert.Title>Could not load your group</Alert.Title>
+          <Alert.Description>
+            This assignment is submitted by groups, and your group for it could not be loaded. Refresh the page to try
+            again.
+          </Alert.Description>
         </Alert.Root>
       ) : isLoading || awaitingGroup ? (
         <HStack color="fg.muted">
