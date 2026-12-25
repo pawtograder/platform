@@ -60,18 +60,16 @@ export type SubmissionSwitcherRow = SubmissionHeaderRow &
       "score" | "max_score" | "errors"
     > | null;
     workflow_run_error?: Array<{ id: string }> | null;
-    submission_files?: Array<{ count: number }> | null;
+    submission_files?: Array<{ id: number }> | null;
   };
 
-/** An upload submission with no files: the upload never finished, so there is nothing to grade. */
+/**
+ * An upload submission with no files: the upload never finished, so there is nothing to grade.
+ * Reads the embedded file ids rather than an embedded `count`, which PostgREST serves only when
+ * aggregate functions are enabled.
+ */
 function isFilelessUploadSubmission(row: SubmissionSwitcherRow): boolean {
-  if (row.submitted_via !== "upload") {
-    return false;
-  }
-  const count = row.submission_files?.[0]?.count;
-  return typeof count === "number"
-    ? count === 0
-    : Array.isArray(row.submission_files) && row.submission_files.length === 0;
+  return row.submitted_via === "upload" && Array.isArray(row.submission_files) && row.submission_files.length === 0;
 }
 
 /**
@@ -83,7 +81,7 @@ export const SUBMISSION_HEADER_SELECT =
   "id, ordinal, is_active, is_not_graded, submission_reviews!submissions_grading_review_id_fkey(completed_at, released, total_score, per_student_grading_totals, individual_scores)";
 
 export const SUBMISSION_SWITCHER_SELECT =
-  "id, class_id, assignment_id, ordinal, is_active, is_not_graded, ingestion_pending, submitted_via, run_number, created_at, grader_results!grader_results_submission_id_fkey(score, max_score, errors), submission_reviews!submissions_grading_review_id_fkey(completed_at, released, total_score, per_student_grading_totals, individual_scores), workflow_run_error!workflow_run_error_submission_id_fkey(id), submission_files!submission_files_submissions_id_fkey(count)";
+  "id, class_id, assignment_id, ordinal, is_active, is_not_graded, ingestion_pending, submitted_via, run_number, created_at, grader_results!grader_results_submission_id_fkey(score, max_score, errors), submission_reviews!submissions_grading_review_id_fkey(completed_at, released, total_score, per_student_grading_totals, individual_scores), workflow_run_error!workflow_run_error_submission_id_fkey(id), submission_files!submission_files_submissions_id_fkey(id)";
 
 type SubmissionLike = Pick<SubmissionHeaderRow, "id" | "is_active" | "is_not_graded" | "submission_reviews">;
 
