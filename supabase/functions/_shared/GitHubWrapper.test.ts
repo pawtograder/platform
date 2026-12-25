@@ -25,6 +25,7 @@ const {
   cancelLapsedInvitation,
   computeCollaboratorRemovals,
   confirmedRemovals,
+  createRepo,
   filterToDirectCollaborators,
   findPendingOrgInvitation,
   getGitHubUserIfExists,
@@ -49,6 +50,7 @@ const {
   TeamNotFoundError,
   toPublicSupabaseUrl
 } = await import("./GitHubWrapper.ts");
+const { UserVisibleError } = await import("./HandlerUtils.ts");
 
 type Handler = (params: Record<string, unknown>) => unknown;
 
@@ -1280,6 +1282,19 @@ Deno.test("MissingInstallationError: is an Error, so existing catch-alls keep ha
   assertEquals(e instanceof Error, true);
   assertEquals(e instanceof MissingInstallationError, true);
 });
+
+// #1282: an assignment with no handout queued create_repo with a null template, and every attempt died on
+// `template_repo.split("/")` with a TypeError nobody could act on.
+for (const blank of [null, undefined, "", "  "]) {
+  Deno.test(`createRepo: names the missing handout when template_repo is ${JSON.stringify(blank)}`, async () => {
+    const error = await assertRejects(
+      () => createRepo("acme", "cs101-hw1-alice", blank as unknown as string),
+      UserVisibleError,
+      "Cannot create acme/cs101-hw1-alice: the assignment has no handout or source repository"
+    );
+    assertEquals(error.status, 400);
+  });
+}
 
 // dispatchGradingWorkflow through a real Octokit (its retry plugin included) whose HTTP transport is
 // a fake fetch, so the test sees every request the plugin actually sends.

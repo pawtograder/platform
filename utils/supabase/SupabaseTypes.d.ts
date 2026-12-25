@@ -14692,6 +14692,10 @@ export type Database = {
         Args: { p_submission_id: number };
         Returns: string[];
       };
+      _grader_result_errors_indicate_failure: {
+        Args: { p_errors: Json };
+        Returns: boolean;
+      };
       _help_request_public_payload: {
         Args: {
           new_row: Database["public"]["Tables"]["help_requests"]["Row"];
@@ -15147,6 +15151,14 @@ export type Database = {
         };
         Returns: number;
       };
+      assignment_has_repo_source: {
+        Args: {
+          p_repo_mode: Database["public"]["Enums"]["assignment_repo_mode"];
+          p_source_assignment_id: number;
+          p_template_repo: string;
+        };
+        Returns: boolean;
+      };
       assignment_repo_setup_jobs_dead_lettered: {
         Args: never;
         Returns: {
@@ -15416,6 +15428,14 @@ export type Database = {
         };
         Returns: boolean;
       };
+      check_self_review_filter_for_submissions: {
+        Args: {
+          p_allowed_statuses: string[];
+          p_assignment_id: number;
+          p_submission_ids: number[];
+        };
+        Returns: Json;
+      };
       check_unified_realtime_authorization: {
         Args: { topic_text: string };
         Returns: boolean;
@@ -15493,6 +15513,10 @@ export type Database = {
       cleanup_individual_repositories_for_assignment: {
         Args: { p_assignment_id: number; p_class_id: number };
         Returns: Json;
+      };
+      cleanup_unprovisioned_repositories: {
+        Args: { p_assignment_id: number };
+        Returns: number;
       };
       clear_all_incomplete_review_assignments: {
         Args: { p_assignment_id: number; p_class_id: number };
@@ -16405,6 +16429,14 @@ export type Database = {
       generate_anon_name: { Args: never; Returns: string };
       get_all_class_metrics: { Args: never; Returns: Json };
       get_assessment_export_pepper: { Args: never; Returns: string };
+      get_assignment_config_health: {
+        Args: { p_assignment_id: number };
+        Returns: Json;
+      };
+      get_assignment_ids_with_hand_grading: {
+        Args: { p_class_id: number };
+        Returns: number[];
+      };
       get_assignment_llm_metrics: { Args: never; Returns: Json };
       get_assignment_repo_setup_checks: {
         Args: { p_assignment_id: number };
@@ -16433,6 +16465,7 @@ export type Database = {
           grader_result_id: number;
           grader_result_max_score: number;
           grader_result_score: number;
+          grader_run_failed: boolean;
           grading_rubric_id: number;
           grading_submission_review_completed_at: string;
           grading_submission_review_id: number;
@@ -16736,6 +16769,10 @@ export type Database = {
           p_review_round?: string;
         };
         Returns: number[];
+      };
+      get_self_review_status_for_assignment: {
+        Args: { p_assignment_id: number };
+        Returns: Json;
       };
       get_stuck_discord_membership_alerts: {
         Args: { p_hours?: number };
@@ -17785,6 +17822,14 @@ export type Database = {
         Args: { p_assignment_id: number; p_submission_ids: number[] };
         Returns: number;
       };
+      release_grading_reviews_if_self_review_matches: {
+        Args: {
+          p_allowed_statuses: string[];
+          p_assignment_id: number;
+          p_submission_ids: number[];
+        };
+        Returns: Json;
+      };
       release_instructor_only_gradebook_column: {
         Args: { p_column_id: number };
         Returns: undefined;
@@ -17802,6 +17847,7 @@ export type Database = {
         }[];
       };
       repo_ids_with_queued_create: { Args: never; Returns: string[] };
+      repo_source_name: { Args: { p_name: string }; Returns: string };
       request_discord_reinvite: {
         Args: { p_class_id: number; p_user_id?: string };
         Returns: {
@@ -17809,6 +17855,10 @@ export type Database = {
           queued: number;
           roles_repaired: number;
         }[];
+      };
+      requeue_uncreated_repositories: {
+        Args: { p_assignment_id: number };
+        Returns: undefined;
       };
       reserve_github_staff_repo: {
         Args: {
@@ -17906,6 +17956,13 @@ export type Database = {
       seed_default_class_roles: {
         Args: { p_class_id: number };
         Returns: undefined;
+      };
+      self_review_statuses: {
+        Args: { p_assignment_id: number; p_self_review_rubric_id: number };
+        Returns: {
+          status: string;
+          student_profile_id: string;
+        }[];
       };
       send_signup_welcome_message: {
         Args: { p_user_id: string };
@@ -18127,6 +18184,14 @@ export type Database = {
       unrelease_grading_reviews_for_submissions: {
         Args: { p_assignment_id: number; p_submission_ids: number[] };
         Returns: number;
+      };
+      unrelease_grading_reviews_if_self_review_matches: {
+        Args: {
+          p_allowed_statuses: string[];
+          p_assignment_id: number;
+          p_submission_ids: number[];
+        };
+        Returns: Json;
       };
       update_api_gateway_call: {
         Args: { p_latency_ms?: number; p_log_id: number; p_status_code: number };

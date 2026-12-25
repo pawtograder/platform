@@ -58,6 +58,8 @@ export type SourceRepoRow = {
   profile_id?: string | null;
   assignment_group_id?: number | null;
   group_name?: string | null;
+  is_github_ready?: boolean;
+  creation_error?: string | null;
 };
 
 export type RepoCreationStrategy =
@@ -91,7 +93,7 @@ export function resolveRepoCreationStrategy(
       return { kind: "skip", reason: "no_repo_mode" };
 
     case "template_only_staff":
-      if (!assignment.template_repo) {
+      if (!assignment.template_repo?.trim()) {
         return {
           kind: "skip",
           reason: "missing_source",
@@ -105,7 +107,7 @@ export function resolveRepoCreationStrategy(
       };
 
     case "template_with_student_forks":
-      if (!assignment.template_repo) {
+      if (!assignment.template_repo?.trim()) {
         return {
           kind: "skip",
           reason: "missing_source",
@@ -144,7 +146,10 @@ export function resolveRepoCreationStrategy(
   }
 }
 
-function findSourceRepo(student: StudentIdentity, sourceRepos: SourceRepoRow[]): SourceRepoRow | null {
+function findSourceRepo(student: StudentIdentity, sourceAssignmentRepos: SourceRepoRow[]): SourceRepoRow | null {
+  // A row whose creation failed has no repository behind it to fork. One that is not ready but has no error is still
+  // being created, and the fork job retries until it exists. The SQL queueing functions use the same rule.
+  const sourceRepos = sourceAssignmentRepos.filter((r) => r.is_github_ready || !r.creation_error);
   if (student.profile_id) {
     return sourceRepos.find((r) => r.profile_id === student.profile_id) ?? null;
   }

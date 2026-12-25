@@ -196,6 +196,7 @@ jest.mock("@/hooks/useSubmission", () => ({
   useSubmissionController: () => MOCK_SUBMISSION_CONTROLLER,
   useSubmissionMaybe: () => undefined,
   useSubmissionReviewForRubric: () => undefined,
+  useSubmissionReviewsLoaded: () => true,
   useSubmissionReviewOrGradingReview: () => undefined
 }));
 

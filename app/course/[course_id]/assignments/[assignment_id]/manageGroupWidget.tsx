@@ -930,25 +930,41 @@ function RepositoryLabel({ repository }: { repository: Repository }) {
   );
 }
 
-export function RepositoriesInfo({ repositories }: { repositories: Repository[] }) {
+export function RepositoriesInfo({
+  repositories,
+  emptyStateMessage,
+  individualRepoWarning
+}: {
+  repositories: Repository[];
+  emptyStateMessage?: string;
+  individualRepoWarning?: string;
+}) {
   if (!repositories) {
     return <Skeleton height="100px" />;
   }
   if (repositories.length === 0) {
     return (
       <Text fontSize="sm" color="text.muted">
-        No repositories found. Please refresh the page. If this issue persists, please contact your instructor.
+        {emptyStateMessage ??
+          "No repositories found. Please refresh the page. If this issue persists, please contact your instructor."}
       </Text>
     );
   }
   if (repositories.length === 1) {
     return (
-      <HStack>
-        <Text fontSize="sm" fontWeight="bold">
-          Repository:{" "}
-        </Text>
-        <RepositoryLabel repository={repositories[0]} />
-      </HStack>
+      <VStack alignItems="flex-start" gap={1}>
+        <HStack>
+          <Text fontSize="sm" fontWeight="bold">
+            Repository:{" "}
+          </Text>
+          <RepositoryLabel repository={repositories[0]} />
+        </HStack>
+        {individualRepoWarning && repositories[0].assignment_group_id === null && (
+          <Text fontSize="sm" color="fg.warning">
+            {individualRepoWarning}
+          </Text>
+        )}
+      </VStack>
     );
   }
   const groupRepo = repositories.find((r) => r.assignment_group_id !== null);
@@ -973,6 +989,44 @@ export function RepositoriesInfo({ repositories }: { repositories: Repository[] 
   );
 }
 
+export function isPastGroupFormationDeadline(
+  assignment: Pick<Assignment, "allow_student_formed_groups" | "group_formation_deadline">,
+  timeZone?: string | null
+): boolean {
+  if (assignment.allow_student_formed_groups !== true) {
+    return false;
+  }
+  const tz = timeZone || "America/New_York";
+  const groupJoinDeadline = new TZDate(assignment.group_formation_deadline || "2030-01-01 00:00:00", tz);
+  const now = TZDate.tz(tz);
+  return now > groupJoinDeadline;
+}
+
+export function getGroupsOnlySubmissionGuidance(
+  assignment: Pick<Assignment, "allow_student_formed_groups" | "group_formation_deadline">,
+  mode: "upload" | "pr",
+  timeZone?: string | null
+): string {
+  const instructorFormsGroups = assignment.allow_student_formed_groups !== true;
+  const pastDeadline = isPastGroupFormationDeadline(assignment, timeZone);
+  if (mode === "upload") {
+    if (instructorFormsGroups) {
+      return "This is a group-only assignment. You will be able to upload a submission once your instructor assigns you to a group.";
+    }
+    if (pastDeadline) {
+      return "This is a group-only assignment, and the group formation deadline has passed. Please contact your instructor to be placed in a group before uploading a submission.";
+    }
+    return "This is a group-only assignment. Create or join a group below before uploading your submission.";
+  }
+  if (instructorFormsGroups) {
+    return "This is a group-only assignment. Once your instructor assigns you to a group, open a pull request from your group repository.";
+  }
+  if (pastDeadline) {
+    return "This is a group-only assignment, and the group formation deadline has passed. Please contact your instructor to be placed in a group before submitting a pull request.";
+  }
+  return "This is a group-only assignment. Create or join a group below to receive your group repository before opening a pull request.";
+}
+
 export default function ManageGroupWidget({
   assignment,
   repositories,
@@ -984,7 +1038,7 @@ export default function ManageGroupWidget({
   // still applies but there are no Git repositories to link.
   showRepositories?: boolean;
 }) {
-  const { private_profile_id } = useClassProfiles();
+  const { private_profile_id, role } = useClassProfiles();
   const { time_zone } = useCourse();
   const { data: groups } = useList<AssignmentGroupWithMembersInvitationsAndJoinRequests>({
     resource: "assignment_groups",
@@ -1034,11 +1088,7 @@ export default function ManageGroupWidget({
     description = `You can submit this assignment individually or as part of a group with ${sizeDesc} members.`;
   }
 
-  const groupJoinDeadline = new TZDate(
-    assignment.group_formation_deadline || "2030-01-01 00:00:00",
-    time_zone || "America/New_York"
-  );
-  const now = TZDate.tz(time_zone || "America/New_York");
+  const pastFormationDeadline = isPastGroupFormationDeadline(assignment, time_zone);
   let actions = <></>;
   if (myGroup) {
     actions = (
@@ -1057,10 +1107,12 @@ export default function ManageGroupWidget({
           : "Your instructor will assign you to a group. Please wait for your group assignment."}
       </Text>
     );
-  } else if (now > groupJoinDeadline) {
+  } else if (pastFormationDeadline) {
     actions = (
       <Text fontSize="sm" color="fg.muted">
-        The group formation deadline has passed. You will not be able to join a group for this assignment.
+        {assignment.group_config === "groups"
+          ? "The group formation deadline has passed. Please contact your instructor to be placed in a group for this assignment."
+          : "The group formation deadline has passed. You will not be able to join a group for this assignment."}
       </Text>
     );
   } else {
@@ -1071,6 +1123,18 @@ export default function ManageGroupWidget({
       </HStack>
     );
   }
+  const emptyRepoMessage =
+    assignment.group_config === "groups" && !myGroup
+      ? instructorFormsGroups
+        ? "Your group repository will be created once your instructor assigns you to a group."
+        : pastFormationDeadline
+          ? "A group repository requires group membership. Because the group formation deadline has passed, please contact your instructor to be placed in a group."
+          : "A group repository will be created once you create or join a group."
+      : undefined;
+  const individualRepoWarning =
+    assignment.group_config === "groups" && !myGroup && role?.role === "student"
+      ? "Submissions from an individual repository are not accepted for this group-only assignment. Please join a group to receive a group repository."
+      : undefined;
   return (
     <Box>
       <Heading size="md">{heading}</Heading>
@@ -1078,7 +1142,13 @@ export default function ManageGroupWidget({
         {description}
       </Text>
       {actions}
-      {showRepositories && <RepositoriesInfo repositories={repositories} />}
+      {showRepositories && (
+        <RepositoriesInfo
+          repositories={repositories}
+          emptyStateMessage={emptyRepoMessage}
+          individualRepoWarning={individualRepoWarning}
+        />
+      )}
     </Box>
   );
 }

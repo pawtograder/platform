@@ -608,6 +608,7 @@ async function handlePushDirect(
       requireTokensBeforeDueDate: assignment.require_tokens_before_due_date ?? false,
       classLateTokensPerStudent: assignment.classes?.late_tokens_per_student ?? 0
     },
+    groupConfig: assignment.group_config,
     actorIsStaffOwner: standing.isOwnerStaff,
     scope
   });

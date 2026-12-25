@@ -782,6 +782,28 @@ jobs:
             -v zones="$(cat lib/sectionTimeZones.json)" \
             < tests/sql/section-time-zones.sql
 
+      # Groups-only assignments (#1195): no individual repositories or manual stubs, no individual
+      # submissions, no individual regrade candidates, and create_all_repos_for_assignment_internal
+      # still has #1538's repository source guards. Self-contained: creates its own rows in one
+      # transaction and rolls back. Run once on chromium-1, skipped (with a notice) on a checkout cut
+      # before the migration; a checkout that has the migration must have the suite.
+      - name: Run groups-only repository SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration="$(compgen -G 'supabase/migrations/*_groups_only_no_individual_repos.sql' | head -n 1 || true)"
+          if [ -z "$migration" ]; then
+            echo "::notice::Skipping the groups-only repository SQL tests: this checkout predates the groups_only_no_individual_repos migration."
+            exit 0
+          fi
+          suite=tests/sql/groups-only-no-individual-repos.sql
+          if [ ! -f "$suite" ]; then
+            echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
+            exit 1
+          fi
+          docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            < "$suite"
+
       # Deadline-extension regrade (#815): what Promote may replace, how a preview's reservation
       # ages and fails, and which late commits each entry point selects. Self-contained: each suite
       # creates its own rows in one transaction and rolls back. Run once on chromium-1.

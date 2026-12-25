@@ -1113,7 +1113,20 @@ export class CourseController {
         selectForSingleRow:
           "*, assignment_groups_members(*), mentor:profiles!assignment_groups_mentor_profile_id_fkey(name)",
         classRealTimeController: this.classRealTimeController,
-        initialData: this._initialData?.assignmentGroupsWithMembers
+        initialData: this._initialData?.assignmentGroupsWithMembers,
+        // Staff receive group and membership broadcasts. assignment_groups has no updated_at, so
+        // without this a staff channel reconnect would not refetch and changes broadcast while
+        // disconnected would be lost. With no updated_at to fetch since, each catch-up reloads
+        // every group in the class with its members: on every staff channel reconnect (a dropped
+        // connection, or a tab shown again after ClassRealTimeController's inactive-tab
+        // disconnect), and once after an SSR-hydrated load, because the staff channel is relevant
+        // to assignment_groups and the post-SSR catch-up runs whatever this is set to.
+        //
+        // Students get no assignment_groups broadcasts and none of their channels is relevant, so
+        // nothing refreshes a student's copy when someone else changes a group. The student
+        // assignment page finds the student's own group in it, so an instructor's move or publish
+        // shows there only after the page loads again.
+        enableAutoRefetch: this.isStaff
       });
     }
     return this._assignmentGroupsWithMembers;

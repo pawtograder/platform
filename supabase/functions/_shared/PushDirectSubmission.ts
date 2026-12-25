@@ -19,6 +19,7 @@ import micromatch from "npm:micromatch";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { resolveEmptySubmissionVerdict } from "./emptySubmissionVerdict.ts";
 import { END_TO_END_REPO_PREFIX } from "./GitHubWrapper.ts";
+import { isGroupsOnlyIndividualSubmissionRejected } from "./groupSubmissionPolicy.ts";
 import type { PawtograderConfig } from "./PawtograderYml.d.ts";
 import { type GitProviderName, ilikeLiteral } from "./RepoPush.ts";
 import {
@@ -95,6 +96,12 @@ export async function createPushDirectSubmission(
      */
     lateTokenPolicy: { maxLateTokens: number; requireTokensBeforeDueDate: boolean; classLateTokensPerStudent: number };
     /**
+     * The assignment's `group_config` (`'individual' | 'groups' | 'both'`). When `'groups'`,
+     * pushes to a non-group (individual) student repository are rejected before due-date /
+     * late-token evaluation so ungrouped students cannot submit via stray solo repos (#1195).
+     */
+    groupConfig?: string | null;
+    /**
      * The pusher is course staff pushing to a repository that is their own — the Instructor Test
      * Assignment case. The Actions path exempts staff-triggered submissions from the deadline,
      * token and empty-submission gates, and this path must do the same or a repo-only test
@@ -104,8 +111,29 @@ export async function createPushDirectSubmission(
     scope: Sentry.Scope;
   }
 ): Promise<void> {
-  const { allowNotGradedSubmissions, permitEmptySubmissions, lateTokenPolicy, actorIsStaffOwner, scope } = opts;
+  const { allowNotGradedSubmissions, permitEmptySubmissions, lateTokenPolicy, groupConfig, actorIsStaffOwner, scope } =
+    opts;
   const { repoName, sha } = push;
+
+  // Groups-only assignments reject pushes to individual student repositories before
+  // calculating due dates, spending automatic late tokens, or inserting a submission (#1195).
+  // Staff pushing to their own test repo (actorIsStaffOwner) remains allowed.
+  if (
+    isGroupsOnlyIndividualSubmissionRejected({
+      groupConfig,
+      assignmentGroupId: studentRepo.assignment_group_id,
+      isStaffBypass: actorIsStaffOwner
+    })
+  ) {
+    scope.setTag("skipped_reason", "groups_only_individual_repo");
+    scope.setTag("push_direct_submission_skipped", "groups_only_individual_repo");
+    console.log(
+      `Skipping push-direct submission for ${repoName}@${sha}: assignment ${studentRepo.assignment_id} ` +
+        `requires group submissions (group_config='groups'), but repository ${studentRepo.id} is an individual repo`
+    );
+    return;
+  }
+
   const isNotGraded = push.headCommitMessage.toUpperCase().includes("#NOT-GRADED");
 
   // Resolve a profile id for the due-date calculation. For group repos use any

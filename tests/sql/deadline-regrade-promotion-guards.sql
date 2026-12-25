@@ -1276,6 +1276,231 @@ BEGIN
                       WHERE id = (SELECT ids.v FROM ids WHERE k = 'frank_cand')), 'and stays in flight');
 END $$;
 
+-- ---------------------------------------------------------------------------------------------
+-- 14. Review follow-ups (20261225100000). ned's newest on-time submission carries three of the
+--     grader's annotations: Lint warnings a1 (1 point) and a2 (2.5 points), and a3 (+3 on Style).
+--     _deadline_regrade_active_state is what the review page shows and Promote compares.
+-- ---------------------------------------------------------------------------------------------
+RESET ROLE;
+CREATE FUNCTION pg_temp.ned_state() RETURNS jsonb LANGUAGE sql AS $$
+  SELECT to_jsonb(x) FROM public._deadline_regrade_active_state(993001, pg_temp.p('ned'), NULL) x
+$$;
+CREATE FUNCTION pg_temp.n14(p_key text) RETURNS bigint LANGUAGE sql STABLE AS $$
+  SELECT ids.v FROM ids WHERE ids.k = 'n14_' || p_key
+$$;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_temp TO authenticated;
+GRANT SELECT ON ids TO service_role;
+DO $$
+DECLARE v_s bigint; v_rev bigint; v jsonb;
+BEGIN
+  PERFORM pg_temp.as_service();
+  PERFORM pg_temp.push(993114, 'ned-14', interval '-30 minutes');
+  v_s := pg_temp.graded_submission(993114, 'ned-14', pg_temp.d0() - interval '30 minutes', 80);
+  SELECT grading_review_id INTO v_rev FROM public.submissions WHERE id = v_s;
+  INSERT INTO ids VALUES ('n14_s', v_s), ('n14_rev', v_rev);
+  WITH a AS (
+    INSERT INTO public.submission_comments (submission_id, author, comment, class_id, points, rubric_check_id,
+                                            submission_review_id, released)
+    VALUES (v_s, '00000000-0000-4000-b000-000000000001', 'Unused field', 993001, 1, 993211, v_rev, true),
+           (v_s, '00000000-0000-4000-b000-000000000001', 'Deep nesting', 993001, 2.5, 993211, v_rev, true),
+           (v_s, '00000000-0000-4000-b000-000000000001', 'Readable', 993001, 3, 993203, v_rev, true)
+    RETURNING id, comment
+  )
+  INSERT INTO ids SELECT CASE a.comment WHEN 'Unused field' THEN 'n14_a1' WHEN 'Deep nesting' THEN 'n14_a2'
+                                        ELSE 'n14_a3' END, a.id FROM a;
+  PERFORM public._submission_review_recompute_scores(v_rev);
+  v := pg_temp.ned_state();
+  PERFORM pg_temp.ok((v->>'submission_id')::bigint = v_s, 'fixture: the new submission is ned''s active one');
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 0 AND (v->>'hand_points')::numeric = 0
+                     AND NOT (v->>'hand_graded')::boolean,
+    'fixture: the grader''s annotations alone are not hand grading');
+END $$;
+
+-- 14a. A person's edit of an annotation's points, text or rubric check is stamped, and it is hand
+--      grading: the preview's grader would post the annotation again as it was. (#815 review,
+--      finding 1.)
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  UPDATE public.submission_comments SET points = 2 WHERE id = pg_temp.n14('a1');
+END $$;
+RESET ROLE;
+DO $$
+DECLARE c record; v jsonb;
+BEGIN
+  SELECT * INTO c FROM public.submission_comments WHERE id = pg_temp.n14('a1');
+  PERFORM pg_temp.ok(c.edited_at IS NOT NULL AND c.edited_by = pg_temp.p('instructor'),
+    'an instructor''s change of an annotation''s points records when and who');
+  v := pg_temp.ned_state();
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 1 AND (v->>'hand_graded')::boolean,
+    'an annotation a person re-pointed is a grading comment');
+  -- Put it back as the database owner, which is not a person editing it.
+  UPDATE public.submission_comments SET edited_at = NULL, edited_by = NULL WHERE id = c.id;
+  UPDATE public.submission_comments SET points = 1 WHERE id = c.id;
+  PERFORM pg_temp.ok((SELECT edited_at IS NULL AND edited_by IS NULL FROM public.submission_comments WHERE id = c.id),
+    'a write by the database owner is not stamped');
+  PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  UPDATE public.submission_comments SET comment = 'Unused field: remove it' WHERE id = pg_temp.n14('a1');
+  UPDATE public.submission_comments SET rubric_check_id = 993211 WHERE id = pg_temp.n14('a3');
+  -- Setting a column to the value it has is not an edit.
+  UPDATE public.submission_comments SET points = 2.5 WHERE id = pg_temp.n14('a2');
+END $$;
+RESET ROLE;
+DO $$
+BEGIN
+  PERFORM pg_temp.ok((SELECT edited_by = pg_temp.p('instructor') FROM public.submission_comments WHERE id = pg_temp.n14('a1')),
+    'a change of an annotation''s text is stamped');
+  PERFORM pg_temp.ok((SELECT edited_by = pg_temp.p('instructor') FROM public.submission_comments WHERE id = pg_temp.n14('a3')),
+    'a change of an annotation''s rubric check is stamped');
+  PERFORM pg_temp.ok((SELECT edited_at IS NULL FROM public.submission_comments WHERE id = pg_temp.n14('a2')),
+    'an update that changes nothing is not stamped');
+  PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 2, 'both edited annotations are grading comments');
+  UPDATE public.submission_comments SET comment = 'Unused field', edited_at = NULL, edited_by = NULL
+  WHERE id = pg_temp.n14('a1');
+  UPDATE public.submission_comments SET rubric_check_id = 993203, edited_at = NULL, edited_by = NULL
+  WHERE id = pg_temp.n14('a3');
+END $$;
+-- Edge functions write as service_role; that is not a person's edit either.
+SET LOCAL ROLE service_role;
+UPDATE public.submission_comments SET comment = 'Unused field (rerun)'
+WHERE id = (SELECT ids.v FROM ids WHERE k = 'n14_a1');
+RESET ROLE;
+DO $$
+BEGIN
+  PERFORM pg_temp.ok((SELECT edited_at IS NULL FROM public.submission_comments WHERE id = pg_temp.n14('a1')),
+    'a write as service_role is not stamped');
+  UPDATE public.submission_comments SET comment = 'Unused field' WHERE id = pg_temp.n14('a1');
+  PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
+END $$;
+
+-- 14b. ned asks for a regrade of a1 and opens the request. Opening it makes a1 hand grading
+--      without changing the comment, so what the instructor confirmed must change too.
+--      (#815 review, L1.)
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('ned'));
+DO $$
+BEGIN
+  INSERT INTO ids VALUES ('n14_req1', public.create_regrade_request(pg_temp.p('ned'), NULL, pg_temp.n14('a1'), NULL));
+END $$;
+RESET ROLE;
+DO $$ BEGIN INSERT INTO seen VALUES ('n14_draft', pg_temp.ned_state()); END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('ned'));
+DO $$
+BEGIN
+  PERFORM public.update_regrade_request_status(pg_temp.n14('req1'), 'opened', pg_temp.p('ned'));
+END $$;
+RESET ROLE;
+DO $$
+DECLARE v jsonb := pg_temp.ned_state(); v_draft jsonb := (SELECT seen.v FROM seen WHERE k = 'n14_draft');
+BEGIN
+  PERFORM pg_temp.ok((v_draft->>'comment_count')::integer = 0, 'a draft regrade request on an annotation is not hand grading');
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 1 AND (v->>'hand_graded')::boolean, 'an opened one is');
+  PERFORM pg_temp.ok(v->>'state_token' IS DISTINCT FROM v_draft->>'state_token',
+    'and opening it changes what the instructor confirms');
+END $$;
+
+-- 14c. The instructor deletes the Lint check while ned's request on a1 is open. The rubric editor
+--      deletes the check's comments in one statement (update_rubric_full_with_report: deleted_at
+--      and edited_at the same, rubric_check_id cleared), and the deletion resolves the request.
+--      The check is gone for the preview too, so that is not hand grading. (#815 review, L3.)
+RESET ROLE;
+DO $$
+DECLARE v jsonb;
+BEGIN
+  UPDATE public.submission_comments
+  SET deleted_at = now(), edited_at = now(), edited_by = pg_temp.p('instructor'), rubric_check_id = NULL
+  WHERE submission_id = pg_temp.n14('s') AND rubric_check_id = 993211;
+  PERFORM pg_temp.ok((SELECT status = 'resolved' FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req1')),
+    'fixture: deleting a1 resolved ned''s request');
+  v := pg_temp.ned_state();
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 0 AND (v->>'hand_points')::numeric = 0
+                     AND NOT (v->>'hand_graded')::boolean,
+    'an annotation deleted with its rubric check is not hand grading, even with a regrade request');
+  -- Back to the grader's annotations alone.
+  UPDATE public.submission_comments
+  SET deleted_at = NULL, edited_at = NULL, edited_by = NULL, rubric_check_id = 993211, regrade_request_id = NULL
+  WHERE id IN (pg_temp.n14('a1'), pg_temp.n14('a2'));
+  DELETE FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req1');
+  PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
+END $$;
+
+-- 14d. A TA assigned to grade ned's submission adds a point on Style, and an enrollment sync then
+--      deletes their user_roles row (enrollments-sync-canvas deletes a dropped TA's). Their review
+--      assignment still marks them as a person. (#815 review, F2.)
+RESET ROLE;
+DO $$
+DECLARE v jsonb;
+BEGIN
+  INSERT INTO public.profiles (id, class_id, is_private_profile, name)
+  VALUES ('00000000-0000-4000-b000-000000000002', 993001, true, 'Former TA');
+  INSERT INTO public.submission_comments (submission_id, author, comment, class_id, points, rubric_check_id,
+                                          submission_review_id, released)
+  VALUES (pg_temp.n14('s'), '00000000-0000-4000-b000-000000000002', 'Tidy loop', 993001, 1, 993203,
+          pg_temp.n14('rev'), false);
+  PERFORM public._submission_review_recompute_scores(pg_temp.n14('rev'));
+  v := pg_temp.ned_state();
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 0,
+    'fixture: without a review assignment, a comment whose author no user holds looks like the grader''s');
+  INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id,
+                                        rubric_id, class_id, due_date)
+  SELECT '00000000-0000-4000-b000-000000000002', pg_temp.n14('s'), pg_temp.n14('rev'), 993001, a.grading_rubric_id,
+         993001, now() + interval '1 day'
+  FROM public.assignments a WHERE a.id = 993001;
+  v := pg_temp.ned_state();
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 1 AND (v->>'hand_points')::numeric = 1
+                     AND (v->>'hand_graded')::boolean,
+    'a comment by someone assigned to review the submission is hand grading');
+  -- Withdrawn; the review assignment stays, so the deleted comment is still a person's and not counted.
+  UPDATE public.submission_comments SET deleted_at = now()
+  WHERE submission_id = pg_temp.n14('s') AND comment = 'Tidy loop';
+  PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
+END $$;
+
+-- 14e. ned asks for a regrade of a2 (2.5 points). The request starts at 2.5, not 3, so opening it
+--      reports no hand-graded points. (#815 review, L2.) The instructor resolves it at 2: the
+--      decision writes the comment's points as the function owner, which is not stamped, and the
+--      half point is hand grading.
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('ned'));
+DO $$
+DECLARE v_req bigint;
+BEGIN
+  v_req := public.create_regrade_request(pg_temp.p('ned'), NULL, pg_temp.n14('a2'), NULL);
+  INSERT INTO ids VALUES ('n14_req2', v_req);
+  PERFORM public.update_regrade_request_status(v_req, 'opened', pg_temp.p('ned'));
+END $$;
+RESET ROLE;
+DO $$
+DECLARE v jsonb := pg_temp.ned_state();
+BEGIN
+  PERFORM pg_temp.ok((SELECT initial_points = 2.5 FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req2')),
+    'a regrade request keeps the comment''s 2.5 points');
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 1 AND (v->>'hand_points')::numeric = 0,
+    'an opened request that has not changed the points adds no hand-graded points');
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  PERFORM public.update_regrade_request_status(pg_temp.n14('req2'), 'resolved', pg_temp.p('instructor'), 2);
+END $$;
+RESET ROLE;
+DO $$
+DECLARE c record; v jsonb := pg_temp.ned_state();
+BEGIN
+  SELECT * INTO c FROM public.submission_comments WHERE id = pg_temp.n14('a2');
+  PERFORM pg_temp.ok(c.points = 2 AND c.edited_at IS NULL, 'a regrade decision''s write of the points is not stamped');
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 1 AND (v->>'hand_points')::numeric = 0.5,
+    'the half point the decision took off is hand-graded');
+END $$;
+
 RESET ROLE;
 \echo deadline-regrade-promotion-guards: all checks passed
 ROLLBACK;
