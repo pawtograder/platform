@@ -14605,6 +14605,10 @@ export type Database = {
             };
             Returns: string;
           };
+      _class_review_assignee_profile_ids: {
+        Args: { p_class_id: number };
+        Returns: string[];
+      };
       _cli_resolve_submission_file_id: {
         Args: { p_file_name: string; p_submission_id: number };
         Returns: number;

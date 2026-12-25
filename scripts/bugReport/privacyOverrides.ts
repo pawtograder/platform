@@ -157,6 +157,7 @@ export const RPC_OVERRIDES: Record<string, Override> = {
     ).map(([name, r]) => [name, { kind: r.kind, uncertain: r.uncertain ?? undefined, note: r.note }])
   ),
   // Typed `string` / `string[]` / records in the generated types, but not text in SQL.
+  _class_review_assignee_profile_ids: { kind: "none", note: "uuid[] of profile ids" },
   _grade_targets_for_submission: { kind: "none", note: "uuid[] of profile ids" },
   _submission_conflicted_grader_profile_ids: { kind: "none", note: "uuid[] of profile ids" },
   calculate_effective_due_date: { kind: "none", note: "timestamptz" },

@@ -52,6 +52,7 @@ CREATE FUNCTION pg_temp.u(p_name text) RETURNS uuid LANGUAGE sql IMMUTABLE AS $$
       WHEN 's_drop' THEN '9107'
       WHEN 's_tok' THEN '9108'
       WHEN 'outsider' THEN '9109'
+      WHEN 'g_coord' THEN '9110'
     END, 12, '0'))::uuid
 $$;
 
@@ -1112,10 +1113,14 @@ END $$;
 -- 12. bulk_assign_reviews follows manage_review_assignments (#1010) and skips grading conflicts.
 --    A grader on a custom role that holds the capability can bulk assign and can read the class's
 --    grading conflicts, but not change them. A grader on the default grader role, which doesn't
---    hold it, is refused with 42501 and still sees only their own conflicts. A draft that pairs a
---    grader with a student they have a conflict with, directly or through a group member, is
---    skipped and reported, and a reassignment leaves such a submission with its grader. Last,
---    because it moves g2 onto the custom role.
+--    hold it, is refused with 42501 and still sees only their own conflicts, and so is a call for
+--    a NULL class or a class where the caller doesn't hold it. A draft that pairs a grader with a
+--    student they have a conflict with, directly or through a group member, is skipped and
+--    reported, and a reassignment leaves such a submission with its grader. An assignee must be
+--    an active grader or instructor whose role holds grade_submissions: a disabled grader is
+--    refused, and so is a "coordinator" (manage_review_assignments without grade_submissions)
+--    assigning a review to itself, though it can assign one to a grader. Last, because it moves
+--    g2 onto the custom role and adds the coordinator.
 -- ---------------------------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -1127,10 +1132,32 @@ DECLARE
   v_sub_s1 bigint;
   v_sub_s2 bigint;
   v_sub_grp bigint;
+  v_coord_role bigint;
 BEGIN
   INSERT INTO public.class_roles (class_id, name) VALUES (991101, 'GA Head TA') RETURNING id INTO v_role;
   INSERT INTO public.role_capabilities (role_id, capability) VALUES (v_role, 'manage_review_assignments');
   UPDATE public.user_roles SET class_role_id = v_role WHERE user_id = pg_temp.u('g2') AND class_id = 991101;
+
+  -- g_coord, a grader on a coordinator role: it can manage review assignments but not grade. A
+  -- new role starts as a copy of the default grader role, so grade_submissions is taken off.
+  INSERT INTO auth.users (id, email) VALUES (pg_temp.u('g_coord'), 'ga-g_coord@example.test');
+  INSERT INTO public.profiles (id, class_id, is_private_profile, name)
+  VALUES (pg_temp.p(17), 991101, true, 'ga-p17'), (pg_temp.p(18), 991101, false, 'ga-p18');
+  INSERT INTO public.user_roles (user_id, class_id, role, private_profile_id, public_profile_id, disabled)
+  VALUES (pg_temp.u('g_coord'), 991101, 'grader', pg_temp.p(17), pg_temp.p(18), false);
+  INSERT INTO public.class_roles (class_id, name) VALUES (991101, 'GA Coordinator') RETURNING id INTO v_coord_role;
+  DELETE FROM public.role_capabilities WHERE role_id = v_coord_role AND capability = 'grade_submissions';
+  INSERT INTO public.role_capabilities (role_id, capability)
+  SELECT v_coord_role, 'manage_review_assignments'
+  WHERE NOT EXISTS (
+    SELECT 1 FROM public.role_capabilities
+    WHERE role_id = v_coord_role AND capability = 'manage_review_assignments'
+  );
+  UPDATE public.user_roles SET class_role_id = v_coord_role WHERE user_id = pg_temp.u('g_coord') AND class_id = 991101;
+
+  -- Another class, where nobody in these fixtures has a role.
+  INSERT INTO public.classes (id, name, slug, time_zone, late_tokens_per_student)
+  VALUES (991102, 'CS Grading Auto Other', 'cs-ga-991102', 'America/New_York', 2);
 
   -- The fixtures gave g1 a conflict with s1; g2 gets one with s_tok.
   INSERT INTO public.grading_conflicts (class_id, student_profile_id, grader_profile_id, created_by_profile_id, reason)
@@ -1213,8 +1240,9 @@ BEGIN
   -- g2 is on the custom role.
   PERFORM pg_temp.as_user(pg_temp.u('g2'));
   PERFORM pg_temp.ok(
-    991101 IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')),
-    'fixture: g2''s custom role holds manage_review_assignments'
+    991101 IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))
+    AND 991101 IN (SELECT public.user_class_ids_with_capability('grade_submissions')),
+    'fixture: g2''s custom role holds manage_review_assignments, and grade_submissions copied from the grader role'
   );
   PERFORM pg_temp.ok(
     (SELECT count(*) FROM public.grading_conflicts gc WHERE gc.class_id = 991101) = 2
@@ -1235,6 +1263,46 @@ BEGIN
     ),
     '42501',
     'a holder of manage_review_assignments cannot add a grading conflict for another grader'
+  );
+
+  -- The capability counts only in its own class: a NULL class and another class are refused.
+  v_res := public.bulk_assign_reviews(NULL::bigint, v_a, v_rubric_id,
+    jsonb_build_array(jsonb_build_object('submission_id', v_sub_s2, 'assignee_profile_id', pg_temp.p(3), 'rubric_part_id', NULL)),
+    now() + interval '3 days');
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean = false
+    AND v_res->>'error_code' = '42501'
+    AND v_res->>'error' = 'Access denied: manage_review_assignments capability required',
+    'bulk_assign_reviews refuses a NULL class id: ' || v_res::text
+  );
+  v_res := public.bulk_assign_reviews(991102, v_a, v_rubric_id,
+    jsonb_build_array(jsonb_build_object('submission_id', v_sub_s2, 'assignee_profile_id', pg_temp.p(3), 'rubric_part_id', NULL)),
+    now() + interval '3 days');
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean = false
+    AND v_res->>'error_code' = '42501'
+    AND v_res->>'error' = 'Access denied: manage_review_assignments capability required',
+    'bulk_assign_reviews refuses a class where the caller does not hold manage_review_assignments: ' || v_res::text
+  );
+
+  -- g_off is a grader of the class, but disabled, so the engine would never pick them. The clean
+  -- draft before it is rolled back with the rest of the call.
+  v_res := public.bulk_assign_reviews(991101, v_a, v_rubric_id, jsonb_build_array(
+      jsonb_build_object('submission_id', v_sub_s2, 'assignee_profile_id', pg_temp.p(3), 'rubric_part_id', NULL),
+      jsonb_build_object('submission_id', v_sub_s1, 'assignee_profile_id', pg_temp.p(7), 'rubric_part_id', NULL)
+    ), now() + interval '3 days');
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean = false
+    AND v_res->>'error_code' = '42501'
+    AND v_res->>'error' = format(
+      'Assignee %s cannot be assigned reviews in class 991101: they need an active grader or instructor role that holds grade_submissions',
+      pg_temp.p(7)
+    ),
+    'a disabled grader cannot be given a review: ' || v_res::text
+  );
+  PERFORM pg_temp.ok(
+    NOT EXISTS (SELECT 1 FROM public.review_assignments ra WHERE ra.assignment_id = v_a),
+    'a refused call assigns nothing, not even its clean drafts'
   );
 
   -- Draft 1 is clean, draft 2 pairs g1 with s1, draft 3 pairs g2 with the group of s_tok, and
@@ -1267,6 +1335,36 @@ BEGIN
     AND v_res->'skipped_conflict_submission_ids' = jsonb_build_array(v_sub_grp),
     'a reassignment skips the conflicted draft and replaces the grader only on the clean one: ' || v_res::text
   );
+
+  -- g_coord holds manage_review_assignments but not grade_submissions.
+  PERFORM pg_temp.as_user(pg_temp.u('g_coord'));
+  PERFORM pg_temp.ok(
+    991101 IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))
+    AND NOT (991101 IN (SELECT public.user_class_ids_with_capability('grade_submissions'))),
+    'fixture: the coordinator role holds manage_review_assignments and not grade_submissions'
+  );
+  v_res := public.bulk_assign_reviews(991101, v_a, v_rubric_id,
+    jsonb_build_array(jsonb_build_object('submission_id', v_sub_s1, 'assignee_profile_id', pg_temp.p(17), 'rubric_part_id', NULL)),
+    now() + interval '3 days');
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean = false
+    AND v_res->>'error_code' = '42501'
+    AND v_res->>'error' = format(
+      'Assignee %s cannot be assigned reviews in class 991101: they need an active grader or instructor role that holds grade_submissions',
+      pg_temp.p(17)
+    ),
+    'a coordinator without grade_submissions cannot assign a review to itself: ' || v_res::text
+  );
+  -- It can still hand the work to someone who can grade.
+  v_res := public.bulk_assign_reviews(991101, v_a, v_rubric_id,
+    jsonb_build_array(jsonb_build_object('submission_id', v_sub_s1, 'assignee_profile_id', pg_temp.p(1), 'rubric_part_id', NULL)),
+    now() + interval '3 days');
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean
+    AND (v_res->>'assignments_created')::integer = 1
+    AND (v_res->>'skipped_conflicts')::integer = 0,
+    'a coordinator assigns a review to a grader who can grade: ' || v_res::text
+  );
 END $$;
 RESET ROLE;
 DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
@@ -1279,8 +1377,16 @@ DECLARE
   v_sub_grp bigint := (SELECT v_bigint FROM fx WHERE k = 'sub_cap_grp');
 BEGIN
   PERFORM pg_temp.ok(
-    NOT EXISTS (SELECT 1 FROM public.review_assignments ra WHERE ra.submission_id = v_sub_s1 AND ra.rubric_id = v_rubric_id),
-    'the draft pairing g1 with s1 assigned nothing'
+    (SELECT array_agg(ra.assignee_profile_id) FROM public.review_assignments ra
+     WHERE ra.submission_id = v_sub_s1 AND ra.rubric_id = v_rubric_id) = ARRAY[pg_temp.p(1)],
+    's1 went only to the instructor: the draft pairing g1 with s1, the disabled grader and the coordinator got nothing'
+  );
+  PERFORM pg_temp.ok(
+    NOT EXISTS (
+      SELECT 1 FROM public.review_assignments ra
+      WHERE ra.rubric_id = v_rubric_id AND ra.assignee_profile_id IN (pg_temp.p(7), pg_temp.p(17))
+    ),
+    'neither the disabled grader nor the coordinator was given a review'
   );
   PERFORM pg_temp.ok(
     (SELECT array_agg(ra.assignee_profile_id) FROM public.review_assignments ra

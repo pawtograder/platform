@@ -40,6 +40,11 @@
 --     automatic assignment agree. Holders of `manage_review_assignments` can now read the class's
 --     `grading_conflicts` (a new SELECT-only policy, section 4c), so Bulk Assign and Reassign can
 --     leave conflicted pairs out of their drafts for graders on such a role too.
+--   * Assignees: `bulk_assign_reviews` now accepts only assignees the engine could pick, active
+--     graders and instructors whose class role holds `grade_submissions`
+--     (`_class_review_assignee_profile_ids`, shared with the engine), and refuses the call
+--     otherwise. Without this, a role with `manage_review_assignments` but not
+--     `grade_submissions` could assign a review to itself and grade it as the assignee.
 
 -- Safe to run again: this file was renamed from 20261224160000 after it had run on preview
 -- databases, which will apply it a second time under the new version. Tables and indexes use
@@ -1849,6 +1854,32 @@ $$;
 
 REVOKE ALL ON FUNCTION public._submission_conflicted_grader_profile_ids(bigint, bigint, uuid, bigint) FROM PUBLIC, anon, authenticated;
 
+-- The staff who can be given review work in a class: graders and instructors whose role in the
+-- class is active and whose class role holds grade_submissions. The engine below draws its pool
+-- from them, and bulk_assign_reviews (4b) refuses any other assignee, so a role that holds
+-- manage_review_assignments without grade_submissions can't assign a review to itself and then
+-- write it as its assignee. Internal, like the conflict helper above.
+CREATE OR REPLACE FUNCTION public._class_review_assignee_profile_ids(p_class_id bigint)
+RETURNS uuid[]
+LANGUAGE sql
+STABLE
+SET search_path = ''
+AS $$
+  SELECT COALESCE(array_agg(DISTINCT ur.private_profile_id), '{}'::uuid[])
+  FROM public.user_roles ur
+  WHERE ur.class_id = p_class_id
+    AND ur.disabled = false
+    AND ur.role IN ('grader', 'instructor')
+    AND EXISTS (
+      SELECT 1
+      FROM public.role_capabilities rc
+      WHERE rc.role_id = ur.class_role_id
+        AND rc.capability = 'grade_submissions'
+    );
+$$;
+
+REVOKE ALL ON FUNCTION public._class_review_assignee_profile_ids(bigint) FROM PUBLIC, anon, authenticated;
+
 CREATE OR REPLACE FUNCTION public._auto_assign_reviews_for_assignment(p_assignment_id bigint)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -2015,11 +2046,12 @@ BEGIN
         AND ra.assignee_profile_id = ur.private_profile_id
     )
   FROM public.user_roles ur
-  JOIN public.role_capabilities rc
-    ON rc.role_id = ur.class_role_id
-   AND rc.capability = 'grade_submissions'
+  -- Active graders and instructors whose class role holds grade_submissions, the rule
+  -- bulk_assign_reviews also applies to its assignees (user_roles.private_profile_id is unique,
+  -- so this keeps one row per grader).
+  JOIN unnest(public._class_review_assignee_profile_ids(v_assignment.class_id)) AS eligible(pid)
+    ON eligible.pid = ur.private_profile_id
   WHERE ur.class_id = v_assignment.class_id
-    AND ur.disabled = false
     AND (
       (v_pool = 'graders' AND ur.role = 'grader')
       OR (v_pool = 'instructors' AND ur.role = 'instructor')
@@ -2721,7 +2753,7 @@ GRANT EXECUTE ON FUNCTION public.clear_auto_assign_review_tombstones(bigint) TO 
 -- ---------------------------------------------------------------------------------------------
 -- bulk_assign_reviews (bulk-assign dialog, reassign page, CLI `reviews assign`) is the body from
 -- 20260221120000_fix-bulk-assign-reviews-completed-at-bug.sql, the newest definition on staging,
--- with five changes:
+-- with six changes:
 --   * it holds the engine's per-assignment advisory lock (shared) for the grading rubric, so a
 --     cron run cannot assign a submission between the caller's draft and its insert;
 --   * outside a reassignment, a draft whose submission automation already gave to a different
@@ -2739,11 +2771,21 @@ GRANT EXECUTE ON FUNCTION public.clear_auto_assign_review_tombstones(bigint) TO 
 --     conflicts out of their drafts, and the pages could not see the conflicts of other graders
 --     unless the caller was an instructor. A draft that matches an existing review assignment is
 --     skipped too: its due date and rubric parts stay as they are, and it is not removed. On a
---     reassignment, a submission with any conflicted draft stays with the replaced grader and all
---     its drafts are skipped, so no part of it is left unassigned.
--- Unchanged: that assignees must be graders or instructors of the class, the completed_at
--- reopen for new rubric parts, the Phase 2 retarget, and that submission_reviews are never
--- reopened or unreleased here.
+--     reassignment, conflicts are decided once, before the replaced grader's reviews are removed:
+--     a submission with any conflicted draft stays with that grader and all its drafts are
+--     skipped, so no part of it is left unassigned;
+--   * an assignee must be one the engine could pick: a grader or instructor of the class whose
+--     role is active and whose class role holds grade_submissions
+--     (_class_review_assignee_profile_ids). Before, any grader or instructor role row passed,
+--     disabled ones included. Now that a grader can hold manage_review_assignments, the old check
+--     let a "coordinator" role (manage_review_assignments without grade_submissions, the role
+--     20261119120000 was written for) assign a review to itself and then write it as the
+--     assignee. Like the old check, a bad assignee refuses the whole call with
+--     insufficient_privilege rather than being skipped: whether someone can be assigned depends
+--     on the assignee alone, which every caller can see, and a refusal keeps a reassignment from
+--     removing the old grader's review without a replacement.
+-- Unchanged: the completed_at reopen for new rubric parts, the Phase 2 retarget, and that
+-- submission_reviews are never reopened or unreleased here.
 -- Adding a parameter changes the signature, so the five-argument function is dropped first; the
 -- new one is granted like the old (20261015120000) and gets the old comment back, updated for
 -- these changes.
@@ -2788,6 +2830,7 @@ DECLARE
     v_skipped_conflicts integer := 0;
     v_skipped_conflict_submission_ids bigint[] := '{}'::bigint[];
     v_replace_conflict_submission_ids bigint[] := '{}'::bigint[];
+    v_eligible_assignee_ids uuid[];
 BEGIN
     set statement_timeout to '3min';
 
@@ -2830,6 +2873,10 @@ BEGIN
         );
     END IF;
 
+    -- Who can be given review work, read once for the whole call: the engine's rule
+    -- (_class_review_assignee_profile_ids), checked for every draft in the loop below.
+    v_eligible_assignee_ids := public._class_review_assignee_profile_ids(p_class_id);
+
     -- Reassignment (#1530): remove the replaced grader's unfinished reviews of the drafted
     -- submissions in the same transaction that creates their replacements, so a failed call loses
     -- nothing. The work is handed to someone else, not unassigned, so no auto-assign tombstone is
@@ -2837,7 +2884,9 @@ BEGIN
     IF p_replace_assignee_profile_id IS NOT NULL THEN
         -- A submission with a draft whose assignee has a grading conflict with it keeps the
         -- replaced grader: its drafts are all skipped in the loop below, so removing that
-        -- grader's review would leave the work unassigned.
+        -- grader's review would leave the work unassigned. This is the only conflict check on a
+        -- reassignment. The loop does not look again, so a conflict recorded while the call runs
+        -- can't skip a draft whose old review is already gone.
         SELECT COALESCE(array_agg(DISTINCT s.id), '{}'::bigint[])
         INTO v_replace_conflict_submission_ids
         FROM jsonb_array_elements(p_draft_assignments) AS elem
@@ -2902,26 +2951,27 @@ BEGIN
                 USING ERRCODE = 'foreign_key_violation';
         END IF;
 
-        -- Validate assignee is enrolled in class with grader/instructor role
-        PERFORM 1
-        FROM public.user_roles ur
-        WHERE ur.private_profile_id = v_assignee_profile_id
-          AND ur.class_id = p_class_id
-          AND ur.role IN ('grader','instructor');
-        IF NOT FOUND THEN
-            RAISE EXCEPTION 'Assignee % is not authorized for class %', v_assignee_profile_id, p_class_id
+        -- The assignee must be able to grade: an active grader or instructor of the class whose
+        -- class role holds grade_submissions. Otherwise a holder of manage_review_assignments
+        -- without grade_submissions could assign a review to itself and then write it as its
+        -- assignee. Refuses the whole call, as the old grader-or-instructor check did. IS NOT TRUE
+        -- refuses a draft with no assignee too.
+        IF (v_assignee_profile_id = ANY (v_eligible_assignee_ids)) IS NOT TRUE THEN
+            RAISE EXCEPTION 'Assignee % cannot be assigned reviews in class %: they need an active grader or instructor role that holds grade_submissions',
+                v_assignee_profile_id, p_class_id
                 USING ERRCODE = 'insufficient_privilege';
         END IF;
 
         -- Never give a grader a submission by a student they have a grading conflict with, or by a
         -- group with such a member: the engine's rule, from the same function. The draft is skipped
-        -- and reported rather than failing the call. On a reassignment, every draft of a submission
-        -- with a conflicted draft is skipped (v_replace_conflict_submission_ids, above).
-        IF v_assignee_profile_id = ANY (
+        -- and reported rather than failing the call. On a reassignment the decision was made before
+        -- the replaced grader's reviews were removed (v_replace_conflict_submission_ids, above):
+        -- every draft of a submission with a conflicted draft is skipped, and no other is.
+        IF (p_replace_assignee_profile_id IS NULL AND v_assignee_profile_id = ANY (
                public._submission_conflicted_grader_profile_ids(
                    p_class_id, p_assignment_id, v_submission_profile_id, v_submission_group_id
                )
-           )
+           ))
            OR v_submission_id = ANY (v_replace_conflict_submission_ids) THEN
             v_skipped_conflicts := v_skipped_conflicts + 1;
             IF NOT (v_submission_id = ANY (v_skipped_conflict_submission_ids)) THEN
@@ -3191,7 +3241,10 @@ p_replace_assignee_profile_id it skips drafts whose submission automation alread
 with it, it replaces that grader''s unfinished reviews of the drafted submissions in the same transaction.
 It skips and reports (skipped_conflicts) any draft whose assignee has a grading conflict with the submission''s
 student or a member of its group, by the engine''s rule (_submission_conflicted_grader_profile_ids). When
-replacing, a submission with a conflicted draft keeps the replaced grader.';
+replacing, conflicts are decided before the replaced grader''s reviews are removed, and a submission with a
+conflicted draft keeps the replaced grader. Every assignee must be an active grader or instructor of the class
+whose class role holds grade_submissions (_class_review_assignee_profile_ids, the engine''s pool rule);
+any other assignee refuses the call with insufficient_privilege.';
 
 -- ---------------------------------------------------------------------------------------------
 -- 4c. Review assignment managers can read the class's grading conflicts
@@ -3204,7 +3257,9 @@ replacing, a submission with a conflicted draft keeps the replaced grader.';
 -- lets holders of the capability read the class's conflicts, checked as in
 -- 20261108120000_review_assignments_by_capability.sql. It is SELECT only: adding, changing and
 -- deleting conflicts keep their own policies, and no existing policy changes. These holders also
--- see every conflict in the class on the Grading Conflicts page.
+-- see every conflict in the class on the Grading Conflicts page. Bulk Assign and Reassign select
+-- only the grader and student of each conflict, but a policy covers whole rows, so the reason is
+-- readable to these holders as well; that is a deliberate choice, and docs/capabilities.md says so.
 DROP POLICY IF EXISTS "Review assignment managers can view grading conflicts" ON public.grading_conflicts;
 CREATE POLICY "Review assignment managers can view grading conflicts"
 ON public.grading_conflicts

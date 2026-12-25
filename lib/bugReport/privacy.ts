@@ -2518,6 +2518,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // UNCERTAIN: returns string; shape not reviewed, free_text taints every string in it
   // DRAFT: new entry, review and remove this comment
   _calculate_effective_due_date: "free_text",
+  // internal: profile ids of the staff who can be given review work in a class
+  _class_review_assignee_profile_ids: "none",
   _cli_resolve_submission_file_id: "none",
   _collect_rubric_check_usage: {
     $: "none",
