@@ -631,18 +631,21 @@ test.describe("assignments without a repository source (#1282)", () => {
 
   test("the catch-up leaves a student's own row that would no longer get a repository", async () => {
     const assignment = await makeAssignment(course, { handout: null, groups: "both" });
-    const [alone, grouped, disabled] = [
+    const [alone, grouped, disabled, nowTa] = [
+      await makeStudent(course),
       await makeStudent(course),
       await makeStudent(course),
       await makeStudent(course)
     ];
-    // Each student's own row failed for lack of a handout. Then one joined a group and one was disabled.
+    // Each student's own row failed for lack of a handout. Then one joined a group, one was disabled and one became a
+    // TA, and create_all_repos_for_assignment makes repositories for students only.
     const own = async (target: Assignment, student: TestingUser) =>
       (await addRepository(target, { profile_id: student.private_profile_id, creation_error: DEAD_LETTERED })).id;
     const rows = {
       alone: await own(assignment, alone),
       grouped: await own(assignment, grouped),
-      disabled: await own(assignment, disabled)
+      disabled: await own(assignment, disabled),
+      nowTa: await own(assignment, nowTa)
     };
     await addMember(assignment, (await addGroup(assignment)).id, grouped);
     await ok(
@@ -650,6 +653,13 @@ test.describe("assignments without a repository source (#1282)", () => {
         .from("user_roles")
         .update({ disabled: true })
         .eq("private_profile_id", disabled.private_profile_id)
+        .eq("class_id", course.id)
+    );
+    await ok(
+      supabase
+        .from("user_roles")
+        .update({ role: "grader" })
+        .eq("private_profile_id", nowTa.private_profile_id)
         .eq("class_id", course.id)
     );
     // On a groups-only assignment, nobody gets their own repository.
@@ -664,7 +674,8 @@ test.describe("assignments without a repository source (#1282)", () => {
     expect(await errors(assignment)).toMatchObject({
       [rows.alone]: null,
       [rows.grouped]: DEAD_LETTERED,
-      [rows.disabled]: DEAD_LETTERED
+      [rows.disabled]: DEAD_LETTERED,
+      [rows.nowTa]: DEAD_LETTERED
     });
     expect(await errors(groupsOnly)).toMatchObject({ [onGroupsOnly]: DEAD_LETTERED });
   });

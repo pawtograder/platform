@@ -15,6 +15,7 @@
 -- #1538 (20261224150000_assignment_repo_source_guards.sql), assignments without a repository source:
 --   * A released Forgejo assignment may switch from no repositories to template_only_staff again.
 --   * reconcile_stuck_repo_creations waits for a save of the assignment in flight before it parks or queues a row.
+--   * requeue_uncreated_repositories leaves the own row of someone no longer enrolled as a student.
 --
 -- #1531: two comments in 20261224100000_assignment_groups_realtime.sql are wrong, and an applied migration cannot be
 -- edited (migrate.sh refuses to deploy when an applied file's hash changes). Nothing here changes; the corrections:
@@ -583,6 +584,73 @@ $$;
 
 REVOKE ALL ON FUNCTION public.reconcile_stuck_repo_creations(integer) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.reconcile_stuck_repo_creations(integer) TO service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 5. The late-handout catch-up leaves the own row of someone who is no longer a student
+-- ---------------------------------------------------------------------------------------------
+-- requeue_uncreated_repositories: from 20261224150000_assignment_repo_source_guards.sql, plus ur.role = 'student'.
+-- A never-created row of a student who has since become a TA was queued again, though
+-- create_all_repos_for_assignment_internal makes repositories for students only.
+--
+-- A student's own row is now queued when the student is enrolled as a student, the enrollment is not disabled, the
+-- assignment is not groups-only, and the student is in no group for it. That is what
+-- create_all_repos_for_assignment_internal requires, with two differences:
+--   * On staging it still creates a student's own repository on a groups-only assignment; #1537 stops that. Until
+--     #1537 lands, such an assignment can show failed own rows left by this next to new ones create_all made.
+--   * It also requires the student's GitHub username. This doesn't, and enqueue_create_repo_for_repository queues
+--     the row with no collaborator, as it did before 20261224150000.
+create or replace function public.requeue_uncreated_repositories(p_assignment_id bigint)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_repository_id bigint;
+  v_queued text[];
+begin
+  if not exists (select 1 from public.assignments a
+                  where a.id = p_assignment_id and a.git_provider = 'github' and a.repo_mode not in ('none', 'no_submission')
+                    and public.assignment_has_repo_source(a.repo_mode, a.template_repo, a.source_assignment_id)) then
+    return;
+  end if;
+  v_queued := public.repo_ids_with_queued_create();
+  for v_repository_id in
+    -- synced_repo_sha is set once a repository has been created, so a row with one is a different problem.
+    select r.id from public.repositories r
+      join public.assignments a on a.id = r.assignment_id
+     where r.assignment_id = p_assignment_id and r.git_provider = 'github'
+       and not r.is_github_ready and r.synced_repo_sha is null
+       and r.id::text <> all (v_queued)
+       and (r.profile_id is null or (
+             a.group_config <> 'groups'
+             and not exists (select 1 from public.assignment_groups_members agm
+                               join public.assignment_groups ag on ag.id = agm.assignment_group_id
+                              where ag.assignment_id = r.assignment_id and agm.profile_id = r.profile_id)
+             and exists (select 1 from public.user_roles ur
+                          where ur.private_profile_id = r.profile_id and ur.class_id = r.class_id
+                            and ur.role = 'student' and not ur.disabled)))
+    -- The caller holds the assignment. reconcile_stuck_repo_creations() locks repositories and then the assignment, so
+    -- waiting for a row it holds could deadlock. A row another transaction holds is in use, by the reconciler or the
+    -- worker, so it is skipped, as cleanup_unprovisioned_repositories() does. Retry queues it if it is left stuck.
+    for update of r skip locked
+  loop
+    begin
+      update public.repositories set creation_error = null, creation_attempts = 0 where id = v_repository_id;
+      perform public.enqueue_create_repo_for_repository(v_repository_id);
+    exception when others then
+      -- One bad row must not undo the instructor's save, or the release of other assignments. The
+      -- subtransaction restores its error, so Retry stays.
+      raise warning 'Could not queue repository % of assignment %: %', v_repository_id, p_assignment_id, sqlerrm;
+    end;
+  end loop;
+end;
+$$;
+
+comment on function public.requeue_uncreated_repositories(bigint) is
+  'Queue again the GitHub repositories of a released assignment that have a row but were never created. Skips a student''s own row on a groups-only assignment, when the student is in a group for the assignment, and when their enrollment is gone, disabled or no longer a student''s. Internal: called at release and when the handout is set.';
+
+revoke all on function public.requeue_uncreated_repositories(bigint) from public, anon, authenticated;
 
 -- ---------------------------------------------------------------------------------------------
 -- Triggers last: their locks are held until the deploy commits.
