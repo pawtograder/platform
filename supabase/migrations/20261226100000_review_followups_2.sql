@@ -8,7 +8,8 @@
 --     undone only because the function's exception handler rolls the whole call back.
 --   * A reassignment of a review that grading automation made keeps it marked as automation's
 --     (auto_assigned_review_assignments), so a later bulk assignment still skips the submission, and a resubmission
---     or an extension still moves the review's due date.
+--     or an extension still moves the review's due date. It is marked only after the call has moved it onto the
+--     active submission, so that move keeps the due date the caller chose (#1543 review L2).
 --
 -- #1541, _deadline_regrade_active_state: an autograder annotation deleted with its rubric check counts as hand grading
 -- again when its regrade request is escalated, since deleting the check does not resolve an escalated request.
@@ -45,6 +46,8 @@ SET LOCAL lock_timeout = '5s';
 --     which move an automated review's due date later, never earlier, when the student resubmits or gets an
 --     extension. The submissions whose replaced review was tracked are read before the DELETE, and a review this call
 --     creates for one of them is tracked too. A review the new grader already had is left as it was.
+--   * (#1543 review L2) Those reviews are tracked after Phase 2, not as they are created, so Phase 2's retarget of
+--     one drafted on an inactive submission does not run the due-date refresh over the due date the caller chose.
 CREATE OR REPLACE FUNCTION "public"."bulk_assign_reviews"(
     "p_class_id" bigint,
     "p_assignment_id" bigint,
@@ -88,6 +91,7 @@ DECLARE
     v_bad_assignee_count integer;
     v_bad_assignees text;
     v_replace_tracked_submission_ids bigint[] := '{}'::bigint[];
+    v_track_review_assignment_ids bigint[] := '{}'::bigint[];
 BEGIN
     set statement_timeout to '3min';
 
@@ -366,11 +370,10 @@ BEGIN
 
             v_assignments_created := v_assignments_created + 1;
 
-            -- A reassignment hands on automation's work: the new review stays automation's.
+            -- A reassignment hands on automation's work: the new review stays automation's. It is
+            -- tracked after Phase 2 (below), so its retarget there keeps the caller's due date.
             IF v_submission_id = ANY (v_replace_tracked_submission_ids) THEN
-                INSERT INTO public.auto_assigned_review_assignments (review_assignment_id, class_id)
-                VALUES (v_current_review_assignment_id, p_class_id)
-                ON CONFLICT (review_assignment_id) DO NOTHING;
+                v_track_review_assignment_ids := array_append(v_track_review_assignment_ids, v_current_review_assignment_id);
             END IF;
         END IF;
 
@@ -488,6 +491,17 @@ BEGIN
     WHERE ra.id = ura.review_assignment_id;
 
     GET DIAGNOSTICS v_assignments_retargeted = ROW_COUNT;
+
+    -- (#1543 review L2) Track the reviews that replace automated ones only now. Tracked before Phase 2,
+    -- one drafted on an inactive submission had its retarget above fire
+    -- trg_refresh_auto_assigned_review_due_date, which moved the due date the caller chose to the
+    -- policy's. Later resubmissions and extensions still refresh it, as for any automated review.
+    IF cardinality(v_track_review_assignment_ids) > 0 THEN
+        INSERT INTO public.auto_assigned_review_assignments (review_assignment_id, class_id)
+        SELECT DISTINCT t.review_assignment_id, p_class_id
+        FROM unnest(v_track_review_assignment_ids) AS t(review_assignment_id)
+        ON CONFLICT (review_assignment_id) DO NOTHING;
+    END IF;
 
     -- Build result
     v_result := jsonb_build_object(

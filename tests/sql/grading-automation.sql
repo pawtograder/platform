@@ -571,7 +571,7 @@ END $$;
 -- 7. Manual bulk assignment and the engine: bulk_assign_reviews holds the engine's advisory lock
 --    shared, skips a draft whose submission the engine already gave to another grader, and a
 --    reassignment replaces the grader in the same call without recording a tombstone, and the
---    replacement stays tracked as automation's
+--    replacement stays tracked as automation's without its due date being refreshed in the call
 -- ---------------------------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -725,6 +725,113 @@ BEGIN
   v_res := public._auto_assign_reviews_for_assignment(v_a);
   PERFORM pg_temp.ok((v_res->>'assigned_count')::integer = 0,
     'the engine leaves the reassigned submission alone: ' || v_res::text);
+END $$;
+
+-- #1543 review L2: a reassignment drafted on a superseded submission keeps the due date the caller
+-- chose. On an assignment of its own (student p(11), no grading conflicts): the replaced grader's
+-- automated review is left on an inactive submission, as a stale row can be. Phase 2 moves the
+-- replacement onto the active submission; when the replacement was tracked before that, the move
+-- ran the due-date refresh and pushed the date out to the policy's (review_due_hours 48 after an
+-- assignment due yesterday).
+DO $$
+DECLARE
+  v_srs bigint;
+  v_a bigint;
+  v_rubric_id bigint;
+  v_new bigint;
+  v_old bigint;
+  v_sr bigint;
+  v_ra bigint;
+BEGIN
+  INSERT INTO public.assignment_self_review_settings (class_id) VALUES (991101) RETURNING id INTO v_srs;
+  INSERT INTO public.assignments (
+    class_id, title, slug, description, release_date, due_date, total_points, autograder_points,
+    group_config, self_review_setting_id, max_late_tokens, require_tokens_before_due_date, skip_repo_setup
+  ) VALUES (
+    991101, 'HW Stale Reassign', 'hw-stale-reassign-991101', 'desc',
+    now() - interval '5 days', now() - interval '1 day', 100, 0,
+    'individual', v_srs, 0, true, true
+  ) RETURNING id INTO v_a;
+  SELECT grading_rubric_id INTO v_rubric_id FROM public.assignments WHERE id = v_a;
+  IF v_rubric_id IS NULL THEN
+    INSERT INTO public.rubrics (assignment_id, class_id, name, review_round)
+    VALUES (v_a, 991101, 'Grading Rubric', 'grading-review')
+    RETURNING id INTO v_rubric_id;
+    UPDATE public.assignments SET grading_rubric_id = v_rubric_id WHERE id = v_a;
+  END IF;
+  PERFORM pg_temp.ok(
+    EXISTS (SELECT 1 FROM public.assignment_grading_policies WHERE assignment_id = v_a AND enabled),
+    'fixture: the stale-reassign assignment has an enabled grading policy, so the refresh would apply'
+  );
+
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES (v_a, 991101, pg_temp.p(11), 'org/sr', 'shasrold', 1, 1, false, now() - interval '3 days')
+  RETURNING id INTO v_old;
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES (v_a, 991101, pg_temp.p(11), 'org/sr', 'shasrnew', 2, 1, true, now() - interval '2 days')
+  RETURNING id INTO v_new;
+  INSERT INTO public.submission_reviews (submission_id, rubric_id, class_id, name, total_score, total_autograde_score, tweak)
+  VALUES (v_old, v_rubric_id, 991101, 'Grading Rubric', 0, 0, 0)
+  ON CONFLICT (submission_id, rubric_id) DO NOTHING;
+  SELECT id INTO v_sr FROM public.submission_reviews WHERE submission_id = v_old AND rubric_id = v_rubric_id;
+  INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id, rubric_id, class_id, due_date)
+  VALUES (pg_temp.p(5), v_old, v_sr, v_a, v_rubric_id, 991101, now() + interval '5 days')
+  RETURNING id INTO v_ra;
+  INSERT INTO public.auto_assigned_review_assignments (review_assignment_id, class_id) VALUES (v_ra, 991101);
+
+  INSERT INTO fx (k, v_bigint) VALUES ('sr_a', v_a), ('sr_rubric', v_rubric_id), ('sr_old', v_old), ('sr_new', v_new);
+  INSERT INTO fx (k, v_ts) VALUES ('sr_due', date_trunc('second', now() + interval '2 hours'));
+END $$;
+
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  v_a bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_a');
+  v_rubric_id bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_rubric');
+  v_old bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_old');
+  v_due timestamptz := (SELECT v_ts FROM fx WHERE k = 'sr_due');
+  v_res jsonb;
+BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u('inst'));
+  -- Hand p(5)'s automated review, still on the superseded submission, to p(3).
+  v_res := public.bulk_assign_reviews(
+    991101, v_a, v_rubric_id,
+    jsonb_build_array(jsonb_build_object('submission_id', v_old, 'assignee_profile_id', pg_temp.p(3), 'rubric_part_id', NULL)),
+    v_due, pg_temp.p(5)
+  );
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean
+    AND (v_res->>'assignments_replaced')::integer = 1
+    AND (v_res->>'assignments_created')::integer = 1
+    AND (v_res->>'assignments_retargeted')::integer = 1,
+    'fixture: the reassignment on the superseded submission is moved to the active one: ' || v_res::text
+  );
+END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+DO $$
+DECLARE
+  v_rubric_id bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_rubric');
+  v_old bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_old');
+  v_new bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_new');
+  v_due timestamptz := (SELECT v_ts FROM fx WHERE k = 'sr_due');
+  v_row record;
+BEGIN
+  SELECT ra.due_date,
+         EXISTS (SELECT 1 FROM public.auto_assigned_review_assignments aara WHERE aara.review_assignment_id = ra.id) AS tracked
+  INTO v_row
+  FROM public.review_assignments ra
+  WHERE ra.assignee_profile_id = pg_temp.p(3) AND ra.rubric_id = v_rubric_id AND ra.submission_id = v_new;
+  PERFORM pg_temp.ok(
+    FOUND AND v_row.tracked AND v_row.due_date = v_due,
+    'a reassignment moved off a superseded submission keeps the chosen due date and stays automation''s: '
+      || coalesce(v_row.due_date::text, 'no row') || ' vs ' || v_due::text
+  );
+  PERFORM pg_temp.ok(
+    NOT EXISTS (SELECT 1 FROM public.review_assignments ra WHERE ra.rubric_id = v_rubric_id AND ra.submission_id = v_old),
+    'no review is left on the superseded submission'
+  );
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
