@@ -26,6 +26,10 @@
 --     and overdue grading work. CC and Reply-To are restricted to active staff profiles in the
 --     same course (no free-text external email relay).
 
+-- Safe to run again: this file was renamed from 20261224160000 after it had run on preview
+-- databases, which will apply it a second time under the new version. Tables and indexes use
+-- IF NOT EXISTS, functions CREATE OR REPLACE, and triggers and policies are dropped first.
+--
 -- Bound lock wait during DDL / FK / trigger / index creation so deploys fail fast instead of
 -- queueing live writes behind a long-running `bulk_assign_reviews`.
 SET LOCAL lock_timeout = '10s';
@@ -71,6 +75,7 @@ ALTER TABLE public.course_grading_profiles ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.course_grading_profiles FROM anon;
 REVOKE TRUNCATE ON TABLE public.course_grading_profiles FROM authenticated;
 
+DROP POLICY IF EXISTS "Review managers can view course grading profiles" ON public.course_grading_profiles;
 CREATE POLICY "Review managers can view course grading profiles"
 ON public.course_grading_profiles
 AS PERMISSIVE
@@ -78,6 +83,7 @@ FOR SELECT
 TO authenticated
 USING (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')));
 
+DROP POLICY IF EXISTS "Review managers can insert course grading profiles" ON public.course_grading_profiles;
 CREATE POLICY "Review managers can insert course grading profiles"
 ON public.course_grading_profiles
 AS PERMISSIVE
@@ -85,6 +91,7 @@ FOR INSERT
 TO authenticated
 WITH CHECK (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')));
 
+DROP POLICY IF EXISTS "Review managers can update course grading profiles" ON public.course_grading_profiles;
 CREATE POLICY "Review managers can update course grading profiles"
 ON public.course_grading_profiles
 AS PERMISSIVE
@@ -93,6 +100,7 @@ TO authenticated
 USING (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')))
 WITH CHECK (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')));
 
+DROP POLICY IF EXISTS "Review managers can delete course grading profiles" ON public.course_grading_profiles;
 CREATE POLICY "Review managers can delete course grading profiles"
 ON public.course_grading_profiles
 AS PERMISSIVE
@@ -182,6 +190,7 @@ ALTER TABLE public.assignment_grading_policies ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.assignment_grading_policies FROM anon;
 REVOKE TRUNCATE ON TABLE public.assignment_grading_policies FROM authenticated;
 
+DROP POLICY IF EXISTS "Review managers can view assignment grading policies" ON public.assignment_grading_policies;
 CREATE POLICY "Review managers can view assignment grading policies"
 ON public.assignment_grading_policies
 AS PERMISSIVE
@@ -189,6 +198,7 @@ FOR SELECT
 TO authenticated
 USING (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')));
 
+DROP POLICY IF EXISTS "Review managers can insert assignment grading policies" ON public.assignment_grading_policies;
 CREATE POLICY "Review managers can insert assignment grading policies"
 ON public.assignment_grading_policies
 AS PERMISSIVE
@@ -196,6 +206,7 @@ FOR INSERT
 TO authenticated
 WITH CHECK (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')));
 
+DROP POLICY IF EXISTS "Review managers can update assignment grading policies" ON public.assignment_grading_policies;
 CREATE POLICY "Review managers can update assignment grading policies"
 ON public.assignment_grading_policies
 AS PERMISSIVE
@@ -204,6 +215,7 @@ TO authenticated
 USING (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')))
 WITH CHECK (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')));
 
+DROP POLICY IF EXISTS "Review managers can delete assignment grading policies" ON public.assignment_grading_policies;
 CREATE POLICY "Review managers can delete assignment grading policies"
 ON public.assignment_grading_policies
 AS PERMISSIVE
@@ -421,6 +433,7 @@ ALTER TABLE public.course_grading_reminder_settings ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.course_grading_reminder_settings FROM anon;
 REVOKE TRUNCATE ON TABLE public.course_grading_reminder_settings FROM authenticated;
 
+DROP POLICY IF EXISTS "Review managers can view course grading reminder settings" ON public.course_grading_reminder_settings;
 CREATE POLICY "Review managers can view course grading reminder settings"
 ON public.course_grading_reminder_settings
 AS PERMISSIVE
@@ -428,6 +441,7 @@ FOR SELECT
 TO authenticated
 USING (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')));
 
+DROP POLICY IF EXISTS "Review managers can insert course grading reminder settings" ON public.course_grading_reminder_settings;
 CREATE POLICY "Review managers can insert course grading reminder settings"
 ON public.course_grading_reminder_settings
 AS PERMISSIVE
@@ -435,6 +449,7 @@ FOR INSERT
 TO authenticated
 WITH CHECK (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')));
 
+DROP POLICY IF EXISTS "Review managers can update course grading reminder settings" ON public.course_grading_reminder_settings;
 CREATE POLICY "Review managers can update course grading reminder settings"
 ON public.course_grading_reminder_settings
 AS PERMISSIVE
@@ -443,6 +458,7 @@ TO authenticated
 USING (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')))
 WITH CHECK (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')));
 
+DROP POLICY IF EXISTS "Review managers can delete course grading reminder settings" ON public.course_grading_reminder_settings;
 CREATE POLICY "Review managers can delete course grading reminder settings"
 ON public.course_grading_reminder_settings
 AS PERMISSIVE
@@ -529,6 +545,7 @@ ALTER TABLE public.course_grading_reminder_throttle ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.course_grading_reminder_throttle FROM PUBLIC, anon, authenticated;
 GRANT ALL ON TABLE public.course_grading_reminder_throttle TO service_role;
 
+DROP POLICY IF EXISTS "Service role manages grading reminder throttle" ON public.course_grading_reminder_throttle;
 CREATE POLICY "Service role manages grading reminder throttle"
 ON public.course_grading_reminder_throttle
 AS PERMISSIVE
@@ -556,6 +573,7 @@ ALTER TABLE public.review_assignment_upcoming_reminders ENABLE ROW LEVEL SECURIT
 REVOKE ALL ON TABLE public.review_assignment_upcoming_reminders FROM PUBLIC, anon, authenticated;
 GRANT ALL ON TABLE public.review_assignment_upcoming_reminders TO service_role;
 
+DROP POLICY IF EXISTS "Service role manages upcoming review assignment reminders" ON public.review_assignment_upcoming_reminders;
 CREATE POLICY "Service role manages upcoming review assignment reminders"
 ON public.review_assignment_upcoming_reminders
 AS PERMISSIVE
@@ -584,6 +602,7 @@ ALTER TABLE public.auto_assigned_review_assignments ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.auto_assigned_review_assignments FROM PUBLIC, anon, authenticated;
 GRANT ALL ON TABLE public.auto_assigned_review_assignments TO service_role;
 
+DROP POLICY IF EXISTS "Service role manages auto assigned review assignments" ON public.auto_assigned_review_assignments;
 CREATE POLICY "Service role manages auto assigned review assignments"
 ON public.auto_assigned_review_assignments
 AS PERMISSIVE
@@ -619,6 +638,7 @@ ALTER TABLE public.auto_assign_review_tombstones ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE public.auto_assign_review_tombstones FROM PUBLIC, anon, authenticated;
 GRANT ALL ON TABLE public.auto_assign_review_tombstones TO service_role;
 
+DROP POLICY IF EXISTS "Service role manages auto assign review tombstones" ON public.auto_assign_review_tombstones;
 CREATE POLICY "Service role manages auto assign review tombstones"
 ON public.auto_assign_review_tombstones
 AS PERMISSIVE
