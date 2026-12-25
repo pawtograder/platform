@@ -272,7 +272,10 @@ export const builder = (yargs: Argv) => {
           }
 
           const excluded = data.submissions_excluded;
-          if (excluded && (excluded.stubs > 0 || excluded.dropped_students > 0)) {
+          if (
+            excluded &&
+            (excluded.stubs > 0 || excluded.dropped_students > 0 || (excluded.ingestion_pending ?? 0) > 0)
+          ) {
             if (excluded.stubs > 0) {
               logger.info(
                 `Skipped ${excluded.stubs} placeholder stub(s) with no submission ` +
@@ -281,6 +284,12 @@ export const builder = (yargs: Argv) => {
             }
             if (excluded.dropped_students > 0) {
               logger.info(`Skipped ${excluded.dropped_students} submission(s) whose students are no longer enrolled`);
+            }
+            if ((excluded.ingestion_pending ?? 0) > 0) {
+              logger.info(
+                `Skipped ${excluded.ingestion_pending} submission(s) whose files are still being ingested ` +
+                  "(or ingestion failed); run again once ingestion finishes"
+              );
             }
           }
 

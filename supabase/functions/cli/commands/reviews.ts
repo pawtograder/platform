@@ -556,7 +556,7 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   /** Stale rows left alone because the active submission is already covered. */
   let staleCollisionCount = 0;
   /** Submissions kept out of the pool, reported so the operator can see why. */
-  let submissionsExcluded = { stubs: 0, dropped_students: 0 };
+  let submissionsExcluded = { stubs: 0, dropped_students: 0, ingestion_pending: 0 };
   /** review_assignment id -> deadline to restore after the RPC rewrites it. */
   let deadlinesToRestore = new Map<number, string>();
   /** Stale rows not repointed because their reviewer must not have the current submission. */
@@ -585,14 +585,14 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     const submissionIds = [...new Set(drafts.map((d) => d.submission_id))];
     // Batched: an `.in()` of more than max_rows ids would come back truncated and
     // report perfectly good submissions as not belonging to the assignment.
-    const validSubmissions: Array<{ id: number; is_active: boolean }> = [];
+    const validSubmissions: Array<{ id: number; is_active: boolean; ingestion_pending: boolean | null }> = [];
     for (let i = 0; i < submissionIds.length; i += 500) {
       const batch = submissionIds.slice(i, i + 500);
-      const rows = await pageAll<{ id: number; is_active: boolean }>(
+      const rows = await pageAll<{ id: number; is_active: boolean; ingestion_pending: boolean | null }>(
         () =>
           supabase
             .from("submissions")
-            .select("id, is_active")
+            .select("id, is_active, ingestion_pending")
             .eq("assignment_id", assignment.id)
             .in("id", batch)
             .order("id", { ascending: true }),
@@ -622,6 +622,17 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
           `${supersededSubmissions.join(", ")}. Use the current submission id, or omit --file to let ` +
           "the command pick active submissions and repair stale assignments.",
         400
+      );
+    }
+
+    // The auto-assign engine leaves out a submission whose files are still being ingested, and so
+    // does the round-robin path below (selectAssignableSubmissions): its grader would find no files.
+    const ingestingSubmissions = validSubmissions.filter((sub) => sub.ingestion_pending === true).map((sub) => sub.id);
+    if (ingestingSubmissions.length > 0) {
+      throw new CLICommandError(
+        `These submissions are not ready for grading, because their files are still being ingested or ` +
+          `ingestion failed: ${ingestingSubmissions.join(", ")}. Wait for ingestion to finish, then try again.`,
+        409
       );
     }
 
@@ -719,11 +730,12 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       profile_id: string | null;
       assignment_group_id: number | null;
       submitted_via: string | null;
+      ingestion_pending: boolean | null;
     }>(
       () =>
         supabase
           .from("submissions")
-          .select("id, profile_id, assignment_group_id, submitted_via")
+          .select("id, profile_id, assignment_group_id, submitted_via, ingestion_pending")
           .eq("assignment_id", assignment.id)
           .eq("is_active", true)
           .order("id", { ascending: true }),
@@ -759,6 +771,14 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     submissionsExcluded = assignable.excluded;
 
     if (submissions.length === 0) {
+      if (submissionsExcluded.ingestion_pending > 0) {
+        throw new CLICommandError(
+          `Assignment ${assignment.id} has no active submissions ready to assign: the files of ` +
+            `${submissionsExcluded.ingestion_pending} are still being ingested, or ingestion failed. ` +
+            "Try again once ingestion finishes.",
+          409
+        );
+      }
       throw new CLICommandError(`Assignment ${assignment.id} has no active submissions to assign`, 400);
     }
 
