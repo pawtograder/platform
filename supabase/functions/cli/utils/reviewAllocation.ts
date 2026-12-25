@@ -343,6 +343,23 @@ export interface ExistingAssignmentRow {
   dueDate: string;
 }
 
+/**
+ * Why a stale row's reviewer must not be moved onto the current submission:
+ * - `grading_conflict`: they have a grading conflict with, or are, one of its submitters;
+ * - `assignee_ineligible`: they can no longer be given reviews (their role is disabled, or
+ *   their class role does not hold grade_submissions), so bulk_assign_reviews would refuse it.
+ */
+export type StaleRetargetBlock = "grading_conflict" | "assignee_ineligible";
+
+/** A stale row that is not repointed, because its reviewer must not have the current submission. */
+export interface BlockedStaleRow {
+  review_assignment_id: number;
+  assignee_profile_id: string;
+  stale_submission_id: number;
+  submission_id: number;
+  reason: StaleRetargetBlock;
+}
+
 export interface StaleRetargetPlan {
   /** Coverage as it will read after repair, for seeding the allocator. */
   existing: DraftAssignment[];
@@ -352,6 +369,12 @@ export interface StaleRetargetPlan {
   staleDueDates: Map<number, string>;
   /** Stale rows left alone because repairing them would collide. */
   contestedRowIds: number[];
+  /**
+   * Stale rows left alone because their reviewer must not have the current submission. They
+   * don't count as coverage, so the allocator can give the current submission to someone else;
+   * the stale rows themselves want clearing.
+   */
+  blockedRows: BlockedStaleRow[];
 }
 
 /**
@@ -369,7 +392,14 @@ export interface StaleRetargetPlan {
  * Neither is fixable from here — the redundant stale row wants deleting, which is
  * `reviews clear`'s job — so it is reported instead.
  */
-export function planStaleRetargets(rows: ExistingAssignmentRow[]): StaleRetargetPlan {
+export function planStaleRetargets(
+  rows: ExistingAssignmentRow[],
+  /**
+   * Why this stale row's reviewer must not be moved onto its current submission, or null when
+   * they may. Asked once per uncontested stale row.
+   */
+  blockRetarget: (row: ExistingAssignmentRow) => StaleRetargetBlock | null = () => null
+): StaleRetargetPlan {
   // Occupancy per active submission, split into whole-rubric claims and per-part ones.
   //
   // Whole-rubric coverage overlaps *every* part, so `submission:all` and
@@ -408,10 +438,31 @@ export function planStaleRetargets(rows: ExistingAssignmentRow[]): StaleRetarget
     if (overlappingClaims(row) > 1) contested.add(row.rowId);
   }
 
+  // Per row, like `contested`: the RPC moves a whole row, and every part of a row has the same
+  // reviewer and submission. bulk_assign_reviews would skip a conflicted retarget, leaving the
+  // stale row in place while the command reported it repaired, and it refuses the whole call for
+  // a reviewer who can no longer be given reviews.
+  const blocked = new Map<number, BlockedStaleRow>();
+  for (const row of rows) {
+    if (row.activeSubmissionId === row.rawSubmissionId || contested.has(row.rowId) || blocked.has(row.rowId)) continue;
+    const reason = blockRetarget(row);
+    if (reason === null) continue;
+    blocked.set(row.rowId, {
+      review_assignment_id: row.rowId,
+      assignee_profile_id: row.assignee,
+      stale_submission_id: row.rawSubmissionId,
+      submission_id: row.activeSubmissionId,
+      reason
+    });
+  }
+
   const existing: DraftAssignment[] = [];
   const retargetDrafts: DraftAssignment[] = [];
   const staleDueDates = new Map<number, string>();
   for (const row of rows) {
+    // A blocked row covers nothing: its reviewer must not have the current submission, so
+    // the allocator is left free to give it to someone else.
+    if (blocked.has(row.rowId)) continue;
     // Coverage is recorded against the active submission either way: a repaired row will
     // point there, and a contested one is already covered there by whatever contests it.
     existing.push({
@@ -429,5 +480,11 @@ export function planStaleRetargets(rows: ExistingAssignmentRow[]): StaleRetarget
     staleDueDates.set(row.rowId, row.dueDate);
   }
 
-  return { existing, retargetDrafts, staleDueDates, contestedRowIds: [...contested] };
+  return {
+    existing,
+    retargetDrafts,
+    staleDueDates,
+    contestedRowIds: [...contested],
+    blockedRows: [...blocked.values()]
+  };
 }

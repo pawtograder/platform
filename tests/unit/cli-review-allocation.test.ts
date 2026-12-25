@@ -615,4 +615,64 @@ describe("planStaleRetargets", () => {
     expect(plan.contestedRowIds).toEqual([]);
     expect(plan.existing).toEqual([{ assignee_profile_id: "ta-1", submission_id: 100, rubric_part_id: null }]);
   });
+
+  it("does not repoint a stale row whose reviewer is conflicted with the current submission", () => {
+    // bulk_assign_reviews would skip the retarget, so the command used to report a repair that
+    // never happened, and the stale row's coverage kept the current submission from being drafted.
+    const plan = planStaleRetargets(
+      [
+        row({ rowId: 1, rawSubmissionId: 100, activeSubmissionId: 200, rubricPartId: 1 }),
+        row({ rowId: 1, rawSubmissionId: 100, activeSubmissionId: 200, rubricPartId: 2 })
+      ],
+      (r) => (r.assignee === "ta-1" && r.activeSubmissionId === 200 ? "grading_conflict" : null)
+    );
+    expect(plan.retargetDrafts).toEqual([]);
+    expect(plan.staleDueDates.size).toBe(0);
+    // No coverage, so the allocator can give submission 200 to someone else.
+    expect(plan.existing).toEqual([]);
+    // One entry per row, however many parts it covers.
+    expect(plan.blockedRows).toEqual([
+      {
+        review_assignment_id: 1,
+        assignee_profile_id: "ta-1",
+        stale_submission_id: 100,
+        submission_id: 200,
+        reason: "grading_conflict"
+      }
+    ]);
+    expect(plan.contestedRowIds).toEqual([]);
+  });
+
+  it("does not repoint a stale row whose reviewer can no longer be given reviews", () => {
+    const plan = planStaleRetargets(
+      [
+        row({ rowId: 1, rawSubmissionId: 100, activeSubmissionId: 200 }),
+        row({ rowId: 2, assignee: "ta-2", rawSubmissionId: 300, activeSubmissionId: 400 })
+      ],
+      (r) => (r.assignee === "ta-1" ? "assignee_ineligible" : null)
+    );
+    expect(plan.retargetDrafts).toEqual([{ assignee_profile_id: "ta-2", submission_id: 300, rubric_part_id: null }]);
+    expect(plan.existing).toEqual([{ assignee_profile_id: "ta-2", submission_id: 400, rubric_part_id: null }]);
+    expect(plan.blockedRows.map((b) => [b.review_assignment_id, b.reason])).toEqual([[1, "assignee_ineligible"]]);
+  });
+
+  it("asks about stale, uncontested rows only", () => {
+    const asked: number[] = [];
+    const plan = planStaleRetargets(
+      [
+        row({ rowId: 1, rawSubmissionId: 100, activeSubmissionId: 100 }),
+        row({ rowId: 2, rawSubmissionId: 200, activeSubmissionId: 300 }),
+        row({ rowId: 3, assignee: "ta-3", rawSubmissionId: 300, activeSubmissionId: 300 })
+      ],
+      (r) => {
+        asked.push(r.rowId);
+        return "grading_conflict";
+      }
+    );
+    // Row 1 is current and row 2 is contested by row 3, so both keep their coverage.
+    expect(asked).toEqual([]);
+    expect(plan.blockedRows).toEqual([]);
+    expect(plan.contestedRowIds).toEqual([2]);
+    expect(plan.existing).toHaveLength(3);
+  });
 });

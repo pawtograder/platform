@@ -39,6 +39,12 @@ import { AssignmentResult, TAAssignmentSolver } from "../assignmentCalculator";
 import DragAndDropExample from "../dragAndDrop";
 import { DraftReviewAssignment, RubricWithParts, SubmissionWithGrading, UserRoleWithConflictsAndName } from "../page";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import {
+  canBeAssignedReviews,
+  describeBulkAssignSkips,
+  GRADING_CONFLICT_PAIR_SELECT,
+  gradingRoleIdsFrom
+} from "@/lib/gradingAutomation";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 // Main Page Component
@@ -205,10 +211,54 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
     if (course_id && assignment_id) void load();
   }, [supabase, course_id, assignment_id, selectedRubric]);
 
+  // Grading conflicts for this class, loaded the same way as on Bulk Assign. The staff rows from
+  // useUserRolesWithProfiles do not embed them, so without this the drafts below never avoid a conflict.
+  const [gradingConflictsController, setGradingConflictsController] = useState<
+    TableController<"grading_conflicts", typeof GRADING_CONFLICT_PAIR_SELECT> | undefined
+  >(undefined);
+  useEffect(() => {
+    setGradingConflictsController(
+      new TableController({
+        client: supabase,
+        table: "grading_conflicts",
+        query: supabase
+          .from("grading_conflicts")
+          .select(GRADING_CONFLICT_PAIR_SELECT)
+          .eq("class_id", Number(course_id)),
+        selectForSingleRow: GRADING_CONFLICT_PAIR_SELECT,
+        classRealTimeController: courseController.classRealTimeController,
+        realtimeFilter: { class_id: Number(course_id) }
+      })
+    );
+  }, [supabase, course_id, courseController.classRealTimeController]);
+  useEffect(() => {
+    return () => {
+      if (gradingConflictsController) {
+        gradingConflictsController.close();
+      }
+    };
+  }, [gradingConflictsController]);
+  const gradingConflicts = useTableControllerTableValues(gradingConflictsController);
+  // Work can move only to staff bulk_assign_reviews accepts as assignees: active graders and
+  // instructors whose class role holds grade_submissions. Anyone can still be reassigned from.
+  const roleCapabilities = useTableControllerTableValues(courseController.roleCapabilities);
+  const gradingRoleIds = useMemo(() => gradingRoleIdsFrom(roleCapabilities), [roleCapabilities]);
+
   const userRolesData = useUserRolesWithProfiles();
   const userRoles = useMemo(() => {
-    return { data: userRolesData as unknown as UserRoleWithConflictsAndName[] };
-  }, [userRolesData]);
+    const users = userRolesData as unknown as UserRoleWithConflictsAndName[];
+    return {
+      data: users.map(
+        (user): UserRoleWithConflictsAndName => ({
+          ...user,
+          profiles: {
+            ...user.profiles,
+            grading_conflicts: (gradingConflicts ?? []).filter((gc) => gc.grader_profile_id === user.private_profile_id)
+          }
+        })
+      )
+    };
+  }, [userRolesData, gradingConflicts]);
 
   function shuffle<T>(array: T[]): T[] {
     const shuffled = [...array];
@@ -309,6 +359,9 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   const selectedGraders = useCallback(() => {
     const users =
       courseStaff?.filter((staff) => {
+        if (!canBeAssignedReviews(staff, gradingRoleIds)) {
+          return false;
+        }
         if (role === "Graders") {
           return staff.role === "grader";
         } else if (role === "Instructors") {
@@ -335,7 +388,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       (user) =>
         user.private_profile_id !== selectedUser?.private_profile_id && matchingProfileIds.has(user.private_profile_id)
     );
-  }, [courseStaff, role, selectedUser, selectedTags, tags]);
+  }, [courseStaff, role, selectedUser, selectedTags, tags, gradingRoleIds]);
 
   /**
    * Gets the final list of users after applying role, tag, and user selection filters
@@ -550,24 +603,9 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       return false;
     }
 
-    // Clear only the specific review assignments for submissions being reassigned
-    // (not all assignments for the user, since we're only reassigning a subset)
-    const submissionIdsToReassign = draftReviews.map((review) => review.submission.id);
-    if (submissionIdsToReassign.length > 0 && selectedUser) {
-      const { error: deleteError } = await supabase
-        .from("review_assignments")
-        .delete()
-        .eq("class_id", Number(course_id))
-        .eq("assignment_id", Number(assignment_id))
-        .eq("assignee_profile_id", selectedUser.private_profile_id)
-        .eq("rubric_id", selectedRubric.id)
-        .in("submission_id", submissionIdsToReassign)
-        .is("completed_at", null);
-
-      if (deleteError) {
-        toaster.error({ title: "Error clearing assignments", description: deleteError.message });
-        return false;
-      }
+    if (!selectedUser) {
+      toaster.error({ title: "Error creating review assignments", description: "Select the grader to reassign from" });
+      return false;
     }
 
     // Build RPC payload from draftReviews
@@ -582,13 +620,15 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       return false;
     }
 
-    // Call bulk_assign_reviews RPC
+    // The RPC removes the selected grader's unfinished reviews of these submissions and creates
+    // their replacements in one transaction, so a failure leaves the original assignments intact.
     const { data: result, error: rpcError } = await supabase.rpc("bulk_assign_reviews", {
       p_class_id: Number(course_id),
       p_assignment_id: Number(assignment_id),
       p_rubric_id: selectedRubric.id,
       p_draft_assignments: rpcDraftAssignments,
-      p_due_date: new TZDate(dueDate, course.time_zone ?? "America/New_York").toISOString()
+      p_due_date: new TZDate(dueDate, course.time_zone ?? "America/New_York").toISOString(),
+      p_replace_assignee_profile_id: selectedUser.private_profile_id
     });
 
     if (rpcError) {
@@ -600,9 +640,12 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       success: boolean;
       assignments_created: number;
       assignments_updated: number;
+      assignments_replaced?: number;
       parts_created: number;
       submission_reviews_created: number;
       total_processed: number;
+      skipped_auto_assigned?: number;
+      skipped_conflicts?: number;
       error?: string;
     } | null;
 
@@ -613,8 +656,15 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
 
     toaster.success({
       title: "Reviews Reassigned",
-      description: `Created ${typed.assignments_created} and updated ${typed.assignments_updated} assignments`
+      description: `Removed ${typed.assignments_replaced ?? 0}, created ${typed.assignments_created} and updated ${typed.assignments_updated} assignments`
     });
+
+    // The RPC skips a draft whose grader has a grading conflict with the submission's student or a
+    // member of its group, and leaves that submission with the grader being reassigned from.
+    const skipWarning = describeBulkAssignSkips(typed, { reassigning: true });
+    if (skipWarning) {
+      toaster.create({ title: "Some drafts were skipped", description: skipWarning, type: "warning" });
+    }
 
     handleReviewAssignmentChange();
     clearStateData();

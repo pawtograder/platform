@@ -1,7 +1,7 @@
 "use client";
 
 import { Button } from "@/components/ui/button";
-import { useIsGrader } from "@/hooks/useClassProfiles";
+import { useCapability, useIsGrader } from "@/hooks/useClassProfiles";
 import useModalManager from "@/hooks/useModalManager";
 import { Container, Heading, HStack, Text, VStack } from "@chakra-ui/react";
 import { useInvalidate } from "@refinedev/core";
@@ -13,6 +13,9 @@ export default function GradingConflictsPage() {
   const { course_id } = useParams();
   const invalidate = useInvalidate();
   const isGrader = useIsGrader();
+  // Holders of manage_review_assignments can read every conflict in the class, so Bulk Assign and
+  // Reassign can avoid them; other graders see only their own.
+  const canManageReviews = useCapability("manage_review_assignments");
 
   const {
     isOpen: isAddConflictModalOpen,
@@ -31,8 +34,9 @@ export default function GradingConflictsPage() {
           <Heading size="lg">Grading Conflicts</Heading>
           {isGrader && (
             <Text color="fg.muted" fontSize="sm">
-              Viewing only your own grading conflicts. Please contact your instructor if you need to discuss other
-              grading conflicts.
+              {canManageReviews
+                ? "Viewing every grading conflict in this course, because your role can manage grading assignments. Please contact your instructor to delete a conflict."
+                : "Viewing only your own grading conflicts. Please contact your instructor if you need to discuss other grading conflicts."}
             </Text>
           )}
         </VStack>

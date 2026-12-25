@@ -256,7 +256,7 @@ export const builder = (yargs: Argv) => {
           // reported separately below, because a grader keeping work they already had
           // is not new load on them.
           const load = (data.load ?? []) as Array<{ assignee_profile_id: string; count: number }>;
-          const newCount = drafts.length - (data.retargeted_stale ?? 0);
+          const newCount = load.reduce((sum, entry) => sum + entry.count, 0);
 
           if (drafts.length === 0) {
             logger.info(data.message ?? "Nothing to assign.");
@@ -303,6 +303,34 @@ export const builder = (yargs: Argv) => {
             );
           }
 
+          const staleSkipped = (data.stale_skipped ?? []) as Array<{
+            review_assignment_id: number;
+            assignee_profile_id: string;
+            stale_submission_id: number;
+            submission_id: number;
+            reason: "grading_conflict" | "assignee_ineligible";
+          }>;
+          if (staleSkipped.length > 0) {
+            logger.warning(
+              `${staleSkipped.length} assignment(s) still point at a superseded submission and were not repointed, ` +
+                "because their grader must not have the current one. Clear these stale assignments; the current " +
+                "submissions go to other graders (run again if any is still unassigned)."
+            );
+            for (const entry of staleSkipped.slice(0, 10)) {
+              const why =
+                entry.reason === "grading_conflict"
+                  ? "grading conflict or self-review"
+                  : "grader can no longer be given reviews (disabled, or role lacks grade_submissions)";
+              logger.info(
+                `  review assignment ${entry.review_assignment_id}: ${entry.assignee_profile_id} on submission ` +
+                  `${entry.stale_submission_id} (current ${entry.submission_id}): ${why}`
+              );
+            }
+            if (staleSkipped.length > 10) {
+              logger.info(`  … and ${staleSkipped.length - 10} more`);
+            }
+          }
+
           const unassignable = data.unassignable ?? [];
           if (unassignable.length > 0) {
             logger.warning(
@@ -338,6 +366,12 @@ export const builder = (yargs: Argv) => {
             }
             logger.info(`Rubric parts linked: ${data.result.parts_created}`);
             logger.info(`Submission reviews created: ${data.result.submission_reviews_created}`);
+            if (data.skipped_conflicts > 0) {
+              logger.warning(
+                `${data.skipped_conflicts} draft(s) were skipped because a grading conflict was recorded while ` +
+                  "the command ran. Run it again to assign that work to someone else."
+              );
+            }
           }
         } catch (error) {
           handleError(error);
