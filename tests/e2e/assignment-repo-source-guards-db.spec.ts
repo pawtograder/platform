@@ -629,6 +629,46 @@ test.describe("assignments without a repository source (#1282)", () => {
     expect(await jobsQueued(course, "create_repo")).toBe(3);
   });
 
+  test("setting the handout leaves a row another transaction holds instead of waiting for it", async () => {
+    const student = await makeStudent(course);
+    const assignment = await makeAssignment(course, { handout: null, groups: "individual" });
+    const row = await addRepository(assignment, {
+      profile_id: student.private_profile_id,
+      creation_error: DEAD_LETTERED
+    });
+
+    // The reconciler locks repositories, then the assignment, and the save holds the assignment while
+    // requeue_uncreated_repositories() runs, so waiting for the row could deadlock.
+    const holder = new Client({ connectionString: DB_URL });
+    const save = new Client({ connectionString: DB_URL });
+    await holder.connect();
+    await save.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query("UPDATE public.repositories SET creation_error = creation_error WHERE id = $1", [row.id]);
+      await save.query("BEGIN");
+      // A wait for the row would fail the save here instead of hanging the test.
+      await save.query("SET LOCAL lock_timeout = '5s'");
+      await save.query("SELECT set_config('request.jwt.claims', $1, true)", [
+        JSON.stringify({ sub: instructor.user_id, role: "authenticated" })
+      ]);
+      await save.query("SET LOCAL ROLE authenticated");
+      await save.query("UPDATE public.assignments SET template_repo = $2 WHERE id = $1", [
+        assignment.id,
+        TEST_HANDOUT_REPO
+      ]);
+      await save.query("COMMIT");
+    } finally {
+      await save.query("ROLLBACK").catch(() => undefined);
+      await holder.query("ROLLBACK").catch(() => undefined);
+      await save.end();
+      await holder.end();
+    }
+    // Skipped, so it keeps its error for Retry.
+    expect(await repositoriesOf(assignment)).toMatchObject([{ id: row.id, creation_error: DEAD_LETTERED }]);
+    expect(await jobsQueued(course, "create_repo")).toBe(0);
+  });
+
   test("the catch-up leaves a student's own row that would no longer get a repository", async () => {
     const assignment = await makeAssignment(course, { handout: null, groups: "both" });
     const [alone, grouped, disabled, nowTa] = [
@@ -904,6 +944,35 @@ test.describe("assignments without a repository source (#1282)", () => {
         await client.rpc("cleanup_unprovisioned_repositories", { p_assignment_id: assignment.id }),
         "cleanup_unprovisioned_repositories"
       );
+    });
+
+    test("a custom role with manage_student_repositories alone may clean up, but not read the health check", async () => {
+      const assignment = await makeAssignment(course, { mode: "none" });
+      const row = await addRepository(assignment, { creation_error: DEAD_LETTERED });
+      await deadLetter(row, null, "Cannot read properties of null (reading 'split')");
+      const repositoryTa = await createUserInClass({ role: "grader", class_id: course.id });
+      const role = await ok(
+        supabase
+          .from("class_roles")
+          .insert({ class_id: course.id, name: unique("Repositories") })
+          .select("id")
+          .single()
+      );
+      await ok(
+        supabase.from("role_capabilities").insert({ role_id: role.id, capability: "manage_student_repositories" })
+      );
+      await ok(
+        supabase
+          .from("user_roles")
+          .update({ class_role_id: role.id })
+          .eq("user_id", repositoryTa.user_id)
+          .eq("class_id", course.id)
+      );
+      const client = await createAuthenticatedClient(repositoryTa);
+      const health = await client.rpc("get_assignment_config_health", { p_assignment_id: assignment.id });
+      expect(health.error?.code).toBe("42501");
+      expect(await ok(client.rpc("cleanup_unprovisioned_repositories", { p_assignment_id: assignment.id }))).toBe(1);
+      expect(await repositoriesOf(assignment)).toEqual([]);
     });
 
     test("cleanup_unprovisioned_repositories removes only rows whose creation never reached GitHub", async () => {
