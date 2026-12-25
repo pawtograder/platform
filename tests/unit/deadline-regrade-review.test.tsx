@@ -40,6 +40,7 @@ const mockFetchBatch = jest.fn();
 const mockFetchOpenBatch = jest.fn();
 const mockFetchCandidates = jest.fn();
 const mockFetchComparisons = jest.fn();
+const mockSkip = jest.fn();
 jest.mock("@/lib/deadlineRegrade", () => ({
   ...jest.requireActual("@/lib/deadlineRegrade"),
   applyDeadlineRegrade: (...args: unknown[]) => mockApply(...args),
@@ -49,7 +50,7 @@ jest.mock("@/lib/deadlineRegrade", () => ({
   fetchOpenRegradeBatch: (...args: unknown[]) => mockFetchOpenBatch(...args),
   fetchRegradeCandidates: (...args: unknown[]) => mockFetchCandidates(...args),
   fetchRegradeComparisons: (...args: unknown[]) => mockFetchComparisons(...args),
-  skipDeadlineRegrade: jest.fn(),
+  skipDeadlineRegrade: (...args: unknown[]) => mockSkip(...args),
   dismissDeadlineRegradeBatch: jest.fn()
 }));
 
@@ -513,6 +514,80 @@ describe("regrade-late-commits page", () => {
         title: "Could not cancel the preview",
         description: lib.REVIEW_REPLACED_MESSAGE
       })
+    );
+    await waitFor(() => expect(mockFetchCandidates.mock.calls.length).toBeGreaterThan(loads));
+  });
+
+  it("does not report grading as failed to start when only the reload after it failed", async () => {
+    setRows(
+      [candidate(1, { staged_status: "none", staged_submission_id: null, staged_score: null })],
+      [comparison(1, { staged_submission_id: null, staged_score: null })]
+    );
+    mockStage.mockResolvedValue(undefined);
+    renderPage();
+    const grade = await screen.findByRole("button", { name: "Grade" });
+    mockFetchCandidates.mockRejectedValueOnce(new Error("Failed to fetch"));
+    fireEvent.click(grade);
+    await waitFor(() =>
+      expect(mockToasterCreate).toHaveBeenCalledWith(expect.objectContaining({ title: "Grading started" }))
+    );
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: "Grade" }) as HTMLButtonElement).disabled).toBe(false)
+    );
+    expect(mockToasterError).not.toHaveBeenCalled();
+  });
+
+  it("does not report a promotion as failed when only the reload after it failed", async () => {
+    setRows(
+      [candidate(1)],
+      [
+        comparison(1, {
+          current_score: 85,
+          current_released: false,
+          current_completed: false,
+          current_hand_points: 0,
+          current_comment_count: 0,
+          needs_acknowledgement: false
+        })
+      ]
+    );
+    mockApply.mockResolvedValue({ status: "applied", old_score: 85, new_score: 90, notified: 1 });
+    renderPage();
+    const promote = await screen.findByRole("button", { name: "Promote" });
+    mockFetchCandidates.mockRejectedValueOnce(new Error("Failed to fetch"));
+    fireEvent.click(promote);
+    await waitFor(() => expect(mockToasterCreate).toHaveBeenCalledWith(expect.objectContaining({ title: "Promoted" })));
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: "Promote" }) as HTMLButtonElement).disabled).toBe(false)
+    );
+    expect(mockToasterError).not.toHaveBeenCalled();
+  });
+
+  it("does not report a skip as failed when only the reload after it failed", async () => {
+    setRows([candidate(1)], [comparison(1)]);
+    mockSkip.mockResolvedValue(undefined);
+    renderPage();
+    const skip = await screen.findByRole("button", { name: "Skip" });
+    const loads = mockFetchCandidates.mock.calls.length;
+    mockFetchCandidates.mockRejectedValueOnce(new Error("Failed to fetch"));
+    fireEvent.click(skip);
+    await waitFor(() => expect(mockSkip).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockFetchCandidates.mock.calls.length).toBeGreaterThan(loads));
+    await waitFor(() =>
+      expect((screen.getByRole("button", { name: "Skip" }) as HTMLButtonElement).disabled).toBe(false)
+    );
+    expect(mockToasterError).not.toHaveBeenCalled();
+  });
+
+  it("says a skip failed, and reloads", async () => {
+    setRows([candidate(1)], [comparison(1)]);
+    mockSkip.mockRejectedValue(new Error("This regrade review was replaced or closed; open the current review"));
+    renderPage();
+    const skip = await screen.findByRole("button", { name: "Skip" });
+    const loads = mockFetchCandidates.mock.calls.length;
+    fireEvent.click(skip);
+    await waitFor(() =>
+      expect(mockToasterError).toHaveBeenCalledWith(expect.objectContaining({ title: "Could not skip" }))
     );
     await waitFor(() => expect(mockFetchCandidates.mock.calls.length).toBeGreaterThan(loads));
   });

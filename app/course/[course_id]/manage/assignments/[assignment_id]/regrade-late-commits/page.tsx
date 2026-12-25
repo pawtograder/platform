@@ -233,22 +233,25 @@ export default function RegradeLateCommitsPage() {
     async (c: DeadlineRegradeCandidate) => {
       setRowBusy(c.id, "staging");
       try {
-        await stageCandidate(supabase, c);
-        toaster.create({
-          title: "Grading started",
-          description: `Grading ${c.sha.slice(0, 7)} for ${nameFor(c)}`,
-          type: "info"
-        });
-        await refresh(batch, { names: false });
-      } catch (e) {
-        toaster.error({
-          title: "Could not start grading",
-          description: rowErrorText(e, getUserFacingErrorMessage(e, { role: errorRole }))
-        });
-        // The dispatch may still have gone out (a later step failed, or the
-        // response was lost) with the candidate reserved as grading, so reload
-        // rather than trusting the local row: that restarts polling and keeps
-        // Finish disabled while the preview is outstanding.
+        try {
+          await stageCandidate(supabase, c);
+          toaster.create({
+            title: "Grading started",
+            description: `Grading ${c.sha.slice(0, 7)} for ${nameFor(c)}`,
+            type: "info"
+          });
+        } catch (e) {
+          toaster.error({
+            title: "Could not start grading",
+            description: rowErrorText(e, getUserFacingErrorMessage(e, { role: errorRole }))
+          });
+        }
+        // Reload whatever happened. After a failure the dispatch may still have
+        // gone out (a later step failed, or the response was lost) with the
+        // candidate reserved as grading, so reload rather than trusting the
+        // local row: that restarts polling and keeps Finish disabled while the
+        // preview is outstanding. A failed reload is not a failed start; the
+        // next poll loads the row again.
         await refresh(batch, { names: false }).catch(() => undefined);
       } finally {
         setRowBusy(c.id, undefined);
@@ -261,40 +264,44 @@ export default function RegradeLateCommitsPage() {
     async (c: DeadlineRegradeCandidate, comparison: RegradeComparison, acknowledgeHandGrading: boolean) => {
       setRowBusy(c.id, "applying");
       try {
-        const res = await applyDeadlineRegrade(supabase, c.id, comparison, { acknowledgeHandGrading });
-        if (res.status === "active_changed") {
-          toaster.create({
-            title: "Scores changed since this page loaded",
-            description: `${nameFor(c)}'s active submission or preview changed (now ${scoreText(res.old_score ?? null)} → ${scoreText(res.new_score ?? null)}). Nothing was promoted. Review the updated comparison and promote again if you still want this commit.`,
-            type: "warning"
-          });
-        } else if (res.status === "newer_submission") {
-          toaster.create({
-            title: "A newer submission is active",
-            description: `${nameFor(c)} pushed the active submission at ${formatTime(res.current_pushed_at)}, after this commit (${formatTime(res.candidate_pushed_at)}). Nothing was promoted.`,
-            type: "warning"
-          });
-        } else if (res.status === "needs_acknowledgement") {
-          // The active submission was graded after this page loaded. Ask with the fresh numbers.
-          const fresh = (await fetchRegradeComparisons(supabase, c.batch_id)).get(c.id);
-          if (fresh) setConfirmPromote({ candidate: c, comparison: fresh });
-        } else if (res.status === "applied") {
-          const notified =
-            res.notified === 0
-              ? "No enrolled student was notified."
-              : `${res.notified} ${res.notified === 1 ? "student was" : "students were"} notified.`;
-          toaster.create({
-            title: "Promoted",
-            description: `${nameFor(c)}: ${scoreText(res.old_score ?? null)} → ${scoreText(res.new_score ?? null)}. ${notified}`,
-            type: "success"
+        try {
+          const res = await applyDeadlineRegrade(supabase, c.id, comparison, { acknowledgeHandGrading });
+          if (res.status === "active_changed") {
+            toaster.create({
+              title: "Scores changed since this page loaded",
+              description: `${nameFor(c)}'s active submission or preview changed (now ${scoreText(res.old_score ?? null)} → ${scoreText(res.new_score ?? null)}). Nothing was promoted. Review the updated comparison and promote again if you still want this commit.`,
+              type: "warning"
+            });
+          } else if (res.status === "newer_submission") {
+            toaster.create({
+              title: "A newer submission is active",
+              description: `${nameFor(c)} pushed the active submission at ${formatTime(res.current_pushed_at)}, after this commit (${formatTime(res.candidate_pushed_at)}). Nothing was promoted.`,
+              type: "warning"
+            });
+          } else if (res.status === "needs_acknowledgement") {
+            // The active submission was graded after this page loaded. Ask with the fresh numbers.
+            const fresh = (await fetchRegradeComparisons(supabase, c.batch_id)).get(c.id);
+            if (fresh) setConfirmPromote({ candidate: c, comparison: fresh });
+          } else if (res.status === "applied") {
+            const notified =
+              res.notified === 0
+                ? "No enrolled student was notified."
+                : `${res.notified} ${res.notified === 1 ? "student was" : "students were"} notified.`;
+            toaster.create({
+              title: "Promoted",
+              description: `${nameFor(c)}: ${scoreText(res.old_score ?? null)} → ${scoreText(res.new_score ?? null)}. ${notified}`,
+              type: "success"
+            });
+          }
+        } catch (e) {
+          toaster.error({
+            title: "Could not promote",
+            description: getUserFacingErrorMessage(e, { role: errorRole })
           });
         }
-        await refresh(batch, { names: false });
-      } catch (e) {
-        toaster.error({
-          title: "Could not promote",
-          description: getUserFacingErrorMessage(e, { role: errorRole })
-        });
+        // Reload whatever happened. A failed reload is not a failed promotion;
+        // the next poll loads the rows again.
+        await refresh(batch, { names: false }).catch(() => undefined);
       } finally {
         setRowBusy(c.id, undefined);
       }
@@ -325,10 +332,13 @@ export default function RegradeLateCommitsPage() {
     async (c: DeadlineRegradeCandidate) => {
       setRowBusy(c.id, "skipping");
       try {
-        await skipDeadlineRegrade(supabase, c.id);
-        await refresh(batch, { names: false });
-      } catch (e) {
-        toaster.error({ title: "Could not skip", description: getUserFacingErrorMessage(e, { role: errorRole }) });
+        try {
+          await skipDeadlineRegrade(supabase, c.id);
+        } catch (e) {
+          toaster.error({ title: "Could not skip", description: getUserFacingErrorMessage(e, { role: errorRole }) });
+        }
+        // A failed reload is not a failed skip; the next poll loads the rows again.
+        await refresh(batch, { names: false }).catch(() => undefined);
       } finally {
         setRowBusy(c.id, undefined);
       }
