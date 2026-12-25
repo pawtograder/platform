@@ -346,11 +346,26 @@ SELECT pg_temp.ok(public.get_group_assignment_late_tokens_used(992605, 992650) =
 SELECT pg_temp.as_user(pg_temp.u('alice'));
 SELECT pg_temp.expect_state('SELECT public.get_group_assignment_late_tokens_used(992605, 992650)', '42501',
   'a student outside the group is refused');
+-- A student's own extension is whole hours: the policy prices only `hours` (carol on A2, open).
+SELECT pg_temp.as_user(pg_temp.u('carol'));
+SELECT pg_temp.expect_state(format(
+  'INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, minutes, tokens_consumed, creator_id) '
+  'VALUES (992601, 992602, %L, 24, 600, 1, %L)', pg_temp.p('carol'), pg_temp.p('carol')),
+  '42501', 'a student cannot add unpriced minutes to a token');
+SELECT pg_temp.expect_state(format(
+  'INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, minutes, tokens_consumed, creator_id) '
+  'VALUES (992601, 992602, %L, 1, -59, 1, %L)', pg_temp.p('carol'), pg_temp.p('carol')),
+  '42501', 'nor negative minutes, which would read as an early finalization');
+INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, minutes, tokens_consumed, creator_id)
+VALUES (992601, 992602, pg_temp.p('carol'), 24, 0, 1, pg_temp.p('carol'));
 RESET ROLE;
 SELECT pg_temp.as_service();
 DO $$
 DECLARE v_res jsonb;
 BEGIN
+  PERFORM pg_temp.ok((SELECT count(*) FROM public.assignment_due_date_exceptions
+                      WHERE assignment_id = 992602 AND student_id = pg_temp.p('carol')) = 1,
+    'the whole-hour token is accepted, the other two are not');
   v_res := public.apply_late_token_extension(992605, NULL, 992650, 992601, pg_temp.p('frank'), 1, 1);
   PERFORM pg_temp.ok(NOT (v_res->>'success')::boolean AND (v_res->>'tokens_remaining')::int = 0,
     'no member has assignment balance left: ' || v_res::text);

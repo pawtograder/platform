@@ -26,7 +26,8 @@
 --   3. Group late tokens: a group may spend a token when at least one active member has
 --      assignment and course balance left, and a group's tokens count against every member's
 --      course allowance. Students can no longer write a non-positive extension for themselves
---      through RLS (finalize_submission_early is the way to finish early).
+--      through RLS (finalize_submission_early is the way to finish early), and their own
+--      extensions are whole hours (the INSERT policy never priced `minutes`).
 --   4. Staff bulk extensions go through insert_assignment_due_date_exceptions_batch, which takes
 --      every advisory lock for the batch in ascending key order before writing, can set a target
 --      due date instead of hours, and can skip students or groups that finalized early.
@@ -44,7 +45,8 @@
 -- preview before taking any lock, as #815 did.
 --
 -- Deploy: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on assignment_due_date_exceptions, lab_sections
--- and lab_section_meetings (writes wait, reads do not) until commit, and DROP FUNCTION on
+-- and lab_section_meetings (writes wait, reads do not) until commit, ALTER POLICY takes ACCESS
+-- EXCLUSIVE on assignment_due_date_exceptions until commit, and DROP FUNCTION on
 -- promote_push_direct_submission(bigint, bigint, bigint) waits for running calls. The migrations
 -- job runs this file with psql --single-transaction, so SET LOCAL lasts until then; give up after
 -- 10 seconds rather than queue writes behind a long transaction.
@@ -1914,3 +1916,57 @@ CREATE TRIGGER trg_invalidate_auto_assign_next_check_on_lab_meeting
 AFTER INSERT OR UPDATE OF meeting_date, cancelled, lab_section_id OR DELETE ON public.lab_section_meetings
 FOR EACH ROW
 EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_lab_schedule();
+
+-- ---------------------------------------------------------------------------------------------
+-- 12. A student's own extension is whole hours
+-- ---------------------------------------------------------------------------------------------
+-- The INSERT policy from 20261207120300 (#1411) passes only `hours` to
+-- authorize_to_create_own_due_date_extension, which prices the extension in tokens. `minutes` was
+-- never checked, so a student could add any number of minutes for one token, or write a negative
+-- `minutes` that reads as an early finalization (bypassing allow_early). The app's late-token
+-- button writes whole hours with minutes left at 0. Same policy otherwise; ALTER POLICY keeps its
+-- name and roles.
+ALTER POLICY "Extension granters and students using late tokens can add" ON public.assignment_due_date_exceptions
+  WITH CHECK (
+    (
+      assignment_group_id IS NULL
+      OR EXISTS (
+        SELECT 1 FROM public.assignment_groups ag
+        WHERE ag.id = assignment_due_date_exceptions.assignment_group_id
+          AND ag.class_id = assignment_due_date_exceptions.class_id
+          AND ag.assignment_id = assignment_due_date_exceptions.assignment_id
+      )
+    )
+    AND (
+      (
+        class_id IN (SELECT public.user_class_ids_with_capability('grant_extensions'))
+        AND EXISTS (
+          SELECT 1 FROM public.user_privileges up
+          WHERE up.user_id = auth.uid()
+            AND up.class_id = assignment_due_date_exceptions.class_id
+            AND (up.public_profile_id = assignment_due_date_exceptions.creator_id
+                 OR up.private_profile_id = assignment_due_date_exceptions.creator_id)
+        )
+        AND EXISTS (
+          SELECT 1 FROM public.assignments a
+          WHERE a.id = assignment_due_date_exceptions.assignment_id
+            AND a.class_id = assignment_due_date_exceptions.class_id
+        )
+        AND (
+          student_id IS NULL
+          OR EXISTS (
+            SELECT 1 FROM public.profiles p
+            WHERE p.id = assignment_due_date_exceptions.student_id
+              AND p.class_id = assignment_due_date_exceptions.class_id
+          )
+        )
+      )
+      OR (
+        (assignment_group_id IS NULL OR student_id IS NULL)
+        AND minutes = 0
+        AND public.authorize_to_create_own_due_date_extension(
+          student_id, assignment_group_id, assignment_id, class_id, creator_id, hours, tokens_consumed
+        )
+      )
+    )
+  );
