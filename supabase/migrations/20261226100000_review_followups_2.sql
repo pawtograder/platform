@@ -23,6 +23,9 @@
 -- #1537, check_assignment_for_repo_creation: switching a released assignment from groups-only to both or individual
 -- creates the ungrouped students' repositories, as release would have.
 --
+-- #1543 review L4, tg_create_manual_submissions_on_release: the same switch on a released no_submission assignment
+-- creates the ungrouped students' manual stubs.
+--
 -- Every function below is redefined from its newest body on staging, named above it.
 --
 -- CREATE OR REPLACE FUNCTION takes no lock on a table. Deploy (charts/pawtograder/images/migrations/migrate.sh)
@@ -1035,3 +1038,48 @@ BEGIN
   RETURN NEW;
 END;
 $function$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 6. Switching a released no_submission assignment away from groups-only creates the manual stubs
+-- ---------------------------------------------------------------------------------------------
+-- tg_create_manual_submissions_on_release: from 20260530120200_assignment-repo-config.sql, its only definition.
+-- (#1543 review L4) The same gap as section 5, for no_submission assignments: #1195 gave a released groups-only
+-- assignment's stubs to its groups only, and a switch to both or individual afterwards gave the ungrouped students
+-- none, so graders saw no row for them. The trigger already reacts to a switch into no_submission; it now also
+-- reacts to a switch away from groups-only. create_all_manual_submissions_for_assignment skips stubs that exist and
+-- group members. Its ACL is unchanged: trigger functions need no EXECUTE grant.
+create or replace function public.tg_create_manual_submissions_on_release()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  now_utc timestamptz := now();
+begin
+  if NEW.repo_mode is distinct from 'no_submission' or NEW.release_date is null then
+    return NEW;
+  end if;
+
+  if TG_OP = 'INSERT' then
+    if NEW.release_date <= now_utc then
+      perform public.create_all_manual_submissions_for_assignment(NEW.class_id, NEW.id);
+    end if;
+  elsif TG_OP = 'UPDATE' then
+    -- Released now/in the past, and either the release just transitioned to the
+    -- past or the assignment just switched into no_submission mode.
+    if NEW.release_date <= now_utc
+       and (
+         OLD.release_date is null
+         or OLD.release_date > now_utc
+         or OLD.repo_mode is distinct from 'no_submission'
+         -- (#1543 review L4) Or it was just switched away from groups-only. Its release gave stubs to the groups
+         -- only (#1195), so its ungrouped students get theirs now, as release would have given them.
+         or (OLD.group_config = 'groups' and NEW.group_config is distinct from 'groups')
+       ) then
+      perform public.create_all_manual_submissions_for_assignment(NEW.class_id, NEW.id);
+    end if;
+  end if;
+  return NEW;
+end;
+$$;
