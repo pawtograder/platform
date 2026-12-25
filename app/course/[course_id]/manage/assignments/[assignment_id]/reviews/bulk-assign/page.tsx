@@ -7,6 +7,7 @@ import { Switch } from "@/components/ui/switch";
 import TagDisplay from "@/components/ui/tag";
 import { toaster } from "@/components/ui/toaster";
 import { createManualSubmissionsForNonSubmitters } from "@/lib/edgeFunctions";
+import { describeBulkAssignSkips } from "@/lib/gradingAutomation";
 import { useActiveSubmissions, useAssignmentController, useRubricParts, useRubrics } from "@/hooks/useAssignment";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import {
@@ -1784,6 +1785,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         submission_reviews_created: number;
         total_processed: number;
         skipped_auto_assigned?: number;
+        skipped_conflicts?: number;
       };
       await exclusionReviewAssignmentsController?.refetchAll();
       await referenceReviewAssignmentsController?.refetchAll();
@@ -1815,7 +1817,8 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
           parts_created: typedResult.parts_created,
           submission_reviews_created: typedResult.submission_reviews_created,
           total_processed: typedResult.total_processed,
-          skipped_auto_assigned: typedResult.skipped_auto_assigned ?? 0
+          skipped_auto_assigned: typedResult.skipped_auto_assigned ?? 0,
+          skipped_conflicts: typedResult.skipped_conflicts ?? 0
         },
         level: "info"
       });
@@ -1833,15 +1836,12 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         description: `Created ${details.join(", ")} from ${typedResult.total_processed} draft assignments`
       });
 
-      // Grading automation can assign a submission while this draft is open. The RPC skips those
-      // drafts rather than giving the submission a second grader.
-      const skippedAutoAssigned = typedResult.skipped_auto_assigned ?? 0;
-      if (skippedAutoAssigned > 0) {
-        toaster.create({
-          title: "Some drafts were skipped",
-          description: `${skippedAutoAssigned} draft assignment${skippedAutoAssigned === 1 ? " was" : "s were"} skipped because grading automation had already assigned the submission to another grader. Use Reassign to move those reviews.`,
-          type: "warning"
-        });
+      // The RPC skips a draft whose submission grading automation assigned while this draft was
+      // open, rather than giving the submission a second grader, and a draft whose grader has a
+      // grading conflict with the submission's student or a member of its group.
+      const skipWarning = describeBulkAssignSkips(typedResult);
+      if (skipWarning) {
+        toaster.create({ title: "Some drafts were skipped", description: skipWarning, type: "warning" });
       }
 
       handleReviewAssignmentChange();

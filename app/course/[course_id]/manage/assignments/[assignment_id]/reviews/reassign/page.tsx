@@ -39,6 +39,7 @@ import { AssignmentResult, TAAssignmentSolver } from "../assignmentCalculator";
 import DragAndDropExample from "../dragAndDrop";
 import { DraftReviewAssignment, RubricWithParts, SubmissionWithGrading, UserRoleWithConflictsAndName } from "../page";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { describeBulkAssignSkips } from "@/lib/gradingAutomation";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 // Main Page Component
@@ -591,6 +592,8 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       parts_created: number;
       submission_reviews_created: number;
       total_processed: number;
+      skipped_auto_assigned?: number;
+      skipped_conflicts?: number;
       error?: string;
     } | null;
 
@@ -603,6 +606,13 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       title: "Reviews Reassigned",
       description: `Removed ${typed.assignments_replaced ?? 0}, created ${typed.assignments_created} and updated ${typed.assignments_updated} assignments`
     });
+
+    // The RPC skips a draft whose grader has a grading conflict with the submission's student or a
+    // member of its group, and leaves that submission with the grader being reassigned from.
+    const skipWarning = describeBulkAssignSkips(typed, { reassigning: true });
+    if (skipWarning) {
+      toaster.create({ title: "Some drafts were skipped", description: skipWarning, type: "warning" });
+    }
 
     handleReviewAssignmentChange();
     clearStateData();

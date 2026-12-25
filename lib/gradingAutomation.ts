@@ -236,3 +236,41 @@ export function validateGraderSubsetForPool(
   }
   return null;
 }
+
+/** The skip counts `bulk_assign_reviews` reports in a successful result. */
+export interface BulkAssignSkips {
+  skipped_auto_assigned?: number | null;
+  skipped_conflicts?: number | null;
+}
+
+function draftsWere(count: number): string {
+  return `${count} draft assignment${count === 1 ? " was" : "s were"}`;
+}
+
+/**
+ * The warning Bulk Assign and Reassign show for drafts `bulk_assign_reviews` skipped, or null when
+ * it skipped none. The RPC skips a draft whose submission grading automation already gave to
+ * another grader, and a draft whose grader has a grading conflict with the submission's student or
+ * a member of its group. When reassigning, a submission with a conflicted draft stays with the
+ * grader whose work was being moved.
+ */
+export function describeBulkAssignSkips(
+  result: BulkAssignSkips,
+  options: { reassigning?: boolean } = {}
+): string | null {
+  const autoAssigned = result.skipped_auto_assigned ?? 0;
+  const conflicts = result.skipped_conflicts ?? 0;
+  const sentences: string[] = [];
+  if (autoAssigned > 0) {
+    sentences.push(
+      `${draftsWere(autoAssigned)} skipped because grading automation had already assigned the submission to another grader. Use Reassign to move those reviews.`
+    );
+  }
+  if (conflicts > 0) {
+    sentences.push(
+      `${draftsWere(conflicts)} skipped because the grader has a grading conflict with the submission's student or a member of its group.` +
+        (options.reassigning ? " Those submissions stay with the grader you were reassigning from." : "")
+    );
+  }
+  return sentences.length > 0 ? sentences.join(" ") : null;
+}

@@ -1,5 +1,6 @@
 import {
   ASSIGNEE_POOL_OPTIONS,
+  describeBulkAssignSkips,
   formatHoursDuration,
   isStaffEligibleForPool,
   MAX_OVERDUE_GRACE_HOURS,
@@ -252,6 +253,41 @@ describe("gradingAutomation helpers", () => {
       expect(validateGraderSubsetForPool(["i-grade"], "graders", staff)).toMatch(/eligible/i);
       expect(validateGraderSubsetForPool(["g-nograde"], "graders", staff)).toMatch(/eligible/i);
       expect(validateGraderSubsetForPool(["i-nograde"], "instructors", staff)).toMatch(/eligible/i);
+    });
+  });
+
+  describe("describeBulkAssignSkips", () => {
+    it("returns null when bulk_assign_reviews skipped nothing", () => {
+      expect(describeBulkAssignSkips({})).toBeNull();
+      expect(describeBulkAssignSkips({ skipped_auto_assigned: 0, skipped_conflicts: 0 })).toBeNull();
+      expect(describeBulkAssignSkips({ skipped_auto_assigned: null, skipped_conflicts: null })).toBeNull();
+    });
+
+    it("explains drafts skipped because automation already assigned the submission", () => {
+      expect(describeBulkAssignSkips({ skipped_auto_assigned: 1 })).toBe(
+        "1 draft assignment was skipped because grading automation had already assigned the submission to another grader. Use Reassign to move those reviews."
+      );
+    });
+
+    it("explains drafts skipped for grading conflicts", () => {
+      expect(describeBulkAssignSkips({ skipped_conflicts: 2 })).toBe(
+        "2 draft assignments were skipped because the grader has a grading conflict with the submission's student or a member of its group."
+      );
+    });
+
+    it("puts both reasons in one warning", () => {
+      const warning = describeBulkAssignSkips({ skipped_auto_assigned: 3, skipped_conflicts: 1 });
+      expect(warning).toMatch(/^3 draft assignments were skipped because grading automation/);
+      expect(warning).toContain(
+        "1 draft assignment was skipped because the grader has a grading conflict with the submission's student or a member of its group."
+      );
+    });
+
+    it("says a conflicted submission stays with its grader when reassigning", () => {
+      expect(describeBulkAssignSkips({ skipped_conflicts: 1 }, { reassigning: true })).toMatch(
+        /grading conflict.*Those submissions stay with the grader you were reassigning from\.$/
+      );
+      expect(describeBulkAssignSkips({ skipped_conflicts: 1 })).not.toContain("reassigning from");
     });
   });
 });
