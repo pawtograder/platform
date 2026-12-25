@@ -1,4 +1,3 @@
-import { fetchPostgrestAllPages } from "@/lib/TableController";
 import type { Submission, UserRole } from "@/utils/supabase/DatabaseTypes";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import { createClient } from "@/utils/supabase/client";
@@ -8,8 +7,14 @@ import { useEffect, useRef, useState } from "react";
 /**
  * Recipient data for the course emails page. PostgREST returns at most 1,000 rows per request, so
  * a single read of a large course's enrollments or submissions is silently cut short: "Not
- * submitted" then emailed students whose submission was past the cut. These loaders page through
- * every row in id order, and the submissions loader asks the server for one assignment only.
+ * submitted" then emailed students whose submission was past the cut. These loaders read every
+ * row, a page at a time in id order, and the submissions loader asks the server for one assignment
+ * only.
+ *
+ * Pages are read by key (`id > last id read`), not by offset. A student who resubmits while the
+ * pages load deactivates a row already read; with offsets every later page would then start one
+ * row late and skip a submission, while by key no unrelated row is skipped. The student is still
+ * seen, through the old row or the new one.
  */
 
 export type EmailRecipient = { email: string; user_id: string };
@@ -33,15 +38,52 @@ const SUBMISSIONS_WITH_RECIPIENTS_SELECT: string =
 
 type PagingOptions = { pageSize?: number; isCancelled?: () => boolean };
 
+/** PostgREST's max_rows (supabase/config.toml and the chart's rest.maxRows); a page never holds more. */
+const PAGE_SIZE = 1000;
+
+/**
+ * Reads every row `query()` matches, `pageSize` rows at a time in id order, each page starting
+ * after the last id read. `query` builds a fresh filtered request for each page: postgrest-js
+ * builders add filters in place, so one builder cannot be reused across pages.
+ */
+async function fetchAllById<Row extends { id: number }>(
+  // PostgREST builders are generic-heavy; callers pass a fully filtered query before ordering.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  query: () => any,
+  options?: PagingOptions
+): Promise<Row[]> {
+  const pageSize = options?.pageSize ?? PAGE_SIZE;
+  const rows: Row[] = [];
+  let lastId: number | undefined;
+  for (;;) {
+    if (options?.isCancelled?.()) {
+      return rows;
+    }
+    let page = query();
+    if (lastId !== undefined) {
+      page = page.gt("id", lastId);
+    }
+    const { data, error } = await page.order("id", { ascending: true }).limit(pageSize);
+    if (error) {
+      throw error;
+    }
+    const pageRows = (data ?? []) as Row[];
+    rows.push(...pageRows);
+    if (pageRows.length < pageSize) {
+      return rows;
+    }
+    lastId = pageRows[pageRows.length - 1].id;
+  }
+}
+
 /** Every enrollment in the class with its user's email, in id order. */
 export function fetchClassUserRolesWithEmails(
   client: SupabaseClient<Database>,
   classId: number,
   options?: PagingOptions
 ): Promise<UserRoleWithUserDetails[]> {
-  return fetchPostgrestAllPages<UserRoleWithUserDetails>(
-    client.from("user_roles").select(USER_ROLES_WITH_EMAIL_SELECT).eq("class_id", classId),
-    [{ column: "id" }],
+  return fetchAllById<UserRoleWithUserDetails>(
+    () => client.from("user_roles").select(USER_ROLES_WITH_EMAIL_SELECT).eq("class_id", classId),
     options
   );
 }
@@ -53,14 +95,14 @@ export function fetchActiveAssignmentSubmissionsWithRecipients(
   assignmentId: number,
   options?: PagingOptions
 ): Promise<SubmissionWithRecipients[]> {
-  return fetchPostgrestAllPages<SubmissionWithRecipients>(
-    client
-      .from("submissions")
-      .select(SUBMISSIONS_WITH_RECIPIENTS_SELECT)
-      .eq("class_id", classId)
-      .eq("assignment_id", assignmentId)
-      .eq("is_active", true),
-    [{ column: "id" }],
+  return fetchAllById<SubmissionWithRecipients>(
+    () =>
+      client
+        .from("submissions")
+        .select(SUBMISSIONS_WITH_RECIPIENTS_SELECT)
+        .eq("class_id", classId)
+        .eq("assignment_id", assignmentId)
+        .eq("is_active", true),
     options
   );
 }

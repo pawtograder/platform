@@ -2,7 +2,8 @@
  * The course emails page read enrollments and active submissions with one request each. PostgREST
  * returns at most 1,000 rows per request, and the submissions read covered every assignment in the
  * class, unordered, so in a large course "Not submitted" emailed students who had submitted. These
- * cover the loaders that replace those reads: every page, in id order, one assignment only.
+ * cover the loaders that replace those reads: every page, in id order and by key, one assignment
+ * only.
  */
 import { renderHook, waitFor } from "@testing-library/react";
 import { createClient } from "@supabase/supabase-js";
@@ -46,8 +47,11 @@ function jsonResponse(body: unknown): Response {
 
 type Row = Record<string, unknown> & { id: number };
 
-/** A PostgREST stand-in for user_roles and submissions: eq filters, order, offset/limit, max_rows. */
-function fakeServer(tables: Record<string, Row[]>) {
+/**
+ * A PostgREST stand-in for user_roles and submissions: eq and gt filters, order, offset/limit,
+ * max_rows. `afterRequest` runs after each response, to change the data between page reads.
+ */
+function fakeServer(tables: Record<string, Row[]>, afterRequest?: (requestCount: number) => void) {
   const requests: URL[] = [];
   const client = createClient<Database>("http://localhost:54321", "test", {
     auth: { persistSession: false, autoRefreshToken: false },
@@ -59,12 +63,15 @@ function fakeServer(tables: Record<string, Row[]>) {
         let rows = [...(tables[table] ?? [])];
         for (const [key, value] of url.searchParams) {
           if (value.startsWith("eq.")) rows = rows.filter((row) => String(row[key]) === value.slice(3));
+          if (value.startsWith("gt.")) rows = rows.filter((row) => Number(row[key]) > Number(value.slice(3)));
         }
         const order = url.searchParams.get("order");
         if (order === "id.asc") rows.sort((a, b) => a.id - b.id);
         const offset = Number(url.searchParams.get("offset") ?? 0);
         const limit = Math.min(Number(url.searchParams.get("limit") ?? MAX_ROWS), MAX_ROWS);
-        return jsonResponse(rows.slice(offset, offset + limit));
+        const page = rows.slice(offset, offset + limit);
+        afterRequest?.(requests.length);
+        return jsonResponse(page);
       }
     }
   });
@@ -133,7 +140,7 @@ function submissions(): Row[] {
 }
 
 describe("email audience loaders", () => {
-  it("read every enrollment, page by page in id order", async () => {
+  it("read every enrollment, page by page in id order, each page after the last id read", async () => {
     const server = fakeServer({ user_roles: enrollments() });
     const roles = await fetchClassUserRolesWithEmails(server.client, CLASS_ID);
 
@@ -144,7 +151,9 @@ describe("email audience loaders", () => {
       expect(url.searchParams.get("order")).toBe("id.asc");
       expect(url.searchParams.get("class_id")).toBe(`eq.${CLASS_ID}`);
     }
-    expect(server.requests.map((url) => url.searchParams.get("offset"))).toEqual(["0", "1000"]);
+    expect(server.requests.map((url) => url.searchParams.get("id"))).toEqual([null, "gt.1000"]);
+    expect(server.requests.map((url) => url.searchParams.get("limit"))).toEqual(["1000", "1000"]);
+    expect(server.requests.every((url) => !url.searchParams.has("offset"))).toBe(true);
   });
 
   it("read every active submission of the chosen assignment only, past the first page", async () => {
@@ -159,6 +168,28 @@ describe("email audience loaders", () => {
       expect(url.searchParams.get("order")).toBe("id.asc");
     }
     expect(server.requests).toHaveLength(2);
+  });
+
+  it("skip no submission when a student resubmits between page reads", async () => {
+    // Assignment 7's active rows are ids 1501-2701. Student 1200's row, id 1501, is on the first
+    // page. They resubmit after that page is read: id 1501 goes inactive and id 2703 is added. Read
+    // by offset, the second page would start one row late, at id 2502, and skip student 200's id 2501.
+    const tables = { user_roles: enrollments(), submissions: submissions() };
+    const server = fakeServer(tables, (requestCount) => {
+      if (requestCount !== 1) return;
+      const resubmitted = tables.submissions.find((row) => row.id === 1501)!;
+      expect(resubmitted.user_roles).toEqual({ users: userOf(1200) });
+      resubmitted.is_active = false;
+      tables.submissions.push({ ...resubmitted, id: 2703, is_active: true });
+    });
+    const rows = await fetchActiveAssignmentSubmissionsWithRecipients(server.client, CLASS_ID, ASSIGNMENT_ID);
+
+    expect(server.requests).toHaveLength(2);
+    expect(rows.map((row) => row.id)).toContain(2501);
+    expect(rows.map((row) => row.id)).toContain(2703);
+    const roles = await fetchClassUserRolesWithEmails(server.client, CLASS_ID);
+    const notSubmitted = notSubmittedRecipients(roles, rows, ASSIGNMENT_ID).map((recipient) => recipient.user_id);
+    expect(notSubmitted).toEqual(Array.from({ length: 297 }, (_, i) => `u${1204 + i}`));
   });
 
   it("email only the students who have not submitted, in a course past one page", async () => {
