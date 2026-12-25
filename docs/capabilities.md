@@ -272,8 +272,10 @@ only, so a grader holds it only when an instructor gives it to their role, such 
   `assertUserHasClassCapability`.
 - **Reading grading conflicts**: the class's `grading_conflicts`, through a SELECT-only policy
   (`20261225110000`), so Bulk Assign and Reassign leave conflicted pairs out of their drafts.
-  Without it, a grader sees only their own conflicts. Adding, changing and deleting conflicts don't
-  depend on the capability.
+  The pages load only who may not grade whom, but the policy covers whole rows, so holders can
+  also read each conflict's free-text reason, for example on the Grading Conflicts page. Without
+  the capability, a grader sees only their own conflicts. Adding, changing and deleting conflicts
+  don't depend on the capability.
 - **Grading automation** (`20261225110000`): the grading profile, assignment policy and reminder
   settings tables, and Run Auto-Assign Now, the coverage counts and clearing tombstones on the
   Auto-Assignment tab.
@@ -281,10 +283,17 @@ only, so a grader holds it only when an instructor gives it to their role, such 
 These stay instructor-only: creating and editing one review assignment directly (the
 `review_assignments` INSERT and UPDATE policies, used by Assign Single Review and the edit dialog),
 and the functions `clear_unfinished_review_assignments`, `bulk_update_review_assignment_due_dates`
-and `get_grading_progress_for_assignment`, which still call `authorizeforclassinstructor`. Who can
-be given work doesn't depend on the capability: `bulk_assign_reviews` accepts any grader or
-instructor of the class as an assignee. It skips, and reports as `skipped_conflicts`, a draft whose
-assignee has a grading conflict with the submission's student or a member of its group, using
+and `get_grading_progress_for_assignment`, which still call `authorizeforclassinstructor`.
+
+Who can be given work follows `grade_submissions`, not `manage_review_assignments`:
+`bulk_assign_reviews` accepts as an assignee only an active grader or instructor of the class whose
+class role holds `grade_submissions`, the auto-assign engine's pool rule
+(`_class_review_assignee_profile_ids`), and refuses the whole call with 42501 for anyone else. So a
+"coordinator" role that holds `manage_review_assignments` without `grade_submissions` can hand out
+grading but can't assign a review to itself. Bulk Assign, Reassign (as the grader work moves to) and
+the CLI draft only from such staff; Reassign can still move work away from anyone.
+`bulk_assign_reviews` also skips, and reports as `skipped_conflicts`, a draft whose assignee has a
+grading conflict with the submission's student or a member of its group, using
 `_submission_conflicted_grader_profile_ids`, the rule the auto-assign engine applies. When
 reassigning, such a submission stays with the grader whose work was being moved.
 
