@@ -29,6 +29,7 @@ import {
   flattenExistingCoverage,
   planStaleRetargets,
   summarizeLoad,
+  type BlockedStaleRow,
   type DraftAssignment,
   type ExistingAssignmentRow
 } from "../utils/reviewAllocation.ts";
@@ -511,16 +512,26 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   const rubricId = await resolveRubricParam(supabase, assignment, p.rubric);
 
   // ── Staff pool ───────────────────────────────────────────────────────────
-  // bulk_assign_reviews rejects any assignee who is not a grader or instructor
-  // in the class, so the pool is drawn from those roles only.
-  // Paged: omitting --grader is documented to use every active grader and
+  // bulk_assign_reviews refuses the whole call for an assignee the auto-assign
+  // engine could not pick: anyone but an active grader or instructor whose class
+  // role holds grade_submissions. The pool is drawn from exactly those.
+  // Paged: omitting --grader is documented to use every eligible grader and
   // instructor, so a truncated read would quietly balance across an arbitrary
   // subset of the staff.
-  const staffRoles = await pageAll<{ private_profile_id: string; role: string }>(
+  const { data: gradingRoles, error: gradingRolesError } = await supabase
+    .from("class_roles")
+    .select("id, role_capabilities!inner(capability)")
+    .eq("class_id", classData.id)
+    .eq("role_capabilities.capability", "grade_submissions");
+  if (gradingRolesError) {
+    throw new CLICommandError(`Failed to load class roles: ${gradingRolesError.message}`, 500);
+  }
+  const gradingRoleIds = new Set((gradingRoles ?? []).map((r) => r.id));
+  const staffRoles = await pageAll<{ private_profile_id: string; role: string; class_role_id: number }>(
     () =>
       supabase
         .from("user_roles")
-        .select("private_profile_id, role")
+        .select("private_profile_id, role, class_role_id")
         .eq("class_id", classData.id)
         .eq("disabled", false)
         .in("role", ["grader", "instructor"])
@@ -528,7 +539,9 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     "Failed to load class staff"
   );
 
-  const staffProfileIds = new Set(staffRoles.map((r) => r.private_profile_id));
+  const staffProfileIds = new Set(
+    staffRoles.filter((r) => gradingRoleIds.has(r.class_role_id)).map((r) => r.private_profile_id)
+  );
 
   let drafts: DraftAssignment[];
   /**
@@ -545,6 +558,10 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   let submissionsExcluded = { stubs: 0, dropped_students: 0 };
   /** review_assignment id -> deadline to restore after the RPC rewrites it. */
   let deadlinesToRestore = new Map<number, string>();
+  /** Stale rows not repointed because their reviewer must not have the current submission. */
+  let staleBlocked: BlockedStaleRow[] = [];
+  /** The stale rows the retarget drafts repoint, to account for any the RPC skips. */
+  let retargetRows: ExistingAssignmentRow[] = [];
 
   if (p.drafts !== undefined && p.drafts !== null) {
     drafts = parseDraftManifest(p.drafts);
@@ -558,7 +575,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     );
     if (badAssignees.length > 0) {
       throw new CLICommandError(
-        `These assignees are not active graders/instructors in the class: ${badAssignees.join(", ")}`,
+        "These assignees are not active graders/instructors whose role can grade submissions " +
+          `(grade_submissions) in the class: ${badAssignees.join(", ")}`,
         400
       );
     }
@@ -625,9 +643,11 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     }
 
     // Grading conflicts and self-review exclusions apply to explicit manifests
-    // too. bulk_assign_reviews does not enforce them, so skipping this check
-    // would let `--file` quietly do what the round-robin path refuses to: hand
-    // someone their own submission, or a student they are conflicted with.
+    // too. bulk_assign_reviews skips a draft with a grading conflict, but only by
+    // the conflict's own profiles, and it does not check self-review at all, so
+    // this check must stay: without it `--file` would quietly do what the
+    // round-robin path refuses to, hand someone their own submission, and a
+    // conflicted draft would be dropped from the run instead of rejected.
     const manifestSubmissions: Array<{ id: number; profile_id: string | null; assignment_group_id: number | null }> =
       [];
     for (let i = 0; i < submissionIds.length; i += 500) {
@@ -678,14 +698,19 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       const unknown = requested.filter((g) => !staffProfileIds.has(g));
       if (unknown.length > 0) {
         throw new CLICommandError(
-          `These graders are not active graders/instructors in the class: ${unknown.join(", ")}`,
+          "These graders are not active graders/instructors whose role can grade submissions " +
+            `(grade_submissions) in the class: ${unknown.join(", ")}`,
           400
         );
       }
       pool = requested;
     }
     if (pool.length === 0) {
-      throw new CLICommandError("No active graders or instructors in this class to assign work to", 400);
+      throw new CLICommandError(
+        "No active graders or instructors whose role can grade submissions (grade_submissions) in this class " +
+          "to assign work to",
+        400
+      );
     }
 
     const allActive = await pageAll<{
@@ -810,14 +835,25 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       }
     }
 
-    const plan = planStaleRetargets(flat);
+    const excludedBySubmission = await buildConflictExclusions(supabase, classData.id, submissions);
+
+    // A stale row is not repointed when its reviewer must not have the current submission:
+    // bulk_assign_reviews would skip a conflicted retarget, and refuse the whole call for a
+    // reviewer who can no longer be given reviews. Such a row stops counting as coverage, so
+    // the allocator gives the current submission to someone else, and it is reported for
+    // clearing.
+    const plan = planStaleRetargets(flat, (row) => {
+      if (excludedBySubmission.get(row.activeSubmissionId)?.has(row.assignee)) return "grading_conflict";
+      if (!staffProfileIds.has(row.assignee)) return "assignee_ineligible";
+      return null;
+    });
     existing.push(...plan.existing);
     retargetDrafts.push(...plan.retargetDrafts);
     for (const [rowId, dueDate] of plan.staleDueDates) staleDueDates.set(rowId, dueDate);
     // Counted in rows, which is what the operator has to go and clear.
     staleCollisionCount = plan.contestedRowIds.length;
-
-    const excludedBySubmission = await buildConflictExclusions(supabase, classData.id, submissions);
+    staleBlocked = plan.blockedRows;
+    retargetRows = flat.filter((row) => plan.staleDueDates.has(row.rowId));
 
     allocation = allocateRoundRobin({
       submissionIds: submissions.map((s) => s.id),
@@ -851,6 +887,14 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
      * instead.
      */
     stale_collisions: staleCollisionCount,
+    /**
+     * Stale assignments not repointed, one entry per row, because their reviewer
+     * must not have the current submission: `grading_conflict` (a grading
+     * conflict with, or being, one of its submitters) or `assignee_ineligible`
+     * (their role is disabled or can't grade submissions). The current submission
+     * is drafted to someone else; clear these rows.
+     */
+    stale_skipped: staleBlocked,
     unassignable: allocation?.unassignable ?? []
   };
 
@@ -901,7 +945,13 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
 
   // The RPC traps its own exceptions and reports them in the payload, so a
   // missing PostgREST error does not mean the work succeeded.
-  const result = (rpcResult ?? {}) as { success?: boolean; error?: string; error_code?: string };
+  const result = (rpcResult ?? {}) as {
+    success?: boolean;
+    error?: string;
+    error_code?: string;
+    skipped_conflicts?: number;
+    skipped_conflict_submission_ids?: number[];
+  };
   if (result.success !== true) {
     throw new CLICommandError(
       `bulk_assign_reviews reported failure: ${result.error ?? "unknown error"}${
@@ -909,6 +959,31 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       }`,
       statusForRpcErrorCode(result.error_code)
     );
+  }
+
+  // The RPC skips a draft whose reviewer has a grading conflict with the submission. The plan
+  // already left those out, so this only happens when a conflict was recorded after it was
+  // built. A skipped retarget names the stale submission, which no other draft does: report its
+  // row as skipped rather than repaired, and leave its deadline alone.
+  const rpcSkippedSubmissions = new Set(result.skipped_conflict_submission_ids ?? []);
+  let retargetedStale = retargetCount;
+  if (rpcSkippedSubmissions.size > 0) {
+    retargetedStale -= drafts
+      .slice(0, retargetCount)
+      .filter((draft) => rpcSkippedSubmissions.has(draft.submission_id)).length;
+    const seenRows = new Set<number>();
+    for (const row of retargetRows) {
+      if (!rpcSkippedSubmissions.has(row.rawSubmissionId) || seenRows.has(row.rowId)) continue;
+      seenRows.add(row.rowId);
+      deadlinesToRestore.delete(row.rowId);
+      staleBlocked.push({
+        review_assignment_id: row.rowId,
+        assignee_profile_id: row.assignee,
+        stale_submission_id: row.rawSubmissionId,
+        submission_id: row.activeSubmissionId,
+        reason: "grading_conflict"
+      });
+    }
   }
 
   // Undo the deadline rewrite the RPC applied to repaired rows. Grouped by value
@@ -945,7 +1020,16 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
 
   return {
     success: true,
-    data: { ...response, dry_run: false, result: rpcResult, deadlines_preserved: deadlinesRestored }
+    data: {
+      ...response,
+      dry_run: false,
+      retargeted_stale: retargetedStale,
+      stale_skipped: staleBlocked,
+      /** Drafts bulk_assign_reviews skipped for a grading conflict recorded after the plan was built. */
+      skipped_conflicts: result.skipped_conflicts ?? 0,
+      result: rpcResult,
+      deadlines_preserved: deadlinesRestored
+    }
   };
 }
 
@@ -960,8 +1044,9 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
  */
 function statusForRpcErrorCode(errorCode: string | undefined): number {
   switch (errorCode) {
-    // Raised deliberately: an assignee is not a grader or instructor of the class,
-    // or the caller lacks manage_review_assignments.
+    // Raised deliberately: an assignee is not an active grader or instructor of the
+    // class whose role holds grade_submissions, or the caller lacks
+    // manage_review_assignments.
     case "42501": // insufficient_privilege
       return 403;
     // Raised deliberately: a submission, rubric part, or assignment does not
