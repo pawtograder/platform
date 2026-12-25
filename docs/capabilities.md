@@ -278,7 +278,10 @@ only, so a grader holds it only when an instructor gives it to their role, such 
   don't depend on the capability.
 - **Grading automation** (`20261225110000`): the grading profile, assignment policy and reminder
   settings tables, and Run Auto-Assign Now, the coverage counts and clearing tombstones on the
-  Auto-Assignment tab.
+  Auto-Assignment tab. A tombstone is recorded whenever a review assignment on an assignment's
+  grading rubric is deleted, unless Reassign hands it to another grader or its submission, rubric or
+  assignment goes with it, whether or not the assignment has automation turned on. Reviews removed before automation is turned on therefore
+  keep those submissions from being assigned until the tombstones are cleared.
 
 These stay instructor-only: creating and editing one review assignment directly (the
 `review_assignments` INSERT and UPDATE policies, used by Assign Single Review and the edit dialog),
