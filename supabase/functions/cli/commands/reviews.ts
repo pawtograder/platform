@@ -563,6 +563,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   let staleBlocked: BlockedStaleRow[] = [];
   /** The stale rows the retarget drafts repoint, to account for any the RPC skips. */
   let retargetRows: ExistingAssignmentRow[] = [];
+  /** The planned submissions, to check grading conflicts again for a retarget the RPC skipped. */
+  let plannedSubmissions: Array<{ id: number; profile_id: string | null; assignment_group_id: number | null }> = [];
 
   if (p.drafts !== undefined && p.drafts !== null) {
     drafts = parseDraftManifest(p.drafts);
@@ -768,6 +770,7 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       excludeStubs: p.include_non_submitters !== true && assignment.repo_mode !== "no_submission"
     });
     const submissions = assignable.submissions;
+    plannedSubmissions = submissions;
     submissionsExcluded = assignable.excluded;
 
     if (submissions.length === 0) {
@@ -1027,7 +1030,35 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       ? null
       : new Map((currentRows ?? []).map((row) => [row.id, row.submission_id]));
   }
-  const retargetOutcome = reconcileRetargetOutcome(retargetRows, rpcSkipped, currentSubmissionByRowId);
+  // A row whose stale submission is in both skip lists was skipped for whichever applies to its
+  // reviewer, so that reviewer's grading conflicts are read again. This takes two rows on one stale
+  // submission, under by-part grading, skipped for different reasons, so it is rare. If the read
+  // fails, such a row is reported as a conflict, the check the RPC makes first.
+  const ambiguousActiveIds = new Set(
+    retargetRows
+      .filter(
+        (row) =>
+          !rpcSkipped.retargetSkippedRowIds.has(row.rowId) &&
+          rpcSkipped.conflictSubmissionIds.has(row.rawSubmissionId) &&
+          rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId)
+      )
+      .map((row) => row.activeSubmissionId)
+  );
+  let conflictsNow: Map<number, Set<string>> | null = null;
+  if (ambiguousActiveIds.size > 0) {
+    try {
+      conflictsNow = await buildConflictExclusions(
+        supabase,
+        classData.id,
+        plannedSubmissions.filter((submission) => ambiguousActiveIds.has(submission.id))
+      );
+    } catch {
+      conflictsNow = null;
+    }
+  }
+  const retargetOutcome = reconcileRetargetOutcome(retargetRows, rpcSkipped, currentSubmissionByRowId, (row) =>
+    conflictsNow ? (conflictsNow.get(row.activeSubmissionId)?.has(row.assignee) ?? false) : undefined
+  );
   for (const row of retargetOutcome.skippedRows) {
     // A row the RPC declined to move had its deadline rewritten before that, so it is restored
     // like a repaired one. The other skips happened before the RPC touched the row.

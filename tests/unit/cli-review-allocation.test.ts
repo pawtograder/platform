@@ -772,6 +772,42 @@ describe("reconcileRetargetOutcome", () => {
     ]);
     expect(outcome.unverifiedRowIds).toEqual([]);
   });
+  it("labels each row on a submission in both skip lists by its own reviewer (#1543 delta L4)", () => {
+    // By-part grading: X (ta-1, part 1) and Y (ta-2, part 2) on stale submission 100. A conflict
+    // between ta-1 and the student was recorded mid-run, and automation gave submission 100 to
+    // ta-3, so the RPC skipped both and reported 100 in both lists. Only ta-1 has the conflict.
+    const x = row({ rowId: 1, assignee: "ta-1", rubricPartId: 1 });
+    const y = row({ rowId: 2, assignee: "ta-2", rubricPartId: 2 });
+    const skipped = { conflictSubmissionIds: [100], autoAssignedSubmissionIds: [100] };
+    const pointsAt = new Map([
+      [1, 100],
+      [2, 100]
+    ]);
+    const reasons = (outcome: ReturnType<typeof reconcileRetargetOutcome>) =>
+      outcome.skippedRows.map((skippedRow) => [skippedRow.review_assignment_id, skippedRow.reason]);
+
+    const conflictedNow = jest.fn((r: ExistingAssignmentRow) => r.assignee === "ta-1");
+    expect(reasons(reconcileRetargetOutcome([x, y], skipped, pointsAt, conflictedNow))).toEqual([
+      [1, "grading_conflict"],
+      [2, "auto_assigned"]
+    ]);
+    // Asked only about rows whose submission is in both lists.
+    const single = row({ rowId: 3, assignee: "ta-2", rawSubmissionId: 101, activeSubmissionId: 201 });
+    conflictedNow.mockClear();
+    reconcileRetargetOutcome(
+      [single],
+      { conflictSubmissionIds: [101], autoAssignedSubmissionIds: [] },
+      new Map([[3, 101]]),
+      conflictedNow
+    );
+    expect(conflictedNow).not.toHaveBeenCalled();
+    // When the conflicts could not be read again, both fall back to the RPC's first check.
+    expect(reasons(reconcileRetargetOutcome([x, y], skipped, pointsAt, () => undefined))).toEqual([
+      [1, "grading_conflict"],
+      [2, "grading_conflict"]
+    ]);
+  });
+
   it("reports a repair the RPC would not move onto a current submission already assigned (#1543 delta L3)", () => {
     // Grading automation assigned current submissions 200 and 201 after the plan was built. The
     // RPC leaves rows 1 and 2 on their stale submissions and names them, so no read-back is needed

@@ -531,8 +531,10 @@ export interface RetargetOutcome {
  * read failed (null), is unverified: it is reported neither as repaired nor as needing clearing,
  * and a later run that still finds it stale plans it again.
  *
- * A skipped row on a submission in both lists is reported as a grading conflict, the check the RPC
- * makes first.
+ * A skipped row on a submission in both lists was skipped for whichever applies to its reviewer.
+ * `conflictedNow` says whether the reviewer has a grading conflict with the submission now; it is
+ * asked only for such rows, and when it does not know (undefined) the row is reported as a grading
+ * conflict, the check the RPC makes first.
  *
  * Rows are counted once, however many rubric parts they cover, so the count matches the
  * per-row `stale_skipped` list printed next to it.
@@ -544,7 +546,8 @@ export function reconcileRetargetOutcome(
     autoAssignedSubmissionIds: Iterable<number>;
     retargetSkippedRowIds?: Iterable<number>;
   },
-  currentSubmissionByRowId: ReadonlyMap<number, number> | null
+  currentSubmissionByRowId: ReadonlyMap<number, number> | null,
+  conflictedNow: (row: ExistingAssignmentRow) => boolean | undefined = () => undefined
 ): RetargetOutcome {
   const conflicted = new Set(skipped.conflictSubmissionIds);
   const autoAssigned = new Set(skipped.autoAssignedSubmissionIds);
@@ -576,7 +579,8 @@ export function reconcileRetargetOutcome(
     if (current === undefined) {
       outcome.unverifiedRowIds.push(row.rowId);
     } else if (current === row.rawSubmissionId) {
-      skip(row, inConflicts ? "grading_conflict" : "auto_assigned");
+      const conflictApplies = inConflicts && (!inAutoAssigned || conflictedNow(row) !== false);
+      skip(row, conflictApplies ? "grading_conflict" : "auto_assigned");
     } else {
       outcome.retargetedCount++;
     }
