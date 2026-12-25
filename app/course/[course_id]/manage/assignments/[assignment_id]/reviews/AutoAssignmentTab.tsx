@@ -90,6 +90,7 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [runningNow, setRunningNow] = useState(false);
+  const [clearingTombstones, setClearingTombstones] = useState(false);
 
   const [assignment, setAssignment] = useState<AssignmentSummary | null>(null);
   const [profiles, setProfiles] = useState<CourseGradingProfileRow[]>([]);
@@ -110,6 +111,14 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
   const [customDueHoursInput, setCustomDueHoursInput] = useState("72");
   const [excludeFromReminders, setExcludeFromReminders] = useState(false);
   const [initialSnapshot, setInitialSnapshot] = useState<FormSnapshot | null>(null);
+
+  const applyCoverage = useCallback((coverage: AssignmentAutoAssignCoverage | null) => {
+    setActiveSubmissionsCount(coverage?.eligible_submission_count ?? 0);
+    setAssignedReviewsCount(coverage?.assigned_submission_count ?? 0);
+    setDisabledGraderReviewCount(coverage?.disabled_grader_review_count ?? 0);
+    setTombstonedSubmissionCount(coverage?.tombstoned_submission_count ?? 0);
+    setRubricChecksCount(coverage?.rubric_checks_count ?? 0);
+  }, []);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -209,19 +218,14 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
       setExcludeFromReminders(hydratedSnapshot.excludeFromReminders);
       setInitialSnapshot(hydratedSnapshot);
 
-      const coverage = (coverageRes.data as unknown as AssignmentAutoAssignCoverage | null) ?? null;
-      setActiveSubmissionsCount(coverage?.eligible_submission_count ?? 0);
-      setAssignedReviewsCount(coverage?.assigned_submission_count ?? 0);
-      setDisabledGraderReviewCount(coverage?.disabled_grader_review_count ?? 0);
-      setTombstonedSubmissionCount(coverage?.tombstoned_submission_count ?? 0);
-      setRubricChecksCount(coverage?.rubric_checks_count ?? 0);
+      applyCoverage((coverageRes.data as unknown as AssignmentAutoAssignCoverage | null) ?? null);
       setHydrated(true);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to load auto-assignment settings.");
     } finally {
       setLoading(false);
     }
-  }, [assignmentId, courseId, supabase]);
+  }, [applyCoverage, assignmentId, courseId, supabase]);
 
   useEffect(() => {
     void loadData();
@@ -397,6 +401,38 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
       });
     } finally {
       setRunningNow(false);
+    }
+  };
+
+  // Removes this assignment's "manually unassigned" records so automation assigns those
+  // submissions again. Refreshes only the coverage counts, leaving unsaved form edits alone.
+  const handleClearTombstones = async () => {
+    setClearingTombstones(true);
+    try {
+      const { data, error } = await supabase.rpc("clear_auto_assign_review_tombstones", {
+        p_assignment_id: assignmentId
+      });
+      if (error) throw error;
+      const cleared = data ?? 0;
+      toaster.success({
+        title: "Auto-assignment resumed",
+        description:
+          cleared > 0
+            ? "Those submissions will be assigned on the next automatic run, or now with Run Auto-Assign Now."
+            : "There were no manually unassigned submissions to resume."
+      });
+      const { data: coverage, error: coverageError } = await supabase.rpc("get_assignment_auto_assign_coverage", {
+        p_assignment_id: assignmentId
+      });
+      if (coverageError) throw coverageError;
+      applyCoverage((coverage as unknown as AssignmentAutoAssignCoverage | null) ?? null);
+    } catch (err) {
+      toaster.error({
+        title: "Could not resume auto-assignment",
+        description: err instanceof Error ? err.message : "Could not clear manually unassigned submissions."
+      });
+    } finally {
+      setClearingTombstones(false);
     }
   };
 
@@ -687,10 +723,22 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
                 </HStack>
 
                 {tombstonedSubmissionCount > 0 && (
-                  <Text fontSize="xs" color="fg.muted">
-                    {tombstonedSubmissionCount} manually unassigned submission
-                    {tombstonedSubmissionCount === 1 ? "" : "s"} will not be re-assigned automatically.
-                  </Text>
+                  <HStack justify="space-between" align="flex-start" gap={2}>
+                    <Text fontSize="xs" color="fg.muted">
+                      {tombstonedSubmissionCount} manually unassigned submission
+                      {tombstonedSubmissionCount === 1 ? "" : "s"} will not be re-assigned automatically, including
+                      later resubmissions by the same student or group.
+                    </Text>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      onClick={() => void handleClearTombstones()}
+                      loading={clearingTombstones}
+                      disabled={clearingTombstones}
+                    >
+                      Resume auto-assignment
+                    </Button>
+                  </HStack>
                 )}
 
                 {disabledGraderReviewCount > 0 && (

@@ -15523,6 +15523,10 @@ export type Database = {
         Args: { p_assignment_id: number; p_class_id: number };
         Returns: Json;
       };
+      clear_auto_assign_review_tombstones: {
+        Args: { p_assignment_id: number };
+        Returns: number;
+      };
       clear_discord_tracking_for_class: {
         Args: { p_class_id: number };
         Returns: undefined;

@@ -698,7 +698,102 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
--- 8. Registered submission delete paths clear tombstones. auto_assign_review_tombstones references
+-- 8. A tombstone covers the student's later submissions, and staff can clear an assignment's
+--    tombstones to resume automation
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_a bigint := (SELECT v_bigint FROM fx WHERE k = 'a_bulk');
+  v_rubric_id bigint := (SELECT v_bigint FROM fx WHERE k = 'rubric_bulk');
+  v_sub_b1 bigint;
+  v_sub_b1_new bigint;
+  v_res jsonb;
+  v_cov jsonb;
+BEGIN
+  SELECT s.id INTO v_sub_b1
+  FROM public.submissions s
+  WHERE s.assignment_id = v_a AND s.profile_id = pg_temp.p(9) AND s.is_active;
+
+  -- An instructor unassigns s1, then s1 resubmits.
+  DELETE FROM public.review_assignments WHERE submission_id = v_sub_b1 AND rubric_id = v_rubric_id;
+  PERFORM pg_temp.ok(
+    EXISTS (SELECT 1 FROM public.auto_assign_review_tombstones WHERE submission_id = v_sub_b1 AND rubric_id = v_rubric_id),
+    'fixture: unassigning s1 records a tombstone'
+  );
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active)
+  VALUES (v_a, 991101, pg_temp.p(9), 'org/b1', 'shab1-resubmit', 2, 1, true)
+  RETURNING id INTO v_sub_b1_new;
+  PERFORM pg_temp.ok(
+    (SELECT is_active FROM public.submissions WHERE id = v_sub_b1_new)
+    AND NOT (SELECT is_active FROM public.submissions WHERE id = v_sub_b1),
+    'fixture: the resubmission is the active submission'
+  );
+
+  v_res := public._auto_assign_reviews_for_assignment(v_a);
+  PERFORM pg_temp.ok(
+    (v_res->>'assigned_count')::integer = 0
+    AND NOT EXISTS (SELECT 1 FROM public.review_assignments WHERE submission_id = v_sub_b1_new),
+    'the engine does not assign a resubmission by a student whose earlier submission was unassigned: ' || v_res::text
+  );
+  PERFORM pg_temp.ok(
+    NOT (v_a = ANY (public._select_grading_automation_cron_assignments())),
+    'the cron selector does not pick an assignment whose only unassigned submission is tombstoned via its student'
+  );
+  v_cov := public.get_assignment_auto_assign_coverage(v_a);
+  PERFORM pg_temp.ok(
+    (v_cov->>'tombstoned_submission_count')::integer = 1,
+    'coverage counts the resubmission as manually unassigned: ' || v_cov::text
+  );
+
+  INSERT INTO fx (k, v_bigint) VALUES ('sub_b1_new', v_sub_b1_new);
+END $$;
+
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  v_a bigint := (SELECT v_bigint FROM fx WHERE k = 'a_bulk');
+  v_cleared integer;
+BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u('outsider'));
+  PERFORM pg_temp.expect_state(
+    format('SELECT public.clear_auto_assign_review_tombstones(%s)', v_a),
+    '42501',
+    'a user without manage_review_assignments cannot clear tombstones'
+  );
+  PERFORM pg_temp.as_user(pg_temp.u('s1'));
+  PERFORM pg_temp.expect_state(
+    format('SELECT public.clear_auto_assign_review_tombstones(%s)', v_a),
+    '42501',
+    'a student cannot clear tombstones'
+  );
+
+  PERFORM pg_temp.as_user(pg_temp.u('inst'));
+  v_cleared := public.clear_auto_assign_review_tombstones(v_a);
+  PERFORM pg_temp.ok(v_cleared = 1, 'an instructor clears the assignment''s tombstone: ' || v_cleared);
+END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+DO $$
+DECLARE
+  v_a bigint := (SELECT v_bigint FROM fx WHERE k = 'a_bulk');
+  v_sub_b1_new bigint := (SELECT v_bigint FROM fx WHERE k = 'sub_b1_new');
+  v_res jsonb;
+BEGIN
+  PERFORM pg_temp.ok(
+    NOT EXISTS (SELECT 1 FROM public.auto_assign_review_tombstones WHERE assignment_id = v_a),
+    'clear_auto_assign_review_tombstones deletes the assignment''s tombstones'
+  );
+  v_res := public._auto_assign_reviews_for_assignment(v_a);
+  PERFORM pg_temp.ok(
+    (v_res->>'assigned_count')::integer = 1
+    AND EXISTS (SELECT 1 FROM public.review_assignments WHERE submission_id = v_sub_b1_new),
+    'after clearing, the engine assigns the resubmission: ' || v_res::text
+  );
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 9. Registered submission delete paths clear tombstones. auto_assign_review_tombstones references
 --    submissions with NO ACTION, and both paths delete review_assignments (which records
 --    tombstones) before deleting submissions, so a path that missed the table would fail with 23503.
 -- ---------------------------------------------------------------------------------------------

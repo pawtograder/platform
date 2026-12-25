@@ -11,7 +11,9 @@
 --     rather than silently falling back to stale inline defaults.
 --   * `auto_assign_review_tombstones` records manually unassigned / cleared `(submission_id, rubric_id)`
 --     pairs via an `AFTER DELETE` trigger on `review_assignments` so instructors can unassign or
---     clear reviews without the 5-minute cron recreating them.
+--     clear reviews without the 5-minute cron recreating them. A tombstone covers every
+--     submission by the same student or group, so a resubmission stays unassigned, and
+--     `clear_auto_assign_review_tombstones(bigint)` lets staff turn automation back on.
 --   * One unified, idempotent `_auto_assign_reviews_for_assignment(bigint)` bulk-inserts all
 --     planned `review_assignments` in a single statement per assignment (hitting the bulk realtime
 --     broadcast path), waits for lab-section deadlines, extensions, and automatic late-token
@@ -559,6 +561,9 @@ WITH CHECK (true);
 -- Tombstones for manually deleted or cleared review assignments (service_role only).
 -- Prevents the 5-minute auto-assignment cron from recreating a review an instructor deliberately
 -- unassigned or cleared (e.g., via ReviewsTable delete or clear_unfinished_review_assignments).
+-- The engine, the cron selector and the coverage RPC treat a tombstone as covering every
+-- submission by the same student or group for that assignment, so a resubmission does not undo
+-- the unassignment. clear_auto_assign_review_tombstones(bigint) removes an assignment's tombstones.
 CREATE TABLE IF NOT EXISTS public.auto_assign_review_tombstones (
   -- NO ACTION like every foreign key into submissions: the registered delete paths below clear
   -- these rows explicitly (scripts/CheckDeletePaths.ts).
@@ -1985,9 +1990,16 @@ BEGIN
       )
       AND NOT EXISTS (
         SELECT 1
-        FROM public.auto_assign_review_tombstones t
-        WHERE t.submission_id = s.id
-          AND t.rubric_id = v_assignment.grading_rubric_id
+        FROM public.submissions ts
+        JOIN public.auto_assign_review_tombstones t
+          ON t.submission_id = ts.id
+         AND t.rubric_id = v_assignment.grading_rubric_id
+        WHERE ts.assignment_id = v_assignment.id
+          AND (
+            ts.id = s.id
+            OR ts.assignment_group_id = s.assignment_group_id
+            OR (s.assignment_group_id IS NULL AND ts.assignment_group_id IS NULL AND ts.profile_id = s.profile_id)
+          )
       )
     ORDER BY s.created_at ASC, s.id ASC
   LOOP
@@ -2223,9 +2235,18 @@ BEGIN
     )
     OR EXISTS (
       SELECT 1
-      FROM public.auto_assign_review_tombstones t
-      WHERE t.submission_id = p.submission_id
-        AND t.rubric_id = v_assignment.grading_rubric_id
+      FROM public.submissions ps
+      JOIN public.submissions ts
+        ON ts.assignment_id = ps.assignment_id
+       AND (
+         ts.id = ps.id
+         OR ts.assignment_group_id = ps.assignment_group_id
+         OR (ps.assignment_group_id IS NULL AND ts.assignment_group_id IS NULL AND ts.profile_id = ps.profile_id)
+       )
+      JOIN public.auto_assign_review_tombstones t
+        ON t.submission_id = ts.id
+       AND t.rubric_id = v_assignment.grading_rubric_id
+      WHERE ps.id = p.submission_id
     );
   END IF;
 
@@ -2406,7 +2427,7 @@ BEGIN
   END IF;
 
   WITH eligible_subs AS (
-    SELECT s.id
+    SELECT s.id, s.assignment_group_id, s.profile_id
     FROM public.submissions s
     WHERE s.assignment_id = v_assignment.id
       AND s.class_id = v_assignment.class_id
@@ -2470,9 +2491,16 @@ BEGIN
         )
         AND EXISTS (
           SELECT 1
-          FROM public.auto_assign_review_tombstones t
-          WHERE t.submission_id = eligible_subs.id
-            AND t.rubric_id = v_assignment.grading_rubric_id
+          FROM public.submissions ts
+          JOIN public.auto_assign_review_tombstones t
+            ON t.submission_id = ts.id
+           AND t.rubric_id = v_assignment.grading_rubric_id
+          WHERE ts.assignment_id = v_assignment.id
+            AND (
+              ts.id = eligible_subs.id
+              OR ts.assignment_group_id = eligible_subs.assignment_group_id
+              OR (eligible_subs.assignment_group_id IS NULL AND ts.assignment_group_id IS NULL AND ts.profile_id = eligible_subs.profile_id)
+            )
         )
       )::integer
     END
@@ -2510,6 +2538,56 @@ $$;
 
 REVOKE ALL ON FUNCTION public.get_assignment_auto_assign_coverage(bigint) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.get_assignment_auto_assign_coverage(bigint) TO authenticated, service_role;
+
+-- "Resume auto-assignment" on Assignment -> Reviews -> Auto-Assignment. Deletes the assignment's
+-- tombstones so the next run assigns those submissions again, and clears next_check_at so that
+-- run is the next cron sweep. The assignment is looked up only within the caller's
+-- manage_review_assignments classes, so a missing id and another course's id fail alike.
+CREATE OR REPLACE FUNCTION public.clear_auto_assign_review_tombstones(p_assignment_id bigint)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_is_service boolean := COALESCE(auth.role(), '') = 'service_role';
+  v_assignment_id bigint;
+  v_cleared integer := 0;
+BEGIN
+  SELECT a.id INTO v_assignment_id
+  FROM public.assignments a
+  WHERE a.id = p_assignment_id
+    AND (
+      v_is_service
+      OR a.class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))
+    );
+
+  IF v_assignment_id IS NULL THEN
+    IF v_is_service THEN
+      RAISE EXCEPTION 'Assignment % not found', p_assignment_id;
+    END IF;
+    RAISE EXCEPTION 'Access denied: manage_review_assignments capability required'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  DELETE FROM public.auto_assign_review_tombstones t
+  WHERE t.assignment_id = v_assignment_id;
+  GET DIAGNOSTICS v_cleared = ROW_COUNT;
+
+  IF v_cleared > 0 THEN
+    UPDATE public.assignment_grading_policies gp
+    SET next_check_at = NULL,
+        updated_at = now()
+    WHERE gp.assignment_id = v_assignment_id
+      AND gp.next_check_at IS NOT NULL;
+  END IF;
+
+  RETURN v_cleared;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.clear_auto_assign_review_tombstones(bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.clear_auto_assign_review_tombstones(bigint) TO authenticated, service_role;
 
 -- ---------------------------------------------------------------------------------------------
 -- 4b. Manual bulk assignment serializes with the engine
@@ -3666,9 +3744,16 @@ AS $$
             )
             AND NOT EXISTS (
               SELECT 1
-              FROM public.auto_assign_review_tombstones t
-              WHERE t.submission_id = s_new.id
-                AND t.rubric_id = a.grading_rubric_id
+              FROM public.submissions ts
+              JOIN public.auto_assign_review_tombstones t
+                ON t.submission_id = ts.id
+               AND t.rubric_id = a.grading_rubric_id
+              WHERE ts.assignment_id = a.id
+                AND (
+                  ts.id = s_new.id
+                  OR ts.assignment_group_id = s_new.assignment_group_id
+                  OR (s_new.assignment_group_id IS NULL AND ts.assignment_group_id IS NULL AND ts.profile_id = s_new.profile_id)
+                )
             )
         )
       )
@@ -3728,9 +3813,16 @@ AS $$
                 )
                 AND NOT EXISTS (
                   SELECT 1
-                  FROM public.auto_assign_review_tombstones t
-                  WHERE t.submission_id = s.id
-                    AND t.rubric_id = a.grading_rubric_id
+                  FROM public.submissions ts
+                  JOIN public.auto_assign_review_tombstones t
+                    ON t.submission_id = ts.id
+                   AND t.rubric_id = a.grading_rubric_id
+                  WHERE ts.assignment_id = a.id
+                    AND (
+                      ts.id = s.id
+                      OR ts.assignment_group_id = s.assignment_group_id
+                      OR (s.assignment_group_id IS NULL AND ts.assignment_group_id IS NULL AND ts.profile_id = s.profile_id)
+                    )
                 )
             )
           )
@@ -3799,9 +3891,16 @@ AS $$
               )
               AND NOT EXISTS (
                 SELECT 1
-                FROM public.auto_assign_review_tombstones t
-                WHERE t.submission_id = s.id
-                  AND t.rubric_id = a.grading_rubric_id
+                FROM public.submissions ts
+                JOIN public.auto_assign_review_tombstones t
+                  ON t.submission_id = ts.id
+                 AND t.rubric_id = a.grading_rubric_id
+                WHERE ts.assignment_id = a.id
+                  AND (
+                    ts.id = s.id
+                    OR ts.assignment_group_id = s.assignment_group_id
+                    OR (s.assignment_group_id IS NULL AND ts.assignment_group_id IS NULL AND ts.profile_id = s.profile_id)
+                  )
               )
           )
         )

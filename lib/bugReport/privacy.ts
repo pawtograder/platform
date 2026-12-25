@@ -2798,6 +2798,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   cleanup_unprovisioned_repositories: "none",
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe. Its raised messages contain only ids.
   clear_all_incomplete_review_assignments: { $: "none", "$.error": "free_text" },
+  clear_auto_assign_review_tombstones: "none",
   clear_discord_tracking_for_class: "none",
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe.
   clear_incomplete_assignments_for_user: { $: "none", "$.error": "free_text" },
