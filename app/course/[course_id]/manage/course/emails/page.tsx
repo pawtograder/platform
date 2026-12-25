@@ -1,15 +1,7 @@
 "use client";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
-import {
-  Assignment,
-  ClassSection,
-  Course,
-  Submission,
-  Tag,
-  UserRole,
-  LabSection
-} from "@/utils/supabase/DatabaseTypes";
-import { Button, Field, Fieldset, Heading, Input, Box, Flex, Text, Checkbox } from "@chakra-ui/react";
+import { Assignment, ClassSection, Course, Tag, LabSection } from "@/utils/supabase/DatabaseTypes";
+import { Alert, Button, Field, Fieldset, Heading, Input, Box, Flex, Text, Checkbox } from "@chakra-ui/react";
 import { useList, useOne } from "@refinedev/core";
 import { CreatableSelect, Select } from "chakra-react-select";
 import { useEffect, useRef, useState } from "react";
@@ -26,7 +18,17 @@ import HistoryPage from "./historyList";
 import { formatInTimeZone } from "date-fns-tz";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
-import { useIsTableControllerReady, useTableControllerTableValues } from "@/lib/TableController";
+import {
+  useIsTableControllerReady,
+  useTableControllerLoadFailed,
+  useTableControllerTableValues
+} from "@/lib/TableController";
+import {
+  notSubmittedRecipients,
+  submittedRecipients,
+  useActiveAssignmentSubmissionsWithRecipients,
+  useClassUserRolesWithEmails
+} from "@/lib/emailAudience";
 import { LuCheck } from "react-icons/lu";
 import MdEditor from "@/components/ui/md-editor";
 /* types */
@@ -40,34 +42,6 @@ enum Audience {
   Submitted = "submitted",
   NotSubmitted = "notSubmitted"
 }
-type SubmissionWithUser = Submission & {
-  // emails for individual submissions
-  user_roles: {
-    users: {
-      email: string;
-      user_id: string;
-    };
-  } | null;
-  // emails for group submissions
-  assignment_groups: {
-    assignment_groups_members: {
-      user_roles: {
-        users: {
-          email: string;
-          user_id: string;
-        };
-      };
-    }[];
-  } | null;
-};
-
-export type UserRoleWithUserDetails = UserRole & {
-  users: {
-    email: string;
-    user_id: string;
-  };
-};
-
 function EmailsInnerPage() {
   const { course_id } = useParams();
   const { emailsToCreate, addEmails, addBatch } = useEmailManagement();
@@ -169,53 +143,17 @@ function EmailsInnerPage() {
     }
   });
 
-  const { data: userRolesData } = useList<UserRoleWithUserDetails>({
-    resource: "user_roles",
-    meta: {
-      select: "*, users!user_roles_user_id_fkey1(email, user_id)"
-    },
-    filters: [{ field: "class_id", operator: "eq", value: course_id }],
-    pagination: {
-      pageSize: 1000,
-      current: 1
-    }
-  });
+  // Enrollments and the chosen assignment's submissions are read page by page: a single read stops
+  // at PostgREST's 1,000-row cap, so in a large course "Not submitted" emailed students whose
+  // submission was past the cut, and enrollments past it got no email at all.
+  const { rows: userRoles, error: userRolesError } = useClassUserRolesWithEmails(Number(course_id));
+  const { rows: assignmentSubmissions, error: submissionsError } = useActiveAssignmentSubmissionsWithRecipients(
+    Number(course_id),
+    assignment?.id
+  );
 
-  const myEmail = userRolesData?.data.find((user) => user.user_id === enrollment.user_id)?.users.email;
-  const users = userRolesData?.data.map((item) => item.users);
-
-  const { data: submissionsData } = useList<SubmissionWithUser>({
-    resource: "submissions",
-    meta: {
-      select: `
-      *,
-        user_roles!submissions_profile_id_fkey (
-          users!user_roles_user_id_fkey1 (
-            email, user_id
-          )
-        ),
-        assignment_groups!submissions_assignment_group_id_fkey (
-          assignment_groups_members!assignment_groups_members_assignment_group_id_fkey (
-            user_roles!assignment_groups_members_profile_id_fkey1(
-              users!user_roles_user_id_fkey1 (
-                email, user_id
-              )
-            )
-          )
-        )
-      `
-    },
-    filters: [
-      { field: "class_id", operator: "eq", value: course_id },
-      { field: "is_active", operator: "eq", value: true }
-    ],
-    queryOptions: {
-      enabled: !!course_id
-    },
-    pagination: {
-      pageSize: 1000
-    }
-  });
+  const myEmail = userRoles?.find((user) => user.user_id === enrollment.user_id)?.users.email;
+  const users = userRoles?.map((item) => item.users);
 
   const { data: classSectionsData } = useList<ClassSection>({
     resource: "class_sections",
@@ -288,21 +226,40 @@ function EmailsInnerPage() {
   const labSectionsReady = useIsTableControllerReady(courseController.labSections);
   const labSectionMeetingsReady = useIsTableControllerReady(courseController.labSectionMeetings);
   const labScheduleReady = userRolesReady && labSectionsReady && labSectionMeetingsReady;
+  const exceptionsLoadFailed = useTableControllerLoadFailed(courseController.assignmentDueDateExceptions);
+  const groupsLoadFailed = useTableControllerLoadFailed(courseController.assignmentGroupsWithMembers);
+  const userRolesLoadFailed = useTableControllerLoadFailed(courseController.userRolesWithProfiles);
+  const labSectionsLoadFailed = useTableControllerLoadFailed(courseController.labSections);
+  const labSectionMeetingsLoadFailed = useTableControllerLoadFailed(courseController.labSectionMeetings);
 
-  const needsAssignmentDeadlineData =
+  const isAssignmentAudience =
     Boolean(assignment) && (choice?.value === Audience.Submitted || choice?.value === Audience.NotSubmitted);
+  const isLabRelativeDeadline = assignment?.minutes_due_after_lab != null;
+  const recipientDataReady = userRoles !== undefined && (!isAssignmentAudience || assignmentSubmissions !== undefined);
   const deadlineDataReady =
-    !needsAssignmentDeadlineData ||
-    (exceptionsReady && groupsReady && (assignment?.minutes_due_after_lab == null || labScheduleReady));
+    !isAssignmentAudience || (exceptionsReady && groupsReady && (!isLabRelativeDeadline || labScheduleReady));
+  // What could not be loaded for the chosen audience. Each of these leaves Add to Preview disabled
+  // for good, so say why instead of leaving a disabled button.
+  const failedLoads = [
+    userRolesError ? "enrollments" : null,
+    isAssignmentAudience && submissionsError ? "submissions" : null,
+    isAssignmentAudience && exceptionsLoadFailed ? "due-date exceptions" : null,
+    isAssignmentAudience && groupsLoadFailed ? "groups" : null,
+    isAssignmentAudience &&
+    isLabRelativeDeadline &&
+    (userRolesLoadFailed || labSectionsLoadFailed || labSectionMeetingsLoadFailed)
+      ? "the lab schedule"
+      : null
+  ].filter((what): what is string => what !== null);
 
   /**
    * Adds all mail to the "preview" section based on the current values in form.
    */
   const prepareMail = () => {
-    if (!deadlineDataReady) {
+    if (!recipientDataReady || !deadlineDataReady) {
       toaster.warning({
-        title: "Still loading deadline data",
-        description: "Wait a moment for groups and due-date exceptions to finish loading."
+        title: "Still loading recipients",
+        description: "Wait a moment for enrollments, submissions, groups and due-date exceptions to finish loading."
       });
       return;
     }
@@ -336,7 +293,7 @@ function EmailsInnerPage() {
    * @returns text with {} template variables replaced with specific information
    */
   const replaceTemplateVariables = (text: string, user_id: string) => {
-    const profile_id = userRolesData?.data.find((role) => {
+    const profile_id = userRoles?.find((role) => {
       return role.user_id === user_id;
     })?.private_profile_id;
     const group = assignment && profile_id ? userGroup(profile_id) : null;
@@ -348,10 +305,10 @@ function EmailsInnerPage() {
     const due_date = assignment && profile_id ? userDueDate(profile_id, group?.id) : null;
     const assignment_url = assignment ? `${baseUrl}/course/${course_id}/assignments/${assignment.id}` : null;
     const class_section = classSectionsData?.data.find(
-      (section) => userRolesData?.data.find((user) => user.user_id === user_id)?.class_section_id === section.id
+      (section) => userRoles?.find((user) => user.user_id === user_id)?.class_section_id === section.id
     );
     const lab_section = labSectionsData?.data.find(
-      (section) => userRolesData?.data.find((user) => user.user_id === user_id)?.lab_section_id === section.id
+      (section) => userRoles?.find((user) => user.user_id === user_id)?.lab_section_id === section.id
     );
     let inserted_text = text;
     if (course_name) {
@@ -525,41 +482,11 @@ function EmailsInnerPage() {
    * @returns `{user_id:string, email:string}[]`
    */
   const getAssignmentIdentities = (assignment: Assignment, submissionStatus: string) => {
-    const submittedEmails =
-      submissionsData?.data
-        .filter((submission) => {
-          return submission.assignment_id == assignment.id;
-        })
-        .map((submission) => {
-          return submission.user_roles
-            ? [submission.user_roles.users]
-            : submission.assignment_groups
-              ? submission.assignment_groups.assignment_groups_members.map((member) => {
-                  return member.user_roles.users;
-                })
-              : [];
-        })
-        .reduce((prev, next) => {
-          return prev.concat(next);
-        }, []) ?? [];
+    const submissions = assignmentSubmissions ?? [];
     if (submissionStatus === "submitted") {
-      return submittedEmails;
+      return submittedRecipients(submissions, assignment.id);
     } else if (submissionStatus === "not submitted") {
-      const studentEmailsForClass =
-        userRolesData?.data
-          .filter((user) => {
-            return user.role === "student";
-          })
-          .map((user) => {
-            return user.users;
-          }) ?? [];
-      return studentEmailsForClass?.filter((email) => {
-        return !submittedEmails
-          .map((e) => {
-            return e.user_id;
-          })
-          .includes(email.user_id);
-      });
+      return notSubmittedRecipients(userRoles ?? [], submissions, assignment.id);
     }
     return [];
   };
@@ -578,8 +505,8 @@ function EmailsInnerPage() {
         return tag.profile_id;
       });
     const ids =
-      userRolesData?.data
-        .filter((user) => {
+      userRoles
+        ?.filter((user) => {
           return profile_ids.includes(user.private_profile_id);
         })
         .map((user) => {
@@ -609,8 +536,8 @@ function EmailsInnerPage() {
         ?.filter((leader) => labSectionIds.includes(leader.lab_section_id))
         .map((leader) => leader.profile_id) || [];
     return (
-      userRolesData?.data
-        .filter((userRole) => {
+      userRoles
+        ?.filter((userRole) => {
           // Filter by role
           if (!roles.includes(userRole.role)) {
             return false;
@@ -870,6 +797,7 @@ function EmailsInnerPage() {
                 !choice.value ||
                 !subjectLine ||
                 !body ||
+                !recipientDataReady ||
                 !deadlineDataReady ||
                 (choice.value === Audience.Tag && !tag) ||
                 ((choice.value === Audience.Submitted || choice.value === Audience.NotSubmitted) && !assignment)
@@ -877,11 +805,23 @@ function EmailsInnerPage() {
             >
               Add to Preview
             </Button>
+            {failedLoads.length > 0 ? (
+              <Alert.Root status="error" mt={2}>
+                <Alert.Title>Could not load {failedLoads.join(", ")}</Alert.Title>
+                <Alert.Description>
+                  Emails can&apos;t be prepared without this data. Refresh the page to try again.
+                </Alert.Description>
+              </Alert.Root>
+            ) : !recipientDataReady || !deadlineDataReady ? (
+              <Text fontSize="sm" color="fg.muted">
+                Loading recipients{isAssignmentAudience ? ", submissions and deadlines" : ""}…
+              </Text>
+            ) : null}
           </Field.Root>
         </Fieldset.Content>
       </Fieldset.Root>
 
-      <EmailPreviewAndSend userRoles={userRolesData?.data} />
+      <EmailPreviewAndSend userRoles={userRoles} />
     </Box>
   );
 }

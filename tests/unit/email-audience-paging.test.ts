@@ -1,0 +1,205 @@
+/**
+ * The course emails page read enrollments and active submissions with one request each. PostgREST
+ * returns at most 1,000 rows per request, and the submissions read covered every assignment in the
+ * class, unordered, so in a large course "Not submitted" emailed students who had submitted. These
+ * cover the loaders that replace those reads: every page, in id order, one assignment only.
+ */
+import { renderHook, waitFor } from "@testing-library/react";
+import { createClient } from "@supabase/supabase-js";
+import type { Database } from "@/utils/supabase/SupabaseTypes";
+import {
+  fetchActiveAssignmentSubmissionsWithRecipients,
+  fetchClassUserRolesWithEmails,
+  notSubmittedRecipients,
+  submittedRecipients,
+  useActiveAssignmentSubmissionsWithRecipients,
+  type SubmissionWithRecipients,
+  type UserRoleWithUserDetails
+} from "@/lib/emailAudience";
+
+jest.mock("@/lib/bugReport/ingestGate", () => ({
+  bugReportIngest: {},
+  registerRowSource: jest.fn(),
+  unregisterRowSource: jest.fn()
+}));
+jest.mock("@sentry/nextjs", () => ({ captureException: jest.fn(), addBreadcrumb: jest.fn() }));
+const mockBrowserClient = jest.fn();
+jest.mock("@/utils/supabase/client", () => ({ createClient: () => mockBrowserClient() }));
+
+/** PostgREST's usual max_rows: a response never holds more rows than this, whatever the range. */
+const MAX_ROWS = 1000;
+const CLASS_ID = 1;
+const ASSIGNMENT_ID = 7;
+const OTHER_ASSIGNMENT_ID = 8;
+
+/** jsdom has no fetch Response; postgrest-js reads only these fields. */
+function jsonResponse(body: unknown): Response {
+  const text = JSON.stringify(body);
+  return {
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    headers: { get: () => null },
+    text: async () => text
+  } as unknown as Response;
+}
+
+type Row = Record<string, unknown> & { id: number };
+
+/** A PostgREST stand-in for user_roles and submissions: eq filters, order, offset/limit, max_rows. */
+function fakeServer(tables: Record<string, Row[]>) {
+  const requests: URL[] = [];
+  const client = createClient<Database>("http://localhost:54321", "test", {
+    auth: { persistSession: false, autoRefreshToken: false },
+    global: {
+      fetch: async (input) => {
+        const url = new URL(String(input));
+        requests.push(url);
+        const table = url.pathname.split("/").pop() ?? "";
+        let rows = [...(tables[table] ?? [])];
+        for (const [key, value] of url.searchParams) {
+          if (value.startsWith("eq.")) rows = rows.filter((row) => String(row[key]) === value.slice(3));
+        }
+        const order = url.searchParams.get("order");
+        if (order === "id.asc") rows.sort((a, b) => a.id - b.id);
+        const offset = Number(url.searchParams.get("offset") ?? 0);
+        const limit = Math.min(Number(url.searchParams.get("limit") ?? MAX_ROWS), MAX_ROWS);
+        return jsonResponse(rows.slice(offset, offset + limit));
+      }
+    }
+  });
+  return { client, requests };
+}
+
+const userOf = (n: number) => ({ email: `s${n}@example.edu`, user_id: `u${n}` });
+
+/** 1,500 students and one instructor, stored out of id order. */
+function enrollments(): Row[] {
+  const rows: Row[] = [];
+  for (let n = 1500; n >= 1; n--) {
+    rows.push({ id: n, class_id: CLASS_ID, role: "student", user_id: `u${n}`, users: userOf(n) });
+  }
+  rows.push({ id: 2000, class_id: CLASS_ID, role: "instructor", user_id: "u2000", users: userOf(2000) });
+  return rows;
+}
+
+/**
+ * Students 1-1200 submitted assignment 7 alone, and 1201-1203 as a group. Student 1450 has only an
+ * inactive submission. Students 1-1500 also submitted assignment 8, ahead of assignment 7 in id
+ * order, as an unfiltered class-wide read would have returned them.
+ */
+function submissions(): Row[] {
+  const rows: Row[] = [];
+  let id = 1;
+  for (let n = 1; n <= 1500; n++) {
+    rows.push({
+      id: id++,
+      class_id: CLASS_ID,
+      assignment_id: OTHER_ASSIGNMENT_ID,
+      is_active: true,
+      user_roles: { users: userOf(n) },
+      assignment_groups: null
+    });
+  }
+  for (let n = 1200; n >= 1; n--) {
+    rows.push({
+      id: id++,
+      class_id: CLASS_ID,
+      assignment_id: ASSIGNMENT_ID,
+      is_active: true,
+      user_roles: { users: userOf(n) },
+      assignment_groups: null
+    });
+  }
+  rows.push({
+    id: id++,
+    class_id: CLASS_ID,
+    assignment_id: ASSIGNMENT_ID,
+    is_active: true,
+    user_roles: null,
+    assignment_groups: {
+      assignment_groups_members: [1201, 1202, 1203].map((n) => ({ user_roles: { users: userOf(n) } }))
+    }
+  });
+  rows.push({
+    id: id++,
+    class_id: CLASS_ID,
+    assignment_id: ASSIGNMENT_ID,
+    is_active: false,
+    user_roles: { users: userOf(1450) },
+    assignment_groups: null
+  });
+  return rows;
+}
+
+describe("email audience loaders", () => {
+  it("read every enrollment, page by page in id order", async () => {
+    const server = fakeServer({ user_roles: enrollments() });
+    const roles = await fetchClassUserRolesWithEmails(server.client, CLASS_ID);
+
+    expect(roles).toHaveLength(1501);
+    expect(roles.map((role) => role.id)).toEqual([...Array.from({ length: 1500 }, (_, i) => i + 1), 2000]);
+    expect(server.requests).toHaveLength(2);
+    for (const url of server.requests) {
+      expect(url.searchParams.get("order")).toBe("id.asc");
+      expect(url.searchParams.get("class_id")).toBe(`eq.${CLASS_ID}`);
+    }
+    expect(server.requests.map((url) => url.searchParams.get("offset"))).toEqual(["0", "1000"]);
+  });
+
+  it("read every active submission of the chosen assignment only, past the first page", async () => {
+    const server = fakeServer({ submissions: submissions() });
+    const rows = await fetchActiveAssignmentSubmissionsWithRecipients(server.client, CLASS_ID, ASSIGNMENT_ID);
+
+    expect(rows).toHaveLength(1201);
+    expect(rows.every((row) => row.assignment_id === ASSIGNMENT_ID && row.is_active)).toBe(true);
+    for (const url of server.requests) {
+      expect(url.searchParams.get("assignment_id")).toBe(`eq.${ASSIGNMENT_ID}`);
+      expect(url.searchParams.get("is_active")).toBe("eq.true");
+      expect(url.searchParams.get("order")).toBe("id.asc");
+    }
+    expect(server.requests).toHaveLength(2);
+  });
+
+  it("email only the students who have not submitted, in a course past one page", async () => {
+    const server = fakeServer({ user_roles: enrollments(), submissions: submissions() });
+    const roles = await fetchClassUserRolesWithEmails(server.client, CLASS_ID);
+    const rows = await fetchActiveAssignmentSubmissionsWithRecipients(server.client, CLASS_ID, ASSIGNMENT_ID);
+
+    const submitted = submittedRecipients(rows, ASSIGNMENT_ID).map((recipient) => recipient.user_id);
+    expect(new Set(submitted).size).toBe(1203);
+
+    const notSubmitted = notSubmittedRecipients(roles, rows, ASSIGNMENT_ID).map((recipient) => recipient.user_id);
+    expect(notSubmitted).toHaveLength(297);
+    expect(notSubmitted).toEqual(Array.from({ length: 297 }, (_, i) => `u${1204 + i}`));
+    expect(notSubmitted).toContain("u1450");
+    expect(notSubmitted).not.toContain("u2000");
+  });
+
+  it("count only the chosen assignment's rows when given others", () => {
+    const roles = enrollments() as unknown as UserRoleWithUserDetails[];
+    const rows = submissions() as unknown as SubmissionWithRecipients[];
+    expect(submittedRecipients(rows, ASSIGNMENT_ID)).toHaveLength(1200 + 3 + 1);
+    expect(notSubmittedRecipients(roles, rows, ASSIGNMENT_ID)).toHaveLength(296);
+  });
+
+  it("show no submissions while another assignment's are loading", async () => {
+    const server = fakeServer({ submissions: submissions() });
+    mockBrowserClient.mockReturnValue(server.client);
+    const { result, rerender } = renderHook(
+      ({ assignmentId }: { assignmentId: number | undefined }) =>
+        useActiveAssignmentSubmissionsWithRecipients(CLASS_ID, assignmentId),
+      { initialProps: { assignmentId: ASSIGNMENT_ID as number | undefined } }
+    );
+    expect(result.current.rows).toBeUndefined();
+    await waitFor(() => expect(result.current.rows).toHaveLength(1201));
+
+    rerender({ assignmentId: OTHER_ASSIGNMENT_ID });
+    expect(result.current.rows).toBeUndefined();
+    await waitFor(() => expect(result.current.rows).toHaveLength(1500));
+
+    rerender({ assignmentId: undefined });
+    expect(result.current.rows).toBeUndefined();
+    expect(result.current.error).toBeUndefined();
+  });
+});
