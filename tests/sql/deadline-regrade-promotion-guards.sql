@@ -1294,7 +1294,8 @@ DO $$
 DECLARE v_s bigint; v_rev bigint; v jsonb;
 BEGIN
   PERFORM pg_temp.as_service();
-  v_s := pg_temp.graded_submission(993114, 'ned-14', now(), 80);
+  PERFORM pg_temp.push(993114, 'ned-14', interval '-30 minutes');
+  v_s := pg_temp.graded_submission(993114, 'ned-14', pg_temp.d0() - interval '30 minutes', 80);
   SELECT grading_review_id INTO v_rev FROM public.submissions WHERE id = v_s;
   INSERT INTO ids VALUES ('n14_s', v_s), ('n14_rev', v_rev);
   WITH a AS (
