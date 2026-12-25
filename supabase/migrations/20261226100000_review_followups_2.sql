@@ -12,6 +12,8 @@
 --     active submission, so that move keeps the due date the caller chose (#1543 review L2).
 --   * A review is not moved from a superseded submission onto the current one when that already has an overlapping
 --     review of the rubric, and the skip is reported (#1543 delta L3).
+--   * A review on a superseded submission is moved even when the current submission had no review row for the
+--     rubric yet; it was left behind and not counted (#1543 delta).
 --
 -- #1541, _deadline_regrade_active_state: an autograder annotation deleted with its rubric check counts as hand grading
 -- again when its regrade request is escalated, since deleting the check does not resolve an escalated request.
@@ -59,6 +61,10 @@ SET LOCAL lock_timeout = '5s';
 --     review of the rubric, such as one grading automation made after the caller planned. The review stays on the
 --     superseded submission, or is removed if this call created it, and the result reports it (skipped_retargets,
 --     skipped_retarget_review_assignment_ids). Before, both graders held the current submission.
+--   * (#1543 delta) Phase 2 moves a review whose current submission had no submission_reviews row for the rubric.
+--     It creates that row in the same statement, but looked the row up in the table, where the statement cannot see
+--     it yet, so the review stayed on the superseded submission and was not counted (assignments_retargeted). The
+--     rows it creates now count in submission_reviews_created.
 CREATE OR REPLACE FUNCTION "public"."bulk_assign_reviews"(
     "p_class_id" bigint,
     "p_assignment_id" bigint,
@@ -107,6 +113,7 @@ DECLARE
     v_retarget_skipped_ids bigint[] := '{}'::bigint[];
     v_retarget_removed_ids bigint[] := '{}'::bigint[];
     v_retarget_removed_parts integer := 0;
+    v_retarget_reviews_created integer := 0;
 BEGIN
     set statement_timeout to '3min';
 
@@ -528,14 +535,19 @@ BEGIN
         FROM retarget na
         ORDER BY na.new_submission_id, na.rubric_id, na.review_assignment_id
         ON CONFLICT (submission_id, rubric_id) DO UPDATE SET tweak = public.submission_reviews.tweak
-        RETURNING submission_id, rubric_id, id
+        RETURNING submission_id, rubric_id, id, (xmax = 0) AS was_inserted
     ), updated_ra AS (
+        -- (#1543 delta) Joined to ensured_sr, not to the submission_reviews table: every part of this
+        -- statement reads the table as it was before the statement, so a review row ensured_sr has just
+        -- inserted is not there, and a review whose current submission had none for the rubric was left
+        -- behind without a word. ensured_sr returns every pair, inserted or already present (ON
+        -- CONFLICT DO UPDATE returns the existing row).
         SELECT ra.id AS review_assignment_id,
                na.new_submission_id,
                sr.id AS new_submission_review_id
         FROM retarget na
         JOIN public.review_assignments ra ON ra.id = na.review_assignment_id
-        JOIN public.submission_reviews sr ON sr.submission_id = na.new_submission_id AND sr.rubric_id = ra.rubric_id
+        JOIN ensured_sr sr ON sr.submission_id = na.new_submission_id AND sr.rubric_id = na.rubric_id
     ), retargeted AS (
         UPDATE public.review_assignments ra
         SET submission_id = ura.new_submission_id,
@@ -552,8 +564,12 @@ BEGIN
                 FROM new_active na
                 WHERE na.target_taken),
                '{}'::bigint[]
-           )
-    INTO v_assignments_retargeted, v_retarget_skipped_ids;
+           ),
+           (SELECT count(*) FROM ensured_sr WHERE ensured_sr.was_inserted)::integer
+    INTO v_assignments_retargeted, v_retarget_skipped_ids, v_retarget_reviews_created;
+
+    -- The review rows Phase 2 created count with the loop's (submission_reviews_created).
+    v_submission_reviews_created := v_submission_reviews_created + v_retarget_reviews_created;
 
     -- A review this call created and could not move was drafted for a submission superseded since,
     -- whose current submission is already taken. It is removed, as the loop would have skipped its

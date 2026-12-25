@@ -573,7 +573,8 @@ END $$;
 --    reassignment replaces the grader in the same call without recording a tombstone, and the
 --    replacement stays tracked as automation's without its due date being refreshed in the call.
 --    A review on a superseded submission is not moved onto a current one that already has an
---    overlapping review, and is moved when the reviews cover different rubric parts
+--    overlapping review, and is moved when the reviews cover different rubric parts, or when the
+--    current submission has no review row for the rubric yet
 -- ---------------------------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -978,6 +979,86 @@ BEGIN
   PERFORM pg_temp.ok(
     (SELECT submission_id FROM public.review_assignments WHERE id = v_stale_ra) = v_new,
     'the part review now points at the current submission'
+  );
+END $$;
+
+-- #1543 delta: a stale review is moved even when the current submission has no review row for the
+-- rubric yet. Phase 2 creates that row in the same statement as the move, but looked it up in the
+-- table, where the statement cannot see it, so the review stayed on the superseded submission while
+-- the result reported nothing skipped, and the CLI counted it as repaired. A rubric added after the
+-- submissions has no review rows on them (only the assignment's grading, meta-grading, self-review
+-- and code-walk rubrics get one when a submission is made).
+DO $$
+DECLARE
+  v_a bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_a');
+  v_old bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_old');
+  v_new bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_new');
+  v_extra bigint;
+  v_sr bigint;
+  v_ra bigint;
+BEGIN
+  INSERT INTO public.rubrics (assignment_id, class_id, name, review_round)
+  VALUES (v_a, 991101, 'SR Extra Rubric', 'meta-grading-review')
+  RETURNING id INTO v_extra;
+  INSERT INTO public.submission_reviews (submission_id, rubric_id, class_id, name, total_score, total_autograde_score, tweak)
+  VALUES (v_old, v_extra, 991101, 'SR Extra Rubric', 0, 0, 0)
+  RETURNING id INTO v_sr;
+  INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id, rubric_id, class_id, due_date)
+  VALUES (pg_temp.p(5), v_old, v_sr, v_a, v_extra, 991101, now() + interval '5 days')
+  RETURNING id INTO v_ra;
+  PERFORM pg_temp.ok(
+    NOT EXISTS (SELECT 1 FROM public.submission_reviews WHERE submission_id = v_new AND rubric_id = v_extra),
+    'fixture: the current submission has no review row for the added rubric'
+  );
+  INSERT INTO fx (k, v_bigint) VALUES ('sr_extra', v_extra), ('sr_extra_ra', v_ra);
+END $$;
+
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  v_a bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_a');
+  v_old bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_old');
+  v_extra bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_extra');
+  v_res jsonb;
+BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u('inst'));
+  -- The CLI's repair of p(5)'s stale review: a draft naming the superseded submission.
+  v_res := public.bulk_assign_reviews(
+    991101, v_a, v_extra,
+    jsonb_build_array(jsonb_build_object('submission_id', v_old, 'assignee_profile_id', pg_temp.p(5), 'rubric_part_id', NULL)),
+    now() + interval '4 days'
+  );
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean
+    AND (v_res->>'assignments_created')::integer = 0
+    AND (v_res->>'assignments_updated')::integer = 1
+    AND (v_res->>'assignments_retargeted')::integer = 1
+    AND (v_res->>'submission_reviews_created')::integer = 1
+    AND (v_res->>'skipped_retargets')::integer = 0
+    AND v_res->'skipped_retarget_review_assignment_ids' = '[]'::jsonb
+    AND (v_res->>'skipped_conflicts')::integer = 0
+    AND (v_res->>'skipped_auto_assigned')::integer = 0,
+    'a stale review is moved onto a current submission with no review row for the rubric, and counted: ' || v_res::text
+  );
+END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+DO $$
+DECLARE
+  v_new bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_new');
+  v_extra bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_extra');
+  v_ra bigint := (SELECT v_bigint FROM fx WHERE k = 'sr_extra_ra');
+  v_row record;
+BEGIN
+  SELECT ra.submission_id, sr.submission_id AS review_submission_id, sr.rubric_id AS review_rubric_id
+  INTO v_row
+  FROM public.review_assignments ra
+  JOIN public.submission_reviews sr ON sr.id = ra.submission_review_id
+  WHERE ra.id = v_ra;
+  PERFORM pg_temp.ok(
+    FOUND AND v_row.submission_id = v_new AND v_row.review_submission_id = v_new AND v_row.review_rubric_id = v_extra,
+    'the moved review points at the current submission and at the review row created for it'
   );
 END $$;
 
