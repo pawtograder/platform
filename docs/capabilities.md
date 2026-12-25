@@ -1,6 +1,6 @@
 # Capabilities and class roles
 
-Status: **In progress** (#1010) · Migrations: `20261027120000_class_roles_and_capabilities.sql`, `20261030120000_protect_class_roles.sql`, `20261106120000_role_capabilities_broadcast.sql`, `20261106140000_assignments_save_by_capability.sql`, `20261108120000_review_assignments_by_capability.sql`, `20261119120000_custom_roles_copy_grader_role.sql`, `20261121160200_repository_status_by_capability.sql`, `20261122110000_gradebook_by_capability.sql`, `20261122110100_gradebook_view_by_capability.sql`, `20261122210300_roster_by_capability.sql`, `20261122210400_class_sections_rename_by_capability.sql`, `20261122210500_enrollments_by_capability.sql`, `20261122210600_groups_by_capability.sql`, `20261123150300_rubrics_by_capability.sql`, `20261123160000_announcements_by_capability.sql`, `20261124130000_flashcards_manage_by_capability.sql`, `20261124130100_surveys_polls_by_capability.sql`, `20261128120000_discussion_by_capability.sql`, `20261207120100_grading_and_release_by_capability.sql`, `20261207120200_regrades_by_capability.sql`, `20261207120300_extensions_by_capability.sql`, `20261208120000_office_hours_by_capability.sql`
+Status: **In progress** (#1010) · Migrations: `20261027120000_class_roles_and_capabilities.sql`, `20261030120000_protect_class_roles.sql`, `20261106120000_role_capabilities_broadcast.sql`, `20261106140000_assignments_save_by_capability.sql`, `20261108120000_review_assignments_by_capability.sql`, `20261119120000_custom_roles_copy_grader_role.sql`, `20261121160200_repository_status_by_capability.sql`, `20261122110000_gradebook_by_capability.sql`, `20261122110100_gradebook_view_by_capability.sql`, `20261122210300_roster_by_capability.sql`, `20261122210400_class_sections_rename_by_capability.sql`, `20261122210500_enrollments_by_capability.sql`, `20261122210600_groups_by_capability.sql`, `20261123150300_rubrics_by_capability.sql`, `20261123160000_announcements_by_capability.sql`, `20261124130000_flashcards_manage_by_capability.sql`, `20261124130100_surveys_polls_by_capability.sql`, `20261128120000_discussion_by_capability.sql`, `20261207120100_grading_and_release_by_capability.sql`, `20261207120200_regrades_by_capability.sql`, `20261207120300_extensions_by_capability.sql`, `20261208120000_office_hours_by_capability.sql`, `20261225110000_grading_automation_profiles_and_reminders.sql`
 
 A **capability** is one action, such as `manage_review_assignments`. A **class role** is a bundle
 of capabilities in one class. Every class has four default roles (instructor, grader, student,
@@ -254,6 +254,33 @@ through `cli_import_submission_comments_batch_unreleased`, which locks the revie
 checks again in the write's transaction, so a release between the first check and the write is
 caught too.
 
+## Review assignments: manage_review_assignments
+
+`manage_review_assignments` covers handing out grading work. It is on the default instructor role
+only, so a grader holds it only when an instructor gives it to their role, such as a custom
+"Head TA" role. It covers:
+
+- **Seeing and deleting** the class's review assignments and their rubric parts: the
+  `review_assignments` SELECT and DELETE policies and the `review_assignment_rubric_parts` SELECT
+  policy (`20261108120000_review_assignments_by_capability.sql`). Without it, a grader sees only
+  their own review assignments, read-only.
+- **Bulk Assign and Reassign**: the two pages, their links on Grading Assignments, and the
+  `bulk_assign_reviews` RPC they call. The RPC required the instructor role until
+  `20261225110000_grading_automation_profiles_and_reminders.sql`; it refuses a caller without the
+  capability with 42501 (`insufficient_privilege`), reported in its result's `error_code`. The
+  CLI's `reviews.assign` calls the same RPC and checks the capability first with
+  `assertUserHasClassCapability`.
+- **Grading automation** (`20261225110000`): the grading profile, assignment policy and reminder
+  settings tables, and Run Auto-Assign Now, the coverage counts and clearing tombstones on the
+  Auto-Assignment tab.
+
+These stay instructor-only: creating and editing one review assignment directly (the
+`review_assignments` INSERT and UPDATE policies, used by Assign Single Review and the edit dialog),
+and the functions `clear_unfinished_review_assignments`, `bulk_update_review_assignment_due_dates`
+and `get_grading_progress_for_assignment`, which still call `authorizeforclassinstructor`. Who can
+be given work doesn't depend on the capability: `bulk_assign_reviews` accepts any grader or
+instructor of the class as an assignee.
+
 ## Capabilities on the default grader role
 
 Most capabilities are instructor-only by default. Like `grade_submissions`, **`handle_regrades`** is
@@ -309,8 +336,9 @@ action sends people without it somewhere useful: its server `layout.tsx` checks
 `userHasClassCapability(course_id, "...")` (in `lib/ssrUtils.ts`) and calls `redirect`, as `/new` and
 `/edit` do for `manage_assignments` and `/rubric` does for `manage_rubrics`. A page that also shows
 things to look at stays open and only hides its action buttons with `useCapability`, as Manage
-Groups does for `publish_groups`. `RequireManageReviews` is an older client-side version of the
-redirect, used by Bulk Assign and Reassign.
+Groups does for `publish_groups`. Bulk Assign and Reassign use `RequireClassCapability` (in
+`components/course/require-class-capability.tsx`) in their layouts instead of a redirect: without
+`manage_review_assignments` they show a no-access page that links back to Grading Assignments.
 
 ## manage_flashcards
 
