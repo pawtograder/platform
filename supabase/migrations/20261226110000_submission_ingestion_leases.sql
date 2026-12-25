@@ -1390,6 +1390,27 @@ BEGIN
         RETURN FALSE;
     END IF;
 
+    -- Nor a row with nothing to grade, which the switcher and commit history also hide: an
+    -- upload whose files never arrived, or a push-direct row rejected with a workflow error.
+    -- Nor an individual row whose owner has since joined a group on this assignment
+    -- (complete_submission_ingestion_lease refuses the same), which would leave the student with
+    -- an active individual and an active group submission.
+    IF (submission_record.submitted_via = 'upload'
+        AND NOT EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = submission_record.id))
+       OR (submission_record.submitted_via = 'git'
+           AND COALESCE(submission_record.run_number, 0) = 0
+           AND EXISTS (SELECT 1 FROM public.workflow_run_error wre WHERE wre.submission_id = submission_record.id))
+       OR (submission_record.assignment_group_id IS NULL
+           AND submission_record.profile_id IS NOT NULL
+           AND EXISTS (
+             SELECT 1
+             FROM public.assignment_groups_members agm
+             WHERE agm.assignment_id = submission_record.assignment_id
+               AND agm.profile_id = submission_record.profile_id
+           )) THEN
+        RETURN FALSE;
+    END IF;
+
     -- Serialize with apply_deadline_regrade and new submissions, which both
     -- hold this student's (or group's) submission_ordinal_counters row lock
     -- while they change which submission is active.

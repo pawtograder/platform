@@ -335,6 +335,46 @@ BEGIN
     'the manual selection survives the sibling''s completion');
 END $$;
 
+-- 5b. Rows with nothing to grade, and individual rows of a student who has joined a group, are
+--     refused even for staff (the switcher and commit history hide the same rows).
+DO $$
+DECLARE
+  v_a bigint := (SELECT v FROM fx WHERE k = 'a');
+  v_upload bigint;
+  v_push bigint;
+  v_old bigint;
+  v_repo bigint;
+  v_group bigint;
+BEGIN
+  v_upload := pg_temp.sub(v_a, pg_temp.p(9), 'upl9', false, 'upload', 0);
+  v_push := pg_temp.sub(v_a, pg_temp.p(9), 'push9', false, 'git', 0);
+  PERFORM pg_temp.add_file(v_push, 'Main.java');
+  v_old := pg_temp.sub(v_a, pg_temp.p(9), 'old9', false);
+  PERFORM pg_temp.add_file(v_old, 'Main.java');
+  INSERT INTO public.repositories (class_id, assignment_id, profile_id, repository)
+  VALUES (991201, v_a, pg_temp.p(9), 'org/ing-push9')
+  RETURNING id INTO v_repo;
+  INSERT INTO public.workflow_run_error (class_id, repository_id, submission_id, name)
+  VALUES (991201, v_repo, v_push, 'push rejected');
+
+  PERFORM pg_temp.as_user(pg_temp.u(1));
+  PERFORM pg_temp.ok(NOT public.submission_set_active(v_upload), 'an upload with no files cannot be made active');
+  PERFORM pg_temp.ok(NOT public.submission_set_active(v_push), 'a rejected push-direct submission cannot be made active');
+  PERFORM pg_temp.as_service();
+
+  INSERT INTO public.assignment_groups (class_id, assignment_id, name)
+  VALUES (991201, v_a, 'ing-g9')
+  RETURNING id INTO v_group;
+  INSERT INTO public.assignment_groups_members (assignment_group_id, assignment_id, class_id, profile_id, added_by)
+  VALUES (v_group, v_a, 991201, pg_temp.p(9), pg_temp.p(1));
+
+  PERFORM pg_temp.as_user(pg_temp.u(1));
+  PERFORM pg_temp.ok(NOT public.submission_set_active(v_old),
+    'an individual submission of a student now in a group cannot be made active');
+  PERFORM pg_temp.as_service();
+  PERFORM pg_temp.ok(NOT (SELECT is_active FROM public.submissions WHERE id = v_old), 'the refused row stays inactive');
+END $$;
+
 -- ---------------------------------------------------------------------------------------------
 -- 6. ingest_pr_submission: pending versions, deferred activation once a version has files
 -- ---------------------------------------------------------------------------------------------
