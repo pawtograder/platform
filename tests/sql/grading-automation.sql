@@ -570,7 +570,8 @@ END $$;
 -- ---------------------------------------------------------------------------------------------
 -- 7. Manual bulk assignment and the engine: bulk_assign_reviews holds the engine's advisory lock
 --    shared, skips a draft whose submission the engine already gave to another grader, and a
---    reassignment replaces the grader in the same call without recording a tombstone
+--    reassignment replaces the grader in the same call without recording a tombstone, and the
+--    replacement stays tracked as automation's
 -- ---------------------------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -705,14 +706,16 @@ BEGIN
     ),
     'reassignment records no auto-assign tombstone'
   );
+  -- #1530 review L4: the work is still automation's, so the skipped_auto_assigned guard and the
+  -- due-date refresh on an extension keep applying to it.
   PERFORM pg_temp.ok(
-    NOT EXISTS (
+    EXISTS (
       SELECT 1
       FROM public.review_assignments ra
       JOIN public.auto_assigned_review_assignments aara ON aara.review_assignment_id = ra.id
       WHERE ra.submission_id = v_sub_b2 AND ra.rubric_id = v_rubric_id
     ),
-    'the replacement review is a manual assignment'
+    'the replacement of an automated review stays tracked as automation''s'
   );
   PERFORM pg_temp.ok(
     pg_catalog.current_setting('pawtograder.suppress_auto_assign_tombstone', true) IS DISTINCT FROM '1',

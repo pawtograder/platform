@@ -6,6 +6,9 @@
 --   * Every draft's assignee is checked before a reassignment removes the replaced grader's reviews, and the error
 --     names every assignee that cannot be given work. Before, the check ran per draft after the removal, which was
 --     undone only because the function's exception handler rolls the whole call back.
+--   * A reassignment of a review that grading automation made keeps it marked as automation's
+--     (auto_assigned_review_assignments), so a later bulk assignment still skips the submission, and a resubmission
+--     or an extension still moves the review's due date.
 --
 -- Every function below is redefined from its newest body on staging, named above it.
 --
@@ -24,6 +27,12 @@ SET LOCAL lock_timeout = '5s';
 --     is the same rule on the same set (_class_review_assignee_profile_ids, read once), so the calls it refuses are
 --     the same; a refusal no longer depends on the EXCEPTION handler to put the replaced grader's reviews back, and
 --     its message lists every assignee that cannot be given work instead of the first.
+--   * (#1530 review L4) Deleting the replaced grader's review cascades away its auto_assigned_review_assignments row,
+--     and the replacement was not tracked, so two protections stopped applying to the work: the skipped_auto_assigned
+--     guard below, and the due-date refreshes (_refresh_auto_assigned_review_due_date and its _on_extension twin),
+--     which move an automated review's due date later, never earlier, when the student resubmits or gets an
+--     extension. The submissions whose replaced review was tracked are read before the DELETE, and a review this call
+--     creates for one of them is tracked too. A review the new grader already had is left as it was.
 CREATE OR REPLACE FUNCTION "public"."bulk_assign_reviews"(
     "p_class_id" bigint,
     "p_assignment_id" bigint,
@@ -66,6 +75,7 @@ DECLARE
     v_eligible_assignee_ids uuid[];
     v_bad_assignee_count integer;
     v_bad_assignees text;
+    v_replace_tracked_submission_ids bigint[] := '{}'::bigint[];
 BEGIN
     set statement_timeout to '3min';
 
@@ -153,6 +163,24 @@ BEGIN
         WHERE (elem->>'assignee_profile_id')::uuid = ANY (
             public._submission_conflicted_grader_profile_ids(p_class_id, p_assignment_id, s.profile_id, s.assignment_group_id)
         );
+
+        -- The replaced reviews that automation made. Their tracking rows go with them (ON DELETE
+        -- CASCADE), so the replacements created in the loop are tracked in their place.
+        SELECT COALESCE(array_agg(DISTINCT ra.submission_id), '{}'::bigint[])
+        INTO v_replace_tracked_submission_ids
+        FROM public.review_assignments ra
+        JOIN public.auto_assigned_review_assignments aara
+          ON aara.review_assignment_id = ra.id
+        WHERE ra.class_id = p_class_id
+          AND ra.assignment_id = p_assignment_id
+          AND ra.rubric_id = p_rubric_id
+          AND ra.assignee_profile_id = p_replace_assignee_profile_id
+          AND ra.completed_at IS NULL
+          AND ra.submission_id IN (
+              SELECT (elem->>'submission_id')::bigint
+              FROM jsonb_array_elements(p_draft_assignments) AS elem
+          )
+          AND NOT (ra.submission_id = ANY (v_replace_conflict_submission_ids));
 
         PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
         DELETE FROM public.review_assignments ra
@@ -325,6 +353,13 @@ BEGIN
             RETURNING id INTO v_current_review_assignment_id;
 
             v_assignments_created := v_assignments_created + 1;
+
+            -- A reassignment hands on automation's work: the new review stays automation's.
+            IF v_submission_id = ANY (v_replace_tracked_submission_ids) THEN
+                INSERT INTO public.auto_assigned_review_assignments (review_assignment_id, class_id)
+                VALUES (v_current_review_assignment_id, p_class_id)
+                ON CONFLICT (review_assignment_id) DO NOTHING;
+            END IF;
         END IF;
 
         -- Track IDs we just touched for later retargeting
@@ -483,10 +518,11 @@ for the same submission by reusing the existing review_assignment row.
 FIX (2026-02-21): Now clears completed_at when adding new rubric parts to an already-completed review_assignment.
 Grading automation (#1530): holds the auto-assign advisory lock shared for the grading rubric. Without
 p_replace_assignee_profile_id it skips drafts whose submission automation already assigned to another grader;
-with it, it replaces that grader''s unfinished reviews of the drafted submissions in the same transaction.
+with it, it replaces that grader''s unfinished reviews of the drafted submissions in the same transaction, and a
+replacement of a review automation made stays tracked as automation''s (auto_assigned_review_assignments).
 It skips and reports (skipped_conflicts) any draft whose assignee has a grading conflict with the submission''s
 student or a member of its group, by the engine''s rule (_submission_conflicted_grader_profile_ids). When
 replacing, conflicts are decided before the replaced grader''s reviews are removed, and a submission with a
 conflicted draft keeps the replaced grader. Every assignee must be an active grader or instructor of the class
 whose class role holds grade_submissions (_class_review_assignee_profile_ids, the engine''s pool rule);
-any other assignee refuses the call with insufficient_privilege.';
+any other assignee refuses the call with insufficient_privilege, before anything is written or removed.';
