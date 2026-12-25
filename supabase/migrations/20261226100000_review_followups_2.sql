@@ -26,6 +26,8 @@
 -- #1543 review L4, tg_create_manual_submissions_on_release: the same switch on a released no_submission assignment
 -- creates the ungrouped students' manual stubs.
 --
+-- #1543 review N2, requeue_uncreated_repositories: only a comment on its lock order changes.
+--
 -- Every function below is redefined from its newest body on staging, named above it.
 --
 -- CREATE OR REPLACE FUNCTION takes no lock on a table. Deploy (charts/pawtograder/images/migrations/migrate.sh)
@@ -1083,3 +1085,63 @@ begin
   return NEW;
 end;
 $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 7. requeue_uncreated_repositories: correct the lock-order comment
+-- ---------------------------------------------------------------------------------------------
+-- From 20261225100000_review_followups.sql, its newest definition. (#1543 review N2) Only the comment on the row lock
+-- changes: it said the reconciler locks repositories and then the assignment, but it locks the assignment first, and
+-- since section 4 it skips a row it cannot lock. The body, comment and grants are otherwise as in 20261225100000.
+create or replace function public.requeue_uncreated_repositories(p_assignment_id bigint)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_repository_id bigint;
+  v_queued text[];
+begin
+  if not exists (select 1 from public.assignments a
+                  where a.id = p_assignment_id and a.git_provider = 'github' and a.repo_mode not in ('none', 'no_submission')
+                    and public.assignment_has_repo_source(a.repo_mode, a.template_repo, a.source_assignment_id)) then
+    return;
+  end if;
+  v_queued := public.repo_ids_with_queued_create();
+  for v_repository_id in
+    -- synced_repo_sha is set once a repository has been created, so a row with one is a different problem.
+    select r.id from public.repositories r
+      join public.assignments a on a.id = r.assignment_id
+     where r.assignment_id = p_assignment_id and r.git_provider = 'github'
+       and not r.is_github_ready and r.synced_repo_sha is null
+       and r.id::text <> all (v_queued)
+       and (r.profile_id is null or (
+             a.group_config <> 'groups'
+             and not exists (select 1 from public.assignment_groups_members agm
+                               join public.assignment_groups ag on ag.id = agm.assignment_group_id
+                              where ag.assignment_id = r.assignment_id and agm.profile_id = r.profile_id)
+             and exists (select 1 from public.user_roles ur
+                          where ur.private_profile_id = r.profile_id and ur.class_id = r.class_id
+                            and ur.role = 'student' and not ur.disabled)))
+    -- The caller holds the assignment. A row another transaction holds is in use, by Retry, the reconciler or the
+    -- worker, so it is skipped rather than waited for, as cleanup_unprovisioned_repositories() does. Retry queues it if
+    -- it is left stuck. (Retry and reconcile_stuck_repo_creations() lock the assignment, then the row, and the
+    -- reconciler skips a locked row.)
+    for update of r skip locked
+  loop
+    begin
+      update public.repositories set creation_error = null, creation_attempts = 0 where id = v_repository_id;
+      perform public.enqueue_create_repo_for_repository(v_repository_id);
+    exception when others then
+      -- One bad row must not undo the instructor's save, or the release of other assignments. The
+      -- subtransaction restores its error, so Retry stays.
+      raise warning 'Could not queue repository % of assignment %: %', v_repository_id, p_assignment_id, sqlerrm;
+    end;
+  end loop;
+end;
+$$;
+
+comment on function public.requeue_uncreated_repositories(bigint) is
+  'Queue again the GitHub repositories of a released assignment that have a row but were never created. Skips a student''s own row on a groups-only assignment, when the student is in a group for the assignment, and when their enrollment is gone, disabled or no longer a student''s. Internal: called at release and when the handout is set.';
+
+revoke all on function public.requeue_uncreated_repositories(bigint) from public, anon, authenticated;
