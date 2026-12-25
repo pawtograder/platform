@@ -38,7 +38,7 @@ import { useParams } from "next/navigation";
 import { useEffect, useMemo, useRef } from "react";
 import UploadSubmission from "@/components/submissions/upload-submission";
 import { CommitHistoryDialog } from "./commitHistory";
-import ManageGroupWidget from "./manageGroupWidget";
+import ManageGroupWidget, { getGroupsOnlySubmissionGuidance } from "./manageGroupWidget";
 import PrSubmissionPanel from "./prSubmissionPanel";
 import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
 import { WorkspaceStatus } from "@/components/workspace/WorkspaceStatus";
@@ -242,6 +242,7 @@ export default function AssignmentPage() {
             <PrSubmissionPanel
               assignment={assignment}
               assignmentGroupId={assignmentGroup?.id}
+              groupLoaded={assignmentGroup !== undefined}
               profileId={enrollment?.private_profile_id}
               onConfirmed={() => refetchSubmissions()}
             />
@@ -252,7 +253,19 @@ export default function AssignmentPage() {
           ) : isPrMode ? (
             <></>
           ) : assignment.repo_mode === "none" ? (
-            <UploadSubmission assignmentId={Number(assignment_id)} onUploaded={() => refetchSubmissions()} />
+            // assignmentGroup is undefined while groups load and null once they have loaded without
+            // one. Block only on null, and on a groups-only assignment show nothing until then, so a
+            // grouped student never sees the block and an ungrouped one never sees the upload form.
+            assignment.group_config === "groups" && assignmentGroup === null ? (
+              <Alert.Root status="info" flexDirection="column" m={4} maxW="4xl">
+                <Alert.Title>Group membership required to submit</Alert.Title>
+                <Alert.Description>{getGroupsOnlySubmissionGuidance(assignment, "upload", timeZone)}</Alert.Description>
+              </Alert.Root>
+            ) : assignment.group_config === "groups" && assignmentGroup === undefined ? (
+              <></>
+            ) : (
+              <UploadSubmission assignmentId={Number(assignment_id)} onUploaded={() => refetchSubmissions()} />
+            )
           ) : assignment.repo_mode === "no_submission" ? (
             <Alert.Root status="info" flexDirection="column" m={4} maxW="4xl">
               <Alert.Title>No submission required</Alert.Title>

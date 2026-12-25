@@ -301,3 +301,21 @@ Deno.test("hasActiveRepositoryEnrollment checks active individual, staff, and gr
     reason: "no_repo_owner"
   });
 });
+
+Deno.test("acceptStudentRepoPush returns assignment group_config for push-direct enforcement", async () => {
+  const t = tables();
+  t.assignments = [
+    {
+      id: 100,
+      git_provider: "github",
+      submission_mode: "push",
+      has_autograder: false,
+      repo_mode: "template_only_staff",
+      group_config: "groups"
+    } as unknown as (typeof t.assignments)[number]
+  ];
+  const { client } = fakeSupabase(t);
+  const scope = new Sentry.Scope();
+  const accepted = await acceptStudentRepoPush(client, fromGitHubPush(gitHubPayload()), repositoryRow(), scope);
+  assertEquals(accepted?.assignment?.group_config, "groups");
+});

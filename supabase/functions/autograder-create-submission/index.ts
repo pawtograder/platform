@@ -24,6 +24,11 @@ import {
   SecondaryRateLimitError
 } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
+import {
+  GROUPS_ONLY_EXEMPT_OWNER_ROLES,
+  GROUPS_ONLY_SUBMISSION_ERROR_MESSAGE,
+  isGroupsOnlyRepositoryRunRejected
+} from "../_shared/groupSubmissionPolicy.ts";
 import { parsePreviewTagRef, previewFailureReason } from "../_shared/GradingTag.ts";
 import { hasActiveRepositoryEnrollment } from "../_shared/RepoPush.ts";
 import { ArchiveTooLargeError, downloadArchive, forgejoConfig } from "../_shared/ForgejoWrapper.ts";
@@ -581,7 +586,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
   const { data: repoData, error: repoError } = await adminSupabase
     .from("repositories")
     .select(
-      "*, assignments(class_id, due_date, has_autograder, submission_mode, allow_not_graded_submissions, permit_empty_submissions, max_late_tokens, require_tokens_before_due_date, autograder(*), classes(time_zone, late_tokens_per_student))"
+      "*, assignments(class_id, due_date, has_autograder, submission_mode, group_config, allow_not_graded_submissions, permit_empty_submissions, max_late_tokens, require_tokens_before_due_date, autograder(*), classes(time_zone, late_tokens_per_student))"
     )
     .eq("repository", repository)
     .eq("git_provider", decoded.provider)
@@ -1173,6 +1178,66 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             );
             throw new UserVisibleError("Cannot create submission: you do not have access to this repository.", 403);
           }
+        }
+        // Groups-only assignments reject submissions from individual student repositories
+        // before due-date / late-token checks so ungrouped students cannot submit via a stray
+        // individual repo or burn late tokens on a push that cannot be graded (#1195).
+        // Staff-triggered runs skip this whole block (the enclosing `!isStaffTriggeredSubmission`
+        // guard). A repository owned by course staff is exempt too, whoever ran the workflow: an
+        // Instructor Test Assignment `#submit` push dispatched as pawtograder[bot] has no staff
+        // actor, but it is still the instructor's own test repository.
+        if (
+          await isGroupsOnlyRepositoryRunRejected(
+            {
+              groupConfig: repoData.assignments.group_config,
+              repository: repoData,
+              isStaffTriggered: isStaffTriggeredSubmission
+            },
+            async (classId, profileId) => {
+              const { data: ownerStaffRole, error: ownerStaffRoleError } = await adminSupabase
+                .from("user_roles")
+                .select("id")
+                .eq("class_id", classId)
+                .eq("private_profile_id", profileId)
+                .in("role", [...GROUPS_ONLY_EXEMPT_OWNER_ROLES])
+                .eq("disabled", false)
+                .limit(1)
+                .maybeSingle();
+              if (ownerStaffRoleError) {
+                Sentry.captureException(ownerStaffRoleError, scope);
+                throw new UserVisibleError(
+                  `Failed to look up the repository owner's role: ${ownerStaffRoleError.message}`
+                );
+              }
+              return ownerStaffRole !== null;
+            }
+          )
+        ) {
+          scope?.setTag("skipped_reason", "groups_only_individual_repo");
+          if (repoData.profile_id) {
+            const { data: teamMembership, error: teamMembershipError } = await adminSupabase
+              .from("assignment_groups_members")
+              .select("assignment_group_id, assignment_groups(name)")
+              .eq("assignment_id", assignment_id)
+              .eq("profile_id", repoData.profile_id)
+              .maybeSingle();
+            if (teamMembershipError) {
+              Sentry.captureException(teamMembershipError, scope);
+              throw new UserVisibleError(`Internal error: ${teamMembershipError.message}`);
+            }
+            if (teamMembership) {
+              const groupName = teamMembership.assignment_groups?.name ?? `group ${teamMembership.assignment_group_id}`;
+              throw new UserVisibleError(
+                `Your assignment is now being submitted as a group. Please push to your group repository instead of your personal repository. (assignment: ${assignment_id}, group: ${groupName}) If the group repository is not ready yet, wait for it to be provisioned or ask your instructor or TA.`,
+                403
+              );
+            }
+          }
+          console.log(
+            `[autograder-create-submission] Rejecting submission for ${repository}@${sha}: assignment ` +
+              `${assignment_id} has group_config='groups', but repository ${repoData.id} is an individual repo`
+          );
+          throw new UserVisibleError(GROUPS_ONLY_SUBMISSION_ERROR_MESSAGE, 403);
         }
         // Check if it's too late to submit using the lab-aware due date calculation
         console.log(`Timezone: ${timeZone}`);

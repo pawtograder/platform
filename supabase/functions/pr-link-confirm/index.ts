@@ -18,6 +18,10 @@
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { getPullRequest } from "../_shared/GitHubWrapper.ts";
+import {
+  GROUPS_ONLY_SUBMISSION_ERROR_MESSAGE,
+  isGroupsOnlyIndividualSubmissionRejected
+} from "../_shared/groupSubmissionPolicy.ts";
 import { assertUserIsInCourse, SecurityError, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { ingestPrSubmissionFiles } from "../_shared/PrSubmissionFiles.ts";
 import { prStateFromPullRequest } from "../_shared/PrState.ts";
@@ -80,11 +84,42 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<PrLinkC
   // PR mode reads the pull request from GitHub, where a Forgejo repo's owner/name may be someone else's repo.
   const { data: assignment } = await adminSupabase
     .from("assignments")
-    .select("git_provider")
+    .select("git_provider, group_config")
     .eq("id", link.assignment_id)
     .maybeSingle();
   if (assignment?.git_provider !== "github") {
     throw new UserVisibleError("Pull request submissions are only supported for GitHub assignments", 400);
+  }
+  if (
+    isGroupsOnlyIndividualSubmissionRejected({
+      groupConfig: assignment.group_config,
+      assignmentGroupId: link.assignment_group_id
+    })
+  ) {
+    // Match ingest_pr_submission: exempt only when the link OWNER is active course staff
+    // (Instructor Test Assignment), not merely when staff calls confirm on a student's legacy link.
+    // Checking before setting confirmed=true prevents unconfirming siblings via trigger on a
+    // link that ingest_pr_submission will reject.
+    let linkOwnerIsStaff = false;
+    if (link.profile_id) {
+      const { data: ownerStaffRole, error: ownerStaffRoleError } = await adminSupabase
+        .from("user_roles")
+        .select("id")
+        .eq("class_id", link.class_id)
+        .eq("private_profile_id", link.profile_id)
+        .in("role", ["instructor", "grader", "admin"])
+        .eq("disabled", false)
+        .limit(1)
+        .maybeSingle();
+      if (ownerStaffRoleError) {
+        Sentry.captureException(ownerStaffRoleError, scope);
+        throw new UserVisibleError(`Could not verify pull request owner role: ${ownerStaffRoleError.message}`);
+      }
+      linkOwnerIsStaff = !!ownerStaffRole;
+    }
+    if (!linkOwnerIsStaff) {
+      throw new UserVisibleError(GROUPS_ONLY_SUBMISSION_ERROR_MESSAGE, 403);
+    }
   }
 
   // Read the PR's current head/base straight from GitHub (the webhook payload that
