@@ -1,7 +1,9 @@
 import {
   ASSIGNEE_POOL_OPTIONS,
+  canBeAssignedReviews,
   describeBulkAssignSkips,
   formatHoursDuration,
+  gradingRoleIdsFrom,
   isStaffEligibleForPool,
   MAX_OVERDUE_GRACE_HOURS,
   MAX_OVERDUE_INTERVAL_HOURS,
@@ -288,6 +290,44 @@ describe("gradingAutomation helpers", () => {
         /grading conflict.*Those submissions stay with the grader you were reassigning from\.$/
       );
       expect(describeBulkAssignSkips({ skipped_conflicts: 1 })).not.toContain("reassigning from");
+    });
+  });
+
+  describe("canBeAssignedReviews", () => {
+    // Role 10 is the default grader role and 20 the instructor role; 30 is a coordinator role
+    // that holds manage_review_assignments but not grade_submissions.
+    const gradingRoleIds = gradingRoleIdsFrom([
+      { role_id: 10, capability: "grade_submissions" },
+      { role_id: 20, capability: "grade_submissions" },
+      { role_id: 20, capability: "manage_review_assignments" },
+      { role_id: 30, capability: "manage_review_assignments" }
+    ]);
+
+    it("collects only the roles that hold grade_submissions", () => {
+      expect([...gradingRoleIds].sort()).toEqual([10, 20]);
+    });
+
+    it("accepts active graders and instructors whose role can grade", () => {
+      expect(canBeAssignedReviews({ role: "grader", disabled: false, class_role_id: 10 }, gradingRoleIds)).toBe(true);
+      expect(canBeAssignedReviews({ role: "instructor", disabled: false, class_role_id: 20 }, gradingRoleIds)).toBe(
+        true
+      );
+    });
+
+    it("refuses a coordinator role without grade_submissions", () => {
+      expect(canBeAssignedReviews({ role: "grader", disabled: false, class_role_id: 30 }, gradingRoleIds)).toBe(false);
+    });
+
+    it("refuses disabled staff, students and unknown roles", () => {
+      expect(canBeAssignedReviews({ role: "grader", disabled: true, class_role_id: 10 }, gradingRoleIds)).toBe(false);
+      expect(canBeAssignedReviews({ role: "student", disabled: false, class_role_id: 10 }, gradingRoleIds)).toBe(false);
+      expect(canBeAssignedReviews({ role: "grader", disabled: false, class_role_id: null }, gradingRoleIds)).toBe(
+        false
+      );
+    });
+
+    it("refuses everyone until the role capabilities have loaded", () => {
+      expect(canBeAssignedReviews({ role: "instructor", disabled: false, class_role_id: 20 }, new Set())).toBe(false);
     });
   });
 });

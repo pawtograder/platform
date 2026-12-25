@@ -237,6 +237,43 @@ export function validateGraderSubsetForPool(
   return null;
 }
 
+/**
+ * The columns Bulk Assign and Reassign read from `grading_conflicts`: who may not grade whom. The
+ * free-text reason stays out, because drafting doesn't need it, even though holders of
+ * `manage_review_assignments` may read it.
+ */
+export const GRADING_CONFLICT_PAIR_SELECT = "id, class_id, grader_profile_id, student_profile_id" as const;
+
+/** A grading conflict as Bulk Assign and Reassign load it ({@link GRADING_CONFLICT_PAIR_SELECT}). */
+export type GradingConflictPair = Pick<
+  Database["public"]["Tables"]["grading_conflicts"]["Row"],
+  "id" | "class_id" | "grader_profile_id" | "student_profile_id"
+>;
+
+/** The ids of the class roles in `rows` (from `role_capabilities`) that hold `grade_submissions`. */
+export function gradingRoleIdsFrom(rows: ReadonlyArray<{ role_id: number; capability: string }>): Set<number> {
+  return new Set(rows.filter((row) => row.capability === "grade_submissions").map((row) => row.role_id));
+}
+
+/**
+ * Whether `bulk_assign_reviews` accepts this staff member as an assignee: an active grader or
+ * instructor whose class role holds `grade_submissions`, the rule the auto-assignment engine
+ * uses (`_class_review_assignee_profile_ids`). Any other assignee makes the RPC refuse the whole
+ * call, so Bulk Assign and Reassign draft only from staff who pass. `gradingRoleIds` comes from
+ * {@link gradingRoleIdsFrom}; while it is empty, nobody passes.
+ */
+export function canBeAssignedReviews(
+  staff: { role: string; disabled?: boolean | null; class_role_id?: number | null },
+  gradingRoleIds: ReadonlySet<number>
+): boolean {
+  return (
+    (staff.role === "grader" || staff.role === "instructor") &&
+    !staff.disabled &&
+    staff.class_role_id != null &&
+    gradingRoleIds.has(staff.class_role_id)
+  );
+}
+
 /** The skip counts `bulk_assign_reviews` reports in a successful result. */
 export interface BulkAssignSkips {
   skipped_auto_assigned?: number | null;

@@ -34,7 +34,7 @@ import { Select } from "chakra-react-select";
 import { useParams } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { MdClear } from "react-icons/md";
-import { GradingConflictWithPopulatedProfiles } from "../../../course/grading-conflicts/gradingConflictsTable";
+import type { GradingConflictPair } from "@/lib/gradingAutomation";
 import AssignReviewModal from "./assignReviewModal";
 import BulkEditReviewDueDatesDialog from "./BulkEditReviewDueDatesDialog";
 import EditReviewAssignmentModal from "./EditReviewAssignmentModal";
@@ -60,7 +60,7 @@ export type SubmissionWithGrading = Submission & {
 
 export type UserRoleWithConflictsAndName = UserRole & {
   profiles: {
-    grading_conflicts: GradingConflictWithPopulatedProfiles[];
+    grading_conflicts: GradingConflictPair[];
     name: string;
   };
 };

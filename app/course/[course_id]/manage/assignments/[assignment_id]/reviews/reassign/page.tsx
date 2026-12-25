@@ -39,7 +39,12 @@ import { AssignmentResult, TAAssignmentSolver } from "../assignmentCalculator";
 import DragAndDropExample from "../dragAndDrop";
 import { DraftReviewAssignment, RubricWithParts, SubmissionWithGrading, UserRoleWithConflictsAndName } from "../page";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
-import { describeBulkAssignSkips } from "@/lib/gradingAutomation";
+import {
+  canBeAssignedReviews,
+  describeBulkAssignSkips,
+  GRADING_CONFLICT_PAIR_SELECT,
+  gradingRoleIdsFrom
+} from "@/lib/gradingAutomation";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 // Main Page Component
@@ -209,7 +214,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   // Grading conflicts for this class, loaded the same way as on Bulk Assign. The staff rows from
   // useUserRolesWithProfiles do not embed them, so without this the drafts below never avoid a conflict.
   const [gradingConflictsController, setGradingConflictsController] = useState<
-    TableController<"grading_conflicts"> | undefined
+    TableController<"grading_conflicts", typeof GRADING_CONFLICT_PAIR_SELECT> | undefined
   >(undefined);
   useEffect(() => {
     setGradingConflictsController(
@@ -218,8 +223,9 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
         table: "grading_conflicts",
         query: supabase
           .from("grading_conflicts")
-          .select("id, grader_profile_id, student_profile_id, class_id, created_at, created_by_profile_id, reason")
+          .select(GRADING_CONFLICT_PAIR_SELECT)
           .eq("class_id", Number(course_id)),
+        selectForSingleRow: GRADING_CONFLICT_PAIR_SELECT,
         classRealTimeController: courseController.classRealTimeController,
         realtimeFilter: { class_id: Number(course_id) }
       })
@@ -233,6 +239,10 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
     };
   }, [gradingConflictsController]);
   const gradingConflicts = useTableControllerTableValues(gradingConflictsController);
+  // Work can move only to staff bulk_assign_reviews accepts as assignees: active graders and
+  // instructors whose class role holds grade_submissions. Anyone can still be reassigned from.
+  const roleCapabilities = useTableControllerTableValues(courseController.roleCapabilities);
+  const gradingRoleIds = useMemo(() => gradingRoleIdsFrom(roleCapabilities), [roleCapabilities]);
 
   const userRolesData = useUserRolesWithProfiles();
   const userRoles = useMemo(() => {
@@ -349,6 +359,9 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   const selectedGraders = useCallback(() => {
     const users =
       courseStaff?.filter((staff) => {
+        if (!canBeAssignedReviews(staff, gradingRoleIds)) {
+          return false;
+        }
         if (role === "Graders") {
           return staff.role === "grader";
         } else if (role === "Instructors") {
@@ -375,7 +388,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       (user) =>
         user.private_profile_id !== selectedUser?.private_profile_id && matchingProfileIds.has(user.private_profile_id)
     );
-  }, [courseStaff, role, selectedUser, selectedTags, tags]);
+  }, [courseStaff, role, selectedUser, selectedTags, tags, gradingRoleIds]);
 
   /**
    * Gets the final list of users after applying role, tag, and user selection filters

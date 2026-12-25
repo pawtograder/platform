@@ -7,7 +7,12 @@ import { Switch } from "@/components/ui/switch";
 import TagDisplay from "@/components/ui/tag";
 import { toaster } from "@/components/ui/toaster";
 import { createManualSubmissionsForNonSubmitters } from "@/lib/edgeFunctions";
-import { describeBulkAssignSkips } from "@/lib/gradingAutomation";
+import {
+  canBeAssignedReviews,
+  describeBulkAssignSkips,
+  GRADING_CONFLICT_PAIR_SELECT,
+  gradingRoleIdsFrom
+} from "@/lib/gradingAutomation";
 import { useActiveSubmissions, useAssignmentController, useRubricParts, useRubrics } from "@/hooks/useAssignment";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import {
@@ -303,7 +308,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
 
   // Grading conflicts via local TableController scoped to current class
   const [gradingConflictsController, setGradingConflictsController] = useState<
-    TableController<"grading_conflicts"> | undefined
+    TableController<"grading_conflicts", typeof GRADING_CONFLICT_PAIR_SELECT> | undefined
   >(undefined);
   useEffect(() => {
     setGradingConflictsController(
@@ -312,8 +317,9 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         table: "grading_conflicts",
         query: supabase
           .from("grading_conflicts")
-          .select("id, grader_profile_id, student_profile_id, class_id, created_at, created_by_profile_id, reason")
+          .select(GRADING_CONFLICT_PAIR_SELECT)
           .eq("class_id", Number(course_id)),
+        selectForSingleRow: GRADING_CONFLICT_PAIR_SELECT,
         classRealTimeController: courseController.classRealTimeController,
         realtimeFilter: { class_id: Number(course_id) }
       })
@@ -328,6 +334,10 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
   }, [gradingConflictsController]);
   const gradingConflicts = useTableControllerTableValues(gradingConflictsController);
   const gradersAndInstructors = useGradersAndInstructors();
+  // Drafts go only to staff bulk_assign_reviews accepts as assignees: active graders and
+  // instructors whose class role holds grade_submissions. It refuses the whole call for anyone else.
+  const roleCapabilities = useTableControllerTableValues(courseController.roleCapabilities);
+  const gradingRoleIds = useMemo(() => gradingRoleIdsFrom(roleCapabilities), [roleCapabilities]);
 
   // Lab section leaders data
   const labSectionLeaders = useTableControllerTableValues(courseController.labSectionLeaders);
@@ -340,7 +350,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     // Build a map of profile_id -> UserRoleWithConflictsAndName for quick lookup
     const userRolesMap = new Map<string, UserRoleWithConflictsAndName>();
     for (const userRole of userRoles) {
-      if (userRole.role === "grader" || userRole.role === "instructor") {
+      if (canBeAssignedReviews(userRole, gradingRoleIds)) {
         const enriched: UserRoleWithConflictsAndName = {
           ...(userRole as unknown as UserRoleWithConflictsAndName),
           profiles: {
@@ -366,7 +376,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     }
 
     return map;
-  }, [labSectionLeaders, userRoles, gradingConflicts]);
+  }, [labSectionLeaders, userRoles, gradingConflicts, gradingRoleIds]);
 
   // Reference/exclusion rubric and assignments (loaded table-by-table)
   const [referenceRubrics, setReferenceRubrics] = useState<RubricWithParts[] | undefined>(undefined);
@@ -515,9 +525,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
   // shuffled course staff to avoid those created first from consistently getting more assignments when
   // submissions / course_staff has a remainder
   const courseStaff = useMemo(() => {
-    const staffBase = userRoles.filter(
-      (user) => (user.role === "grader" || user.role === "instructor") && !user.disabled
-    );
+    const staffBase = userRoles.filter((user) => canBeAssignedReviews(user, gradingRoleIds));
     const enriched: UserRoleWithConflictsAndName[] = staffBase.map((u) => ({
       ...(u as unknown as UserRoleWithConflictsAndName),
       profiles: {
@@ -527,7 +535,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
       }
     }));
     return shuffle(enriched);
-  }, [userRoles, gradingConflicts]);
+  }, [userRoles, gradingConflicts, gradingRoleIds]);
 
   useEffect(() => {
     setSelectedRubricPartsForFilter(
