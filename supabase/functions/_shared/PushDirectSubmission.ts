@@ -20,6 +20,7 @@ import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { resolveEmptySubmissionVerdict } from "./emptySubmissionVerdict.ts";
 import { END_TO_END_REPO_PREFIX } from "./GitHubWrapper.ts";
 import { isGroupsOnlyIndividualSubmissionRejected } from "./groupSubmissionPolicy.ts";
+import { deleteRejectedSubmissionReviewAssignments } from "./rejectedSubmissionCleanup.ts";
 import type { PawtograderConfig } from "./PawtograderYml.d.ts";
 import { type GitProviderName, ilikeLiteral } from "./RepoPush.ts";
 import {
@@ -1954,20 +1955,10 @@ async function cleanupPushDirectSubmission(
       .eq("id", submissionId);
     if (unlinkErr) throw unlinkErr;
 
-    // Grading automation may have assigned the submission before this rollback. Review assignments
-    // reference submission_reviews with NO ACTION, and deleting one records an auto-assign tombstone
-    // that references the submission with NO ACTION, so both go first. Mirrors
-    // safeCleanupRejectedSubmission. (#1530 review L9)
-    const { error: assignmentsErr } = await adminSupabase
-      .from("review_assignments")
-      .delete()
-      .eq("submission_id", submissionId);
-    if (assignmentsErr) throw assignmentsErr;
-    const { error: tombstonesErr } = await adminSupabase
-      .from("auto_assign_review_tombstones")
-      .delete()
-      .eq("submission_id", submissionId);
-    if (tombstonesErr) throw tombstonesErr;
+    // Grading automation may have assigned the submission before this rollback: its review
+    // assignments, then the tombstones their delete records, go before the reviews. Mirrors
+    // safeCleanupRejectedSubmission. (#1530 review L9, #1543 review L1)
+    await deleteRejectedSubmissionReviewAssignments(adminSupabase, submissionId);
 
     const { error: reviewsErr } = await adminSupabase
       .from("submission_reviews")

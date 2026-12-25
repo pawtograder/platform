@@ -46,6 +46,7 @@ import { Buffer } from "node:buffer";
 import { Json } from "https://esm.sh/@supabase/postgrest-js@1.19.2/dist/cjs/select-query-parser/types.js";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import { deleteRejectedSubmissionReviewAssignments } from "../_shared/rejectedSubmissionCleanup.ts";
 
 const GRADE_WORKFLOW_PATH = ".github/workflows/grade.yml";
 const STAFF_ROLES = new Set(["admin", "instructor", "grader"]);
@@ -135,27 +136,13 @@ async function safeCleanupRejectedSubmission(params: {
     throw new Error(`Cleanup failed (update submissions): submission_id=${submissionId}: ${updateErr.message}`);
   }
 
-  // Grading automation may have assigned the submission between its insert and this rollback. The
-  // review assignments reference submission_reviews with NO ACTION, so delete them first. Each delete
-  // records an auto-assign tombstone for the submission, which references it with NO ACTION too, so
-  // clear those before the submission goes. (#1530 review L9)
-  const { error: assignmentsErr } = await adminSupabase
-    .from("review_assignments")
-    .delete()
-    .eq("submission_id", submissionId);
-  if (assignmentsErr) {
-    throw new Error(
-      `Cleanup failed (delete review_assignments): submission_id=${submissionId}: ${assignmentsErr.message}`
-    );
-  }
-  const { error: tombstonesErr } = await adminSupabase
-    .from("auto_assign_review_tombstones")
-    .delete()
-    .eq("submission_id", submissionId);
-  if (tombstonesErr) {
-    throw new Error(
-      `Cleanup failed (delete auto_assign_review_tombstones): submission_id=${submissionId}: ${tombstonesErr.message}`
-    );
+  // Grading automation may have assigned the submission between its insert and this rollback: its
+  // review assignments, then the tombstones their delete records, go before the reviews and the
+  // submission. (#1530 review L9, #1543 review L1)
+  try {
+    await deleteRejectedSubmissionReviewAssignments(adminSupabase, submissionId);
+  } catch (e) {
+    throw new Error(`Cleanup failed (${(e as Error).message}): submission_id=${submissionId}`);
   }
 
   // Delete any auto-created review row(s) for this submission.
