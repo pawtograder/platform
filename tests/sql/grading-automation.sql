@@ -793,7 +793,70 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
--- 9. Registered submission delete paths clear tombstones. auto_assign_review_tombstones references
+-- 9. next_check_at is cleared by any exception insert, hours change or delete, and by a change to
+--    the linked profile's pool or subset (but not by an unrelated profile edit)
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_a_tok bigint := (SELECT id FROM public.assignments WHERE slug = 'hw-tok-991101' AND class_id = 991101);
+  v_prof1 bigint := (SELECT v_bigint FROM fx WHERE k = 'prof1');
+  v_exc bigint;
+BEGIN
+  PERFORM pg_temp.ok(
+    (SELECT profile_id FROM public.assignment_grading_policies WHERE assignment_id = v_a_tok) = v_prof1,
+    'fixture: the late-token assignment follows the default profile'
+  );
+
+  UPDATE public.assignment_grading_policies SET next_check_at = now() + interval '1 day' WHERE assignment_id = v_a_tok;
+  INSERT INTO public.assignment_due_date_exceptions (assignment_id, class_id, student_id, creator_id, hours, minutes, tokens_consumed, note)
+  VALUES (v_a_tok, 991101, pg_temp.p(15), pg_temp.p(1), 48, 0, 0, 'Extension')
+  RETURNING id INTO v_exc;
+  PERFORM pg_temp.ok(
+    (SELECT next_check_at FROM public.assignment_grading_policies WHERE assignment_id = v_a_tok) IS NULL,
+    'a positive extension clears next_check_at'
+  );
+
+  UPDATE public.assignment_grading_policies SET next_check_at = now() + interval '1 day' WHERE assignment_id = v_a_tok;
+  UPDATE public.assignment_due_date_exceptions SET hours = 1 WHERE id = v_exc;
+  PERFORM pg_temp.ok(
+    (SELECT next_check_at FROM public.assignment_grading_policies WHERE assignment_id = v_a_tok) IS NULL,
+    'shortening an extension clears next_check_at'
+  );
+
+  UPDATE public.assignment_grading_policies SET next_check_at = now() + interval '1 day' WHERE assignment_id = v_a_tok;
+  DELETE FROM public.assignment_due_date_exceptions WHERE id = v_exc;
+  PERFORM pg_temp.ok(
+    (SELECT next_check_at FROM public.assignment_grading_policies WHERE assignment_id = v_a_tok) IS NULL,
+    'deleting an extension clears next_check_at'
+  );
+
+  UPDATE public.assignment_grading_policies SET next_check_at = now() + interval '1 day' WHERE assignment_id = v_a_tok;
+  UPDATE public.course_grading_profiles SET name = name || ' (renamed)' WHERE id = v_prof1;
+  PERFORM pg_temp.ok(
+    (SELECT next_check_at FROM public.assignment_grading_policies WHERE assignment_id = v_a_tok) IS NOT NULL,
+    'renaming the linked profile leaves next_check_at alone'
+  );
+
+  UPDATE public.course_grading_profiles SET assignee_pool = 'instructors_and_graders' WHERE id = v_prof1;
+  PERFORM pg_temp.ok(
+    (SELECT next_check_at FROM public.assignment_grading_policies WHERE assignment_id = v_a_tok) IS NULL,
+    'changing the linked profile''s pool clears next_check_at'
+  );
+
+  UPDATE public.assignment_grading_policies SET next_check_at = now() + interval '1 day' WHERE assignment_id = v_a_tok;
+  UPDATE public.course_grading_profiles SET grader_subset_profile_ids = ARRAY[pg_temp.p(3)] WHERE id = v_prof1;
+  PERFORM pg_temp.ok(
+    (SELECT next_check_at FROM public.assignment_grading_policies WHERE assignment_id = v_a_tok) IS NULL,
+    'changing the linked profile''s grader subset clears next_check_at'
+  );
+
+  UPDATE public.course_grading_profiles
+  SET assignee_pool = 'graders', grader_subset_profile_ids = '{}'::uuid[]
+  WHERE id = v_prof1;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 10. Registered submission delete paths clear tombstones. auto_assign_review_tombstones references
 --    submissions with NO ACTION, and both paths delete review_assignments (which records
 --    tombstones) before deleting submissions, so a path that missed the table would fail with 23503.
 -- ---------------------------------------------------------------------------------------------

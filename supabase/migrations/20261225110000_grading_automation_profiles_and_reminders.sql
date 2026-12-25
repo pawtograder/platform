@@ -298,6 +298,40 @@ BEFORE DELETE ON public.course_grading_profiles
 FOR EACH ROW
 EXECUTE FUNCTION public._course_grading_profiles_before_delete();
 
+-- A policy linked to a profile assigns from the profile's pool and subset. The policy validate
+-- trigger clears next_check_at when a policy's own pool or subset changes; this does the same
+-- when the linked profile's change, so the next sweep re-evaluates instead of waiting out a
+-- deferral computed for the old pool.
+CREATE OR REPLACE FUNCTION public._course_grading_profiles_after_update()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  UPDATE public.assignment_grading_policies gp
+  SET next_check_at = NULL,
+      updated_at = now()
+  WHERE gp.profile_id = NEW.id
+    AND gp.class_id = NEW.class_id
+    AND gp.enabled = true
+    AND gp.next_check_at IS NOT NULL;
+  RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._course_grading_profiles_after_update() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_course_grading_profiles_after_update ON public.course_grading_profiles;
+CREATE TRIGGER trg_course_grading_profiles_after_update
+AFTER UPDATE OF assignee_pool, grader_subset_profile_ids ON public.course_grading_profiles
+FOR EACH ROW
+WHEN (
+  NEW.assignee_pool IS DISTINCT FROM OLD.assignee_pool
+  OR NEW.grader_subset_profile_ids IS DISTINCT FROM OLD.grader_subset_profile_ids
+)
+EXECUTE FUNCTION public._course_grading_profiles_after_update();
+
 -- Newly created assignments automatically adopt the course's default grading profile if one exists.
 CREATE OR REPLACE FUNCTION public._assignments_adopt_default_grading_profile()
 RETURNS trigger
@@ -1590,8 +1624,13 @@ EXECUTE FUNCTION public._refresh_auto_assigned_review_due_date();
 -- When a student/group receives a positive due-date extension after an automated review was
 -- already assigned, push the grader's review due_date forward (never shorten it) so graders
 -- aren't flagged overdue while the student still has time to submit.
--- Also clears `next_check_at` when a negative (early-finalization) exception arrives so the
--- next cron run picks up the finalized submission promptly.
+-- Any insert, change of hours/minutes, or delete of an exception can move a submission's
+-- effective deadline, so each one clears a deferred `next_check_at` and the next cron sweep
+-- recomputes it. Before this only a negative (early-finalization) exception did, so shortening or
+-- deleting an extension left submissions waiting until the old window closed.
+-- Lock order: this UPDATE takes the policy row lock last in the exception writer's transaction,
+-- and the engine takes it only after all of its submission locks, so the two cannot deadlock. The
+-- `next_check_at IS NOT NULL` filter means the row is locked only when there is something to clear.
 CREATE OR REPLACE FUNCTION public._refresh_auto_assigned_review_due_date_on_extension()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1605,15 +1644,23 @@ DECLARE
   v_ra record;
   v_effective_due timestamptz;
   v_new_due timestamptz;
+  v_assignment_id bigint;
 BEGIN
-  IF COALESCE(NEW.hours, 0) < 0 OR COALESCE(NEW.minutes, 0) < 0 THEN
-    UPDATE public.assignment_grading_policies
-    SET next_check_at = NULL,
-        updated_at = now()
-    WHERE assignment_id = NEW.assignment_id
-      AND enabled = true
-      AND next_check_at IS NOT NULL;
-    RETURN NEW;
+  IF TG_OP = 'DELETE' THEN
+    v_assignment_id := OLD.assignment_id;
+  ELSE
+    v_assignment_id := NEW.assignment_id;
+  END IF;
+
+  UPDATE public.assignment_grading_policies
+  SET next_check_at = NULL,
+      updated_at = now()
+  WHERE assignment_id = v_assignment_id
+    AND enabled = true
+    AND next_check_at IS NOT NULL;
+
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
   END IF;
 
   IF COALESCE(NEW.hours, 0) <= 0 AND COALESCE(NEW.minutes, 0) <= 0 THEN
@@ -1727,7 +1774,7 @@ REVOKE ALL ON FUNCTION public._refresh_auto_assigned_review_due_date_on_extensio
 
 DROP TRIGGER IF EXISTS trg_refresh_auto_assigned_review_due_date_on_extension ON public.assignment_due_date_exceptions;
 CREATE TRIGGER trg_refresh_auto_assigned_review_due_date_on_extension
-AFTER INSERT OR UPDATE OF hours, minutes ON public.assignment_due_date_exceptions
+AFTER INSERT OR UPDATE OF hours, minutes OR DELETE ON public.assignment_due_date_exceptions
 FOR EACH ROW
 EXECUTE FUNCTION public._refresh_auto_assigned_review_due_date_on_extension();
 
