@@ -1501,6 +1501,36 @@ BEGIN
     'the half point the decision took off is hand-graded');
 END $$;
 
+
+-- 14f. ned escalates the resolved request on a2, and the instructor then deletes the Lint check.
+--      Deleting the check resolves only a draft or opened request, so this one stays escalated in
+--      the instructor's queue, and a2 still counts: Promote must ask before it leaves the request
+--      on an inactive submission. (#1541 review L1, 20261226100000.)
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('ned'));
+DO $$
+BEGIN
+  PERFORM public.update_regrade_request_status(pg_temp.n14('req2'), 'escalated', pg_temp.p('ned'));
+END $$;
+RESET ROLE;
+DO $$
+DECLARE v jsonb;
+BEGIN
+  UPDATE public.submission_comments
+  SET deleted_at = now(), edited_at = now(), edited_by = pg_temp.p('instructor'), rubric_check_id = NULL
+  WHERE submission_id = pg_temp.n14('s') AND rubric_check_id = 993211;
+  PERFORM pg_temp.ok((SELECT status = 'escalated' FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req2')),
+    'fixture: deleting a2 with its rubric check leaves ned''s escalated request escalated');
+  v := pg_temp.ned_state();
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 1 AND (v->>'hand_graded')::boolean,
+    'an annotation deleted with its rubric check still counts while its regrade request is escalated');
+  -- Back to the grader's annotations alone.
+  UPDATE public.submission_comments
+  SET deleted_at = NULL, edited_at = NULL, edited_by = NULL, rubric_check_id = 993211, regrade_request_id = NULL
+  WHERE id IN (pg_temp.n14('a1'), pg_temp.n14('a2'));
+  DELETE FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req2');
+  PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
+END $$;
 RESET ROLE;
 \echo deadline-regrade-promotion-guards: all checks passed
 ROLLBACK;
