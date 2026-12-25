@@ -1,0 +1,1916 @@
+-- Group deadlines, late tokens and early finalization.
+--
+-- Split from 46dbee8f ("Address final Codex review findings on grading automation and ingestion",
+-- never merged). Every function below starts from its newest body on staging, named above it, and
+-- adds only this PR's changes.
+--
+-- What changes for students and staff:
+--   1. A group's deadline is the latest of its members' deadlines (owner decision). For each member
+--      who is not disabled in the class: their lab-adjusted due date plus their own individual
+--      exceptions, with a negative total counted as zero. The group deadline is the latest of
+--      those, plus the group's own exceptions. Before, it was one member's (whichever profile the
+--      caller passed) deadline plus that member's and the group's exceptions, so the answer
+--      depended on the caller. One helper, _final_due_date, computes it for every caller:
+--      calculate_final_due_date (and through it push enforcement in autograder-create-submission
+--      and PushDirectSubmission, the student dashboard from #1532, submission_set_active and
+--      apply_deadline_regrade), the late-token functions, the bulk exception RPC, and the regrade
+--      candidate search from #815/#1537.
+--   2. Early finalization stays in force. finalize_submission_early records a negative exception;
+--      the deadline is now capped at that moment until an instructor reopens it with a later
+--      positive exception, so moving the assignment's due date or lab schedule no longer reopens
+--      a finalized submission. Pushes (Actions and push-direct), submission_set_active and late
+--      tokens all refuse a finalized submitter. finalize_submission_early enforces the self-review
+--      setting's allow_early, can finalize again after a reopen (reusing an incomplete self-review
+--      assignment), and refuses while the active submission is still syncing or an upload has no
+--      files.
+--   3. Group late tokens: a group may spend a token when at least one active member has
+--      assignment and course balance left, and a group's tokens count against every member's
+--      course allowance. Students can no longer write a non-positive extension for themselves
+--      through RLS (finalize_submission_early is the way to finish early).
+--   4. Staff bulk extensions go through insert_assignment_due_date_exceptions_batch, which takes
+--      every advisory lock for the batch in ascending key order before writing, can set a target
+--      due date instead of hours, and can skip students or groups that finalized early.
+--
+-- Lock order. Writers that change which submission is active or what a deadline is take, in this
+-- order and skipping what they do not need:
+--   1. the per-submitter promote_push_direct_submission advisory lock,
+--   2. the submission_ordinal_counters row,
+--   3. the due-date-exception advisory keys: for a group, the group's key and every member's key in
+--      ascending key order (acquire_assignment_due_date_exception_lock); for a student, their key,
+--   4. the class_late_tokens advisory keys, in profile order,
+--   5. rows.
+-- apply_deadline_regrade (#815) locks the staged preview row before the counter, so nothing here
+-- touches a staged preview after taking the counter: submission_set_active returns on a staged
+-- preview before taking any lock, as #815 did.
+--
+-- Deploy: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on assignment_due_date_exceptions, lab_sections
+-- and lab_section_meetings (writes wait, reads do not) until commit, and DROP FUNCTION on
+-- promote_push_direct_submission(bigint, bigint, bigint) waits for running calls. The migrations
+-- job runs this file with psql --single-transaction, so SET LOCAL lasts until then; give up after
+-- 10 seconds rather than queue writes behind a long transaction.
+SET LOCAL lock_timeout = '10s';
+
+-- ---------------------------------------------------------------------------------------------
+-- 1. Early finalization in force (new)
+-- ---------------------------------------------------------------------------------------------
+-- When the submitter's latest early finalization happened, or NULL when there is none in force.
+-- finalize_submission_early records finalization as a negative exception; an instructor reopens by
+-- granting a positive exception after it (deleting the negative one also reopens). A group is
+-- finalized only by a group-scoped exception: a member's own finalization from before they joined
+-- does not finalize the group. p_excluded_exception_ids leaves exceptions out, for "what was the
+-- state before these were granted" (the regrade window).
+--
+-- SECURITY INVOKER with no SET clause: calculate_final_due_date calls it (through _final_due_date)
+-- once per row of the security_invoker views, so it must stay cheap. Every name is
+-- schema-qualified. authenticated may execute it because it reads only what RLS lets the caller
+-- read; insert_assignment_due_date_exceptions_batch (also SECURITY INVOKER) calls it.
+CREATE OR REPLACE FUNCTION public._active_early_finalization_at(
+  p_assignment_id bigint,
+  p_profile_id uuid,
+  p_assignment_group_id bigint,
+  p_excluded_exception_ids bigint[] DEFAULT NULL
+)
+RETURNS timestamptz
+LANGUAGE sql
+STABLE
+AS $$
+  WITH scoped AS (
+    SELECT e.id, e.created_at, e.hours, e.minutes
+    FROM public.assignment_due_date_exceptions e
+    WHERE e.assignment_id = p_assignment_id
+      AND (
+        (p_assignment_group_id IS NOT NULL AND e.assignment_group_id = p_assignment_group_id)
+        OR (p_assignment_group_id IS NULL AND e.student_id = p_profile_id)
+      )
+      AND NOT (e.id = ANY (COALESCE(p_excluded_exception_ids, '{}'::bigint[])))
+  ),
+  latest_finalization AS (
+    SELECT s.id, s.created_at
+    FROM scoped s
+    WHERE s.hours < 0 OR s.minutes < 0
+    ORDER BY s.created_at DESC, s.id DESC
+    LIMIT 1
+  )
+  SELECT f.created_at
+  FROM latest_finalization f
+  WHERE NOT EXISTS (
+    SELECT 1
+    FROM scoped r
+    WHERE r.hours::bigint * 60 + r.minutes > 0
+      AND (r.created_at, r.id) > (f.created_at, f.id)
+  );
+$$;
+
+REVOKE ALL ON FUNCTION public._active_early_finalization_at(bigint, uuid, bigint, bigint[]) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._active_early_finalization_at(bigint, uuid, bigint, bigint[]) TO authenticated, service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 2. The one deadline formula (new)
+-- ---------------------------------------------------------------------------------------------
+-- The final deadline of a student (p_assignment_group_id NULL) or a group, unchecked. Callers that
+-- answer end users check _due_date_lookup_allowed first (calculate_final_due_date,
+-- calculate_uncapped_final_due_date).
+--   * Student: lab-adjusted due date + the student's exceptions, capped at an early finalization in
+--     force. Same as staging's calculate_final_due_date apart from the cap.
+--   * Group: the latest, over members not disabled in the class, of (lab-adjusted due date + the
+--     member's own exceptions, a negative total counted as zero), plus the group's exceptions,
+--     capped at a group finalization in force. With no such member, p_profile_id's deadline stands
+--     in for the latest.
+-- p_base_due_date / p_base_minutes_due_after_lab give a whole schedule other than the assignment's
+-- current one (the regrade window's old schedule); with p_base_due_date NULL the current schedule
+-- is used. Lab dates come from the 4-argument _calculate_effective_due_date (#815), which reads lab
+-- meetings in the lab section's own time zone (#1529, #986).
+--
+-- SECURITY INVOKER with no SET clause, for the per-row cost reason above. Only SECURITY DEFINER
+-- functions and service_role run it.
+CREATE OR REPLACE FUNCTION public._final_due_date(
+  p_assignment_id bigint,
+  p_profile_id uuid,
+  p_assignment_group_id bigint,
+  p_base_due_date timestamptz DEFAULT NULL,
+  p_base_minutes_due_after_lab integer DEFAULT NULL,
+  p_excluded_exception_ids bigint[] DEFAULT NULL,
+  p_cap_at_early_finalization boolean DEFAULT true
+)
+RETURNS timestamptz
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+  v_due_date timestamptz;
+  v_minutes_due_after_lab integer;
+  v_excluded bigint[] := COALESCE(p_excluded_exception_ids, '{}'::bigint[]);
+  v_group_minutes bigint;
+  v_due timestamptz;
+  v_finalized_at timestamptz;
+BEGIN
+  IF p_base_due_date IS NULL THEN
+    SELECT a.due_date, a.minutes_due_after_lab
+    INTO v_due_date, v_minutes_due_after_lab
+    FROM public.assignments a
+    WHERE a.id = p_assignment_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Assignment with id % not found', p_assignment_id;
+    END IF;
+  ELSE
+    v_due_date := p_base_due_date;
+    v_minutes_due_after_lab := p_base_minutes_due_after_lab;
+  END IF;
+
+  IF p_assignment_group_id IS NOT NULL THEN
+    SELECT COALESCE(SUM(e.hours::bigint * 60 + e.minutes), 0)
+    INTO v_group_minutes
+    FROM public.assignment_due_date_exceptions e
+    WHERE e.assignment_id = p_assignment_id
+      AND e.assignment_group_id = p_assignment_group_id
+      AND NOT (e.id = ANY (v_excluded));
+
+    -- Without a lab offset every member has the same base, so the lab lookup is skipped.
+    SELECT MAX(
+      CASE WHEN v_minutes_due_after_lab IS NULL THEN v_due_date
+           ELSE public._calculate_effective_due_date(p_assignment_id, m.profile_id, v_due_date, v_minutes_due_after_lab)
+      END
+      + GREATEST(0, COALESCE((
+          SELECT SUM(e.hours::bigint * 60 + e.minutes)
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.assignment_id = p_assignment_id
+            AND e.student_id = m.profile_id
+            AND e.assignment_group_id IS DISTINCT FROM p_assignment_group_id
+            AND NOT (e.id = ANY (v_excluded))
+        ), 0)) * interval '1 minute'
+    )
+    INTO v_due
+    FROM public.assignment_groups_members m
+    WHERE m.assignment_group_id = p_assignment_group_id
+      AND m.assignment_id = p_assignment_id
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.user_roles ur
+        WHERE ur.class_id = m.class_id
+          AND ur.private_profile_id = m.profile_id
+          AND ur.disabled
+      );
+
+    IF v_due IS NULL THEN
+      v_due :=
+        CASE WHEN v_minutes_due_after_lab IS NULL OR p_profile_id IS NULL THEN v_due_date
+             ELSE public._calculate_effective_due_date(p_assignment_id, p_profile_id, v_due_date, v_minutes_due_after_lab)
+        END
+        + GREATEST(0, COALESCE((
+            SELECT SUM(e.hours::bigint * 60 + e.minutes)
+            FROM public.assignment_due_date_exceptions e
+            WHERE p_profile_id IS NOT NULL
+              AND e.assignment_id = p_assignment_id
+              AND e.student_id = p_profile_id
+              AND e.assignment_group_id IS DISTINCT FROM p_assignment_group_id
+              AND NOT (e.id = ANY (v_excluded))
+          ), 0)) * interval '1 minute';
+    END IF;
+
+    v_due := v_due + v_group_minutes * interval '1 minute';
+
+    IF p_cap_at_early_finalization THEN
+      v_finalized_at := public._active_early_finalization_at(p_assignment_id, NULL, p_assignment_group_id, v_excluded);
+    END IF;
+  ELSE
+    v_due :=
+      CASE WHEN v_minutes_due_after_lab IS NULL OR p_profile_id IS NULL THEN v_due_date
+           ELSE public._calculate_effective_due_date(p_assignment_id, p_profile_id, v_due_date, v_minutes_due_after_lab)
+      END
+      + COALESCE((
+          SELECT SUM(e.hours::bigint * 60 + e.minutes)
+          FROM public.assignment_due_date_exceptions e
+          WHERE p_profile_id IS NOT NULL
+            AND e.assignment_id = p_assignment_id
+            AND e.student_id = p_profile_id
+            AND NOT (e.id = ANY (v_excluded))
+        ), 0) * interval '1 minute';
+
+    IF p_cap_at_early_finalization AND p_profile_id IS NOT NULL THEN
+      v_finalized_at := public._active_early_finalization_at(p_assignment_id, p_profile_id, NULL, v_excluded);
+    END IF;
+  END IF;
+
+  -- LEAST ignores a NULL argument.
+  RETURN LEAST(v_due, v_finalized_at);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._final_due_date(bigint, uuid, bigint, timestamptz, integer, bigint[], boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._final_due_date(bigint, uuid, bigint, timestamptz, integer, bigint[], boolean) TO service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 3. calculate_final_due_date
+--    Newest body: 20261015120000_lock_down_security_definer_functions.sql §4j. Same signature,
+--    grants and authorization check, and still no SET clause (the views call it per row). The
+--    computation is _final_due_date's.
+-- ---------------------------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.calculate_final_due_date(assignment_id_param bigint, student_profile_id_param uuid, assignment_group_id_param bigint DEFAULT NULL::bigint)
+ RETURNS timestamp with time zone
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+AS $function$
+BEGIN
+    IF NOT public._due_date_lookup_allowed(assignment_id_param, student_profile_id_param, assignment_group_id_param) THEN
+        RAISE EXCEPTION 'Access denied: not your due date' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+
+    RETURN public._final_due_date(assignment_id_param, student_profile_id_param, assignment_group_id_param);
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.calculate_final_due_date(bigint, uuid, bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.calculate_final_due_date(bigint, uuid, bigint) TO authenticated, service_role;
+
+-- The deadline without the early-finalization cap: what a new positive exception (which reopens a
+-- finalized submission) is added to. insert_assignment_due_date_exceptions_batch's target-date
+-- mode uses it. Same check as calculate_final_due_date.
+CREATE OR REPLACE FUNCTION public.calculate_uncapped_final_due_date(assignment_id_param bigint, student_profile_id_param uuid, assignment_group_id_param bigint DEFAULT NULL::bigint)
+ RETURNS timestamp with time zone
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+AS $function$
+BEGIN
+    IF NOT public._due_date_lookup_allowed(assignment_id_param, student_profile_id_param, assignment_group_id_param) THEN
+        RAISE EXCEPTION 'Access denied: not your due date' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+
+    RETURN public._final_due_date(
+        assignment_id_param, student_profile_id_param, assignment_group_id_param,
+        p_cap_at_early_finalization => false);
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.calculate_uncapped_final_due_date(bigint, uuid, bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.calculate_uncapped_final_due_date(bigint, uuid, bigint) TO authenticated, service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 4. Due-date-exception advisory locks
+--    acquire_assignment_due_date_exception_lock: newest body 20260413234500. A group's deadline
+--    now depends on each member's own exceptions, so locking a group also locks every member's
+--    key, all in ascending key order. Every caller is SECURITY DEFINER, so it is service_role only.
+-- ---------------------------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.acquire_assignment_due_date_exception_lock(
+  _assignment_id bigint,
+  _student_id uuid,
+  _assignment_group_id bigint
+)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_lock_key bigint;
+BEGIN
+  IF _assignment_group_id IS NOT NULL THEN
+    FOR v_lock_key IN
+      SELECT DISTINCT lk.lock_key
+      FROM (
+        SELECT public.assignment_due_date_exception_lock_key(_assignment_id, NULL, _assignment_group_id) AS lock_key
+        UNION ALL
+        SELECT public.assignment_due_date_exception_lock_key(_assignment_id, agm.profile_id, NULL)
+        FROM public.assignment_groups_members agm
+        WHERE agm.assignment_id = _assignment_id
+          AND agm.assignment_group_id = _assignment_group_id
+      ) lk
+      ORDER BY lk.lock_key ASC
+    LOOP
+      PERFORM pg_advisory_xact_lock(v_lock_key);
+    END LOOP;
+  ELSE
+    PERFORM pg_advisory_xact_lock(
+      public.assignment_due_date_exception_lock_key(_assignment_id, _student_id, NULL)
+    );
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.acquire_assignment_due_date_exception_lock(bigint, uuid, bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.acquire_assignment_due_date_exception_lock(bigint, uuid, bigint) TO service_role;
+
+-- insert_assignment_due_date_exceptions_batch (SECURITY INVOKER) computes keys itself.
+GRANT EXECUTE ON FUNCTION public.assignment_due_date_exception_lock_key(bigint, uuid, bigint) TO authenticated, service_role;
+
+-- Every direct write (staff dialogs, token grants, the student late-token insert) takes the same
+-- locks as the RPCs, so a write cannot slip between an RPC's check and its insert. An insert left
+-- with the default created_at that waited behind a newer write for the same target gets a
+-- created_at after that write, so "latest exception" (_active_early_finalization_at) follows the
+-- order the writes were serialized in, not the order their transactions started.
+-- New. Rows of one multi-row statement lock in row order; staff bulk grants go through
+-- insert_assignment_due_date_exceptions_batch, which sorts every key first.
+CREATE OR REPLACE FUNCTION public._assignment_due_date_exceptions_acquire_lock()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_lock_key bigint;
+  v_now_clock timestamptz;
+  v_prev_max_at timestamptz;
+  v_prev_max_id bigint;
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    PERFORM public.acquire_assignment_due_date_exception_lock(NEW.assignment_id, NEW.student_id, NEW.assignment_group_id);
+
+    IF NEW.created_at = now() THEN
+      v_now_clock := clock_timestamp();
+      SELECT e.created_at, e.id
+      INTO v_prev_max_at, v_prev_max_id
+      FROM public.assignment_due_date_exceptions e
+      WHERE e.assignment_id = NEW.assignment_id
+        AND (
+          (NEW.assignment_group_id IS NOT NULL AND e.assignment_group_id = NEW.assignment_group_id)
+          OR (NEW.assignment_group_id IS NULL AND e.student_id = NEW.student_id AND e.assignment_group_id IS NULL)
+        )
+        AND e.created_at <= v_now_clock + interval '1 second'
+      ORDER BY e.created_at DESC, e.id DESC
+      LIMIT 1;
+
+      IF v_prev_max_at IS NOT NULL
+         AND (v_prev_max_at > NEW.created_at OR (v_prev_max_at = NEW.created_at AND v_prev_max_id >= NEW.id)) THEN
+        NEW.created_at := GREATEST(v_now_clock, v_prev_max_at + interval '1 microsecond');
+      END IF;
+    END IF;
+    RETURN NEW;
+  ELSIF TG_OP = 'DELETE' THEN
+    PERFORM public.acquire_assignment_due_date_exception_lock(OLD.assignment_id, OLD.student_id, OLD.assignment_group_id);
+    RETURN OLD;
+  ELSE
+    -- Both the old and the new target, in one ascending pass.
+    FOR v_lock_key IN
+      SELECT DISTINCT lk.lock_key
+      FROM (
+        SELECT public.assignment_due_date_exception_lock_key(OLD.assignment_id, OLD.student_id, OLD.assignment_group_id) AS lock_key
+        UNION ALL
+        SELECT public.assignment_due_date_exception_lock_key(OLD.assignment_id, agm.profile_id, NULL)
+        FROM public.assignment_groups_members agm
+        WHERE OLD.assignment_group_id IS NOT NULL
+          AND agm.assignment_id = OLD.assignment_id
+          AND agm.assignment_group_id = OLD.assignment_group_id
+        UNION ALL
+        SELECT public.assignment_due_date_exception_lock_key(NEW.assignment_id, NEW.student_id, NEW.assignment_group_id)
+        UNION ALL
+        SELECT public.assignment_due_date_exception_lock_key(NEW.assignment_id, agm.profile_id, NULL)
+        FROM public.assignment_groups_members agm
+        WHERE NEW.assignment_group_id IS NOT NULL
+          AND agm.assignment_id = NEW.assignment_id
+          AND agm.assignment_group_id = NEW.assignment_group_id
+      ) lk
+      ORDER BY lk.lock_key ASC
+    LOOP
+      PERFORM pg_advisory_xact_lock(v_lock_key);
+    END LOOP;
+    RETURN NEW;
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._assignment_due_date_exceptions_acquire_lock() FROM PUBLIC, anon, authenticated;
+
+CREATE TRIGGER trg_assignment_due_date_exceptions_acquire_lock
+BEFORE INSERT OR UPDATE OR DELETE ON public.assignment_due_date_exceptions
+FOR EACH ROW
+EXECUTE FUNCTION public._assignment_due_date_exceptions_acquire_lock();
+
+-- ---------------------------------------------------------------------------------------------
+-- 5. Staff bulk extensions (new)
+-- ---------------------------------------------------------------------------------------------
+-- Inserts p_rows (a JSON array of assignment_due_date_exceptions rows) after taking every advisory
+-- key the batch needs, in ascending order, so concurrent bulk grants cannot deadlock. A row may
+-- give target_due_date instead of hours/minutes: the row then adds the whole minutes from the
+-- target's uncapped deadline to target_due_date, and is skipped if that is not later. With
+-- p_include_finalized false, a student or group with an early finalization in force (rechecked
+-- under the locks) is skipped, so a finalization that landed after the page loaded is not undone.
+-- Returns the inserted ids. SECURITY INVOKER: the INSERT policy decides who may write each row.
+CREATE OR REPLACE FUNCTION public.insert_assignment_due_date_exceptions_batch(
+  p_rows jsonb,
+  p_include_finalized boolean DEFAULT true
+)
+RETURNS bigint[]
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_lock_key bigint;
+  v_inserted_ids bigint[];
+BEGIN
+  IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' THEN
+    RAISE EXCEPTION 'p_rows must be a JSON array';
+  END IF;
+
+  FOR v_lock_key IN
+    WITH parsed AS (
+      SELECT
+        (elem->>'assignment_id')::bigint AS assignment_id,
+        NULLIF(elem->>'student_id', '')::uuid AS student_id,
+        NULLIF(elem->>'assignment_group_id', '')::bigint AS assignment_group_id
+      FROM jsonb_array_elements(p_rows) AS elem
+    ),
+    keys AS (
+      SELECT public.assignment_due_date_exception_lock_key(p.assignment_id, p.student_id, p.assignment_group_id) AS lock_key
+      FROM parsed p
+      WHERE p.assignment_id IS NOT NULL
+      UNION ALL
+      SELECT public.assignment_due_date_exception_lock_key(p.assignment_id, agm.profile_id, NULL)
+      FROM parsed p
+      JOIN public.assignment_groups_members agm
+        ON agm.assignment_id = p.assignment_id
+       AND agm.assignment_group_id = p.assignment_group_id
+      WHERE p.assignment_id IS NOT NULL
+    )
+    SELECT DISTINCT k.lock_key
+    FROM keys k
+    ORDER BY k.lock_key ASC
+  LOOP
+    PERFORM pg_advisory_xact_lock(v_lock_key);
+  END LOOP;
+
+  WITH parsed_rows AS (
+    SELECT
+      (elem->>'class_id')::bigint AS class_id,
+      (elem->>'assignment_id')::bigint AS assignment_id,
+      NULLIF(elem->>'student_id', '')::uuid AS student_id,
+      NULLIF(elem->>'assignment_group_id', '')::bigint AS assignment_group_id,
+      NULLIF(elem->>'creator_id', '')::uuid AS creator_id,
+      COALESCE((elem->>'hours')::integer, 0) AS hours,
+      COALESCE((elem->>'minutes')::integer, 0) AS minutes,
+      NULLIF(elem->>'target_due_date', '')::timestamptz AS target_due_date,
+      COALESCE((elem->>'tokens_consumed')::integer, 0) AS tokens_consumed,
+      elem->>'note' AS note
+    FROM jsonb_array_elements(p_rows) AS elem
+  ),
+  resolved_rows AS (
+    SELECT
+      pr.*,
+      CASE
+        WHEN pr.target_due_date IS NOT NULL THEN
+          CEIL(EXTRACT(EPOCH FROM (
+            pr.target_due_date
+            - public.calculate_uncapped_final_due_date(pr.assignment_id, pr.student_id, pr.assignment_group_id)
+          )) / 60.0)::integer
+        ELSE pr.hours * 60 + pr.minutes
+      END AS resolved_total_minutes
+    FROM parsed_rows pr
+  ),
+  inserted AS (
+    INSERT INTO public.assignment_due_date_exceptions (
+      class_id, assignment_id, student_id, assignment_group_id, creator_id, hours, minutes, tokens_consumed, note
+    )
+    SELECT
+      rr.class_id,
+      rr.assignment_id,
+      rr.student_id,
+      rr.assignment_group_id,
+      rr.creator_id,
+      CASE WHEN rr.target_due_date IS NOT NULL THEN rr.resolved_total_minutes / 60 ELSE rr.hours END,
+      CASE WHEN rr.target_due_date IS NOT NULL THEN rr.resolved_total_minutes % 60 ELSE rr.minutes END,
+      rr.tokens_consumed,
+      rr.note
+    FROM resolved_rows rr
+    WHERE (rr.target_due_date IS NULL OR rr.resolved_total_minutes > 0)
+      AND (
+        COALESCE(p_include_finalized, true)
+        OR public._active_early_finalization_at(
+             rr.assignment_id,
+             CASE WHEN rr.assignment_group_id IS NULL THEN rr.student_id END,
+             rr.assignment_group_id
+           ) IS NULL
+      )
+    RETURNING id
+  )
+  SELECT COALESCE(array_agg(id ORDER BY id), '{}'::bigint[])
+  INTO v_inserted_ids
+  FROM inserted;
+
+  RETURN v_inserted_ids;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.insert_assignment_due_date_exceptions_batch(jsonb, boolean) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.insert_assignment_due_date_exceptions_batch(jsonb, boolean) TO authenticated, service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 6. Late tokens
+-- ---------------------------------------------------------------------------------------------
+-- Tokens a group has used on an assignment, as seen by one member (new; was inlined three times in
+-- 46dbee8f): the group's tokens, plus the most any active member spent on their own extensions
+-- (that member's extension already moves the group's deadline). A member's own gifted tokens
+-- (negative tokens_consumed) give that member room back. p_profile_id NULL: no member's own usage.
+CREATE OR REPLACE FUNCTION public._group_assignment_late_tokens_used(
+  p_assignment_id bigint,
+  p_assignment_group_id bigint,
+  p_profile_id uuid
+)
+RETURNS integer
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT (
+    COALESCE((
+      SELECT SUM(e.tokens_consumed)
+      FROM public.assignment_due_date_exceptions e
+      WHERE e.assignment_id = p_assignment_id
+        AND e.assignment_group_id = p_assignment_group_id
+    ), 0)
+    + CASE
+        WHEN own.used < 0 THEN own.used + top.used
+        ELSE GREATEST(own.used, top.used)
+      END
+  )::integer
+  FROM (
+    SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer AS used
+    FROM public.assignment_due_date_exceptions e
+    WHERE p_profile_id IS NOT NULL
+      AND e.assignment_id = p_assignment_id
+      AND e.student_id = p_profile_id
+      AND e.assignment_group_id IS NULL
+  ) own,
+  (
+    SELECT COALESCE(MAX(GREATEST(0, member_used.used)), 0)::integer AS used
+    FROM (
+      SELECT COALESCE(SUM(e.tokens_consumed), 0) AS used
+      FROM public.assignment_groups_members agm
+      LEFT JOIN public.assignment_due_date_exceptions e
+        ON e.assignment_id = p_assignment_id
+       AND e.student_id = agm.profile_id
+       AND e.assignment_group_id IS NULL
+      WHERE agm.assignment_group_id = p_assignment_group_id
+        AND agm.assignment_id = p_assignment_id
+        AND NOT EXISTS (
+          SELECT 1
+          FROM public.user_roles ur
+          WHERE ur.class_id = agm.class_id
+            AND ur.private_profile_id = agm.profile_id
+            AND ur.disabled
+        )
+      GROUP BY agm.profile_id
+    ) member_used
+  ) top;
+$$;
+
+REVOKE ALL ON FUNCTION public._group_assignment_late_tokens_used(bigint, bigint, uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._group_assignment_late_tokens_used(bigint, bigint, uuid) TO service_role;
+
+-- apply_late_token_extension: newest body 20260413234501 (grants 20261015120000). Adds the class
+-- token locks, the early-finalization refusal (reason 'finalized_early') and the group policy.
+-- The finalization check comes before the deadline check: finalize_submission_early rounds up to
+-- the next minute, so a push in that minute would otherwise count as on time.
+CREATE OR REPLACE FUNCTION public.apply_late_token_extension(
+  p_assignment_id bigint,
+  p_student_id uuid,
+  p_assignment_group_id bigint,
+  p_class_id bigint,
+  p_creator_id uuid,
+  p_hours_late integer,
+  p_tokens_needed integer
+) RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+DECLARE
+  v_max_tokens_assignment integer;
+  v_max_tokens_class integer;
+  v_tokens_used_assignment integer;
+  v_tokens_used_class integer;
+  v_tokens_remaining integer;
+  v_lock_profile_id uuid;
+BEGIN
+  -- Prevent concurrent RPC calls from same student or group on this assignment.
+  PERFORM public.acquire_assignment_due_date_exception_lock(p_assignment_id, COALESCE(p_student_id, p_creator_id), p_assignment_group_id);
+
+  -- Course-wide balances, in profile order: one member's token can be spent from any assignment.
+  IF p_assignment_group_id IS NOT NULL THEN
+    FOR v_lock_profile_id IN
+      SELECT agm.profile_id
+      FROM public.assignment_groups_members agm
+      WHERE agm.assignment_group_id = p_assignment_group_id
+        AND agm.assignment_id = p_assignment_id
+      ORDER BY agm.profile_id
+    LOOP
+      PERFORM pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtextextended('class_late_tokens:' || p_class_id::text || ':p' || v_lock_profile_id::text, 0)
+      );
+    END LOOP;
+  ELSIF p_student_id IS NOT NULL THEN
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+      pg_catalog.hashtextextended('class_late_tokens:' || p_class_id::text || ':p' || p_student_id::text, 0)
+    );
+  END IF;
+
+  IF public._active_early_finalization_at(
+       p_assignment_id,
+       CASE WHEN p_assignment_group_id IS NULL THEN p_student_id END,
+       p_assignment_group_id
+     ) IS NOT NULL THEN
+    RETURN jsonb_build_object(
+      'success', false,
+      'tokens_needed', p_tokens_needed,
+      'tokens_remaining', 0,
+      'reason', 'finalized_early'
+    );
+  END IF;
+
+  -- If the student is no longer late just return success they already have extension
+  IF NOW() <= public.calculate_final_due_date(p_assignment_id, COALESCE(p_student_id, p_creator_id), p_assignment_group_id) THEN
+    RETURN jsonb_build_object('success', true);
+  END IF;
+
+  IF p_tokens_needed <= 0 OR p_hours_late <= 0 THEN
+    RAISE EXCEPTION 'p_tokens_needed and p_hours_late must be positive, got % and %', p_tokens_needed, p_hours_late;
+  END IF;
+
+  -- Load limits from the same assignment/class pair so the RPC cannot mix contexts
+  SELECT
+    a.max_late_tokens,
+    c.late_tokens_per_student
+  INTO v_max_tokens_assignment, v_max_tokens_class
+  FROM public.assignments a
+  JOIN public.classes c
+    ON c.id = a.class_id
+  WHERE a.id = p_assignment_id
+    AND a.class_id = p_class_id;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Assignment % does not belong to class %', p_assignment_id, p_class_id;
+  END IF;
+
+  IF p_assignment_group_id IS NOT NULL THEN
+    -- Group policy: enough if one active member has both assignment and course balance left. The
+    -- group's extension then counts against every member's course allowance. With no active
+    -- member, the group's own usage decides.
+    SELECT COALESCE(
+      MAX(LEAST(
+        v_max_tokens_assignment - public._group_assignment_late_tokens_used(p_assignment_id, p_assignment_group_id, m.profile_id),
+        v_max_tokens_class - (
+          SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.class_id = p_class_id
+            AND (
+              e.student_id = m.profile_id
+              OR EXISTS (
+                SELECT 1
+                FROM public.assignment_groups_members agm2
+                WHERE agm2.assignment_group_id = e.assignment_group_id
+                  AND agm2.profile_id = m.profile_id
+              )
+            )
+        )
+      )),
+      LEAST(
+        v_max_tokens_assignment - public._group_assignment_late_tokens_used(p_assignment_id, p_assignment_group_id, NULL),
+        v_max_tokens_class - (
+          SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer
+          FROM public.assignment_due_date_exceptions e
+          WHERE e.class_id = p_class_id
+            AND e.assignment_group_id = p_assignment_group_id
+        )
+      )
+    )::integer
+    INTO v_tokens_remaining
+    FROM public.assignment_groups_members m
+    WHERE m.assignment_group_id = p_assignment_group_id
+      AND m.assignment_id = p_assignment_id
+      AND NOT EXISTS (
+        SELECT 1
+        FROM public.user_roles ur
+        WHERE ur.class_id = m.class_id
+          AND ur.private_profile_id = m.profile_id
+          AND ur.disabled
+      );
+  ELSE
+    SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_assignment
+    FROM public.assignment_due_date_exceptions e
+    WHERE e.assignment_id = p_assignment_id
+      AND e.student_id = p_student_id;
+
+    -- The course allowance counts the student's groups' tokens too.
+    SELECT COALESCE(SUM(e.tokens_consumed), 0)::integer INTO v_tokens_used_class
+    FROM public.assignment_due_date_exceptions e
+    WHERE e.class_id = p_class_id
+      AND (
+        e.student_id = p_student_id
+        OR EXISTS (
+          SELECT 1
+          FROM public.assignment_groups_members agm2
+          WHERE agm2.assignment_group_id = e.assignment_group_id
+            AND agm2.profile_id = p_student_id
+        )
+      );
+
+    v_tokens_remaining := LEAST(v_max_tokens_assignment - v_tokens_used_assignment, v_max_tokens_class - v_tokens_used_class);
+  END IF;
+
+  IF p_tokens_needed > v_tokens_remaining THEN
+    RETURN jsonb_build_object(
+      'success', false,
+      'tokens_needed', p_tokens_needed,
+      'tokens_remaining', GREATEST(0, v_tokens_remaining)
+    );
+  END IF;
+
+  INSERT INTO public.assignment_due_date_exceptions
+    (assignment_id, student_id, assignment_group_id, class_id, creator_id, hours, minutes, tokens_consumed, note)
+  VALUES
+    (p_assignment_id, p_student_id, p_assignment_group_id, p_class_id, p_creator_id, p_hours_late, 0, p_tokens_needed, 'Auto-applied on late submission');
+
+  RETURN jsonb_build_object('success', true);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.apply_late_token_extension(bigint, uuid, bigint, bigint, uuid, integer, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.apply_late_token_extension(bigint, uuid, bigint, bigint, uuid, integer, integer) TO service_role;
+
+-- authorize_to_create_own_due_date_extension: the student branch of the INSERT policy on
+-- assignment_due_date_exceptions (20261207120300, #1411, unchanged). Newest body 20260413234500
+-- (grants 20261015120000). Changes:
+--   * a non-positive extension is refused (finalize_submission_early finishes early; a negative
+--     row with negative tokens_consumed also handed the student tokens back);
+--   * the creator must be the caller's enabled profile, and membership is checked before any lock;
+--   * once in a group for the assignment, a student cannot take an individual token there;
+--   * only an early finalization in force blocks a token (an instructor's reopen lifts it);
+--   * group policy and course allowance as in apply_late_token_extension;
+--   * require_tokens_before_due_date is enforced against the current deadline.
+CREATE OR REPLACE FUNCTION public.authorize_to_create_own_due_date_extension(_student_id uuid, _assignment_group_id bigint, _assignment_id bigint, _class_id bigint, _creator_id uuid, _hours_to_extend integer, _tokens_consumed integer)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE SECURITY DEFINER
+SET search_path TO ''
+AS $function$
+declare
+  tokens_used_this_assignment int;
+  tokens_used_all_assignments int;
+  tokens_remaining int;
+  tokens_needed int;
+  max_tokens_for_assignment int;
+  v_require_tokens_before_due_date boolean;
+  private_profile_id uuid;
+  v_lock_profile_id uuid;
+begin
+  if _hours_to_extend is null or _hours_to_extend <= 0 then
+    return false;
+  end if;
+
+  -- Validate that the declared number of tokens consumed is correct
+  -- Use numeric division to avoid integer division truncation before ceil()
+  tokens_needed := ceil(_hours_to_extend::numeric / 24);
+  if tokens_needed != _tokens_consumed then
+    return false;
+  end if;
+
+  -- The caller's enabled profile in the class that is the creator (a user can hold a student and
+  -- a staff profile in one class).
+  select ur.private_profile_id
+  from public.user_roles ur
+  where ur.user_id = auth.uid()
+    and ur.class_id = _class_id
+    and ur.disabled = false
+    and ur.private_profile_id = _creator_id
+  limit 1
+  into private_profile_id;
+  if private_profile_id is null then
+    return false;
+  end if;
+
+  -- Membership before any lock, so a stranger cannot contend on another student's locks.
+  if _assignment_group_id is not null then
+    if not exists (
+      select 1
+      from public.assignment_groups_members
+      where assignment_group_id = _assignment_group_id
+        and assignment_id = _assignment_id
+        and profile_id = private_profile_id
+    ) then
+      return false;
+    end if;
+  else
+    if private_profile_id is distinct from _student_id then
+      return false;
+    end if;
+    -- In a group, the group's shared max_late_tokens applies: no individual tokens.
+    if exists (
+      select 1
+      from public.assignment_groups_members
+      where assignment_id = _assignment_id
+        and profile_id = private_profile_id
+    ) then
+      return false;
+    end if;
+  end if;
+
+  -- Serialize checks for this assignment + group/profile tuple against concurrent inserts.
+  perform public.acquire_assignment_due_date_exception_lock(_assignment_id, _student_id, _assignment_group_id);
+
+  -- Course-wide balances, in profile order (same order as apply_late_token_extension).
+  if _assignment_group_id is not null then
+    for v_lock_profile_id in
+      select agm.profile_id
+      from public.assignment_groups_members agm
+      where agm.assignment_group_id = _assignment_group_id
+        and agm.assignment_id = _assignment_id
+      order by agm.profile_id
+    loop
+      perform pg_catalog.pg_advisory_xact_lock(
+        pg_catalog.hashtextextended('class_late_tokens:' || _class_id::text || ':p' || v_lock_profile_id::text, 0)
+      );
+    end loop;
+  else
+    perform pg_catalog.pg_advisory_xact_lock(
+      pg_catalog.hashtextextended('class_late_tokens:' || _class_id::text || ':p' || _student_id::text, 0)
+    );
+  end if;
+
+  if public._active_early_finalization_at(
+       _assignment_id,
+       case when _assignment_group_id is null then _student_id end,
+       _assignment_group_id
+     ) is not null then
+    return false;
+  end if;
+
+  select late_tokens_per_student from public.classes where id = _class_id into tokens_remaining;
+
+  if _assignment_group_id is not null then
+    tokens_used_this_assignment := public._group_assignment_late_tokens_used(_assignment_id, _assignment_group_id, private_profile_id);
+  else
+    select coalesce(sum(tokens_consumed), 0)
+    from public.assignment_due_date_exceptions
+    where student_id = _student_id and assignment_id = _assignment_id
+    into tokens_used_this_assignment;
+  end if;
+
+  -- The requesting student's course allowance: their own tokens and their groups' tokens.
+  select coalesce(sum(adde.tokens_consumed), 0)::integer
+  from public.assignment_due_date_exceptions adde
+  where adde.class_id = _class_id
+    and (
+      adde.student_id = private_profile_id
+      or exists (
+        select 1
+        from public.assignment_groups_members agm
+        where agm.assignment_group_id = adde.assignment_group_id
+          and agm.profile_id = private_profile_id
+      )
+    )
+  into tokens_used_all_assignments;
+
+  if tokens_used_all_assignments + tokens_needed > tokens_remaining then
+    return false;
+  end if;
+
+  -- Verify assignment exists and belongs to the specified class before checking max_late_tokens
+  select max_late_tokens, require_tokens_before_due_date
+  from public.assignments
+  where id = _assignment_id and class_id = _class_id
+  into max_tokens_for_assignment, v_require_tokens_before_due_date;
+
+  -- If assignment doesn't exist or class_id doesn't match, reject the request
+  if max_tokens_for_assignment is null then
+    return false;
+  end if;
+
+  if coalesce(v_require_tokens_before_due_date, false)
+     and now() > public._final_due_date(_assignment_id, private_profile_id, _assignment_group_id) then
+    return false;
+  end if;
+
+  if tokens_used_this_assignment + tokens_needed > max_tokens_for_assignment then
+    return false;
+  end if;
+
+  return true;
+end;
+$function$;
+
+REVOKE ALL ON FUNCTION public.authorize_to_create_own_due_date_extension(uuid, bigint, bigint, bigint, uuid, integer, integer) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.authorize_to_create_own_due_date_extension(uuid, bigint, bigint, bigint, uuid, integer, integer) TO authenticated, service_role;
+
+-- Tokens the group has used on the assignment, as the student UI must show it: students cannot
+-- read teammates' individual exceptions, which count (new). For the caller's own membership
+-- profile when they are in the group, otherwise for staff of the class (or an admin), with no
+-- member's own usage.
+CREATE OR REPLACE FUNCTION public.get_group_assignment_late_tokens_used(
+  p_assignment_id bigint,
+  p_assignment_group_id bigint
+)
+RETURNS integer
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+DECLARE
+  v_class_id bigint;
+  v_caller_profile_id uuid;
+BEGIN
+  SELECT ag.class_id INTO v_class_id
+  FROM public.assignment_groups ag
+  WHERE ag.id = p_assignment_group_id
+    AND ag.assignment_id = p_assignment_id;
+
+  IF v_class_id IS NULL THEN
+    RETURN 0;
+  END IF;
+
+  IF COALESCE(auth.role(), '') <> 'service_role' THEN
+    SELECT ur.private_profile_id
+    INTO v_caller_profile_id
+    FROM public.user_roles ur
+    JOIN public.assignment_groups_members agm
+      ON agm.assignment_group_id = p_assignment_group_id
+     AND agm.assignment_id = p_assignment_id
+     AND agm.profile_id = ur.private_profile_id
+    WHERE ur.user_id = auth.uid()
+      AND ur.class_id = v_class_id
+      AND ur.disabled = false
+    ORDER BY (ur.role = 'student') DESC, ur.id ASC
+    LIMIT 1;
+
+    IF v_caller_profile_id IS NULL AND NOT EXISTS (
+      SELECT 1
+      FROM public.user_roles ur
+      WHERE ur.user_id = auth.uid()
+        AND ur.disabled = false
+        AND ((ur.class_id = v_class_id AND ur.role IN ('instructor', 'grader')) OR ur.role = 'admin')
+    ) THEN
+      RAISE EXCEPTION 'Access denied: must be a member of this assignment group'
+        USING ERRCODE = 'insufficient_privilege';
+    END IF;
+  END IF;
+
+  RETURN COALESCE(public._group_assignment_late_tokens_used(p_assignment_id, p_assignment_group_id, v_caller_profile_id), 0);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.get_group_assignment_late_tokens_used(bigint, bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.get_group_assignment_late_tokens_used(bigint, bigint) TO authenticated, service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 7. finalize_submission_early
+--    Newest body: 20260530120000 (grants 20261015120000). Changes:
+--      * locks promote lock -> counter -> exception keys, so it serializes with pushes,
+--        submission_set_active and new submissions;
+--      * enforces assignment_self_review_settings.allow_early;
+--      * "already finalized" means a finalization in force (_active_early_finalization_at), so a
+--        reopened student or group can finalize again; a member's own finalization from before
+--        they joined the group does not block the group;
+--      * the offset is computed in whole minutes once (hours and minutes rounded separately could
+--        land an hour early);
+--      * a group member finalizes the group's active submission, never an individual one left from
+--        before the group;
+--      * refuses while the active submission is still syncing (ingestion_pending) or is an upload
+--        with no files;
+--      * locks the self-review submission_reviews row, then review_assignments (the completion
+--        trigger's order), refuses if the self-review is complete, and reuses an incomplete self-
+--        review assignment (left by a reopen) instead of refusing "Self review already assigned".
+-- ---------------------------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.finalize_submission_early(this_assignment_id bigint, this_profile_id uuid)
+RETURNS json
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    this_assignment public.assignments;
+    this_group_id bigint;
+    this_self_review_setting public.assignment_self_review_settings;
+    this_active_submission_id bigint;
+    this_active_ingestion_pending boolean := false;
+    this_active_submitted_via text;
+    existing_submission_review_id bigint;
+    existing_review_assignment_id bigint;
+    existing_ra_completed_at timestamp with time zone;
+    existing_sr_completed_at timestamp with time zone;
+    new_self_review_due timestamp with time zone;
+    v_submitter text;
+    v_counter_group_id bigint;
+    v_counter_profile_id uuid;
+    total_minutes_to_subtract integer;
+    hours_to_subtract integer;
+    minutes_to_subtract integer;
+    utc_now TIMESTAMP WITH TIME ZONE := date_trunc('minute', now() + interval '59 second');
+    effective_due_date timestamp with time zone;
+BEGIN
+    -- Get the assignment first
+    SELECT * INTO this_assignment FROM public.assignments WHERE id = this_assignment_id;
+
+    -- Check if assignment exists
+    IF this_assignment.id IS NULL THEN
+        RETURN json_build_object('success', false, 'error', 'Assignment not found');
+    END IF;
+
+    -- Confirm this is a private profile for a student in this class, else abort
+    IF NOT EXISTS (
+        SELECT 1 FROM public.user_roles
+        WHERE private_profile_id = this_profile_id
+        AND role = 'student'
+        AND class_id = this_assignment.class_id
+        AND user_id = auth.uid()
+    ) THEN
+        RETURN json_build_object('success', false, 'error', 'Not authorized');
+    END IF;
+
+    -- Get the group of the student for this assignment
+    SELECT assignment_group_id INTO this_group_id
+    FROM public.assignment_groups_members
+    WHERE profile_id = this_profile_id
+    AND class_id = this_assignment.class_id
+    AND assignment_id = this_assignment.id
+    LIMIT 1;
+
+    -- Lock order: promote lock, counter, exception keys (header of this migration).
+    v_submitter := coalesce('g' || this_group_id::text, 'p' || this_profile_id::text);
+    PERFORM pg_advisory_xact_lock(
+        hashtextextended('promote_push_direct_submission:' || this_assignment_id::text || ':' || v_submitter, 0)
+    );
+
+    IF this_group_id IS NOT NULL THEN
+        v_counter_group_id := this_group_id;
+        v_counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+    ELSE
+        v_counter_group_id := 0;
+        v_counter_profile_id := this_profile_id;
+    END IF;
+    INSERT INTO public.submission_ordinal_counters
+        (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+    VALUES (this_assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+    ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+    PERFORM 1
+    FROM public.submission_ordinal_counters
+    WHERE assignment_id = this_assignment_id
+      AND assignment_group_id = v_counter_group_id
+      AND profile_id = v_counter_profile_id
+    FOR UPDATE;
+
+    -- Serialize all finalize attempts for this assignment + group/profile tuple.
+    PERFORM public.acquire_assignment_due_date_exception_lock(this_assignment_id, this_profile_id, this_group_id);
+
+    -- Get the self review setting
+    SELECT * INTO this_self_review_setting
+    FROM public.assignment_self_review_settings
+    WHERE id = this_assignment.self_review_setting_id;
+
+    -- If self reviews are not enabled for this assignment, abort
+    IF this_self_review_setting.enabled IS NOT TRUE THEN
+        RETURN json_build_object('success', false, 'error', 'Self reviews not enabled for this assignment');
+    END IF;
+
+    IF this_self_review_setting.allow_early IS NOT TRUE THEN
+        RETURN json_build_object('success', false, 'error', 'Early self-review finalization is not enabled for this assignment');
+    END IF;
+
+    IF public._active_early_finalization_at(
+        this_assignment_id,
+        CASE WHEN this_group_id IS NULL THEN this_profile_id END,
+        this_group_id
+    ) IS NOT NULL THEN
+        RETURN json_build_object('success', false, 'error', 'Submission already finalized');
+    END IF;
+
+    -- Get the FINAL due date including all existing extensions (late tokens, instructor grants, etc.)
+    effective_due_date := public.calculate_final_due_date(this_assignment_id, this_profile_id, this_group_id);
+
+    -- Reject if the student is at or past their actual deadline
+    IF utc_now >= effective_due_date THEN
+        RETURN json_build_object('success', false, 'error', 'Cannot finalize early after the due date has passed');
+    END IF;
+
+    total_minutes_to_subtract := CEIL(EXTRACT(EPOCH FROM (effective_due_date - utc_now)) / 60.0)::integer;
+    IF total_minutes_to_subtract <= 0 THEN
+        RETURN json_build_object('success', false, 'error', 'Cannot finalize early after the due date has passed');
+    END IF;
+    hours_to_subtract := -(total_minutes_to_subtract / 60);
+    minutes_to_subtract := -(total_minutes_to_subtract % 60);
+
+    -- The active submission: the group's for a group member, else the student's individual one.
+    SELECT id, COALESCE(ingestion_pending, false), submitted_via
+    INTO this_active_submission_id, this_active_ingestion_pending, this_active_submitted_via
+    FROM public.submissions
+    WHERE assignment_id = this_assignment_id
+      AND is_active = true
+      AND (
+          (this_group_id IS NOT NULL AND assignment_group_id = this_group_id)
+          OR (this_group_id IS NULL AND profile_id = this_profile_id AND assignment_group_id IS NULL)
+      )
+    LIMIT 1;
+
+    -- If active submission does not exist, abort
+    IF this_active_submission_id IS NULL THEN
+        RETURN json_build_object('success', false, 'error', 'No active submission found');
+    END IF;
+
+    IF this_active_ingestion_pending THEN
+        RETURN json_build_object(
+            'success', false,
+            'error', 'A submission is still syncing. Please wait for synchronization to finish before finalizing early.'
+        );
+    END IF;
+
+    -- A two-phase upload (create_no_repo_submission, then attach_no_repo_submission_files) is
+    -- active before its files are registered.
+    IF this_active_submitted_via = 'upload'
+       AND NOT EXISTS (
+           SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = this_active_submission_id
+       ) THEN
+        RETURN json_build_object(
+            'success', false,
+            'error', 'Your upload submission has no files attached yet. Please finish uploading before finalizing early.'
+        );
+    END IF;
+
+    -- The shared self-review is checked whatever this member's own review assignment says: a
+    -- teammate may have completed it before an instructor reopened the group.
+    SELECT sr.id, sr.completed_at
+    INTO existing_submission_review_id, existing_sr_completed_at
+    FROM public.submission_reviews sr
+    WHERE sr.submission_id = this_active_submission_id
+      AND sr.rubric_id = this_assignment.self_review_rubric_id
+    ORDER BY sr.id ASC
+    LIMIT 1
+    FOR UPDATE;
+
+    IF existing_sr_completed_at IS NOT NULL THEN
+        RETURN json_build_object('success', false, 'error', 'Self review already completed');
+    END IF;
+
+    -- Scoped to the active submission and the self-review rubric, so an unrelated review task
+    -- (a peer review, say) does not count.
+    SELECT ra.id, COALESCE(existing_submission_review_id, ra.submission_review_id)
+    INTO existing_review_assignment_id, existing_submission_review_id
+    FROM public.review_assignments ra
+    WHERE ra.assignment_id = this_assignment.id
+      AND ra.assignee_profile_id = this_profile_id
+      AND ra.submission_id = this_active_submission_id
+      AND ra.rubric_id = this_assignment.self_review_rubric_id
+    LIMIT 1;
+
+    IF existing_review_assignment_id IS NOT NULL THEN
+        SELECT ra.completed_at
+        INTO existing_ra_completed_at
+        FROM public.review_assignments ra
+        WHERE ra.id = existing_review_assignment_id
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+            existing_review_assignment_id := NULL;
+        ELSIF existing_ra_completed_at IS NOT NULL THEN
+            RETURN json_build_object('success', false, 'error', 'Self review already completed');
+        END IF;
+        -- An incomplete self-review assignment here was left by a reopen (or by a later due date):
+        -- it is reused below.
+    END IF;
+
+    -- Insert the negative due date exception only after validation checks pass
+    IF this_group_id IS NOT NULL THEN
+        INSERT INTO public.assignment_due_date_exceptions (
+            class_id, assignment_id, assignment_group_id, creator_id, hours, minutes, tokens_consumed
+        ) VALUES (
+            this_assignment.class_id, this_assignment_id, this_group_id, this_profile_id,
+            hours_to_subtract, minutes_to_subtract, 0
+        );
+    ELSE
+        INSERT INTO public.assignment_due_date_exceptions (
+            class_id, assignment_id, student_id, creator_id, hours, minutes, tokens_consumed
+        ) VALUES (
+            this_assignment.class_id, this_assignment_id, this_profile_id, this_profile_id,
+            hours_to_subtract, minutes_to_subtract, 0
+        );
+    END IF;
+
+    -- When release_at is set, keep the rubric hidden until release_at by setting release_date, and
+    -- anchor the review due_date on release_at; otherwise preserve the early-finalize behavior.
+    new_self_review_due := CASE
+        WHEN this_self_review_setting.release_at IS NOT NULL
+            THEN this_self_review_setting.release_at + (INTERVAL '1 hour' * this_self_review_setting.deadline_offset)
+        ELSE utc_now + (INTERVAL '1 hour' * this_self_review_setting.deadline_offset)
+    END;
+
+    IF existing_review_assignment_id IS NOT NULL THEN
+        UPDATE public.review_assignments
+        SET due_date = GREATEST(due_date, new_self_review_due),
+            release_date = COALESCE(release_date, this_self_review_setting.release_at)
+        WHERE id = existing_review_assignment_id
+          AND completed_at IS NULL;
+
+        RETURN json_build_object('success', true, 'message', 'Submission finalized and self review updated');
+    END IF;
+
+    -- Create or get existing submission review
+    IF existing_submission_review_id IS NULL THEN
+        INSERT INTO public.submission_reviews (total_score, released, tweak, class_id, submission_id, name, rubric_id)
+        VALUES (0, false, 0, this_assignment.class_id, this_active_submission_id, 'Self Review', this_assignment.self_review_rubric_id)
+        RETURNING id INTO existing_submission_review_id;
+    END IF;
+
+    INSERT INTO public.review_assignments (
+        due_date,
+        release_date,
+        assignee_profile_id,
+        submission_id,
+        submission_review_id,
+        assignment_id,
+        rubric_id,
+        class_id
+    ) VALUES (
+        new_self_review_due,
+        this_self_review_setting.release_at,
+        this_profile_id,
+        this_active_submission_id,
+        existing_submission_review_id,
+        this_assignment.id,
+        this_assignment.self_review_rubric_id,
+        this_assignment.class_id
+    );
+
+    RETURN json_build_object('success', true, 'message', 'Submission finalized and self review assigned');
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.finalize_submission_early(bigint, uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.finalize_submission_early(bigint, uuid) TO authenticated, service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 8. submission_set_active
+--    Newest body: 20261223200000 §8c (#815). Changes:
+--      * NOT-GRADED and staged-preview rows return before any lock (review M2: a staged preview
+--        must never be locked after the counter, because apply_deadline_regrade locks it first);
+--      * the promote lock is taken before the counter (lock order in the header);
+--      * a non-staff caller also takes the exception keys and is refused while an early
+--        finalization is in force, and the deadline check runs under those locks.
+--    The staff check, the deactivation statements and the grants are #815's.
+-- ---------------------------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.submission_set_active(_submission_id bigint)
+ RETURNS boolean
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path = public, pg_temp
+AS $$
+DECLARE
+    submission_record RECORD;
+    is_staff boolean;
+    final_due_date timestamp with time zone;
+    v_submitter text;
+BEGIN
+    -- Get the submission details
+    SELECT * INTO submission_record
+    FROM submissions
+    WHERE id = _submission_id;
+
+    -- Check if submission exists
+    IF NOT FOUND THEN
+        RETURN FALSE;
+    END IF;
+
+    -- Check if user is staff
+    SELECT EXISTS (
+        SELECT 1
+        FROM user_privileges
+        WHERE user_id = auth.uid()
+        AND class_id = submission_record.class_id
+        AND role IN ('instructor','grader')
+    ) INTO is_staff;
+
+    -- SECURITY CHECK: Verify user has permission to modify this submission
+    IF NOT authorize_for_submission(_submission_id) and NOT is_staff THEN
+        RETURN FALSE;
+    END IF;
+
+    -- Prevent NOT-GRADED submissions from becoming active
+    IF submission_record.is_not_graded THEN
+        RETURN FALSE;
+    END IF;
+
+    -- A staged deadline-regrade preview is promoted only by apply_deadline_regrade, which records
+    -- the decision and notifies students. Checked on the unlocked read, before any lock: the
+    -- preview row is locked by apply_deadline_regrade before the counter, so it must not be
+    -- touched here after the counter. is_staged only ever goes from true to false.
+    IF submission_record.is_staged THEN
+        RETURN FALSE;
+    END IF;
+
+    v_submitter := coalesce('g' || submission_record.assignment_group_id::text, 'p' || submission_record.profile_id::text);
+    PERFORM pg_advisory_xact_lock(
+        hashtextextended('promote_push_direct_submission:' || submission_record.assignment_id::text || ':' || v_submitter, 0)
+    );
+
+    -- Serialize with apply_deadline_regrade and new submissions, which both
+    -- hold this student's (or group's) submission_ordinal_counters row lock
+    -- while they change which submission is active.
+    INSERT INTO public.submission_ordinal_counters
+        (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+    VALUES (
+        submission_record.assignment_id,
+        COALESCE(submission_record.assignment_group_id, 0),
+        CASE WHEN submission_record.assignment_group_id IS NOT NULL
+             THEN '00000000-0000-0000-0000-000000000000'::uuid
+             ELSE submission_record.profile_id END,
+        1, now())
+    ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+    PERFORM 1 FROM public.submission_ordinal_counters
+    WHERE assignment_id = submission_record.assignment_id
+      AND assignment_group_id = COALESCE(submission_record.assignment_group_id, 0)
+      AND profile_id = CASE WHEN submission_record.assignment_group_id IS NOT NULL
+                            THEN '00000000-0000-0000-0000-000000000000'::uuid
+                            ELSE submission_record.profile_id END
+    FOR UPDATE;
+
+    IF NOT is_staff THEN
+        PERFORM public.acquire_assignment_due_date_exception_lock(
+            submission_record.assignment_id,
+            CASE WHEN submission_record.assignment_group_id IS NULL THEN submission_record.profile_id END,
+            submission_record.assignment_group_id
+        );
+
+        -- Finalizing early fixed which submission the self-review is about.
+        IF public._active_early_finalization_at(
+            submission_record.assignment_id,
+            CASE WHEN submission_record.assignment_group_id IS NULL THEN submission_record.profile_id END,
+            submission_record.assignment_group_id
+        ) IS NOT NULL THEN
+            RETURN FALSE;
+        END IF;
+
+        -- Only staff can set active submissions after the effective due date
+        final_due_date := public.calculate_final_due_date(submission_record.assignment_id, submission_record.profile_id, submission_record.assignment_group_id);
+        IF NOW() > final_due_date THEN
+            RETURN FALSE;
+        END IF;
+    END IF;
+
+    -- Set all other submissions for this assignment/student to inactive
+    -- Handle individual vs group submissions separately to avoid cross-contamination
+    -- Only rows that are active, and never a staged preview: lock order here is
+    -- counter, then the active rows, then the target. apply_deadline_regrade
+    -- locks the preview before the counter, so touching the preview here
+    -- (after the counter) could deadlock with it, and an inactive row has
+    -- nothing to change.
+    IF submission_record.assignment_group_id IS NOT NULL THEN
+        -- Group submission: deactivate other submissions for the same group
+        UPDATE submissions
+        SET is_active = false
+        WHERE assignment_id = submission_record.assignment_id
+        AND assignment_group_id = submission_record.assignment_group_id
+        AND id != _submission_id
+        AND is_active
+        AND NOT is_staged;
+    ELSE
+        -- Individual submission: deactivate other submissions for the same student
+        UPDATE submissions
+        SET is_active = false
+        WHERE assignment_id = submission_record.assignment_id
+        AND profile_id = submission_record.profile_id
+        AND assignment_group_id IS NULL  -- Ensure we only match individual submissions
+        AND id != _submission_id
+        AND is_active
+        AND NOT is_staged;
+    END IF;
+
+    -- Set this submission as active
+    UPDATE submissions
+    SET is_active = true
+    WHERE id = _submission_id;
+
+    RETURN TRUE;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.submission_set_active(bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.submission_set_active(bigint) TO authenticated, service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 9. Push-direct submissions refuse a finalized submitter
+-- ---------------------------------------------------------------------------------------------
+-- Inserts a push-direct submission row (what PushDirectSubmission inserted directly before), under
+-- the promote lock, the counter and the exception keys, so it cannot land between a
+-- finalize_submission_early check and its insert. Returns NULL, inserting nothing, when the
+-- submitter has an early finalization in force, unless the row is NOT-GRADED or a staff push
+-- (p_bypass_early_finalization). New.
+CREATE OR REPLACE FUNCTION public.create_push_direct_submission_row(
+  p_assignment_id bigint,
+  p_class_id bigint,
+  p_repository text,
+  p_repository_id bigint,
+  p_sha text,
+  p_profile_id uuid DEFAULT NULL,
+  p_assignment_group_id bigint DEFAULT NULL,
+  p_is_not_graded boolean DEFAULT false,
+  p_bypass_early_finalization boolean DEFAULT false
+)
+RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_submitter text;
+  v_counter_group_id bigint;
+  v_counter_profile_id uuid;
+  v_submission_id bigint;
+BEGIN
+  v_submitter := COALESCE('g' || p_assignment_group_id::text, 'p' || p_profile_id::text);
+  IF v_submitter IS NOT NULL THEN
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('promote_push_direct_submission:' || p_assignment_id::text || ':' || v_submitter, 0)
+    );
+  END IF;
+
+  IF p_assignment_group_id IS NOT NULL THEN
+    v_counter_group_id := p_assignment_group_id;
+    v_counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+  ELSIF p_profile_id IS NOT NULL THEN
+    v_counter_group_id := 0;
+    v_counter_profile_id := p_profile_id;
+  END IF;
+
+  IF v_counter_profile_id IS NOT NULL THEN
+    INSERT INTO public.submission_ordinal_counters
+      (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+    VALUES (p_assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+    ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+
+    PERFORM 1
+    FROM public.submission_ordinal_counters
+    WHERE assignment_id = p_assignment_id
+      AND assignment_group_id = v_counter_group_id
+      AND profile_id = v_counter_profile_id
+    FOR UPDATE;
+  END IF;
+
+  IF NOT COALESCE(p_bypass_early_finalization, false)
+     AND NOT COALESCE(p_is_not_graded, false)
+     AND (p_assignment_group_id IS NOT NULL OR p_profile_id IS NOT NULL) THEN
+    PERFORM public.acquire_assignment_due_date_exception_lock(
+      p_assignment_id,
+      CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id END,
+      p_assignment_group_id
+    );
+
+    IF public._active_early_finalization_at(
+      p_assignment_id,
+      CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id END,
+      p_assignment_group_id
+    ) IS NOT NULL THEN
+      RETURN NULL;
+    END IF;
+  END IF;
+
+  -- The column set PushDirectSubmission used: the BEFORE INSERT trigger assigns ordinal and
+  -- is_active. ingestion_pending stays true until the files and the verdict are written.
+  INSERT INTO public.submissions (
+    profile_id, assignment_group_id, assignment_id, repository, repository_id, sha,
+    run_number, run_attempt, class_id, submitted_via, is_not_graded, ingestion_pending
+  ) VALUES (
+    p_profile_id, p_assignment_group_id, p_assignment_id, p_repository, p_repository_id, p_sha,
+    0, 0, p_class_id, 'git', COALESCE(p_is_not_graded, false), true
+  )
+  RETURNING id INTO v_submission_id;
+
+  RETURN v_submission_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.create_push_direct_submission_row(bigint, bigint, text, bigint, text, uuid, bigint, boolean, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_push_direct_submission_row(bigint, bigint, text, bigint, text, uuid, bigint, boolean, boolean) TO service_role;
+
+-- promote_push_direct_submission: newest body 20261223200000 (#815), which refuses a staged
+-- preview and does not count one as a newer delivery. New parameter p_bypass_early_finalization;
+-- without it a submitter with an early finalization in force gets 'finalized_early', checked under
+-- the exception keys (taken after the promote lock, before the row lock). The only caller,
+-- PushDirectSubmission.ts, passes named arguments; the 3-argument overload is dropped so no call
+-- can resolve to an unguarded one.
+DROP FUNCTION IF EXISTS public.promote_push_direct_submission(bigint, bigint, bigint);
+CREATE FUNCTION public.promote_push_direct_submission(
+  p_submission_id bigint,
+  p_newer_than_submission_id bigint,
+  p_expected_promotion_version bigint,
+  p_bypass_early_finalization boolean DEFAULT false
+) RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_sub public.submissions%ROWTYPE;
+  v_submitter text;
+  v_version bigint;
+BEGIN
+  SELECT * INTO v_sub FROM public.submissions WHERE id = p_submission_id;
+  IF NOT FOUND THEN
+    RETURN 'missing';
+  END IF;
+  v_submitter := coalesce('g' || v_sub.assignment_group_id::text, 'p' || v_sub.profile_id::text);
+
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended('promote_push_direct_submission:' || v_sub.assignment_id::text || ':' || v_submitter, 0)
+  );
+
+  IF NOT COALESCE(p_bypass_early_finalization, false)
+     AND (v_sub.assignment_group_id IS NOT NULL OR v_sub.profile_id IS NOT NULL) THEN
+    PERFORM public.acquire_assignment_due_date_exception_lock(
+      v_sub.assignment_id,
+      CASE WHEN v_sub.assignment_group_id IS NULL THEN v_sub.profile_id END,
+      v_sub.assignment_group_id
+    );
+
+    IF public._active_early_finalization_at(
+      v_sub.assignment_id,
+      CASE WHEN v_sub.assignment_group_id IS NULL THEN v_sub.profile_id END,
+      v_sub.assignment_group_id
+    ) IS NOT NULL THEN
+      RETURN 'finalized_early';
+    END IF;
+  END IF;
+
+  SELECT * INTO v_sub FROM public.submissions WHERE id = p_submission_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN 'missing';
+  END IF;
+  -- A staged deadline-regrade preview is promoted only by apply_deadline_regrade.
+  IF v_sub.is_staged THEN
+    RETURN 'not_promotable';
+  END IF;
+
+  SELECT v.version INTO v_version
+    FROM public.push_direct_promotion_versions v
+   WHERE v.assignment_id = v_sub.assignment_id AND v.submitter = v_submitter;
+  IF coalesce(v_version, 0) <> coalesce(p_expected_promotion_version, 0) THEN
+    RETURN 'superseded';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.submissions s
+    WHERE s.assignment_id = v_sub.assignment_id
+      AND s.id > p_newer_than_submission_id
+      AND s.id <> v_sub.id
+      -- A staged regrade preview is not a newer delivery: it never becomes
+      -- active on its own, so it must not stop this promotion.
+      AND NOT s.is_staged
+      AND (
+        (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
+        OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
+      )
+  ) THEN
+    RETURN 'superseded';
+  END IF;
+
+  UPDATE public.submissions s
+     SET is_active = false
+   WHERE s.assignment_id = v_sub.assignment_id
+     AND s.is_active
+     AND s.id <> v_sub.id
+     AND (
+       (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
+       OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
+     );
+
+  UPDATE public.submissions SET is_active = true WHERE id = v_sub.id AND NOT is_active;
+
+  INSERT INTO public.push_direct_promotion_versions (assignment_id, submitter, version)
+  VALUES (v_sub.assignment_id, v_submitter, 1)
+  ON CONFLICT (assignment_id, submitter) DO UPDATE
+    SET version = public.push_direct_promotion_versions.version + 1;
+  RETURN 'promoted';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.promote_push_direct_submission(bigint, bigint, bigint, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.promote_push_direct_submission(bigint, bigint, bigint, boolean) TO service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 10. Regrade candidate search uses the same deadline
+--     _deadline_regrade_enumerate: newest body 20261224170000 §5 (#1537, which kept #815's
+--     window logic and added the groups-only filters). Only the per-repository window changes.
+--     #815 summed "the profile's own plus the group's" exceptions for one member, so a teammate's
+--     individual extension moved the group's deadline (under the group rule) without opening a
+--     window. Now the window is (old, new] with
+--       new = the deadline under the current schedule with every exception,
+--       old = the deadline under the old schedule without this save's exceptions,
+--     both from _final_due_date, and widened to a superseded review's window as before. This one
+--     formula covers a class-wide move, a newly granted exception for the student, the group, or a
+--     group member, and lab-scheduled assignments. A submitter with an early finalization in force
+--     before and after the save gets an empty window.
+-- ---------------------------------------------------------------------------------------------
+create or replace function public._deadline_regrade_enumerate(
+  p_assignment_id bigint,
+  p_class_id bigint,
+  -- The class-wide schedule before the save being handled. An exception grant
+  -- passes the current schedule, which opens no class-wide window.
+  p_old_due_date timestamptz,
+  p_old_minutes_due_after_lab integer,
+  -- Exceptions granted by the save being handled (empty for the editor).
+  p_exception_ids bigint[]
+) returns bigint
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_new_due_date timestamptz;
+  v_group_config public.assignment_group_mode;
+  v_earliest record;
+  v_old_due_date timestamptz;
+  v_old_minutes integer;
+  v_creator uuid;
+  v_batch_id bigint;
+  v_superseded bigint[];
+  v_count integer;
+begin
+  select due_date, group_config into v_new_due_date, v_group_config
+  from public.assignments where id = p_assignment_id;
+
+  select private_profile_id into v_creator
+  from public.user_roles
+  where user_id = auth.uid() and class_id = p_class_id
+  limit 1;
+
+  -- Two instructors saving the same assignment at once must not both see "no
+  -- open batch" and each open a review. Serialize per assignment; the partial
+  -- unique index on open batches is the backstop.
+  perform pg_advisory_xact_lock(hashtextextended('deadline_regrade_batches:' || p_assignment_id::text, 0));
+
+  -- A second extension before the first review is finished supersedes the open
+  -- batch. Widen the class-wide window back to the earliest open batch's old
+  -- schedule, and each repository's window back to its superseded candidate's
+  -- window (below), so unresolved commits are re-enumerated here rather than
+  -- stranded.
+  select array_agg(id) into v_superseded
+  from public.deadline_regrade_batches
+  where assignment_id = p_assignment_id and status = 'open';
+  select old_due_date, old_minutes_due_after_lab into v_earliest
+  from public.deadline_regrade_batches
+  where assignment_id = p_assignment_id and status = 'open'
+  order by old_due_date asc
+  limit 1;
+  -- An open batch's old schedule predates the save being handled now (it was
+  -- the schedule before an earlier, still-unreviewed extension), so always
+  -- keep it whole -- due date AND lab offset -- rather than comparing only the
+  -- due dates, which are equal when the extensions were lab-offset-only.
+  if v_earliest.old_due_date is not null then
+    v_old_due_date := v_earliest.old_due_date;
+    v_old_minutes := v_earliest.old_minutes_due_after_lab;
+  else
+    v_old_due_date := p_old_due_date;
+    v_old_minutes := p_old_minutes_due_after_lab;
+  end if;
+
+  update public.deadline_regrade_batches
+  set status = 'superseded', updated_at = now()
+  where id = any(coalesce(v_superseded, '{}'::bigint[]));
+  -- Hold the replaced review's candidates while they are copied below, batch
+  -- first and then candidates in id order, as the other regrade RPCs lock.
+  -- The advisory lock above keeps claim, fail, the result backfill and apply
+  -- (_deadline_regrade_settle_lock) from changing them until this commits.
+  perform 1 from public.deadline_regrade_candidates c
+  where c.batch_id = any(coalesce(v_superseded, '{}'::bigint[]))
+  order by c.id
+  for update;
+
+  insert into public.deadline_regrade_batches
+    (class_id, assignment_id, created_by, old_due_date, old_minutes_due_after_lab, new_due_date, status)
+  values (p_class_id, p_assignment_id, v_creator, v_old_due_date, v_old_minutes, v_new_due_date, 'open')
+  returning id into v_batch_id;
+
+  -- For each repository (one per student or group) compute the per-student
+  -- effective window and select the latest commit pushed inside it.
+  insert into public.deadline_regrade_candidates
+    (batch_id, class_id, assignment_id, profile_id, assignment_group_id,
+     repository_id, repository, sha, commit_message, commit_date, pushed_at,
+     current_submission_id, current_score, staged_status, decision, window_start)
+  select
+    v_batch_id, p_class_id, p_assignment_id, r.profile_id, r.assignment_group_id,
+    r.id, r.repository, cand.sha, cand.commit_message, cand.commit_date, cand.pushed_at,
+    act.id, act.score, 'none', 'pending', win.old_eff
+  from public.repositories r
+  -- A group's deadline is its members' latest; the profile only stands in when
+  -- no member is active. apply_deadline_regrade re-checks the deadline with the
+  -- same member (6c).
+  cross join lateral (
+    select case when r.assignment_group_id is not null
+      then public._deadline_regrade_group_member(r.assignment_group_id) end as profile_id
+  ) member
+  cross join lateral (
+    select public._final_due_date(
+      p_assignment_id, coalesce(r.profile_id, member.profile_id), r.assignment_group_id
+    ) as new_eff,
+    public._final_due_date(
+      p_assignment_id, coalesce(r.profile_id, member.profile_id), r.assignment_group_id,
+      v_old_due_date, v_old_minutes, coalesce(p_exception_ids, '{}'::bigint[])
+    ) as old_eff
+  ) eff
+  cross join lateral (
+    select min(p.window_start) as window_start
+    from public.deadline_regrade_candidates p
+    where p.batch_id = any(coalesce(v_superseded, '{}'::bigint[]))
+      and p.repository_id = r.id
+  ) prev
+  cross join lateral (
+    -- least() skips NULLs, so a superseded review's window only widens it.
+    select eff.new_eff as new_eff,
+           least(eff.old_eff, prev.window_start) as old_eff
+  ) win
+  left join lateral (
+    -- The window is judged on push time (check run created_at), which is what
+    -- autograder-create-submission's deadline check uses; the commit's own
+    -- timestamp is kept for display only. #NOT-GRADED commits are practice
+    -- runs that must never become the graded submission. A row inserted by a
+    -- staff manual trigger records when staff asked for grading, not when the
+    -- student pushed, so it cannot place a commit inside the window.
+    select cr.sha, cr.commit_message,
+           coalesce((cr.status->>'commit_date')::timestamptz, cr.created_at) as commit_date,
+           cr.created_at as pushed_at
+    from public.repository_check_runs cr
+    where cr.repository_id = r.id
+      and cr.created_at > win.old_eff
+      and cr.created_at <= win.new_eff
+      and upper(coalesce(cr.commit_message, '')) not like '%#NOT-GRADED%'
+      and coalesce(cr.status->>'created_by', '') not like 'manual trigger%'
+    order by cr.created_at desc, cr.id desc
+    limit 1
+  ) cand on true
+  left join lateral (
+    select a.submission_id as id, a.score
+    from public._deadline_regrade_active_state(p_assignment_id, r.profile_id, r.assignment_group_id) a
+  ) act on true
+  where r.assignment_id = p_assignment_id
+    and cand.sha is not null
+    -- Only students still enrolled: repositories and their push history
+    -- outlive an SIS drop (user_roles.disabled). A group needs one enabled member.
+    and exists (
+      select 1 from public.user_roles ur
+      where ur.class_id = p_class_id and ur.role = 'student' and not ur.disabled
+        and (
+          ur.private_profile_id = r.profile_id
+          or (r.assignment_group_id is not null and ur.private_profile_id in (
+                select agm.profile_id from public.assignment_groups_members agm
+                where agm.assignment_group_id = r.assignment_group_id))
+        )
+    )
+    -- #1195: a groups-only assignment grades only group repositories. Every entry
+    -- point rejects a student's submission from a personal one, grouped or not, so
+    -- Promote must not make one active either. Staff test repositories are already
+    -- out: the enrollment check above wants a student.
+    and not (r.assignment_group_id is null and v_group_config = 'groups')
+    -- A personal repository retained after its owner joined a group cannot be
+    -- graded (autograder-create-submission rejects it); the group repo covers them.
+    and not (
+      r.assignment_group_id is null and exists (
+        select 1 from public.assignment_groups_members agm
+        where agm.assignment_id = p_assignment_id and agm.profile_id = r.profile_id
+      )
+    )
+    -- skip when the candidate commit is already the active submission's commit
+    and (act.id is null or not exists (
+          select 1 from public.submissions s2 where s2.id = act.id and s2.sha = cand.sha
+        ));
+  get diagnostics v_count = row_count;
+
+  -- Carry forward work already done in superseded batches on the same commit:
+  -- a graded preview does not need re-grading, a skip stays a skip, and a
+  -- preview still in flight keeps its reservation. reservation_generation is
+  -- unique across batches, so the carried reservation is the same one: its
+  -- result or its release applies to both copies.
+  if v_superseded is not null then
+    update public.deadline_regrade_candidates c
+    set staged_submission_id = prev.staged_submission_id,
+        staged_score = prev.staged_score,
+        staged_status = prev.staged_status,
+        staged_triggered_at = prev.staged_triggered_at,
+        staged_started_at = prev.staged_started_at,
+        staged_error = prev.staged_error,
+        staged_run_url = prev.staged_run_url,
+        reservation_generation = prev.reservation_generation,
+        preview_in_flight = prev.preview_in_flight,
+        decision = prev.decision,
+        updated_at = now()
+    from (
+      select distinct on (p.repository_id, p.sha) p.*
+      from public.deadline_regrade_candidates p
+      where p.batch_id = any(v_superseded) and p.decision <> 'applied'
+      order by p.repository_id, p.sha, p.id desc
+    ) prev
+    where c.batch_id = v_batch_id
+      and c.repository_id = prev.repository_id
+      and c.sha = prev.sha;
+  end if;
+
+  -- Nothing to review: close the batch so the dashboard does not show an empty
+  -- "late commits await review" banner.
+  if v_count = 0 then
+    update public.deadline_regrade_batches
+    set status = 'dismissed', updated_at = now()
+    where id = v_batch_id;
+  end if;
+
+  return v_batch_id;
+end;
+$$
+;
+
+revoke all on function public._deadline_regrade_enumerate(bigint, bigint, timestamptz, integer, bigint[])
+  from public, anon, authenticated;
+
+-- ---------------------------------------------------------------------------------------------
+-- 11. A lab schedule change wakes deferred auto-assignment (review M1)
+-- ---------------------------------------------------------------------------------------------
+-- A lab section's end time or time zone (#1529), or its meetings, move the deadlines of
+-- lab-scheduled assignments in the class, so a deferred next_check_at computed from the old
+-- deadline is cleared and the next sweep recomputes it, as #1530 does when an exception changes.
+-- Policy rows are locked in assignment_id order (review L12), and only rows with something to
+-- clear are touched, so a schedule rebuild that rewrites every meeting updates each policy once.
+-- New; 46dbee8f's version also moved review due dates and self-reviews, which belong to the
+-- self-review due-date sync work.
+CREATE OR REPLACE FUNCTION public._invalidate_auto_assign_next_check_on_lab_schedule()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_class_id bigint;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    v_class_id := OLD.class_id;
+  ELSE
+    v_class_id := NEW.class_id;
+  END IF;
+
+  PERFORM 1
+  FROM public.assignment_grading_policies gp
+  JOIN public.assignments a ON a.id = gp.assignment_id
+  WHERE gp.class_id = v_class_id
+    AND gp.enabled
+    AND gp.next_check_at IS NOT NULL
+    AND a.minutes_due_after_lab IS NOT NULL
+  ORDER BY gp.assignment_id
+  FOR UPDATE OF gp;
+
+  UPDATE public.assignment_grading_policies gp
+  SET next_check_at = NULL,
+      updated_at = now()
+  FROM public.assignments a
+  WHERE a.id = gp.assignment_id
+    AND gp.class_id = v_class_id
+    AND gp.enabled
+    AND gp.next_check_at IS NOT NULL
+    AND a.minutes_due_after_lab IS NOT NULL;
+
+  RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._invalidate_auto_assign_next_check_on_lab_schedule() FROM PUBLIC, anon, authenticated;
+
+CREATE TRIGGER trg_invalidate_auto_assign_next_check_on_lab_section
+AFTER UPDATE OF end_time, time_zone ON public.lab_sections
+FOR EACH ROW
+WHEN (NEW.end_time IS DISTINCT FROM OLD.end_time OR NEW.time_zone IS DISTINCT FROM OLD.time_zone)
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_lab_schedule();
+
+CREATE TRIGGER trg_invalidate_auto_assign_next_check_on_lab_meeting
+AFTER INSERT OR UPDATE OF meeting_date, cancelled, lab_section_id OR DELETE ON public.lab_section_meetings
+FOR EACH ROW
+EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_lab_schedule();
