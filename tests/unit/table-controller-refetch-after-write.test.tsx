@@ -311,81 +311,137 @@ describe("assignment_groups broadcasts", () => {
   });
 });
 
+/**
+ * Moves Date.now ahead, as if the page had been open a while: a controller skips a reconnect
+ * refetch within 3 s of its last fetch, and the initial load has only just finished.
+ */
+function clockAhead(ms: number) {
+  const realNow = Date.now.bind(Date);
+  return jest.spyOn(Date, "now").mockImplementation(() => realNow() + ms);
+}
+
+const fullReads = (requests: URL[]) => requests.filter((url) => !url.searchParams.has("id"));
+
 describe("group controller wiring", () => {
-  it("the course groups controller embeds members and recovers from staff reconnects", async () => {
+  it("the course groups controller embeds members and reloads every group after a staff reconnect", async () => {
     const server = fakeGroupsServer([groupA(["s1"])]);
-    const { realtime, send } = fakeRealtime();
+    const { realtime, send, setChannelState } = fakeRealtime();
     const course = new CourseController("instructor", 1, server.client, realtime, "user-1");
+    let clock: jest.SpyInstance | undefined;
     try {
       const groups = course.assignmentGroupsWithMembers;
       await groups.readyPromise;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const internals = groups as any;
-      expect(internals._enableAutoRefetch).toBe(true);
+      setChannelState("joined");
 
       server.commit([groupA(["s1", "s2"])]);
       send(groupsMessage([1]));
       await waitFor(() => expect(membersOf(groups, 1)).toEqual(["s1", "s2"]), { timeout: 3000 });
       const refetch = server.requests[server.requests.length - 1];
       expect(refetch.searchParams.get("select")).toContain("assignment_groups_members(*)");
+
+      // Changes made while the staff channel is down are never broadcast to this tab.
+      setChannelState("closed");
+      server.commit([groupA(["s2"]), groupB(["s1"])]);
+      clock = clockAhead(10_000);
+      const before = server.requests.length;
+      setChannelState("joined");
+      await waitFor(() => expect(membersOf(groups, 2)).toEqual(["s1"]), { timeout: 3000 });
+      expect(membersOf(groups, 1)).toEqual(["s2"]);
+      expect(fullReads(server.requests.slice(before))).toHaveLength(1);
     } finally {
+      clock?.mockRestore();
       course.close();
     }
   });
 
-  it("a student's course groups controller does not catch up on reconnect", () => {
-    const server = fakeGroupsServer([]);
-    const { realtime } = fakeRealtime("student-profile");
+  it("a student's course groups controller does not reload when their channels reconnect", async () => {
+    const server = fakeGroupsServer([groupA(["student-profile"])]);
+    const { realtime, setChannelState } = fakeRealtime("student-profile");
     const course = new CourseController("student", 1, server.client, realtime, "user-2");
+    let clock: jest.SpyInstance | undefined;
     try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const internals = course.assignmentGroupsWithMembers as any;
-      expect(internals._enableAutoRefetch).toBe(false);
+      const groups = course.assignmentGroupsWithMembers;
+      await groups.readyPromise;
+      setChannelState("joined");
+      setChannelState("closed");
+      server.commit([groupA(["student-profile", "s2"])]);
+      clock = clockAhead(10_000);
+      const before = server.requests.length;
+      setChannelState("joined");
+      // Outlast the 1 s reconnect debounce: a staff controller has sent its reload by then.
+      await sleep(1200);
+      expect(server.requests.slice(before)).toHaveLength(0);
+      expect(membersOf(groups, 1)).toEqual(["student-profile"]);
     } finally {
+      clock?.mockRestore();
       course.close();
     }
   });
 
-  it("the assignment groups controller keeps its own assignment's groups only", async () => {
+  it("the assignment groups controller keeps its own assignment's groups only, and reloads them after a staff reconnect", async () => {
     const otherAssignmentGroup: Group = { ...groupB([]), id: 5, assignment_id: 99 };
     const server = fakeGroupsServer([groupA([]), otherAssignmentGroup]);
-    const { realtime, send } = fakeRealtime();
+    const { realtime, send, setChannelState } = fakeRealtime();
     const assignment = new AssignmentController({
       client: server.client,
       assignment_id: 10,
       classRealTimeController: realtime
     });
+    let clock: jest.SpyInstance | undefined;
     try {
       const groups = assignment.assignmentGroups;
       await groups.readyPromise;
+      setChannelState("joined");
       expect(groups.rows.map((g) => g.id)).toEqual([1]);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      expect((groups as any)._enableAutoRefetch).toBe(true);
 
       server.commit([groupA([]), otherAssignmentGroup, { ...groupB([]), id: 6 }]);
       send(groupsMessage([5, 6]));
       await waitFor(() => expect(groups.rows.map((g) => g.id).sort()).toEqual([1, 6]), { timeout: 3000 });
       await sleep(20);
       expect(groups.rows.map((g) => g.id).sort()).toEqual([1, 6]);
+
+      setChannelState("closed");
+      server.commit([groupA(["s1"]), otherAssignmentGroup, { ...groupB([]), id: 6 }]);
+      clock = clockAhead(10_000);
+      const before = server.requests.length;
+      setChannelState("joined");
+      await waitFor(() => expect(membersOf(groups, 1)).toEqual(["s1"]), { timeout: 3000 });
+      const reloads = fullReads(server.requests.slice(before));
+      expect(reloads).toHaveLength(1);
+      expect(reloads[0].searchParams.get("assignment_id")).toBe("eq.10");
+      expect(groups.rows.map((g) => g.id).sort()).toEqual([1, 6]);
     } finally {
+      clock?.mockRestore();
       assignment.close();
     }
   });
 });
 
 describe("a student's assignment groups controller", () => {
-  it("does not catch up on reconnect (students get no assignment_groups broadcasts)", () => {
-    const server = fakeGroupsServer([]);
-    const { realtime } = fakeRealtime("student-profile");
+  it("does not reload when their channels reconnect (students get no assignment_groups broadcasts)", async () => {
+    const server = fakeGroupsServer([groupA(["student-profile"])]);
+    const { realtime, setChannelState } = fakeRealtime("student-profile");
     const assignment = new AssignmentController({
       client: server.client,
       assignment_id: 10,
       classRealTimeController: realtime
     });
+    let clock: jest.SpyInstance | undefined;
     try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      expect((assignment.assignmentGroups as any)._enableAutoRefetch).toBe(false);
+      const groups = assignment.assignmentGroups;
+      await groups.readyPromise;
+      setChannelState("joined");
+      setChannelState("closed");
+      server.commit([groupA(["student-profile", "s2"])]);
+      clock = clockAhead(10_000);
+      const before = server.requests.length;
+      setChannelState("joined");
+      // Outlast the 1 s reconnect debounce: a staff controller has sent its reload by then.
+      await sleep(1200);
+      expect(server.requests.slice(before)).toHaveLength(0);
+      expect(membersOf(groups, 1)).toEqual(["student-profile"]);
     } finally {
+      clock?.mockRestore();
       assignment.close();
     }
   });

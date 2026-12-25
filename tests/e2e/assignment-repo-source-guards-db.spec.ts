@@ -20,6 +20,7 @@ import {
   createClass,
   createUserInClass,
   getAuthTokenForUser,
+  setCourseFeature,
   supabase,
   TEST_HANDOUT_REPO,
   type TestingUser
@@ -67,6 +68,8 @@ async function makeAssignment(
     groups?: "groups" | "individual" | "both";
     /** false: a later switch to a repository mode queues the handout job. */
     skipRepoSetup?: boolean;
+    /** forgejo needs the course's cloud-workspaces feature. */
+    provider?: "github" | "forgejo";
   } = {}
 ): Promise<Assignment> {
   const {
@@ -75,7 +78,8 @@ async function makeAssignment(
     mode = "template_only_staff",
     source,
     groups = "groups",
-    skipRepoSetup = true
+    skipRepoSetup = true,
+    provider = "github"
   } = opts;
   const settings = await ok(
     supabase
@@ -103,6 +107,7 @@ async function makeAssignment(
         source_assignment_id: source ?? null,
         template_repo: noRepos ? null : handout,
         skip_repo_setup: skipRepoSetup,
+        git_provider: provider,
         ...(noRepos ? NO_PROTECTION : {})
       })
       .select("*")
@@ -328,6 +333,43 @@ test.describe("assignments without a repository source (#1282)", () => {
       );
       const unchanged = await ok(supabase.from("assignments").select("repo_mode").eq("id", noJob.id).single());
       expect(unchanged.repo_mode).toBe("none");
+    });
+
+    test("refuses the switch when no handout job would come: no GitHub organization, or a handout already set up", async () => {
+      // skip_repo_setup is off on both, so only the condition under test stops the job.
+      const readyHandout = await makeAssignment(course, { mode: "none", skipRepoSetup: false });
+      await ok(
+        supabase
+          .from("assignment_repo_setup")
+          .upsert(
+            { assignment_id: readyHandout.id, class_id: course.id, kind: "handout", state: "ready" },
+            { onConflict: "assignment_id,kind" }
+          )
+      );
+      const withReadyRow = await update(readyHandout.id, { repo_mode: "template_only_staff" }, instructorClient);
+      expect(withReadyRow.error?.code, "a ready handout row").toBe("23514");
+
+      const noOrg = await makeAssignment(course, { mode: "none", skipRepoSetup: false });
+      await ok(supabase.from("classes").update({ github_org: null }).eq("id", course.id));
+      const withoutOrg = await update(noOrg.id, { repo_mode: "template_only_staff" }, instructorClient);
+      expect(withoutOrg.error?.code, "no GitHub organization").toBe("23514");
+
+      const modes = await ok(supabase.from("assignments").select("repo_mode").in("id", [readyHandout.id, noOrg.id]));
+      expect(modes.map((a) => a.repo_mode)).toEqual(["none", "none"]);
+    });
+
+    test("on Forgejo, allows the switch to a template handout, which the Retry button creates", async () => {
+      await setCourseFeature(course.id, "cloud-workspaces", true);
+      const assignment = await makeAssignment(course, { mode: "none", provider: "forgejo" });
+      const switched = await ok(update(assignment.id, { repo_mode: "template_only_staff" }, instructorClient));
+      expect(switched.repo_mode).toBe("template_only_staff");
+      expect(switched.template_repo).toBeNull();
+
+      // Forgejo makes a handout for template_only_staff only, so nothing would come for forks.
+      const forks = await makeAssignment(course, { mode: "none", provider: "forgejo" });
+      const refused = await update(forks.id, { repo_mode: "template_with_student_forks" }, instructorClient);
+      expect(refused.error?.code).toBe("23514");
+      expect(refused.error?.message).toContain("is already released");
     });
 
     test("leaves the creation window open, and an assignment already in the state editable", async () => {
@@ -587,20 +629,63 @@ test.describe("assignments without a repository source (#1282)", () => {
     expect(await jobsQueued(course, "create_repo")).toBe(3);
   });
 
+  test("setting the handout leaves a row another transaction holds instead of waiting for it", async () => {
+    const student = await makeStudent(course);
+    const assignment = await makeAssignment(course, { handout: null, groups: "individual" });
+    const row = await addRepository(assignment, {
+      profile_id: student.private_profile_id,
+      creation_error: DEAD_LETTERED
+    });
+
+    // The reconciler locks repositories, then the assignment, and the save holds the assignment while
+    // requeue_uncreated_repositories() runs, so waiting for the row could deadlock.
+    const holder = new Client({ connectionString: DB_URL });
+    const save = new Client({ connectionString: DB_URL });
+    await holder.connect();
+    await save.connect();
+    try {
+      await holder.query("BEGIN");
+      await holder.query("UPDATE public.repositories SET creation_error = creation_error WHERE id = $1", [row.id]);
+      await save.query("BEGIN");
+      // A wait for the row would fail the save here instead of hanging the test.
+      await save.query("SET LOCAL lock_timeout = '5s'");
+      await save.query("SELECT set_config('request.jwt.claims', $1, true)", [
+        JSON.stringify({ sub: instructor.user_id, role: "authenticated" })
+      ]);
+      await save.query("SET LOCAL ROLE authenticated");
+      await save.query("UPDATE public.assignments SET template_repo = $2 WHERE id = $1", [
+        assignment.id,
+        TEST_HANDOUT_REPO
+      ]);
+      await save.query("COMMIT");
+    } finally {
+      await save.query("ROLLBACK").catch(() => undefined);
+      await holder.query("ROLLBACK").catch(() => undefined);
+      await save.end();
+      await holder.end();
+    }
+    // Skipped, so it keeps its error for Retry.
+    expect(await repositoriesOf(assignment)).toMatchObject([{ id: row.id, creation_error: DEAD_LETTERED }]);
+    expect(await jobsQueued(course, "create_repo")).toBe(0);
+  });
+
   test("the catch-up leaves a student's own row that would no longer get a repository", async () => {
     const assignment = await makeAssignment(course, { handout: null, groups: "both" });
-    const [alone, grouped, disabled] = [
+    const [alone, grouped, disabled, nowTa] = [
+      await makeStudent(course),
       await makeStudent(course),
       await makeStudent(course),
       await makeStudent(course)
     ];
-    // Each student's own row failed for lack of a handout. Then one joined a group and one was disabled.
+    // Each student's own row failed for lack of a handout. Then one joined a group, one was disabled and one became a
+    // TA, and create_all_repos_for_assignment makes repositories for students only.
     const own = async (target: Assignment, student: TestingUser) =>
       (await addRepository(target, { profile_id: student.private_profile_id, creation_error: DEAD_LETTERED })).id;
     const rows = {
       alone: await own(assignment, alone),
       grouped: await own(assignment, grouped),
-      disabled: await own(assignment, disabled)
+      disabled: await own(assignment, disabled),
+      nowTa: await own(assignment, nowTa)
     };
     await addMember(assignment, (await addGroup(assignment)).id, grouped);
     await ok(
@@ -608,6 +693,13 @@ test.describe("assignments without a repository source (#1282)", () => {
         .from("user_roles")
         .update({ disabled: true })
         .eq("private_profile_id", disabled.private_profile_id)
+        .eq("class_id", course.id)
+    );
+    await ok(
+      supabase
+        .from("user_roles")
+        .update({ role: "grader" })
+        .eq("private_profile_id", nowTa.private_profile_id)
         .eq("class_id", course.id)
     );
     // On a groups-only assignment, nobody gets their own repository.
@@ -622,7 +714,8 @@ test.describe("assignments without a repository source (#1282)", () => {
     expect(await errors(assignment)).toMatchObject({
       [rows.alone]: null,
       [rows.grouped]: DEAD_LETTERED,
-      [rows.disabled]: DEAD_LETTERED
+      [rows.disabled]: DEAD_LETTERED,
+      [rows.nowTa]: DEAD_LETTERED
     });
     expect(await errors(groupsOnly)).toMatchObject({ [onGroupsOnly]: DEAD_LETTERED });
   });
@@ -676,7 +769,7 @@ test.describe("assignments without a repository source (#1282)", () => {
     expect(await jobsQueued(course, "create_repo")).toBe(1);
   });
 
-  test("Retry during a release does not deadlock with the release queueing the same repository", async () => {
+  test("Retry during a release does not deadlock with the release queueing the same repository, or queue it again", async () => {
     const student = await makeStudent(course);
     const assignment = await makeAssignment(course, { released: false, groups: "individual" });
     const row = await addRepository(assignment, {
@@ -714,13 +807,64 @@ test.describe("assignments without a repository source (#1282)", () => {
         .toBe(1);
       await release.query("UPDATE public.assignments SET release_date = $2 WHERE id = $1", [assignment.id, past()]);
       await release.query("COMMIT");
-      expect(await retried).toMatch(/^\d+$/);
+      // The release queued the row while Retry waited, so Retry only clears the error and queues no second job.
+      expect(await retried).toBeNull();
       expect(deadlocks).toEqual([]);
     } finally {
       await release.end();
       await retry.end();
     }
     expect(await repositoriesOf(assignment)).toMatchObject([{ id: row.id, creation_error: null }]);
+    expect(await jobsQueued(course, "create_repo")).toBe(1);
+  });
+
+  test("the reconciler waits for a save that sets the handout instead of parking the row the save queues", async () => {
+    const student = await makeStudent(course);
+    const assignment = await makeAssignment(course, { handout: null, groups: "individual" });
+    // Never created and stale. The reconciler runs below with a staleness no other test's row reaches.
+    const row = await addRepository(assignment, {
+      profile_id: student.private_profile_id,
+      updated_at: addDays(new Date(), -30).toISOString()
+    });
+
+    const save = new Client({ connectionString: DB_URL });
+    const reconciler = new Client({ connectionString: DB_URL });
+    await save.connect();
+    await reconciler.connect();
+    try {
+      // The save holds the assignment, and has queued the row, when the reconciler picks the row up.
+      await save.query("BEGIN");
+      await save.query("UPDATE public.assignments SET template_repo = $2 WHERE id = $1", [
+        assignment.id,
+        TEST_HANDOUT_REPO
+      ]);
+      const reconcilerPid = (await reconciler.query("SELECT pg_backend_pid() AS pid")).rows[0].pid as number;
+      // In a transaction that is rolled back: the reconciler also looks at other tests' rows.
+      await reconciler.query("BEGIN");
+      const reconciled = reconciler
+        .query("SELECT public.reconcile_stuck_repo_creations($1)", [14 * 24 * 60])
+        .then(() => null)
+        .catch((error: Error) => error.message);
+      await expect
+        .poll(async () => {
+          const { rows } = await save.query("SELECT pg_backend_pid() = ANY (pg_blocking_pids($1)) AS blocked", [
+            reconcilerPid
+          ]);
+          return rows[0].blocked as boolean;
+        })
+        .toBe(true);
+      await save.query("COMMIT");
+      expect(await reconciled).toBeNull();
+      const { rows } = await reconciler.query("SELECT creation_error FROM public.repositories WHERE id = $1", [row.id]);
+      expect(rows, "the reconciler left the row the save queued").toEqual([{ creation_error: null }]);
+    } finally {
+      await reconciler.query("ROLLBACK").catch(() => undefined);
+      await save.query("ROLLBACK").catch(() => undefined);
+      await save.end();
+      await reconciler.end();
+    }
+    expect(await repositoriesOf(assignment)).toMatchObject([{ id: row.id, creation_error: null }]);
+    expect(await jobsQueued(course, "create_repo")).toBe(1);
   });
 
   test.describe("the form's RPCs", () => {
@@ -800,6 +944,35 @@ test.describe("assignments without a repository source (#1282)", () => {
         await client.rpc("cleanup_unprovisioned_repositories", { p_assignment_id: assignment.id }),
         "cleanup_unprovisioned_repositories"
       );
+    });
+
+    test("a custom role with manage_student_repositories alone may clean up, but not read the health check", async () => {
+      const assignment = await makeAssignment(course, { mode: "none" });
+      const row = await addRepository(assignment, { creation_error: DEAD_LETTERED });
+      await deadLetter(row, null, "Cannot read properties of null (reading 'split')");
+      const repositoryTa = await createUserInClass({ role: "grader", class_id: course.id });
+      const role = await ok(
+        supabase
+          .from("class_roles")
+          .insert({ class_id: course.id, name: unique("Repositories") })
+          .select("id")
+          .single()
+      );
+      await ok(
+        supabase.from("role_capabilities").insert({ role_id: role.id, capability: "manage_student_repositories" })
+      );
+      await ok(
+        supabase
+          .from("user_roles")
+          .update({ class_role_id: role.id })
+          .eq("user_id", repositoryTa.user_id)
+          .eq("class_id", course.id)
+      );
+      const client = await createAuthenticatedClient(repositoryTa);
+      const health = await client.rpc("get_assignment_config_health", { p_assignment_id: assignment.id });
+      expect(health.error?.code).toBe("42501");
+      expect(await ok(client.rpc("cleanup_unprovisioned_repositories", { p_assignment_id: assignment.id }))).toBe(1);
+      expect(await repositoriesOf(assignment)).toEqual([]);
     });
 
     test("cleanup_unprovisioned_repositories removes only rows whose creation never reached GitHub", async () => {

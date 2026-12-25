@@ -104,6 +104,8 @@ export default function AssignmentPage() {
         (member) => member.profile_id === private_profile_id && member.assignment_id === Number(assignment_id)
       );
   }, [private_profile_id, assignment_id]);
+  // Students get no assignment_groups broadcasts (TableController's TABLE_TO_CHANNEL_MAP), so an
+  // instructor's move or publish shows here only after the page loads again.
   const assignmentGroup = useFindTableControllerValue(assignmentGroupsWithMembers, ourAssignmentGroupPredicate);
   // Scope to *this* viewer's repository, the same way submissionsFilters below picks the group repo
   // or the individual one — see isOwnRepositoryForAssignment for why assignment_id alone was not
