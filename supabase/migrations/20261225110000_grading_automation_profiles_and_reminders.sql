@@ -2055,7 +2055,8 @@ BEGIN
         FROM public.submission_reviews sr
         WHERE sr.submission_id = s.id
           AND sr.rubric_id = v_assignment.grading_rubric_id
-          AND sr.completed_at IS NOT NULL
+          -- A released review is visible to the student: leave it to staff even if not completed.
+          AND (sr.completed_at IS NOT NULL OR sr.released)
       )
       AND NOT EXISTS (
         SELECT 1
@@ -2300,7 +2301,7 @@ BEGIN
       FROM public.submission_reviews sr
       WHERE sr.submission_id = p.submission_id
         AND sr.rubric_id = v_assignment.grading_rubric_id
-        AND sr.completed_at IS NOT NULL
+        AND (sr.completed_at IS NOT NULL OR sr.released)
     )
     OR EXISTS (
       SELECT 1
