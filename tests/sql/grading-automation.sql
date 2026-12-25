@@ -733,8 +733,8 @@ END $$;
 -- chose. On an assignment of its own (student p(11), no grading conflicts): the replaced grader's
 -- automated review is left on an inactive submission, as a stale row can be. Phase 2 moves the
 -- replacement onto the active submission; when the replacement was tracked before that, the move
--- ran the due-date refresh and pushed the date out to the policy's (review_due_hours 48 after an
--- assignment due yesterday).
+-- ran the due-date refresh and pushed the date out to the policy's (prof1, the default again
+-- since section 1: review_due_hours 72 after an assignment due yesterday).
 DO $$
 DECLARE
   v_srs bigint;

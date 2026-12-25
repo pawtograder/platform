@@ -1219,8 +1219,9 @@ begin
                             and ur.role = 'student' and not ur.disabled)))
     -- The caller holds the assignment. A row another transaction holds is in use, by Retry, the reconciler or the
     -- worker, so it is skipped rather than waited for, as cleanup_unprovisioned_repositories() does. Retry queues it if
-    -- it is left stuck. (Retry and reconcile_stuck_repo_creations() lock the assignment, then the row, and the
-    -- reconciler skips a locked row.)
+    -- it is left stuck. Skipping means this never waits on a row, whatever order others lock in: Retry and the loop in
+    -- reconcile_stuck_repo_creations() lock the assignment, then the row, and the loop skips a locked row, but the
+    -- reconciler's leading bulk updates lock rows without the assignment.
     for update of r skip locked
   loop
     begin
