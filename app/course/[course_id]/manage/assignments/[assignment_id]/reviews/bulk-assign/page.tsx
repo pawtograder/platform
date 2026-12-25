@@ -162,6 +162,9 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
   const [selectedExclusionAssignment, setSelectedExclusionAssignment] = useState<Assignment>();
   const [selectedExclusionRubric, setSelectedExclusionRubric] = useState<RubricWithParts>();
   const [numGradersToSelect, setNumGradersToSelect] = useState<number>(0);
+  // Whether selectedUsers was picked by hand in the grader Select, rather than drawn at random by
+  // the effect that fills it. A hand-made selection is never redrawn; see that effect.
+  const [selectionIsHandPicked, setSelectionIsHandPicked] = useState<boolean>(false);
   const [isGraderListExpanded, setIsGraderListExpanded] = useState<boolean>(false);
 
   const [isGeneratingReviews, setIsGeneratingReviews] = useState(false);
@@ -807,9 +810,10 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
   const finalSelectedUsers = useCallback(() => {
     const baseUsers = selectedGraders();
 
-    // If no specific users are selected, return all users from role/tag filtering
+    // If no specific users are selected, return all users from role/tag filtering. A hand-made
+    // selection that lost every pick stays empty: see handPicksAllRemoved.
     if (selectedUsers.length === 0) {
-      return baseUsers;
+      return selectionIsHandPicked ? [] : baseUsers;
     }
 
     // Return only the specifically selected users, as they are now: each option holds a copy of
@@ -819,42 +823,73 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     return selectedUsers
       .map((option) => currentStaff.get(option.value.private_profile_id))
       .filter((staff): staff is UserRoleWithConflictsAndName => staff !== undefined);
-  }, [selectedGraders, selectedUsers, courseStaff]);
+  }, [selectedGraders, selectedUsers, courseStaff, selectionIsHandPicked]);
+
+  // Every hand-picked grader was removed as no longer able to take reviews. An empty selection
+  // otherwise means "all available", so work waits for a new choice instead of widening to everyone.
+  const handPicksAllRemoved = selectionIsHandPicked && selectedUsers.length === 0;
 
   // Memoized sorted version of selectedUsers for display
   const sortedSelectedUsers = useMemo(() => {
     return [...selectedUsers].sort(compareAssigneeOptions);
   }, [selectedUsers]);
 
-  // The selection as last rendered, for the effect below: reading selectedUsers there directly
-  // would re-run it, and regenerate a random selection, after every pick.
+  // The selection and the available graders as last rendered, for the effect below. Reading them
+  // there directly would re-run it after every pick, and whenever courseStaff is reshuffled: that
+  // happens when any user_roles row in the class (a student's, say) or any grading conflict changes.
   const selectedUsersRef = useRef(selectedUsers);
+  const selectionIsHandPickedRef = useRef(selectionIsHandPicked);
+  const selectedGradersRef = useRef(selectedGraders);
+  const courseStaffRef = useRef(courseStaff);
   useEffect(() => {
     selectedUsersRef.current = selectedUsers;
-  }, [selectedUsers]);
+    selectionIsHandPickedRef.current = selectionIsHandPicked;
+    selectedGradersRef.current = selectedGraders;
+    courseStaffRef.current = courseStaff;
+  }, [selectedUsers, selectionIsHandPicked, selectedGraders, courseStaff]);
+
+  // Who can be chosen, independent of the shuffled order: the effect below runs when this changes,
+  // not on every reshuffle of courseStaff.
+  const graderPoolKey = useMemo(() => {
+    const ids = (users: UserRoleWithConflictsAndName[]) =>
+      users
+        .map((user) => user.private_profile_id)
+        .sort()
+        .join(",");
+    return `${ids(selectedGraders())}|${ids(courseStaff)}`;
+  }, [selectedGraders, courseStaff]);
 
   /**
-   * Auto-populate selectedUsers when the available users change based on role/tag filters
-   * or when numGradersToSelect changes
+   * Fill selectedUsers with a random set of numGradersToSelect available graders, again whenever
+   * the role or tag filter, the count, or who is available changes. A hand-made selection is never
+   * redrawn: only picks who can no longer be given reviews are taken out of it. Changing the role,
+   * tags or count clears selectionIsHandPicked, so those still draw a new selection.
    */
   useEffect(() => {
-    const availableUsers = selectedGraders();
+    const availableUsers = selectedGradersRef.current();
 
-    // A picked grader who can no longer be given reviews (disabled, or their role lost
-    // grade_submissions) is taken out of the selection by name, and the other picks are kept.
-    // Regenerating below would replace the whole selection with a random one without notice.
-    if (roleCapabilitiesReady) {
-      const eligibleIds = new Set(courseStaff.map((staff) => staff.private_profile_id));
-      const picked = selectedUsersRef.current;
-      const ineligible = picked.filter((option) => !eligibleIds.has(option.value.private_profile_id));
-      if (ineligible.length > 0) {
-        setSelectedUsers(picked.filter((option) => eligibleIds.has(option.value.private_profile_id)));
-        toaster.warning({
-          title: `Removed from the selected ${role.toLowerCase()}`,
-          description: `${ineligible.map((option) => option.label).join(", ")} can no longer be assigned reviews: disabled, or their role no longer has grade_submissions.`
-        });
-        return;
+    if (selectionIsHandPickedRef.current) {
+      // A picked grader who can no longer be given reviews (disabled, or their role lost
+      // grade_submissions) is taken out of the selection by name, and the other picks are kept.
+      if (roleCapabilitiesReady) {
+        const eligibleIds = new Set(courseStaffRef.current.map((staff) => staff.private_profile_id));
+        const picked = selectedUsersRef.current;
+        const ineligible = picked.filter((option) => !eligibleIds.has(option.value.private_profile_id));
+        if (ineligible.length > 0) {
+          const kept = picked.filter((option) => eligibleIds.has(option.value.private_profile_id));
+          setSelectedUsers(kept);
+          toaster.warning({
+            title: `Removed from the selected ${role.toLowerCase()}`,
+            description:
+              `${ineligible.map((option) => option.label).join(", ")} can no longer be assigned reviews: disabled, or their role no longer has grade_submissions.` +
+              (kept.length === 0 ? ` Choose ${role.toLowerCase()} again before preparing assignments.` : "")
+          });
+        }
       }
+      if (numGradersToSelect > availableUsers.length) {
+        setNumGradersToSelect(availableUsers.length);
+      }
+      return;
     }
 
     // Set default number of graders to select to all available users
@@ -868,12 +903,11 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
       value: user
     }));
 
-    // Always regenerate the selected users when dependencies change
     const numToSelect = Math.min(numGradersToSelect || availableUsers.length, availableUsers.length);
     const shuffledUsers = shuffle(userOptions);
     const selectedSubset = shuffledUsers.slice(0, numToSelect);
     setSelectedUsers(selectedSubset);
-  }, [selectedGraders, numGradersToSelect, roleCapabilitiesReady, courseStaff, role]);
+  }, [graderPoolKey, numGradersToSelect, roleCapabilitiesReady, role, selectedTags]);
 
   /**
    * Reset grader list expansion when selected users change
@@ -1967,6 +2001,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     setDraftReviews([]);
     setSelectedTags([]);
     setSelectedUsers([]);
+    setSelectionIsHandPicked(false);
     setSelectedClassSections([]);
     setSelectedLabSections([]);
     setSelectedStudentTags([]);
@@ -2026,6 +2061,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
                     if (newMode === "by_group_mentors" || newMode === "by_lab_leaders") {
                       setSelectedTags([]);
                       setSelectedUsers([]);
+                      setSelectionIsHandPicked(false);
                       setNumGradersToSelect(0);
                     }
                   }
@@ -2237,6 +2273,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
                   onChange={(e) => {
                     if (e?.value) {
                       setRole(e.value.toString());
+                      setSelectionIsHandPicked(false);
                     }
                   }}
                   value={{ label: role, value: role }}
@@ -2254,6 +2291,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
                   isMulti={true}
                   onChange={(e) => {
                     setSelectedTags(e);
+                    setSelectionIsHandPicked(false);
                   }}
                   value={selectedTags}
                   options={uniqueTags.map((tag) => ({ label: tag.name, value: tag }))}
@@ -2290,6 +2328,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
                     const value = parseInt(e.target.value);
                     if (!isNaN(value) && value > 0) {
                       setNumGradersToSelect(Math.min(value, selectedGraders().length));
+                      setSelectionIsHandPicked(false);
                     }
                   }}
                   placeholder={`Max ${selectedGraders().length}`}
@@ -2306,6 +2345,8 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
                   isMulti={true}
                   onChange={(e) => {
                     setSelectedUsers(e);
+                    // Clearing every pick by hand asks for all available graders again.
+                    setSelectionIsHandPicked(e.length > 0);
                   }}
                   value={sortedSelectedUsers}
                   isLoading={!roleCapabilitiesReady && !roleCapabilitiesFailed}
@@ -2443,9 +2484,21 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
                   {sortedSelectedUsers.length} out of {selectedGraders().length} available {role.toLowerCase()}{" "}
                   selected.
                   {sortedSelectedUsers.length === 0
-                    ? ` All available ${role.toLowerCase()} will be assigned work.`
+                    ? handPicksAllRemoved
+                      ? ""
+                      : ` All available ${role.toLowerCase()} will be assigned work.`
                     : ` These ${sortedSelectedUsers.length} ${role.toLowerCase()} will be assigned work.`}
                 </Field.HelperText>
+                {handPicksAllRemoved && (
+                  <Text fontSize="sm" color="fg.error">
+                    None of the {role.toLowerCase()} you picked can be assigned reviews any more. Pick{" "}
+                    {role.toLowerCase()} again, or{" "}
+                    <Button variant="plain" size="xs" p={0} h="auto" onClick={() => setSelectionIsHandPicked(false)}>
+                      use all available {role.toLowerCase()}
+                    </Button>
+                    .
+                  </Text>
+                )}
               </Field.Root>
 
               <Separator my={2} />
@@ -2673,7 +2726,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
                 !selectedRubric ||
                 ((assignmentMode as string) !== "by_lab_leaders" &&
                   (assignmentMode as string) !== "by_group_mentors" &&
-                  !role) ||
+                  (!role || handPicksAllRemoved)) ||
                 (!includeNonSubmitters && submissionsToDo?.length === 0)
               }
               loading={isGeneratingReviews}
