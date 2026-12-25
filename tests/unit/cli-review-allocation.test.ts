@@ -696,7 +696,7 @@ describe("reconcileRetargetOutcome", () => {
         row({ rowId: 1, rubricPartId: 2 }),
         row({ rowId: 2, assignee: "ta-2", rawSubmissionId: 101, activeSubmissionId: 201 })
       ],
-      [],
+      { conflictSubmissionIds: [], autoAssignedSubmissionIds: [] },
       new Map()
     );
     expect(outcome).toEqual({ retargetedCount: 2, skippedRows: [], unverifiedRowIds: [] });
@@ -711,7 +711,7 @@ describe("reconcileRetargetOutcome", () => {
     const y = row({ rowId: 2, assignee: "ta-2", rubricPartId: 2 });
     const outcome = reconcileRetargetOutcome(
       [x, y],
-      [100],
+      { conflictSubmissionIds: [100], autoAssignedSubmissionIds: [] },
       new Map([
         [1, 100],
         [2, 200]
@@ -733,16 +733,43 @@ describe("reconcileRetargetOutcome", () => {
   it("leaves rows on a reported submission unverified when they could not be read back", () => {
     const rows = [row({ rowId: 1 }), row({ rowId: 2, assignee: "ta-2" }), row({ rowId: 3, rawSubmissionId: 101 })];
     // The read failed: neither repaired nor to be cleared.
-    expect(reconcileRetargetOutcome(rows, [100], null)).toEqual({
+    const skipped = { conflictSubmissionIds: [100], autoAssignedSubmissionIds: [] };
+    expect(reconcileRetargetOutcome(rows, skipped, null)).toEqual({
       retargetedCount: 1,
       skippedRows: [],
       unverifiedRowIds: [1, 2]
     });
     // The read did not return row 2 (deleted meanwhile).
-    expect(reconcileRetargetOutcome(rows, [100], new Map([[1, 200]]))).toEqual({
+    expect(reconcileRetargetOutcome(rows, skipped, new Map([[1, 200]]))).toEqual({
       retargetedCount: 2,
       skippedRows: [],
       unverifiedRowIds: [2]
     });
+  });
+
+  it("reports a repair skipped because automation assigned the stale submission (#1543 review L3)", () => {
+    // Row 1 (ta-1) on stale submission 100, where grading automation has a review for ta-3: the RPC
+    // skips the repair and reports 100 under skipped_auto_assigned, not skipped_conflicts. Row 2
+    // on stale submission 101 was repointed. Row 3 sits on 102, reported in both lists.
+    const rows = [
+      row({ rowId: 1 }),
+      row({ rowId: 2, assignee: "ta-2", rawSubmissionId: 101, activeSubmissionId: 201 }),
+      row({ rowId: 3, assignee: "ta-2", rawSubmissionId: 102, activeSubmissionId: 202 })
+    ];
+    const outcome = reconcileRetargetOutcome(
+      rows,
+      { conflictSubmissionIds: [102], autoAssignedSubmissionIds: [100, 101, 102] },
+      new Map([
+        [1, 100],
+        [2, 201],
+        [3, 102]
+      ])
+    );
+    expect(outcome.retargetedCount).toBe(1);
+    expect(outcome.skippedRows.map((skippedRow) => [skippedRow.review_assignment_id, skippedRow.reason])).toEqual([
+      [1, "auto_assigned"],
+      [3, "grading_conflict"]
+    ]);
+    expect(outcome.unverifiedRowIds).toEqual([]);
   });
 });

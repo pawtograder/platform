@@ -915,7 +915,9 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
      * conflict with, or being, one of its submitters) or `assignee_ineligible`
      * (their role is disabled or can't grade submissions). The current submission
      * is drafted to someone else; staff delete these rows on the Manage Review
-     * Assignments page.
+     * Assignments page. After the write it also lists repairs bulk_assign_reviews
+     * skipped: `grading_conflict` for a conflict recorded meanwhile, and
+     * `auto_assigned` when grading automation gave the submission to another grader.
      */
     stale_skipped: staleBlocked,
     unassignable: allocation?.unassignable ?? []
@@ -986,15 +988,26 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     );
   }
 
-  // The RPC skips a draft whose reviewer has a grading conflict with the submission. The plan
-  // already left those out, so this only happens when a conflict was recorded after it was
-  // built. The RPC names only the submission, which two rows can share, so read back where each
-  // row on a named stale submission points now (reconcileRetargetOutcome). A skipped row is
-  // reported for clearing and its deadline left alone (the RPC did not touch it); a repaired one
-  // keeps its deadline restore.
-  const rpcSkippedSubmissions = new Set(result.skipped_conflict_submission_ids ?? []);
+  // The RPC skips a draft whose reviewer has a grading conflict with the submission, or whose
+  // submission grading automation has given to another grader. The plan left conflicts out, so
+  // either only happens when it changed after the plan was built. The RPC names only the
+  // submission, which two rows can share, so read back where each row on a named stale
+  // submission points now (reconcileRetargetOutcome). A skipped row is reported for clearing and
+  // its deadline left alone (the RPC did not touch it); a repaired one keeps its deadline restore.
+  const rpcSkipped = {
+    conflictSubmissionIds: new Set(result.skipped_conflict_submission_ids ?? []),
+    autoAssignedSubmissionIds: new Set(result.skipped_auto_assigned_submission_ids ?? [])
+  };
   const rowsToCheck = [
-    ...new Set(retargetRows.filter((row) => rpcSkippedSubmissions.has(row.rawSubmissionId)).map((row) => row.rowId))
+    ...new Set(
+      retargetRows
+        .filter(
+          (row) =>
+            rpcSkipped.conflictSubmissionIds.has(row.rawSubmissionId) ||
+            rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId)
+        )
+        .map((row) => row.rowId)
+    )
   ];
   let currentSubmissionByRowId: Map<number, number> | null = new Map();
   if (rowsToCheck.length > 0) {
@@ -1006,7 +1019,7 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       ? null
       : new Map((currentRows ?? []).map((row) => [row.id, row.submission_id]));
   }
-  const retargetOutcome = reconcileRetargetOutcome(retargetRows, rpcSkippedSubmissions, currentSubmissionByRowId);
+  const retargetOutcome = reconcileRetargetOutcome(retargetRows, rpcSkipped, currentSubmissionByRowId);
   for (const row of retargetOutcome.skippedRows) {
     deadlinesToRestore.delete(row.review_assignment_id);
     staleBlocked.push(row);
@@ -1062,6 +1075,7 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       /**
        * Drafts bulk_assign_reviews skipped because grading automation gave the submission to
        * another grader after the plan was built (the plan drafts only unassigned submissions).
+       * Repairs among them are also listed in stale_skipped with reason `auto_assigned`.
        */
       skipped_auto_assigned: result.skipped_auto_assigned ?? 0,
       skipped_auto_assigned_submission_ids: result.skipped_auto_assigned_submission_ids ?? [],

@@ -318,20 +318,23 @@ export const builder = (yargs: Argv) => {
             assignee_profile_id: string;
             stale_submission_id: number;
             submission_id: number;
-            reason: "grading_conflict" | "assignee_ineligible";
+            reason: "grading_conflict" | "assignee_ineligible" | "auto_assigned";
           }>;
           if (staleSkipped.length > 0) {
             logger.warning(
               `${staleSkipped.length} assignment(s) still point at a superseded submission and were not repointed, ` +
-                "because their grader must not have the current one. Delete these stale assignments on the " +
-                "assignment's Manage Review Assignments page (All Assignments tab); the current submissions go to " +
-                "other graders (run again if any is still unassigned)."
+                "because their grader must not have the current one or automation already gave it to another " +
+                "grader. Delete these stale assignments on the assignment's Manage Review Assignments page " +
+                "(All Assignments tab); the current submissions go to other graders (run again if any is still " +
+                "unassigned)."
             );
             for (const entry of staleSkipped.slice(0, 10)) {
               const why =
                 entry.reason === "grading_conflict"
                   ? "grading conflict or self-review"
-                  : "grader can no longer be given reviews (disabled, or role lacks grade_submissions)";
+                  : entry.reason === "auto_assigned"
+                    ? "grading automation assigned the submission to another grader while the command ran"
+                    : "grader can no longer be given reviews (disabled, or role lacks grade_submissions)";
               logger.info(
                 `  review assignment ${entry.review_assignment_id}: ${entry.assignee_profile_id} on submission ` +
                   `${entry.stale_submission_id} (current ${entry.submission_id}): ${why}`
@@ -388,7 +391,8 @@ export const builder = (yargs: Argv) => {
               logger.warning(
                 `${data.skipped_auto_assigned} draft(s) were skipped because grading automation assigned their ` +
                   `submission to another grader while the command ran (submission ${ids.slice(0, 10).join(", ")}` +
-                  `${ids.length > 10 ? ", …" : ""}). That work is already assigned.`
+                  `${ids.length > 10 ? ", …" : ""}). Another grader has that work; assignments that could not be ` +
+                  "repointed for this reason are listed above."
               );
             }
             const unverified = (data.retarget_unverified ?? []) as number[];
