@@ -9,6 +9,7 @@ import { renderHook, waitFor } from "@testing-library/react";
 import { createClient } from "@supabase/supabase-js";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import {
+  type AudienceAssignment,
   fetchActiveAssignmentSubmissionsWithRecipients,
   fetchClassUserRolesWithEmails,
   notSubmittedRecipients,
@@ -32,6 +33,12 @@ const MAX_ROWS = 1000;
 const CLASS_ID = 1;
 const ASSIGNMENT_ID = 7;
 const OTHER_ASSIGNMENT_ID = 8;
+/** A code assignment that takes submissions: an empty manual stub there is not a submission. */
+const ASSIGNMENT: AudienceAssignment = {
+  id: ASSIGNMENT_ID,
+  assignment_type: "code",
+  repo_mode: "template_with_student_forks"
+};
 
 /** jsdom has no fetch Response; postgrest-js reads only these fields. */
 function jsonResponse(body: unknown): Response {
@@ -188,7 +195,7 @@ describe("email audience loaders", () => {
     expect(rows.map((row) => row.id)).toContain(2501);
     expect(rows.map((row) => row.id)).toContain(2703);
     const roles = await fetchClassUserRolesWithEmails(server.client, CLASS_ID);
-    const notSubmitted = notSubmittedRecipients(roles, rows, ASSIGNMENT_ID).map((recipient) => recipient.user_id);
+    const notSubmitted = notSubmittedRecipients(roles, rows, ASSIGNMENT).map((recipient) => recipient.user_id);
     expect(notSubmitted).toEqual(Array.from({ length: 297 }, (_, i) => `u${1204 + i}`));
   });
 
@@ -197,21 +204,78 @@ describe("email audience loaders", () => {
     const roles = await fetchClassUserRolesWithEmails(server.client, CLASS_ID);
     const rows = await fetchActiveAssignmentSubmissionsWithRecipients(server.client, CLASS_ID, ASSIGNMENT_ID);
 
-    const submitted = submittedRecipients(rows, ASSIGNMENT_ID).map((recipient) => recipient.user_id);
+    const submitted = submittedRecipients(roles, rows, ASSIGNMENT).map((recipient) => recipient.user_id);
+    expect(submitted).toHaveLength(1203);
     expect(new Set(submitted).size).toBe(1203);
 
-    const notSubmitted = notSubmittedRecipients(roles, rows, ASSIGNMENT_ID).map((recipient) => recipient.user_id);
+    const notSubmitted = notSubmittedRecipients(roles, rows, ASSIGNMENT).map((recipient) => recipient.user_id);
     expect(notSubmitted).toHaveLength(297);
     expect(notSubmitted).toEqual(Array.from({ length: 297 }, (_, i) => `u${1204 + i}`));
     expect(notSubmitted).toContain("u1450");
     expect(notSubmitted).not.toContain("u2000");
   });
 
-  it("count only the chosen assignment's rows when given others", () => {
+  it("count only the chosen assignment's active rows when given others", () => {
     const roles = enrollments() as unknown as UserRoleWithUserDetails[];
     const rows = submissions() as unknown as SubmissionWithRecipients[];
-    expect(submittedRecipients(rows, ASSIGNMENT_ID)).toHaveLength(1200 + 3 + 1);
-    expect(notSubmittedRecipients(roles, rows, ASSIGNMENT_ID)).toHaveLength(296);
+    expect(submittedRecipients(roles, rows, ASSIGNMENT)).toHaveLength(1200 + 3);
+    expect(notSubmittedRecipients(roles, rows, ASSIGNMENT)).toHaveLength(297);
+  });
+
+  describe("who counts as having submitted", () => {
+    const role = (n: number, extra: Partial<UserRoleWithUserDetails> = {}) =>
+      ({
+        id: n,
+        class_id: CLASS_ID,
+        role: "student",
+        disabled: false,
+        user_id: `u${n}`,
+        users: userOf(n),
+        ...extra
+      }) as unknown as UserRoleWithUserDetails;
+    const submission = (id: number, n: number, submitted_via: string | null) =>
+      ({
+        id,
+        class_id: CLASS_ID,
+        assignment_id: ASSIGNMENT_ID,
+        is_active: true,
+        submitted_via,
+        user_roles: { users: userOf(n) },
+        assignment_groups: null
+      }) as unknown as SubmissionWithRecipients;
+    const ids = (recipients: { user_id: string }[]) => recipients.map((recipient) => recipient.user_id);
+
+    // Student 1 pushed, student 2 has a NULL submitted_via, student 3 has only an empty manual stub
+    // (from "Grade anyway" or Bulk Assign for all students), and student 4 has nothing.
+    const roles = [role(1), role(2), role(3), role(4)];
+    const rows = [submission(1, 1, "push"), submission(2, 2, null), submission(3, 3, "manual")];
+
+    it("leave an empty manual stub out of Submitted on a code assignment that takes submissions", () => {
+      expect(ids(submittedRecipients(roles, rows, ASSIGNMENT))).toEqual(["u1", "u2"]);
+      expect(ids(notSubmittedRecipients(roles, rows, ASSIGNMENT))).toEqual(["u3", "u4"]);
+    });
+
+    it("count a manual submission where it is the only kind, as the auto-assign engine does", () => {
+      for (const assignment of [
+        { ...ASSIGNMENT, repo_mode: "no_submission" },
+        { ...ASSIGNMENT, assignment_type: "exam", repo_mode: "none" }
+      ] as AudienceAssignment[]) {
+        expect(ids(submittedRecipients(roles, rows, assignment))).toEqual(["u1", "u2", "u3"]);
+        expect(ids(notSubmittedRecipients(roles, rows, assignment))).toEqual(["u4"]);
+      }
+    });
+
+    it("email no dropped student, and no staff member, about an assignment", () => {
+      const withDropped = [
+        ...roles,
+        role(5, { disabled: true }),
+        role(6, { disabled: true }),
+        role(7, { role: "grader" } as Partial<UserRoleWithUserDetails>)
+      ];
+      const withSubmissions = [...rows, submission(5, 5, "push"), submission(7, 7, "push")];
+      expect(ids(submittedRecipients(withDropped, withSubmissions, ASSIGNMENT))).toEqual(["u1", "u2"]);
+      expect(ids(notSubmittedRecipients(withDropped, withSubmissions, ASSIGNMENT))).toEqual(["u3", "u4"]);
+    });
   });
 
   it("show no submissions while another assignment's are loading", async () => {

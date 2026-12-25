@@ -1,4 +1,4 @@
-import type { Submission, UserRole } from "@/utils/supabase/DatabaseTypes";
+import type { Assignment, Submission, UserRole } from "@/utils/supabase/DatabaseTypes";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import { createClient } from "@/utils/supabase/client";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -107,29 +107,70 @@ export function fetchActiveAssignmentSubmissionsWithRecipients(
   );
 }
 
-/** The people who submitted `assignmentId`: an individual submission's owner, or every group member. */
-export function submittedRecipients(
-  submissions: readonly SubmissionWithRecipients[],
-  assignmentId: number
-): EmailRecipient[] {
-  return submissions
-    .filter((submission) => submission.assignment_id === assignmentId)
-    .flatMap((submission) =>
-      submission.user_roles
-        ? [submission.user_roles.users]
-        : (submission.assignment_groups?.assignment_groups_members.map((member) => member.user_roles.users) ?? [])
-    );
+/** The assignment fields that decide who has submitted it. */
+export type AudienceAssignment = Pick<Assignment, "id" | "assignment_type" | "repo_mode">;
+
+/**
+ * Whether an empty manual stub (`submitted_via = 'manual'`, made by "Grade anyway" or by Bulk
+ * Assign for non-submitters) counts as a submission. As in the auto-assign engine, it does unless
+ * this is a code assignment that takes submissions: there a stub means the student did not submit.
+ */
+export function manualStubsCountAsSubmitted(assignment: AudienceAssignment): boolean {
+  return assignment.assignment_type !== "code" || assignment.repo_mode === "no_submission";
 }
 
-/** Students in the class with no active submission for `assignmentId`, alone or through a group. */
+/**
+ * The students an assignment email can reach. A disabled enrollment (a dropped student) is in no
+ * audience; staff who mean to write to one can still add them by hand as a Cc.
+ */
+function enrolledStudents(userRoles: readonly UserRoleWithUserDetails[]): UserRoleWithUserDetails[] {
+  return userRoles.filter((role) => role.role === "student" && !role.disabled);
+}
+
+/** user_ids with an active submission for the assignment, alone or through a group. */
+function submitterUserIds(
+  submissions: readonly SubmissionWithRecipients[],
+  assignment: AudienceAssignment
+): Set<string> {
+  const countStubs = manualStubsCountAsSubmitted(assignment);
+  return new Set(
+    submissions
+      .filter(
+        (submission) =>
+          submission.assignment_id === assignment.id &&
+          submission.is_active &&
+          (countStubs || submission.submitted_via !== "manual")
+      )
+      .flatMap((submission) =>
+        submission.user_roles
+          ? [submission.user_roles.users]
+          : (submission.assignment_groups?.assignment_groups_members.map((member) => member.user_roles.users) ?? [])
+      )
+      .map((recipient) => recipient.user_id)
+  );
+}
+
+/** Enrolled students who submitted the assignment, alone or through a group. */
+export function submittedRecipients(
+  userRoles: readonly UserRoleWithUserDetails[],
+  submissions: readonly SubmissionWithRecipients[],
+  assignment: AudienceAssignment
+): EmailRecipient[] {
+  const submitted = submitterUserIds(submissions, assignment);
+  return enrolledStudents(userRoles)
+    .filter((role) => submitted.has(role.users.user_id))
+    .map((role) => role.users);
+}
+
+/** Enrolled students who have not submitted the assignment, alone or through a group. */
 export function notSubmittedRecipients(
   userRoles: readonly UserRoleWithUserDetails[],
   submissions: readonly SubmissionWithRecipients[],
-  assignmentId: number
+  assignment: AudienceAssignment
 ): EmailRecipient[] {
-  const submitted = new Set(submittedRecipients(submissions, assignmentId).map((recipient) => recipient.user_id));
-  return userRoles
-    .filter((role) => role.role === "student" && !submitted.has(role.users.user_id))
+  const submitted = submitterUserIds(submissions, assignment);
+  return enrolledStudents(userRoles)
+    .filter((role) => !submitted.has(role.users.user_id))
     .map((role) => role.users);
 }
 

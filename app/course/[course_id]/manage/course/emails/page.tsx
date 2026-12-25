@@ -484,9 +484,9 @@ function EmailsInnerPage() {
   const getAssignmentIdentities = (assignment: Assignment, submissionStatus: string) => {
     const submissions = assignmentSubmissions ?? [];
     if (submissionStatus === "submitted") {
-      return submittedRecipients(submissions, assignment.id);
+      return submittedRecipients(userRoles ?? [], submissions, assignment);
     } else if (submissionStatus === "not submitted") {
-      return notSubmittedRecipients(userRoles ?? [], submissions, assignment.id);
+      return notSubmittedRecipients(userRoles ?? [], submissions, assignment);
     }
     return [];
   };
@@ -507,7 +507,8 @@ function EmailsInnerPage() {
     const ids =
       userRoles
         ?.filter((user) => {
-          return profile_ids.includes(user.private_profile_id);
+          // A disabled enrollment (a dropped student or removed staff member) is in no audience.
+          return !user.disabled && profile_ids.includes(user.private_profile_id);
         })
         .map((user) => {
           return user.users;
@@ -538,8 +539,8 @@ function EmailsInnerPage() {
     return (
       userRoles
         ?.filter((userRole) => {
-          // Filter by role
-          if (!roles.includes(userRole.role)) {
+          // Filter by role. A disabled enrollment (a dropped student or removed staff member) is in no audience.
+          if (!roles.includes(userRole.role) || userRole.disabled) {
             return false;
           }
 
