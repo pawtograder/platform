@@ -384,6 +384,18 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     return map;
   }, [labSectionLeaders, userRoles, gradingConflicts, gradingRoleIds]);
 
+  // Lab sections that list leaders, none of whom can be given reviews (disabled, or their role
+  // lacks grade_submissions). They block generation like a section without leaders, since
+  // bulk_assign_reviews would refuse the call, but need a different fix.
+  const labSectionsWithOnlyIneligibleLeaders = useMemo(() => {
+    const ids = new Set<number>();
+    if (!labSectionLeaders || !userRoles || !gradingConflicts) return ids;
+    for (const leader of labSectionLeaders) {
+      if (!labSectionLeadersMap.has(leader.lab_section_id)) ids.add(leader.lab_section_id);
+    }
+    return ids;
+  }, [labSectionLeaders, labSectionLeadersMap, userRoles, gradingConflicts]);
+
   // Reference/exclusion rubric and assignments (loaded table-by-table)
   const [referenceRubrics, setReferenceRubrics] = useState<RubricWithParts[] | undefined>(undefined);
   const [exclusionRubrics, setExclusionRubrics] = useState<RubricWithParts[] | undefined>(undefined);
@@ -1115,12 +1127,31 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
 
       // Check for leaderless lab sections - error upfront
       if (leaderlessLabSections.size > 0) {
-        const labSectionNames = Array.from(leaderlessLabSections)
-          .map((id) => labSections.find((ls) => ls.id === id)?.name || `Lab Section ${id}`)
-          .join(", ");
+        const labSectionNames = (ids: number[]) =>
+          ids.map((id) => labSections.find((ls) => ls.id === id)?.name || `Lab Section ${id}`).join(", ");
+        const withoutLeaders = Array.from(leaderlessLabSections).filter(
+          (id) => !labSectionsWithOnlyIneligibleLeaders.has(id)
+        );
+        const withIneligibleLeaders = Array.from(leaderlessLabSections).filter((id) =>
+          labSectionsWithOnlyIneligibleLeaders.has(id)
+        );
+        const problems: string[] = [];
+        if (withoutLeaders.length > 0) {
+          problems.push(
+            `The following lab sections have students with submissions but no assigned leaders: ${labSectionNames(withoutLeaders)}. Please assign leaders to these lab sections before proceeding.`
+          );
+        }
+        if (withIneligibleLeaders.length > 0) {
+          problems.push(
+            `The leaders of these lab sections cannot be assigned reviews, because they are disabled or their role lacks the grade submissions permission: ${labSectionNames(withIneligibleLeaders)}. Add a leader who can grade, or give their role that permission, before proceeding.`
+          );
+        }
         toaster.error({
-          title: "Cannot assign: Lab sections without leaders",
-          description: `The following lab sections have students with submissions but no assigned leaders: ${labSectionNames}. Please assign leaders to these lab sections before proceeding.`
+          title:
+            withIneligibleLeaders.length > 0
+              ? "Cannot assign: Lab sections without leaders who can grade"
+              : "Cannot assign: Lab sections without leaders",
+          description: problems.join(" ")
         });
         setIsGeneratingReviews(false);
         return;
@@ -1161,7 +1192,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
       if (result.skippedSubmissions.length > 0) {
         toaster.create({
           title: `Skipped ${result.skippedSubmissions.length} submissions`,
-          description: `These submissions were skipped due to missing groups, mentors, or grading conflicts.`,
+          description: `These submissions were skipped due to missing groups, missing mentors, mentors who cannot be assigned reviews (disabled, or their role lacks the grade submissions permission), or grading conflicts.`,
           type: "warning"
         });
       }
