@@ -345,7 +345,6 @@ const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: string[] }>
  * path starts writing a new child table.
  */
 const TS_DELETE_PATHS: Record<string, string> = {
-  "supabase/functions/autograder-create-submission/index.ts": "safeCleanupRejectedSubmission",
   "supabase/functions/_shared/PushDirectSubmission.ts": "cleanupPushDirectSubmission"
 };
 
