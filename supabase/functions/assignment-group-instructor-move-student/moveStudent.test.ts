@@ -394,10 +394,9 @@ Deno.test("last member leaves a group with no submissions: repo deleted and arch
   assertEquals(db.invitations, []);
   assertEquals(db.joinRequests, []);
   assertEquals(archives, [{ class_id: CLASS.id, org: CLASS.github_org, repo: "cs3100-f26-hw1-group-1" }]);
-  // No sync for a repo that is gone; the destination is synced to its new member list.
-  assertEquals(syncs, [
-    { repo: NEW_REPO, githubUsernames: ["gh-alice", "gh-bob"], org: CLASS.github_org, course_slug: CLASS.slug }
-  ]);
+  // No explicit sync for the dissolved source repo; destination group permission sync is handled
+  // transactionally by `trg_reprovision_archived_github_group_repo_on_member_add`.
+  assertEquals(syncs, []);
   assertEquals(db.membersOf(2).sort(), ["alice", "bob"]);
   assertEquals(reported, []);
 });
@@ -420,9 +419,9 @@ Deno.test(
     assertEquals(db.submissions[0].is_active, true);
     assertEquals(db.invitations.length, 1);
     assertEquals(archives, []);
-    // The kept repo is reconciled to nobody, which removes alice's collaborator access.
-    assertEquals(syncs[0], { repo: OLD_REPO, githubUsernames: [], org: CLASS.github_org, course_slug: CLASS.slug });
-    assertEquals(syncs[1].repo, NEW_REPO);
+    // The kept source repo is reconciled to nobody, which removes alice's collaborator access;
+    // destination group permission sync is handled transactionally by the membership trigger.
+    assertEquals(syncs, [{ repo: OLD_REPO, githubUsernames: [], org: CLASS.github_org, course_slug: CLASS.slug }]);
     assertEquals(db.membersOf(1), []);
     assertEquals(db.membersOf(2).sort(), ["alice", "bob"]);
     assertEquals(reported, []);
@@ -469,9 +468,8 @@ Deno.test("last member leaves a group that never got a repo: group dissolved, no
     undefined
   );
   assertEquals(archives, []);
-  assertEquals(syncs, [
-    { repo: NEW_REPO, githubUsernames: ["gh-alice"], org: CLASS.github_org, course_slug: CLASS.slug }
-  ]);
+  // Destination group permission sync is handled transactionally by the membership trigger.
+  assertEquals(syncs, []);
 });
 
 Deno.test("archive uses everything after the first slash of a repo name that contains one", async () => {
@@ -554,9 +552,8 @@ Deno.test("joining a group from no group deactivates the student's individual su
   assertEquals(db.submissions.find((s) => s.profile_id === "bob")?.is_active, true);
   assertEquals(db.membersOf(2).sort(), ["alice", "bob"]);
   assertEquals(db.members.find((m) => m.profile_id === "alice")?.added_by, INSTRUCTOR);
-  assertEquals(syncs, [
-    { repo: NEW_REPO, githubUsernames: ["gh-alice", "gh-bob"], org: CLASS.github_org, course_slug: CLASS.slug }
-  ]);
+  // Destination group permission sync is handled transactionally by the membership trigger.
+  assertEquals(syncs, []);
 });
 
 // ---- rejected before anything changes ------------------------------------
@@ -669,10 +666,7 @@ Deno.test("reading the remaining members fails: old group left as is, move compl
   assertEquals(db.repoDeleteCalls, []);
   assert(db.groups.some((g) => g.id === 1));
   assertEquals(archives, []);
-  assertEquals(
-    syncs.map((s) => s.repo),
-    [NEW_REPO]
-  );
+  assertEquals(syncs, []);
   assertEquals(db.membersOf(2).sort(), ["alice", "bob"]);
   assertEquals(reported.length, 1);
 });
@@ -702,8 +696,8 @@ Deno.test("permission sync enqueue throws: reported, move completes", async () =
 
   assertEquals(db.membersOf(1), ["carol"]);
   assertEquals(db.membersOf(2).sort(), ["alice", "bob"]);
-  // One for the old repo's sync, one for the new repo's.
-  assertEquals(reported.length, 2);
+  // One for the old repo's sync (destination group sync is handled transactionally by the DB trigger).
+  assertEquals(reported.length, 1);
 });
 
 Deno.test("deleting the empty group fails: reported, move completes", async () => {

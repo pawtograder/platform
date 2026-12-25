@@ -30,6 +30,10 @@ import {
   getFileFromRepo,
   GRADE_WORKFLOW_PATH,
   NonRetryableGitHubError,
+  acquireCreateRepoLease,
+  type CreateRepoLeaseHandle,
+  PendingArchiveInFlightError,
+  SupersededCreateRepoError,
   syncRepoPermissions,
   updateAutograderWorkflowHash
 } from "./GitHubWrapper.ts";
@@ -674,133 +678,247 @@ export async function setupHandoutRepo(opts: AssignmentRepoSetupOptions): Promis
 
   if ((await recheckRepoConfig(opts, planned)) === "disabled") return { ...NO_LONGER_WANTED, repo_full_name: null };
   let createdHeadSha: string | undefined;
-  try {
-    createdHeadSha = await scheduleCreate(handoutRepoOrg!, async () => {
-      // Revalidate inside the scheduled callback: waiting in the per-org creation limiter can
-      // span seconds or minutes, during which the course org, slug, or repo_mode may change.
-      if ((await recheckRepoConfig(opts, planned)) === "disabled") {
-        throw new SetupDisabledDuringCreateError();
-      }
-      return await github.createRepo(
-        handoutRepoOrg!,
-        handoutRepoName,
-        sourceTemplateRepo,
-        {
-          is_template_repo: action.isTemplateRepo,
-          creation_method: "template",
-          branch_protection: branchProtection
-        },
-        scope
-      );
-    });
-  } catch (err) {
-    if (err instanceof SetupDisabledDuringCreateError) return { ...NO_LONGER_WANTED, repo_full_name: null };
-    throw err;
-  }
-  await github.syncRepoPermissions(
-    handoutRepoOrg!,
-    handoutRepoName,
-    assignment.classes.slug,
-    [],
-    scope,
-    action.studentTeamPermission ? { studentTeamPermission: action.studentTeamPermission } : undefined
-  );
-  // Branch protection is applied inside createRepo (both the fresh-create and the
-  // pre-existing-repo branches), so no separate call is needed here.
-  //
-  // Repo-only assignments (has_autograder=false) get a handout with NO grading workflow: the stock
-  // handout template ships .github/workflows/grade.yml, which would otherwise run in every student
-  // repo generated from this handout and fail (there is no autograder to report to), showing
-  // students a red X. Strip it here, after the repo exists -- GitHub's create-from-template API
-  // copies the whole tree, so there is no way to exclude it up front.
-  const handoutFullName = `${handoutRepoOrg}/${handoutRepoName}`;
   let handoutHeadSha: string | undefined;
-  if (assignment.has_autograder === false) {
-    const { deleted, commit_sha } = await github.deleteFileFromRepo(
-      handoutFullName,
-      GRADE_WORKFLOW_PATH,
-      "Remove autograder workflow: this assignment has no autograder",
-      scope
-    );
-    // Keep this sha: it is the FINAL handout commit, and it is created before template_repo
-    // exists in the DB below. So the template-repo push webhook for it finds no assignment to
-    // attribute it to and records nothing -- leaving latest_template_sha null, which gives student
-    // syncs no target revision. We persist it ourselves rather than relying on that delivery.
-    handoutHeadSha = commit_sha;
-    // `deleted: false` means grade.yml was already gone -- the shape a RETRY takes when the delete
-    // succeeded but the pointer update below then failed. Resolve the current head instead of
-    // relying on a commit we cannot re-create.
-    if (!deleted) {
-      handoutHeadSha = await github.getDefaultBranchHeadSha(handoutFullName, scope);
-      scope.setTag("recovered_stripped_handout_sha", String(!!handoutHeadSha));
+  const handoutFullName = `${handoutRepoOrg}/${handoutRepoName}`;
+  let createCheckedAt = new Date().toISOString();
+  const createLeaseHolder: { current: CreateRepoLeaseHandle | null } = { current: null };
+  const createdRepoRef: { id?: number; created?: boolean } = {};
+  const compensateOrphanedHandoutRepo = async () => {
+    if (createdRepoRef.created !== true || typeof createdRepoRef.id !== "number") return;
+    const { error: compErr } = await adminSupabase.rpc("enqueue_github_archive_repo", {
+      p_class_id: assignment.class_id,
+      p_org: handoutRepoOrg!,
+      p_repo: handoutRepoName,
+      p_debug_id: `compensate-handout-setup-${assignmentId}`,
+      p_git_provider: "github",
+      p_queue_name: "async_calls",
+      p_original_enqueued_at: createCheckedAt,
+      p_expected_repo_id: createdRepoRef.id
+    });
+    if (compErr) {
+      throw new Error(
+        `Handout repo ${handoutRepoOrg}/${handoutRepoName} lost its assignment after creation; failed to enqueue compensating archive: ${compErr.message}`
+      );
     }
-  } else {
-    // An AUTOGRADED handout needs the pointer just as much: every commit in this repo predates the
-    // `template_repo` write below, so the template-repo push webhook has no assignment to attribute
-    // it to, and latest_template_sha would stay NULL. That silently disables handout-hash seeding
-    // (it keys off latest_template_sha), so empty-submission detection would have nothing to
-    // compare against until an instructor happened to push to the handout.
-    //
-    // Best-effort: creation must not fail because a head lookup did, and the pointer is
-    // re-derivable from the next handout push.
+  };
+  try {
     try {
-      handoutHeadSha = await github.getDefaultBranchHeadSha(handoutFullName, scope);
-      scope.setTag("resolved_handout_head_sha", String(!!handoutHeadSha));
-    } catch (headErr) {
-      scope.setTag("resolve_handout_head_failed", "true");
-      Sentry.captureException(headErr, scope);
+      createdHeadSha = await scheduleCreate(handoutRepoOrg!, async () => {
+        // Capture operation timestamp and acquire a per-name creation lease BEFORE re-verifying
+        // assignment ownership so any concurrent assignment deletion supersedes this create and
+        // replacement assignments wait until ownership verification / compensation finishes.
+        createCheckedAt = new Date().toISOString();
+        createLeaseHolder.current = await acquireCreateRepoLease(
+          adminSupabase,
+          handoutRepoOrg!,
+          handoutRepoName,
+          createCheckedAt
+        );
+        // Revalidate inside the scheduled callback: waiting in the per-org creation limiter can
+        // span seconds or minutes, during which the course org, slug, or repo_mode may change.
+        if ((await recheckRepoConfig(opts, planned)) === "disabled") {
+          throw new SetupDisabledDuringCreateError();
+        }
+        return await github.createRepo(
+          handoutRepoOrg!,
+          handoutRepoName,
+          sourceTemplateRepo,
+          {
+            is_template_repo: action.isTemplateRepo,
+            creation_method: "template",
+            branch_protection: branchProtection,
+            create_enqueued_at: createCheckedAt,
+            created_repo_ref: createdRepoRef,
+            ensure_create_lease: () => createLeaseHolder.current!.ensureLease(true),
+            promote_create_lease: () => createLeaseHolder.current!.promoteToActive(),
+            create_lease_id: createLeaseHolder.current!.leaseId,
+            create_lease_signal: createLeaseHolder.current!.signal
+          },
+          scope
+        );
+      });
+    } catch (err) {
+      if (err instanceof SetupDisabledDuringCreateError) {
+        await compensateOrphanedHandoutRepo();
+        return { ...NO_LONGER_WANTED, repo_full_name: null };
+      }
+      if (err instanceof SupersededCreateRepoError) {
+        // A newer archive for this repository name can come from another assignment sharing the
+        // same handout repository being deleted; only treat setup as obsolete if THIS assignment
+        // actually disabled or changed repository provisioning. Otherwise retry once contention clears.
+        const configState = await recheckRepoConfig(opts, planned);
+        if (configState === "disabled") {
+          await compensateOrphanedHandoutRepo();
+          return { ...NO_LONGER_WANTED, repo_full_name: null };
+        }
+        throw new PendingArchiveInFlightError(handoutFullName);
+      }
+      if (createdRepoRef.created === true && typeof createdRepoRef.id === "number") {
+        let disabled = false;
+        try {
+          disabled = (await recheckRepoConfig(opts, planned)) === "disabled";
+        } catch {
+          disabled = false;
+        }
+        if (disabled) {
+          await compensateOrphanedHandoutRepo();
+          return { ...NO_LONGER_WANTED, repo_full_name: null };
+        }
+      }
+      throw err;
     }
-    // createRepo already returned the head it left the repository at. Fall back to it rather than
-    // record no revision: without one, hash seeding skips and new student repositories have no
-    // target handout revision, on a row that would show ready with no Retry.
-    handoutHeadSha = handoutHeadSha || createdHeadSha || undefined;
-  }
+    await createLeaseHolder.current?.ensureLease(true);
+    if ((await recheckRepoConfig(opts, planned)) === "disabled") {
+      await compensateOrphanedHandoutRepo();
+      return { ...NO_LONGER_WANTED, repo_full_name: null };
+    }
+    await github.syncRepoPermissions(handoutRepoOrg!, handoutRepoName, assignment.classes.slug, [], scope, {
+      ...(action.studentTeamPermission ? { studentTeamPermission: action.studentTeamPermission } : {}),
+      ...(createLeaseHolder.current ? { signal: createLeaseHolder.current.signal } : {})
+    });
+    // Branch protection is applied inside createRepo (both the fresh-create and the
+    // pre-existing-repo branches), so no separate call is needed here.
+    //
+    // Repo-only assignments (has_autograder=false) get a handout with NO grading workflow: the stock
+    // handout template ships .github/workflows/grade.yml, which would otherwise run in every student
+    // repo generated from this handout and fail (there is no autograder to report to), showing
+    // students a red X. Strip it here, after the repo exists -- GitHub's create-from-template API
+    // copies the whole tree, so there is no way to exclude it up front.
+    if (assignment.has_autograder === false) {
+      await createLeaseHolder.current?.ensureLease(true);
+      const { deleted, commit_sha } = await github.deleteFileFromRepo(
+        handoutFullName,
+        GRADE_WORKFLOW_PATH,
+        "Remove autograder workflow: this assignment has no autograder",
+        scope,
+        undefined,
+        createLeaseHolder.current?.signal
+      );
+      // Keep this sha: it is the FINAL handout commit, and it is created before template_repo
+      // exists in the DB below. So the template-repo push webhook for it finds no assignment to
+      // attribute it to and records nothing -- leaving latest_template_sha null, which gives student
+      // syncs no target revision. We persist it ourselves rather than relying on that delivery.
+      handoutHeadSha = commit_sha;
+      // `deleted: false` means grade.yml was already gone -- the shape a RETRY takes when the delete
+      // succeeded but the pointer update below then failed. Resolve the current head instead of
+      // relying on a commit we cannot re-create.
+      if (!deleted) {
+        handoutHeadSha = await github.getDefaultBranchHeadSha(handoutFullName, scope);
+        scope.setTag("recovered_stripped_handout_sha", String(!!handoutHeadSha));
+      }
+    } else {
+      // An AUTOGRADED handout needs the pointer just as much: every commit in this repo predates the
+      // `template_repo` write below, so the template-repo push webhook has no assignment to attribute
+      // it to, and latest_template_sha would stay NULL. That silently disables handout-hash seeding
+      // (it keys off latest_template_sha), so empty-submission detection would have nothing to
+      // compare against until an instructor happened to push to the handout.
+      //
+      // Best-effort: creation must not fail because a head lookup did, and the pointer is
+      // re-derivable from the next handout push.
+      try {
+        handoutHeadSha = await github.getDefaultBranchHeadSha(handoutFullName, scope);
+        scope.setTag("resolved_handout_head_sha", String(!!handoutHeadSha));
+      } catch (headErr) {
+        scope.setTag("resolve_handout_head_failed", "true");
+        Sentry.captureException(headErr, scope);
+      }
+      // createRepo already returned the head it left the repository at. Fall back to it rather than
+      // record no revision: without one, hash seeding skips and new student repositories have no
+      // target handout revision, on a row that would show ready with no Retry.
+      handoutHeadSha = handoutHeadSha || createdHeadSha || undefined;
+    }
 
-  // Only persist the template_repo pointer after GitHub creation + permission sync succeed, so a
-  // partial failure does not leave the assignment pointing at a repo that does not exist. For
-  // pr-mode the handout IS the upstream repo (students fork it and PR back to it), so point
-  // upstream_repo at the same repo here -- the github-repo-webhook PR ingestion matches
-  // upstream_repo against the repo a PR targets, and handout == upstream must never drift.
-  //
-  // This has to happen BEFORE updateAutograderWorkflowHash below: that helper picks the
-  // autograder rows to write via `.eq("template_repo", repoName)`, so calling it first matched
-  // zero rows and silently left autograder.workflow_sha NULL.
-  //
-  // On an assignment whose release date has passed, this write is also what creates the student
-  // repositories: check_assignment_for_repo_creation fires on template_repo going NULL -> value.
-  // The reservation checks the assignment is still on GitHub and freezes its provider in one
-  // locked transaction, writing all three pointer fields in the same statement. If it was
-  // switched to Forgejo during creation, this fails and the new GitHub repo stays unreferenced.
-  if ((await recheckRepoConfig(opts, planned)) === "disabled") return { ...NO_LONGER_WANTED, repo_full_name: null };
-  const { data: commitData, error: pointerError } = await adminSupabase.rpc("commit_assignment_handout_repo", {
-    p_assignment_id: assignmentId,
-    p_class_id: assignment.class_id,
-    p_repository: handoutFullName,
-    p_expected_org: handoutRepoOrg!,
-    p_expected_class_slug: assignment.classes.slug,
-    p_expected_assignment_slug: assignment.slug ?? "",
-    p_expected_repo_mode: assignment.repo_mode,
-    p_expected_submission_mode: assignment.submission_mode ?? undefined,
-    p_latest_template_sha: handoutHeadSha || undefined,
-    p_upstream_repo: assignment.submission_mode === "pr" ? handoutFullName : undefined,
-    p_claim_token: opts.claimToken,
-    p_expected_generation: opts.expectedGeneration
-  });
-  if (pointerError) {
-    Sentry.captureException(pointerError, scope);
-    if (pointerError.code === "23514") throw new AssignmentSetupConfigError(pointerError.message);
-    throw pointerError;
+    // Only persist the template_repo pointer after GitHub creation + permission sync succeed, so a
+    // partial failure does not leave the assignment pointing at a repo that does not exist. For
+    // pr-mode the handout IS the upstream repo (students fork it and PR back to it), so point
+    // upstream_repo at the same repo here -- the github-repo-webhook PR ingestion matches
+    // upstream_repo against the repo a PR targets, and handout == upstream must never drift.
+    //
+    // This has to happen BEFORE updateAutograderWorkflowHash below: that helper picks the
+    // autograder rows to write via `.eq("template_repo", repoName)`, so calling it first matched
+    // zero rows and silently left autograder.workflow_sha NULL.
+    //
+    // On an assignment whose release date has passed, this write is also what creates the student
+    // repositories: check_assignment_for_repo_creation fires on template_repo going NULL -> value.
+    // The reservation checks the assignment is still on GitHub and freezes its provider in one
+    // locked transaction, writing all three pointer fields in the same statement. If it was
+    // switched to Forgejo during creation, this fails and the new GitHub repo stays unreferenced.
+    await createLeaseHolder.current?.ensureLease(true);
+    if ((await recheckRepoConfig(opts, planned)) === "disabled") {
+      await compensateOrphanedHandoutRepo();
+      return { ...NO_LONGER_WANTED, repo_full_name: null };
+    }
+    const { data: commitData, error: pointerError } = await adminSupabase.rpc("commit_assignment_handout_repo", {
+      p_assignment_id: assignmentId,
+      p_class_id: assignment.class_id,
+      p_repository: handoutFullName,
+      p_expected_org: handoutRepoOrg!,
+      p_expected_class_slug: assignment.classes.slug,
+      p_expected_assignment_slug: assignment.slug ?? "",
+      p_expected_repo_mode: assignment.repo_mode,
+      p_expected_submission_mode: assignment.submission_mode ?? undefined,
+      p_latest_template_sha: handoutHeadSha || undefined,
+      p_upstream_repo: assignment.submission_mode === "pr" ? handoutFullName : undefined,
+      p_claim_token: opts.claimToken,
+      p_expected_generation: opts.expectedGeneration
+    });
+    if (pointerError) {
+      Sentry.captureException(pointerError, scope);
+      if (pointerError.code === "23514") throw new AssignmentSetupConfigError(pointerError.message);
+      throw pointerError;
+    }
+    const commitStatus = (commitData as { status?: string; current_org?: string | null } | null)?.status;
+    if (commitStatus === "not_found") {
+      await compensateOrphanedHandoutRepo();
+      return notFound(assignmentId);
+    }
+    if (commitStatus === "disabled") {
+      await compensateOrphanedHandoutRepo();
+      return { ...NO_LONGER_WANTED, repo_full_name: null };
+    }
+    if (commitStatus === "stale_claim") throw new AssignmentRepoClaimLostError("handout");
+    if (commitStatus === "org_changed") {
+      throw new AssignmentRepoOrgChangedError(
+        (commitData as { current_org?: string | null } | null)?.current_org ?? null
+      );
+    }
+    if (commitStatus === "config_changed") {
+      throw new AssignmentRepoConfigChangedError();
+    }
+  } catch (err) {
+    if (createdRepoRef.created === true && typeof createdRepoRef.id === "number") {
+      if (err instanceof AssignmentRepoOrgChangedError || err instanceof AssignmentRepoConfigChangedError) {
+        await compensateOrphanedHandoutRepo();
+        throw err;
+      }
+      let disabled = false;
+      let targetChanged = false;
+      try {
+        disabled = (await recheckRepoConfig(opts, planned)) === "disabled";
+      } catch (recheckErr) {
+        if (
+          recheckErr instanceof AssignmentRepoOrgChangedError ||
+          recheckErr instanceof AssignmentRepoConfigChangedError
+        ) {
+          targetChanged = true;
+        }
+      }
+      if (disabled) {
+        await compensateOrphanedHandoutRepo();
+        return { ...NO_LONGER_WANTED, repo_full_name: null };
+      }
+      if (targetChanged) {
+        await compensateOrphanedHandoutRepo();
+      }
+    }
+    throw err;
+  } finally {
+    if (createLeaseHolder.current) {
+      await createLeaseHolder.current.release().catch((releaseErr) => {
+        console.warn("Failed to release assignment repo setup create lease:", releaseErr);
+      });
+    }
   }
-  const commitStatus = (commitData as { status?: string; current_org?: string | null } | null)?.status;
-  if (commitStatus === "not_found") return notFound(assignmentId);
-  if (commitStatus === "disabled") return { ...NO_LONGER_WANTED, repo_full_name: null };
-  if (commitStatus === "stale_claim") throw new AssignmentRepoClaimLostError("handout");
-  if (commitStatus === "org_changed") {
-    throw new AssignmentRepoOrgChangedError(
-      (commitData as { current_org?: string | null } | null)?.current_org ?? null
-    );
-  }
-  if (commitStatus === "config_changed") throw new AssignmentRepoConfigChangedError();
 
   // updateAutograderWorkflowHash is skipped for a repo-only assignment: it reads grade.yml and
   // throws "File not found" when absent, which would fail the whole creation. Leaving
@@ -1129,50 +1247,28 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
 
   if ((await recheckRepoConfig(opts, planned)) === "disabled") return { ...NO_LONGER_WANTED, repo_full_name: null };
   let headSha: string | undefined;
-  try {
-    headSha = await scheduleCreate(solutionRepoOrg, async () => {
-      if ((await recheckRepoConfig(opts, planned)) === "disabled") {
-        throw new SetupDisabledDuringCreateError();
-      }
-      return await github.createRepo(solutionRepoOrg, solutionRepoName, solutionTemplateRepo, {}, scope);
+  let createCheckedAt = new Date().toISOString();
+  const createLeaseHolder: { current: CreateRepoLeaseHandle | null } = { current: null };
+  const createdRepoRef: { id?: number; created?: boolean } = {};
+  const compensateOrphanedSolutionRepo = async () => {
+    if (createdRepoRef.created !== true || typeof createdRepoRef.id !== "number") return;
+    const { error: compErr } = await adminSupabase.rpc("enqueue_github_archive_repo", {
+      p_class_id: assignment.class_id,
+      p_org: solutionRepoOrg,
+      p_repo: solutionRepoName,
+      p_debug_id: `compensate-solution-setup-${assignmentId}`,
+      p_git_provider: "github",
+      p_queue_name: "async_calls",
+      p_original_enqueued_at: createCheckedAt,
+      p_expected_repo_id: createdRepoRef.id
     });
-  } catch (err) {
-    if (err instanceof SetupDisabledDuringCreateError) return { ...NO_LONGER_WANTED, repo_full_name: null };
-    throw err;
-  }
-  await github.syncRepoPermissions(solutionRepoOrg, solutionRepoName, assignment.classes.slug, [], scope);
-
-  // Read, validate, and score pawtograder.yml BEFORE writing grader_repo or config, pinned to the
-  // commit createRepo left so the config and sha describe one tree.
-  const graderConfig = await github.getFileFromRepo(solutionFullName, "pawtograder.yml", scope, headSha || undefined);
-  const { config, totalAutograderPoints } = parseAndValidateGraderConfig(graderConfig.content, solutionFullName);
-  scope.setTag("total_autograder_points", totalAutograderPoints.toString());
-
-  if ((await recheckRepoConfig(opts, planned)) === "disabled") return { ...NO_LONGER_WANTED, repo_full_name: null };
-
-  // Atomically verify claim_token, generation, course org/slug and assignment config, enforce
-  // alternate-pointer preservation and revision guard, and commit grader_repo + config +
-  // latest_autograder_sha + autograder_points in a single database transaction.
-  const { data: commitData, error: pointerError } = await adminSupabase.rpc("commit_assignment_solution_repo", {
-    p_assignment_id: assignmentId,
-    p_class_id: assignment.class_id,
-    p_grader_repo: solutionFullName,
-    p_config: config,
-    p_autograder_points: totalAutograderPoints,
-    p_latest_autograder_sha: headSha || undefined,
-    p_expected_org: solutionRepoOrg,
-    p_expected_class_slug: assignment.classes.slug,
-    p_expected_assignment_slug: assignment.slug ?? "",
-    p_expected_repo_mode: assignment.repo_mode,
-    p_allow_replace_repo: staleSetupOwnedRepo ?? undefined,
-    p_claim_token: opts.claimToken,
-    p_expected_generation: opts.expectedGeneration
-  });
-  if (pointerError) {
-    Sentry.captureException(pointerError, scope);
-    throw pointerError;
-  }
-  const commitRes = (commitData ?? {}) as {
+    if (compErr) {
+      throw new Error(
+        `Solution repo ${solutionRepoOrg}/${solutionRepoName} lost its assignment after creation; failed to enqueue compensating archive: ${compErr.message}`
+      );
+    }
+  };
+  let commitRes: {
     status?: string;
     current_org?: string | null;
     grader_repo?: string | null;
@@ -1180,11 +1276,166 @@ export async function setupSolutionRepo(opts: AssignmentRepoSetupOptions): Promi
     config_revision?: number;
     latest_autograder_sha?: string | null;
   };
-  if (commitRes.status === "not_found") return notFound(assignmentId);
-  if (commitRes.status === "disabled") return { ...NO_LONGER_WANTED, repo_full_name: null };
-  if (commitRes.status === "stale_claim") throw new AssignmentRepoClaimLostError("solution");
-  if (commitRes.status === "org_changed") throw new AssignmentRepoOrgChangedError(commitRes.current_org ?? null);
-  if (commitRes.status === "config_changed") throw new AssignmentRepoConfigChangedError();
+  let config!: Json;
+  let totalAutograderPoints = 0;
+  try {
+    try {
+      headSha = await scheduleCreate(solutionRepoOrg, async () => {
+        createCheckedAt = new Date().toISOString();
+        createLeaseHolder.current = await acquireCreateRepoLease(
+          adminSupabase,
+          solutionRepoOrg,
+          solutionRepoName,
+          createCheckedAt
+        );
+        if ((await recheckRepoConfig(opts, planned)) === "disabled") {
+          throw new SetupDisabledDuringCreateError();
+        }
+        return await github.createRepo(
+          solutionRepoOrg,
+          solutionRepoName,
+          solutionTemplateRepo,
+          {
+            create_enqueued_at: createCheckedAt,
+            created_repo_ref: createdRepoRef,
+            ensure_create_lease: () => createLeaseHolder.current!.ensureLease(true),
+            promote_create_lease: () => createLeaseHolder.current!.promoteToActive(),
+            create_lease_id: createLeaseHolder.current!.leaseId,
+            create_lease_signal: createLeaseHolder.current!.signal
+          },
+          scope
+        );
+      });
+    } catch (err) {
+      if (err instanceof SetupDisabledDuringCreateError) {
+        await compensateOrphanedSolutionRepo();
+        return { ...NO_LONGER_WANTED, repo_full_name: null };
+      }
+      if (err instanceof SupersededCreateRepoError) {
+        // A newer archive for this repository name can come from another assignment sharing the
+        // same solution repository being deleted; only treat setup as obsolete if THIS assignment
+        // actually disabled or changed repository provisioning. Otherwise retry once contention clears.
+        const configState = await recheckRepoConfig(opts, planned);
+        if (configState === "disabled") {
+          await compensateOrphanedSolutionRepo();
+          return { ...NO_LONGER_WANTED, repo_full_name: null };
+        }
+        throw new PendingArchiveInFlightError(solutionFullName);
+      }
+      if (createdRepoRef.created === true && typeof createdRepoRef.id === "number") {
+        let disabled = false;
+        try {
+          disabled = (await recheckRepoConfig(opts, planned)) === "disabled";
+        } catch {
+          disabled = false;
+        }
+        if (disabled) {
+          await compensateOrphanedSolutionRepo();
+          return { ...NO_LONGER_WANTED, repo_full_name: null };
+        }
+      }
+      throw err;
+    }
+    await createLeaseHolder.current?.ensureLease(true);
+    if ((await recheckRepoConfig(opts, planned)) === "disabled") {
+      await compensateOrphanedSolutionRepo();
+      return { ...NO_LONGER_WANTED, repo_full_name: null };
+    }
+    await github.syncRepoPermissions(
+      solutionRepoOrg,
+      solutionRepoName,
+      assignment.classes.slug,
+      [],
+      scope,
+      createLeaseHolder.current ? { signal: createLeaseHolder.current.signal } : undefined
+    );
+
+    // Read, validate, and score pawtograder.yml BEFORE writing grader_repo or config, pinned to the
+    // commit createRepo left so the config and sha describe one tree.
+    const graderConfig = await github.getFileFromRepo(solutionFullName, "pawtograder.yml", scope, headSha || undefined);
+    const parsedConfig = parseAndValidateGraderConfig(graderConfig.content, solutionFullName);
+    config = parsedConfig.config;
+    totalAutograderPoints = parsedConfig.totalAutograderPoints;
+    scope.setTag("total_autograder_points", totalAutograderPoints.toString());
+
+    await createLeaseHolder.current?.ensureLease(true);
+    if ((await recheckRepoConfig(opts, planned)) === "disabled") {
+      await compensateOrphanedSolutionRepo();
+      return { ...NO_LONGER_WANTED, repo_full_name: null };
+    }
+
+    // Atomically verify claim_token, generation, course org/slug and assignment config, enforce
+    // alternate-pointer preservation and revision guard, and commit grader_repo + config +
+    // latest_autograder_sha + autograder_points in a single database transaction.
+    const { data: commitData, error: pointerError } = await adminSupabase.rpc("commit_assignment_solution_repo", {
+      p_assignment_id: assignmentId,
+      p_class_id: assignment.class_id,
+      p_grader_repo: solutionFullName,
+      p_config: config,
+      p_autograder_points: totalAutograderPoints,
+      p_latest_autograder_sha: headSha || undefined,
+      p_expected_org: solutionRepoOrg,
+      p_expected_class_slug: assignment.classes.slug,
+      p_expected_assignment_slug: assignment.slug ?? "",
+      p_expected_repo_mode: assignment.repo_mode,
+      p_allow_replace_repo: staleSetupOwnedRepo ?? undefined,
+      p_claim_token: opts.claimToken,
+      p_expected_generation: opts.expectedGeneration
+    });
+    if (pointerError) {
+      Sentry.captureException(pointerError, scope);
+      throw pointerError;
+    }
+    commitRes = (commitData ?? {}) as typeof commitRes;
+    if (commitRes.status === "not_found") {
+      await compensateOrphanedSolutionRepo();
+      return notFound(assignmentId);
+    }
+    if (commitRes.status === "disabled") {
+      await compensateOrphanedSolutionRepo();
+      return { ...NO_LONGER_WANTED, repo_full_name: null };
+    }
+    if (commitRes.status === "stale_claim") throw new AssignmentRepoClaimLostError("solution");
+    if (commitRes.status === "org_changed") {
+      throw new AssignmentRepoOrgChangedError(commitRes.current_org ?? null);
+    }
+    if (commitRes.status === "config_changed") {
+      throw new AssignmentRepoConfigChangedError();
+    }
+  } catch (err) {
+    if (createdRepoRef.created === true && typeof createdRepoRef.id === "number") {
+      if (err instanceof AssignmentRepoOrgChangedError || err instanceof AssignmentRepoConfigChangedError) {
+        await compensateOrphanedSolutionRepo();
+        throw err;
+      }
+      let disabled = false;
+      let targetChanged = false;
+      try {
+        disabled = (await recheckRepoConfig(opts, planned)) === "disabled";
+      } catch (recheckErr) {
+        if (
+          recheckErr instanceof AssignmentRepoOrgChangedError ||
+          recheckErr instanceof AssignmentRepoConfigChangedError
+        ) {
+          targetChanged = true;
+        }
+      }
+      if (disabled) {
+        await compensateOrphanedSolutionRepo();
+        return { ...NO_LONGER_WANTED, repo_full_name: null };
+      }
+      if (targetChanged) {
+        await compensateOrphanedSolutionRepo();
+      }
+    }
+    throw err;
+  } finally {
+    if (createLeaseHolder.current) {
+      await createLeaseHolder.current.release().catch((releaseErr) => {
+        console.warn("Failed to release assignment repo setup create lease:", releaseErr);
+      });
+    }
+  }
   if (commitRes.status === "alternate_repo" && commitRes.grader_repo) {
     return await adoptCurrentAlternateGraderRepo({
       opts,
@@ -1493,7 +1744,27 @@ export async function runAssignmentRepoSetup(
   }
   try {
     const fencedOpts: AssignmentRepoSetupOptions = { ...opts, claimToken };
-    const result = kind === "handout" ? await setupHandoutRepo(fencedOpts) : await setupSolutionRepo(fencedOpts);
+    const archiveWaitDeadline = Math.min(deadline, Date.now() + 30_000);
+    let result: AssignmentRepoSetupResult;
+    while (true) {
+      try {
+        result = kind === "handout" ? await setupHandoutRepo(fencedOpts) : await setupSolutionRepo(fencedOpts);
+        break;
+      } catch (innerErr) {
+        if (innerErr instanceof PendingArchiveInFlightError) {
+          if (Date.now() < archiveWaitDeadline) {
+            await new Promise((resolve) => setTimeout(resolve, CLAIM_POLL_MS));
+            continue;
+          }
+          // An archive for the previous assignment's repo is still running in the background.
+          // Release our claim cleanly WITHOUT recording a terminal `gave_up` failure so the
+          // background worker's retry completes setup automatically once archival finishes.
+          await releaseAssignmentRepoSetupClaim(adminSupabase, { assignmentId, kind, claimToken }, scope);
+          throw new AssignmentSetupBusyError(kind);
+        }
+        throw innerErr;
+      }
+    }
     // Deleted between the ownership check and the job: there is no row left to report on.
     if (result.skip_reason === "assignment_not_found") return result;
     const outcome = await recordAssignmentRepoSetupEvent(
@@ -1511,6 +1782,9 @@ export async function runAssignmentRepoSetup(
       await releaseAssignmentRepoSetupClaim(adminSupabase, { assignmentId, kind, claimToken }, scope);
     return result;
   } catch (e) {
+    if (e instanceof AssignmentSetupBusyError) {
+      throw e;
+    }
     if (e instanceof AssignmentRepoClaimLostError) {
       const finished = await resultFromFinishedRow(adminSupabase, assignmentId, kind);
       if (finished) return finished;

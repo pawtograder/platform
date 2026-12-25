@@ -134,11 +134,15 @@ async function retryWithBackoff<T>(
   operation: () => Promise<T>,
   maxRetries: number = 3,
   baseDelayMs: number = 1000,
-  scope?: Sentry.Scope
+  scope?: Sentry.Scope,
+  signal?: AbortSignal
 ): Promise<T> {
   let lastError: Error;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("Operation aborted");
+    }
     try {
       const result = await operation();
 
@@ -214,8 +218,26 @@ async function retryWithBackoff<T>(
         error instanceof Error ? error.message : String(error)
       );
 
-      // Wait before retrying
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      // Wait before retrying (waking up immediately if the lease/caller aborts)
+      if (signal) {
+        await new Promise<void>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(signal.reason instanceof Error ? signal.reason : new Error("Operation aborted"));
+            return;
+          }
+          const onAbort = () => {
+            clearTimeout(timerId);
+            reject(signal.reason instanceof Error ? signal.reason : new Error("Operation aborted"));
+          };
+          const timerId = setTimeout(() => {
+            signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, delayMs);
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
     }
   }
 
@@ -1384,11 +1406,16 @@ export async function deleteFileFromRepo(
    * contents-API round trip (and the extra failure point it adds) in the common case where
    * the caller has just fetched the file.
    */
-  knownSha?: string
+  knownSha?: string,
+  signal?: AbortSignal
 ): Promise<{ deleted: boolean; commit_sha?: string }> {
   scope?.setTag("github_operation", "delete_file");
   scope?.setTag("repository", repoName);
   scope?.setTag("file_path", path);
+
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new CreateRepoLeaseLostError(repoName);
+  }
 
   if (isGithubStubEnabled()) {
     await recordE2eGithubCall("deleteFileFromRepo", { repoName, path }, scope);
@@ -1417,6 +1444,9 @@ export async function deleteFileFromRepo(
   if (!sha) {
     throw new Error(`Delete file from repo failed: could not resolve blob sha for ${path} in ${repoName}`);
   }
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new CreateRepoLeaseLostError(repoName);
+  }
 
   console.log("deleting file from repo", repoName, path);
   const response = await octokit.request("DELETE /repos/{owner}/{repo}/contents/{path}", {
@@ -1424,7 +1454,8 @@ export async function deleteFileFromRepo(
     repo: repoName.split("/")[1],
     path,
     message,
-    sha
+    sha,
+    ...(signal ? { request: { signal } } : {})
   });
   return { deleted: true, commit_sha: response.data.commit?.sha };
 }
@@ -1691,6 +1722,50 @@ export type CreateRepoOptions = {
    * assignment opts out of force-push protection.
    */
   branch_protection?: BranchProtectionConfig;
+  /**
+   * When provided (e.g. from the pgmq `create_repo` job's `enqueued_at`), ensures the pending-archive
+   * drain only claims archives queued at or before this creation request and aborts stale creations
+   * superseded by a newer deletion/archive request.
+   */
+  create_enqueued_at?: string;
+  /**
+   * Optional out-reference populated with the immutable numeric GitHub repository ID ONLY when
+   * this attempt itself created the repository (via `POST /generate` or `POST /forks`), never on
+   * duplicate-name adoption. Allows callers to verify repository identity before finalization
+   * mutations and fence compensating cleanup strictly to an orphan created by this attempt.
+   */
+  created_repo_ref?: { id?: number; created?: boolean };
+  /**
+   * Optional immutable numeric GitHub repository ID previously created by an earlier retried
+   * attempt of this same job. When `drainPendingArchiveBeforeCreate` encounters an ID-mismatched
+   * repository occupying the destination name, it only permits continuing into adoption if the
+   * observed GitHub ID matches `prior_created_repo_id`; any other unverified occupying repository
+   * fails closed with `NonRetryableRepoError`.
+   */
+  prior_created_repo_id?: number;
+  /**
+   * Optional lease renewal/fencing hook invoked right before mutating GitHub steps (template
+   * generation, fork creation, empty-repo repair delete, and finalization). Synchronous callers
+   * holding a `github_repo_create_leases` row use this to keep the lease alive across long
+   * operations and abort immediately if the lease expired.
+   */
+  ensure_create_lease?: () => Promise<void>;
+  /**
+   * Optional hook invoked once `drainPendingArchiveBeforeCreate` clears to promote a `'create'`
+   * lease to `'create_active'`, so subsequent archival workers defer unconditionally regardless
+   * of whether an archive transaction committed after the creator started.
+   */
+  promote_create_lease?: () => Promise<void>;
+  /**
+   * Lease ID of this creator's own `github_repo_create_leases` row, excluded during a 422
+   * re-drain check so a promoted `'create_active'` lease never blocks itself.
+   */
+  create_lease_id?: string | null;
+  /**
+   * Optional AbortSignal from `acquireCreateRepoLease(...).signal` so in-flight finalization
+   * requests and retry backoffs cancel immediately if lease renewal fails.
+   */
+  create_lease_signal?: AbortSignal;
 };
 
 // -----------------------------------------------------------------------------
@@ -1898,13 +1973,81 @@ function isForkingDisabledError(e: unknown): boolean {
  * leftover, which the normal path REPAIRS by delete+regenerate -- impossible if we cannot fork)
  * both mean "no", and the caller then parks the row with the preflight's error.
  */
-export async function destinationHasContent(octokit: Octokit, org: string, repoName: string): Promise<boolean> {
+/**
+ * Inspects an existing destination repository before deciding whether duplicate-name adoption is
+ * safe. Never treats an archived repository or a GitHub redirect to a renamed (e.g. `archived-*`)
+ * repository as adoptable.
+ */
+export async function checkAdoptableDestination(
+  octokit: Octokit,
+  org: string,
+  repoName: string
+): Promise<"adoptable" | "empty" | "archived_in_place" | "redirect" | "missing"> {
   try {
-    return !(await isRepoEmpty(octokit, org, repoName));
+    const meta = await octokit.request("GET /repos/{owner}/{repo}", { owner: org, repo: repoName });
+    const data = meta.data as { archived?: boolean; full_name?: string | null; default_branch?: string; size?: number };
+    const expectedFullName = `${org}/${repoName}`.toLowerCase();
+    // Distinguish a redirect to a renamed (e.g. `archived-*`) repo from a repository that is
+    // permanently archived under its original name: a redirect is transient while GitHub finishes
+    // freeing the old name, whereas an in-place archived repo cannot be adopted or overwritten.
+    if (typeof data.full_name === "string" && data.full_name.toLowerCase() !== expectedFullName) {
+      return "redirect";
+    }
+    if (data.archived === true) {
+      return "archived_in_place";
+    }
+    const defaultBranch = data.default_branch || "main";
+    try {
+      await octokit.request("GET /repos/{owner}/{repo}/git/ref/{ref}", {
+        owner: org,
+        repo: repoName,
+        ref: `heads/${defaultBranch}`
+      });
+      return "adoptable";
+    } catch (refErr) {
+      if (refErr instanceof RequestError && refErr.status === 409) {
+        // GitHub explicitly reports "Git Repository is empty" (zero commits, zero refs).
+        return "empty";
+      }
+      if (refErr instanceof RequestError && refErr.status === 404) {
+        // Missing default-branch ref alone does NOT prove the repository is empty — a student may
+        // have commits on another branch or tags. Verify zero branches, zero tags, and size === 0
+        // before ever classifying a repository as `"empty"` (eligible for destructive repair).
+        const { data: branches } = await octokit.request("GET /repos/{owner}/{repo}/branches", {
+          owner: org,
+          repo: repoName,
+          per_page: 1
+        });
+        if (Array.isArray(branches) && branches.length > 0) {
+          return "adoptable";
+        }
+        const { data: tags } = await octokit.request("GET /repos/{owner}/{repo}/tags", {
+          owner: org,
+          repo: repoName,
+          per_page: 1
+        });
+        if (Array.isArray(tags) && tags.length > 0) {
+          return "adoptable";
+        }
+        if (typeof data.size === "number" && data.size > 0) {
+          // Ambiguous state: no listed branches/tags yet, but GitHub still reports non-zero size.
+          // Fail retryably rather than destroying potentially recoverable git objects.
+          throw new Error(
+            `Repository ${org}/${repoName} has no default branch or listed refs but non-zero size (${data.size}); refusing destructive empty-repo repair`
+          );
+        }
+        return "empty";
+      }
+      throw refErr;
+    }
   } catch (e) {
-    if (e instanceof RequestError && e.status === 404) return false;
+    if (e instanceof RequestError && e.status === 404) return "missing";
     throw e;
   }
+}
+
+export async function destinationHasContent(octokit: Octokit, org: string, repoName: string): Promise<boolean> {
+  return (await checkAdoptableDestination(octokit, org, repoName)) === "adoptable";
 }
 
 /**
@@ -2033,32 +2176,117 @@ async function finalizeRepo(
   octokit: Octokit,
   org: string,
   repoName: string,
-  opts: { is_template_repo?: boolean; branch_protection?: BranchProtectionConfig },
+  opts: {
+    is_template_repo?: boolean;
+    branch_protection?: BranchProtectionConfig;
+    created_repo_ref?: { id?: number; created?: boolean };
+    ensure_create_lease?: () => Promise<void>;
+    create_lease_signal?: AbortSignal;
+  },
   scope?: Sentry.Scope,
   timings?: StepTimings
 ): Promise<string> {
-  const { is_template_repo, branch_protection = DEFAULT_BRANCH_PROTECTION } = opts;
+  const {
+    is_template_repo,
+    branch_protection = DEFAULT_BRANCH_PROTECTION,
+    created_repo_ref,
+    ensure_create_lease,
+    create_lease_signal
+  } = opts;
+  const abortReq = create_lease_signal ? { request: { signal: create_lease_signal } } : {};
+  const assertLeaseActive = async () => {
+    if (create_lease_signal?.aborted) {
+      throw create_lease_signal.reason instanceof Error
+        ? create_lease_signal.reason
+        : new CreateRepoLeaseLostError(`${org}/${repoName}`);
+    }
+    await ensure_create_lease?.();
+    if (create_lease_signal?.aborted) {
+      throw create_lease_signal.reason instanceof Error
+        ? create_lease_signal.reason
+        : new CreateRepoLeaseLostError(`${org}/${repoName}`);
+    }
+  };
+  const isLeaseLost = (err: unknown): boolean =>
+    err instanceof CreateRepoLeaseLostError || Boolean(create_lease_signal?.aborted);
+  const rethrowLeaseLost = (err: unknown): never => {
+    if (err instanceof CreateRepoLeaseLostError) throw err;
+    if (create_lease_signal?.aborted) {
+      throw create_lease_signal.reason instanceof Error
+        ? create_lease_signal.reason
+        : new CreateRepoLeaseLostError(`${org}/${repoName}`);
+    }
+    throw err;
+  };
+
+  // Read repository metadata FIRST — before mutating repo settings or Actions permissions — both
+  // to resolve the actual default branch (a fork inherits upstream's default branch) AND to verify
+  // that the repository currently at `org/repoName` is still the exact repository ID created by
+  // this attempt rather than a replacement that took the name after archival.
+  scope?.setTag("github_operation", "get_default_branch");
+  const repoMeta = await timeStep(timings, "get_default_branch", () =>
+    retryWithBackoff(
+      async () => {
+        await assertLeaseActive();
+        return await octokit.request("GET /repos/{owner}/{repo}", {
+          owner: org,
+          repo: repoName,
+          ...abortReq
+        });
+      },
+      3, // maxRetries
+      1000, // baseDelayMs
+      scope,
+      create_lease_signal
+    )
+  );
+  if (
+    created_repo_ref?.created === true &&
+    typeof created_repo_ref.id === "number" &&
+    typeof repoMeta.data.id === "number" &&
+    repoMeta.data.id !== created_repo_ref.id
+  ) {
+    // The repository created by generate/fork was archived and replaced by a different repo under
+    // the same name before finalization started. Abort BEFORE changing settings, Actions, or rules
+    // with a bounded retryable Error (NOT PendingArchiveInFlightError, which skips retry_count).
+    scope?.setTag("create_aborted_repo_identity_changed", "true");
+    throw new Error(
+      `Repository ${org}/${repoName} identity changed before finalization (created id=${created_repo_ref.id}, found id=${repoMeta.data.id}); aborting finalization`
+    );
+  }
+  // When adopting an existing repository (`created_repo_ref.created !== true`), still expose the
+  // adopted repository's immutable numeric ID so callers (such as retried `create_repo` jobs) can
+  // verify whether they re-adopted the exact repository created by their own prior attempt.
+  if (created_repo_ref && created_repo_ref.id === undefined && typeof repoMeta.data.id === "number") {
+    created_repo_ref.id = repoMeta.data.id;
+  }
+
   // Enable squash merging; set template flag when applicable. These are non-essential settings on an
   // otherwise-usable repo, and this finalize runs on idempotent re-runs against already-existing
   // (adopted) repos too — so log-and-continue on failure rather than failing the whole creation,
-  // matching the enable-Actions and ruleset steps below.
+  // matching the enable-Actions and ruleset steps below (except lease loss, which must abort).
   scope?.setTag("github_operation", "patch_repo_settings");
   try {
     await timeStep(timings, "patch_repo_settings", () =>
       retryWithBackoff(
-        () =>
-          octokit.request("PATCH /repos/{owner}/{repo}", {
+        async () => {
+          await assertLeaseActive();
+          return await octokit.request("PATCH /repos/{owner}/{repo}", {
             owner: org,
             repo: repoName,
             allow_squash_merge: true,
-            is_template: is_template_repo ? true : false
-          }),
+            is_template: is_template_repo ? true : false,
+            ...abortReq
+          });
+        },
         3, // maxRetries
         1000, // baseDelayMs
-        scope
+        scope,
+        create_lease_signal
       )
     );
   } catch (patchErr) {
+    if (isLeaseLost(patchErr)) rethrowLeaseLost(patchErr);
     console.error("Error patching repo settings (squash merge / template flag)", patchErr);
     scope?.setTag("patch_repo_settings_failed", "true");
     attachHandledFailureTimings(timings, scope, "patch_repo_settings", patchErr);
@@ -2069,40 +2297,29 @@ async function finalizeRepo(
   try {
     await timeStep(timings, "enable_actions", () =>
       retryWithBackoff(
-        () =>
-          octokit.request("PUT /repos/{owner}/{repo}/actions/permissions", {
+        async () => {
+          await assertLeaseActive();
+          return await octokit.request("PUT /repos/{owner}/{repo}/actions/permissions", {
             owner: org,
             repo: repoName,
             enabled: true,
-            allowed_actions: "all"
-          }),
+            allowed_actions: "all",
+            ...abortReq
+          });
+        },
         3,
         1000,
-        scope
+        scope,
+        create_lease_signal
       )
     );
   } catch (actionsErr) {
+    if (isLeaseLost(actionsErr)) rethrowLeaseLost(actionsErr);
     console.error("Error enabling GitHub Actions", actionsErr);
     scope?.setTag("enable_actions_failed", "true");
     attachHandledFailureTimings(timings, scope, "enable_actions", actionsErr);
     Sentry.captureException(actionsErr, scope);
   }
-  // Resolve the repo's actual default branch rather than assuming `main`: a FORK inherits the
-  // UPSTREAM's default branch (which may be `master`), and a template-generated repo inherits the
-  // template's. Hardcoding `heads/main` would 404 the ref lookup for any such repo.
-  scope?.setTag("github_operation", "get_default_branch");
-  const repoMeta = await timeStep(timings, "get_default_branch", () =>
-    retryWithBackoff(
-      () =>
-        octokit.request("GET /repos/{owner}/{repo}", {
-          owner: org,
-          repo: repoName
-        }),
-      3, // maxRetries
-      1000, // baseDelayMs
-      scope
-    )
-  );
   const defaultBranch = repoMeta.data.default_branch || "main";
   scope?.setTag("default_branch", defaultBranch);
   scope?.setTag("github_operation", "get_head_sha");
@@ -2113,15 +2330,19 @@ async function finalizeRepo(
   // keep proving that from the data rather than from absence-of-logs.
   const heads = await timeStep(timings, "get_head_sha", () =>
     retryWithBackoff(
-      () =>
-        octokit.request("GET /repos/{owner}/{repo}/git/ref/{ref}", {
+      async () => {
+        await assertLeaseActive();
+        return await octokit.request("GET /repos/{owner}/{repo}/git/ref/{ref}", {
           owner: org,
           repo: repoName,
-          ref: `heads/${defaultBranch}`
-        }),
+          ref: `heads/${defaultBranch}`,
+          ...abortReq
+        });
+      },
       5, // maxRetries
       3000, // baseDelayMs
-      scope
+      scope,
+      create_lease_signal
     )
   );
   scope?.setTag("head_sha", heads.data.object.sha);
@@ -2129,8 +2350,13 @@ async function finalizeRepo(
   // Apply branch protection ruleset per the assignment's configuration.
   scope?.setTag("github_operation", "create_branch_protection_ruleset");
   try {
-    await applyBranchProtectionRuleset(org, repoName, branch_protection, scope, timings);
+    await assertLeaseActive();
+    await applyBranchProtectionRuleset(org, repoName, branch_protection, scope, timings, {
+      ensureLease: ensure_create_lease,
+      signal: create_lease_signal
+    });
   } catch (rulesetError) {
+    if (isLeaseLost(rulesetError)) rethrowLeaseLost(rulesetError);
     // Log but don't fail repo creation if ruleset creation fails
     console.error("Error applying branch protection ruleset", rulesetError);
     scope?.setTag("ruleset_creation_failed", "true");
@@ -2218,6 +2444,12 @@ async function createRepoInstrumented(
       },
       scope
     );
+    if (options.created_repo_ref) {
+      options.created_repo_ref.created = true;
+      if (options.created_repo_ref.id === undefined) {
+        options.created_repo_ref.id = Number.parseInt(fnv1aHex(`${org}/${repoName}`.toLowerCase()), 16);
+      }
+    }
     return stubFakeSha("e2e-stub-", repoName);
   }
 
@@ -2231,55 +2463,88 @@ async function createRepoInstrumented(
   const owner = template_repo.split("/")[0];
   const repo = template_repo.split("/")[1];
 
+  const createAbortReq = options.create_lease_signal ? { request: { signal: options.create_lease_signal } } : {};
+  const assertCreateLeaseActive = async () => {
+    if (options.create_lease_signal?.aborted) {
+      throw options.create_lease_signal.reason instanceof Error
+        ? options.create_lease_signal.reason
+        : new CreateRepoLeaseLostError(`${org}/${repoName}`);
+    }
+    await options.ensure_create_lease?.();
+    if (options.create_lease_signal?.aborted) {
+      throw options.create_lease_signal.reason instanceof Error
+        ? options.create_lease_signal.reason
+        : new CreateRepoLeaseLostError(`${org}/${repoName}`);
+    }
+  };
+
   // Runs the create step (generate or fork) then blocks until GitHub finishes populating the repo.
   // Both APIs mirror content asynchronously, so we must wait for size>0 before reading the head SHA
   // (previously only the fork path waited — the generate path could read an empty ref and fail, or
   // return before content landed). Shared by the fresh-create path and the delete+regenerate repair
   // path so the two never drift.
   const createAndWaitReady = async (): Promise<void> => {
+    await assertCreateLeaseActive();
     if (creation_method === "fork") {
       // Fork the upstream into our org with the chosen name. Forks are
       // asynchronous on GitHub's side, so we poll for size > 0 below.
-      await timeStep(timings, "create_fork", () =>
+      const forkResp = await timeStep(timings, "create_fork", () =>
         retryWithBackoff(
-          () =>
-            octokit.request("POST /repos/{owner}/{repo}/forks", {
+          async () => {
+            await assertCreateLeaseActive();
+            return await octokit.request("POST /repos/{owner}/{repo}/forks", {
               owner,
               repo,
               organization: org,
               name: repoName,
-              default_branch_only: true
-            }),
+              default_branch_only: true,
+              ...createAbortReq
+            });
+          },
           2, // maxRetries
           5000, // baseDelayMs
-          scope
+          scope,
+          options.create_lease_signal
         )
       );
+      if (options.created_repo_ref && typeof forkResp?.data?.id === "number") {
+        options.created_repo_ref.id = forkResp.data.id;
+        options.created_repo_ref.created = true;
+      }
     } else {
       // The one step whose cost we already know from the incident logs: "Creating repo ... via
       // template" at 04:01:00.673 and its response at 04:01:05.569, i.e. ~4.9s. Timed anyway so the
       // single summary line is self-contained and we do not have to correlate two log lines again.
       const resp = await timeStep(timings, "template_generate", () =>
         retryWithBackoff(
-          () =>
-            octokit.request("POST /repos/{template_owner}/{template_repo}/generate", {
+          async () => {
+            await assertCreateLeaseActive();
+            return await octokit.request("POST /repos/{template_owner}/{template_repo}/generate", {
               template_repo: repo,
               template_owner: owner,
               owner: org,
               name: repoName,
-              private: true
-            }),
+              private: true,
+              ...createAbortReq
+            });
+          },
           2, // maxRetries
           5000, // baseDelayMs
-          scope
+          scope,
+          options.create_lease_signal
         )
       );
+      if (options.created_repo_ref && typeof resp?.data?.id === "number") {
+        options.created_repo_ref.id = resp.data.id;
+        options.created_repo_ref.created = true;
+      }
       console.log(JSON.stringify(resp.headers, null, 2));
     }
     // On the delete+regenerate repair path this whole closure runs TWICE; StepTimings accumulates
     // per step and reports the call count in `repeated`, so a second pass is visible rather than
     // silently doubling a step's number.
     await waitForRepoReady(octokit, org, repoName, scope, timings);
+    await assertCreateLeaseActive();
   };
 
   scope?.setTag("github_operation", "create_repo_request");
@@ -2288,6 +2553,24 @@ async function createRepoInstrumented(
   scope?.setTag("repo_name", repoName);
   scope?.setTag("org", org);
   console.log("Creating repo", template_repo, owner, repoName, org, "via", creation_method);
+
+  // Drain any pending `archive_repo_and_lock` job for this exact repo name before creating or
+  // adopting a repository on GitHub. Without this barrier, a recreated assignment queued on
+  // `async_calls` can overtake a pending low-priority archive and adopt deleted repo content.
+  await timeStep(timings, "drain_pending_archive", () =>
+    drainPendingArchiveBeforeCreate(
+      octokit,
+      org,
+      repoName,
+      options.create_enqueued_at,
+      scope,
+      options.create_lease_id,
+      options.prior_created_repo_id
+    )
+  );
+  // Once past the archive barrier, promote `'create'` -> `'create_active'` so any concurrent
+  // deletion transaction that commits after this point defers archival until creation finishes.
+  await options.promote_create_lease?.();
 
   // Preflight the fork source ONCE, before any create attempt. Hoisted out of createAndWaitReady
   // (which runs twice on the delete+regenerate repair path) because the answer cannot change
@@ -2326,54 +2609,124 @@ async function createRepoInstrumented(
     }
   } catch (createErr) {
     if (isRepoNameAlreadyExistsError(createErr)) {
-      // A repo already exists under this name. If it has content, adopt it (idempotent re-run). If
-      // it is EMPTY, a previous attempt left it half-created — REPAIR it by deleting and
-      // regenerating rather than adopting a blank repo forever (the old, broken behavior).
-      scope?.setTag("repo_already_exists", "true");
-      timings.setMeta("repo_already_exists", true);
-      const empty = await timeStep(timings, "is_repo_empty", () => isRepoEmpty(octokit, org, repoName));
-      scope?.setTag("existing_repo_empty", empty.toString());
-      timings.setMeta("existing_repo_empty", empty);
-      if (empty) {
-        // Diagnose the source first: a genuinely-broken template must yield a precise,
-        // non-retryable error instead of an endless delete/regenerate loop.
-        await timeStep(timings, "assert_source_not_empty", () =>
-          assertSourceNotEmpty(octokit, owner, repo, template_repo)
+      // Before adopting a pre-existing repository on 422, re-check the archive barrier: if a
+      // compensating archive for a late stale creation arrived while our create request was in
+      // flight, draining it frees the name so we regenerate cleanly instead of adopting stale work.
+      const drainedLateArchive = await timeStep(timings, "recheck_pending_archive_on_exists", () =>
+        drainPendingArchiveBeforeCreate(
+          octokit,
+          org,
+          repoName,
+          options.create_enqueued_at,
+          scope,
+          options.create_lease_id,
+          options.prior_created_repo_id
+        )
+      );
+      if (drainedLateArchive === "freed") {
+        await createAndWaitReady();
+      } else {
+        // Validate the destination identity and archived state before adopting: if GitHub still
+        // redirects the name to a recently archived/renamed repository while freeing the name,
+        // wait briefly and retry creation rather than adopting the archived redirect.
+        scope?.setTag("repo_already_exists", "true");
+        timings.setMeta("repo_already_exists", true);
+        let destState = await timeStep(timings, "check_adoptable_destination", () =>
+          checkAdoptableDestination(octokit, org, repoName)
         );
-        // Safety invariant: only ever delete a VERIFIED-EMPTY repo, and never the template/source.
-        if (org === owner && repoName === repo) {
-          throw new NonRetryableRepoError(`Refusing to delete ${org}/${repoName}: it is the template/source repo`);
-        }
-        scope?.setTag("github_operation", "delete_empty_repo_for_repair");
-        try {
-          await timeStep(timings, "delete_empty_repo_for_repair", () =>
-            octokit.request("DELETE /repos/{owner}/{repo}", { owner: org, repo: repoName })
+        scope?.setTag("existing_repo_state", destState);
+        if (destState === "archived_in_place") {
+          throw new NonRetryableRepoError(
+            `Cannot create repository ${org}/${repoName}: an archived repository already exists under this exact name`
           );
-        } catch (delErr) {
-          if (!(delErr instanceof RequestError) || delErr.status !== 404) throw delErr;
         }
-        // GitHub frees the name shortly after deletion; give it a moment before regenerating.
-        // Timed (not changed) so this fixed 2s is attributed rather than showing up as
-        // unaccounted_ms — the whole point of the instrumentation is that nothing is unexplained.
-        await timeStep(timings, "post_delete_sleep", () => new Promise((resolve) => setTimeout(resolve, 2000)));
-        try {
-          await createAndWaitReady();
-        } catch (repairErr) {
-          // If the regenerated repo still never receives content, diagnose the source. A genuinely
-          // empty/missing template makes assertSourceNotEmpty throw a terminal NonRetryableRepoError.
-          // If the source is HEALTHY, the repo has simply not finished mirroring yet — a transient
-          // condition, so let the original readiness error propagate as retryable rather than
-          // dead-lettering a slow-but-fine repo on the first attempt.
-          if (repairErr instanceof UserVisibleError && repairErr.message.includes("did not become ready")) {
-            console.error("Repaired repo did not become ready after delete+regenerate", repairErr);
+        let settledByCreate = false;
+        if (destState === "redirect" || destState === "missing") {
+          await timeStep(
+            timings,
+            "post_archive_settle_sleep",
+            () => new Promise((resolve) => setTimeout(resolve, 2000))
+          );
+          try {
+            await createAndWaitReady();
+            settledByCreate = true;
+          } catch (retryErr) {
+            if (!isRepoNameAlreadyExistsError(retryErr)) {
+              throw retryErr;
+            }
+            destState = await checkAdoptableDestination(octokit, org, repoName);
+            scope?.setTag("existing_repo_state", destState);
+            if (destState === "archived_in_place") {
+              throw new NonRetryableRepoError(
+                `Cannot create repository ${org}/${repoName}: an archived repository already exists under this exact name`
+              );
+            }
+            if (destState === "redirect" || destState === "missing") {
+              // Bounded retry (NOT PendingArchiveInFlightError, which does not consume retry_count):
+              // if GitHub never releases the redirected name, the job will eventually dead-letter.
+              throw new Error(
+                `Repository name ${org}/${repoName} is still resolving to ${destState} after archival; retrying`
+              );
+            }
+            // Otherwise destState is "adoptable" or "empty" — fall through below to adopt or repair.
+          }
+        }
+        if (!settledByCreate) {
+          const empty = destState === "empty";
+          scope?.setTag("existing_repo_empty", empty.toString());
+          timings.setMeta("existing_repo_empty", empty);
+          if (empty) {
+            // Diagnose the source first: a genuinely-broken template must yield a precise,
+            // non-retryable error instead of an endless delete/regenerate loop.
             await timeStep(timings, "assert_source_not_empty", () =>
               assertSourceNotEmpty(octokit, owner, repo, template_repo)
             );
+            // Safety invariant: only ever delete a VERIFIED-EMPTY repo, and never the template/source.
+            if (org === owner && repoName === repo) {
+              throw new NonRetryableRepoError(`Refusing to delete ${org}/${repoName}: it is the template/source repo`);
+            }
+            scope?.setTag("github_operation", "delete_empty_repo_for_repair");
+            await assertCreateLeaseActive();
+            try {
+              await timeStep(timings, "delete_empty_repo_for_repair", () =>
+                octokit.request("DELETE /repos/{owner}/{repo}", {
+                  owner: org,
+                  repo: repoName,
+                  ...createAbortReq
+                })
+              );
+            } catch (delErr) {
+              if (options.create_lease_signal?.aborted) {
+                throw options.create_lease_signal.reason instanceof Error
+                  ? options.create_lease_signal.reason
+                  : new CreateRepoLeaseLostError(`${org}/${repoName}`);
+              }
+              if (!(delErr instanceof RequestError) || delErr.status !== 404) throw delErr;
+            }
+            // GitHub frees the name shortly after deletion; give it a moment before regenerating.
+            // Timed (not changed) so this fixed 2s is attributed rather than showing up as
+            // unaccounted_ms — the whole point of the instrumentation is that nothing is unexplained.
+            await timeStep(timings, "post_delete_sleep", () => new Promise((resolve) => setTimeout(resolve, 2000)));
+            try {
+              await createAndWaitReady();
+            } catch (repairErr) {
+              // If the regenerated repo still never receives content, diagnose the source. A genuinely
+              // empty/missing template makes assertSourceNotEmpty throw a terminal NonRetryableRepoError.
+              // If the source is HEALTHY, the repo has simply not finished mirroring yet — a transient
+              // condition, so let the original readiness error propagate as retryable rather than
+              // dead-lettering a slow-but-fine repo on the first attempt.
+              if (repairErr instanceof UserVisibleError && repairErr.message.includes("did not become ready")) {
+                console.error("Repaired repo did not become ready after delete+regenerate", repairErr);
+                await timeStep(timings, "assert_source_not_empty", () =>
+                  assertSourceNotEmpty(octokit, owner, repo, template_repo)
+                );
+              }
+              throw repairErr;
+            }
           }
-          throw repairErr;
+          // else: existing live non-empty repo — fall through to the shared finalize block to adopt it.
         }
       }
-      // else: existing non-empty repo — fall through to the shared finalize block to adopt it.
     } else if (createErr instanceof UserVisibleError && createErr.message.includes("did not become ready")) {
       // The create call succeeded but the repo has not received content yet. Diagnose the source: a
       // genuinely empty/missing template makes assertSourceNotEmpty throw a terminal
@@ -2399,9 +2752,23 @@ async function createRepoInstrumented(
   }
 
   scope?.setTag("github_operation", "create_repo_request_done");
+  await options.ensure_create_lease?.();
   // Shared finalize (settings, Actions, head SHA, branch protection) for fresh, repaired, and
   // adopted-pre-existing repos alike.
-  return await finalizeRepo(octokit, org, repoName, { is_template_repo, branch_protection }, scope, timings);
+  return await finalizeRepo(
+    octokit,
+    org,
+    repoName,
+    {
+      is_template_repo,
+      branch_protection,
+      created_repo_ref: options.created_repo_ref,
+      ensure_create_lease: options.ensure_create_lease,
+      create_lease_signal: options.create_lease_signal
+    },
+    scope,
+    timings
+  );
 }
 
 /**
@@ -2455,8 +2822,23 @@ export async function applyBranchProtectionRuleset(
   repoName: string,
   cfg: BranchProtectionConfig,
   scope?: Sentry.Scope,
-  timings?: StepTimings
+  timings?: StepTimings,
+  leaseFence?: { ensureLease?: () => Promise<void>; signal?: AbortSignal }
 ): Promise<void> {
+  const abortReq = leaseFence?.signal ? { request: { signal: leaseFence.signal } } : {};
+  const assertLeaseActive = async () => {
+    if (leaseFence?.signal?.aborted) {
+      throw leaseFence.signal.reason instanceof Error
+        ? leaseFence.signal.reason
+        : new CreateRepoLeaseLostError(`${org}/${repoName}`);
+    }
+    await leaseFence?.ensureLease?.();
+    if (leaseFence?.signal?.aborted) {
+      throw leaseFence.signal.reason instanceof Error
+        ? leaseFence.signal.reason
+        : new CreateRepoLeaseLostError(`${org}/${repoName}`);
+    }
+  };
   scope?.setTag("github_operation", "apply_branch_protection_ruleset");
   scope?.setTag("org", org);
   scope?.setTag("repo_name", repoName);
@@ -2495,27 +2877,38 @@ export async function applyBranchProtectionRuleset(
   try {
     // Broken out as its own step: this is a PAGINATED list, so it is one request per page and the
     // count is not bounded by anything in our code.
+    await assertLeaseActive();
     const existing = await timeStep(timings, "ruleset_list", () =>
       octokit.paginate("GET /repos/{owner}/{repo}/rulesets", {
         owner: org,
         repo: repoName,
-        per_page: 100
+        per_page: 100,
+        ...abortReq
       })
     );
     const ours = existing.find((r) => r.name === BRANCH_PROTECTION_RULESET_NAME);
     if (ours) {
       existingRulesetId = ours.id;
+      await assertLeaseActive();
       const detail = await timeStep(timings, "ruleset_detail", () =>
         octokit.request("GET /repos/{owner}/{repo}/rulesets/{ruleset_id}", {
           owner: org,
           repo: repoName,
-          ruleset_id: ours.id
+          ruleset_id: ours.id,
+          ...abortReq
         })
       );
       // detail.data.rules has the same shape we build. Cast to the helper type.
       existingRules = (detail.data.rules ?? []) as NonNullable<typeof existingRules>;
     }
   } catch (e) {
+    if (e instanceof CreateRepoLeaseLostError || leaseFence?.signal?.aborted) {
+      throw e instanceof CreateRepoLeaseLostError
+        ? e
+        : leaseFence?.signal?.reason instanceof Error
+          ? leaseFence.signal.reason
+          : new CreateRepoLeaseLostError(`${org}/${repoName}`);
+    }
     if (e instanceof RequestError && e.status === 404) {
       // No rulesets endpoint available (very old plan tier) — treat as absent.
       existingRulesetId = null;
@@ -2566,10 +2959,17 @@ export async function applyBranchProtectionRuleset(
     if (action.kind === "create") {
       await timeStep(timings, "ruleset_write", () =>
         retryWithBackoff(
-          () => octokit.request("POST /repos/{owner}/{repo}/rulesets", body(action.rules)),
+          async () => {
+            await assertLeaseActive();
+            return await octokit.request("POST /repos/{owner}/{repo}/rulesets", {
+              ...body(action.rules),
+              ...abortReq
+            });
+          },
           3,
           1000,
-          scope
+          scope,
+          leaseFence?.signal
         )
       );
       scope?.setTag("ruleset_created", "true");
@@ -2578,14 +2978,18 @@ export async function applyBranchProtectionRuleset(
     if (action.kind === "update" && existingRulesetId != null) {
       await timeStep(timings, "ruleset_write", () =>
         retryWithBackoff(
-          () =>
-            octokit.request("PUT /repos/{owner}/{repo}/rulesets/{ruleset_id}", {
+          async () => {
+            await assertLeaseActive();
+            return await octokit.request("PUT /repos/{owner}/{repo}/rulesets/{ruleset_id}", {
               ...body(action.rules),
-              ruleset_id: existingRulesetId
-            }),
+              ruleset_id: existingRulesetId,
+              ...abortReq
+            });
+          },
           3,
           1000,
-          scope
+          scope,
+          leaseFence?.signal
         )
       );
       scope?.setTag("ruleset_updated", "true");
@@ -2594,21 +2998,32 @@ export async function applyBranchProtectionRuleset(
     if (action.kind === "delete" && existingRulesetId != null) {
       await timeStep(timings, "ruleset_write", () =>
         retryWithBackoff(
-          () =>
-            octokit.request("DELETE /repos/{owner}/{repo}/rulesets/{ruleset_id}", {
+          async () => {
+            await assertLeaseActive();
+            return await octokit.request("DELETE /repos/{owner}/{repo}/rulesets/{ruleset_id}", {
               owner: org,
               repo: repoName,
-              ruleset_id: existingRulesetId
-            }),
+              ruleset_id: existingRulesetId,
+              ...abortReq
+            });
+          },
           3,
           1000,
-          scope
+          scope,
+          leaseFence?.signal
         )
       );
       scope?.setTag("ruleset_deleted", "true");
       return;
     }
   } catch (e) {
+    if (e instanceof CreateRepoLeaseLostError || leaseFence?.signal?.aborted) {
+      throw e instanceof CreateRepoLeaseLostError
+        ? e
+        : leaseFence?.signal?.reason instanceof Error
+          ? leaseFence.signal.reason
+          : new CreateRepoLeaseLostError(`${org}/${repoName}`);
+    }
     if (e instanceof RequestError) {
       // Treat duplicate-creation as success (race between create and an
       // earlier worker invocation): the ruleset already exists.
@@ -3008,11 +3423,1823 @@ async function reinterpretRepoNotFound(
   return undefined;
 }
 
-export async function archiveRepoAndLock(org: string, repo: string, scope?: Sentry.Scope) {
+const GITHUB_MAX_REPO_NAME_LENGTH = 100;
+const ARCHIVE_REVOKE_CONCURRENCY = 4;
+// Clock-skew tolerance between PostgreSQL enqueue time and GitHub's repository created_at
+// timestamp when guarding delayed archive jobs against archiving a newly recreated repository.
+const ARCHIVE_RECREATION_CLOCK_SKEW_MS = 5_000;
+
+/** 32-bit FNV-1a as 8 lowercase hex digits: collision-resistant tag when truncating long archive names. */
+function fnv1aHex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+/**
+ * Builds the `archived-<timestamp>-<repo>` destination name capped at GitHub's 100-character
+ * repository name limit. Long names are truncated with a deterministic 8-hex-digit FNV-1a hash
+ * of the full original name (matching `ForgejoWrapper.archivedRepoName`), with an optional
+ * short disambiguator appended on a 422 name-collision retry.
+ */
+export function buildArchivedGitHubRepoName(repo: string, now: Date = new Date(), disambiguator?: string): string {
+  const timestamp = now.toISOString().replace(/[:.]/g, "-");
+  const base = `archived-${timestamp}-${repo}`;
+  const full = disambiguator ? `${base}-${disambiguator}` : base;
+  if (full.length <= GITHUB_MAX_REPO_NAME_LENGTH) {
+    return full;
+  }
+  const hash = fnv1aHex(repo.toLowerCase());
+  const suffix = disambiguator ? `-${hash}-${disambiguator}` : `-${hash}`;
+  const prefixMaxLength = GITHUB_MAX_REPO_NAME_LENGTH - suffix.length;
+  return `${base.slice(0, prefixMaxLength)}${suffix}`;
+}
+
+/**
+ * Returns true iff a GitHub rename redirect target (`redirectedFullName`, `archived`) matches a
+ * recognized Pawtograder archival rename for `org/repo`:
+ *   1. Same org, `archived === true`, and `archived-` prefix, OR
+ *   2. Same org and legacy pre-optimization format `archived-<ISO-or-epoch>-<repo>`.
+ */
+export function isRecognizedArchivedRedirect(
+  org: string,
+  repo: string,
+  redirectedFullName: string,
+  archived: boolean
+): boolean {
+  const slashIdx = redirectedFullName.indexOf("/");
+  const redirectedOwner = slashIdx >= 0 ? redirectedFullName.slice(0, slashIdx) : "";
+  const redirectedRepoName = slashIdx >= 0 ? redirectedFullName.slice(slashIdx + 1) : redirectedFullName;
+  const isSameOrg = redirectedOwner.toLowerCase() === org.toLowerCase();
+  if (!isSameOrg) {
+    return false;
+  }
+  const redirectedLower = redirectedRepoName.toLowerCase();
+  const expectedRepoLower = repo.toLowerCase();
+  if (archived && redirectedLower.startsWith("archived-")) {
+    return true;
+  }
+  const legacyMatch = /^archived-(\d{4}-\d{2}-\d{2}t\d{2}-\d{2}-\d{2}-\d{3}z|\d{10,16})-(.+)$/.exec(redirectedLower);
+  return legacyMatch !== null && legacyMatch[2] === expectedRepoLower;
+}
+
+/**
+ * Pawtograder grants course-wide student access through `<courseSlug>-students` teams and staff
+ * access through `<courseSlug>-staff` teams. Archiving revokes student teams while preserving
+ * staff teams.
+ */
+export function isStudentsTeamSlug(slug: string): boolean {
+  return slug.toLowerCase().endsWith("-students");
+}
+
+/**
+ * Matches a GitHub repository team against Pawtograder's `<courseSlug>-students` convention using
+ * BOTH its slug AND its configured name (handling teams whose GitHub-normalized slug carries a
+ * collision suffix such as `cs101-students-2` while their configured name is `cs101-students`).
+ */
+export function isStudentsTeam(team: { slug?: string | null; name?: string | null }): boolean {
+  return (
+    (typeof team.slug === "string" && isStudentsTeamSlug(team.slug)) ||
+    (typeof team.name === "string" && isStudentsTeamSlug(team.name))
+  );
+}
+
+/** GitHub returns 403 "Repository was archived so is read-only." on writes to an archived repo. */
+export function isGitHubArchivedRepoError(error: unknown): boolean {
+  const status = (error as { status?: number })?.status;
+  if (status !== 403) return false;
+  const responseMessage = (error as { response?: { data?: { message?: unknown } } })?.response?.data?.message;
+  const combined =
+    `${error instanceof Error ? error.message : String(error)} ${typeof responseMessage === "string" ? responseMessage : ""}`.toLowerCase();
+  return combined.includes("archived") && combined.includes("read-only");
+}
+
+/** GitHub returns 422 when renaming a repository onto a name that already exists in the org. */
+export function isGitHubRepoNameCollisionError(error: unknown): boolean {
+  const status = (error as { status?: number })?.status;
+  if (status !== 422) return false;
+  const data = (
+    error as {
+      response?: {
+        data?: { message?: unknown; errors?: Array<{ field?: unknown; code?: unknown; message?: unknown }> };
+      };
+    }
+  )?.response?.data;
+  if (Array.isArray(data?.errors)) {
+    const hasNameCollision = data.errors.some((entry) => {
+      const field = typeof entry?.field === "string" ? entry.field.toLowerCase() : "";
+      const code = typeof entry?.code === "string" ? entry.code.toLowerCase() : "";
+      const msg = typeof entry?.message === "string" ? entry.message.toLowerCase() : "";
+      return field === "name" && (code === "already_exists" || msg.includes("already exists"));
+    });
+    if (hasNameCollision) return true;
+  }
+  const message =
+    `${error instanceof Error ? error.message : String(error)} ${typeof data?.message === "string" ? data.message : ""}`.toLowerCase();
+  return message.includes("name already exists");
+}
+
+async function runWithBoundedConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+  shouldStop?: () => boolean
+): Promise<void> {
+  if (items.length === 0) return;
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+  const errors: unknown[] = [];
+
+  async function runWorker() {
+    while (true) {
+      if (shouldStop?.()) return;
+      const current = nextIndex++;
+      if (current >= items.length) return;
+      try {
+        await worker(items[current]);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  if (errors.length > 0) {
+    // Prefer surfacing lease/identity abort errors first, then archived-repo 403 for recovery.
+    const leaseAbort = errors.find(
+      (e) => e instanceof ArchiveLeaseLostError || e instanceof PendingArchiveInFlightError
+    );
+    if (leaseAbort) {
+      throw leaseAbort;
+    }
+    const archivedError = errors.find((e) => isGitHubArchivedRepoError(e));
+    throw archivedError ?? errors[0];
+  }
+}
+
+function defaultArchiveDisambiguator(): string {
+  const bytes = new Uint8Array(3);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export type ArchiveRepoAndLockOptions = {
+  scope?: Sentry.Scope;
+  now?: Date;
+  concurrency?: number;
+  disambiguatorFactory?: () => string;
+  /**
+   * When provided (ONLY when a live pending DB replacement owner is confirmed to exist), skip
+   * archiving if GitHub reports the repository was created strictly after this cutoff (plus
+   * clock-skew tolerance). Never set when no live replacement exists, so late stale creations
+   * finishing after an assignment deletion are still archived.
+   */
+  skipIfCreatedAfter?: Date;
+  /**
+   * Optional immutable numeric GitHub repository ID fence (used by compensating archives for
+   * stale `create_repo` orphans). When set, archival only mutates the repository if GitHub's
+   * `repoMeta.id` matches `expectedRepoId`, protecting any replacement repository created under
+   * the same name regardless of timestamps.
+   */
+  expectedRepoId?: number;
+  /**
+   * Optional set of allowed numeric GitHub repository IDs when draining coalesced constrained
+   * archive jobs. When non-empty, archival only mutates the repository if `repoMeta.id` is in
+   * this set.
+   */
+  expectedRepoIds?: number[];
+  /**
+   * Optional out-reference populated when archival skips/aborts because GitHub resolved `(org, repo)`
+   * to a different repository ID than expected. Allows `drainPendingArchiveWithClaimer` to retire
+   * the stale archive while refusing to let `createRepo` blindly adopt the unverified occupying repo.
+   */
+  identityMismatchRef?: { mismatched?: boolean; observedRepoId?: number };
+  /**
+   * Optional callback invoked once the target repository's immutable numeric GitHub ID is observed
+   * on the initial GET (and before ANY destructive DELETE or PATCH mutation), allowing callers to
+   * durably stamp `expected_repo_id` onto the claimed queue message so a mid-archive crash/retry
+   * can never resolve the same name to a replacement repository.
+   */
+  onObservedRepoId?: (repoId: number) => Promise<void>;
+  /**
+   * Optional lease-maintenance callback invoked before each destructive GitHub mutation (DELETE
+   * or PATCH) AND periodically via an internal heartbeat while requests are in flight. Returns
+   * `true` if the lease was renewed (triggering a repository-ID identity check before mutating
+   * further), `false` if still valid without renewal, or throws `PendingArchiveInFlightError` /
+   * `ArchiveLeaseLostError` if lease ownership was lost (which also aborts in-flight GitHub calls).
+   */
+  ensureLease?: () => Promise<boolean>;
+  /**
+   * Heartbeat interval (in ms) for calling `ensureLease` while GitHub requests are in flight.
+   * Defaults to 30_000 ms (paired with a 60_000 ms renewal margin on 120s pgmq archive claims).
+   */
+  leaseRenewIntervalMs?: number;
+  /**
+   * Optional resolver for the GitHub App installation's `repository_selection` ("all" | "selected").
+   * When provided (all production paths via `fetchRepositorySelection(org)`), a 404 is only treated
+   * as confirmed repository absence when `repository_selection === "all"` — preventing a
+   * selected-repositories installation from retiring an archive claim for an existing private repo
+   * it temporarily lost access to.
+   */
+  resolveSelection?: () => Promise<"all" | "selected" | undefined>;
+};
+
+export async function archiveRepoAndLockWithOctokit(
+  octokit: Octokit,
+  org: string,
+  repo: string,
+  options?: ArchiveRepoAndLockOptions
+): Promise<void> {
+  const scope = options?.scope;
+  const now = options?.now ?? new Date();
+  const concurrency = options?.concurrency ?? ARCHIVE_REVOKE_CONCURRENCY;
+  const disambiguatorFactory = options?.disambiguatorFactory ?? defaultArchiveDisambiguator;
+  const skipIfCreatedAfter = options?.skipIfCreatedAfter;
+  const expectedRepoId = options?.expectedRepoId;
+  const expectedRepoIds = options?.expectedRepoIds;
+  const identityMismatchRef = options?.identityMismatchRef;
+  const ensureLease = options?.ensureLease;
+  const leaseRenewIntervalMs = options?.leaseRenewIntervalMs ?? 30_000;
+  const resolveSelection = options?.resolveSelection;
+
+  if (repo.includes("/")) {
+    const [owner, repoName] = repo.split("/");
+    org = owner;
+    repo = repoName;
+  }
   scope?.setTag("github_operation", "archive_repo");
   scope?.setTag("org", org);
   scope?.setTag("repo", repo);
 
+  let leaseRenewedSinceFetch = false;
+  let fatalLeaseError: Error | null = null;
+  let repoConfirmedGone = false;
+  const archiveAbort = ensureLease ? new AbortController() : null;
+  const abortRequestOption = archiveAbort ? { request: { signal: archiveAbort.signal } } : {};
+  let heartbeatId: ReturnType<typeof setInterval> | null = null;
+  const inFlightLeaseCheckHolder: { current: Promise<boolean> | null } = { current: null };
+  let heartbeatStopped = false;
+
+  const runEnsureLease = (): Promise<boolean> => {
+    if (fatalLeaseError) {
+      return Promise.reject(fatalLeaseError);
+    }
+    if (!ensureLease) {
+      return Promise.resolve(false);
+    }
+    if (inFlightLeaseCheckHolder.current) {
+      return inFlightLeaseCheckHolder.current;
+    }
+    const promise = (async () => {
+      try {
+        const renewed = await ensureLease();
+        if (renewed) {
+          leaseRenewedSinceFetch = true;
+        }
+        return renewed;
+      } catch (leaseErr) {
+        const err =
+          leaseErr instanceof PendingArchiveInFlightError || leaseErr instanceof ArchiveLeaseLostError
+            ? leaseErr
+            : new ArchiveLeaseLostError(`${org}/${repo}`);
+        fatalLeaseError = err;
+        if (archiveAbort && !archiveAbort.signal.aborted) {
+          archiveAbort.abort(err);
+        }
+        throw leaseErr;
+      }
+    })().finally(() => {
+      inFlightLeaseCheckHolder.current = null;
+    });
+    inFlightLeaseCheckHolder.current = promise;
+    return promise;
+  };
+
+  if (ensureLease) {
+    heartbeatId = setInterval(() => {
+      if (heartbeatStopped || fatalLeaseError) return;
+      void runEnsureLease().catch(() => {
+        // Recorded in fatalLeaseError and aborted via archiveAbort inside runEnsureLease.
+      });
+    }, leaseRenewIntervalMs);
+  }
+
+  try {
+    const confirmRepoGone = async (targetOwner = org, targetRepo = repo): Promise<boolean> => {
+      if (fatalLeaseError) {
+        throw fatalLeaseError;
+      }
+      if (resolveSelection) {
+        const selection = await resolveSelection();
+        const presence = await classifyRepoPresence(octokit, targetOwner, targetRepo, selection);
+        return presence === "absent";
+      }
+      try {
+        await octokit.request("GET /repos/{owner}/{repo}", {
+          owner: targetOwner,
+          repo: targetRepo,
+          ...abortRequestOption
+        });
+        return false;
+      } catch (probeError) {
+        if (fatalLeaseError) {
+          throw fatalLeaseError;
+        }
+        if (isGitHubNotFoundError(probeError)) {
+          return true;
+        }
+        throw probeError;
+      }
+    };
+
+    // GitHub returns 404 for unauthorized collaborator/team DELETEs even when the grant still exists.
+    // Before accepting a DELETE 404, verify that either the grant itself is gone (while the repo is
+    // still readable) or the repository itself is confirmed absent.
+    const confirmCollaboratorGone = async (
+      targetOwner: string,
+      targetRepo: string,
+      username: string
+    ): Promise<boolean> => {
+      if (fatalLeaseError) {
+        throw fatalLeaseError;
+      }
+      try {
+        await octokit.request("GET /repos/{owner}/{repo}/collaborators/{username}", {
+          owner: targetOwner,
+          repo: targetRepo,
+          username,
+          ...abortRequestOption
+        });
+        // 204 means the user is STILL a collaborator -> DELETE 404 was unauthorized, NOT gone.
+        return false;
+      } catch (probeError) {
+        if (fatalLeaseError) {
+          throw fatalLeaseError;
+        }
+        if (!isGitHubNotFoundError(probeError)) {
+          throw probeError;
+        }
+        if (resolveSelection) {
+          const selection = await resolveSelection();
+          const presence = await classifyRepoPresence(octokit, targetOwner, targetRepo, selection);
+          return presence === "present" || presence === "absent";
+        }
+        return true;
+      }
+    };
+
+    const confirmTeamAccessGone = async (
+      targetOwner: string,
+      targetRepo: string,
+      teamSlug: string
+    ): Promise<boolean> => {
+      if (fatalLeaseError) {
+        throw fatalLeaseError;
+      }
+      try {
+        await octokit.request("GET /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
+          org: targetOwner,
+          team_slug: teamSlug,
+          owner: targetOwner,
+          repo: targetRepo,
+          ...abortRequestOption
+        });
+        // 204/200 means the team STILL has repository access -> DELETE 404 was unauthorized, NOT gone.
+        return false;
+      } catch (probeError) {
+        if (fatalLeaseError) {
+          throw fatalLeaseError;
+        }
+        if (!isGitHubNotFoundError(probeError)) {
+          throw probeError;
+        }
+        if (resolveSelection) {
+          const selection = await resolveSelection();
+          const presence = await classifyRepoPresence(octokit, targetOwner, targetRepo, selection);
+          return presence === "present" || presence === "absent";
+        }
+        return true;
+      }
+    };
+
+    // Read repo metadata (confirming presence, numeric ID, archived status, and created_at), ONLY
+    // direct collaborators (never team-inherited staff or org owners, whose DELETE calls are no-ops
+    // on GitHub), and repository teams in parallel, paginated so >100 entries are covered.
+    const [repoResult, collaboratorsResult, teamsResult] = await Promise.allSettled([
+      octokit.request("GET /repos/{owner}/{repo}", { owner: org, repo, ...abortRequestOption }),
+      octokit.paginate("GET /repos/{owner}/{repo}/collaborators", {
+        owner: org,
+        repo,
+        affiliation: "direct",
+        per_page: 100,
+        ...abortRequestOption
+      }) as Promise<Array<{ login: string }>>,
+      octokit.paginate("GET /repos/{owner}/{repo}/teams", {
+        owner: org,
+        repo,
+        per_page: 100,
+        ...abortRequestOption
+      }) as Promise<Array<{ slug: string; name?: string | null }>>
+    ]);
+
+    if (fatalLeaseError) {
+      throw fatalLeaseError;
+    }
+
+    if (repoResult.status === "rejected") {
+      if (isGitHubNotFoundError(repoResult.reason)) {
+        if (resolveSelection) {
+          const isReal404 = repoResult.reason instanceof RequestError && repoResult.reason.status === 404;
+          const selection = isReal404 ? await resolveSelection() : undefined;
+          if (!isReal404 || selection !== "all") {
+            scope?.setTag("archive_404_unverified_selection", selection ?? "unknown");
+            throw repoResult.reason;
+          }
+        }
+        console.log(`repo ${org}/${repo} not found while archiving; treating as already archived`);
+        return;
+      }
+      throw repoResult.reason;
+    }
+
+    const repoMeta = repoResult.value.data as {
+      id?: number | bigint;
+      archived?: boolean;
+      created_at?: string | null;
+      full_name?: string | null;
+    };
+    const normalizeGitHubRepoId = (raw: unknown): number | undefined => {
+      if (typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0) {
+        return raw;
+      }
+      if (typeof raw === "bigint" && raw > 0n && raw <= BigInt(Number.MAX_SAFE_INTEGER)) {
+        return Number(raw);
+      }
+      return undefined;
+    };
+    const originalRepoId = normalizeGitHubRepoId(repoMeta.id);
+
+    const allowedRepoIds =
+      expectedRepoId !== undefined
+        ? [expectedRepoId]
+        : Array.isArray(expectedRepoIds) && expectedRepoIds.length > 0
+          ? expectedRepoIds
+          : undefined;
+    if (allowedRepoIds && originalRepoId === undefined) {
+      scope?.setTag("archive_aborted_missing_repo_id", "true");
+      throw new Error(
+        `Cannot verify repository identity for fenced archive of ${org}/${repo}: GitHub metadata omitted a valid numeric id (expected one of [${allowedRepoIds.join(", ")}])`
+      );
+    }
+    if (allowedRepoIds && originalRepoId !== undefined && !allowedRepoIds.includes(originalRepoId)) {
+      console.log(
+        `repo ${org}/${repo} has GitHub ID ${originalRepoId}, expected one of [${allowedRepoIds.join(", ")}]; skipping archive to protect replacement repository`
+      );
+      scope?.setTag("archive_skipped", "repo_id_mismatch");
+      if (identityMismatchRef) {
+        identityMismatchRef.mismatched = true;
+        identityMismatchRef.observedRepoId = originalRepoId;
+      }
+      return;
+    }
+
+    // GitHub redirects requests for a renamed repository to its new location and Octokit follows
+    // redirects by default. If an earlier archive succeeded and only queue acknowledgment failed,
+    // redelivery can resolve the original name to the already-renamed archived repo; only treat a
+    // redirect as already archived when:
+    //   1. The target is in the same org, is archived (`archived: true`), and carries our
+    //      `archived-` prefix, OR
+    //   2. The target is in the same org and matches the legacy pre-optimization archive format
+    //      `archived-<ISO-timestamp>-<original-repo>` (e.g. `archived-2026-12-24T18-30-00-123Z-repo`)
+    //      or `archived-<epoch-ms>-<original-repo>` (which renamed repos without setting `archived: true`).
+    //      In that case, best-effort lock the legacy rename with `archived: true` and succeed.
+    // Unrelated manual renames or unarchived non-legacy targets surface an error instead of being
+    // silently skipped.
+    const expectedFullName = `${org}/${repo}`.toLowerCase();
+    if (typeof repoMeta.full_name === "string" && repoMeta.full_name.toLowerCase() !== expectedFullName) {
+      const slashIdx = repoMeta.full_name.indexOf("/");
+      const redirectedOwner = slashIdx >= 0 ? repoMeta.full_name.slice(0, slashIdx) : "";
+      const redirectedRepoName = slashIdx >= 0 ? repoMeta.full_name.slice(slashIdx + 1) : repoMeta.full_name;
+      const isSameOrg = redirectedOwner.toLowerCase() === org.toLowerCase();
+      const redirectedLower = redirectedRepoName.toLowerCase();
+      const expectedRepoLower = repo.toLowerCase();
+      const isAlreadyArchivedRename =
+        isSameOrg && repoMeta.archived === true && redirectedLower.startsWith("archived-");
+      const legacyMatch = /^archived-(\d{4}-\d{2}-\d{2}t\d{2}-\d{2}-\d{2}-\d{3}z|\d{10,16})-(.+)$/.exec(
+        redirectedLower
+      );
+      const isLegacyArchivedRename = isSameOrg && legacyMatch !== null && legacyMatch[2] === expectedRepoLower;
+      if (isAlreadyArchivedRename) {
+        console.log(
+          `repo ${org}/${repo} redirected to already-archived ${repoMeta.full_name}; treating as already archived`
+        );
+        scope?.setTag("archive_skipped", "redirected_already_renamed");
+        return;
+      }
+      if (isLegacyArchivedRename) {
+        if (repoMeta.archived !== true) {
+          if (originalRepoId !== undefined && options?.onObservedRepoId) {
+            await options.onObservedRepoId(originalRepoId);
+          }
+          // Legacy pre-optimization archives renamed the repository without setting `archived: true`,
+          // only removed the first page of collaborators, and never revoked `*-students` teams.
+          // Revoke any remaining direct collaborators and student teams on the redirected legacy
+          // destination before locking it read-only (`archived: true`).
+          const [legacyDirectCollaborators, legacyTeams] = await Promise.all([
+            octokit.paginate("GET /repos/{owner}/{repo}/collaborators", {
+              owner: redirectedOwner,
+              repo: redirectedRepoName,
+              affiliation: "direct",
+              per_page: 100,
+              ...abortRequestOption
+            }) as Promise<Array<{ login: string }>>,
+            octokit.paginate("GET /repos/{owner}/{repo}/teams", {
+              owner: redirectedOwner,
+              repo: redirectedRepoName,
+              per_page: 100,
+              ...abortRequestOption
+            }) as Promise<Array<{ slug: string; name?: string | null }>>
+          ]);
+          const legacyStudentTeams = legacyTeams.filter(
+            (team) => typeof team.slug === "string" && isStudentsTeam(team)
+          );
+          const expectedLegacyFullName = `${redirectedOwner}/${redirectedRepoName}`.toLowerCase();
+          const verifyLegacyDestinationIdentity = async (): Promise<"proceed" | "gone"> => {
+            if (fatalLeaseError) throw fatalLeaseError;
+            if (originalRepoId === undefined) return "proceed";
+            try {
+              const probe = await octokit.request("GET /repos/{owner}/{repo}", {
+                owner: redirectedOwner,
+                repo: redirectedRepoName,
+                ...abortRequestOption
+              });
+              const probeData = probe.data as { id?: number | bigint; full_name?: string | null; archived?: boolean };
+              const probeId = normalizeGitHubRepoId(probeData.id);
+              if (originalRepoId !== undefined && probeId === undefined) {
+                scope?.setTag("archive_aborted_legacy_dest_missing_repo_id", "true");
+                throw new Error(
+                  `Cannot verify legacy archive destination identity for ${redirectedOwner}/${redirectedRepoName}: GitHub probe omitted a valid numeric id`
+                );
+              }
+              if (probeId !== undefined && probeId !== originalRepoId) {
+                scope?.setTag("archive_aborted_legacy_dest_identity_changed", "true");
+                if (identityMismatchRef) {
+                  identityMismatchRef.mismatched = true;
+                  identityMismatchRef.observedRepoId = probeId;
+                }
+                return "gone";
+              }
+              if (
+                typeof probeData.full_name === "string" &&
+                probeData.full_name.toLowerCase() !== expectedLegacyFullName
+              ) {
+                if (probeData.archived === true && isRecognizedArchivedRedirect(org, repo, probeData.full_name, true)) {
+                  return "gone";
+                }
+                scope?.setTag("archive_unexpected_redirect", "true");
+                throw new Error(
+                  `Legacy archive destination ${redirectedOwner}/${redirectedRepoName} redirected to ${probeData.full_name}`
+                );
+              }
+              if (probeData.archived === true) {
+                return "gone";
+              }
+              return "proceed";
+            } catch (probeErr) {
+              if (fatalLeaseError) throw fatalLeaseError;
+              if (isGitHubNotFoundError(probeErr) && (await confirmRepoGone(redirectedOwner, redirectedRepoName))) {
+                return "gone";
+              }
+              throw probeErr;
+            }
+          };
+
+          let legacyDestGone = false;
+          const legacyRevokeTasks: Array<() => Promise<void>> = [
+            ...legacyDirectCollaborators.map((collaborator) => async () => {
+              const renewed = await runEnsureLease();
+              if (renewed && (await verifyLegacyDestinationIdentity()) === "gone") {
+                legacyDestGone = true;
+                return;
+              }
+              try {
+                await octokit.request("DELETE /repos/{owner}/{repo}/collaborators/{username}", {
+                  owner: redirectedOwner,
+                  repo: redirectedRepoName,
+                  username: collaborator.login,
+                  ...abortRequestOption
+                });
+              } catch (error) {
+                if (fatalLeaseError) throw fatalLeaseError;
+                if (
+                  !(
+                    isGitHubNotFoundError(error) &&
+                    (await confirmCollaboratorGone(redirectedOwner, redirectedRepoName, collaborator.login))
+                  )
+                ) {
+                  throw error;
+                }
+              }
+            }),
+            ...legacyStudentTeams.map((team) => async () => {
+              const renewed = await runEnsureLease();
+              if (renewed && (await verifyLegacyDestinationIdentity()) === "gone") {
+                legacyDestGone = true;
+                return;
+              }
+              try {
+                await octokit.request("DELETE /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
+                  org: redirectedOwner,
+                  team_slug: team.slug,
+                  owner: redirectedOwner,
+                  repo: redirectedRepoName,
+                  ...abortRequestOption
+                });
+              } catch (error) {
+                if (fatalLeaseError) throw fatalLeaseError;
+                if (
+                  !(
+                    isGitHubNotFoundError(error) &&
+                    (await confirmTeamAccessGone(redirectedOwner, redirectedRepoName, team.slug))
+                  )
+                ) {
+                  throw error;
+                }
+              }
+            })
+          ];
+          if (legacyRevokeTasks.length > 0) {
+            await runEnsureLease();
+            if ((await verifyLegacyDestinationIdentity()) === "gone") {
+              legacyDestGone = true;
+            } else {
+              await runWithBoundedConcurrency(
+                legacyRevokeTasks,
+                concurrency,
+                (task) => task(),
+                () => fatalLeaseError !== null || legacyDestGone
+              );
+            }
+          }
+          if (fatalLeaseError) throw fatalLeaseError;
+          if (!legacyDestGone) {
+            await runEnsureLease();
+            if ((await verifyLegacyDestinationIdentity()) === "proceed") {
+              await octokit.request("PATCH /repos/{owner}/{repo}", {
+                owner: redirectedOwner,
+                repo: redirectedRepoName,
+                archived: true,
+                ...abortRequestOption
+              });
+            }
+          }
+        }
+        console.log(
+          `repo ${org}/${repo} redirected to legacy archived rename ${repoMeta.full_name}; revoked access, locked, and treated as already archived`
+        );
+        scope?.setTag("archive_skipped", "redirected_legacy_archived_rename");
+        return;
+      }
+      scope?.setTag("archive_unexpected_redirect", repoMeta.full_name);
+      throw new Error(
+        `Repository ${org}/${repo} unexpectedly redirected to ${repoMeta.full_name} (archived=${Boolean(repoMeta.archived)}); refusing to skip archival`
+      );
+    }
+    if (skipIfCreatedAfter && repoMeta.created_at) {
+      const repoCreatedMs = Date.parse(repoMeta.created_at);
+      const cutoffMs = skipIfCreatedAfter.getTime();
+      if (
+        Number.isFinite(repoCreatedMs) &&
+        Number.isFinite(cutoffMs) &&
+        repoCreatedMs > cutoffMs + ARCHIVE_RECREATION_CLOCK_SKEW_MS
+      ) {
+        console.log(
+          `repo ${org}/${repo} was created at ${repoMeta.created_at} after archive was enqueued at ${skipIfCreatedAfter.toISOString()} with a live replacement owner; skipping stale archive`
+        );
+        scope?.setTag("archive_skipped", "recreated_after_enqueue");
+        return;
+      }
+    }
+
+    // Distinguish endpoint-specific 404s (e.g. teams endpoint hidden from the installation) from
+    // confirmed repository absence: only treat as already archived if GET /repos/{owner}/{repo}
+    // confirms the repository itself is gone.
+    if (collaboratorsResult.status === "rejected") {
+      if (isGitHubNotFoundError(collaboratorsResult.reason) && (await confirmRepoGone())) {
+        console.log(`repo ${org}/${repo} disappeared while listing collaborators; treating as already archived`);
+        return;
+      }
+      throw collaboratorsResult.reason;
+    }
+    if (teamsResult.status === "rejected") {
+      if (isGitHubNotFoundError(teamsResult.reason) && (await confirmRepoGone())) {
+        console.log(`repo ${org}/${repo} disappeared while listing teams; treating as already archived`);
+        return;
+      }
+      throw teamsResult.reason;
+    }
+
+    const directCollaborators = collaboratorsResult.value;
+    const studentTeams = teamsResult.value.filter((team) => typeof team.slug === "string" && isStudentsTeam(team));
+    console.log(
+      `archiving repo ${org}/${repo}: ${directCollaborators.length} direct collaborator(s), ${studentTeams.length} student team(s)`
+    );
+    scope?.setTag("direct_collaborators_removed", String(directCollaborators.length));
+    scope?.setTag("student_teams_removed", String(studentTeams.length));
+
+    // Persist the observed immutable numeric GitHub repository ID onto the claimed archive job
+    // BEFORE issuing any destructive DELETE or PATCH, so a crash or requeue mid-archival can
+    // never resolve the same name to a replacement repository on redelivery.
+    if (originalRepoId !== undefined && options?.onObservedRepoId) {
+      await options.onObservedRepoId(originalRepoId);
+    }
+
+    const inFlightIdentityCheckHolder: { current: Promise<"same" | "gone"> | null } = { current: null };
+    const verifyOriginalRepoIdentity = async (): Promise<"same" | "gone"> => {
+      if (fatalLeaseError) {
+        throw fatalLeaseError;
+      }
+      if (repoConfirmedGone) {
+        return "gone";
+      }
+      if (originalRepoId === undefined) {
+        leaseRenewedSinceFetch = false;
+        return "same";
+      }
+      if (inFlightIdentityCheckHolder.current) {
+        return inFlightIdentityCheckHolder.current;
+      }
+      const probePromise = (async (): Promise<"same" | "gone"> => {
+        try {
+          const current = await octokit.request("GET /repos/{owner}/{repo}", {
+            owner: org,
+            repo,
+            ...abortRequestOption
+          });
+          const currentData = current.data as { id?: number | bigint; full_name?: string | null; archived?: boolean };
+          const currentId = normalizeGitHubRepoId(currentData.id);
+          if (originalRepoId !== undefined && currentId === undefined) {
+            scope?.setTag("archive_aborted_probe_missing_repo_id", "true");
+            throw new Error(
+              `Cannot verify repository identity for ${org}/${repo} during archive recheck: GitHub probe omitted a valid numeric id`
+            );
+          }
+          if (currentId !== undefined && currentId !== originalRepoId) {
+            // The original repository this archive targeted is confirmed gone from `org/repo` and a
+            // different repository now occupies the name. Latch `repoConfirmedGone` so zero further
+            // mutations touch the replacement repository, and return `"gone"` so the verified lease
+            // holder retires this stale archive instead of letting it redeliver without an ID fence.
+            scope?.setTag("archive_aborted_repo_identity_changed", "true");
+            if (identityMismatchRef) {
+              identityMismatchRef.mismatched = true;
+              identityMismatchRef.observedRepoId = currentId;
+            }
+            repoConfirmedGone = true;
+            return "gone";
+          }
+          if (typeof currentData.full_name === "string" && currentData.full_name.toLowerCase() !== expectedFullName) {
+            if (isRecognizedArchivedRedirect(org, repo, currentData.full_name, currentData.archived === true)) {
+              if (currentData.archived === true) {
+                repoConfirmedGone = true;
+                return "gone";
+              }
+              scope?.setTag("archive_identity_probe_unlocked_legacy_redirect", "true");
+              throw new Error(
+                `Repository ${org}/${repo} redirected to unlocked legacy archive ${currentData.full_name}; retrying to lock it`
+              );
+            }
+            scope?.setTag("archive_unexpected_redirect", "true");
+            throw new Error(
+              `Repository ${org}/${repo} unexpectedly redirected to ${currentData.full_name} during archive identity recheck`
+            );
+          }
+          leaseRenewedSinceFetch = false;
+          return "same";
+        } catch (probeError) {
+          if (fatalLeaseError) {
+            throw fatalLeaseError;
+          }
+          if (isGitHubNotFoundError(probeError)) {
+            if (resolveSelection) {
+              const isReal404 = probeError instanceof RequestError && probeError.status === 404;
+              const selection = isReal404 ? await resolveSelection() : undefined;
+              if (!isReal404 || selection !== "all") {
+                scope?.setTag("archive_identity_probe_404_unverified", selection ?? "unknown");
+                throw probeError;
+              }
+            }
+            repoConfirmedGone = true;
+            return "gone";
+          }
+          throw probeError;
+        }
+      })().finally(() => {
+        inFlightIdentityCheckHolder.current = null;
+      });
+      inFlightIdentityCheckHolder.current = probePromise;
+      return probePromise;
+    };
+
+    const guardMutationLease = async (forceIdentityCheck = false): Promise<"proceed" | "gone"> => {
+      if (fatalLeaseError) {
+        throw fatalLeaseError;
+      }
+      if (repoConfirmedGone) {
+        return "gone";
+      }
+      let renewed = false;
+      if (ensureLease) {
+        renewed = await runEnsureLease();
+        if (fatalLeaseError) {
+          throw fatalLeaseError;
+        }
+        if (repoConfirmedGone) {
+          return "gone";
+        }
+      }
+      if (forceIdentityCheck || renewed || leaseRenewedSinceFetch) {
+        const identity = await verifyOriginalRepoIdentity();
+        return identity === "gone" ? "gone" : "proceed";
+      }
+      return "proceed";
+    };
+
+    const revokeAllAccess = async () => {
+      const tasks: Array<() => Promise<void>> = [
+        ...directCollaborators.map((collaborator) => async () => {
+          if ((await guardMutationLease()) === "gone") {
+            return;
+          }
+          try {
+            await octokit.request("DELETE /repos/{owner}/{repo}/collaborators/{username}", {
+              owner: org,
+              repo,
+              username: collaborator.login,
+              ...abortRequestOption
+            });
+          } catch (error) {
+            if (fatalLeaseError) throw fatalLeaseError;
+            if (isGitHubNotFoundError(error) && (await confirmCollaboratorGone(org, repo, collaborator.login))) {
+              console.log(
+                `repo ${org}/${repo} or collaborator ${collaborator.login} not found while archiving; continuing`
+              );
+              return;
+            }
+            throw error;
+          }
+        }),
+        ...studentTeams.map((team) => async () => {
+          if ((await guardMutationLease()) === "gone") {
+            return;
+          }
+          try {
+            await octokit.request("DELETE /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
+              org,
+              team_slug: team.slug,
+              owner: org,
+              repo,
+              ...abortRequestOption
+            });
+          } catch (error) {
+            if (fatalLeaseError) throw fatalLeaseError;
+            if (isGitHubNotFoundError(error) && (await confirmTeamAccessGone(org, repo, team.slug))) {
+              console.log(`repo ${org}/${repo} or team ${team.slug} not found while archiving; continuing`);
+              return;
+            }
+            throw error;
+          }
+        })
+      ];
+
+      if (tasks.length === 0) {
+        return;
+      }
+
+      // Always reverify the target repository identity once after concurrent metadata/collaborator/
+      // team reads complete and before issuing the first DELETE, so a rename or replacement that
+      // happened during pagination can never have its access revoked.
+      if ((await guardMutationLease(true)) === "gone") {
+        return;
+      }
+
+      await runWithBoundedConcurrency(
+        tasks,
+        concurrency,
+        (task) => task(),
+        () => fatalLeaseError !== null || repoConfirmedGone
+      );
+      if (fatalLeaseError) {
+        throw fatalLeaseError;
+      }
+    };
+
+    const patchArchiveAndRename = async () => {
+      if ((await guardMutationLease(true)) === "gone") {
+        return;
+      }
+      const primaryName = buildArchivedGitHubRepoName(repo, now);
+      scope?.setTag("archived_repo_name", primaryName);
+      try {
+        await octokit.request("PATCH /repos/{owner}/{repo}", {
+          owner: org,
+          repo,
+          name: primaryName,
+          archived: true,
+          ...abortRequestOption
+        });
+        return;
+      } catch (error) {
+        if (fatalLeaseError) throw fatalLeaseError;
+        if (isGitHubNotFoundError(error) && (await confirmRepoGone())) {
+          console.log(`repo ${org}/${repo} not found while renaming; treating as already archived`);
+          return;
+        }
+        if (!isGitHubRepoNameCollisionError(error)) {
+          throw error;
+        }
+      }
+
+      if ((await guardMutationLease(true)) === "gone") {
+        return;
+      }
+      const fallbackName = buildArchivedGitHubRepoName(repo, now, disambiguatorFactory());
+      scope?.setTag("archived_repo_name", fallbackName);
+      try {
+        await octokit.request("PATCH /repos/{owner}/{repo}", {
+          owner: org,
+          repo,
+          name: fallbackName,
+          archived: true,
+          ...abortRequestOption
+        });
+      } catch (error) {
+        if (fatalLeaseError) throw fatalLeaseError;
+        if (isGitHubNotFoundError(error) && (await confirmRepoGone())) {
+          console.log(`repo ${org}/${repo} not found while renaming (collision retry); treating as already archived`);
+          return;
+        }
+        throw error;
+      }
+    };
+
+    const tryBestEffortReArchive = async (cause: unknown) => {
+      if (
+        fatalLeaseError !== null ||
+        repoConfirmedGone ||
+        cause instanceof PendingArchiveInFlightError ||
+        cause instanceof ArchiveLeaseLostError
+      ) {
+        return;
+      }
+      try {
+        if ((await guardMutationLease(true)) !== "proceed") {
+          return;
+        }
+        if ((await verifyOriginalRepoIdentity()) !== "same") {
+          return;
+        }
+        await octokit.request("PATCH /repos/{owner}/{repo}", {
+          owner: org,
+          repo,
+          archived: true,
+          ...abortRequestOption
+        });
+      } catch {
+        // Best effort: preserve original error and never mutate a replacement repo.
+      }
+    };
+
+    const unarchiveRevokeAndRename = async () => {
+      if ((await guardMutationLease(true)) === "gone") {
+        return;
+      }
+      console.log(`repo ${org}/${repo} was already archived; temporarily unarchiving to revoke access and rename`);
+      try {
+        await octokit.request("PATCH /repos/{owner}/{repo}", {
+          owner: org,
+          repo,
+          archived: false,
+          ...abortRequestOption
+        });
+      } catch (unarchiveError) {
+        if (fatalLeaseError) throw fatalLeaseError;
+        if (isGitHubNotFoundError(unarchiveError)) {
+          if (await confirmRepoGone()) {
+            console.log(`repo ${org}/${repo} not found while unarchiving; treating as already archived`);
+            return;
+          }
+          // GitHub returned 404 on PATCH while GET still sees the repository (e.g. missing write
+          // permission on the installation). Do not retire the job as succeeded and do not attempt
+          // another PATCH.
+          throw unarchiveError;
+        }
+        // Ambiguous failures (timeouts, connection resets, 5xx) may have occurred after GitHub
+        // already flipped archived=false. Best-effort re-archive ONLY if we still hold the lease
+        // and the original repository identity is unchanged.
+        await tryBestEffortReArchive(unarchiveError);
+        throw unarchiveError;
+      }
+
+      try {
+        await revokeAllAccess();
+        await patchArchiveAndRename();
+      } catch (retryError) {
+        await tryBestEffortReArchive(retryError);
+        throw retryError;
+      }
+    };
+
+    if (repoMeta.archived === true) {
+      await unarchiveRevokeAndRename();
+      return;
+    }
+
+    try {
+      await revokeAllAccess();
+      await patchArchiveAndRename();
+    } catch (error) {
+      if (fatalLeaseError) {
+        throw fatalLeaseError;
+      }
+      if (!isGitHubArchivedRepoError(error)) {
+        throw error;
+      }
+      await unarchiveRevokeAndRename();
+    }
+  } catch (outerErr) {
+    if (fatalLeaseError) {
+      throw fatalLeaseError;
+    }
+    throw outerErr;
+  } finally {
+    heartbeatStopped = true;
+    if (heartbeatId !== null) {
+      clearInterval(heartbeatId);
+      heartbeatId = null;
+    }
+    if (inFlightLeaseCheckHolder.current) {
+      await inFlightLeaseCheckHolder.current.catch(() => {});
+    }
+  }
+}
+
+/**
+ * Raised when a synchronous repository creator's `github_repo_create_leases` row expired or could
+ * not be renewed before completing creation, permission sync, or readiness marking.
+ */
+export class CreateRepoLeaseLostError extends Error {
+  readonly fullName: string;
+  constructor(fullName: string) {
+    super(`Repository creation lease for ${fullName} expired or could not be renewed; aborting`);
+    this.name = "CreateRepoLeaseLostError";
+    this.fullName = fullName;
+  }
+}
+
+export class PermissionSyncLeaseBusyError extends Error {
+  readonly fullName: string;
+  constructor(fullName: string) {
+    super(`Permission sync lease for ${fullName} is currently held by another worker; deferring`);
+    this.name = "PermissionSyncLeaseBusyError";
+    this.fullName = fullName;
+  }
+}
+
+export interface CreateRepoLeaseHandle {
+  readonly leaseId: string | null;
+  readonly signal: AbortSignal;
+  ensureLease(force?: boolean): Promise<void>;
+  promoteToActive(): Promise<void>;
+  release(): Promise<void>;
+}
+
+interface CreateLeaseRpcClient {
+  rpc(name: string, args: Record<string, unknown>): PromiseLike<{ data: unknown; error: { message: string } | null }>;
+}
+
+const DEFAULT_CREATE_LEASE_TTL_SECONDS = 300;
+const CREATE_LEASE_RENEW_INTERVAL_MS = 90_000;
+const CREATE_LEASE_RENEW_MARGIN_MS = 120_000;
+const DEFAULT_PERMISSION_SYNC_BUSY_RETRY_DELAYS_MS = [350, 700];
+
+/**
+ * Acquires a per-repository lease (`github_repo_create_leases`) and keeps it renewed via both a
+ * periodic heartbeat and explicit `ensureLease()` fences around mutating steps.
+ * - `leaseKind: "create"` / `"handout_sync"`: blocks concurrent archival without serializing against
+ *   sibling leases of the same kind.
+ * - `leaseKind: "permission_sync"`: strictly exclusive per repository so two concurrent permission
+ *   syncs can never read different membership snapshots and apply them to GitHub out of order.
+ *   Retries briefly on contention and throws `PermissionSyncLeaseBusyError` if still busy.
+ * If renewal fails or the lease already expired, `ensureLease()` throws `CreateRepoLeaseLostError`
+ * and `handle.signal` aborts immediately so in-flight GitHub mutations cancel.
+ */
+export async function acquireCreateRepoLease(
+  adminSupabase: CreateLeaseRpcClient,
+  org: string,
+  repoName: string,
+  startedAt?: string | null,
+  options?: {
+    ttlSeconds?: number;
+    renewIntervalMs?: number;
+    leaseKind?: "create" | "permission_sync" | "handout_sync";
+    busyRetryDelaysMs?: number[];
+  }
+): Promise<CreateRepoLeaseHandle> {
+  const ttlSeconds = options?.ttlSeconds ?? DEFAULT_CREATE_LEASE_TTL_SECONDS;
+  const renewIntervalMs = options?.renewIntervalMs ?? CREATE_LEASE_RENEW_INTERVAL_MS;
+  const fullName = `${org}/${repoName}`;
+  const isExclusivePermissionSync = options?.leaseKind === "permission_sync";
+  const retryDelays = isExclusivePermissionSync
+    ? (options?.busyRetryDelaysMs ?? DEFAULT_PERMISSION_SYNC_BUSY_RETRY_DELAYS_MS)
+    : [];
+
+  let leaseId: string | null = null;
+  let acquiredAtMs = Date.now();
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    acquiredAtMs = Date.now();
+    const { data, error } = await adminSupabase.rpc("acquire_github_repo_create_lease", {
+      p_org: org,
+      p_repo: repoName,
+      ...(startedAt ? { p_started_at: startedAt } : {}),
+      p_ttl_seconds: ttlSeconds,
+      ...(options?.leaseKind ? { p_lease_kind: options.leaseKind } : {})
+    });
+    if (error) {
+      throw error;
+    }
+    leaseId = typeof data === "string" && data.length > 0 ? data : null;
+    if (leaseId || !isExclusivePermissionSync) {
+      break;
+    }
+    if (attempt < retryDelays.length) {
+      await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
+    }
+  }
+  const leaseAbort = new AbortController();
+  if (!leaseId) {
+    if (isExclusivePermissionSync) {
+      throw new PermissionSyncLeaseBusyError(fullName);
+    }
+    return {
+      leaseId: null,
+      signal: leaseAbort.signal,
+      ensureLease: async () => {},
+      promoteToActive: async () => {},
+      release: async () => {}
+    };
+  }
+
+  let leaseExpiresAtMs = acquiredAtMs + ttlSeconds * 1000;
+  let leaseLost = false;
+  let released = false;
+  let promoted = false;
+  const inFlightRenewalHolder: { current: Promise<void> | null } = { current: null };
+  let expiryTimerId: ReturnType<typeof setTimeout> | null = null;
+  const expiryRejectors = new Set<(err: CreateRepoLeaseLostError) => void>();
+
+  const clearExpiryTimer = () => {
+    if (expiryTimerId !== null) {
+      clearTimeout(expiryTimerId);
+      expiryTimerId = null;
+    }
+  };
+
+  const failLease = (): CreateRepoLeaseLostError => {
+    leaseLost = true;
+    clearExpiryTimer();
+    const lostErr = new CreateRepoLeaseLostError(fullName);
+    if (!leaseAbort.signal.aborted) {
+      leaseAbort.abort(lostErr);
+    }
+    for (const rejector of expiryRejectors) {
+      rejector(lostErr);
+    }
+    expiryRejectors.clear();
+    return lostErr;
+  };
+
+  // Independent expiry deadline timer: guarantees `leaseAbort.signal` aborts at lease expiry even
+  // if an in-flight `renew_github_repo_create_lease` RPC stalls indefinitely.
+  const scheduleExpiryDeadline = () => {
+    clearExpiryTimer();
+    if (released || leaseLost) return;
+    const remainingMs = Math.max(0, leaseExpiresAtMs - Date.now());
+    expiryTimerId = setTimeout(() => {
+      expiryTimerId = null;
+      if (released || leaseLost) return;
+      if (Date.now() >= leaseExpiresAtMs) {
+        failLease();
+      } else {
+        scheduleExpiryDeadline();
+      }
+    }, remainingMs);
+  };
+  scheduleExpiryDeadline();
+
+  const awaitWithLeaseDeadline = async <T>(promise: Promise<T>): Promise<T> => {
+    if (leaseLost || released || Date.now() >= leaseExpiresAtMs) {
+      throw failLease();
+    }
+    let rejector: ((err: CreateRepoLeaseLostError) => void) | null = null;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      rejector = reject;
+      expiryRejectors.add(reject);
+    });
+    try {
+      return await Promise.race([promise, abortPromise]);
+    } finally {
+      if (rejector) {
+        expiryRejectors.delete(rejector);
+      }
+    }
+  };
+
+  const renewNow = async (promoteToActive = false): Promise<void> => {
+    if (leaseLost || released || Date.now() >= leaseExpiresAtMs) {
+      throw failLease();
+    }
+    if (inFlightRenewalHolder.current) {
+      await awaitWithLeaseDeadline(inFlightRenewalHolder.current);
+      if (!promoteToActive || promoted) {
+        return;
+      }
+      if (leaseLost || released || Date.now() >= leaseExpiresAtMs) {
+        throw failLease();
+      }
+    }
+    const renewStartedAtMs = Date.now();
+    const renewalPromise = (async () => {
+      try {
+        const { data: renewed, error: renewError } = await awaitWithLeaseDeadline(
+          Promise.resolve(
+            adminSupabase.rpc("renew_github_repo_create_lease", {
+              p_lease_id: leaseId,
+              p_ttl_seconds: ttlSeconds,
+              ...(promoteToActive ? { p_promote_to_active: true } : {})
+            })
+          )
+        );
+        if (leaseLost || released || Date.now() >= leaseExpiresAtMs) {
+          throw failLease();
+        }
+        if (renewError || renewed !== true) {
+          throw failLease();
+        }
+        if (promoteToActive) {
+          promoted = true;
+        }
+        leaseExpiresAtMs = renewStartedAtMs + ttlSeconds * 1000;
+        scheduleExpiryDeadline();
+      } catch (err) {
+        if (err instanceof CreateRepoLeaseLostError) {
+          throw err;
+        }
+        throw failLease();
+      }
+    })().finally(() => {
+      if (inFlightRenewalHolder.current === renewalPromise) {
+        inFlightRenewalHolder.current = null;
+      }
+    });
+    inFlightRenewalHolder.current = renewalPromise;
+    return renewalPromise;
+  };
+
+  const timerId = setInterval(() => {
+    if (released || leaseLost) return;
+    if (Date.now() >= leaseExpiresAtMs) {
+      failLease();
+      return;
+    }
+    renewNow(false).catch(() => {
+      // Marked lost and aborted via leaseAbort inside renewNow.
+    });
+  }, renewIntervalMs);
+
+  return {
+    leaseId,
+    signal: leaseAbort.signal,
+    ensureLease: async (force = false) => {
+      if (leaseLost || released || Date.now() >= leaseExpiresAtMs) {
+        throw failLease();
+      }
+      if (force || Date.now() >= leaseExpiresAtMs - Math.min(CREATE_LEASE_RENEW_MARGIN_MS, ttlSeconds * 500)) {
+        await renewNow(false);
+      }
+    },
+    promoteToActive: async () => {
+      if (leaseLost || released || Date.now() >= leaseExpiresAtMs) {
+        throw failLease();
+      }
+      if (!promoted) {
+        await renewNow(true);
+      }
+    },
+    release: async () => {
+      if (released) return;
+      released = true;
+      clearInterval(timerId);
+      clearExpiryTimer();
+      for (const rejector of expiryRejectors) {
+        rejector(new CreateRepoLeaseLostError(fullName));
+      }
+      expiryRejectors.clear();
+      if (inFlightRenewalHolder.current && !leaseLost) {
+        let fallbackId: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            inFlightRenewalHolder.current.catch(() => {}),
+            new Promise<void>((resolve) => {
+              fallbackId = setTimeout(resolve, 250);
+            })
+          ]);
+        } finally {
+          if (fallbackId !== null) {
+            clearTimeout(fallbackId);
+          }
+        }
+      }
+      const { error: releaseError } = await adminSupabase.rpc("release_github_repo_create_lease", {
+        p_lease_id: leaseId
+      });
+      if (releaseError) {
+        throw new Error(
+          `Failed to release ${options?.leaseKind ?? "create"} lease ${leaseId} for ${fullName}: ${releaseError.message}`
+        );
+      }
+    }
+  };
+}
+
+/**
+ * Raised when a background `archive_repo_and_lock` worker's pgmq visibility timeout expired (or
+ * the target repository identity changed) before completing all destructive GitHub mutations.
+ * Handled by `github-async-worker` by aborting without archiving or requeueing the stolen message.
+ */
+export class ArchiveLeaseLostError extends Error {
+  readonly fullName: string;
+  constructor(fullName: string) {
+    super(`Archive lease for ${fullName} expired or repository identity changed; aborting mutation`);
+    this.name = "ArchiveLeaseLostError";
+    this.fullName = fullName;
+  }
+}
+
+/**
+ * Raised when a `create_repo` job is superseded by a newer `archive_repo_and_lock` job queued
+ * after the creation request (e.g. assignment deletion or last-member group leave). Handled by
+ * `github-async-worker` as a clean stale-job cancellation without parking `creation_error` on a
+ * retained repository row or sending to the DLQ.
+ */
+export class SupersededCreateRepoError extends Error {
+  readonly fullName: string;
+  constructor(fullName: string) {
+    super(`Repository creation for ${fullName} was superseded by a newer archive job`);
+    this.name = "SupersededCreateRepoError";
+    this.fullName = fullName;
+  }
+}
+
+/**
+ * Raised when repository creation cannot proceed yet because an `archive_repo_and_lock` job for
+ * the same repository name is actively in flight. Handled by `github-async-worker` as a short
+ * delayed requeue without counting toward GitHub circuit breakers or retry exhaustion.
+ */
+export class PendingArchiveInFlightError extends Error {
+  readonly fullName: string;
+  constructor(fullName: string) {
+    super(`Pending archival for ${fullName} is currently in flight; retrying repository creation shortly`);
+    this.name = "PendingArchiveInFlightError";
+    this.fullName = fullName;
+  }
+}
+
+export type ClaimedArchiveMessageRef = {
+  msg_id: number;
+  read_ct: number;
+};
+
+export type ClaimedPendingArchiveResult =
+  | { status: "none" }
+  | { status: "superseded" }
+  | { status: "in_flight" }
+  | { status: "dead_lettered"; enqueued_at?: string | null }
+  | {
+      status: "claimed";
+      main_claims: ClaimedArchiveMessageRef[];
+      low_priority_claims: ClaimedArchiveMessageRef[];
+      claim_vt: string;
+      enqueued_at: string | null;
+      expected_repo_ids?: number[] | null;
+    };
+
+const ARCHIVE_CLAIM_RENEW_MARGIN_MS = 60_000;
+
+/**
+ * Coordinates repository creation with any queued `archive_repo_and_lock` job targeting the same
+ * `(org, repo)` across `async_calls` and `async_calls_low_priority`:
+ * - `"none"`: proceed immediately.
+ * - `"superseded"`: a newer archive was queued after this creation request (assignment was deleted);
+ *   fail non-retryably without consuming the archive or creating the repository.
+ * - `"in_flight"`: fail retryably so creation waits until the active archive finishes.
+ * - `"claimed"`: synchronously archive the old repository first (renewing the claim lease before
+ *   mutations if needed and verifying the GitHub repository ID has not changed), then finalize
+ *   the claimed queue messages under the claim lease fence (or release their visibility timeout on
+ *   error). If the lease expires or is reclaimed before finalization, fail with
+ *   `PendingArchiveInFlightError` so creation retries rather than racing a reclaimed archive worker.
+ */
+export type DrainPendingArchiveOutcome = "none" | "freed" | "retired_owned";
+
+export async function drainPendingArchiveWithClaimer(
+  octokit: Octokit,
+  org: string,
+  repo: string,
+  claimer: {
+    claim: () => Promise<ClaimedPendingArchiveResult>;
+    renew?: (
+      mainClaims: ClaimedArchiveMessageRef[],
+      lowPriorityClaims: ClaimedArchiveMessageRef[],
+      claimVt: string,
+      expectedRepoId?: number
+    ) => Promise<string | null>;
+    finish: (
+      mainClaims: ClaimedArchiveMessageRef[],
+      lowPriorityClaims: ClaimedArchiveMessageRef[],
+      claimVt: string,
+      archive: boolean
+    ) => Promise<boolean>;
+    /**
+     * Optional hook to move an unresolved identity-conflict archive claim into `async_calls_dlq`
+     * so subsequent creation retries continue to see `status: "dead_lettered"` and cannot adopt
+     * an unverified occupying repository.
+     */
+    deadLetter?: (
+      mainClaims: ClaimedArchiveMessageRef[],
+      lowPriorityClaims: ClaimedArchiveMessageRef[],
+      claimVt: string,
+      reason: string,
+      observedRepoId?: number,
+      enqueuedAt?: string | null,
+      expectedRepoIds?: number[] | null
+    ) => Promise<boolean>;
+    resolveSelection?: () => Promise<"all" | "selected" | undefined>;
+    nowMs?: () => number;
+    /** Verified numeric GitHub repository ID owned by this creator (e.g., from a prior retry). */
+    knownOwnedRepoId?: number;
+  },
+  scope?: Sentry.Scope
+): Promise<DrainPendingArchiveOutcome> {
+  const claimed = await claimer.claim();
+  if (claimed.status === "none") {
+    return "none";
+  }
+  if (claimed.status === "superseded") {
+    scope?.setTag("create_superseded_by_newer_archive", "true");
+    throw new SupersededCreateRepoError(`${org}/${repo}`);
+  }
+  if (claimed.status === "in_flight") {
+    scope?.setTag("create_blocked_by_in_flight_archive", "true");
+    throw new PendingArchiveInFlightError(`${org}/${repo}`);
+  }
+  if (claimed.status === "dead_lettered") {
+    scope?.setTag("create_blocked_by_dead_lettered_archive", "true");
+    throw new NonRetryableRepoError(
+      `Cannot create repository ${org}/${repo}: a prior archive job for this repository was dead-lettered and must be resolved before reusing the repository name`
+    );
+  }
+
+  let currentClaimVt = claimed.claim_vt;
+  let currentClaimVtMs = Date.parse(currentClaimVt);
+  const nowMs = claimer.nowMs ?? (() => Date.now());
+  let inFlightRenewal: Promise<boolean> | null = null;
+
+  const ensureLease = async (): Promise<boolean> => {
+    if (!Number.isFinite(currentClaimVtMs) || nowMs() < currentClaimVtMs - ARCHIVE_CLAIM_RENEW_MARGIN_MS) {
+      return false;
+    }
+    if (inFlightRenewal) {
+      return await inFlightRenewal;
+    }
+    inFlightRenewal = (async () => {
+      if (!claimer.renew) {
+        scope?.setTag("create_blocked_by_expired_archive_claim", "true");
+        throw new PendingArchiveInFlightError(`${org}/${repo}`);
+      }
+      const nextClaimVt = await claimer.renew(claimed.main_claims, claimed.low_priority_claims, currentClaimVt);
+      if (!nextClaimVt) {
+        scope?.setTag("create_blocked_by_expired_archive_claim", "true");
+        throw new PendingArchiveInFlightError(`${org}/${repo}`);
+      }
+      currentClaimVt = nextClaimVt;
+      currentClaimVtMs = Date.parse(nextClaimVt);
+      return true;
+    })();
+    try {
+      return await inFlightRenewal;
+    } finally {
+      inFlightRenewal = null;
+    }
+  };
+
+  const identityMismatchRef: { mismatched?: boolean; observedRepoId?: number } = {};
+  // Always persist the observed GitHub repo ID via `extend_claimed_github_archives` even when
+  // `claimed.expected_repo_ids` is non-empty: in a mixed claim (one constrained + one unconstrained
+  // message), `extend_claimed_github_archives` stamps ONLY messages missing `expected_repo_id`
+  // while preserving existing fences, ensuring no unconstrained sibling can survive finalization failure.
+  let stampedObservedId = false;
+  const onObservedRepoId = claimer.renew
+    ? async (repoId: number): Promise<void> => {
+        if (stampedObservedId) {
+          return;
+        }
+        if (inFlightRenewal) {
+          await inFlightRenewal;
+        }
+        inFlightRenewal = (async () => {
+          const nextClaimVt = await claimer.renew!(
+            claimed.main_claims,
+            claimed.low_priority_claims,
+            currentClaimVt,
+            repoId
+          );
+          if (!nextClaimVt) {
+            scope?.setTag("create_blocked_by_expired_archive_claim", "true");
+            throw new PendingArchiveInFlightError(`${org}/${repo}`);
+          }
+          currentClaimVt = nextClaimVt;
+          currentClaimVtMs = Date.parse(nextClaimVt);
+          stampedObservedId = true;
+          return true;
+        })();
+        try {
+          await inFlightRenewal;
+        } finally {
+          inFlightRenewal = null;
+        }
+      }
+    : undefined;
+  try {
+    // Do NOT set `skipIfCreatedAfter` here: the replacement repository has not been created on
+    // GitHub yet, so any existing repository at `(org, repo)` — including an orphan left by a
+    // late stale `create_repo` after the old assignment was deleted — must be archived first.
+    // Preserve `expected_repo_ids` when every claimed archive message carried an explicit ID fence
+    // so a stale compensating archive can never archive a replacement repository on a retry.
+    await archiveRepoAndLockWithOctokit(octokit, org, repo, {
+      scope,
+      expectedRepoIds:
+        Array.isArray(claimed.expected_repo_ids) && claimed.expected_repo_ids.length > 0
+          ? claimed.expected_repo_ids
+          : undefined,
+      identityMismatchRef,
+      onObservedRepoId,
+      ensureLease,
+      resolveSelection: claimer.resolveSelection
+    });
+  } catch (archiveErr) {
+    try {
+      await claimer.finish(claimed.main_claims, claimed.low_priority_claims, currentClaimVt, false);
+    } catch {
+      // Best effort: visibility timeout will also release the claimed messages.
+    }
+    throw archiveErr;
+  }
+
+  if (
+    identityMismatchRef.mismatched === true &&
+    !(claimer.knownOwnedRepoId !== undefined && identityMismatchRef.observedRepoId === claimer.knownOwnedRepoId)
+  ) {
+    // Do NOT retire the archive claim: a different repository whose ownership is NOT verified to
+    // belong to this creator now occupies `org/repo`. Move the conflict into `async_calls_dlq`
+    // (or release the claim if no DLQ hook is available) so subsequent creation attempts / manual
+    // retries continue to see a blocking conflict rather than adopting the unverified repository.
+    const conflictReason =
+      `Cannot create repository ${org}/${repo}: destination is occupied by an unverified repository ` +
+      `(id=${identityMismatchRef.observedRepoId ?? "unknown"}) that did not match the drained archive's expected IDs; refusing to adopt`;
+    let preserved = false;
+    if (claimer.deadLetter) {
+      try {
+        preserved = await claimer.deadLetter(
+          claimed.main_claims,
+          claimed.low_priority_claims,
+          currentClaimVt,
+          conflictReason,
+          identityMismatchRef.observedRepoId,
+          claimed.enqueued_at,
+          claimed.expected_repo_ids
+        );
+      } catch {
+        preserved = false;
+      }
+    }
+    if (!preserved) {
+      try {
+        await claimer.finish(claimed.main_claims, claimed.low_priority_claims, currentClaimVt, false);
+      } catch {
+        // Best effort: visibility timeout will also release the claimed messages.
+      }
+    }
+    scope?.setTag("create_blocked_by_unverified_occupying_repo", "true");
+    throw new NonRetryableRepoError(conflictReason);
+  }
+
+  const retiredOwnedMatch =
+    identityMismatchRef.mismatched === true &&
+    claimer.knownOwnedRepoId !== undefined &&
+    identityMismatchRef.observedRepoId === claimer.knownOwnedRepoId;
+
+  const finalized = await claimer.finish(claimed.main_claims, claimed.low_priority_claims, currentClaimVt, true);
+  if (!finalized) {
+    scope?.setTag("create_blocked_by_expired_archive_claim", "true");
+    throw new PendingArchiveInFlightError(`${org}/${repo}`);
+  }
+  scope?.setTag(
+    retiredOwnedMatch ? "retired_stale_archive_for_owned_repo" : "drained_pending_archive_before_create",
+    "true"
+  );
+  return retiredOwnedMatch ? "retired_owned" : "freed";
+}
+
+export function decodeClaimedPendingArchivePayload(data: unknown): ClaimedPendingArchiveResult {
+  const payload = (data ?? { status: "none" }) as {
+    status?: string;
+    main_claims?: ClaimedArchiveMessageRef[];
+    low_priority_claims?: ClaimedArchiveMessageRef[];
+    claim_vt?: string;
+    enqueued_at?: string | null;
+    expected_repo_ids?: number[] | null;
+  };
+  if (payload.status === "superseded") {
+    return { status: "superseded" };
+  }
+  if (payload.status === "in_flight") {
+    return { status: "in_flight" };
+  }
+  if (payload.status === "dead_lettered") {
+    return {
+      status: "dead_lettered",
+      enqueued_at: typeof payload.enqueued_at === "string" ? payload.enqueued_at : null
+    };
+  }
+  if (payload.status === "claimed" && typeof payload.claim_vt === "string") {
+    return {
+      status: "claimed",
+      main_claims: Array.isArray(payload.main_claims) ? payload.main_claims : [],
+      low_priority_claims: Array.isArray(payload.low_priority_claims) ? payload.low_priority_claims : [],
+      claim_vt: payload.claim_vt,
+      enqueued_at: typeof payload.enqueued_at === "string" ? payload.enqueued_at : null,
+      expected_repo_ids: Array.isArray(payload.expected_repo_ids) ? payload.expected_repo_ids : null
+    };
+  }
+  return { status: "none" };
+}
+
+async function drainPendingArchiveBeforeCreate(
+  octokit: Octokit,
+  org: string,
+  repo: string,
+  createEnqueuedAt: string | undefined,
+  scope?: Sentry.Scope,
+  excludeLeaseId?: string | null,
+  knownOwnedRepoId?: number
+): Promise<DrainPendingArchiveOutcome> {
+  const supabaseUrl = Deno.env.get("SUPABASE_URL");
+  const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+  if (!supabaseUrl || !serviceRoleKey) {
+    return "none";
+  }
+
+  const adminSupabase = createClient<Database>(supabaseUrl, serviceRoleKey, {
+    auth: REQUEST_SCOPED_AUTH_OPTIONS
+  });
+
+  // Always pass a supersession timestamp (defaulting to now() if a caller omitted it) so
+  // `claim_pending_github_archive_for_repo` can fence against archives queued after creation began.
+  const effectiveCreateEnqueuedAt = createEnqueuedAt ?? new Date().toISOString();
+
+  return await drainPendingArchiveWithClaimer(
+    octokit,
+    org,
+    repo,
+    {
+      knownOwnedRepoId,
+      claim: async () => {
+        const { data, error } = await adminSupabase.rpc("claim_pending_github_archive_for_repo", {
+          p_org: org,
+          p_repo: repo,
+          p_create_enqueued_at: effectiveCreateEnqueuedAt,
+          ...(excludeLeaseId ? { p_exclude_lease_id: excludeLeaseId } : {})
+        });
+        if (error) {
+          throw new Error(`Failed to check pending archive before creating ${org}/${repo}: ${error.message}`);
+        }
+        return decodeClaimedPendingArchivePayload(data);
+      },
+      renew: async (mainClaims, lowPriorityClaims, claimVt, expectedRepoId) => {
+        const { data, error } = await adminSupabase.rpc("extend_claimed_github_archives", {
+          p_main_claims: mainClaims,
+          p_low_priority_claims: lowPriorityClaims,
+          p_claim_vt: claimVt,
+          ...(expectedRepoId !== undefined ? { p_expected_repo_id: expectedRepoId } : {})
+        });
+        if (error) {
+          throw new Error(`Failed to renew claimed archive lease for ${org}/${repo}: ${error.message}`);
+        }
+        return typeof data === "string" ? data : null;
+      },
+      finish: async (mainClaims, lowPriorityClaims, claimVt, archive) => {
+        const { data, error } = await adminSupabase.rpc("finish_claimed_github_archives", {
+          p_main_claims: mainClaims,
+          p_low_priority_claims: lowPriorityClaims,
+          p_claim_vt: claimVt,
+          p_archive: archive
+        });
+        if (error) {
+          throw new Error(`Failed to finalize claimed archive messages for ${org}/${repo}: ${error.message}`);
+        }
+        return Boolean(data);
+      },
+      deadLetter: async (
+        mainClaims,
+        lowPriorityClaims,
+        claimVt,
+        reason,
+        observedRepoId,
+        enqueuedAt,
+        expectedRepoIds
+      ) => {
+        // Move the primary claimed archive message into `async_calls_dlq` under the verified
+        // claim lease so `claim_pending_github_archive_for_repo` continues to return `dead_lettered`
+        // for any retry until an operator resolves the conflict, then retire any remaining sibling claims.
+        const primary =
+          mainClaims.length > 0
+            ? { queueName: "async_calls" as const, ref: mainClaims[0] }
+            : lowPriorityClaims.length > 0
+              ? { queueName: "async_calls_low_priority" as const, ref: lowPriorityClaims[0] }
+              : null;
+        if (!primary) {
+          return false;
+        }
+        const { data: dlqOk, error: dlqErr } = await adminSupabase.rpc("requeue_claimed_github_archive", {
+          p_queue_name: primary.queueName,
+          p_msg_id: primary.ref.msg_id,
+          p_read_ct: primary.ref.read_ct,
+          p_claim_vt: claimVt,
+          p_new_message: {
+            method:
+              expectedRepoIds && expectedRepoIds.length > 0 ? "archive_repo_and_lock_v2" : "archive_repo_and_lock",
+            args: {
+              org,
+              repo,
+              ...(expectedRepoIds && expectedRepoIds.length === 1 ? { expected_repo_id: expectedRepoIds[0] } : {}),
+              ...(expectedRepoIds && expectedRepoIds.length > 0 ? { expected_repo_ids: expectedRepoIds } : {}),
+              ...(observedRepoId !== undefined ? { observed_repo_id: observedRepoId } : {})
+            },
+            error: reason,
+            ...(enqueuedAt ? { original_enqueued_at: enqueuedAt } : {})
+          },
+          p_delay_seconds: 0,
+          p_dest_queue_name: "async_calls_dlq"
+        });
+        if (dlqErr || !dlqOk) {
+          return false;
+        }
+        const remainingMain = primary.queueName === "async_calls" ? mainClaims.slice(1) : mainClaims;
+        const remainingLow =
+          primary.queueName === "async_calls_low_priority" ? lowPriorityClaims.slice(1) : lowPriorityClaims;
+        if (remainingMain.length > 0 || remainingLow.length > 0) {
+          await adminSupabase.rpc("finish_claimed_github_archives", {
+            p_main_claims: remainingMain,
+            p_low_priority_claims: remainingLow,
+            p_claim_vt: claimVt,
+            p_archive: true
+          });
+        }
+        return true;
+      },
+      resolveSelection: () => fetchRepositorySelection(org)
+    },
+    scope
+  );
+}
+
+export async function archiveRepoAndLock(
+  org: string,
+  repo: string,
+  scope?: Sentry.Scope,
+  options?: Pick<
+    ArchiveRepoAndLockOptions,
+    | "skipIfCreatedAfter"
+    | "expectedRepoId"
+    | "expectedRepoIds"
+    | "ensureLease"
+    | "resolveSelection"
+    | "identityMismatchRef"
+    | "onObservedRepoId"
+  >
+) {
   if (repo.includes("/")) {
     const [owner, repoName] = repo.split("/");
     org = owner;
@@ -3022,56 +5249,16 @@ export async function archiveRepoAndLock(org: string, repo: string, scope?: Sent
   if (!octokit) {
     throw new Error("No octokit found for organization " + org);
   }
-  console.log(`archiving repo ${org}/${repo}`);
-  //Remove all direct access to the repo
-  let collaborators: Endpoints["GET /repos/{owner}/{repo}/collaborators"]["response"];
-  try {
-    collaborators = await octokit.request("GET /repos/{owner}/{repo}/collaborators", {
-      owner: org,
-      repo,
-      per_page: 100
-    });
-  } catch (error) {
-    if (isGitHubNotFoundError(error)) {
-      console.log(`repo ${org}/${repo} not found while archiving; treating as already archived`);
-      return;
-    }
-    throw error;
-  }
-  for (const collaborator of collaborators.data) {
-    console.log("removing collaborator", collaborator.login);
-    try {
-      await octokit.request("DELETE /repos/{owner}/{repo}/collaborators/{username}", {
-        owner: org,
-        repo,
-        username: collaborator.login
-      });
-    } catch (error) {
-      if (isGitHubNotFoundError(error)) {
-        console.log(`repo ${org}/${repo} or collaborator ${collaborator.login} not found while archiving; continuing`);
-        continue;
-      }
-      throw error;
-    }
-  }
-
-  const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const newName = `archived-${timestamp}-${repo}`;
-  console.log("renaming repo to", newName);
-  //Rename the repo
-  try {
-    await octokit.request("PATCH /repos/{owner}/{repo}", {
-      owner: org,
-      repo,
-      name: newName
-    });
-  } catch (error) {
-    if (isGitHubNotFoundError(error)) {
-      console.log(`repo ${org}/${repo} not found while renaming; treating as already archived`);
-      return;
-    }
-    throw error;
-  }
+  await archiveRepoAndLockWithOctokit(octokit, org, repo, {
+    scope,
+    skipIfCreatedAfter: options?.skipIfCreatedAfter,
+    expectedRepoId: options?.expectedRepoId,
+    expectedRepoIds: options?.expectedRepoIds,
+    identityMismatchRef: options?.identityMismatchRef,
+    onObservedRepoId: options?.onObservedRepoId,
+    ensureLease: options?.ensureLease,
+    resolveSelection: options?.resolveSelection ?? (() => fetchRepositorySelection(org))
+  });
 }
 /**
  * Syncs the staff team for a course.
@@ -4305,6 +6492,13 @@ export type SyncRepoPermissionsOptions = {
    * from. Default `null` keeps the existing staff-team-only behavior.
    */
   studentTeamPermission?: "pull" | null;
+  /**
+   * Optional lease abort signal (from `acquireCreateRepoLease(...).signal`). When aborted,
+   * in-flight and subsequent GitHub mutations in `syncRepoPermissions` immediately cancel and
+   * throw `CreateRepoLeaseLostError` so a stalled sync whose lease expired cannot mutate a
+   * replacement repository created under the same name.
+   */
+  signal?: AbortSignal;
 };
 
 /**
@@ -4345,6 +6539,11 @@ export async function syncRepoPermissions(
       timings
     );
   } catch (error) {
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error
+        ? options.signal.reason
+        : new CreateRepoLeaseLostError(`${org}/${repo}`);
+    }
     // Same reasoning as createRepo: flag only what escapes. This path recovers from a missing staff
     // team on purpose (TeamNotFoundError degrades to "do not remove anyone" and carries on).
     timings.noteEscapingError(error);
@@ -4544,9 +6743,18 @@ async function syncRepoPermissionsInstrumented(
   // this grant did not, and PUT-ing to a team that does not exist 404s and takes the whole sync —
   // and its caller — down. Skip it for the same reason: a course that legitimately has no staff
   // team must not be broken by it, and the staff-team sync is what owns creating one.
+  const assertLeaseActive = () => {
+    if (options.signal?.aborted) {
+      throw options.signal.reason instanceof Error
+        ? options.signal.reason
+        : new CreateRepoLeaseLostError(`${org}/${repo}`);
+    }
+  };
+  const abortReq = options.signal ? { request: { signal: options.signal } } : {};
   if (resolvedStaffTeamSlug === null) {
     scope?.setTag("staff_team_grant", "skipped_absent");
   } else if (!teamsWithAccess.length || !teamsWithAccess.some((t) => t.slug === team_slug)) {
+    assertLeaseActive();
     madeChanges = true;
     await timeStep(timings, "grant_staff_team", () =>
       octokit.request("PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
@@ -4554,7 +6762,8 @@ async function syncRepoPermissionsInstrumented(
         team_slug,
         owner: org,
         repo,
-        permission: "maintain"
+        permission: "maintain",
+        ...abortReq
       })
     );
   }
@@ -4594,6 +6803,7 @@ async function syncRepoPermissionsInstrumented(
       (t) => t.slug === studentsTeam && t.permission === studentTeamPermission
     );
     if (!hasStudentsTeam) {
+      assertLeaseActive();
       madeChanges = true;
       await timeStep(timings, "grant_students_team", () =>
         octokit.request("PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
@@ -4601,7 +6811,8 @@ async function syncRepoPermissionsInstrumented(
           team_slug: studentsTeam,
           owner: org,
           repo,
-          permission: studentTeamPermission
+          permission: studentTeamPermission,
+          ...abortReq
         })
       );
       scope?.addBreadcrumb({
@@ -4617,13 +6828,15 @@ async function syncRepoPermissionsInstrumented(
     const studentsTeam = studentsTeamSlug;
     const hasStudentsTeamAccess = teamsWithAccess.some((t) => t.slug === studentsTeam);
     if (hasStudentsTeamAccess) {
+      assertLeaseActive();
       madeChanges = true;
       await timeStep(timings, "revoke_students_team", () =>
         octokit.request("DELETE /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
           org,
           team_slug: studentsTeam,
           owner: org,
-          repo
+          repo,
+          ...abortReq
         })
       );
       scope?.addBreadcrumb({
@@ -4769,6 +6982,7 @@ async function syncRepoPermissionsInstrumented(
     countStep(timings, "removals_skipped_not_direct", removalCandidates.length - removeAccess.length);
   }
   for (const username of newAccess) {
+    assertLeaseActive();
     madeChanges = true;
     // Accumulated across the loop, with a counter for how many writes were actually issued. One
     // request per collaborator, issued SEQUENTIALLY — so this step is (users to add) x (per-write
@@ -4779,7 +6993,8 @@ async function syncRepoPermissionsInstrumented(
         owner: org,
         repo,
         username,
-        permission: "write"
+        permission: "write",
+        ...abortReq
       })
     );
     scope?.addBreadcrumb({
@@ -4797,6 +7012,7 @@ async function syncRepoPermissionsInstrumented(
     }
   }
   for (const username of removeAccess) {
+    assertLeaseActive();
     madeChanges = true;
     scope?.addBreadcrumb({
       category: "github",
@@ -4810,7 +7026,8 @@ async function syncRepoPermissionsInstrumented(
       octokit.request("DELETE /repos/{owner}/{repo}/collaborators/{username}", {
         owner: org,
         repo,
-        username
+        username,
+        ...abortReq
       })
     );
   }
@@ -4903,6 +7120,46 @@ async function markUserRoleOrgConfirmedForTeam({
   console.log(
     `Marked user_role github_org_confirmed=true for ${github_username} in class ${classData.id} (team ${team_slug})`
   );
+}
+
+/**
+ * Durably persists freshly created provisioning baselines (`synced_repo_sha` and optional
+ * `synced_handout_sha`) onto an unready `repositories` row BEFORE fallible post-create steps
+ * (`syncRepoPermissions` / `mark_github_repository_ready`). If a synchronous or async creator
+ * fails mid-way and `reconcile_stuck_repo_creations` later reconciles via an adoption `create_repo`,
+ * `mark_github_repository_ready` preserves these exact baselines instead of marking the row ready
+ * with `synced_repo_sha = NULL`.
+ *
+ * Fenced by `is_github_ready = false` and `archive_generation = expectedArchiveGeneration` so it
+ * never overwrites an already-ready row or a newer leave/rejoin incarnation.
+ */
+export async function persistProvisionedRepoBaselines(
+  adminSupabase: SupabaseClient<Database>,
+  params: {
+    repoId: number;
+    expectedArchiveGeneration: number;
+    syncedRepoSha: string | null | undefined;
+    syncedHandoutSha?: string | null;
+  },
+  scope?: Sentry.Scope
+): Promise<void> {
+  if (!params.syncedRepoSha) {
+    return;
+  }
+  const updatePayload: Database["public"]["Tables"]["repositories"]["Update"] = {
+    synced_repo_sha: params.syncedRepoSha,
+    ...(params.syncedHandoutSha ? { synced_handout_sha: params.syncedHandoutSha } : {})
+  };
+  const { error } = await adminSupabase
+    .from("repositories")
+    .update(updatePayload)
+    .eq("id", params.repoId)
+    .eq("is_github_ready", false)
+    .eq("archive_generation", params.expectedArchiveGeneration);
+  if (error) {
+    console.warn(`Failed to pre-persist provisioning baselines for repository ${params.repoId}:`, error);
+    Sentry.captureException(error, scope);
+  }
 }
 
 export async function listCommits(

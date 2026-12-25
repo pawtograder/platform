@@ -5182,6 +5182,30 @@ export type Database = {
         };
         Relationships: [];
       };
+      github_repo_create_leases: {
+        Row: {
+          expires_at: string;
+          full_name: Pii<"handle", string>;
+          id: string;
+          lease_kind: string;
+          started_at: string;
+        };
+        Insert: {
+          expires_at: string;
+          full_name: string;
+          id?: string;
+          lease_kind?: string;
+          started_at: string;
+        };
+        Update: {
+          expires_at?: string;
+          full_name?: string;
+          id?: string;
+          lease_kind?: string;
+          started_at?: string;
+        };
+        Relationships: [];
+      };
       gradebook_column_groups: {
         Row: {
           class_id: number;
@@ -8811,6 +8835,7 @@ export type Database = {
       };
       repositories: {
         Row: {
+          archive_generation: number;
           assignment_group_id: number | null;
           assignment_id: number;
           class_id: number;
@@ -8822,8 +8847,10 @@ export type Database = {
           id: number;
           is_github_ready: boolean;
           last_creation_attempt_at: string | null;
+          permission_sync_needed_at: string | null;
           profile_id: string | null;
           repository: Pii<"handle", string>;
+          reprovisioning_started_at: string | null;
           rerun_queued_at: string | null;
           sync_block_reason: Pii<"free_text", string> | null;
           sync_blocked_at: string | null;
@@ -8833,6 +8860,7 @@ export type Database = {
           updated_at: string;
         };
         Insert: {
+          archive_generation?: number;
           assignment_group_id?: number | null;
           assignment_id: number;
           class_id: number;
@@ -8844,8 +8872,10 @@ export type Database = {
           id?: number;
           is_github_ready?: boolean;
           last_creation_attempt_at?: string | null;
+          permission_sync_needed_at?: string | null;
           profile_id?: string | null;
           repository: string;
+          reprovisioning_started_at?: string | null;
           rerun_queued_at?: string | null;
           sync_block_reason?: string | null;
           sync_blocked_at?: string | null;
@@ -8855,6 +8885,7 @@ export type Database = {
           updated_at?: string;
         };
         Update: {
+          archive_generation?: number;
           assignment_group_id?: number | null;
           assignment_id?: number;
           class_id?: number;
@@ -8866,8 +8897,10 @@ export type Database = {
           id?: number;
           is_github_ready?: boolean;
           last_creation_attempt_at?: string | null;
+          permission_sync_needed_at?: string | null;
           profile_id?: string | null;
           repository?: string;
+          reprovisioning_started_at?: string | null;
           rerun_queued_at?: string | null;
           sync_block_reason?: string | null;
           sync_blocked_at?: string | null;
@@ -14324,6 +14357,10 @@ export type Database = {
         };
         Returns: boolean;
       };
+      _github_archive_msg_full_name: {
+        Args: { p_message: Json };
+        Returns: string;
+      };
       _grade_targets_for_submission: {
         Args: { p_submission_id: number };
         Returns: string[];
@@ -14392,6 +14429,16 @@ export type Database = {
           _student_id: string;
         };
         Returns: undefined;
+      };
+      acquire_github_repo_create_lease: {
+        Args: {
+          p_lease_kind?: string;
+          p_org: string;
+          p_repo: string;
+          p_started_at?: string;
+          p_ttl_seconds?: number;
+        };
+        Returns: string;
       };
       admin_bind_lti_context: {
         Args: {
@@ -15115,6 +15162,16 @@ export type Database = {
         };
         Returns: boolean;
       };
+      claim_pending_github_archive_for_repo: {
+        Args: {
+          p_create_enqueued_at?: string;
+          p_debug_id_prefix?: string;
+          p_exclude_lease_id?: string;
+          p_org: string;
+          p_repo: string;
+        };
+        Returns: Json;
+      };
       class_team_member_usernames: {
         Args: { p_class_id: number; p_kind: string };
         Returns: string[];
@@ -15559,6 +15616,8 @@ export type Database = {
           p_assignment_id: number;
           p_class_id: number;
           p_enqueue_github_archives?: boolean;
+          p_expected_github_repo_ids?: Json;
+          p_expected_repository_generations?: Json;
           p_expected_repository_ids?: number[];
         };
         Returns: Json;
@@ -15696,8 +15755,11 @@ export type Database = {
         Args: {
           p_class_id: number;
           p_debug_id?: string;
+          p_expected_repo_id?: number;
           p_git_provider?: string;
           p_org: string;
+          p_original_enqueued_at?: string;
+          p_queue_name?: string;
           p_repo: string;
         };
         Returns: number;
@@ -15734,6 +15796,23 @@ export type Database = {
         };
         Returns: number;
       };
+      enqueue_github_reconcile_sync_pr_merge: {
+        Args: {
+          p_branch_name: string;
+          p_class_id: number;
+          p_debug_id?: string;
+          p_delay_seconds?: number;
+          p_expected_github_repo_id: number;
+          p_merge_sha: string;
+          p_merged_at?: string;
+          p_merged_by?: string;
+          p_pr_number: number;
+          p_pr_url: string;
+          p_repository_full_name: string;
+          p_repository_id: number;
+        };
+        Returns: number;
+      };
       enqueue_github_sync_repo_permissions: {
         Args: {
           p_class_id: number;
@@ -15744,6 +15823,10 @@ export type Database = {
           p_repo: string;
         };
         Returns: number;
+      };
+      ensure_group_repo_creation_if_archived: {
+        Args: { p_repository_id: number };
+        Returns: boolean;
       };
       enqueue_github_sync_staff_team: {
         Args: {
@@ -15762,6 +15845,17 @@ export type Database = {
           p_course_slug: string;
           p_debug_id?: string;
           p_org: string;
+        };
+        Returns: number;
+      };
+      enqueue_github_verify_legacy_archived_group_repo: {
+        Args: {
+          p_class_id: number;
+          p_course_slug: string;
+          p_delay_seconds?: number;
+          p_org: string;
+          p_repo: string;
+          p_repository_id: number;
         };
         Returns: number;
       };
@@ -15907,9 +16001,27 @@ export type Database = {
         Args: { p_class_id: number };
         Returns: boolean;
       };
+      extend_claimed_github_archives: {
+        Args: {
+          p_claim_vt?: string;
+          p_expected_repo_id?: number;
+          p_low_priority_claims?: Json;
+          p_main_claims?: Json;
+        };
+        Returns: string | null;
+      };
       finalize_submission_early: {
         Args: { this_assignment_id: number; this_profile_id: string };
         Returns: Json;
+      };
+      finish_claimed_github_archives: {
+        Args: {
+          p_archive?: boolean;
+          p_claim_vt?: string;
+          p_low_priority_claims?: Json;
+          p_main_claims?: Json;
+        };
+        Returns: boolean;
       };
       finish_forgejo_group_repo_revocation: {
         Args: {
@@ -16352,6 +16464,10 @@ export type Database = {
       get_my_regrade_request_notification_setting: {
         Args: { p_class_id: number };
         Returns: Database["public"]["Enums"]["help_request_creation_notification"];
+      };
+      get_overlapping_github_archive_expected_repo_ids: {
+        Args: { p_org: string; p_repo: string };
+        Returns: number[];
       };
       get_rubric_check_application_stats: {
         Args: {
@@ -16836,6 +16952,18 @@ export type Database = {
         Args: { p_grader_result_id: number };
         Returns: boolean;
       };
+      has_active_github_repo_create_lease: {
+        Args: { p_before?: string; p_org: string; p_repo: string };
+        Returns: boolean;
+      };
+      has_pending_github_repository_replacement: {
+        Args: {
+          p_archive_enqueued_at: string;
+          p_org: string;
+          p_repo: string;
+        };
+        Returns: boolean;
+      };
       help_request_caller_profile: {
         Args: { p_class_id: number };
         Returns: string;
@@ -16893,6 +17021,22 @@ export type Database = {
         };
         Returns: undefined;
       };
+      insert_github_group_repository_if_member: {
+        Args: {
+          p_assignment_group_id: number;
+          p_assignment_id: number;
+          p_class_id: number;
+          p_park_if_empty?: boolean;
+          p_profile_id: string;
+          p_repository: string;
+          p_synced_handout_sha?: string;
+        };
+        Returns: {
+          created_at: string;
+          id: number;
+          inserted: boolean;
+        }[];
+      };
       invoke_bug_report_retention_purge_background_task: {
         Args: never;
         Returns: undefined;
@@ -16946,6 +17090,10 @@ export type Database = {
         Args: { p_archived: boolean; p_end_date: string };
         Returns: boolean;
       };
+      is_github_repository_in_use: {
+        Args: { p_archive_enqueued_at?: string; p_org: string; p_repo: string };
+        Returns: boolean;
+      };
       is_in_class: {
         Args: { classid: number; userid: string };
         Returns: boolean;
@@ -16961,6 +17109,20 @@ export type Database = {
       leave_forgejo_assignment_group: {
         Args: { p_membership_id: number };
         Returns: boolean;
+      };
+      leave_github_assignment_group: {
+        Args: { p_membership_id: number };
+        Returns: Json;
+      };
+      list_stuck_github_repositories: {
+        Args: { p_cutoff: string; p_limit?: number };
+        Returns: {
+          assignment_id: number;
+          class_id: number;
+          created_at: string;
+          id: number;
+          repository: string;
+        }[];
       };
       lock_submission_review_for_comment: {
         Args: { p_submission_review_id: number };
@@ -17022,6 +17184,16 @@ export type Database = {
       mark_discussion_thread_duplicate: {
         Args: { p_duplicate_root_id: number; p_original_root_id: number };
         Returns: undefined;
+      };
+      mark_github_repository_ready: {
+        Args: {
+          p_expected_archive_generation?: number;
+          p_overwrite_existing_baselines?: boolean;
+          p_repo_id: number;
+          p_synced_handout_sha?: string;
+          p_synced_repo_sha?: string;
+        };
+        Returns: boolean;
       };
       merge_class_feature: {
         Args: { p_class_id: number; p_enabled: boolean; p_name: string };
@@ -17357,6 +17529,14 @@ export type Database = {
         Args: { p_roots: number[] };
         Returns: undefined;
       };
+      recover_legacy_archived_group_repository: {
+        Args: {
+          p_archive_enqueued_at?: string;
+          p_archived_in_place_repo_id?: number;
+          p_repository_id: number;
+        };
+        Returns: boolean;
+      };
       refresh_realtime_subscription: {
         Args: {
           p_channel: string;
@@ -17413,6 +17593,10 @@ export type Database = {
         Args: { p_assignment_id: number };
         Returns: number;
       };
+      release_github_repo_create_lease: {
+        Args: { p_lease_id: string };
+        Returns: boolean;
+      };
       release_grading_reviews_for_submissions: {
         Args: { p_assignment_id: number; p_submission_ids: number[] };
         Returns: number;
@@ -17430,6 +17614,14 @@ export type Database = {
         Returns: undefined;
       };
       remove_course_gemini_key: { Args: { p_class_id: number }; Returns: Json };
+      renew_github_repo_create_lease: {
+        Args: {
+          p_lease_id: string;
+          p_promote_to_active?: boolean;
+          p_ttl_seconds?: number;
+        };
+        Returns: boolean;
+      };
       reorder_surveys_in_series: {
         Args: { p_ordinal_updates: Json; p_series_id: string };
         Returns: undefined;
@@ -17442,6 +17634,18 @@ export type Database = {
         }[];
       };
       repo_ids_with_queued_create: { Args: never; Returns: string[] };
+      requeue_claimed_github_archive: {
+        Args: {
+          p_claim_vt: string;
+          p_delay_seconds?: number;
+          p_dest_queue_name?: string;
+          p_msg_id: number;
+          p_new_message?: Json;
+          p_queue_name: string;
+          p_read_ct: number;
+        };
+        Returns: boolean;
+      };
       request_discord_reinvite: {
         Args: { p_class_id: number; p_user_id?: string };
         Returns: {
@@ -18018,10 +18222,14 @@ export type Database = {
         | "sync_student_team"
         | "sync_staff_team"
         | "create_repo"
+        | "create_repo_v2"
         | "sync_repo_permissions"
         | "archive_repo_and_lock"
+        | "archive_repo_and_lock_v2"
         | "rerun_autograder"
         | "sync_repo_to_handout"
+        | "reconcile_sync_pr_merge"
+        | "verify_legacy_archived_group_repo"
         | "fetch_repo_analytics"
         | "setup_handout_repo"
         | "setup_solution_repo";
@@ -18238,10 +18446,14 @@ export const Constants = {
         "sync_student_team",
         "sync_staff_team",
         "create_repo",
+        "create_repo_v2",
         "sync_repo_permissions",
         "archive_repo_and_lock",
+        "archive_repo_and_lock_v2",
         "rerun_autograder",
         "sync_repo_to_handout",
+        "reconcile_sync_pr_merge",
+        "verify_legacy_archived_group_repo",
         "fetch_repo_analytics",
         "setup_handout_repo",
         "setup_solution_repo"

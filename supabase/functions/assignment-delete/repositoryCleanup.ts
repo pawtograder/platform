@@ -9,6 +9,7 @@ export type GitHubRepoTarget = {
   org: string;
   repo: string;
   sourceId?: number | string | null;
+  archiveQueued?: boolean;
 };
 
 export type InvalidGitHubRepoTarget = {
@@ -187,14 +188,18 @@ export function parseDeletedGitHubRepositories(value: unknown): GitHubRepoTarget
   }
 
   const targets: GitHubRepoTarget[] = [];
-  for (const entry of value as { kind?: unknown; full_name?: unknown }[]) {
+  for (const entry of value as { kind?: unknown; full_name?: unknown; archive_queued?: unknown }[]) {
     const kind = entry?.kind;
     if (kind !== "student" && kind !== "template" && kind !== "solution") {
       continue;
     }
     const parsed = parseGitHubRepoFullName(typeof entry.full_name === "string" ? entry.full_name : null);
     if (parsed) {
-      targets.push({ kind, ...parsed });
+      targets.push({
+        kind,
+        ...parsed,
+        ...(typeof entry.archive_queued === "boolean" ? { archiveQueued: entry.archive_queued } : {})
+      });
     }
   }
   return targets;

@@ -2,7 +2,15 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { TZDate } from "npm:@date-fns/tz";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
-import { getOctoKit, NonRetryableRepoError, reinviteToOrgTeam } from "../_shared/GitHubWrapper.ts";
+import {
+  getOctoKit,
+  acquireCreateRepoLease,
+  type CreateRepoLeaseHandle,
+  NonRetryableRepoError,
+  persistProvisionedRepoBaselines,
+  reinviteToOrgTeam,
+  SupersededCreateRepoError
+} from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
 import {
   assertUserIsInstructor,
@@ -29,6 +37,33 @@ type InstructorGitHubRequest =
   | InstructorGitHubUnlinkRequest;
 
 type AdminSupabase = ReturnType<typeof createClient<Database>>;
+
+async function resolveLiveGroupUsernames(adminSupabase: AdminSupabase, assignmentGroupId: number): Promise<string[]> {
+  const { data: members, error } = await adminSupabase
+    .from("assignment_groups_members")
+    .select(
+      "profiles!profile_id(user_roles!user_roles_private_profile_id_fkey(disabled, role, github_org_confirmed, users(github_username)))"
+    )
+    .eq("assignment_group_id", assignmentGroupId);
+  if (error) throw error;
+  const usernames = new Set<string>();
+  for (const m of members ?? []) {
+    const rawRoles = m.profiles?.user_roles;
+    const roles = Array.isArray(rawRoles) ? rawRoles : rawRoles ? [rawRoles] : [];
+    for (const role of roles) {
+      if (
+        role &&
+        !role.disabled &&
+        role.role === "student" &&
+        role.github_org_confirmed === true &&
+        role.users?.github_username
+      ) {
+        usernames.add(role.users.github_username);
+      }
+    }
+  }
+  return Array.from(usernames);
+}
 
 type TargetStudentEnrollment = {
   id: number;
@@ -369,22 +404,47 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
             message: `Creating repo ${repoName}`,
             level: "info"
           });
-          //Add the repo to the database
-          const { error, data: dbRepo } = await adminSupabase
-            .from("repositories")
-            .insert({
-              class_id: assignment.class_id!,
-              assignment_group_id: group.id,
-              assignment_id: assignment.id,
-              repository: `${c.classes!.github_org}/${repoName}`,
-              synced_handout_sha: assignment.latest_template_sha
-            })
-            .select("id")
-            .single();
+          // Atomically insert the repository row ONLY while this student is still a member of the
+          // group (serialized with leave_github_assignment_group on assignment_groups) so a last-member
+          // leave before row insertion cannot be raced by a stale creation request.
+          const { error, data: insertedRows } = await adminSupabase.rpc("insert_github_group_repository_if_member", {
+            p_class_id: assignment.class_id!,
+            p_assignment_id: assignment.id,
+            p_assignment_group_id: group.id,
+            p_profile_id: c!.profiles!.id,
+            p_repository: `${c.classes!.github_org}/${repoName}`,
+            ...(assignment.latest_template_sha ? { p_synced_handout_sha: assignment.latest_template_sha } : {})
+          });
           if (error) {
             Sentry.captureException(error, jobScope);
-            throw new UserVisibleError(`Error creating repo: ${error}`);
+            throw new UserVisibleError(`Error creating repo: ${error.message}`);
           }
+          const dbRepo = insertedRows?.[0];
+          if (!dbRepo || dbRepo.inserted === false) {
+            // Either the group has no remaining members or a concurrent creator already inserted
+            // and owns provisioning for this repository row; do not race `createRepo` with it.
+            return assignment;
+          }
+          const createdRepoRef: { id?: number; created?: boolean } = {};
+          const compensateOrphanedGroupRepo = async () => {
+            if (createdRepoRef.created !== true || typeof createdRepoRef.id !== "number") return;
+            const { error: compensateErr } = await adminSupabase.rpc("enqueue_github_archive_repo", {
+              p_class_id: assignment.class_id!,
+              p_org: c.classes!.github_org!,
+              p_repo: repoName,
+              p_debug_id: `compensate-user-sync-create-${dbRepo!.id}`,
+              p_git_provider: "github",
+              p_queue_name: "async_calls",
+              p_original_enqueued_at: dbRepo!.created_at,
+              p_expected_repo_id: createdRepoRef.id
+            });
+            if (compensateErr) {
+              throw new Error(
+                `Repository ${c.classes!.github_org!}/${repoName} lost its DB owner after creation; failed to enqueue compensating archive: ${compensateErr.message}`
+              );
+            }
+          };
+          let createLease: CreateRepoLeaseHandle | null = null;
           try {
             // E2E fixtures must never hit real GitHub. Skip createRepo + syncRepoPermissions and mark
             // the row ready with a fake SHA. Stub-record tests still fall through.
@@ -405,25 +465,119 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
               repairKinds.add("group_repo_create");
               return assignment;
             }
+            createLease = await acquireCreateRepoLease(
+              adminSupabase,
+              c.classes!.github_org!,
+              repoName,
+              dbRepo!.created_at
+            );
+            const { data: preCreateRow, error: preCreateErr } = await adminSupabase
+              .from("repositories")
+              .select("id, archive_generation")
+              .eq("id", dbRepo!.id)
+              .maybeSingle();
+            if (preCreateErr) throw preCreateErr;
+            if (!preCreateRow || preCreateRow.archive_generation !== 0) {
+              return assignment;
+            }
             const headSha = await getGitProvider().createRepo(
               c.classes!.github_org!,
               repoName,
               assignment.template_repo!,
-              {},
+              {
+                create_enqueued_at: dbRepo!.created_at,
+                created_repo_ref: createdRepoRef,
+                ensure_create_lease: () => createLease!.ensureLease(true),
+                promote_create_lease: () => createLease!.promoteToActive(),
+                create_lease_id: createLease.leaseId,
+                create_lease_signal: createLease.signal
+              },
               jobScope
             );
-            const { error: updateRepoError } = await adminSupabase
-              .from("repositories")
-              .update({
-                synced_repo_sha: headSha || null,
-                is_github_ready: true
-              })
-              .eq("id", dbRepo!.id);
+            await createLease.ensureLease(true);
+            if (createdRepoRef.created === true && headSha) {
+              await persistProvisionedRepoBaselines(
+                adminSupabase,
+                {
+                  repoId: dbRepo!.id,
+                  expectedArchiveGeneration: 0,
+                  syncedRepoSha: headSha,
+                  syncedHandoutSha: assignment.latest_template_sha
+                },
+                jobScope
+              );
+            }
+            // Serialize creation-time member read + collaborator sync with any concurrent
+            // `permission_sync` worker so out-of-order snapshots can never overwrite each other.
+            const creationPermLease = await acquireCreateRepoLease(
+              adminSupabase,
+              c.classes!.github_org!,
+              repoName,
+              undefined,
+              { leaseKind: "permission_sync" }
+            );
+            try {
+              const liveGroupUsernames = await resolveLiveGroupUsernames(adminSupabase, group.id);
+              await createLease.ensureLease(true);
+              await creationPermLease.ensureLease(true);
+              const { data: preSyncRow, error: preSyncErr } = await adminSupabase
+                .from("repositories")
+                .select("id, archive_generation")
+                .eq("id", dbRepo!.id)
+                .maybeSingle();
+              if (preSyncErr) throw preSyncErr;
+              if (!preSyncRow || preSyncRow.archive_generation !== 0) {
+                await compensateOrphanedGroupRepo();
+                return assignment;
+              }
+              await getGitProvider().syncRepoPermissions(
+                c.classes!.github_org!,
+                repoName,
+                c.classes!.slug!,
+                liveGroupUsernames,
+                jobScope,
+                { signal: AbortSignal.any([createLease.signal, creationPermLease.signal]) }
+              );
+            } finally {
+              await creationPermLease.release().catch((releaseErr) => {
+                console.warn(
+                  `Failed to release creation-time permission sync lease for ${c.classes!.github_org!}/${repoName}:`,
+                  releaseErr
+                );
+              });
+            }
+            await createLease.ensureLease(true);
+            const { data: readyOk, error: updateRepoError } = await adminSupabase.rpc("mark_github_repository_ready", {
+              p_repo_id: dbRepo!.id,
+              ...(createdRepoRef.created === true && headSha ? { p_synced_repo_sha: headSha } : {}),
+              ...(createdRepoRef.created === true && assignment.latest_template_sha
+                ? { p_synced_handout_sha: assignment.latest_template_sha }
+                : {}),
+              p_expected_archive_generation: 0
+            });
             if (updateRepoError) {
               throw updateRepoError;
             }
+            if (readyOk !== true) {
+              await compensateOrphanedGroupRepo();
+              return assignment;
+            }
             repairKinds.add("group_repo_create");
           } catch (e) {
+            if (e instanceof SupersededCreateRepoError) {
+              return assignment;
+            }
+            if (createdRepoRef.created === true && typeof createdRepoRef.id === "number") {
+              const { data: liveRow, error: liveErr } = await adminSupabase
+                .from("repositories")
+                .select("id, archive_generation")
+                .eq("id", dbRepo!.id)
+                .maybeSingle();
+              if (!liveErr && (!liveRow || liveRow.archive_generation !== 0)) {
+                await compensateOrphanedGroupRepo();
+                return assignment;
+              }
+            }
             Sentry.captureException(e, jobScope);
             // Keep the row (is_github_ready stays false) so the reconciler + self-healing createRepo
             // can auto-repair a transient failure; deleting would orphan a possibly-blank GitHub repo
@@ -431,34 +585,118 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
             // creation_error to park the row for an instructor (matches
             // autograder-create-repos-for-student).
             if (e instanceof NonRetryableRepoError) {
-              await adminSupabase.from("repositories").update({ creation_error: e.message }).eq("id", dbRepo!.id);
+              await adminSupabase
+                .from("repositories")
+                .update({ creation_error: e.message })
+                .eq("id", dbRepo!.id)
+                .eq("archive_generation", 0);
             }
             errorMessages.push(
               `Error creating repo: ${repoName}, please ask your instructor to check that this is configured correctly.`
             );
+          } finally {
+            if (createLease) {
+              await createLease.release().catch((releaseErr) => {
+                console.warn("Failed to release repository create lease:", releaseErr);
+              });
+            }
           }
           return assignment;
         }
 
+        // Derive the lease and GitHub target from the stored `repositories.repository` column
+        // rather than reconstructing from `group.name`, because renaming a group does not rename
+        // its repository. Preserve legacy bare repository names (stored without `org/`) paired
+        // with `classes.github_org` so group renames still target the stored repository.
+        const storedExistingRepo = groupMembership.assignment_groups.repositories[0]?.repository?.trim();
+        const storedSlashIdx = storedExistingRepo?.indexOf("/") ?? -1;
+        const syncTargetOrg =
+          storedExistingRepo && storedSlashIdx > 0
+            ? storedExistingRepo.slice(0, storedSlashIdx).trim()
+            : c.classes!.github_org!;
+        const syncTargetRepoName =
+          storedExistingRepo && storedSlashIdx > 0
+            ? storedExistingRepo.slice(storedSlashIdx + 1).trim()
+            : storedExistingRepo && storedSlashIdx < 0
+              ? storedExistingRepo
+              : repoName;
+        let permLease: Awaited<ReturnType<typeof acquireCreateRepoLease>> | null = null;
         try {
-          jobScope?.addBreadcrumb({
-            category: "github",
-            message: `Syncing permissions for ${repoName}, groupMemberUsernames: ${group.assignment_groups_members
-              .filter((m) => m.user_roles) // Needed to not barf when a student is removed from the class
-              .filter((m) => m.user_roles.users.github_username)
-              .map((m) => m.user_roles.users.github_username!)
-              .join(", ")}`,
-            level: "info"
+          permLease = await acquireCreateRepoLease(adminSupabase, syncTargetOrg, syncTargetRepoName, undefined, {
+            leaseKind: "permission_sync"
           });
-          const { madeChanges: madeChangesForRepo } = await getGitProvider().syncRepoPermissions(
-            c.classes!.github_org!,
-            repoName,
-            c.classes!.slug!,
+          const existingGroupRepoId = groupMembership.assignment_groups.repositories[0]?.id;
+          let liveGroupUsernames: string[] | null = null;
+          if (existingGroupRepoId !== undefined) {
+            const { data: liveExistingRepo, error: liveExistingErr } = await adminSupabase
+              .from("repositories")
+              .select("id, is_github_ready, archive_generation, synced_repo_sha, assignment_group_id")
+              .eq("id", existingGroupRepoId)
+              .maybeSingle();
+            if (liveExistingErr) throw liveExistingErr;
+            if (!liveExistingRepo || (!liveExistingRepo.is_github_ready && liveExistingRepo.synced_repo_sha === null)) {
+              if (
+                liveExistingRepo &&
+                liveExistingRepo.archive_generation > 0 &&
+                liveExistingRepo.synced_repo_sha === null
+              ) {
+                const { error: reprovErr } = await adminSupabase.rpc("ensure_group_repo_creation_if_archived", {
+                  p_repository_id: liveExistingRepo.id
+                });
+                if (reprovErr) throw reprovErr;
+              }
+              return assignment;
+            }
+            if (liveExistingRepo.assignment_group_id) {
+              liveGroupUsernames = await resolveLiveGroupUsernames(adminSupabase, liveExistingRepo.assignment_group_id);
+              // Revalidate readiness and archive_generation AFTER reading live group membership
+              // so a concurrent last-member leave + rejoin cannot pair the old ready state with
+              // the new generation's members and grant access to the previous repository.
+              const { data: recheckedExistingRepo, error: recheckExistingErr } = await adminSupabase
+                .from("repositories")
+                .select("id, is_github_ready, archive_generation, synced_repo_sha")
+                .eq("id", liveExistingRepo.id)
+                .maybeSingle();
+              if (recheckExistingErr) throw recheckExistingErr;
+              if (
+                !recheckedExistingRepo ||
+                recheckedExistingRepo.archive_generation !== liveExistingRepo.archive_generation ||
+                (!recheckedExistingRepo.is_github_ready && recheckedExistingRepo.synced_repo_sha === null)
+              ) {
+                if (
+                  recheckedExistingRepo &&
+                  !recheckedExistingRepo.is_github_ready &&
+                  recheckedExistingRepo.archive_generation > 0 &&
+                  recheckedExistingRepo.synced_repo_sha === null
+                ) {
+                  const { error: reprovErr } = await adminSupabase.rpc("ensure_group_repo_creation_if_archived", {
+                    p_repository_id: recheckedExistingRepo.id
+                  });
+                  if (reprovErr) throw reprovErr;
+                }
+                return assignment;
+              }
+            }
+          }
+          const effectiveGroupUsernames =
+            liveGroupUsernames ??
             group.assignment_groups_members
               .filter((m) => m.user_roles) // Needed to not barf when a student is removed from the class
               .filter((m) => m.user_roles.users.github_username)
-              .map((m) => m.user_roles.users.github_username!),
-            jobScope
+              .map((m) => m.user_roles.users.github_username!);
+          jobScope?.addBreadcrumb({
+            category: "github",
+            message: `Syncing permissions for ${syncTargetRepoName}, groupMemberUsernames: ${effectiveGroupUsernames.join(", ")}`,
+            level: "info"
+          });
+          await permLease.ensureLease(true);
+          const { madeChanges: madeChangesForRepo } = await getGitProvider().syncRepoPermissions(
+            syncTargetOrg,
+            syncTargetRepoName,
+            c.classes!.slug!,
+            effectiveGroupUsernames,
+            jobScope,
+            { signal: permLease.signal }
           );
           if (madeChangesForRepo) {
             madeChanges = true;
@@ -466,7 +704,16 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
           }
         } catch (e) {
           Sentry.captureException(e, jobScope);
-          errorMessages.push(`Error syncing repo permissions for ${repoName}`);
+          errorMessages.push(`Error syncing repo permissions for ${syncTargetRepoName}`);
+        } finally {
+          if (permLease) {
+            await permLease.release().catch((releaseErr) => {
+              console.warn(
+                `Failed to release permission sync lease for ${syncTargetOrg}/${syncTargetRepoName}:`,
+                releaseErr
+              );
+            });
+          }
         }
       });
     })
@@ -519,13 +766,34 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
           assignment_id: assignment.id,
           repository: `${assignment.classes!.github_org}/${repoName}`
         })
-        .select("id")
+        .select("id, created_at")
         .single();
       if (error) {
         Sentry.captureException(error, jobScope);
         throw new UserVisibleError(`Error inserting repo: ${error}`);
       }
 
+      const createdRepoRef: { id?: number; created?: boolean } = {};
+      const compensateOrphanedIndividualRepo = async () => {
+        if (createdRepoRef.created !== true || typeof createdRepoRef.id !== "number") return;
+        const { error: compensateErr } = await adminSupabase.rpc("enqueue_github_archive_repo", {
+          p_class_id: assignment.class_id!,
+          p_org: assignment.classes!.github_org!,
+          p_repo: repoName,
+          p_debug_id: `compensate-user-sync-create-${dbRepo!.id}`,
+          p_git_provider: "github",
+          p_queue_name: "async_calls",
+          p_original_enqueued_at: dbRepo!.created_at,
+          p_expected_repo_id: createdRepoRef.id
+        });
+        if (compensateErr) {
+          throw new Error(
+            `Repository ${assignment.classes!.github_org!}/${repoName} lost its DB owner after creation; failed to enqueue compensating archive: ${compensateErr.message}`
+          );
+        }
+      };
+
+      let createLease: CreateRepoLeaseHandle | null = null;
       try {
         jobScope?.addBreadcrumb({
           category: "github",
@@ -548,38 +816,122 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
           repairKinds.add("individual_repo_create");
           return `e2e-skip-${repoName}`;
         }
+        createLease = await acquireCreateRepoLease(
+          adminSupabase,
+          assignment.classes!.github_org!,
+          repoName,
+          dbRepo!.created_at
+        );
+        const isIndivRepoStillOwned = async (): Promise<boolean> => {
+          const { data: liveRow, error: liveErr } = await adminSupabase
+            .from("repositories")
+            .select("id, archive_generation")
+            .eq("id", dbRepo!.id)
+            .maybeSingle();
+          if (liveErr) throw liveErr;
+          return Boolean(liveRow && liveRow.archive_generation === 0);
+        };
+        if (!(await isIndivRepoStillOwned())) {
+          return;
+        }
         const new_repo_sha = await getGitProvider().createRepo(
           assignment.classes!.github_org!,
           repoName,
           assignment.template_repo,
-          {},
+          {
+            create_enqueued_at: dbRepo!.created_at,
+            created_repo_ref: createdRepoRef,
+            ensure_create_lease: () => createLease!.ensureLease(true),
+            promote_create_lease: () => createLease!.promoteToActive(),
+            create_lease_id: createLease.leaseId,
+            create_lease_signal: createLease.signal
+          },
           jobScope
         );
-        await getGitProvider().syncRepoPermissions(
+        await createLease.ensureLease(true);
+        if (!(await isIndivRepoStillOwned())) {
+          await compensateOrphanedIndividualRepo();
+          return;
+        }
+        if (createdRepoRef.created === true && new_repo_sha) {
+          await persistProvisionedRepoBaselines(
+            adminSupabase,
+            {
+              repoId: dbRepo!.id,
+              expectedArchiveGeneration: 0,
+              syncedRepoSha: new_repo_sha,
+              syncedHandoutSha: assignment.latest_template_sha
+            },
+            jobScope
+          );
+        }
+        const creationPermLease = await acquireCreateRepoLease(
+          adminSupabase,
           assignment.classes!.github_org!,
           repoName,
-          courseSlug!,
-          [githubUsername],
-          jobScope
+          undefined,
+          { leaseKind: "permission_sync" }
         );
-        const { error: readyError } = await adminSupabase
-          .from("repositories")
-          .update({
-            synced_repo_sha: new_repo_sha,
-            synced_handout_sha: assignment.latest_template_sha,
-            is_github_ready: true
-          })
-          .eq("id", dbRepo!.id);
+        try {
+          await createLease.ensureLease(true);
+          await creationPermLease.ensureLease(true);
+          if (!(await isIndivRepoStillOwned())) {
+            await compensateOrphanedIndividualRepo();
+            return;
+          }
+          await getGitProvider().syncRepoPermissions(
+            assignment.classes!.github_org!,
+            repoName,
+            courseSlug!,
+            [githubUsername],
+            jobScope,
+            { signal: AbortSignal.any([createLease.signal, creationPermLease.signal]) }
+          );
+        } finally {
+          await creationPermLease.release().catch((releaseErr) => {
+            console.warn(
+              `Failed to release creation-time permission sync lease for ${assignment.classes!.github_org!}/${repoName}:`,
+              releaseErr
+            );
+          });
+        }
+        await createLease.ensureLease(true);
+        const { data: readyOk, error: readyError } = await adminSupabase.rpc("mark_github_repository_ready", {
+          p_repo_id: dbRepo!.id,
+          ...(createdRepoRef.created === true ? { p_synced_repo_sha: new_repo_sha } : {}),
+          ...(createdRepoRef.created === true && assignment.latest_template_sha
+            ? { p_synced_handout_sha: assignment.latest_template_sha }
+            : {}),
+          p_expected_archive_generation: 0
+        });
         // The repo exists on GitHub but the row still says otherwise: a real failure, and one the
         // reconciler repairs. Throwing routes it through the same catch as a createRepo failure
         // rather than reporting a completed repair.
         if (readyError) {
           throw readyError;
         }
+        if (readyOk !== true) {
+          await compensateOrphanedIndividualRepo();
+          return;
+        }
         repairKinds.add("individual_repo_create");
 
         return new_repo_sha;
       } catch (e) {
+        if (e instanceof SupersededCreateRepoError) {
+          return;
+        }
+        if (createdRepoRef.created === true && typeof createdRepoRef.id === "number") {
+          const { data: liveRow, error: liveErr } = await adminSupabase
+            .from("repositories")
+            .select("id, archive_generation")
+            .eq("id", dbRepo!.id)
+            .maybeSingle();
+          if (!liveErr && (!liveRow || liveRow.archive_generation !== 0)) {
+            await compensateOrphanedIndividualRepo();
+            return;
+          }
+        }
         Sentry.captureException(e, jobScope);
         errorMessages.push(`Error creating repo: ${repoName}`);
         // Keep the row so the reconciler + self-healing createRepo can auto-repair a transient
@@ -587,7 +939,17 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
         // reconciler). Only a terminal (non-retryable) failure records creation_error to park the
         // row for an instructor (matches the group path above and autograder-create-repos-for-student).
         if (e instanceof NonRetryableRepoError) {
-          await adminSupabase.from("repositories").update({ creation_error: e.message }).eq("id", dbRepo!.id);
+          await adminSupabase
+            .from("repositories")
+            .update({ creation_error: e.message })
+            .eq("id", dbRepo!.id)
+            .eq("archive_generation", 0);
+        }
+      } finally {
+        if (createLease) {
+          await createLease.release().catch((releaseErr) => {
+            console.warn("Failed to release repository create lease:", releaseErr);
+          });
         }
       }
     });
@@ -602,8 +964,29 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
       // repository's timings.
       const jobScope = scope?.clone() ?? scope;
       jobScope?.setTag("repository", repo.repository);
+      const [orgName, repoName] = repo.repository.split("/");
+      let permLease: Awaited<ReturnType<typeof acquireCreateRepoLease>> | null = null;
       try {
-        const [orgName, repoName] = repo.repository.split("/");
+        permLease = await acquireCreateRepoLease(adminSupabase, orgName, repoName, undefined, {
+          leaseKind: "permission_sync"
+        });
+        // Re-check live readiness / archive_generation before granting access so a group repo
+        // awaiting archival + recreation never receives permissions on the previous repo.
+        const { data: liveRepo, error: liveRepoError } = await adminSupabase
+          .from("repositories")
+          .select("id, is_github_ready, archive_generation, synced_repo_sha")
+          .eq("id", repo.id)
+          .maybeSingle();
+        if (liveRepoError) throw liveRepoError;
+        if (!liveRepo || (!liveRepo.is_github_ready && liveRepo.synced_repo_sha === null)) {
+          if (liveRepo && liveRepo.archive_generation > 0 && liveRepo.synced_repo_sha === null) {
+            const { error: reprovErr } = await adminSupabase.rpc("ensure_group_repo_creation_if_archived", {
+              p_repository_id: liveRepo.id
+            });
+            if (reprovErr) throw reprovErr;
+          }
+          return;
+        }
         const classSlug = classes.find((c) => c.class_id === repo.class_id)?.classes?.slug;
         if (classSlug) {
           jobScope?.addBreadcrumb({
@@ -611,12 +994,14 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
             message: `Syncing permissions for ${repo.repository}, githubUsername: ${githubUsername}`,
             level: "info"
           });
+          await permLease.ensureLease(true);
           const { madeChanges: madeChangesForRepo } = await getGitProvider().syncRepoPermissions(
             orgName,
             repoName,
             classSlug,
             [githubUsername],
-            jobScope
+            jobScope,
+            { signal: permLease.signal }
           );
           if (madeChangesForRepo) {
             madeChanges = true;
@@ -626,6 +1011,12 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
       } catch (e) {
         Sentry.captureException(e, jobScope);
         errorMessages.push(`Error syncing permissions for repo: ${repo.repository}`);
+      } finally {
+        if (permLease) {
+          await permLease.release().catch((releaseErr) => {
+            console.warn(`Failed to release permission sync lease for ${orgName}/${repoName}:`, releaseErr);
+          });
+        }
       }
     });
 
@@ -638,31 +1029,76 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
       // repository's timings.
       const jobScope = scope?.clone() ?? scope;
       jobScope?.setTag("repository", repo.repository);
+      const [orgName, repoName] = repo.repository.split("/");
+      let permLease: Awaited<ReturnType<typeof acquireCreateRepoLease>> | null = null;
       try {
-        const [orgName, repoName] = repo.repository.split("/");
+        permLease = await acquireCreateRepoLease(adminSupabase, orgName, repoName, undefined, {
+          leaseKind: "permission_sync"
+        });
+        // Re-check live readiness / archive_generation before granting access so a group repo
+        // awaiting archival + recreation never receives permissions on the previous repo.
+        const { data: liveRepo, error: liveRepoError } = await adminSupabase
+          .from("repositories")
+          .select("id, is_github_ready, archive_generation, synced_repo_sha, assignment_group_id")
+          .eq("id", repo.id)
+          .maybeSingle();
+        if (liveRepoError) throw liveRepoError;
+        if (!liveRepo || (!liveRepo.is_github_ready && liveRepo.synced_repo_sha === null)) {
+          if (liveRepo && liveRepo.archive_generation > 0 && liveRepo.synced_repo_sha === null) {
+            const { error: reprovErr } = await adminSupabase.rpc("ensure_group_repo_creation_if_archived", {
+              p_repository_id: liveRepo.id
+            });
+            if (reprovErr) throw reprovErr;
+          }
+          return;
+        }
         const classSlug = classes.find((c) => c.class_id === repo.class_id)?.classes?.slug;
 
-        // Find the assignment group for this repo
-        const groupMembership = classes
-          .flatMap((c) => c!.profiles!.assignment_groups_members!)
-          .find((gm) => gm.assignment_groups.repositories.some((r) => r.id === repo.id));
-
-        if (classSlug && groupMembership) {
-          const groupMemberUsernames = groupMembership.assignment_groups.assignment_groups_members
-            .filter((m) => m.user_roles && m.user_roles.users.github_username)
-            .map((m) => m.user_roles.users.github_username!);
+        if (classSlug && liveRepo.assignment_group_id) {
+          // Resolve live eligible members so a leave+rejoin that completed while earlier GitHub
+          // operations ran never syncs the departed generation's membership onto the new repo.
+          const groupMemberUsernames = await resolveLiveGroupUsernames(adminSupabase, liveRepo.assignment_group_id);
+          // Revalidate readiness and archive_generation AFTER resolving live members so a
+          // concurrent last-member leave + rejoin between the initial read and
+          // resolveLiveGroupUsernames cannot grant the new group access to the previous repo.
+          const { data: recheckedRepo, error: recheckError } = await adminSupabase
+            .from("repositories")
+            .select("id, is_github_ready, archive_generation, synced_repo_sha")
+            .eq("id", liveRepo.id)
+            .maybeSingle();
+          if (recheckError) throw recheckError;
+          if (
+            !recheckedRepo ||
+            recheckedRepo.archive_generation !== liveRepo.archive_generation ||
+            (!recheckedRepo.is_github_ready && recheckedRepo.synced_repo_sha === null)
+          ) {
+            if (
+              recheckedRepo &&
+              !recheckedRepo.is_github_ready &&
+              recheckedRepo.archive_generation > 0 &&
+              recheckedRepo.synced_repo_sha === null
+            ) {
+              const { error: reprovErr } = await adminSupabase.rpc("ensure_group_repo_creation_if_archived", {
+                p_repository_id: recheckedRepo.id
+              });
+              if (reprovErr) throw reprovErr;
+            }
+            return;
+          }
 
           jobScope?.addBreadcrumb({
             category: "github",
             message: `Syncing permissions for ${repo.repository}, groupMemberUsernames: ${groupMemberUsernames.join(", ")}`,
             level: "info"
           });
+          await permLease.ensureLease(true);
           const { madeChanges: madeChangesForRepo } = await getGitProvider().syncRepoPermissions(
             orgName,
             repoName,
             classSlug,
             groupMemberUsernames,
-            jobScope
+            jobScope,
+            { signal: permLease.signal }
           );
           if (madeChangesForRepo) {
             madeChanges = true;
@@ -672,6 +1108,12 @@ async function ensureAllReposExist(userID: string, githubUsername: string, scope
       } catch (e) {
         Sentry.captureException(e, jobScope);
         errorMessages.push(`Error syncing permissions for repo: ${repo.repository}`);
+      } finally {
+        if (permLease) {
+          await permLease.release().catch((releaseErr) => {
+            console.warn(`Failed to release permission sync lease for ${orgName}/${repoName}:`, releaseErr);
+          });
+        }
       }
     });
 

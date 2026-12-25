@@ -1006,6 +1006,7 @@
     ]
   },
   "github_orgs": { "kind": "table", "fks": [] },
+  "github_repo_create_leases": { "kind": "table", "fks": [] },
   "gradebook_column_groups": {
     "kind": "table",
     "fks": [

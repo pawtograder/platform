@@ -57,10 +57,12 @@ function fakeSupabase(toSha: string, options: FakeOptions = {}) {
       q.table === "repositories" &&
       !isUpdate &&
       typeof select === "string" &&
-      select.startsWith("synced_handout_sha")
+      select.includes("synced_handout_sha")
     ) {
       return {
         data: {
+          is_github_ready: true,
+          archive_generation: 0,
           synced_handout_sha: null,
           synced_repo_sha: null,
           desired_handout_sha: toSha,

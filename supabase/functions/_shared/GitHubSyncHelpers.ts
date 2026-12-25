@@ -1410,20 +1410,22 @@ export async function updateRefWithExpectedHead(
   branchName: string,
   expectedSha: string,
   newSha: string,
-  scope?: Sentry.Scope
+  scope?: Sentry.Scope,
+  signal?: AbortSignal,
+  archiveGeneration?: number
 ): Promise<boolean> {
   const [owner, name] = repoFullName.split("/");
-  try {
-    let repositoryId = repositoryNodeIds.get(repoFullName);
-    if (!repositoryId) {
-      const lookup = await octokit.graphql<{ repository?: { id?: string } }>(
-        `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }`,
-        { owner, name }
-      );
-      repositoryId = lookup?.repository?.id;
-      if (!repositoryId) return false;
-      repositoryNodeIds.set(repoFullName, repositoryId);
-    }
+  const requestOption = signal ? { request: { signal } } : {};
+  const cacheKey = archiveGeneration !== undefined ? `${repoFullName}#gen:${archiveGeneration}` : repoFullName;
+  const fetchRepositoryNodeId = async (): Promise<string | undefined> => {
+    const lookup = await octokit.graphql<{ repository?: { id?: string } }>(
+      `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { id } }`,
+      { owner, name, ...requestOption }
+    );
+    return lookup?.repository?.id;
+  };
+  const runUpdateRefs = async (repositoryId: string) => {
+    assertSyncSignalActive(signal);
     await octokit.graphql(`mutation($input: UpdateRefsInput!) { updateRefs(input: $input) { clientMutationId } }`, {
       input: {
         repositoryId,
@@ -1436,11 +1438,48 @@ export async function updateRefWithExpectedHead(
           }
         ]
       },
-      headers: { "GraphQL-Features": "update_refs" }
+      headers: { "GraphQL-Features": "update_refs" },
+      ...requestOption
     });
+  };
+  try {
+    assertSyncSignalActive(signal);
+    const cachedId = repositoryNodeIds.get(cacheKey);
+    let repositoryId = cachedId;
+    if (!repositoryId) {
+      repositoryId = await fetchRepositoryNodeId();
+      if (!repositoryId) return false;
+      repositoryNodeIds.set(cacheKey, repositoryId);
+    }
+    try {
+      await runUpdateRefs(repositoryId);
+    } catch (mutationError) {
+      if (signal?.aborted || mutationError instanceof github.CreateRepoLeaseLostError) {
+        throw mutationError;
+      }
+      if (!cachedId) {
+        throw mutationError;
+      }
+      // A warm worker may still hold the GraphQL node ID of a previously archived repository under
+      // the same owner/name. Evict the cached ID, re-resolve, and retry once if the node ID changed.
+      repositoryNodeIds.delete(cacheKey);
+      const freshId = await fetchRepositoryNodeId();
+      if (!freshId || freshId === cachedId) {
+        throw mutationError;
+      }
+      repositoryNodeIds.set(cacheKey, freshId);
+      await runUpdateRefs(freshId);
+    }
     scope?.setTag("sync_branch_reset_mode", "compare_and_swap");
     return true;
   } catch (error) {
+    if (signal?.aborted || error instanceof github.CreateRepoLeaseLostError) {
+      throw signal?.aborted
+        ? signal.reason instanceof Error
+          ? signal.reason
+          : new Error("Handout sync aborted")
+        : error;
+    }
     scope?.setTag("sync_branch_reset_mode", "rest_fallback");
     scope?.addBreadcrumb({
       message:
@@ -1713,6 +1752,40 @@ async function assertSyncBranchSafeToReset(
  * @returns `unresolved`, the files left to the student, and `committed`, false when every
  *          file was left to them and there was nothing to commit at all.
  */
+function assertSyncSignalActive(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("Handout sync aborted");
+  }
+}
+
+function wrapOctokitWithAbortSignal<
+  T extends { request: (...args: any[]) => Promise<any>; graphql?: (...args: any[]) => Promise<any> }
+>(octokit: T, signal?: AbortSignal): T {
+  if (!signal) return octokit;
+  return new Proxy(octokit, {
+    get(target, prop, receiver) {
+      if (prop === "request" || (prop === "graphql" && typeof target.graphql === "function")) {
+        return (firstArg: unknown, options?: Record<string, unknown>) => {
+          assertSyncSignalActive(signal);
+          const mergedOptions =
+            options && typeof options === "object"
+              ? {
+                  ...options,
+                  request: {
+                    ...((options.request as Record<string, unknown> | undefined) ?? {}),
+                    signal
+                  }
+                }
+              : { request: { signal } };
+          const fn = target[prop] as (a: unknown, o?: Record<string, unknown>) => Promise<unknown>;
+          return fn.call(target, firstArg, mergedOptions);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    }
+  });
+}
+
 export async function createBranchAndCommit(
   repoFullName: string,
   branchName: string,
@@ -1722,12 +1795,16 @@ export async function createBranchAndCommit(
   scope?: Sentry.Scope,
   templateRepo?: string,
   templateSha?: string,
-  studentModified: Map<string, UnresolvedReason> = new Map()
+  studentModified: Map<string, UnresolvedReason> = new Map(),
+  signal?: AbortSignal,
+  archiveGeneration?: number
 ): Promise<{ unresolved: UnresolvedFile[]; committed: boolean }> {
-  const octokit = await github.getOctoKit(repoFullName, scope);
-  if (!octokit) {
+  assertSyncSignalActive(signal);
+  const rawOctokit = await github.getOctoKit(repoFullName, scope);
+  if (!rawOctokit) {
     throw new Error(`No octokit found for repository ${repoFullName}`);
   }
+  const octokit = wrapOctokitWithAbortSignal(rawOctokit, signal);
 
   const [owner, repo] = repoFullName.split("/");
   scope?.setTag("owner", owner);
@@ -1770,7 +1847,18 @@ export async function createBranchAndCommit(
       if (validatedHead === baseSha) {
         scope?.setTag("sync_branch_reset_mode", "already_at_base");
         newRef = { ref: `refs/heads/${branchName}` };
-      } else if (await updateRefWithExpectedHead(octokit, repoFullName, branchName, validatedHead, baseSha, scope)) {
+      } else if (
+        await updateRefWithExpectedHead(
+          octokit,
+          repoFullName,
+          branchName,
+          validatedHead,
+          baseSha,
+          scope,
+          signal,
+          archiveGeneration
+        )
+      ) {
         // The reset was a compare-and-swap against the head the check above authorized, so a
         // push that landed in between was rejected by GitHub rather than discarded by us.
         newRef = { ref: `refs/heads/${branchName}` };
@@ -2265,7 +2353,16 @@ export async function createBranchAndCommit(
     // nothing here worth risking a student's commit for: the branch points at a commit already
     // in their history, and the next attempt reads it as safe to reset (no commits ahead of the
     // base) and, since it is already AT the base, leaves it alone entirely.
-    const deleted = await updateRefWithExpectedHead(octokit, repoFullName, branchName, baseSha, GIT_NULL_OID, scope);
+    const deleted = await updateRefWithExpectedHead(
+      octokit,
+      repoFullName,
+      branchName,
+      baseSha,
+      GIT_NULL_OID,
+      scope,
+      signal,
+      archiveGeneration
+    );
     if (!deleted) {
       scope?.setTag("sync_empty_branch_retained", "true");
       scope?.addBreadcrumb({
@@ -2313,12 +2410,15 @@ export async function createPullRequest(
   title: string,
   body: string,
   adminSupabase: SupabaseClient<Database>,
-  scope?: Sentry.Scope
+  scope?: Sentry.Scope,
+  signal?: AbortSignal
 ): Promise<number> {
-  const octokit = await github.getOctoKit(repoFullName, scope);
-  if (!octokit) {
+  assertSyncSignalActive(signal);
+  const rawOctokit = await github.getOctoKit(repoFullName, scope);
+  if (!rawOctokit) {
     throw new Error(`No octokit found for repository ${repoFullName}`);
   }
+  const octokit = wrapOctokitWithAbortSignal(rawOctokit, signal);
 
   const [owner, repo] = repoFullName.split("/");
 
@@ -2663,12 +2763,15 @@ export async function findExistingSyncPR(
 export async function attemptAutoMerge(
   repoFullName: string,
   prNumber: number,
-  scope?: Sentry.Scope
+  scope?: Sentry.Scope,
+  signal?: AbortSignal
 ): Promise<{ merged: boolean; mergeSha?: string }> {
-  const octokit = await github.getOctoKit(repoFullName, scope);
-  if (!octokit) {
+  assertSyncSignalActive(signal);
+  const rawOctokit = await github.getOctoKit(repoFullName, scope);
+  if (!rawOctokit) {
     throw new Error(`No octokit found for repository ${repoFullName}`);
   }
+  const octokit = wrapOctokitWithAbortSignal(rawOctokit, signal);
 
   const [owner, repo] = repoFullName.split("/");
 
@@ -2899,15 +3002,26 @@ export async function syncRepositoryToHandout(params: {
    * `classifyHandoutDirection` in github-async-worker.
    */
   diffStrategy?: HandoutDiffStrategy;
+  /**
+   * Optional cancellation signal (combining worker shutdown + archive lease loss). Checked before
+   * and after rate-limiter waits and attached to every GitHub mutation so a stalled sync whose
+   * lease expired cannot mutate a replacement repository under the same name.
+   */
+  signal?: AbortSignal;
+  /** Repository incarnation generation used to scope cached GraphQL node IDs across leave+rejoin recreations. */
+  archiveGeneration?: number;
 }): Promise<SyncResult> {
+  assertSyncSignalActive(params.signal);
   const org = params.repositoryFullName.split("/")[0];
   const limiter = getSyncLimiter(org);
   const { adminSupabase } = params;
   const createContentLimiter = getCreateContentLimiter(org);
   console.log("Waiting for outer sync limiter to be available", org);
   return await limiter.schedule(async () => {
+    assertSyncSignalActive(params.signal);
     console.log("Waiting for inner sync limiter to be available", org);
     return await createContentLimiter.schedule(async () => {
+      assertSyncSignalActive(params.signal);
       // Wrap the sync operation in the rate limiter
       // Named fields only: `params` carries `adminSupabase`, and logging the client prints the
       // service_role key (its `supabaseKey` and the Authorization/apikey headers) into the logs.
@@ -2929,7 +3043,8 @@ export async function syncRepositoryToHandout(params: {
         autoMerge = true,
         waitBeforeMerge = 2000,
         scope,
-        diffStrategy = "descendant"
+        diffStrategy = "descendant",
+        signal
       } = params;
       scope?.setTag("repository", repositoryFullName);
       scope?.setTag("template_repo", templateRepo);
@@ -3201,8 +3316,10 @@ export async function syncRepositoryToHandout(params: {
 
           // Only clean up branch if NO PR exists (safe to delete)
           if (!existingPR?.exists) {
-            const octokit = await github.getOctoKit(repositoryFullName, scope);
-            if (octokit) {
+            assertSyncSignalActive(signal);
+            const rawOctokit = await github.getOctoKit(repositoryFullName, scope);
+            if (rawOctokit) {
+              const octokit = wrapOctokitWithAbortSignal(rawOctokit, signal);
               const [owner, repo] = repositoryFullName.split("/");
               try {
                 await octokit.request("DELETE /repos/{owner}/{repo}/git/refs/{ref}", {
@@ -3210,7 +3327,8 @@ export async function syncRepositoryToHandout(params: {
                   repo,
                   ref: `heads/${branchName}`
                 });
-              } catch {
+              } catch (delErr) {
+                if (signal?.aborted) throw delErr;
                 // Branch doesn't exist, which is fine
               }
             }
@@ -3294,7 +3412,9 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
             scope,
             templateRepo,
             toSha,
-            studentModified
+            studentModified,
+            signal,
+            params.archiveGeneration
           );
         const { unresolved, committed } = isHeavySync ? await withHeavySyncLock(runCommit) : await runCommit();
 
@@ -3345,10 +3465,12 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
             prTitle,
             prBody,
             adminSupabase,
-            scope
+            scope,
+            signal
           );
           prUrl = `https://github.com/${repositoryFullName}/pull/${prNumber}`;
         } catch (error) {
+          if (signal?.aborted) throw error;
           const errorMessage = error instanceof Error ? error.message : String(error);
 
           // Handle case where there are no commits between branches (repo already up to date)
@@ -3360,8 +3482,10 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
             });
 
             // Clean up the branch we created
-            const octokit = await github.getOctoKit(repositoryFullName, scope);
-            if (octokit) {
+            assertSyncSignalActive(signal);
+            const rawOctokit = await github.getOctoKit(repositoryFullName, scope);
+            if (rawOctokit) {
+              const octokit = wrapOctokitWithAbortSignal(rawOctokit, signal);
               const [owner, repo] = repositoryFullName.split("/");
               try {
                 await octokit.request("DELETE /repos/{owner}/{repo}/git/refs/{ref}", {
@@ -3369,7 +3493,8 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
                   repo,
                   ref: `heads/${branchName}`
                 });
-              } catch {
+              } catch (delErr) {
+                if (signal?.aborted) throw delErr;
                 // Ignore cleanup errors
               }
             }
@@ -3420,9 +3545,27 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
         let mergeSha: string | undefined;
 
         if (effectiveAutoMerge) {
-          // Wait for GitHub to update mergeable state
-          await new Promise((resolve) => setTimeout(resolve, waitBeforeMerge));
-          const mergeResult = await attemptAutoMerge(repositoryFullName, prNumber, scope);
+          // Wait for GitHub to update mergeable state (waking up immediately if aborted)
+          if (signal) {
+            await new Promise<void>((resolve, reject) => {
+              if (signal.aborted) {
+                reject(signal.reason instanceof Error ? signal.reason : new Error("Handout sync aborted"));
+                return;
+              }
+              const onAbort = () => {
+                clearTimeout(timerId);
+                reject(signal.reason instanceof Error ? signal.reason : new Error("Handout sync aborted"));
+              };
+              const timerId = setTimeout(() => {
+                signal.removeEventListener("abort", onAbort);
+                resolve();
+              }, waitBeforeMerge);
+              signal.addEventListener("abort", onAbort, { once: true });
+            });
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, waitBeforeMerge));
+          }
+          const mergeResult = await attemptAutoMerge(repositoryFullName, prNumber, scope, signal);
           merged = mergeResult.merged;
           mergeSha = mergeResult.mergeSha;
         }
@@ -3440,6 +3583,9 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
           unresolved_paths: unresolved.length > 0 ? unresolved.map((f) => f.path) : undefined
         };
       } catch (error) {
+        if (signal?.aborted) {
+          throw signal.reason instanceof Error ? signal.reason : error;
+        }
         console.trace(error);
         if (error instanceof TerminalSyncError) {
           // One repository's own problem, and one the instructor or the student can act on.
@@ -3495,4 +3641,365 @@ export async function resolveTemplateRepos(
     handout: row.handout_template_repo ?? DEFAULT_HANDOUT_TEMPLATE_REPO,
     solution: row.solution_template_repo ?? DEFAULT_SOLUTION_TEMPLATE_REPO
   };
+}
+
+/**
+ * Shared generation- and readiness-fenced repository update for a merged `sync-to-*` pull request.
+ * Used by BOTH `github-repo-webhook` (inline happy path after verifying immutable GitHub repo ID)
+ * and `github-async-worker`'s `reconcile_sync_pr_merge` durable retry job (when the webhook hit a
+ * transient GitHub API outage or rate limit during identity verification).
+ */
+export async function applySyncPrMergeUpdate(params: {
+  adminSupabase: SupabaseClient<Database>;
+  repo: {
+    id: number;
+    is_github_ready: boolean | null;
+    archive_generation: number;
+    synced_repo_sha: string | null;
+    synced_handout_sha: string | null;
+    desired_handout_sha: string | null;
+    sync_data: unknown;
+    sync_blocked_at: string | null;
+  };
+  branchName: string;
+  prNumber: number;
+  prUrl: string;
+  effectiveMergeSha: string;
+  mergedBy?: string | null;
+  mergedAt?: string | null;
+  scope?: Sentry.Scope;
+  beforeRetry?: () => Promise<void>;
+  octokit?: Pick<NonNullable<Awaited<ReturnType<typeof github.getOctoKit>>>, "request">;
+  repoFullName?: string;
+  signal?: AbortSignal;
+}): Promise<{ syncedSha: string }> {
+  const {
+    adminSupabase,
+    repo,
+    branchName,
+    prNumber,
+    prUrl,
+    effectiveMergeSha,
+    mergedBy,
+    mergedAt,
+    scope,
+    beforeRetry,
+    octokit,
+    repoFullName,
+    signal
+  } = params;
+  const shortSha = branchName.replace("sync-to-", "");
+  const MAX_CAS_ATTEMPTS = 4;
+  let currentRepo = repo;
+  const ancestryCache = new Map<string, boolean>();
+
+  const isExistingBaselineAheadOrEqual = async (existingRepoSha: string): Promise<boolean> => {
+    if (!octokit || !repoFullName) return false;
+    if (ancestryCache.has(existingRepoSha)) {
+      return ancestryCache.get(existingRepoSha)!;
+    }
+    const slashIdx = repoFullName.indexOf("/");
+    if (slashIdx <= 0) return false;
+    const owner = repoFullName.slice(0, slashIdx);
+    const repoName = repoFullName.slice(slashIdx + 1);
+    assertSyncSignalActive(signal);
+    try {
+      const { data: comparison } = await octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
+        owner,
+        repo: repoName,
+        basehead: `${effectiveMergeSha}...${existingRepoSha}`,
+        ...(signal ? { request: { signal } } : {})
+      });
+      // `ahead` or `identical` proves `existingRepoSha` already contains `effectiveMergeSha`
+      // in git history, even if a later blocker/error replaced `sync_data`.
+      const supersedes = comparison.status === "ahead" || comparison.status === "identical";
+      ancestryCache.set(existingRepoSha, supersedes);
+      return supersedes;
+    } catch (compareErr) {
+      const status = (compareErr as { status?: number } | null)?.status;
+      if (status === 404) {
+        // Force-pushed or GC'd commit; cannot prove ancestry via compare, fall back to metadata checks.
+        ancestryCache.set(existingRepoSha, false);
+        return false;
+      }
+      throw compareErr;
+    }
+  };
+
+  let resolvedFullSha: string | null = null;
+
+  for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+    if (currentRepo.desired_handout_sha?.startsWith(shortSha)) {
+      resolvedFullSha = currentRepo.desired_handout_sha;
+    } else if (currentRepo.synced_handout_sha?.startsWith(shortSha)) {
+      resolvedFullSha = currentRepo.synced_handout_sha;
+    }
+    const syncedSha = resolvedFullSha ?? shortSha;
+
+    const priorSyncData = (currentRepo.sync_data ?? {}) as Record<string, unknown> & {
+      status?: string;
+      blocked_handout_sha?: string;
+      unresolved_paths?: string[];
+      last_sync_error?: string;
+      terminal_reason?: string;
+      branch_name?: string;
+      pr_number?: number;
+      pr_url?: string;
+      pr_state?: string;
+      merge_sha?: string | null;
+      merged_by?: string;
+      merged_at?: string;
+      msg_id?: number | string | null;
+      last_sync_attempt?: string;
+    };
+
+    // Guard against delayed retries reverting a newer completed sync, while distinguishing PR
+    // creation order (`pr_number`) from actual merge order (`merged_at` + Git commit ancestry)
+    // and distinguishing a newer *open* PR from a newer *merged* PR:
+    //   1. A different sync PR was already *merged* strictly later (verified via `merged_at`
+    //      timestamps when both are present, falling back to `pr_number` only when timestamps
+    //      tie or when neither timestamps nor Git commit ancestry are available).
+    //   2. A newer handout revision (e.g. direct fast-forward merge or git sync) already brought
+    //      `synced_handout_sha` up to `desired_handout_sha` for a different revision (when this
+    //      merge did not occur strictly later than the recorded merge).
+    //   3. A newer direct non-PR sync (`no_changes_needed` or `merged_via_fork_sync`) already
+    //      recorded a different synced revision after this PR merged (even if `desired_handout_sha`
+    //      subsequently advanced to an even newer handout revision).
+    //   4. This exact merge was already recorded (including webhook metadata, or its baseline was
+    //      already recorded while preserving a newer PR's metadata).
+    //   5. Git commit ancestry proves `currentRepo.synced_repo_sha` already descends from
+    //      `effectiveMergeSha` (protects newer baselines even when a later blocker/error replaced
+    //      the successful sync's `sync_data` fields).
+    const priorMergedAtMs =
+      typeof priorSyncData.merged_at === "string" ? Date.parse(priorSyncData.merged_at) : Number.NaN;
+    const incomingMergedAtMs = typeof mergedAt === "string" ? Date.parse(mergedAt) : Number.NaN;
+    const bothMergedTimestampsValid = Number.isFinite(priorMergedAtMs) && Number.isFinite(incomingMergedAtMs);
+    const incomingMergedStrictlyAfterPrior =
+      priorSyncData.pr_state === "merged" && bothMergedTimestampsValid && incomingMergedAtMs > priorMergedAtMs;
+    const newerMergedPrRecorded =
+      priorSyncData.pr_state === "merged" &&
+      priorSyncData.pr_number !== prNumber &&
+      (bothMergedTimestampsValid
+        ? priorMergedAtMs > incomingMergedAtMs ||
+          (priorMergedAtMs === incomingMergedAtMs &&
+            !octokit &&
+            typeof priorSyncData.pr_number === "number" &&
+            priorSyncData.pr_number > prNumber)
+        : !octokit && typeof priorSyncData.pr_number === "number" && priorSyncData.pr_number > prNumber);
+    const newerOpenPrTracked =
+      typeof priorSyncData.pr_number === "number" &&
+      priorSyncData.pr_number > prNumber &&
+      priorSyncData.pr_state !== "merged";
+    const laterMergeOfOlderPr =
+      priorSyncData.pr_state === "merged" &&
+      typeof priorSyncData.pr_number === "number" &&
+      priorSyncData.pr_number > prNumber;
+    const alreadySyncedToNewerRevision =
+      !incomingMergedStrictlyAfterPrior &&
+      !(laterMergeOfOlderPr && Boolean(octokit)) &&
+      currentRepo.synced_handout_sha !== null &&
+      currentRepo.desired_handout_sha !== null &&
+      currentRepo.synced_handout_sha === currentRepo.desired_handout_sha &&
+      !currentRepo.synced_handout_sha.startsWith(shortSha);
+    const newerDirectSyncRecorded =
+      (priorSyncData.status === "no_changes_needed" || priorSyncData.status === "merged_via_fork_sync") &&
+      currentRepo.synced_handout_sha !== null &&
+      !currentRepo.synced_handout_sha.startsWith(shortSha) &&
+      typeof priorSyncData.last_sync_attempt === "string" &&
+      typeof mergedAt === "string" &&
+      Number.isFinite(Date.parse(priorSyncData.last_sync_attempt)) &&
+      Number.isFinite(Date.parse(mergedAt)) &&
+      Date.parse(priorSyncData.last_sync_attempt) > Date.parse(mergedAt);
+    const missingWebhookMetadata =
+      (mergedBy != null && !priorSyncData.merged_by) || (mergedAt != null && !priorSyncData.merged_at);
+    const alreadyRecordedSameMerge =
+      currentRepo.synced_repo_sha === effectiveMergeSha &&
+      ((priorSyncData.pr_number === prNumber && priorSyncData.pr_state === "merged" && !missingWebhookMetadata) ||
+        (newerOpenPrTracked && currentRepo.synced_handout_sha?.startsWith(shortSha) === true) ||
+        laterMergeOfOlderPr);
+    if (newerMergedPrRecorded || alreadySyncedToNewerRevision || newerDirectSyncRecorded || alreadyRecordedSameMerge) {
+      scope?.setTag(
+        "sync_pr_merge_skipped",
+        alreadyRecordedSameMerge ? "already_recorded" : "superseded_by_newer_sync"
+      );
+      return { syncedSha };
+    }
+    if (
+      currentRepo.synced_repo_sha !== null &&
+      currentRepo.synced_repo_sha !== effectiveMergeSha &&
+      (await isExistingBaselineAheadOrEqual(currentRepo.synced_repo_sha))
+    ) {
+      scope?.setTag("sync_pr_merge_skipped", "superseded_by_newer_commit_baseline");
+      return { syncedSha };
+    }
+
+    const wasBlocked = currentRepo.sync_blocked_at !== null;
+    const blockedRevision = wasBlocked ? priorSyncData.blocked_handout_sha : undefined;
+    const stillBlockedOnNewerRevision = wasBlocked && !blockedRevision?.startsWith(shortSha);
+    scope?.setTag("sync_pr_merge_preserves_block", String(stillBlockedOnNewerRevision));
+    if (newerOpenPrTracked) {
+      scope?.setTag("sync_pr_merge_preserved_newer_open_pr", String(priorSyncData.pr_number));
+    }
+    if (laterMergeOfOlderPr) {
+      scope?.setTag("sync_pr_merge_advanced_after_higher_pr", String(priorSyncData.pr_number));
+    }
+    scope?.setTag("short_sha", shortSha);
+    scope?.setTag("synced_sha", syncedSha);
+    scope?.setTag("merge_sha", effectiveMergeSha);
+
+    const priorMsgId =
+      priorSyncData.msg_id === undefined || priorSyncData.msg_id === null ? null : String(priorSyncData.msg_id);
+    const priorAttempt = typeof priorSyncData.last_sync_attempt === "string" ? priorSyncData.last_sync_attempt : null;
+    const priorPrNumber =
+      priorSyncData.pr_number === undefined || priorSyncData.pr_number === null
+        ? null
+        : String(priorSyncData.pr_number);
+    const priorPrState = typeof priorSyncData.pr_state === "string" ? priorSyncData.pr_state : null;
+    const priorStatus = typeof priorSyncData.status === "string" ? priorSyncData.status : null;
+
+    const samePriorMerge =
+      priorSyncData.pr_number === prNumber &&
+      (!priorSyncData.merge_sha || priorSyncData.merge_sha === effectiveMergeSha);
+    // When a newer PR is still *open* (not yet merged), advance `synced_handout_sha` and
+    // `synced_repo_sha` for this verified older merge while preserving the newer open PR's
+    // `sync_data` metadata intact. When an older-numbered PR merges *after* a higher-numbered
+    // merged PR, advance `synced_repo_sha` (and merge timestamp/SHA) without regressing
+    // `synced_handout_sha` from the newer already-synced handout revision.
+    const nextSyncedHandoutSha =
+      laterMergeOfOlderPr && currentRepo.synced_handout_sha ? currentRepo.synced_handout_sha : syncedSha;
+    const nextSyncData = (
+      newerOpenPrTracked
+        ? { ...priorSyncData }
+        : laterMergeOfOlderPr
+          ? {
+              ...priorSyncData,
+              merge_sha: effectiveMergeSha,
+              ...(mergedAt ? { merged_at: mergedAt } : {}),
+              last_sync_attempt: new Date().toISOString()
+            }
+          : {
+              ...(stillBlockedOnNewerRevision
+                ? {
+                    status: priorSyncData.status,
+                    blocked_handout_sha: blockedRevision,
+                    unresolved_paths: priorSyncData.unresolved_paths,
+                    last_sync_error: priorSyncData.last_sync_error,
+                    terminal_reason: priorSyncData.terminal_reason
+                  }
+                : priorSyncData.branch_name === branchName && priorSyncData.unresolved_paths?.length
+                  ? { unresolved_paths: priorSyncData.unresolved_paths }
+                  : {}),
+              pr_number: prNumber,
+              pr_url: prUrl,
+              pr_state: "merged",
+              branch_name: branchName,
+              last_sync_attempt: new Date().toISOString(),
+              merge_sha: effectiveMergeSha,
+              merged_by: mergedBy ?? (samePriorMerge ? priorSyncData.merged_by : undefined) ?? undefined,
+              merged_at: mergedAt ?? (samePriorMerge ? priorSyncData.merged_at : undefined) ?? undefined
+            }
+    ) as Database["public"]["Tables"]["repositories"]["Update"]["sync_data"];
+    let updateQuery = adminSupabase
+      .from("repositories")
+      .update({
+        synced_handout_sha: nextSyncedHandoutSha,
+        synced_repo_sha: effectiveMergeSha,
+        ...(stillBlockedOnNewerRevision ? {} : { sync_blocked_at: null, sync_block_reason: null }),
+        sync_data: nextSyncData
+      })
+      .eq("id", currentRepo.id)
+      .eq("archive_generation", currentRepo.archive_generation);
+    if (currentRepo.is_github_ready === true) {
+      updateQuery = updateQuery.eq("is_github_ready", true);
+    } else if (currentRepo.is_github_ready === false) {
+      updateQuery = updateQuery.eq("is_github_ready", false);
+    } else {
+      updateQuery = updateQuery.is("is_github_ready", null);
+    }
+    // Optimistic CAS across synced/desired SHAs, block timestamp, and sync_data markers so a
+    // concurrent handout sync (opening a newer PR, recording a block, or advancing SHAs) between
+    // SELECT and UPDATE cannot be silently overwritten; on 0 rows we re-read and reconcile.
+    updateQuery =
+      currentRepo.synced_handout_sha === null
+        ? updateQuery.is("synced_handout_sha", null)
+        : updateQuery.eq("synced_handout_sha", currentRepo.synced_handout_sha);
+    updateQuery =
+      currentRepo.synced_repo_sha === null
+        ? updateQuery.is("synced_repo_sha", null)
+        : updateQuery.eq("synced_repo_sha", currentRepo.synced_repo_sha);
+    updateQuery =
+      currentRepo.desired_handout_sha === null
+        ? updateQuery.is("desired_handout_sha", null)
+        : updateQuery.eq("desired_handout_sha", currentRepo.desired_handout_sha);
+    updateQuery =
+      currentRepo.sync_blocked_at === null
+        ? updateQuery.is("sync_blocked_at", null)
+        : updateQuery.eq("sync_blocked_at", currentRepo.sync_blocked_at);
+    updateQuery =
+      priorMsgId === null
+        ? updateQuery.is("sync_data->>msg_id", null)
+        : updateQuery.eq("sync_data->>msg_id", priorMsgId);
+    updateQuery =
+      priorAttempt === null
+        ? updateQuery.is("sync_data->>last_sync_attempt", null)
+        : updateQuery.eq("sync_data->>last_sync_attempt", priorAttempt);
+    updateQuery =
+      priorPrNumber === null
+        ? updateQuery.is("sync_data->>pr_number", null)
+        : updateQuery.eq("sync_data->>pr_number", priorPrNumber);
+    updateQuery =
+      priorPrState === null
+        ? updateQuery.is("sync_data->>pr_state", null)
+        : updateQuery.eq("sync_data->>pr_state", priorPrState);
+    updateQuery =
+      priorStatus === null
+        ? updateQuery.is("sync_data->>status", null)
+        : updateQuery.eq("sync_data->>status", priorStatus);
+
+    const { data: updatedRows, error: updateError } = await updateQuery.select("id");
+    if (updateError) {
+      scope?.setTag("error_source", "repository_update_failed");
+      Sentry.captureException(updateError, scope);
+      throw updateError;
+    }
+    if ((updatedRows?.length ?? 0) > 0) {
+      return { syncedSha };
+    }
+
+    if (attempt + 1 >= MAX_CAS_ATTEMPTS) {
+      break;
+    }
+
+    await beforeRetry?.();
+    const { data: refreshedRepo, error: refreshError } = await adminSupabase
+      .from("repositories")
+      .select(
+        "id, is_github_ready, archive_generation, synced_repo_sha, synced_handout_sha, desired_handout_sha, sync_data, sync_blocked_at"
+      )
+      .eq("id", repo.id)
+      .eq("git_provider", "github")
+      .maybeSingle();
+    if (refreshError) {
+      scope?.setTag("error_source", "repository_refresh_failed");
+      Sentry.captureException(refreshError, scope);
+      throw refreshError;
+    }
+    if (
+      !refreshedRepo ||
+      refreshedRepo.archive_generation !== repo.archive_generation ||
+      (repo.is_github_ready && !refreshedRepo.is_github_ready) ||
+      (!refreshedRepo.is_github_ready && refreshedRepo.synced_repo_sha === null)
+    ) {
+      scope?.setTag("sync_pr_merge_skipped", "repo_archived_or_replaced");
+      return { syncedSha };
+    }
+    currentRepo = refreshedRepo;
+  }
+
+  const casError = new Error(
+    `Failed to apply sync PR #${prNumber} merge update for repository ${repo.id} after ${MAX_CAS_ATTEMPTS} concurrent CAS attempts`
+  );
+  scope?.setTag("error_source", "repository_update_cas_exhausted");
+  Sentry.captureException(casError, scope);
+  throw casError;
 }

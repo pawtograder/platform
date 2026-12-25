@@ -222,32 +222,9 @@ export async function moveStudentBetweenGroups(
     if (add_member_error) {
       throw new Error("Failed to add member to group");
     }
-    const { data: members, error: members_error } = await adminSupabase
-      .from("assignment_groups_members")
-      .select("*, profiles!profile_id(user_roles!user_roles_private_profile_id_fkey(users(github_username)))")
-      .eq("assignment_group_id", new_assignment_group_id);
-    if (members_error || !members) {
-      // The student is in the group; only their GitHub access is missing. Report it rather
-      // than fail a move that has happened.
-      reportError(members_error ?? new Error("Failed to get new group members"));
-      return;
-    }
-    const repository = newGroup.repositories[0];
-    if (repository?.git_provider === "github") {
-      try {
-        await deps.enqueueSyncRepoPermissions({
-          class_id,
-          course_slug: newGroup.classes!.slug!,
-          org: newGroup.classes!.github_org!,
-          repo: repository.repository,
-          githubUsernames: members
-            .filter((m) => m.profiles!.user_roles!.users!.github_username)
-            .map((m) => m.profiles!.user_roles!.users!.github_username!),
-          debug_id: `assignment-group-instructor-move-student-${new_assignment_group_id}-${profile_id}`
-        });
-      } catch (sync_error) {
-        reportError(sync_error);
-      }
-    }
+    // Destination-group GitHub permission sync (and reprovisioning if the destination group's repo
+    // was previously archived) is durably enqueued inside the membership INSERT transaction by
+    // `trg_reprovision_archived_github_group_repo_on_member_add`; only the source group above needs
+    // explicit post-removal reconciliation here.
   }
 }

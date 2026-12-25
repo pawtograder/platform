@@ -217,7 +217,7 @@ values (pg_temp.a('gh'), pg_temp.cls(), pg_temp.priv('u1'), 'gh-org/proj-group-T
        (pg_temp.a('gh'), pg_temp.cls(), pg_temp.priv('u5'), 'gh-org/lab-group-Team-One', 'github');
 create or replace function pg_temp.github_calls() returns bigint language sql as $$
   select count(*) from public.api_gateway_calls
-  where class_id = pg_temp.cls() and method in ('sync_repo_permissions', 'archive_repo_and_lock')
+  where class_id = pg_temp.cls() and method in ('sync_repo_permissions', 'archive_repo_and_lock', 'archive_repo_and_lock_v2')
 $$;
 create temp table calls_before(v bigint); insert into calls_before select pg_temp.github_calls();
 select set_config('request.jwt.claims', json_build_object('sub', user_id, 'role', 'authenticated')::text, true)

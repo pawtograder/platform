@@ -111,25 +111,13 @@ Deno.serve(async (req) => {
 
     // 2) Alert on repos stuck longer than the threshold.
     const cutoff = new Date(Date.now() - ALERT_AFTER_HOURS * 60 * 60 * 1000).toISOString();
-    // Mirror reconcile_stuck_repo_creations, BOTH of its exclusions:
-    //  * repo_mode none/no_submission -- assignments that never needed a GitHub repo.
-    //  * creation_error is null -- the RPC treats a row with a recorded creation_error as
-    //    TERMINAL and stops touching it (see the `and rp.creation_error is null` in
-    //    20260709130000_repo-creation-reconciler.sql). This query only ever mirrored the
-    //    first one, so a parked repo -- one the worker has given up on and handed to an
-    //    instructor to Retry -- was re-alerted to Sentry every 15 minutes, forever, and the
-    //    set only ever grew. That is the opposite of the "so a human notices" intent in the
-    //    header: the alert that fires on every cycle for rows nobody is going to action is
-    //    the one people learn to ignore.
-    const { data: stuckRepos, error: stuckError } = await supabase
-      .from("repositories")
-      .select("id, class_id, assignment_id, repository, created_at, assignments!inner(repo_mode)")
-      .eq("is_github_ready", false)
-      .eq("git_provider", "github")
-      .lt("created_at", cutoff)
-      .is("creation_error", null)
-      .not("assignments.repo_mode", "in", "(none,no_submission)")
-      .limit(ALERT_MAX_ROWS);
+    // Mirror reconcile_stuck_repo_creations, ALL of its exclusions (repo_mode none/no_submission,
+    // creation_error is null, and intentionally archived empty groups with archive_generation > 0)
+    // via SQL RPC so archived empty groups neither fire Sentry alerts nor consume ALERT_MAX_ROWS.
+    const { data: stuckRepos, error: stuckError } = await supabase.rpc("list_stuck_github_repositories", {
+      p_cutoff: cutoff,
+      p_limit: ALERT_MAX_ROWS
+    });
     if (stuckError) {
       console.error("[github-repo-reconciler] Failed to query long-stuck repos:", stuckError);
       scope.setContext("stuck_query_error", { error: stuckError.message });

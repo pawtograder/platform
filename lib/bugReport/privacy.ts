@@ -1100,6 +1100,11 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "github_orgs.permission_sync_exempt_users": "handle",
   "github_orgs.updated_at": "none",
   "github_orgs.updated_by": "none",
+  "github_repo_create_leases.expires_at": "none",
+  "github_repo_create_leases.full_name": "handle",
+  "github_repo_create_leases.id": "none",
+  "github_repo_create_leases.lease_kind": "none",
+  "github_repo_create_leases.started_at": "none",
   "gradebook_column_groups.class_id": "none",
   "gradebook_column_groups.created_at": "none",
   "gradebook_column_groups.gradebook_id": "none",
@@ -1672,6 +1677,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "realtime_channel_subscriptions.profile_id": "none",
   "realtime_channel_subscriptions.updated_at": "none",
   "realtime_channel_subscriptions.user_id": "none",
+  "repositories.archive_generation": "none",
   "repositories.assignment_group_id": "none",
   "repositories.assignment_id": "none",
   "repositories.class_id": "none",
@@ -1685,8 +1691,10 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "repositories.id": "none",
   "repositories.is_github_ready": "none",
   "repositories.last_creation_attempt_at": "none",
+  "repositories.permission_sync_needed_at": "none",
   "repositories.profile_id": "none",
   "repositories.repository": "handle",
+  "repositories.reprovisioning_started_at": "none",
   "repositories.rerun_queued_at": "none",
   // UNCERTAIN: error or sync message; free_text assumes upstream errors can echo usernames or emails
   "repositories.sync_block_reason": "free_text",
@@ -2481,6 +2489,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _deferred_recompute_claim: "none",
   _due_date_lookup_allowed: "none",
   _eval_rubric_report_filter: "none",
+  _github_archive_msg_full_name: "handle",
   _grade_targets_for_submission: "none",
   // Whether a grader_results.errors payload is a failure; returns a boolean only.
   _grader_result_errors_indicate_failure: "none",
@@ -2496,6 +2505,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _unassigned_assign_to_student_parts: "none",
   _validate_rubric_report_filter: "none",
   acquire_assignment_due_date_exception_lock: "none",
+  acquire_github_repo_create_lease: "none",
   admin_bind_lti_context: { $table: "lti_context_links" },
   admin_bulk_set_user_roles_disabled: "none",
   admin_create_class: "none",
@@ -2714,6 +2724,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   claim_forgejo_repo_archive: "none",
   claim_forgejo_repo_token_revocation: "none",
   claim_git_account: "none",
+  claim_pending_github_archive_for_repo: "none",
   class_team_member_usernames: "handle",
   cleanup_discord_async_errors: "none",
   cleanup_expired_realtime_subscriptions: "none",
@@ -2839,9 +2850,14 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   enqueue_github_archive_repo: "none",
   enqueue_github_create_repo: "none",
   enqueue_github_org_reinvite: "none",
+  // Service-role only. Returns pgmq message id (bigint) for durable sync-PR merge reconciliation.
+  enqueue_github_reconcile_sync_pr_merge: "none",
   enqueue_github_sync_repo_permissions: "none",
+  ensure_group_repo_creation_if_archived: "none",
   enqueue_github_sync_staff_team: "none",
   enqueue_github_sync_student_team: "none",
+  // Service-role only. Returns pgmq message id (bigint) for rolling-deploy-safe legacy group repo verification.
+  enqueue_github_verify_legacy_archived_group_repo: "none",
   enqueue_gradebook_row_recalculation: "none",
   enqueue_gradebook_row_recalculation_batch: "none",
   enqueue_repo_analytics_fetch: "none",
@@ -2872,8 +2888,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   exam_worker_set_match_suggestion: "none",
   // Boolean course feature flag lookup (#1422); service_role only.
   exams_feature_enabled: "none",
+  extend_claimed_github_archives: "none",
   finalize_submission_early: "none",
   // void: removes the queued row, or marks the repo for re-granting when the student rejoined.
+  finish_claimed_github_archives: "none",
   finish_forgejo_group_repo_revocation: "none",
   // void: removes the tracking row past the 10-minute mint grace, or records first_revoked_at for a second sweep.
   finish_forgejo_repo_token_revocation: "none",
@@ -3151,6 +3169,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   get_my_help_request_creation_notification_setting: "none",
   // The caller's own regrade request setting: an enum value.
   get_my_regrade_request_notification_setting: "none",
+  // Distinct numeric GitHub repository IDs from overlapping archive jobs; IDs only.
+  get_overlapping_github_archive_expected_repo_ids: "none",
   get_rubric_check_application_stats: "none",
   get_rubric_report_cohort_members: "none",
   // Self-review status per student on one assignment (#1052): one object,
@@ -3309,6 +3329,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_topics_apply_suggestion: "none",
   gradebook_topics_suggest: "none",
   grader_result_is_staged_preview: "none",
+  has_active_github_repo_create_lease: "none",
+  has_pending_github_repository_replacement: "none",
   help_request_caller_profile: "none",
   // Service-role only. An enum value: "all", "only_active_queue" or "none".
   help_request_creation_notification_setting: "none",
@@ -3317,6 +3339,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   import_gradebook_scores: "none",
   ingest_pr_submission: "none",
   insert_discord_message: "none",
+  insert_github_group_repository_if_member: { "$[*].created_at": "none", "$[*].id": "none" },
   invoke_bug_report_retention_purge_background_task: "none",
   invoke_calendar_sync_background_task: "none",
   invoke_discord_async_worker_background_task: "none",
@@ -3332,11 +3355,20 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   invoke_gradebook_recalculation_background_task: "none",
   is_allowed_grader_key: "none",
   is_class_active: "none",
+  is_github_repository_in_use: "none",
   is_in_class: "none",
   is_instructor_for_class: "none",
   is_instructor_for_student: "none",
   kick_forgejo_reconciler: "none",
   leave_forgejo_assignment_group: "none",
+  leave_github_assignment_group: "none",
+  list_stuck_github_repositories: {
+    "$[*].assignment_id": "none",
+    "$[*].class_id": "none",
+    "$[*].created_at": "none",
+    "$[*].id": "none",
+    "$[*].repository": "handle"
+  },
   lock_submission_review_for_comment: "none",
   log_api_gateway_call: "none",
   log_flashcard_interaction: "none",
@@ -3347,6 +3379,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   lti_upsert_line_item: "none",
   mark_discord_invite_used: "none",
   mark_discussion_thread_duplicate: "none",
+  mark_github_repository_ready: "none",
   merge_class_feature: "none",
   merge_class_feature_as_service_role: "none",
   merge_duplicate_class_enrollments: "none",
@@ -3453,6 +3486,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // Service-role only. Returns { status, code, submission_id } (status word, SQLSTATE, bigint id).
   record_rejected_push_submission: "none",
   recount_discussion_thread_children: "none",
+  // Service-role only. Returns boolean indicating whether a legacy archived group repository was reset and scheduled for recovery.
+  recover_legacy_archived_group_repository: "none",
   refresh_realtime_subscription: "none",
   // Service-role only. An enum value: "all", "only_active_queue" or "none".
   regrade_request_notification_setting: "none",
@@ -3465,15 +3500,18 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   release_all_grading_reviews_for_assignment: "none",
   // DRAFT: new entry, review and remove this comment
   release_code_walk_reviews_for_assignment: "none",
+  release_github_repo_create_lease: "none",
   release_grading_reviews_for_submissions: "none",
   // { affected: <row count>, mismatches: [{ submission_id, student_profile_id, status }] } (#1052).
   // A count, ids and status labels only.
   release_grading_reviews_if_self_review_matches: "none",
   release_instructor_only_gradebook_column: "none",
   remove_course_gemini_key: "none",
+  renew_github_repo_create_lease: "none",
   reorder_surveys_in_series: "none",
   repo_ids_with_dead_lettered_create: { "$[*].dead_lettered_at": "none", "$[*].repo_id": "none" },
   repo_ids_with_queued_create: "none",
+  requeue_claimed_github_archive: "none",
   request_discord_reinvite: { "$[*].channels_repaired": "none", "$[*].queued": "none", "$[*].roles_repaired": "none" },
   // DRAFT: new entry, review and remove this comment
   reserve_github_staff_repo: "none",

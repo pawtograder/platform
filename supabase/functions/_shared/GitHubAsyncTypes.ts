@@ -2,10 +2,14 @@ export type GitHubAsyncMethod =
   | "sync_student_team"
   | "sync_staff_team"
   | "create_repo"
+  | "create_repo_v2"
   | "sync_repo_permissions"
   | "archive_repo_and_lock"
+  | "archive_repo_and_lock_v2"
   | "rerun_autograder"
   | "sync_repo_to_handout"
+  | "reconcile_sync_pr_merge"
+  | "verify_legacy_archived_group_repo"
   | "fetch_repo_analytics"
   | "setup_handout_repo"
   | "setup_solution_repo";
@@ -94,6 +98,18 @@ export type UpdateCheckRunArgs = {
 export type ArchiveRepoAndLockArgs = {
   org: string;
   repo: string; // may be full_name or short name
+  /**
+   * Optional immutable numeric GitHub repository ID captured by a compensating archive from a
+   * stale `create_repo` or verified during Phase 1 deletion. When set, archival only mutates the
+   * repository if its GitHub `id` still matches, protecting any replacement repository created
+   * under the same name.
+   */
+  expected_repo_id?: number;
+  /**
+   * Optional list of allowed immutable numeric GitHub repository IDs preserved when multiple
+   * overlapping ID-fenced archive jobs are coalesced and dead-lettered/replayed.
+   */
+  expected_repo_ids?: number[];
 };
 
 export type RerunAutograderArgs = {
@@ -159,13 +175,34 @@ export type SetupAssignmentRepoArgs = {
   generation?: number;
 };
 
+export type ReconcileSyncPrMergeArgs = {
+  repository_id: number;
+  repository_full_name: string;
+  expected_github_repo_id: number;
+  branch_name: string;
+  pr_number: number;
+  pr_url: string;
+  merge_sha: string;
+  merged_by?: string | null;
+  merged_at?: string | null;
+};
+
+export type VerifyLegacyArchivedGroupRepoArgs = {
+  repository_id: number;
+  org: string;
+  repo: string;
+  courseSlug: string;
+};
+
 export type GitHubAsyncArgs =
   | SyncTeamArgs
   | CreateRepoArgs
   | SyncRepoPermissionsArgs
   | ArchiveRepoAndLockArgs
+  | VerifyLegacyArchivedGroupRepoArgs
   | RerunAutograderArgs
   | SyncRepoToHandoutArgs
+  | ReconcileSyncPrMergeArgs
   | FetchRepoAnalyticsArgs
   | SetupAssignmentRepoArgs;
 
@@ -176,6 +213,17 @@ export type GitHubAsyncEnvelope = {
   debug_id?: string;
   log_id?: number;
   repo_id?: number; // Repository ID for create_repo operations
+  archive_generation?: number; // Monotonic incarnation stamped on create_repo; bumped on last-member group archive
+  /**
+   * Immutable numeric GitHub repository ID (and its initial head / handout SHAs) created by an
+   * earlier attempt of this `create_repo` envelope. Persisted across retries so if the DB owner
+   * disappears before a post-create lookup or permission sync succeeds, redelivery still enqueues
+   * an ID-fenced compensating archive, and if the retry re-adopts the exact same repository ID it
+   * restores the original provisioning baselines without clobbering unrelated adoptions.
+   */
+  created_repo_id?: number;
+  created_repo_head_sha?: string;
+  created_repo_handout_sha?: string;
   retry_count?: number;
   /**
    * Set by queue_repository_syncs on the plan-only copy of a `sync_repo_to_handout` it sends to

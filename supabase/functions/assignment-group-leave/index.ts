@@ -1,7 +1,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { TZDate } from "npm:@date-fns/tz";
-import { enqueueGithubArchiveRepo, enqueueSyncRepoPermissions } from "../_shared/GitHubWrapper.ts";
+import { enqueueSyncRepoPermissions } from "../_shared/GitHubWrapper.ts";
 import {
   IllegalArgumentError,
   SecurityError,
@@ -61,16 +61,29 @@ async function handleAssignmentGroupLeave(req: Request, scope: Sentry.Scope): Pr
     return { message: "You have left the group" };
   }
 
-  //OK I guess we can do it!
-  const { error: remove_member_error } = await adminSupabase
-    .from("assignment_groups_members")
-    .delete()
-    .eq("id", membership!.id);
-  if (remove_member_error) {
+  // Atomically remove the member and, if the group is now empty, mark its GitHub repository
+  // unready and enqueue archival in the same transaction so a concurrent assignment-group-join
+  // can never race between readiness update and archive enqueue.
+  // function-grants: service-role
+  const { data: leaveResultRaw, error: leaveError } = await adminSupabase.rpc("leave_github_assignment_group", {
+    p_membership_id: membership.id
+  });
+  if (leaveError) {
+    console.error(leaveError);
     throw new Error("Failed to remove member from group");
   }
+  const leaveResult = (leaveResultRaw ?? { removed: false, archived: false }) as {
+    removed?: boolean;
+    archived?: boolean;
+  };
+  if (!leaveResult.removed) {
+    throw new IllegalArgumentError("You are not a member of any group for this assignment");
+  }
+  if (leaveResult.archived) {
+    return { message: "You have left the group" };
+  }
 
-  //Get remaining members, update the repo permissions or archive it
+  // Remaining members exist: sync GitHub repository permissions for the remaining group members.
   const { data: remaining_members, error: remaining_members_error } = await adminSupabase
     .from("assignment_groups_members")
     .select("*, profiles!profile_id(user_roles!user_roles_private_profile_id_fkey(users(github_username)))")
@@ -83,19 +96,21 @@ async function handleAssignmentGroupLeave(req: Request, scope: Sentry.Scope): Pr
     throw new Error("Failed to get remaining members");
   }
   const repository = membership.assignment_groups!.repositories[0];
-  if (repository?.git_provider === "github") {
-    // Only a GitHub row gets these jobs: a Forgejo repo's owner/name could also name a GitHub repo, which they
-    // would change.
-    if (remaining_members.length === 0) {
-      //Archive
-      await enqueueGithubArchiveRepo(membership.class_id, membership.classes!.github_org!, repository.repository);
-    } else {
-      //Update the repo permissions
+  if (repository?.git_provider === "github" && remaining_members.length > 0) {
+    // Preserve and normalize the stored repository owner/name from `repository.repository`
+    // (trimming spaces around `/`, matching `enqueue_sync_repo_permissions_for_repo`) so a later
+    // change to `classes.github_org` or legacy `Org / repo` spacing never misroutes the sync.
+    const trimmedRepo = repository.repository.trim();
+    const slashIdx = trimmedRepo.indexOf("/");
+    const syncOrg =
+      slashIdx > 0 ? trimmedRepo.slice(0, slashIdx).trim() : (membership.classes!.github_org ?? "").trim();
+    const syncRepo = slashIdx > 0 ? trimmedRepo.slice(slashIdx + 1).trim() : trimmedRepo;
+    if (syncOrg && syncRepo && !syncRepo.includes("/")) {
       await enqueueSyncRepoPermissions({
         class_id: membership.class_id,
         course_slug: membership.classes!.slug!,
-        org: membership.classes!.github_org!,
-        repo: repository.repository,
+        org: syncOrg,
+        repo: syncRepo,
         githubUsernames: remaining_members
           .map((m) => m.profiles?.user_roles?.users?.github_username)
           .filter((u): u is string => !!u),

@@ -69,6 +69,10 @@ test.each(["github-user-sync", "autograder-create-repos-for-student"])("%s scope
       repository: `org/${provider}-${kind}`,
       git_provider: provider,
       class_id: 1,
+      is_github_ready: true,
+      archive_generation: 0,
+      synced_repo_sha: "abc123",
+      assignment_group_id: kind === "group" ? 10 : null,
       assignments: { archived_at: null }
     });
     const memberships = ["github", "forgejo"].map((provider) => ({
@@ -107,10 +111,20 @@ test.each(["github-user-sync", "autograder-create-repos-for-student"])("%s scope
       }
     };
     const reinviteToOrgTeam = jest.fn(async () => true);
-    const syncRepoPermissions = jest.fn(async () => ({ madeChanges: false }));
+    const syncRepoPermissions = jest.fn(async () => ({ madeChanges: false, removalsSkipped: false }));
+    const acquireCreateRepoLease = jest.fn(async () => ({
+      leaseId: "test-lease",
+      signal: new AbortController().signal,
+      ensureLease: async () => {},
+      promoteToActive: async () => {},
+      release: async () => {}
+    }));
+    const resolveLiveGroupUsernames = jest.fn(async () => ["student"]);
     const name = file === "github-user-sync" ? "ensureAllReposExist" : "handleRequest";
     const invoke = handler(file, name, {
       reinviteToOrgTeam,
+      acquireCreateRepoLease,
+      resolveLiveGroupUsernames,
       UserVisibleError: Error,
       createClient: () => client,
       getAdminSupabase: () => client,
@@ -122,14 +136,16 @@ test.each(["github-user-sync", "autograder-create-repos-for-student"])("%s scope
       isOrgInviteWindowKnownClosed: () => false,
       sanitizeRepoNameComponent: (value: string) => value,
       Sentry: { addBreadcrumb: jest.fn(), captureException: jest.fn() },
-      console: { log: () => {} }
+      console: { log: () => {}, warn: () => {}, error: () => {} }
     });
     if (file === "github-user-sync") await invoke("user", "student");
     else await invoke({ headers: new Map(), method: "POST", json: async () => ({ user_id: "user" }) });
     expect(insert).not.toHaveBeenCalled();
     expect(reinviteToOrgTeam).toHaveBeenCalledTimes(mode !== "forgejo-only" && file === "github-user-sync" ? 1 : 0);
+    // Stored `repositories.repository` name (`github-group`) is used rather than reconstructing
+    // from the mutable group name (`course-github-group-github`).
     expect(syncRepoPermissions.mock.calls.map((call: unknown[]) => call[1]).sort()).toEqual(
-      mode === "forgejo-only" ? [] : ["course-github-group-github", "github-group", "github-individual"]
+      mode === "forgejo-only" ? [] : ["github-group", "github-group", "github-individual"]
     );
   }
 });
@@ -320,6 +336,7 @@ test.each(["github", "forgejo"])("%s group leave enqueues GitHub jobs only for a
   };
   const remaining = [{ profiles: { user_roles: { users: { github_username: "other" } } } }];
   const client = {
+    rpc: jest.fn(async () => ({ data: { removed: true, archived: false }, error: null })),
     from: (table: string) =>
       table === "assignments"
         ? query({ class_id: 1, group_formation_deadline: null, classes: { time_zone: null } })
@@ -389,7 +406,10 @@ test.each(["github", "forgejo"])(
     await expect(
       invoke({ headers: new Map(), json: async () => ({ join_request_id: 1, course_id: 1 }) })
     ).resolves.toEqual({ message: "Join request approved for group group-a" });
-    expect(enqueueSyncRepoPermissions).toHaveBeenCalledTimes(provider === "github" ? 1 : 0);
+    // Permission sync for GitHub group repos is now enqueued transactionally by Postgres trigger
+    // `trg_reprovision_archived_github_group_repo_on_member_add` on the membership INSERT, so the
+    // edge function makes no direct post-commit `enqueueSyncRepoPermissions` call for either host.
+    expect(enqueueSyncRepoPermissions).not.toHaveBeenCalled();
   }
 );
 

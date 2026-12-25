@@ -3,7 +3,6 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 import { TZDate } from "npm:@date-fns/tz";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { AssignmentGroupJoinRequest } from "../_shared/FunctionTypes.d.ts";
-import { enqueueSyncRepoPermissions } from "../_shared/GitHubWrapper.ts";
 import {
   IllegalArgumentError,
   SecurityError,
@@ -81,29 +80,10 @@ async function handleAssignmentGroupJoin(
       console.log(deleteError);
       throw new Error("Failed to delete invitation");
     }
-    //Sync repo permissions
-    const { data: remaining_members, error: remaining_members_error } = await adminSupabase
-      .from("assignment_groups_members")
-      .select(
-        "*,classes(github_org), profiles!profile_id(user_roles!user_roles_private_profile_id_fkey(users(github_username)))"
-      )
-      .eq("assignment_group_id", assignment_group_id);
-    if (remaining_members && assignmentGroup.repositories[0]?.git_provider === "github") {
-      await enqueueSyncRepoPermissions({
-        class_id: assignmentGroup.class_id,
-        course_slug: assignmentGroup.classes!.slug!,
-        org: assignmentGroup.classes!.github_org!,
-        repo: assignmentGroup.repositories[0].repository,
-        githubUsernames: remaining_members
-          .map((m) => m.profiles?.user_roles?.users?.github_username)
-          .filter((u): u is string => !!u),
-        debug_id: `assignment-group-join-${assignment_group_id}`
-      });
-    } else if (remaining_members_error) {
-      console.log(remaining_members_error);
-      throw new UserVisibleError("Failed to get remaining members");
-    }
-    //Deactivate any submissions for this assignment for this student
+    // Complete all membership-related database updates (including deactivating the student's
+    // individual submissions) BEFORE best-effort repository provisioning/permission enqueue so a
+    // transient repository-setup error never aborts submission deactivation or reports a failed
+    // join after membership and invitation consumption have already committed.
     const { error: deactivateError } = await adminSupabase
       .from("submissions")
       .update({
@@ -115,6 +95,47 @@ async function handleAssignmentGroupJoin(
     if (deactivateError) {
       console.log(deactivateError);
       throw new Error("Failed to deactivate submissions");
+    }
+
+    // Re-read the repository row AFTER inserting into assignment_groups_members (which takes
+    // FOR KEY SHARE on assignment_groups, linearizing with leave_github_assignment_group's
+    // FOR UPDATE lock). The membership trigger already isolates provisioning failures for the
+    // reconciler, so handle repository setup errors here without rolling back / failing the join.
+    try {
+      if (assignmentGroup.repositories[0]?.git_provider === "github") {
+        const { data: latestRepo, error: latestRepoError } = await adminSupabase
+          .from("repositories")
+          .select("id, repository, is_github_ready, git_provider, archive_generation, synced_repo_sha")
+          .eq("id", assignmentGroup.repositories[0].id)
+          .maybeSingle();
+        if (latestRepoError) {
+          console.error("Failed to re-read group repository state on group join:", latestRepoError);
+          Sentry.captureException(latestRepoError, scope);
+        }
+        const groupRepo = latestRepo ?? {
+          ...assignmentGroup.repositories[0],
+          synced_repo_sha: null
+        };
+        const isArchivedIncarnation =
+          !groupRepo.is_github_ready && (groupRepo.archive_generation ?? 0) > 0 && groupRepo.synced_repo_sha === null;
+        if (isArchivedIncarnation) {
+          // Best-effort retry of `ensure_group_repo_creation_if_archived` in case the membership
+          // insert trigger's isolated block hit a transient error. `trg_reprovision_archived_github_group_repo_on_member_add`
+          // already durably enqueued a transactional `sync_repo_permissions` job (for archived,
+          // provisioning, and ready repositories alike), so no duplicate permission enqueue is needed.
+          // function-grants: service-role
+          const { error: enqueueCreateError } = await adminSupabase.rpc("ensure_group_repo_creation_if_archived", {
+            p_repository_id: groupRepo.id
+          });
+          if (enqueueCreateError) {
+            console.error("Failed to re-enqueue repository creation on group join:", enqueueCreateError);
+            Sentry.captureException(enqueueCreateError, scope);
+          }
+        }
+      }
+    } catch (repoSetupError) {
+      console.error("Joined group but failed to schedule repository sync/reprovisioning:", repoSetupError);
+      Sentry.captureException(repoSetupError, scope);
     }
     return {
       joined_group: true,

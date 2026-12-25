@@ -17,6 +17,8 @@ import safeRegex from "npm:safe-regex@2";
 import { Buffer } from "node:buffer";
 import { CheckRunStatus } from "../_shared/FunctionTypes.d.ts";
 import {
+  classifyRepoPresence,
+  fetchRepositorySelection,
   getDefaultBranchHeadSha,
   getFileFromRepo,
   getOctoKit,
@@ -26,6 +28,7 @@ import {
   repoHasFileAtRef
 } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
+import { applySyncPrMergeUpdate } from "../_shared/GitHubSyncHelpers.ts";
 import { previewRunFailure } from "../_shared/GradingTag.ts";
 import { recordMissingGraderResult } from "../_shared/missingGraderResult.ts";
 import { isHandoutSyncPush } from "../_shared/handoutSyncPush.ts";
@@ -2687,7 +2690,9 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
   }
 
   // Sync-PR merge bookkeeping. Wrapped in an IIFE so its early returns don't skip
-  // the prIngestError rethrow below; its own try/catch already swallows failures.
+  // the prIngestError rethrow below; transient identity-check failures on recreated
+  // repos are propagated so GitHub redelivers the merge event.
+  let syncPrRetryError: unknown = null;
   await (async () => {
     // Only handle "closed" events where the PR was merged
     if (payload.action !== "closed" || !payload.pull_request.merged) {
@@ -2717,7 +2722,9 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
       // Find the repository in our database
       const { data: repo, error: repoError } = await adminSupabase
         .from("repositories")
-        .select("id, synced_handout_sha, desired_handout_sha, sync_data, sync_blocked_at")
+        .select(
+          "id, class_id, is_github_ready, archive_generation, synced_repo_sha, synced_handout_sha, desired_handout_sha, sync_data, sync_blocked_at"
+        )
         .eq("git_provider", "github")
         .eq("repository", repoFullName)
         .maybeSingle();
@@ -2732,116 +2739,145 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
         return;
       }
 
-      scope.setTag("repository_id", repo.id.toString());
+      // Skip delayed sync-PR merge webhooks for ANY unready repository with no recorded
+      // `synced_repo_sha` (both archived group rows awaiting recreation AND newly inserted gen-0
+      // replacement rows for a recreated assignment) so a delayed webhook from a deleted or
+      // archived repository can never populate `synced_repo_sha` before provisioning completes.
+      if (!repo.is_github_ready && repo.synced_repo_sha === null) {
+        scope.setTag("sync_pr_merge_skipped", "unready_without_sha");
+        return;
+      }
 
-      // Extract the short SHA from branch name (sync-to-abc1234 -> abc1234)
-      const shortSha = branchName.replace("sync-to-", "");
-
-      // Use the full SHA from desired_handout_sha if it matches the short SHA prefix,
-      // otherwise fall back to the short SHA (handles edge cases). synced_handout_sha is tried
-      // too: when a LATER revision has already raised desired_handout_sha, it is the row's
-      // other recorded sha that this branch can still name in full.
-      const syncedSha = repo.desired_handout_sha?.startsWith(shortSha)
-        ? repo.desired_handout_sha
-        : repo.synced_handout_sha?.startsWith(shortSha)
-          ? repo.synced_handout_sha
-          : shortSha;
-
-      // WHICH REVISION THIS PULL REQUEST IS FOR, and why the answer decides what survives.
-      //
-      // A sync that could not be delivered records `blocked_by_student_changes` along with the
-      // revision it was blocked at and the paths that blocked it, and it carries forward the
-      // pull request an EARLIER revision opened, because that PR is still open and still the
-      // thing the student has to merge. When they merge it, this handler runs -- for the older
-      // revision. Replacing sync_data wholesale then deleted a live revision's status and its
-      // unresolved paths, while sync_blocked_at stayed set: the row read "Sync Finalizing",
-      // the instructor lost the only record of what was actually blocking, and the durable
-      // marker sat there with nothing to explain it.
-      //
-      // The branch name carries the revision as its 7-character prefix, which is what makes
-      // the two cases distinguishable at all.
-      const priorSyncData = (repo.sync_data ?? {}) as {
-        status?: string;
-        blocked_handout_sha?: string;
-        unresolved_paths?: string[];
-        last_sync_error?: string;
-        terminal_reason?: string;
-        branch_name?: string;
-      };
-      // The durable COLUMN, not a display status, is what says a person is still needed. Two
-      // outcomes set it and both carry an earlier revision's pull request: the blocked one
-      // ("every changed file is the student's own work") and a terminal failure
-      // (sync_branch_not_ours, sync_branch_moved, sync_tree_too_large). Recognizing only the
-      // first meant merging that older PR cleared the marker and overwrote a terminal
-      // failure's state -- and because desired_handout_sha already equalled the newer
-      // revision, non-forced queueing then skipped the repository as up to date while it sat
-      // on the older one.
-      const wasBlocked = repo.sync_blocked_at !== null;
-      const blockedRevision = wasBlocked ? priorSyncData.blocked_handout_sha : undefined;
-      // Only a blocker on a DIFFERENT revision survives. When the merged PR is the blocked
-      // revision's own, merging it is what resolved it. A blocker whose revision was not
-      // recorded is preserved: an unreadable marker is not a cleared one, and the failure
-      // direction has to be a repository that stays visibly stuck rather than one that
-      // reports itself finished.
-      const stillBlockedOnNewerRevision = wasBlocked && !blockedRevision?.startsWith(shortSha);
-      scope.setTag("sync_pr_merge_preserves_block", String(stillBlockedOnNewerRevision));
-
+      // Always verify the webhook's immutable numeric GitHub repository ID against the live
+      // repository currently at `repoFullName` (regardless of `archive_generation`), because
+      // deleting and recreating an assignment reuses the name on a new generation-0 row.
+      // Transient Octokit initialization or GitHub API failures propagate via `syncPrRetryError`
+      // so the webhook entry handler leaves the delivery incomplete and GitHub redelivers.
+      if (typeof payload.repository.id !== "number") {
+        scope.setTag("sync_pr_merge_skipped", "missing_repo_id");
+        return;
+      }
+      const [owner, repoName] = repoFullName.split("/");
+      let verifiedOctokit: NonNullable<Awaited<ReturnType<typeof getOctoKit>>> | null = null;
+      let currentGhRepo: { id?: number | bigint; full_name?: string | null } | undefined;
+      let lastGhErr: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const octokit = await getOctoKit(repoFullName, scope);
+          if (!octokit) {
+            throw new Error(`No Octokit installation available to verify identity of ${repoFullName}`);
+          }
+          const { data } = await octokit.request("GET /repos/{owner}/{repo}", {
+            owner,
+            repo: repoName
+          });
+          verifiedOctokit = octokit;
+          currentGhRepo = data;
+          lastGhErr = null;
+          break;
+        } catch (ghErr) {
+          const status = (ghErr as { status?: number } | null)?.status;
+          if (status === 404) {
+            // GitHub also returns 404 when a selected-repositories installation temporarily lacks
+            // access to a private repository; only discard the merge event when true absence is
+            // verified, otherwise route any ambiguous or rate-limited probe through durable retry.
+            try {
+              const octokitForProbe = await getOctoKit(repoFullName, scope);
+              if (octokitForProbe) {
+                const selection = await fetchRepositorySelection(owner);
+                const presence = await classifyRepoPresence(octokitForProbe, owner, repoName, selection);
+                if (presence === "absent") {
+                  scope.setTag("sync_pr_merge_skipped", "repo_not_found");
+                  return;
+                }
+              }
+            } catch (probeErr) {
+              lastGhErr = probeErr;
+              if (attempt < 2) {
+                await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+              }
+              continue;
+            }
+          }
+          lastGhErr = ghErr;
+          if (attempt < 2) {
+            await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+          }
+        }
+      }
       // For "Rebase and merge" PRs, merge_commit_sha is null, so fall back to head SHA
       const effectiveMergeSha = payload.pull_request.merge_commit_sha || payload.pull_request.head.sha;
 
-      scope.setTag("short_sha", shortSha);
-      scope.setTag("synced_sha", syncedSha);
-      scope.setTag("merge_sha", effectiveMergeSha);
+      const enqueueReconcileSyncPrMerge = async (reason: string, err: unknown) => {
+        // GitHub does not automatically redeliver failed webhooks, so during a sustained GitHub
+        // API outage, rate limit, or CAS contention, enqueue a durable `reconcile_sync_pr_merge`
+        // job on `async_calls` carrying the immutable numeric repository ID and merge details so
+        // the async worker retries verification and applies the merge update durably.
+        scope.setTag("sync_pr_merge_queued_retry", reason);
+        Sentry.captureException(err, scope);
+        const debugId = `sync-pr-merge-${repo.id}-${payload.pull_request.number}`;
+        // function-grants: service-role
+        const { error: enqueueErr } = await adminSupabase.rpc("enqueue_github_reconcile_sync_pr_merge", {
+          p_class_id: repo.class_id,
+          p_repository_id: repo.id,
+          p_repository_full_name: repoFullName,
+          p_expected_github_repo_id: payload.repository.id,
+          p_branch_name: branchName,
+          p_pr_number: payload.pull_request.number,
+          p_pr_url: payload.pull_request.html_url,
+          p_merge_sha: effectiveMergeSha,
+          p_merged_by: payload.pull_request.merged_by?.login ?? undefined,
+          p_merged_at: payload.pull_request.merged_at ?? undefined,
+          p_debug_id: debugId,
+          p_delay_seconds: 15
+        });
+        if (enqueueErr) {
+          Sentry.captureException(enqueueErr, scope);
+          syncPrRetryError = enqueueErr;
+        }
+      };
 
-      // Update the repository sync status
-      const { error: updateError } = await adminSupabase
-        .from("repositories")
-        .update({
-          synced_handout_sha: syncedSha,
-          synced_repo_sha: effectiveMergeSha,
-          // The marker is cleared by a merge of the revision it was set for, and only that.
-          // A newer revision is still undelivered and still needs a person, so its retry
-          // record has to outlive an older pull request being merged.
-          ...(stillBlockedOnNewerRevision ? {} : { sync_blocked_at: null, sync_block_reason: null }),
-          sync_data: {
-            // The newer revision's blocker, kept ahead of this PR's bookkeeping so a merge of
-            // an older pull request cannot report the repository as finished. Its own status
-            // is carried rather than assumed, because the two shapes are not interchangeable:
-            // one names the files the student has to apply, the other names the error class a
-            // person has to act on.
-            ...(stillBlockedOnNewerRevision
-              ? {
-                  status: priorSyncData.status,
-                  blocked_handout_sha: blockedRevision,
-                  unresolved_paths: priorSyncData.unresolved_paths,
-                  last_sync_error: priorSyncData.last_sync_error,
-                  terminal_reason: priorSyncData.terminal_reason
-                }
-              : // Nothing newer is blocked, so this merge IS the outcome -- but a sync can
-                // write some files and still leave others to the student, and those paths are
-                // recorded alongside the open pull request. They are the only record that
-                // those handout changes never arrived, and they do not stop being absent
-                // because the PR carrying the rest was merged. Carried when this merge is the
-                // pull request they were recorded with.
-                priorSyncData.branch_name === branchName && priorSyncData.unresolved_paths?.length
-                ? { unresolved_paths: priorSyncData.unresolved_paths }
-                : {}),
-            pr_number: payload.pull_request.number,
-            pr_url: payload.pull_request.html_url,
-            pr_state: "merged",
-            branch_name: branchName,
-            last_sync_attempt: new Date().toISOString(),
-            merge_sha: effectiveMergeSha,
-            merged_by: payload.pull_request.merged_by?.login,
-            merged_at: payload.pull_request.merged_at
-          }
-        })
-        .eq("id", repo.id);
+      if (lastGhErr !== null || !currentGhRepo) {
+        await enqueueReconcileSyncPrMerge(
+          "identity_check_failed",
+          lastGhErr ?? new Error(`Identity check failed for ${repoFullName}`)
+        );
+        return;
+      }
+      const currentRepoId =
+        typeof currentGhRepo?.id === "number" || typeof currentGhRepo?.id === "bigint"
+          ? Number(currentGhRepo.id)
+          : undefined;
+      if (
+        currentRepoId === undefined ||
+        currentRepoId !== payload.repository.id ||
+        (typeof currentGhRepo.full_name === "string" &&
+          currentGhRepo.full_name.toLowerCase() !== repoFullName.toLowerCase())
+      ) {
+        scope.setTag("sync_pr_merge_skipped", "stale_repo_id");
+        return;
+      }
 
-      if (updateError) {
-        scope.setTag("error_source", "repository_update_failed");
-        Sentry.captureException(updateError, scope);
-        throw updateError;
+      scope.setTag("repository_id", repo.id.toString());
+
+      let syncedSha: string;
+      try {
+        ({ syncedSha } = await applySyncPrMergeUpdate({
+          adminSupabase,
+          repo,
+          branchName,
+          prNumber: payload.pull_request.number,
+          prUrl: payload.pull_request.html_url,
+          effectiveMergeSha,
+          mergedBy: payload.pull_request.merged_by?.login ?? null,
+          mergedAt: payload.pull_request.merged_at ?? null,
+          scope,
+          octokit: verifiedOctokit ?? undefined,
+          repoFullName
+        }));
+      } catch (applyErr) {
+        await enqueueReconcileSyncPrMerge("merge_update_failed", applyErr);
+        return;
       }
 
       Sentry.addBreadcrumb({
@@ -2858,10 +2894,13 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
     }
   })();
 
-  // Propagate a transient PR-ingest failure now that sync-PR bookkeeping has run,
-  // so the entry handler leaves this delivery incomplete and GitHub redelivers it.
+  // Propagate a transient PR-ingest or sync-PR identity-verification failure now that
+  // bookkeeping has run, so the entry handler leaves this delivery incomplete and GitHub redelivers.
   if (prIngestError) {
     throw prIngestError;
+  }
+  if (syncPrRetryError) {
+    throw syncPrRetryError;
   }
 });
 

@@ -269,7 +269,64 @@ async function createAutograderGroup(req: Request, scope: Sentry.Scope): Promise
     // Gather GitHub usernames for all current members
     const githubUsernames = profile.users.github_username ? [profile.users.github_username] : [];
 
-    // Enqueue the repo creation (this will create the repository record and enqueue the GitHub operations)
+    // For GitHub assignments, serialize repository row insertion with `leave_github_assignment_group`
+    // and `assignment_groups_members` inserts via `insert_github_group_repository_if_member`
+    // (`assignments FOR SHARE` -> `assignment_groups FOR UPDATE`). If the creator already left
+    // after invitations were sent, `p_park_if_empty: true` durably parks an inert `archive_generation = 1`
+    // row without enqueueing creation while empty, so any invitee who joins later automatically
+    // triggers `trg_reprovision_archived_github_group_repo_on_member_add`.
+    if (assignment.git_provider === "github") {
+      const { data: insertedRows, error: insertRepoError } = await adminSupabase.rpc(
+        "insert_github_group_repository_if_member",
+        {
+          p_class_id: assignment.class_id!,
+          p_assignment_id: assignment.id,
+          p_assignment_group_id: newGroup.id,
+          p_profile_id: profile_id,
+          p_repository: `${profile.classes!.github_org!}/${repoName}`,
+          ...(assignment.latest_template_sha ? { p_synced_handout_sha: assignment.latest_template_sha } : {}),
+          p_park_if_empty: true
+        }
+      );
+      if (insertRepoError) {
+        console.error(insertRepoError);
+        Sentry.captureException(insertRepoError, scope);
+        throw new UserVisibleError(
+          "Your group was created, but we could not start creating the team GitHub repository. Your instructor may need to check the course GitHub connection or template repository. You can still try again from the assignment page in a few minutes."
+        );
+      }
+      if (!insertedRows || insertedRows.length === 0) {
+        console.log(`Skipping repo creation enqueue for group ${newGroup.id}: group has no remaining members (parked)`);
+        return {
+          message: `Group #${newGroup.id} created successfully`
+        };
+      }
+      if (!insertedRows[0].inserted) {
+        // Another concurrent creator (e.g., `github-user-sync` or `autograder-create-repos-for-student`)
+        // already inserted and owns provisioning for this group's repository. Enqueue a durable
+        // permission sync for the existing row so the newly created group's members are guaranteed
+        // access even if the winning creator does not run a collaborator sync after marking ready.
+        // function-grants: service-role
+        const { error: permSyncError } = await adminSupabase.rpc("enqueue_sync_repo_permissions_for_repo", {
+          p_repo_id: insertedRows[0].id
+        });
+        if (permSyncError) {
+          console.error(
+            `Failed to enqueue permission sync for concurrently created repo ${insertedRows[0].id}:`,
+            permSyncError
+          );
+          Sentry.captureException(permSyncError, scope);
+        }
+        console.log(
+          `Skipping duplicate repo creation enqueue for group ${newGroup.id}: repo ${insertedRows[0].id} already owned by concurrent creator`
+        );
+        return {
+          message: `Group #${newGroup.id} created successfully`
+        };
+      }
+    }
+
+    // Enqueue the repo creation (this will reuse the repository record inserted above and enqueue the GitHub operations)
     const { data: messageId, error: enqueueError } = await adminSupabase.rpc("enqueue_github_create_repo", {
       p_class_id: assignment.class_id!,
       p_org: profile.classes!.github_org!,

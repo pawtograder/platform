@@ -18,9 +18,18 @@ import { isPreDispatchError } from "./GradingTag.ts";
 // import so the env is set first — static imports would hoist above this).
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
 const {
+  acquireCreateRepoLease,
+  ArchiveLeaseLostError,
+  archiveRepoAndLockWithOctokit,
   assertSourceForkable,
+  buildArchivedGitHubRepoName,
+  checkAdoptableDestination,
+  CreateRepoLeaseLostError,
+  PermissionSyncLeaseBusyError,
+  decodeClaimedPendingArchivePayload,
   destinationHasContent,
   dispatchGradingWorkflow,
+  drainPendingArchiveWithClaimer,
   assertSourceNotEmpty,
   cancelLapsedInvitation,
   computeCollaboratorRemovals,
@@ -30,7 +39,11 @@ const {
   getGitHubUserIfExists,
   getTeamAndCreateIfNeeded,
   getTeamMembers,
+  isGitHubArchivedRepoError,
+  isGitHubRepoNameCollisionError,
   isRepoEmpty,
+  isStudentsTeam,
+  isStudentsTeamSlug,
   isTeamAlreadyExistsError,
   isValidRepoFullName,
   classifyRepoPresence,
@@ -38,6 +51,8 @@ const {
   MissingInstallationError,
   NonRetryableGitHubError,
   NonRetryableRepoError,
+  PendingArchiveInFlightError,
+  SupersededCreateRepoError,
   planPendingInvitation,
   publicSupabaseUrl,
   RepositoryMissingError,
@@ -581,6 +596,26 @@ Deno.test("destinationHasContent: no such repo (404) -> false", async () => {
     }
   });
   assertEquals(await destinationHasContent(octokit, "org", "student-repo"), false);
+});
+
+Deno.test("destinationHasContent: archived repo or redirected archived rename -> false (never adopt)", async () => {
+  const archivedOctokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: { default_branch: "main", archived: true, full_name: "org/student-repo" }
+    })
+  });
+  assertEquals(await destinationHasContent(archivedOctokit, "org", "student-repo"), false);
+
+  const redirectedOctokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: {
+        default_branch: "main",
+        archived: true,
+        full_name: "org/archived-2026-12-24T20-00-00-000Z-student-repo"
+      }
+    })
+  });
+  assertEquals(await destinationHasContent(redirectedOctokit, "org", "student-repo"), false);
 });
 
 Deno.test("destinationHasContent: a transient failure propagates rather than reading as 'no'", async () => {
@@ -1382,3 +1417,1704 @@ Deno.test("dispatchGradingWorkflow: a preview dispatches on its generation tag",
     ]
   );
 });
+
+Deno.test("buildArchivedGitHubRepoName: preserves short names and truncates >100-char names with FNV-1a hash", () => {
+  const now = new Date("2026-12-24T19:55:13.123Z");
+  assertEquals(buildArchivedGitHubRepoName("hw1-alice", now), "archived-2026-12-24T19-55-13-123Z-hw1-alice");
+
+  // 34-char prefix + 66-char repo = exactly 100 chars (not truncated)
+  const exact66 = "a".repeat(66);
+  const exactResult = buildArchivedGitHubRepoName(exact66, now);
+  assertEquals(exactResult.length, 100);
+  assertEquals(exactResult, `archived-2026-12-24T19-55-13-123Z-${exact66}`);
+
+  // >100 chars: truncated to 100 chars with distinct hashes for names sharing a prefix
+  const longA = `cs3500-fall2026-assignment-07-really-long-group-name-alpha-${"x".repeat(30)}`;
+  const longB = `cs3500-fall2026-assignment-07-really-long-group-name-alpha-${"y".repeat(30)}`;
+  const resA = buildArchivedGitHubRepoName(longA, now);
+  const resB = buildArchivedGitHubRepoName(longB, now);
+  assertEquals(resA.length, 100);
+  assertEquals(resB.length, 100);
+  assertEquals(resA === resB, false);
+
+  // With disambiguator on long name: still capped at 100 chars
+  const disambig = buildArchivedGitHubRepoName(longA, now, "a1b2c3");
+  assertEquals(disambig.length, 100);
+  assertEquals(disambig.endsWith("-a1b2c3"), true);
+});
+
+Deno.test(
+  "isStudentsTeamSlug and isStudentsTeam: matches *-students by slug or configured name and preserves *-staff",
+  () => {
+    assertEquals(isStudentsTeamSlug("cs2500-f26-students"), true);
+    assertEquals(isStudentsTeamSlug("CS2500-F26-STUDENTS"), true);
+    assertEquals(isStudentsTeamSlug("cs2500-f26-staff"), false);
+    assertEquals(isStudentsTeamSlug("instructors"), false);
+    assertEquals(isStudentsTeam({ slug: "cs101-students-2", name: "cs101-students" }), true);
+    assertEquals(isStudentsTeam({ slug: "cs101-staff-2", name: "cs101-staff" }), false);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: queries only direct collaborators, revokes *-students teams (by slug or name), preserves *-staff, and sets archived=true",
+  async () => {
+    const now = new Date("2026-12-24T20:00:00.000Z");
+    const calls: Array<{ route: string; params: Record<string, unknown> }> = [];
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": (params) => {
+        calls.push({ route: "GET repo", params });
+        return { data: { id: 101, archived: false, created_at: "2026-12-01T00:00:00Z" } };
+      },
+      "GET /repos/{owner}/{repo}/collaborators": (params) => {
+        calls.push({ route: "GET collaborators", params });
+        assertEquals(params.affiliation, "direct");
+        assertEquals(params.per_page, 100);
+        return [{ login: "alice" }, { login: "bob" }];
+      },
+      "GET /repos/{owner}/{repo}/teams": (params) => {
+        calls.push({ route: "GET teams", params });
+        assertEquals(params.per_page, 100);
+        return [
+          { slug: "cs2500-f26-staff", name: "cs2500-f26-staff" },
+          { slug: "cs2500-f26-students", name: "cs2500-f26-students" },
+          { slug: "cs2500-f26-students-2", name: "cs2500-f26-students" },
+          { slug: "other-team", name: "other-team" }
+        ];
+      },
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": (params) => {
+        calls.push({ route: "DELETE collaborator", params });
+        return { status: 204 };
+      },
+      "DELETE /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}": (params) => {
+        calls.push({ route: "DELETE team", params });
+        return { status: 204 };
+      },
+      "PATCH /repos/{owner}/{repo}": (params) => {
+        calls.push({ route: "PATCH repo", params });
+        return { status: 200 };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "ignored-org", "my-org/hw1-team-alpha", {
+      now,
+      skipIfCreatedAfter: new Date("2026-12-24T19:59:00.000Z")
+    });
+
+    const deletedUsers = calls
+      .filter((c) => c.route === "DELETE collaborator")
+      .map((c) => c.params.username)
+      .sort();
+    assertEquals(deletedUsers, ["alice", "bob"]);
+
+    const deletedTeams = calls
+      .filter((c) => c.route === "DELETE team")
+      .map((c) => c.params.team_slug)
+      .sort();
+    assertEquals(deletedTeams, ["cs2500-f26-students", "cs2500-f26-students-2"]);
+
+    const patches = calls.filter((c) => c.route === "PATCH repo");
+    assertEquals(patches.length, 1);
+    assertEquals(patches[0].params, {
+      owner: "my-org",
+      repo: "hw1-team-alpha",
+      name: "archived-2026-12-24T20-00-00-000Z-hw1-team-alpha",
+      archived: true
+    });
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: handout/solution repo with zero direct collaborators and only staff team issues no DELETEs",
+  async () => {
+    const now = new Date("2026-12-24T20:00:00.000Z");
+    const routes: string[] = [];
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => {
+        routes.push("GET repo");
+        return { data: { archived: false, created_at: "2026-12-01T00:00:00Z" } };
+      },
+      "GET /repos/{owner}/{repo}/collaborators": (params) => {
+        routes.push(`GET collaborators:${params.affiliation}`);
+        return [];
+      },
+      "GET /repos/{owner}/{repo}/teams": () => {
+        routes.push("GET teams");
+        return [{ slug: "cs2500-f26-staff" }];
+      },
+      "PATCH /repos/{owner}/{repo}": (params) => {
+        routes.push(`PATCH repo:${params.archived}`);
+        return { status: 200 };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-solution", { now });
+    assertEquals(routes.sort(), ["GET collaborators:direct", "GET repo", "GET teams", "PATCH repo:true"]);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: treats redirect to already-archived canonical full_name as already archived",
+  async () => {
+    let mutated = false;
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: {
+          archived: true,
+          created_at: "2026-12-01T00:00:00Z",
+          full_name: "my-org/archived-2026-12-24T19-59-00-000Z-hw1-alice"
+        }
+      }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [{ slug: "cs2500-students" }],
+      "PATCH /repos/{owner}/{repo}": () => {
+        mutated = true;
+        return { status: 200 };
+      },
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+        mutated = true;
+        return { status: 204 };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice");
+    assertEquals(mutated, false);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: throws on unexpected redirect to non-archived or non-archive-prefixed repo",
+  async () => {
+    let mutated = false;
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: {
+          archived: false,
+          created_at: "2026-12-01T00:00:00Z",
+          full_name: "my-org/hw1-alice-manually-renamed"
+        }
+      }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [{ slug: "cs2500-students" }],
+      "PATCH /repos/{owner}/{repo}": () => {
+        mutated = true;
+        return { status: 200 };
+      },
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+        mutated = true;
+        return { status: 204 };
+      }
+    });
+
+    await assertRejects(
+      () => archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice"),
+      Error,
+      "unexpectedly redirected"
+    );
+    assertEquals(mutated, false);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: skips repo recreated after archive when skipIfCreatedAfter is set",
+  async () => {
+    let mutated = false;
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { id: 202, archived: false, created_at: "2026-12-24T20:01:00.000Z" }
+      }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [{ slug: "cs2500-students" }],
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+        mutated = true;
+        return { status: 204 };
+      },
+      "PATCH /repos/{owner}/{repo}": () => {
+        mutated = true;
+        return { status: 200 };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-recreated", {
+      skipIfCreatedAfter: new Date("2026-12-24T20:00:00.000Z")
+    });
+    assertEquals(mutated, false);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: expectedRepoId skips replacement with different ID and archives matching orphan ID",
+  async () => {
+    let mutated = false;
+    const mismatchOctokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { id: 9999, archived: false, created_at: "2026-12-24T20:05:00.000Z", full_name: "my-org/hw1-orphan" }
+      }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "bob" }],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+        mutated = true;
+        return { status: 204 };
+      },
+      "PATCH /repos/{owner}/{repo}": () => {
+        mutated = true;
+        return { status: 200 };
+      }
+    });
+    await archiveRepoAndLockWithOctokit(mismatchOctokit, "my-org", "hw1-orphan", { expectedRepoId: 1234 });
+    assertEquals(mutated, false);
+
+    let patched = false;
+    const matchOctokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { id: 1234, archived: false, created_at: "2026-12-24T20:05:00.000Z", full_name: "my-org/hw1-orphan" }
+      }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "PATCH /repos/{owner}/{repo}": () => {
+        patched = true;
+        return { status: 200 };
+      }
+    });
+    await archiveRepoAndLockWithOctokit(matchOctokit, "my-org", "hw1-orphan", { expectedRepoId: 1234 });
+    assertEquals(patched, true);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: still archives late stale orphan when no replacement owner sets skipIfCreatedAfter",
+  async () => {
+    let patched = false;
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { id: 203, archived: false, created_at: "2026-12-24T20:01:00.000Z" }
+      }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "PATCH /repos/{owner}/{repo}": () => {
+        patched = true;
+        return { status: 200 };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-stale-orphan");
+    assertEquals(patched, true);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: treats confirmed 404 on GET /repos/{owner}/{repo} as already archived",
+  async () => {
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => {
+        throw requestError(404, "Not Found");
+      },
+      "GET /repos/{owner}/{repo}/collaborators": () => {
+        throw requestError(404, "Not Found");
+      },
+      "GET /repos/{owner}/{repo}/teams": () => {
+        throw requestError(404, "Not Found");
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "gone-repo");
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: does not swallow a teams-endpoint 404 when the repository itself exists",
+  async () => {
+    let patched = false;
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({ data: { archived: false, created_at: "2026-12-01T00:00:00Z" } }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => {
+        throw requestError(404, "Not Found");
+      },
+      "PATCH /repos/{owner}/{repo}": () => {
+        patched = true;
+        return { status: 200 };
+      }
+    });
+
+    await assertRejects(() => archiveRepoAndLockWithOctokit(octokit, "my-org", "live-repo"), RequestError);
+    assertEquals(patched, false);
+  }
+);
+
+Deno.test("archiveRepoAndLockWithOctokit: retries once with disambiguator on 422 name collision", async () => {
+  const now = new Date("2026-12-24T20:00:00.000Z");
+  const patchedNames: string[] = [];
+
+  const octokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({ data: { archived: false, created_at: "2026-12-01T00:00:00Z" } }),
+    "GET /repos/{owner}/{repo}/collaborators": () => [],
+    "GET /repos/{owner}/{repo}/teams": () => [],
+    "PATCH /repos/{owner}/{repo}": (params) => {
+      patchedNames.push(String(params.name));
+      if (patchedNames.length === 1) {
+        throw requestError(422, "Validation Failed", {
+          message: "Repository creation failed.",
+          errors: [{ resource: "Repository", field: "name", code: "already_exists" }]
+        });
+      }
+      return { status: 200 };
+    }
+  });
+
+  await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice", {
+    now,
+    disambiguatorFactory: () => "deadbe"
+  });
+
+  assertEquals(patchedNames, [
+    "archived-2026-12-24T20-00-00-000Z-hw1-alice",
+    "archived-2026-12-24T20-00-00-000Z-hw1-alice-deadbe"
+  ]);
+});
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: temporarily unarchives already-archived repo to revoke access and rename",
+  async () => {
+    const now = new Date("2026-12-24T20:00:00.000Z");
+    let isArchived = true;
+    const actions: string[] = [];
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({ data: { archived: isArchived, created_at: "2026-12-01T00:00:00Z" } }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [{ slug: "cs2500-students" }, { slug: "cs2500-staff" }],
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": (params) => {
+        if (isArchived) {
+          throw requestError(403, "Repository was archived so is read-only.", {
+            message: "Repository was archived so is read-only."
+          });
+        }
+        actions.push(`delete-user:${params.username}`);
+        return { status: 204 };
+      },
+      "DELETE /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}": (params) => {
+        if (isArchived) {
+          throw requestError(403, "Repository was archived so is read-only.", {
+            message: "Repository was archived so is read-only."
+          });
+        }
+        actions.push(`delete-team:${params.team_slug}`);
+        return { status: 204 };
+      },
+      "PATCH /repos/{owner}/{repo}": (params) => {
+        isArchived = Boolean(params.archived);
+        actions.push(`patch:${params.name ?? ""}:archived=${isArchived}`);
+        return { status: 200 };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice", { now });
+
+    assertEquals(actions[0], "patch::archived=false");
+    assertEquals(actions.includes("delete-user:alice"), true);
+    assertEquals(actions.includes("delete-team:cs2500-students"), true);
+    assertEquals(actions.includes("delete-team:cs2500-staff"), false);
+    assertEquals(actions[actions.length - 1], "patch:archived-2026-12-24T20-00-00-000Z-hw1-alice:archived=true");
+    assertEquals(isArchived, true);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: re-archives best-effort after an ambiguous failure on unarchive PATCH",
+  async () => {
+    const archivedStates: boolean[] = [];
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({ data: { archived: true, created_at: "2026-12-01T00:00:00Z" } }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "PATCH /repos/{owner}/{repo}": (params) => {
+        archivedStates.push(Boolean(params.archived));
+        if (archivedStates.length === 1) {
+          throw requestError(502, "Bad Gateway");
+        }
+        return { status: 200 };
+      }
+    });
+
+    await assertRejects(() => archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice"), RequestError);
+    assertEquals(archivedStates, [false, true]);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: latches repo identity change and halts remaining queued revocations",
+  async () => {
+    let getCount = 0;
+    const deletedUsers: string[] = [];
+    let patched = false;
+    let renewCount = 0;
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => {
+        getCount++;
+        return {
+          data: {
+            // Initial GET (1) and pre-revocation recheck (2) see 901; mid-revocation recheck (3)
+            // after lease renewal sees replacement repo 999.
+            id: getCount <= 2 ? 901 : 999,
+            archived: false,
+            created_at: "2026-12-01T00:00:00Z",
+            full_name: "my-org/hw1-alice"
+          }
+        };
+      },
+      "GET /repos/{owner}/{repo}/collaborators": () => [
+        { login: "u1" },
+        { login: "u2" },
+        { login: "u3" },
+        { login: "u4" },
+        { login: "u5" },
+        { login: "u6" }
+      ],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": (params) => {
+        deletedUsers.push(String(params.username));
+        return { status: 204 };
+      },
+      "PATCH /repos/{owner}/{repo}": () => {
+        patched = true;
+        return { status: 200 };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice", {
+      concurrency: 1,
+      ensureLease: async () => {
+        renewCount++;
+        // Call 1 = pre-revocation check, Call 2 = u1, Call 3 = u2 (trigger renewal so identity
+        // check detects replacement repo and latches repoConfirmedGone).
+        return renewCount === 3;
+      }
+    });
+    // Only u1 was deleted before renewal detected identity change on u2; u2..u6 and PATCH never ran.
+    assertEquals(deletedUsers, ["u1"]);
+    assertEquals(patched, false);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: skips best-effort recovery PATCH when lease is lost or repo identity changed",
+  async () => {
+    const patches: Array<Record<string, unknown>> = [];
+    let leaseCalls = 0;
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { id: 801, archived: true, created_at: "2026-12-01T00:00:00Z", full_name: "my-org/hw1-alice" }
+      }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "PATCH /repos/{owner}/{repo}": (params) => {
+        patches.push(params);
+        return { status: 200 };
+      }
+    });
+
+    await assertRejects(
+      () =>
+        archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice", {
+          ensureLease: async () => {
+            leaseCalls++;
+            if (leaseCalls === 1) {
+              // First check before unarchive PATCH succeeds.
+              return false;
+            }
+            // Lease lost before collaborator revocation: must abort WITHOUT sending recovery archived=true PATCH!
+            throw new ArchiveLeaseLostError("my-org/hw1-alice");
+          }
+        }),
+      ArchiveLeaseLostError
+    );
+    // Only the initial unarchive PATCH ran; NO recovery archived=true PATCH was issued after lease loss.
+    assertEquals(patches.length, 1);
+    assertEquals(patches[0].archived, false);
+  }
+);
+
+Deno.test("archiveRepoAndLockWithOctokit: re-archives best-effort if unarchived recovery fails mid-way", async () => {
+  let isArchived = true;
+  let patchCount = 0;
+
+  const octokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({ data: { archived: isArchived, created_at: "2026-12-01T00:00:00Z" } }),
+    "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+    "GET /repos/{owner}/{repo}/teams": () => [],
+    "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+      if (isArchived) {
+        throw requestError(403, "Repository was archived so is read-only.");
+      }
+      throw requestError(500, "GitHub unavailable");
+    },
+    "PATCH /repos/{owner}/{repo}": (params) => {
+      patchCount++;
+      isArchived = Boolean(params.archived);
+      return { status: 200 };
+    }
+  });
+
+  await assertRejects(() => archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice"), RequestError);
+  assertEquals(patchCount, 2);
+  assertEquals(isArchived, true);
+});
+
+Deno.test("isGitHubArchivedRepoError and isGitHubRepoNameCollisionError classify errors accurately", () => {
+  assertEquals(isGitHubArchivedRepoError(requestError(403, "Repository was archived so is read-only.")), true);
+  assertEquals(isGitHubArchivedRepoError(requestError(403, "Forbidden")), false);
+  assertEquals(isGitHubArchivedRepoError(requestError(404, "Repository was archived so is read-only.")), false);
+  assertEquals(
+    isGitHubRepoNameCollisionError(
+      requestError(422, "Validation Failed", { errors: [{ field: "name", code: "already_exists" }] })
+    ),
+    true
+  );
+  assertEquals(isGitHubRepoNameCollisionError(requestError(422, "Validation Failed", { errors: [] })), false);
+});
+
+Deno.test("drainPendingArchiveWithClaimer: returns 'none' immediately when no archive is pending", async () => {
+  const octokit = fakeOctokit({});
+  const drained = await drainPendingArchiveWithClaimer(octokit, "my-org", "hw1-alice", {
+    claim: async () => ({ status: "none" }),
+    finish: async () => {
+      throw new Error("finish should not be called");
+    }
+  });
+  assertEquals(drained, "none");
+});
+
+Deno.test(
+  "drainPendingArchiveWithClaimer: throws SupersededCreateRepoError when superseded by a newer archive",
+  async () => {
+    const octokit = fakeOctokit({});
+    await assertRejects(
+      () =>
+        drainPendingArchiveWithClaimer(octokit, "my-org", "hw1-alice", {
+          claim: async () => ({ status: "superseded" }),
+          finish: async () => {
+            throw new Error("finish should not be called");
+          }
+        }),
+      SupersededCreateRepoError,
+      "superseded"
+    );
+  }
+);
+
+Deno.test(
+  "drainPendingArchiveWithClaimer: throws PendingArchiveInFlightError when an archive is currently in flight",
+  async () => {
+    const octokit = fakeOctokit({});
+    await assertRejects(
+      () =>
+        drainPendingArchiveWithClaimer(octokit, "my-org", "hw1-alice", {
+          claim: async () => ({ status: "in_flight" }),
+          finish: async () => {
+            throw new Error("finish should not be called");
+          }
+        }),
+      PendingArchiveInFlightError,
+      "in flight"
+    );
+  }
+);
+
+Deno.test(
+  "drainPendingArchiveWithClaimer: honors expected_repo_ids fence when draining constrained compensating archives",
+  async () => {
+    let mutated = false;
+    const finished: boolean[] = [];
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        // Replacement repo has ID 7777, while the compensating archive only targeted old orphan ID 1111.
+        data: { id: 7777, archived: false, created_at: "2026-12-24T20:05:00.000Z", full_name: "my-org/hw1-alice" }
+      }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "bob" }],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+        mutated = true;
+        return { status: 204 };
+      },
+      "PATCH /repos/{owner}/{repo}": () => {
+        mutated = true;
+        return { status: 200 };
+      }
+    });
+
+    // Without verified ownership of occupying repo 7777, the conflict is dead-lettered (preserving
+    // the block across retries without retiring the claim or mutating 7777) AND NonRetryableRepoError
+    // blocks adopting the unverified repository.
+    const deadLettered: Array<{ observedRepoId?: number }> = [];
+    await assertRejects(
+      () =>
+        drainPendingArchiveWithClaimer(octokit, "my-org", "hw1-alice", {
+          claim: async () => ({
+            status: "claimed",
+            main_claims: [{ msg_id: 9, read_ct: 1 }],
+            low_priority_claims: [],
+            claim_vt: "2026-12-24T20:02:00.000Z",
+            enqueued_at: "2026-12-24T19:59:00.000Z",
+            expected_repo_ids: [1111]
+          }),
+          finish: async (_m, _l, _vt, archive) => {
+            finished.push(archive);
+            return true;
+          },
+          deadLetter: async (_m, _l, _vt, _reason, observedRepoId) => {
+            deadLettered.push({ observedRepoId });
+            return true;
+          },
+          nowMs: () => Date.parse("2026-12-24T20:00:00.000Z")
+        }),
+      NonRetryableRepoError
+    );
+
+    assertEquals(mutated, false);
+    assertEquals(finished, []);
+    assertEquals(deadLettered, [{ observedRepoId: 7777 }]);
+
+    // When the creator verifies ownership (`knownOwnedRepoId: 7777`), draining retires the stale
+    // archive and permits continuing into adoption of the caller's own repository.
+    const drainedOwned = await drainPendingArchiveWithClaimer(octokit, "my-org", "hw1-alice", {
+      knownOwnedRepoId: 7777,
+      claim: async () => ({
+        status: "claimed",
+        main_claims: [{ msg_id: 10, read_ct: 1 }],
+        low_priority_claims: [],
+        claim_vt: "2026-12-24T20:02:00.000Z",
+        enqueued_at: "2026-12-24T19:59:00.000Z",
+        expected_repo_ids: [1111]
+      }),
+      finish: async (_m, _l, _vt, archive) => {
+        finished.push(archive);
+        return true;
+      },
+      nowMs: () => Date.parse("2026-12-24T20:00:00.000Z")
+    });
+    assertEquals(drainedOwned, "retired_owned");
+    assertEquals(mutated, false);
+    assertEquals(finished, [true]);
+  }
+);
+
+Deno.test(
+  "drainPendingArchiveWithClaimer: archives old repo and completes claimed messages before creation",
+  async () => {
+    const finished: Array<{
+      main: Array<{ msg_id: number; read_ct: number }>;
+      low: Array<{ msg_id: number; read_ct: number }>;
+      claimVt: string;
+      archive: boolean;
+    }> = [];
+    let patched = false;
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({ data: { archived: false, created_at: "2026-12-01T00:00:00Z" } }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => ({ status: 204 }),
+      "PATCH /repos/{owner}/{repo}": () => {
+        patched = true;
+        return { status: 200 };
+      }
+    });
+
+    const drained = await drainPendingArchiveWithClaimer(octokit, "my-org", "hw1-alice", {
+      claim: async () => ({
+        status: "claimed",
+        main_claims: [],
+        low_priority_claims: [{ msg_id: 42, read_ct: 1 }],
+        claim_vt: "2026-12-24T20:02:00.000Z",
+        enqueued_at: "2026-12-24T19:59:00.000Z"
+      }),
+      finish: async (main, low, claimVt, archive) => {
+        finished.push({ main, low, claimVt, archive });
+        return true;
+      },
+      nowMs: () => Date.parse("2026-12-24T20:00:00.000Z")
+    });
+
+    assertEquals(drained, "freed");
+    assertEquals(patched, true);
+    assertEquals(finished, [
+      {
+        main: [],
+        low: [{ msg_id: 42, read_ct: 1 }],
+        claimVt: "2026-12-24T20:02:00.000Z",
+        archive: true
+      }
+    ]);
+  }
+);
+
+Deno.test(
+  "drainPendingArchiveWithClaimer: renews lease mid-archive and uses renewed claim_vt on finalization",
+  async () => {
+    let clockMs = Date.parse("2026-12-24T20:00:00.000Z");
+    const renewedFrom: string[] = [];
+    const finishedVts: string[] = [];
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { id: 501, archived: false, created_at: "2026-12-01T00:00:00Z", full_name: "my-org/hw1-alice" }
+      }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+        // Simulate a slow revocation pushing us into the <45s renewal margin before PATCH.
+        clockMs = Date.parse("2026-12-24T20:01:30.000Z");
+        return { status: 204 };
+      },
+      "PATCH /repos/{owner}/{repo}": () => ({ status: 200 })
+    });
+
+    const drained = await drainPendingArchiveWithClaimer(octokit, "my-org", "hw1-alice", {
+      claim: async () => ({
+        status: "claimed",
+        main_claims: [],
+        low_priority_claims: [{ msg_id: 42, read_ct: 1 }],
+        claim_vt: "2026-12-24T20:02:00.000Z",
+        enqueued_at: "2026-12-24T19:59:00.000Z"
+      }),
+      renew: async (_main, _low, oldVt) => {
+        renewedFrom.push(oldVt);
+        return "2026-12-24T20:03:30.000Z";
+      },
+      finish: async (_main, _low, claimVt) => {
+        finishedVts.push(claimVt);
+        return true;
+      },
+      nowMs: () => clockMs
+    });
+
+    assertEquals(drained, "freed");
+    assertEquals(renewedFrom, ["2026-12-24T20:02:00.000Z"]);
+    assertEquals(finishedVts, ["2026-12-24T20:03:30.000Z"]);
+  }
+);
+
+Deno.test(
+  "drainPendingArchiveWithClaimer: aborts before PATCH and retires stale archive when repo ID changed to a replacement",
+  async () => {
+    let patched = false;
+    let getCount = 0;
+    const finishedArchiveFlags: boolean[] = [];
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => {
+        getCount++;
+        return {
+          data: {
+            // Second GET (identity re-check after renewal) sees a different GitHub repo ID.
+            id: getCount === 1 ? 601 : 999,
+            archived: false,
+            created_at: "2026-12-01T00:00:00Z",
+            full_name: "my-org/hw1-alice"
+          }
+        };
+      },
+      "GET /repos/{owner}/{repo}/collaborators": () => [],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "PATCH /repos/{owner}/{repo}": () => {
+        patched = true;
+        return { status: 200 };
+      }
+    });
+
+    const deadLetteredIds: Array<number | undefined> = [];
+    await assertRejects(
+      () =>
+        drainPendingArchiveWithClaimer(octokit, "my-org", "hw1-alice", {
+          claim: async () => ({
+            status: "claimed",
+            main_claims: [],
+            low_priority_claims: [{ msg_id: 42, read_ct: 1 }],
+            claim_vt: "2026-12-24T20:02:00.000Z",
+            enqueued_at: "2026-12-24T19:59:00.000Z"
+          }),
+          renew: async () => "2026-12-24T20:03:30.000Z",
+          finish: async (_m, _l, _vt, archive) => {
+            finishedArchiveFlags.push(archive);
+            return true;
+          },
+          deadLetter: async (_m, _l, _vt, _reason, observedRepoId) => {
+            deadLetteredIds.push(observedRepoId);
+            return true;
+          },
+          nowMs: () => Date.parse("2026-12-24T20:01:30.000Z")
+        }),
+      NonRetryableRepoError
+    );
+    assertEquals(patched, false);
+    assertEquals(finishedArchiveFlags, []);
+    assertEquals(deadLetteredIds, [999]);
+  }
+);
+
+Deno.test(
+  "drainPendingArchiveWithClaimer: throws PendingArchiveInFlightError when claim lease expires before finalization",
+  async () => {
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({ data: { id: 701, archived: false, created_at: "2026-12-01T00:00:00Z" } }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "PATCH /repos/{owner}/{repo}": () => ({ status: 200 })
+    });
+
+    await assertRejects(
+      () =>
+        drainPendingArchiveWithClaimer(octokit, "my-org", "hw1-alice", {
+          claim: async () => ({
+            status: "claimed",
+            main_claims: [],
+            low_priority_claims: [{ msg_id: 42, read_ct: 1 }],
+            claim_vt: "2026-12-24T20:02:00.000Z",
+            enqueued_at: "2026-12-24T19:59:00.000Z"
+          }),
+          finish: async () => false,
+          nowMs: () => Date.parse("2026-12-24T20:00:00.000Z")
+        }),
+      PendingArchiveInFlightError,
+      "in flight"
+    );
+  }
+);
+
+Deno.test("drainPendingArchiveWithClaimer: releases claimed messages and rethrows when archiving fails", async () => {
+  const finished: Array<{
+    main: Array<{ msg_id: number; read_ct: number }>;
+    low: Array<{ msg_id: number; read_ct: number }>;
+    claimVt: string;
+    archive: boolean;
+  }> = [];
+
+  const octokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => {
+      throw requestError(500, "GitHub unavailable");
+    },
+    "GET /repos/{owner}/{repo}/collaborators": () => [],
+    "GET /repos/{owner}/{repo}/teams": () => []
+  });
+
+  await assertRejects(
+    () =>
+      drainPendingArchiveWithClaimer(octokit, "my-org", "hw1-alice", {
+        claim: async () => ({
+          status: "claimed",
+          main_claims: [{ msg_id: 7, read_ct: 1 }],
+          low_priority_claims: [{ msg_id: 42, read_ct: 1 }],
+          claim_vt: "2026-12-24T20:02:00.000Z",
+          enqueued_at: "2026-12-24T19:59:00.000Z"
+        }),
+        finish: async (main, low, claimVt, archive) => {
+          finished.push({ main, low, claimVt, archive });
+          return true;
+        }
+      }),
+    RequestError
+  );
+
+  assertEquals(finished, [
+    {
+      main: [{ msg_id: 7, read_ct: 1 }],
+      low: [{ msg_id: 42, read_ct: 1 }],
+      claimVt: "2026-12-24T20:02:00.000Z",
+      archive: false
+    }
+  ]);
+});
+
+Deno.test(
+  "drainPendingArchiveWithClaimer: throws NonRetryableRepoError when an earlier archive was dead-lettered",
+  async () => {
+    let githubCalls = 0;
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => {
+        githubCalls++;
+        return { id: 1, full_name: "my-org/hw1-alice", archived: false };
+      }
+    });
+
+    await assertRejects(
+      () =>
+        drainPendingArchiveWithClaimer(octokit, "my-org", "hw1-alice", {
+          claim: async () => ({ status: "dead_lettered", enqueued_at: "2026-12-24T19:00:00.000Z" }),
+          finish: async () => {
+            throw new Error("finish must not be called for dead_lettered");
+          }
+        }),
+      NonRetryableRepoError,
+      "dead-lettered"
+    );
+    assertEquals(githubCalls, 0);
+  }
+);
+
+Deno.test("decodeClaimedPendingArchivePayload: preserves dead_lettered and all claim statuses", () => {
+  assertEquals(decodeClaimedPendingArchivePayload(null), { status: "none" });
+  assertEquals(decodeClaimedPendingArchivePayload({ status: "superseded" }), { status: "superseded" });
+  assertEquals(decodeClaimedPendingArchivePayload({ status: "in_flight" }), { status: "in_flight" });
+  assertEquals(
+    decodeClaimedPendingArchivePayload({ status: "dead_lettered", enqueued_at: "2026-12-24T19:00:00.000Z" }),
+    { status: "dead_lettered", enqueued_at: "2026-12-24T19:00:00.000Z" }
+  );
+  assertEquals(decodeClaimedPendingArchivePayload({ status: "dead_lettered" }), {
+    status: "dead_lettered",
+    enqueued_at: null
+  });
+  assertEquals(
+    decodeClaimedPendingArchivePayload({
+      status: "claimed",
+      main_claims: [{ msg_id: 1, read_ct: 2 }],
+      low_priority_claims: [],
+      claim_vt: "2026-12-24T20:00:00.000Z",
+      enqueued_at: "2026-12-24T19:50:00.000Z",
+      expected_repo_ids: [42]
+    }),
+    {
+      status: "claimed",
+      main_claims: [{ msg_id: 1, read_ct: 2 }],
+      low_priority_claims: [],
+      claim_vt: "2026-12-24T20:00:00.000Z",
+      enqueued_at: "2026-12-24T19:50:00.000Z",
+      expected_repo_ids: [42]
+    }
+  );
+});
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: revokes remaining student access and locks redirects to legacy ISO and numeric archived renames",
+  async () => {
+    for (const legacyName of ["archived-2026-12-24T18-30-00-123Z-hw1-alice", "archived-1735000000000-hw1-alice"]) {
+      const patches: Array<{ owner: string; repo: string; archived?: boolean; name?: string }> = [];
+      const removedCollaborators: Array<{ repo: string; username: string }> = [];
+      const removedTeams: Array<{ repo: string; team_slug: string }> = [];
+      const octokit = fakeOctokit({
+        "GET /repos/{owner}/{repo}": () => ({
+          data: {
+            id: 88,
+            full_name: `my-org/${legacyName}`,
+            archived: false
+          }
+        }),
+        "PATCH /repos/{owner}/{repo}": (params) => {
+          patches.push({
+            owner: String(params.owner),
+            repo: String(params.repo),
+            archived: params.archived as boolean | undefined,
+            name: params.name as string | undefined
+          });
+          return { data: { id: 88, full_name: `my-org/${legacyName}`, archived: true } };
+        },
+        "GET /repos/{owner}/{repo}/collaborators": (params) => (params.repo === legacyName ? [{ login: "alice" }] : []),
+        "GET /repos/{owner}/{repo}/teams": (params) =>
+          params.repo === legacyName
+            ? [
+                { slug: "cs101-students", name: "cs101-students" },
+                { slug: "cs101-staff", name: "cs101-staff" }
+              ]
+            : [],
+        "DELETE /repos/{owner}/{repo}/collaborators/{username}": (params) => {
+          removedCollaborators.push({ repo: String(params.repo), username: String(params.username) });
+          return { data: {} };
+        },
+        "DELETE /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}": (params) => {
+          removedTeams.push({ repo: String(params.repo), team_slug: String(params.team_slug) });
+          return { data: {} };
+        }
+      });
+
+      await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice");
+      assertEquals(removedCollaborators, [{ repo: legacyName, username: "alice" }]);
+      assertEquals(removedTeams, [{ repo: legacyName, team_slug: "cs101-students" }]);
+      assertEquals(patches, [
+        {
+          owner: "my-org",
+          repo: legacyName,
+          archived: true,
+          name: undefined
+        }
+      ]);
+    }
+  }
+);
+
+Deno.test("checkAdoptableDestination: distinguishes archived_in_place, redirect, empty, and adoptable", async () => {
+  const archivedOctokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: { id: 1, full_name: "my-org/hw1-alice", archived: true, default_branch: "main" }
+    })
+  });
+  assertEquals(await checkAdoptableDestination(archivedOctokit, "my-org", "hw1-alice"), "archived_in_place");
+
+  const redirectOctokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: { id: 1, full_name: "my-org/archived-20261224-hw1-alice", archived: true, default_branch: "main" }
+    })
+  });
+  assertEquals(await checkAdoptableDestination(redirectOctokit, "my-org", "hw1-alice"), "redirect");
+
+  const emptyOctokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: { id: 1, full_name: "my-org/hw1-alice", archived: false, default_branch: "main" }
+    }),
+    "GET /repos/{owner}/{repo}/git/ref/{ref}": () => {
+      throw requestError(409, "Git Repository is empty.");
+    }
+  });
+  assertEquals(await checkAdoptableDestination(emptyOctokit, "my-org", "hw1-alice"), "empty");
+
+  const liveOctokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: { id: 1, full_name: "my-org/hw1-alice", archived: false, default_branch: "main" }
+    }),
+    "GET /repos/{owner}/{repo}/git/ref/{ref}": () => ({ data: { object: { sha: "abc" } } })
+  });
+  assertEquals(await checkAdoptableDestination(liveOctokit, "my-org", "hw1-alice"), "adoptable");
+
+  // Default branch ref 404s, but another branch exists -> MUST be "adoptable" (never delete work!)
+  const otherBranchOctokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: { id: 1, full_name: "my-org/hw1-alice", archived: false, default_branch: "main", size: 12 }
+    }),
+    "GET /repos/{owner}/{repo}/git/ref/{ref}": () => {
+      throw requestError(404, "Not Found");
+    },
+    "GET /repos/{owner}/{repo}/branches": () => ({ data: [{ name: "dev" }] })
+  });
+  assertEquals(await checkAdoptableDestination(otherBranchOctokit, "my-org", "hw1-alice"), "adoptable");
+
+  // Default branch ref 404s, zero branches/tags, size > 0 -> ambiguous, must throw retryable Error
+  const ambiguousOctokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: { id: 1, full_name: "my-org/hw1-alice", archived: false, default_branch: "main", size: 4 }
+    }),
+    "GET /repos/{owner}/{repo}/git/ref/{ref}": () => {
+      throw requestError(404, "Not Found");
+    },
+    "GET /repos/{owner}/{repo}/branches": () => ({ data: [] }),
+    "GET /repos/{owner}/{repo}/tags": () => ({ data: [] })
+  });
+  await assertRejects(() => checkAdoptableDestination(ambiguousOctokit, "my-org", "hw1-alice"), Error);
+
+  // Default branch ref 404s, zero branches/tags, size === 0 -> confirmed "empty"
+  const confirmedEmptyOctokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: { id: 1, full_name: "my-org/hw1-alice", archived: false, default_branch: "main", size: 0 }
+    }),
+    "GET /repos/{owner}/{repo}/git/ref/{ref}": () => {
+      throw requestError(404, "Not Found");
+    },
+    "GET /repos/{owner}/{repo}/branches": () => ({ data: [] }),
+    "GET /repos/{owner}/{repo}/tags": () => ({ data: [] })
+  });
+  assertEquals(await checkAdoptableDestination(confirmedEmptyOctokit, "my-org", "hw1-alice"), "empty");
+});
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: propagates PATCH 404 when repository is still readable (unauthorized rename)",
+  async () => {
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { id: 1, full_name: "my-org/hw1-alice", archived: false }
+      }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "PATCH /repos/{owner}/{repo}": () => {
+        throw requestError(404, "Not Found");
+      }
+    });
+
+    await assertRejects(() => archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice"), RequestError);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: propagates unarchive PATCH 404 when archived repo is still readable",
+  async () => {
+    let getCalls = 0;
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => {
+        getCalls++;
+        return {
+          data: { id: 1, full_name: "my-org/hw1-alice", archived: true }
+        };
+      },
+      "GET /repos/{owner}/{repo}/collaborators": () => [],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "PATCH /repos/{owner}/{repo}": () => {
+        throw requestError(404, "Not Found");
+      }
+    });
+
+    await assertRejects(() => archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice"), RequestError);
+    // 1) initial metadata GET, 2) forced pre-unarchive identity revalidation GET, 3) post-404 presence probe GET
+    assertEquals(getCalls, 3);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: accepts unarchive PATCH 404 when follow-up GET confirms repo is gone",
+  async () => {
+    let getCalls = 0;
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => {
+        getCalls++;
+        if (getCalls === 1) {
+          return {
+            data: { id: 1, full_name: "my-org/hw1-alice", archived: true }
+          };
+        }
+        throw requestError(404, "Not Found");
+      },
+      "GET /repos/{owner}/{repo}/collaborators": () => [],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "PATCH /repos/{owner}/{repo}": () => {
+        throw requestError(404, "Not Found");
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice");
+    assertEquals(getCalls, 2);
+  }
+);
+
+Deno.test("acquireCreateRepoLease: renews active lease and releases cleanly", async () => {
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const fakeClient = {
+    rpc: async (name: string, args: Record<string, unknown>) => {
+      calls.push({ name, args });
+      if (name === "acquire_github_repo_create_lease") {
+        return { data: "lease-uuid-1", error: null };
+      }
+      if (name === "renew_github_repo_create_lease") {
+        return { data: true, error: null };
+      }
+      return { data: true, error: null };
+    }
+  };
+
+  const lease = await acquireCreateRepoLease(fakeClient, "my-org", "hw1-alice", "2026-12-24T00:00:00Z", {
+    ttlSeconds: 300,
+    renewIntervalMs: 60_000
+  });
+  try {
+    assertEquals(lease.leaseId, "lease-uuid-1");
+    await lease.ensureLease(true);
+  } finally {
+    await lease.release();
+  }
+
+  assertEquals(
+    calls.map((c) => c.name),
+    ["acquire_github_repo_create_lease", "renew_github_repo_create_lease", "release_github_repo_create_lease"]
+  );
+});
+
+Deno.test("acquireCreateRepoLease: throws CreateRepoLeaseLostError when renewal fails", async () => {
+  const fakeClient = {
+    rpc: async (name: string) => {
+      if (name === "acquire_github_repo_create_lease") {
+        return { data: "lease-uuid-2", error: null };
+      }
+      if (name === "renew_github_repo_create_lease") {
+        return { data: false, error: null };
+      }
+      return { data: true, error: null };
+    }
+  };
+
+  const lease = await acquireCreateRepoLease(fakeClient, "my-org", "hw1-alice", "2026-12-24T00:00:00Z", {
+    ttlSeconds: 300,
+    renewIntervalMs: 60_000
+  });
+  try {
+    await assertRejects(() => lease.ensureLease(true), CreateRepoLeaseLostError);
+  } finally {
+    await lease.release();
+  }
+});
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: rejects 404 when installation selection is not 'all' and accepts when 'all'",
+  async () => {
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => {
+        throw requestError(404, "Not Found");
+      },
+      "GET /repos/{owner}/{repo}/collaborators": () => [],
+      "GET /repos/{owner}/{repo}/teams": () => []
+    });
+
+    await assertRejects(
+      () =>
+        archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice", {
+          resolveSelection: async () => "selected"
+        }),
+      RequestError
+    );
+    await assertRejects(
+      () =>
+        archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice", {
+          resolveSelection: async () => undefined
+        }),
+      RequestError
+    );
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice", {
+      resolveSelection: async () => "all"
+    });
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: propagates collaborator/team DELETE 404 when grant still exists and accepts when confirmed gone",
+  async () => {
+    // 1) Collaborator DELETE 404 while GET /collaborators/{username} still returns 204 -> must reject
+    const collabStillPresent = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({ data: { id: 1, full_name: "my-org/hw1-alice", archived: false } }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+        throw requestError(404, "Not Found");
+      },
+      "GET /repos/{owner}/{repo}/collaborators/{username}": () => ({ status: 204 })
+    });
+    await assertRejects(() => archiveRepoAndLockWithOctokit(collabStillPresent, "my-org", "hw1-alice"), RequestError);
+
+    // 2) Team DELETE 404 while GET /teams/{team_slug}/repos/{owner}/{repo} still returns 204 -> must reject
+    const teamStillPresent = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({ data: { id: 1, full_name: "my-org/hw1-alice", archived: false } }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [],
+      "GET /repos/{owner}/{repo}/teams": () => [{ slug: "cs101-students" }],
+      "DELETE /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}": () => {
+        throw requestError(404, "Not Found");
+      },
+      "GET /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}": () => ({ status: 204 })
+    });
+    await assertRejects(() => archiveRepoAndLockWithOctokit(teamStillPresent, "my-org", "hw1-alice"), RequestError);
+
+    // 3) Both DELETE 404s confirmed absent by follow-up GETs -> succeeds and archives
+    let patched = false;
+    const confirmedGone = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({ data: { id: 1, full_name: "my-org/hw1-alice", archived: false } }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [{ slug: "cs101-students" }],
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+        throw requestError(404, "Not Found");
+      },
+      "GET /repos/{owner}/{repo}/collaborators/{username}": () => {
+        throw requestError(404, "Not Found");
+      },
+      "DELETE /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}": () => {
+        throw requestError(404, "Not Found");
+      },
+      "GET /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}": () => {
+        throw requestError(404, "Not Found");
+      },
+      "PATCH /repos/{owner}/{repo}": () => {
+        patched = true;
+        return { status: 200 };
+      }
+    });
+    await archiveRepoAndLockWithOctokit(confirmedGone, "my-org", "hw1-alice", {
+      resolveSelection: async () => "all"
+    });
+    assertEquals(patched, true);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: heartbeat aborts stalled in-flight GitHub mutation when lease renewal fails",
+  async () => {
+    let deleteStarted = false;
+    let deleteSignalAborted = false;
+    let patchCalled = false;
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({ data: { id: 42, full_name: "my-org/hw1-stalled", archived: false } }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": (params) => {
+        deleteStarted = true;
+        const signal = (params as { request?: { signal?: AbortSignal } }).request?.signal;
+        if (!signal) {
+          throw new Error("Expected AbortSignal on lease-guarded DELETE request");
+        }
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            deleteSignalAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      },
+      "PATCH /repos/{owner}/{repo}": () => {
+        patchCalled = true;
+        return { status: 200 };
+      }
+    });
+
+    await assertRejects(
+      () =>
+        archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-stalled", {
+          leaseRenewIntervalMs: 15,
+          ensureLease: async () => {
+            if (deleteStarted) {
+              throw new ArchiveLeaseLostError("my-org/hw1-stalled");
+            }
+            return false;
+          }
+        }),
+      ArchiveLeaseLostError
+    );
+
+    assertEquals(deleteSignalAborted, true);
+    assertEquals(patchCalled, false);
+  }
+);
+
+Deno.test(
+  "acquireCreateRepoLease: aborts handle.signal with CreateRepoLeaseLostError when heartbeat renewal fails",
+  async () => {
+    let renewCount = 0;
+    let releasedId: unknown = null;
+    const fakeClient = {
+      rpc: (name: string, args: Record<string, unknown>) => {
+        if (name === "acquire_github_repo_create_lease") {
+          return Promise.resolve({ data: "lease-uuid-1", error: null });
+        }
+        if (name === "renew_github_repo_create_lease") {
+          renewCount += 1;
+          return Promise.resolve({ data: false, error: null });
+        }
+        if (name === "release_github_repo_create_lease") {
+          releasedId = args.p_lease_id;
+          return Promise.resolve({ data: true, error: null });
+        }
+        return Promise.resolve({ data: null, error: null });
+      }
+    };
+
+    const lease = await acquireCreateRepoLease(fakeClient, "my-org", "hw1-sync", undefined, {
+      leaseKind: "permission_sync",
+      renewIntervalMs: 15
+    });
+    try {
+      await new Promise<void>((resolve) => {
+        if (lease.signal.aborted) {
+          resolve();
+          return;
+        }
+        lease.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      assertEquals(lease.signal.aborted, true);
+      assertEquals(lease.signal.reason instanceof CreateRepoLeaseLostError, true);
+      assertEquals(renewCount >= 1, true);
+      await assertRejects(() => lease.ensureLease(true), CreateRepoLeaseLostError);
+    } finally {
+      await lease.release();
+    }
+    assertEquals(releasedId, "lease-uuid-1");
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: revalidates repository identity once across concurrent mutations after a heartbeat renewal during initial reads",
+  async () => {
+    const routes: string[] = [];
+    let getRepoCalls = 0;
+    let leaseCalls = 0;
+    let renewedDuringReads = false;
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => {
+        getRepoCalls += 1;
+        routes.push(`GET repo:${getRepoCalls}`);
+        if (getRepoCalls === 1) {
+          return {
+            data: { id: 1001, full_name: "my-org/hw1-hb-race", archived: false, created_at: "2026-12-01T00:00:00Z" }
+          };
+        }
+        // Replacement repository now occupies the name!
+        return {
+          data: { id: 2002, full_name: "my-org/hw1-hb-race", archived: false, created_at: "2026-12-25T00:00:00Z" }
+        };
+      },
+      "GET /repos/{owner}/{repo}/collaborators": async () => {
+        routes.push("GET collaborators");
+        // Stall long enough for the 15ms heartbeat to renew while initial reads are in flight.
+        await new Promise((r) => setTimeout(r, 50));
+        renewedDuringReads = leaseCalls >= 1;
+        return [{ login: "alice" }];
+      },
+      "GET /repos/{owner}/{repo}/teams": () => {
+        routes.push("GET teams");
+        return [{ slug: "cs2500-f26-students" }];
+      },
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+        routes.push("DELETE collaborator");
+        return { status: 204 };
+      },
+      "DELETE /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}": () => {
+        routes.push("DELETE team");
+        return { status: 204 };
+      },
+      "PATCH /repos/{owner}/{repo}": () => {
+        routes.push("PATCH repo");
+        return { status: 200 };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-hb-race", {
+      leaseRenewIntervalMs: 15,
+      ensureLease: () => {
+        leaseCalls += 1;
+        // First renewal comes from the heartbeat during the stalled collaborator list;
+        // subsequent calls from guardMutationLease return false (already renewed).
+        return Promise.resolve(leaseCalls === 1);
+      }
+    });
+
+    assertEquals(renewedDuringReads, true);
+    assertEquals(getRepoCalls, 2);
+    assertEquals(routes.includes("DELETE collaborator"), false);
+    assertEquals(routes.includes("DELETE team"), false);
+    assertEquals(routes.includes("PATCH repo"), false);
+  }
+);
+
+Deno.test(
+  "acquireCreateRepoLease: retries busy permission_sync lease and throws PermissionSyncLeaseBusyError when contended",
+  async () => {
+    let attempts = 0;
+    const busyClient = {
+      rpc: (name: string) => {
+        if (name === "acquire_github_repo_create_lease") {
+          attempts += 1;
+          return Promise.resolve({ data: null, error: null });
+        }
+        return Promise.resolve({ data: null, error: null });
+      }
+    };
+
+    await assertRejects(
+      () =>
+        acquireCreateRepoLease(busyClient, "my-org", "hw1-busy", undefined, {
+          leaseKind: "permission_sync",
+          busyRetryDelaysMs: [5, 5]
+        }),
+      PermissionSyncLeaseBusyError
+    );
+    assertEquals(attempts, 3);
+
+    // Succeeds when the contending lease clears on retry
+    let retryAttempts = 0;
+    let releasedId: unknown = null;
+    const recoveringClient = {
+      rpc: (name: string, args: Record<string, unknown>) => {
+        if (name === "acquire_github_repo_create_lease") {
+          retryAttempts += 1;
+          return Promise.resolve({ data: retryAttempts === 2 ? "lease-recovered" : null, error: null });
+        }
+        if (name === "release_github_repo_create_lease") {
+          releasedId = args.p_lease_id;
+          return Promise.resolve({ data: true, error: null });
+        }
+        return Promise.resolve({ data: true, error: null });
+      }
+    };
+    const lease = await acquireCreateRepoLease(recoveringClient, "my-org", "hw1-recover", undefined, {
+      leaseKind: "permission_sync",
+      busyRetryDelaysMs: [5, 5]
+    });
+    try {
+      assertEquals(lease.leaseId, "lease-recovered");
+      assertEquals(retryAttempts, 2);
+    } finally {
+      await lease.release();
+    }
+    assertEquals(releasedId, "lease-recovered");
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: identity recheck rejects unexpected manual rename and unlocked legacy redirect, but accepts locked archived redirect",
+  async () => {
+    const runRecheckWithTarget = async (recheckFullName: string, recheckArchived: boolean) => {
+      let getCalls = 0;
+      let leaseCalls = 0;
+      const mutations: string[] = [];
+      const octokit = fakeOctokit({
+        "GET /repos/{owner}/{repo}": () => {
+          getCalls += 1;
+          if (getCalls === 1) {
+            return {
+              data: { id: 505, full_name: "my-org/hw1-redir", archived: false, created_at: "2026-12-01T00:00:00Z" }
+            };
+          }
+          return {
+            data: { id: 505, full_name: recheckFullName, archived: recheckArchived, created_at: "2026-12-01T00:00:00Z" }
+          };
+        },
+        "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+        "GET /repos/{owner}/{repo}/teams": () => [],
+        "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+          mutations.push("DELETE collaborator");
+          return { status: 204 };
+        },
+        "PATCH /repos/{owner}/{repo}": () => {
+          mutations.push("PATCH repo");
+          return { status: 200 };
+        }
+      });
+      await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-redir", {
+        ensureLease: () => {
+          leaseCalls += 1;
+          return Promise.resolve(leaseCalls === 1);
+        }
+      });
+      return mutations;
+    };
+
+    // Unexpected manual rename must throw rather than silently treating as already archived.
+    await assertRejects(
+      () => runRecheckWithTarget("my-org/manual-rename-hw1", false),
+      Error,
+      "unexpectedly redirected"
+    );
+
+    // Unlocked legacy archive redirect must throw so a retry locks it read-only.
+    await assertRejects(
+      () => runRecheckWithTarget("my-org/archived-2026-12-24t18-30-00-123z-hw1-redir", false),
+      Error,
+      "unlocked legacy archive"
+    );
+
+    // Already-locked archived redirect cleanly stops without further mutations.
+    const lockedMutations = await runRecheckWithTarget("my-org/archived-2026-12-24t18-30-00-123z-hw1-redir", true);
+    assertEquals(lockedMutations, []);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: rechecks repository identity before issuing any DELETE even without lease renewal",
+  async () => {
+    let getRepoCalls = 0;
+    const mutations: string[] = [];
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => {
+        getRepoCalls += 1;
+        if (getRepoCalls === 1) {
+          return {
+            data: { id: 1001, full_name: "my-org/hw1-pag-race", archived: false, created_at: "2026-12-01T00:00:00Z" }
+          };
+        }
+        // Repository replaced while collaborator/team pagination ran (without any lease renewal).
+        return {
+          data: { id: 2002, full_name: "my-org/hw1-pag-race", archived: false, created_at: "2026-12-25T00:00:00Z" }
+        };
+      },
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [{ slug: "cs2500-f26-students" }],
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+        mutations.push("DELETE collaborator");
+        return { status: 204 };
+      },
+      "DELETE /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}": () => {
+        mutations.push("DELETE team");
+        return { status: 204 };
+      },
+      "PATCH /repos/{owner}/{repo}": () => {
+        mutations.push("PATCH repo");
+        return { status: 200 };
+      }
+    });
+
+    const identityMismatchRef: { mismatched?: boolean; observedRepoId?: number } = {};
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-pag-race", {
+      expectedRepoIds: [1001],
+      identityMismatchRef
+    });
+
+    assertEquals(getRepoCalls, 2);
+    assertEquals(mutations, []);
+    assertEquals(identityMismatchRef, { mismatched: true, observedRepoId: 2002 });
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: invokes onObservedRepoId before issuing any destructive DELETE or PATCH",
+  async () => {
+    const events: string[] = [];
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { id: 4242, full_name: "my-org/hw1-pin", archived: false, created_at: "2026-12-01T00:00:00Z" }
+      }),
+      "GET /repos/{owner}/{repo}/collaborators": () => [{ login: "alice" }],
+      "GET /repos/{owner}/{repo}/teams": () => [],
+      "DELETE /repos/{owner}/{repo}/collaborators/{username}": () => {
+        events.push("DELETE collaborator");
+        return { status: 204 };
+      },
+      "PATCH /repos/{owner}/{repo}": () => {
+        events.push("PATCH repo");
+        return { status: 200 };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-pin", {
+      onObservedRepoId: async (repoId) => {
+        events.push(`PIN:${repoId}`);
+      }
+    });
+
+    assertEquals(events, ["PIN:4242", "DELETE collaborator", "PATCH repo"]);
+  }
+);
+
+Deno.test(
+  "acquireCreateRepoLease aborts its signal and rejects ensureLease when a renewal RPC stalls past expiry",
+  async () => {
+    let renewCalls = 0;
+    let releaseCalls = 0;
+    const stalledClient = {
+      rpc: (name: string) => {
+        if (name === "acquire_github_repo_create_lease") {
+          return Promise.resolve({ data: "lease-stalled", error: null });
+        }
+        if (name === "renew_github_repo_create_lease") {
+          renewCalls += 1;
+          // Intentionally never settles to simulate a hung RPC past lease expiry.
+          return new Promise<{ data: unknown; error: { message: string } | null }>(() => {});
+        }
+        if (name === "release_github_repo_create_lease") {
+          releaseCalls += 1;
+          return Promise.resolve({ data: true, error: null });
+        }
+        return Promise.resolve({ data: null, error: null });
+      }
+    };
+
+    const handle = await acquireCreateRepoLease(stalledClient, "my-org", "hw1-stalled", undefined, {
+      ttlSeconds: 0.08,
+      renewIntervalMs: 25,
+      leaseKind: "permission_sync"
+    });
+    try {
+      assertEquals(handle.signal.aborted, false);
+      // Force an ensureLease call whose renewal RPC hangs; the independent expiry deadline must
+      // abort the signal and reject ensureLease once the 80ms lease TTL elapses.
+      await assertRejects(() => handle.ensureLease(true), CreateRepoLeaseLostError);
+      assertEquals(handle.signal.aborted, true);
+      assertEquals(renewCalls >= 1, true);
+    } finally {
+      await handle.release();
+    }
+    assertEquals(releaseCalls, 1);
+  }
+);

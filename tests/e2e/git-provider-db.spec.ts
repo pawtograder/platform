@@ -182,7 +182,7 @@ for (const provider of ["github", "forgejo"] as const) {
       }
       const calls = await ok(supabase.from("api_gateway_calls").select("method").eq("debug_id", common.p_debug_id));
       expect(calls.map((c) => c.method).sort()).toEqual(
-        provider === "github" ? ["archive_repo_and_lock", "create_repo", "sync_repo_permissions"] : []
+        provider === "github" ? ["archive_repo_and_lock_v2", "create_repo", "sync_repo_permissions"] : []
       );
     });
   }
@@ -209,7 +209,7 @@ for (const provider of ["github", "forgejo"] as const) {
           .from("api_gateway_calls")
           .select("id")
           .eq("class_id", f.course.id)
-          .eq("method", "archive_repo_and_lock")
+          .in("method", ["archive_repo_and_lock", "archive_repo_and_lock_v2"])
       );
       expect(githubArchives).toHaveLength(provider === "github" && !direct ? 1 : 0);
       if (!direct) {

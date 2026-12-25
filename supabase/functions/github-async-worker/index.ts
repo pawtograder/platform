@@ -8,11 +8,13 @@ import type {
   FetchRepoAnalyticsArgs,
   GitHubAsyncEnvelope,
   GitHubAsyncMethod,
+  ReconcileSyncPrMergeArgs,
   RerunAutograderArgs,
   SetupAssignmentRepoArgs,
   SyncRepoPermissionsArgs,
   SyncRepoToHandoutArgs,
-  SyncTeamArgs
+  SyncTeamArgs,
+  VerifyLegacyArchivedGroupRepoArgs
 } from "../_shared/GitHubAsyncTypes.ts";
 import * as github from "../_shared/GitHubWrapper.ts";
 import {
@@ -20,6 +22,10 @@ import {
   SecondaryRateLimitError,
   NonRetryableGitHubError,
   NonRetryableRepoError,
+  ArchiveLeaseLostError,
+  PendingArchiveInFlightError,
+  PermissionSyncLeaseBusyError,
+  SupersededCreateRepoError,
   NonRetryableUserError,
   RepositoryMissingError,
   RepositoryUnreadableError,
@@ -36,7 +42,7 @@ import {
   type OrgSlotRpc
 } from "../_shared/orgLeaseRun.ts";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
-import { syncRepositoryToHandout, TerminalSyncError } from "../_shared/GitHubSyncHelpers.ts";
+import { applySyncPrMergeUpdate, syncRepositoryToHandout, TerminalSyncError } from "../_shared/GitHubSyncHelpers.ts";
 import { HANDOUT_SYNC_QUEUE, handoutSyncEngineFor, syncRepositoryToHandoutGit } from "../_shared/gitSync/syncEntry.ts";
 import { shouldSkipRealGithubForE2eFixture } from "../_shared/e2eGithubGuard.ts";
 import { shouldSendOrgInvitation, siblingInviteTeamSlugs } from "../_shared/orgInviteWindow.ts";
@@ -638,11 +644,40 @@ async function ackMessage(
   else await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
 }
 
+interface ArchiveClaim {
+  queue_name: "async_calls" | "async_calls_low_priority";
+  msg_id: number;
+  read_ct: number;
+  vt: string;
+}
+
+function archiveClaimFor(
+  envelope: GitHubAsyncEnvelope,
+  queueName: string,
+  meta: { msg_id: number; read_ct?: number; vt?: string }
+): ArchiveClaim | null {
+  return (envelope.method === "archive_repo_and_lock" || envelope.method === "archive_repo_and_lock_v2") &&
+    (queueName === "async_calls" || queueName === "async_calls_low_priority") &&
+    typeof meta.read_ct === "number" &&
+    typeof meta.vt === "string"
+    ? { queue_name: queueName, msg_id: meta.msg_id, read_ct: meta.read_ct, vt: meta.vt }
+    : null;
+}
+
+function logArchiveClaimLost(action: "requeue" | "dead-letter", claim: ArchiveClaim, scope: Sentry.Scope): void {
+  console.warn(
+    `[pgmq] ${action} skipped for archive msg_id=${claim.msg_id} queue=${claim.queue_name}: read_ct=${claim.read_ct} ` +
+      `vt=${claim.vt} no longer holds the visibility lease; leaving it to its holder`
+  );
+  scope.setTag("archive_claim_lost", action);
+}
+
 /**
  * Sends a delayed replacement and archives the original, the pattern every retry path uses.
  * Without a claim: `requeueWithDelay`, then `archiveMessage` only if the send went (see
- * `requeueWithDelay`). With one: `pgmq_public.handout_worker_requeue`, which does both in one
- * transaction while the claim still holds the message, and neither otherwise.
+ * `requeueWithDelay`). With a handout claim: `pgmq_public.handout_worker_requeue`. With an
+ * archive claim: `public.requeue_claimed_github_archive`. Both do send+archive in one transaction
+ * while the claim still holds the message, and neither otherwise.
  *
  * Either way the original is no longer the caller's to archive, so a `processEnvelope` path that
  * calls this returns false.
@@ -653,55 +688,88 @@ async function requeueAndArchive(
   delaySeconds: number,
   scope: Sentry.Scope,
   queueName: string,
-  meta: { msg_id: number; read_ct?: number },
+  meta: { msg_id: number; read_ct?: number; vt?: string; enqueued_at?: string },
   opts: RequeueOptions = {}
 ): Promise<void> {
+  // Preserve the original job enqueue timestamp across every requeue path (rate limits, circuit
+  // breakers, retry backoff, archive contention, etc.) so supersession checks and gateway latency
+  // always reflect when the job was first enqueued rather than the latest hop.
+  const effectiveOpts: RequeueOptions = meta.enqueued_at
+    ? {
+        ...opts,
+        patch: {
+          original_enqueued_at: meta.enqueued_at,
+          ...(opts.patch ?? {})
+        }
+      }
+    : opts;
   const claim = handoutClaimFor(queueName, meta);
-  if (!claim) {
-    if (await requeueWithDelay(adminSupabase, envelope, delaySeconds, scope, queueName, opts)) {
-      await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+  if (claim) {
+    const { data, error } = await adminSupabase.schema("pgmq_public").rpc("handout_worker_requeue", {
+      p_msg_id: claim.msg_id,
+      p_read_ct: claim.read_ct,
+      p_message: replacementEnvelope(envelope, effectiveOpts) as unknown as Json,
+      p_delay: delaySeconds
+    });
+    if (error) {
+      // Nothing changed: the original redelivers after its VT, as an unarchived one always has.
+      scope.setContext("requeue_error", { error_message: error.message, delay_seconds: delaySeconds });
+      scope.setTag("requeue_failed", "true");
+      Sentry.captureException(error, scope);
+      return;
     }
+    if (data === "not_owner") logClaimLost("requeue", claim, scope);
     return;
   }
-  const { data, error } = await adminSupabase.schema("pgmq_public").rpc("handout_worker_requeue", {
-    p_msg_id: claim.msg_id,
-    p_read_ct: claim.read_ct,
-    p_message: replacementEnvelope(envelope, opts) as unknown as Json,
-    p_delay: delaySeconds
-  });
-  if (error) {
-    // Nothing changed: the original redelivers after its VT, as an unarchived one always has.
-    scope.setContext("requeue_error", { error_message: error.message, delay_seconds: delaySeconds });
-    scope.setTag("requeue_failed", "true");
-    Sentry.captureException(error, scope);
+  const archiveClaim = archiveClaimFor(envelope, queueName, meta);
+  if (archiveClaim) {
+    const { data, error } = await adminSupabase.rpc("requeue_claimed_github_archive", {
+      p_queue_name: archiveClaim.queue_name,
+      p_msg_id: archiveClaim.msg_id,
+      p_read_ct: archiveClaim.read_ct,
+      p_claim_vt: archiveClaim.vt,
+      p_new_message: replacementEnvelope(envelope, effectiveOpts) as unknown as Json,
+      p_delay_seconds: delaySeconds
+    });
+    if (error) {
+      scope.setContext("requeue_error", { error_message: error.message, delay_seconds: delaySeconds });
+      scope.setTag("requeue_failed", "true");
+      Sentry.captureException(error, scope);
+      return;
+    }
+    if (data !== true) logArchiveClaimLost("requeue", archiveClaim, scope);
     return;
   }
-  if (data === "not_owner") logClaimLost("requeue", claim, scope);
+  if (await requeueWithDelay(adminSupabase, envelope, delaySeconds, scope, queueName, effectiveOpts)) {
+    await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+  }
 }
 
 /**
  * Dead-letters a message and archives it. Without a claim: `sendToDeadLetterQueue`, then
- * `archiveMessage` only if that worked. With one: `handout_worker_dead_letter`, atomic and
+ * `archiveMessage` only if that worked. With a handout claim: `handout_worker_dead_letter`. With
+ * an archive claim: `requeue_claimed_github_archive` targeting the DLQ. Both are atomic and
  * claim-checked (see `deadLetter`). Returns `"failed"` only when the original is still on the queue
  * because the dead-letter did not happen; the caller logs that.
  */
 async function deadLetterAndArchive(
   adminSupabase: SupabaseClient<Database>,
   envelope: GitHubAsyncEnvelope,
-  meta: { msg_id: number; enqueued_at: string; read_ct?: number; queue_name?: string },
+  meta: { msg_id: number; enqueued_at: string; read_ct?: number; vt?: string; queue_name?: string },
   error: unknown,
   scope: Sentry.Scope,
   queueName: string,
   setupFence?: { claimToken?: string | null; expectedGeneration?: number | null; incrementFailures?: boolean }
 ): Promise<"dead_lettered" | "failed" | "not_owner"> {
   const claim = handoutClaimFor(queueName, meta);
-  if (!claim) {
+  const archiveClaim = claim ? null : archiveClaimFor(envelope, queueName, meta);
+  if (!claim && !archiveClaim) {
     const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, error, scope, setupFence);
     if (!dlqSuccess) return "failed";
     await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
     return "dead_lettered";
   }
-  const outcome = await deadLetter(adminSupabase, envelope, meta, error, scope, claim, setupFence);
+  const outcome = await deadLetter(adminSupabase, envelope, meta, error, scope, claim, setupFence, archiveClaim);
   return outcome === "sent" ? "dead_lettered" : outcome;
 }
 
@@ -713,14 +781,13 @@ async function sendToDeadLetterQueue(
   scope: Sentry.Scope,
   setupFence?: { claimToken?: string | null; expectedGeneration?: number | null; incrementFailures?: boolean }
 ): Promise<boolean> {
-  return (await deadLetter(adminSupabase, envelope, meta, error, scope, null, setupFence)) === "sent";
+  return (await deadLetter(adminSupabase, envelope, meta, error, scope, null, setupFence, null)) === "sent";
 }
 
 /**
- * `sendToDeadLetterQueue`'s body. With a `claim` (a `handout_sync` message read by the
- * handout-sync worker), the queue send is `pgmq_public.handout_worker_dead_letter`, which sends to
- * `handout_sync_dlq` AND archives the original in one transaction, and only while the message
- * still has the claim's `read_ct`. So:
+ * `sendToDeadLetterQueue`'s body. With a `claim` (`handout_sync`) or `archiveClaim`
+ * (`archive_repo_and_lock`), the queue send is atomic and lease-checked: it sends to the DLQ AND
+ * archives the original in one transaction, and only while the claim still holds the message. So:
  *
  * - `"not_owner"`: another reader holds the message now, or it left the queue. Nothing was sent
  *   or archived, and the tracking row is not written.
@@ -737,11 +804,13 @@ async function deadLetter(
   error: unknown,
   scope: Sentry.Scope,
   claim: HandoutClaim | null,
-  setupFence?: { claimToken?: string | null; expectedGeneration?: number | null; incrementFailures?: boolean }
+  setupFence?: { claimToken?: string | null; expectedGeneration?: number | null; incrementFailures?: boolean },
+  archiveClaim: ArchiveClaim | null = null
 ): Promise<"sent" | "failed" | "not_owner"> {
   const errorMessage = error instanceof Error ? error.message : String(error);
   const errorType = error instanceof Error ? error.constructor.name : "Unknown";
   const retryCount = envelope.retry_count ?? 0;
+  const atomicClaim = Boolean(claim || archiveClaim);
 
   // Send to DLQ queue
   try {
@@ -751,13 +820,27 @@ async function deadLetter(
           p_read_ct: claim.read_ct,
           p_message: envelope as unknown as Json
         })
-      : await adminSupabase.schema("pgmq_public").rpc("send", {
-          queue_name: deadLetterQueueFor(meta.queue_name),
-          message: envelope as unknown as Json,
-          sleep_seconds: 0
-        });
+      : archiveClaim
+        ? await adminSupabase.rpc("requeue_claimed_github_archive", {
+            p_queue_name: archiveClaim.queue_name,
+            p_msg_id: archiveClaim.msg_id,
+            p_read_ct: archiveClaim.read_ct,
+            p_claim_vt: archiveClaim.vt,
+            p_new_message: envelope as unknown as Json,
+            p_delay_seconds: 0,
+            p_dest_queue_name: deadLetterQueueFor(meta.queue_name)
+          })
+        : await adminSupabase.schema("pgmq_public").rpc("send", {
+            queue_name: deadLetterQueueFor(meta.queue_name),
+            message: envelope as unknown as Json,
+            sleep_seconds: 0
+          });
     if (claim && !dlqResult.error && dlqResult.data === "not_owner") {
       logClaimLost("dead-letter", claim, scope);
+      return "not_owner";
+    }
+    if (archiveClaim && !dlqResult.error && dlqResult.data !== true) {
+      logArchiveClaimLost("dead-letter", archiveClaim, scope);
       return "not_owner";
     }
     if (dlqResult.error) {
@@ -879,7 +962,7 @@ async function deadLetter(
           }
         }
       );
-      return claim ? "sent" : "failed";
+      return atomicClaim ? "sent" : "failed";
     }
   } catch (e) {
     scope.setContext("dlq_table_insert_exception", {
@@ -912,7 +995,7 @@ async function deadLetter(
         }
       }
     );
-    return claim ? "sent" : "failed";
+    return atomicClaim ? "sent" : "failed";
   }
 
   // Log to Sentry with comprehensive context
@@ -1197,15 +1280,20 @@ async function recordHandoutSyncDeadLetter(
   adminSupabase: SupabaseClient<Database>,
   args: SyncRepoToHandoutArgs,
   meta: { msg_id: number; read_ct?: number; queue_name?: string },
-  scope: Sentry.Scope
+  scope: Sentry.Scope,
+  expectedArchiveGeneration = 0
 ): Promise<boolean> {
   const { data: row, error } = await adminSupabase
     .from("repositories")
-    .select("synced_handout_sha, desired_handout_sha, sync_data")
+    .select("synced_handout_sha, desired_handout_sha, sync_data, archive_generation")
     .eq("id", args.repository_id)
     .maybeSingle();
   if (error) throw error;
   if (!row) return false;
+  if ((row.archive_generation ?? 0) !== expectedArchiveGeneration) {
+    scope.setTag("dead_letter_row_write", "skipped_archive_generation_mismatch");
+    return false;
+  }
   const prior = (row.sync_data ?? {}) as Record<string, unknown>;
   const priorMsgId = prior.msg_id === undefined || prior.msg_id === null ? null : String(prior.msg_id);
   const priorAttempt = typeof prior.last_sync_attempt === "string" ? prior.last_sync_attempt : null;
@@ -1241,6 +1329,7 @@ async function recordHandoutSyncDeadLetter(
       }
     })
     .eq("id", args.repository_id)
+    .eq("archive_generation", expectedArchiveGeneration)
     .eq("desired_handout_sha", args.to_sha);
   guarded =
     row.synced_handout_sha === null
@@ -1258,6 +1347,54 @@ async function recordHandoutSyncDeadLetter(
   return applied;
 }
 
+/**
+ * Resolves live eligible student GitHub usernames for an assignment group directly from PostgreSQL,
+ * matching `publish_assignment_group_changes` (`role = 'student'`, `!disabled`, and
+ * `github_org_confirmed = true`).
+ * Note: `user_roles_private_profile_id_fkey` is a one-to-one PostgREST relationship, so
+ * `profiles.user_roles` is returned as a single object (handled defensively alongside arrays).
+ */
+async function resolveLiveGroupMembers(
+  adminSupabase: SupabaseClient<Database>,
+  assignmentGroupId: number
+): Promise<{ hasMembers: boolean; usernames: string[] }> {
+  const { data: liveMembers, error: liveMembersError } = await adminSupabase
+    .from("assignment_groups_members")
+    .select(
+      "profiles!profile_id(user_roles!user_roles_private_profile_id_fkey(disabled, role, github_org_confirmed, users(github_username)))"
+    )
+    .eq("assignment_group_id", assignmentGroupId);
+  if (liveMembersError) {
+    throw new Error(
+      `Failed to verify live members for assignment group ${assignmentGroupId}: ${liveMembersError.message}`
+    );
+  }
+  const hasMembers = Boolean(liveMembers && liveMembers.length > 0);
+  const liveUsernames = new Set<string>();
+  for (const member of liveMembers ?? []) {
+    type RoleRow = {
+      disabled?: boolean | null;
+      role?: string | null;
+      github_org_confirmed?: boolean | null;
+      users?: { github_username?: string | null } | null;
+    };
+    const profile = member.profiles as { user_roles?: RoleRow | RoleRow[] | null } | null;
+    const rawRoles = profile?.user_roles;
+    const roles = Array.isArray(rawRoles) ? rawRoles : rawRoles ? [rawRoles] : [];
+    for (const role of roles) {
+      if (
+        !role.disabled &&
+        role.role === "student" &&
+        role.github_org_confirmed === true &&
+        role.users?.github_username
+      ) {
+        liveUsernames.add(role.users.github_username);
+      }
+    }
+  }
+  return { hasMembers, usernames: Array.from(liveUsernames) };
+}
+
 export async function processEnvelope(
   adminSupabase: SupabaseClient<Database>,
   envelope: GitHubAsyncEnvelope,
@@ -1265,6 +1402,7 @@ export async function processEnvelope(
     msg_id: number;
     enqueued_at: string;
     read_ct?: number;
+    vt?: string;
     queue_name?: string;
     /**
      * The read cap for this queue: a message read more than this many times goes to the DLQ.
@@ -1284,6 +1422,8 @@ export async function processEnvelope(
   const queueName = meta.queue_name ?? "async_calls";
   const scope = _scope?.clone();
   scope.setTag("msg_id", String(meta.msg_id));
+  let syncedRepoFence: { id: number; archive_generation: number } | null = null;
+  let terminalSyncBlockedHandled = false;
   if (typeof meta.read_ct === "number") scope.setTag("read_ct", String(meta.read_ct));
   scope.setTag("async_api_log_id", envelope.log_id);
   scope.setTag("async_method", envelope.method);
@@ -1327,7 +1467,13 @@ export async function processEnvelope(
     const dlqOutcome = await deadLetterAndArchive(adminSupabase, envelope, meta, error, scope, queueName);
     if (dlqOutcome === "dead_lettered" && envelope.method === "sync_repo_to_handout") {
       try {
-        await recordHandoutSyncDeadLetter(adminSupabase, envelope.args as SyncRepoToHandoutArgs, meta, scope);
+        await recordHandoutSyncDeadLetter(
+          adminSupabase,
+          envelope.args as SyncRepoToHandoutArgs,
+          meta,
+          scope,
+          envelope.archive_generation ?? 0
+        );
       } catch (e) {
         Sentry.captureException(e, scope);
       }
@@ -1362,7 +1508,8 @@ export async function processEnvelope(
               msg_id: meta.msg_id
             }
           })
-          .eq("id", args.repository_id);
+          .eq("id", args.repository_id)
+          .eq("archive_generation", envelope.archive_generation ?? 0);
       } catch (e) {
         Sentry.captureException(e, scope);
       }
@@ -1392,7 +1539,10 @@ export async function processEnvelope(
         if (
           await requeueWithDelay(adminSupabase, envelope, 0, scope, queueName, {
             incrementRetryCount: false,
-            patch: { args: { ...(envelope.args as SetupAssignmentRepoArgs), org: currentOrg } }
+            patch: {
+              original_enqueued_at: meta.enqueued_at,
+              args: { ...(envelope.args as SetupAssignmentRepoArgs), org: currentOrg }
+            }
           })
         ) {
           await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
@@ -1416,17 +1566,28 @@ export async function processEnvelope(
     // means editing that expression in a migration too; drift shows up as an '(unknown-method)'
     // bucket in public.async_worker_slots.org.
     const org = ((): string | undefined => {
-      if (envelope.method === "create_repo") return (envelope.args as CreateRepoArgs).org;
+      if (envelope.method === "create_repo" || envelope.method === "create_repo_v2")
+        return (envelope.args as CreateRepoArgs).org;
       if (envelope.method === "sync_student_team" || envelope.method === "sync_staff_team")
         return (envelope.args as SyncTeamArgs).org;
-      if (envelope.method === "sync_repo_permissions" || envelope.method === "archive_repo_and_lock")
-        return (envelope.args as SyncRepoPermissionsArgs | ArchiveRepoAndLockArgs).org;
+      if (
+        envelope.method === "sync_repo_permissions" ||
+        envelope.method === "archive_repo_and_lock" ||
+        envelope.method === "archive_repo_and_lock_v2" ||
+        envelope.method === "verify_legacy_archived_group_repo"
+      )
+        return (envelope.args as SyncRepoPermissionsArgs | ArchiveRepoAndLockArgs | VerifyLegacyArchivedGroupRepoArgs)
+          .org;
       if (envelope.method === "rerun_autograder") {
         const repo = (envelope.args as RerunAutograderArgs).repository;
         return repo.split("/")[0];
       }
       if (envelope.method === "sync_repo_to_handout") {
         const repo = (envelope.args as SyncRepoToHandoutArgs).repository_full_name;
+        return repo.split("/")[0];
+      }
+      if (envelope.method === "reconcile_sync_pr_merge") {
+        const repo = (envelope.args as ReconcileSyncPrMergeArgs).repository_full_name;
         return repo.split("/")[0];
       }
       if (envelope.method === "fetch_repo_analytics") return (envelope.args as FetchRepoAnalyticsArgs).org;
@@ -1837,7 +1998,8 @@ export async function processEnvelope(
         );
         return true;
       }
-      case "create_repo": {
+      case "create_repo":
+      case "create_repo_v2": {
         const {
           org,
           repoName,
@@ -1859,6 +2021,229 @@ export async function processEnvelope(
           //No action, no metrics, no logging
           return true;
         }
+        // Reject stale create_repo jobs whose target repository row was already deleted (e.g. the
+        // assignment was deleted or individual repos were cleaned up while this job waited in the
+        // queue or while waiting for the per-org create limiter) OR whose retained group repo has
+        // zero active members (e.g. the last member left via assignment-group-leave, which retains
+        // the repositories row and queues an archive). Also resolves live enabled group member
+        // usernames so post-create permission sync never grants access to a departed student.
+        // Default legacy pre-migration envelopes (missing `archive_generation`) to generation 0 so
+        // an in-flight pre-migration create_repo is still fenced across leave+rejoin cycles once
+        // `leave_github_assignment_group` bumps `archive_generation` past 0.
+        const expectedArchiveGeneration =
+          typeof envelope.archive_generation === "number" ? envelope.archive_generation : 0;
+        let resolvedClassId: number | undefined = typeof envelope.class_id === "number" ? envelope.class_id : undefined;
+        const resolveTargetRepoState = async (): Promise<{
+          alive: boolean;
+          liveGroupUsernames: string[] | null;
+        }> => {
+          if (!envelope.repo_id) {
+            return { alive: true, liveGroupUsernames: null };
+          }
+          const { data: liveRepoRow, error: liveRepoError } = await adminSupabase
+            .from("repositories")
+            .select("id, class_id, assignment_group_id, archive_generation, synced_repo_sha")
+            .eq("id", envelope.repo_id)
+            .maybeSingle();
+          if (liveRepoError) {
+            throw new Error(
+              `Failed to verify repository row ${envelope.repo_id} before create: ${liveRepoError.message}`
+            );
+          }
+          if (!liveRepoRow) {
+            return { alive: false, liveGroupUsernames: null };
+          }
+          if (typeof liveRepoRow.class_id === "number") {
+            resolvedClassId = liveRepoRow.class_id;
+          }
+          // Fence stale create_repo jobs across leave+rejoin cycles: if leave_github_assignment_group
+          // bumped archive_generation after this create_repo was enqueued, this attempt belongs to
+          // a superseded incarnation and must not recreate or mark ready the new incarnation.
+          if (liveRepoRow.archive_generation !== expectedArchiveGeneration) {
+            return { alive: false, liveGroupUsernames: null };
+          }
+          if (liveRepoRow.assignment_group_id) {
+            const groupState = await resolveLiveGroupMembers(adminSupabase, liveRepoRow.assignment_group_id);
+            // Re-read archive_generation AFTER resolving live group members so a concurrent
+            // leave + rejoin cannot combine this generation's create with the next generation's
+            // membership snapshot.
+            const { data: recheckedRow, error: recheckErr } = await adminSupabase
+              .from("repositories")
+              .select("id, archive_generation")
+              .eq("id", envelope.repo_id)
+              .maybeSingle();
+            if (recheckErr) {
+              throw new Error(
+                `Failed to revalidate repository row ${envelope.repo_id} after membership lookup: ${recheckErr.message}`
+              );
+            }
+            if (!recheckedRow || recheckedRow.archive_generation !== expectedArchiveGeneration) {
+              return { alive: false, liveGroupUsernames: null };
+            }
+            // Freshly created empty groups (archive_generation === 0) and reprovisioned empty
+            // groups whose repository already exists (synced_repo_sha !== null) remain eligible,
+            // whereas currently archived empty groups (archive_generation > 0 && synced_repo_sha === null)
+            // stay unprovisioned until students rejoin.
+            if (liveRepoRow.archive_generation > 0 && liveRepoRow.synced_repo_sha === null && !groupState.hasMembers) {
+              return { alive: false, liveGroupUsernames: null };
+            }
+            return { alive: true, liveGroupUsernames: groupState.usernames };
+          }
+          return { alive: true, liveGroupUsernames: null };
+        };
+        const recordSkippedDeletedCreateRepo = (tag: string, message: string) => {
+          Sentry.addBreadcrumb({ message, level: "info" });
+          scope.setTag("create_repo_skipped", tag);
+          recordMetric(
+            adminSupabase,
+            {
+              method: envelope.method,
+              status_code: 200,
+              class_id: envelope.class_id,
+              debug_id: envelope.debug_id,
+              enqueued_at: meta.enqueued_at,
+              log_id: envelope.log_id
+            },
+            scope
+          );
+        };
+        // Keep THIS attempt's created repo ref separate from any `envelope.created_repo_id`
+        // carried over from an earlier failed attempt:
+        // - `attemptCreatedRepoRef` is passed to `createRepo` so `finalizeRepo` only checks
+        //   intra-attempt identity when THIS attempt ran POST /generate or POST /forks (never
+        //   looping forever if a still-alive retry adopts a replacement repository).
+        // - `priorCreatedRepoId` preserves the earlier attempt's created ID so if the DB owner
+        //   disappeared before retry, `compensateLostOwnerAfterCreate` still enqueues an
+        //   ID-fenced archive for the orphan.
+        const priorCreatedRepoId = typeof envelope.created_repo_id === "number" ? envelope.created_repo_id : undefined;
+        const createdRepoRef: { id?: number; created?: boolean } = {};
+        const effectiveCreatedRepoId = (): number | undefined =>
+          createdRepoRef.created === true && typeof createdRepoRef.id === "number"
+            ? createdRepoRef.id
+            : priorCreatedRepoId;
+        let preCreateTargetRepoRow: {
+          id: number;
+          assignment_id: number;
+          synced_repo_sha: string | null;
+          synced_handout_sha: string | null;
+        } | null = null;
+        let preCreateHandoutSha: string | null = null;
+        if (envelope.repo_id) {
+          const { data: repoRow, error: repoRowError } = await adminSupabase
+            .from("repositories")
+            .select("id, assignment_id, synced_repo_sha, synced_handout_sha")
+            .eq("id", envelope.repo_id)
+            .maybeSingle();
+          if (repoRowError) throw repoRowError;
+          preCreateTargetRepoRow = repoRow;
+        } else if (envelope.class_id) {
+          const fullName = `${org}/${repoName}`;
+          const { data: repoRow, error: repoRowError } = await adminSupabase
+            .from("repositories")
+            .select("id, assignment_id, synced_repo_sha, synced_handout_sha")
+            .eq("class_id", envelope.class_id)
+            .eq("git_provider", "github")
+            .eq("repository", fullName)
+            .maybeSingle();
+          if (repoRowError) throw repoRowError;
+          preCreateTargetRepoRow = repoRow;
+        }
+        const syncCreatedRepoOnEnvelope = () => {
+          const id = effectiveCreatedRepoId();
+          if (typeof id === "number") {
+            envelope.created_repo_id = id;
+          }
+          if (createdRepoRef.created === true) {
+            const replacedPriorRepo =
+              typeof priorCreatedRepoId === "number" &&
+              typeof createdRepoRef.id === "number" &&
+              createdRepoRef.id !== priorCreatedRepoId;
+            if (replacedPriorRepo) {
+              delete envelope.created_repo_head_sha;
+              delete envelope.created_repo_handout_sha;
+            }
+            if (preCreateHandoutSha) {
+              envelope.created_repo_handout_sha = preCreateHandoutSha;
+            }
+          }
+        };
+        // Compensating archive helper used whenever the DB owner disappears during createRepo
+        // (including if waitForRepoReady / finalizeRepo throws after GitHub created the repo) OR
+        // during syncRepoPermissions / before mark_github_repository_ready. Pins BOTH
+        // `p_original_enqueued_at: meta.enqueued_at` (so it never supersedes a newer replacement
+        // create_repo) AND `p_expected_repo_id` (so archival only touches this exact orphan repo
+        // even if a replacement assignment is already pending).
+        const compensateLostOwnerAfterCreate = async (tag: string, message: string): Promise<boolean> => {
+          // Only enqueue compensating archival when THIS job actually created the repository on
+          // GitHub (either during this attempt or an earlier retried attempt whose ID was persisted
+          // on `envelope.created_repo_id`), never on pure duplicate-name adoption.
+          const orphanRepoId = effectiveCreatedRepoId();
+          if (typeof orphanRepoId !== "number") {
+            recordSkippedDeletedCreateRepo(
+              `${tag}_adopted_no_compensate`,
+              `${message} (repository was adopted rather than created by this attempt; skipping compensating archive)`
+            );
+            return true;
+          }
+          let compensateError: { message: string } | null = null;
+          if (typeof resolvedClassId === "number") {
+            const { error } = await adminSupabase.rpc("enqueue_github_archive_repo", {
+              p_class_id: resolvedClassId,
+              p_org: org,
+              p_repo: repoName,
+              p_debug_id: `compensate-deleted-create-${envelope.repo_id ?? repoName}`,
+              p_git_provider: "github",
+              p_queue_name: "async_calls",
+              p_original_enqueued_at: meta.enqueued_at,
+              p_expected_repo_id: orphanRepoId
+            });
+            compensateError = error;
+          } else {
+            compensateError = { message: "missing class_id on legacy create_repo envelope" };
+          }
+          if (compensateError) {
+            // Transient DB failure while enqueueing compensating archive: NEVER bypass ownership
+            // guards with an unfenced inline GitHub archive (which could hit a replacement repo).
+            // Instead, convert this queue message into a fenced `archive_repo_and_lock` retry so
+            // redelivery runs through full ownership & lease checks rather than hitting
+            // `create_repo`'s pre-limiter skip.
+            const requeuedArchive = await requeueWithDelay(adminSupabase, envelope, 10, scope, queueName, {
+              patch: {
+                method: "archive_repo_and_lock_v2",
+                args: {
+                  org,
+                  repo: repoName,
+                  expected_repo_id: orphanRepoId
+                },
+                original_enqueued_at: meta.enqueued_at
+              }
+            });
+            if (requeuedArchive) {
+              await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+              scope.setTag("create_repo_compensated_via_requeue", "true");
+              return false;
+            }
+            throw new Error(
+              `Repository ${org}/${repoName} lost its DB owner during create_repo; compensating archive enqueue failed (${compensateError.message}) and archive requeue failed`
+            );
+          }
+          recordSkippedDeletedCreateRepo(tag, message);
+          return true;
+        };
+
+        if (!(await resolveTargetRepoState()).alive) {
+          if (typeof effectiveCreatedRepoId() === "number") {
+            return await compensateLostOwnerAfterCreate(
+              "repository_row_deleted_on_retry_compensated",
+              `Repository row ${envelope.repo_id} no longer exists on retry after creating ${org}/${repoName}; compensated with archive`
+            );
+          }
+          recordSkippedDeletedCreateRepo(
+            "repository_row_deleted",
+            `Skipping stale create_repo for ${org}/${repoName}: repository row ${envelope.repo_id} no longer exists`
+          );
+          return true;
+        }
         Sentry.addBreadcrumb({ message: `Creating repo ${repoName} for org ${org}`, level: "info" });
         const limiter = getCreateContentLimiter(org);
         // This one `schedule` wraps the WHOLE repo creation, and the limiter is Redis-backed —
@@ -1877,87 +2262,288 @@ export async function processEnvelope(
         //
         // createRepo patches repo settings after generate/fork (squash merge on, template flag, branch ruleset, …).
         const effectiveSource = sourceRepo ?? templateRepo;
-        const headSha = await limiter.schedule(() =>
-          getGitProvider().createRepo(
-            org,
-            repoName,
-            effectiveSource,
-            {
-              is_template_repo: isTemplateRepo,
-              creation_method: creationMethod ?? "template",
-              branch_protection: branchProtection
-            },
-            scope
-          )
-        );
-        Sentry.addBreadcrumb({ message: `Repo created ${repoName} for org ${org}, head sha: ${headSha}` });
-        await getGitProvider().syncRepoPermissions(
-          org,
-          repoName,
-          courseSlug,
-          githubUsernames,
-          scope,
-          studentTeamPermission ? { studentTeamPermission } : undefined
-        );
 
-        // Update repository record using the repo_id if provided (preferred method)
+        // Hold a renewable per-name creation lease (`github_repo_create_leases`) across the full
+        // create -> sync -> ready/compensate critical section so even if this delivery outlives its
+        // pgmq visibility timeout and a second delivery retires the queue message, a replacement
+        // assignment's archive barrier still sees this in-flight creator until compensation runs.
+        const createLeaseHolder: { current: github.CreateRepoLeaseHandle | null } = { current: null };
+        let headSha: string | null;
+        let markedReady = true;
         try {
-          // Resolve the target repository row first, then read the handout SHA from THIS repo's own
-          // assignment. Looking the SHA up by `template_repo` is ambiguous whenever multiple assignments
-          // share a handout repo (copied assignments, multi-section courses), and the old
-          // `.maybeSingle()` there errored on >1 match — stranding the repo in an infinite requeue.
-          const repoUpdate = {
-            is_github_ready: true,
-            synced_repo_sha: headSha,
-            // Clear any prior failure now that the repo is populated and ready.
-            creation_error: null
-          };
-          if (envelope.repo_id) {
-            // Direct update using repo_id (more efficient and reliable)
-            const { data: repoRow, error: repoRowError } = await adminSupabase
-              .from("repositories")
-              .select("assignment_id")
-              .eq("id", envelope.repo_id)
-              .maybeSingle();
-            if (repoRowError) throw repoRowError;
-            const syncedHandoutSha = await getAssignmentTemplateSha(adminSupabase, repoRow?.assignment_id);
-            const { error: updateError } = await adminSupabase
-              .from("repositories")
-              .update({ ...repoUpdate, synced_handout_sha: syncedHandoutSha })
-              .eq("id", envelope.repo_id);
-            if (updateError) throw updateError;
-          } else if (envelope.class_id) {
-            // Fallback to old method for backward compatibility
-            const fullName = `${org}/${repoName}`;
-            const { data: repoRow, error: repoRowError } = await adminSupabase
-              .from("repositories")
-              .select("assignment_id")
-              .eq("class_id", envelope.class_id)
-              .eq("git_provider", "github")
-              .eq("repository", fullName)
-              .maybeSingle();
-            if (repoRowError) throw repoRowError;
-            const syncedHandoutSha = await getAssignmentTemplateSha(adminSupabase, repoRow?.assignment_id);
-            const { error: updateError } = await adminSupabase
-              .from("repositories")
-              .update({ ...repoUpdate, synced_handout_sha: syncedHandoutSha })
-              .eq("class_id", envelope.class_id)
-              .eq("git_provider", "github")
-              .eq("repository", fullName);
-            if (updateError) throw updateError;
+          try {
+            headSha = await limiter.schedule(async () => {
+              createLeaseHolder.current = await github.acquireCreateRepoLease(
+                adminSupabase,
+                org,
+                repoName,
+                meta.enqueued_at
+              );
+              if (!(await resolveTargetRepoState()).alive) {
+                return null;
+              }
+              // Capture the assignment's live template SHA right before calling GitHub (after any
+              // Bottleneck limiter queue wait) so retries record the exact revision generated from.
+              if (preCreateTargetRepoRow) {
+                preCreateHandoutSha = await getAssignmentTemplateSha(
+                  adminSupabase,
+                  preCreateTargetRepoRow.assignment_id
+                );
+              }
+              return await getGitProvider().createRepo(
+                org,
+                repoName,
+                effectiveSource,
+                {
+                  is_template_repo: isTemplateRepo,
+                  creation_method: creationMethod ?? "template",
+                  branch_protection: branchProtection,
+                  create_enqueued_at: meta.enqueued_at,
+                  created_repo_ref: createdRepoRef,
+                  prior_created_repo_id: priorCreatedRepoId,
+                  ensure_create_lease: () => createLeaseHolder.current!.ensureLease(true),
+                  promote_create_lease: () => createLeaseHolder.current!.promoteToActive(),
+                  create_lease_id: createLeaseHolder.current!.leaseId,
+                  create_lease_signal: createLeaseHolder.current!.signal
+                },
+                scope
+              );
+            });
+          } catch (createErr) {
+            syncCreatedRepoOnEnvelope();
+            // If GitHub accepted POST /generate or POST /forks (populating createdRepoRef.id) and a
+            // subsequent step (waitForRepoReady / finalizeRepo) threw after the DB owner disappeared,
+            // compensate immediately so the newly created repository is not left orphaned when the
+            // retry skips the deleted row. If the ownership lookup itself fails transiently, rethrow
+            // that transient error (with envelope.created_repo_id already persisted) so the outer
+            // handler requeues rather than dropping the compensation obligation.
+            if (typeof effectiveCreatedRepoId() === "number") {
+              const postErrState = await resolveTargetRepoState();
+              if (!postErrState.alive) {
+                return await compensateLostOwnerAfterCreate(
+                  "repository_row_deleted_during_failed_create_compensated",
+                  `Repository row ${envelope.repo_id} disappeared while create_repo failed after creating ${org}/${repoName}; compensated with archive`
+                );
+              }
+            }
+            throw createErr;
           }
-        } catch (e) {
-          // The GitHub repo exists at this point, but we failed to mark it ready in the DB.
-          // Re-throw so the outer handler requeues: nothing else re-enqueues a repo whose row
-          // already exists (create_repos_for_student dedups on row existence, not is_github_ready),
-          // so swallowing here would strand the repo at is_github_ready=false forever. The retry is
-          // idempotent — createRepo handles the pre-existing repo and returns the head SHA.
-          scope.setContext("repo_ready_update_error", {
-            error_message: e instanceof Error ? e.message : String(e),
-            repo_id: envelope.repo_id,
-            class_id: envelope.class_id
-          });
-          throw e;
+          syncCreatedRepoOnEnvelope();
+          if (headSha === null) {
+            if (typeof effectiveCreatedRepoId() === "number") {
+              return await compensateLostOwnerAfterCreate(
+                "repository_row_deleted_after_limiter_compensated",
+                `Repository row ${envelope.repo_id} was deleted while waiting for create limiter on retry after creating ${org}/${repoName}; compensated with archive`
+              );
+            }
+            recordSkippedDeletedCreateRepo(
+              "repository_row_deleted_after_limiter",
+              `Skipping stale create_repo for ${org}/${repoName}: repository row ${envelope.repo_id} was deleted while waiting for create limiter`
+            );
+            return true;
+          }
+
+          // Revalidate lease + ownership AFTER GitHub repo creation finishes. Note that
+          // `envelope.created_repo_id` is already synced above, so a transient failure in
+          // `resolveTargetRepoState()` requeues the envelope with `created_repo_id` preserved.
+          await createLeaseHolder.current?.ensureLease(true);
+          const postCreateState = await resolveTargetRepoState();
+          if (!postCreateState.alive) {
+            return await compensateLostOwnerAfterCreate(
+              "repository_row_deleted_during_create_compensated",
+              `Repository row ${envelope.repo_id} disappeared while GitHub created ${org}/${repoName}; compensated with archive`
+            );
+          }
+
+          // Capture this attempt's freshly provisioned baselines onto the envelope BEFORE
+          // `syncRepoPermissions` / `mark_github_repository_ready` so that if either fails and
+          // triggers a retry (which adopts this exact repository ID), the retry still restores the
+          // original head SHA and template SHA without advancing to a newer handout revision or
+          // clobbering unrelated adoptions.
+          let targetRepoRow: {
+            id: number;
+            assignment_id: number;
+            synced_repo_sha: string | null;
+            synced_handout_sha: string | null;
+          } | null = preCreateTargetRepoRow;
+          if (!targetRepoRow) {
+            if (envelope.repo_id) {
+              const { data: repoRow, error: repoRowError } = await adminSupabase
+                .from("repositories")
+                .select("id, assignment_id, synced_repo_sha, synced_handout_sha")
+                .eq("id", envelope.repo_id)
+                .maybeSingle();
+              if (repoRowError) throw repoRowError;
+              targetRepoRow = repoRow;
+            } else if (envelope.class_id) {
+              const fullName = `${org}/${repoName}`;
+              const { data: repoRow, error: repoRowError } = await adminSupabase
+                .from("repositories")
+                .select("id, assignment_id, synced_repo_sha, synced_handout_sha")
+                .eq("class_id", envelope.class_id)
+                .eq("git_provider", "github")
+                .eq("repository", fullName)
+                .maybeSingle();
+              if (repoRowError) throw repoRowError;
+              targetRepoRow = repoRow;
+            }
+          }
+          let freshHandoutSha: string | null = preCreateHandoutSha;
+          if (createdRepoRef.created === true) {
+            if (headSha) {
+              envelope.created_repo_head_sha = headSha;
+            }
+            if (!freshHandoutSha && targetRepoRow) {
+              freshHandoutSha = await getAssignmentTemplateSha(adminSupabase, targetRepoRow.assignment_id);
+            }
+            if (freshHandoutSha) {
+              envelope.created_repo_handout_sha = freshHandoutSha;
+            }
+            if (targetRepoRow && headSha) {
+              await github.persistProvisionedRepoBaselines(
+                adminSupabase,
+                {
+                  repoId: targetRepoRow.id,
+                  expectedArchiveGeneration: expectedArchiveGeneration ?? 0,
+                  syncedRepoSha: headSha,
+                  syncedHandoutSha: freshHandoutSha
+                },
+                scope
+              );
+            }
+          }
+
+          Sentry.addBreadcrumb({ message: `Repo created ${repoName} for org ${org}, head sha: ${headSha}` });
+          let postCreatePermLease: github.CreateRepoLeaseHandle | null = null;
+          try {
+            // Serialize creation-time member read + collaborator sync with any concurrent
+            // `permission_sync` worker so out-of-order snapshots can never overwrite each other.
+            postCreatePermLease = await github.acquireCreateRepoLease(adminSupabase, org, repoName, undefined, {
+              leaseKind: "permission_sync"
+            });
+            const latestPostCreateState = await resolveTargetRepoState();
+            if (!latestPostCreateState.alive) {
+              return await compensateLostOwnerAfterCreate(
+                "repository_row_deleted_before_post_create_sync_compensated",
+                `Repository row ${envelope.repo_id} disappeared before post-create syncRepoPermissions for ${org}/${repoName}; compensated with archive`
+              );
+            }
+            await createLeaseHolder.current?.ensureLease(true);
+            await postCreatePermLease.ensureLease(true);
+            const syncSignal = createLeaseHolder.current
+              ? AbortSignal.any([createLeaseHolder.current.signal, postCreatePermLease.signal])
+              : postCreatePermLease.signal;
+            await getGitProvider().syncRepoPermissions(
+              org,
+              repoName,
+              courseSlug,
+              latestPostCreateState.liveGroupUsernames ?? githubUsernames,
+              scope,
+              {
+                ...(studentTeamPermission ? { studentTeamPermission } : {}),
+                signal: syncSignal
+              }
+            );
+          } catch (syncErr) {
+            if (typeof effectiveCreatedRepoId() === "number") {
+              const postSyncState = await resolveTargetRepoState();
+              if (!postSyncState.alive) {
+                return await compensateLostOwnerAfterCreate(
+                  "repository_row_deleted_during_failed_sync_compensated",
+                  `Repository row ${envelope.repo_id} disappeared while post-create syncRepoPermissions failed for ${org}/${repoName}; compensated with archive`
+                );
+              }
+            }
+            throw syncErr;
+          } finally {
+            if (postCreatePermLease) {
+              await postCreatePermLease.release().catch((releaseErr) => {
+                console.warn(
+                  `Failed to release creation-time permission sync lease for ${org}/${repoName}:`,
+                  releaseErr
+                );
+              });
+            }
+          }
+
+          // Update repository record using mark_github_repository_ready so the readiness flip is
+          // serialized with leave_github_assignment_group and never resurrects a deleted or newly
+          // emptied group repository as is_github_ready = true.
+          try {
+            await createLeaseHolder.current?.ensureLease(true);
+            // Only establish `p_synced_repo_sha` and `p_synced_handout_sha` when THIS job created
+            // the repository on GitHub (either freshly in this attempt OR on a retry that verified
+            // it re-adopted the exact numeric `envelope.created_repo_id` from its prior attempt).
+            // Unrelated duplicate-name adoptions omit both so existing baselines / student commits
+            // and pending handout updates are preserved.
+            const adoptedOwnCreatedRepo =
+              createdRepoRef.created !== true &&
+              typeof priorCreatedRepoId === "number" &&
+              createdRepoRef.id === priorCreatedRepoId;
+            // Only establish `p_synced_repo_sha` and `p_synced_handout_sha` when THIS job created
+            // the repository on GitHub (either freshly in this attempt — which also pre-persisted
+            // them via `persistProvisionedRepoBaselines` before `syncRepoPermissions` — or on a
+            // retry that verified `created_repo_id === priorCreatedRepoId`). Unverified adoptions
+            // intentionally omit both: `mark_github_repository_ready` preserves any pre-persisted
+            // values, and when truly absent `resolveSyncBaselineSha` in `_shared/GitHubSyncHelpers.ts`
+            // safely falls back without misattributing a fork's root commit or a newer handout SHA.
+            const effectiveBaselineSha =
+              createdRepoRef.created === true
+                ? headSha
+                : adoptedOwnCreatedRepo
+                  ? (envelope.created_repo_head_sha ?? headSha ?? undefined)
+                  : undefined;
+            const effectiveHandoutSha =
+              createdRepoRef.created === true
+                ? (freshHandoutSha ?? undefined)
+                : adoptedOwnCreatedRepo
+                  ? (envelope.created_repo_handout_sha ?? undefined)
+                  : undefined;
+
+            // Only treat a missing `targetRepoRow` as lost ownership when this job actually expected
+            // a `repositories` row (`envelope.repo_id` set or a row existed before creation).
+            // Assignment-less `create_repo` jobs (submitted without `p_assignment_id`) legitimately
+            // have no `repositories` row and must NOT trigger a compensating archive.
+            const expectsRepositoryRow = envelope.repo_id != null || preCreateTargetRepoRow !== null;
+            if (!targetRepoRow) {
+              markedReady = !expectsRepositoryRow;
+            } else {
+              const { data: readyOk, error: updateError } = await adminSupabase.rpc("mark_github_repository_ready", {
+                p_repo_id: targetRepoRow.id,
+                ...(effectiveBaselineSha ? { p_synced_repo_sha: effectiveBaselineSha } : {}),
+                ...(effectiveHandoutSha ? { p_synced_handout_sha: effectiveHandoutSha } : {}),
+                p_expected_archive_generation: expectedArchiveGeneration,
+                p_overwrite_existing_baselines: createdRepoRef.created === true
+              });
+              if (updateError) throw updateError;
+              markedReady = readyOk === true;
+            }
+          } catch (e) {
+            // The GitHub repo exists at this point, but we failed to mark it ready in the DB.
+            // Re-throw so the outer handler requeues: nothing else re-enqueues a repo whose row
+            // already exists (create_repos_for_student dedups on row existence, not is_github_ready),
+            // so swallowing here would strand the repo at is_github_ready=false forever. The retry is
+            // idempotent — createRepo handles the pre-existing repo and returns the head SHA.
+            scope.setContext("repo_ready_update_error", {
+              error_message: e instanceof Error ? e.message : String(e),
+              repo_id: envelope.repo_id,
+              class_id: envelope.class_id
+            });
+            throw e;
+          }
+
+          if (!markedReady) {
+            return await compensateLostOwnerAfterCreate(
+              "repository_deleted_or_emptied_before_ready_compensated",
+              `Repository row ${envelope.repo_id ?? `${org}/${repoName}`} was deleted or its group emptied before marking ready; compensated with archive`
+            );
+          }
+        } finally {
+          if (createLeaseHolder.current) {
+            await createLeaseHolder.current.release().catch((releaseErr) => {
+              console.warn(`Failed to release create lease for ${org}/${repoName}:`, releaseErr);
+            });
+          }
         }
 
         // Group repos are created with an empty collaborator list (members are added separately), so
@@ -2045,7 +2631,10 @@ export async function processEnvelope(
           if (
             await requeueWithDelay(adminSupabase, envelope, 0, scope, queueName, {
               incrementRetryCount: false,
-              patch: { args: { ...(envelope.args as SetupAssignmentRepoArgs), org: currentOrg } }
+              patch: {
+                original_enqueued_at: meta.enqueued_at,
+                args: { ...(envelope.args as SetupAssignmentRepoArgs), org: currentOrg }
+              }
             })
           ) {
             await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
@@ -2079,7 +2668,12 @@ export async function processEnvelope(
         }
         if (claimOutcome === "held") {
           scope.setTag("setup_claim_held", "true");
-          if (await requeueWithDelay(adminSupabase, envelope, 60, scope, queueName, { incrementRetryCount: false })) {
+          if (
+            await requeueWithDelay(adminSupabase, envelope, 60, scope, queueName, {
+              incrementRetryCount: false,
+              patch: { original_enqueued_at: meta.enqueued_at }
+            })
+          ) {
             await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
           }
           return false;
@@ -2126,7 +2720,10 @@ export async function processEnvelope(
             if (
               await requeueWithDelay(adminSupabase, envelope, 0, scope, queueName, {
                 incrementRetryCount: false,
-                patch: { args: { ...(envelope.args as SetupAssignmentRepoArgs), org: setupErr.currentOrg } }
+                patch: {
+                  original_enqueued_at: meta.enqueued_at,
+                  args: { ...(envelope.args as SetupAssignmentRepoArgs), org: setupErr.currentOrg }
+                }
               })
             ) {
               await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
@@ -2185,98 +2782,121 @@ export async function processEnvelope(
           return true;
         }
         Sentry.addBreadcrumb({ message: `Syncing repo permissions for ${repoName} in org ${org}`, level: "info" });
-        //Make sure that the repo is ready. If not, we will requeue.
-        //Otherwise we might race against a createRepo, and end up overwriting to the wrong githubUsernames.
-        const { data: repository } = await adminSupabase
-          .from("repositories")
-          .select("is_github_ready, creation_error")
-          .eq("git_provider", "github")
-          .eq("repository", `${org}/${repoName}`)
-          .maybeSingle();
-        if (!repository?.is_github_ready) {
-          // "Not ready" covers two states that deserve opposite answers. With no creation_error the
-          // repo is still on its way — requeue and let it land, which is what this gate was written
-          // for. With one recorded, the row is parked: creation failed for good, or the repo turned
-          // out to be missing (RepositoryMissingError, handled below). Requeueing that is pure
-          // waste — nothing will change it, and the message just redelivers every visibility
-          // timeout until read_ct trips the poison-pill limit ~50 minutes later. Archive it and
-          // say why.
-          if (repository?.creation_error) {
-            console.log(`repo is parked, dropping permission sync: ${org}/${repoName} — ${repository.creation_error}`);
-            scope.setTag("permission_sync_skipped", "repo_parked");
-            // Close out the api_gateway_calls row this envelope opened. enqueue_* inserts it with
-            // status_code = 0, and archiving the message ends its life — so without this the row
-            // stays pending forever and every dropped duplicate inflates the call totals with no
-            // completion status or latency. 422: the job was well-formed but can never succeed,
-            // matching the non-retryable path below.
-            recordMetric(
-              adminSupabase,
-              {
-                method: envelope.method,
-                status_code: 422,
-                class_id: envelope.class_id,
-                debug_id: envelope.debug_id,
-                enqueued_at: meta.enqueued_at,
-                log_id: envelope.log_id
-              },
-              scope
-            );
-            // DLQ before archiving, rather than just dropping the message.
-            //
-            // The subtle case this protects: when the error path below parks the row but its own
-            // sendToDeadLetterQueue call fails, it deliberately leaves the message UNARCHIVED so
-            // that write can be retried. That redelivered message arrives back here, and it is
-            // indistinguishable from a duplicate — so simply archiving would consume the very
-            // retry the error path was preserving, and the terminal failure would vanish from DLQ
-            // tracking during exactly the transient outage the retry exists for.
-            //
-            // Routing every parked message through the DLQ makes both cases correct without having
-            // to tell them apart, and matches the handler's convention that terminal work leaves a
-            // DLQ record. It does mean a genuine duplicate also lands there, which is the intended
-            // trade: a redundant DLQ row is recoverable, a lost one is not.
-            const dlqSuccess = await sendToDeadLetterQueue(
-              adminSupabase,
-              envelope,
-              meta,
-              new Error(`Repository is parked and cannot be synced: ${repository.creation_error}`),
-              scope
-            );
-            if (!dlqSuccess) {
-              // Leave it unarchived so the DLQ write is retried; read_ct's poison limit bounds this.
-              console.error(`Failed to DLQ parked permission sync for ${org}/${repoName}, leaving unarchived`);
+        // Hold a renewable per-name lease across the readiness check + GitHub permission sync
+        // (stamping `started_at = clock_timestamp()` in Postgres to avoid client/DB clock skew).
+        // If a concurrent last-member leave or assignment delete enqueues an archive AFTER this
+        // Hold an exclusive renewable `permission_sync` lease across the repository read +
+        // membership lookup + GitHub permission update so:
+        //   1. Two concurrent permission syncs for the same repository are strictly serialized
+        //      (a slower join sync can never overwrite a newer leave sync out of order), and
+        //   2. `has_active_github_repo_create_lease` defers archival until this sync finishes.
+        let permLease: github.CreateRepoLeaseHandle;
+        try {
+          permLease = await github.acquireCreateRepoLease(adminSupabase, org, repoName, undefined, {
+            leaseKind: "permission_sync"
+          });
+        } catch (leaseErr) {
+          if (leaseErr instanceof github.PermissionSyncLeaseBusyError) {
+            scope.setTag("permission_sync_deferred", "lease_busy");
+            const requeued = await requeueWithDelay(adminSupabase, envelope, 5, scope, queueName, {
+              incrementRetryCount: false,
+              patch: { original_enqueued_at: meta.enqueued_at }
+            });
+            if (!requeued) {
+              console.error(
+                `Failed to requeue busy permission sync for ${org}/${repoName}; leaving unarchived for visibility-timeout redelivery`
+              );
               return false;
             }
-            return true;
+            await retireReplacedMessage(adminSupabase, meta.msg_id, scope, queueName);
+            return false;
           }
-          // Still provisioning: wait for it, but wait on an EXPLICIT delay rather than by letting
-          // the visibility timeout expire. See _shared/repoNotReadyPlan.ts for why the difference
-          // matters and what it cost in production.
-          //
-          // The counter is `not_ready_count`, NOT `retry_count`. A deferral is not a failure, and retry_count is the
-          // failure budget the circuit-breaker (DLQ at >= 5) and exception paths share — spending it
-          // on waiting means a repo that needed five polls meets its first real GitHub error with
-          // the budget gone and gets DLQ'd instead of retried.
-          const notReadyDeferrals = envelope.not_ready_count ?? 0;
-          const notReadyPlan = planRepoNotReadyWait(notReadyDeferrals);
-          if (notReadyPlan.action === "dlq") {
-            // Same shape as the circuit-breaker ceiling above: DLQ, then archive only if the DLQ
-            // write landed, so a transient DLQ outage leaves the message to be retried rather than
-            // dropping the terminal record on the floor.
-            const exhausted = new Error(
-              `Repository ${org}/${repoName} was still not marked ready after ${notReadyDeferrals} deferrals`
+          throw leaseErr;
+        }
+        try {
+          //Make sure that the repo is ready. If not, we will requeue.
+          //Otherwise we might race against a createRepo, and end up overwriting to the wrong githubUsernames.
+          let { data: repository, error: repoLookupError } = await adminSupabase
+            .from("repositories")
+            .select(
+              "id, class_id, profile_id, is_github_ready, creation_error, assignment_group_id, archive_generation, synced_repo_sha, classes(slug, github_org)"
+            )
+            .eq("git_provider", "github")
+            .eq("repository", `${org}/${repoName}`)
+            .maybeSingle();
+          if (repoLookupError) {
+            throw new Error(
+              `Failed to look up repository ${org}/${repoName} before permission sync: ${repoLookupError.message}`
             );
-            scope.setTag("permission_sync_skipped", "repo_never_ready");
-            // Close the api_gateway_calls row this job opened. sendToDeadLetterQueue does not touch
-            // it and no replacement envelope survives this branch, so without this the row sits at
-            // its pending status_code = 0 forever. 422 rather than a new code, matching the parked
-            // terminal path a few lines up: same situation — well-formed job, no attempt left that
-            // can succeed — and a third status for a near-identical outcome would only make the
-            // metric harder to read.
+          }
+          // Fall back to normalized matching within the same class so legacy rows stored with
+          // spaces around `/` (e.g. `Org / repo`), differing case, or bare names (`repo` paired
+          // with `classes.github_org`) resolve identically to `enqueue_sync_repo_permissions_for_repo`
+          // and `is_github_repository_in_use`.
+          if (!repository && envelope.class_id != null) {
+            const targetOrgLower = org.trim().toLowerCase();
+            const targetRepoLower = repoName.trim().toLowerCase();
+            const escapedRepoPattern = repoName.trim().replace(/[\\%_]/g, "\\$&");
+            const { data: candidateRepos, error: candidateRepoErr } = await adminSupabase
+              .from("repositories")
+              .select(
+                "id, class_id, profile_id, repository, is_github_ready, creation_error, assignment_group_id, archive_generation, synced_repo_sha, classes(slug, github_org)"
+              )
+              .eq("git_provider", "github")
+              .eq("class_id", envelope.class_id)
+              .ilike("repository", `%${escapedRepoPattern}%`);
+            if (candidateRepoErr) {
+              throw new Error(
+                `Failed to look up normalized repository ${org}/${repoName} before permission sync: ${candidateRepoErr.message}`
+              );
+            }
+            const matchedCandidate = (candidateRepos ?? []).find((candidate) => {
+              const raw = candidate.repository?.trim();
+              if (!raw) return false;
+              const slashIdx = raw.indexOf("/");
+              if (slashIdx > 0) {
+                const candOrg = raw.slice(0, slashIdx).trim().toLowerCase();
+                const candRepo = raw
+                  .slice(slashIdx + 1)
+                  .trim()
+                  .toLowerCase();
+                return candOrg === targetOrgLower && candRepo === targetRepoLower;
+              }
+              if (slashIdx < 0) {
+                const candClass = candidate.classes as
+                  | { slug?: string | null; github_org?: string | null }
+                  | { slug?: string | null; github_org?: string | null }[]
+                  | null;
+                const candClassOrg = Array.isArray(candClass) ? candClass[0]?.github_org : candClass?.github_org;
+                return (
+                  Boolean(candClassOrg) &&
+                  candClassOrg!.trim().toLowerCase() === targetOrgLower &&
+                  raw.toLowerCase() === targetRepoLower
+                );
+              }
+              return false;
+            });
+            if (matchedCandidate) {
+              repository = matchedCandidate;
+            }
+          }
+          // If the envelope carries an explicit repository row ID and a different row now owns
+          // `org/repoName`, or if the live row belongs to a different class after name reuse,
+          // drop the stale permission sync so an old course's staff team is never granted access.
+          if (
+            repository &&
+            ((envelope.repo_id != null && repository.id !== envelope.repo_id) ||
+              repository.class_id !== envelope.class_id)
+          ) {
+            scope.setTag(
+              "permission_sync_skipped",
+              repository.class_id !== envelope.class_id ? "class_mismatch" : "repo_replaced"
+            );
             recordMetric(
               adminSupabase,
               {
                 method: envelope.method,
-                status_code: 422,
+                status_code: 200,
                 class_id: envelope.class_id,
                 debug_id: envelope.debug_id,
                 enqueued_at: meta.enqueued_at,
@@ -2284,53 +2904,293 @@ export async function processEnvelope(
               },
               scope
             );
-            const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, exhausted, scope);
-            if (dlqSuccess) {
-              await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
-            } else {
-              console.error(`Failed to DLQ never-ready permission sync for ${org}/${repoName}, leaving unarchived`);
-              scope.setContext("dlq_archive_skipped", { msg_id: meta.msg_id, reason: "DLQ send failed" });
-              Sentry.captureMessage(`Message ${meta.msg_id} not archived due to DLQ failure`, { level: "error" });
-            }
-            return false;
+            return true;
           }
-          console.log(
-            `repo is not ready ${org}/${repoName} — requeueing in ${notReadyPlan.delaySeconds}s ` +
-              `(attempt ${notReadyPlan.attempt}/${notReadyPlan.maxAttempts})`
-          );
-          scope.setTag("permission_sync_deferred", "repo_not_ready");
-          // No recordMetric here, matching the circuit-breaker requeue path: the new envelope keeps
-          // this one's log_id, so the api_gateway_calls row this job opened is closed by whichever
-          // attempt finally succeeds. Recording a status here would close it early and the eventual
-          // success would have nothing to write to.
-          const requeued = await requeueWithDelay(
-            adminSupabase,
-            envelope,
-            notReadyPlan.delaySeconds,
-            scope,
-            queueName,
-            {
-              incrementRetryCount: false,
-              patch: notReadyRequeuePatch(envelope, meta.enqueued_at)
+          if (repository) {
+            syncedRepoFence = { id: repository.id, archive_generation: repository.archive_generation };
+          }
+          // Resolve live repository ownership from PostgreSQL (for BOTH group and individual repos)
+          // rather than relying on the username snapshot captured in the queue message. That ensures
+          // a delayed permission sync after individual-repo deletion + name reuse OR group leave +
+          // rejoin can never grant a former owner access to the replacement repository.
+          let effectiveGithubUsernames = githubUsernames;
+          let groupHasMembers = true;
+          let effectiveRepo = repository;
+          if (effectiveRepo?.assignment_group_id) {
+            const groupState = await resolveLiveGroupMembers(adminSupabase, effectiveRepo.assignment_group_id);
+            groupHasMembers = groupState.hasMembers;
+            effectiveGithubUsernames = groupState.usernames;
+            const { data: recheckedRepo, error: recheckErr } = await adminSupabase
+              .from("repositories")
+              .select(
+                "id, class_id, profile_id, is_github_ready, creation_error, assignment_group_id, archive_generation, synced_repo_sha, classes(slug, github_org)"
+              )
+              .eq("id", effectiveRepo.id)
+              .maybeSingle();
+            if (recheckErr) {
+              throw new Error(
+                `Failed to revalidate repository ${org}/${repoName} before permission sync: ${recheckErr.message}`
+              );
             }
-          );
-          if (!requeued) {
-            // The replacement never made it onto the queue, so this message is the only copy left.
-            // Leave it UNARCHIVED: it falls back to visibility-timeout redelivery, which is the slow
-            // path this change exists to avoid but is still infinitely better than losing the sync.
-            // read_ct's poison limit continues to bound it.
-            console.error(
-              `Failed to requeue not-ready permission sync for ${org}/${repoName}; leaving unarchived for visibility-timeout redelivery`
+            if (!recheckedRepo) {
+              effectiveRepo = null;
+            } else if (
+              recheckedRepo.archive_generation !== effectiveRepo.archive_generation ||
+              !recheckedRepo.is_github_ready
+            ) {
+              effectiveRepo = recheckedRepo;
+              syncedRepoFence = { id: recheckedRepo.id, archive_generation: recheckedRepo.archive_generation };
+              if (recheckedRepo.is_github_ready && recheckedRepo.assignment_group_id) {
+                const refreshedState = await resolveLiveGroupMembers(adminSupabase, recheckedRepo.assignment_group_id);
+                groupHasMembers = refreshedState.hasMembers;
+                effectiveGithubUsernames = refreshedState.usernames;
+              }
+            }
+          } else if (effectiveRepo?.profile_id) {
+            const { data: ownerRoles, error: ownerRolesErr } = await adminSupabase
+              .from("user_roles")
+              .select("disabled, github_org_confirmed, users(github_username)")
+              .eq("private_profile_id", effectiveRepo.profile_id)
+              .eq("class_id", effectiveRepo.class_id);
+            if (ownerRolesErr) {
+              throw new Error(
+                `Failed to resolve live owner for repository ${org}/${repoName}: ${ownerRolesErr.message}`
+              );
+            }
+            const liveOwnerUsernames = new Set<string>();
+            for (const role of ownerRoles ?? []) {
+              const user = role.users as { github_username?: string | null } | null;
+              if (!role.disabled && role.github_org_confirmed && user?.github_username) {
+                liveOwnerUsernames.add(user.github_username);
+              }
+            }
+            effectiveGithubUsernames = Array.from(liveOwnerUsernames);
+            const { data: recheckedRepo, error: recheckErr } = await adminSupabase
+              .from("repositories")
+              .select(
+                "id, class_id, profile_id, is_github_ready, creation_error, assignment_group_id, archive_generation, synced_repo_sha, classes(slug, github_org)"
+              )
+              .eq("id", effectiveRepo.id)
+              .maybeSingle();
+            if (recheckErr) {
+              throw new Error(
+                `Failed to revalidate repository ${org}/${repoName} before permission sync: ${recheckErr.message}`
+              );
+            }
+            if (!recheckedRepo) {
+              effectiveRepo = null;
+            } else if (
+              recheckedRepo.archive_generation !== effectiveRepo.archive_generation ||
+              !recheckedRepo.is_github_ready
+            ) {
+              effectiveRepo = recheckedRepo;
+              syncedRepoFence = { id: recheckedRepo.id, archive_generation: recheckedRepo.archive_generation };
+            }
+          }
+          if (!effectiveRepo?.is_github_ready) {
+            // Only drop empty-group permission syncs for currently archived incarnations
+            // (`archive_generation > 0 && synced_repo_sha === null`). Retained generation-0 or
+            // already-reprovisioned empty groups (`synced_repo_sha !== null`, e.g. with submissions
+            // via moveStudent / publish_assignment_group_changes) still need the normal readiness
+            // deferral so former members are revoked once ready.
+            if (
+              effectiveRepo?.assignment_group_id &&
+              effectiveRepo.archive_generation > 0 &&
+              effectiveRepo.synced_repo_sha === null &&
+              !groupHasMembers
+            ) {
+              Sentry.addBreadcrumb({
+                message: `Skipping stale sync_repo_permissions for ${org}/${repoName}: group ${effectiveRepo.assignment_group_id} is empty and unready`,
+                level: "info"
+              });
+              scope.setTag("permission_sync_skipped", "empty_group_unready");
+              recordMetric(
+                adminSupabase,
+                {
+                  method: envelope.method,
+                  status_code: 200,
+                  class_id: envelope.class_id,
+                  debug_id: envelope.debug_id,
+                  enqueued_at: meta.enqueued_at,
+                  log_id: envelope.log_id
+                },
+                scope
+              );
+              return true;
+            }
+            // "Not ready" covers two states that deserve opposite answers. With no creation_error the
+            // repo is still on its way — requeue and let it land, which is what this gate was written
+            // for. With one recorded, the row is parked: creation failed for good, or the repo turned
+            // out to be missing (RepositoryMissingError, handled below). Requeueing that is pure
+            // waste — nothing will change it, and the message just redelivers every visibility
+            // timeout until read_ct trips the poison-pill limit ~50 minutes later. Archive it and
+            // say why.
+            if (effectiveRepo?.creation_error) {
+              console.log(
+                `repo is parked, dropping permission sync: ${org}/${repoName} — ${effectiveRepo.creation_error}`
+              );
+              scope.setTag("permission_sync_skipped", "repo_parked");
+              // Close out the api_gateway_calls row this envelope opened. enqueue_* inserts it with
+              // status_code = 0, and archiving the message ends its life — so without this the row
+              // stays pending forever and every dropped duplicate inflates the call totals with no
+              // completion status or latency. 422: the job was well-formed but can never succeed,
+              // matching the non-retryable path below.
+              recordMetric(
+                adminSupabase,
+                {
+                  method: envelope.method,
+                  status_code: 422,
+                  class_id: envelope.class_id,
+                  debug_id: envelope.debug_id,
+                  enqueued_at: meta.enqueued_at,
+                  log_id: envelope.log_id
+                },
+                scope
+              );
+              // DLQ before archiving, rather than just dropping the message.
+              //
+              // The subtle case this protects: when the error path below parks the row but its own
+              // sendToDeadLetterQueue call fails, it deliberately leaves the message UNARCHIVED so
+              // that write can be retried. That redelivered message arrives back here, and it is
+              // indistinguishable from a duplicate — so simply archiving would consume the very
+              // retry the error path was preserving, and the terminal failure would vanish from DLQ
+              // tracking during exactly the transient outage the retry exists for.
+              //
+              // Routing every parked message through the DLQ makes both cases correct without having
+              // to tell them apart, and matches the handler's convention that terminal work leaves a
+              // DLQ record. It does mean a genuine duplicate also lands there, which is the intended
+              // trade: a redundant DLQ row is recoverable, a lost one is not.
+              const dlqSuccess = await sendToDeadLetterQueue(
+                adminSupabase,
+                envelope,
+                meta,
+                new Error(`Repository is parked and cannot be synced: ${effectiveRepo.creation_error}`),
+                scope
+              );
+              if (!dlqSuccess) {
+                // Leave it unarchived so the DLQ write is retried; read_ct's poison limit bounds this.
+                console.error(`Failed to DLQ parked permission sync for ${org}/${repoName}, leaving unarchived`);
+                return false;
+              }
+              return true;
+            }
+            // Still provisioning: wait for it, but wait on an EXPLICIT delay rather than by letting
+            // the visibility timeout expire. See _shared/repoNotReadyPlan.ts for why the difference
+            // matters and what it cost in production.
+            //
+            // The counter is `not_ready_count`, NOT `retry_count`. A deferral is not a failure, and retry_count is the
+            // failure budget the circuit-breaker (DLQ at >= 5) and exception paths share — spending it
+            // on waiting means a repo that needed five polls meets its first real GitHub error with
+            // the budget gone and gets DLQ'd instead of retried.
+            const notReadyDeferrals = envelope.not_ready_count ?? 0;
+            const notReadyPlan = planRepoNotReadyWait(notReadyDeferrals);
+            if (notReadyPlan.action === "dlq") {
+              // Same shape as the circuit-breaker ceiling above: DLQ, then archive only if the DLQ
+              // write landed, so a transient DLQ outage leaves the message to be retried rather than
+              // dropping the terminal record on the floor.
+              const exhausted = new Error(
+                `Repository ${org}/${repoName} was still not marked ready after ${notReadyDeferrals} deferrals`
+              );
+              scope.setTag("permission_sync_skipped", "repo_never_ready");
+              // Close the api_gateway_calls row this job opened. sendToDeadLetterQueue does not touch
+              // it and no replacement envelope survives this branch, so without this the row sits at
+              // its pending status_code = 0 forever. 422 rather than a new code, matching the parked
+              // terminal path a few lines up: same situation — well-formed job, no attempt left that
+              // can succeed — and a third status for a near-identical outcome would only make the
+              // metric harder to read.
+              recordMetric(
+                adminSupabase,
+                {
+                  method: envelope.method,
+                  status_code: 422,
+                  class_id: envelope.class_id,
+                  debug_id: envelope.debug_id,
+                  enqueued_at: meta.enqueued_at,
+                  log_id: envelope.log_id
+                },
+                scope
+              );
+              const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, exhausted, scope);
+              if (dlqSuccess) {
+                await archiveMessage(adminSupabase, meta.msg_id, scope, queueName);
+              } else {
+                console.error(`Failed to DLQ never-ready permission sync for ${org}/${repoName}, leaving unarchived`);
+                scope.setContext("dlq_archive_skipped", { msg_id: meta.msg_id, reason: "DLQ send failed" });
+                Sentry.captureMessage(`Message ${meta.msg_id} not archived due to DLQ failure`, { level: "error" });
+              }
+              return false;
+            }
+            console.log(
+              `repo is not ready ${org}/${repoName} — requeueing in ${notReadyPlan.delaySeconds}s ` +
+                `(attempt ${notReadyPlan.attempt}/${notReadyPlan.maxAttempts})`
             );
-            scope.setTag("permission_sync_requeue_failed", "true");
+            scope.setTag("permission_sync_deferred", "repo_not_ready");
+            // No recordMetric here, matching the circuit-breaker requeue path: the new envelope keeps
+            // this one's log_id, so the api_gateway_calls row this job opened is closed by whichever
+            // attempt finally succeeds. Recording a status here would close it early and the eventual
+            // success would have nothing to write to.
+            const requeued = await requeueWithDelay(
+              adminSupabase,
+              envelope,
+              notReadyPlan.delaySeconds,
+              scope,
+              queueName,
+              {
+                incrementRetryCount: false,
+                patch: notReadyRequeuePatch(envelope, meta.enqueued_at)
+              }
+            );
+            if (!requeued) {
+              // The replacement never made it onto the queue, so this message is the only copy left.
+              // Leave it UNARCHIVED: it falls back to visibility-timeout redelivery, which is the slow
+              // path this change exists to avoid but is still infinitely better than losing the sync.
+              // read_ct's poison limit continues to bound it.
+              console.error(
+                `Failed to requeue not-ready permission sync for ${org}/${repoName}; leaving unarchived for visibility-timeout redelivery`
+              );
+              scope.setTag("permission_sync_requeue_failed", "true");
+              return false;
+            }
+            // The replacement is live, so the original MUST NOT be: see retireReplacedMessage for what
+            // happens if both stay on the queue.
+            await retireReplacedMessage(adminSupabase, meta.msg_id, scope, queueName);
             return false;
           }
-          // The replacement is live, so the original MUST NOT be: see retireReplacedMessage for what
-          // happens if both stay on the queue.
-          await retireReplacedMessage(adminSupabase, meta.msg_id, scope, queueName);
-          return false;
+          await permLease.ensureLease(true);
+          if (effectiveRepo.class_id !== envelope.class_id) {
+            scope.setTag("permission_sync_skipped", "class_mismatch");
+            recordMetric(
+              adminSupabase,
+              {
+                method: envelope.method,
+                status_code: 200,
+                class_id: envelope.class_id,
+                debug_id: envelope.debug_id,
+                enqueued_at: meta.enqueued_at,
+                log_id: envelope.log_id
+              },
+              scope
+            );
+            return true;
+          }
+          const liveClassRecord = effectiveRepo.classes as { slug?: string | null } | { slug?: string | null }[] | null;
+          const liveCourseSlug = Array.isArray(liveClassRecord) ? liveClassRecord[0]?.slug : liveClassRecord?.slug;
+          const effectiveCourseSlug = liveCourseSlug || courseSlug;
+          await getGitProvider().syncRepoPermissions(
+            org,
+            repoName,
+            effectiveCourseSlug,
+            effectiveGithubUsernames,
+            scope,
+            {
+              signal: permLease.signal
+            }
+          );
+        } finally {
+          await permLease.release().catch((releaseErr) => {
+            console.warn(`Failed to release permission sync lease for ${org}/${repoName}:`, releaseErr);
+          });
         }
-        await getGitProvider().syncRepoPermissions(org, repoName, courseSlug, githubUsernames, scope);
         recordMetric(
           adminSupabase,
           {
@@ -2345,27 +3205,477 @@ export async function processEnvelope(
         );
         return true;
       }
-      case "archive_repo_and_lock": {
-        const { org, repo } = envelope.args as ArchiveRepoAndLockArgs;
+      case "archive_repo_and_lock":
+      case "archive_repo_and_lock_v2": {
+        const { org, repo, expected_repo_id, expected_repo_ids } = envelope.args as ArchiveRepoAndLockArgs;
         if (shouldSkipRealGithubForE2eFixture({ org, repoName: repo })) {
           //No action, no metrics, no logging
           return true;
         }
-        Sentry.addBreadcrumb({ message: `Archiving repo ${repo} for org ${org}`, level: "info" });
-        await github.archiveRepoAndLock(org, repo, scope);
-        recordMetric(
-          adminSupabase,
+
+        // Track and maintain this background pgmq message's visibility-timeout lease across both
+        // mutations AND finalization so a slow request that outlives its VT can NEVER acknowledge
+        // or mutate a message reclaimed by another worker (e.g. a replacement create_repo drain).
+        const hasBackgroundLease =
+          typeof meta.vt === "string" &&
+          typeof meta.read_ct === "number" &&
+          (queueName === "async_calls" || queueName === "async_calls_low_priority");
+        let currentVt = meta.vt ?? "";
+        let currentVtMs = Date.parse(currentVt);
+        let inFlightRenewal: Promise<boolean> | null = null;
+        const claimRef = hasBackgroundLease ? [{ msg_id: meta.msg_id, read_ct: meta.read_ct! }] : [];
+        const mainClaims = queueName === "async_calls" ? claimRef : [];
+        const lowClaims = queueName === "async_calls_low_priority" ? claimRef : [];
+
+        const finalizeBackgroundArchive = async (): Promise<boolean> => {
+          if (!hasBackgroundLease) {
+            recordMetric(
+              adminSupabase,
+              {
+                method: envelope.method,
+                status_code: 200,
+                class_id: envelope.class_id,
+                debug_id: envelope.debug_id,
+                enqueued_at: meta.enqueued_at,
+                log_id: envelope.log_id
+              },
+              scope
+            );
+            return true;
+          }
+          const { data: finalized, error: finishErr } = await adminSupabase.rpc("finish_claimed_github_archives", {
+            p_main_claims: mainClaims,
+            p_low_priority_claims: lowClaims,
+            p_claim_vt: currentVt,
+            p_archive: true
+          });
+          if (finishErr) {
+            throw new Error(`Failed to finalize background archive message for ${org}/${repo}: ${finishErr.message}`);
+          }
+          if (!finalized) {
+            scope.setTag("archive_aborted_lease_lost_on_finish", "true");
+            return false;
+          }
+          // Archived + api_gateway_calls completed atomically inside finish_claimed_github_archives;
+          // return false so processOneQueueMessage does not call unfenced archiveMessage.
+          return false;
+        };
+
+        // Guard delayed low-priority archive jobs against repository name reuse: if the repository
+        // name is currently owned by an established live GitHub repository, handout template, or
+        // grader repo in PostgreSQL (not a pending creation with is_github_ready=false, and not an
+        // empty retained group repo), skip archiving rather than locking the live repository.
+        let { data: repoInUse, error: repoInUseError } = await adminSupabase.rpc("is_github_repository_in_use", {
+          p_org: org,
+          p_repo: repo,
+          ...(meta.enqueued_at ? { p_archive_enqueued_at: meta.enqueued_at } : {})
+        });
+        if (repoInUseError) {
+          throw new Error(`Failed to verify repository ownership before archiving: ${repoInUseError.message}`);
+        }
+        // Rolling-deploy compatibility for pre-deployment `assignment-group-leave` messages: the
+        // previous edge function removed the last group member without clearing `is_github_ready`,
+        // then called `enqueue_github_archive_repo` (which emits `archive_repo_and_lock_v2` once
+        // the migration lands, or `archive_repo_and_lock` beforehand). If a non-delete/non-cleanup
+        // unfenced archive arrives and sees an empty gen-0 `is_github_ready = true` group
+        // repository, atomically transition it under `assignment_groups FOR UPDATE` (sentinel 0)
+        // and re-check `is_github_repository_in_use` before retiring the archive.
+        const debugIdStr = typeof envelope.debug_id === "string" ? envelope.debug_id : "";
+        if (
+          repoInUse === true &&
+          expected_repo_id == null &&
+          (!Array.isArray(expected_repo_ids) || expected_repo_ids.length === 0) &&
+          !debugIdStr.startsWith("assignment-delete-") &&
+          !debugIdStr.startsWith("cleanup-individual-repos-")
+        ) {
+          // Pre-deployment `assignment-group-leave` passed `repository.repository` (which is
+          // normally already `org/repo`) in `args.repo`; treat an already-qualified `repo` as
+          // authoritative and also check bare legacy names within the same class.
+          const legacySlashIdx = repo.indexOf("/");
+          const legacyOrg = (legacySlashIdx > 0 ? repo.slice(0, legacySlashIdx) : org).trim();
+          const legacyRepoName = (legacySlashIdx > 0 ? repo.slice(legacySlashIdx + 1) : repo).trim();
+          const fullNameForLegacy = `${legacyOrg}/${legacyRepoName}`;
+          const escapedLegacyPattern = fullNameForLegacy.replace(/[\\%_]/g, "\\$&");
+          let { data: legacyGroupRepo, error: legacyLookupErr } = await adminSupabase
+            .from("repositories")
+            .select("id, created_at, assignment_group_id")
+            .eq("git_provider", "github")
+            .eq("is_github_ready", true)
+            .eq("archive_generation", 0)
+            .not("assignment_group_id", "is", null)
+            .ilike("repository", escapedLegacyPattern)
+            .maybeSingle();
+          if (legacyLookupErr) {
+            throw new Error(
+              `Failed to check legacy empty-group state before archiving ${fullNameForLegacy}: ${legacyLookupErr.message}`
+            );
+          }
+          if (!legacyGroupRepo && envelope.class_id != null && legacyRepoName) {
+            const escapedBarePattern = legacyRepoName.replace(/[\\%_]/g, "\\$&");
+            const { data: bareLegacyRepo, error: bareLegacyErr } = await adminSupabase
+              .from("repositories")
+              .select("id, created_at, assignment_group_id, classes(github_org)")
+              .eq("git_provider", "github")
+              .eq("class_id", envelope.class_id)
+              .eq("is_github_ready", true)
+              .eq("archive_generation", 0)
+              .not("assignment_group_id", "is", null)
+              .ilike("repository", escapedBarePattern)
+              .maybeSingle();
+            if (bareLegacyErr) {
+              throw new Error(
+                `Failed to check legacy bare empty-group state before archiving ${fullNameForLegacy}: ${bareLegacyErr.message}`
+              );
+            }
+            const cls = bareLegacyRepo?.classes as
+              | { github_org?: string | null }
+              | { github_org?: string | null }[]
+              | null;
+            const clsOrg = Array.isArray(cls) ? cls[0]?.github_org : cls?.github_org;
+            if (bareLegacyRepo && clsOrg && clsOrg.trim().toLowerCase() === legacyOrg.toLowerCase()) {
+              legacyGroupRepo = {
+                id: bareLegacyRepo.id,
+                created_at: bareLegacyRepo.created_at,
+                assignment_group_id: bareLegacyRepo.assignment_group_id
+              };
+            }
+          }
+          if (
+            legacyGroupRepo &&
+            meta.enqueued_at &&
+            Date.parse(legacyGroupRepo.created_at) <= Date.parse(meta.enqueued_at)
+          ) {
+            // function-grants: service-role
+            const { data: transitioned, error: transitionErr } = await adminSupabase.rpc(
+              "recover_legacy_archived_group_repository",
+              {
+                p_repository_id: legacyGroupRepo.id,
+                p_archived_in_place_repo_id: 0,
+                p_archive_enqueued_at: meta.enqueued_at
+              }
+            );
+            if (transitionErr) {
+              throw new Error(
+                `Failed to transition legacy empty group repository ${legacyGroupRepo.id} before archiving: ${transitionErr.message}`
+              );
+            }
+            if (transitioned === true) {
+              scope.setTag("legacy_rolling_leave_transitioned", "true");
+              const { data: recheckedInUse, error: recheckErr } = await adminSupabase.rpc(
+                "is_github_repository_in_use",
+                {
+                  p_org: org,
+                  p_repo: repo,
+                  ...(meta.enqueued_at ? { p_archive_enqueued_at: meta.enqueued_at } : {})
+                }
+              );
+              if (recheckErr) {
+                throw new Error(
+                  `Failed to re-verify repository ownership after legacy empty-group transition: ${recheckErr.message}`
+                );
+              }
+              repoInUse = recheckedInUse;
+            }
+          }
+        }
+        if (repoInUse === true) {
+          Sentry.addBreadcrumb({
+            message: `Skipping stale archive_repo_and_lock for ${org}/${repo}: repository name is currently live in DB`,
+            level: "info"
+          });
+          scope.setTag("archive_skipped", "live_in_db");
+          return await finalizeBackgroundArchive();
+        }
+        // Serialize background archival with active repository creators (both async and synchronous
+        // callers holding `github_repo_create_leases`): if an older creator is still in flight
+        // (e.g. inside `syncRepoPermissions` when the last group member just left), defer archival
+        // briefly so the archive runs AFTER the creator finishes and revokes any grant it made.
+        const { data: activeCreator, error: activeCreatorErr } = await adminSupabase.rpc(
+          "has_active_github_repo_create_lease",
           {
-            method: envelope.method,
-            status_code: 200,
-            class_id: envelope.class_id,
-            debug_id: envelope.debug_id,
-            enqueued_at: meta.enqueued_at,
-            log_id: envelope.log_id
-          },
-          scope
+            p_org: org,
+            p_repo: repo,
+            ...(meta.enqueued_at ? { p_before: meta.enqueued_at } : {})
+          }
         );
-        return true;
+        if (activeCreatorErr) {
+          throw new Error(
+            `Failed to check active repository creation leases before archiving: ${activeCreatorErr.message}`
+          );
+        }
+        if (activeCreator === true) {
+          Sentry.addBreadcrumb({
+            message: `Deferring archive_repo_and_lock for ${org}/${repo}: an older repository creation lease is still active`,
+            level: "info"
+          });
+          scope.setTag("archive_deferred_active_creator", "true");
+          await requeueAndArchive(adminSupabase, envelope, 10, scope, queueName, meta, {
+            incrementRetryCount: false,
+            patch: { original_enqueued_at: meta.enqueued_at }
+          });
+          return false;
+        }
+        Sentry.addBreadcrumb({ message: `Archiving repo ${repo} for org ${org}`, level: "info" });
+        // Do NOT infer replacement ownership from an unready pending DB row + GitHub timestamp:
+        // every creator (async worker and synchronous callers) runs `drainPendingArchiveBeforeCreate`
+        // before creating on GitHub, which blocks while this archive holds its lease. Relying on a
+        // timestamp heuristic against a pending row could skip an orphan created by a stale
+        // `create_repo` after deletion and let the replacement adopt it. Established live owners
+        // are protected by `is_github_repository_in_use`, compensating archives are pinned by
+        // `expectedRepoId`, and lease loss is fenced by `ensureBackgroundLease` +
+        // `finish_claimed_github_archives`.
+        const envelopeExpectedIds = Array.from(
+          new Set(
+            [
+              ...(typeof expected_repo_id === "number" ? [expected_repo_id] : []),
+              ...(Array.isArray(expected_repo_ids) ? expected_repo_ids.map((id) => Number(id)) : [])
+            ].filter((id) => Number.isSafeInteger(id) && id > 0)
+          )
+        );
+        const expectedRepoId =
+          typeof expected_repo_id === "number" && Number.isSafeInteger(expected_repo_id) && expected_repo_id > 0
+            ? expected_repo_id
+            : envelopeExpectedIds.length === 1
+              ? envelopeExpectedIds[0]
+              : undefined;
+        // When this archive message carries no explicit `expected_repo_id` / `expected_repo_ids`
+        // (e.g., an unfenced group-leave archive), inspect overlapping archive messages for the
+        // same `org/repo` across main, low-priority, and DLQ queues so we honor their verified
+        // identity fences (matching `claim_pending_github_archive_for_repo`) and never archive an
+        // unrelated repository occupying the same name.
+        const fetchOverlappingExpectedRepoIds = async (): Promise<number[]> => {
+          // function-grants: service-role
+          const { data: rawIds, error: overlapErr } = await adminSupabase.rpc(
+            "get_overlapping_github_archive_expected_repo_ids",
+            {
+              p_org: org,
+              p_repo: repo
+            }
+          );
+          if (overlapErr) {
+            throw new Error(
+              `Failed to check overlapping archive identity fences for ${org}/${repo}: ${overlapErr.message}`
+            );
+          }
+          return Array.isArray(rawIds)
+            ? rawIds.map((id) => Number(id)).filter((id) => Number.isSafeInteger(id) && id > 0)
+            : [];
+        };
+        let effectiveExpectedRepoId: number | number[] | undefined =
+          envelopeExpectedIds.length > 1 ? envelopeExpectedIds : expectedRepoId;
+        if (effectiveExpectedRepoId === undefined) {
+          const overlappingIds = await fetchOverlappingExpectedRepoIds();
+          if (overlappingIds.length > 0) {
+            effectiveExpectedRepoId = overlappingIds;
+            scope.setTag("archive_overlapping_expected_ids", overlappingIds.join(","));
+          }
+        }
+        const identityMismatchRef: { mismatched?: boolean; observedRepoId?: number } = {};
+        class OverlappingArchiveFenceMismatchError extends Error {
+          constructor() {
+            super(`Observed repository for ${org}/${repo} did not match overlapping archive identity fence`);
+            this.name = "OverlappingArchiveFenceMismatchError";
+          }
+        }
+        let persistedExpectedRepoId =
+          typeof expected_repo_id === "number" && Number.isSafeInteger(expected_repo_id) && expected_repo_id > 0
+            ? expected_repo_id
+            : undefined;
+        const persistObservedRepoId = async (repoId: number): Promise<void> => {
+          if (persistedExpectedRepoId !== undefined) {
+            return;
+          }
+          // Re-verify overlapping archive identity fences right before pinning an observed repo ID
+          // onto a previously unfenced message so a concurrently enqueued ID-fenced archive (e.g.
+          // from assignment deletion) is never bypassed between GET and destructive mutations.
+          if (envelopeExpectedIds.length === 0) {
+            const latestOverlappingIds = await fetchOverlappingExpectedRepoIds();
+            if (latestOverlappingIds.length > 0 && !latestOverlappingIds.includes(repoId)) {
+              effectiveExpectedRepoId = latestOverlappingIds;
+              identityMismatchRef.mismatched = true;
+              identityMismatchRef.observedRepoId = repoId;
+              scope.setTag("archive_overlapping_fence_conflict", latestOverlappingIds.join(","));
+              throw new OverlappingArchiveFenceMismatchError();
+            }
+          }
+          // Pin the in-memory envelope immediately so any catch-path requeue or DLQ carries the
+          // observed immutable GitHub repository ID and versioned method.
+          const argsObj = envelope.args as ArchiveRepoAndLockArgs;
+          argsObj.expected_repo_id = repoId;
+          envelope.method = "archive_repo_and_lock_v2";
+          if (!hasBackgroundLease) {
+            persistedExpectedRepoId = repoId;
+            return;
+          }
+          if (inFlightRenewal) {
+            await inFlightRenewal;
+          }
+          inFlightRenewal = (async () => {
+            const { data: nextVt, error: stampErr } = await adminSupabase.rpc("extend_claimed_github_archives", {
+              p_main_claims: mainClaims,
+              p_low_priority_claims: lowClaims,
+              p_claim_vt: currentVt,
+              p_expected_repo_id: repoId
+            });
+            if (stampErr) {
+              throw new Error(
+                `Failed to persist observed repo id ${repoId} onto archive claim for ${org}/${repo}: ${stampErr.message}`
+              );
+            }
+            if (typeof nextVt !== "string") {
+              throw new ArchiveLeaseLostError(`${org}/${repo}`);
+            }
+            currentVt = nextVt;
+            currentVtMs = Date.parse(nextVt);
+            meta.vt = nextVt;
+            persistedExpectedRepoId = repoId;
+            return true;
+          })();
+          try {
+            await inFlightRenewal;
+          } finally {
+            inFlightRenewal = null;
+          }
+        };
+        const ensureBackgroundLease: (() => Promise<boolean>) | undefined = hasBackgroundLease
+          ? async (): Promise<boolean> => {
+              if (!Number.isFinite(currentVtMs) || Date.now() < currentVtMs - 60_000) {
+                return false;
+              }
+              if (inFlightRenewal) {
+                return await inFlightRenewal;
+              }
+              inFlightRenewal = (async () => {
+                const { data: nextVt, error: renewError } = await adminSupabase.rpc("extend_claimed_github_archives", {
+                  p_main_claims: mainClaims,
+                  p_low_priority_claims: lowClaims,
+                  p_claim_vt: currentVt,
+                  ...(persistedExpectedRepoId !== undefined ? { p_expected_repo_id: persistedExpectedRepoId } : {})
+                });
+                if (renewError) {
+                  throw new Error(`Failed to renew archive visibility lease for ${org}/${repo}: ${renewError.message}`);
+                }
+                if (typeof nextVt !== "string") {
+                  throw new ArchiveLeaseLostError(`${org}/${repo}`);
+                }
+                currentVt = nextVt;
+                currentVtMs = Date.parse(nextVt);
+                // Keep meta.vt in sync so catch-path requeue / DLQ fencing uses the renewed lease.
+                meta.vt = nextVt;
+                return true;
+              })();
+              try {
+                return await inFlightRenewal;
+              } finally {
+                inFlightRenewal = null;
+              }
+            }
+          : undefined;
+        try {
+          await github.archiveRepoAndLock(org, repo, scope, {
+            ...(Array.isArray(effectiveExpectedRepoId)
+              ? { expectedRepoIds: effectiveExpectedRepoId }
+              : { expectedRepoId: effectiveExpectedRepoId }),
+            ensureLease: ensureBackgroundLease,
+            onObservedRepoId: persistObservedRepoId,
+            identityMismatchRef
+          });
+        } catch (archiveCallErr) {
+          if (!(archiveCallErr instanceof OverlappingArchiveFenceMismatchError)) {
+            throw archiveCallErr;
+          }
+        }
+        if (identityMismatchRef.mismatched === true) {
+          // A different repository now occupies `org/repo`. Only retire the stale archive if an
+          // established live DB owner already owns the replacement; otherwise preserve the
+          // conflict in `async_calls_dlq` (matching `drainPendingArchiveWithClaimer`) so no
+          // subsequent creation attempt can blindly adopt the unverified occupying repository.
+          // function-grants: service-role
+          const { data: replacementOwned, error: replacementOwnerErr } = await adminSupabase.rpc(
+            "is_github_repository_in_use",
+            {
+              p_org: org,
+              p_repo: repo,
+              p_archive_enqueued_at: meta.enqueued_at
+            }
+          );
+          if (replacementOwnerErr) {
+            throw new Error(
+              `Failed to verify DB ownership after archive identity mismatch on ${org}/${repo}: ${replacementOwnerErr.message}`
+            );
+          }
+          if (replacementOwned !== true) {
+            const expectedLabel = Array.isArray(effectiveExpectedRepoId)
+              ? effectiveExpectedRepoId.join(",")
+              : (effectiveExpectedRepoId ?? "original");
+            const conflictReason =
+              `Archive for ${org}/${repo} encountered an unverified occupying repository ` +
+              `(id=${identityMismatchRef.observedRepoId ?? "unknown"}, expected_repo_id=${expectedLabel}); ` +
+              `preserving conflict in DLQ to prevent unverified adoption`;
+            console.warn(conflictReason);
+            scope.setTag("archive_identity_conflict_dlq", "true");
+            const conflictErr = new Error(conflictReason);
+            Sentry.captureException(conflictErr, scope);
+            if (hasBackgroundLease) {
+              // function-grants: service-role
+              const { data: dlqMoved, error: dlqMoveErr } = await adminSupabase.rpc("requeue_claimed_github_archive", {
+                p_queue_name: queueName,
+                p_msg_id: meta.msg_id,
+                p_read_ct: meta.read_ct!,
+                p_claim_vt: currentVt,
+                p_new_message: {
+                  ...envelope,
+                  args: {
+                    ...(envelope.args as ArchiveRepoAndLockArgs),
+                    ...(identityMismatchRef.observedRepoId !== undefined
+                      ? { observed_repo_id: identityMismatchRef.observedRepoId }
+                      : {})
+                  },
+                  error: conflictReason,
+                  original_enqueued_at: meta.enqueued_at
+                },
+                p_delay_seconds: 0,
+                p_dest_queue_name: "async_calls_dlq"
+              });
+              if (dlqMoveErr || !dlqMoved) {
+                throw new Error(
+                  `Failed to dead-letter identity-conflicting archive for ${org}/${repo}: ${dlqMoveErr?.message ?? "lease lost"}`
+                );
+              }
+              recordMetric(
+                adminSupabase,
+                {
+                  method: envelope.method,
+                  status_code: 422,
+                  class_id: envelope.class_id,
+                  debug_id: envelope.debug_id,
+                  enqueued_at: meta.enqueued_at,
+                  log_id: envelope.log_id
+                },
+                scope
+              );
+              return false;
+            }
+            const dlqOk = await sendToDeadLetterQueue(adminSupabase, envelope, meta, conflictErr, scope);
+            if (!dlqOk) {
+              return false;
+            }
+            recordMetric(
+              adminSupabase,
+              {
+                method: envelope.method,
+                status_code: 422,
+                class_id: envelope.class_id,
+                debug_id: envelope.debug_id,
+                enqueued_at: meta.enqueued_at,
+                log_id: envelope.log_id
+              },
+              scope
+            );
+            return true;
+          }
+        }
+        return await finalizeBackgroundArchive();
       }
       case "rerun_autograder": {
         const {
@@ -2499,6 +3809,25 @@ export async function processEnvelope(
         let applyGuardedRepositoryUpdate:
           | ((update: Database["public"]["Tables"]["repositories"]["Update"]) => Promise<boolean>)
           | undefined;
+        // Hold a renewable `handout_sync` lease across the repository read + handout sync
+        // GitHub operations so a concurrent last-member leave + rejoin cannot archive and recreate
+        // the repository under the same name while this handout sync is mutating GitHub by name,
+        // without blocking unrelated collaborator `permission_sync` jobs on the same repository.
+        const slashIdx = repository_full_name.indexOf("/");
+        const handoutLease =
+          slashIdx > 0
+            ? await github.acquireCreateRepoLease(
+                adminSupabase,
+                repository_full_name.slice(0, slashIdx),
+                repository_full_name.slice(slashIdx + 1),
+                undefined,
+                { leaseKind: "handout_sync" }
+              )
+            : null;
+        const combinedHandoutSignal =
+          meta.signal && handoutLease?.signal
+            ? AbortSignal.any([meta.signal, handoutLease.signal])
+            : (meta.signal ?? handoutLease?.signal);
 
         try {
           // Check to see if the repo is already up to date. Use full-SHA equality
@@ -2507,7 +3836,7 @@ export async function processEnvelope(
           const { data: currentRepo, error: currentRepoError } = await adminSupabase
             .from("repositories")
             .select(
-              "synced_handout_sha, synced_repo_sha, desired_handout_sha, sync_data, git_provider, assignments(latest_template_sha)"
+              "synced_handout_sha, synced_repo_sha, desired_handout_sha, sync_data, git_provider, is_github_ready, archive_generation, assignments(latest_template_sha)"
             )
             .eq("id", repository_id)
             .maybeSingle();
@@ -2541,6 +3870,31 @@ export async function processEnvelope(
             );
             return true;
           }
+          // Drop stale handout syncs targeting an older archive incarnation (e.g. an in-flight
+          // retry requeued from before a last-member leave + rejoin, or a pre-migration legacy
+          // message queued before archive_generation existed) or a currently archived empty group
+          // repository so stale jobs never touch a replacement repository on GitHub.
+          const currentArchiveGeneration = currentRepo.archive_generation ?? 0;
+          const expectedArchiveGeneration = envelope.archive_generation ?? 0;
+          const generationMismatch = currentArchiveGeneration !== expectedArchiveGeneration;
+          if (
+            generationMismatch ||
+            (!currentRepo.is_github_ready && currentArchiveGeneration > 0 && currentRepo.synced_repo_sha === null)
+          ) {
+            Sentry.addBreadcrumb({
+              message: `Dropping sync_repo_to_handout for archived/replaced repository ${repository_id} (${repository_full_name})`,
+              level: "info"
+            });
+            scope.setTag(
+              "handout_sync_skipped",
+              generationMismatch ? "archive_generation_mismatch" : "archived_group_repo"
+            );
+            return true;
+          }
+          // Pin this envelope to the live incarnation we observed before touching GitHub so a
+          // transient error retry can never execute against a future rejoined incarnation.
+          envelope.archive_generation = currentArchiveGeneration;
+          syncedRepoFence = { id: repository_id, archive_generation: currentArchiveGeneration };
           // The handout revision this repo is actually on, read in the SAME row as
           // synced_repo_sha just above. The envelope's from_sha was recorded when the job
           // was queued, and a second handout revision queued while the first sync was in
@@ -2621,7 +3975,9 @@ export async function processEnvelope(
               await requeueAndArchive(adminSupabase, envelope, backoffSeconds, scope, queueName, meta);
               return false;
             }
-            return await requeueWithDelay(adminSupabase, envelope, backoffSeconds, scope, queueName);
+            return await requeueWithDelay(adminSupabase, envelope, backoffSeconds, scope, queueName, {
+              patch: { original_enqueued_at: meta.enqueued_at }
+            });
           }
           if (direction === "stale") {
             Sentry.addBreadcrumb({
@@ -2698,7 +4054,11 @@ export async function processEnvelope(
             update: Database["public"]["Tables"]["repositories"]["Update"],
             { requireOwnMarker }: { requireOwnMarker: boolean }
           ): Promise<boolean> => {
-            let guarded = adminSupabase.from("repositories").update(update).eq("id", repository_id);
+            let guarded = adminSupabase
+              .from("repositories")
+              .update(update)
+              .eq("id", repository_id)
+              .eq("archive_generation", currentRepo.archive_generation);
             // `.eq` on a null value matches nothing in SQL, so a row that records no revision
             // needs `.is`. Getting this wrong would make every first sync of a repository look
             // stale and discard its own result.
@@ -2827,7 +4187,9 @@ export async function processEnvelope(
               await requeueAndArchive(adminSupabase, envelope, 30, scope, queueName, meta);
               return false;
             }
-            return await requeueWithDelay(adminSupabase, envelope, 30, scope, queueName);
+            return await requeueWithDelay(adminSupabase, envelope, 30, scope, queueName, {
+              patch: { original_enqueued_at: meta.enqueued_at }
+            });
           };
 
           // Persist an "in_progress" marker BEFORE the long work. This gives us
@@ -2872,12 +4234,15 @@ export async function processEnvelope(
           // flow entirely on success. Fall back to template_pr if GitHub reports
           // the branch has diverged or the repo is no longer a fork.
           if (sync_strategy === "fork_merge_upstream") {
+            if (handoutLease) {
+              await handoutLease.ensureLease(true);
+            }
             const merge = await github.mergeForkUpstream(
               repository_full_name,
               "main",
               upstream_repo_full_name ?? null,
               scope,
-              meta.signal
+              combinedHandoutSignal
             );
             if (merge.kind === "synced" || merge.kind === "already_up_to_date") {
               const applied = await applyRepositoryUpdate(
@@ -2962,6 +4327,10 @@ export async function processEnvelope(
             // is the only diff that describes the state the repository now has to be in.
             diffStrategy: direction === "rewritten" ? ("rewritten" as const) : ("descendant" as const)
           };
+          // Ensure the handout sync lease is still alive immediately before starting GitHub mutations.
+          if (handoutLease) {
+            await handoutLease.ensureLease(true);
+          }
           // The queue decides the engine (docs/operations/handout-sync-worker.md): the git worker reads
           // `handout_sync`, and every other queue keeps the REST path. Same `SyncResult` either way.
           const result =
@@ -2971,9 +4340,13 @@ export async function processEnvelope(
                   repositoryId: repository_id,
                   retryCount: envelope.retry_count ?? 0,
                   jobId: String(meta.msg_id),
-                  signal: meta.signal
+                  signal: combinedHandoutSignal
                 })
-              : await syncRepositoryToHandout(syncParams);
+              : await syncRepositoryToHandout({
+                  ...syncParams,
+                  archiveGeneration: currentRepo.archive_generation ?? 0,
+                  signal: combinedHandoutSignal
+                });
 
           if (!result.success) {
             // A TERMINAL failure is about this one repository and fails the same way on every
@@ -3210,16 +4583,28 @@ export async function processEnvelope(
           // race does not replace a live revision's state with its own failure. A zero-row
           // result is that case and is not an error to report: this job's account of the
           // repository is simply not the one that counts any more.
-          const errorSyncData = {
+          const errorSyncData: Database["public"]["Tables"]["repositories"]["Update"] = {
             sync_data: {
               last_sync_attempt: new Date().toISOString(),
               last_sync_error: error instanceof Error ? error.message : String(error),
               status: "error"
-            }
+            },
+            ...(error instanceof TerminalSyncError
+              ? {
+                  sync_blocked_at: new Date().toISOString(),
+                  sync_block_reason: `${error.reason}: ${error.message}`
+                }
+              : {})
           };
           try {
             if (applyGuardedRepositoryUpdate) {
               const applied = await applyGuardedRepositoryUpdate(errorSyncData);
+              if (error instanceof TerminalSyncError) {
+                // Guarded write already handled `sync_blocked_at` / `sync_block_reason` (either
+                // applied atomically or discarded because the row advanced generations / markers);
+                // never let the outer TerminalSyncError handler clobber a replacement incarnation.
+                terminalSyncBlockedHandled = true;
+              }
               if (!applied) {
                 scope.setTag("error_write_lost_race", "true");
                 Sentry.addBreadcrumb({
@@ -3230,18 +4615,359 @@ export async function processEnvelope(
                 });
               }
             } else {
-              // Only reachable when the read that builds the predicates is itself what failed.
+              // Only reachable when the read or direction check that builds the guarded predicates
+              // threw before `applyGuardedRepositoryUpdate` was assigned. Still fence by
+              // `archive_generation` so a stale retry can never write errors onto a replacement
+              // incarnation after leave/rejoin.
+              const fallbackGeneration = syncedRepoFence?.archive_generation ?? envelope.archive_generation ?? 0;
               const { error: updateError } = await adminSupabase
                 .from("repositories")
                 .update(errorSyncData)
-                .eq("id", repository_id);
+                .eq("id", repository_id)
+                .eq("archive_generation", fallbackGeneration);
               if (updateError) throw updateError;
+              if (error instanceof TerminalSyncError) {
+                terminalSyncBlockedHandled = true;
+              }
             }
           } catch (updateError) {
             console.error("Failed to update repository with error status:", updateError);
             Sentry.captureException(updateError, scope);
           }
           throw error;
+        } finally {
+          if (handoutLease) {
+            await handoutLease.release().catch((releaseErr) => {
+              console.warn(`Failed to release handout sync lease for ${repository_full_name}:`, releaseErr);
+            });
+          }
+        }
+      }
+      case "reconcile_sync_pr_merge": {
+        const {
+          repository_id,
+          repository_full_name,
+          expected_github_repo_id,
+          branch_name,
+          pr_number,
+          pr_url,
+          merge_sha,
+          merged_by,
+          merged_at
+        } = envelope.args as ReconcileSyncPrMergeArgs;
+        scope.setTag("repository_id", String(repository_id));
+        scope.setTag("repository", repository_full_name);
+        scope.setTag("branch", branch_name);
+        scope.setTag("pr_number", String(pr_number));
+
+        const completeMergeReconcile = () => {
+          recordMetric(
+            adminSupabase,
+            {
+              method: envelope.method,
+              status_code: 200,
+              class_id: envelope.class_id,
+              debug_id: envelope.debug_id,
+              enqueued_at: meta.enqueued_at,
+              log_id: envelope.log_id
+            },
+            scope
+          );
+          return true;
+        };
+
+        const slashIdx = repository_full_name.indexOf("/");
+        if (slashIdx <= 0) {
+          scope.setTag("sync_pr_merge_skipped", "invalid_repo_name");
+          return completeMergeReconcile();
+        }
+        const owner = repository_full_name.slice(0, slashIdx);
+        const repoName = repository_full_name.slice(slashIdx + 1);
+        const mergeLease = await github.acquireCreateRepoLease(adminSupabase, owner, repoName, undefined, {
+          leaseKind: "handout_sync"
+        });
+        try {
+          const { data: repo, error: repoError } = await adminSupabase
+            .from("repositories")
+            .select(
+              "id, is_github_ready, archive_generation, synced_repo_sha, synced_handout_sha, desired_handout_sha, sync_data, sync_blocked_at, repository"
+            )
+            .eq("id", repository_id)
+            .eq("git_provider", "github")
+            .maybeSingle();
+          if (repoError) throw repoError;
+          if (!repo || repo.repository?.toLowerCase() !== repository_full_name.toLowerCase()) {
+            scope.setTag("sync_pr_merge_skipped", "repo_missing_or_renamed");
+            return completeMergeReconcile();
+          }
+          if (!repo.is_github_ready && repo.synced_repo_sha === null) {
+            scope.setTag("sync_pr_merge_skipped", "unready_without_sha");
+            return completeMergeReconcile();
+          }
+          await mergeLease.ensureLease(true);
+          const octokit = await github.getOctoKit(repository_full_name, scope);
+          if (!octokit) {
+            throw new Error(`No Octokit installation available to verify identity of ${repository_full_name}`);
+          }
+          let currentGhRepo: { id?: number | bigint; full_name?: string | null };
+          try {
+            const { data } = await octokit.request("GET /repos/{owner}/{repo}", {
+              owner,
+              repo: repoName,
+              request: { signal: mergeLease.signal }
+            });
+            currentGhRepo = data;
+          } catch (ghErr) {
+            const status = (ghErr as { status?: number } | null)?.status;
+            if (status === 404) {
+              const selection = await github.fetchRepositorySelection(owner);
+              const presence = await github.classifyRepoPresence(octokit, owner, repoName, selection);
+              if (presence === "absent") {
+                scope.setTag("sync_pr_merge_skipped", "repo_not_found");
+                return completeMergeReconcile();
+              }
+              throw new Error(
+                `Ambiguous 404 verifying repository identity for ${repository_full_name} (presence=${presence})`
+              );
+            }
+            throw ghErr;
+          }
+          const currentRepoId =
+            typeof currentGhRepo?.id === "number" || typeof currentGhRepo?.id === "bigint"
+              ? Number(currentGhRepo.id)
+              : undefined;
+          if (
+            currentRepoId === undefined ||
+            currentRepoId !== expected_github_repo_id ||
+            (typeof currentGhRepo.full_name === "string" &&
+              currentGhRepo.full_name.toLowerCase() !== repository_full_name.toLowerCase())
+          ) {
+            scope.setTag("sync_pr_merge_skipped", "stale_repo_id");
+            return completeMergeReconcile();
+          }
+          await mergeLease.ensureLease(true);
+          await applySyncPrMergeUpdate({
+            adminSupabase,
+            repo,
+            branchName: branch_name,
+            prNumber: pr_number,
+            prUrl: pr_url,
+            effectiveMergeSha: merge_sha,
+            mergedBy: merged_by ?? null,
+            mergedAt: merged_at ?? null,
+            scope,
+            beforeRetry: () => mergeLease.ensureLease(true),
+            octokit,
+            repoFullName: repository_full_name,
+            signal: mergeLease.signal
+          });
+          return completeMergeReconcile();
+        } finally {
+          await mergeLease.release().catch((releaseErr) => {
+            console.warn(`Failed to release sync-PR merge lease for ${repository_full_name}:`, releaseErr);
+          });
+        }
+      }
+      case "verify_legacy_archived_group_repo": {
+        const { repository_id, org, repo } = envelope.args as VerifyLegacyArchivedGroupRepoArgs;
+        const repoName = repo.includes("/") ? repo.split("/")[1] : repo;
+        scope.setTag("github_org", org);
+        scope.setTag("github_repo", repoName);
+        scope.setTag("repository_id", String(repository_id));
+
+        let verifyLease: github.CreateRepoLeaseHandle;
+        try {
+          verifyLease = await github.acquireCreateRepoLease(adminSupabase, org, repoName, undefined, {
+            leaseKind: "permission_sync"
+          });
+        } catch (leaseErr) {
+          if (leaseErr instanceof github.PermissionSyncLeaseBusyError) {
+            scope.setTag("legacy_verify_deferred", "lease_busy");
+            const requeued = await requeueWithDelay(adminSupabase, envelope, 5, scope, queueName, {
+              incrementRetryCount: false,
+              patch: { original_enqueued_at: meta.enqueued_at }
+            });
+            if (!requeued) {
+              return false;
+            }
+            await retireReplacedMessage(adminSupabase, meta.msg_id, scope, queueName);
+            return false;
+          }
+          throw leaseErr;
+        }
+
+        try {
+          const { data: repoRow, error: repoLookupErr } = await adminSupabase
+            .from("repositories")
+            .select(
+              "id, class_id, assignment_group_id, is_github_ready, archive_generation, repository, classes(github_org)"
+            )
+            .eq("id", repository_id)
+            .eq("git_provider", "github")
+            .maybeSingle();
+          if (repoLookupErr) {
+            throw new Error(
+              `Failed to look up repository ${repository_id} for legacy verification: ${repoLookupErr.message}`
+            );
+          }
+          const normalizedOrg = org.trim().toLowerCase();
+          const normalizedRepoName = repoName.trim().toLowerCase();
+          const expectedFullName = `${normalizedOrg}/${normalizedRepoName}`;
+          const rawRepo = repoRow?.repository?.trim() ?? "";
+          const rawSlashIdx = rawRepo.indexOf("/");
+          const normalizedStoredFullName =
+            rawSlashIdx > 0
+              ? `${rawRepo.slice(0, rawSlashIdx).trim().toLowerCase()}/${rawRepo
+                  .slice(rawSlashIdx + 1)
+                  .trim()
+                  .toLowerCase()}`
+              : "";
+          const repoClass = repoRow?.classes as
+            | { github_org?: string | null }
+            | { github_org?: string | null }[]
+            | null;
+          const repoClassOrg = (Array.isArray(repoClass) ? repoClass[0]?.github_org : repoClass?.github_org)
+            ?.trim()
+            .toLowerCase();
+          const repoFullNameMatches =
+            (normalizedStoredFullName !== "" && normalizedStoredFullName === expectedFullName) ||
+            (rawRepo !== "" &&
+              rawSlashIdx < 0 &&
+              repoClassOrg === normalizedOrg &&
+              rawRepo.toLowerCase() === normalizedRepoName);
+          if (
+            !repoRow ||
+            repoRow.class_id !== envelope.class_id ||
+            repoRow.assignment_group_id === null ||
+            (repoRow.archive_generation ?? 0) !== 0 ||
+            !repoFullNameMatches
+          ) {
+            scope.setTag("legacy_verify_skipped", "row_already_changed");
+            recordMetric(
+              adminSupabase,
+              {
+                method: envelope.method,
+                status_code: 200,
+                class_id: envelope.class_id,
+                debug_id: envelope.debug_id,
+                enqueued_at: meta.enqueued_at,
+                log_id: envelope.log_id
+              },
+              scope
+            );
+            return true;
+          }
+
+          const verifyOctokit = await github.getOctoKit(org, scope);
+          if (!verifyOctokit) {
+            throw new Error(`No Octokit installation found for ${org} while verifying legacy archived group repo`);
+          }
+          let confirmedNeedsRecovery = false;
+          let archivedInPlaceRepoId: number | undefined;
+          let manualReviewReason: string | null = null;
+          try {
+            const { data: ghMeta } = await verifyOctokit.request("GET /repos/{owner}/{repo}", {
+              owner: org,
+              repo: repoName,
+              request: { signal: verifyLease.signal }
+            });
+            const resolvedFullName = typeof ghMeta?.full_name === "string" ? ghMeta.full_name.toLowerCase() : "";
+            if (resolvedFullName !== expectedFullName) {
+              if (
+                typeof ghMeta?.full_name === "string" &&
+                github.isRecognizedArchivedRedirect(org, repoName, ghMeta.full_name, ghMeta?.archived === true)
+              ) {
+                confirmedNeedsRecovery = true;
+                if (ghMeta?.archived !== true && typeof ghMeta.id === "number") {
+                  archivedInPlaceRepoId = ghMeta.id;
+                }
+              } else {
+                manualReviewReason = `Unexpected GitHub rename redirect during legacy archived group repo verification: ${org}/${repoName} -> ${ghMeta?.full_name ?? "unknown"} (repository_id=${repository_id})`;
+              }
+            } else if (ghMeta?.archived === true) {
+              confirmedNeedsRecovery = true;
+              if (typeof ghMeta.id === "number") {
+                archivedInPlaceRepoId = ghMeta.id;
+              }
+            }
+          } catch (verifyErr) {
+            const status = (verifyErr as { status?: number })?.status;
+            if (status === 404) {
+              const selection = await github.fetchRepositorySelection(org);
+              if (selection === "all") {
+                confirmedNeedsRecovery = true;
+              } else if (selection === "selected") {
+                manualReviewReason = `Selected-repositories GitHub App installation returned 404 while verifying legacy archived group repo ${org}/${repoName} (repository_id=${repository_id}); grant app access or inspect manually`;
+              } else {
+                throw new Error(
+                  `Unable to determine GitHub App repository_selection for ${org} after 404 verifying legacy archived repo ${repository_id}; retrying`
+                );
+              }
+            } else {
+              throw verifyErr;
+            }
+          }
+
+          if (manualReviewReason) {
+            // Preserve ambiguous/manual-review cases in the DLQ with a Sentry alert and 422
+            // status rather than acknowledging 200 and losing the one-shot recovery record.
+            console.warn(manualReviewReason);
+            scope.setTag("legacy_verify_manual_review", "true");
+            const reviewErr = new Error(manualReviewReason);
+            Sentry.captureException(reviewErr, scope);
+            const dlqSuccess = await sendToDeadLetterQueue(adminSupabase, envelope, meta, reviewErr, scope);
+            if (!dlqSuccess) {
+              return false;
+            }
+            recordMetric(
+              adminSupabase,
+              {
+                method: envelope.method,
+                status_code: 422,
+                class_id: envelope.class_id,
+                debug_id: envelope.debug_id,
+                enqueued_at: meta.enqueued_at,
+                log_id: envelope.log_id
+              },
+              scope
+            );
+            return true;
+          }
+
+          if (confirmedNeedsRecovery) {
+            await verifyLease.ensureLease(true);
+            // function-grants: service-role
+            const { error: recoverErr } = await adminSupabase.rpc("recover_legacy_archived_group_repository", {
+              p_repository_id: repository_id,
+              ...(archivedInPlaceRepoId !== undefined ? { p_archived_in_place_repo_id: archivedInPlaceRepoId } : {})
+            });
+            if (recoverErr) {
+              throw new Error(
+                `Failed to atomically recover confirmed legacy archived group repo ${repository_id}: ${recoverErr.message}`
+              );
+            }
+            scope.setTag("legacy_archived_group_recovered", "true");
+          } else {
+            scope.setTag("legacy_verify_confirmed_live", "true");
+          }
+
+          recordMetric(
+            adminSupabase,
+            {
+              method: envelope.method,
+              status_code: 200,
+              class_id: envelope.class_id,
+              debug_id: envelope.debug_id,
+              enqueued_at: meta.enqueued_at,
+              log_id: envelope.log_id
+            },
+            scope
+          );
+          return true;
+        } finally {
+          await verifyLease.release().catch((releaseErr) => {
+            console.warn(`Failed to release legacy verification lease for ${org}/${repoName}:`, releaseErr);
+          });
         }
       }
       case "fetch_repo_analytics": {
@@ -3379,7 +5105,8 @@ export async function processEnvelope(
                 envelope,
                 RATE_LIMIT_REQUEUE_DELAY_SECONDS,
                 scope,
-                queueName
+                queueName,
+                { patch: { original_enqueued_at: meta.enqueued_at } }
               );
               // See requeueWithDelay: archiving an original whose replacement never went would
               // drop the work entirely. Leaving it unarchived costs one redelivery.
@@ -3993,6 +5720,96 @@ export async function processEnvelope(
         throw new Error(`Unknown async method: ${(envelope as GitHubAsyncEnvelope).method}`);
     }
   } catch (error) {
+    // If a background archive_repo_and_lock worker lost its visibility-timeout lease (or detected
+    // a replacement repository ID mid-archival), abort cleanly without archiving or requeueing the
+    // message that another worker already reclaimed or completed.
+    if (error instanceof ArchiveLeaseLostError) {
+      Sentry.addBreadcrumb({
+        message: `Aborting background archive after losing visibility lease: ${error.message}`,
+        level: "warning"
+      });
+      scope.setTag("archive_aborted_lease_lost", "true");
+      return false;
+    }
+
+    // If a create_repo job was superseded by a newer archive job (e.g. assignment deletion or
+    // last-member group leave after this create was enqueued), treat it as a clean cancellation:
+    // NEVER park `creation_error` on a retained repository row or send to the DLQ.
+    if (error instanceof SupersededCreateRepoError) {
+      const setupTarget = assignmentRepoSetupTarget(envelope);
+      if (setupTarget && setupClaimToken) {
+        await releaseAssignmentRepoSetupClaim(
+          adminSupabase,
+          { assignmentId: setupTarget.assignmentId, kind: setupTarget.kind, claimToken: setupClaimToken },
+          scope
+        );
+        setupClaimToken = null;
+      }
+      Sentry.addBreadcrumb({
+        message: `Cancelling superseded create_repo job: ${error.message}`,
+        level: "info"
+      });
+      scope.setTag("create_repo_skipped", "superseded_by_newer_archive");
+      recordMetric(
+        adminSupabase,
+        {
+          method: envelope.method,
+          status_code: 200,
+          class_id: envelope.class_id,
+          debug_id: envelope.debug_id,
+          enqueued_at: meta.enqueued_at,
+          log_id: envelope.log_id
+        },
+        scope
+      );
+      return true;
+    }
+
+    if (error instanceof PendingArchiveInFlightError) {
+      if (envelope.method === "archive_repo_and_lock" || envelope.method === "archive_repo_and_lock_v2") {
+        scope.setTag("archive_aborted_repo_identity_changed", "true");
+        return false;
+      }
+      // Expected queue contention while an in-flight archive finishes renaming the old repo.
+      // Requeue with a short delay without recording a GitHub error, tripping the circuit
+      // breaker, or consuming a retry budget.
+      const setupTarget = assignmentRepoSetupTarget(envelope);
+      if (setupTarget && setupClaimToken) {
+        await releaseAssignmentRepoSetupClaim(
+          adminSupabase,
+          { assignmentId: setupTarget.assignmentId, kind: setupTarget.kind, claimToken: setupClaimToken },
+          scope
+        );
+        setupClaimToken = null;
+      }
+      scope.setTag("deferred_for_in_flight_archive", "true");
+      await requeueAndArchive(adminSupabase, envelope, 10, scope, queueName, meta, {
+        incrementRetryCount: false,
+        patch: { original_enqueued_at: meta.enqueued_at }
+      });
+      return false;
+    }
+
+    if (error instanceof PermissionSyncLeaseBusyError) {
+      // Expected contention when another worker holds the exclusive permission_sync lease for the
+      // same repository. Requeue shortly without incrementing retry count or tripping circuit breakers.
+      const setupTarget = assignmentRepoSetupTarget(envelope);
+      if (setupTarget && setupClaimToken) {
+        await releaseAssignmentRepoSetupClaim(
+          adminSupabase,
+          { assignmentId: setupTarget.assignmentId, kind: setupTarget.kind, claimToken: setupClaimToken },
+          scope
+        );
+        setupClaimToken = null;
+      }
+      scope.setTag("deferred_for_permission_sync_lease", "true");
+      await requeueAndArchive(adminSupabase, envelope, 5, scope, queueName, meta, {
+        incrementRetryCount: false,
+        patch: { original_enqueued_at: meta.enqueued_at }
+      });
+      return false;
+    }
+
     // Handle GitHub rate limits by re-queueing with a visibility delay
     console.trace(error);
     const rt = detectRateLimitType(error);
@@ -4080,13 +5897,24 @@ export async function processEnvelope(
 
     // Extract org for error tracking and circuit breaker logic
     const org = ((): string | undefined => {
-      if (envelope.method === "create_repo") return (envelope.args as CreateRepoArgs).org;
+      if (envelope.method === "create_repo" || envelope.method === "create_repo_v2")
+        return (envelope.args as CreateRepoArgs).org;
       if (envelope.method === "sync_student_team" || envelope.method === "sync_staff_team")
         return (envelope.args as SyncTeamArgs).org;
-      if (envelope.method === "sync_repo_permissions" || envelope.method === "archive_repo_and_lock")
-        return (envelope.args as SyncRepoPermissionsArgs | ArchiveRepoAndLockArgs).org;
+      if (
+        envelope.method === "sync_repo_permissions" ||
+        envelope.method === "archive_repo_and_lock" ||
+        envelope.method === "archive_repo_and_lock_v2" ||
+        envelope.method === "verify_legacy_archived_group_repo"
+      )
+        return (envelope.args as SyncRepoPermissionsArgs | ArchiveRepoAndLockArgs | VerifyLegacyArchivedGroupRepoArgs)
+          .org;
       if (envelope.method === "sync_repo_to_handout") {
         const repo = (envelope.args as SyncRepoToHandoutArgs).repository_full_name;
+        return repo.split("/")[0];
+      }
+      if (envelope.method === "reconcile_sync_pr_merge") {
+        const repo = (envelope.args as ReconcileSyncPrMergeArgs).repository_full_name;
         return repo.split("/")[0];
       }
       if (envelope.method === "rerun_autograder") {
@@ -4118,14 +5946,20 @@ export async function processEnvelope(
         // either way, and a write request that fails here is worth knowing about but not worth
         // holding the message for. The handler's catch has already recorded the reason in
         // sync_data.
-        if (envelope.repo_id) {
-          const { error: hingeError } = await adminSupabase
+        if (!terminalSyncBlockedHandled && envelope.repo_id) {
+          let blockUpdate = adminSupabase
             .from("repositories")
             .update({
               sync_blocked_at: new Date().toISOString(),
               sync_block_reason: `${error.reason}: ${error.message}`
             })
             .eq("id", envelope.repo_id);
+          if (syncedRepoFence && syncedRepoFence.id === envelope.repo_id) {
+            blockUpdate = blockUpdate.eq("archive_generation", syncedRepoFence.archive_generation);
+          } else if (envelope.method === "sync_repo_to_handout") {
+            blockUpdate = blockUpdate.eq("archive_generation", envelope.archive_generation ?? 0);
+          }
+          const { error: hingeError } = await blockUpdate;
           if (hingeError) {
             console.error("Failed to record sync_blocked_at for a terminal sync error:", hingeError);
             Sentry.captureException(hingeError, scope);
@@ -4202,6 +6036,13 @@ export async function processEnvelope(
         // zero of them is a failed park, and a failed park means do not archive, because
         // redelivery is the only thing that gets us another attempt.
         let parked = true;
+        let supersededCreateFailure = false;
+        const expectedCreateArchiveGeneration =
+          envelope.method === "create_repo" || envelope.method === "create_repo_v2"
+            ? typeof envelope.archive_generation === "number"
+              ? envelope.archive_generation
+              : 0
+            : undefined;
         try {
           if (setupTarget) {
             // A staff repository has no public.repositories row: its state lives on
@@ -4216,14 +6057,30 @@ export async function processEnvelope(
             // side of the fence. Stop the work, leave the data alone.
             scope.setTag("repository_unreadable", error.fullName);
           } else if (envelope.repo_id) {
-            const { data: rows, error: e } = await adminSupabase
-              .from("repositories")
-              .update(repoUpdate)
-              .eq("id", envelope.repo_id)
-              .select("id");
+            let query = adminSupabase.from("repositories").update(repoUpdate).eq("id", envelope.repo_id);
+            if (expectedCreateArchiveGeneration !== undefined) {
+              query = query.eq("archive_generation", expectedCreateArchiveGeneration);
+            }
+            const { data: rows, error: e } = await query.select("id");
             if (e) throw e;
-            if (!rows?.length) throw new Error(`no repositories row matched id ${envelope.repo_id}`);
-          } else if (envelope.method === "create_repo" && envelope.class_id) {
+            if (!rows?.length) {
+              if (expectedCreateArchiveGeneration !== undefined) {
+                const { data: currentRow, error: checkErr } = await adminSupabase
+                  .from("repositories")
+                  .select("id, archive_generation")
+                  .eq("id", envelope.repo_id)
+                  .maybeSingle();
+                if (checkErr) throw checkErr;
+                if (!currentRow || currentRow.archive_generation !== expectedCreateArchiveGeneration) {
+                  supersededCreateFailure = true;
+                } else {
+                  throw new Error(`no repositories row matched id ${envelope.repo_id}`);
+                }
+              } else {
+                throw new Error(`no repositories row matched id ${envelope.repo_id}`);
+              }
+            }
+          } else if ((envelope.method === "create_repo" || envelope.method === "create_repo_v2") && envelope.class_id) {
             const { org: eo, repoName: ern } = envelope.args as CreateRepoArgs;
             const { data: rows, error: e } = await adminSupabase
               .from("repositories")
@@ -4231,36 +6088,95 @@ export async function processEnvelope(
               .eq("class_id", envelope.class_id)
               .eq("git_provider", "github")
               .eq("repository", `${eo}/${ern}`)
-              .select("id");
-            if (e) throw e;
-            if (!rows?.length)
-              throw new Error(`no repositories row matched ${eo}/${ern} in class ${envelope.class_id}`);
-          } else if (error instanceof RepositoryMissingError) {
-            // sync_repo_permissions envelopes carry no repo_id (enqueue_github_sync_repo_permissions
-            // takes org + repo, not a row id), so match on the full name the error actually
-            // confirmed missing. Not scoped by class_id: `(git_provider, repository)` is unique
-            // and this filters on GitHub, so it touches at most one row, and the envelope's class_id
-            // is absent on some paths.
-            const { data: rows, error: e } = await adminSupabase
-              .from("repositories")
-              .update(repoUpdate)
-              .eq("git_provider", "github")
-              .eq("repository", error.fullName)
+              .eq("archive_generation", expectedCreateArchiveGeneration!)
               .select("id");
             if (e) throw e;
             if (!rows?.length) {
-              // Most likely an owner/repo casing difference between the envelope and the stored
-              // value, since GitHub is case-insensitive here and this filter is not. Naming it
-              // explicitly beats a silent no-op that reports success.
-              throw new Error(
-                `no repositories row matched ${error.fullName} (casing mismatch, or row already deleted)`
-              );
+              const { data: currentRow, error: checkErr } = await adminSupabase
+                .from("repositories")
+                .select("id, archive_generation")
+                .eq("class_id", envelope.class_id)
+                .eq("git_provider", "github")
+                .eq("repository", `${eo}/${ern}`)
+                .maybeSingle();
+              if (checkErr) throw checkErr;
+              if (!currentRow || currentRow.archive_generation !== expectedCreateArchiveGeneration) {
+                supersededCreateFailure = true;
+              } else {
+                throw new Error(`no repositories row matched ${eo}/${ern} in class ${envelope.class_id}`);
+              }
+            }
+          } else if (error instanceof RepositoryMissingError) {
+            // sync_repo_permissions envelopes carry no repo_id (enqueue_github_sync_repo_permissions
+            // takes org + repo, not a row id). When we captured the repository's (id, archive_generation)
+            // before calling GitHub, fence the missing-repo park against both so a concurrent
+            // last-member leave + archive never parks the newer generation's row with creation_error.
+            if (syncedRepoFence) {
+              const { data: rows, error: e } = await adminSupabase
+                .from("repositories")
+                .update(repoUpdate)
+                .eq("id", syncedRepoFence.id)
+                .eq("archive_generation", syncedRepoFence.archive_generation)
+                .select("id");
+              if (e) throw e;
+              if (!rows?.length) {
+                const { data: currentRow, error: checkErr } = await adminSupabase
+                  .from("repositories")
+                  .select("id, archive_generation")
+                  .eq("id", syncedRepoFence.id)
+                  .maybeSingle();
+                if (checkErr) throw checkErr;
+                if (!currentRow || currentRow.archive_generation !== syncedRepoFence.archive_generation) {
+                  supersededCreateFailure = true;
+                } else {
+                  throw new Error(`no repositories row matched id ${syncedRepoFence.id}`);
+                }
+              }
+            } else {
+              const { data: rows, error: e } = await adminSupabase
+                .from("repositories")
+                .update(repoUpdate)
+                .eq("git_provider", "github")
+                .eq("repository", error.fullName)
+                .select("id");
+              if (e) throw e;
+              if (!rows?.length) {
+                // Most likely an owner/repo casing difference between the envelope and the stored
+                // value, since GitHub is case-insensitive here and this filter is not. Naming it
+                // explicitly beats a silent no-op that reports success.
+                throw new Error(
+                  `no repositories row matched ${error.fullName} (casing mismatch, or row already deleted)`
+                );
+              }
             }
           }
         } catch (markErr) {
           parked = false;
           console.error("Failed to record creation_error on repository row:", markErr);
           Sentry.captureException(markErr, scope);
+        }
+        // If a create_repo job failed with a non-retryable error after its repository row was
+        // already deleted or moved to a newer archive_generation, never park or dead-letter the
+        // newer incarnation: acknowledge cleanly.
+        if (supersededCreateFailure) {
+          Sentry.addBreadcrumb({
+            message: `Ignoring non-retryable create_repo failure for superseded or deleted repository`,
+            level: "info"
+          });
+          scope.setTag("create_repo_failure_superseded", "true");
+          recordMetric(
+            adminSupabase,
+            {
+              method: envelope.method,
+              status_code: 200,
+              class_id: envelope.class_id,
+              debug_id: envelope.debug_id,
+              enqueued_at: meta.enqueued_at,
+              log_id: envelope.log_id
+            },
+            scope
+          );
+          return true;
         }
         // Only for a missing repo, where the park IS the fix. Every other non-retryable error is
         // already terminal on its own and has always gone to the DLQ regardless of this write —
@@ -4785,6 +6701,7 @@ async function processOneQueueMessage(
       // delivery, not the job.
       enqueued_at: (msg.message as GitHubAsyncEnvelope | null)?.original_enqueued_at ?? msg.enqueued_at,
       read_ct: msg.read_ct,
+      vt: msg.vt,
       queue_name: queueName
     },
     msgScope

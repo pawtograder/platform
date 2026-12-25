@@ -43,7 +43,7 @@ end;
 $$;
 create or replace function pg_temp.kicks() returns integer language sql as $$ select n from pg_temp.t_kicks $$;
 create or replace function pg_temp.github_jobs(p_class bigint) returns bigint language sql as $$
-  select count(*) from public.api_gateway_calls where class_id = p_class and method = 'archive_repo_and_lock'
+  select count(*) from public.api_gateway_calls where class_id = p_class and method in ('archive_repo_and_lock', 'archive_repo_and_lock_v2')
 $$;
 
 create temp table fx_run(s text);
