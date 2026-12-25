@@ -9,7 +9,9 @@ import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseController, useUserRolesWithProfiles } from "@/hooks/useCourseController";
 import useTags from "@/hooks/useTags";
 import TableController, {
+  useIsTableControllerReady,
   useListTableControllerValues,
+  useTableControllerLoadFailed,
   useTableControllerTableValues,
   PossiblyTentativeResult
 } from "@/lib/TableController";
@@ -243,6 +245,10 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   // instructors whose class role holds grade_submissions. Anyone can still be reassigned from.
   const roleCapabilities = useTableControllerTableValues(courseController.roleCapabilities);
   const gradingRoleIds = useMemo(() => gradingRoleIdsFrom(roleCapabilities), [roleCapabilities]);
+  // Until the role capabilities load, nobody passes canBeAssignedReviews, which looks the same as
+  // having no eligible staff. Wait for them, and say so if they fail to load.
+  const roleCapabilitiesReady = useIsTableControllerReady(courseController.roleCapabilities);
+  const roleCapabilitiesFailed = useTableControllerLoadFailed(courseController.roleCapabilities);
 
   const userRolesData = useUserRolesWithProfiles();
   const userRoles = useMemo(() => {
@@ -841,6 +847,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
                   setSelectedUsers(e || []);
                 }}
                 value={selectedUsers}
+                isLoading={!roleCapabilitiesReady && !roleCapabilitiesFailed}
                 options={selectedGraders()
                   .map((user) => ({
                     label: user.profiles.name,
@@ -925,6 +932,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
                 colorPalette="green"
                 loading={isGeneratingReviews}
                 disabled={
+                  !roleCapabilitiesReady ||
                   !dueDate ||
                   !selectedRubric ||
                   !role ||
@@ -936,6 +944,13 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
                 Prepare Reassignments
               </Button>
             </HStack>
+            {!roleCapabilitiesReady && (
+              <Text fontSize="sm" color={roleCapabilitiesFailed ? "fg.error" : "fg.muted"}>
+                {roleCapabilitiesFailed
+                  ? "Staff grading permissions could not be loaded, so no one can be given work. Refresh the page to retry."
+                  : "Loading staff grading permissions…"}
+              </Text>
+            )}
           </VStack>
         </Fieldset.Content>
       </Fieldset.Root>

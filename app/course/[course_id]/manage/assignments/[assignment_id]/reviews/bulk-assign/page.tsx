@@ -26,7 +26,9 @@ import {
 import useTags from "@/hooks/useTags";
 import TableController, {
   PossiblyTentativeResult,
+  useIsTableControllerReady,
   useListTableControllerValues,
+  useTableControllerLoadFailed,
   useTableControllerTableValues
 } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
@@ -338,6 +340,10 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
   // instructors whose class role holds grade_submissions. It refuses the whole call for anyone else.
   const roleCapabilities = useTableControllerTableValues(courseController.roleCapabilities);
   const gradingRoleIds = useMemo(() => gradingRoleIdsFrom(roleCapabilities), [roleCapabilities]);
+  // Until the role capabilities load, nobody passes canBeAssignedReviews, which looks the same as
+  // having no eligible staff. Wait for them, and say so if they fail to load.
+  const roleCapabilitiesReady = useIsTableControllerReady(courseController.roleCapabilities);
+  const roleCapabilitiesFailed = useTableControllerLoadFailed(courseController.roleCapabilities);
 
   // Lab section leaders data
   const labSectionLeaders = useTableControllerTableValues(courseController.labSectionLeaders);
@@ -2242,6 +2248,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
                     setSelectedUsers(e);
                   }}
                   value={sortedSelectedUsers}
+                  isLoading={!roleCapabilitiesReady && !roleCapabilitiesFailed}
                   options={selectedGraders()
                     .map((user) => ({
                       label: getAssigneeDisplayLabel(user),
@@ -2601,6 +2608,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
               variant="subtle"
               colorPalette="green"
               disabled={
+                !roleCapabilitiesReady ||
                 !dueDate ||
                 !selectedRubric ||
                 ((assignmentMode as string) !== "by_lab_leaders" &&
@@ -2624,6 +2632,13 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
               onSuccess={handleReviewAssignmentChange}
             />
           </HStack>
+          {!roleCapabilitiesReady && (
+            <Text fontSize="sm" color={roleCapabilitiesFailed ? "fg.error" : "fg.muted"} maxW="2xl">
+              {roleCapabilitiesFailed
+                ? "Staff grading permissions could not be loaded, so no one can be given work. Refresh the page to retry."
+                : "Loading staff grading permissions…"}
+            </Text>
+          )}
           <Text fontSize="sm" color="text.muted" maxW="2xl">
             Use &quot;Clear Unfinished Assignments&quot; to remove incomplete review assignments for the selected rubric
             and rubric parts. If no specific parts are selected, all incomplete assignments for the rubric will be
