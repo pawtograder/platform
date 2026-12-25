@@ -278,7 +278,7 @@ describe("submission switcher 'Make active' gates (submission ingestion)", () =>
     grader_results: null,
     submission_reviews: null,
     workflow_run_error: [],
-    submission_files: [{ count: 3 }],
+    submission_files: [{ id: 31 }, { id: 32 }, { id: 33 }],
     ...overrides
   });
 
@@ -317,8 +317,14 @@ describe("submission switcher 'Make active' gates (submission ingestion)", () =>
           row({ id: 9, ordinal: 6, is_active: true }),
           row({ id: 8, ordinal: 5, ingestion_pending: true }),
           row({ id: 7, ordinal: 4, run_number: 0, workflow_run_error: [{ id: "wre-1" }] }),
-          row({ id: 6, ordinal: 3, submitted_via: "upload", run_number: 0, submission_files: [{ count: 0 }] }),
-          row({ id: 5, ordinal: 2, submitted_via: "upload", run_number: 0, submission_files: [{ count: 2 }] }),
+          row({ id: 6, ordinal: 3, submitted_via: "upload", run_number: 0, submission_files: [] }),
+          row({
+            id: 5,
+            ordinal: 2,
+            submitted_via: "upload",
+            run_number: 0,
+            submission_files: [{ id: 51 }, { id: 52 }]
+          }),
           row({ id: 4, ordinal: 1 })
         ]
       },
