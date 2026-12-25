@@ -2531,6 +2531,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
 };
 
 export const RPCS: Readonly<Record<string, RpcClassification>> = {
+  // timestamp of an early finalization in force, or null
+  _active_early_finalization_at: "none",
   // service_role internal auto-assign summary (counts + status + fixed config error text)
   _auto_assign_reviews_for_assignment: "none",
   _backfill_pending_fileless_submissions: "none",
@@ -2574,9 +2576,13 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // service_role internal: the cron's daily repo analytics refresh (a count of assignments)
   _enqueue_daily_repo_analytics_refresh: "none",
   _eval_rubric_report_filter: "none",
+  // a deadline timestamp
+  _final_due_date: "none",
   _grade_targets_for_submission: "none",
   // Whether a grader_results.errors payload is a failure; returns a boolean only.
   _grader_result_errors_indicate_failure: "none",
+  // a token count
+  _group_assignment_late_tokens_used: "none",
   _help_request_public_payload: { $: "none", "$.data": { $table: "help_requests" } },
   _materialize_bare_check_regrade_comment: "none",
   // internal: refuses a direct review assignment on a submission that is not ready to grade; returns nothing
@@ -2780,6 +2786,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   calculate_effective_due_date: "none",
   calculate_final_due_date: "none",
   calculate_queue_metrics_at_start: { "$[*].longest_wait_seconds": "none", "$[*].queue_depth": "none" },
+  calculate_uncapped_final_due_date: "none",
   call_cache_invalidate: "none",
   call_edge_function_internal: "none",
   call_edge_function_internal_post_payload: "none",
@@ -2887,6 +2894,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   create_manual_submissions_for_non_submitters: "none",
   create_no_repo_submission: "none",
   create_no_repo_submission_internal: "none",
+  // the new submission id, or null
+  create_push_direct_submission_row: "none",
   create_regrade_request: "none",
   create_regrade_request_for_check: "none",
   create_repos_for_student: "none",
@@ -3250,6 +3259,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].profile_id": "none",
     "$[*].submissions_with_comments": "none"
   },
+  // a token count
+  get_group_assignment_late_tokens_used: "none",
   get_instructor_dashboard_overview_metrics: {
     "$[*].assignment_id": "none",
     "$[*].class_student_count": "none",
@@ -3444,6 +3455,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   help_request_notification: "none",
   import_gradebook_scores: "none",
   ingest_pr_submission: "none",
+  // the inserted exception ids
+  insert_assignment_due_date_exceptions_batch: "none",
   insert_discord_message: "none",
   insert_submission_file_with_lease: "none",
   invoke_bug_report_retention_purge_background_task: "none",
