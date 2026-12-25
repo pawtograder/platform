@@ -126,6 +126,30 @@ export interface ReminderSettingsDraft {
   reply_to_profile_id: string | null;
 }
 
+export interface ReminderSettingsNumericFallbacks {
+  upcoming_hours_before: number;
+  overdue_interval_hours: number;
+  overdue_grace_hours: number;
+}
+
+/**
+ * Resolves a reminder settings draft before validation and persistence.
+ * When a reminder type is disabled, its numeric inputs are hidden in the UI,
+ * so any cleared or invalid draft input is replaced with the saved/default value
+ * rather than blocking the instructor from disabling reminders.
+ */
+export function resolveReminderSettingsDraft(
+  draft: ReminderSettingsDraft,
+  fallbacks: ReminderSettingsNumericFallbacks
+): ReminderSettingsDraft {
+  return {
+    ...draft,
+    upcoming_hours_before: draft.upcoming_enabled ? draft.upcoming_hours_before : fallbacks.upcoming_hours_before,
+    overdue_interval_hours: draft.overdue_enabled ? draft.overdue_interval_hours : fallbacks.overdue_interval_hours,
+    overdue_grace_hours: draft.overdue_enabled ? draft.overdue_grace_hours : fallbacks.overdue_grace_hours
+  };
+}
+
 export function validateReminderSettingsDraft(draft: ReminderSettingsDraft): string | null {
   if (
     !Number.isInteger(draft.upcoming_hours_before) ||
@@ -179,4 +203,36 @@ export interface StaffMemberOption {
   private_profile_id: string;
   role: string;
   name: string;
+  /** Whether the staff member's class role has `grade_submissions`; undefined when not loaded. */
+  can_grade_submissions?: boolean;
+}
+
+/**
+ * Matches the auto-assignment engine's grader eligibility rules: active staff member must hold
+ * `grade_submissions` capability (unless unknown/unset) and match the selected assignee pool.
+ */
+export function isStaffEligibleForPool(staff: StaffMemberOption, pool: AssigneePool): boolean {
+  if (staff.can_grade_submissions === false) return false;
+  if (pool === "graders") return staff.role === "grader";
+  if (pool === "instructors") return staff.role === "instructor";
+  return staff.role === "grader" || staff.role === "instructor";
+}
+
+/**
+ * Validates that a non-empty grader subset contains at least one active staff member eligible
+ * for the selected assignee pool (matching both role and `grade_submissions` capability).
+ */
+export function validateGraderSubsetForPool(
+  subsetIds: string[],
+  pool: AssigneePool,
+  staffOptions: StaffMemberOption[]
+): string | null {
+  if (subsetIds.length === 0) return null;
+  const eligibleIds = new Set(
+    staffOptions.filter((s) => isStaffEligibleForPool(s, pool)).map((s) => s.private_profile_id)
+  );
+  if (!subsetIds.some((id) => eligibleIds.has(id))) {
+    return "Selected grader subset does not include any active staff with grading capability for the selected pool. Clear the subset or select eligible staff.";
+  }
+  return null;
 }

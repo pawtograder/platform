@@ -1,6 +1,7 @@
 import {
   ASSIGNEE_POOL_OPTIONS,
   formatHoursDuration,
+  isStaffEligibleForPool,
   MAX_OVERDUE_GRACE_HOURS,
   MAX_OVERDUE_INTERVAL_HOURS,
   MAX_REVIEW_DUE_HOURS,
@@ -8,10 +9,13 @@ import {
   MIN_OVERDUE_INTERVAL_HOURS,
   MIN_UPCOMING_HOURS,
   poolLabel,
+  resolveReminderSettingsDraft,
+  validateGraderSubsetForPool,
   validateGradingProfileDraft,
   validateReminderSettingsDraft,
   type GradingProfileDraft,
-  type ReminderSettingsDraft
+  type ReminderSettingsDraft,
+  type StaffMemberOption
 } from "@/lib/gradingAutomation";
 
 describe("gradingAutomation helpers", () => {
@@ -171,6 +175,83 @@ describe("gradingAutomation helpers", () => {
           cc_staff_profile_ids: ["11111111-1111-1111-1111-111111111111"]
         })
       ).toBeNull();
+    });
+
+    it("preserves fallback numeric values for disabled reminder types instead of failing on hidden inputs", () => {
+      const resolved = resolveReminderSettingsDraft(
+        {
+          ...validDraft,
+          upcoming_enabled: false,
+          upcoming_hours_before: Number.NaN,
+          overdue_enabled: false,
+          overdue_interval_hours: 99999,
+          overdue_grace_hours: -5
+        },
+        {
+          upcoming_hours_before: 48,
+          overdue_interval_hours: 24,
+          overdue_grace_hours: 4
+        }
+      );
+
+      expect(resolved.upcoming_hours_before).toBe(48);
+      expect(resolved.overdue_interval_hours).toBe(24);
+      expect(resolved.overdue_grace_hours).toBe(4);
+      expect(validateReminderSettingsDraft(resolved)).toBeNull();
+
+      // Still validates invalid inputs when that reminder type remains enabled
+      const enabledResolved = resolveReminderSettingsDraft(
+        {
+          ...validDraft,
+          upcoming_enabled: true,
+          upcoming_hours_before: Number.NaN,
+          overdue_enabled: false,
+          overdue_interval_hours: Number.NaN,
+          overdue_grace_hours: Number.NaN
+        },
+        {
+          upcoming_hours_before: 48,
+          overdue_interval_hours: 24,
+          overdue_grace_hours: 4
+        }
+      );
+      expect(validateReminderSettingsDraft(enabledResolved)).toMatch(/before-due/i);
+    });
+  });
+
+  describe("isStaffEligibleForPool & validateGraderSubsetForPool", () => {
+    const staff: StaffMemberOption[] = [
+      { private_profile_id: "g-grade", role: "grader", name: "Grader A", can_grade_submissions: true },
+      { private_profile_id: "g-nograde", role: "grader", name: "Grader NoCap", can_grade_submissions: false },
+      { private_profile_id: "i-grade", role: "instructor", name: "Prof A", can_grade_submissions: true },
+      { private_profile_id: "i-nograde", role: "instructor", name: "Prof NoCap", can_grade_submissions: false }
+    ];
+
+    it("filters by both pool role and grade_submissions capability", () => {
+      expect(staff.filter((s) => isStaffEligibleForPool(s, "graders")).map((s) => s.private_profile_id)).toEqual([
+        "g-grade"
+      ]);
+      expect(staff.filter((s) => isStaffEligibleForPool(s, "instructors")).map((s) => s.private_profile_id)).toEqual([
+        "i-grade"
+      ]);
+      expect(
+        staff.filter((s) => isStaffEligibleForPool(s, "instructors_and_graders")).map((s) => s.private_profile_id)
+      ).toEqual(["g-grade", "i-grade"]);
+    });
+
+    it("judges staff whose capability was not loaded by role alone", () => {
+      const unknown: StaffMemberOption = { private_profile_id: "g-unknown", role: "grader", name: "Grader ?" };
+      expect(isStaffEligibleForPool(unknown, "graders")).toBe(true);
+      expect(isStaffEligibleForPool(unknown, "instructors")).toBe(false);
+      expect(isStaffEligibleForPool(unknown, "lab_leaders")).toBe(true);
+    });
+
+    it("rejects non-empty subsets with no eligible staff for the selected pool", () => {
+      expect(validateGraderSubsetForPool([], "graders", staff)).toBeNull();
+      expect(validateGraderSubsetForPool(["g-grade"], "graders", staff)).toBeNull();
+      expect(validateGraderSubsetForPool(["i-grade"], "graders", staff)).toMatch(/eligible/i);
+      expect(validateGraderSubsetForPool(["g-nograde"], "graders", staff)).toMatch(/eligible/i);
+      expect(validateGraderSubsetForPool(["i-nograde"], "instructors", staff)).toMatch(/eligible/i);
     });
   });
 });

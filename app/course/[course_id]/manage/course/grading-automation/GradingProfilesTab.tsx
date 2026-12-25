@@ -20,9 +20,11 @@ import {
   type AssigneePool,
   type CourseGradingProfileRow,
   formatHoursDuration,
+  isStaffEligibleForPool,
   MAX_REVIEW_DUE_HOURS,
   poolLabel,
   type StaffMemberOption,
+  validateGraderSubsetForPool,
   validateGradingProfileDraft
 } from "@/lib/gradingAutomation";
 import { createClient } from "@/utils/supabase/client";
@@ -47,6 +49,7 @@ import { FiEdit2, FiPlus, FiTrash2 } from "react-icons/fi";
 interface GradingProfilesTabProps {
   courseId: number;
   staffOptions: StaffMemberOption[];
+  staffLoaded?: boolean;
   onProfilesChanged?: () => void;
 }
 
@@ -61,7 +64,12 @@ const EMPTY_DRAFT = {
   review_due_hours: 72
 };
 
-export default function GradingProfilesTab({ courseId, staffOptions, onProfilesChanged }: GradingProfilesTabProps) {
+export default function GradingProfilesTab({
+  courseId,
+  staffOptions,
+  staffLoaded = true,
+  onProfilesChanged
+}: GradingProfilesTabProps) {
   const supabase = useMemo(() => createClient(), []);
   const [profiles, setProfiles] = useState<CourseGradingProfileRow[]>([]);
   const [usageCounts, setUsageCounts] = useState<Map<number, number>>(new Map());
@@ -81,28 +89,37 @@ export default function GradingProfilesTab({ courseId, staffOptions, onProfilesC
     setLoading(true);
     setLoadError(null);
     try {
-      const [profilesRes, policiesRes] = await Promise.all([
-        supabase
-          .from("course_grading_profiles")
-          .select("*")
-          .eq("class_id", courseId)
-          .order("is_default", { ascending: false })
-          .order("name", { ascending: true }),
-        supabase
+      const profilesRes = await supabase
+        .from("course_grading_profiles")
+        .select("*")
+        .eq("class_id", courseId)
+        .order("is_default", { ascending: false })
+        .order("name", { ascending: true });
+      if (profilesRes.error) throw profilesRes.error;
+
+      // Paginate through all linked assignment policies (PostgREST caps each response at 1,000 rows)
+      // so profile deletion warnings always show exact affected assignment counts.
+      const counts = new Map<number, number>();
+      const PAGE_SIZE = 1000;
+      for (let from = 0; ; from += PAGE_SIZE) {
+        const policiesRes = await supabase
           .from("assignment_grading_policies")
           .select("profile_id")
           .eq("class_id", courseId)
           .not("profile_id", "is", null)
-      ]);
-      if (profilesRes.error) throw profilesRes.error;
-      if (policiesRes.error) throw policiesRes.error;
-      setProfiles(profilesRes.data ?? []);
-      const counts = new Map<number, number>();
-      for (const row of policiesRes.data ?? []) {
-        if (row.profile_id != null) {
-          counts.set(row.profile_id, (counts.get(row.profile_id) ?? 0) + 1);
+          .order("assignment_id", { ascending: true })
+          .range(from, from + PAGE_SIZE - 1);
+        if (policiesRes.error) throw policiesRes.error;
+        const page = policiesRes.data ?? [];
+        for (const row of page) {
+          if (row.profile_id != null) {
+            counts.set(row.profile_id, (counts.get(row.profile_id) ?? 0) + 1);
+          }
         }
+        if (page.length < PAGE_SIZE) break;
       }
+
+      setProfiles(profilesRes.data ?? []);
       setUsageCounts(counts);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : "Failed to load grading profiles.");
@@ -116,18 +133,26 @@ export default function GradingProfilesTab({ courseId, staffOptions, onProfilesC
   }, [loadProfiles]);
 
   const staffSelectOptions: SelectOption[] = useMemo(() => {
-    const base = staffOptions.map((s) => ({
+    const eligibleStaff = staffOptions.filter((s) => isStaffEligibleForPool(s, draft.assignee_pool));
+    const base = eligibleStaff.map((s) => ({
       value: s.private_profile_id,
       label: `${s.name} (${s.role})`
     }));
-    const knownIds = new Set(base.map((o) => o.value));
+    const eligibleIds = new Set(base.map((o) => o.value));
+    const allStaffById = new Map(staffOptions.map((s) => [s.private_profile_id, s]));
     for (const savedId of draft.grader_subset_profile_ids) {
-      if (!knownIds.has(savedId)) {
-        base.push({ value: savedId, label: `${savedId.slice(0, 8)}… (inactive/removed)` });
+      if (!eligibleIds.has(savedId)) {
+        const known = allStaffById.get(savedId);
+        base.push({
+          value: savedId,
+          label: known
+            ? `${known.name} (${known.role} — ineligible for pool)`
+            : `${savedId.slice(0, 8)}… (inactive/removed)`
+        });
       }
     }
     return base;
-  }, [staffOptions, draft.grader_subset_profile_ids]);
+  }, [staffOptions, draft.assignee_pool, draft.grader_subset_profile_ids]);
 
   const selectedGraderOptions = useMemo(
     () => staffSelectOptions.filter((opt) => draft.grader_subset_profile_ids.includes(opt.value)),
@@ -165,7 +190,13 @@ export default function GradingProfilesTab({ courseId, staffOptions, onProfilesC
       ...draft,
       review_due_hours: Number.isFinite(parsedHours) ? parsedHours : -1
     };
-    const validationError = validateGradingProfileDraft(nextDraft);
+    const subsetValidationError =
+      nextDraft.grader_subset_profile_ids.length > 0 && !staffLoaded
+        ? "Staff grading permissions could not be verified. Refresh the page before saving a restricted grader subset."
+        : staffLoaded
+          ? validateGraderSubsetForPool(nextDraft.grader_subset_profile_ids, nextDraft.assignee_pool, staffOptions)
+          : null;
+    const validationError = validateGradingProfileDraft(nextDraft) ?? subsetValidationError;
     if (validationError) {
       toaster.error({ title: "Invalid grading profile", description: validationError });
       return;
@@ -464,7 +495,7 @@ export default function GradingProfilesTab({ courseId, staffOptions, onProfilesC
               </Field.Root>
 
               <Field.Root required>
-                <Field.Label>Review due date offset (hours after submission deadline)</Field.Label>
+                <Field.Label>Review due date offset (hours)</Field.Label>
                 <HStack gap={3}>
                   <Input
                     type="number"
@@ -481,7 +512,8 @@ export default function GradingProfilesTab({ courseId, staffOptions, onProfilesC
                   </Text>
                 </HStack>
                 <Field.HelperText>
-                  Late or extended submissions receive at least this many hours from the time they arrive or become due.
+                  Graders get at least this many hours, counted from the latest of when the review is assigned, the
+                  student&apos;s effective deadline, and when the submission arrived.
                 </Field.HelperText>
               </Field.Root>
 

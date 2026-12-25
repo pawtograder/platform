@@ -1,5 +1,6 @@
 "use client";
 
+import { Alert } from "@/components/ui/alert";
 import { useCourse } from "@/hooks/useCourseController";
 import type { CourseGradingReminderSettingsRow, StaffMemberOption } from "@/lib/gradingAutomation";
 import { createClient } from "@/utils/supabase/client";
@@ -17,6 +18,8 @@ export default function GradingAutomationPage() {
 
   const [staffOptions, setStaffOptions] = useState<StaffMemberOption[]>([]);
   const [staffLoaded, setStaffLoaded] = useState(false);
+  const [staffCapabilitiesLoaded, setStaffCapabilitiesLoaded] = useState(false);
+  const [staffLoadError, setStaffLoadError] = useState<string | null>(null);
   const [reminderSettings, setReminderSettings] = useState<CourseGradingReminderSettingsRow | null>(null);
   const [reminderStatusLoaded, setReminderStatusLoaded] = useState(false);
 
@@ -24,35 +27,76 @@ export default function GradingAutomationPage() {
     if (!Number.isFinite(courseId)) return;
     let cancelled = false;
     setStaffLoaded(false);
+    setStaffCapabilitiesLoaded(false);
+    setStaffLoadError(null);
     setReminderStatusLoaded(false);
     (async () => {
-      const [staffRes, reminderRes] = await Promise.all([
+      const [gradingRolesRes, reminderRes] = await Promise.all([
         supabase
-          .from("user_roles")
-          .select("private_profile_id, role, profiles!user_roles_private_profile_id_fkey(name)")
+          .from("class_roles")
+          .select("id, role_capabilities!inner(capability)")
           .eq("class_id", courseId)
-          .eq("disabled", false)
-          .in("role", ["instructor", "grader"]),
+          .eq("role_capabilities.capability", "grade_submissions"),
         supabase.from("course_grading_reminder_settings").select("*").eq("class_id", courseId).maybeSingle()
       ]);
       if (cancelled) return;
-      if (staffRes.data) {
-        const mapped: StaffMemberOption[] = staffRes.data
-          .map((row) => {
-            const profile = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
-            return {
-              private_profile_id: row.private_profile_id,
-              role: row.role,
-              name: (profile?.name as string | null)?.trim() || row.private_profile_id.slice(0, 8)
-            };
-          })
-          .sort((a, b) => a.name.localeCompare(b.name));
-        setStaffOptions(mapped);
-        setStaffLoaded(true);
-      }
       if (!reminderRes.error) {
         setReminderSettings(reminderRes.data);
         setReminderStatusLoaded(true);
+      }
+
+      // PostgREST returns at most 1,000 rows per request, so page through active staff. A
+      // truncated list would make the Reminders tab drop valid CC and Reply-To choices.
+      const PAGE_SIZE = 1000;
+      const allStaffRows: Array<{
+        private_profile_id: string;
+        role: string;
+        class_role_id: number | null;
+        profiles: { name: string | null } | { name: string | null }[] | null;
+      }> = [];
+      for (let from = 0; ; from += PAGE_SIZE) {
+        const pageRes = await supabase
+          .from("user_roles")
+          .select("private_profile_id, role, class_role_id, profiles!user_roles_private_profile_id_fkey(name)")
+          .eq("class_id", courseId)
+          .eq("disabled", false)
+          .in("role", ["instructor", "grader"])
+          .order("private_profile_id", { ascending: true })
+          .range(from, from + PAGE_SIZE - 1);
+        if (cancelled) return;
+        if (pageRes.error) {
+          setStaffLoadError("Could not load course staff members. Refresh the page to retry.");
+          return;
+        }
+        const page = pageRes.data ?? [];
+        allStaffRows.push(...page);
+        if (page.length < PAGE_SIZE) break;
+      }
+
+      // Without the capability lookup the staff list is still right for the Reminders tab; only
+      // the grading-eligibility checks in the Profiles tab need it, and they treat unknown
+      // eligibility as unverified rather than as ineligible.
+      const gradingRoleIds = gradingRolesRes.error ? null : new Set((gradingRolesRes.data ?? []).map((r) => r.id));
+      const mapped: StaffMemberOption[] = allStaffRows
+        .map((row) => {
+          const profile = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
+          return {
+            private_profile_id: row.private_profile_id,
+            role: row.role,
+            name: (profile?.name as string | null)?.trim() || row.private_profile_id.slice(0, 8),
+            can_grade_submissions:
+              gradingRoleIds === null ? undefined : row.class_role_id != null && gradingRoleIds.has(row.class_role_id)
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name));
+      setStaffOptions(mapped);
+      setStaffLoaded(true);
+      if (gradingRolesRes.error) {
+        setStaffLoadError(
+          "Could not load staff grading permissions. Refresh the page before saving a profile with a restricted grader subset."
+        );
+      } else {
+        setStaffCapabilitiesLoaded(true);
       }
     })();
     return () => {
@@ -89,6 +133,12 @@ export default function GradingAutomationPage() {
           </Text>
         </VStack>
 
+        {staffLoadError && (
+          <Alert status="warning" title="Staff list incomplete">
+            <Text fontSize="sm">{staffLoadError}</Text>
+          </Alert>
+        )}
+
         <Tabs.Root defaultValue="profiles" variant="enclosed" lazyMount>
           <Tabs.List>
             <Tabs.Trigger value="profiles">Grading Profiles</Tabs.Trigger>
@@ -105,7 +155,11 @@ export default function GradingAutomationPage() {
           </Tabs.List>
 
           <Tabs.Content value="profiles" pt={4}>
-            <GradingProfilesTab courseId={courseId} staffOptions={staffOptions} />
+            <GradingProfilesTab
+              courseId={courseId}
+              staffOptions={staffOptions}
+              staffLoaded={staffLoaded && staffCapabilitiesLoaded}
+            />
           </Tabs.Content>
 
           <Tabs.Content value="reminders" pt={4}>
