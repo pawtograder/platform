@@ -2259,13 +2259,18 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   // Staff and students both get the Survey tab. RLS decides which surveys come back, and
   // the RPC behind the panel decides whose responses are in it, so there is no role gate
   // here — only "is there a survey linked to this assignment that you can see".
-  const { dueDate, hoursExtended, time_zone } = useAssignmentDueDate(assignment, {
-    studentPrivateProfileId: submission.profile_id || undefined,
-    assignmentGroupId: submission.assignment_group_id || undefined
-  });
+  const { dueDate, hoursExtended, time_zone, isGroupDueDateLoading, isGroupDueDateError, retryGroupDueDate } =
+    useAssignmentDueDate(assignment, {
+      studentPrivateProfileId: submission.assignment_group_id ? undefined : submission.profile_id || undefined,
+      assignmentGroupId: submission.assignment_group_id || undefined
+    });
   const safeTimeZone = time_zone || "UTC";
-  const hasExtension = hoursExtended && hoursExtended > 0;
+  const isGroupDueDatePending = Boolean(submission.assignment_group_id && isGroupDueDateLoading);
+  const isGroupDueDateUnverified = Boolean(submission.assignment_group_id && isGroupDueDateError);
+  const isGroupDueDateResolved = !isGroupDueDatePending && !isGroupDueDateUnverified;
+  const hasExtension = isGroupDueDateResolved && Boolean(hoursExtended && hoursExtended > 0);
   const canStillSubmit =
+    isGroupDueDateResolved &&
     assignmentSupportsStudentResubmission(assignment) &&
     Boolean(dueDate && isAfter(dueDate, new TZDate(new Date(), safeTimeZone)));
   const isDroppedStudent = useIsDroppedStudent(submission.profile_id);
@@ -2406,6 +2411,14 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
       chipLabel: "Can still submit",
       title: "The student can still make a new submission.",
       body: "Grading checks will not transfer. Only begin grading this submission if you are certain that the student will not make new submissions."
+    });
+  } else if (isGraderOrInstructor && isGroupDueDateUnverified && assignmentSupportsStudentResubmission(assignment)) {
+    headerNotices.push({
+      id: "group-due-date-unverified",
+      tone: "warning",
+      chipLabel: "Due date unverified",
+      title: "Could not verify this group's due date.",
+      body: "A teammate may have an extension or later lab schedule that still allows resubmission. Retry before grading."
     });
   }
   // Every other submission with released feedback stays one click away. The feedback lookup
@@ -2564,22 +2577,39 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
               )}
             </HStack>
             <Box flex="1" />
-            {isGraderOrInstructor && dueDate && (
+            {isGraderOrInstructor && (isGroupDueDatePending || isGroupDueDateUnverified || dueDate) && (
               <HStack
                 gap={1}
                 fontSize="sm"
-                borderWidth={hasExtension ? "1px" : 0}
+                borderWidth={hasExtension || isGroupDueDateUnverified ? "1px" : 0}
                 borderColor="border.warning"
                 borderRadius="md"
-                px={hasExtension ? 2 : 0}
+                px={hasExtension || isGroupDueDateUnverified ? 2 : 0}
                 data-testid="staff-student-due-date"
               >
-                <Tooltip content="The student's own due date, including any extension">
-                  <Text whiteSpace="nowrap">
-                    Due <TimeZoneAwareDate date={dueDate} format="MMM d, h:mm a" />
-                    {Boolean(hasExtension) && ` (+${hoursExtended}h)`}
+                {isGroupDueDatePending ? (
+                  <Text whiteSpace="nowrap" color="fg.muted">
+                    Verifying group due date…
                   </Text>
-                </Tooltip>
+                ) : isGroupDueDateUnverified ? (
+                  <>
+                    <Text whiteSpace="nowrap" color="fg.warning">
+                      Due date unverified
+                    </Text>
+                    <Button size="2xs" variant="ghost" onClick={retryGroupDueDate}>
+                      Retry
+                    </Button>
+                  </>
+                ) : (
+                  dueDate && (
+                    <Tooltip content="The student's own due date, including any extension">
+                      <Text whiteSpace="nowrap">
+                        Due <TimeZoneAwareDate date={dueDate} format="MMM d, h:mm a" />
+                        {Boolean(hasExtension) && ` (+${hoursExtended}h)`}
+                      </Text>
+                    </Tooltip>
+                  )
+                )}
                 <AdjustDueDateDialog
                   student_id={submission.profile_id || ""}
                   group={assignmentGroupWithMembers || undefined}

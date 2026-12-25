@@ -68,6 +68,7 @@ const fakeController = {
   labSectionMeetings: { key: "labSectionMeetings" },
   userRolesWithProfiles: { key: "userRolesWithProfiles" },
   assignmentDueDateExceptions: { key: "assignmentDueDateExceptions" },
+  assignmentGroupsWithMembers: { key: "assignmentGroupsWithMembers" },
   getStudentLabSectionId: () => 7
 };
 const tableRows = (table: FakeTable): unknown[] =>

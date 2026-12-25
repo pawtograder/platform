@@ -41,6 +41,7 @@ jest.mock("@/hooks/useCourseController", () => ({
     dueDate: new Date("2026-01-01T23:59:00Z"),
     originalDueDate: new Date("2026-01-01T23:59:00Z"),
     hoursExtended: -1,
+    isFinalizedEarly: true,
     lateTokensConsumed: 0
   })
 }));
