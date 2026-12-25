@@ -25,8 +25,8 @@ import {
 } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
 import {
-  GROUPS_ONLY_EXEMPT_OWNER_ROLES,
   GROUPS_ONLY_SUBMISSION_ERROR_MESSAGE,
+  isActiveStaffProfileInClass,
   isGroupsOnlyRepositoryRunRejected
 } from "../_shared/groupSubmissionPolicy.ts";
 import { parsePreviewTagRef, previewFailureReason } from "../_shared/GradingTag.ts";
@@ -1217,22 +1217,14 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
               isStaffTriggered: isStaffTriggeredSubmission
             },
             async (classId, profileId) => {
-              const { data: ownerStaffRole, error: ownerStaffRoleError } = await adminSupabase
-                .from("user_roles")
-                .select("id")
-                .eq("class_id", classId)
-                .eq("private_profile_id", profileId)
-                .in("role", [...GROUPS_ONLY_EXEMPT_OWNER_ROLES])
-                .eq("disabled", false)
-                .limit(1)
-                .maybeSingle();
-              if (ownerStaffRoleError) {
+              try {
+                return await isActiveStaffProfileInClass(adminSupabase, classId, profileId);
+              } catch (ownerStaffRoleError) {
                 Sentry.captureException(ownerStaffRoleError, scope);
                 throw new UserVisibleError(
-                  `Failed to look up the repository owner's role: ${ownerStaffRoleError.message}`
+                  `Failed to look up the repository owner's role: ${(ownerStaffRoleError as { message?: string })?.message}`
                 );
               }
-              return ownerStaffRole !== null;
             }
           )
         ) {

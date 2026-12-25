@@ -2,6 +2,8 @@
  * Policy helpers enforcing `assignments.group_config = 'groups'` (Group Submissions Only)
  * across submission entrypoints (autograder Actions, push-direct webhooks, PR ingest, PR confirm).
  */
+import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import type { Database } from "./SupabaseTypes.d.ts";
 
 export const GROUPS_ONLY_SUBMISSION_ERROR_MESSAGE =
   "Cannot create submission: this assignment requires group submissions. Please form or join a group and submit using your group repository.";
@@ -65,4 +67,27 @@ export async function isGroupsOnlyRepositoryRunRejected(
   const repoOwnerIsStaff =
     repository.profile_id !== null && (await isActiveStaffProfile(repository.class_id, repository.profile_id));
   return isGroupsOnlyIndividualSubmissionRejected({ ...input, isStaffBypass: isStaffTriggered || repoOwnerIsStaff });
+}
+
+/**
+ * Whether `profileId` holds an active {@link GROUPS_ONLY_EXEMPT_OWNER_ROLES} role in `classId`: the
+ * `isActiveStaffProfile` lookup autograder-create-submission passes to
+ * {@link isGroupsOnlyRepositoryRunRejected}. Throws the query's error; the caller reports it.
+ */
+export async function isActiveStaffProfileInClass(
+  adminSupabase: SupabaseClient<Database>,
+  classId: number,
+  profileId: string
+): Promise<boolean> {
+  const { data, error } = await adminSupabase
+    .from("user_roles")
+    .select("id")
+    .eq("class_id", classId)
+    .eq("private_profile_id", profileId)
+    .in("role", [...GROUPS_ONLY_EXEMPT_OWNER_ROLES])
+    .eq("disabled", false)
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  return data !== null;
 }
