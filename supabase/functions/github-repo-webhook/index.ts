@@ -38,7 +38,7 @@ import {
   type HandoutHashCaches
 } from "../_shared/handoutFileHashes.ts";
 import { GradedUnit, MutationTestUnit, PawtograderConfig, RegularTestUnit } from "../_shared/PawtograderYml.d.ts";
-import { ingestPrSubmissionFiles } from "../_shared/PrSubmissionFiles.ts";
+import { ingestPrSubmissionFiles, PrSubmissionMissingError } from "../_shared/PrSubmissionFiles.ts";
 import { prStateFromPullRequest } from "../_shared/PrState.ts";
 import {
   createPushDirectSubmission,
@@ -2684,12 +2684,23 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
         `[PR_INGEST] files ingested assignment=${a.id} submission_id=${submissionId} headRepo=${headRepo} ${ctx}`
       );
     } catch (filesError) {
-      // Don't fail the webhook delivery over a file-ingest hiccup; the row
-      // exists and a re-delivery (or confirm) will retry idempotently.
-      console.log(
-        `[PR_INGEST] warn assignment=${a.id}: file ingest failed (row still created): ${filesError instanceof Error ? filesError.message : String(filesError)} ${ctx}`
-      );
-      Sentry.captureException(filesError, scope);
+      if (filesError instanceof PrSubmissionMissingError) {
+        console.log(
+          `[PR_INGEST] assignment=${a.id}: submission_id=${submissionId} was removed before file ingestion; nothing to retry ${ctx}`
+        );
+      } else {
+        // THROW, like the ingest_pr_submission failure above. The row stays
+        // ingestion_pending (so grading automation skips it), and leaving the delivery
+        // incomplete lets GitHub redeliver it: ingest_pr_submission returns the same
+        // row, and ingestPrSubmissionFiles retries under a fresh lease. This includes
+        // PrIngestionInProgressError, raised while another delivery holds the lease.
+        // The student can also retry from the PR panel (pr-link-confirm).
+        console.error(
+          `[PR_INGEST] error assignment=${a.id}: file ingest failed (row stays ingestion_pending): ${filesError instanceof Error ? filesError.message : String(filesError)} ${ctx}`
+        );
+        Sentry.captureException(filesError, scope);
+        throw filesError;
+      }
     }
   } else {
     console.log(`[PR_INGEST] assignment=${a.id}: skipped file ingest (submission_id=null — unconfirmed link) ${ctx}`);
