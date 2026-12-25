@@ -16,6 +16,9 @@
 -- #1541, auto_resolve_regrade_on_comment_delete: a regrade request resolved because its comment was deleted names who
 -- deleted the comment, not whoever last edited it.
 --
+-- #1541, reconcile_stuck_repo_creations: the re-check of a stale row locks it (SKIP LOCKED), so a Retry in flight is not
+-- followed by a second create job.
+--
 -- Every function below is redefined from its newest body on staging, named above it.
 --
 -- CREATE OR REPLACE FUNCTION takes no lock on a table. Deploy (charts/pawtograder/images/migrations/migrate.sh)
@@ -846,3 +849,73 @@ begin
     return NEW;
 end;
 $function$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 4. The reconciler skips a row a Retry is queueing
+-- ---------------------------------------------------------------------------------------------
+-- reconcile_stuck_repo_creations: from 20261225100000_review_followups.sql. (#1541 review L4) Retry and the reconciler
+-- both take FOR SHARE on the assignment, which do not conflict, so the reconciler did not wait for a Retry in flight.
+-- Its plain re-read of the row then saw it as before the Retry, still stale, and enqueue_create_repo_for_repository
+-- sent a second create job before blocking on the row lock the Retry held. The re-read now takes the row lock with
+-- SKIP LOCKED and skips a row it cannot lock or that no longer qualifies. Lock order is the assignment, then the row,
+-- as in retry_repository_creation and requeue_uncreated_repositories, so this adds no lock cycle. Grants as in
+-- 20261225100000.
+create or replace function public.reconcile_stuck_repo_creations(p_stale_minutes integer default 15)
+returns integer language plpgsql security definer set search_path = public as $$
+declare
+  r record; v_count integer := 0; v_max_attempts constant integer := 8;
+  v_max_backoff_doublings constant integer := 5;  -- caps the interval at 32x p_stale_minutes
+  v_inflight_repo_ids text[];
+begin
+  v_inflight_repo_ids := public.repo_ids_with_queued_create();
+  update public.repositories rp set creation_error = format(
+           'Repository creation did not succeed after %s automatic attempts. Check the assignment template repository and GitHub org configuration, then use Retry.',
+           v_max_attempts) from public.assignments a where a.id = rp.assignment_id and rp.is_github_ready = false
+     and rp.git_provider = 'github' and rp.creation_error is null and rp.creation_attempts >= v_max_attempts
+     and rp.id::text <> all (v_inflight_repo_ids) and rp.updated_at < now() - make_interval(
+           mins => p_stale_minutes * (2 ^ least(rp.creation_attempts, v_max_backoff_doublings))::int )
+     and a.repo_mode not in ('none', 'no_submission');
+  update public.repositories rp
+     set creation_error = 'Repository creation failed and the job was dead-lettered, so automatic retries have stopped. Check the assignment template repository and GitHub org configuration (a private template needs org permission to be forked), then use Retry.'
+    from public.assignments a where a.id = rp.assignment_id and rp.is_github_ready = false and rp.git_provider = 'github'
+     and rp.creation_error is null and rp.last_creation_attempt_at is not null and rp.id::text <> all (v_inflight_repo_ids)
+     and a.repo_mode not in ('none', 'no_submission') and exists ( select 1 from public.repo_ids_with_dead_lettered_create() d
+            where d.repo_id = rp.id::text and d.dead_lettered_at >= rp.last_creation_attempt_at );
+  for r in
+    select rp.id, rp.assignment_id from public.repositories rp join public.assignments a on a.id = rp.assignment_id
+      join public.classes c on c.id = rp.class_id where rp.is_github_ready = false and rp.git_provider = 'github'
+       and rp.creation_error is null and rp.creation_attempts < v_max_attempts and a.repo_mode not in ('none', 'no_submission') and (
+         public.is_class_active(c.archived, c.end_date) or rp.last_creation_attempt_at > now() - interval '7 days' )
+       and rp.id::text <> all (v_inflight_repo_ids) and rp.updated_at < now() - make_interval(
+             mins => p_stale_minutes * (2 ^ least(rp.creation_attempts, v_max_backoff_doublings))::int )
+  loop
+    begin
+      -- Wait for a save of the assignment that is in flight, then look at the row again (see above).
+      perform 1 from public.assignments where id = r.assignment_id for share;
+      -- Lock the row while looking: a Retry in flight holds it, so the row is skipped and left to
+      -- the Retry's job. Without the lock this read saw the row as it was before the Retry, and
+      -- queued a second job before blocking on the row. Assignment, then row, as Retry and the
+      -- save lock them.
+      perform 1 from public.repositories rp
+       where rp.id = r.id and rp.is_github_ready = false and rp.creation_error is null
+         and rp.creation_attempts < v_max_attempts
+         and rp.updated_at < now() - make_interval(
+               mins => p_stale_minutes * (2 ^ least(rp.creation_attempts, v_max_backoff_doublings))::int )
+         for update skip locked;
+      if not found then
+        continue;
+      end if;
+      perform public.enqueue_create_repo_for_repository(r.id);
+      v_count := v_count + 1;
+    exception
+      when others then
+        raise warning 'reconcile: failed to enqueue repository %: %', r.id, sqlerrm;
+    end;
+  end loop;
+  return v_count;
+end;
+$$;
+
+
+REVOKE ALL ON FUNCTION public.reconcile_stuck_repo_creations(integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.reconcile_stuck_repo_creations(integer) TO service_role;
