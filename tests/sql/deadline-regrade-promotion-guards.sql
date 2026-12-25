@@ -1276,6 +1276,108 @@ BEGIN
                       WHERE id = (SELECT ids.v FROM ids WHERE k = 'frank_cand')), 'and stays in flight');
 END $$;
 
+-- ---------------------------------------------------------------------------------------------
+-- 14. Review follow-ups (20261225100000). ned's newest on-time submission carries three of the
+--     grader's annotations: Lint warnings a1 (1 point) and a2 (2.5 points), and a3 (+3 on Style).
+--     _deadline_regrade_active_state is what the review page shows and Promote compares.
+-- ---------------------------------------------------------------------------------------------
+RESET ROLE;
+CREATE FUNCTION pg_temp.ned_state() RETURNS jsonb LANGUAGE sql AS $$
+  SELECT to_jsonb(x) FROM public._deadline_regrade_active_state(993001, pg_temp.p('ned'), NULL) x
+$$;
+CREATE FUNCTION pg_temp.n14(p_key text) RETURNS bigint LANGUAGE sql STABLE AS $$
+  SELECT ids.v FROM ids WHERE ids.k = 'n14_' || p_key
+$$;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA pg_temp TO authenticated;
+GRANT SELECT ON ids TO service_role;
+DO $$
+DECLARE v_s bigint; v_rev bigint; v jsonb;
+BEGIN
+  PERFORM pg_temp.as_service();
+  v_s := pg_temp.graded_submission(993114, 'ned-14', now(), 80);
+  SELECT grading_review_id INTO v_rev FROM public.submissions WHERE id = v_s;
+  INSERT INTO ids VALUES ('n14_s', v_s), ('n14_rev', v_rev);
+  WITH a AS (
+    INSERT INTO public.submission_comments (submission_id, author, comment, class_id, points, rubric_check_id,
+                                            submission_review_id, released)
+    VALUES (v_s, '00000000-0000-4000-b000-000000000001', 'Unused field', 993001, 1, 993211, v_rev, true),
+           (v_s, '00000000-0000-4000-b000-000000000001', 'Deep nesting', 993001, 2.5, 993211, v_rev, true),
+           (v_s, '00000000-0000-4000-b000-000000000001', 'Readable', 993001, 3, 993203, v_rev, true)
+    RETURNING id, comment
+  )
+  INSERT INTO ids SELECT CASE a.comment WHEN 'Unused field' THEN 'n14_a1' WHEN 'Deep nesting' THEN 'n14_a2'
+                                        ELSE 'n14_a3' END, a.id FROM a;
+  PERFORM public._submission_review_recompute_scores(v_rev);
+  v := pg_temp.ned_state();
+  PERFORM pg_temp.ok((v->>'submission_id')::bigint = v_s, 'fixture: the new submission is ned''s active one');
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 0 AND (v->>'hand_points')::numeric = 0
+                     AND NOT (v->>'hand_graded')::boolean,
+    'fixture: the grader''s annotations alone are not hand grading');
+END $$;
+
+-- 14a. A person's edit of an annotation's points, text or rubric check is stamped, and it is hand
+--      grading: the preview's grader would post the annotation again as it was. (#815 review,
+--      finding 1.)
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  UPDATE public.submission_comments SET points = 2 WHERE id = pg_temp.n14('a1');
+END $$;
+RESET ROLE;
+DO $$
+DECLARE c record; v jsonb;
+BEGIN
+  SELECT * INTO c FROM public.submission_comments WHERE id = pg_temp.n14('a1');
+  PERFORM pg_temp.ok(c.edited_at IS NOT NULL AND c.edited_by = pg_temp.p('instructor'),
+    'an instructor''s change of an annotation''s points records when and who');
+  v := pg_temp.ned_state();
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 1 AND (v->>'hand_graded')::boolean,
+    'an annotation a person re-pointed is a grading comment');
+  -- Put it back as the database owner, which is not a person editing it.
+  UPDATE public.submission_comments SET edited_at = NULL, edited_by = NULL WHERE id = c.id;
+  UPDATE public.submission_comments SET points = 1 WHERE id = c.id;
+  PERFORM pg_temp.ok((SELECT edited_at IS NULL AND edited_by IS NULL FROM public.submission_comments WHERE id = c.id),
+    'a write by the database owner is not stamped');
+  PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  UPDATE public.submission_comments SET comment = 'Unused field: remove it' WHERE id = pg_temp.n14('a1');
+  UPDATE public.submission_comments SET rubric_check_id = 993211 WHERE id = pg_temp.n14('a3');
+  -- Setting a column to the value it has is not an edit.
+  UPDATE public.submission_comments SET points = 2.5 WHERE id = pg_temp.n14('a2');
+END $$;
+RESET ROLE;
+DO $$
+BEGIN
+  PERFORM pg_temp.ok((SELECT edited_by = pg_temp.p('instructor') FROM public.submission_comments WHERE id = pg_temp.n14('a1')),
+    'a change of an annotation''s text is stamped');
+  PERFORM pg_temp.ok((SELECT edited_by = pg_temp.p('instructor') FROM public.submission_comments WHERE id = pg_temp.n14('a3')),
+    'a change of an annotation''s rubric check is stamped');
+  PERFORM pg_temp.ok((SELECT edited_at IS NULL FROM public.submission_comments WHERE id = pg_temp.n14('a2')),
+    'an update that changes nothing is not stamped');
+  PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 2, 'both edited annotations are grading comments');
+  UPDATE public.submission_comments SET comment = 'Unused field', edited_at = NULL, edited_by = NULL
+  WHERE id = pg_temp.n14('a1');
+  UPDATE public.submission_comments SET rubric_check_id = 993203, edited_at = NULL, edited_by = NULL
+  WHERE id = pg_temp.n14('a3');
+END $$;
+-- Edge functions write as service_role; that is not a person's edit either.
+SET LOCAL ROLE service_role;
+UPDATE public.submission_comments SET comment = 'Unused field (rerun)'
+WHERE id = (SELECT ids.v FROM ids WHERE k = 'n14_a1');
+RESET ROLE;
+DO $$
+BEGIN
+  PERFORM pg_temp.ok((SELECT edited_at IS NULL FROM public.submission_comments WHERE id = pg_temp.n14('a1')),
+    'a write as service_role is not stamped');
+  UPDATE public.submission_comments SET comment = 'Unused field' WHERE id = pg_temp.n14('a1');
+  PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
+END $$;
+
 RESET ROLE;
 \echo deadline-regrade-promotion-guards: all checks passed
 ROLLBACK;

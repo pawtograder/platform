@@ -1,0 +1,277 @@
+-- Follow-ups to the reviews of #815 and #1538: findings that were still open on staging at cb9ebe8d.
+--
+-- #815 (20261223200000_regrade-late-commits-after-extension.sql), what Promote may replace:
+--   * A person's edit of a grading comment's points, rubric check or text now stamps edited_at and edited_by
+--     (stamp_comment_edit), and _deadline_regrade_active_state counts an autograder annotation a person edited as
+--     hand grading. The preview's grader posts the annotation again as it was, so the edit would be lost.
+--
+-- Every function below is redefined from its newest body on staging, named above it.
+--
+-- Creating the triggers at the end takes SHARE ROW EXCLUSIVE locks on the three comment tables: it waits for open
+-- writes and holds new ones (not reads) until the deploy commits. Deploy (charts/pawtograder/images/migrations/
+-- migrate.sh) runs this file with psql --single-transaction, so SET LOCAL lasts until then. Give up after 5 seconds
+-- and fail the deploy rather than queue writes behind a long transaction.
+SET LOCAL lock_timeout = '5s';
+
+-- ---------------------------------------------------------------------------------------------
+-- 1. A person's edit of a grading comment leaves a mark
+-- ---------------------------------------------------------------------------------------------
+-- The grading page writes a comment's check, points and text straight to the table as the signed-in user, and set
+-- neither edited_at nor edited_by. Nothing else stamped them, so an edit could not be told from what the comment's
+-- author posted. This stamps both when a person changes any of the three on a comment that is not deleted.
+--
+-- "A person" is current_user = authenticated: a write through the API. The other writers of these columns are not a
+-- person editing this comment, and none of them runs as authenticated: the rubric editor copying a check's new points
+-- onto its comments and deleting them with the check (update_rubric_full_with_report), a regrade decision
+-- (update_regrade_request_status) and the CLI import (cli_import_submission_comments_batch) are SECURITY DEFINER, so
+-- current_user is their owner, and edge functions run as service_role. Deletions are left alone: they set deleted_at,
+-- and the deleting paths keep their own edited_at (update_rubric_full_with_report sets it equal to deleted_at).
+--
+-- Invoker rights, because current_user is the test. The user_roles read is the caller's own row, which RLS shows
+-- them. Trigger functions need no EXECUTE grant: PostgreSQL does not check it when a trigger fires.
+create or replace function public.stamp_comment_edit()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  if current_user <> 'authenticated' then
+    return new;
+  end if;
+  new.edited_at := now();
+  -- The profile the person grades as in this class, as update_rubric_full_with_report records it.
+  new.edited_by := coalesce(
+    (select ur.private_profile_id
+       from public.user_roles ur
+      where ur.user_id = auth.uid() and ur.class_id = new.class_id and not ur.disabled
+      order by ur.id
+      limit 1),
+    new.edited_by);
+  return new;
+end;
+$$;
+
+comment on function public.stamp_comment_edit() is
+  'BEFORE UPDATE trigger on the three grading comment tables: when a signed-in user (current_user authenticated) changes a live comment''s points, rubric_check_id or comment text, sets edited_at to now() and edited_by to their private profile in the class. SECURITY DEFINER writers and service_role are not stamped.';
+
+revoke all on function public.stamp_comment_edit() from public, anon, authenticated;
+
+-- _deadline_regrade_active_state: from 20261223200000_regrade-late-commits-after-extension.sql.
+--
+-- The active submission a promotion for this student or group would replace.
+--
+-- Hand grading leaves out the autograder's annotations. autograder-submit-feedback
+-- (insertComments) writes them as grading comments by the author the grader
+-- names: a profile of that name in the class, or a new private profile that no
+-- user holds. A person's comment always has an author they hold
+-- (authorizeforprofile(author) in the comment insert policies), so a comment
+-- whose author no user_roles row holds is the autograder's.
+--
+-- An annotation a person has acted on is hand grading, because the preview's
+-- grader posts it again as it was: one a person deleted (the grading page and
+-- a CLI comment import in sync mode set only deleted_at), one a person edited
+-- (its points, rubric check or text; stamp_comment_edit sets edited_at), or one
+-- with a regrade request past draft (resolving it can change its points).
+-- Deleting a rubric check deletes every comment on it in one statement that
+-- also sets edited_at to the same time and clears rubric_check_id; the check is
+-- gone for the preview too, so those deletions are not hand grading. Hand-graded
+-- points count what a person changed: a deleted annotation's points, and a
+-- regraded one's change from its initial points.
+--
+-- Four cases come out wrong:
+--  * An edit made before 20261225100000 left no mark, so it still counts as the
+--    autograder's.
+--  * An edited annotation counts as a grading comment, but its change in points
+--    is not in the hand-graded points: the points it was posted with are not
+--    kept.
+--  * Annotations by an author named like an enrolled person count as hand
+--    grading.
+--  * A staff member's comments count as the autograder's once their
+--    user_roles row is deleted (an enrollment sync that removes them).
+create or replace function public._deadline_regrade_active_state(
+  p_assignment_id bigint, p_profile_id uuid, p_assignment_group_id bigint
+) returns table (
+  submission_id bigint,
+  score numeric,
+  autograder_score numeric,
+  released boolean,
+  completed boolean,
+  -- The review total less the autograder's tests and annotations: hand grading,
+  -- tweak and individual adjustments.
+  hand_points numeric,
+  -- Grading comments, not counting the autograder's annotations unless a
+  -- person deleted or edited one or a regrade request was opened on it.
+  comment_count integer,
+  pushed_at timestamptz,
+  hand_graded boolean,
+  -- Individual adjustments (per_student_tweaks) that are numbers other than 0.
+  student_tweak_count integer,
+  -- What the instructor confirms: changes whenever the review, its release or
+  -- completion, its total or adjustments, a group member's line or which
+  -- member an assign-to-student part belongs to, or any grading comment
+  -- changes (annotations included).
+  -- apply_deadline_regrade compares it with the one the page showed.
+  state_token text,
+  -- Each group member's released line (per_student_grading_totals).
+  per_student_totals jsonb
+)
+language sql
+stable
+set search_path = public, pg_temp
+as $$
+  with active as (
+    select s.id
+    from public.submissions s
+    where s.assignment_id = p_assignment_id
+      and s.is_active
+      and (
+        (p_assignment_group_id is not null and s.assignment_group_id = p_assignment_group_id)
+        or (p_assignment_group_id is null and s.profile_id = p_profile_id and s.assignment_group_id is null)
+      )
+    order by s.id desc
+    limit 1
+  ),
+  comments as (
+    select x.*,
+           not exists (
+             select 1 from public.user_roles ur
+             where ur.private_profile_id = x.author or ur.public_profile_id = x.author
+           ) as annotation,
+           rr.regraded is not null as regraded,
+           rr.initial_points
+    from active a
+    cross join lateral (
+      select c.author, c.submission_review_id, c.rubric_check_id, c.points, c.deleted_at, c.edited_at,
+             c.regrade_request_id, greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at) as changed_at
+      from public.submission_comments c where c.submission_id = a.id
+      union all
+      select c.author, c.submission_review_id, c.rubric_check_id, c.points, c.deleted_at, c.edited_at,
+             c.regrade_request_id, greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at)
+      from public.submission_file_comments c where c.submission_id = a.id
+      union all
+      select c.author, c.submission_review_id, c.rubric_check_id, c.points, c.deleted_at, c.edited_at,
+             c.regrade_request_id, greatest(c.created_at, c.updated_at, c.edited_at, c.deleted_at)
+      from public.submission_artifact_comments c where c.submission_id = a.id
+    ) x
+    left join lateral (
+      select true as regraded, r.initial_points
+      from public.submission_regrade_requests r
+      where r.id = x.regrade_request_id and r.status <> 'draft'
+    ) rr on true
+  ),
+  classified as (
+    select c.*,
+           c.annotation and (
+             c.regraded
+             -- Deleted, but not by deleting its rubric check.
+             or (c.deleted_at is not null
+                 and not (c.rubric_check_id is null and c.edited_at is not distinct from c.deleted_at))
+             -- Edited by a person (stamp_comment_edit).
+             or (c.deleted_at is null and c.edited_at is not null)
+           ) as touched
+    from comments c
+  )
+  select
+    s.id,
+    public._deadline_regrade_submission_score(s.id),
+    (select gr.score from public.grader_results gr
+     where gr.submission_id = s.id and gr.rerun_for_submission_id is null
+     order by gr.id desc limit 1),
+    coalesce(sr.released, false),
+    sr.completed_at is not null,
+    sr.total_score - sr.total_autograde_score - ag.points,
+    cm.n,
+    public._deadline_regrade_submission_pushed_at(s.id),
+    coalesce(sr.released, false) or sr.completed_at is not null or cm.n > 0 or coalesce(sr.tweak, 0) <> 0
+      or tw.n > 0,
+    tw.n,
+    -- Times as epoch seconds: format('%s') of a timestamptz depends on the
+    -- session's TimeZone and DateStyle.
+    md5(format('%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s',
+      s.id, sr.id, coalesce(sr.released, false), extract(epoch from sr.completed_at), sr.total_score, sr.tweak,
+      sr.per_student_tweaks, sr.per_student_grading_totals, sr.rubric_part_student_assignments,
+      cm.n_all, extract(epoch from cm.last_change))),
+    sr.per_student_grading_totals
+  from active a
+  join public.submissions s on s.id = a.id
+  left join public.submission_reviews sr on sr.id = s.grading_review_id
+  cross join lateral (
+    select count(*) filter (where (x.deleted_at is null and not x.annotation) or x.touched)::integer as n,
+           count(*) filter (where x.deleted_at is null)::integer as n_all,
+           max(x.changed_at) as last_change
+    from classified x
+  ) cm
+  -- What the annotations add to the review total as the autograder posted
+  -- them: each criterion's score with the people's comments and the
+  -- annotations (a deleted one included, a regraded one at its initial
+  -- points), less its score with the people's comments alone, scored the way
+  -- _submission_review_recompute_scores scores a criterion. (The total's cap
+  -- at the assignment's points and floor at 0 are not taken into account.)
+  cross join lateral (
+    select coalesce(sum(
+      case
+        when cr.is_deduction_only then greatest(-p.all_points, -cr.total_points)
+        when cr.is_additive then least(p.all_points, cr.total_points)
+        else greatest(cr.total_points - p.all_points, 0)
+      end
+      - case
+        when cr.is_deduction_only then greatest(-p.hand_points, -cr.total_points)
+        when cr.is_additive then least(p.hand_points, cr.total_points)
+        else greatest(cr.total_points - p.hand_points, 0)
+      end), 0) as points
+    from (
+      select ch.rubric_criteria_id,
+             coalesce(sum(case when x.touched then coalesce(x.initial_points, x.points) else x.points end), 0)
+               as all_points,
+             coalesce(sum(x.points) filter (where not x.annotation), 0) as hand_points
+      from classified x
+      join public.rubric_checks ch on ch.id = x.rubric_check_id
+      where x.submission_review_id = sr.id and (x.deleted_at is null or x.touched)
+      group by ch.rubric_criteria_id
+      having bool_or(x.annotation)
+    ) p
+    join public.rubric_criteria cr on cr.id = p.rubric_criteria_id and cr.rubric_id = sr.rubric_id
+  ) ag
+  -- The recompute adds every map entry that casts to a finite number; count
+  -- the ones that change a score (not empty, not zero, not junk).
+  cross join lateral (
+    select count(*)::integer as n
+    from jsonb_each(case when jsonb_typeof(sr.per_student_tweaks) = 'object'
+                         then sr.per_student_tweaks else '{}'::jsonb end) e
+    where trim(e.value #>> '{}') ~ '^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$'
+      and trim(e.value #>> '{}') !~ '^[+-]?0*[.]?0*([eE][+-]?[0-9]+)?$'
+  ) tw;
+$$;
+
+revoke all on function public._deadline_regrade_active_state(bigint, uuid, bigint) from public, anon, authenticated;
+
+-- ---------------------------------------------------------------------------------------------
+-- Triggers last: their locks are held until the deploy commits.
+-- ---------------------------------------------------------------------------------------------
+create trigger submission_comments_stamp_edit
+  before update of points, rubric_check_id, comment on public.submission_comments
+  for each row
+  when (old.deleted_at is null and new.deleted_at is null
+        and (old.points is distinct from new.points
+             or old.rubric_check_id is distinct from new.rubric_check_id
+             or old.comment is distinct from new.comment))
+  execute function public.stamp_comment_edit();
+
+create trigger submission_file_comments_stamp_edit
+  before update of points, rubric_check_id, comment on public.submission_file_comments
+  for each row
+  when (old.deleted_at is null and new.deleted_at is null
+        and (old.points is distinct from new.points
+             or old.rubric_check_id is distinct from new.rubric_check_id
+             or old.comment is distinct from new.comment))
+  execute function public.stamp_comment_edit();
+
+create trigger submission_artifact_comments_stamp_edit
+  before update of points, rubric_check_id, comment on public.submission_artifact_comments
+  for each row
+  when (old.deleted_at is null and new.deleted_at is null
+        and (old.points is distinct from new.points
+             or old.rubric_check_id is distinct from new.rubric_check_id
+             or old.comment is distinct from new.comment))
+  execute function public.stamp_comment_edit();
