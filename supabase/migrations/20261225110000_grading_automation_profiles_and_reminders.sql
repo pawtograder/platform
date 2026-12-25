@@ -1942,20 +1942,22 @@ BEGIN
   -- Prepare session-local temp tables so we balance loads cleanly and insert all planned
   -- review_assignments in a single bulk statement per assignment (triggering the bulk
   -- realtime broadcast path from reduce-rt-spam instead of N individual broadcasts).
+  -- CREATE TEMP TABLE always creates in pg_temp; every other reference says pg_temp. so that a
+  -- public table of the same name, which search_path would find first, cannot stand in for them.
   CREATE TEMP TABLE IF NOT EXISTS _auto_assign_grader_loads (
     profile_id uuid PRIMARY KEY,
     current_load bigint NOT NULL
   ) ON COMMIT DELETE ROWS;
-  TRUNCATE _auto_assign_grader_loads;
+  TRUNCATE pg_temp._auto_assign_grader_loads;
 
   CREATE TEMP TABLE IF NOT EXISTS _auto_assign_plan (
     submission_id bigint PRIMARY KEY,
     assignee_profile_id uuid NOT NULL,
     due_date timestamptz NOT NULL
   ) ON COMMIT DELETE ROWS;
-  TRUNCATE _auto_assign_plan;
+  TRUNCATE pg_temp._auto_assign_plan;
 
-  INSERT INTO _auto_assign_grader_loads (profile_id, current_load)
+  INSERT INTO pg_temp._auto_assign_grader_loads (profile_id, current_load)
   SELECT
     ur.private_profile_id,
     (
@@ -1981,7 +1983,7 @@ BEGIN
       OR ur.private_profile_id = ANY(v_subset)
     );
 
-  SELECT EXISTS (SELECT 1 FROM _auto_assign_grader_loads) INTO v_has_any_graders;
+  SELECT EXISTS (SELECT 1 FROM pg_temp._auto_assign_grader_loads) INTO v_has_any_graders;
 
   IF NOT v_has_any_graders THEN
     v_last_error := format('No active staff with grade_submissions capability match the "%s" pool/subset.', v_pool);
@@ -2216,7 +2218,7 @@ BEGIN
     )
     SELECT gl.profile_id
     INTO v_candidate
-    FROM _auto_assign_grader_loads gl
+    FROM pg_temp._auto_assign_grader_loads gl
     WHERE NOT (gl.profile_id = ANY(v_excluded))
       AND (
         v_pool IN ('graders', 'instructors', 'instructors_and_graders')
@@ -2262,24 +2264,24 @@ BEGIN
     -- time) so late rubric setup, config retries, or "Run Now" never create already-overdue reviews.
     v_review_due := GREATEST(v_now, v_effective_due, v_sub.created_at) + make_interval(hours => v_due_hours);
 
-    INSERT INTO _auto_assign_plan (submission_id, assignee_profile_id, due_date)
+    INSERT INTO pg_temp._auto_assign_plan (submission_id, assignee_profile_id, due_date)
     VALUES (v_sub.id, v_candidate, v_review_due);
 
-    UPDATE _auto_assign_grader_loads
+    UPDATE pg_temp._auto_assign_grader_loads
     SET current_load = current_load + 1
     WHERE profile_id = v_candidate;
   END LOOP;
 
   -- Lock all planned submissions in deterministic ID order and revalidate eligibility so
   -- concurrent resubmissions, manual assignments, or deletions cannot race with our bulk insert.
-  IF EXISTS (SELECT 1 FROM _auto_assign_plan) THEN
+  IF EXISTS (SELECT 1 FROM pg_temp._auto_assign_plan) THEN
     PERFORM s.id
     FROM public.submissions s
-    JOIN _auto_assign_plan p ON p.submission_id = s.id
+    JOIN pg_temp._auto_assign_plan p ON p.submission_id = s.id
     ORDER BY s.id ASC
     FOR UPDATE OF s;
 
-    DELETE FROM _auto_assign_plan p
+    DELETE FROM pg_temp._auto_assign_plan p
     WHERE NOT EXISTS (
       SELECT 1
       FROM public.submissions s
@@ -2317,7 +2319,7 @@ BEGIN
     );
   END IF;
 
-  IF EXISTS (SELECT 1 FROM _auto_assign_plan) THEN
+  IF EXISTS (SELECT 1 FROM pg_temp._auto_assign_plan) THEN
     -- 1. Bulk ensure submission_reviews exist without firing UPDATE triggers on existing reviews.
     INSERT INTO public.submission_reviews (
       submission_id,
@@ -2336,13 +2338,13 @@ BEGIN
       0,
       0,
       0
-    FROM _auto_assign_plan p
+    FROM pg_temp._auto_assign_plan p
     ON CONFLICT (submission_id, rubric_id) DO NOTHING;
 
     -- 2. Bulk link submissions.grading_review_id when missing (e.g. rubric added after submission).
     UPDATE public.submissions s
     SET grading_review_id = sr.id
-    FROM _auto_assign_plan p
+    FROM pg_temp._auto_assign_plan p
     JOIN public.submission_reviews sr
       ON sr.submission_id = p.submission_id
      AND sr.rubric_id = v_assignment.grading_rubric_id
@@ -2371,7 +2373,7 @@ BEGIN
         v_assignment.class_id,
         p.due_date,
         NULL
-      FROM _auto_assign_plan p
+      FROM pg_temp._auto_assign_plan p
       JOIN public.submission_reviews sr
         ON sr.submission_id = p.submission_id
        AND sr.rubric_id = v_assignment.grading_rubric_id
