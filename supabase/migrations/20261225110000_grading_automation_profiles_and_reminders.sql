@@ -564,9 +564,9 @@ TO service_role
 USING (true)
 WITH CHECK (true);
 
-CREATE INDEX IF NOT EXISTS idx_review_assignments_incomplete_class_due
-  ON public.review_assignments (class_id, due_date)
-  WHERE completed_at IS NULL;
+-- The reminder scans' partial index on review_assignments (class_id, due_date) is built in
+-- 20261225110100_review_assignments_incomplete_due_index.sql, so its SHARE lock is not held for
+-- the rest of this migration.
 
 -- Internal tracking of review assignments created by grading automation (service_role only).
 -- Used to refresh review due dates when a student resubmits after an extension without ever
