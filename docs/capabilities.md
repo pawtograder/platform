@@ -270,6 +270,10 @@ only, so a grader holds it only when an instructor gives it to their role, such 
   capability with 42501 (`insufficient_privilege`), reported in its result's `error_code`. The
   CLI's `reviews.assign` calls the same RPC and checks the capability first with
   `assertUserHasClassCapability`.
+- **Reading grading conflicts**: the class's `grading_conflicts`, through a SELECT-only policy
+  (`20261225110000`), so Bulk Assign and Reassign leave conflicted pairs out of their drafts.
+  Without it, a grader sees only their own conflicts. Adding, changing and deleting conflicts don't
+  depend on the capability.
 - **Grading automation** (`20261225110000`): the grading profile, assignment policy and reminder
   settings tables, and Run Auto-Assign Now, the coverage counts and clearing tombstones on the
   Auto-Assignment tab.
@@ -279,7 +283,10 @@ These stay instructor-only: creating and editing one review assignment directly 
 and the functions `clear_unfinished_review_assignments`, `bulk_update_review_assignment_due_dates`
 and `get_grading_progress_for_assignment`, which still call `authorizeforclassinstructor`. Who can
 be given work doesn't depend on the capability: `bulk_assign_reviews` accepts any grader or
-instructor of the class as an assignee.
+instructor of the class as an assignee. It skips, and reports as `skipped_conflicts`, a draft whose
+assignee has a grading conflict with the submission's student or a member of its group, using
+`_submission_conflicted_grader_profile_ids`, the rule the auto-assign engine applies. When
+reassigning, such a submission stays with the grader whose work was being moved.
 
 ## Capabilities on the default grader role
 
