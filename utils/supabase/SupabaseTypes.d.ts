@@ -15276,6 +15276,7 @@ export type Database = {
           p_class_id: number;
           p_draft_assignments: Json;
           p_due_date: string;
+          p_replace_assignee_profile_id?: string;
           p_rubric_id: number;
         };
         Returns: Json;

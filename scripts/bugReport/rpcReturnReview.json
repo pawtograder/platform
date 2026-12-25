@@ -40,7 +40,7 @@
     },
     "uncertain": "$.error is SQLERRM from a WHEN OTHERS handler. The raised messages only interpolate ids, but other SQL errors pass through, so it is marked free_text to be safe.",
     "calledFromBrowser": true,
-    "note": "{success, assignments_created, assignments_updated, assignments_retargeted, assignments_reopened, parts_created, submission_reviews_created, total_processed} or {success:false, error, error_code}."
+    "note": "{success, assignments_created, assignments_updated, assignments_retargeted, assignments_reopened, assignments_replaced, parts_created, submission_reviews_created, skipped_auto_assigned, skipped_auto_assigned_submission_ids (bigint ids), total_processed} or {success:false, error, error_code}."
   },
   "bulk_csv_import_enrollment": {
     "kind": {

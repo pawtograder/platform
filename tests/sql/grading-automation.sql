@@ -541,7 +541,164 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
--- 7. Registered submission delete paths clear tombstones. auto_assign_review_tombstones references
+-- 7. Manual bulk assignment and the engine: bulk_assign_reviews holds the engine's advisory lock
+--    shared, skips a draft whose submission the engine already gave to another grader, and a
+--    reassignment replaces the grader in the same call without recording a tombstone
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_srs bigint;
+  v_a bigint;
+  v_rubric_id bigint;
+  v_part_id bigint;
+  v_crit_id bigint;
+  v_sub_b1 bigint;
+  v_sub_b2 bigint;
+  v_res jsonb;
+BEGIN
+  INSERT INTO public.assignment_self_review_settings (class_id) VALUES (991101) RETURNING id INTO v_srs;
+  INSERT INTO public.assignments (
+    class_id, title, slug, description, release_date, due_date, total_points, autograder_points,
+    group_config, self_review_setting_id, max_late_tokens, require_tokens_before_due_date, skip_repo_setup
+  ) VALUES (
+    991101, 'HW Bulk Assign', 'hw-bulk-991101', 'desc',
+    now() - interval '5 days', now() - interval '1 day', 100, 0,
+    'individual', v_srs, 0, true, true
+  ) RETURNING id INTO v_a;
+
+  SELECT grading_rubric_id INTO v_rubric_id FROM public.assignments WHERE id = v_a;
+  IF v_rubric_id IS NULL THEN
+    INSERT INTO public.rubrics (assignment_id, class_id, name, review_round)
+    VALUES (v_a, 991101, 'Grading Rubric', 'grading-review')
+    RETURNING id INTO v_rubric_id;
+    UPDATE public.assignments SET grading_rubric_id = v_rubric_id WHERE id = v_a;
+  END IF;
+  INSERT INTO public.rubric_parts (assignment_id, rubric_id, class_id, name, ordinal) VALUES (v_a, v_rubric_id, 991101, 'P1', 1) RETURNING id INTO v_part_id;
+  INSERT INTO public.rubric_criteria (assignment_id, rubric_id, rubric_part_id, class_id, name, ordinal, total_points, is_additive) VALUES (v_a, v_rubric_id, v_part_id, 991101, 'C1', 1, 10, true) RETURNING id INTO v_crit_id;
+  INSERT INTO public.rubric_checks (assignment_id, rubric_id, rubric_criteria_id, class_id, name, ordinal, points, is_annotation, is_comment_required, is_required) VALUES (v_a, v_rubric_id, v_crit_id, 991101, 'K1', 1, 10, false, false, false);
+
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES (v_a, 991101, pg_temp.p(9), 'org/b1', 'shab1', 1, 1, true, now() - interval '2 days')
+  RETURNING id INTO v_sub_b1;
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES (v_a, 991101, pg_temp.p(11), 'org/b2', 'shab2', 1, 1, true, now() - interval '2 days')
+  RETURNING id INTO v_sub_b2;
+
+  -- The engine assigns both submissions while an instructor's bulk-assign draft is still open.
+  v_res := public._auto_assign_reviews_for_assignment(v_a);
+  PERFORM pg_temp.ok(v_res->>'status' = 'ok' AND (v_res->>'assigned_count')::integer = 2,
+    'fixture: the engine assigns both bulk-assign submissions: ' || v_res::text);
+
+  INSERT INTO fx (k, v_bigint) VALUES ('a_bulk', v_a), ('rubric_bulk', v_rubric_id), ('sub_b2', v_sub_b2);
+  INSERT INTO fx (k, v_uuid)
+  SELECT 'auto_b2', ra.assignee_profile_id
+  FROM public.review_assignments ra
+  WHERE ra.submission_id = v_sub_b2 AND ra.rubric_id = v_rubric_id;
+END $$;
+
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  v_a bigint := (SELECT v_bigint FROM fx WHERE k = 'a_bulk');
+  v_rubric_id bigint := (SELECT v_bigint FROM fx WHERE k = 'rubric_bulk');
+  v_sub_b2 bigint := (SELECT v_bigint FROM fx WHERE k = 'sub_b2');
+  v_auto uuid := (SELECT v_uuid FROM fx WHERE k = 'auto_b2');
+  v_other uuid;
+  v_draft jsonb;
+  v_res jsonb;
+BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u('inst'));
+  v_other := CASE WHEN v_auto = pg_temp.p(3) THEN pg_temp.p(5) ELSE pg_temp.p(3) END;
+  v_draft := jsonb_build_array(jsonb_build_object(
+    'submission_id', v_sub_b2, 'assignee_profile_id', v_other, 'rubric_part_id', NULL));
+
+  -- The draft was built while sub_b2 was unassigned; it now belongs to the engine's grader.
+  -- Five arguments, as the CLI and the bulk-assign dialog call it.
+  v_res := public.bulk_assign_reviews(991101, v_a, v_rubric_id, v_draft, now() + interval '3 days');
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean
+    AND (v_res->>'skipped_auto_assigned')::integer = 1
+    AND v_res->'skipped_auto_assigned_submission_ids' = jsonb_build_array(v_sub_b2)
+    AND (v_res->>'assignments_created')::integer = 0
+    AND (v_res->>'assignments_replaced')::integer = 0,
+    'bulk_assign_reviews skips and reports a draft whose submission automation assigned to another grader: ' || v_res::text
+  );
+  PERFORM pg_temp.ok(
+    (SELECT array_agg(ra.assignee_profile_id) FROM public.review_assignments ra
+     WHERE ra.submission_id = v_sub_b2 AND ra.rubric_id = v_rubric_id) = ARRAY[v_auto],
+    'the skipped draft adds no second grader'
+  );
+
+  -- Reassignment: hand sub_b2 from the engine's grader to the other grader in one call.
+  v_res := public.bulk_assign_reviews(991101, v_a, v_rubric_id, v_draft, now() + interval '3 days', v_auto);
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean
+    AND (v_res->>'assignments_replaced')::integer = 1
+    AND (v_res->>'assignments_created')::integer = 1
+    AND (v_res->>'skipped_auto_assigned')::integer = 0,
+    'bulk_assign_reviews with p_replace_assignee_profile_id replaces the grader: ' || v_res::text
+  );
+  PERFORM pg_temp.ok(
+    (SELECT array_agg(ra.assignee_profile_id) FROM public.review_assignments ra
+     WHERE ra.submission_id = v_sub_b2 AND ra.rubric_id = v_rubric_id) = ARRAY[v_other],
+    'after reassignment only the new grader holds the review'
+  );
+END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+DO $$
+DECLARE
+  v_a bigint := (SELECT v_bigint FROM fx WHERE k = 'a_bulk');
+  v_rubric_id bigint := (SELECT v_bigint FROM fx WHERE k = 'rubric_bulk');
+  v_sub_b2 bigint := (SELECT v_bigint FROM fx WHERE k = 'sub_b2');
+  v_res jsonb;
+BEGIN
+  -- Transaction-level advisory locks last until the suite's ROLLBACK, so the shared lock taken by
+  -- bulk_assign_reviews is still visible (the engine's exclusive lock is a separate row).
+  PERFORM pg_temp.ok(
+    EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_locks l
+      WHERE l.locktype = 'advisory'
+        AND l.pid = pg_catalog.pg_backend_pid()
+        AND l.mode = 'ShareLock'
+        AND l.granted
+        AND l.classid = hashtext('pawtograder_auto_assign_reviews')::oid
+        AND l.objid = (v_a % 2147483647)::integer::oid
+        AND l.objsubid = 2
+    ),
+    'bulk_assign_reviews holds the engine''s per-assignment advisory lock in share mode'
+  );
+
+  PERFORM pg_temp.ok(
+    NOT EXISTS (
+      SELECT 1 FROM public.auto_assign_review_tombstones t
+      WHERE t.submission_id = v_sub_b2 AND t.rubric_id = v_rubric_id
+    ),
+    'reassignment records no auto-assign tombstone'
+  );
+  PERFORM pg_temp.ok(
+    NOT EXISTS (
+      SELECT 1
+      FROM public.review_assignments ra
+      JOIN public.auto_assigned_review_assignments aara ON aara.review_assignment_id = ra.id
+      WHERE ra.submission_id = v_sub_b2 AND ra.rubric_id = v_rubric_id
+    ),
+    'the replacement review is a manual assignment'
+  );
+  PERFORM pg_temp.ok(
+    pg_catalog.current_setting('pawtograder.suppress_auto_assign_tombstone', true) IS DISTINCT FROM '1',
+    'bulk_assign_reviews turns tombstone suppression back off'
+  );
+
+  v_res := public._auto_assign_reviews_for_assignment(v_a);
+  PERFORM pg_temp.ok((v_res->>'assigned_count')::integer = 0,
+    'the engine leaves the reassigned submission alone: ' || v_res::text);
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 8. Registered submission delete paths clear tombstones. auto_assign_review_tombstones references
 --    submissions with NO ACTION, and both paths delete review_assignments (which records
 --    tombstones) before deleting submissions, so a path that missed the table would fail with 23503.
 -- ---------------------------------------------------------------------------------------------
