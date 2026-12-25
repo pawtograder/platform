@@ -1430,6 +1430,38 @@ BEGIN
   PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
 END $$;
 
+-- 14d. A TA assigned to grade ned's submission adds a point on Style, and an enrollment sync then
+--      deletes their user_roles row (enrollments-sync-canvas deletes a dropped TA's). Their review
+--      assignment still marks them as a person. (#815 review, F2.)
+RESET ROLE;
+DO $$
+DECLARE v jsonb;
+BEGIN
+  INSERT INTO public.profiles (id, class_id, is_private_profile, name)
+  VALUES ('00000000-0000-4000-b000-000000000002', 993001, true, 'Former TA');
+  INSERT INTO public.submission_comments (submission_id, author, comment, class_id, points, rubric_check_id,
+                                          submission_review_id, released)
+  VALUES (pg_temp.n14('s'), '00000000-0000-4000-b000-000000000002', 'Tidy loop', 993001, 1, 993203,
+          pg_temp.n14('rev'), false);
+  PERFORM public._submission_review_recompute_scores(pg_temp.n14('rev'));
+  v := pg_temp.ned_state();
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 0,
+    'fixture: without a review assignment, a comment whose author no user holds looks like the grader''s');
+  INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id,
+                                        rubric_id, class_id, due_date)
+  SELECT '00000000-0000-4000-b000-000000000002', pg_temp.n14('s'), pg_temp.n14('rev'), 993001, a.grading_rubric_id,
+         993001, now() + interval '1 day'
+  FROM public.assignments a WHERE a.id = 993001;
+  v := pg_temp.ned_state();
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 1 AND (v->>'hand_points')::numeric = 1
+                     AND (v->>'hand_graded')::boolean,
+    'a comment by someone assigned to review the submission is hand grading');
+  -- Withdrawn; the review assignment stays, so the deleted comment is still a person's and not counted.
+  UPDATE public.submission_comments SET deleted_at = now()
+  WHERE submission_id = pg_temp.n14('s') AND comment = 'Tidy loop';
+  PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
+END $$;
+
 RESET ROLE;
 \echo deadline-regrade-promotion-guards: all checks passed
 ROLLBACK;

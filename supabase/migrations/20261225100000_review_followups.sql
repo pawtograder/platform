@@ -8,6 +8,8 @@
 --     request on an annotation changes without changing the comment.
 --   * An annotation deleted with its rubric check is not hand grading even if it had a regrade request: deleting the
 --     check resolves the request, which made the annotation count and asked for an acknowledgement.
+--   * A comment by someone assigned to review the submission (review_assignments) is a person's, even after their
+--     user_roles row is deleted.
 --
 -- Every function below is redefined from its newest body on staging, named above it.
 --
@@ -70,7 +72,8 @@ revoke all on function public.stamp_comment_edit() from public, anon, authentica
 -- names: a profile of that name in the class, or a new private profile that no
 -- user holds. A person's comment always has an author they hold
 -- (authorizeforprofile(author) in the comment insert policies), so a comment
--- whose author no user_roles row holds is the autograder's.
+-- whose author no user_roles row holds, and who is not assigned to review the
+-- submission, is the autograder's.
 --
 -- An annotation a person has acted on is hand grading, because the preview's
 -- grader posts it again as it was: one a person deleted (the grading page and
@@ -93,7 +96,8 @@ revoke all on function public.stamp_comment_edit() from public, anon, authentica
 --  * Annotations by an author named like an enrolled person count as hand
 --    grading.
 --  * A staff member's comments count as the autograder's once their
---    user_roles row is deleted (an enrollment sync that removes them).
+--    user_roles row is deleted (an enrollment sync that removes them), unless
+--    they were assigned to review the submission.
 create or replace function public._deadline_regrade_active_state(
   p_assignment_id bigint, p_profile_id uuid, p_assignment_group_id bigint
 ) returns table (
@@ -142,6 +146,12 @@ as $$
            not exists (
              select 1 from public.user_roles ur
              where ur.private_profile_id = x.author or ur.public_profile_id = x.author
+           )
+           -- Nor a person assigned to review this submission, whose user_roles
+           -- row may since have been deleted.
+           and not exists (
+             select 1 from public.review_assignments ra
+             where ra.submission_id = a.id and ra.assignee_profile_id = x.author
            ) as annotation,
            rr.regraded is not null as regraded,
            rr.initial_points
