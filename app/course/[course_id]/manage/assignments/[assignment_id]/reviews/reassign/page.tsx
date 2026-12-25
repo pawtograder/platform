@@ -401,9 +401,17 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       return baseUsers;
     }
 
-    // Return only the specifically selected users
-    return selectedUsers.map((option) => option.value);
-  }, [selectedGraders, selectedUsers]);
+    // Return only the specifically selected users, as they are now: each option holds a copy of
+    // the grader's row from when they were picked, and their grading conflicts may have loaded or
+    // changed since. One who can no longer be given work is left out.
+    const currentStaff = new Map(courseStaff.map((staff) => [staff.private_profile_id, staff]));
+    return selectedUsers
+      .map((option) => currentStaff.get(option.value.private_profile_id))
+      .filter(
+        (staff): staff is UserRoleWithConflictsAndName =>
+          staff !== undefined && canBeAssignedReviews(staff, gradingRoleIds)
+      );
+  }, [selectedGraders, selectedUsers, courseStaff, gradingRoleIds]);
 
   /**
    * Auto-populate selectedUsers when the available users change based on role/tag filters
