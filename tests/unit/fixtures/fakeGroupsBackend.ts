@@ -121,15 +121,28 @@ export function fakeGroupsServer(initial: Group[]) {
   };
 }
 
-/** Realtime stand-in: routes messages by table and lets a test drive channel status. */
+/**
+ * Realtime stand-in: routes messages by table and lets a test drive channel status. Staff join the
+ * class staff channel; a profile id starting with "student" joins a student's channels instead
+ * (their own user channel and the class students channel).
+ */
 export function fakeRealtime(profileId = "staff-profile") {
   const receivers = new Map<string, Set<(message: BroadcastMessage) => void>>();
   const statusListeners = new Set<(status: ConnectionStatus) => void>();
-  let channels: ConnectionStatus["channels"] = [{ name: "class:1:staff", type: "staff", state: "joined" }];
+  const isStaff = !profileId.startsWith("student");
+  type ChannelState = ConnectionStatus["channels"][number]["state"];
+  const channelsIn = (state: ChannelState): ConnectionStatus["channels"] =>
+    isStaff
+      ? [{ name: "class:1:staff", type: "staff", state }]
+      : [
+          { name: `class:1:user:${profileId}`, type: "user", state },
+          { name: "class:1:students", type: "students", state }
+        ];
+  let channels = channelsIn("joined");
   const realtime = {
     isClosed: false,
     profileId,
-    isStaff: !profileId.startsWith("student"),
+    isStaff,
     subscribeToTable: (table: string, callback: (message: BroadcastMessage) => void) => {
       if (!receivers.has(table)) receivers.set(table, new Set());
       receivers.get(table)!.add(callback);
@@ -149,8 +162,9 @@ export function fakeRealtime(profileId = "staff-profile") {
       if (!callbacks || callbacks.size === 0) throw new Error(`nothing subscribed to ${message.table}`);
       callbacks.forEach((callback) => callback(message));
     },
-    setStaffChannelState(state: ConnectionStatus["channels"][number]["state"]) {
-      channels = [{ name: "class:1:staff", type: "staff", state }];
+    /** Puts every channel this profile joins into `state` and tells the status listeners. */
+    setChannelState(state: ChannelState) {
+      channels = channelsIn(state);
       const status = { overall: state === "joined" ? "connected" : "disconnected", channels, lastUpdate: new Date() };
       statusListeners.forEach((listener) => listener(status as ConnectionStatus));
     }
