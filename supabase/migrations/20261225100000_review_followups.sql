@@ -6,6 +6,8 @@
 --     hand grading. The preview's grader posts the annotation again as it was, so the edit would be lost.
 --   * What the instructor confirms (state_token) includes the count of grading comments, which opening a regrade
 --     request on an annotation changes without changing the comment.
+--   * An annotation deleted with its rubric check is not hand grading even if it had a regrade request: deleting the
+--     check resolves the request, which made the annotation count and asked for an acknowledgement.
 --
 -- Every function below is redefined from its newest body on staging, named above it.
 --
@@ -77,7 +79,8 @@ revoke all on function public.stamp_comment_edit() from public, anon, authentica
 -- with a regrade request past draft (resolving it can change its points).
 -- Deleting a rubric check deletes every comment on it in one statement that
 -- also sets edited_at to the same time and clears rubric_check_id; the check is
--- gone for the preview too, so those deletions are not hand grading. Hand-graded
+-- gone for the preview too, so those deletions are not hand grading, even of an
+-- annotation with a regrade request (the deletion resolves it). Hand-graded
 -- points count what a person changed: a deleted annotation's points, and a
 -- regraded one's change from its initial points.
 --
@@ -164,14 +167,14 @@ as $$
   ),
   classified as (
     select c.*,
-           c.annotation and (
-             c.regraded
-             -- Deleted, but not by deleting its rubric check.
-             or (c.deleted_at is not null
-                 and not (c.rubric_check_id is null and c.edited_at is not distinct from c.deleted_at))
-             -- Edited by a person (stamp_comment_edit).
-             or (c.deleted_at is null and c.edited_at is not null)
-           ) as touched
+           c.annotation
+             -- Not deleted with its rubric check, whatever a regrade request did to it.
+             and not (c.deleted_at is not null and c.rubric_check_id is null
+                      and c.edited_at is not distinct from c.deleted_at)
+             and (c.regraded
+                  or c.deleted_at is not null
+                  -- Edited by a person (stamp_comment_edit).
+                  or c.edited_at is not null) as touched
     from comments c
   )
   select

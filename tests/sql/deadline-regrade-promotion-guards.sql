@@ -1405,6 +1405,31 @@ BEGIN
     'and opening it changes what the instructor confirms');
 END $$;
 
+-- 14c. The instructor deletes the Lint check while ned's request on a1 is open. The rubric editor
+--      deletes the check's comments in one statement (update_rubric_full_with_report: deleted_at
+--      and edited_at the same, rubric_check_id cleared), and the deletion resolves the request.
+--      The check is gone for the preview too, so that is not hand grading. (#815 review, L3.)
+RESET ROLE;
+DO $$
+DECLARE v jsonb;
+BEGIN
+  UPDATE public.submission_comments
+  SET deleted_at = now(), edited_at = now(), edited_by = pg_temp.p('instructor'), rubric_check_id = NULL
+  WHERE submission_id = pg_temp.n14('s') AND rubric_check_id = 993211;
+  PERFORM pg_temp.ok((SELECT status = 'resolved' FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req1')),
+    'fixture: deleting a1 resolved ned''s request');
+  v := pg_temp.ned_state();
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 0 AND (v->>'hand_points')::numeric = 0
+                     AND NOT (v->>'hand_graded')::boolean,
+    'an annotation deleted with its rubric check is not hand grading, even with a regrade request');
+  -- Back to the grader's annotations alone.
+  UPDATE public.submission_comments
+  SET deleted_at = NULL, edited_at = NULL, edited_by = NULL, rubric_check_id = 993211, regrade_request_id = NULL
+  WHERE id IN (pg_temp.n14('a1'), pg_temp.n14('a2'));
+  DELETE FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req1');
+  PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
+END $$;
+
 RESET ROLE;
 \echo deadline-regrade-promotion-guards: all checks passed
 ROLLBACK;
