@@ -10,6 +10,8 @@
 --     (auto_assigned_review_assignments), so a later bulk assignment still skips the submission, and a resubmission
 --     or an extension still moves the review's due date. It is marked only after the call has moved it onto the
 --     active submission, so that move keeps the due date the caller chose (#1543 review L2).
+--   * A review is not moved from a superseded submission onto the current one when that already has an overlapping
+--     review of the rubric, and the skip is reported (#1543 delta L3).
 --
 -- #1541, _deadline_regrade_active_state: an autograder annotation deleted with its rubric check counts as hand grading
 -- again when its regrade request is escalated, since deleting the check does not resolve an escalated request.
@@ -53,6 +55,10 @@ SET LOCAL lock_timeout = '5s';
 --     creates for one of them is tracked too. A review the new grader already had is left as it was.
 --   * (#1543 review L2) Those reviews are tracked after Phase 2, not as they are created, so Phase 2's retarget of
 --     one drafted on an inactive submission does not run the due-date refresh over the due date the caller chose.
+--   * (#1543 delta L3) Phase 2 does not move a review onto a current submission that already has an overlapping
+--     review of the rubric, such as one grading automation made after the caller planned. The review stays on the
+--     superseded submission, or is removed if this call created it, and the result reports it (skipped_retargets,
+--     skipped_retarget_review_assignment_ids). Before, both graders held the current submission.
 CREATE OR REPLACE FUNCTION "public"."bulk_assign_reviews"(
     "p_class_id" bigint,
     "p_assignment_id" bigint,
@@ -97,6 +103,10 @@ DECLARE
     v_bad_assignees text;
     v_replace_tracked_submission_ids bigint[] := '{}'::bigint[];
     v_track_review_assignment_ids bigint[] := '{}'::bigint[];
+    v_created_review_assignment_ids bigint[] := '{}'::bigint[];
+    v_retarget_skipped_ids bigint[] := '{}'::bigint[];
+    v_retarget_removed_ids bigint[] := '{}'::bigint[];
+    v_retarget_removed_parts integer := 0;
 BEGIN
     set statement_timeout to '3min';
 
@@ -374,6 +384,7 @@ BEGIN
             RETURNING id INTO v_current_review_assignment_id;
 
             v_assignments_created := v_assignments_created + 1;
+            v_created_review_assignment_ids := array_append(v_created_review_assignment_ids, v_current_review_assignment_id);
 
             -- A reassignment hands on automation's work: the new review stays automation's. It is
             -- tracked after Phase 2 (below), so its retarget there keeps the caller's due date.
@@ -424,9 +435,19 @@ BEGIN
     -- Phase 2: Retarget any assignments that point at inactive submissions
     -- to the currently active submission for the same assignment and
     -- student/group. Also ensure corresponding submission_reviews exist.
+    --
+    -- (#1543 delta L3) A review is not moved onto a current submission that already has a review of
+    -- this rubric overlapping its work (target_taken): the same grader's, which the move would collide
+    -- with (one review per grader and submission review), or another grader's where either review
+    -- covers the whole rubric or both cover a common part. Grading automation can assign the current
+    -- submission between a caller's plan and this call, since a review left on the superseded
+    -- submission does not count as covering it; the move then gave two graders the same work. The
+    -- review stays where it is and is reported (skipped_retargets). One this call created is removed
+    -- below instead, as if its draft had been skipped.
     WITH candidate_ra AS (
         SELECT ra.id AS review_assignment_id,
                ra.rubric_id,
+               ra.assignee_profile_id,
                ra.submission_id AS old_submission_id,
                s_old.assignment_id,
                s_old.class_id,
@@ -440,7 +461,32 @@ BEGIN
         SELECT cra.review_assignment_id,
                cra.rubric_id,
                cra.old_submission_id,
-               s_new.id AS new_submission_id
+               s_new.id AS new_submission_id,
+               EXISTS (
+                   SELECT 1
+                   FROM public.review_assignments occ
+                   WHERE occ.submission_id = s_new.id
+                     AND occ.rubric_id = cra.rubric_id
+                     AND (
+                         occ.assignee_profile_id = cra.assignee_profile_id
+                         OR NOT EXISTS (
+                             SELECT 1 FROM public.review_assignment_rubric_parts p
+                             WHERE p.review_assignment_id = cra.review_assignment_id
+                         )
+                         OR NOT EXISTS (
+                             SELECT 1 FROM public.review_assignment_rubric_parts p
+                             WHERE p.review_assignment_id = occ.id
+                         )
+                         OR EXISTS (
+                             SELECT 1
+                             FROM public.review_assignment_rubric_parts p_mine
+                             JOIN public.review_assignment_rubric_parts p_occ
+                               ON p_occ.rubric_part_id = p_mine.rubric_part_id
+                             WHERE p_mine.review_assignment_id = cra.review_assignment_id
+                               AND p_occ.review_assignment_id = occ.id
+                         )
+                     )
+               ) AS target_taken
         FROM candidate_ra cra
         JOIN LATERAL (
             SELECT s2.id
@@ -455,6 +501,10 @@ BEGIN
             ORDER BY s2.created_at DESC
             LIMIT 1
         ) s_new ON TRUE
+    ), retarget AS (
+        SELECT na.review_assignment_id, na.rubric_id, na.old_submission_id, na.new_submission_id
+        FROM new_active na
+        WHERE NOT na.target_taken
     ), ensured_sr AS (
         -- Use DISTINCT ON to prevent duplicate (submission_id, rubric_id) inserts
         -- when multiple review assignments retarget to the same submission/rubric combination
@@ -475,7 +525,7 @@ BEGIN
                0,
                0,
                0
-        FROM new_active na
+        FROM retarget na
         ORDER BY na.new_submission_id, na.rubric_id, na.review_assignment_id
         ON CONFLICT (submission_id, rubric_id) DO UPDATE SET tweak = public.submission_reviews.tweak
         RETURNING submission_id, rubric_id, id
@@ -483,19 +533,51 @@ BEGIN
         SELECT ra.id AS review_assignment_id,
                na.new_submission_id,
                sr.id AS new_submission_review_id
-        FROM new_active na
+        FROM retarget na
         JOIN public.review_assignments ra ON ra.id = na.review_assignment_id
         JOIN public.submission_reviews sr ON sr.submission_id = na.new_submission_id AND sr.rubric_id = ra.rubric_id
+    ), retargeted AS (
+        UPDATE public.review_assignments ra
+        SET submission_id = ura.new_submission_id,
+            submission_review_id = ura.new_submission_review_id,
+            completed_at = NULL,
+            completed_by = NULL
+        FROM updated_ra ura
+        WHERE ra.id = ura.review_assignment_id
+        RETURNING ra.id
     )
-    UPDATE public.review_assignments ra
-    SET submission_id = ura.new_submission_id,
-        submission_review_id = ura.new_submission_review_id,
-        completed_at = NULL,
-        completed_by = NULL
-    FROM updated_ra ura
-    WHERE ra.id = ura.review_assignment_id;
+    SELECT (SELECT count(*) FROM retargeted)::integer,
+           COALESCE(
+               (SELECT array_agg(na.review_assignment_id ORDER BY na.review_assignment_id)
+                FROM new_active na
+                WHERE na.target_taken),
+               '{}'::bigint[]
+           )
+    INTO v_assignments_retargeted, v_retarget_skipped_ids;
 
-    GET DIAGNOSTICS v_assignments_retargeted = ROW_COUNT;
+    -- A review this call created and could not move was drafted for a submission superseded since,
+    -- whose current submission is already taken. It is removed, as the loop would have skipped its
+    -- draft, rather than left on the superseded submission. The work is not being unassigned, so no
+    -- auto-assign tombstone is recorded. Each of its rubric parts was created by this call too.
+    v_retarget_removed_ids := ARRAY(
+        SELECT unnest(v_retarget_skipped_ids)
+        INTERSECT
+        SELECT unnest(v_created_review_assignment_ids)
+    );
+    IF cardinality(v_retarget_removed_ids) > 0 THEN
+        SELECT count(*)::integer
+        INTO v_retarget_removed_parts
+        FROM public.review_assignment_rubric_parts rarp
+        WHERE rarp.review_assignment_id = ANY (v_retarget_removed_ids);
+
+        PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
+        DELETE FROM public.review_assignments ra
+        WHERE ra.id = ANY (v_retarget_removed_ids);
+        PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+
+        v_assignments_created := v_assignments_created - cardinality(v_retarget_removed_ids);
+        v_parts_created := v_parts_created - v_retarget_removed_parts;
+    END IF;
 
     -- (#1543 review L2) Track the reviews that replace automated ones only now. Tracked before Phase 2,
     -- one drafted on an inactive submission had its retarget above fire
@@ -505,6 +587,7 @@ BEGIN
         INSERT INTO public.auto_assigned_review_assignments (review_assignment_id, class_id)
         SELECT DISTINCT t.review_assignment_id, p_class_id
         FROM unnest(v_track_review_assignment_ids) AS t(review_assignment_id)
+        WHERE NOT (t.review_assignment_id = ANY (v_retarget_removed_ids))
         ON CONFLICT (review_assignment_id) DO NOTHING;
     END IF;
 
@@ -522,6 +605,13 @@ BEGIN
         'skipped_auto_assigned_submission_ids', to_jsonb(v_skipped_auto_assigned_submission_ids),
         'skipped_conflicts', v_skipped_conflicts,
         'skipped_conflict_submission_ids', to_jsonb(v_skipped_conflict_submission_ids),
+        'skipped_retargets', cardinality(v_retarget_skipped_ids),
+        'skipped_retarget_review_assignment_ids', to_jsonb(ARRAY(
+            SELECT t.id
+            FROM unnest(v_retarget_skipped_ids) AS t(id)
+            WHERE NOT (t.id = ANY (v_retarget_removed_ids))
+            ORDER BY t.id
+        )),
         'total_processed', jsonb_array_length(p_draft_assignments)
     );
 
@@ -556,7 +646,11 @@ student or a member of its group, by the engine''s rule (_submission_conflicted_
 replacing, conflicts are decided before the replaced grader''s reviews are removed, and a submission with a
 conflicted draft keeps the replaced grader. Every assignee must be an active grader or instructor of the class
 whose class role holds grade_submissions (_class_review_assignee_profile_ids, the engine''s pool rule);
-any other assignee refuses the call with insufficient_privilege, before anything is written or removed.';
+any other assignee refuses the call with insufficient_privilege, before anything is written or removed.
+A review on a superseded submission is moved onto the student''s current one, except when that already has a
+review of the rubric overlapping it (the same grader''s, or another''s where either covers the whole rubric or
+both cover a part): it stays, or is removed if this call created it, and is reported (skipped_retargets and
+skipped_retarget_review_assignment_ids, the ids of those left in place).';
 
 -- ---------------------------------------------------------------------------------------------
 -- 2. An escalated regrade request keeps its annotation counted when the rubric check is deleted

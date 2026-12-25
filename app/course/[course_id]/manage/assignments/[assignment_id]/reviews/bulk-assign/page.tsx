@@ -1894,6 +1894,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         total_processed: number;
         skipped_auto_assigned?: number;
         skipped_conflicts?: number;
+        skipped_retargets?: number;
       };
       await exclusionReviewAssignmentsController?.refetchAll();
       await referenceReviewAssignmentsController?.refetchAll();
@@ -1926,7 +1927,8 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
           submission_reviews_created: typedResult.submission_reviews_created,
           total_processed: typedResult.total_processed,
           skipped_auto_assigned: typedResult.skipped_auto_assigned ?? 0,
-          skipped_conflicts: typedResult.skipped_conflicts ?? 0
+          skipped_conflicts: typedResult.skipped_conflicts ?? 0,
+          skipped_retargets: typedResult.skipped_retargets ?? 0
         },
         level: "info"
       });

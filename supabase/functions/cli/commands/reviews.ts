@@ -916,8 +916,10 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
      * (their role is disabled or can't grade submissions). The current submission
      * is drafted to someone else; staff delete these rows on the Manage Review
      * Assignments page. After the write it also lists repairs bulk_assign_reviews
-     * skipped: `grading_conflict` for a conflict recorded meanwhile, and
-     * `auto_assigned` when grading automation gave the submission to another grader.
+     * skipped: `grading_conflict` for a conflict recorded meanwhile, `auto_assigned`
+     * when grading automation gave the stale submission to another grader, and
+     * `current_submission_assigned` when the current submission already had an
+     * overlapping review, as when automation assigned it after the plan was built.
      */
     stale_skipped: staleBlocked,
     unassignable: allocation?.unassignable ?? []
@@ -978,6 +980,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     skipped_conflict_submission_ids?: number[];
     skipped_auto_assigned?: number;
     skipped_auto_assigned_submission_ids?: number[];
+    skipped_retargets?: number;
+    skipped_retarget_review_assignment_ids?: number[];
   };
   if (result.success !== true) {
     throw new CLICommandError(
@@ -994,17 +998,21 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   // submission, which two rows can share, so read back where each row on a named stale
   // submission points now (reconcileRetargetOutcome). A skipped row is reported for clearing and
   // its deadline left alone (the RPC did not touch it); a repaired one keeps its deadline restore.
+  // The RPC also declines to move a row onto a current submission that already has an
+  // overlapping review, as when automation assigned it after the plan; it names those rows.
   const rpcSkipped = {
     conflictSubmissionIds: new Set(result.skipped_conflict_submission_ids ?? []),
-    autoAssignedSubmissionIds: new Set(result.skipped_auto_assigned_submission_ids ?? [])
+    autoAssignedSubmissionIds: new Set(result.skipped_auto_assigned_submission_ids ?? []),
+    retargetSkippedRowIds: new Set(result.skipped_retarget_review_assignment_ids ?? [])
   };
   const rowsToCheck = [
     ...new Set(
       retargetRows
         .filter(
           (row) =>
-            rpcSkipped.conflictSubmissionIds.has(row.rawSubmissionId) ||
-            rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId)
+            !rpcSkipped.retargetSkippedRowIds.has(row.rowId) &&
+            (rpcSkipped.conflictSubmissionIds.has(row.rawSubmissionId) ||
+              rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId))
         )
         .map((row) => row.rowId)
     )
@@ -1021,7 +1029,9 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   }
   const retargetOutcome = reconcileRetargetOutcome(retargetRows, rpcSkipped, currentSubmissionByRowId);
   for (const row of retargetOutcome.skippedRows) {
-    deadlinesToRestore.delete(row.review_assignment_id);
+    // A row the RPC declined to move had its deadline rewritten before that, so it is restored
+    // like a repaired one. The other skips happened before the RPC touched the row.
+    if (row.reason !== "current_submission_assigned") deadlinesToRestore.delete(row.review_assignment_id);
     staleBlocked.push(row);
   }
   const retargetedStale = retargetOutcome.retargetedCount;
@@ -1079,6 +1089,13 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
        */
       skipped_auto_assigned: result.skipped_auto_assigned ?? 0,
       skipped_auto_assigned_submission_ids: result.skipped_auto_assigned_submission_ids ?? [],
+      /**
+       * Reviews bulk_assign_reviews did not move onto the student's current submission because it
+       * already had an overlapping review. Repairs among them are listed in stale_skipped with
+       * reason `current_submission_assigned`. Any others were new drafts for a submission superseded
+       * while the command ran; the RPC did not keep them.
+       */
+      skipped_retargets: result.skipped_retargets ?? 0,
       result: rpcResult,
       deadlines_preserved: deadlinesRestored
     }

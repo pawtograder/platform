@@ -772,4 +772,39 @@ describe("reconcileRetargetOutcome", () => {
     ]);
     expect(outcome.unverifiedRowIds).toEqual([]);
   });
+  it("reports a repair the RPC would not move onto a current submission already assigned (#1543 delta L3)", () => {
+    // Grading automation assigned current submissions 200 and 201 after the plan was built. The
+    // RPC leaves rows 1 and 2 on their stale submissions and names them, so no read-back is needed
+    // (an empty map would otherwise leave them unverified). Row 2's stale submission is also in
+    // the conflict list, for another row; the RPC's own report for row 2 wins.
+    const rows = [
+      row({ rowId: 1 }),
+      row({ rowId: 2, assignee: "ta-2", rawSubmissionId: 101, activeSubmissionId: 201 })
+    ];
+    const outcome = reconcileRetargetOutcome(
+      rows,
+      { conflictSubmissionIds: [101], autoAssignedSubmissionIds: [], retargetSkippedRowIds: [1, 2] },
+      new Map()
+    );
+    expect(outcome).toEqual({
+      retargetedCount: 0,
+      skippedRows: [
+        {
+          review_assignment_id: 1,
+          assignee_profile_id: "ta-1",
+          stale_submission_id: 100,
+          submission_id: 200,
+          reason: "current_submission_assigned"
+        },
+        {
+          review_assignment_id: 2,
+          assignee_profile_id: "ta-2",
+          stale_submission_id: 101,
+          submission_id: 201,
+          reason: "current_submission_assigned"
+        }
+      ],
+      unverifiedRowIds: []
+    });
+  });
 });

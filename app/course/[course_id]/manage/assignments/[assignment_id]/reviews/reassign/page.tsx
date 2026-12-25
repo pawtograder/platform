@@ -669,6 +669,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       total_processed: number;
       skipped_auto_assigned?: number;
       skipped_conflicts?: number;
+      skipped_retargets?: number;
       error?: string;
     } | null;
 

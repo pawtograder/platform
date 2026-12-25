@@ -278,6 +278,7 @@ export function canBeAssignedReviews(
 export interface BulkAssignSkips {
   skipped_auto_assigned?: number | null;
   skipped_conflicts?: number | null;
+  skipped_retargets?: number | null;
 }
 
 function draftsWere(count: number): string {
@@ -289,7 +290,8 @@ function draftsWere(count: number): string {
  * it skipped none. The RPC skips a draft whose submission grading automation already gave to
  * another grader, and a draft whose grader has a grading conflict with the submission's student or
  * a member of its group. When reassigning, a submission with a conflicted draft stays with the
- * grader whose work was being moved.
+ * grader whose work was being moved. It also does not move a review from a superseded submission
+ * onto the student's current one when that already has an overlapping review.
  */
 export function describeBulkAssignSkips(
   result: BulkAssignSkips,
@@ -297,6 +299,7 @@ export function describeBulkAssignSkips(
 ): string | null {
   const autoAssigned = result.skipped_auto_assigned ?? 0;
   const conflicts = result.skipped_conflicts ?? 0;
+  const retargets = result.skipped_retargets ?? 0;
   const sentences: string[] = [];
   if (autoAssigned > 0) {
     sentences.push(
@@ -307,6 +310,11 @@ export function describeBulkAssignSkips(
     sentences.push(
       `${draftsWere(conflicts)} skipped because the grader has a grading conflict with the submission's student or a member of its group.` +
         (options.reassigning ? " Those submissions stay with the grader you were reassigning from." : "")
+    );
+  }
+  if (retargets > 0) {
+    sentences.push(
+      `${retargets} review${retargets === 1 ? "" : "s"} for a superseded submission ${retargets === 1 ? "was" : "were"} not moved to the student's current submission, which already has a review of the same work.`
     );
   }
   return sentences.length > 0 ? sentences.join(" ") : null;
