@@ -885,8 +885,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     retargeted_stale: retargetCount,
     /**
      * Stale assignments left in place because the replacement submission already
-     * has an assignment: retargeting would collide or duplicate. Clear them
-     * instead.
+     * has an assignment: retargeting would collide or duplicate. Staff delete them
+     * on the Manage Review Assignments page instead.
      */
     stale_collisions: staleCollisionCount,
     /**
@@ -894,7 +894,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
      * must not have the current submission: `grading_conflict` (a grading
      * conflict with, or being, one of its submitters) or `assignee_ineligible`
      * (their role is disabled or can't grade submissions). The current submission
-     * is drafted to someone else; clear these rows.
+     * is drafted to someone else; staff delete these rows on the Manage Review
+     * Assignments page.
      */
     stale_skipped: staleBlocked,
     unassignable: allocation?.unassignable ?? []

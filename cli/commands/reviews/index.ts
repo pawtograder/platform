@@ -292,7 +292,8 @@ export const builder = (yargs: Argv) => {
             logger.warning(
               `${data.stale_collisions} assignment(s) still point at a superseded submission whose ` +
                 "replacement is already assigned. Retargeting them would collide or duplicate the work — " +
-                "clear the stale ones instead."
+                "delete the stale ones on the assignment's Manage Review Assignments page (All Assignments tab) " +
+                "instead; the CLI has no command for it."
             );
           }
 
@@ -313,8 +314,9 @@ export const builder = (yargs: Argv) => {
           if (staleSkipped.length > 0) {
             logger.warning(
               `${staleSkipped.length} assignment(s) still point at a superseded submission and were not repointed, ` +
-                "because their grader must not have the current one. Clear these stale assignments; the current " +
-                "submissions go to other graders (run again if any is still unassigned)."
+                "because their grader must not have the current one. Delete these stale assignments on the " +
+                "assignment's Manage Review Assignments page (All Assignments tab); the current submissions go to " +
+                "other graders (run again if any is still unassigned)."
             );
             for (const entry of staleSkipped.slice(0, 10)) {
               const why =

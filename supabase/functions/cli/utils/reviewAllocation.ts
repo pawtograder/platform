@@ -389,8 +389,9 @@ export interface StaleRetargetPlan {
  *
  * A contested row is left alone rather than repaired: with the same assignee the retarget
  * collides, and with a different assignee two reviewers end up holding the same work.
- * Neither is fixable from here — the redundant stale row wants deleting, which is
- * `reviews clear`'s job — so it is reported instead.
+ * Neither is fixable from here — the redundant stale row wants deleting, which staff do on the
+ * assignment's Manage Review Assignments page, since the CLI has no command for it — so it is
+ * reported instead.
  */
 export function planStaleRetargets(
   rows: ExistingAssignmentRow[],
