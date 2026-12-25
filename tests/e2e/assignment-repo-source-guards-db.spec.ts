@@ -20,6 +20,7 @@ import {
   createClass,
   createUserInClass,
   getAuthTokenForUser,
+  setCourseFeature,
   supabase,
   TEST_HANDOUT_REPO,
   type TestingUser
@@ -67,6 +68,8 @@ async function makeAssignment(
     groups?: "groups" | "individual" | "both";
     /** false: a later switch to a repository mode queues the handout job. */
     skipRepoSetup?: boolean;
+    /** forgejo needs the course's cloud-workspaces feature. */
+    provider?: "github" | "forgejo";
   } = {}
 ): Promise<Assignment> {
   const {
@@ -75,7 +78,8 @@ async function makeAssignment(
     mode = "template_only_staff",
     source,
     groups = "groups",
-    skipRepoSetup = true
+    skipRepoSetup = true,
+    provider = "github"
   } = opts;
   const settings = await ok(
     supabase
@@ -103,6 +107,7 @@ async function makeAssignment(
         source_assignment_id: source ?? null,
         template_repo: noRepos ? null : handout,
         skip_repo_setup: skipRepoSetup,
+        git_provider: provider,
         ...(noRepos ? NO_PROTECTION : {})
       })
       .select("*")
@@ -328,6 +333,43 @@ test.describe("assignments without a repository source (#1282)", () => {
       );
       const unchanged = await ok(supabase.from("assignments").select("repo_mode").eq("id", noJob.id).single());
       expect(unchanged.repo_mode).toBe("none");
+    });
+
+    test("refuses the switch when no handout job would come: no GitHub organization, or a handout already set up", async () => {
+      // skip_repo_setup is off on both, so only the condition under test stops the job.
+      const readyHandout = await makeAssignment(course, { mode: "none", skipRepoSetup: false });
+      await ok(
+        supabase
+          .from("assignment_repo_setup")
+          .upsert(
+            { assignment_id: readyHandout.id, class_id: course.id, kind: "handout", state: "ready" },
+            { onConflict: "assignment_id,kind" }
+          )
+      );
+      const withReadyRow = await update(readyHandout.id, { repo_mode: "template_only_staff" }, instructorClient);
+      expect(withReadyRow.error?.code, "a ready handout row").toBe("23514");
+
+      const noOrg = await makeAssignment(course, { mode: "none", skipRepoSetup: false });
+      await ok(supabase.from("classes").update({ github_org: null }).eq("id", course.id));
+      const withoutOrg = await update(noOrg.id, { repo_mode: "template_only_staff" }, instructorClient);
+      expect(withoutOrg.error?.code, "no GitHub organization").toBe("23514");
+
+      const modes = await ok(supabase.from("assignments").select("repo_mode").in("id", [readyHandout.id, noOrg.id]));
+      expect(modes.map((a) => a.repo_mode)).toEqual(["none", "none"]);
+    });
+
+    test("on Forgejo, allows the switch to a template handout, which the Retry button creates", async () => {
+      await setCourseFeature(course.id, "cloud-workspaces", true);
+      const assignment = await makeAssignment(course, { mode: "none", provider: "forgejo" });
+      const switched = await ok(update(assignment.id, { repo_mode: "template_only_staff" }, instructorClient));
+      expect(switched.repo_mode).toBe("template_only_staff");
+      expect(switched.template_repo).toBeNull();
+
+      // Forgejo makes a handout for template_only_staff only, so nothing would come for forks.
+      const forks = await makeAssignment(course, { mode: "none", provider: "forgejo" });
+      const refused = await update(forks.id, { repo_mode: "template_with_student_forks" }, instructorClient);
+      expect(refused.error?.code).toBe("23514");
+      expect(refused.error?.message).toContain("is already released");
     });
 
     test("leaves the creation window open, and an assignment already in the state editable", async () => {

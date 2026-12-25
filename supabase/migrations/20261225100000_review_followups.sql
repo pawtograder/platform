@@ -12,6 +12,9 @@
 --     user_roles row is deleted.
 --   * create_regrade_request keeps a comment's fractional points as the request's initial points.
 --
+-- #1538 (20261224150000_assignment_repo_source_guards.sql), assignments without a repository source:
+--   * A released Forgejo assignment may switch from no repositories to template_only_staff again.
+--
 -- #1531: two comments in 20261224100000_assignment_groups_realtime.sql are wrong, and an applied migration cannot be
 -- edited (migrate.sh refuses to deploy when an applied file's hash changes). Nothing here changes; the corrections:
 --   * "Students get nothing: their group widgets do not read this cache." The student assignment page finds the
@@ -436,6 +439,75 @@ $function$;
 
 REVOKE ALL ON FUNCTION public.create_regrade_request(uuid, bigint, bigint, bigint) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.create_regrade_request(uuid, bigint, bigint, bigint) TO authenticated, service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 3. A released Forgejo assignment may switch from no repositories to a template handout
+-- ---------------------------------------------------------------------------------------------
+-- assignments_require_repo_source: from 20261224150000_assignment_repo_source_guards.sql. It allowed a released
+-- assignment without repositories to switch to a template mode only when that update queues the GitHub handout job,
+-- so on Forgejo the switch was refused with "already released": the instructor had to move the release date to the
+-- future, save, click Retry and release again. On staging before 20261224150000 the switch saved, and the setup
+-- panel showed the missing Forgejo handout with a Retry button, which calls assignment-create-handout-repo. That is
+-- allowed again for template_only_staff, the only mode Forgejo creates a handout for. Until Retry runs, every path
+-- that queues repository work skips an assignment without a source, as for a new assignment. The allowance now
+-- reads:
+--   * the switch is from none/no_submission and no handout setup row is ready; and
+--   * on GitHub, to template_only_staff or template_with_student_forks with skip_repo_setup off and a GitHub
+--     organization on the course (the conditions under which enqueue_assignment_repo_setup_on_repo_mode_change
+--     queues the job); or on Forgejo, to template_only_staff.
+create or replace function public.assignments_require_repo_source()
+returns trigger
+language plpgsql
+-- Definer, so that the classes and assignment_repo_setup reads below see the rows whatever the caller's RLS.
+security definer
+set search_path = ''
+as $$
+declare
+  v_was_released boolean := old.release_date is null or old.release_date <= now();
+begin
+  if new.release_date > now()
+     or public.assignment_has_repo_source(new.repo_mode, new.template_repo, new.source_assignment_id) then
+    return new;
+  end if;
+  -- Already released without a source.
+  if v_was_released
+     and not public.assignment_has_repo_source(old.repo_mode, old.template_repo, old.source_assignment_id) then
+    return new;
+  end if;
+  -- The handout comes after this update: on GitHub a job this update queues, on Forgejo the Retry button.
+  if old.repo_mode in ('none', 'no_submission')
+     and not exists (select 1 from public.assignment_repo_setup s
+                      where s.assignment_id = new.id and s.kind = 'handout' and s.state = 'ready')
+     and ((new.git_provider <> 'forgejo'
+           and new.repo_mode in ('template_only_staff', 'template_with_student_forks')
+           and not new.skip_repo_setup
+           and exists (select 1 from public.classes c
+                        where c.id = new.class_id and nullif(c.github_org, '') is not null))
+          or (new.git_provider = 'forgejo' and new.repo_mode = 'template_only_staff')) then
+    return new;
+  end if;
+
+  if new.repo_mode = 'fork_from_prior_assignment' then
+    if v_was_released then
+      raise exception 'This assignment is already released, and after this change it would fork student repositories from an earlier assignment without one being chosen. Choose the assignment to fork from, or a configuration without repositories.'
+        using errcode = 'check_violation';
+    end if;
+    raise exception 'This assignment forks student repositories from an earlier assignment, but no earlier assignment is chosen, so it can''t be released. Choose the assignment to fork from, or a configuration without repositories.'
+      using errcode = 'check_violation';
+  end if;
+  if v_was_released then
+    raise exception 'This assignment is already released, and after this change it would create student repositories with no handout repository to create them from. Choose a configuration without repositories, or move the release date to the future, save, and release the assignment once its handout exists.'
+      using errcode = 'check_violation';
+  end if;
+  raise exception 'This assignment creates student repositories but has no handout repository, so it can''t be released. Choose a configuration without repositories, or move the release date to the future, save, and release the assignment once its handout exists.'
+    using errcode = 'check_violation';
+end;
+$$;
+
+comment on function public.assignments_require_repo_source() is
+  'Refuses an assignments update that newly leaves a released assignment set to create repositories with no handout or source assignment and no handout coming (#1282). Inserts, updates to an assignment already in that state, a switch from no repositories to a template mode that queues the GitHub handout job, and a Forgejo switch from no repositories to template_only_staff (its handout comes from the Retry button) are allowed.';
+
+revoke all on function public.assignments_require_repo_source() from public, anon, authenticated;
 
 -- ---------------------------------------------------------------------------------------------
 -- Triggers last: their locks are held until the deploy commits.
