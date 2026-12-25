@@ -14584,6 +14584,15 @@ export type Database = {
       };
     };
     Functions: {
+      _active_early_finalization_at: {
+        Args: {
+          p_assignment_group_id: number;
+          p_assignment_id: number;
+          p_excluded_exception_ids?: number[];
+          p_profile_id: string;
+        };
+        Returns: string;
+      };
       _auto_assign_reviews_for_assignment: {
         Args: { p_assignment_id: number };
         Returns: Json;
@@ -14692,6 +14701,18 @@ export type Database = {
         };
         Returns: boolean;
       };
+      _final_due_date: {
+        Args: {
+          p_assignment_group_id: number;
+          p_assignment_id: number;
+          p_base_due_date?: string;
+          p_base_minutes_due_after_lab?: number;
+          p_cap_at_early_finalization?: boolean;
+          p_excluded_exception_ids?: number[];
+          p_profile_id: string;
+        };
+        Returns: string;
+      };
       _grade_targets_for_submission: {
         Args: { p_submission_id: number };
         Returns: string[];
@@ -14699,6 +14720,14 @@ export type Database = {
       _grader_result_errors_indicate_failure: {
         Args: { p_errors: Json };
         Returns: boolean;
+      };
+      _group_assignment_late_tokens_used: {
+        Args: {
+          p_assignment_group_id: number;
+          p_assignment_id: number;
+          p_profile_id: string;
+        };
+        Returns: number;
       };
       _help_request_public_payload: {
         Args: {
@@ -15344,6 +15373,14 @@ export type Database = {
           queue_depth: number;
         }[];
       };
+      calculate_uncapped_final_due_date: {
+        Args: {
+          assignment_group_id_param?: number;
+          assignment_id_param: number;
+          student_profile_id_param: string;
+        };
+        Returns: string;
+      };
       call_cache_invalidate: { Args: { tags: string[] }; Returns: undefined };
       call_edge_function_internal: {
         Args: {
@@ -15853,6 +15890,20 @@ export type Database = {
           p_assignment_group_id: number;
           p_assignment_id: number;
           p_profile_id: string;
+        };
+        Returns: number;
+      };
+      create_push_direct_submission_row: {
+        Args: {
+          p_assignment_group_id?: number;
+          p_assignment_id: number;
+          p_bypass_early_finalization?: boolean;
+          p_class_id: number;
+          p_is_not_graded?: boolean;
+          p_profile_id?: string;
+          p_repository: string;
+          p_repository_id: number;
+          p_sha: string;
         };
         Returns: number;
       };
@@ -16749,6 +16800,10 @@ export type Database = {
           submissions_with_comments: number;
         }[];
       };
+      get_group_assignment_late_tokens_used: {
+        Args: { p_assignment_group_id: number; p_assignment_id: number };
+        Returns: number;
+      };
       get_instructor_dashboard_overview_metrics: {
         Args: { p_class_id: number; p_now?: string };
         Returns: {
@@ -17314,6 +17369,10 @@ export type Database = {
         };
         Returns: number;
       };
+      insert_assignment_due_date_exceptions_batch: {
+        Args: { p_include_finalized?: boolean; p_rows: Json };
+        Returns: number[];
+      };
       insert_discord_message: {
         Args: {
           p_class_id: number;
@@ -17644,6 +17703,7 @@ export type Database = {
       };
       promote_push_direct_submission: {
         Args: {
+          p_bypass_early_finalization?: boolean;
           p_expected_promotion_version: number;
           p_newer_than_submission_id: number;
           p_submission_id: number;
