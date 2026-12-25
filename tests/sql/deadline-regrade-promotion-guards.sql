@@ -1462,6 +1462,44 @@ BEGIN
   PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
 END $$;
 
+-- 14e. ned asks for a regrade of a2 (2.5 points). The request starts at 2.5, not 3, so opening it
+--      reports no hand-graded points. (#815 review, L2.) The instructor resolves it at 2: the
+--      decision writes the comment's points as the function owner, which is not stamped, and the
+--      half point is hand grading.
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('ned'));
+DO $$
+DECLARE v_req bigint;
+BEGIN
+  v_req := public.create_regrade_request(pg_temp.p('ned'), NULL, pg_temp.n14('a2'), NULL);
+  INSERT INTO ids VALUES ('n14_req2', v_req);
+  PERFORM public.update_regrade_request_status(v_req, 'opened', pg_temp.p('ned'));
+END $$;
+RESET ROLE;
+DO $$
+DECLARE v jsonb := pg_temp.ned_state();
+BEGIN
+  PERFORM pg_temp.ok((SELECT initial_points = 2.5 FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req2')),
+    'a regrade request keeps the comment''s 2.5 points');
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 1 AND (v->>'hand_points')::numeric = 0,
+    'an opened request that has not changed the points adds no hand-graded points');
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  PERFORM public.update_regrade_request_status(pg_temp.n14('req2'), 'resolved', pg_temp.p('instructor'), 2);
+END $$;
+RESET ROLE;
+DO $$
+DECLARE c record; v jsonb := pg_temp.ned_state();
+BEGIN
+  SELECT * INTO c FROM public.submission_comments WHERE id = pg_temp.n14('a2');
+  PERFORM pg_temp.ok(c.points = 2 AND c.edited_at IS NULL, 'a regrade decision''s write of the points is not stamped');
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 1 AND (v->>'hand_points')::numeric = 0.5,
+    'the half point the decision took off is hand-graded');
+END $$;
+
 RESET ROLE;
 \echo deadline-regrade-promotion-guards: all checks passed
 ROLLBACK;
