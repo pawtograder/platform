@@ -2,8 +2,6 @@
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import {
   Assignment,
-  AssignmentDueDateException,
-  AssignmentGroupMembersWithGroup,
   ClassSection,
   Course,
   Submission,
@@ -28,6 +26,7 @@ import HistoryPage from "./historyList";
 import { formatInTimeZone } from "date-fns-tz";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
+import { useIsTableControllerReady, useTableControllerTableValues } from "@/lib/TableController";
 import { LuCheck } from "react-icons/lu";
 import MdEditor from "@/components/ui/md-editor";
 /* types */
@@ -226,6 +225,9 @@ function EmailsInnerPage() {
     filters: [{ field: "class_id", operator: "eq", value: course_id }],
     queryOptions: {
       enabled: !!course_id
+    },
+    pagination: {
+      pageSize: 1000
     }
   });
 
@@ -234,6 +236,9 @@ function EmailsInnerPage() {
     filters: [{ field: "class_id", operator: "eq", value: course_id }],
     queryOptions: {
       enabled: !!course_id
+    },
+    pagination: {
+      pageSize: 1000
     }
   });
 
@@ -255,6 +260,9 @@ function EmailsInnerPage() {
         : [],
     queryOptions: {
       enabled: !!labSectionsData?.data && labSectionsData.data.length > 0
+    },
+    pagination: {
+      pageSize: 1000
     }
   });
 
@@ -266,31 +274,38 @@ function EmailsInnerPage() {
     }
   });
 
-  const { data: dueDateExceptions } = useList<AssignmentDueDateException>({
-    resource: "assignment_due_date_exceptions",
-    meta: {
-      select: "*"
-    },
-    filters: [{ field: "class_id", operator: "eq", value: course_id }],
-    queryOptions: {
-      enabled: !!course_id
-    }
-  });
-
-  const { data: groups } = useList<AssignmentGroupMembersWithGroup>({
-    resource: "assignment_groups_members",
-    queryOptions: { enabled: !!assignment },
-    meta: { select: "*, assignment_groups(*)" },
-    pagination: { pageSize: 1000 },
-    filters: [{ field: "assignment_id", operator: "eq", value: assignment?.id }]
-  });
-
   const courseController = useCourseController();
+  // Due-date exceptions and groups come from CourseController's TableControllers, which fetch
+  // every page. The useList calls they replace returned only the first page (10 exception rows),
+  // so {due_date} silently dropped most extensions. Preparing an assignment email waits for them,
+  // and for the lab schedule when the deadline is lab-relative, so no preview is built from
+  // partial data.
+  const allDueDateExceptions = useTableControllerTableValues(courseController.assignmentDueDateExceptions);
+  const allAssignmentGroups = useTableControllerTableValues(courseController.assignmentGroupsWithMembers);
+  const exceptionsReady = useIsTableControllerReady(courseController.assignmentDueDateExceptions);
+  const groupsReady = useIsTableControllerReady(courseController.assignmentGroupsWithMembers);
+  const userRolesReady = useIsTableControllerReady(courseController.userRolesWithProfiles);
+  const labSectionsReady = useIsTableControllerReady(courseController.labSections);
+  const labSectionMeetingsReady = useIsTableControllerReady(courseController.labSectionMeetings);
+  const labScheduleReady = userRolesReady && labSectionsReady && labSectionMeetingsReady;
+
+  const needsAssignmentDeadlineData =
+    Boolean(assignment) && (choice?.value === Audience.Submitted || choice?.value === Audience.NotSubmitted);
+  const deadlineDataReady =
+    !needsAssignmentDeadlineData ||
+    (exceptionsReady && groupsReady && (assignment?.minutes_due_after_lab == null || labScheduleReady));
 
   /**
    * Adds all mail to the "preview" section based on the current values in form.
    */
   const prepareMail = () => {
+    if (!deadlineDataReady) {
+      toaster.warning({
+        title: "Still loading deadline data",
+        description: "Wait a moment for groups and due-date exceptions to finish loading."
+      });
+      return;
+    }
     const batch = addBatch({
       subject: subjectLine,
       body: body,
@@ -381,14 +396,14 @@ function EmailsInnerPage() {
    * @returns due date in timezone OR null if no assignment
    */
   const userDueDate = (profile_id: string, group_id?: number) => {
-    if (!assignment || !dueDateExceptions || !userRolesData) {
+    if (!assignment || !exceptionsReady || !groupsReady) {
       return null;
     }
 
     let effectiveDueDate: Date;
 
-    // Calculate the lab-aware effective due date if CourseController is loaded
-    if (courseController.labSectionMeetings.ready) {
+    // Calculate the lab-aware effective due date once the roles and lab schedule it reads are loaded
+    if (labScheduleReady) {
       effectiveDueDate = courseController.calculateEffectiveDueDate(assignment, {
         studentPrivateProfileId: profile_id
       });
@@ -398,7 +413,7 @@ function EmailsInnerPage() {
     }
 
     // Apply due date exceptions on top of the lab-aware due date
-    const myExceptionsForAssignment = dueDateExceptions.data.filter((exception) => {
+    const myExceptionsForAssignment = allDueDateExceptions.filter((exception) => {
       return (
         (exception.student_id === profile_id || exception.assignment_group_id === group_id) &&
         exception.assignment_id === assignment.id
@@ -413,17 +428,19 @@ function EmailsInnerPage() {
 
   /**
    * Determines the group the user is in for the assignment in useState
-   * @param user_id user
+   * @param profile_id user's private profile id
    * @returns group or null
    */
-  const userGroup = (user_id: string) => {
-    const myProfileId = userRolesData?.data.find((role) => {
-      return role.user_id === user_id;
-    })?.private_profile_id;
+  const userGroup = (profile_id: string) => {
+    if (!assignment) {
+      return null;
+    }
     return (
-      groups?.data.find((groupmember) => {
-        return groupmember.profile_id === myProfileId;
-      })?.assignment_groups ?? null
+      allAssignmentGroups.find(
+        (group) =>
+          group.assignment_id === assignment.id &&
+          (group.assignment_groups_members ?? []).some((member) => member.profile_id === profile_id)
+      ) ?? null
     );
   };
 
@@ -853,6 +870,7 @@ function EmailsInnerPage() {
                 !choice.value ||
                 !subjectLine ||
                 !body ||
+                !deadlineDataReady ||
                 (choice.value === Audience.Tag && !tag) ||
                 ((choice.value === Audience.Submitted || choice.value === Audience.NotSubmitted) && !assignment)
               }
