@@ -1,10 +1,17 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Database } from "@/utils/supabase/SupabaseTypes";
 import {
   ASSIGNEE_POOL_OPTIONS,
   canBeAssignedReviews,
   describeBulkAssignSkips,
+  describeUnreadyDraftRemoval,
+  EMPTY_SUBMISSION_READINESS,
+  findUnreadyActiveSubmissionIds,
   formatHoursDuration,
   gradingRoleIdsFrom,
   isStaffEligibleForPool,
+  isSubmissionKnownUnready,
+  isSubmissionReadinessVerified,
   MAX_OVERDUE_GRACE_HOURS,
   MAX_OVERDUE_INTERVAL_HOURS,
   MAX_REVIEW_DUE_HOURS,
@@ -13,12 +20,18 @@ import {
   MIN_UPCOMING_HOURS,
   poolLabel,
   resolveReminderSettingsDraft,
+  submissionReadinessCandidatesFromKey,
+  submissionReadinessKey,
+  SubmissionReadinessCheckError,
   validateGraderSubsetForPool,
   validateGradingProfileDraft,
   validateReminderSettingsDraft,
+  watchSubmissionReadiness,
   type GradingProfileDraft,
   type ReminderSettingsDraft,
-  type StaffMemberOption
+  type StaffMemberOption,
+  type SubmissionReadiness,
+  type SubmissionReadinessCandidate
 } from "@/lib/gradingAutomation";
 
 describe("gradingAutomation helpers", () => {
@@ -335,6 +348,448 @@ describe("gradingAutomation helpers", () => {
 
     it("refuses everyone until the role capabilities have loaded", () => {
       expect(canBeAssignedReviews({ role: "instructor", disabled: false, class_role_id: 20 }, new Set())).toBe(false);
+    });
+  });
+
+  describe("findUnreadyActiveSubmissionIds", () => {
+    type QueryResult = { data: unknown[] | null; error: { message: string } | null };
+    type Handler = (ids: ReadonlyArray<number>) => Promise<QueryResult>;
+
+    function makeMockSupabase(
+      handlers: {
+        submissions?: Handler;
+        submission_files?: Handler;
+        workflow_run_error?: Handler;
+        exam_scanned_submissions?: Handler;
+        deferred_replacements?: Handler;
+      },
+      calls: Array<{ source: string; ids: ReadonlyArray<number> }> = []
+    ): SupabaseClient<Database> {
+      const empty: Handler = async () => ({ data: [], error: null });
+      const chain = (source: string, handler: Handler | undefined) => {
+        let ids: ReadonlyArray<number> = [];
+        const builder = {
+          select: () => builder,
+          in: (_column: string, values: ReadonlyArray<number>) => {
+            ids = values;
+            return builder;
+          },
+          is: () => builder,
+          order: () => builder,
+          range: () => builder,
+          limit: () => builder,
+          then: (onFulfilled: (value: QueryResult) => unknown, onRejected?: (reason: unknown) => unknown) => {
+            calls.push({ source, ids });
+            return (handler ?? empty)(ids).then(onFulfilled, onRejected);
+          }
+        };
+        return builder;
+      };
+      return {
+        from: (table: string) => {
+          if (
+            table === "submissions" ||
+            table === "submission_files" ||
+            table === "workflow_run_error" ||
+            table === "exam_scanned_submissions"
+          ) {
+            return chain(table, handlers[table]);
+          }
+          throw new Error(`Unexpected table: ${table}`);
+        },
+        rpc: (fn: string) => {
+          if (fn === "list_live_deferred_replacement_submissions") {
+            return chain("deferred_replacements", handlers.deferred_replacements);
+          }
+          throw new Error(`Unexpected rpc: ${fn}`);
+        }
+      } as unknown as SupabaseClient<Database>;
+    }
+
+    async function readinessError(promise: Promise<unknown>): Promise<SubmissionReadinessCheckError> {
+      try {
+        await promise;
+      } catch (err) {
+        expect(err).toBeInstanceOf(SubmissionReadinessCheckError);
+        return err as SubmissionReadinessCheckError;
+      }
+      throw new Error("Expected SubmissionReadinessCheckError");
+    }
+
+    it("excludes every submission, GitHub Actions ones included, when the deferred-replacement check fails", async () => {
+      const client = makeMockSupabase({
+        submission_files: async () => ({ data: [{ submission_id: 2 }], error: null }),
+        deferred_replacements: async () => ({ data: null, error: { message: "statement timeout" } })
+      });
+      const candidates = [
+        {
+          id: 1,
+          profile_id: "p1",
+          assignment_group_id: null,
+          ingestion_pending: false,
+          submitted_via: "git",
+          run_number: 5
+        },
+        {
+          id: 2,
+          profile_id: "p2",
+          assignment_group_id: null,
+          ingestion_pending: false,
+          submitted_via: "upload",
+          run_number: 1
+        }
+      ];
+
+      const err = await readinessError(findUnreadyActiveSubmissionIds(client, candidates, 99));
+      expect(err.failedChecks).toEqual(["deferred_replacements"]);
+      expect([...err.unreadySubmissionIds].sort()).toEqual([1, 2]);
+    });
+
+    it("isolates a submission_files failure while still applying deferred replacements to other submissions", async () => {
+      const client = makeMockSupabase({
+        submission_files: async () => ({ data: null, error: { message: "upload check timeout" } }),
+        deferred_replacements: async () => ({
+          data: [{ id: 999, profile_id: "p3", assignment_group_id: null }],
+          error: null
+        })
+      });
+      const candidates = [
+        {
+          id: 1,
+          profile_id: "p1",
+          assignment_group_id: null,
+          ingestion_pending: false,
+          submitted_via: "git",
+          run_number: 5
+        },
+        {
+          id: 2,
+          profile_id: "p2",
+          assignment_group_id: null,
+          ingestion_pending: false,
+          submitted_via: "upload",
+          run_number: 1
+        },
+        {
+          id: 3,
+          profile_id: "p3",
+          assignment_group_id: null,
+          ingestion_pending: false,
+          submitted_via: "git",
+          run_number: 6
+        }
+      ];
+
+      const err = await readinessError(findUnreadyActiveSubmissionIds(client, candidates, 99));
+      expect(err.failedChecks).toEqual(["submission_files"]);
+      expect(err.unreadySubmissionIds.has(1)).toBe(false); // verified ready GitHub Actions submission
+      expect(err.unreadySubmissionIds.has(2)).toBe(true); // unverified upload
+      expect(err.unreadySubmissionIds.has(3)).toBe(true); // live deferred replacement syncing
+    });
+
+    it("re-reads submissions still seen as pending and accepts the ones whose ingestion finished", async () => {
+      const client = makeMockSupabase({
+        submissions: async () => ({
+          data: [
+            { id: 10, is_active: true, ingestion_pending: false, submitted_via: "git", run_number: 2 },
+            { id: 11, is_active: true, ingestion_pending: true, submitted_via: "git", run_number: 3 }
+          ],
+          error: null
+        })
+      });
+      const candidates = [
+        {
+          id: 10,
+          profile_id: "p10",
+          assignment_group_id: null,
+          ingestion_pending: true,
+          submitted_via: "git",
+          run_number: 2
+        },
+        {
+          id: 11,
+          profile_id: "p11",
+          assignment_group_id: null,
+          ingestion_pending: true,
+          submitted_via: "git",
+          run_number: 3
+        }
+      ];
+
+      const unready = await findUnreadyActiveSubmissionIds(client, candidates, 99);
+      expect([...unready]).toEqual([11]);
+    });
+
+    it("keeps a submission out when recheckActiveStatus finds it was demoted", async () => {
+      const client = makeMockSupabase({
+        submissions: async () => ({
+          data: [{ id: 20, is_active: false, ingestion_pending: false, submitted_via: "git", run_number: 4 }],
+          error: null
+        })
+      });
+      const candidates = [
+        {
+          id: 20,
+          profile_id: "p20",
+          assignment_group_id: null,
+          ingestion_pending: false,
+          submitted_via: "git",
+          run_number: 4
+        }
+      ];
+
+      const unready = await findUnreadyActiveSubmissionIds(client, candidates, 99, { recheckActiveStatus: true });
+      expect(unready.has(20)).toBe(true);
+    });
+
+    it("flags fileless upload and pull-request submissions, push-direct rejections and unfinalized exam scans", async () => {
+      const calls: Array<{ source: string; ids: ReadonlyArray<number> }> = [];
+      const client = makeMockSupabase(
+        {
+          submission_files: async () => ({ data: [{ submission_id: 1 }], error: null }),
+          workflow_run_error: async () => ({ data: [{ submission_id: 4 }], error: null }),
+          exam_scanned_submissions: async () => ({ data: [{ submission_id: 6 }], error: null })
+        },
+        calls
+      );
+      const candidates: SubmissionReadinessCandidate[] = [
+        { id: 1, submitted_via: "upload", run_number: 0 },
+        { id: 2, submitted_via: "upload", run_number: 0 },
+        { id: 3, submitted_via: "pr", run_number: 0 },
+        { id: 4, submitted_via: "git", run_number: 0 },
+        { id: 5, submitted_via: "git", run_number: 0 },
+        { id: 6, submitted_via: "manual", run_number: 0 },
+        { id: 7, submitted_via: "manual", run_number: 0 },
+        { id: 8, submitted_via: "git", run_number: 3 }
+      ];
+
+      const unready = await findUnreadyActiveSubmissionIds(client, candidates);
+      expect([...unready].sort()).toEqual([2, 3, 4, 6]);
+      expect(calls.find((c) => c.source === "submission_files")?.ids).toEqual([1, 2, 3]);
+      expect(calls.find((c) => c.source === "workflow_run_error")?.ids).toEqual([4, 5]);
+      expect(calls.find((c) => c.source === "exam_scanned_submissions")?.ids).toEqual([6, 7]);
+      // No assignment id: the deferred-replacement lookup is skipped.
+      expect(calls.some((c) => c.source === "deferred_replacements")).toBe(false);
+    });
+
+    it("re-asks only for submissions not yet seen after a full page of files", async () => {
+      const calls: Array<{ source: string; ids: ReadonlyArray<number> }> = [];
+      const client = makeMockSupabase(
+        {
+          submission_files: async (ids) =>
+            ids.includes(1)
+              ? { data: Array.from({ length: 1000 }, () => ({ submission_id: 1 })), error: null }
+              : { data: [], error: null }
+        },
+        calls
+      );
+      const unready = await findUnreadyActiveSubmissionIds(client, [
+        { id: 1, submitted_via: "upload" },
+        { id: 2, submitted_via: "upload" }
+      ]);
+      expect([...unready]).toEqual([2]);
+      expect(calls.filter((c) => c.source === "submission_files").map((c) => c.ids)).toEqual([[1, 2], [2]]);
+    });
+
+    it("does not block a submission on its own deferred row, but blocks group siblings on the group's", async () => {
+      const client = makeMockSupabase({
+        deferred_replacements: async () => ({
+          data: [
+            { id: 30, profile_id: "p30", assignment_group_id: null },
+            { id: 41, profile_id: "p40", assignment_group_id: 7 }
+          ],
+          error: null
+        })
+      });
+      const unready = await findUnreadyActiveSubmissionIds(
+        client,
+        [
+          { id: 30, profile_id: "p30", assignment_group_id: null, submitted_via: "git", run_number: 2 },
+          { id: 40, profile_id: "p40", assignment_group_id: 7, submitted_via: "git", run_number: 2 },
+          { id: 50, profile_id: "p50", assignment_group_id: null, submitted_via: "git", run_number: 2 }
+        ],
+        99
+      );
+      expect([...unready]).toEqual([40]);
+    });
+
+    describe("watchSubmissionReadiness", () => {
+      beforeEach(() => {
+        jest.useFakeTimers();
+      });
+      afterEach(() => {
+        jest.useRealTimers();
+      });
+
+      function track(): {
+        readonly state: SubmissionReadiness;
+        onChange: (u: (p: SubmissionReadiness) => SubmissionReadiness) => void;
+      } {
+        let state = EMPTY_SUBMISSION_READINESS;
+        return {
+          get state() {
+            return state;
+          },
+          onChange: (update) => {
+            state = update(state);
+          }
+        };
+      }
+
+      it("waits for the debounce, then polls only the submissions found not ready", async () => {
+        const calls: Array<{ source: string; ids: ReadonlyArray<number> }> = [];
+        let pending = true;
+        const client = makeMockSupabase(
+          {
+            submissions: async () => ({
+              data: [{ id: 2, is_active: true, ingestion_pending: pending, submitted_via: "git", run_number: 1 }],
+              error: null
+            })
+          },
+          calls
+        );
+        const candidates: SubmissionReadinessCandidate[] = [
+          { id: 1, submitted_via: "git", run_number: 1, ingestion_pending: false },
+          { id: 2, submitted_via: "git", run_number: 1, ingestion_pending: true }
+        ];
+        const tracker = track();
+        const stop = watchSubmissionReadiness({
+          supabase: client,
+          assignmentId: 99,
+          candidates,
+          onChange: tracker.onChange
+        });
+
+        await jest.advanceTimersByTimeAsync(499);
+        expect(calls).toHaveLength(0);
+        expect(isSubmissionReadinessVerified(candidates, tracker.state)).toBe(false);
+
+        await jest.advanceTimersByTimeAsync(1);
+        expect(isSubmissionReadinessVerified(candidates, tracker.state)).toBe(true);
+        expect(isSubmissionKnownUnready(candidates[0], tracker.state)).toBe(false);
+        expect(isSubmissionKnownUnready(candidates[1], tracker.state)).toBe(true);
+        const afterFirst = tracker.state;
+
+        calls.length = 0;
+        await jest.advanceTimersByTimeAsync(10_000);
+        // The poll re-reads only submission 2, and nothing changed, so the state is the same object.
+        expect(calls.filter((c) => c.source === "submissions").map((c) => c.ids)).toEqual([[2]]);
+        expect(tracker.state).toBe(afterFirst);
+
+        pending = false;
+        await jest.advanceTimersByTimeAsync(10_000);
+        // The page still sees submission 2 as pending, but the database reported it finished.
+        expect(isSubmissionKnownUnready(candidates[1], tracker.state)).toBe(false);
+
+        calls.length = 0;
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(calls).toHaveLength(0);
+        stop();
+      });
+
+      it("excludes what a failed check could not clear, says so, and checks everything again on the next poll", async () => {
+        let fail = true;
+        const client = makeMockSupabase({
+          deferred_replacements: async () =>
+            fail ? { data: null, error: { message: "timeout" } } : { data: [], error: null }
+        });
+        const candidates: SubmissionReadinessCandidate[] = [
+          { id: 1, profile_id: "p1", submitted_via: "git", run_number: 1 },
+          { id: 2, profile_id: "p2", submitted_via: "git", run_number: 1 }
+        ];
+        const tracker = track();
+        const stop = watchSubmissionReadiness({
+          supabase: client,
+          assignmentId: 99,
+          candidates,
+          onChange: tracker.onChange
+        });
+
+        await jest.advanceTimersByTimeAsync(500);
+        expect(tracker.state.checkFailed).toBe(true);
+        expect(isSubmissionReadinessVerified(candidates, tracker.state)).toBe(true);
+        expect(candidates.every((c) => isSubmissionKnownUnready(c, tracker.state))).toBe(true);
+
+        fail = false;
+        await jest.advanceTimersByTimeAsync(10_000);
+        expect(tracker.state.checkFailed).toBe(false);
+        expect(candidates.some((c) => isSubmissionKnownUnready(c, tracker.state))).toBe(false);
+        stop();
+      });
+
+      it("reports nothing after it is stopped", async () => {
+        const client = makeMockSupabase({});
+        const onChange = jest.fn();
+        const stop = watchSubmissionReadiness({
+          supabase: client,
+          assignmentId: 99,
+          candidates: [{ id: 1, submitted_via: "git", run_number: 1 }],
+          onChange
+        });
+        stop();
+        await jest.advanceTimersByTimeAsync(60_000);
+        expect(onChange).not.toHaveBeenCalled();
+      });
+    });
+  });
+
+  describe("submissionReadinessKey", () => {
+    it("ignores order and fields readiness does not read, and round-trips the candidates", () => {
+      const a = [
+        {
+          id: 2,
+          profile_id: "p2",
+          assignment_group_id: null,
+          ingestion_pending: false,
+          submitted_via: "git",
+          run_number: 1,
+          sha: "x"
+        },
+        {
+          id: 1,
+          profile_id: null,
+          assignment_group_id: 5,
+          ingestion_pending: true,
+          submitted_via: "pr",
+          run_number: 0,
+          sha: "y"
+        }
+      ];
+      const b = [
+        { ...a[1], sha: "z" },
+        { ...a[0], sha: "w" }
+      ];
+      expect(submissionReadinessKey(a)).toBe(submissionReadinessKey(b));
+      expect(submissionReadinessKey(a)).not.toBe(submissionReadinessKey([{ ...a[0], ingestion_pending: true }, a[1]]));
+      expect(submissionReadinessCandidatesFromKey(submissionReadinessKey(a))).toEqual([
+        {
+          id: 1,
+          profile_id: null,
+          assignment_group_id: 5,
+          ingestion_pending: true,
+          submitted_via: "pr",
+          run_number: 0
+        },
+        {
+          id: 2,
+          profile_id: "p2",
+          assignment_group_id: null,
+          ingestion_pending: false,
+          submitted_via: "git",
+          run_number: 1
+        }
+      ]);
+    });
+  });
+
+  describe("describeUnreadyDraftRemoval", () => {
+    it("counts rows and submissions", () => {
+      expect(describeUnreadyDraftRemoval(1, 1)).toMatch(
+        /^Removed 1 draft assignment for 1 submission that is no longer ready/
+      );
+      expect(describeUnreadyDraftRemoval(3, 2)).toMatch(
+        /^Removed 3 draft assignments for 2 submissions that are no longer ready/
+      );
     });
   });
 });
