@@ -12,12 +12,6 @@
 --     user_roles row is deleted.
 --   * create_regrade_request keeps a comment's fractional points as the request's initial points.
 --
--- #1538 (20261224150000_assignment_repo_source_guards.sql), assignments without a repository source:
---   * A released Forgejo assignment may switch from no repositories to template_only_staff again.
---   * reconcile_stuck_repo_creations waits for a save of the assignment in flight before it parks or queues a row.
---   * requeue_uncreated_repositories leaves the own row of someone no longer enrolled as a student.
---   * retry_repository_creation queues nothing when a create job for the row is still queued.
---
 -- #1531: two comments in 20261224100000_assignment_groups_realtime.sql are wrong, and an applied migration cannot be
 -- edited (migrate.sh refuses to deploy when an applied file's hash changes). Nothing here changes; the corrections:
 --   * "Students get nothing: their group widgets do not read this cache." The student assignment page finds the
@@ -27,7 +21,13 @@
 --     EXCLUSIVE even when the trigger does not exist, so while each waits (up to 5 seconds) and until that deploy
 --     committed, reads of the table were blocked too.
 --
--- Every function below is redefined from its newest body on staging, named above it.
+-- #1538 (20261224150000_assignment_repo_source_guards.sql), assignments without a repository source:
+--   * A released Forgejo assignment may switch from no repositories to template_only_staff again.
+--   * reconcile_stuck_repo_creations waits for a save of the assignment in flight before it parks or queues a row.
+--   * requeue_uncreated_repositories leaves the own row of someone no longer enrolled as a student.
+--   * retry_repository_creation queues nothing when a create job for the row is still queued.
+--
+-- stamp_comment_edit is new. Every other function below is redefined from its newest body on staging, named above it.
 --
 -- Creating the triggers at the end takes SHARE ROW EXCLUSIVE locks on the three comment tables: it waits for open
 -- writes and holds new ones (not reads) until the deploy commits. Deploy (charts/pawtograder/images/migrations/
