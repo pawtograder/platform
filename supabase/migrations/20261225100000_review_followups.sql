@@ -1,4 +1,4 @@
--- Follow-ups to the reviews of #815 and #1538: findings that were still open on staging at cb9ebe8d.
+-- Follow-ups to the reviews of #815, #1531 and #1538: findings that were still open on staging at cb9ebe8d.
 --
 -- #815 (20261223200000_regrade-late-commits-after-extension.sql), what Promote may replace:
 --   * A person's edit of a grading comment's points, rubric check or text now stamps edited_at and edited_by
@@ -11,6 +11,15 @@
 --   * A comment by someone assigned to review the submission (review_assignments) is a person's, even after their
 --     user_roles row is deleted.
 --   * create_regrade_request keeps a comment's fractional points as the request's initial points.
+--
+-- #1531: two comments in 20261224100000_assignment_groups_realtime.sql are wrong, and an applied migration cannot be
+-- edited (migrate.sh refuses to deploy when an applied file's hash changes). Nothing here changes; the corrections:
+--   * "Students get nothing: their group widgets do not read this cache." The student assignment page finds the
+--     student's own group in that cache (the course controller's assignmentGroupsWithMembers), and nothing refreshes
+--     a student's copy when someone else changes a group.
+--   * "Creating a trigger locks its table against writes." Its DROP TRIGGER IF EXISTS statements take ACCESS
+--     EXCLUSIVE even when the trigger does not exist, so while each waits (up to 5 seconds) and until that deploy
+--     committed, reads of the table were blocked too.
 --
 -- Every function below is redefined from its newest body on staging, named above it.
 --
