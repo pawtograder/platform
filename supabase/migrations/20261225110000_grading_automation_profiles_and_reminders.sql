@@ -25,6 +25,15 @@
 --     both upcoming (before-due, throttled per grader and including all open upcoming reviews)
 --     and overdue grading work. CC and Reply-To are restricted to active staff profiles in the
 --     same course (no free-text external email relay).
+--   * Manual bulk assignment (`bulk_assign_reviews`, section 4b) now requires
+--     `manage_review_assignments` in the class instead of the instructor role (#1010), like Run
+--     Auto-Assign Now and the `review_assignments` SELECT and DELETE policies. Every capability is
+--     on the default instructor role, and default graders, students and admins don't hold this
+--     one, so the only users who gain access are graders whose role an instructor gave it to,
+--     such as a custom "Head TA" role. The header of
+--     20261108120000_review_assignments_by_capability.sql still lists `bulk_assign_reviews` among
+--     the functions that keep their own instructor check. That migration is applied, so it is
+--     left as it is, and the change is made here, where the function is redefined.
 
 -- Safe to run again: this file was renamed from 20261224160000 after it had run on preview
 -- databases, which will apply it a second time under the new version. Tables and indexes use
@@ -2674,7 +2683,7 @@ GRANT EXECUTE ON FUNCTION public.clear_auto_assign_review_tombstones(bigint) TO 
 -- ---------------------------------------------------------------------------------------------
 -- bulk_assign_reviews (bulk-assign dialog, reassign page, CLI `reviews assign`) is the body from
 -- 20260221120000_fix-bulk-assign-reviews-completed-at-bug.sql, the newest definition on staging,
--- with three additions:
+-- with four changes:
 --   * it holds the engine's per-assignment advisory lock (shared) for the grading rubric, so a
 --     cron run cannot assign a submission between the caller's draft and its insert;
 --   * outside a reassignment, a draft whose submission automation already gave to a different
@@ -2682,11 +2691,15 @@ GRANT EXECUTE ON FUNCTION public.clear_auto_assign_review_tombstones(bigint) TO 
 --     instead of creating a second grader for the same work;
 --   * p_replace_assignee_profile_id removes that grader's unfinished reviews of the drafted
 --     submissions inside the same transaction, so the reassign page no longer deletes them in a
---     separate request first.
--- Unchanged: instructor-only authorization, the completed_at reopen for new rubric parts, the
--- Phase 2 retarget, and that submission_reviews are never reopened or unreleased here.
+--     separate request first;
+--   * the caller needs manage_review_assignments in p_class_id instead of the instructor role
+--     (#1010; see the header), with the same error code, insufficient_privilege.
+-- Unchanged: who can be assigned (a grader or instructor of the class), the completed_at
+-- reopen for new rubric parts, the Phase 2 retarget, and that submission_reviews are never
+-- reopened or unreleased here.
 -- Adding a parameter changes the signature, so the five-argument function is dropped first; the
--- new one is granted like the old (20261015120000) and keeps its comment.
+-- new one is granted like the old (20261015120000) and gets the old comment back, updated for
+-- these changes.
 DROP FUNCTION IF EXISTS public.bulk_assign_reviews(bigint, bigint, bigint, jsonb, timestamp with time zone);
 
 CREATE OR REPLACE FUNCTION "public"."bulk_assign_reviews"(
@@ -2726,9 +2739,13 @@ DECLARE
 BEGIN
     set statement_timeout to '3min';
 
-    -- Authorization check: only instructors can bulk assign reviews
-    IF NOT authorizeforclassinstructor(p_class_id) THEN
-        RAISE EXCEPTION 'Access denied: Only instructors can bulk assign reviews'
+    -- Authorization (#1010): manage_review_assignments in the class, the check the Manage Review
+    -- Assignments pages, Run Auto-Assign Now and the review_assignments SELECT and DELETE policies
+    -- use. IS NOT TRUE refuses a NULL class id too. The service role holds no capabilities
+    -- (auth.uid() is NULL), so it is refused, as it was by the instructor check this replaces; the
+    -- pages and the CLI all call this as the signed-in user.
+    IF (p_class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))) IS NOT TRUE THEN
+        RAISE EXCEPTION 'Access denied: manage_review_assignments capability required'
             USING ERRCODE = 'insufficient_privilege';
     END IF;
 
@@ -3075,7 +3092,8 @@ REVOKE ALL ON FUNCTION public.bulk_assign_reviews(bigint, bigint, bigint, jsonb,
 GRANT EXECUTE ON FUNCTION public.bulk_assign_reviews(bigint, bigint, bigint, jsonb, timestamp with time zone, uuid) TO authenticated, service_role;
 
 COMMENT ON FUNCTION public.bulk_assign_reviews(bigint, bigint, bigint, jsonb, timestamp with time zone, uuid) IS
-'Bulk assigns review assignments with proper authorization checks. Requires instructor role for the class.
+'Bulk assigns review assignments with proper authorization checks. Requires the manage_review_assignments
+capability in the class (#1010); before 20261225110000 it required the instructor role.
 Handles creation of submission_reviews, review_assignments, and review_assignment_rubric_parts atomically.
 Uses explicit SELECT + INSERT/UPDATE to properly handle assigning multiple rubric parts to the same person
 for the same submission by reusing the existing review_assignment row.

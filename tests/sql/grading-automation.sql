@@ -1108,6 +1108,101 @@ BEGIN
   );
 END $$;
 
+-- ---------------------------------------------------------------------------------------------
+-- 12. bulk_assign_reviews follows manage_review_assignments (#1010): a grader on a custom role that
+--    holds it can bulk assign, and a grader on the default grader role, which doesn't hold it, is
+--    refused with 42501. Last, because it moves g2 onto the custom role.
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_role bigint;
+  v_srs bigint;
+  v_a bigint;
+  v_rubric_id bigint;
+  v_sub bigint;
+BEGIN
+  INSERT INTO public.class_roles (class_id, name) VALUES (991101, 'GA Head TA') RETURNING id INTO v_role;
+  INSERT INTO public.role_capabilities (role_id, capability) VALUES (v_role, 'manage_review_assignments');
+  UPDATE public.user_roles SET class_role_id = v_role WHERE user_id = pg_temp.u('g2') AND class_id = 991101;
+
+  INSERT INTO public.assignment_self_review_settings (class_id) VALUES (991101) RETURNING id INTO v_srs;
+  INSERT INTO public.assignments (
+    class_id, title, slug, description, release_date, due_date, total_points, autograder_points,
+    group_config, self_review_setting_id, max_late_tokens, require_tokens_before_due_date, skip_repo_setup
+  ) VALUES (
+    991101, 'HW Bulk Capability', 'hw-bulk-cap-991101', 'desc',
+    now() - interval '5 days', now() - interval '1 day', 100, 0,
+    'individual', v_srs, 0, true, true
+  ) RETURNING id INTO v_a;
+
+  SELECT grading_rubric_id INTO v_rubric_id FROM public.assignments WHERE id = v_a;
+  IF v_rubric_id IS NULL THEN
+    INSERT INTO public.rubrics (assignment_id, class_id, name, review_round)
+    VALUES (v_a, 991101, 'Grading Rubric', 'grading-review')
+    RETURNING id INTO v_rubric_id;
+    UPDATE public.assignments SET grading_rubric_id = v_rubric_id WHERE id = v_a;
+  END IF;
+
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES (v_a, 991101, pg_temp.p(11), 'org/cap2', 'shacap2', 1, 1, true, now() - interval '2 days')
+  RETURNING id INTO v_sub;
+
+  INSERT INTO fx (k, v_bigint) VALUES ('a_cap', v_a), ('rubric_cap', v_rubric_id), ('sub_cap', v_sub);
+END $$;
+
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  v_a bigint := (SELECT v_bigint FROM fx WHERE k = 'a_cap');
+  v_rubric_id bigint := (SELECT v_bigint FROM fx WHERE k = 'rubric_cap');
+  v_sub bigint := (SELECT v_bigint FROM fx WHERE k = 'sub_cap');
+  v_res jsonb;
+BEGIN
+  -- g1 is on the default grader role.
+  PERFORM pg_temp.as_user(pg_temp.u('g1'));
+  PERFORM pg_temp.ok(
+    NOT (991101 IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))),
+    'fixture: the default grader role does not hold manage_review_assignments'
+  );
+  -- The RPC traps its exceptions and reports them in the result.
+  v_res := public.bulk_assign_reviews(991101, v_a, v_rubric_id,
+    jsonb_build_array(jsonb_build_object('submission_id', v_sub, 'assignee_profile_id', pg_temp.p(5), 'rubric_part_id', NULL)),
+    now() + interval '3 days');
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean = false
+    AND v_res->>'error_code' = '42501'
+    AND v_res->>'error' = 'Access denied: manage_review_assignments capability required',
+    'a grader without manage_review_assignments cannot bulk assign: ' || v_res::text
+  );
+
+  PERFORM pg_temp.as_user(pg_temp.u('g2'));
+  PERFORM pg_temp.ok(
+    991101 IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')),
+    'fixture: g2''s custom role holds manage_review_assignments'
+  );
+  v_res := public.bulk_assign_reviews(991101, v_a, v_rubric_id,
+    jsonb_build_array(jsonb_build_object('submission_id', v_sub, 'assignee_profile_id', pg_temp.p(3), 'rubric_part_id', NULL)),
+    now() + interval '3 days');
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean AND (v_res->>'assignments_created')::integer = 1,
+    'a grader on a custom role with manage_review_assignments can bulk assign: ' || v_res::text
+  );
+END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+DO $$
+DECLARE
+  v_rubric_id bigint := (SELECT v_bigint FROM fx WHERE k = 'rubric_cap');
+  v_sub bigint := (SELECT v_bigint FROM fx WHERE k = 'sub_cap');
+BEGIN
+  PERFORM pg_temp.ok(
+    (SELECT array_agg(ra.assignee_profile_id) FROM public.review_assignments ra
+     WHERE ra.submission_id = v_sub AND ra.rubric_id = v_rubric_id) = ARRAY[pg_temp.p(3)],
+    'the refused call assigned nothing, and the allowed one gave the submission to g1'
+  );
+END $$;
+
 ROLLBACK;
 
 -- The production entry point, run the way pg_cron runs it: a top-level CALL in its own
