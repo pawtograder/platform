@@ -1119,8 +1119,9 @@ END $$;
 --    reported, and a reassignment leaves such a submission with its grader. An assignee must be
 --    an active grader or instructor whose role holds grade_submissions: a disabled grader is
 --    refused, and so is a "coordinator" (manage_review_assignments without grade_submissions)
---    assigning a review to itself, though it can assign one to a grader. Last, because it moves
---    g2 onto the custom role and adds the coordinator.
+--    assigning a review to itself, though it can assign one to a grader. A reassignment to
+--    assignees who cannot grade is refused and keeps the replaced grader's review. Last, because it
+--    moves g2 onto the custom role and adds the coordinator.
 -- ---------------------------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -1334,6 +1335,27 @@ BEGIN
     AND (v_res->>'skipped_conflicts')::integer = 1
     AND v_res->'skipped_conflict_submission_ids' = jsonb_build_array(v_sub_grp),
     'a reassignment skips the conflicted draft and replaces the grader only on the clean one: ' || v_res::text
+  );
+
+  -- Reassign g1's group submission to the coordinator and the disabled grader. Neither can be given
+  -- work, so the call is refused before anything is removed, and both are named in the error.
+  v_res := public.bulk_assign_reviews(991101, v_a, v_rubric_id, jsonb_build_array(
+      jsonb_build_object('submission_id', v_sub_grp, 'assignee_profile_id', pg_temp.p(17), 'rubric_part_id', NULL),
+      jsonb_build_object('submission_id', v_sub_grp, 'assignee_profile_id', pg_temp.p(7), 'rubric_part_id', NULL)
+    ), now() + interval '3 days', pg_temp.p(3));
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean = false
+    AND v_res->>'error_code' = '42501'
+    AND v_res->>'error' = format(
+      'Assignees %s, %s cannot be assigned reviews in class 991101: they need an active grader or instructor role that holds grade_submissions',
+      pg_temp.p(17), pg_temp.p(7)
+    ),
+    'a reassignment to assignees who cannot grade is refused, naming each of them: ' || v_res::text
+  );
+  PERFORM pg_temp.ok(
+    (SELECT array_agg(ra.assignee_profile_id) FROM public.review_assignments ra
+     WHERE ra.submission_id = v_sub_grp AND ra.rubric_id = v_rubric_id) = ARRAY[pg_temp.p(3)],
+    'a refused reassignment leaves the replaced grader''s review in place'
   );
 
   -- g_coord holds manage_review_assignments but not grade_submissions.
