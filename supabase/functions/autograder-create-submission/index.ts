@@ -135,6 +135,29 @@ async function safeCleanupRejectedSubmission(params: {
     throw new Error(`Cleanup failed (update submissions): submission_id=${submissionId}: ${updateErr.message}`);
   }
 
+  // Grading automation may have assigned the submission between its insert and this rollback. The
+  // review assignments reference submission_reviews with NO ACTION, so delete them first. Each delete
+  // records an auto-assign tombstone for the submission, which references it with NO ACTION too, so
+  // clear those before the submission goes. (#1530 review L9)
+  const { error: assignmentsErr } = await adminSupabase
+    .from("review_assignments")
+    .delete()
+    .eq("submission_id", submissionId);
+  if (assignmentsErr) {
+    throw new Error(
+      `Cleanup failed (delete review_assignments): submission_id=${submissionId}: ${assignmentsErr.message}`
+    );
+  }
+  const { error: tombstonesErr } = await adminSupabase
+    .from("auto_assign_review_tombstones")
+    .delete()
+    .eq("submission_id", submissionId);
+  if (tombstonesErr) {
+    throw new Error(
+      `Cleanup failed (delete auto_assign_review_tombstones): submission_id=${submissionId}: ${tombstonesErr.message}`
+    );
+  }
+
   // Delete any auto-created review row(s) for this submission.
   const { error: reviewsErr } = await adminSupabase
     .from("submission_reviews")

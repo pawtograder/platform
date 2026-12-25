@@ -298,7 +298,7 @@ const FOREIGN_KEYS: Record<
     column: "submission_id",
     target: "submissions",
     onDelete: "no action",
-    note: "deleted by cleanup_individual_repositories_for_assignment and delete_assignment_with_all_data after their review_assignments delete, which records the tombstones"
+    note: "deleted by cleanup_individual_repositories_for_assignment, delete_assignment_with_all_data and both TS rollbacks after their review_assignments delete, which records the tombstones"
   }
 };
 

@@ -1954,6 +1954,21 @@ async function cleanupPushDirectSubmission(
       .eq("id", submissionId);
     if (unlinkErr) throw unlinkErr;
 
+    // Grading automation may have assigned the submission before this rollback. Review assignments
+    // reference submission_reviews with NO ACTION, and deleting one records an auto-assign tombstone
+    // that references the submission with NO ACTION, so both go first. Mirrors
+    // safeCleanupRejectedSubmission. (#1530 review L9)
+    const { error: assignmentsErr } = await adminSupabase
+      .from("review_assignments")
+      .delete()
+      .eq("submission_id", submissionId);
+    if (assignmentsErr) throw assignmentsErr;
+    const { error: tombstonesErr } = await adminSupabase
+      .from("auto_assign_review_tombstones")
+      .delete()
+      .eq("submission_id", submissionId);
+    if (tombstonesErr) throw tombstonesErr;
+
     const { error: reviewsErr } = await adminSupabase
       .from("submission_reviews")
       .delete()
