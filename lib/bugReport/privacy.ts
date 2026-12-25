@@ -2565,6 +2565,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _select_grading_automation_cron_assignments: "none",
   // service_role internal cron reminder class selector (returns class IDs)
   _select_grading_reminder_cron_classes: "none",
+  // internal: profile ids of graders with a grading conflict with a submission's students
+  _submission_conflicted_grader_profile_ids: "none",
   _submission_review_is_completable: "none",
   _submission_review_recompute_scores: "none",
   // rubric part names (course content) in a fixed error message

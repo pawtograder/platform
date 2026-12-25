@@ -14749,6 +14749,15 @@ export type Database = {
         Args: never;
         Returns: number[];
       };
+      _submission_conflicted_grader_profile_ids: {
+        Args: {
+          p_assignment_group_id: number;
+          p_assignment_id: number;
+          p_class_id: number;
+          p_profile_id: string;
+        };
+        Returns: string[];
+      };
       _submission_review_is_completable: {
         Args: { p_submission_review_id: number };
         Returns: boolean;

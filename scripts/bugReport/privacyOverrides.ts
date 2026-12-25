@@ -158,6 +158,7 @@ export const RPC_OVERRIDES: Record<string, Override> = {
   ),
   // Typed `string` / `string[]` / records in the generated types, but not text in SQL.
   _grade_targets_for_submission: { kind: "none", note: "uuid[] of profile ids" },
+  _submission_conflicted_grader_profile_ids: { kind: "none", note: "uuid[] of profile ids" },
   calculate_effective_due_date: { kind: "none", note: "timestamptz" },
   calculate_final_due_date: { kind: "none", note: "timestamptz" },
   pg_buffercache_pages: { kind: "none", note: "pg_buffercache extension statistics" },
