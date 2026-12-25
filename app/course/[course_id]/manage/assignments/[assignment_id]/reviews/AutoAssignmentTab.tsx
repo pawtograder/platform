@@ -14,9 +14,11 @@ import {
   type AssignmentGradingPolicyRow,
   type CourseGradingProfileRow,
   formatHoursDuration,
+  isStaffEligibleForPool,
   MAX_REVIEW_DUE_HOURS,
   poolLabel,
-  type StaffMemberOption
+  type StaffMemberOption,
+  validateGraderSubsetForPool
 } from "@/lib/gradingAutomation";
 import { createClient } from "@/utils/supabase/client";
 import {
@@ -124,7 +126,7 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
     setLoading(true);
     setLoadError(null);
     try {
-      const [assignmentRes, policyRes, profilesRes, staffRes, coverageRes] = await Promise.all([
+      const [assignmentRes, policyRes, profilesRes, gradingRolesRes, coverageRes] = await Promise.all([
         supabase
           .from("assignments")
           .select("id, title, due_date, grading_rubric_id, minutes_due_after_lab, repo_mode, assignment_type")
@@ -144,35 +146,59 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
           .order("is_default", { ascending: false })
           .order("name", { ascending: true }),
         supabase
-          .from("user_roles")
-          .select("private_profile_id, role, profiles!user_roles_private_profile_id_fkey(name)")
+          .from("class_roles")
+          .select("id, role_capabilities!inner(capability)")
           .eq("class_id", courseId)
-          .eq("disabled", false)
-          .in("role", ["instructor", "grader"]),
+          .eq("role_capabilities.capability", "grade_submissions"),
         supabase.rpc("get_assignment_auto_assign_coverage", { p_assignment_id: assignmentId })
       ]);
 
       if (assignmentRes.error) throw assignmentRes.error;
       if (policyRes.error) throw policyRes.error;
       if (profilesRes.error) throw profilesRes.error;
-      if (staffRes.error) throw staffRes.error;
+      if (gradingRolesRes.error) throw gradingRolesRes.error;
       if (coverageRes.error) throw coverageRes.error;
+
+      // PostgREST returns at most 1,000 rows per request, so page through active staff.
+      const PAGE_SIZE = 1000;
+      const allStaffRows: Array<{
+        private_profile_id: string;
+        role: string;
+        class_role_id: number | null;
+        profiles: { name: string | null } | { name: string | null }[] | null;
+      }> = [];
+      for (let from = 0; ; from += PAGE_SIZE) {
+        const staffPageRes = await supabase
+          .from("user_roles")
+          .select("private_profile_id, role, class_role_id, profiles!user_roles_private_profile_id_fkey(name)")
+          .eq("class_id", courseId)
+          .eq("disabled", false)
+          .in("role", ["instructor", "grader"])
+          .order("private_profile_id", { ascending: true })
+          .range(from, from + PAGE_SIZE - 1);
+        if (staffPageRes.error) throw staffPageRes.error;
+        const page = staffPageRes.data ?? [];
+        allStaffRows.push(...page);
+        if (page.length < PAGE_SIZE) break;
+      }
 
       const loadedAssignment = assignmentRes.data as AssignmentSummary;
       const loadedPolicy = policyRes.data;
       const loadedProfiles = profilesRes.data ?? [];
+      const gradingRoleIds = new Set((gradingRolesRes.data ?? []).map((r) => r.id));
 
       setAssignment(loadedAssignment);
       setSavedPolicy(loadedPolicy);
       setProfiles(loadedProfiles);
 
-      const mappedStaff: StaffMemberOption[] = (staffRes.data ?? [])
+      const mappedStaff: StaffMemberOption[] = allStaffRows
         .map((row) => {
           const profile = Array.isArray(row.profiles) ? row.profiles[0] : row.profiles;
           return {
             private_profile_id: row.private_profile_id,
             role: row.role,
-            name: (profile?.name as string | null)?.trim() || row.private_profile_id.slice(0, 8)
+            name: (profile?.name as string | null)?.trim() || row.private_profile_id.slice(0, 8),
+            can_grade_submissions: row.class_role_id != null && gradingRoleIds.has(row.class_role_id)
           };
         })
         .sort((a, b) => a.name.localeCompare(b.name));
@@ -227,23 +253,56 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
     }
   }, [applyCoverage, assignmentId, courseId, supabase]);
 
+  // Refreshes the run statistics and coverage after Run Now without resetting unsaved policy edits.
+  // Returns false (after telling the user) if either read failed, so stale numbers are not passed
+  // off as current.
+  const refreshRunStatus = useCallback(async (): Promise<boolean> => {
+    const [policyRes, coverageRes] = await Promise.all([
+      supabase.from("assignment_grading_policies").select("*").eq("assignment_id", assignmentId).maybeSingle(),
+      supabase.rpc("get_assignment_auto_assign_coverage", { p_assignment_id: assignmentId })
+    ]);
+    if (!policyRes.error) {
+      setSavedPolicy(policyRes.data);
+    }
+    if (!coverageRes.error) {
+      applyCoverage((coverageRes.data as unknown as AssignmentAutoAssignCoverage | null) ?? null);
+    }
+    const refreshError = policyRes.error ?? coverageRes.error;
+    if (refreshError) {
+      toaster.warning({
+        title: "Could not refresh automation status",
+        description: `${refreshError.message} The counts shown may be out of date; reload the tab to retry.`
+      });
+      return false;
+    }
+    return true;
+  }, [applyCoverage, assignmentId, supabase]);
+
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
   const staffSelectOptions: SelectOption[] = useMemo(() => {
-    const base = staffOptions.map((s) => ({
+    const eligibleStaff = staffOptions.filter((s) => isStaffEligibleForPool(s, customPool));
+    const base = eligibleStaff.map((s) => ({
       value: s.private_profile_id,
       label: `${s.name} (${s.role})`
     }));
-    const knownIds = new Set(base.map((o) => o.value));
+    const eligibleIds = new Set(base.map((o) => o.value));
+    const allStaffById = new Map(staffOptions.map((s) => [s.private_profile_id, s]));
     for (const savedId of customSubsetIds) {
-      if (!knownIds.has(savedId)) {
-        base.push({ value: savedId, label: `${savedId.slice(0, 8)}… (inactive/removed)` });
+      if (!eligibleIds.has(savedId)) {
+        const known = allStaffById.get(savedId);
+        base.push({
+          value: savedId,
+          label: known
+            ? `${known.name} (${known.role} — ineligible for pool)`
+            : `${savedId.slice(0, 8)}… (inactive/removed)`
+        });
       }
     }
     return base;
-  }, [staffOptions, customSubsetIds]);
+  }, [staffOptions, customPool, customSubsetIds]);
 
   const selectedCustomSubsetOptions = useMemo(
     () => staffSelectOptions.filter((opt) => customSubsetIds.includes(opt.value)),
@@ -306,6 +365,26 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
       return;
     }
 
+    if (enabled && !useProfile) {
+      const subsetError = validateGraderSubsetForPool(customSubsetIds, customPool, staffOptions);
+      if (subsetError) {
+        toaster.error({
+          title: "Invalid grader subset",
+          description: subsetError
+        });
+        return;
+      }
+    }
+
+    // A disabled policy in profile mode with no profile selected still stores an inline offset;
+    // fall back to the saved one rather than sending an unparsable input.
+    const resolvedDueHours =
+      useProfile && selectedProfile
+        ? selectedProfile.review_due_hours
+        : Number.isInteger(parsedDueHours) && parsedDueHours >= 0 && parsedDueHours <= MAX_REVIEW_DUE_HOURS
+          ? parsedDueHours
+          : (savedPolicy?.review_due_hours ?? 72);
+
     setSaving(true);
     try {
       const payload = {
@@ -316,7 +395,7 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
         assignee_pool: useProfile && selectedProfile ? selectedProfile.assignee_pool : customPool,
         grader_subset_profile_ids:
           useProfile && selectedProfile ? selectedProfile.grader_subset_profile_ids : customSubsetIds,
-        review_due_hours: useProfile && selectedProfile ? selectedProfile.review_due_hours : parsedDueHours,
+        review_due_hours: resolvedDueHours,
         exclude_from_reminders: excludeFromReminders,
         last_error: null
       };
@@ -392,7 +471,7 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
         });
       }
 
-      await loadData();
+      await refreshRunStatus();
       onAssignmentsUpdated?.();
     } catch (err) {
       toaster.error({
@@ -405,7 +484,7 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
   };
 
   // Removes this assignment's "manually unassigned" records so automation assigns those
-  // submissions again. Refreshes only the coverage counts, leaving unsaved form edits alone.
+  // submissions again. Refreshes only the status and counts, leaving unsaved form edits alone.
   const handleClearTombstones = async () => {
     setClearingTombstones(true);
     try {
@@ -421,11 +500,7 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
             ? "Those submissions will be assigned on the next automatic run, or now with Run Auto-Assign Now."
             : "There were no manually unassigned submissions to resume."
       });
-      const { data: coverage, error: coverageError } = await supabase.rpc("get_assignment_auto_assign_coverage", {
-        p_assignment_id: assignmentId
-      });
-      if (coverageError) throw coverageError;
-      applyCoverage((coverage as unknown as AssignmentAutoAssignCoverage | null) ?? null);
+      await refreshRunStatus();
     } catch (err) {
       toaster.error({
         title: "Could not resume auto-assignment",
@@ -634,7 +709,7 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
                   </Field.Root>
 
                   <Field.Root required>
-                    <Field.Label>Review due date offset (hours after submission deadline)</Field.Label>
+                    <Field.Label>Review due date offset (hours)</Field.Label>
                     <HStack gap={3}>
                       <Input
                         type="number"
@@ -650,6 +725,10 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
                         {formatHoursDuration(Number(customDueHoursInput))}
                       </Text>
                     </HStack>
+                    <Field.HelperText>
+                      Graders get at least this many hours, counted from the latest of when the review is assigned, the
+                      student&apos;s effective deadline, and when the submission arrived.
+                    </Field.HelperText>
                   </Field.Root>
                 </VStack>
               )}
