@@ -28,6 +28,7 @@ import {
   findCoverageConflicts,
   flattenExistingCoverage,
   planStaleRetargets,
+  reconcileRetargetOutcome,
   summarizeLoad,
   type BlockedStaleRow,
   type DraftAssignment,
@@ -866,7 +867,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     // assignments left pointing at superseded submissions.
     drafts = [...retargetDrafts, ...allocation.drafts];
     newDrafts = allocation.drafts;
-    retargetCount = retargetDrafts.length;
+    // In rows, not drafts (one per rubric part), like stale_skipped, which is printed next to it.
+    retargetCount = plan.staleDueDates.size;
     deadlinesToRestore = staleDueDates;
   }
 
@@ -963,28 +965,30 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
 
   // The RPC skips a draft whose reviewer has a grading conflict with the submission. The plan
   // already left those out, so this only happens when a conflict was recorded after it was
-  // built. A skipped retarget names the stale submission, which no other draft does: report its
-  // row as skipped rather than repaired, and leave its deadline alone.
+  // built. The RPC names only the submission, which two rows can share, so read back where each
+  // row on a named stale submission points now (reconcileRetargetOutcome). A skipped row is
+  // reported for clearing and its deadline left alone (the RPC did not touch it); a repaired one
+  // keeps its deadline restore.
   const rpcSkippedSubmissions = new Set(result.skipped_conflict_submission_ids ?? []);
-  let retargetedStale = retargetCount;
-  if (rpcSkippedSubmissions.size > 0) {
-    retargetedStale -= drafts
-      .slice(0, retargetCount)
-      .filter((draft) => rpcSkippedSubmissions.has(draft.submission_id)).length;
-    const seenRows = new Set<number>();
-    for (const row of retargetRows) {
-      if (!rpcSkippedSubmissions.has(row.rawSubmissionId) || seenRows.has(row.rowId)) continue;
-      seenRows.add(row.rowId);
-      deadlinesToRestore.delete(row.rowId);
-      staleBlocked.push({
-        review_assignment_id: row.rowId,
-        assignee_profile_id: row.assignee,
-        stale_submission_id: row.rawSubmissionId,
-        submission_id: row.activeSubmissionId,
-        reason: "grading_conflict"
-      });
-    }
+  const rowsToCheck = [
+    ...new Set(retargetRows.filter((row) => rpcSkippedSubmissions.has(row.rawSubmissionId)).map((row) => row.rowId))
+  ];
+  let currentSubmissionByRowId: Map<number, number> | null = new Map();
+  if (rowsToCheck.length > 0) {
+    const { data: currentRows, error: currentRowsError } = await supabase
+      .from("review_assignments")
+      .select("id, submission_id")
+      .in("id", rowsToCheck);
+    currentSubmissionByRowId = currentRowsError
+      ? null
+      : new Map((currentRows ?? []).map((row) => [row.id, row.submission_id]));
   }
+  const retargetOutcome = reconcileRetargetOutcome(retargetRows, rpcSkippedSubmissions, currentSubmissionByRowId);
+  for (const row of retargetOutcome.skippedRows) {
+    deadlinesToRestore.delete(row.review_assignment_id);
+    staleBlocked.push(row);
+  }
+  const retargetedStale = retargetOutcome.retargetedCount;
 
   // Undo the deadline rewrite the RPC applied to repaired rows. Grouped by value
   // so a large repair is a handful of updates rather than one per row.
@@ -1025,6 +1029,11 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       dry_run: false,
       retargeted_stale: retargetedStale,
       stale_skipped: staleBlocked,
+      /**
+       * Stale rows on a submission bulk_assign_reviews reported as skipped whose state could not
+       * be read back. Run again: a row still stale is planned again.
+       */
+      retarget_unverified: retargetOutcome.unverifiedRowIds,
       /** Drafts bulk_assign_reviews skipped for a grading conflict recorded after the plan was built. */
       skipped_conflicts: result.skipped_conflicts ?? 0,
       result: rpcResult,

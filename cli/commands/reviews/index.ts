@@ -372,6 +372,14 @@ export const builder = (yargs: Argv) => {
                   "the command ran. Run it again to assign that work to someone else."
               );
             }
+            const unverified = (data.retarget_unverified ?? []) as number[];
+            if (unverified.length > 0) {
+              logger.warning(
+                `Could not confirm whether ${unverified.length} assignment(s) on a superseded submission were ` +
+                  `repointed (review assignment ${unverified.slice(0, 10).join(", ")}` +
+                  `${unverified.length > 10 ? ", …" : ""}). Run the command again to check them.`
+              );
+            }
           }
         } catch (error) {
           handleError(error);

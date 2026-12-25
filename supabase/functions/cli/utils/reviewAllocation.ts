@@ -488,3 +488,63 @@ export function planStaleRetargets(
     blockedRows: [...blocked.values()]
   };
 }
+
+/** What became of the planned retargets after bulk_assign_reviews ran. */
+export interface RetargetOutcome {
+  /** Distinct rows repointed at their current submission. */
+  retargetedCount: number;
+  /** Rows the RPC left on their stale submission: a grading conflict was recorded after the plan. */
+  skippedRows: BlockedStaleRow[];
+  /** Rows on a submission the RPC reported whose state could not be read back. */
+  unverifiedRowIds: number[];
+}
+
+/**
+ * Which planned retargets bulk_assign_reviews repaired and which it skipped.
+ *
+ * The RPC skips a draft whose reviewer has a grading conflict with the submission (the plan left
+ * those out, so only a conflict recorded while the command ran does this) and reports the
+ * skipped submission ids, not the drafts. A retarget draft names the stale submission, which no
+ * new draft does, but under by-part grading two rows with different reviewers can share one stale
+ * submission, and only one of them may have been skipped. So each row on a reported submission is
+ * decided by where it points now (`currentSubmissionByRowId`, read back from
+ * review_assignments): still at the stale submission means skipped, anywhere else repaired. A row
+ * the read did not return, or every such row when the read failed (null), is unverified: it is
+ * reported neither as repaired nor as needing clearing, and a later run that still finds it stale
+ * plans it again.
+ *
+ * Rows are counted once, however many rubric parts they cover, so the count matches the
+ * per-row `stale_skipped` list printed next to it.
+ */
+export function reconcileRetargetOutcome(
+  retargetRows: ExistingAssignmentRow[],
+  skippedSubmissionIds: Iterable<number>,
+  currentSubmissionByRowId: ReadonlyMap<number, number> | null
+): RetargetOutcome {
+  const reported = new Set(skippedSubmissionIds);
+  const seen = new Set<number>();
+  const outcome: RetargetOutcome = { retargetedCount: 0, skippedRows: [], unverifiedRowIds: [] };
+  for (const row of retargetRows) {
+    if (seen.has(row.rowId)) continue;
+    seen.add(row.rowId);
+    if (!reported.has(row.rawSubmissionId)) {
+      outcome.retargetedCount++;
+      continue;
+    }
+    const current = currentSubmissionByRowId?.get(row.rowId);
+    if (current === undefined) {
+      outcome.unverifiedRowIds.push(row.rowId);
+    } else if (current === row.rawSubmissionId) {
+      outcome.skippedRows.push({
+        review_assignment_id: row.rowId,
+        assignee_profile_id: row.assignee,
+        stale_submission_id: row.rawSubmissionId,
+        submission_id: row.activeSubmissionId,
+        reason: "grading_conflict"
+      });
+    } else {
+      outcome.retargetedCount++;
+    }
+  }
+  return outcome;
+}
