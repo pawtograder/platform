@@ -206,10 +206,49 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
     if (course_id && assignment_id) void load();
   }, [supabase, course_id, assignment_id, selectedRubric]);
 
+  // Grading conflicts for this class, loaded the same way as on Bulk Assign. The staff rows from
+  // useUserRolesWithProfiles do not embed them, so without this the drafts below never avoid a conflict.
+  const [gradingConflictsController, setGradingConflictsController] = useState<
+    TableController<"grading_conflicts"> | undefined
+  >(undefined);
+  useEffect(() => {
+    setGradingConflictsController(
+      new TableController({
+        client: supabase,
+        table: "grading_conflicts",
+        query: supabase
+          .from("grading_conflicts")
+          .select("id, grader_profile_id, student_profile_id, class_id, created_at, created_by_profile_id, reason")
+          .eq("class_id", Number(course_id)),
+        classRealTimeController: courseController.classRealTimeController,
+        realtimeFilter: { class_id: Number(course_id) }
+      })
+    );
+  }, [supabase, course_id, courseController.classRealTimeController]);
+  useEffect(() => {
+    return () => {
+      if (gradingConflictsController) {
+        gradingConflictsController.close();
+      }
+    };
+  }, [gradingConflictsController]);
+  const gradingConflicts = useTableControllerTableValues(gradingConflictsController);
+
   const userRolesData = useUserRolesWithProfiles();
   const userRoles = useMemo(() => {
-    return { data: userRolesData as unknown as UserRoleWithConflictsAndName[] };
-  }, [userRolesData]);
+    const users = userRolesData as unknown as UserRoleWithConflictsAndName[];
+    return {
+      data: users.map(
+        (user): UserRoleWithConflictsAndName => ({
+          ...user,
+          profiles: {
+            ...user.profiles,
+            grading_conflicts: (gradingConflicts ?? []).filter((gc) => gc.grader_profile_id === user.private_profile_id)
+          }
+        })
+      )
+    };
+  }, [userRolesData, gradingConflicts]);
 
   function shuffle<T>(array: T[]): T[] {
     const shuffled = [...array];
