@@ -67,7 +67,8 @@
 --     so a run that keeps meeting the 503 fails and the student re-runs it;
 --   * old functions after this migration: an older PR worker leaves its row pending; item 12 finishes
 --     it within 15 to 30 minutes once the drain function is live, or at once with
---     SELECT public.clear_stale_ingestion_pending(); as the service role. This holds however long
+--     SELECT public.clear_stale_ingestion_pending(); as the service role, repeated until it returns
+--     0 (at most 100 rows per call). This holds however long
 --     old functions keep running (a failed rollout that helm rolls back leaves them running against
 --     this schema), because the sweep keys on the claim marker, not on the time;
 --   * a new pr-link-confirm or webhook before this migration calls the old ingest_pr_submission,
@@ -4446,7 +4447,7 @@ CREATE TRIGGER trg_guard_submission_ingestion_columns
 -- fails is reported with a WARNING and left for the next call. The locks of every finished row are
 -- held until the call returns, so a call finishes at most p_limit rows (default 100).
 -- The pending-storage-deletions-drain edge function calls it every 15 minutes. After a deploy an
--- operator can run it at once: SELECT public.clear_stale_ingestion_pending();
+-- operator can run it at once, repeating until it returns 0: SELECT public.clear_stale_ingestion_pending();
 CREATE OR REPLACE FUNCTION public.clear_stale_ingestion_pending(
   p_limit integer DEFAULT 100,
   p_lookback_hours integer DEFAULT 48

@@ -34,7 +34,10 @@
 --   FROM public.submission_ingestion_pending_backfill b
 --   WHERE b.submission_id = s.id
 --     AND s.ingestion_pending = true
---     AND NOT EXISTS (SELECT 1 FROM public.submission_ingestion_leases l WHERE l.submission_id = s.id);
+--     AND NOT EXISTS (SELECT 1 FROM public.submission_ingestion_leases l WHERE l.submission_id = s.id)
+--     -- not a row a worker claimed and released partway (it may hold a partial file set):
+--     AND (s.ingestion_claimed_at IS NULL
+--          OR NOT EXISTS (SELECT 1 FROM public.submission_files f WHERE f.submission_id = s.id));
 --
 -- Each changed row fires the submissions audit and realtime broadcast triggers once.
 -- tests/sql/submission-ingestion-leases.sql covers the selection rules.
