@@ -243,9 +243,13 @@ GRANT EXECUTE ON FUNCTION public.create_submission_with_ingestion_lease(bigint, 
 --   'in_progress'       another worker's lease is live (heartbeat within p_stale_after_seconds);
 --   'reclaimed'         a stale lease was taken over;
 --   'claimed'           a new lease was created.
--- A claim marks the submission ingestion_pending. A row that is not pending but has no files
--- (created before PR rows were marked pending, or a failed clone) is claimable, so a retry can
--- repair it.
+-- A row that is not pending but has no files (created before PR rows were marked pending, or a
+-- failed clone) is claimable, so a retry can repair it. A claim marks the submission
+-- ingestion_pending unless something already depends on it: it is active, or it has grader
+-- results, artifacts, review assignments or a submission review with grading data (the rules of
+-- autograder-create-submission's preserveExistingGradingData and of the 20261226110100 backfill).
+-- Such a row is repaired in place and never becomes unready: if the repair finds no files, the
+-- release leaves it as it was, instead of pending with no way to finish.
 CREATE OR REPLACE FUNCTION public.claim_submission_ingestion_lease(
   p_submission_id bigint,
   p_lease_token uuid,
@@ -258,14 +262,16 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_pending boolean;
+  v_active boolean;
+  v_mark_pending boolean;
   v_leased_at timestamptz;
 BEGIN
   IF p_lease_token IS NULL THEN
     RAISE EXCEPTION 'p_lease_token is required' USING ERRCODE = '22004';
   END IF;
 
-  SELECT s.ingestion_pending
-  INTO v_pending
+  SELECT s.ingestion_pending, s.is_active
+  INTO v_pending, v_active
   FROM public.submissions s
   WHERE s.id = p_submission_id
   FOR UPDATE;
@@ -278,6 +284,37 @@ BEGIN
      AND EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = p_submission_id) THEN
     RETURN 'already_complete';
   END IF;
+
+  v_mark_pending := COALESCE(v_pending, false) OR NOT (
+    COALESCE(v_active, false)
+    OR EXISTS (SELECT 1 FROM public.grader_results gr WHERE gr.submission_id = p_submission_id)
+    OR EXISTS (SELECT 1 FROM public.submission_artifacts sa WHERE sa.submission_id = p_submission_id)
+    OR EXISTS (SELECT 1 FROM public.review_assignments ra WHERE ra.submission_id = p_submission_id)
+    OR EXISTS (
+      SELECT 1
+      FROM public.submission_reviews sr
+      WHERE sr.submission_id = p_submission_id
+        AND (
+          sr.completed_at IS NOT NULL
+          OR sr.completed_by IS NOT NULL
+          OR sr.checked_at IS NOT NULL
+          OR sr.checked_by IS NOT NULL
+          OR sr.released = true
+          OR sr.grader IS NOT NULL
+          OR sr.meta_grader IS NOT NULL
+          OR COALESCE(sr.tweak, 0) <> 0
+          OR NULLIF(btrim(COALESCE(sr.tweak_note, '')), '') IS NOT NULL
+          OR COALESCE(sr.total_score, 0) <> 0
+          OR COALESCE(sr.total_autograde_score, 0) <> 0
+          OR sr.per_student_grading_shared_base IS NOT NULL
+          OR (sr.per_student_tweaks IS NOT NULL AND sr.per_student_tweaks NOT IN ('{}'::jsonb, '[]'::jsonb, 'null'::jsonb))
+          OR (sr.per_student_tweak_notes IS NOT NULL AND sr.per_student_tweak_notes NOT IN ('{}'::jsonb, '[]'::jsonb, 'null'::jsonb))
+          OR (sr.individual_scores IS NOT NULL AND sr.individual_scores NOT IN ('{}'::jsonb, '[]'::jsonb, 'null'::jsonb))
+          OR (sr.per_student_grading_totals IS NOT NULL AND sr.per_student_grading_totals NOT IN ('{}'::jsonb, '[]'::jsonb, 'null'::jsonb))
+          OR (sr.rubric_part_student_assignments IS NOT NULL AND sr.rubric_part_student_assignments NOT IN ('{}'::jsonb, '[]'::jsonb, 'null'::jsonb))
+        )
+    )
+  );
 
   SELECT l.leased_at
   INTO v_leased_at
@@ -296,7 +333,7 @@ BEGIN
     WHERE submission_id = p_submission_id;
 
     UPDATE public.submissions
-    SET ingestion_pending = true,
+    SET ingestion_pending = v_mark_pending,
         ingestion_leased_at = now()
     WHERE id = p_submission_id;
 
@@ -307,7 +344,7 @@ BEGIN
   VALUES (p_submission_id, p_lease_token, now());
 
   UPDATE public.submissions
-  SET ingestion_pending = true,
+  SET ingestion_pending = v_mark_pending,
       ingestion_leased_at = now()
   WHERE id = p_submission_id;
 

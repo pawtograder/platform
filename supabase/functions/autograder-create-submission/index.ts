@@ -1549,6 +1549,34 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
 
       let reusedCompletedSubmission = false;
       let preserveExistingGradingData = false;
+      // A file repair of a submission that is active or already has grading data
+      // (preserveExistingGradingData) never deletes, rejects or deactivates it. When a rejection check
+      // stops the repair, it still ends the lease the way a finished repair does, so the row is not
+      // left ingestion_pending with no way to finish. claim_submission_ingestion_lease does not mark
+      // such a row pending, but one that was pending before this run (backfilled, or left by an older
+      // run) still is. Best effort: on failure the lease is released in `finally` instead.
+      const finishPreservedRepair = async (repairedSubmissionId: number | undefined) => {
+        if (
+          repairedSubmissionId === undefined ||
+          !ingestionLeaseClaimed ||
+          ingestionLeaseSubmissionId !== repairedSubmissionId
+        ) {
+          return;
+        }
+        const { data: completed, error: completeError } = await adminSupabase.rpc(
+          "complete_submission_ingestion_lease",
+          {
+            p_submission_id: repairedSubmissionId,
+            p_lease_token: ingestionLeaseToken,
+            p_activate_if_latest: false
+          }
+        );
+        if (completeError) {
+          Sentry.captureException(completeError, scope);
+          return;
+        }
+        if (completed) endIngestionLease();
+      };
       if (!isRegressionRerun) {
         // Group assignment: once a student is on a team, personal-repo pushes must not create submissions.
         if (
@@ -2187,6 +2215,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           ) {
             if (!preserveExistingGradingData) {
               await cleanUpRejectedSubmission(submission_id);
+            } else {
+              await finishPreservedRepair(submission_id);
             }
             throw new UserVisibleError(
               isEmpty === null
@@ -2273,6 +2303,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           scope.setTag("submission_size_mb", String(observedMb));
           if (submission_id !== undefined && !preserveExistingGradingData) {
             await cleanUpRejectedSubmission(submission_id);
+          } else {
+            await finishPreservedRepair(submission_id);
           }
           throw new UserVisibleError(formatSubmissionTooLargeMessage(observedMb, limitMb, kind), 400);
         };
@@ -2399,6 +2431,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           if (submittedFiles.length === 0) {
             if (submission_id !== undefined && !preserveExistingGradingData) {
               await cleanUpRejectedSubmission(submission_id);
+            } else {
+              await finishPreservedRepair(submission_id);
             }
             throw new UserVisibleError(
               `No files in the repository matched the assignment's submissionFiles patterns (${expectedFiles.join(", ")}). ` +
@@ -2437,6 +2471,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
               }
               // The RPC ended the lease; the rejection below is still recorded against this submission.
               endIngestionLease();
+            } else {
+              await finishPreservedRepair(submission_id);
             }
             throw new UserVisibleError(missingFilesMessage, 400);
           }
@@ -2514,6 +2550,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             }
             if (!preserveExistingGradingData) {
               await cleanUpRejectedSubmission(submission_id);
+            } else {
+              await finishPreservedRepair(submission_id);
             }
             throw new UserVisibleError(
               isEmpty === null

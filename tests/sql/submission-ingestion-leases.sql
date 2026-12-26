@@ -528,6 +528,46 @@ BEGIN
   PERFORM pg_temp.ok(NOT (SELECT is_active FROM public.submissions WHERE id = v_first), 'the earlier version is demoted');
 END $$;
 
+-- 6b. A redelivered webhook (or a pr-link-confirm retry) for an old fileless PR row: a row that is
+--     active or graded is repaired in place and never left pending; an unused one is marked pending
+--     while it syncs.
+DO $$
+DECLARE
+  v_pr bigint := (SELECT v FROM fx WHERE k = 'a_pr');
+  v_graded bigint;
+  v_unused bigint;
+  t uuid := gen_random_uuid();
+BEGIN
+  v_graded := pg_temp.sub(v_pr, pg_temp.p(7), 'old-graded7', true, 'pr', 0, now() - interval '30 days');
+  PERFORM pg_temp.assign(v_graded, pg_temp.p(1));
+  v_unused := pg_temp.sub(v_pr, pg_temp.p(7), 'old-unused7', false, 'pr', 0, now() - interval '29 days');
+  UPDATE public.submissions SET ingestion_pending = false WHERE id IN (v_graded, v_unused);
+
+  PERFORM pg_temp.ok(public.claim_submission_ingestion_lease(v_graded, t) = 'claimed',
+    'a redelivery claims the old graded row to repair its files');
+  PERFORM pg_temp.ok(NOT (SELECT ingestion_pending FROM public.submissions WHERE id = v_graded),
+    'the claim does not mark an active, assigned row pending');
+  -- The clone found no files: the sync throws and releases the lease.
+  PERFORM pg_temp.ok(public.release_submission_ingestion_lease(v_graded, t), 'the failed sync releases the lease');
+  PERFORM pg_temp.ok(
+    (SELECT NOT ingestion_pending AND is_active FROM public.submissions WHERE id = v_graded),
+    'the row is left as it was: active and not pending');
+
+  t := gen_random_uuid();
+  PERFORM pg_temp.ok(public.claim_submission_ingestion_lease(v_graded, t) = 'claimed', 'a later retry claims it again');
+  PERFORM public.insert_submission_file_with_lease(v_graded, t, 'Main.java', 991201, false, 1, pg_temp.p(7), NULL, 'x');
+  PERFORM pg_temp.ok(public.complete_submission_ingestion_lease(v_graded, t), 'a repair that finds files completes');
+  PERFORM pg_temp.ok(
+    (SELECT NOT ingestion_pending AND is_active FROM public.submissions WHERE id = v_graded),
+    'the repaired row is still the active one and not pending');
+
+  t := gen_random_uuid();
+  PERFORM pg_temp.ok(public.claim_submission_ingestion_lease(v_unused, t) = 'claimed', 'an unused fileless row is claimed');
+  PERFORM pg_temp.ok((SELECT ingestion_pending FROM public.submissions WHERE id = v_unused),
+    'nothing depends on it, so it is pending while it syncs');
+  PERFORM public.release_submission_ingestion_lease(v_unused, t);
+END $$;
+
 -- ---------------------------------------------------------------------------------------------
 -- 7. The backfill marks only recent, ungraded, fileless PR and autograder rows, and records them
 -- ---------------------------------------------------------------------------------------------
