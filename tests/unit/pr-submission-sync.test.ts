@@ -30,12 +30,7 @@ const KEY = prKey("org/upstream", 7);
 describe("PR panel file sync (summarizePendingPrVersions)", () => {
   it("offers no retry for superseded versions the backfill marked pending, however many", () => {
     const state = summarizePendingPrVersions(
-      [
-        row({ id: 4, is_active: true, ingestion_pending: false }),
-        row({ id: 3 }),
-        row({ id: 2 }),
-        row({ id: 1 })
-      ],
+      [row({ id: 4, is_active: true, ingestion_pending: false }), row({ id: 3 }), row({ id: 2 }), row({ id: 1 })],
       NOW,
       new Set()
     );
