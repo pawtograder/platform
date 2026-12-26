@@ -38,7 +38,9 @@
 --      submission_ingestion_leases rows (a NO ACTION FK into submissions) before the submissions.
 --   9. A review is not assigned on a submission that is not ready to grade
 --      (_submission_review_unready_reason): bulk_assign_reviews skips and reports the draft, and a
---      trigger refuses a direct insert by a signed-in user (Assign Single Review).
+--      trigger refuses a direct insert by a signed-in user (Assign Single Review). The trigger is in
+--      20261226110050, its own transaction, so this file never locks review_assignments while it
+--      holds submissions.
 --  10. A pg_cron job calls the pending-storage-deletions-drain edge function every 15 minutes to
 --      remove the Storage objects a worker left queued. Deploy: the edge function ships with the
 --      others (supabase/config.toml); it needs only EDGE_FUNCTION_SECRET, SUPABASE_URL and
@@ -4219,36 +4221,10 @@ $$;
 REVOKE ALL ON FUNCTION public._require_review_assignment_submission_ready(bigint, bigint) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public._require_review_assignment_submission_ready(bigint, bigint) TO authenticated;
 
--- Acts only on statements a signed-in user sends through PostgREST (current_user 'authenticated'),
--- as review_assignments_direct_write_rules does. The function is SECURITY INVOKER, so inside a
--- SECURITY DEFINER function current_user is its owner and nothing is checked: bulk_assign_reviews
--- (which skips instead), the auto-assign engine, finalize_submission_early and
--- check_assignment_deadlines_passed (self-review assignments), and
--- update_review_assignments_on_submission_deactivation. The CLI runs as service_role.
-CREATE OR REPLACE FUNCTION public.review_assignments_require_ready_submission()
-RETURNS trigger
-LANGUAGE plpgsql
-SET search_path TO ''
-AS $$
-BEGIN
-  IF current_user <> 'authenticated' THEN
-    RETURN NEW;
-  END IF;
-  IF TG_OP = 'UPDATE' AND NEW.submission_id IS NOT DISTINCT FROM OLD.submission_id THEN
-    RETURN NEW;
-  END IF;
-  PERFORM public._require_review_assignment_submission_ready(NEW.class_id, NEW.submission_id);
-  RETURN NEW;
-END;
-$$;
-
-REVOKE ALL ON FUNCTION public.review_assignments_require_ready_submission() FROM PUBLIC, anon, authenticated;
-
-DROP TRIGGER IF EXISTS review_assignments_require_ready_submission ON public.review_assignments;
-CREATE TRIGGER review_assignments_require_ready_submission
-BEFORE INSERT OR UPDATE OF submission_id
-ON public.review_assignments
-FOR EACH ROW EXECUTE FUNCTION public.review_assignments_require_ready_submission();
+-- The trigger on review_assignments that calls this is in 20261226110050, its own transaction: this
+-- file holds ACCESS EXCLUSIVE on submissions from its ALTER TABLE on, and creating a trigger on
+-- review_assignments here could deadlock with bulk_assign_reviews, which writes review_assignments and
+-- then reads submissions.
 
 -- ---------------------------------------------------------------------------------------------
 -- 10. The pending-storage-deletions-drain cron

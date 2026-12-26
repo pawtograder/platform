@@ -1,6 +1,7 @@
 -- Disposable-database regression suite for submission ingestion leases, deferred activation, the
 -- storage-deletion outbox and the fileless-submission backfill
--- (supabase/migrations/20261226110000_submission_ingestion_leases.sql and
+-- (supabase/migrations/20261226110000_submission_ingestion_leases.sql,
+-- 20261226110050_review_assignments_ready_submission_trigger.sql and
 -- 20261226110100_backfill_pending_fileless_submissions.sql).
 --
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
