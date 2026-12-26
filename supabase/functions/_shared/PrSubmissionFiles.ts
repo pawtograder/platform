@@ -34,7 +34,11 @@ import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { END_TO_END_REPO_PREFIX, getRepoToCloneConsideringE2E } from "./GitHubWrapper.ts";
 import { getGitProvider } from "./GitProvider.ts";
-import { IngestionSchemaNotReadyError, isIngestionSchemaNotReadyError } from "./ingestionSchema.ts";
+import {
+  IngestionSchemaNotReadyError,
+  isIngestionSchemaNotReadyError,
+  reportIngestionSchemaNotReady
+} from "./ingestionSchema.ts";
 import { ingestSubmissionFilesFromZip } from "./SubmissionIngestion.ts";
 import type { Database } from "./SupabaseTypes.d.ts";
 
@@ -98,6 +102,8 @@ export async function ingestPrSubmissionFiles(params: IngestPrFilesParams): Prom
   if (leaseError) {
     if (isIngestionSchemaNotReadyError(leaseError)) {
       // Deploy window of 20261226110000: retried by the caller (EventBridge or the PR panel).
+      // Reported as a throttled Sentry warning, since it is a bug if it persists after the deploy.
+      reportIngestionSchemaNotReady(leaseError, "pr-submission-files", scope);
       throw new IngestionSchemaNotReadyError(
         `claim_submission_ingestion_lease is not available yet (${leaseError.code}) for PR submission ${submissionId}`
       );
@@ -395,7 +401,7 @@ export async function ingestPrSubmissionFiles(params: IngestPrFilesParams): Prom
     }
     if (!persistedFile) {
       throw new PrSubmissionNoFilesError(
-        `Pull request archive for ${headRepo}@${headSha} contained no files to ingest; keeping submission pending until files are pushed.`
+        `Pull request archive for ${headRepo}@${headSha} contained no files to ingest. The submission keeps its sync state: a new version stays pending until files are pushed.`
       );
     }
 

@@ -2701,7 +2701,8 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
         );
       } else if (filesError instanceof IngestionSchemaNotReadyError) {
         // Deploy window of 20261226110000: leave the delivery incomplete so it is redelivered once
-        // the migration has run. Expected during a deploy, so not reported to Sentry.
+        // the migration has run. PrSubmissionFiles already sent a throttled Sentry warning, so it is
+        // not reported again here.
         console.error(`[PR_INGEST] assignment=${a.id}: ${filesError.message}; will be redelivered ${ctx}`);
         throw filesError;
       } else {

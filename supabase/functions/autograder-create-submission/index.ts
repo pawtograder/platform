@@ -50,7 +50,11 @@ import {
   drainPendingStorageDeletions,
   supabasePendingStorageDeletionsStore
 } from "../_shared/pendingStorageDeletions.ts";
-import { INGESTION_SCHEMA_UPDATING_MESSAGE, isIngestionSchemaNotReadyError } from "../_shared/ingestionSchema.ts";
+import {
+  INGESTION_SCHEMA_UPDATING_MESSAGE,
+  isIngestionSchemaNotReadyError,
+  reportIngestionSchemaNotReady
+} from "../_shared/ingestionSchema.ts";
 
 const GRADE_WORKFLOW_PATH = ".github/workflows/grade.yml";
 // Submission ingestion lease: considered abandoned 120 s after its last renewal (the SQL
@@ -720,6 +724,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
     skipWorkflowRunError = true;
     scope?.setTag("ingestion_schema_not_ready", "true");
     console.error(`Ingestion schema not ready (${error?.code}); answering 503`);
+    // A Sentry warning, throttled: expected for a few minutes in a deploy, a bug if it persists.
+    reportIngestionSchemaNotReady(error, "autograder-create-submission", scope);
     throw new UserVisibleError(INGESTION_SCHEMA_UPDATING_MESSAGE, 503);
   };
   // Deletes a rejected submission (see safeCleanupRejectedSubmission). A failed cleanup is
@@ -1566,6 +1572,10 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
       // left ingestion_pending with no way to finish. claim_submission_ingestion_lease does not mark
       // such a row pending, but one that was pending before this run (backfilled, or left by an older
       // run) still is. Best effort: on failure the lease is released in `finally` instead.
+      // Edge case: if an earlier crashed run left partial files and this run's cleanup removed them
+      // before the rejection, the row completes with no files. It keeps the grading data it already
+      // had (that is why it was preserved), the grading view shows no files, and the student's next
+      // push replaces it. That is preferred to leaving a graded row pending with no way to finish.
       const finishPreservedRepair = async (repairedSubmissionId: number | undefined) => {
         if (
           repairedSubmissionId === undefined ||
