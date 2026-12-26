@@ -4,10 +4,13 @@
 -- automation and ingestion"); see the PR description for what was ported and what was left out.
 --
 -- What this migration does:
---   1. submissions gains three columns:
+--   1. submissions gains four columns:
 --        activate_on_ingestion_complete  the row should become the active submission once its
 --                                        files have landed (deferred activation);
 --        ingestion_leased_at             mirror of the live lease's heartbeat, for the UI;
+--        ingestion_claimed_at            when this migration's code first held a lease on the row;
+--                                        never cleared, so clear_stale_ingestion_pending (item 12)
+--                                        can tell rows older code wrote from rows a worker gave up on;
 --        staff_triggered                 the run was started by staff, kept so a retry of the same
 --                                        run attempt keeps the staff bypasses.
 --   2. submission_ingestion_leases: one row per submission whose files a worker is writing. The
@@ -47,30 +50,55 @@
 --      others (supabase/config.toml); it needs only EDGE_FUNCTION_SECRET, SUPABASE_URL and
 --      SUPABASE_SERVICE_ROLE_KEY.
 --  11. A trigger refuses a signed-in user's update of ingestion_pending,
---      activate_on_ingestion_complete, ingestion_leased_at or staff_triggered; only the ingestion
---      paths change them.
+--      activate_on_ingestion_complete, ingestion_leased_at, ingestion_claimed_at or
+--      staff_triggered; only the ingestion paths change them.
 --  12. clear_stale_ingestion_pending finishes pull-request submissions that an edge function
---      deployed before this migration left pending with their files written. The drain cron of
---      item 10 calls it.
+--      deployed before this migration left pending with their files written. It takes only rows
+--      no lease was ever claimed on (ingestion_claimed_at IS NULL), so a row this migration's code
+--      released with partial files stays pending and retryable. The drain cron of item 10 calls it.
 --
 -- Deploy order. migrate.sh runs each file with psql --single-transaction, as a Job beside the
 -- edge-function rollout, so old and new code overlap for a few minutes either way:
 --   * new functions before this migration: autograder-create-submission, github-repo-webhook and
 --     pr-link-confirm answer 503 ("Pawtograder is being updated") when a lease RPC or column is
---     missing, without recording a workflow error; the grading action and EventBridge retry;
+--     missing, without recording a workflow error, and send a throttled Sentry warning. EventBridge
+--     redelivers; pawtograder/assignment-action retries a 5xx for about 40 seconds (five attempts),
+--     so a run that keeps meeting the 503 fails and the student re-runs it;
 --   * old functions after this migration: an older PR worker leaves its row pending; item 12 finishes
---     it within 15 to 30 minutes, or at once with SELECT public.clear_stale_ingestion_pending();
+--     it within 15 to 30 minutes once the drain function is live, or at once with
+--     SELECT public.clear_stale_ingestion_pending(); as the service role. This holds however long
+--     old functions keep running (a failed rollout that helm rolls back leaves them running against
+--     this schema), because the sweep keys on the claim marker, not on the time;
+--   * a new pr-link-confirm or webhook before this migration calls the old ingest_pr_submission,
+--     which inserts the row active and not pending, then answers 503 at the claim. A webhook
+--     redelivery repairs it; a confirm the student does not repeat leaves it active with no files
+--     (second query below);
 --   * the backfill (20261226110100) skips rows younger than 15 minutes, which an older worker may
 --     still be writing.
--- After rollout, this read-only query should return no rows older than about 30 minutes:
---   SELECT s.id, s.submitted_via, s.created_at, s.is_active, s.activate_on_ingestion_complete
+-- After rollout, run two read-only queries.
+-- (1) Rows older code left pending with files. Should return no rows older than about 30 minutes:
+--   SELECT s.id, s.created_at, s.is_active, s.activate_on_ingestion_complete
 --   FROM public.submissions s
---   WHERE s.ingestion_pending
+--   WHERE s.submitted_via = 'pr'
 --     AND s.created_at > now() - interval '2 days'
---     AND s.submitted_via = 'pr'
+--     AND s.ingestion_pending
+--     AND s.ingestion_claimed_at IS NULL
 --     AND EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
 --     AND NOT EXISTS (SELECT 1 FROM public.submission_ingestion_leases l WHERE l.submission_id = s.id)
 --   ORDER BY s.created_at;
+-- (2) Active PR rows with no files that are neither pending nor backfilled. Should return no rows:
+--   SELECT s.id, s.created_at, s.assignment_id, s.profile_id, s.assignment_group_id, s.pr_number
+--   FROM public.submissions s
+--   WHERE s.submitted_via = 'pr'
+--     AND s.created_at > now() - interval '2 days'
+--     AND s.is_active
+--     AND NOT s.ingestion_pending
+--     AND NOT EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
+--     AND NOT EXISTS (SELECT 1 FROM public.submission_ingestion_pending_backfill b WHERE b.submission_id = s.id)
+--   ORDER BY s.created_at;
+--   For any it lists, once they are 15 minutes old, run SELECT public._backfill_pending_fileless_submissions();
+--   as the service role: it marks them pending and records them, and the PR panel then offers
+--   "Retry file sync". A webhook redelivery or the student's next push also repairs them.
 --
 -- Lock order for anything that changes which submission is active, shared with
 -- submission_promote_to_active and promote_push_direct_submission (20261223200000):
@@ -90,12 +118,15 @@ SET LOCAL lock_timeout = '10s';
 ALTER TABLE public.submissions
   ADD COLUMN IF NOT EXISTS activate_on_ingestion_complete boolean NOT NULL DEFAULT false,
   ADD COLUMN IF NOT EXISTS ingestion_leased_at timestamptz,
+  ADD COLUMN IF NOT EXISTS ingestion_claimed_at timestamptz,
   ADD COLUMN IF NOT EXISTS staff_triggered boolean NOT NULL DEFAULT false;
 
 COMMENT ON COLUMN public.submissions.activate_on_ingestion_complete IS
   'Set on a new submission whose files are still being ingested. complete_submission_ingestion_lease makes it the active submission unless a newer one is already active. A manual submission_set_active on a sibling clears it.';
 COMMENT ON COLUMN public.submissions.ingestion_leased_at IS
   'Heartbeat of the live submission_ingestion_leases row, mirrored for the UI (updated at most every 30 seconds). NULL when no worker holds a lease.';
+COMMENT ON COLUMN public.submissions.ingestion_claimed_at IS
+  'When an ingestion lease was first taken on this row (create_submission_with_ingestion_lease or claim_submission_ingestion_lease). Never cleared. NULL means no worker running 20261226110000''s code has written its files, which is how clear_stale_ingestion_pending tells a row older code wrote from one a worker released halfway.';
 COMMENT ON COLUMN public.submissions.staff_triggered IS
   'The grading run that created this submission was started by staff. autograder-create-submission reads it on a retry of the same run attempt, after the check run''s triggered_by marker has been consumed.';
 
@@ -220,6 +251,7 @@ BEGIN
     is_active,
     ingestion_pending,
     ingestion_leased_at,
+    ingestion_claimed_at,
     staff_triggered
   ) VALUES (
     p_profile_id,
@@ -237,6 +269,7 @@ BEGIN
     p_staged_generation,
     false,
     true,
+    now(),
     now(),
     COALESCE(p_staff_triggered, false)
   )
@@ -275,6 +308,8 @@ GRANT EXECUTE ON FUNCTION public.create_submission_with_ingestion_lease(bigint, 
 -- autograder-create-submission's preserveExistingGradingData and of the 20261226110100 backfill).
 -- Such a row is repaired in place and never becomes unready: if the repair finds no files, the
 -- release leaves it as it was, instead of pending with no way to finish.
+-- Every claim sets ingestion_claimed_at the first time; nothing clears it, so
+-- clear_stale_ingestion_pending never finishes a row a worker released with partial files.
 CREATE OR REPLACE FUNCTION public.claim_submission_ingestion_lease(
   p_submission_id bigint,
   p_lease_token uuid,
@@ -359,7 +394,8 @@ BEGIN
 
     UPDATE public.submissions
     SET ingestion_pending = v_mark_pending,
-        ingestion_leased_at = now()
+        ingestion_leased_at = now(),
+        ingestion_claimed_at = COALESCE(ingestion_claimed_at, now())
     WHERE id = p_submission_id;
 
     RETURN 'reclaimed';
@@ -370,7 +406,8 @@ BEGIN
 
   UPDATE public.submissions
   SET ingestion_pending = v_mark_pending,
-      ingestion_leased_at = now()
+      ingestion_leased_at = now(),
+      ingestion_claimed_at = COALESCE(ingestion_claimed_at, now())
   WHERE id = p_submission_id;
 
   RETURN 'claimed';
@@ -428,7 +465,8 @@ REVOKE ALL ON FUNCTION public.renew_submission_ingestion_lease(bigint, uuid) FRO
 GRANT EXECUTE ON FUNCTION public.renew_submission_ingestion_lease(bigint, uuid) TO service_role;
 
 -- Gives the lease up after a recoverable failure so a retry can claim it at once. The submission
--- stays ingestion_pending. Returns false when p_lease_token no longer holds the lease.
+-- keeps its ingestion_pending value (claim set it, or left an active or graded row not pending) and
+-- its ingestion_claimed_at. Returns false when p_lease_token no longer holds the lease.
 CREATE OR REPLACE FUNCTION public.release_submission_ingestion_lease(
   p_submission_id bigint,
   p_lease_token uuid
@@ -4302,11 +4340,12 @@ $cron$;
 -- 11. Only ingestion changes the ingestion columns
 -- ---------------------------------------------------------------------------------------------
 -- The "Instructors and graders update" policy lets any grader update every column of a submission
--- in their class. ingestion_pending, activate_on_ingestion_complete, ingestion_leased_at and
--- staff_triggered belong to the ingestion paths: a grader who cleared ingestion_pending on a row
--- still syncing would let bulk assign and direct assignment past the readiness check, one who set
--- activate_on_ingestion_complete on an old row would have it take over when a lease completes, and
--- staff_triggered gives a retried run the staff bypasses.
+-- in their class. ingestion_pending, activate_on_ingestion_complete, ingestion_leased_at,
+-- ingestion_claimed_at and staff_triggered belong to the ingestion paths: a grader who cleared
+-- ingestion_pending on a row still syncing would let bulk assign and direct assignment past the
+-- readiness check, one who set activate_on_ingestion_complete on an old row would have it take over
+-- when a lease completes, one who cleared ingestion_claimed_at would let the post-deploy sweep
+-- finish a partial file set, and staff_triggered gives a retried run the staff bypasses.
 -- The lease RPCs, ingest_pr_submission, submission_set_active and the push-direct RPCs are
 -- SECURITY DEFINER and the workers run as service_role, so a statement sent by a signed-in user
 -- through PostgREST is the only writer refused. No client code updates submissions directly.
@@ -4323,7 +4362,7 @@ SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF current_user IN ('authenticated', 'anon') THEN
-    RAISE EXCEPTION 'Only submission ingestion can change ingestion_pending, activate_on_ingestion_complete, ingestion_leased_at or staff_triggered'
+    RAISE EXCEPTION 'Only submission ingestion can change ingestion_pending, activate_on_ingestion_complete, ingestion_leased_at, ingestion_claimed_at or staff_triggered'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
   RETURN NEW;
@@ -4334,13 +4373,15 @@ REVOKE ALL ON FUNCTION public.guard_submission_ingestion_columns() FROM PUBLIC, 
 
 DROP TRIGGER IF EXISTS trg_guard_submission_ingestion_columns ON public.submissions;
 CREATE TRIGGER trg_guard_submission_ingestion_columns
-  BEFORE UPDATE OF ingestion_pending, activate_on_ingestion_complete, ingestion_leased_at, staff_triggered
+  BEFORE UPDATE OF ingestion_pending, activate_on_ingestion_complete, ingestion_leased_at, ingestion_claimed_at,
+    staff_triggered
   ON public.submissions
   FOR EACH ROW
   WHEN (
     NEW.ingestion_pending IS DISTINCT FROM OLD.ingestion_pending
     OR NEW.activate_on_ingestion_complete IS DISTINCT FROM OLD.activate_on_ingestion_complete
     OR NEW.ingestion_leased_at IS DISTINCT FROM OLD.ingestion_leased_at
+    OR NEW.ingestion_claimed_at IS DISTINCT FROM OLD.ingestion_claimed_at
     OR NEW.staff_triggered IS DISTINCT FROM OLD.staff_triggered
   )
   EXECUTE FUNCTION public.guard_submission_ingestion_columns();
@@ -4358,23 +4399,32 @@ CREATE TRIGGER trg_guard_submission_ingestion_columns
 --
 -- clear_stale_ingestion_pending finishes such rows the way complete_submission_ingestion_lease does:
 -- it clears ingestion_pending and activates a deferred row unless a newer one is already active. It
--- takes pull-request rows that are pending, have submission_files, have no lease row at all, and
--- were created at least 15 minutes ago and within the last p_lookback_hours.
---   * A row with a lease row, even a stale one, belongs to a worker running this migration's code
---     that may have stopped mid-write. It waits for a retry, which deletes the partial files first.
+-- takes pull-request rows that are pending, have submission_files, have never had a lease claimed
+-- on them (ingestion_claimed_at IS NULL), have no lease row, and were created at least 15 minutes
+-- ago and within the last p_lookback_hours.
+--   * Only older code writes a PR row's files without claiming a lease: this migration's
+--     ingestPrSubmissionFiles claims before it writes, and the claim sets ingestion_claimed_at,
+--     which nothing clears. A row this migration's code ever claimed is never taken, whatever its
+--     lease state: a worker killed mid-write leaves a stale lease, and a worker that then fails
+--     before its cleanup (a clone error after a reclaim) releases the lease and leaves the first
+--     worker's partial files. Both stay pending, unready and offered "Retry file sync", which
+--     deletes the partial files first.
 --   * Autograder rows are not taken: a pending autograder row with files is a run whose rejection
 --     cleanup failed, and it must not become gradable.
---   * A pull-request row whose worker released its lease after a failed rollback can still hold a
---     partial file set; the sweep finishes it too. Before this migration every PR row was gradable
---     with whatever files it had, so this is no worse than staging, and it needs two failures in a row.
+--   * What it can finish is a set an older worker wrote. If that worker crashed mid-write, the set
+--     is partial; staging graded such a row with whatever files it had, so this is no worse.
+--   * Keying on the marker rather than on the deploy time keeps it correct however long older
+--     functions run against this schema, for example after a failed rollout that helm rolls back.
+--     Once no older code runs, it finds nothing.
 -- It walks the primary key down from the newest row, so it reads only rows created within the
 -- lookback: submissions has no index on created_at or ingestion_pending. Each row is finished in its
 -- own subtransaction, with the lock order of complete_submission_ingestion_lease (header); a row that
--- fails is reported with a WARNING and left for the next call.
+-- fails is reported with a WARNING and left for the next call. The locks of every finished row are
+-- held until the call returns, so a call finishes at most p_limit rows (default 100).
 -- The pending-storage-deletions-drain edge function calls it every 15 minutes. After a deploy an
 -- operator can run it at once: SELECT public.clear_stale_ingestion_pending();
 CREATE OR REPLACE FUNCTION public.clear_stale_ingestion_pending(
-  p_limit integer DEFAULT 1000,
+  p_limit integer DEFAULT 100,
   p_lookback_hours integer DEFAULT 48
 )
 RETURNS integer
@@ -4383,7 +4433,7 @@ SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
 DECLARE
-  v_limit integer := GREATEST(0, COALESCE(p_limit, 1000));
+  v_limit integer := GREATEST(0, COALESCE(p_limit, 100));
   v_since timestamptz := now() - make_interval(hours => GREATEST(1, COALESCE(p_lookback_hours, 48)));
   v_floor bigint;
   v_token uuid;
@@ -4407,6 +4457,7 @@ BEGIN
       AND s.created_at < now() - interval '15 minutes'
       AND s.submitted_via = 'pr'
       AND s.ingestion_pending
+      AND s.ingestion_claimed_at IS NULL
       AND EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
       AND NOT EXISTS (SELECT 1 FROM public.submission_ingestion_leases l WHERE l.submission_id = s.id)
     ORDER BY s.id
@@ -4453,6 +4504,7 @@ BEGIN
       FROM public.submissions s
       WHERE s.id = r.id
         AND s.ingestion_pending
+        AND s.ingestion_claimed_at IS NULL
         AND NOT EXISTS (SELECT 1 FROM public.submission_ingestion_leases l WHERE l.submission_id = s.id)
       FOR UPDATE OF s;
 
@@ -4474,7 +4526,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION public.clear_stale_ingestion_pending(integer, integer) IS
-  'Finishes, as complete_submission_ingestion_lease would, pull-request submissions that are ingestion_pending, have submission_files and no ingestion lease, created between p_lookback_hours and 15 minutes ago: rows that an edge function deployed before 20261226110000 left pending. Returns how many it finished. Service role only; the pending-storage-deletions-drain cron calls it.';
+  'Finishes, as complete_submission_ingestion_lease would, pull-request submissions that are ingestion_pending, have submission_files, have never had an ingestion lease claimed (ingestion_claimed_at IS NULL) and have no lease row, created between p_lookback_hours and 15 minutes ago: rows that an edge function deployed before 20261226110000 left pending. At most p_limit rows per call. Returns how many it finished. Service role only; the pending-storage-deletions-drain cron calls it.';
 
 REVOKE ALL ON FUNCTION public.clear_stale_ingestion_pending(integer, integer) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.clear_stale_ingestion_pending(integer, integer) TO service_role;

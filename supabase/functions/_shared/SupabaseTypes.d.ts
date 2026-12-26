@@ -12417,6 +12417,7 @@ export type Database = {
           grading_review_id: number | null;
           head_sha: string | null;
           id: number;
+          ingestion_claimed_at: string | null;
           ingestion_leased_at: string | null;
           ingestion_pending: boolean;
           is_active: boolean;
@@ -12448,6 +12449,7 @@ export type Database = {
           grading_review_id?: number | null;
           head_sha?: string | null;
           id?: number;
+          ingestion_claimed_at?: string | null;
           ingestion_leased_at?: string | null;
           ingestion_pending?: boolean;
           is_active?: boolean;
@@ -12479,6 +12481,7 @@ export type Database = {
           grading_review_id?: number | null;
           head_sha?: string | null;
           id?: number;
+          ingestion_claimed_at?: string | null;
           ingestion_leased_at?: string | null;
           ingestion_pending?: boolean;
           is_active?: boolean;

@@ -921,6 +921,8 @@ BEGIN
     '42501', 'a grader cannot set activate_on_ingestion_complete');
   PERFORM pg_temp.expect_state(format('UPDATE public.submissions SET ingestion_leased_at = now() WHERE id = %s', v_ready),
     '42501', 'a grader cannot set ingestion_leased_at');
+  PERFORM pg_temp.expect_state(format('UPDATE public.submissions SET ingestion_claimed_at = NULL WHERE id = %s', v_repl),
+    '42501', 'a grader cannot clear the claim marker');
   PERFORM pg_temp.expect_state(
     format('UPDATE public.submissions SET staff_triggered = staff_triggered, activate_on_ingestion_complete = activate_on_ingestion_complete WHERE id = %s', v_ready),
     NULL, 'an update that leaves the columns as they are is allowed (a whole-row save)');
@@ -955,8 +957,8 @@ BEGIN
     'its sibling''s deferred activation was cancelled through the guard');
   PERFORM pg_temp.ok(NOT (SELECT staff_triggered OR activate_on_ingestion_complete OR ingestion_pending FROM public.submissions WHERE id = v_ready),
     'the refused updates changed nothing, and the service role''s did');
-  PERFORM pg_temp.ok((SELECT ingestion_pending FROM public.submissions WHERE id = v_repl),
-    'the syncing submission is still pending');
+  PERFORM pg_temp.ok((SELECT ingestion_pending AND ingestion_claimed_at IS NOT NULL FROM public.submissions WHERE id = v_repl),
+    'the syncing submission is still pending and keeps its claim marker');
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
@@ -972,7 +974,11 @@ DECLARE
   v_leased bigint;
   v_fileless bigint;
   v_ag bigint;
+  v_base bigint;
+  v_released bigint;
   t uuid := gen_random_uuid();
+  t2 uuid := gen_random_uuid();
+  t3 uuid := gen_random_uuid();
   v_done integer;
 BEGIN
   PERFORM pg_temp.ok(NOT has_function_privilege('authenticated', 'public.clear_stale_ingestion_pending(integer, integer)', 'EXECUTE'),
@@ -1003,9 +1009,35 @@ BEGIN
   v_ag := public.create_submission_with_ingestion_lease(v_a, 991201, 'org/ing-sweep', NULL, 'sweep-ag', 30, 1, gen_random_uuid(), pg_temp.p(5));
   PERFORM pg_temp.add_file(v_ag, 'Main.java');
   DELETE FROM public.submission_ingestion_leases WHERE submission_id = v_ag;
-  PERFORM pg_temp.ok(v_young IS NOT NULL AND v_leased IS NOT NULL AND v_fileless IS NOT NULL,
+  -- A worker of this migration's code claimed a newer version, wrote part of its files and released
+  -- its lease, as a clone that fails after a reclaim does. Only the claim marker tells that partial
+  -- set from one an older worker wrote, so the sweep must leave it pending and waiting, and keep the
+  -- complete version active.
+  v_base := public.ingest_pr_submission(v_pr, 'org/upstream-ing13', 16, 'base13', 'head13a', 'open', pg_temp.p(13), NULL, true);
+  PERFORM pg_temp.ok(public.claim_submission_ingestion_lease(v_base, t3) = 'claimed', 'fixture: the first version is claimed');
+  PERFORM public.insert_submission_file_with_lease(v_base, t3, 'Main.java', 991201, false, 1, pg_temp.p(13), NULL, 'x');
+  PERFORM public.complete_submission_ingestion_lease(v_base, t3);
+  PERFORM pg_temp.ok((SELECT is_active AND NOT ingestion_pending FROM public.submissions WHERE id = v_base),
+    'fixture: the first version is complete and active');
+  v_released := public.ingest_pr_submission(v_pr, 'org/upstream-ing13', 16, 'base13', 'head13b', 'open', pg_temp.p(13), NULL, true);
+  PERFORM pg_temp.ok((SELECT ingestion_claimed_at IS NULL AND activate_on_ingestion_complete AND NOT is_active
+      FROM public.submissions WHERE id = v_released),
+    'a new PR version waits inactive and starts with no claim marker');
+  PERFORM pg_temp.ok(public.claim_submission_ingestion_lease(v_released, t2) = 'claimed', 'fixture: a worker claims the row');
+  PERFORM public.insert_submission_file_with_lease(v_released, t2, 'Partial.java', 991201, false, 1, pg_temp.p(13), NULL, 'x');
+  PERFORM pg_temp.ok(public.release_submission_ingestion_lease(v_released, t2), 'fixture: the worker releases its lease');
+  PERFORM pg_temp.ok(
+    (SELECT ingestion_pending AND ingestion_claimed_at IS NOT NULL FROM public.submissions WHERE id = v_released)
+    AND NOT EXISTS (SELECT 1 FROM public.submission_ingestion_leases WHERE submission_id = v_released),
+    'a released row stays pending with no lease row and keeps its claim marker');
+  PERFORM pg_temp.ok((SELECT ingestion_claimed_at IS NOT NULL FROM public.submissions WHERE id = v_ag),
+    'an autograder row created under a lease carries the claim marker');
+
+  PERFORM pg_temp.ok(v_young IS NOT NULL AND v_leased IS NOT NULL AND v_fileless IS NOT NULL AND v_base IS NOT NULL
+      AND v_released IS NOT NULL,
     'fixture: each PR link was the sole candidate and was confirmed');
-  UPDATE public.submissions SET created_at = now() - interval '20 minutes' WHERE id IN (v_leased, v_fileless, v_ag);
+  UPDATE public.submissions SET created_at = now() - interval '20 minutes'
+  WHERE id IN (v_leased, v_fileless, v_ag, v_base, v_released);
 
   v_done := public.clear_stale_ingestion_pending();
   PERFORM pg_temp.ok(v_done = 1, 'the sweep finishes exactly the stranded row, got ' || v_done);
@@ -1016,6 +1048,10 @@ BEGIN
   PERFORM pg_temp.ok((SELECT ingestion_pending FROM public.submissions WHERE id = v_young), 'a row younger than 15 minutes is left');
   PERFORM pg_temp.ok((SELECT ingestion_pending FROM public.submissions WHERE id = v_leased), 'a row with a lease is left');
   PERFORM pg_temp.ok((SELECT ingestion_pending FROM public.submissions WHERE id = v_fileless), 'a row with no files is left');
+  PERFORM pg_temp.ok((SELECT ingestion_pending AND NOT is_active FROM public.submissions WHERE id = v_released),
+    'a row this migration''s code claimed and released with partial files is left pending and inactive');
+  PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = v_base),
+    'and the complete version it would have replaced stays active');
   PERFORM pg_temp.ok((SELECT ingestion_pending AND NOT is_active FROM public.submissions WHERE id = v_ag),
     'an autograder row is left pending and inactive');
 

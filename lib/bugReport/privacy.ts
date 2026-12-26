@@ -2152,6 +2152,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submissions.grading_review_id": "none",
   "submissions.head_sha": "none",
   "submissions.id": "none",
+  "submissions.ingestion_claimed_at": "none",
   "submissions.ingestion_leased_at": "none",
   // A flag set while a push-direct submission is still being written.
   "submissions.ingestion_pending": "none",
