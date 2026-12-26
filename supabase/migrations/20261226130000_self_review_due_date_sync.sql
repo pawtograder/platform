@@ -60,7 +60,15 @@
 -- (_due_date_lookup_allowed). The triggers here run inside other users' writes, so every call is
 -- guarded with _due_date_lookup_allowed and skipped instead of aborting that write. pg_cron and the
 -- service role always pass.
-SET LOCAL lock_timeout = '10s';
+--
+-- Locks. CREATE OR REPLACE TRIGGER takes SHARE ROW EXCLUSIVE on its table, held until commit: on
+-- assignment_due_date_exceptions (section 3), assignments (section 4) and review_assignments
+-- (section 5). Writes to those tables wait for this migration; reads do not. The seed row at the end
+-- takes ROW EXCLUSIVE on system_settings. CREATE OR REPLACE FUNCTION, COMMENT, GRANT and REVOKE
+-- take no table lock. A lock wait longer than lock_timeout, or a deadlock with a transaction that
+-- writes these tables in another order, fails the whole migration, which then changes nothing and
+-- can be rerun.
+SET LOCAL lock_timeout = '5s';
 
 -- ---------------------------------------------------------------------------------------------
 -- 1. Readiness baseline
@@ -363,8 +371,8 @@ COMMENT ON FUNCTION public.extend_review_assignments_on_due_date_exception() IS
 
 REVOKE ALL ON FUNCTION public.extend_review_assignments_on_due_date_exception() FROM PUBLIC, anon, authenticated;
 
-DROP TRIGGER IF EXISTS trigger_extend_review_assignments_on_due_date_exception ON public.assignment_due_date_exceptions;
-CREATE TRIGGER trigger_extend_review_assignments_on_due_date_exception
+-- SHARE ROW EXCLUSIVE on assignment_due_date_exceptions (DROP TRIGGER would take ACCESS EXCLUSIVE).
+CREATE OR REPLACE TRIGGER trigger_extend_review_assignments_on_due_date_exception
   AFTER INSERT OR UPDATE OF hours, minutes, student_id, assignment_group_id, assignment_id OR DELETE
   ON public.assignment_due_date_exceptions
   FOR EACH ROW
@@ -461,8 +469,8 @@ COMMENT ON FUNCTION public.shift_self_review_assignments_on_assignment_due_date_
 
 REVOKE ALL ON FUNCTION public.shift_self_review_assignments_on_assignment_due_date_change() FROM PUBLIC, anon, authenticated;
 
-DROP TRIGGER IF EXISTS trigger_shift_self_review_on_assignment_due_date_change ON public.assignments;
-CREATE TRIGGER trigger_shift_self_review_on_assignment_due_date_change
+-- SHARE ROW EXCLUSIVE on assignments.
+CREATE OR REPLACE TRIGGER trigger_shift_self_review_on_assignment_due_date_change
   AFTER UPDATE OF due_date, minutes_due_after_lab ON public.assignments
   FOR EACH ROW
   WHEN (
@@ -555,8 +563,8 @@ COMMENT ON FUNCTION public._refresh_self_review_due_date_on_submission_move() IS
 
 REVOKE ALL ON FUNCTION public._refresh_self_review_due_date_on_submission_move() FROM PUBLIC, anon, authenticated;
 
-DROP TRIGGER IF EXISTS trg_refresh_self_review_due_date_on_submission_move ON public.review_assignments;
-CREATE TRIGGER trg_refresh_self_review_due_date_on_submission_move
+-- SHARE ROW EXCLUSIVE on review_assignments.
+CREATE OR REPLACE TRIGGER trg_refresh_self_review_due_date_on_submission_move
   BEFORE UPDATE OF submission_id ON public.review_assignments
   FOR EACH ROW
   WHEN (NEW.submission_id IS DISTINCT FROM OLD.submission_id)
