@@ -1727,6 +1727,49 @@ test.describe("review assignments follow manage_review_assignments (#1010, step 
     }
   });
 
+  test("a Head TA or an instructor can't add a completed review or reopen someone else's", async () => {
+    // Seeded complete by the service role: the grading rubric has required checks, so marking it
+    // complete through an UPDATE would need comments first.
+    const completedAt = new Date().toISOString();
+    const { data: done, error: seedError } = await supabase
+      .from("review_assignments")
+      .insert({
+        ...(await newReviewAssignmentRow(plainGrader)),
+        completed_at: completedAt,
+        completed_by: plainGrader.private_profile_id
+      })
+      .select("id, completed_at")
+      .single();
+    expect(seedError).toBeNull();
+
+    for (const user of [headTa, instructorG]) {
+      const client = await createAuthenticatedClient(user);
+      const { error: insertError } = await client
+        .from("review_assignments")
+        .insert({
+          ...(await newReviewAssignmentRow(plainGrader)),
+          completed_at: new Date().toISOString(),
+          completed_by: user.private_profile_id
+        })
+        .select("id");
+      expect(insertError?.code, "adding a review that is already complete is refused").toBe("42501");
+
+      for (const values of [{ completed_at: null, completed_by: null }, { completed_by: user.private_profile_id }]) {
+        const { error } = await client.from("review_assignments").update(values).eq("id", done!.id).select("id");
+        expect(error?.code, "reopening or taking over another grader's completed review is refused").toBe("42501");
+      }
+    }
+
+    const { data: after, error } = await supabase
+      .from("review_assignments")
+      .select("completed_at, completed_by")
+      .eq("id", done!.id)
+      .single();
+    expect(error).toBeNull();
+    expect(after!.completed_by, "the review is still completed by its grader").toBe(plainGrader.private_profile_id);
+    expect(after!.completed_at).toBe(done!.completed_at);
+  });
+
   test("a default grader still can't create or edit review assignments", async () => {
     const client = await createAuthenticatedClient(plainGrader);
     const { error: insertError } = await client
