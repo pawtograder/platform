@@ -181,7 +181,8 @@ async function drainPendingStorageDeletions({
 // Deletes a submission this path just created and then rejected (empty, too large, no matching
 // files). delete_rejected_submission_with_lease does the database part in one transaction while
 // this worker still holds the ingestion lease: it clears only the child rows the create path
-// writes (the grading review, submission_files, the lease) and queues the binary Storage keys in
+// writes (the grading review, any review assignments grading automation made meanwhile and their
+// tombstones, submission_files, the lease) and queues the binary Storage keys in
 // pending_storage_deletions. Any other child row is a NO ACTION foreign key, so the delete fails
 // instead of discarding it; see "Deleting repositories and submissions" in AGENTS.md and
 // scripts/CheckDeletePaths.ts.

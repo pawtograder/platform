@@ -823,10 +823,12 @@ GRANT EXECUTE ON FUNCTION public.delete_submission_files_with_lease(bigint, uuid
 -- Deletes a submission that autograder-create-submission rejected (empty, too large, no matching
 -- files), in one transaction, while p_lease_token holds its lease. Binary Storage keys go to
 -- pending_storage_deletions in the same transaction; the caller removes the objects after the
--- commit. Only the child rows the create path writes are deleted (the grading review the insert
--- hook creates, submission_files, the lease). Any other child row is a NO ACTION FK and fails the
--- delete with 23503, and a review carrying grading work raises check_violation, so nothing graded
--- is ever discarded. Raises when the lease is lost.
+-- commit, and the pending-storage-deletions-drain cron removes any it leaves. Only the child rows
+-- the create path writes are deleted (the grading review the insert hook creates, any review
+-- assignments grading automation made meanwhile and their tombstones, submission_files, the
+-- lease). Any other child row is a NO ACTION FK and fails the delete with 23503, and a review
+-- carrying grading work raises check_violation, so nothing graded is ever discarded. Raises when
+-- the lease is lost.
 CREATE OR REPLACE FUNCTION public.delete_rejected_submission_with_lease(
   p_submission_id bigint,
   p_lease_token uuid
@@ -910,6 +912,20 @@ BEGIN
     AND sf.is_binary = true
     AND sf.storage_key IS NOT NULL
     AND length(sf.storage_key) > 0;
+
+  -- (#1543 review L1, carried into this function) Grading automation may have assigned the
+  -- submission between its insert and this rollback. Review assignments reference
+  -- submission_reviews with NO ACTION, so they go first. The submission is being withdrawn, not
+  -- unassigned, so no auto-assign tombstone is recorded; any tombstone already recorded for it
+  -- references the submission with NO ACTION and goes too. In one transaction, so a failure leaves
+  -- no tombstone that would stop automation for this student's later submissions.
+  PERFORM pg_catalog.set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
+  DELETE FROM public.review_assignments
+  WHERE submission_id = p_submission_id;
+  PERFORM pg_catalog.set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+
+  DELETE FROM public.auto_assign_review_tombstones
+  WHERE submission_id = p_submission_id;
 
   DELETE FROM public.submission_reviews
   WHERE submission_id = p_submission_id;
