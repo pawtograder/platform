@@ -124,7 +124,7 @@ END $$;
 
 CREATE TEMP TABLE fx (k text PRIMARY KEY, v bigint) ON COMMIT DROP;
 
-GRANT SELECT ON fx TO authenticated, anon;
+GRANT SELECT ON fx TO authenticated, anon, service_role;
 GRANT EXECUTE ON FUNCTION pg_temp.ok(boolean, text) TO authenticated, anon;
 GRANT EXECUTE ON FUNCTION pg_temp.expect_state(text, text, text) TO authenticated, anon;
 GRANT EXECUTE ON FUNCTION pg_temp.as_user(uuid) TO authenticated, anon;
@@ -819,6 +819,84 @@ BEGIN
     'authenticated cannot call the readiness reason directly');
   PERFORM pg_temp.ok(NOT has_function_privilege('anon', 'public._require_review_assignment_submission_ready(bigint, bigint)', 'EXECUTE'),
     'anon cannot call the readiness check');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 10. Only ingestion changes the ingestion columns; the drain cron's invoker is service-role only
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_a bigint := (SELECT v FROM fx WHERE k = 'rv_a');
+  v_old bigint;
+  v_repl bigint;
+BEGIN
+  -- p(9) on the review assignment: a complete older row, and a newer run still syncing that will
+  -- replace the active one.
+  v_old := pg_temp.sub(v_a, pg_temp.p(9), 'rv-old9', false, NULL, 1, now() - interval '1 day');
+  PERFORM pg_temp.add_file(v_old, 'Main.java');
+  v_repl := public.create_submission_with_ingestion_lease(
+    v_a, 991201, 'org/ing-rv9', NULL, 'rv-repl9', 9, 1, gen_random_uuid(), pg_temp.p(9));
+  INSERT INTO fx VALUES ('col_old9', v_old), ('col_repl9', v_repl);
+
+  PERFORM pg_temp.ok(NOT has_function_privilege('authenticated', 'public.invoke_pending_storage_deletions_drain_background_task()', 'EXECUTE'),
+    'authenticated cannot invoke the drain');
+  PERFORM pg_temp.ok(has_function_privilege('service_role', 'public.invoke_pending_storage_deletions_drain_background_task()', 'EXECUTE'),
+    'service_role can invoke the drain');
+  IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
+    PERFORM pg_temp.ok(EXISTS (
+        SELECT 1 FROM cron.job
+        WHERE jobname = 'pending-storage-deletions-drain' AND schedule = '7-59/15 * * * *'
+      ), 'the drain is scheduled every 15 minutes');
+  END IF;
+END $$;
+
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  v_ready bigint := (SELECT v FROM fx WHERE k = 'rv_ready');
+  v_old bigint := (SELECT v FROM fx WHERE k = 'col_old9');
+BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u(1));
+  PERFORM pg_temp.expect_state(format('UPDATE public.submissions SET staff_triggered = true WHERE id = %s', v_ready),
+    '42501', 'a grader cannot set staff_triggered');
+  PERFORM pg_temp.expect_state(format('UPDATE public.submissions SET activate_on_ingestion_complete = true WHERE id = %s', v_ready),
+    '42501', 'a grader cannot set activate_on_ingestion_complete');
+  PERFORM pg_temp.expect_state(format('UPDATE public.submissions SET ingestion_leased_at = now() WHERE id = %s', v_ready),
+    '42501', 'a grader cannot set ingestion_leased_at');
+  PERFORM pg_temp.expect_state(
+    format('UPDATE public.submissions SET staff_triggered = staff_triggered, activate_on_ingestion_complete = activate_on_ingestion_complete WHERE id = %s', v_ready),
+    NULL, 'an update that leaves the columns as they are is allowed (a whole-row save)');
+
+  -- submission_set_active is SECURITY DEFINER: choosing a row still cancels the sibling's deferred
+  -- activation when a signed-in user calls it.
+  PERFORM pg_temp.as_user(pg_temp.u(5));
+  PERFORM pg_temp.ok(public.submission_set_active(v_old), 'the student chooses an older complete row');
+  PERFORM pg_temp.as_service();
+END $$;
+RESET ROLE;
+
+SET LOCAL ROLE service_role;
+DO $$
+DECLARE
+  v_ready bigint := (SELECT v FROM fx WHERE k = 'rv_ready');
+BEGIN
+  UPDATE public.submissions SET staff_triggered = true WHERE id = v_ready;
+  UPDATE public.submissions SET staff_triggered = false WHERE id = v_ready;
+END $$;
+RESET ROLE;
+
+DO $$
+DECLARE
+  v_old bigint := (SELECT v FROM fx WHERE k = 'col_old9');
+  v_repl bigint := (SELECT v FROM fx WHERE k = 'col_repl9');
+  v_ready bigint := (SELECT v FROM fx WHERE k = 'rv_ready');
+BEGIN
+  PERFORM pg_temp.as_service();
+  PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = v_old), 'the chosen row is active');
+  PERFORM pg_temp.ok(NOT (SELECT activate_on_ingestion_complete FROM public.submissions WHERE id = v_repl),
+    'its sibling''s deferred activation was cancelled through the guard');
+  PERFORM pg_temp.ok(NOT (SELECT staff_triggered OR activate_on_ingestion_complete FROM public.submissions WHERE id = v_ready),
+    'the refused updates changed nothing, and the service role''s did');
 END $$;
 
 SELECT 'submission-ingestion-leases: all checks passed' AS result;

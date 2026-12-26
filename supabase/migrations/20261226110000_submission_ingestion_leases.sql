@@ -42,6 +42,8 @@
 --      remove the Storage objects a worker left queued. Deploy: the edge function ships with the
 --      others (supabase/config.toml); it needs only EDGE_FUNCTION_SECRET, SUPABASE_URL and
 --      SUPABASE_SERVICE_ROLE_KEY.
+--  11. A trigger refuses a signed-in user's update of activate_on_ingestion_complete,
+--      ingestion_leased_at or staff_triggered; only the ingestion paths change them.
 --
 -- Lock order for anything that changes which submission is active, shared with
 -- submission_promote_to_active and promote_push_direct_submission (20261223200000):
@@ -4262,3 +4264,41 @@ EXCEPTION
     RAISE NOTICE 'Skipping pending-storage-deletions-drain cron schedule: insufficient privilege';
 END;
 $cron$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 11. Only ingestion changes the ingestion columns
+-- ---------------------------------------------------------------------------------------------
+-- The "Instructors and graders update" policy lets any grader update every column of a submission
+-- in their class. activate_on_ingestion_complete, ingestion_leased_at and staff_triggered belong to
+-- the ingestion paths: a grader who set activate_on_ingestion_complete on an old row would have it
+-- take over when a lease completes, and staff_triggered gives a retried run the staff bypasses.
+-- The lease RPCs, ingest_pr_submission and submission_set_active are SECURITY DEFINER and the
+-- workers run as service_role, so a statement sent by a signed-in user through PostgREST is the only
+-- writer refused. Modelled on guard_staged_submission_update (20261223200000): deliberately not
+-- SECURITY DEFINER, so current_user is the caller.
+CREATE OR REPLACE FUNCTION public.guard_submission_ingestion_columns()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+  IF current_user IN ('authenticated', 'anon') THEN
+    RAISE EXCEPTION 'Only submission ingestion can change activate_on_ingestion_complete, ingestion_leased_at or staff_triggered'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.guard_submission_ingestion_columns() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS trg_guard_submission_ingestion_columns ON public.submissions;
+CREATE TRIGGER trg_guard_submission_ingestion_columns
+  BEFORE UPDATE OF activate_on_ingestion_complete, ingestion_leased_at, staff_triggered ON public.submissions
+  FOR EACH ROW
+  WHEN (
+    NEW.activate_on_ingestion_complete IS DISTINCT FROM OLD.activate_on_ingestion_complete
+    OR NEW.ingestion_leased_at IS DISTINCT FROM OLD.ingestion_leased_at
+    OR NEW.staff_triggered IS DISTINCT FROM OLD.staff_triggered
+  )
+  EXECUTE FUNCTION public.guard_submission_ingestion_columns();
