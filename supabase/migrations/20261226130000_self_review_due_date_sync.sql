@@ -47,6 +47,9 @@
 --      (it made the due date NULL and failed the run); and a bounded lookback for long extensions
 --      (see the function). Each class runs in its own exception block: an error in one class undoes
 --      that class's writes for the run and is logged as a WARNING, and the other classes go on.
+--   7. _enqueue_daily_repo_analytics_refresh: the daily 02:00 UTC repo analytics refresh that
+--      20260522180000 dropped from the cron, restored as once per UTC day. The cron calls it last,
+--      in its own exception block, so it cannot undo the run's self-reviews.
 --
 -- Not here: the group-deadline rule itself (calculate_final_due_date), early-finalization caps and
 -- re-finalization, and readiness gating for PR ingestion leases. Those belong to the deadline and
@@ -560,7 +563,8 @@ CREATE TRIGGER trg_refresh_self_review_due_date_on_submission_move
   EXECUTE FUNCTION public._refresh_self_review_due_date_on_submission_move();
 
 -- ---------------------------------------------------------------------------------------------
--- 6. The every-minute self-review cron. Body: 20260522180000 (grants: 20261015120000).
+-- 6. The every-minute self-review cron. Body: 20260522180000 (grants: 20261015120000). The daily
+--    repo analytics refresh that 20260522180000 dropped is restored through section 7's helper.
 -- ---------------------------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.check_assignment_deadlines_passed()
 RETURNS void
@@ -795,12 +799,162 @@ BEGIN
                 v_class.class_id, SQLERRM, SQLSTATE;
         END;
     END LOOP;
+
+    -- Last, and in its own block: an error in the daily repo analytics refresh is logged and
+    -- never undoes the self-reviews above. Before 02:00 UTC, or once the day's refresh is done, it
+    -- only reads one system_settings row.
+    BEGIN
+        PERFORM public._enqueue_daily_repo_analytics_refresh(now());
+    EXCEPTION WHEN OTHERS THEN
+        RAISE WARNING 'check_assignment_deadlines_passed: daily repo analytics refresh failed: % (SQLSTATE %)',
+            SQLERRM, SQLSTATE;
+    END;
 END;
 $$;
 
 COMMENT ON FUNCTION public.check_assignment_deadlines_passed() IS
-    'Every minute: creates self-review assignments for students past their deadline, one class per statement, each class in its own exception block (a failing class is logged as a WARNING and retried next run; the others go on). Window: due_date or release_at within [now-30d, now+7d], plus assignments due 30-180 days ago whose longest extension reaches into that window. Skips submissions whose files have not landed. Due date: release_at + deadline_offset when set, otherwise _self_review_readiness_baseline(submission, calculate_final_due_date) + deadline_offset.';
+    'Every minute: creates self-review assignments for students past their deadline, one class per statement, each class in its own exception block (a failing class is logged as a WARNING and retried next run; the others go on). Window: due_date or release_at within [now-30d, now+7d], plus assignments due 30-180 days ago whose longest extension reaches into that window. Skips submissions whose files have not landed. Due date: release_at + deadline_offset when set, otherwise _self_review_readiness_baseline(submission, calculate_final_due_date) + deadline_offset. Then, in its own block, _enqueue_daily_repo_analytics_refresh(now()).';
 
 REVOKE ALL ON FUNCTION public.check_assignment_deadlines_passed() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.check_assignment_deadlines_passed() TO service_role;
 
+-- ---------------------------------------------------------------------------------------------
+-- 7. The daily repo analytics refresh, restored
+-- ---------------------------------------------------------------------------------------------
+-- History. 20260315200001 made check_assignment_deadlines_passed enqueue a repo analytics refresh
+-- at 02:00 UTC (hour 2, minute 0) through enqueue_repo_analytics_fetch(class, assignment, org, NULL)
+-- for every released, unarchived assignment due that UTC day or later in a class with a GitHub org.
+-- 20260317000001 spread it over the 02:00 UTC hour, one assignment a minute (minute mod count).
+-- 20260322000001, the last body with the block, kept the hour, picked one assignment a minute by
+-- epoch seconds mod count, and limited it to assignments with enable_repo_analytics; it also made
+-- the bulk call send one async_calls_low_priority message per 20 GitHub-ready repositories.
+-- 20260522180000 rebuilt the cron from the older 20251006232741 body and dropped the block, so
+-- nothing has enqueued the refresh since May.
+--
+-- Restored as once per UTC day, with 20260322000001's eligibility. The first run at or after 02:00
+-- UTC claims the day and enqueues every eligible assignment in that run:
+--   * Not skipped by a late or missing run: the gate is "02:00 UTC or later and not yet claimed
+--     today", not "minute 0", so whichever run comes first after 02:00 does it.
+--   * Not run twice: the claim (system_settings 'repo_analytics_daily_refresh', the UTC date in
+--     last_run_on) and the queue messages (pgmq rows) commit or roll back together, and a run that
+--     finds another run holding the row skips it (SKIP LOCKED) instead of waiting or repeating it.
+--   * No stagger. 20260322000001's pick did not reach each assignment once a day: pg_cron starts on
+--     the minute, so epoch seconds mod the count depend on start-up jitter (with none, only
+--     positions that are multiples of gcd(60, count) are ever picked: with 2 to 6 assignments,
+--     only the first), and past 60 assignments some were never picked. The stagger came when the
+--     bulk call sent one async_calls message per assignment, whose job fetched every repository;
+--     since 20260322000001 it sends batches of 20 repositories to async_calls_low_priority, which
+--     github-async-worker reads only when async_calls is empty.
+-- An assignment whose enqueue fails is logged as a WARNING and skipped for the day, as before;
+-- the others go on. A failure outside that loop rolls back the claim, so the next run retries.
+-- lock_timeout bounds any lock wait to 5 seconds, so the cron's commit (and its self-reviews)
+-- is never held behind a lock this refresh waits for.
+--
+-- p_now is the run's time; the cron passes now(). Returns the number of assignments enqueued, or
+-- NULL when it did nothing (before 02:00 UTC, already done that day, or another run holds it).
+CREATE OR REPLACE FUNCTION public._enqueue_daily_repo_analytics_refresh(p_now timestamptz)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+SET lock_timeout = '5s'
+AS $$
+DECLARE
+  c_key constant text := 'repo_analytics_daily_refresh';
+  v_utc timestamp;
+  v_day date;
+  v_last text;
+  v_enqueued integer := 0;
+  v_failed integer := 0;
+  r record;
+BEGIN
+  IF p_now IS NULL THEN
+    RETURN NULL;
+  END IF;
+
+  v_utc := p_now AT TIME ZONE 'UTC';
+  v_day := v_utc::date;
+  IF v_utc::time < TIME '02:00' THEN
+    RETURN NULL;
+  END IF;
+
+  -- Done today? A plain read, so the rest of the day's runs lock nothing.
+  SELECT s.value ->> 'last_run_on'
+  INTO v_last
+  FROM public.system_settings s
+  WHERE s.key = c_key;
+
+  IF FOUND THEN
+    IF (CASE WHEN v_last ~ '^\d{4}-\d{2}-\d{2}$' THEN v_last::date END) >= v_day THEN
+      RETURN NULL;
+    END IF;
+
+    -- Claim the day. A run that holds the row is doing (or checking) it: skip, never wait. Under
+    -- READ COMMITTED the locked row is the latest version, so a claim committed since the read
+    -- above is seen here.
+    SELECT s.value ->> 'last_run_on'
+    INTO v_last
+    FROM public.system_settings s
+    WHERE s.key = c_key
+    FOR UPDATE SKIP LOCKED;
+
+    IF NOT FOUND
+       OR (CASE WHEN v_last ~ '^\d{4}-\d{2}-\d{2}$' THEN v_last::date END) >= v_day THEN
+      RETURN NULL;
+    END IF;
+  ELSE
+    -- The row is seeded below; recreate it if it was deleted.
+    INSERT INTO public.system_settings (key, value)
+    VALUES (c_key, pg_catalog.jsonb_build_object('last_run_on', v_day))
+    ON CONFLICT (key) DO NOTHING;
+
+    IF NOT FOUND THEN
+      RETURN NULL;
+    END IF;
+  END IF;
+
+  FOR r IN
+    SELECT a.id AS assignment_id, a.class_id, c.github_org
+    FROM public.assignments a
+    JOIN public.classes c ON c.id = a.class_id
+    WHERE (a.release_date IS NULL OR a.release_date <= p_now)
+      AND (a.due_date AT TIME ZONE 'UTC')::date >= v_day
+      AND a.archived_at IS NULL
+      AND a.enable_repo_analytics = true
+      AND NULLIF(pg_catalog.btrim(c.github_org), '') IS NOT NULL
+    ORDER BY a.id
+  LOOP
+    BEGIN
+      PERFORM public.enqueue_repo_analytics_fetch(r.class_id, r.assignment_id, r.github_org, NULL);
+      v_enqueued := v_enqueued + 1;
+    EXCEPTION WHEN OTHERS THEN
+      v_failed := v_failed + 1;
+      RAISE WARNING 'check_assignment_deadlines_passed: enqueue_repo_analytics_fetch failed for assignment_id=% class_id=%: % (SQLSTATE %)',
+        r.assignment_id, r.class_id, SQLERRM, SQLSTATE;
+    END;
+  END LOOP;
+
+  UPDATE public.system_settings
+  SET value = pg_catalog.jsonb_build_object(
+        'last_run_on', v_day,
+        'ran_at', p_now,
+        'assignments_enqueued', v_enqueued,
+        'assignments_failed', v_failed
+      ),
+      updated_at = pg_catalog.now()
+  WHERE key = c_key;
+
+  RETURN v_enqueued;
+END;
+$$;
+
+COMMENT ON FUNCTION public._enqueue_daily_repo_analytics_refresh(timestamptz) IS
+  'Daily repo analytics refresh, called by check_assignment_deadlines_passed with now(). From 02:00 UTC, once per UTC day (claimed in system_settings repo_analytics_daily_refresh), calls enqueue_repo_analytics_fetch(class, assignment, org, NULL) for every released, unarchived assignment with enable_repo_analytics, due that UTC day or later, in a class with a GitHub org. Returns the number enqueued, or NULL when it did nothing. Delete the row''s last_run_on to run it again the same day.';
+
+REVOKE ALL ON FUNCTION public._enqueue_daily_repo_analytics_refresh(timestamptz) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._enqueue_daily_repo_analytics_refresh(timestamptz) TO service_role;
+
+-- The claim row. Empty, so the first run from 02:00 UTC after this deploy enqueues that day's refresh.
+INSERT INTO public.system_settings (key, value)
+VALUES ('repo_analytics_daily_refresh', '{}'::jsonb)
+ON CONFLICT (key) DO NOTHING;
