@@ -7,7 +7,10 @@
 --   other review assignment keeps #1411's insert-only shift. shift_self_review_assignments_on_
 --   assignment_due_date_change moves self-reviews by the change in each student's lab-adjusted
 --   deadline. _refresh_self_review_due_date_on_submission_move pushes a self-review out when it
---   moves to a replacement submission whose files landed after the deadline.
+--   moves to a replacement submission whose files landed after the deadline. One class's error in
+--   the cron does not stop the other classes, while a cancel still stops the run.
+--   _enqueue_daily_repo_analytics_refresh enqueues the repo analytics refresh once per UTC day from
+--   02:00 UTC, and a failing refresh does not undo the cron's self-reviews.
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i supabase_db_pawtograder-platform psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 --     < tests/sql/self-review-due-date-sync.sql
@@ -84,6 +87,8 @@ $$;
 -- Fixtures.
 --   Class 991261: instructor 1, students 2-12. Class 991262: student 13 (also the outsider below).
 --   Class 991263: student 14 in a Los Angeles lab of a New York class.
+--   Class 991264: student 15; has a GitHub org (the daily repo analytics refresh).
+--   Classes 991265 and 991266: students 16 and 17 (one class fails in the cron, the next does not).
 --   Every self-review has deadline_offset 2 hours, except 991311's (NULL).
 --
 --   991301 individual, due 2 days ago      (cron, readiness, ingestion, uploads, exceptions)
@@ -97,19 +102,29 @@ $$;
 --   991309 individual, due 2 days ago      (the self-review moves to another submission)
 --   991310 lab-scheduled, Oct 19 2026      (class 991263: lab time zone in the due date shift)
 --   991311 individual, due 2 days ago      (deadline_offset NULL)
+--   991312 individual, due 2 days ago      (class 991265: fails in the cron)
+--   991313 individual, due 2 days ago      (class 991266: processed after the failing class)
+--   991314 analytics on, due 2031-03-12    (class 991264, self-review off: refreshed daily)
+--   991315 analytics off, due 2031-03-12   (class 991264: never refreshed)
+--   991316 analytics on, due 2031-03-09    (class 991264: due before the test days, not refreshed)
 -- ---------------------------------------------------------------------------------------------
 INSERT INTO auth.users (id, email)
-SELECT pg_temp.u(n), 'srsync-' || n || '@example.test' FROM generate_series(1, 14) n;
+SELECT pg_temp.u(n), 'srsync-' || n || '@example.test' FROM generate_series(1, 17) n;
 
 -- Lab sections refuse a class without start and end dates.
 INSERT INTO public.classes (id, name, slug, time_zone, start_date, end_date) VALUES
   (991261, 'Self review sync', 'srsync-991261', 'America/New_York', NULL, NULL),
   (991262, 'Self review sync 2', 'srsync-991262', 'America/New_York', NULL, NULL),
   (991263, 'Self review sync lab', 'srsync-991263', 'America/New_York', '2026-01-05', '2026-12-18');
+INSERT INTO public.classes (id, name, slug, time_zone, start_date, end_date, github_org) VALUES
+  (991264, 'Self review sync analytics', 'srsync-991264', 'America/New_York', NULL, NULL, 'srsync-org'),
+  (991265, 'Self review sync failing', 'srsync-991265', 'America/New_York', NULL, NULL, NULL),
+  (991266, 'Self review sync after', 'srsync-991266', 'America/New_York', NULL, NULL, NULL);
 
 CREATE TEMP TABLE person_class AS
-SELECT n, CASE WHEN n = 13 THEN 991262 WHEN n = 14 THEN 991263 ELSE 991261 END AS class_id
-FROM generate_series(1, 14) n;
+SELECT n, CASE WHEN n = 13 THEN 991262 WHEN n = 14 THEN 991263 WHEN n = 15 THEN 991264
+                 WHEN n = 16 THEN 991265 WHEN n = 17 THEN 991266 ELSE 991261 END AS class_id
+FROM generate_series(1, 17) n;
 
 INSERT INTO public.profiles (id, class_id, is_private_profile, name)
 SELECT pg_temp.p(n), class_id, true, 'Person ' || n FROM person_class
@@ -144,7 +159,12 @@ VALUES
   (991278, 991261, true, 2, true, pg_temp.t('-1 day')),
   (991279, 991261, true, 2, true, NULL),
   (991280, 991263, true, 2, true, NULL),
-  (991281, 991261, true, NULL, true, NULL);
+  (991281, 991261, true, NULL, true, NULL),
+  (991282, 991265, true, 2, true, NULL),
+  (991283, 991266, true, 2, true, NULL),
+  (991284, 991264, false, 2, true, NULL),
+  (991285, 991264, false, 2, true, NULL),
+  (991286, 991264, false, 2, true, NULL);
 
 -- The insert hook creates each assignment's grading and self-review rubrics.
 INSERT INTO public.assignments (id, class_id, title, slug, due_date, release_date, group_config,
@@ -160,11 +180,20 @@ VALUES
   (991308, 991261, 'Release at', 'srsync-8', pg_temp.t('-2 days'), pg_temp.t('-20 days'), 'individual', NULL, 991278, 100, 50),
   (991309, 991261, 'Resubmitted', 'srsync-9', pg_temp.t('-2 days'), pg_temp.t('-20 days'), 'individual', NULL, 991279, 100, 50),
   (991310, 991263, 'Lab', 'srsync-10', '2026-10-19T20:00:00Z', '2026-09-19T20:00:00Z', 'individual', 60, 991280, 100, 50),
-  (991311, 991261, 'No offset', 'srsync-11', pg_temp.t('-2 days'), pg_temp.t('-20 days'), 'individual', NULL, 991281, 100, 50);
+  (991311, 991261, 'No offset', 'srsync-11', pg_temp.t('-2 days'), pg_temp.t('-20 days'), 'individual', NULL, 991281, 100, 50),
+  (991312, 991265, 'Failing class', 'srsync-12', pg_temp.t('-2 days'), pg_temp.t('-20 days'), 'individual', NULL, 991282, 100, 50),
+  (991313, 991266, 'After the failing class', 'srsync-13', pg_temp.t('-2 days'), pg_temp.t('-20 days'), 'individual', NULL, 991283, 100, 50);
 
-SELECT pg_temp.ok(count(*) = 11 AND bool_and(self_review_rubric_id IS NOT NULL AND grading_rubric_id IS NOT NULL),
+INSERT INTO public.assignments (id, class_id, title, slug, due_date, release_date, group_config,
+  self_review_setting_id, total_points, autograder_points, enable_repo_analytics)
+VALUES
+  (991314, 991264, 'Analytics', 'srsync-14', '2031-03-12T04:00:00Z', '2031-03-01T00:00:00Z', 'individual', 991284, 100, 50, true),
+  (991315, 991264, 'No analytics', 'srsync-15', '2031-03-12T04:00:00Z', '2031-03-01T00:00:00Z', 'individual', 991285, 100, 50, false),
+  (991316, 991264, 'Analytics, due earlier', 'srsync-16', '2031-03-09T23:00:00Z', '2031-03-01T00:00:00Z', 'individual', 991286, 100, 50, true);
+
+SELECT pg_temp.ok(count(*) = 16 AND bool_and(self_review_rubric_id IS NOT NULL AND grading_rubric_id IS NOT NULL),
                   'precondition: every assignment has a grading and a self-review rubric')
-FROM public.assignments WHERE id BETWEEN 991301 AND 991311;
+FROM public.assignments WHERE id BETWEEN 991301 AND 991316;
 
 INSERT INTO public.assignment_groups (id, name, class_id, assignment_id) VALUES (991501, 'G', 991261, 991303);
 INSERT INTO public.assignment_groups_members (assignment_group_id, profile_id, class_id, assignment_id, added_by)
@@ -489,6 +518,164 @@ UPDATE public.review_assignments SET submission_id = 991416, submission_review_i
 WHERE id = (SELECT pg_temp.self_ra(991309, pg_temp.p(7)));
 SELECT pg_temp.due_is(pg_temp.self_due(991309, pg_temp.p(7)), pg_temp.t('-2 days +7 hours'),
   'moving back does not shorten the due date');
+
+-- ---------------------------------------------------------------------------------------------
+-- 9. One class's error does not stop the run. Three students pass their deadline: student 2 on
+--    991301 (class 991261, processed first), student 16 on 991312 (class 991265, whose review
+--    assignments a test trigger refuses) and student 17 on 991313 (class 991266, processed after
+--    it). The trigger raises the SQLSTATE in srsync_test.errcode.
+-- ---------------------------------------------------------------------------------------------
+INSERT INTO public.submissions (id, assignment_id, class_id, profile_id, run_attempt, run_number, is_active, ordinal,
+                                sha, repository, submitted_via, ingestion_pending, created_at)
+VALUES
+  (991421, 991301, 991261, pg_temp.p(2), 1, 1, true, 1, 'srsync-421', 'org/r2', 'git', false, pg_temp.t('-3 days')),
+  (991422, 991312, 991265, pg_temp.p(16), 1, 1, true, 1, 'srsync-422', 'org/r16', 'git', false, pg_temp.t('-3 days')),
+  (991423, 991313, 991266, pg_temp.p(17), 1, 1, true, 1, 'srsync-423', 'org/r17', 'git', false, pg_temp.t('-3 days'));
+
+-- The failing class's statement has to write the submission review before it fails, so the
+-- failure must undo that row too.
+DELETE FROM public.submission_reviews WHERE id = (SELECT pg_temp.self_sr(991422));
+
+CREATE FUNCTION public.srsync_test_refuse_class() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.class_id = 991265 THEN
+    RAISE EXCEPTION 'injected by tests/sql/self-review-due-date-sync.sql'
+      USING ERRCODE = current_setting('srsync_test.errcode');
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER srsync_test_refuse_class BEFORE INSERT ON public.review_assignments
+  FOR EACH ROW EXECUTE FUNCTION public.srsync_test_refuse_class();
+
+-- A cancel is not swallowed: query_canceled (what a statement_timeout or pg_cancel_backend raises)
+-- in one class still stops the whole run.
+DO $$
+DECLARE
+  v_stopped boolean := false;
+BEGIN
+  PERFORM set_config('srsync_test.errcode', '57014', true);
+  BEGIN
+    PERFORM public.check_assignment_deadlines_passed();
+  EXCEPTION WHEN query_canceled THEN
+    v_stopped := true;
+  END;
+  PERFORM pg_temp.ok(v_stopped, 'a cancel inside one class stops the whole run');
+END $$;
+
+-- Any other error: the class's writes are undone, the run goes on, and nothing is raised.
+SELECT set_config('srsync_test.errcode', 'P0001', true);
+SELECT public.check_assignment_deadlines_passed();
+DO $$
+BEGIN
+  PERFORM pg_temp.due_is(pg_temp.self_due(991301, pg_temp.p(2)), pg_temp.t('-2 days +2 hours'),
+    'a class processed before the failing one keeps its self-review');
+  PERFORM pg_temp.ok(pg_temp.self_count(991312, pg_temp.p(16)) = 0, 'the failing class gets no self-review');
+  PERFORM pg_temp.ok(pg_temp.self_sr(991422) IS NULL,
+    'the failing class''s submission review is undone with its review assignment');
+  PERFORM pg_temp.due_is(pg_temp.self_due(991313, pg_temp.p(17)), pg_temp.t('-2 days +2 hours'),
+    'a class processed after the failing one still gets its self-review');
+END $$;
+
+-- A lock timeout in one class is not special: nothing in the run relies on it aborting.
+SELECT set_config('srsync_test.errcode', '55P03', true);
+SELECT public.check_assignment_deadlines_passed();
+SELECT pg_temp.ok(pg_temp.self_count(991312, pg_temp.p(16)) = 0,
+  'a lock timeout in one class skips that class and the run completes');
+
+DROP TRIGGER srsync_test_refuse_class ON public.review_assignments;
+DROP FUNCTION public.srsync_test_refuse_class();
+
+-- ---------------------------------------------------------------------------------------------
+-- 10. The daily repo analytics refresh, called with chosen run times. Class 991264 has a GitHub
+--     org. 991314: analytics on, due 2031-03-12 04:00Z. 991315: analytics off. 991316: analytics
+--     on, due 2031-03-09 23:00Z, a UTC day before both test days. The run times are in 2031, so no
+--     real assignment is eligible and the test's claim is later than any the database holds.
+-- ---------------------------------------------------------------------------------------------
+INSERT INTO public.repositories (id, class_id, assignment_id, profile_id, repository, is_github_ready)
+VALUES (991601, 991264, 991314, pg_temp.p(15), 'srsync-org/a14', true),
+       (991602, 991264, 991315, pg_temp.p(15), 'srsync-org/a15', true),
+       (991603, 991264, 991316, pg_temp.p(15), 'srsync-org/a16', true);
+
+-- Bulk refresh messages (one per 20 repositories) queued for an assignment.
+CREATE FUNCTION pg_temp.analytics_queued(p_assignment bigint) RETURNS bigint LANGUAGE sql STABLE AS $$
+  SELECT count(*) FROM pgmq.q_async_calls_low_priority q
+  WHERE q.message ->> 'method' = 'fetch_repo_analytics'
+    AND (q.message -> 'args' ->> 'assignment_id')::bigint = p_assignment
+$$;
+CREATE FUNCTION pg_temp.refresh_claim() RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT value ->> 'last_run_on' FROM public.system_settings WHERE key = 'repo_analytics_daily_refresh'
+$$;
+
+-- Start with no claim row: the first claim recreates it.
+DELETE FROM public.system_settings WHERE key = 'repo_analytics_daily_refresh';
+
+DO $$
+DECLARE
+  v integer;
+  v_day2 integer;
+BEGIN
+  v := public._enqueue_daily_repo_analytics_refresh('2031-03-10T01:59:59Z');
+  PERFORM pg_temp.ok(v IS NULL AND pg_temp.analytics_queued(991314) = 0 AND pg_temp.refresh_claim() IS NULL,
+    'before 02:00 UTC the refresh does nothing');
+
+  -- The 02:00 run started 41 seconds late.
+  v := public._enqueue_daily_repo_analytics_refresh('2031-03-10T02:00:41Z');
+  PERFORM pg_temp.ok(v >= 1 AND pg_temp.analytics_queued(991314) = 1,
+    'the first run from 02:00 UTC enqueues the refresh, though it started late');
+  PERFORM pg_temp.ok(pg_temp.refresh_claim() = '2031-03-10', 'that run claimed the day');
+  PERFORM pg_temp.ok(pg_temp.analytics_queued(991315) = 0, 'an assignment with analytics off is not refreshed');
+  PERFORM pg_temp.ok(pg_temp.analytics_queued(991316) = 0, 'an assignment due before the UTC day is not refreshed');
+
+  v := public._enqueue_daily_repo_analytics_refresh('2031-03-10T02:01:00Z');
+  PERFORM pg_temp.ok(v IS NULL, 'the next minute does nothing');
+  v := public._enqueue_daily_repo_analytics_refresh('2031-03-10T23:59:59Z');
+  PERFORM pg_temp.ok(v IS NULL AND pg_temp.analytics_queued(991314) = 1, 'nor does any later run that day');
+
+  -- The next day, the runs from 02:00 to 02:06 never happened.
+  v := public._enqueue_daily_repo_analytics_refresh('2031-03-11T01:30:00Z');
+  PERFORM pg_temp.ok(v IS NULL AND pg_temp.analytics_queued(991314) = 1, 'the next day, nothing before 02:00 UTC');
+  v_day2 := public._enqueue_daily_repo_analytics_refresh('2031-03-11T02:07:00Z');
+  PERFORM pg_temp.ok(v_day2 >= 1 AND pg_temp.analytics_queued(991314) = 2,
+    'the first run after 02:00 UTC refreshes again, though the 02:00 run was missed');
+  v := public._enqueue_daily_repo_analytics_refresh('2031-03-11T02:08:00Z');
+  PERFORM pg_temp.ok(v IS NULL AND pg_temp.analytics_queued(991314) = 2, 'and only once that day');
+  PERFORM pg_temp.ok(pg_temp.analytics_queued(991315) = 0 AND pg_temp.analytics_queued(991316) = 0,
+    'the ineligible assignments are still not refreshed');
+  PERFORM pg_temp.ok(
+    (SELECT value ->> 'last_run_on' = '2031-03-11'
+            AND (value ->> 'ran_at')::timestamptz = '2031-03-11T02:07:00Z'
+            AND (value ->> 'assignments_enqueued')::int = v_day2
+            AND (value ->> 'assignments_failed')::int = 0
+     FROM public.system_settings WHERE key = 'repo_analytics_daily_refresh'),
+    'the claim row records the day''s run');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 11. The next run retries the failed class (student 16), and a failing daily refresh does not undo
+--     it. The refresh is replaced, inside a savepoint, by one that counts calls made with the run's
+--     now() (a sequence, which a rollback does not reset) and then fails.
+-- ---------------------------------------------------------------------------------------------
+CREATE TEMP SEQUENCE srsync_refresh_calls;
+SAVEPOINT refresh_fails;
+CREATE OR REPLACE FUNCTION public._enqueue_daily_repo_analytics_refresh(p_now timestamptz)
+RETURNS integer LANGUAGE plpgsql AS $$
+BEGIN
+  IF p_now = now() THEN
+    PERFORM nextval('pg_temp.srsync_refresh_calls');
+  END IF;
+  RAISE EXCEPTION 'injected by tests/sql/self-review-due-date-sync.sql: the daily refresh fails';
+END $$;
+
+SELECT public.check_assignment_deadlines_passed();
+DO $$
+BEGIN
+  PERFORM pg_temp.due_is(pg_temp.self_due(991312, pg_temp.p(16)), pg_temp.t('-2 days +2 hours'),
+    'the next run gives the failed class its self-review');
+  PERFORM pg_temp.ok(pg_temp.self_sr(991422) IS NOT NULL, 'and its submission review');
+  PERFORM pg_temp.ok((SELECT last_value = 1 AND is_called FROM srsync_refresh_calls),
+    'the run called the daily refresh once, with now(), and its failure did not undo the self-review');
+END $$;
+ROLLBACK TO SAVEPOINT refresh_fails;
 
 \echo 'self-review-due-date-sync: all checks passed'
 ROLLBACK;
