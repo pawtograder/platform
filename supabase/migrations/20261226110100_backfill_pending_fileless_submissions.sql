@@ -1,23 +1,27 @@
 -- 20261226110100_backfill_pending_fileless_submissions.sql
 --
--- Marks historical fileless submissions ingestion_pending, so auto-assignment and grading
--- reminders skip them and the student's PR panel offers "Retry file sync". New PR submissions are
--- marked by ingest_pr_submission (20261226110000) from now on; this covers rows created before it.
+-- Marks historical fileless pull-request submissions ingestion_pending, so the student's PR panel
+-- offers "Retry file sync" (auto-assignment and grading reminders already skip a fileless PR row,
+-- 20261226110000 section 7). New PR submissions are marked by ingest_pr_submission (20261226110000)
+-- from now on; this covers rows created before it.
 --
 -- A separate migration so it runs in its own transaction, after 20261226110000 has released the
 -- ACCESS EXCLUSIVE lock its ALTER TABLE takes on public.submissions.
 --
 -- Which rows (all of them, or none: the function below is the single definition):
---   * in a class that is not archived, on an assignment that is not archived, created within the
---     last 365 days, not a staged regrade preview, ingestion_pending = false, no submission_files;
---   * either a PR-mode submission (submitted_via = 'pr'), or an autograder submission on a code
---     assignment (run_number > 0, not manual or upload). Push-direct rows (run_number = 0) already
---     maintain ingestion_pending themselves and are left alone;
---   * and nothing has been graded on it: no grader_results row (this also leaves alone the
---     ret_code 101 missing-files rejections, which the new code leaves not pending), no
---     review_assignments row, and no submission_reviews row with grading data. Marking a graded
---     row pending would stop submission_set_active, submission_promote_to_active and
---     apply_deadline_regrade from promoting it.
+--   * a PR-mode submission (submitted_via = 'pr') in a class that is not archived, on an
+--     assignment that is not archived, created within the last 365 days but at least 15 minutes
+--     ago, not a staged regrade preview, ingestion_pending = false, no submission_files;
+--   * and nothing has been graded on it: no grader_results row, no review_assignments row, and no
+--     submission_reviews row with grading data. Marking a graded row pending would stop
+--     submission_set_active, submission_promote_to_active and apply_deadline_regrade from
+--     promoting it.
+-- Autograder rows are left alone. A fileless one has no way to finish ingestion (only PR rows get
+-- "Retry file sync"), so marking it pending would leave a student's active submission "syncing"
+-- until their next push. Push-direct rows maintain ingestion_pending themselves.
+-- Rows younger than 15 minutes are left alone because an edge function deployed before
+-- 20261226110000 may still be writing their files: it would never clear the flag. Migrations run as
+-- a Job beside the function rollout, so old and new code overlap for a few minutes.
 -- At most 20,000 rows per call. A NOTICE reports how many were marked and how many matching rows
 -- remain; to finish a larger backlog, run SELECT public._backfill_pending_fileless_submissions();
 -- again as the service role.
@@ -83,18 +87,10 @@ BEGIN
     WHERE COALESCE(c.archived, false) = false
       AND a.archived_at IS NULL
       AND s.created_at >= now() - interval '365 days'
+      AND s.created_at < now() - interval '15 minutes'
       AND s.ingestion_pending = false
       AND s.is_staged = false
-      AND (
-        s.submitted_via = 'pr'
-        OR (
-          a.assignment_type::text = 'code'
-          AND a.repo_mode::text IS DISTINCT FROM 'no_submission'
-          AND COALESCE(s.run_number, 0) > 0
-          AND s.submitted_via IS DISTINCT FROM 'manual'
-          AND s.submitted_via IS DISTINCT FROM 'upload'
-        )
-      )
+      AND s.submitted_via = 'pr'
       AND NOT EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
       AND NOT EXISTS (SELECT 1 FROM public.grader_results gr WHERE gr.submission_id = s.id)
       AND NOT EXISTS (SELECT 1 FROM public.review_assignments ra WHERE ra.submission_id = s.id)
@@ -160,7 +156,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION public._backfill_pending_fileless_submissions(integer) IS
-  'Marks up to p_limit historical fileless PR and autograder submissions ingestion_pending and records them in submission_ingestion_pending_backfill. See 20261226110100_backfill_pending_fileless_submissions.sql for the selection rules and the undo statement.';
+  'Marks up to p_limit historical fileless PR submissions ingestion_pending and records them in submission_ingestion_pending_backfill. See 20261226110100_backfill_pending_fileless_submissions.sql for the selection rules and the undo statement.';
 
 REVOKE ALL ON FUNCTION public._backfill_pending_fileless_submissions(integer) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public._backfill_pending_fileless_submissions(integer) TO service_role;

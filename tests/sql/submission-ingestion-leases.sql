@@ -570,38 +570,48 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
--- 7. The backfill marks only recent, ungraded, fileless PR and autograder rows, and records them
+-- 7. The backfill marks only recent (but not brand-new), ungraded, fileless PR rows, and records them
 -- ---------------------------------------------------------------------------------------------
 DO $$
 DECLARE
   v_a bigint := (SELECT v FROM fx WHERE k = 'a');
+  v_hour_ago timestamptz := now() - interval '1 hour';
   v_pr_fileless bigint;
   v_pr_files bigint;
+  v_pr_young bigint;
   v_ag_fileless bigint;
+  v_ag_active bigint;
   v_ag_graded bigint;
   v_push_direct bigint;
   v_old bigint;
   v_upload bigint;
 BEGIN
-  v_pr_fileless := pg_temp.sub(v_a, pg_temp.p(7), 'bf-pr1', false, 'pr', 0);
-  v_pr_files := pg_temp.sub(v_a, pg_temp.p(7), 'bf-pr2', false, 'pr', 0);
+  v_pr_fileless := pg_temp.sub(v_a, pg_temp.p(7), 'bf-pr1', false, 'pr', 0, v_hour_ago);
+  v_pr_files := pg_temp.sub(v_a, pg_temp.p(7), 'bf-pr2', false, 'pr', 0, v_hour_ago);
   PERFORM pg_temp.add_file(v_pr_files, 'Main.java');
-  v_ag_fileless := pg_temp.sub(v_a, pg_temp.p(7), 'bf-ag1', false, 'git', 21);
-  v_ag_graded := pg_temp.sub(v_a, pg_temp.p(7), 'bf-ag2', false, 'git', 22);
+  v_pr_young := pg_temp.sub(v_a, pg_temp.p(7), 'bf-pr3', false, 'pr', 0, now() - interval '5 minutes');
+  v_ag_fileless := pg_temp.sub(v_a, pg_temp.p(7), 'bf-ag1', false, 'git', 21, v_hour_ago);
+  v_ag_active := pg_temp.sub(v_a, pg_temp.p(7), 'bf-ag3', true, 'git', 24, v_hour_ago);
+  v_ag_graded := pg_temp.sub(v_a, pg_temp.p(7), 'bf-ag2', false, 'git', 22, v_hour_ago);
   INSERT INTO public.grader_results (submission_id, errors, score, ret_code, lint_output, lint_output_format, lint_passed, class_id, profile_id)
   VALUES (v_ag_graded, '{}'::jsonb, 5, 0, '', 'text', true, 991201, pg_temp.p(7));
-  v_push_direct := pg_temp.sub(v_a, pg_temp.p(7), 'bf-pd', false, 'git', 0);
+  v_push_direct := pg_temp.sub(v_a, pg_temp.p(7), 'bf-pd', false, 'git', 0, v_hour_ago);
   v_old := pg_temp.sub(v_a, pg_temp.p(7), 'bf-old', false, 'pr', 0, now() - interval '400 days');
-  v_upload := pg_temp.sub(v_a, pg_temp.p(7), 'bf-up', false, 'upload', 23);
+  v_upload := pg_temp.sub(v_a, pg_temp.p(7), 'bf-up', false, 'upload', 23, v_hour_ago);
   UPDATE public.submissions SET ingestion_pending = false
-  WHERE id IN (v_pr_fileless, v_pr_files, v_ag_fileless, v_ag_graded, v_push_direct, v_old, v_upload);
+  WHERE id IN (v_pr_fileless, v_pr_files, v_pr_young, v_ag_fileless, v_ag_active, v_ag_graded, v_push_direct, v_old, v_upload);
 
   PERFORM pg_temp.ok(public._backfill_pending_fileless_submissions(0) = 0, 'a zero limit marks nothing');
 
   PERFORM public._backfill_pending_fileless_submissions(100000);
 
   PERFORM pg_temp.ok((SELECT ingestion_pending FROM public.submissions WHERE id = v_pr_fileless), 'a fileless PR row is marked');
-  PERFORM pg_temp.ok((SELECT ingestion_pending FROM public.submissions WHERE id = v_ag_fileless), 'a fileless autograder row is marked');
+  PERFORM pg_temp.ok(NOT (SELECT ingestion_pending FROM public.submissions WHERE id = v_pr_young),
+    'a PR row younger than 15 minutes is left alone (an older worker may still be writing it)');
+  PERFORM pg_temp.ok(NOT (SELECT ingestion_pending FROM public.submissions WHERE id = v_ag_fileless),
+    'a fileless autograder row is left alone');
+  PERFORM pg_temp.ok(NOT (SELECT ingestion_pending FROM public.submissions WHERE id = v_ag_active),
+    'an active fileless autograder row is left alone (nothing could finish it)');
   PERFORM pg_temp.ok(NOT (SELECT ingestion_pending FROM public.submissions WHERE id = v_pr_files), 'a row with files is left alone');
   PERFORM pg_temp.ok(NOT (SELECT ingestion_pending FROM public.submissions WHERE id = v_ag_graded), 'a row with grader results is left alone');
   PERFORM pg_temp.ok(NOT (SELECT ingestion_pending FROM public.submissions WHERE id = v_push_direct), 'a push-direct row is left alone');
@@ -609,10 +619,10 @@ BEGIN
   PERFORM pg_temp.ok(NOT (SELECT ingestion_pending FROM public.submissions WHERE id = v_upload), 'an upload row is left alone');
 
   PERFORM pg_temp.ok(
-    (SELECT count(*) FROM public.submission_ingestion_pending_backfill WHERE submission_id IN (v_pr_fileless, v_ag_fileless)) = 2
+    (SELECT count(*) FROM public.submission_ingestion_pending_backfill WHERE submission_id = v_pr_fileless) = 1
     AND NOT EXISTS (
       SELECT 1 FROM public.submission_ingestion_pending_backfill
-      WHERE submission_id IN (v_pr_files, v_ag_graded, v_push_direct, v_old, v_upload)
+      WHERE submission_id IN (v_pr_files, v_pr_young, v_ag_fileless, v_ag_active, v_ag_graded, v_push_direct, v_old, v_upload)
     ),
     'exactly the marked rows are recorded in the audit table');
 
