@@ -607,5 +607,219 @@ BEGIN
   PERFORM pg_temp.as_service();
 END $$;
 
+-- ---------------------------------------------------------------------------------------------
+-- 9. Readiness: bulk_assign_reviews skips a draft whose submission is not ready to grade, and a
+--    signed-in user's direct insert of a review assignment on one is refused
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_srs bigint;
+  v_a bigint;
+  v_rubric bigint;
+  v_ready bigint;
+  v_sync bigint;
+  v_repl bigint;
+  v_upl bigint;
+  v_s9 bigint;
+  v_man bigint;
+  v_mf bigint;
+  v_repo bigint;
+  v_exam bigint;
+  v_batch bigint;
+BEGIN
+  -- u(7): a second grader, whose reviews a reassignment moves.
+  INSERT INTO auth.users (id, email) VALUES (pg_temp.u(7), 'ing-7@example.test');
+  INSERT INTO public.profiles (id, class_id, is_private_profile, name)
+  VALUES (pg_temp.p(13), 991201, true, 'ing-p13'), (pg_temp.p(14), 991201, false, 'ing-p14');
+  INSERT INTO public.user_roles (user_id, class_id, role, private_profile_id, public_profile_id, disabled)
+  VALUES (pg_temp.u(7), 991201, 'grader', pg_temp.p(13), pg_temp.p(14), false);
+
+  INSERT INTO public.assignment_self_review_settings (class_id) VALUES (991201) RETURNING id INTO v_srs;
+  INSERT INTO public.assignments (
+    class_id, title, slug, description, release_date, due_date, total_points, autograder_points,
+    group_config, self_review_setting_id, max_late_tokens, require_tokens_before_due_date, skip_repo_setup
+  ) VALUES (
+    991201, 'Ingest Review HW', 'ing-rv-hw-991201', 'desc',
+    now() - interval '7 days', now() + interval '7 days', 100, 0,
+    'individual', v_srs, 0, true, true
+  ) RETURNING id INTO v_a;
+
+  -- p(3): ready. p(5): ready, with a newer run still syncing that will replace it. p(7): an upload
+  -- with no files. p(9): ready.
+  v_ready := pg_temp.sub(v_a, pg_temp.p(3), 'rv-ready', true);
+  PERFORM pg_temp.add_file(v_ready, 'Main.java');
+  v_sync := pg_temp.sub(v_a, pg_temp.p(5), 'rv-sync', true);
+  PERFORM pg_temp.add_file(v_sync, 'Main.java');
+  v_repl := public.create_submission_with_ingestion_lease(
+    v_a, 991201, 'org/ing-rv5', NULL, 'rv-repl', 5, 1, gen_random_uuid(), pg_temp.p(5));
+  v_upl := pg_temp.sub(v_a, pg_temp.p(7), 'rv-upl', true, 'upload', 0);
+  v_s9 := pg_temp.sub(v_a, pg_temp.p(9), 'rv-s9', true);
+  PERFORM pg_temp.add_file(v_s9, 'Main.java');
+
+  -- An inactive manual row linked to an exam scan, and an inactive autograder run of p(3) that was
+  -- missing required files (a workflow error, but run_number > 0).
+  v_man := pg_temp.sub(v_a, pg_temp.p(7), 'rv-man', false, 'manual', 0);
+  INSERT INTO public.exams (class_id, assignment_id) VALUES (991201, v_a) RETURNING id INTO v_exam;
+  INSERT INTO public.exam_scan_batches (class_id, exam_id) VALUES (991201, v_exam) RETURNING id INTO v_batch;
+  INSERT INTO public.exam_scanned_submissions (class_id, exam_id, batch_id, exam_index, submission_id)
+  VALUES (991201, v_exam, v_batch, 0, v_man);
+  v_mf := pg_temp.sub(v_a, pg_temp.p(3), 'rv-mf', false, 'git', 4);
+  INSERT INTO public.repositories (class_id, assignment_id, profile_id, repository)
+  VALUES (991201, v_a, pg_temp.p(3), 'org/ing-rv3')
+  RETURNING id INTO v_repo;
+  INSERT INTO public.workflow_run_error (class_id, repository_id, submission_id, name)
+  VALUES (991201, v_repo, v_mf, 'Missing required files: Main.java');
+
+  PERFORM pg_temp.review_of(v_ready);
+  SELECT a.grading_rubric_id INTO v_rubric FROM public.assignments a WHERE a.id = v_a;
+
+  INSERT INTO fx VALUES
+    ('rv_a', v_a), ('rv_rubric', v_rubric), ('rv_ready', v_ready), ('rv_sync', v_sync), ('rv_repl', v_repl),
+    ('rv_upl', v_upl), ('rv_s9', v_s9), ('rv_man', v_man), ('rv_mf', v_mf),
+    ('rv_sr_ready', pg_temp.review_of(v_ready)), ('rv_sr_upl', pg_temp.review_of(v_upl));
+
+  PERFORM pg_temp.ok(public._submission_review_unready_reason(v_ready) IS NULL, 'a run with files is ready');
+  PERFORM pg_temp.ok(public._submission_review_unready_reason(v_repl) = 'ingestion_pending', 'a run still ingesting is not ready');
+  PERFORM pg_temp.ok(public._submission_review_unready_reason(v_upl) = 'no_files', 'an upload with no files is not ready');
+  PERFORM pg_temp.ok(public._submission_review_unready_reason(v_sync) = 'replacement_syncing',
+    'a submission whose replacement is still syncing is not ready');
+  PERFORM pg_temp.ok(public._submission_review_unready_reason(
+      (SELECT id FROM public.submissions WHERE sha = 'push9' AND class_id = 991201)) = 'rejected_push',
+    'a rejected push-direct row (section 5b) is not ready');
+  PERFORM pg_temp.ok(public._submission_review_unready_reason(v_man) = 'exam_scan_unfinalized',
+    'a manual row with an unfinalized exam scan is not ready');
+  UPDATE public.exam_scanned_submissions SET finalized_at = now() WHERE submission_id = v_man;
+  PERFORM pg_temp.ok(public._submission_review_unready_reason(v_man) IS NULL, 'once the scan is finalized it is ready');
+  PERFORM pg_temp.ok(public._submission_review_unready_reason(v_mf) IS NULL,
+    'a graded run missing required files is ready (it stays gradable)');
+  PERFORM pg_temp.ok(public._submission_review_unready_reason(-1) IS NULL, 'a missing submission has no reason');
+END $$;
+
+-- bulk_assign_reviews, as the instructor (it is SECURITY DEFINER and reads auth.uid()).
+DO $$
+DECLARE
+  v_a bigint := (SELECT v FROM fx WHERE k = 'rv_a');
+  v_rubric bigint := (SELECT v FROM fx WHERE k = 'rv_rubric');
+  v_ready bigint := (SELECT v FROM fx WHERE k = 'rv_ready');
+  v_sync bigint := (SELECT v FROM fx WHERE k = 'rv_sync');
+  v_repl bigint := (SELECT v FROM fx WHERE k = 'rv_repl');
+  v_upl bigint := (SELECT v FROM fx WHERE k = 'rv_upl');
+  v_s9 bigint := (SELECT v FROM fx WHERE k = 'rv_s9');
+  v_res jsonb;
+BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u(1));
+  -- v_repl is inactive: its review would land on v_sync, the active row Phase 2 moves it to.
+  v_res := public.bulk_assign_reviews(991201, v_a, v_rubric, jsonb_build_array(
+    jsonb_build_object('submission_id', v_ready, 'assignee_profile_id', pg_temp.p(1), 'rubric_part_id', NULL),
+    jsonb_build_object('submission_id', v_sync, 'assignee_profile_id', pg_temp.p(1), 'rubric_part_id', NULL),
+    jsonb_build_object('submission_id', v_upl, 'assignee_profile_id', pg_temp.p(1), 'rubric_part_id', NULL),
+    jsonb_build_object('submission_id', v_repl, 'assignee_profile_id', pg_temp.p(1), 'rubric_part_id', NULL)
+  ), now() + interval '3 days');
+  PERFORM pg_temp.as_service();
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean
+    AND (v_res->>'assignments_created')::integer = 1
+    AND (v_res->>'skipped_unready')::integer = 3
+    AND (SELECT array_agg(x::bigint ORDER BY x::bigint) FROM jsonb_array_elements_text(v_res->'skipped_unready_submission_ids') x)
+        = (SELECT array_agg(x ORDER BY x) FROM unnest(ARRAY[v_sync, v_upl, v_repl]) x)
+    AND (v_res->>'skipped_conflicts')::integer = 0,
+    'bulk_assign_reviews assigns the ready submission and skips and reports the three that are not: ' || v_res::text);
+  PERFORM pg_temp.ok(
+    (SELECT array_agg(ra.submission_id) FROM public.review_assignments ra
+     WHERE ra.assignment_id = v_a AND ra.rubric_id = v_rubric) = ARRAY[v_ready],
+    'only the ready submission has a review assignment');
+
+  -- Reassignment: u(7) holds v_sync and v_s9. Moving both to the instructor moves only v_s9;
+  -- v_sync is not ready and stays with u(7).
+  PERFORM pg_temp.assign(v_sync, pg_temp.p(13));
+  PERFORM pg_temp.assign(v_s9, pg_temp.p(13));
+  PERFORM pg_temp.as_user(pg_temp.u(1));
+  v_res := public.bulk_assign_reviews(991201, v_a, v_rubric, jsonb_build_array(
+    jsonb_build_object('submission_id', v_sync, 'assignee_profile_id', pg_temp.p(1), 'rubric_part_id', NULL),
+    jsonb_build_object('submission_id', v_s9, 'assignee_profile_id', pg_temp.p(1), 'rubric_part_id', NULL)
+  ), now() + interval '3 days', pg_temp.p(13));
+  PERFORM pg_temp.as_service();
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean
+    AND (v_res->>'assignments_replaced')::integer = 1
+    AND (v_res->>'assignments_created')::integer = 1
+    AND (v_res->>'skipped_unready')::integer = 1
+    AND v_res->'skipped_unready_submission_ids' = jsonb_build_array(v_sync),
+    'a reassignment moves the ready submission and skips the one that is not: ' || v_res::text);
+  PERFORM pg_temp.ok(
+    (SELECT array_agg(ra.assignee_profile_id) FROM public.review_assignments ra
+     WHERE ra.submission_id = v_sync AND ra.rubric_id = v_rubric) = ARRAY[pg_temp.p(13)],
+    'the unready submission stays with the grader being reassigned from');
+  PERFORM pg_temp.ok(
+    (SELECT array_agg(ra.assignee_profile_id) FROM public.review_assignments ra
+     WHERE ra.submission_id = v_s9 AND ra.rubric_id = v_rubric) = ARRAY[pg_temp.p(1)],
+    'the ready submission moved to the new grader');
+END $$;
+
+-- Direct writes by a signed-in user (Assign Single Review and its edit form).
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  v_a bigint := (SELECT v FROM fx WHERE k = 'rv_a');
+  v_rubric bigint := (SELECT v FROM fx WHERE k = 'rv_rubric');
+  v_ready bigint := (SELECT v FROM fx WHERE k = 'rv_ready');
+  v_upl bigint := (SELECT v FROM fx WHERE k = 'rv_upl');
+  v_sr_ready bigint := (SELECT v FROM fx WHERE k = 'rv_sr_ready');
+  v_sr_upl bigint := (SELECT v FROM fx WHERE k = 'rv_sr_upl');
+  v_insert text := 'INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, '
+    || 'assignment_id, rubric_id, class_id, due_date) VALUES (%L, %s, %s, %s, %s, 991201, now() + interval ''3 days'')';
+BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u(1));
+  PERFORM pg_temp.expect_state(format(v_insert, pg_temp.p(13), v_upl, v_sr_upl, v_a, v_rubric), '23514',
+    'the instructor cannot assign a review of an upload with no files');
+  PERFORM pg_temp.expect_state(format(v_insert, pg_temp.p(13), v_ready, v_sr_ready, v_a, v_rubric), NULL,
+    'the instructor can assign a review of a ready submission');
+  -- With #1547's review_assignments_direct_write_rules present, it fires first and refuses any
+  -- change of submission (42501); without it, this trigger refuses the unready target.
+  PERFORM pg_temp.expect_state(
+    format('UPDATE public.review_assignments SET submission_id = %s WHERE submission_id = %s AND assignee_profile_id = %L',
+      v_upl, v_ready, pg_temp.p(13)),
+    CASE WHEN to_regprocedure('public.review_assignments_direct_write_rules()') IS NULL THEN '23514' ELSE '42501' END,
+    'a review assignment cannot be moved onto a submission that is not ready');
+  PERFORM pg_temp.expect_state(format('SELECT public._require_review_assignment_submission_ready(991201, %s)', v_ready), NULL,
+    'the check passes for a ready submission');
+
+  PERFORM pg_temp.as_user(pg_temp.u(2));
+  PERFORM pg_temp.expect_state(format('SELECT public._require_review_assignment_submission_ready(991201, %s)', v_upl), '42501',
+    'a student cannot ask whether a submission is ready');
+  PERFORM pg_temp.as_service();
+END $$;
+RESET ROLE;
+DO $$
+DECLARE
+  v_rubric bigint := (SELECT v FROM fx WHERE k = 'rv_rubric');
+  v_ready bigint := (SELECT v FROM fx WHERE k = 'rv_ready');
+  v_upl bigint := (SELECT v FROM fx WHERE k = 'rv_upl');
+  v_sync bigint := (SELECT v FROM fx WHERE k = 'rv_sync');
+  v_repl bigint := (SELECT v FROM fx WHERE k = 'rv_repl');
+BEGIN
+  PERFORM pg_temp.as_service();
+  PERFORM pg_temp.ok(
+    (SELECT count(*) FROM public.review_assignments WHERE submission_id = v_ready AND rubric_id = v_rubric) = 2
+    AND NOT EXISTS (SELECT 1 FROM public.review_assignments WHERE submission_id = v_upl),
+    'only the ready insert was written, and the refused move left the row in place');
+
+  -- Writers that are not a signed-in user's statement are not checked: the engine, the
+  -- SECURITY DEFINER functions and the service role skip or decide for themselves.
+  PERFORM pg_temp.assign(v_upl, pg_temp.p(13));
+  PERFORM pg_temp.ok(EXISTS (SELECT 1 FROM public.review_assignments WHERE submission_id = v_upl),
+    'a direct insert outside a signed-in user''s statement is not refused');
+
+  -- A replacement whose lease went stale no longer holds its sibling back.
+  UPDATE public.submission_ingestion_leases SET leased_at = now() - interval '5 minutes' WHERE submission_id = v_repl;
+  PERFORM pg_temp.ok(public._submission_review_unready_reason(v_sync) IS NULL,
+    'a stale replacement lease leaves the active submission ready');
+
+  PERFORM pg_temp.ok(NOT has_function_privilege('authenticated', 'public._submission_review_unready_reason(bigint)', 'EXECUTE'),
+    'authenticated cannot call the readiness reason directly');
+  PERFORM pg_temp.ok(NOT has_function_privilege('anon', 'public._require_review_assignment_submission_ready(bigint, bigint)', 'EXECUTE'),
+    'anon cannot call the readiness check');
+END $$;
+
 SELECT 'submission-ingestion-leases: all checks passed' AS result;
 ROLLBACK;

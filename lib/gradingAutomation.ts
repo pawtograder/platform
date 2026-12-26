@@ -280,6 +280,7 @@ export interface BulkAssignSkips {
   skipped_auto_assigned?: number | null;
   skipped_conflicts?: number | null;
   skipped_retargets?: number | null;
+  skipped_unready?: number | null;
 }
 
 function draftsWere(count: number): string {
@@ -292,7 +293,9 @@ function draftsWere(count: number): string {
  * another grader, and a draft whose grader has a grading conflict with the submission's student or
  * a member of its group. When reassigning, a submission with a conflicted draft stays with the
  * grader whose work was being moved. It also does not move a review from a superseded submission
- * onto the student's current one when that already has an overlapping review.
+ * onto the student's current one when that already has an overlapping review. It skips a draft
+ * whose submission is not ready to grade (the rules of {@link findUnreadyActiveSubmissionIds});
+ * when reassigning, that submission also stays with the grader whose work was being moved.
  */
 export function describeBulkAssignSkips(
   result: BulkAssignSkips,
@@ -301,7 +304,14 @@ export function describeBulkAssignSkips(
   const autoAssigned = result.skipped_auto_assigned ?? 0;
   const conflicts = result.skipped_conflicts ?? 0;
   const retargets = result.skipped_retargets ?? 0;
+  const unready = result.skipped_unready ?? 0;
   const sentences: string[] = [];
+  if (unready > 0) {
+    sentences.push(
+      `${draftsWere(unready)} skipped because the submission is not ready to grade: its files are still syncing, missing or rejected, its exam scan is not finalized, or a newer submission is syncing.` +
+        (options.reassigning ? " Those submissions stay with the grader you were reassigning from." : "")
+    );
+  }
   if (autoAssigned > 0) {
     sentences.push(
       `${draftsWere(autoAssigned)} skipped because grading automation had already assigned the submission to another grader. Use Reassign to move those reviews.`
@@ -372,9 +382,11 @@ const READINESS_PAGE_SIZE = 1000;
  *   becomes active when its ingestion completes and whose ingestion lease heartbeat is fresh
  *   (within the 120 s lease TTL; see `list_live_deferred_replacement_submissions`).
  *
- * The auto-assignment engine skips pending and fileless pull-request rows on the server.
- * `bulk_assign_reviews` and the manual assign modal's insert path do not check readiness, so the
- * review pages use this function as the guard.
+ * The database applies the same rules (`_submission_review_unready_reason`): `bulk_assign_reviews`
+ * skips and reports such a draft (`skipped_unready`), and a trigger refuses a direct insert of a
+ * review assignment on such a submission. The auto-assignment engine skips pending and fileless
+ * pull-request rows. The review pages use this function to hide unready submissions before the
+ * caller drafts, and to explain a refusal before anything is sent.
  *
  * Rows the caller still sees as `ingestion_pending` (or every row, with `recheckActiveStatus`) are
  * re-read first: a row the database no longer reports as active, or still reports as pending, is

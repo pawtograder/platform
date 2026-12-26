@@ -350,12 +350,18 @@ export interface ExistingAssignmentRow {
  *   or their class role does not hold grade_submissions), so bulk_assign_reviews would refuse it;
  * - `auto_assigned`: only after the write. bulk_assign_reviews skipped the repair because grading
  *   automation had given the stale submission to another grader, so this row is redundant.
+ * - `current_submission_assigned`: only after the write. The current submission already had an
+ *   overlapping review, so bulk_assign_reviews left the row where it was.
+ * - `submission_not_ready`: only after the write. bulk_assign_reviews skipped the repair because the
+ *   current submission is not ready to grade (its files are still syncing, missing or rejected, its
+ *   exam scan is not finalized, or a newer submission is syncing). A later run can repair the row.
  */
 export type StaleRetargetBlock =
   | "grading_conflict"
   | "assignee_ineligible"
   | "auto_assigned"
-  | "current_submission_assigned";
+  | "current_submission_assigned"
+  | "submission_not_ready";
 
 /** A stale row that is not repointed, because its reviewer must not have the current submission. */
 export interface BlockedStaleRow {
@@ -502,9 +508,10 @@ export interface RetargetOutcome {
   retargetedCount: number;
   /**
    * Rows the RPC left on their stale submission: a grading conflict was recorded after the plan,
-   * grading automation assigned the stale submission to another grader, or the current submission
-   * already had an overlapping review (`current_submission_assigned`). Only the last kind had its
-   * due date rewritten by the RPC: the other two drafts were skipped before it touched the row.
+   * grading automation assigned the stale submission to another grader, the current submission was
+   * not ready to grade (`submission_not_ready`), or it already had an overlapping review
+   * (`current_submission_assigned`). Only the last kind had its due date rewritten by the RPC: the
+   * other drafts were skipped before it touched the row.
    */
   skippedRows: BlockedStaleRow[];
   /** Rows on a submission the RPC reported whose state could not be read back. */
@@ -514,14 +521,17 @@ export interface RetargetOutcome {
 /**
  * Which planned retargets bulk_assign_reviews repaired and which it skipped.
  *
- * The RPC moves a stale row onto its current submission unless one of three checks stops it. Two
- * skip the draft before the row is touched: the reviewer has a grading conflict with the
- * submission (the plan left those out, so only a conflict recorded while the command ran does
- * this), or the stale submission has a review grading automation made for another grader. For
- * those the RPC reports the skipped submission ids, not the drafts. The third runs when the row is
- * about to be moved: the current submission already has an overlapping review, as when automation
- * assigned it after the plan. The RPC names those rows (`retargetSkippedRowIds`) and leaves them on
- * the stale submission.
+ * The RPC moves a stale row onto its current submission unless one of four checks stops it. Three
+ * skip the draft before the row is touched: the current submission is not ready to grade, the
+ * reviewer has a grading conflict with the submission (the plan left those out, so only a conflict
+ * recorded while the command ran does this), or the stale submission has a review grading
+ * automation made for another grader. For those the RPC reports the skipped submission ids, not
+ * the drafts. The fourth runs when the row is about to be moved: the current submission already
+ * has an overlapping review, as when automation assigned it after the plan. The RPC names those
+ * rows (`retargetSkippedRowIds`) and leaves them on the stale submission.
+ *
+ * The readiness check comes first and skips every draft of the submission, so a row on a stale
+ * submission in `unreadySubmissionIds` was skipped for that reason; it needs no read back.
  *
  * A retarget draft names the stale submission, which no new draft does, but under by-part grading
  * two rows with different reviewers can share one stale submission, and only one of them may have
@@ -545,6 +555,7 @@ export function reconcileRetargetOutcome(
     conflictSubmissionIds: Iterable<number>;
     autoAssignedSubmissionIds: Iterable<number>;
     retargetSkippedRowIds?: Iterable<number>;
+    unreadySubmissionIds?: Iterable<number>;
   },
   currentSubmissionByRowId: ReadonlyMap<number, number> | null,
   conflictedNow: (row: ExistingAssignmentRow) => boolean | undefined = () => undefined
@@ -552,6 +563,7 @@ export function reconcileRetargetOutcome(
   const conflicted = new Set(skipped.conflictSubmissionIds);
   const autoAssigned = new Set(skipped.autoAssignedSubmissionIds);
   const notMoved = new Set(skipped.retargetSkippedRowIds ?? []);
+  const unready = new Set(skipped.unreadySubmissionIds ?? []);
   const seen = new Set<number>();
   const outcome: RetargetOutcome = { retargetedCount: 0, skippedRows: [], unverifiedRowIds: [] };
   const skip = (row: ExistingAssignmentRow, reason: StaleRetargetBlock) =>
@@ -567,6 +579,10 @@ export function reconcileRetargetOutcome(
     seen.add(row.rowId);
     if (notMoved.has(row.rowId)) {
       skip(row, "current_submission_assigned");
+      continue;
+    }
+    if (unready.has(row.rawSubmissionId)) {
+      skip(row, "submission_not_ready");
       continue;
     }
     const inConflicts = conflicted.has(row.rawSubmissionId);

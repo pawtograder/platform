@@ -2574,6 +2574,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _grader_result_errors_indicate_failure: "none",
   _help_request_public_payload: { $: "none", "$.data": { $table: "help_requests" } },
   _materialize_bare_check_regrade_comment: "none",
+  // internal: refuses a direct review assignment on a submission that is not ready to grade; returns nothing
+  _require_review_assignment_submission_ready: "none",
   // service_role internal helper returning { emails: string[] } of course staff emails
   _resolve_course_staff_cc_emails: { $: "none", "$.emails[*]": "email" },
   _rubric_check_application_stats: "none",
@@ -2589,6 +2591,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _submission_conflicted_grader_profile_ids: "none",
   _submission_review_is_completable: "none",
   _submission_review_recompute_scores: "none",
+  // internal: a fixed readiness code (e.g. 'no_files') or NULL
+  _submission_review_unready_reason: "none",
   // rubric part names (course content) in a fixed error message
   _unassigned_assign_to_student_message: "none",
   // rubric part names (course content)

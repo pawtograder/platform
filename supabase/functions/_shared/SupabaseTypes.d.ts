@@ -14801,6 +14801,10 @@ export type Database = {
         };
         Returns: Record<string, unknown>;
       };
+      _require_review_assignment_submission_ready: {
+        Args: { p_class_id: number; p_submission_id: number };
+        Returns: undefined;
+      };
       _resolve_course_staff_cc_emails: {
         Args: {
           p_cc_mode: string;
@@ -14850,6 +14854,10 @@ export type Database = {
       _submission_review_recompute_scores: {
         Args: { p_submission_review_id: number };
         Returns: undefined;
+      };
+      _submission_review_unready_reason: {
+        Args: { p_submission_id: number };
+        Returns: string;
       };
       _unassigned_assign_to_student_message: {
         Args: { p_part_names: string[] };

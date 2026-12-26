@@ -843,4 +843,33 @@ describe("reconcileRetargetOutcome", () => {
       unverifiedRowIds: []
     });
   });
+
+  it("reports a repair skipped because the current submission is not ready to grade, without a read-back", () => {
+    // Current submission 200 is still syncing, so the RPC skipped every draft on stale submission
+    // 100 before its other checks. Its readiness skip names the drafted (stale) submission. Row 2
+    // on 101 was repointed. The empty map would leave a conflict or automation skip unverified.
+    const rows = [
+      row({ rowId: 1, rubricPartId: 1 }),
+      row({ rowId: 1, rubricPartId: 2 }),
+      row({ rowId: 2, assignee: "ta-2", rawSubmissionId: 101, activeSubmissionId: 201 })
+    ];
+    const outcome = reconcileRetargetOutcome(
+      rows,
+      { conflictSubmissionIds: [], autoAssignedSubmissionIds: [], unreadySubmissionIds: [100] },
+      new Map()
+    );
+    expect(outcome).toEqual({
+      retargetedCount: 1,
+      skippedRows: [
+        {
+          review_assignment_id: 1,
+          assignee_profile_id: "ta-1",
+          stale_submission_id: 100,
+          submission_id: 200,
+          reason: "submission_not_ready"
+        }
+      ],
+      unverifiedRowIds: []
+    });
+  });
 });

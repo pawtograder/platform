@@ -225,10 +225,10 @@ export default function AssignReviewModal({
     return unsubscribe;
   }, [submissionsTableController]);
 
-  // Readiness of the active submissions (see findUnreadyActiveSubmissionIds). The insert path
-  // below does not check it, so submissions known not to be ready are hidden, and the chosen one
-  // is checked again on save. The watch restarts when a field the check reads changes, not on
-  // every realtime update.
+  // Readiness of the active submissions (see findUnreadyActiveSubmissionIds). The database refuses
+  // a review assignment on a submission that is not ready (review_assignments_require_ready_submission),
+  // so submissions known not to be ready are hidden, and the chosen one is checked again on save.
+  // The watch restarts when a field the check reads changes, not on every realtime update.
   const [readiness, setReadiness] = useState<SubmissionReadiness>(EMPTY_SUBMISSION_READINESS);
   const [readinessRecheckCount, setReadinessRecheckCount] = useState(0);
   const readinessKey = useMemo(() => submissionReadinessKey(submissionsDataArray), [submissionsDataArray]);
@@ -467,8 +467,9 @@ export default function AssignReviewModal({
       return;
     }
 
-    // Nothing below checks readiness, and the list may be out of date, so check the chosen
-    // submission now (unless an existing assignment keeps its submission).
+    // The list may be out of date, so check the chosen submission now (unless an existing
+    // assignment keeps its submission). The database refuses an unready one too; checking here
+    // explains the refusal before anything is sent.
     const submissionId = Number(restOfData.submission_id);
     if (!(isEditing && submissionId === initialData?.submission_id)) {
       const chosen = submissionsDataArray.find((sub) => sub.id === submissionId) ?? { id: submissionId };

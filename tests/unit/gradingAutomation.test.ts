@@ -311,6 +311,19 @@ describe("gradingAutomation helpers", () => {
       );
       expect(describeBulkAssignSkips({ skipped_conflicts: 1 })).not.toContain("reassigning from");
     });
+
+    it("explains drafts skipped because the submission is not ready to grade", () => {
+      expect(describeBulkAssignSkips({ skipped_unready: 2 })).toBe(
+        "2 draft assignments were skipped because the submission is not ready to grade: its files are still syncing, missing or rejected, its exam scan is not finalized, or a newer submission is syncing."
+      );
+      expect(describeBulkAssignSkips({ skipped_unready: 0 })).toBeNull();
+      expect(describeBulkAssignSkips({ skipped_unready: 1 }, { reassigning: true })).toMatch(
+        /^1 draft assignment was skipped because the submission is not ready to grade.*Those submissions stay with the grader you were reassigning from\.$/
+      );
+      const both = describeBulkAssignSkips({ skipped_unready: 1, skipped_conflicts: 1 });
+      expect(both).toMatch(/^1 draft assignment was skipped because the submission is not ready/);
+      expect(both).toContain("grading conflict");
+    });
   });
 
   describe("canBeAssignedReviews", () => {
