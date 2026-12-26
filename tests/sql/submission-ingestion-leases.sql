@@ -857,8 +857,13 @@ DO $$
 DECLARE
   v_ready bigint := (SELECT v FROM fx WHERE k = 'rv_ready');
   v_old bigint := (SELECT v FROM fx WHERE k = 'col_old9');
+  v_repl bigint := (SELECT v FROM fx WHERE k = 'col_repl9');
 BEGIN
   PERFORM pg_temp.as_user(pg_temp.u(1));
+  PERFORM pg_temp.expect_state(format('UPDATE public.submissions SET ingestion_pending = false WHERE id = %s', v_repl),
+    '42501', 'a grader cannot mark a submission that is still syncing as ingested');
+  PERFORM pg_temp.expect_state(format('UPDATE public.submissions SET ingestion_pending = true WHERE id = %s', v_ready),
+    '42501', 'a grader cannot mark a submission as syncing');
   PERFORM pg_temp.expect_state(format('UPDATE public.submissions SET staff_triggered = true WHERE id = %s', v_ready),
     '42501', 'a grader cannot set staff_triggered');
   PERFORM pg_temp.expect_state(format('UPDATE public.submissions SET activate_on_ingestion_complete = true WHERE id = %s', v_ready),
@@ -897,8 +902,10 @@ BEGIN
   PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = v_old), 'the chosen row is active');
   PERFORM pg_temp.ok(NOT (SELECT activate_on_ingestion_complete FROM public.submissions WHERE id = v_repl),
     'its sibling''s deferred activation was cancelled through the guard');
-  PERFORM pg_temp.ok(NOT (SELECT staff_triggered OR activate_on_ingestion_complete FROM public.submissions WHERE id = v_ready),
+  PERFORM pg_temp.ok(NOT (SELECT staff_triggered OR activate_on_ingestion_complete OR ingestion_pending FROM public.submissions WHERE id = v_ready),
     'the refused updates changed nothing, and the service role''s did');
+  PERFORM pg_temp.ok((SELECT ingestion_pending FROM public.submissions WHERE id = v_repl),
+    'the syncing submission is still pending');
 END $$;
 
 SELECT 'submission-ingestion-leases: all checks passed' AS result;

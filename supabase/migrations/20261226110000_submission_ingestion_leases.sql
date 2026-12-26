@@ -43,8 +43,9 @@
 --      remove the Storage objects a worker left queued. Deploy: the edge function ships with the
 --      others (supabase/config.toml); it needs only EDGE_FUNCTION_SECRET, SUPABASE_URL and
 --      SUPABASE_SERVICE_ROLE_KEY.
---  11. A trigger refuses a signed-in user's update of activate_on_ingestion_complete,
---      ingestion_leased_at or staff_triggered; only the ingestion paths change them.
+--  11. A trigger refuses a signed-in user's update of ingestion_pending,
+--      activate_on_ingestion_complete, ingestion_leased_at or staff_triggered; only the ingestion
+--      paths change them.
 --
 -- Lock order for anything that changes which submission is active, shared with
 -- submission_promote_to_active and promote_push_direct_submission (20261223200000):
@@ -4269,13 +4270,20 @@ $cron$;
 -- 11. Only ingestion changes the ingestion columns
 -- ---------------------------------------------------------------------------------------------
 -- The "Instructors and graders update" policy lets any grader update every column of a submission
--- in their class. activate_on_ingestion_complete, ingestion_leased_at and staff_triggered belong to
--- the ingestion paths: a grader who set activate_on_ingestion_complete on an old row would have it
--- take over when a lease completes, and staff_triggered gives a retried run the staff bypasses.
--- The lease RPCs, ingest_pr_submission and submission_set_active are SECURITY DEFINER and the
--- workers run as service_role, so a statement sent by a signed-in user through PostgREST is the only
--- writer refused. Modelled on guard_staged_submission_update (20261223200000): deliberately not
--- SECURITY DEFINER, so current_user is the caller.
+-- in their class. ingestion_pending, activate_on_ingestion_complete, ingestion_leased_at and
+-- staff_triggered belong to the ingestion paths: a grader who cleared ingestion_pending on a row
+-- still syncing would let bulk assign and direct assignment past the readiness check, one who set
+-- activate_on_ingestion_complete on an old row would have it take over when a lease completes, and
+-- staff_triggered gives a retried run the staff bypasses.
+-- The lease RPCs, ingest_pr_submission, submission_set_active and the push-direct RPCs are
+-- SECURITY DEFINER and the workers run as service_role, so a statement sent by a signed-in user
+-- through PostgREST is the only writer refused. No client code updates submissions directly.
+-- is_active is not guarded here: the same policy has let graders set it since before this
+-- migration, the one-active-per-student and one-active-per-group unique indexes and
+-- trg_guard_individual_active_when_in_group still hold for them, and guarding it would mean auditing
+-- every invoker-rights writer of is_active, which this migration does not change.
+-- Modelled on guard_staged_submission_update (20261223200000): deliberately not SECURITY DEFINER,
+-- so current_user is the caller.
 CREATE OR REPLACE FUNCTION public.guard_submission_ingestion_columns()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -4283,7 +4291,7 @@ SET search_path = public, pg_temp
 AS $$
 BEGIN
   IF current_user IN ('authenticated', 'anon') THEN
-    RAISE EXCEPTION 'Only submission ingestion can change activate_on_ingestion_complete, ingestion_leased_at or staff_triggered'
+    RAISE EXCEPTION 'Only submission ingestion can change ingestion_pending, activate_on_ingestion_complete, ingestion_leased_at or staff_triggered'
       USING ERRCODE = 'insufficient_privilege';
   END IF;
   RETURN NEW;
@@ -4294,10 +4302,12 @@ REVOKE ALL ON FUNCTION public.guard_submission_ingestion_columns() FROM PUBLIC, 
 
 DROP TRIGGER IF EXISTS trg_guard_submission_ingestion_columns ON public.submissions;
 CREATE TRIGGER trg_guard_submission_ingestion_columns
-  BEFORE UPDATE OF activate_on_ingestion_complete, ingestion_leased_at, staff_triggered ON public.submissions
+  BEFORE UPDATE OF ingestion_pending, activate_on_ingestion_complete, ingestion_leased_at, staff_triggered
+  ON public.submissions
   FOR EACH ROW
   WHEN (
-    NEW.activate_on_ingestion_complete IS DISTINCT FROM OLD.activate_on_ingestion_complete
+    NEW.ingestion_pending IS DISTINCT FROM OLD.ingestion_pending
+    OR NEW.activate_on_ingestion_complete IS DISTINCT FROM OLD.activate_on_ingestion_complete
     OR NEW.ingestion_leased_at IS DISTINCT FROM OLD.ingestion_leased_at
     OR NEW.staff_triggered IS DISTINCT FROM OLD.staff_triggered
   )
