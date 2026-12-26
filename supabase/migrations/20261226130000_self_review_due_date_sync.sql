@@ -42,14 +42,16 @@
 --      pushed out to the readiness baseline + offset (never shortened).
 --   6. check_assignment_deadlines_passed: one pass per class; one submission_reviews row per
 --      (submission, rubric); review assignments created in the same run; no self-review on a
---      submission whose files have not landed (ingestion_pending, or an upload with no files yet);
---      the readiness baseline on the new due date; a zero offset when deadline_offset is NULL
---      (it made the due date NULL and failed the run); and a bounded lookback for long extensions
---      (see the function). Each class runs in its own exception block: an error in one class undoes
---      that class's writes for the run and is logged as a WARNING, and the other classes go on.
+--      submission that is not ready for review (files still being ingested, an upload or PR with no
+--      files yet, a refused push, an exam scan not finalized); the readiness baseline on the new due
+--      date; a zero offset when deadline_offset is NULL (it made the due date NULL and failed the
+--      run); and a bounded lookback for long extensions (see the function). Each class runs in its
+--      own exception block: an error in one class undoes that class's writes for the run and is
+--      logged as a WARNING, and the other classes go on. When every class fails, the run raises, so
+--      cron.job_run_details records it.
 --   7. _enqueue_daily_repo_analytics_refresh: the daily 02:00 UTC repo analytics refresh that
---      20260522180000 dropped from the cron, restored as once per UTC day. The cron calls it last,
---      in its own exception block, so it cannot undo the run's self-reviews.
+--      20260522180000 dropped from the cron, restored as once per UTC day. The cron calls it after
+--      the classes, in its own exception block, so it cannot undo the run's self-reviews.
 --
 -- Not here: the group-deadline rule itself (calculate_final_due_date), early-finalization caps and
 -- re-finalization, and readiness gating for PR ingestion leases. Those belong to the deadline and
@@ -582,6 +584,12 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
     v_class record;
+    v_attempted integer := 0;
+    v_failed integer := 0;
+    v_last_class bigint;
+    v_last_state text;
+    v_last_error text;
+    v_refreshed integer;
 BEGIN
     -- One statement per class: broadcast_submission_reviews_statement() refuses a statement that
     -- writes submission_reviews in more than one class.
@@ -638,7 +646,9 @@ BEGIN
         -- error aborting it: the cron sets no lock_timeout and takes no advisory lock, a lock
         -- timeout or deadlock in one class says nothing about the others, and locks taken in a
         -- block that fails are released with it. OTHERS does not match query_canceled, so a
-        -- statement_timeout or a cancel still stops the whole run.
+        -- statement_timeout or a cancel still stops the whole run. When every class fails, the run
+        -- raises after the loop (below).
+        v_attempted := v_attempted + 1;
         BEGIN
             WITH eligible_assignments AS MATERIALIZED (
                 SELECT
@@ -672,9 +682,15 @@ BEGIN
                     )
             ),
             students_past_deadline AS MATERIALIZED (
-                -- Individual submissions. Skipped: files not landed yet (ingestion_pending, or an upload
-                -- with no files). A student in a group has no active individual submission
+                -- Individual submissions. A student in a group has no active individual submission
                 -- (20260424200000's join trigger and guard), so the group branch covers them.
+                --
+                -- Skipped until ready for review, by the checks of #1544's
+                -- _submission_review_unready_reason that staging's columns support: files still being
+                -- ingested; an upload or PR submission with no files yet; a refused push (git,
+                -- run_number 0, with a workflow_run_error); an exam scan not finalized. Once #1544 and
+                -- this migration are both merged, replace this filter and the group branch's copy with
+                -- public._submission_review_unready_reason(s.id) IS NULL.
                 SELECT DISTINCT
                     sw.assignment_id,
                     sw.class_id,
@@ -692,10 +708,18 @@ BEGIN
                     AND s.assignment_group_id IS NULL
                     AND NOT s.ingestion_pending
                 )
-                WHERE (
-                    s.submitted_via IS DISTINCT FROM 'upload'
-                    OR EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
-                )
+                WHERE CASE
+                        WHEN s.submitted_via IN ('upload', 'pr')
+                            THEN EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
+                        WHEN s.submitted_via = 'git' AND COALESCE(s.run_number, 0) = 0
+                            THEN NOT EXISTS (SELECT 1 FROM public.workflow_run_error w WHERE w.submission_id = s.id)
+                        WHEN s.submitted_via = 'manual'
+                            THEN NOT EXISTS (
+                                SELECT 1 FROM public.exam_scanned_submissions e
+                                WHERE e.submission_id = s.id AND e.finalized_at IS NULL
+                            )
+                        ELSE true
+                    END
                 AND (
                     (sw.release_at IS NOT NULL AND sw.release_at <= NOW())
                     OR (
@@ -706,7 +730,7 @@ BEGIN
 
                 UNION ALL
 
-                -- Group submissions (same readiness checks).
+                -- Group submissions (the same readiness filter).
                 SELECT DISTINCT
                     sw.assignment_id,
                     sw.class_id,
@@ -727,10 +751,18 @@ BEGIN
                     AND s.is_active = true
                     AND NOT s.ingestion_pending
                 )
-                WHERE (
-                    s.submitted_via IS DISTINCT FROM 'upload'
-                    OR EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
-                )
+                WHERE CASE
+                        WHEN s.submitted_via IN ('upload', 'pr')
+                            THEN EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
+                        WHEN s.submitted_via = 'git' AND COALESCE(s.run_number, 0) = 0
+                            THEN NOT EXISTS (SELECT 1 FROM public.workflow_run_error w WHERE w.submission_id = s.id)
+                        WHEN s.submitted_via = 'manual'
+                            THEN NOT EXISTS (
+                                SELECT 1 FROM public.exam_scanned_submissions e
+                                WHERE e.submission_id = s.id AND e.finalized_at IS NULL
+                            )
+                        ELSE true
+                    END
                 AND (
                     (sw.release_at IS NOT NULL AND sw.release_at <= NOW())
                     OR (
@@ -803,25 +835,44 @@ BEGIN
             )
             ON CONFLICT (assignee_profile_id, submission_review_id) DO NOTHING;
         EXCEPTION WHEN OTHERS THEN
+            v_failed := v_failed + 1;
+            v_last_class := v_class.class_id;
+            v_last_state := SQLSTATE;
+            v_last_error := SQLERRM;
             RAISE WARNING 'check_assignment_deadlines_passed: class % failed: % (SQLSTATE %)',
                 v_class.class_id, SQLERRM, SQLSTATE;
         END;
     END LOOP;
 
-    -- Last, and in its own block: an error in the daily repo analytics refresh is logged and
-    -- never undoes the self-reviews above. Before 02:00 UTC, or once the day's refresh is done, it
-    -- only reads one system_settings row.
+    -- After the classes, and in its own block: an error in the daily repo analytics refresh is
+    -- logged and never undoes the self-reviews above. Before 02:00 UTC, or once the day's refresh
+    -- is done, it only reads one system_settings row.
     BEGIN
-        PERFORM public._enqueue_daily_repo_analytics_refresh(now());
+        v_refreshed := public._enqueue_daily_repo_analytics_refresh(now());
     EXCEPTION WHEN OTHERS THEN
         RAISE WARNING 'check_assignment_deadlines_passed: daily repo analytics refresh failed: % (SQLSTATE %)',
             SQLERRM, SQLSTATE;
     END;
+
+    -- Every class failed: nothing was written, so fail the run, and cron.job_run_details records
+    -- it as failed with this message (a WARNING alone is only in the Postgres log, and nothing
+    -- alerts on it). An error that hits every class, such as a column a later migration renamed,
+    -- shows there every minute. The raise rolls back the whole run, so the one run a day in which
+    -- the daily refresh did its work (it returned a count) does not raise: otherwise a failure
+    -- of every class would also stop the refresh until it was fixed.
+    IF v_attempted > 0 AND v_failed = v_attempted AND v_refreshed IS NULL THEN
+        RAISE EXCEPTION USING
+            ERRCODE = v_last_state,
+            MESSAGE = format(
+                'check_assignment_deadlines_passed: all %s classes failed; the last, class %s: %s',
+                v_attempted, v_last_class, v_last_error
+            );
+    END IF;
 END;
 $$;
 
 COMMENT ON FUNCTION public.check_assignment_deadlines_passed() IS
-    'Every minute: creates self-review assignments for students past their deadline, one class per statement, each class in its own exception block (a failing class is logged as a WARNING and retried next run; the others go on). Window: due_date or release_at within [now-30d, now+7d], plus assignments due 30-180 days ago whose longest extension reaches into that window. Skips submissions whose files have not landed. Due date: release_at + deadline_offset when set, otherwise _self_review_readiness_baseline(submission, calculate_final_due_date) + deadline_offset. Then, in its own block, _enqueue_daily_repo_analytics_refresh(now()).';
+    'Every minute: creates self-review assignments for students past their deadline, one class per statement, each class in its own exception block (a failing class is logged as a WARNING and retried next run; the others go on). Window: due_date or release_at within [now-30d, now+7d], plus assignments due 30-180 days ago whose longest extension reaches into that window. Skips submissions not ready for review (files still being ingested, an upload or PR with no files, a refused push, an exam scan not finalized). Due date: release_at + deadline_offset when set, otherwise _self_review_readiness_baseline(submission, calculate_final_due_date) + deadline_offset. Then, in its own block, _enqueue_daily_repo_analytics_refresh(now()). Raises when every class failed, unless that refresh did its work in the run.';
 
 REVOKE ALL ON FUNCTION public.check_assignment_deadlines_passed() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.check_assignment_deadlines_passed() TO service_role;
@@ -858,8 +909,9 @@ GRANT EXECUTE ON FUNCTION public.check_assignment_deadlines_passed() TO service_
 -- lock_timeout bounds any lock wait to 5 seconds, so the cron's commit (and its self-reviews)
 -- is never held behind a lock this refresh waits for.
 --
--- p_now is the run's time; the cron passes now(). Returns the number of assignments enqueued, or
--- NULL when it did nothing (before 02:00 UTC, already done that day, or another run holds it).
+-- p_now is the run's time; the cron passes now(). Returns the number of assignments for which at
+-- least one message was queued (0 when it claimed the day but none had GitHub-ready repositories),
+-- or NULL when it did nothing (before 02:00 UTC, already done that day, or another run holds it).
 CREATE OR REPLACE FUNCTION public._enqueue_daily_repo_analytics_refresh(p_now timestamptz)
 RETURNS integer
 LANGUAGE plpgsql
@@ -933,8 +985,11 @@ BEGIN
     ORDER BY a.id
   LOOP
     BEGIN
-      PERFORM public.enqueue_repo_analytics_fetch(r.class_id, r.assignment_id, r.github_org, NULL);
-      v_enqueued := v_enqueued + 1;
+      -- It returns the number of messages sent: 0 for a non-GitHub assignment or one with no
+      -- GitHub-ready repositories, which is not counted.
+      IF public.enqueue_repo_analytics_fetch(r.class_id, r.assignment_id, r.github_org, NULL) > 0 THEN
+        v_enqueued := v_enqueued + 1;
+      END IF;
     EXCEPTION WHEN OTHERS THEN
       v_failed := v_failed + 1;
       RAISE WARNING 'check_assignment_deadlines_passed: enqueue_repo_analytics_fetch failed for assignment_id=% class_id=%: % (SQLSTATE %)',
@@ -957,7 +1012,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION public._enqueue_daily_repo_analytics_refresh(timestamptz) IS
-  'Daily repo analytics refresh, called by check_assignment_deadlines_passed with now(). From 02:00 UTC, once per UTC day (claimed in system_settings repo_analytics_daily_refresh), calls enqueue_repo_analytics_fetch(class, assignment, org, NULL) for every released, unarchived assignment with enable_repo_analytics, due that UTC day or later, in a class with a GitHub org. Returns the number enqueued, or NULL when it did nothing. Delete the row''s last_run_on to run it again the same day.';
+  'Daily repo analytics refresh, called by check_assignment_deadlines_passed with now(). From 02:00 UTC, once per UTC day (claimed in system_settings repo_analytics_daily_refresh), calls enqueue_repo_analytics_fetch(class, assignment, org, NULL) for every released, unarchived assignment with enable_repo_analytics, due that UTC day or later, in a class with a GitHub org. Returns the number of assignments for which a message was queued (0 when none was), or NULL when it did nothing. Delete the row''s last_run_on to run it again the same day.';
 
 REVOKE ALL ON FUNCTION public._enqueue_daily_repo_analytics_refresh(timestamptz) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public._enqueue_daily_repo_analytics_refresh(timestamptz) TO service_role;
