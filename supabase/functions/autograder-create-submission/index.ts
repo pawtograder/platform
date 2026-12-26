@@ -2465,9 +2465,10 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             // Do not overwrite an already-graded historical submission with a ret_code=101
             // rejection row during file repair; preserve its existing grading data instead.
             if (!preserveExistingGradingData) {
-              // In one transaction, under the lease: record the placeholder grader result
-              // (ret_code 101) and end ingestion without activating, so the student's previous
-              // submission stays active. If it fails, abort with a retryable 500.
+              // In one transaction, under the lease: finish ingestion as a successful run would
+              // (the submission becomes active unless a newer one already is) and record the
+              // placeholder grader result (ret_code 101), so staff can still grade it by hand, as
+              // before ingestion leases. If it fails, abort with a retryable 500.
               const { error: recordRejectError } = await adminSupabase.rpc("record_missing_required_files_rejection", {
                 p_submission_id: submission_id,
                 p_lease_token: ingestionLeaseToken,

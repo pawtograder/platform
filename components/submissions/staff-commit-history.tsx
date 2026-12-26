@@ -656,15 +656,45 @@ export function StaffCommitHistory({
         }
         clearPending(sha);
         if (data.is_active) {
-          toaster.success({
-            title: "Submission created and activated",
-            description: `Activated submission for ${sha.slice(0, 7)}.`
-          });
+          // A run missing required files is still activated, so staff can grade it by hand;
+          // record_missing_required_files_rejection writes the reason as a ret_code 101 grader
+          // result in the same transaction, so it is there by now.
+          void (async () => {
+            let missingFiles: { message: string | null } | null = null;
+            try {
+              const { data: graderResult } = await createClient()
+                .from("grader_results")
+                .select("errors")
+                .eq("submission_id", submissionId)
+                .eq("ret_code", 101)
+                .limit(1)
+                .maybeSingle();
+              if (graderResult) {
+                missingFiles = { message: graderResultErrorMessage(graderResult.errors) };
+              }
+            } catch {
+              missingFiles = null;
+            }
+            if (effectCancelled) return;
+            if (missingFiles) {
+              toaster.warning({
+                title: "Submission activated, but files are missing",
+                description:
+                  (missingFiles.message ?? `Submission for ${sha.slice(0, 7)} is missing required files.`) +
+                  " It is the active submission and can be graded by hand; its autograder score is 0."
+              });
+            } else {
+              toaster.success({
+                title: "Submission created and activated",
+                description: `Activated submission for ${sha.slice(0, 7)}.`
+              });
+            }
+          })();
           return;
         }
-        // Finished without becoming active: rejected for missing required files
-        // (record_missing_required_files_rejection records the reason as a grader result), or the
-        // server kept another submission active.
+        // Finished without becoming active: the server kept another (newer) submission active, or
+        // the run was refused, e.g. missing required files when a newer submission was active
+        // (record_missing_required_files_rejection records the reason as a grader result).
         void (async () => {
           let rejection: { message: string | null } | null = null;
           try {

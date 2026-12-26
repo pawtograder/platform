@@ -294,7 +294,7 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
--- 4. Rejections: delete through the outbox, and the missing-files placeholder
+-- 4. Rejections: delete through the outbox; a missing-files run stays gradable
 -- ---------------------------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -346,14 +346,39 @@ BEGIN
     '55P03', 'recording the missing-files rejection without the lease raises');
   PERFORM public.record_missing_required_files_rejection(v_miss, t_miss, 'Missing required files: Main.java');
   SELECT * INTO r FROM public.submissions WHERE id = v_miss;
-  PERFORM pg_temp.ok(NOT r.is_active AND NOT r.ingestion_pending AND NOT r.activate_on_ingestion_complete,
-    'a missing-files rejection ends ingestion without activating');
-  PERFORM pg_temp.ok(EXISTS (SELECT 1 FROM public.grader_results WHERE submission_id = v_miss AND ret_code = 101),
-    'the placeholder grader result is recorded');
+  PERFORM pg_temp.ok(r.is_active AND NOT r.ingestion_pending AND NOT r.activate_on_ingestion_complete AND r.ingestion_leased_at IS NULL,
+    'a missing-files run finishes ingestion and becomes the active submission, so it stays gradable');
+  PERFORM pg_temp.ok(EXISTS (
+    SELECT 1 FROM public.grader_results
+    WHERE submission_id = v_miss AND ret_code = 101 AND score = 0
+      AND errors->>'error' = 'Missing required files: Main.java'
+  ), 'the placeholder grader result names the missing files');
   PERFORM pg_temp.ok(NOT EXISTS (SELECT 1 FROM public.submission_ingestion_leases WHERE submission_id = v_miss),
     'the lease is released');
-  PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = v_active),
-    'the previous active submission stays active');
+  PERFORM pg_temp.ok(NOT (SELECT is_active FROM public.submissions WHERE id = v_active),
+    'the previous active submission is replaced, as when the run was inserted active');
+  PERFORM pg_temp.ok(r.grading_review_id IS NULL OR EXISTS (
+    SELECT 1 FROM public.submission_reviews sr WHERE sr.id = r.grading_review_id AND sr.submission_id = v_miss
+  ), 'its grading review is kept for hand grading');
+  PERFORM pg_temp.ok(
+    (SELECT count(*) FROM public.submissions
+     WHERE assignment_id = v_a AND profile_id = pg_temp.p(3) AND assignment_group_id IS NULL AND is_active) = 1,
+    'the student has exactly one active submission');
+
+  -- A missing-files run that finishes after a newer run is active records its result and stays
+  -- inactive, the same rule as complete_submission_ingestion_lease.
+  t_miss := gen_random_uuid();
+  t := gen_random_uuid();
+  v_miss := public.create_submission_with_ingestion_lease(v_a, 991201, 'org/ing-miss2', NULL, 'miss2', 11, 1, t_miss, pg_temp.p(3));
+  v_rej := public.create_submission_with_ingestion_lease(v_a, 991201, 'org/ing-after2', NULL, 'after2', 12, 1, t, pg_temp.p(3));
+  PERFORM public.insert_submission_file_with_lease(v_rej, t, 'Main.java', 991201, false, 1, pg_temp.p(3), NULL, 'x');
+  PERFORM pg_temp.ok(public.complete_submission_ingestion_lease(v_rej, t), 'fixture: the newer run completes');
+  PERFORM public.record_missing_required_files_rejection(v_miss, t_miss, 'Missing required files: Main.java');
+  PERFORM pg_temp.ok(NOT (SELECT is_active FROM public.submissions WHERE id = v_miss)
+    AND (SELECT is_active FROM public.submissions WHERE id = v_rej),
+    'an older missing-files run does not displace a newer active submission');
+  PERFORM pg_temp.ok(EXISTS (SELECT 1 FROM public.grader_results WHERE submission_id = v_miss AND ret_code = 101),
+    'its placeholder grader result is still recorded');
 
   -- A submission with grading data is never deleted as a rejection.
   v_rej := public.create_submission_with_ingestion_lease(v_a, 991201, 'org/ing-rej2', NULL, 'rej2', 8, 1, t, pg_temp.p(3));

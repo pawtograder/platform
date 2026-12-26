@@ -947,8 +947,16 @@ REVOKE ALL ON FUNCTION public.delete_rejected_submission_with_lease(bigint, uuid
 GRANT EXECUTE ON FUNCTION public.delete_rejected_submission_with_lease(bigint, uuid) TO service_role;
 
 -- Records the placeholder grader result (ret_code 101) for a run that is missing required files,
--- and ends ingestion without activating the submission, so the student's previous active
--- submission stays active. Ends the lease. Raises when the lease is lost.
+-- and finishes ingestion the way a successful run does: complete_submission_ingestion_lease ends
+-- the lease and activates the submission unless a newer one is already active (or it is a NOT-GRADED
+-- run, a preview, or the individual row of a student now in a group). As on staging before
+-- 20261226110000, the submission stays gradable: staff see it as the student's active submission
+-- with an autograder score of 0 and the missing files named, and grade it by hand. Raises when the
+-- lease is lost.
+--
+-- The grader result is written after completion, so the lock order is complete's (advisory lock,
+-- counter, submission, lease) and the result's insert triggers see the row already active, as they
+-- did when the row was inserted active.
 CREATE OR REPLACE FUNCTION public.record_missing_required_files_rejection(
   p_submission_id bigint,
   p_lease_token uuid,
@@ -961,28 +969,19 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_sub record;
-  v_token uuid;
 BEGIN
-  SELECT s.class_id, s.profile_id, s.assignment_group_id
-  INTO v_sub
-  FROM public.submissions s
-  WHERE s.id = p_submission_id
-  FOR UPDATE;
-
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Submission % not found', p_submission_id;
-  END IF;
-
-  SELECT l.lease_token
-  INTO v_token
-  FROM public.submission_ingestion_leases l
-  WHERE l.submission_id = p_submission_id
-  FOR UPDATE;
-
-  IF NOT FOUND OR v_token IS DISTINCT FROM p_lease_token THEN
+  IF NOT public.complete_submission_ingestion_lease(p_submission_id, p_lease_token, true) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.submissions s WHERE s.id = p_submission_id) THEN
+      RAISE EXCEPTION 'Submission % not found', p_submission_id;
+    END IF;
     RAISE EXCEPTION 'Lost the ingestion lease before recording the missing-files rejection for submission %', p_submission_id
       USING ERRCODE = 'lock_not_available';
   END IF;
+
+  SELECT s.class_id, s.profile_id, s.assignment_group_id
+  INTO v_sub
+  FROM public.submissions s
+  WHERE s.id = p_submission_id;
 
   INSERT INTO public.grader_results (
     submission_id,
@@ -1007,15 +1006,6 @@ BEGIN
     v_sub.profile_id,
     v_sub.assignment_group_id
   );
-
-  DELETE FROM public.submission_ingestion_leases
-  WHERE submission_id = p_submission_id;
-
-  UPDATE public.submissions
-  SET activate_on_ingestion_complete = false,
-      ingestion_pending = false,
-      ingestion_leased_at = NULL
-  WHERE id = p_submission_id;
 END;
 $$;
 
