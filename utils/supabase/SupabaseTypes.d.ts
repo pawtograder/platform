@@ -15683,6 +15683,10 @@ export type Database = {
         Args: { p_max_left_at?: string; p_org: string; p_user_id: string };
         Returns: number;
       };
+      clear_stale_ingestion_pending: {
+        Args: { p_limit?: number; p_lookback_hours?: number };
+        Returns: number;
+      };
       clear_unfinished_review_assignments: {
         Args: {
           p_assignment_id: number;

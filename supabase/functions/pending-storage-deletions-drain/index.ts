@@ -28,6 +28,10 @@ import {
  * day, then its queue row alone is deleted and reported once. The run answers 502 only when Storage
  * or the queue delete failed, so pg_cron's log shows a real failure.
  *
+ * After it drains, the run calls clear_stale_ingestion_pending, which clears ingestion_pending on
+ * submissions that have files and no ingestion lease (rows stranded by a worker deployed before
+ * 20261226110000, see that migration's deploy note).
+ *
  * Env: EDGE_FUNCTION_SECRET, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY.
  */
 
@@ -107,6 +111,20 @@ Deno.serve(async (req) => {
       console.log(`${LOG} Run finished: ${counts}`);
     }
 
+    // Post-deploy sweep (20261226110000 deploy note): a submission that has files and no lease is not
+    // still ingesting. A failure is reported and retried on the next run.
+    let clearedPending: number | null = null;
+    const { data: cleared, error: sweepError } = await supabase.rpc("clear_stale_ingestion_pending", {
+      p_limit: 1000
+    });
+    if (sweepError) {
+      console.error(`${LOG} clear_stale_ingestion_pending failed: ${sweepError.message}`);
+      Sentry.captureException(new Error(`clear_stale_ingestion_pending failed: ${sweepError.message}`), scope);
+    } else {
+      clearedPending = cleared ?? 0;
+      if (clearedPending > 0) console.log(`${LOG} Cleared ingestion_pending on ${clearedPending} submission(s)`);
+    }
+
     await Sentry.flush(2000);
     return json(
       {
@@ -116,6 +134,7 @@ Deno.serve(async (req) => {
         skipped_live: summary.skipped_live,
         dropped_live: summary.dropped_live,
         more: summary.more,
+        cleared_pending: clearedPending,
         timestamp: new Date().toISOString()
       },
       failed ? 502 : 200

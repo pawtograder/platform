@@ -2838,6 +2838,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   clear_incomplete_assignments_for_user: { $: "none", "$.error": "free_text" },
   clear_org_membership_and_repair: "none",
   clear_org_self_departure_and_repair: "none",
+  clear_stale_ingestion_pending: "none",
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe. Its raised messages contain only ids.
   clear_unfinished_review_assignments: { $: "none", "$.error": "free_text" },
   cli_bulk_update_gradebook_cells: {

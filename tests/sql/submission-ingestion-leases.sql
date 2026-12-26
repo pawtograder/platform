@@ -959,5 +959,79 @@ BEGIN
     'the syncing submission is still pending');
 END $$;
 
+-- ---------------------------------------------------------------------------------------------
+-- 11. The post-deploy sweep finishes PR rows an older worker left pending with their files
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_pr bigint := (SELECT v FROM fx WHERE k = 'a_pr');
+  v_a bigint := (SELECT v FROM fx WHERE k = 'a');
+  v_first bigint;
+  v_second bigint;
+  v_young bigint;
+  v_leased bigint;
+  v_fileless bigint;
+  v_ag bigint;
+  t uuid := gen_random_uuid();
+  v_done integer;
+BEGIN
+  PERFORM pg_temp.ok(NOT has_function_privilege('authenticated', 'public.clear_stale_ingestion_pending(integer, integer)', 'EXECUTE'),
+    'authenticated cannot run the sweep');
+  PERFORM pg_temp.ok(has_function_privilege('service_role', 'public.clear_stale_ingestion_pending(integer, integer)', 'EXECUTE'),
+    'service_role can run the sweep');
+  -- Finish anything else that already qualifies (rows another suite or the seed left), so the
+  -- counts below are this section's rows only.
+  PERFORM public.clear_stale_ingestion_pending();
+
+  -- An older webhook called the new ingest_pr_submission, wrote the files without a lease, and never
+  -- completed the lease.
+  v_first := public.ingest_pr_submission(v_pr, 'org/upstream-ing3', 12, 'base3', 'head3a', 'open', pg_temp.p(3), NULL, true);
+  PERFORM pg_temp.add_file(v_first, 'Main.java');
+  UPDATE public.submissions SET created_at = now() - interval '20 minutes' WHERE id = v_first;
+  PERFORM pg_temp.ok((SELECT ingestion_pending AND is_active FROM public.submissions WHERE id = v_first),
+    'fixture: the first version is active and stranded pending');
+
+  -- Left alone, each for another student so none displaces the first version: a row younger than
+  -- 15 minutes, a row with a (stale) lease, a row with no files, and an autograder row.
+  v_young := public.ingest_pr_submission(v_pr, 'org/upstream-ing7', 14, 'base7', 'head7y', 'open', pg_temp.p(7), NULL, true);
+  PERFORM pg_temp.add_file(v_young, 'Main.java');
+  v_leased := public.ingest_pr_submission(v_pr, 'org/upstream-ing9', 13, 'base9', 'head9', 'open', pg_temp.p(9), NULL, true);
+  PERFORM public.claim_submission_ingestion_lease(v_leased, t);
+  PERFORM public.insert_submission_file_with_lease(v_leased, t, 'Main.java', 991201, false, 1, pg_temp.p(9), NULL, 'x');
+  UPDATE public.submission_ingestion_leases SET leased_at = now() - interval '1 hour' WHERE submission_id = v_leased;
+  v_fileless := public.ingest_pr_submission(v_pr, 'org/upstream-ing1', 15, 'base1', 'head1f', 'open', pg_temp.p(1), NULL, true);
+  v_ag := public.create_submission_with_ingestion_lease(v_a, 991201, 'org/ing-sweep', NULL, 'sweep-ag', 30, 1, gen_random_uuid(), pg_temp.p(5));
+  PERFORM pg_temp.add_file(v_ag, 'Main.java');
+  DELETE FROM public.submission_ingestion_leases WHERE submission_id = v_ag;
+  PERFORM pg_temp.ok(v_young IS NOT NULL AND v_leased IS NOT NULL AND v_fileless IS NOT NULL,
+    'fixture: each PR link was the sole candidate and was confirmed');
+  UPDATE public.submissions SET created_at = now() - interval '20 minutes' WHERE id IN (v_leased, v_fileless, v_ag);
+
+  v_done := public.clear_stale_ingestion_pending();
+  PERFORM pg_temp.ok(v_done = 1, 'the sweep finishes exactly the stranded row, got ' || v_done);
+  PERFORM pg_temp.ok((SELECT NOT ingestion_pending AND is_active FROM public.submissions WHERE id = v_first),
+    'the stranded first version is no longer pending and stays active');
+  PERFORM pg_temp.ok(NOT EXISTS (SELECT 1 FROM public.submission_ingestion_leases WHERE submission_id = v_first),
+    'the sweep leaves no lease behind');
+  PERFORM pg_temp.ok((SELECT ingestion_pending FROM public.submissions WHERE id = v_young), 'a row younger than 15 minutes is left');
+  PERFORM pg_temp.ok((SELECT ingestion_pending FROM public.submissions WHERE id = v_leased), 'a row with a lease is left');
+  PERFORM pg_temp.ok((SELECT ingestion_pending FROM public.submissions WHERE id = v_fileless), 'a row with no files is left');
+  PERFORM pg_temp.ok((SELECT ingestion_pending AND NOT is_active FROM public.submissions WHERE id = v_ag),
+    'an autograder row is left pending and inactive');
+
+  -- A later version waits inactive behind the complete first one; the older worker strands it too.
+  -- The sweep activates it, as complete_submission_ingestion_lease would have.
+  v_second := public.ingest_pr_submission(v_pr, 'org/upstream-ing3', 12, 'base3', 'head3b', 'open', pg_temp.p(3), NULL, true);
+  PERFORM pg_temp.ok((SELECT NOT is_active AND ingestion_pending AND activate_on_ingestion_complete FROM public.submissions WHERE id = v_second),
+    'fixture: the second version waits inactive with a deferred activation');
+  PERFORM pg_temp.add_file(v_second, 'Main.java');
+  UPDATE public.submissions SET created_at = now() - interval '16 minutes' WHERE id = v_second;
+  PERFORM pg_temp.ok(public.clear_stale_ingestion_pending() = 1, 'the sweep finishes the second version');
+  PERFORM pg_temp.ok((SELECT is_active AND NOT ingestion_pending FROM public.submissions WHERE id = v_second),
+    'the stranded newer version becomes the active submission');
+  PERFORM pg_temp.ok(NOT (SELECT is_active FROM public.submissions WHERE id = v_first), 'the first version is demoted');
+  PERFORM pg_temp.ok(public.clear_stale_ingestion_pending() = 0, 'a second sweep finds nothing');
+END $$;
+
 SELECT 'submission-ingestion-leases: all checks passed' AS result;
 ROLLBACK;

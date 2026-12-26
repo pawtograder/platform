@@ -49,6 +49,28 @@
 --  11. A trigger refuses a signed-in user's update of ingestion_pending,
 --      activate_on_ingestion_complete, ingestion_leased_at or staff_triggered; only the ingestion
 --      paths change them.
+--  12. clear_stale_ingestion_pending finishes pull-request submissions that an edge function
+--      deployed before this migration left pending with their files written. The drain cron of
+--      item 10 calls it.
+--
+-- Deploy order. migrate.sh runs each file with psql --single-transaction, as a Job beside the
+-- edge-function rollout, so old and new code overlap for a few minutes either way:
+--   * new functions before this migration: autograder-create-submission, github-repo-webhook and
+--     pr-link-confirm answer 503 ("Pawtograder is being updated") when a lease RPC or column is
+--     missing, without recording a workflow error; the grading action and EventBridge retry;
+--   * old functions after this migration: an older PR worker leaves its row pending; item 12 finishes
+--     it within 15 to 30 minutes, or at once with SELECT public.clear_stale_ingestion_pending();
+--   * the backfill (20261226110100) skips rows younger than 15 minutes, which an older worker may
+--     still be writing.
+-- After rollout, this read-only query should return no rows older than about 30 minutes:
+--   SELECT s.id, s.submitted_via, s.created_at, s.is_active, s.activate_on_ingestion_complete
+--   FROM public.submissions s
+--   WHERE s.ingestion_pending
+--     AND s.created_at > now() - interval '2 days'
+--     AND s.submitted_via = 'pr'
+--     AND EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
+--     AND NOT EXISTS (SELECT 1 FROM public.submission_ingestion_leases l WHERE l.submission_id = s.id)
+--   ORDER BY s.created_at;
 --
 -- Lock order for anything that changes which submission is active, shared with
 -- submission_promote_to_active and promote_push_direct_submission (20261223200000):
@@ -4320,3 +4342,137 @@ CREATE TRIGGER trg_guard_submission_ingestion_columns
     OR NEW.staff_triggered IS DISTINCT FROM OLD.staff_triggered
   )
   EXECUTE FUNCTION public.guard_submission_ingestion_columns();
+
+-- ---------------------------------------------------------------------------------------------
+-- 12. Post-deploy sweep: finish PR submissions that older code left pending
+-- ---------------------------------------------------------------------------------------------
+-- Migrations run as a Job beside the edge-function rollout (charts/pawtograder/templates/
+-- migrations-job.yaml), so for a few minutes a github-repo-webhook or pr-link-confirm deployed
+-- before this migration can call the new ingest_pr_submission. That inserts the PR row
+-- ingestion_pending, and inactive with a deferred activation when a complete version is active. The
+-- older code writes the files without a lease and never calls complete_submission_ingestion_lease,
+-- so the row would stay pending, and the student's newest version inactive, until someone pressed
+-- Retry file sync.
+--
+-- clear_stale_ingestion_pending finishes such rows the way complete_submission_ingestion_lease does:
+-- it clears ingestion_pending and activates a deferred row unless a newer one is already active. It
+-- takes pull-request rows that are pending, have submission_files, have no lease row at all, and
+-- were created at least 15 minutes ago and within the last p_lookback_hours.
+--   * A row with a lease row, even a stale one, belongs to a worker running this migration's code
+--     that may have stopped mid-write. It waits for a retry, which deletes the partial files first.
+--   * Autograder rows are not taken: a pending autograder row with files is a run whose rejection
+--     cleanup failed, and it must not become gradable.
+--   * A pull-request row whose worker released its lease after a failed rollback can still hold a
+--     partial file set; the sweep finishes it too. Before this migration every PR row was gradable
+--     with whatever files it had, so this is no worse than staging, and it needs two failures in a row.
+-- It walks the primary key down from the newest row, so it reads only rows created within the
+-- lookback: submissions has no index on created_at or ingestion_pending. Each row is finished in its
+-- own subtransaction, with the lock order of complete_submission_ingestion_lease (header); a row that
+-- fails is reported with a WARNING and left for the next call.
+-- The pending-storage-deletions-drain edge function calls it every 15 minutes. After a deploy an
+-- operator can run it at once: SELECT public.clear_stale_ingestion_pending();
+CREATE OR REPLACE FUNCTION public.clear_stale_ingestion_pending(
+  p_limit integer DEFAULT 1000,
+  p_lookback_hours integer DEFAULT 48
+)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_limit integer := GREATEST(0, COALESCE(p_limit, 1000));
+  v_since timestamptz := now() - make_interval(hours => GREATEST(1, COALESCE(p_lookback_hours, 48)));
+  v_floor bigint;
+  v_token uuid;
+  v_done integer := 0;
+  v_sub record;
+  r record;
+BEGIN
+  -- The newest row created before the lookback; everything after it in id order is newer.
+  SELECT s.id
+  INTO v_floor
+  FROM public.submissions s
+  WHERE s.created_at < v_since
+  ORDER BY s.id DESC
+  LIMIT 1;
+
+  FOR r IN
+    SELECT s.id
+    FROM public.submissions s
+    WHERE s.id > COALESCE(v_floor, 0)
+      AND s.created_at >= v_since
+      AND s.created_at < now() - interval '15 minutes'
+      AND s.submitted_via = 'pr'
+      AND s.ingestion_pending
+      AND EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
+      AND NOT EXISTS (SELECT 1 FROM public.submission_ingestion_leases l WHERE l.submission_id = s.id)
+    ORDER BY s.id
+    LIMIT v_limit
+  LOOP
+    BEGIN
+      SELECT s.assignment_id, s.profile_id, s.assignment_group_id
+      INTO v_sub
+      FROM public.submissions s
+      WHERE s.id = r.id;
+
+      -- complete_submission_ingestion_lease's order: promote advisory lock, then the counter row,
+      -- then the submission, then the lease. It takes the first two again; both are reentrant here.
+      IF v_sub.assignment_group_id IS NOT NULL OR v_sub.profile_id IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock(
+          hashtextextended(
+            'promote_push_direct_submission:' || v_sub.assignment_id::text || ':'
+              || coalesce('g' || v_sub.assignment_group_id::text, 'p' || v_sub.profile_id::text),
+            0
+          )
+        );
+        INSERT INTO public.submission_ordinal_counters
+          (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+        VALUES (
+          v_sub.assignment_id,
+          COALESCE(v_sub.assignment_group_id, 0),
+          CASE WHEN v_sub.assignment_group_id IS NOT NULL
+               THEN '00000000-0000-0000-0000-000000000000'::uuid
+               ELSE v_sub.profile_id END,
+          1, now())
+        ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+        PERFORM 1
+        FROM public.submission_ordinal_counters c
+        WHERE c.assignment_id = v_sub.assignment_id
+          AND c.assignment_group_id = COALESCE(v_sub.assignment_group_id, 0)
+          AND c.profile_id = CASE WHEN v_sub.assignment_group_id IS NOT NULL
+                                  THEN '00000000-0000-0000-0000-000000000000'::uuid
+                                  ELSE v_sub.profile_id END
+        FOR UPDATE;
+      END IF;
+
+      -- Checked again under the row lock: a worker may have claimed or finished it meanwhile.
+      PERFORM 1
+      FROM public.submissions s
+      WHERE s.id = r.id
+        AND s.ingestion_pending
+        AND NOT EXISTS (SELECT 1 FROM public.submission_ingestion_leases l WHERE l.submission_id = s.id)
+      FOR UPDATE OF s;
+
+      IF FOUND THEN
+        v_token := gen_random_uuid();
+        INSERT INTO public.submission_ingestion_leases (submission_id, lease_token, leased_at)
+        VALUES (r.id, v_token, now());
+        IF public.complete_submission_ingestion_lease(r.id, v_token, true) THEN
+          v_done := v_done + 1;
+        END IF;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE WARNING 'clear_stale_ingestion_pending: submission % left pending: % (%)', r.id, SQLERRM, SQLSTATE;
+    END;
+  END LOOP;
+
+  RETURN v_done;
+END;
+$$;
+
+COMMENT ON FUNCTION public.clear_stale_ingestion_pending(integer, integer) IS
+  'Finishes, as complete_submission_ingestion_lease would, pull-request submissions that are ingestion_pending, have submission_files and no ingestion lease, created between p_lookback_hours and 15 minutes ago: rows that an edge function deployed before 20261226110000 left pending. Returns how many it finished. Service role only; the pending-storage-deletions-drain cron calls it.';
+
+REVOKE ALL ON FUNCTION public.clear_stale_ingestion_pending(integer, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.clear_stale_ingestion_pending(integer, integer) TO service_role;
