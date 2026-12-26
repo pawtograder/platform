@@ -457,8 +457,9 @@ BEGIN
 END;
 $$;
 
--- The trigger below runs as the signed-in user, so it needs EXECUTE. Nothing else does.
-REVOKE ALL ON FUNCTION public._check_direct_review_assignment_write(bigint, bigint, bigint, bigint, bigint, uuid, boolean) FROM PUBLIC, anon, service_role;
+-- The trigger below runs as the signed-in user, so authenticated needs EXECUTE. service_role keeps
+-- its default.
+REVOKE ALL ON FUNCTION public._check_direct_review_assignment_write(bigint, bigint, bigint, bigint, bigint, uuid, boolean) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public._check_direct_review_assignment_write(bigint, bigint, bigint, bigint, bigint, uuid, boolean) TO authenticated;
 
 CREATE OR REPLACE FUNCTION public.review_assignments_direct_write_rules()
