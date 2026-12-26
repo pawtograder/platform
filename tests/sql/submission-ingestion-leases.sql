@@ -651,6 +651,10 @@ BEGIN
     'authenticated cannot run the backfill');
   PERFORM pg_temp.ok(NOT has_table_privilege('authenticated', 'public.pending_storage_deletions', 'SELECT'),
     'authenticated cannot read the outbox');
+  -- charts/pawtograder/images/migrations/migrate.sh grants anon/authenticated DML on RLS-enabled
+  -- tables after migrating; these two are on its exclusion list, so the migration's REVOKE stands.
+  PERFORM pg_temp.ok(NOT has_table_privilege('authenticated', 'public.submission_ingestion_leases', 'SELECT'),
+    'authenticated cannot read the ingestion leases');
 
   PERFORM pg_temp.as_user(pg_temp.u(2));
   PERFORM pg_temp.expect_state(format('SELECT * FROM public.list_live_deferred_replacement_submissions(%s)', v_a),

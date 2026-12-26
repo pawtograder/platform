@@ -383,8 +383,13 @@ BEGIN
       -- grant here would silently WIDEN those — handing `anon` write access to the
       -- OIDC replay-nonce table, where any later RLS gap becomes directly
       -- exploitable. Skip them so their explicit migration grants remain the ceiling.
+      -- The submission-ingestion lease table and the storage-deletion outbox
+      -- (20261226110000) are service-role-only the same way: their migration
+      -- revokes anon/authenticated, and only SECURITY DEFINER functions and the
+      -- drain touch them.
       AND c.relname <> ALL (ARRAY[
-        'lti_nonces', 'lti_users', 'lti_grade_sync_state', 'lti_grade_sync_queue'
+        'lti_nonces', 'lti_users', 'lti_grade_sync_state', 'lti_grade_sync_queue',
+        'submission_ingestion_leases', 'pending_storage_deletions'
       ])
   LOOP
     SELECT EXISTS (
