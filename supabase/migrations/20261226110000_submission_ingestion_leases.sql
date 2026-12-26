@@ -43,8 +43,9 @@
 --   9. A review is not assigned on a submission that is not ready to grade
 --      (_submission_review_unready_reason): bulk_assign_reviews skips and reports the draft, and a
 --      trigger refuses a direct insert by a signed-in user (Assign Single Review). The trigger is in
---      20261226110050, its own transaction, so this file never locks review_assignments while it
---      holds submissions.
+--      20261226110050, its own transaction, so while this file holds submissions it takes no lock
+--      on review_assignments that conflicts with writers (validating the LANGUAGE sql cron
+--      selector's body takes ACCESS SHARE, which conflicts only with ACCESS EXCLUSIVE).
 --  10. A pg_cron job calls the pending-storage-deletions-drain edge function every 15 minutes to
 --      remove the Storage objects a worker left queued. Deploy: the edge function ships with the
 --      others (supabase/config.toml); it needs only EDGE_FUNCTION_SECRET, SUPABASE_URL and

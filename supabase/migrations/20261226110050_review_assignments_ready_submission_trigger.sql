@@ -9,7 +9,9 @@
 -- A separate migration so it runs in its own transaction. 20261226110000 holds ACCESS EXCLUSIVE on
 -- submissions from its ALTER TABLE until it commits; creating this trigger there would also take
 -- SHARE ROW EXCLUSIVE on review_assignments, and bulk_assign_reviews, which writes review_assignments
--- and then reads submissions, could deadlock with it. This file locks review_assignments only.
+-- and then reads submissions, could deadlock with it. 20261226110000 takes only ACCESS SHARE on
+-- review_assignments (validating a LANGUAGE sql body that reads it), which no writer conflicts with.
+-- This file locks review_assignments only.
 --
 -- Order with 20261226105000's review_assignments_direct_write_rules (#1547): both are BEFORE
 -- triggers on review_assignments that act only when current_user is 'authenticated', and
