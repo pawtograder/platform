@@ -39,9 +39,12 @@
 --     and WITH CHECK through the capability policy of another class where they hold it, and move
 --     their own review assignment out of its class. submission_reviews_stay_with_their_submission
 --     refuses the same for submission reviews.
+--   * Target. An UPDATE can't change assignment_id, submission_id, rubric_id or
+--     submission_review_id. No control changes them, and a new rubric would leave the old rubric's
+--     rubric-part rows on the row. A caller without manage_review_assignments gets the capability
+--     refusal instead, as for any other move.
 --   * Capability, target and assignee. On an INSERT, and on an UPDATE that changes the assignee,
---     assignment_id, submission_id, rubric_id or submission_review_id, the trigger calls
---     _check_direct_review_assignment_write. It reads rows a signed-in user may not see, through
+--     the trigger calls _check_direct_review_assignment_write. It reads rows a signed-in user may not see, through
 --     helpers revoked from authenticated, so it is SECURITY DEFINER. It requires:
 --       - manage_review_assignments in the class. The policies check this too, but on an INSERT they
 --         run after BEFORE triggers. Checking first means the function tells a caller without the
@@ -59,8 +62,9 @@
 --         has a grading conflict with the submission's student or a member of its group
 --         (_submission_conflicted_grader_profile_ids). Without the same rule, Assign Single Review
 --         and the edit dialog would be a way around both.
---     An UPDATE that keeps the assignee and the target is not checked again, so a review whose
---     assignee has since been disabled can still get a new due date.
+--     The target is checked on an INSERT only, since an UPDATE can't change it. An UPDATE that keeps
+--     the assignee is not checked again, so a review whose assignee has since been disabled can still
+--     get a new due date.
 --   * Completion. An INSERT can't set completed_at or completed_by. An UPDATE that changes either is
 --     allowed only to the assignee (authorizeforprofile, as the assignee policy checks), with the
 --     assignee unchanged, and completed_by must be NULL or one of the caller's own profiles, which is
@@ -526,11 +530,23 @@ BEGIN
       USING ERRCODE = 'insufficient_privilege';
   END IF;
 
-  -- Capability, target and assignee. The edit dialog sends the assignee with every save; an
-  -- unchanged one is not checked again.
+  -- Target. No control changes what a review assignment is for, and a changed rubric would leave
+  -- rubric-part rows of the old rubric behind. The capability is checked first, so a caller
+  -- without it gets the same refusal as for any other move.
   v_target_changed := (NEW.assignment_id, NEW.submission_id, NEW.rubric_id, NEW.submission_review_id)
     IS DISTINCT FROM (OLD.assignment_id, OLD.submission_id, OLD.rubric_id, OLD.submission_review_id);
-  IF v_target_changed OR NEW.assignee_profile_id IS DISTINCT FROM OLD.assignee_profile_id THEN
+  IF v_target_changed THEN
+    IF (NEW.class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))) IS NOT TRUE THEN
+      RAISE EXCEPTION 'Assigning or moving a review needs the manage_review_assignments capability in this class'
+        USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    RAISE EXCEPTION 'A review assignment''s assignment, submission, rubric or submission review can''t be changed; delete it and assign a new one'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  -- Capability and assignee. The edit dialog sends the assignee with every save; an unchanged one
+  -- is not checked again.
+  IF NEW.assignee_profile_id IS DISTINCT FROM OLD.assignee_profile_id THEN
     PERFORM public._check_direct_review_assignment_write(
       NEW.class_id,
       NEW.assignment_id,
@@ -538,7 +554,7 @@ BEGIN
       NEW.rubric_id,
       NEW.submission_review_id,
       NEW.assignee_profile_id,
-      v_target_changed
+      false
     );
   END IF;
 

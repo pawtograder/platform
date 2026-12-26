@@ -315,14 +315,15 @@ Direct writes follow the same rule, for instructors too. The trigger
 - **Class.** An UPDATE can't change `class_id`. Permissive policies are combined per clause, so
   without this an assignee who holds `manage_review_assignments` in another class could move their
   own review assignment there.
-- **Capability, target and assignee.** An INSERT, or an UPDATE that changes the assignee, the
-  assignment, the submission, the rubric or the submission review, needs
+- **Target.** An UPDATE can't change the assignment, the submission, the rubric or the submission
+  review. To review something else, delete the review assignment and assign a new one.
+- **Capability, target and assignee.** An INSERT, or an UPDATE that changes the assignee, needs
   `manage_review_assignments` in the class. The assignee must pass
   `_class_review_assignee_profile_ids` and have no grading conflict with the submission's student or
   a member of its group. The submission and rubric must be the assignment's, and
   `submission_review_id` must be the review of that submission for that rubric, so a self-review
   assignment can't be pointed at the student's grading review. An UPDATE that keeps the assignee
-  and the target is not checked again, so a review whose grader has since been disabled can still
+  is not checked again, so a review whose grader has since been disabled can still
   get a new due date.
 - **Completion.** A new review assignment can't start out complete. Only the assignee can change
   `completed_at` or `completed_by`, as themselves and without changing the assignee: `completed_by`

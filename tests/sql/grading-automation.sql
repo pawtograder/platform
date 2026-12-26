@@ -2162,19 +2162,19 @@ BEGIN
   PERFORM pg_temp.expect_error(
     format('UPDATE public.review_assignments SET submission_review_id = %s WHERE id = %s', v_sr_s1, v_ra),
     '42501',
-    'A review assignment''s submission review must be the review of its submission for its rubric',
+    'A review assignment''s assignment, submission, rubric or submission review can''t be changed; delete it and assign a new one',
     'a review assignment cannot point at another submission''s review'
   );
   PERFORM pg_temp.expect_error(
     format('UPDATE public.review_assignments SET submission_id = %s WHERE id = %s', v_sub_cap_s1, v_ra),
     '42501',
-    'A review assignment''s submission must be a submission of its assignment in its class',
+    'A review assignment''s assignment, submission, rubric or submission review can''t be changed; delete it and assign a new one',
     'a review assignment cannot move to another assignment''s submission'
   );
   PERFORM pg_temp.expect_error(
     format('UPDATE public.review_assignments SET rubric_id = %s WHERE id = %s', v_rubric_cap, v_ra),
     '42501',
-    'A review assignment''s rubric must be a rubric of its assignment',
+    'A review assignment''s assignment, submission, rubric or submission review can''t be changed; delete it and assign a new one',
     'a review assignment cannot use another assignment''s rubric'
   );
   PERFORM pg_temp.expect_error(
@@ -2324,13 +2324,13 @@ BEGIN
   PERFORM pg_temp.expect_error(
     format('UPDATE public.review_assignments SET rubric_id = %s, submission_review_id = %s WHERE id = %s', v_rubric, v_sr_s2, v_self_ra),
     '42501',
-    'This assignee can''t be given reviews: they need an active grader or instructor role in the class that holds grade_submissions',
+    'A review assignment''s assignment, submission, rubric or submission review can''t be changed; delete it and assign a new one',
     'a self-review assignment cannot become the student''s grading review'
   );
   PERFORM pg_temp.expect_error(
     format('UPDATE public.review_assignments SET submission_review_id = %s WHERE id = %s', v_sr_s2, v_self_ra),
     '42501',
-    'A review assignment''s submission review must be the review of its submission for its rubric',
+    'A review assignment''s assignment, submission, rubric or submission review can''t be changed; delete it and assign a new one',
     'a self-review assignment cannot point at the student''s grading review'
   );
 
@@ -2416,8 +2416,10 @@ BEGIN
     'no refused completion went through, and no completed row was added'
   );
 
-  -- The assignee completes their own, as themselves. check_and_complete_submission_review (SECURITY
-  -- DEFINER) also completes the other pending review of s2's submission, so it is checked above.
+  -- The assignee completes their own, as themselves. The refusals above are checked first because a
+  -- completion can cascade to other review assignments through check_and_complete_submission_review
+  -- and complete_remaining_review_assignments. Both are SECURITY DEFINER, so the trigger skips their
+  -- writes; this fixture has no sibling review assignment, so the cascade itself is not exercised.
   PERFORM pg_temp.as_user(pg_temp.u('g2'));
   UPDATE public.review_assignments SET completed_at = now(), completed_by = pg_temp.p(5) WHERE id = v_own;
   GET DIAGNOSTICS v_n = ROW_COUNT;
