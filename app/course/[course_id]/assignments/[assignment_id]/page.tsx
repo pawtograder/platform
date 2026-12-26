@@ -19,7 +19,11 @@ import { assignmentHasNoAutograder, submissionExpectsAutograder } from "@/lib/as
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
 import { formatSubmissionTotalCell } from "@/lib/studentGradeLabels";
 import { useAssignmentHasHandGrading } from "@/hooks/useAssignmentIdsWithHandGrading";
-import { useFindTableControllerValue, useListTableControllerValues } from "@/lib/TableController";
+import {
+  useFindTableControllerValue,
+  useListTableControllerValues,
+  useTableControllerLoadFailed
+} from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import {
   CourseWithFeatures,
@@ -107,6 +111,8 @@ export default function AssignmentPage() {
   // Students get no assignment_groups broadcasts (TableController's TABLE_TO_CHANNEL_MAP), so an
   // instructor's move or publish shows here only after the page loads again.
   const assignmentGroup = useFindTableControllerValue(assignmentGroupsWithMembers, ourAssignmentGroupPredicate);
+  // If the groups fail to load, assignmentGroup stays undefined: say so instead of waiting forever.
+  const groupLoadFailed = useTableControllerLoadFailed(assignmentGroupsWithMembers);
   // Scope to *this* viewer's repository, the same way submissionsFilters below picks the group repo
   // or the individual one — see isOwnRepositoryForAssignment for why assignment_id alone was not
   // enough.
@@ -245,6 +251,7 @@ export default function AssignmentPage() {
               assignment={assignment}
               assignmentGroupId={assignmentGroup?.id}
               groupLoaded={assignmentGroup !== undefined}
+              groupLoadFailed={groupLoadFailed}
               profileId={enrollment?.private_profile_id}
               onConfirmed={() => refetchSubmissions()}
             />
@@ -264,7 +271,17 @@ export default function AssignmentPage() {
                 <Alert.Description>{getGroupsOnlySubmissionGuidance(assignment, "upload", timeZone)}</Alert.Description>
               </Alert.Root>
             ) : assignment.group_config === "groups" && assignmentGroup === undefined ? (
-              <></>
+              groupLoadFailed ? (
+                <Alert.Root status="error" flexDirection="column" m={4} maxW="4xl">
+                  <Alert.Title>Could not load your group</Alert.Title>
+                  <Alert.Description>
+                    This assignment is submitted by groups, and your group for it could not be loaded. Refresh the page
+                    to try again.
+                  </Alert.Description>
+                </Alert.Root>
+              ) : (
+                <Skeleton height="10" m={4} maxW="4xl" />
+              )
             ) : (
               <UploadSubmission assignmentId={Number(assignment_id)} onUploaded={() => refetchSubmissions()} />
             )

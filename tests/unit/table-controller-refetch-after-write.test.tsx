@@ -320,6 +320,28 @@ function clockAhead(ms: number) {
   return jest.spyOn(Date, "now").mockImplementation(() => realNow() + ms);
 }
 
+/**
+ * Fakes only the timer functions, so the 1 s reconnect debounce can be run out without waiting
+ * for it. Date stays real: clockAhead's spy is what the controller's 3 s check reads.
+ */
+function fakeTimersOnly() {
+  jest.useFakeTimers({
+    doNotFake: [
+      "Date",
+      "hrtime",
+      "nextTick",
+      "performance",
+      "queueMicrotask",
+      "setImmediate",
+      "clearImmediate",
+      "requestAnimationFrame",
+      "cancelAnimationFrame",
+      "requestIdleCallback",
+      "cancelIdleCallback"
+    ]
+  });
+}
+
 const fullReads = (requests: URL[]) => requests.filter((url) => !url.searchParams.has("id"));
 
 describe("group controller wiring", () => {
@@ -367,12 +389,14 @@ describe("group controller wiring", () => {
       server.commit([groupA(["student-profile", "s2"])]);
       clock = clockAhead(10_000);
       const before = server.requests.length;
+      fakeTimersOnly();
       setChannelState("joined");
-      // Outlast the 1 s reconnect debounce: a staff controller has sent its reload by then.
-      await sleep(1200);
+      // Run out the 1 s reconnect debounce: a staff controller has sent its reload by then.
+      await jest.advanceTimersByTimeAsync(1100);
       expect(server.requests.slice(before)).toHaveLength(0);
       expect(membersOf(groups, 1)).toEqual(["student-profile"]);
     } finally {
+      jest.useRealTimers();
       clock?.mockRestore();
       course.close();
     }
@@ -435,12 +459,14 @@ describe("a student's assignment groups controller", () => {
       server.commit([groupA(["student-profile", "s2"])]);
       clock = clockAhead(10_000);
       const before = server.requests.length;
+      fakeTimersOnly();
       setChannelState("joined");
-      // Outlast the 1 s reconnect debounce: a staff controller has sent its reload by then.
-      await sleep(1200);
+      // Run out the 1 s reconnect debounce: a staff controller has sent its reload by then.
+      await jest.advanceTimersByTimeAsync(1100);
       expect(server.requests.slice(before)).toHaveLength(0);
       expect(membersOf(groups, 1)).toEqual(["student-profile"]);
     } finally {
+      jest.useRealTimers();
       clock?.mockRestore();
       assignment.close();
     }

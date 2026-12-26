@@ -272,7 +272,10 @@ export const builder = (yargs: Argv) => {
           }
 
           const excluded = data.submissions_excluded;
-          if (excluded && (excluded.stubs > 0 || excluded.dropped_students > 0)) {
+          if (
+            excluded &&
+            (excluded.stubs > 0 || excluded.dropped_students > 0 || (excluded.ingestion_pending ?? 0) > 0)
+          ) {
             if (excluded.stubs > 0) {
               logger.info(
                 `Skipped ${excluded.stubs} placeholder stub(s) with no submission ` +
@@ -281,6 +284,12 @@ export const builder = (yargs: Argv) => {
             }
             if (excluded.dropped_students > 0) {
               logger.info(`Skipped ${excluded.dropped_students} submission(s) whose students are no longer enrolled`);
+            }
+            if ((excluded.ingestion_pending ?? 0) > 0) {
+              logger.info(
+                `Skipped ${excluded.ingestion_pending} submission(s) whose files are still being ingested ` +
+                  "(or ingestion failed); run again once ingestion finishes"
+              );
             }
           }
 
@@ -292,7 +301,8 @@ export const builder = (yargs: Argv) => {
             logger.warning(
               `${data.stale_collisions} assignment(s) still point at a superseded submission whose ` +
                 "replacement is already assigned. Retargeting them would collide or duplicate the work — " +
-                "clear the stale ones instead."
+                "delete the stale ones on the assignment's Manage Review Assignments page (All Assignments tab) " +
+                "instead; the CLI has no command for it."
             );
           }
 
@@ -308,19 +318,26 @@ export const builder = (yargs: Argv) => {
             assignee_profile_id: string;
             stale_submission_id: number;
             submission_id: number;
-            reason: "grading_conflict" | "assignee_ineligible";
+            reason: "grading_conflict" | "assignee_ineligible" | "auto_assigned" | "current_submission_assigned";
           }>;
           if (staleSkipped.length > 0) {
             logger.warning(
               `${staleSkipped.length} assignment(s) still point at a superseded submission and were not repointed, ` +
-                "because their grader must not have the current one. Clear these stale assignments; the current " +
-                "submissions go to other graders (run again if any is still unassigned)."
+                "because their grader must not have the current one or another grader already has it. " +
+                "Delete these stale assignments on the assignment's Manage Review Assignments page " +
+                "(All Assignments tab); the current submissions go to other graders (run again if any is still " +
+                "unassigned)."
             );
             for (const entry of staleSkipped.slice(0, 10)) {
               const why =
                 entry.reason === "grading_conflict"
                   ? "grading conflict or self-review"
-                  : "grader can no longer be given reviews (disabled, or role lacks grade_submissions)";
+                  : entry.reason === "auto_assigned"
+                    ? "grading automation assigned the submission to another grader while the command ran"
+                    : entry.reason === "current_submission_assigned"
+                      ? "the current submission already has a review of this work, likely from grading automation " +
+                        "while the command ran"
+                      : "grader can no longer be given reviews (disabled, or role lacks grade_submissions)";
               logger.info(
                 `  review assignment ${entry.review_assignment_id}: ${entry.assignee_profile_id} on submission ` +
                   `${entry.stale_submission_id} (current ${entry.submission_id}): ${why}`
@@ -370,6 +387,31 @@ export const builder = (yargs: Argv) => {
               logger.warning(
                 `${data.skipped_conflicts} draft(s) were skipped because a grading conflict was recorded while ` +
                   "the command ran. Run it again to assign that work to someone else."
+              );
+            }
+            if (data.skipped_auto_assigned > 0) {
+              const ids = (data.skipped_auto_assigned_submission_ids ?? []) as number[];
+              logger.warning(
+                `${data.skipped_auto_assigned} draft(s) were skipped because grading automation assigned their ` +
+                  `submission to another grader while the command ran (submission ${ids.slice(0, 10).join(", ")}` +
+                  `${ids.length > 10 ? ", …" : ""}). Another grader has that work; assignments that could not be ` +
+                  "repointed for this reason are listed above."
+              );
+            }
+            if (data.skipped_retargets > 0) {
+              logger.warning(
+                `${data.skipped_retargets} assignment(s) were not moved to the student's current submission, which ` +
+                  "already had a review of the same work, likely from grading automation while the command ran. " +
+                  "Repairs among them are listed above; new assignments drafted for a submission superseded " +
+                  "during the run were not created. Run again to assign any work still unassigned."
+              );
+            }
+            const unverified = (data.retarget_unverified ?? []) as number[];
+            if (unverified.length > 0) {
+              logger.warning(
+                `Could not confirm whether ${unverified.length} assignment(s) on a superseded submission were ` +
+                  `repointed (review assignment ${unverified.slice(0, 10).join(", ")}` +
+                  `${unverified.length > 10 ? ", …" : ""}). Run the command again to check them.`
               );
             }
           }

@@ -22,6 +22,7 @@ export default function GradingAutomationPage() {
   const [staffLoadError, setStaffLoadError] = useState<string | null>(null);
   const [reminderSettings, setReminderSettings] = useState<CourseGradingReminderSettingsRow | null>(null);
   const [reminderStatusLoaded, setReminderStatusLoaded] = useState(false);
+  const [reminderStatusError, setReminderStatusError] = useState(false);
 
   useEffect(() => {
     if (!Number.isFinite(courseId)) return;
@@ -30,6 +31,7 @@ export default function GradingAutomationPage() {
     setStaffCapabilitiesLoaded(false);
     setStaffLoadError(null);
     setReminderStatusLoaded(false);
+    setReminderStatusError(false);
     (async () => {
       const [gradingRolesRes, reminderRes] = await Promise.all([
         supabase
@@ -40,7 +42,11 @@ export default function GradingAutomationPage() {
         supabase.from("course_grading_reminder_settings").select("*").eq("class_id", courseId).maybeSingle()
       ]);
       if (cancelled) return;
-      if (!reminderRes.error) {
+      if (reminderRes.error) {
+        // Say so on the tab rather than hide the badge, which reads as "no reminders". The
+        // Reminders tab loads its own copy and reports it through handleSettingsChanged.
+        setReminderStatusError(true);
+      } else {
         setReminderSettings(reminderRes.data);
         setReminderStatusLoaded(true);
       }
@@ -107,6 +113,7 @@ export default function GradingAutomationPage() {
   const handleSettingsChanged = useCallback((settings: CourseGradingReminderSettingsRow | null) => {
     setReminderSettings(settings);
     setReminderStatusLoaded(true);
+    setReminderStatusError(false);
   }, []);
 
   if (!Number.isFinite(courseId)) {
@@ -148,6 +155,15 @@ export default function GradingAutomationPage() {
                 {reminderStatusLoaded && (
                   <Badge size="xs" colorPalette={remindersActive ? "green" : "gray"}>
                     {remindersActive ? "On" : "Off"}
+                  </Badge>
+                )}
+                {!reminderStatusLoaded && reminderStatusError && (
+                  <Badge
+                    size="xs"
+                    colorPalette="orange"
+                    title="The reminder settings could not be loaded. Open this tab or refresh the page to retry."
+                  >
+                    Unknown
                   </Badge>
                 )}
               </HStack>

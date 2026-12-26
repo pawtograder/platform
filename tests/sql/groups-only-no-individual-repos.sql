@@ -40,6 +40,10 @@
 --      - fork_from_prior_assignment: a source repo whose creation failed is not forked, individual or group
 --  11. Group loops are not gated on group_config: an assignment switched from groups to individual after its
 --      groups formed still gives the group a repository (and, for no_submission, a stub)
+--  12. check_assignment_for_repo_creation (20261226100000, #1537 review L6): switching a released groups-only
+--      assignment to 'both' creates the ungrouped students' personal repositories, as release would have
+--  13. tg_create_manual_submissions_on_release (20261226100000, #1543 review L4): the same switch on a released
+--      no_submission assignment creates the ungrouped students' manual stubs
 
 \set ON_ERROR_STOP on
 \set QUIET on
@@ -533,6 +537,56 @@ select pg_temp.check(
          and profile_id in (pg_temp.priv('s3'), pg_temp.priv('s4'))) = 2
   and (select count(*) from public.submissions where assignment_id = pg_temp.a('switch_nosub') and assignment_group_id is null
          and profile_id in (pg_temp.priv('s1'), pg_temp.priv('s2'))) = 0
+);
+
+-- ============================================================================
+-- 12. Switching a released assignment away from groups-only
+-- ============================================================================
+-- Release creates the group's repository only. Switching to 'both' afterwards (there are no
+-- submissions yet) runs repo creation again, and ungrouped s3 and s4 get their personal repositories.
+select set_config('request.jwt.claims', '', true);
+insert into fx_a values ('switch_rel', pg_temp.mk_assignment('switch-rel', 'groups', 'template_only_staff', 'push'));
+select pg_temp.mk_group('switch_rel', 'TeamAlpha', array['s1', 's2']);
+update public.assignments set release_date = now() - interval '1 hour' where id = pg_temp.a('switch_rel');
+-- As in section 1; the release trigger has already run it, and existing repositories are skipped.
+select public.create_all_repos_for_assignment_internal(pg_temp.cls(), pg_temp.a('switch_rel'), false);
+select pg_temp.check(
+  '12a fixture: releasing the groups-only assignment creates the group repo and no personal repos',
+  (select count(*) from public.repositories where assignment_id = pg_temp.a('switch_rel') and assignment_group_id = pg_temp.gn('switch_rel', 'TeamAlpha')) = 1
+  and (select count(*) from public.repositories where assignment_id = pg_temp.a('switch_rel') and profile_id is not null) = 0,
+  'repos=' || coalesce((select string_agg(repository, ',') from public.repositories where assignment_id = pg_temp.a('switch_rel')), '')
+);
+update public.assignments set group_config = 'both' where id = pg_temp.a('switch_rel');
+select pg_temp.check(
+  '12b switching it to both creates personal repos for ungrouped s3 and s4, none for group members, and no second group repo',
+  (select count(*) from public.repositories where assignment_id = pg_temp.a('switch_rel') and profile_id in (pg_temp.priv('s3'), pg_temp.priv('s4'))) = 2
+  and (select count(*) from public.repositories where assignment_id = pg_temp.a('switch_rel') and profile_id in (pg_temp.priv('s1'), pg_temp.priv('s2'))) = 0
+  and (select count(*) from public.repositories where assignment_id = pg_temp.a('switch_rel') and assignment_group_id = pg_temp.gn('switch_rel', 'TeamAlpha')) = 1,
+  'repos=' || coalesce((select string_agg(repository, ',') from public.repositories where assignment_id = pg_temp.a('switch_rel')), '')
+);
+
+-- ============================================================================
+-- 13. Switching a released no_submission assignment away from groups-only
+-- ============================================================================
+-- Release gives the group its stub only. Switching to 'both' afterwards gives ungrouped s3 and s4
+-- theirs, as release would have, and no second stub to the group or its members.
+insert into fx_a values ('switch_rel_nosub', pg_temp.mk_assignment('switch-rel-nosub', 'groups', 'no_submission', 'push'));
+select pg_temp.mk_group('switch_rel_nosub', 'TeamAlpha', array['s1', 's2']);
+update public.assignments set release_date = now() - interval '1 hour' where id = pg_temp.a('switch_rel_nosub');
+select pg_temp.check(
+  '13a fixture: releasing the groups-only no_submission assignment gives the group a stub and no one else',
+  (select count(*) from public.submissions where assignment_id = pg_temp.a('switch_rel_nosub') and assignment_group_id = pg_temp.gn('switch_rel_nosub', 'TeamAlpha')) = 1
+  and (select count(*) from public.submissions where assignment_id = pg_temp.a('switch_rel_nosub') and assignment_group_id is null) = 0
+);
+update public.assignments set group_config = 'both' where id = pg_temp.a('switch_rel_nosub');
+select pg_temp.check(
+  '13b switching it to both gives ungrouped s3 and s4 stubs, none to group members, and no second group stub',
+  (select count(*) from public.submissions where assignment_id = pg_temp.a('switch_rel_nosub') and assignment_group_id is null
+         and profile_id in (pg_temp.priv('s3'), pg_temp.priv('s4'))) = 2
+  and (select count(*) from public.submissions where assignment_id = pg_temp.a('switch_rel_nosub') and assignment_group_id is null
+         and profile_id in (pg_temp.priv('s1'), pg_temp.priv('s2'))) = 0
+  and (select count(*) from public.submissions where assignment_id = pg_temp.a('switch_rel_nosub') and assignment_group_id = pg_temp.gn('switch_rel_nosub', 'TeamAlpha')) = 1,
+  'stubs=' || coalesce((select string_agg(coalesce(profile_id::text, 'group ' || assignment_group_id), ',') from public.submissions where assignment_id = pg_temp.a('switch_rel_nosub')), '')
 );
 
 \o

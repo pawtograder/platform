@@ -277,6 +277,13 @@ describe("gradingAutomation helpers", () => {
       );
     });
 
+    it("explains reviews not moved onto a current submission that already has a review", () => {
+      expect(describeBulkAssignSkips({ skipped_retargets: 1 })).toBe(
+        "1 review for a superseded submission was not moved to the student's current submission, which already has a review of the same work."
+      );
+      expect(describeBulkAssignSkips({ skipped_retargets: 0 })).toBeNull();
+    });
+
     it("puts both reasons in one warning", () => {
       const warning = describeBulkAssignSkips({ skipped_auto_assigned: 3, skipped_conflicts: 1 });
       expect(warning).toMatch(/^3 draft assignments were skipped because grading automation/);

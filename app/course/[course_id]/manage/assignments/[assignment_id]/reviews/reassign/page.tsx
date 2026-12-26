@@ -9,7 +9,9 @@ import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseController, useUserRolesWithProfiles } from "@/hooks/useCourseController";
 import useTags from "@/hooks/useTags";
 import TableController, {
+  useIsTableControllerReady,
   useListTableControllerValues,
+  useTableControllerLoadFailed,
   useTableControllerTableValues,
   PossiblyTentativeResult
 } from "@/lib/TableController";
@@ -243,6 +245,10 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   // instructors whose class role holds grade_submissions. Anyone can still be reassigned from.
   const roleCapabilities = useTableControllerTableValues(courseController.roleCapabilities);
   const gradingRoleIds = useMemo(() => gradingRoleIdsFrom(roleCapabilities), [roleCapabilities]);
+  // Until the role capabilities load, nobody passes canBeAssignedReviews, which looks the same as
+  // having no eligible staff. Wait for them, and say so if they fail to load.
+  const roleCapabilitiesReady = useIsTableControllerReady(courseController.roleCapabilities);
+  const roleCapabilitiesFailed = useTableControllerLoadFailed(courseController.roleCapabilities);
 
   const userRolesData = useUserRolesWithProfiles();
   const userRoles = useMemo(() => {
@@ -401,9 +407,26 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       return baseUsers;
     }
 
-    // Return only the specifically selected users
-    return selectedUsers.map((option) => option.value);
-  }, [selectedGraders, selectedUsers]);
+    // Return only the specifically selected users, as they are now: each option holds a copy of
+    // the grader's row from when they were picked, and their grading conflicts may have loaded or
+    // changed since. One who can no longer be given work is left out.
+    const currentStaff = new Map(courseStaff.map((staff) => [staff.private_profile_id, staff]));
+    return selectedUsers
+      .map((option) => currentStaff.get(option.value.private_profile_id))
+      .filter(
+        (staff): staff is UserRoleWithConflictsAndName =>
+          staff !== undefined && canBeAssignedReviews(staff, gradingRoleIds)
+      );
+  }, [selectedGraders, selectedUsers, courseStaff, gradingRoleIds]);
+
+  // Picked graders who can no longer be given reviews (disabled, or their role lost
+  // grade_submissions since they were picked). finalSelectedUsers leaves them out; the picker says so.
+  const unassignablePicks = roleCapabilitiesReady
+    ? selectedUsers.filter((option) => {
+        const staff = courseStaff.find((s) => s.private_profile_id === option.value.private_profile_id);
+        return !staff || !canBeAssignedReviews(staff, gradingRoleIds);
+      })
+    : [];
 
   /**
    * Auto-populate selectedUsers when the available users change based on role/tag filters
@@ -646,6 +669,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       total_processed: number;
       skipped_auto_assigned?: number;
       skipped_conflicts?: number;
+      skipped_retargets?: number;
       error?: string;
     } | null;
 
@@ -833,6 +857,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
                   setSelectedUsers(e || []);
                 }}
                 value={selectedUsers}
+                isLoading={!roleCapabilitiesReady && !roleCapabilitiesFailed}
                 options={selectedGraders()
                   .map((user) => ({
                     label: user.profiles.name,
@@ -843,8 +868,14 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
               <Field.HelperText>
                 {selectedUsers.length === 0
                   ? `All available ${role.toLowerCase()} will be assigned work`
-                  : `Only ${selectedUsers.length} selected ${role.toLowerCase()} will be assigned work`}
+                  : `Only ${selectedUsers.length - unassignablePicks.length} selected ${role.toLowerCase()} will be assigned work`}
               </Field.HelperText>
+              {unassignablePicks.length > 0 && (
+                <Text fontSize="sm" color="fg.warning">
+                  Left out: {unassignablePicks.map((option) => option.label).join(", ")}. They can no longer be assigned
+                  reviews (disabled, or their role no longer has grade_submissions). Remove them from the selection.
+                </Text>
+              )}
             </Field.Root>
 
             <Separator my={2} />
@@ -917,6 +948,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
                 colorPalette="green"
                 loading={isGeneratingReviews}
                 disabled={
+                  !roleCapabilitiesReady ||
                   !dueDate ||
                   !selectedRubric ||
                   !role ||
@@ -928,6 +960,13 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
                 Prepare Reassignments
               </Button>
             </HStack>
+            {!roleCapabilitiesReady && (
+              <Text fontSize="sm" color={roleCapabilitiesFailed ? "fg.error" : "fg.muted"}>
+                {roleCapabilitiesFailed
+                  ? "Staff grading permissions could not be loaded, so no one can be given work. Refresh the page to retry."
+                  : "Loading staff grading permissions…"}
+              </Text>
+            )}
           </VStack>
         </Fieldset.Content>
       </Fieldset.Root>

@@ -20,6 +20,7 @@ import {
   findCoverageConflicts,
   flattenExistingCoverage,
   planStaleRetargets,
+  reconcileRetargetOutcome,
   summarizeLoad,
   type DraftAssignment,
   type ExistingAssignmentRow
@@ -674,5 +675,172 @@ describe("planStaleRetargets", () => {
     expect(plan.blockedRows).toEqual([]);
     expect(plan.contestedRowIds).toEqual([2]);
     expect(plan.existing).toHaveLength(3);
+  });
+});
+
+describe("reconcileRetargetOutcome", () => {
+  const row = (over: Partial<ExistingAssignmentRow>): ExistingAssignmentRow => ({
+    rowId: 1,
+    assignee: "ta-1",
+    rawSubmissionId: 100,
+    activeSubmissionId: 200,
+    rubricPartId: null,
+    dueDate: "2026-03-01T05:00:00Z",
+    ...over
+  });
+
+  it("counts each repaired row once, however many parts it covers", () => {
+    const outcome = reconcileRetargetOutcome(
+      [
+        row({ rowId: 1, rubricPartId: 1 }),
+        row({ rowId: 1, rubricPartId: 2 }),
+        row({ rowId: 2, assignee: "ta-2", rawSubmissionId: 101, activeSubmissionId: 201 })
+      ],
+      { conflictSubmissionIds: [], autoAssignedSubmissionIds: [] },
+      new Map()
+    );
+    expect(outcome).toEqual({ retargetedCount: 2, skippedRows: [], unverifiedRowIds: [] });
+  });
+
+  it("tells a skipped row from a repaired one on the same stale submission (#1530 review delta 3 L1)", () => {
+    // By-part grading: X (ta-1, part 1) and Y (ta-2, part 2) on stale submission 100. A conflict
+    // between ta-1 and the student is recorded mid-run, so the RPC skips X, repoints Y and reports
+    // submission 100. Matching by submission alone reported Y as skipped too, dropped its deadline
+    // restore and told the operator to clear valid work.
+    const x = row({ rowId: 1, assignee: "ta-1", rubricPartId: 1 });
+    const y = row({ rowId: 2, assignee: "ta-2", rubricPartId: 2 });
+    const outcome = reconcileRetargetOutcome(
+      [x, y],
+      { conflictSubmissionIds: [100], autoAssignedSubmissionIds: [] },
+      new Map([
+        [1, 100],
+        [2, 200]
+      ])
+    );
+    expect(outcome.retargetedCount).toBe(1);
+    expect(outcome.skippedRows).toEqual([
+      {
+        review_assignment_id: 1,
+        assignee_profile_id: "ta-1",
+        stale_submission_id: 100,
+        submission_id: 200,
+        reason: "grading_conflict"
+      }
+    ]);
+    expect(outcome.unverifiedRowIds).toEqual([]);
+  });
+
+  it("leaves rows on a reported submission unverified when they could not be read back", () => {
+    const rows = [row({ rowId: 1 }), row({ rowId: 2, assignee: "ta-2" }), row({ rowId: 3, rawSubmissionId: 101 })];
+    // The read failed: neither repaired nor to be cleared.
+    const skipped = { conflictSubmissionIds: [100], autoAssignedSubmissionIds: [] };
+    expect(reconcileRetargetOutcome(rows, skipped, null)).toEqual({
+      retargetedCount: 1,
+      skippedRows: [],
+      unverifiedRowIds: [1, 2]
+    });
+    // The read did not return row 2 (deleted meanwhile).
+    expect(reconcileRetargetOutcome(rows, skipped, new Map([[1, 200]]))).toEqual({
+      retargetedCount: 2,
+      skippedRows: [],
+      unverifiedRowIds: [2]
+    });
+  });
+
+  it("reports a repair skipped because automation assigned the stale submission (#1543 review L3)", () => {
+    // Row 1 (ta-1) on stale submission 100, where grading automation has a review for ta-3: the RPC
+    // skips the repair and reports 100 under skipped_auto_assigned, not skipped_conflicts. Row 2
+    // on stale submission 101 was repointed. Row 3 sits on 102, reported in both lists.
+    const rows = [
+      row({ rowId: 1 }),
+      row({ rowId: 2, assignee: "ta-2", rawSubmissionId: 101, activeSubmissionId: 201 }),
+      row({ rowId: 3, assignee: "ta-2", rawSubmissionId: 102, activeSubmissionId: 202 })
+    ];
+    const outcome = reconcileRetargetOutcome(
+      rows,
+      { conflictSubmissionIds: [102], autoAssignedSubmissionIds: [100, 101, 102] },
+      new Map([
+        [1, 100],
+        [2, 201],
+        [3, 102]
+      ])
+    );
+    expect(outcome.retargetedCount).toBe(1);
+    expect(outcome.skippedRows.map((skippedRow) => [skippedRow.review_assignment_id, skippedRow.reason])).toEqual([
+      [1, "auto_assigned"],
+      [3, "grading_conflict"]
+    ]);
+    expect(outcome.unverifiedRowIds).toEqual([]);
+  });
+  it("labels each row on a submission in both skip lists by its own reviewer (#1543 delta L4)", () => {
+    // By-part grading: X (ta-1, part 1) and Y (ta-2, part 2) on stale submission 100. A conflict
+    // between ta-1 and the student was recorded mid-run, and automation gave submission 100 to
+    // ta-3, so the RPC skipped both and reported 100 in both lists. Only ta-1 has the conflict.
+    const x = row({ rowId: 1, assignee: "ta-1", rubricPartId: 1 });
+    const y = row({ rowId: 2, assignee: "ta-2", rubricPartId: 2 });
+    const skipped = { conflictSubmissionIds: [100], autoAssignedSubmissionIds: [100] };
+    const pointsAt = new Map([
+      [1, 100],
+      [2, 100]
+    ]);
+    const reasons = (outcome: ReturnType<typeof reconcileRetargetOutcome>) =>
+      outcome.skippedRows.map((skippedRow) => [skippedRow.review_assignment_id, skippedRow.reason]);
+
+    const conflictedNow = jest.fn((r: ExistingAssignmentRow) => r.assignee === "ta-1");
+    expect(reasons(reconcileRetargetOutcome([x, y], skipped, pointsAt, conflictedNow))).toEqual([
+      [1, "grading_conflict"],
+      [2, "auto_assigned"]
+    ]);
+    // Asked only about rows whose submission is in both lists.
+    const single = row({ rowId: 3, assignee: "ta-2", rawSubmissionId: 101, activeSubmissionId: 201 });
+    conflictedNow.mockClear();
+    reconcileRetargetOutcome(
+      [single],
+      { conflictSubmissionIds: [101], autoAssignedSubmissionIds: [] },
+      new Map([[3, 101]]),
+      conflictedNow
+    );
+    expect(conflictedNow).not.toHaveBeenCalled();
+    // When the conflicts could not be read again, both fall back to the RPC's first check.
+    expect(reasons(reconcileRetargetOutcome([x, y], skipped, pointsAt, () => undefined))).toEqual([
+      [1, "grading_conflict"],
+      [2, "grading_conflict"]
+    ]);
+  });
+
+  it("reports a repair the RPC would not move onto a current submission already assigned (#1543 delta L3)", () => {
+    // Grading automation assigned current submissions 200 and 201 after the plan was built. The
+    // RPC leaves rows 1 and 2 on their stale submissions and names them, so no read-back is needed
+    // (an empty map would otherwise leave them unverified). Row 2's stale submission is also in
+    // the conflict list, for another row; the RPC's own report for row 2 wins.
+    const rows = [
+      row({ rowId: 1 }),
+      row({ rowId: 2, assignee: "ta-2", rawSubmissionId: 101, activeSubmissionId: 201 })
+    ];
+    const outcome = reconcileRetargetOutcome(
+      rows,
+      { conflictSubmissionIds: [101], autoAssignedSubmissionIds: [], retargetSkippedRowIds: [1, 2] },
+      new Map()
+    );
+    expect(outcome).toEqual({
+      retargetedCount: 0,
+      skippedRows: [
+        {
+          review_assignment_id: 1,
+          assignee_profile_id: "ta-1",
+          stale_submission_id: 100,
+          submission_id: 200,
+          reason: "current_submission_assigned"
+        },
+        {
+          review_assignment_id: 2,
+          assignee_profile_id: "ta-2",
+          stale_submission_id: 101,
+          submission_id: 201,
+          reason: "current_submission_assigned"
+        }
+      ],
+      unverifiedRowIds: []
+    });
   });
 });

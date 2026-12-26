@@ -278,20 +278,28 @@ only, so a grader holds it only when an instructor gives it to their role, such 
   don't depend on the capability.
 - **Grading automation** (`20261225110000`): the grading profile, assignment policy and reminder
   settings tables, and Run Auto-Assign Now, the coverage counts and clearing tombstones on the
-  Auto-Assignment tab.
+  Auto-Assignment tab. A tombstone is recorded whenever a review assignment is deleted, on any of
+  the assignment's rubrics, unless Reassign hands it to another grader or its submission, rubric or
+  assignment goes with it, and whether or not the assignment has automation turned on. Automation
+  assigns and reads only the grading rubric's, so only those matter. Reviews removed before
+  automation is turned on therefore keep those submissions from being assigned until the
+  tombstones are cleared.
 
 These stay instructor-only: creating and editing one review assignment directly (the
 `review_assignments` INSERT and UPDATE policies, used by Assign Single Review and the edit dialog),
 and the functions `clear_unfinished_review_assignments`, `bulk_update_review_assignment_due_dates`
 and `get_grading_progress_for_assignment`, which still call `authorizeforclassinstructor`.
 
-Who can be given work follows `grade_submissions`, not `manage_review_assignments`:
-`bulk_assign_reviews` accepts as an assignee only an active grader or instructor of the class whose
-class role holds `grade_submissions`, the auto-assign engine's pool rule
-(`_class_review_assignee_profile_ids`), and refuses the whole call with 42501 for anyone else. So a
-"coordinator" role that holds `manage_review_assignments` without `grade_submissions` can hand out
-grading but can't assign a review to itself. Bulk Assign, Reassign (as the grader work moves to) and
-the CLI draft only from such staff; Reassign can still move work away from anyone.
+In `bulk_assign_reviews` and the auto-assign engine, who can be given work follows
+`grade_submissions`, not `manage_review_assignments`: `bulk_assign_reviews` accepts as an assignee
+only an active grader or instructor of the class whose class role holds `grade_submissions`, the
+engine's pool rule (`_class_review_assignee_profile_ids`), and refuses the whole call with 42501 for
+anyone else, before it removes anything. So a "coordinator" role that holds
+`manage_review_assignments` without `grade_submissions` can hand out grading but can't assign a
+review to itself. Bulk Assign, the CLI and Reassign (for the grader the work moves to) draft only
+from such staff; Reassign can still move work away from anyone. The instructor-only direct writes
+above don't apply this rule: with Assign Single Review or the edit dialog, an instructor can still
+give a review to any grader or instructor of the class, a disabled one or a coordinator included.
 `bulk_assign_reviews` also skips, and reports as `skipped_conflicts`, a draft whose assignee has a
 grading conflict with the submission's student or a member of its group, using
 `_submission_conflicted_grader_profile_ids`, the rule the auto-assign engine applies. When

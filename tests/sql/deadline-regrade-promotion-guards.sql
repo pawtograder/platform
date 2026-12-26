@@ -1501,6 +1501,72 @@ BEGIN
     'the half point the decision took off is hand-graded');
 END $$;
 
+
+-- 14f. ned escalates the resolved request on a2, and the instructor then deletes the Lint check.
+--      Deleting the check resolves only a draft or opened request, so this one stays escalated in
+--      the instructor's queue, and a2 still counts: Promote must ask before it leaves the request
+--      on an inactive submission. (#1541 review L1, 20261226100000.)
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('ned'));
+DO $$
+BEGIN
+  PERFORM public.update_regrade_request_status(pg_temp.n14('req2'), 'escalated', pg_temp.p('ned'));
+END $$;
+RESET ROLE;
+DO $$
+DECLARE v jsonb;
+BEGIN
+  UPDATE public.submission_comments
+  SET deleted_at = now(), edited_at = now(), edited_by = pg_temp.p('instructor'), rubric_check_id = NULL
+  WHERE submission_id = pg_temp.n14('s') AND rubric_check_id = 993211;
+  PERFORM pg_temp.ok((SELECT status = 'escalated' FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req2')),
+    'fixture: deleting a2 with its rubric check leaves ned''s escalated request escalated');
+  v := pg_temp.ned_state();
+  PERFORM pg_temp.ok((v->>'comment_count')::integer = 1 AND (v->>'hand_graded')::boolean,
+    'an annotation deleted with its rubric check still counts while its regrade request is escalated');
+  -- Back to the grader's annotations alone.
+  UPDATE public.submission_comments
+  SET deleted_at = NULL, edited_at = NULL, edited_by = NULL, rubric_check_id = 993211, regrade_request_id = NULL
+  WHERE id IN (pg_temp.n14('a1'), pg_temp.n14('a2'));
+  DELETE FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req2');
+  PERFORM pg_temp.ok((pg_temp.ned_state()->>'comment_count')::integer = 0, 'fixture: back to the grader''s annotations');
+END $$;
+
+-- 14g. The instructor re-points a3, ned opens a regrade request on it, and grace then deletes a3.
+--      Deleting the comment resolves the request in grace's name, not in the name of the
+--      instructor who last edited it. (#1541 review L2, 20261226100000.) The grading page sets only
+--      deleted_at, from the browser's clock, so it differs from the edit's edited_at; the test uses
+--      clock_timestamp() for that. The review is released, so the API lets only a release_grades
+--      holder update the comment: the delete runs as the database owner with grace's JWT, which is
+--      what the trigger reads.
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  UPDATE public.submission_comments SET points = 2 WHERE id = pg_temp.n14('a3');
+END $$;
+SELECT pg_temp.as_user(pg_temp.u('ned'));
+DO $$
+DECLARE v_req bigint;
+BEGIN
+  v_req := public.create_regrade_request(pg_temp.p('ned'), NULL, pg_temp.n14('a3'), NULL);
+  INSERT INTO ids VALUES ('n14_req3', v_req);
+  PERFORM public.update_regrade_request_status(v_req, 'opened', pg_temp.p('ned'));
+END $$;
+RESET ROLE;
+SELECT pg_temp.as_user(pg_temp.u('grace'));
+DO $$
+DECLARE r record;
+BEGIN
+  PERFORM pg_temp.ok((SELECT edited_by = pg_temp.p('instructor') FROM public.submission_comments WHERE id = pg_temp.n14('a3')),
+    'fixture: the instructor''s edit of a3 is stamped');
+  UPDATE public.submission_comments SET deleted_at = clock_timestamp() WHERE id = pg_temp.n14('a3');
+  SELECT * INTO r FROM public.submission_regrade_requests WHERE id = pg_temp.n14('req3');
+  PERFORM pg_temp.ok(r.status = 'resolved' AND r.resolution_reason = 'comment_deleted',
+    'fixture: deleting a3 resolved ned''s request');
+  PERFORM pg_temp.ok(r.resolved_by = pg_temp.p('grace'),
+    'a request resolved by deleting its comment names who deleted it, not who last edited the comment');
+END $$;
 RESET ROLE;
 \echo deadline-regrade-promotion-guards: all checks passed
 ROLLBACK;

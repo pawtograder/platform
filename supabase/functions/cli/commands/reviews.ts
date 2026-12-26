@@ -28,6 +28,7 @@ import {
   findCoverageConflicts,
   flattenExistingCoverage,
   planStaleRetargets,
+  reconcileRetargetOutcome,
   summarizeLoad,
   type BlockedStaleRow,
   type DraftAssignment,
@@ -555,13 +556,15 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   /** Stale rows left alone because the active submission is already covered. */
   let staleCollisionCount = 0;
   /** Submissions kept out of the pool, reported so the operator can see why. */
-  let submissionsExcluded = { stubs: 0, dropped_students: 0 };
+  let submissionsExcluded = { stubs: 0, dropped_students: 0, ingestion_pending: 0 };
   /** review_assignment id -> deadline to restore after the RPC rewrites it. */
   let deadlinesToRestore = new Map<number, string>();
   /** Stale rows not repointed because their reviewer must not have the current submission. */
   let staleBlocked: BlockedStaleRow[] = [];
   /** The stale rows the retarget drafts repoint, to account for any the RPC skips. */
   let retargetRows: ExistingAssignmentRow[] = [];
+  /** The planned submissions, to check grading conflicts again for a retarget the RPC skipped. */
+  let plannedSubmissions: Array<{ id: number; profile_id: string | null; assignment_group_id: number | null }> = [];
 
   if (p.drafts !== undefined && p.drafts !== null) {
     drafts = parseDraftManifest(p.drafts);
@@ -584,14 +587,14 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     const submissionIds = [...new Set(drafts.map((d) => d.submission_id))];
     // Batched: an `.in()` of more than max_rows ids would come back truncated and
     // report perfectly good submissions as not belonging to the assignment.
-    const validSubmissions: Array<{ id: number; is_active: boolean }> = [];
+    const validSubmissions: Array<{ id: number; is_active: boolean; ingestion_pending: boolean | null }> = [];
     for (let i = 0; i < submissionIds.length; i += 500) {
       const batch = submissionIds.slice(i, i + 500);
-      const rows = await pageAll<{ id: number; is_active: boolean }>(
+      const rows = await pageAll<{ id: number; is_active: boolean; ingestion_pending: boolean | null }>(
         () =>
           supabase
             .from("submissions")
-            .select("id, is_active")
+            .select("id, is_active, ingestion_pending")
             .eq("assignment_id", assignment.id)
             .in("id", batch)
             .order("id", { ascending: true }),
@@ -621,6 +624,17 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
           `${supersededSubmissions.join(", ")}. Use the current submission id, or omit --file to let ` +
           "the command pick active submissions and repair stale assignments.",
         400
+      );
+    }
+
+    // The auto-assign engine leaves out a submission whose files are still being ingested, and so
+    // does the round-robin path below (selectAssignableSubmissions): its grader would find no files.
+    const ingestingSubmissions = validSubmissions.filter((sub) => sub.ingestion_pending === true).map((sub) => sub.id);
+    if (ingestingSubmissions.length > 0) {
+      throw new CLICommandError(
+        `These submissions are not ready for grading, because their files are still being ingested or ` +
+          `ingestion failed: ${ingestingSubmissions.join(", ")}. Wait for ingestion to finish, then try again.`,
+        409
       );
     }
 
@@ -718,11 +732,12 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       profile_id: string | null;
       assignment_group_id: number | null;
       submitted_via: string | null;
+      ingestion_pending: boolean | null;
     }>(
       () =>
         supabase
           .from("submissions")
-          .select("id, profile_id, assignment_group_id, submitted_via")
+          .select("id, profile_id, assignment_group_id, submitted_via, ingestion_pending")
           .eq("assignment_id", assignment.id)
           .eq("is_active", true)
           .order("id", { ascending: true }),
@@ -755,9 +770,18 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       excludeStubs: p.include_non_submitters !== true && assignment.repo_mode !== "no_submission"
     });
     const submissions = assignable.submissions;
+    plannedSubmissions = submissions;
     submissionsExcluded = assignable.excluded;
 
     if (submissions.length === 0) {
+      if (submissionsExcluded.ingestion_pending > 0) {
+        throw new CLICommandError(
+          `Assignment ${assignment.id} has no active submissions ready to assign: the files of ` +
+            `${submissionsExcluded.ingestion_pending} are still being ingested, or ingestion failed. ` +
+            "Try again once ingestion finishes.",
+          409
+        );
+      }
       throw new CLICommandError(`Assignment ${assignment.id} has no active submissions to assign`, 400);
     }
 
@@ -866,7 +890,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     // assignments left pointing at superseded submissions.
     drafts = [...retargetDrafts, ...allocation.drafts];
     newDrafts = allocation.drafts;
-    retargetCount = retargetDrafts.length;
+    // In rows, not drafts (one per rubric part), like stale_skipped, which is printed next to it.
+    retargetCount = plan.staleDueDates.size;
     deadlinesToRestore = staleDueDates;
   }
 
@@ -883,8 +908,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     retargeted_stale: retargetCount,
     /**
      * Stale assignments left in place because the replacement submission already
-     * has an assignment: retargeting would collide or duplicate. Clear them
-     * instead.
+     * has an assignment: retargeting would collide or duplicate. Staff delete them
+     * on the Manage Review Assignments page instead.
      */
     stale_collisions: staleCollisionCount,
     /**
@@ -892,7 +917,12 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
      * must not have the current submission: `grading_conflict` (a grading
      * conflict with, or being, one of its submitters) or `assignee_ineligible`
      * (their role is disabled or can't grade submissions). The current submission
-     * is drafted to someone else; clear these rows.
+     * is drafted to someone else; staff delete these rows on the Manage Review
+     * Assignments page. After the write it also lists repairs bulk_assign_reviews
+     * skipped: `grading_conflict` for a conflict recorded meanwhile, `auto_assigned`
+     * when grading automation gave the stale submission to another grader, and
+     * `current_submission_assigned` when the current submission already had an
+     * overlapping review, as when automation assigned it after the plan was built.
      */
     stale_skipped: staleBlocked,
     unassignable: allocation?.unassignable ?? []
@@ -951,6 +981,10 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     error_code?: string;
     skipped_conflicts?: number;
     skipped_conflict_submission_ids?: number[];
+    skipped_auto_assigned?: number;
+    skipped_auto_assigned_submission_ids?: number[];
+    skipped_retargets?: number;
+    skipped_retarget_review_assignment_ids?: number[];
   };
   if (result.success !== true) {
     throw new CLICommandError(
@@ -961,30 +995,77 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     );
   }
 
-  // The RPC skips a draft whose reviewer has a grading conflict with the submission. The plan
-  // already left those out, so this only happens when a conflict was recorded after it was
-  // built. A skipped retarget names the stale submission, which no other draft does: report its
-  // row as skipped rather than repaired, and leave its deadline alone.
-  const rpcSkippedSubmissions = new Set(result.skipped_conflict_submission_ids ?? []);
-  let retargetedStale = retargetCount;
-  if (rpcSkippedSubmissions.size > 0) {
-    retargetedStale -= drafts
-      .slice(0, retargetCount)
-      .filter((draft) => rpcSkippedSubmissions.has(draft.submission_id)).length;
-    const seenRows = new Set<number>();
-    for (const row of retargetRows) {
-      if (!rpcSkippedSubmissions.has(row.rawSubmissionId) || seenRows.has(row.rowId)) continue;
-      seenRows.add(row.rowId);
-      deadlinesToRestore.delete(row.rowId);
-      staleBlocked.push({
-        review_assignment_id: row.rowId,
-        assignee_profile_id: row.assignee,
-        stale_submission_id: row.rawSubmissionId,
-        submission_id: row.activeSubmissionId,
-        reason: "grading_conflict"
-      });
+  // The RPC skips a draft whose reviewer has a grading conflict with the submission, or whose
+  // submission grading automation has given to another grader. The plan left conflicts out, so
+  // either only happens when it changed after the plan was built. The RPC names only the
+  // submission, which two rows can share, so read back where each row on a named stale
+  // submission points now (reconcileRetargetOutcome). A skipped row is reported for clearing and
+  // its deadline left alone (the RPC did not touch it); a repaired one keeps its deadline restore.
+  // The RPC also declines to move a row onto a current submission that already has an
+  // overlapping review, as when automation assigned it after the plan; it names those rows.
+  const rpcSkipped = {
+    conflictSubmissionIds: new Set(result.skipped_conflict_submission_ids ?? []),
+    autoAssignedSubmissionIds: new Set(result.skipped_auto_assigned_submission_ids ?? []),
+    retargetSkippedRowIds: new Set(result.skipped_retarget_review_assignment_ids ?? [])
+  };
+  const rowsToCheck = [
+    ...new Set(
+      retargetRows
+        .filter(
+          (row) =>
+            !rpcSkipped.retargetSkippedRowIds.has(row.rowId) &&
+            (rpcSkipped.conflictSubmissionIds.has(row.rawSubmissionId) ||
+              rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId))
+        )
+        .map((row) => row.rowId)
+    )
+  ];
+  let currentSubmissionByRowId: Map<number, number> | null = new Map();
+  if (rowsToCheck.length > 0) {
+    const { data: currentRows, error: currentRowsError } = await supabase
+      .from("review_assignments")
+      .select("id, submission_id")
+      .in("id", rowsToCheck);
+    currentSubmissionByRowId = currentRowsError
+      ? null
+      : new Map((currentRows ?? []).map((row) => [row.id, row.submission_id]));
+  }
+  // A row whose stale submission is in both skip lists was skipped for whichever applies to its
+  // reviewer, so that reviewer's grading conflicts are read again. This takes two rows on one stale
+  // submission, under by-part grading, skipped for different reasons, so it is rare. If the read
+  // fails, such a row is reported as a conflict, the check the RPC makes first.
+  const ambiguousActiveIds = new Set(
+    retargetRows
+      .filter(
+        (row) =>
+          !rpcSkipped.retargetSkippedRowIds.has(row.rowId) &&
+          rpcSkipped.conflictSubmissionIds.has(row.rawSubmissionId) &&
+          rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId)
+      )
+      .map((row) => row.activeSubmissionId)
+  );
+  let conflictsNow: Map<number, Set<string>> | null = null;
+  if (ambiguousActiveIds.size > 0) {
+    try {
+      conflictsNow = await buildConflictExclusions(
+        supabase,
+        classData.id,
+        plannedSubmissions.filter((submission) => ambiguousActiveIds.has(submission.id))
+      );
+    } catch {
+      conflictsNow = null;
     }
   }
+  const retargetOutcome = reconcileRetargetOutcome(retargetRows, rpcSkipped, currentSubmissionByRowId, (row) =>
+    conflictsNow ? (conflictsNow.get(row.activeSubmissionId)?.has(row.assignee) ?? false) : undefined
+  );
+  for (const row of retargetOutcome.skippedRows) {
+    // A row the RPC declined to move had its deadline rewritten before that, so it is restored
+    // like a repaired one. The other skips happened before the RPC touched the row.
+    if (row.reason !== "current_submission_assigned") deadlinesToRestore.delete(row.review_assignment_id);
+    staleBlocked.push(row);
+  }
+  const retargetedStale = retargetOutcome.retargetedCount;
 
   // Undo the deadline rewrite the RPC applied to repaired rows. Grouped by value
   // so a large repair is a handful of updates rather than one per row.
@@ -1025,8 +1106,27 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
       dry_run: false,
       retargeted_stale: retargetedStale,
       stale_skipped: staleBlocked,
+      /**
+       * Stale rows on a submission bulk_assign_reviews reported as skipped whose state could not
+       * be read back. Run again: a row still stale is planned again.
+       */
+      retarget_unverified: retargetOutcome.unverifiedRowIds,
       /** Drafts bulk_assign_reviews skipped for a grading conflict recorded after the plan was built. */
       skipped_conflicts: result.skipped_conflicts ?? 0,
+      /**
+       * Drafts bulk_assign_reviews skipped because grading automation gave the submission to
+       * another grader after the plan was built (the plan drafts only unassigned submissions).
+       * Repairs among them are also listed in stale_skipped with reason `auto_assigned`.
+       */
+      skipped_auto_assigned: result.skipped_auto_assigned ?? 0,
+      skipped_auto_assigned_submission_ids: result.skipped_auto_assigned_submission_ids ?? [],
+      /**
+       * Reviews bulk_assign_reviews did not move onto the student's current submission because it
+       * already had an overlapping review. Repairs among them are listed in stale_skipped with
+       * reason `current_submission_assigned`. Any others were new drafts for a submission superseded
+       * while the command ran; the RPC did not keep them.
+       */
+      skipped_retargets: result.skipped_retargets ?? 0,
       result: rpcResult,
       deadlines_preserved: deadlinesRestored
     }

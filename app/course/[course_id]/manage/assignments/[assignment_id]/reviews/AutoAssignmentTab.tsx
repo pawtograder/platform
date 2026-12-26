@@ -806,7 +806,8 @@ export default function AutoAssignmentTab({ courseId, assignmentId, onAssignment
                     <Text fontSize="xs" color="fg.muted">
                       {tombstonedSubmissionCount} manually unassigned submission
                       {tombstonedSubmissionCount === 1 ? "" : "s"} will not be re-assigned automatically, including
-                      later resubmissions by the same student or group.
+                      later resubmissions by the same student or group. Reviews removed before auto-assignment was
+                      turned on count too.
                     </Text>
                     <Button
                       size="xs"

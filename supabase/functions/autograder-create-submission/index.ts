@@ -25,8 +25,8 @@ import {
 } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
 import {
-  GROUPS_ONLY_EXEMPT_OWNER_ROLES,
   GROUPS_ONLY_SUBMISSION_ERROR_MESSAGE,
+  isActiveStaffProfileInClass,
   isGroupsOnlyRepositoryRunRejected
 } from "../_shared/groupSubmissionPolicy.ts";
 import { parsePreviewTagRef, previewFailureReason } from "../_shared/GradingTag.ts";
@@ -46,6 +46,7 @@ import { Buffer } from "node:buffer";
 import { Json } from "https://esm.sh/@supabase/postgrest-js@1.19.2/dist/cjs/select-query-parser/types.js";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import { deleteRejectedSubmissionReviewAssignments } from "../_shared/rejectedSubmissionCleanup.ts";
 
 const GRADE_WORKFLOW_PATH = ".github/workflows/grade.yml";
 const STAFF_ROLES = new Set(["admin", "instructor", "grader"]);
@@ -133,6 +134,15 @@ async function safeCleanupRejectedSubmission(params: {
     .eq("id", submissionId);
   if (updateErr) {
     throw new Error(`Cleanup failed (update submissions): submission_id=${submissionId}: ${updateErr.message}`);
+  }
+
+  // Grading automation may have assigned the submission between its insert and this rollback: its
+  // review assignments, then the tombstones their delete records, go before the reviews and the
+  // submission. (#1530 review L9, #1543 review L1)
+  try {
+    await deleteRejectedSubmissionReviewAssignments(adminSupabase, submissionId);
+  } catch (e) {
+    throw new Error(`Cleanup failed (${(e as Error).message}): submission_id=${submissionId}`);
   }
 
   // Delete any auto-created review row(s) for this submission.
@@ -1194,22 +1204,14 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
               isStaffTriggered: isStaffTriggeredSubmission
             },
             async (classId, profileId) => {
-              const { data: ownerStaffRole, error: ownerStaffRoleError } = await adminSupabase
-                .from("user_roles")
-                .select("id")
-                .eq("class_id", classId)
-                .eq("private_profile_id", profileId)
-                .in("role", [...GROUPS_ONLY_EXEMPT_OWNER_ROLES])
-                .eq("disabled", false)
-                .limit(1)
-                .maybeSingle();
-              if (ownerStaffRoleError) {
+              try {
+                return await isActiveStaffProfileInClass(adminSupabase, classId, profileId);
+              } catch (ownerStaffRoleError) {
                 Sentry.captureException(ownerStaffRoleError, scope);
                 throw new UserVisibleError(
-                  `Failed to look up the repository owner's role: ${ownerStaffRoleError.message}`
+                  `Failed to look up the repository owner's role: ${(ownerStaffRoleError as { message?: string })?.message}`
                 );
               }
-              return ownerStaffRole !== null;
             }
           )
         ) {

@@ -76,7 +76,7 @@ describe("selectAssignableSubmissions", () => {
   it("drops manual stubs and submissions with no enrolled owner", () => {
     const result = selectAssignableSubmissions({ submissions: rows, activeProfiles, groupMembers, excludeStubs: true });
     expect(result.submissions.map((s) => s.id)).toEqual([1, 4]);
-    expect(result.excluded).toEqual({ stubs: 1, dropped_students: 2 });
+    expect(result.excluded).toEqual({ stubs: 1, dropped_students: 2, ingestion_pending: 0 });
   });
 
   it("keeps manual stubs when they are not excluded", () => {
@@ -88,7 +88,7 @@ describe("selectAssignableSubmissions", () => {
       excludeStubs: false
     });
     expect(result.submissions.map((s) => s.id)).toEqual([1, 2, 4]);
-    expect(result.excluded).toEqual({ stubs: 0, dropped_students: 2 });
+    expect(result.excluded).toEqual({ stubs: 0, dropped_students: 2, ingestion_pending: 0 });
   });
 
   it("keeps a group submission when any one member is still enrolled", () => {
@@ -119,6 +119,23 @@ describe("selectAssignableSubmissions", () => {
       groupMembers,
       excludeStubs: true
     });
-    expect(result.excluded).toEqual({ stubs: 1, dropped_students: 0 });
+    expect(result.excluded).toEqual({ stubs: 1, dropped_students: 0, ingestion_pending: 0 });
+  });
+
+  it("drops a submission whose files are still being ingested, as the auto-assign engine does", () => {
+    const result = selectAssignableSubmissions({
+      submissions: [
+        { id: 1, profile_id: "active-1", assignment_group_id: null, submitted_via: "github", ingestion_pending: true },
+        { id: 2, profile_id: "active-2", assignment_group_id: null, submitted_via: "github", ingestion_pending: false },
+        { id: 4, profile_id: null, assignment_group_id: 10, submitted_via: "github", ingestion_pending: null },
+        // Counted once, as pending, though its owner also dropped.
+        { id: 6, profile_id: "dropped", assignment_group_id: null, submitted_via: "github", ingestion_pending: true }
+      ],
+      activeProfiles,
+      groupMembers,
+      excludeStubs: true
+    });
+    expect(result.submissions.map((s) => s.id)).toEqual([2, 4]);
+    expect(result.excluded).toEqual({ stubs: 0, dropped_students: 0, ingestion_pending: 2 });
   });
 });
