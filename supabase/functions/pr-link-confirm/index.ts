@@ -31,8 +31,10 @@ import { assertUserIsInCourse, SecurityError, UserVisibleError, wrapRequestHandl
 import {
   ingestPrSubmissionFiles,
   PrIngestionInProgressError,
-  PrSubmissionMissingError
+  PrSubmissionMissingError,
+  PrSubmissionNoFilesError
 } from "../_shared/PrSubmissionFiles.ts";
+import { IngestionSchemaNotReadyError, isIngestionSchemaNotReadyError } from "../_shared/ingestionSchema.ts";
 import { prStateFromPullRequest } from "../_shared/PrState.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
@@ -151,6 +153,12 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<PrLinkC
       .eq("id", submission_id)
       .maybeSingle();
     if (pendingSubError) {
+      if (isIngestionSchemaNotReadyError(pendingSubError)) {
+        throw new UserVisibleError(
+          "Pawtograder is being updated, so the files could not be synced yet. Try again in a few minutes.",
+          503
+        );
+      }
       Sentry.captureException(pendingSubError, scope);
       throw new UserVisibleError(`Could not load pull request submission: ${pendingSubError.message}`, 500);
     }
@@ -291,6 +299,18 @@ async function syncPrFilesOrThrow(
     }
     if (filesError instanceof PrIngestionInProgressError) {
       throw new UserVisibleError("This pull request's files are already syncing. Refresh the page in a moment.", 409);
+    }
+    if (filesError instanceof PrSubmissionNoFilesError) {
+      throw new UserVisibleError(
+        "This pull request's latest commit has no files to submit. Push your code to the pull request, then try again.",
+        422
+      );
+    }
+    if (filesError instanceof IngestionSchemaNotReadyError) {
+      throw new UserVisibleError(
+        "Pawtograder is being updated, so the files could not be synced yet. Try again in a few minutes.",
+        503
+      );
     }
     Sentry.captureException(filesError, scope);
     throw new UserVisibleError(

@@ -50,6 +50,7 @@ import {
   drainPendingStorageDeletions,
   supabasePendingStorageDeletionsStore
 } from "../_shared/pendingStorageDeletions.ts";
+import { INGESTION_SCHEMA_UPDATING_MESSAGE, isIngestionSchemaNotReadyError } from "../_shared/ingestionSchema.ts";
 
 const GRADE_WORKFLOW_PATH = ".github/workflows/grade.yml";
 // Submission ingestion lease: considered abandoned 120 s after its last renewal (the SQL
@@ -712,6 +713,15 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
     }, INGESTION_LEASE_HEARTBEAT_MS);
   };
   let skipWorkflowRunError = false;
+  // Deploy window of 20261226110000 (_shared/ingestionSchema.ts): the lease RPCs or the new
+  // submissions columns are not there yet. 503, which the action retries, and no workflow error.
+  const throwIfIngestionSchemaNotReady = (error: { code?: string | null } | null | undefined) => {
+    if (!isIngestionSchemaNotReadyError(error)) return;
+    skipWorkflowRunError = true;
+    scope?.setTag("ingestion_schema_not_ready", "true");
+    console.error(`Ingestion schema not ready (${error?.code}); answering 503`);
+    throw new UserVisibleError(INGESTION_SCHEMA_UPDATING_MESSAGE, 503);
+  };
   // Deletes a rejected submission (see safeCleanupRejectedSubmission). A failed cleanup is
   // reported to Sentry and the caller still throws the student's rejection reason; the row then
   // stays inactive and ingestion_pending, so it is never graded.
@@ -1159,6 +1169,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           .eq("run_attempt", Number.parseInt(decoded.run_attempt))
           .maybeSingle();
         if (existingSubError) {
+          throwIfIngestionSchemaNotReady(existingSubError);
           Sentry.captureException(existingSubError, scope);
           throw new UserVisibleError(`Failed to look up existing submission: ${existingSubError.message}`, 500);
         }
@@ -1629,6 +1640,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             }
           );
           if (reuseLeaseError) {
+            throwIfIngestionSchemaNotReady(reuseLeaseError);
             console.error("Failed to claim ingestion lease for reused submission:", reuseLeaseError);
             Sentry.captureException(reuseLeaseError, scope);
             throw new UserVisibleError(
@@ -2009,6 +2021,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
                 );
               }
             } else {
+              throwIfIngestionSchemaNotReady(error);
               scope?.setTag("db_error", "submission_creation_failed");
               if (error) {
                 scope?.setTag("db_error_message", error.message);

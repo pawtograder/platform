@@ -34,6 +34,7 @@ import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { END_TO_END_REPO_PREFIX, getRepoToCloneConsideringE2E } from "./GitHubWrapper.ts";
 import { getGitProvider } from "./GitProvider.ts";
+import { IngestionSchemaNotReadyError, isIngestionSchemaNotReadyError } from "./ingestionSchema.ts";
 import { ingestSubmissionFilesFromZip } from "./SubmissionIngestion.ts";
 import type { Database } from "./SupabaseTypes.d.ts";
 
@@ -48,6 +49,18 @@ export class PrSubmissionMissingError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "PrSubmissionMissingError";
+  }
+}
+
+/**
+ * The PR head's archive holds no files. Permanent for this commit: redelivering the webhook clones
+ * the same tree again. The row keeps its ingestion state (a new version stays pending, so the PR
+ * panel offers "Retry file sync" once the student pushes), and the caller answers without a retry.
+ */
+export class PrSubmissionNoFilesError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PrSubmissionNoFilesError";
   }
 }
 
@@ -83,6 +96,12 @@ export async function ingestPrSubmissionFiles(params: IngestPrFilesParams): Prom
     p_stale_after_seconds: PR_INGESTION_LEASE_SECONDS
   });
   if (leaseError) {
+    if (isIngestionSchemaNotReadyError(leaseError)) {
+      // Deploy window of 20261226110000: retried by the caller (EventBridge or the PR panel).
+      throw new IngestionSchemaNotReadyError(
+        `claim_submission_ingestion_lease is not available yet (${leaseError.code}) for PR submission ${submissionId}`
+      );
+    }
     Sentry.captureException(leaseError, scope);
     throw leaseError;
   }
@@ -375,7 +394,7 @@ export async function ingestPrSubmissionFiles(params: IngestPrFilesParams): Prom
       throw persistedFileError;
     }
     if (!persistedFile) {
-      throw new Error(
+      throw new PrSubmissionNoFilesError(
         `Pull request archive for ${headRepo}@${headSha} contained no files to ingest; keeping submission pending until files are pushed.`
       );
     }

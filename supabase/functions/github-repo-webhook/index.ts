@@ -38,7 +38,12 @@ import {
   type HandoutHashCaches
 } from "../_shared/handoutFileHashes.ts";
 import { GradedUnit, MutationTestUnit, PawtograderConfig, RegularTestUnit } from "../_shared/PawtograderYml.d.ts";
-import { ingestPrSubmissionFiles, PrSubmissionMissingError } from "../_shared/PrSubmissionFiles.ts";
+import { IngestionSchemaNotReadyError } from "../_shared/ingestionSchema.ts";
+import {
+  ingestPrSubmissionFiles,
+  PrSubmissionMissingError,
+  PrSubmissionNoFilesError
+} from "../_shared/PrSubmissionFiles.ts";
 import { prStateFromPullRequest } from "../_shared/PrState.ts";
 import {
   createPushDirectSubmission,
@@ -2688,6 +2693,17 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
         console.log(
           `[PR_INGEST] assignment=${a.id}: submission_id=${submissionId} was removed before file ingestion; nothing to retry ${ctx}`
         );
+      } else if (filesError instanceof PrSubmissionNoFilesError) {
+        // Permanent for this head commit: a redelivery would clone the same empty tree. A new
+        // version stays ingestion_pending, so grading skips it and the PR panel offers a retry.
+        console.log(
+          `[PR_INGEST] assignment=${a.id}: submission_id=${submissionId} has no files at ${headSha}; not retrying ${ctx}`
+        );
+      } else if (filesError instanceof IngestionSchemaNotReadyError) {
+        // Deploy window of 20261226110000: leave the delivery incomplete so it is redelivered once
+        // the migration has run. Expected during a deploy, so not reported to Sentry.
+        console.error(`[PR_INGEST] assignment=${a.id}: ${filesError.message}; will be redelivered ${ctx}`);
+        throw filesError;
       } else {
         // THROW, like the ingest_pr_submission failure above. The row stays
         // ingestion_pending (so grading automation skips it), and leaving the delivery
