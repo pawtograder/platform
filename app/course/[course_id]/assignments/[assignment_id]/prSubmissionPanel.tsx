@@ -7,74 +7,25 @@ import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourse } from "@/hooks/useCourseController";
 import { confirmPrLink } from "@/lib/edgeFunctions";
 import { createClient } from "@/utils/supabase/client";
-import { Assignment, Submission, SubmissionPrLink } from "@/utils/supabase/DatabaseTypes";
+import { Assignment, SubmissionPrLink } from "@/utils/supabase/DatabaseTypes";
 import { Alert, Badge, Box, Heading, HStack, Spinner, Stack, Table, Text } from "@chakra-ui/react";
 import { CrudFilter, useList } from "@refinedev/core";
 import { useMemo, useState } from "react";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import {
+  isPendingPrRow,
+  isPrVersionSyncing,
+  prKey,
+  summarizePendingPrVersions,
+  type PrPanelSubmission
+} from "@/lib/prSubmissionSync";
 import { getGroupsOnlySubmissionGuidance } from "./manageGroupWidget";
 
-/**
- * An ingestion lease is live for 120 s after its last heartbeat (the TTL of
- * claim_submission_ingestion_lease); `submissions.ingestion_leased_at` mirrors that heartbeat.
- */
-const INGESTION_LEASE_TTL_MS = 120_000;
 /** How often the panel re-checks while files are syncing. The heartbeat mirror moves every 30 s. */
 const SYNC_POLL_INTERVAL_MS = 30_000;
 
-/** The submitter's active submission, and each of their submissions whose files are still pending. */
-type PanelSubmission = Pick<
-  Submission,
-  | "id"
-  | "ordinal"
-  | "head_sha"
-  | "repository"
-  | "pr_number"
-  | "submitted_via"
-  | "is_active"
-  | "ingestion_pending"
-  | "ingestion_leased_at"
-  | "activate_on_ingestion_complete"
-  | "created_at"
->;
-
 const PANEL_SUBMISSION_SELECT =
   "id, ordinal, head_sha, repository, pr_number, submitted_via, is_active, ingestion_pending, ingestion_leased_at, activate_on_ingestion_complete, created_at";
-
-type PendingPrSubmission = { id: number; ordinal: number; head_sha: string | null; syncing: boolean };
-
-/**
- * `retry_active`: a pending version that becomes (or already is) the active submission once its
- * files land. `sync_historical`: a superseded version; syncing it never changes the active one.
- */
-type SyncAction = "retry_active" | "sync_historical";
-
-/**
- * Whether a worker is still writing this pending submission's files, as of `asOfMs`: its lease
- * heartbeat is younger than the lease TTL, or no worker has claimed it yet and it was created less
- * than the TTL ago. `failedSyncIds` holds rows whose sync from this panel just failed, which nobody
- * is syncing however new they are. Otherwise the sync failed or stalled, and the panel offers a retry.
- */
-function isSyncing(row: PanelSubmission, asOfMs: number, failedSyncIds: ReadonlySet<number>): boolean {
-  if (row.ingestion_leased_at) {
-    return asOfMs - Date.parse(row.ingestion_leased_at) < INGESTION_LEASE_TTL_MS;
-  }
-  return !failedSyncIds.has(row.id) && asOfMs - Date.parse(row.created_at) < INGESTION_LEASE_TTL_MS;
-}
-
-function isPendingPrRow(row: PanelSubmission): boolean {
-  return row.submitted_via === "pr" && row.ingestion_pending && !!row.repository && row.pr_number != null;
-}
-
-/** Newest first by `created_at`, then by id. */
-function byNewest(a: PanelSubmission, b: PanelSubmission): number {
-  const diff = Date.parse(b.created_at) - Date.parse(a.created_at);
-  return Number.isFinite(diff) && diff !== 0 ? diff : b.id - a.id;
-}
-
-function shortSha(sub: PendingPrSubmission): string {
-  return sub.head_sha ? ` (${sub.head_sha.slice(0, 7)})` : "";
-}
 
 /**
  * Student-facing panel for pr-mode assignments: explains how to submit (open a
@@ -90,7 +41,8 @@ function shortSha(sub: PendingPrSubmission): string {
  * Each new version starts `ingestion_pending` until its files are synced from the PR. While a
  * worker holds the version's ingestion lease the panel shows it as syncing and re-checks every
  * 30 s; once the lease has gone stale (or was released by a failed sync) it offers "Retry file
- * sync", which calls pr-link-confirm with the version's `submission_id`.
+ * sync" on the PR's newest pending version, which calls pr-link-confirm with its `submission_id`.
+ * Superseded pending versions get no button (see summarizePendingPrVersions).
  */
 export default function PrSubmissionPanel({
   assignment,
@@ -174,7 +126,7 @@ export default function PrSubmissionPanel({
     isLoading: isSubmissionsLoading,
     isError: isSubmissionsError,
     refetch: refetchSubmissions
-  } = useList<PanelSubmission>({
+  } = useList<PrPanelSubmission>({
     resource: "submissions",
     filters: submissionFilters,
     meta: { select: PANEL_SUBMISSION_SELECT },
@@ -187,7 +139,7 @@ export default function PrSubmissionPanel({
       // retry once its lease goes stale. Judged as of the last fetch, like the rows shown.
       refetchInterval: (data, query) =>
         (data?.data ?? []).some(
-          (row) => isPendingPrRow(row) && isSyncing(row, query.state.dataUpdatedAt, failedSyncIds)
+          (row) => isPendingPrRow(row) && isPrVersionSyncing(row, query.state.dataUpdatedAt, failedSyncIds)
         )
           ? SYNC_POLL_INTERVAL_MS
           : false
@@ -199,36 +151,13 @@ export default function PrSubmissionPanel({
   const submissionRows = submissionsData?.data;
   const activeSubmission = submissionRows?.find((s) => s.is_active) ?? null;
 
-  // Pending PR versions per PR ("repo#number"). `actionable`: deferred replacements, newest first,
-  // then a pending active row; a successful sync makes them active. `historical`: superseded ones.
-  const pendingByPr = useMemo(() => {
-    const actionable = new Map<string, PendingPrSubmission[]>();
-    const historical = new Map<string, PendingPrSubmission[]>();
-    const add = (map: Map<string, PendingPrSubmission[]>, row: PanelSubmission) => {
-      const key = `${row.repository}#${row.pr_number}`;
-      const list = map.get(key) ?? [];
-      list.push({
-        id: row.id,
-        ordinal: row.ordinal,
-        head_sha: row.head_sha ?? null,
-        syncing: isSyncing(row, submissionsCheckedAt, failedSyncIds)
-      });
-      map.set(key, list);
-    };
-    const pending = (submissionRows ?? []).filter(isPendingPrRow);
-    pending
-      .filter((row) => !row.is_active && row.activate_on_ingestion_complete)
-      .sort(byNewest)
-      .forEach((row) => add(actionable, row));
-    pending.filter((row) => row.is_active).forEach((row) => add(actionable, row));
-    pending
-      .filter((row) => !row.is_active && !row.activate_on_ingestion_complete)
-      .sort(byNewest)
-      .forEach((row) => add(historical, row));
-    return { actionable, historical };
-  }, [submissionRows, submissionsCheckedAt, failedSyncIds]);
+  // Sync state of each PR's pending versions, and the one version "Retry file sync" retries.
+  const syncByPr = useMemo(
+    () => summarizePendingPrVersions(submissionRows ?? [], submissionsCheckedAt, failedSyncIds),
+    [submissionRows, submissionsCheckedAt, failedSyncIds]
+  );
 
-  const handleConfirm = async (link: SubmissionPrLink, sync?: { submissionId: number; action: SyncAction }) => {
+  const handleConfirm = async (link: SubmissionPrLink, sync?: { submissionId: number }) => {
     setConfirmingKey(`${link.id}:${sync?.submissionId ?? "confirm"}`);
     try {
       const supabase = createClient();
@@ -243,12 +172,7 @@ export default function PrSubmissionPanel({
       const rowsAfter = refreshed?.isError ? undefined : refreshed?.data?.data;
       const targetId = result?.submission_id ?? sync?.submissionId ?? null;
       const activeId = rowsAfter?.find((s) => s.is_active)?.id;
-      if (sync?.action === "sync_historical") {
-        toaster.success({
-          title: "Older pull request version synced",
-          description: "Its files are synced. Your active submission did not change."
-        });
-      } else if (!rowsAfter) {
+      if (!rowsAfter) {
         toaster.info({
           title,
           description: "We could not check which submission is active now. Refresh the page to see it."
@@ -273,11 +197,7 @@ export default function PrSubmissionPanel({
       }
     } catch (e) {
       toaster.error({
-        title: !sync
-          ? "Could not confirm pull request"
-          : sync.action === "sync_historical"
-            ? "Could not sync older pull request version"
-            : "Could not sync pull request files",
+        title: !sync ? "Could not confirm pull request" : "Could not sync pull request files",
         description: getUserFacingErrorMessage(e)
       });
       // A confirmation can confirm the link and create a version before its file sync fails, so
@@ -387,51 +307,31 @@ export default function PrSubmissionPanel({
             </Table.Header>
             <Table.Body>
               {links.map((link) => {
-                const prKey = `${link.pr_repo}#${link.pr_number}`;
-                const actionable = pendingByPr.actionable.get(prKey) ?? [];
-                const historical = pendingByPr.historical.get(prKey) ?? [];
-                const syncing = actionable.some((sub) => sub.syncing);
-                const unsynced = actionable.some((sub) => !sub.syncing);
+                const prSync = syncByPr.get(prKey(link.pr_repo, link.pr_number));
+                const syncing = prSync?.syncing ?? false;
+                const unsynced = prSync?.unsynced ?? false;
                 const isActivePr =
                   activeSubmission?.submitted_via === "pr" &&
                   activeSubmission.repository === link.pr_repo &&
                   activeSubmission.pr_number === link.pr_number;
-                const syncButton = (sub: PendingPrSubmission, action: SyncAction, label: string) => (
-                  <Button
-                    key={sub.id}
-                    size="xs"
-                    variant="outline"
-                    colorPalette="orange"
-                    loading={confirmingKey === `${link.id}:${sub.id}`}
-                    disabled={confirmingKey !== null}
-                    onClick={() => handleConfirm(link, { submissionId: sub.id, action })}
-                  >
-                    {label}
-                  </Button>
-                );
-                // Only versions nobody is syncing get a button; the server refuses one that is (409).
-                const syncButtons = [
-                  ...actionable.map((sub, idx) =>
-                    sub.syncing
-                      ? null
-                      : syncButton(
-                          sub,
-                          "retry_active",
-                          actionable.length === 1
-                            ? "Retry file sync"
-                            : `Retry ${idx === 0 ? "latest " : ""}#${sub.ordinal}${shortSha(sub)}`
-                        )
-                  ),
-                  ...historical.map((sub) =>
-                    sub.syncing
-                      ? null
-                      : syncButton(
-                          sub,
-                          "sync_historical",
-                          historical.length === 1 ? "Sync older version" : `Sync #${sub.ordinal}${shortSha(sub)}`
-                        )
-                  )
-                ].filter((button) => button !== null);
+                // One button, on the PR's newest pending version, and only when nobody is syncing it
+                // (the server refuses one that is, with 409).
+                const retryTarget = prSync?.retryTarget ?? null;
+                const syncButtons = retryTarget
+                  ? [
+                      <Button
+                        key={retryTarget.id}
+                        size="xs"
+                        variant="outline"
+                        colorPalette="orange"
+                        loading={confirmingKey === `${link.id}:${retryTarget.id}`}
+                        disabled={confirmingKey !== null}
+                        onClick={() => handleConfirm(link, { submissionId: retryTarget.id })}
+                      >
+                        Retry file sync
+                      </Button>
+                    ]
+                  : [];
                 const syncBadge = syncing ? (
                   <Badge colorPalette="blue">Syncing files…</Badge>
                 ) : unsynced ? (
