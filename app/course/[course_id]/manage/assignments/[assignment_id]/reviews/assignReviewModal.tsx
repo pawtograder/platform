@@ -418,6 +418,7 @@ export default function AssignReviewModal({
   >({
     resource: "rubric_parts",
     filters: [{ field: "rubric_id", operator: "eq", value: selectedRubricId }],
+    pagination: { pageSize: 1000 },
     queryOptions: { enabled: !!selectedRubricId && isOpen }
   });
 
@@ -763,7 +764,11 @@ export default function AssignReviewModal({
                             ? "No rubric specified for this assignment"
                             : "Select Rubric..."
                       }
-                      onChange={(option) => field.onChange(option?.value)}
+                      onChange={(option) => {
+                        // Parts belong to one rubric; the database refuses another rubric's parts.
+                        if (option?.value !== field.value) setValue("rubric_part_ids", []);
+                        field.onChange(option?.value);
+                      }}
                       value={rubricOptions.find((opt) => opt.value === field.value)}
                       chakraStyles={{ menu: (provided) => ({ ...provided, zIndex: 9999 }) }}
                     />
