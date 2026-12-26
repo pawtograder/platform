@@ -463,6 +463,8 @@ BEGIN
     -- It is 0 for a student who finalized early. section_shifts then goes. _final_due_date is
     -- unchecked (it never raises 42501), so the _due_date_lookup_allowed guard and the
     -- new_due IS NULL fallback to base_shift can go with it.
+    -- The redefinition must be in a migration that sorts AFTER this one (20261226130000), or
+    -- this file overwrites it on every fresh database and wherever it deploys later.
     WITH self_reviews AS MATERIALIZED (
         SELECT
             ra2.id,
@@ -510,7 +512,8 @@ BEGIN
             GROUP BY sr.lab_section_id
         ) g
     ),
-    shifted AS (
+    -- MATERIALIZED so calculate_final_due_date and the baselines run once per self-review.
+    shifted AS MATERIALIZED (
         SELECT
             sr.id,
             sr.submission_id,
@@ -521,10 +524,8 @@ BEGIN
             END AS new_due
         FROM self_reviews sr
         JOIN section_shifts ss ON ss.lab_section_id IS NOT DISTINCT FROM sr.lab_section_id
-    )
-    UPDATE public.review_assignments ra
-    SET due_date = ra.due_date + d.delta
-    FROM (
+    ),
+    deltas AS MATERIALIZED (
         SELECT
             x.id,
             CASE
@@ -533,7 +534,10 @@ BEGIN
                    - public._self_review_readiness_baseline(x.submission_id, x.new_due - x.base_shift)
             END AS delta
         FROM shifted x
-    ) d
+    )
+    UPDATE public.review_assignments ra
+    SET due_date = ra.due_date + d.delta
+    FROM deltas d
     WHERE ra.id = d.id
       AND d.delta IS NOT NULL
       AND d.delta <> INTERVAL '0';
@@ -766,7 +770,8 @@ BEGIN
                 -- ingested; an upload or PR submission with no files yet; a refused push (git,
                 -- run_number 0, with a workflow_run_error); an exam scan not finalized. Once #1544 and
                 -- this migration are both merged, replace this filter and the group branch's copy with
-                -- public._submission_review_unready_reason(s.id) IS NULL.
+                -- public._submission_review_unready_reason(s.id) IS NULL, in a migration that sorts
+                -- after this one.
                 SELECT DISTINCT
                     sw.assignment_id,
                     sw.class_id,
