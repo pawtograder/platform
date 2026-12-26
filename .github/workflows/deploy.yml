@@ -836,6 +836,28 @@ jobs:
               < "$suite"
           done
 
+      # Group deadlines, late tokens and early finalization: the group deadline (latest of the
+      # members') and the callers that must agree on it, lab sections in their own time zone, group
+      # late tokens, early finalization and its guards, and the staff bulk-extension RPC.
+      # Self-contained: creates its own rows in one transaction and rolls back. Run once on
+      # chromium-1, skipped (with a notice) on a checkout cut before the migration.
+      - name: Run group deadline SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration="$(compgen -G 'supabase/migrations/*_group_deadlines_late_tokens_early_finalization.sql' | head -n 1 || true)"
+          if [ -z "$migration" ]; then
+            echo "::notice::Skipping the group deadline SQL tests: this checkout predates the group_deadlines_late_tokens_early_finalization migration."
+            exit 0
+          fi
+          suite=tests/sql/group-deadlines-late-tokens.sql
+          if [ ! -f "$suite" ]; then
+            echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
+            exit 1
+          fi
+          docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            < "$suite"
+
       # Grading automation (#1530): the auto-assignment engine, tombstones, late-token windows, the
       # cron selector and units, manual bulk assignment, reminder digests and the registered delete
       # paths. Self-contained: creates its own rows in one transaction and rolls back, then CALLs the
