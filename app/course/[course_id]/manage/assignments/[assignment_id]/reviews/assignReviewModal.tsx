@@ -1,11 +1,21 @@
 "use client";
 
+import {
+  EMPTY_SUBMISSION_READINESS,
+  findUnreadyActiveSubmissionIds,
+  isSubmissionKnownUnready,
+  isSubmissionReadinessVerified,
+  submissionReadinessCandidatesFromKey,
+  submissionReadinessKey,
+  watchSubmissionReadiness,
+  type SubmissionReadiness
+} from "@/lib/gradingAutomation";
 import { createClient } from "@/utils/supabase/client";
 import { Input, Text, VStack } from "@chakra-ui/react";
 import { HttpError, useCreate, useList, useOne, useUpdate } from "@refinedev/core";
 import { Select as ChakraReactSelect } from "chakra-react-select";
 import { format } from "date-fns";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { FaPlus } from "react-icons/fa";
 import { Button } from "@/components/ui/button";
@@ -119,7 +129,7 @@ export default function AssignReviewModal({
     Database["public"]["Tables"]["review_assignment_rubric_parts"]["Insert"]
   >();
 
-  const supabaseClient = createClient();
+  const supabaseClient = useMemo(() => createClient(), []);
   const selectedRubricId = watch("rubric_id");
   const selectedRubricPartIds = watch("rubric_part_ids");
   const selectedSubmissionId = watch("submission_id");
@@ -213,6 +223,30 @@ export default function AssignReviewModal({
     });
 
     return unsubscribe;
+  }, [submissionsTableController]);
+
+  // Readiness of the active submissions (see findUnreadyActiveSubmissionIds). The database refuses
+  // a review assignment on a submission that is not ready (review_assignments_require_ready_submission),
+  // so submissions known not to be ready are hidden, and the chosen one is checked again on save.
+  // The watch restarts when a field the check reads changes, not on every realtime update.
+  const [readiness, setReadiness] = useState<SubmissionReadiness>(EMPTY_SUBMISSION_READINESS);
+  const [readinessRecheckCount, setReadinessRecheckCount] = useState(0);
+  const readinessKey = useMemo(() => submissionReadinessKey(submissionsDataArray), [submissionsDataArray]);
+  const readinessCandidates = useMemo(() => submissionReadinessCandidatesFromKey(readinessKey), [readinessKey]);
+  const readinessVerified = isSubmissionReadinessVerified(readinessCandidates, readiness);
+  // readinessRecheckCount restarts the watch when the user asks for a re-check.
+  useEffect(() => {
+    if (!isOpen || !assignmentId) return;
+    return watchSubmissionReadiness({
+      supabase: supabaseClient,
+      assignmentId,
+      candidates: readinessCandidates,
+      onChange: setReadiness
+    });
+  }, [isOpen, assignmentId, supabaseClient, readinessCandidates, readinessRecheckCount]);
+  const recheckReadiness = useCallback(() => {
+    void submissionsTableController?.refetchAll().catch(() => undefined);
+    setReadinessRecheckCount((count) => count + 1);
   }, [submissionsTableController]);
 
   const assigneeOptions = useMemo(() => {
@@ -323,8 +357,14 @@ export default function AssignReviewModal({
       return Array.from(partsToCheck).every((pid) => covered.has(pid));
     };
 
+    // An existing assignment keeps its submission listed even if it is not ready.
+    const editingSubmissionId = isEditing ? initialData?.submission_id : undefined;
+    const readySubmissions = submissionsDataArray.filter(
+      (sub) => sub.id === editingSubmissionId || !isSubmissionKnownUnready(sub, readiness)
+    );
+
     const baseOptions =
-      submissionsDataArray.map((sub) => {
+      readySubmissions.map((sub) => {
         let label = `Submission ID: ${sub.id}`;
         if (sub.assignment_groups?.name) {
           label = `Group: ${sub.assignment_groups.name} (Submission ID: ${sub.id})`;
@@ -345,7 +385,22 @@ export default function AssignReviewModal({
       groups.push({ label: "Already assigned", options: assigned });
     }
     return groups;
-  }, [submissionsDataArray, reviewAssignments, selectedRubricId, selectedRubricPartIds]);
+  }, [
+    submissionsDataArray,
+    reviewAssignments,
+    selectedRubricId,
+    selectedRubricPartIds,
+    readiness,
+    isEditing,
+    initialData?.submission_id
+  ]);
+
+  const hiddenUnreadyCount = useMemo(() => {
+    const editingSubmissionId = isEditing ? initialData?.submission_id : undefined;
+    return submissionsDataArray.filter(
+      (sub) => sub.id !== editingSubmissionId && isSubmissionKnownUnready(sub, readiness)
+    ).length;
+  }, [submissionsDataArray, readiness, isEditing, initialData?.submission_id]);
 
   const rubricsFilters = useMemo(() => {
     if (isLoadingAssignment) return undefined;
@@ -410,6 +465,35 @@ export default function AssignReviewModal({
         description: "Submission and rubric must be selected."
       });
       return;
+    }
+
+    // The list may be out of date, so check the chosen submission now (unless an existing
+    // assignment keeps its submission). The database refuses an unready one too; checking here
+    // explains the refusal before anything is sent.
+    const submissionId = Number(restOfData.submission_id);
+    if (!(isEditing && submissionId === initialData?.submission_id)) {
+      const chosen = submissionsDataArray.find((sub) => sub.id === submissionId) ?? { id: submissionId };
+      let unready: Set<number>;
+      try {
+        unready = await findUnreadyActiveSubmissionIds(supabaseClient, [chosen], assignmentId, {
+          recheckActiveStatus: true
+        });
+      } catch {
+        toaster.error({
+          title: "Could not verify submission readiness",
+          description: "Nothing was saved. Try again in a moment."
+        });
+        return;
+      }
+      if (unready.size > 0) {
+        recheckReadiness();
+        toaster.error({
+          title: "Submission not ready for grading",
+          description:
+            "Its files are still syncing, missing or rejected, its exam scan is not finalized, or a newer submission is syncing. Nothing was saved."
+        });
+        return;
+      }
     }
 
     // Resolve submission_review_id for this submission + rubric (required by DB)
@@ -683,6 +767,23 @@ export default function AssignReviewModal({
                     />
                   )}
                 />
+                {readiness.checkFailed ? (
+                  <Text color="red.500" fontSize="xs" mt={1}>
+                    Could not verify which submissions are ready for grading. Submissions not verified are hidden.{" "}
+                    <Button size="2xs" variant="ghost" onClick={recheckReadiness}>
+                      Retry
+                    </Button>
+                  </Text>
+                ) : readinessVerified && hiddenUnreadyCount > 0 ? (
+                  <Text color="fg.muted" fontSize="xs" mt={1}>
+                    {hiddenUnreadyCount} submission{hiddenUnreadyCount === 1 ? " is" : "s are"} hidden because{" "}
+                    {hiddenUnreadyCount === 1 ? "it is" : "they are"} not ready for grading (files still syncing,
+                    missing or rejected, exam scan not finalized, or a newer submission syncing).{" "}
+                    <Button size="2xs" variant="ghost" onClick={recheckReadiness}>
+                      Re-check
+                    </Button>
+                  </Text>
+                ) : null}
                 {errors.submission_id && (
                   <Text color="red.500" fontSize="sm">
                     {errors.submission_id.message}

@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import {
   classifySubmissionActivationBroadcast,
+  ownerGroupMembershipAllowsActivation,
   SUBMISSION_HEADER_SELECT,
   SUBMISSION_SWITCHER_SELECT,
   SubmissionSwitcher,
@@ -60,9 +61,13 @@ jest.mock("@/hooks/useAssignment", () => ({
   useMyReviewAssignments: () => []
 }));
 
+let mockIsGraderOrInstructor = false;
+let mockCanGradeSubmissions = false;
+
 jest.mock("@/hooks/useClassProfiles", () => ({
+  useCapability: (name: string) => name === "grade_submissions" && mockCanGradeSubmissions,
   useClassProfiles: () => ({ isReadOnly: false }),
-  useIsGraderOrInstructor: () => false
+  useIsGraderOrInstructor: () => mockIsGraderOrInstructor
 }));
 
 jest.mock("@/hooks/useSubmission", () => ({
@@ -96,8 +101,25 @@ jest.mock("@/lib/edgeFunctions", () => ({
   activateSubmission: jest.fn()
 }));
 
+type MembershipResult = { data: Array<{ id: number }> | null; error: { message: string } | null };
+const mockOwnerGroupMemberships = jest.fn(
+  async (): Promise<MembershipResult> => ({ data: [] as Array<{ id: number }>, error: null })
+);
+
 jest.mock("@/utils/supabase/client", () => ({
-  createClient: jest.fn()
+  createClient: jest.fn(() => ({
+    from: (table: string) => {
+      if (table === "assignment_groups_members") {
+        const builder = {
+          select: () => builder,
+          eq: () => builder,
+          limit: () => mockOwnerGroupMemberships()
+        };
+        return builder;
+      }
+      throw new Error(`Unexpected supabase table in test: ${table}`);
+    }
+  }))
 }));
 
 const baseSubmission = {
@@ -140,6 +162,16 @@ describe("submission header & switcher query projections (#1486 R4 #2)", () => {
 
     expect(SUBMISSION_SWITCHER_SELECT).not.toContain("*");
     expect(SUBMISSION_SWITCHER_SELECT).not.toContain("lint_output");
+    // Columns the "Make active" gates read.
+    for (const column of [
+      "ingestion_pending",
+      "submitted_via",
+      "run_number",
+      "workflow_run_error",
+      "submission_files"
+    ]) {
+      expect(SUBMISSION_SWITCHER_SELECT).toContain(column);
+    }
   });
 
   it("queries only the viewed and active submission on page load with the narrow header select", () => {
@@ -233,6 +265,185 @@ describe("submission header & switcher query projections (#1486 R4 #2)", () => {
         meta: { select: SUBMISSION_SWITCHER_SELECT }
       })
     );
+  });
+});
+
+describe("submission switcher 'Make active' gates (submission ingestion)", () => {
+  const row = (overrides: Record<string, unknown>) => ({
+    class_id: 3,
+    assignment_id: 10,
+    is_active: false,
+    is_not_graded: false,
+    ingestion_pending: false,
+    submitted_via: "git",
+    run_number: 7,
+    created_at: "2026-12-01T10:00:00Z",
+    grader_results: null,
+    submission_reviews: null,
+    workflow_run_error: [],
+    submission_files: [{ id: 31 }, { id: 32 }, { id: 33 }],
+    ...overrides
+  });
+
+  const chipsFor = (sub: Parameters<typeof submissionStatusChips>[0]) =>
+    submissionStatusChips(sub, {
+      isStaff: mockIsGraderOrInstructor,
+      hideUnreleased: false,
+      scoreProfileId: "student-1",
+      totalPoints: 100
+    });
+
+  const renderOpenSwitcher = async () => {
+    const view = render(
+      <ChakraProvider value={defaultSystem}>
+        <SubmissionSwitcher
+          submission={baseSubmission}
+          hasNewSubmission={false}
+          chipsFor={chipsFor}
+          graderInterface={mockIsGraderOrInstructor}
+        />
+      </ChakraProvider>
+    );
+    fireEvent.click(screen.getByTestId("submission-switcher"));
+    await waitFor(() => screen.getByText("#1"));
+    return view;
+  };
+
+  afterEach(() => {
+    mockIsGraderOrInstructor = false;
+    mockCanGradeSubmissions = false;
+  });
+
+  it("offers 'Make active' only on complete, gradable rows: not while ingesting, not on rejected pushes or fileless uploads", async () => {
+    mockUseList.mockReturnValue({
+      data: {
+        data: [
+          row({ id: 9, ordinal: 6, is_active: true }),
+          row({ id: 8, ordinal: 5, ingestion_pending: true }),
+          row({ id: 7, ordinal: 4, run_number: 0, workflow_run_error: [{ id: "wre-1" }] }),
+          row({ id: 6, ordinal: 3, submitted_via: "upload", run_number: 0, submission_files: [] }),
+          row({
+            id: 5,
+            ordinal: 2,
+            submitted_via: "upload",
+            run_number: 0,
+            submission_files: [{ id: 51 }, { id: 52 }]
+          }),
+          row({ id: 4, ordinal: 1 })
+        ]
+      },
+      isLoading: false
+    });
+
+    await renderOpenSwitcher();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Make submission #1 active" })).toBeTruthy());
+
+    expect(screen.getByRole("button", { name: "Make submission #2 active" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Make submission #3 active" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Make submission #4 active" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Make submission #5 active" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Make submission #6 active" })).toBeNull();
+  });
+
+  it("hides 'Make active' from the student on an individual submission once they have joined an assignment group", async () => {
+    mockUseList.mockReturnValue({
+      data: { data: [row({ id: 5, ordinal: 2, is_active: true }), row({ id: 4, ordinal: 1 })] },
+      isLoading: false
+    });
+    mockOwnerGroupMemberships.mockResolvedValueOnce({ data: [{ id: 77 }], error: null });
+
+    await renderOpenSwitcher();
+    await waitFor(() => expect(mockOwnerGroupMemberships).toHaveBeenCalledTimes(1));
+
+    expect(screen.queryByRole("button", { name: "Make submission #1 active" })).toBeNull();
+    expect(screen.queryByText(/Could not check group membership/)).toBeNull();
+  });
+
+  it("hides it from staff without grade_submissions too", async () => {
+    mockIsGraderOrInstructor = true;
+    mockUseList.mockReturnValue({
+      data: { data: [row({ id: 5, ordinal: 2, is_active: true }), row({ id: 4, ordinal: 1 })] },
+      isLoading: false
+    });
+    mockOwnerGroupMemberships.mockResolvedValueOnce({ data: [{ id: 77 }], error: null });
+
+    await renderOpenSwitcher();
+    await waitFor(() => expect(mockOwnerGroupMemberships).toHaveBeenCalledTimes(1));
+
+    expect(screen.queryByRole("button", { name: "Make submission #1 active" })).toBeNull();
+  });
+
+  it("offers it to staff who can grade, without checking group membership (submission_set_active lets them)", async () => {
+    mockIsGraderOrInstructor = true;
+    mockCanGradeSubmissions = true;
+    mockUseList.mockReturnValue({
+      data: { data: [row({ id: 5, ordinal: 2, is_active: true }), row({ id: 4, ordinal: 1 })] },
+      isLoading: false
+    });
+
+    await renderOpenSwitcher();
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Make submission #1 active" })).toBeTruthy());
+    expect(mockOwnerGroupMemberships).not.toHaveBeenCalled();
+  });
+
+  it("ownerGroupMembershipAllowsActivation: only a known non-member, unless staff can override", () => {
+    expect(ownerGroupMembershipAllowsActivation("not_needed")).toBe(true);
+    expect(ownerGroupMembershipAllowsActivation("not_in_group")).toBe(true);
+    expect(ownerGroupMembershipAllowsActivation("in_group")).toBe(false);
+    expect(ownerGroupMembershipAllowsActivation("checking")).toBe(false);
+    expect(ownerGroupMembershipAllowsActivation("error")).toBe(false);
+    expect(ownerGroupMembershipAllowsActivation("in_group", { staffOverride: true })).toBe(true);
+    expect(ownerGroupMembershipAllowsActivation("checking", { staffOverride: true })).toBe(true);
+    expect(ownerGroupMembershipAllowsActivation("in_group", { staffOverride: false })).toBe(false);
+  });
+
+  it("explains a failed group membership check and offers a retry instead of silently hiding 'Make active'", async () => {
+    mockIsGraderOrInstructor = true;
+    mockUseList.mockReturnValue({
+      data: { data: [row({ id: 5, ordinal: 2, is_active: true }), row({ id: 4, ordinal: 1 })] },
+      isLoading: false
+    });
+    mockOwnerGroupMemberships.mockResolvedValueOnce({ data: null, error: { message: "network down" } });
+
+    await renderOpenSwitcher();
+    await waitFor(() => screen.getByText(/Could not check group membership/));
+    expect(screen.queryByRole("button", { name: "Make submission #1 active" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Make submission #1 active" })).toBeTruthy());
+    expect(mockOwnerGroupMemberships).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/Could not check group membership/)).toBeNull();
+  });
+
+  it("skips the group membership check for group submissions", async () => {
+    mockUseList.mockReturnValue({
+      data: { data: [row({ id: 7, ordinal: 2, is_active: true }), row({ id: 6, ordinal: 1 })] },
+      isLoading: false
+    });
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <SubmissionSwitcher
+          submission={
+            {
+              ...baseSubmission,
+              id: 7,
+              profile_id: null,
+              assignment_group_id: 42
+            } as SubmissionWithGraderResultsAndFiles
+          }
+          hasNewSubmission={false}
+          chipsFor={chipsFor}
+          graderInterface={false}
+        />
+      </ChakraProvider>
+    );
+    fireEvent.click(screen.getByTestId("submission-switcher"));
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Make submission #1 active" })).toBeTruthy());
+    expect(mockOwnerGroupMemberships).not.toHaveBeenCalled();
   });
 });
 

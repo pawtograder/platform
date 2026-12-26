@@ -859,6 +859,27 @@ jobs:
           docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
             < "$suite"
 
+      # Submission ingestion leases: lease claim, renewal, reclaim and release, deferred activation,
+      # rejection cleanup through the storage outbox, and the fileless-submission backfill.
+      # Self-contained: creates its own rows in one transaction and rolls back. Run once on
+      # chromium-1, skipped (with a notice) on a checkout cut before the migration.
+      - name: Run submission ingestion lease SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration="$(compgen -G 'supabase/migrations/*_submission_ingestion_leases.sql' | head -n 1 || true)"
+          if [ -z "$migration" ]; then
+            echo "::notice::Skipping the submission ingestion lease SQL tests: this checkout predates the submission_ingestion_leases migration."
+            exit 0
+          fi
+          suite=tests/sql/submission-ingestion-leases.sql
+          if [ ! -f "$suite" ]; then
+            echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
+            exit 1
+          fi
+          docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            < "$suite"
+
       # The course credential specs (tests/e2e/course-gemini-key-*.spec.ts) connect as postgres to
       # compare stored Vault values and inject faults, and refuse any database that does not carry a
       # disposable-database marker. Mark this job's fresh database and export its identity; only the

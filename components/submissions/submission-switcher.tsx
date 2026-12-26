@@ -6,8 +6,9 @@ import Link from "@/components/ui/link";
 import { PopoverBody, PopoverContent, PopoverRoot, PopoverTrigger } from "@/components/ui/popover";
 import { toaster } from "@/components/ui/toaster";
 import { useAssignmentController } from "@/hooks/useAssignment";
-import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
+import { useCapability, useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useAssignmentDueDate, useCourse, useCourseController } from "@/hooks/useCourseController";
+import { isRejectedPushDirectSubmission } from "@/lib/commitHistory";
 import { activateSubmission } from "@/lib/edgeFunctions";
 import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
 import { displayedGradingScore, GradedSubmissionSummary, submissionHref } from "@/lib/studentSubmissionFeedback";
@@ -23,7 +24,7 @@ import { CrudFilter, useInvalidate, useList } from "@refinedev/core";
 import * as Sentry from "@sentry/nextjs";
 import { formatRelative } from "date-fns";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaBell, FaCheckCircle, FaChevronDown } from "react-icons/fa";
 
 export type SubmissionStatusChip = {
@@ -50,12 +51,26 @@ export type SubmissionHeaderRow = Pick<
 };
 
 export type SubmissionSwitcherRow = SubmissionHeaderRow &
-  Pick<SubmissionWithGraderResultsAndReview, "class_id" | "assignment_id" | "created_at"> & {
+  Pick<
+    SubmissionWithGraderResultsAndReview,
+    "class_id" | "assignment_id" | "created_at" | "ingestion_pending" | "submitted_via" | "run_number"
+  > & {
     grader_results?: Pick<
       NonNullable<SubmissionWithGraderResultsAndReview["grader_results"]>,
       "score" | "max_score" | "errors"
     > | null;
+    workflow_run_error?: Array<{ id: string }> | null;
+    submission_files?: Array<{ id: number }> | null;
   };
+
+/**
+ * An upload submission with no files: the upload never finished, so there is nothing to grade.
+ * Reads the embedded file ids rather than an embedded `count`, which PostgREST serves only when
+ * aggregate functions are enabled.
+ */
+function isFilelessUploadSubmission(row: SubmissionSwitcherRow): boolean {
+  return row.submitted_via === "upload" && Array.isArray(row.submission_files) && row.submission_files.length === 0;
+}
 
 /**
  * Narrow column projections for the submission header and switcher. Neither selects `*` or
@@ -66,7 +81,7 @@ export const SUBMISSION_HEADER_SELECT =
   "id, ordinal, is_active, is_not_graded, submission_reviews!submissions_grading_review_id_fkey(completed_at, released, total_score, per_student_grading_totals, individual_scores)";
 
 export const SUBMISSION_SWITCHER_SELECT =
-  "id, class_id, assignment_id, ordinal, is_active, is_not_graded, created_at, grader_results!grader_results_submission_id_fkey(score, max_score, errors), submission_reviews!submissions_grading_review_id_fkey(completed_at, released, total_score, per_student_grading_totals, individual_scores)";
+  "id, class_id, assignment_id, ordinal, is_active, is_not_graded, ingestion_pending, submitted_via, run_number, created_at, grader_results!grader_results_submission_id_fkey(score, max_score, errors), submission_reviews!submissions_grading_review_id_fkey(completed_at, released, total_score, per_student_grading_totals, individual_scores), workflow_run_error!workflow_run_error_submission_id_fkey(id), submission_files!submission_files_submissions_id_fkey(id)";
 
 type SubmissionLike = Pick<SubmissionHeaderRow, "id" | "is_active" | "is_not_graded" | "submission_reviews">;
 
@@ -351,6 +366,83 @@ export function useSubmissionHistory(
   return { rows, isLoading, hasNewSubmission };
 }
 
+export type OwnerGroupMembershipStatus = "not_needed" | "checking" | "not_in_group" | "in_group" | "error";
+
+/**
+ * Activation may be offered only once the owner is known not to have joined a group, unless
+ * `staffOverride`: staff who can grade in the class (`grade_submissions`) may still make such a
+ * submission active, as `submission_set_active` allows. The override covers activating an existing
+ * submission only; a new grading run for the owner's individual repository is still refused.
+ */
+export function ownerGroupMembershipAllowsActivation(
+  status: OwnerGroupMembershipStatus,
+  options: { staffOverride?: boolean } = {}
+): boolean {
+  return options.staffOverride === true || status === "not_needed" || status === "not_in_group";
+}
+
+/**
+ * Whether the owner of an individual submission has since joined an assignment group on its
+ * assignment. Their individual submissions are then obsolete, so the UI offers students no way to
+ * make one active (staff who can grade still can; see `ownerGroupMembershipAllowsActivation`).
+ * Group submissions need no check. Fails closed: callers hide activation while the check runs and
+ * when it fails; on failure they show `OwnerGroupMembershipCheckFailed` with `retry`.
+ */
+export function useOwnerAssignmentGroupMembership({
+  assignmentId,
+  profileId,
+  assignmentGroupId,
+  enabled
+}: {
+  assignmentId: number;
+  profileId: string | null | undefined;
+  assignmentGroupId: number | null | undefined;
+  enabled: boolean;
+}): { status: OwnerGroupMembershipStatus; retry: () => void } {
+  const needsCheck = enabled && !assignmentGroupId && Boolean(profileId);
+  const [attempt, setAttempt] = useState(0);
+  const [result, setResult] = useState<{ key: string; status: "not_in_group" | "in_group" | "error" } | null>(null);
+  const key = `${assignmentId}:${profileId ?? ""}:${attempt}`;
+
+  useEffect(() => {
+    if (!needsCheck || !profileId) return;
+    let cancelled = false;
+    void (async () => {
+      let status: "not_in_group" | "in_group" | "error";
+      try {
+        const { data: membershipRows, error } = await createClient()
+          .from("assignment_groups_members")
+          .select("id")
+          .eq("assignment_id", assignmentId)
+          .eq("profile_id", profileId)
+          .limit(1);
+        status = error ? "error" : (membershipRows?.length ?? 0) > 0 ? "in_group" : "not_in_group";
+      } catch {
+        status = "error";
+      }
+      if (!cancelled) setResult({ key, status });
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [needsCheck, assignmentId, profileId, key]);
+
+  const retry = useCallback(() => setAttempt((current) => current + 1), []);
+  if (!needsCheck) return { status: "not_needed", retry };
+  return { status: result?.key === key ? result.status : "checking", retry };
+}
+
+export function OwnerGroupMembershipCheckFailed({ onRetry }: { onRetry: () => void }) {
+  return (
+    <HStack justify="space-between" gap={2} flexWrap="wrap" px={3} py={2} bg="bg.warning">
+      <Text fontSize="xs">Could not check group membership, so submissions cannot be activated right now.</Text>
+      <Button size="2xs" variant="outline" onClick={onRetry}>
+        Retry
+      </Button>
+    </HStack>
+  );
+}
+
 /**
  * Full submission list rendered only while the switcher popover is open. Keeps the full history
  * query and its extra per-row review channels off the initial page load and closed-state broadcasts.
@@ -458,20 +550,25 @@ function SubmissionSwitcherList({
                 </ReportBlock>
               )}
             </VStack>
-            {!row.is_active && !row.is_not_graded && canActivate && (
-              <Button
-                size="xs"
-                variant="outline"
-                colorPalette="blue"
-                loading={activatingId === row.id}
-                disabled={activatingId !== null}
-                onClick={() => activate(row, href)}
-                aria-label={`Make submission #${row.ordinal} active`}
-              >
-                <Icon as={FaCheckCircle} aria-hidden />
-                Make active
-              </Button>
-            )}
+            {!row.is_active &&
+              !row.is_not_graded &&
+              !row.ingestion_pending &&
+              !isRejectedPushDirectSubmission(row) &&
+              !isFilelessUploadSubmission(row) &&
+              canActivate && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  colorPalette="blue"
+                  loading={activatingId === row.id}
+                  disabled={activatingId !== null}
+                  onClick={() => activate(row, href)}
+                  aria-label={`Make submission #${row.ordinal} active`}
+                >
+                  <Icon as={FaCheckCircle} aria-hidden />
+                  Make active
+                </Button>
+              )}
           </HStack>
         );
       })}
@@ -499,6 +596,10 @@ export function SubmissionSwitcher({
   const { time_zone } = useCourse();
   const tz = time_zone || "America/New_York";
   const isStaff = useIsGraderOrInstructor();
+  // Staff who can grade may activate an individual submission of a student who has since joined a
+  // group; submission_set_active refuses that only for everyone else.
+  const canGrade = useCapability("grade_submissions");
+  const staffGroupOverride = isStaff && canGrade;
   const { isReadOnly } = useClassProfiles();
   const [open, setOpen] = useState(false);
   const { dueDate } = useAssignmentDueDate(assignment, {
@@ -508,6 +609,15 @@ export function SubmissionSwitcher({
   const pastDue = Boolean(dueDate && TZDate.tz(tz).getTime() > dueDate.getTime());
   // Students choose their graded submission only until the due date; staff can at any time.
   const canActivate = isStaff || (!pastDue && !isReadOnly);
+  // An individual submission whose owner has since joined a group can no longer be made active,
+  // except by staff who can grade, who need no check.
+  const ownerGroup = useOwnerAssignmentGroupMembership({
+    assignmentId: submission.assignment_id,
+    profileId: submission.profile_id,
+    assignmentGroupId: submission.assignment_group_id,
+    enabled: open && canActivate && !staffGroupOverride
+  });
+  const ownerGroupCheckFailed = canActivate && !staffGroupOverride && ownerGroup.status === "error";
   const showAutograder = assignment?.repo_mode !== "none" && assignment?.repo_mode !== "no_submission";
 
   return (
@@ -548,11 +658,15 @@ export function SubmissionSwitcher({
               chipsFor={chipsFor}
               graderInterface={graderInterface}
               tz={tz}
-              canActivate={canActivate}
+              canActivate={
+                canActivate &&
+                ownerGroupMembershipAllowsActivation(ownerGroup.status, { staffOverride: staffGroupOverride })
+              }
               showAutograder={showAutograder}
               onClose={() => setOpen(false)}
             />
           )}
+          {ownerGroupCheckFailed && <OwnerGroupMembershipCheckFailed onRetry={ownerGroup.retry} />}
           <Box px={3} py={2} bg="bg.subtle">
             <Text fontSize="xs" color="fg.muted">
               {isStaff

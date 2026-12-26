@@ -985,6 +985,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     skipped_auto_assigned_submission_ids?: number[];
     skipped_retargets?: number;
     skipped_retarget_review_assignment_ids?: number[];
+    skipped_unready?: number;
+    skipped_unready_submission_ids?: number[];
   };
   if (result.success !== true) {
     throw new CLICommandError(
@@ -1002,11 +1004,14 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   // submission points now (reconcileRetargetOutcome). A skipped row is reported for clearing and
   // its deadline left alone (the RPC did not touch it); a repaired one keeps its deadline restore.
   // The RPC also declines to move a row onto a current submission that already has an
-  // overlapping review, as when automation assigned it after the plan; it names those rows.
+  // overlapping review, as when automation assigned it after the plan; it names those rows. It
+  // skips every draft whose review would land on a submission that is not ready to grade, before
+  // its other checks, so a row on such a stale submission needs no read back.
   const rpcSkipped = {
     conflictSubmissionIds: new Set(result.skipped_conflict_submission_ids ?? []),
     autoAssignedSubmissionIds: new Set(result.skipped_auto_assigned_submission_ids ?? []),
-    retargetSkippedRowIds: new Set(result.skipped_retarget_review_assignment_ids ?? [])
+    retargetSkippedRowIds: new Set(result.skipped_retarget_review_assignment_ids ?? []),
+    unreadySubmissionIds: new Set(result.skipped_unready_submission_ids ?? [])
   };
   const rowsToCheck = [
     ...new Set(
@@ -1014,6 +1019,7 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
         .filter(
           (row) =>
             !rpcSkipped.retargetSkippedRowIds.has(row.rowId) &&
+            !rpcSkipped.unreadySubmissionIds.has(row.rawSubmissionId) &&
             (rpcSkipped.conflictSubmissionIds.has(row.rawSubmissionId) ||
               rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId))
         )
@@ -1127,6 +1133,14 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
        * while the command ran; the RPC did not keep them.
        */
       skipped_retargets: result.skipped_retargets ?? 0,
+      /**
+       * Drafts bulk_assign_reviews skipped because the submission their review would land on is not
+       * ready to grade (files still syncing, missing or rejected, an unfinalized exam scan, or a
+       * newer submission syncing). Repairs among them are listed in stale_skipped with reason
+       * `submission_not_ready`. Run again once the submissions are ready.
+       */
+      skipped_unready: result.skipped_unready ?? 0,
+      skipped_unready_submission_ids: result.skipped_unready_submission_ids ?? [],
       result: rpcResult,
       deadlines_preserved: deadlinesRestored
     }

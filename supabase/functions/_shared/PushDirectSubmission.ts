@@ -1976,12 +1976,20 @@ async function cleanupPushDirectSubmission(
     if (keys.length > 0) {
       // Abort on a storage failure rather than deleting the rows anyway: the rows are the
       // only record of these object keys, so dropping them would orphan the blobs
-      // permanently. Mirrors safeCleanupRejectedSubmission.
+      // permanently. (autograder-create-submission records them in pending_storage_deletions.)
       const { error: storageErr } = await adminSupabase.storage.from("submission-files").remove(keys);
       if (storageErr) throw storageErr;
     }
     const { error: filesErr } = await adminSupabase.from("submission_files").delete().eq("submission_id", submissionId);
     if (filesErr) throw filesErr;
+
+    // The deactivation trigger can move a review assignment onto this incomplete row; if staff
+    // then removed it, a tombstone references the row and would block the delete (NO ACTION).
+    const { error: tombstonesErr } = await adminSupabase
+      .from("auto_assign_review_tombstones")
+      .delete()
+      .eq("submission_id", submissionId);
+    if (tombstonesErr) throw tombstonesErr;
 
     const { error: subErr } = await adminSupabase.from("submissions").delete().eq("id", submissionId);
     if (subErr) throw subErr;

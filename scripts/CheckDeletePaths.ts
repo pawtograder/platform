@@ -298,7 +298,14 @@ const FOREIGN_KEYS: Record<
     column: "submission_id",
     target: "submissions",
     onDelete: "no action",
-    note: "deleted by cleanup_individual_repositories_for_assignment, delete_assignment_with_all_data and both TS rollbacks after their review_assignments delete, which records the tombstones"
+    note: "deleted by cleanup_individual_repositories_for_assignment, delete_assignment_with_all_data, delete_rejected_submission_with_lease and the push-direct TS rollback after their review_assignments delete, which records the tombstones"
+  },
+  submission_ingestion_leases_submission_id_fkey: {
+    table: "submission_ingestion_leases",
+    column: "submission_id",
+    target: "submissions",
+    onDelete: "no action",
+    note: "short-lived file ingestion lease; deleted by cleanup_individual_repositories_for_assignment, delete_assignment_with_all_data and delete_rejected_submission_with_lease"
   }
 };
 
@@ -311,7 +318,25 @@ const FOREIGN_KEYS: Record<
 const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: string[] }> = {
   delete_repository_rows: { targets: ["repositories"], leaves: ["submissions"] },
   cleanup_individual_repositories_for_assignment: { targets: ["submissions"] },
-  delete_assignment_with_all_data: { targets: ["submissions"] }
+  delete_assignment_with_all_data: { targets: ["submissions"] },
+  // Deletes one submission autograder-create-submission just rejected. It clears only what the
+  // create path writes (the grading review, files and lease) and what grading automation may have
+  // added meanwhile (review assignments and their tombstones); anything else blocks the delete.
+  delete_rejected_submission_with_lease: {
+    targets: ["submissions"],
+    leaves: [
+      "grader_results",
+      "grader_result_tests",
+      "submission_comments",
+      "submission_file_comments",
+      "submission_artifact_comments",
+      "submission_artifacts",
+      "submission_regrade_requests",
+      "submission_regrade_request_comments",
+      "repository_check_runs",
+      "deadline_regrade_candidates"
+    ]
+  }
 };
 
 /**
@@ -320,7 +345,6 @@ const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: string[] }>
  * path starts writing a new child table.
  */
 const TS_DELETE_PATHS: Record<string, string> = {
-  "supabase/functions/autograder-create-submission/index.ts": "safeCleanupRejectedSubmission",
   "supabase/functions/_shared/PushDirectSubmission.ts": "cleanupPushDirectSubmission"
 };
 
