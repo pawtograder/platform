@@ -81,6 +81,47 @@ CREATE FUNCTION pg_temp.add_file(p_submission bigint, p_name text) RETURNS void 
   FROM public.submissions s WHERE s.id = p_submission;
 $$;
 
+-- The submission's review for the assignment's grading rubric (created, with the rubric, if
+-- missing).
+CREATE FUNCTION pg_temp.review_of(p_submission bigint) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+  v_a bigint;
+  v_rubric bigint;
+  v_id bigint;
+BEGIN
+  SELECT s.assignment_id INTO v_a FROM public.submissions s WHERE s.id = p_submission;
+  SELECT a.grading_rubric_id INTO v_rubric FROM public.assignments a WHERE a.id = v_a;
+  IF v_rubric IS NULL THEN
+    INSERT INTO public.rubrics (assignment_id, class_id, name, review_round)
+    VALUES (v_a, 991201, 'Grading Rubric', 'grading-review')
+    RETURNING id INTO v_rubric;
+    UPDATE public.assignments SET grading_rubric_id = v_rubric WHERE id = v_a;
+  END IF;
+  INSERT INTO public.submission_reviews (submission_id, rubric_id, class_id, name, total_score, total_autograde_score, tweak)
+  VALUES (p_submission, v_rubric, 991201, 'Grading', 0, 0, 0)
+  ON CONFLICT (submission_id, rubric_id) DO UPDATE SET tweak = public.submission_reviews.tweak
+  RETURNING id INTO v_id;
+  RETURN v_id;
+END $$;
+
+-- A grading review assignment of the submission for p_assignee, written directly (as a SECURITY
+-- DEFINER writer or the engine would).
+CREATE FUNCTION pg_temp.assign(p_submission bigint, p_assignee uuid) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+  v_review bigint := pg_temp.review_of(p_submission);
+  v_id bigint;
+BEGIN
+  INSERT INTO public.review_assignments (
+    assignee_profile_id, submission_id, submission_review_id, assignment_id, rubric_id, class_id, due_date
+  )
+  SELECT p_assignee, s.id, sr.id, s.assignment_id, sr.rubric_id, s.class_id, now() + interval '3 days'
+  FROM public.submissions s
+  JOIN public.submission_reviews sr ON sr.id = v_review
+  WHERE s.id = p_submission
+  RETURNING id INTO v_id;
+  RETURN v_id;
+END $$;
+
 CREATE TEMP TABLE fx (k text PRIMARY KEY, v bigint) ON COMMIT DROP;
 
 GRANT SELECT ON fx TO authenticated, anon;
@@ -281,6 +322,23 @@ BEGIN
   ), 'its binary Storage key is queued in the outbox');
   PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = v_active),
     'the student''s active submission is untouched by the rejection');
+
+  -- (#1543 review L1) Grading automation assigned the rejected submission before the rollback, and
+  -- an older tombstone names it: both go, and the delete records no new tombstone.
+  t := gen_random_uuid();
+  v_rej := public.create_submission_with_ingestion_lease(v_a, 991201, 'org/ing-rej3', NULL, 'rej3', 10, 1, t, pg_temp.p(3));
+  PERFORM pg_temp.assign(v_rej, pg_temp.p(1));
+  INSERT INTO public.auto_assign_review_tombstones (submission_id, rubric_id, assignment_id, class_id, suppressed_at)
+  SELECT v_rej, a.grading_rubric_id, v_a, 991201, now() - interval '1 hour'
+  FROM public.assignments a WHERE a.id = v_a;
+  PERFORM pg_temp.ok(public.delete_rejected_submission_with_lease(v_rej, t),
+    'a rejected submission that automation assigned is deleted');
+  PERFORM pg_temp.ok(NOT EXISTS (SELECT 1 FROM public.review_assignments WHERE submission_id = v_rej),
+    'its review assignments are gone');
+  PERFORM pg_temp.ok(NOT EXISTS (SELECT 1 FROM public.auto_assign_review_tombstones WHERE submission_id = v_rej),
+    'no tombstone is left for it, old or new');
+  PERFORM pg_temp.ok(COALESCE(current_setting('pawtograder.suppress_auto_assign_tombstone', true), '0') <> '1',
+    'the tombstone suppression is switched off again');
 
   v_miss := public.create_submission_with_ingestion_lease(v_a, 991201, 'org/ing-miss', NULL, 'miss1', 7, 1, t_miss, pg_temp.p(3));
   PERFORM pg_temp.expect_state(

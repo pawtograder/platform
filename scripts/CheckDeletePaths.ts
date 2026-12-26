@@ -298,7 +298,7 @@ const FOREIGN_KEYS: Record<
     column: "submission_id",
     target: "submissions",
     onDelete: "no action",
-    note: "deleted by cleanup_individual_repositories_for_assignment, delete_assignment_with_all_data and both TS rollbacks after their review_assignments delete, which records the tombstones"
+    note: "deleted by cleanup_individual_repositories_for_assignment, delete_assignment_with_all_data, delete_rejected_submission_with_lease and the push-direct TS rollback after their review_assignments delete, which records the tombstones"
   },
   submission_ingestion_leases_submission_id_fkey: {
     table: "submission_ingestion_leases",
@@ -320,7 +320,8 @@ const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: string[] }>
   cleanup_individual_repositories_for_assignment: { targets: ["submissions"] },
   delete_assignment_with_all_data: { targets: ["submissions"] },
   // Deletes one submission autograder-create-submission just rejected. It clears only what the
-  // create path writes (the grading review, files and lease); anything else blocks the delete.
+  // create path writes (the grading review, files and lease) and what grading automation may have
+  // added meanwhile (review assignments and their tombstones); anything else blocks the delete.
   delete_rejected_submission_with_lease: {
     targets: ["submissions"],
     leaves: [
@@ -333,7 +334,6 @@ const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: string[] }>
       "submission_regrade_requests",
       "submission_regrade_request_comments",
       "repository_check_runs",
-      "auto_assign_review_tombstones",
       "deadline_regrade_candidates"
     ]
   }
