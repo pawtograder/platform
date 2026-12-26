@@ -28,8 +28,9 @@
 --      so the old one stays gradable meanwhile. #1537's groups-only check is kept.
 --   6. submission_set_active refuses a submission whose files are still being ingested, an upload
 --      with no files and a rejected push-direct row, and a manual activation cancels any deferred
---      activation of a sibling. A student can no longer choose an individual submission after
---      joining a group; staff with grade_submissions still can.
+--      activation of a sibling. It returns FALSE, for staff too, on an individual submission whose
+--      student has joined a group, where staging's trg_guard_individual_active_when_in_group
+--      raised check_violation.
 --   7. The auto-assign engine, its coverage RPC and the cron selector skip pull-request
 --      submissions that have no submission_files rows. New PR rows are already skipped while
 --      ingestion_pending; this also covers rows created before this migration.
@@ -1420,11 +1421,11 @@ BEGIN
         RETURN FALSE;
     END IF;
 
-    -- A student cannot choose an individual row once they have joined a group on this assignment
-    -- (complete_submission_ingestion_lease refuses the same), which would leave them with an active
-    -- individual and an active group submission. Staff who can grade in the class still can, as
-    -- before 20261226110000: grade_submissions, read through user_class_ids_with_capability like
-    -- every capability check (docs/capabilities.md). The group's active submission is left as it is.
+    -- Nobody, staff included, can choose an individual row once its student has joined a group on
+    -- this assignment: it would leave them with an active individual and an active group
+    -- submission. trg_guard_individual_active_when_in_group (20260424200000) already raises
+    -- check_violation for this; refusing here first returns FALSE like the other refusals.
+    -- complete_submission_ingestion_lease refuses the same.
     IF submission_record.assignment_group_id IS NULL
        AND submission_record.profile_id IS NOT NULL
        AND EXISTS (
@@ -1432,8 +1433,7 @@ BEGIN
          FROM public.assignment_groups_members agm
          WHERE agm.assignment_id = submission_record.assignment_id
            AND agm.profile_id = submission_record.profile_id
-       )
-       AND (submission_record.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))) IS NOT TRUE THEN
+       ) THEN
         RETURN FALSE;
     END IF;
 
