@@ -129,6 +129,8 @@ GRANT EXECUTE ON FUNCTION pg_temp.ok(boolean, text) TO authenticated, anon;
 GRANT EXECUTE ON FUNCTION pg_temp.expect_state(text, text, text) TO authenticated, anon;
 GRANT EXECUTE ON FUNCTION pg_temp.as_user(uuid) TO authenticated, anon;
 GRANT EXECUTE ON FUNCTION pg_temp.as_service() TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.u(integer) TO authenticated, anon;
+GRANT EXECUTE ON FUNCTION pg_temp.p(integer) TO authenticated, anon;
 
 -- ---------------------------------------------------------------------------------------------
 -- Fixtures: one class, an instructor and four students, two assignments due in a week
