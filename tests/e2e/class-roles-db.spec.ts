@@ -21,7 +21,12 @@
  * manage_assignments, in the database and in the edge functions those saves call.
  *
  * Step 5 (20261108120000_review_assignments_by_capability.sql): seeing and deleting review
- * assignments follow manage_review_assignments, while creating and editing them stay instructor-only.
+ * assignments follow manage_review_assignments.
+ *
+ * 20261226105000_review_assignment_writes_by_capability.sql: creating and editing review assignments
+ * and their rubric parts, and Bulk Edit Due Dates, follow manage_review_assignments too. A direct
+ * write may give a review only to an active grader or instructor whose role holds grade_submissions,
+ * for a Head TA and an instructor alike.
  *
  * 20261119120000_custom_roles_copy_grader_role.sql: a user holds only their own class role's
  * capabilities. A new custom role starts as a copy of the default grader role, and instructors can
@@ -1657,36 +1662,124 @@ test.describe("review assignments follow manage_review_assignments (#1010, step 
     expect(await reviewAssignmentExists(other.id)).toBe(false);
   });
 
-  test("that grader still can't create or edit review assignments", async () => {
-    const client = await createAuthenticatedClient(headTa);
+  /** The insert Assign Single Review sends, for a new student's submission. */
+  async function newReviewAssignmentRow(assignee: TestingUser) {
     const submission = await newSubmission();
-    const { error: insertError } = await client.from("review_assignments").insert({
-      assignee_profile_id: plainGrader.private_profile_id,
+    return {
+      assignee_profile_id: assignee.private_profile_id,
       class_id: classG.id,
       assignment_id: assignment.id,
       submission_id: submission.submission_id,
       submission_review_id: submission.grading_review_id,
       rubric_id: assignment.grading_rubric_id!,
       due_date: addDays(new Date(), 1).toISOString()
-    });
-    expect(insertError, "creating a review assignment stays instructor-only").not.toBeNull();
+    };
+  }
 
+  test("that grader creates and edits review assignments", async () => {
+    const client = await createAuthenticatedClient(headTa);
+    const { data: created, error: insertError } = await client
+      .from("review_assignments")
+      .insert(await newReviewAssignmentRow(plainGrader))
+      .select("id")
+      .single();
+    expect(insertError).toBeNull();
+    expect(await reviewAssignmentExists(created!.id)).toBe(true);
+
+    // The edit dialog sends the assignee and the due date.
     const existing = await reviewAssignmentFor(plainGrader);
-    expectBlocked(
-      await client
+    const due = addDays(new Date(), 7).toISOString();
+    const { data: updated, error: updateError } = await client
+      .from("review_assignments")
+      .update({ assignee_profile_id: instructorG.private_profile_id, due_date: due })
+      .eq("id", existing.id)
+      .select("assignee_profile_id, due_date")
+      .single();
+    expect(updateError).toBeNull();
+    expect(updated!.assignee_profile_id).toBe(instructorG.private_profile_id);
+    expect(new Date(updated!.due_date).getTime()).toBe(new Date(due).getTime());
+  });
+
+  test("a student can't be given a review by a direct write, by a Head TA or an instructor", async () => {
+    const student = await createUserInClass({ role: "student", class_id: classG.id });
+    for (const user of [headTa, instructorG]) {
+      const client = await createAuthenticatedClient(user);
+      const { error: insertError } = await client
         .from("review_assignments")
-        .update({ due_date: addDays(new Date(), 7).toISOString() })
+        .insert(await newReviewAssignmentRow(student))
+        .select("id");
+      expect(insertError?.code, "giving a student a new review is refused").toBe("42501");
+
+      const existing = await reviewAssignmentFor(plainGrader);
+      const { error: updateError } = await client
+        .from("review_assignments")
+        .update({ assignee_profile_id: student.private_profile_id })
         .eq("id", existing.id)
-        .select("id"),
-      "a Head TA editing a review assignment"
-    );
-    const { data: after, error } = await supabase
+        .select("id");
+      expect(updateError?.code, "moving a review to a student is refused").toBe("42501");
+      const { data: after, error } = await supabase
+        .from("review_assignments")
+        .select("assignee_profile_id")
+        .eq("id", existing.id)
+        .single();
+      expect(error).toBeNull();
+      expect(after!.assignee_profile_id, "the review keeps its grader").toBe(plainGrader.private_profile_id);
+    }
+  });
+
+  test("a default grader still can't create or edit review assignments", async () => {
+    const client = await createAuthenticatedClient(plainGrader);
+    const { error: insertError } = await client
+      .from("review_assignments")
+      .insert(await newReviewAssignmentRow(plainGrader))
+      .select("id");
+    expect(insertError?.code, "a default grader creating a review assignment is refused").toBe("42501");
+
+    for (const existing of [await reviewAssignmentFor(plainGrader), await reviewAssignmentFor(instructorG)]) {
+      expectBlocked(
+        await client
+          .from("review_assignments")
+          .update({ due_date: addDays(new Date(), 7).toISOString() })
+          .eq("id", existing.id)
+          .select("id"),
+        "a default grader editing a review assignment"
+      );
+      const { data: after, error } = await supabase
+        .from("review_assignments")
+        .select("due_date")
+        .eq("id", existing.id)
+        .single();
+      expect(error).toBeNull();
+      expect(after!.due_date, "the due date is unchanged").toBe(existing.due_date);
+    }
+  });
+
+  test("Bulk Edit Due Dates follows manage_review_assignments", async () => {
+    const review = await reviewAssignmentFor(plainGrader);
+    const due = addDays(new Date(), 9).toISOString();
+    const args = {
+      p_class_id: classG.id,
+      p_assignment_id: assignment.id,
+      p_rubric_id: assignment.grading_rubric_id!,
+      p_due_date: due,
+      p_only_incomplete: true
+    };
+
+    const grader = await createAuthenticatedClient(plainGrader);
+    const refused = await grader.rpc("bulk_update_review_assignment_due_dates", args);
+    expect(refused.error?.code, "a default grader is refused").toBe("42501");
+
+    const client = await createAuthenticatedClient(headTa);
+    const { data, error } = await client.rpc("bulk_update_review_assignment_due_dates", args);
+    expect(error).toBeNull();
+    expect((data as { success?: boolean } | null)?.success).toBe(true);
+    const { data: after, error: afterError } = await supabase
       .from("review_assignments")
       .select("due_date")
-      .eq("id", existing.id)
+      .eq("id", review.id)
       .single();
-    expect(error).toBeNull();
-    expect(after!.due_date, "the due date is unchanged").toBe(existing.due_date);
+    expect(afterError).toBeNull();
+    expect(new Date(after!.due_date).getTime()).toBe(new Date(due).getTime());
   });
   /** A rubric part of `rubric_id`, marked as covered by `review_assignment_id`, made with the service client. */
   async function rubricPartFor(
@@ -1716,6 +1809,42 @@ test.describe("review assignments follow manage_review_assignments (#1010, step 
     expect(error).toBeNull();
     return (data ?? []).map((rp) => rp.rubric_part_id);
   }
+
+  test("a grader with manage_review_assignments sets a review's rubric parts, and a default grader can't", async () => {
+    const review = await reviewAssignmentFor(instructorG);
+    const { data: part, error: partError } = await supabase
+      .from("rubric_parts")
+      .insert({
+        class_id: classG.id,
+        rubric_id: assignment.grading_rubric_id!,
+        assignment_id: assignment.id,
+        name: "Part B",
+        ordinal: 2
+      })
+      .select("id")
+      .single();
+    expect(partError).toBeNull();
+    const row = { review_assignment_id: review.id, rubric_part_id: part!.id, class_id: classG.id };
+
+    const grader = await createAuthenticatedClient(plainGrader);
+    expectRlsBlocked(
+      await grader.from("review_assignment_rubric_parts").insert(row).select("id"),
+      "a default grader adding a rubric part"
+    );
+
+    // Assign Single Review deletes a review's parts, then inserts the chosen ones.
+    const client = await createAuthenticatedClient(headTa);
+    const { error: insertError } = await client.from("review_assignment_rubric_parts").insert(row);
+    expect(insertError).toBeNull();
+    expect(await visibleRubricParts(headTa, review.id)).toEqual([part!.id]);
+    const { data: deleted, error: deleteError } = await client
+      .from("review_assignment_rubric_parts")
+      .delete()
+      .eq("review_assignment_id", review.id)
+      .select("id");
+    expect(deleteError).toBeNull();
+    expect(deleted).toHaveLength(1);
+  });
 
   test("a grader with manage_review_assignments reads the rubric parts of other graders' reviews", async () => {
     // Manage Review Assignments reads these to show each review's Rubric Part and coverage.
@@ -1759,6 +1888,14 @@ test.describe("review assignments follow manage_review_assignments (#1010, step 
     const { data: reviews } = await client.from("review_assignments").select("id").eq("id", review!.id);
     expect(reviews ?? [], "the other class's review assignment").toHaveLength(0);
     expect(await visibleRubricParts(headTa, review!.id), "the other class's rubric parts").toEqual([]);
+    expectBlocked(
+      await client
+        .from("review_assignments")
+        .update({ due_date: addDays(new Date(), 5).toISOString() })
+        .eq("id", review!.id)
+        .select("id"),
+      "a Head TA editing another class's review assignment"
+    );
   });
 });
 
