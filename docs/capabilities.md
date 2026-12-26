@@ -263,12 +263,13 @@ only, so a grader holds it only when an instructor gives it to their role, such 
 - **Seeing and deleting** the class's review assignments and their rubric parts: the
   `review_assignments` SELECT and DELETE policies and the `review_assignment_rubric_parts` SELECT
   policy (`20261108120000_review_assignments_by_capability.sql`). Without it, a grader sees only
-  their own review assignments, read-only.
+  their own review assignments, and can change one only by marking it complete.
 - **Creating and editing one review assignment**: Assign Single Review and the edit dialog on
   Grading Assignments, through the `review_assignments` INSERT and UPDATE policies and the
   `review_assignment_rubric_parts` INSERT, UPDATE and DELETE policies
   (`20261226105000_review_assignment_writes_by_capability.sql`). A rubric part row must be in the
-  class of its review assignment. A direct write also follows the assignee rule below.
+  class of its review assignment and use a part of that review assignment's rubric, as
+  `bulk_assign_reviews` requires. A direct write also follows the trigger's rules below.
 - **Bulk Edit Due Dates and Clear Assignments**: `bulk_update_review_assignment_due_dates`, and
   `clear_unfinished_review_assignments`, which Bulk Assign's Clear Unfinished Assignments also calls
   (`20261226105000`). Both refused anyone but an instructor before. A refusal is 42501;
@@ -308,18 +309,39 @@ review to itself. Bulk Assign, the CLI and Reassign (for the grader the work mov
 from such staff; Reassign can still move work away from anyone.
 
 Direct writes follow the same rule, for instructors too. The trigger
-`review_assignments_direct_write_rules` (`20261226105000`) refuses with 42501 a direct INSERT, or an
-UPDATE that changes the assignee, unless the assignee passes `_class_review_assignee_profile_ids` and
-has no grading conflict with the submission's student or a member of its group. It also refuses a
-row whose submission or rubric isn't one of its assignment's, or whose `submission_review_id` isn't
-the review of that submission for that rubric, so a self-review assignment can't be pointed at the
-student's grading review. An UPDATE that changes only the due date, or another column outside
-these, is not checked, so a review whose grader has since been disabled can still get a new due
-date. The trigger acts only on statements a signed-in user sends. SECURITY DEFINER functions such as
-`bulk_assign_reviews` and `finalize_submission_early` (which gives a student their self-review), the
-cron engine and the service role are not affected. Assign Single Review and the edit dialog offer
-only staff who pass (`reviewAssigneeOptions` in `lib/gradingAutomation.ts`), and the edit dialog
-also keeps the current assignee.
+`review_assignments_direct_write_rules` (`20261226105000`) puts these rules on direct writes to
+`review_assignments` and refuses each with 42501:
+
+- **Class.** An UPDATE can't change `class_id`. Permissive policies are combined per clause, so
+  without this an assignee who holds `manage_review_assignments` in another class could move their
+  own review assignment there.
+- **Capability, target and assignee.** An INSERT, or an UPDATE that changes the assignee, the
+  assignment, the submission, the rubric or the submission review, needs
+  `manage_review_assignments` in the class. The assignee must pass
+  `_class_review_assignee_profile_ids` and have no grading conflict with the submission's student or
+  a member of its group. The submission and rubric must be the assignment's, and
+  `submission_review_id` must be the review of that submission for that rubric, so a self-review
+  assignment can't be pointed at the student's grading review. An UPDATE that keeps the assignee
+  and the target is not checked again, so a review whose grader has since been disabled can still
+  get a new due date.
+- **Completion.** A new review assignment can't start out complete. Only the assignee can change
+  `completed_at` or `completed_by`, as themselves and without changing the assignee: `completed_by`
+  must be empty or one of the caller's own profiles. The review page writes exactly that when an
+  assignee marks their review complete. No control on Grading Assignments sets completion, so this
+  holds for holders and instructors too.
+- **Deadlines.** Without `manage_review_assignments` in the class, an UPDATE can't change
+  `due_date`, `hard_deadline` or `release_date`. Before this, a student past a self-review's hard
+  deadline could move it while marking the review complete. Late tokens and extensions change these
+  columns through SECURITY DEFINER functions.
+
+Holders can otherwise change the remaining columns of their class's review assignments directly:
+`due_date`, `hard_deadline`, `release_date` and `max_allowable_late_tokens`. The trigger acts only on
+statements a signed-in user sends. SECURITY DEFINER functions such as `bulk_assign_reviews`,
+`finalize_submission_early` (which gives a student their self-review) and the completion and
+extension functions, the cron engine and the service role are not affected. Assign Single Review and
+the edit dialog offer only staff who pass (`reviewAssigneeOptions` in `lib/gradingAutomation.ts`),
+and the edit dialog also keeps the current assignee.
+
 `bulk_assign_reviews` also skips, and reports as `skipped_conflicts`, a draft whose assignee has a
 grading conflict with the submission's student or a member of its group, using
 `_submission_conflicted_grader_profile_ids`, the rule the auto-assign engine applies. When
