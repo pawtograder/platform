@@ -1,6 +1,6 @@
 # Capabilities and class roles
 
-Status: **In progress** (#1010) · Migrations: `20261027120000_class_roles_and_capabilities.sql`, `20261030120000_protect_class_roles.sql`, `20261106120000_role_capabilities_broadcast.sql`, `20261106140000_assignments_save_by_capability.sql`, `20261108120000_review_assignments_by_capability.sql`, `20261119120000_custom_roles_copy_grader_role.sql`, `20261121160200_repository_status_by_capability.sql`, `20261122110000_gradebook_by_capability.sql`, `20261122110100_gradebook_view_by_capability.sql`, `20261122210300_roster_by_capability.sql`, `20261122210400_class_sections_rename_by_capability.sql`, `20261122210500_enrollments_by_capability.sql`, `20261122210600_groups_by_capability.sql`, `20261123150300_rubrics_by_capability.sql`, `20261123160000_announcements_by_capability.sql`, `20261124130000_flashcards_manage_by_capability.sql`, `20261124130100_surveys_polls_by_capability.sql`, `20261128120000_discussion_by_capability.sql`, `20261207120100_grading_and_release_by_capability.sql`, `20261207120200_regrades_by_capability.sql`, `20261207120300_extensions_by_capability.sql`, `20261208120000_office_hours_by_capability.sql`, `20261225110000_grading_automation_profiles_and_reminders.sql`
+Status: **In progress** (#1010) · Migrations: `20261027120000_class_roles_and_capabilities.sql`, `20261030120000_protect_class_roles.sql`, `20261106120000_role_capabilities_broadcast.sql`, `20261106140000_assignments_save_by_capability.sql`, `20261108120000_review_assignments_by_capability.sql`, `20261119120000_custom_roles_copy_grader_role.sql`, `20261121160200_repository_status_by_capability.sql`, `20261122110000_gradebook_by_capability.sql`, `20261122110100_gradebook_view_by_capability.sql`, `20261122210300_roster_by_capability.sql`, `20261122210400_class_sections_rename_by_capability.sql`, `20261122210500_enrollments_by_capability.sql`, `20261122210600_groups_by_capability.sql`, `20261123150300_rubrics_by_capability.sql`, `20261123160000_announcements_by_capability.sql`, `20261124130000_flashcards_manage_by_capability.sql`, `20261124130100_surveys_polls_by_capability.sql`, `20261128120000_discussion_by_capability.sql`, `20261207120100_grading_and_release_by_capability.sql`, `20261207120200_regrades_by_capability.sql`, `20261207120300_extensions_by_capability.sql`, `20261208120000_office_hours_by_capability.sql`, `20261225110000_grading_automation_profiles_and_reminders.sql`, `20261226105000_review_assignment_writes_by_capability.sql`
 
 A **capability** is one action, such as `manage_review_assignments`. A **class role** is a bundle
 of capabilities in one class. Every class has four default roles (instructor, grader, student,
@@ -264,6 +264,15 @@ only, so a grader holds it only when an instructor gives it to their role, such 
   `review_assignments` SELECT and DELETE policies and the `review_assignment_rubric_parts` SELECT
   policy (`20261108120000_review_assignments_by_capability.sql`). Without it, a grader sees only
   their own review assignments, read-only.
+- **Creating and editing one review assignment**: Assign Single Review and the edit dialog on
+  Grading Assignments, through the `review_assignments` INSERT and UPDATE policies and the
+  `review_assignment_rubric_parts` INSERT, UPDATE and DELETE policies
+  (`20261226105000_review_assignment_writes_by_capability.sql`). A rubric part row must be in the
+  class of its review assignment. A direct write also follows the assignee rule below.
+- **Bulk Edit Due Dates and Clear Assignments**: `bulk_update_review_assignment_due_dates`, and
+  `clear_unfinished_review_assignments`, which Bulk Assign's Clear Unfinished Assignments also calls
+  (`20261226105000`). Both refused anyone but an instructor before. A refusal is 42501;
+  `clear_unfinished_review_assignments` reports it in its result's `error_code`.
 - **Bulk Assign and Reassign**: the two pages, their links on Grading Assignments, and the
   `bulk_assign_reviews` RPC they call. The RPC required the instructor role until
   `20261225110000_grading_automation_profiles_and_reminders.sql`; it refuses a caller without the
@@ -285,10 +294,9 @@ only, so a grader holds it only when an instructor gives it to their role, such 
   automation is turned on therefore keep those submissions from being assigned until the
   tombstones are cleared.
 
-These stay instructor-only: creating and editing one review assignment directly (the
-`review_assignments` INSERT and UPDATE policies, used by Assign Single Review and the edit dialog),
-and the functions `clear_unfinished_review_assignments`, `bulk_update_review_assignment_due_dates`
-and `get_grading_progress_for_assignment`, which still call `authorizeforclassinstructor`.
+`get_grading_progress_for_assignment` stays instructor-only. It still calls
+`authorizeforclassinstructor`, and the Grading Progress tab that uses it is shown only to
+instructors.
 
 In `bulk_assign_reviews` and the auto-assign engine, who can be given work follows
 `grade_submissions`, not `manage_review_assignments`: `bulk_assign_reviews` accepts as an assignee
@@ -297,9 +305,21 @@ engine's pool rule (`_class_review_assignee_profile_ids`), and refuses the whole
 anyone else, before it removes anything. So a "coordinator" role that holds
 `manage_review_assignments` without `grade_submissions` can hand out grading but can't assign a
 review to itself. Bulk Assign, the CLI and Reassign (for the grader the work moves to) draft only
-from such staff; Reassign can still move work away from anyone. The instructor-only direct writes
-above don't apply this rule: with Assign Single Review or the edit dialog, an instructor can still
-give a review to any grader or instructor of the class, a disabled one or a coordinator included.
+from such staff; Reassign can still move work away from anyone.
+
+Direct writes follow the same rule, for instructors too. The trigger
+`review_assignments_direct_write_rules` (`20261226105000`) refuses with 42501 a direct INSERT, or an
+UPDATE that changes the assignee, unless the assignee passes `_class_review_assignee_profile_ids` and
+has no grading conflict with the submission's student or a member of its group. It also refuses a
+row whose submission or rubric isn't one of its assignment's, or whose `submission_review_id` isn't
+the review of that submission for that rubric, so a self-review assignment can't be pointed at the
+student's grading review. An UPDATE that changes only the due date, or another column outside
+these, is not checked, so a review whose grader has since been disabled can still get a new due
+date. The trigger acts only on statements a signed-in user sends. SECURITY DEFINER functions such as
+`bulk_assign_reviews` and `finalize_submission_early` (which gives a student their self-review), the
+cron engine and the service role are not affected. Assign Single Review and the edit dialog offer
+only staff who pass (`reviewAssigneeOptions` in `lib/gradingAutomation.ts`), and the edit dialog
+also keeps the current assignee.
 `bulk_assign_reviews` also skips, and reports as `skipped_conflicts`, a draft whose assignee has a
 grading conflict with the submission's student or a member of its group, using
 `_submission_conflicted_grader_profile_ids`, the rule the auto-assign engine applies. When
