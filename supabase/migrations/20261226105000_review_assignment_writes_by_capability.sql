@@ -17,46 +17,64 @@
 --      policies, written like the SELECT and DELETE ones.
 --   3. review_assignment_rubric_parts: the instructor-only FOR ALL policy becomes INSERT, UPDATE and
 --      DELETE policies on the capability. SELECT already follows it ("Review assignment managers can
---      view rubric parts"). A part row must be in the class of its review assignment, so a holder
---      can't attach parts to another class's review assignment.
---   4. A trigger gives direct writes the assignee rule bulk_assign_reviews already applies (below).
+--      view rubric parts"). A part row must be in the class of its review assignment, and its rubric
+--      part must belong to the review assignment's rubric, as bulk_assign_reviews requires.
+--   4. A trigger puts rules on direct writes to review_assignments (below).
 --
--- Every capability is on the default instructor role, so instructors keep these actions. The new
--- assignee rule applies to them too. Default graders, students and admins don't hold
+-- Every capability is on the default instructor role, so instructors keep these actions. The
+-- trigger's rules apply to them too. Default graders, students and admins don't hold
 -- manage_review_assignments, so they gain nothing.
 --
--- The assignee rule. Head TAs are often students. bulk_assign_reviews and the auto-assign engine
--- give work only to active graders and instructors whose class role holds grade_submissions
--- (_class_review_assignee_profile_ids), and leave out a grader who has a grading conflict with the
--- submission's student or a member of its group (_submission_conflicted_grader_profile_ids). Without
--- the same rule, Assign Single Review and the edit dialog would be a way around both.
--- review_assignments_direct_write_rules runs BEFORE INSERT OR UPDATE and acts only when current_user
--- is 'authenticated', which is a statement a signed-in user sends through PostgREST. The trigger
--- function is SECURITY INVOKER, so inside a SECURITY DEFINER function current_user is the
--- function's owner: bulk_assign_reviews, the two functions that create self-review assignments
--- (finalize_submission_early and check_assignment_deadlines_passed) and the move to a new
--- submission when one is replaced are not affected. The cron engine runs as postgres and the CLI as
--- service_role.
--- It acts on every INSERT, and on an UPDATE that changes the assignee or what the review assignment
--- is for (class_id, assignment_id, submission_id, rubric_id, submission_review_id). So a due-date
--- change on a row whose assignee has since been disabled still saves.
+-- The trigger. review_assignments_direct_write_rules runs BEFORE INSERT OR UPDATE and acts only when
+-- current_user is 'authenticated', which is a statement a signed-in user sends through PostgREST.
+-- The trigger function is SECURITY INVOKER, so inside a SECURITY DEFINER function current_user is the
+-- function's owner. Every function that writes review_assignments is SECURITY DEFINER, so none is
+-- affected: bulk_assign_reviews, the two functions that create self-review assignments
+-- (finalize_submission_early and check_assignment_deadlines_passed), the extension and due-date
+-- functions, completion through check_and_complete_submission_review and
+-- complete_remaining_review_assignments, and the move to a new submission when one is replaced. The
+-- cron engine runs as postgres and the CLI as service_role. Each rule refuses with SQLSTATE 42501:
+--   * Class. An UPDATE can't change class_id. Permissive policies are combined per clause, so an
+--     assignee could pass USING through "Assignees can mark their review assignments as completed"
+--     and WITH CHECK through the capability policy of another class where they hold it, and move
+--     their own review assignment out of its class. submission_reviews_stay_with_their_submission
+--     refuses the same for submission reviews.
+--   * Capability, target and assignee. On an INSERT, and on an UPDATE that changes the assignee,
+--     assignment_id, submission_id, rubric_id or submission_review_id, the trigger calls
+--     _check_direct_review_assignment_write. It reads rows a signed-in user may not see, through
+--     helpers revoked from authenticated, so it is SECURITY DEFINER. It requires:
+--       - manage_review_assignments in the class. The policies check this too, but on an INSERT they
+--         run after BEFORE triggers. Checking first means the function tells a caller without the
+--         capability nothing about another grader, so it is safe to grant to authenticated. It also
+--         stops an assignee from moving their own review assignment, or handing it to someone else,
+--         while marking it complete: the assignee policy doesn't look at those columns.
+--       - a consistent target: the submission belongs to the row's assignment and class, the rubric
+--         to its assignment, and submission_review_id is the review of that submission for that
+--         rubric. authorize_for_submission_review_writable lets the assignee of a review
+--         assignment write its submission review, so without this a holder could point a student's
+--         self-review assignment at the student's own grading review.
+--       - bulk_assign_reviews' assignee rule. Head TAs are often students. bulk_assign_reviews and
+--         the auto-assign engine give work only to active graders and instructors whose class role
+--         holds grade_submissions (_class_review_assignee_profile_ids), and leave out a grader who
+--         has a grading conflict with the submission's student or a member of its group
+--         (_submission_conflicted_grader_profile_ids). Without the same rule, Assign Single Review
+--         and the edit dialog would be a way around both.
+--     An UPDATE that keeps the assignee and the target is not checked again, so a review whose
+--     assignee has since been disabled can still get a new due date.
+--   * Completion. An INSERT can't set completed_at or completed_by. An UPDATE that changes either is
+--     allowed only to the assignee (authorizeforprofile, as the assignee policy checks), with the
+--     assignee unchanged, and completed_by must be NULL or one of the caller's own profiles, which is
+--     the assignee policy's WITH CHECK. The review page writes exactly that when an assignee marks
+--     their review complete (components/ui/submission-review-toolbar.tsx). No control on Manage
+--     Review Assignments sets completion, so this holds for holders and instructors too.
+--   * Deadlines. Without manage_review_assignments in the class, an UPDATE can't change due_date,
+--     hard_deadline or release_date. The assignee policy lets an assignee update their own pending row
+--     to mark it complete and doesn't look at these columns, so a student past a self-review's hard
+--     deadline could move it while completing. Late tokens and extensions move these columns through
+--     SECURITY DEFINER functions.
+-- Holders can otherwise change the remaining columns of their class's review assignments directly:
+-- due_date, hard_deadline, release_date and max_allowable_late_tokens.
 --
--- The checks read rows a signed-in user may not see, through helpers revoked from authenticated,
--- so the trigger calls _check_direct_review_assignment_write (SECURITY DEFINER). Each refusal is
--- SQLSTATE 42501:
---   * The caller must hold manage_review_assignments in the class. The policies check this too, but
---     on an INSERT they run after BEFORE triggers. Checking first means the function tells a caller
---     without the capability nothing about another grader, so it is safe to grant to authenticated.
---     It also stops an assignee from moving their own review assignment to another submission while
---     marking it complete: "Assignees can mark their review assignments as completed" doesn't look
---     at submission_id.
---   * On an INSERT, or when what the row is for changes: the submission must belong to the row's
---     assignment and class, the rubric to its assignment, and submission_review_id must be the
---     review of that submission for that rubric. authorize_for_submission_review_writable lets the
---     assignee of a review assignment write its submission review, so without this a holder could
---     point a student's self-review assignment at the student's own grading review.
---   * The assignee must be in _class_review_assignee_profile_ids for the class, and not in
---     _submission_conflicted_grader_profile_ids for the submission.
 -- Self-review assignments get no exemption. Staff can't create or move one with these controls:
 -- Assign Single Review lists no self-review rubric, and the edit dialog changes only a self-review's
 -- due date. Students get theirs from the SECURITY DEFINER functions named above.
@@ -339,7 +357,9 @@ WITH CHECK (class_id IN (SELECT public.user_class_ids_with_capability('manage_re
 -- ---------------------------------------------------------------------------------------------
 -- The instructor-only FOR ALL policy from 20250512213308_add_rls_policies_for_reviews.sql (inlined
 -- in 20250917002948_optimize-submission-rls.sql). Its SELECT half is covered by "Review assignment
--- managers can view rubric parts", which instructors pass.
+-- managers can view rubric parts", which instructors pass. A written row must be in its review
+-- assignment's class, and its rubric part in that review assignment's rubric, which
+-- bulk_assign_reviews also requires ("Rubric part % does not belong to rubric %").
 DROP POLICY IF EXISTS "Instructors can manage review assignment rubric parts" ON public.review_assignment_rubric_parts;
 DROP POLICY IF EXISTS "Review assignment managers can create rubric parts" ON public.review_assignment_rubric_parts;
 DROP POLICY IF EXISTS "Review assignment managers can update rubric parts" ON public.review_assignment_rubric_parts;
@@ -353,8 +373,10 @@ WITH CHECK (
   AND EXISTS (
     SELECT 1
     FROM public.review_assignments ra
+    JOIN public.rubric_parts rp ON rp.rubric_id = ra.rubric_id
     WHERE ra.id = review_assignment_rubric_parts.review_assignment_id
       AND ra.class_id = review_assignment_rubric_parts.class_id
+      AND rp.id = review_assignment_rubric_parts.rubric_part_id
   )
 );
 
@@ -367,8 +389,10 @@ WITH CHECK (
   AND EXISTS (
     SELECT 1
     FROM public.review_assignments ra
+    JOIN public.rubric_parts rp ON rp.rubric_id = ra.rubric_id
     WHERE ra.id = review_assignment_rubric_parts.review_assignment_id
       AND ra.class_id = review_assignment_rubric_parts.class_id
+      AND rp.id = review_assignment_rubric_parts.rubric_part_id
   )
 );
 
@@ -378,12 +402,12 @@ FOR DELETE TO authenticated
 USING (class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')));
 
 -- ---------------------------------------------------------------------------------------------
--- 4. The assignee rule on direct writes
+-- 4. The rules on direct writes
 -- ---------------------------------------------------------------------------------------------
--- The checks, in the order the header lists them. p_target_changed is false only for an UPDATE
--- that changes the assignee and nothing about what the row is for; then the row's submission,
--- rubric and review are not checked again, so a row made before this migration can still be
--- handed to another grader.
+-- The capability, target and assignee checks, in the order the header lists them. p_target_changed
+-- is false only for an UPDATE that changes the assignee and nothing about what the row is for; then
+-- the row's submission, rubric and review are not checked again, so a row made before this
+-- migration can still be handed to another grader.
 CREATE OR REPLACE FUNCTION public._check_direct_review_assignment_write(
   p_class_id bigint,
   p_assignment_id bigint,
@@ -462,6 +486,8 @@ $$;
 REVOKE ALL ON FUNCTION public._check_direct_review_assignment_write(bigint, bigint, bigint, bigint, bigint, uuid, boolean) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public._check_direct_review_assignment_write(bigint, bigint, bigint, bigint, bigint, uuid, boolean) TO authenticated;
 
+-- The rules in the order the header lists them. It reads no table itself: authorizeforprofile and
+-- user_class_ids_with_capability are what the policies call.
 CREATE OR REPLACE FUNCTION public.review_assignments_direct_write_rules()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -472,31 +498,69 @@ DECLARE
 BEGIN
   -- Only statements run by a signed-in user. SECURITY DEFINER functions run as their owner, the
   -- cron engine as postgres and the service role as service_role, so none of them reaches the
-  -- checks.
+  -- rules.
   IF current_user <> 'authenticated' THEN
     RETURN NEW;
   END IF;
 
   IF TG_OP = 'INSERT' THEN
-    v_target_changed := true;
-  ELSE
-    v_target_changed := (NEW.class_id, NEW.assignment_id, NEW.submission_id, NEW.rubric_id, NEW.submission_review_id)
-      IS DISTINCT FROM (OLD.class_id, OLD.assignment_id, OLD.submission_id, OLD.rubric_id, OLD.submission_review_id);
-    -- The edit dialog sends the assignee with every save; an unchanged one is not checked again.
-    IF NOT v_target_changed AND NEW.assignee_profile_id IS NOT DISTINCT FROM OLD.assignee_profile_id THEN
-      RETURN NEW;
+    PERFORM public._check_direct_review_assignment_write(
+      NEW.class_id,
+      NEW.assignment_id,
+      NEW.submission_id,
+      NEW.rubric_id,
+      NEW.submission_review_id,
+      NEW.assignee_profile_id,
+      true
+    );
+    IF NEW.completed_at IS NOT NULL OR NEW.completed_by IS NOT NULL THEN
+      RAISE EXCEPTION 'A new review assignment can''t start out complete'
+        USING ERRCODE = 'insufficient_privilege';
     END IF;
+    RETURN NEW;
   END IF;
 
-  PERFORM public._check_direct_review_assignment_write(
-    NEW.class_id,
-    NEW.assignment_id,
-    NEW.submission_id,
-    NEW.rubric_id,
-    NEW.submission_review_id,
-    NEW.assignee_profile_id,
-    v_target_changed
-  );
+  -- Class.
+  IF NEW.class_id IS DISTINCT FROM OLD.class_id THEN
+    RAISE EXCEPTION 'A review assignment can''t move to another class'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  -- Capability, target and assignee. The edit dialog sends the assignee with every save; an
+  -- unchanged one is not checked again.
+  v_target_changed := (NEW.assignment_id, NEW.submission_id, NEW.rubric_id, NEW.submission_review_id)
+    IS DISTINCT FROM (OLD.assignment_id, OLD.submission_id, OLD.rubric_id, OLD.submission_review_id);
+  IF v_target_changed OR NEW.assignee_profile_id IS DISTINCT FROM OLD.assignee_profile_id THEN
+    PERFORM public._check_direct_review_assignment_write(
+      NEW.class_id,
+      NEW.assignment_id,
+      NEW.submission_id,
+      NEW.rubric_id,
+      NEW.submission_review_id,
+      NEW.assignee_profile_id,
+      v_target_changed
+    );
+  END IF;
+
+  -- Completion.
+  IF (NEW.completed_at, NEW.completed_by) IS DISTINCT FROM (OLD.completed_at, OLD.completed_by)
+     AND (
+       NEW.assignee_profile_id IS DISTINCT FROM OLD.assignee_profile_id
+       OR public.authorizeforprofile(OLD.assignee_profile_id) IS NOT TRUE
+       OR (NEW.completed_by IS NOT NULL AND public.authorizeforprofile(NEW.completed_by) IS NOT TRUE)
+     ) THEN
+    RAISE EXCEPTION 'Only the assignee can mark a review assignment complete or reopen it, and only as themselves'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  -- Deadlines.
+  IF (NEW.due_date, NEW.hard_deadline, NEW.release_date)
+       IS DISTINCT FROM (OLD.due_date, OLD.hard_deadline, OLD.release_date)
+     AND (NEW.class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))) IS NOT TRUE THEN
+    RAISE EXCEPTION 'Changing a review assignment''s due date, hard deadline or release date needs the manage_review_assignments capability in this class'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
   RETURN NEW;
 END;
 $$;
@@ -505,6 +569,8 @@ REVOKE ALL ON FUNCTION public.review_assignments_direct_write_rules() FROM PUBLI
 
 DROP TRIGGER IF EXISTS review_assignments_direct_write_rules ON public.review_assignments;
 CREATE TRIGGER review_assignments_direct_write_rules
-BEFORE INSERT OR UPDATE OF assignee_profile_id, class_id, assignment_id, submission_id, rubric_id, submission_review_id
+BEFORE INSERT OR UPDATE OF
+  assignee_profile_id, class_id, assignment_id, submission_id, rubric_id, submission_review_id,
+  completed_at, completed_by, due_date, hard_deadline, release_date
 ON public.review_assignments
 FOR EACH ROW EXECUTE FUNCTION public.review_assignments_direct_write_rules();

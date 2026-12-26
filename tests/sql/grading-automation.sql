@@ -1778,7 +1778,12 @@ END $$;
 --    submission review doesn't match. A due-date change on a row whose assignee has since been
 --    disabled still saves. bulk_assign_reviews and finalize_submission_early (which gives a
 --    student their self-review) are not affected, and a self-review assignment can't be pointed at
---    the student's grading review.
+--    the student's grading review. A rubric part row must use a part of its review assignment's
+--    rubric. Only the assignee marks a review assignment complete or reopens it, as themselves, and
+--    no row starts out complete, even for g2, the coordinator and the instructor. Nobody moves a
+--    review assignment to another class, not even an assignee who holds the capability there. Without
+--    the capability, an assignee can't change their due date while completing, even when the hard
+--    deadline has passed.
 -- ---------------------------------------------------------------------------------------------
 CREATE FUNCTION pg_temp.expect_error(p_sql text, p_state text, p_message text, msg text) RETURNS void
 LANGUAGE plpgsql AS $$
@@ -1818,6 +1823,7 @@ DECLARE
   v_rubric bigint;
   v_self_rubric bigint;
   v_part bigint;
+  v_self_part bigint;
   v_sub_s1 bigint;
   v_sub_s2 bigint;
   v_sub_tok bigint;
@@ -1857,6 +1863,9 @@ BEGIN
   INSERT INTO public.rubric_parts (assignment_id, rubric_id, class_id, name, ordinal)
   VALUES (v_a, v_rubric, 991101, 'DW P1', 1)
   RETURNING id INTO v_part;
+  INSERT INTO public.rubric_parts (assignment_id, rubric_id, class_id, name, ordinal)
+  VALUES (v_a, v_self_rubric, 991101, 'DW Self P1', 1)
+  RETURNING id INTO v_self_part;
 
   INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
   VALUES (v_a, 991101, pg_temp.p(9), 'org/dw1', 'shadw1', 1, 1, true, now() - interval '2 days')
@@ -1885,6 +1894,7 @@ BEGIN
 
   INSERT INTO fx (k, v_bigint) VALUES
     ('dw_a', v_a), ('dw_rubric', v_rubric), ('dw_self_rubric', v_self_rubric), ('dw_part', v_part),
+    ('dw_self_part', v_self_part),
     ('dw_sub_s1', v_sub_s1), ('dw_sub_s2', v_sub_s2), ('dw_sub_tok', v_sub_tok), ('dw_sub_drop', v_sub_drop);
   INSERT INTO fx (k, v_bigint)
   SELECT 'dw_sr_' || CASE s.id WHEN v_sub_s1 THEN 's1' WHEN v_sub_s2 THEN 's2' WHEN v_sub_tok THEN 'tok' ELSE 'drop' END
@@ -1977,10 +1987,12 @@ BEGIN
   UPDATE public.review_assignments SET due_date = now() + interval '9 days' WHERE id = v_ra_inst;
   GET DIAGNOSTICS v_n = ROW_COUNT;
   PERFORM pg_temp.ok(v_n = 0, 'a grader without manage_review_assignments cannot change another''s review assignment: ' || v_n);
-  -- On their own, the assignee policy allows only marking it complete.
-  PERFORM pg_temp.expect_state(
+  -- On their own, the assignee policy allows only marking it complete, and the trigger refuses a
+  -- new due date first.
+  PERFORM pg_temp.expect_error(
     format('UPDATE public.review_assignments SET due_date = now() + interval ''9 days'' WHERE id = %s', v_ra_g1),
     '42501',
+    'Changing a review assignment''s due date, hard deadline or release date needs the manage_review_assignments capability in this class',
     'a grader without manage_review_assignments cannot change the due date of their own review assignment'
   );
   -- That policy doesn't look at submission_id, so the trigger refuses the move.
@@ -2048,6 +2060,7 @@ DECLARE
   v_a bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_a');
   v_rubric bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_rubric');
   v_part bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_part');
+  v_self_part bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_self_part');
   v_sub_s1 bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_sub_s1');
   v_sub_s2 bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_sub_s2');
   v_sr_s1 bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_sr_s1');
@@ -2080,6 +2093,17 @@ BEGIN
     (SELECT array_agg(rubric_part_id) FROM public.review_assignment_rubric_parts WHERE review_assignment_id = v_ra)
       = ARRAY[v_part],
     'a holder of manage_review_assignments adds a rubric part to a review assignment'
+  );
+  -- Only a part of the review assignment's own rubric, as bulk_assign_reviews requires.
+  PERFORM pg_temp.expect_state(
+    format('INSERT INTO public.review_assignment_rubric_parts (review_assignment_id, rubric_part_id, class_id) VALUES (%s, %s, 991101)', v_ra, v_self_part),
+    '42501',
+    'a rubric part of another rubric cannot be added to a review assignment'
+  );
+  PERFORM pg_temp.expect_state(
+    format('UPDATE public.review_assignment_rubric_parts SET rubric_part_id = %s WHERE review_assignment_id = %s', v_self_part, v_ra),
+    '42501',
+    'a review assignment''s rubric part row cannot be changed to a part of another rubric'
   );
   DELETE FROM public.review_assignment_rubric_parts WHERE review_assignment_id = v_ra;
   GET DIAGNOSTICS v_n = ROW_COUNT;
@@ -2329,6 +2353,224 @@ BEGIN
 END $$;
 RESET ROLE;
 DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+-- Completion: only the assignee marks a review assignment complete or reopens it, as themselves,
+-- and no row starts out complete. Holding manage_review_assignments doesn't change that: g2, the
+-- coordinator and the instructor are refused on others' rows.
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  v_a bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_a');
+  v_rubric bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_rubric');
+  v_sub_s2 bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_sub_s2');
+  v_sr_s2 bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_sr_s2');
+  v_self_ra bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_ra_self');
+  v_own bigint;
+  v_n integer;
+  v_complete text := 'Only the assignee can mark a review assignment complete or reopen it, and only as themselves';
+  v_new_complete text := 'A new review assignment can''t start out complete';
+BEGIN
+  -- g2 gives itself a review of s2's submission, then tries to add one that is already complete.
+  PERFORM pg_temp.as_user(pg_temp.u('g2'));
+  INSERT INTO public.review_assignments (assignee_profile_id, class_id, assignment_id, submission_id, submission_review_id, rubric_id, due_date)
+  VALUES (pg_temp.p(5), 991101, v_a, v_sub_s2, v_sr_s2, v_rubric, now() + interval '1 day')
+  RETURNING id INTO v_own;
+  PERFORM pg_temp.expect_error(
+    format(
+      'INSERT INTO public.review_assignments (assignee_profile_id, class_id, assignment_id, submission_id, '
+      'submission_review_id, rubric_id, due_date, completed_at, completed_by) '
+      'VALUES (%L, 991101, %s, %s, %s, %s, now() + interval ''1 day'', now(), %L)',
+      pg_temp.p(3), v_a, v_sub_s2, v_sr_s2, v_rubric, pg_temp.p(5)
+    ),
+    '42501', v_new_complete, 'a Head TA cannot add a review assignment that is already complete');
+  PERFORM pg_temp.expect_error(
+    format('UPDATE public.review_assignments SET completed_at = now(), completed_by = %L WHERE id = %s', pg_temp.p(5), v_self_ra),
+    '42501', v_complete, 'a Head TA cannot complete a student''s self-review as themselves');
+  PERFORM pg_temp.expect_error(
+    format('UPDATE public.review_assignments SET completed_at = now(), completed_by = %L WHERE id = %s', pg_temp.p(11), v_self_ra),
+    '42501', v_complete, 'a Head TA cannot complete a student''s self-review as the student');
+
+  PERFORM pg_temp.as_user(pg_temp.u('g_coord'));
+  PERFORM pg_temp.expect_error(
+    format('UPDATE public.review_assignments SET completed_at = now(), completed_by = %L WHERE id = %s', pg_temp.p(17), v_own),
+    '42501', v_complete, 'a coordinator cannot complete a grader''s review');
+
+  PERFORM pg_temp.as_user(pg_temp.u('inst'));
+  PERFORM pg_temp.expect_error(
+    format(
+      'INSERT INTO public.review_assignments (assignee_profile_id, class_id, assignment_id, submission_id, '
+      'submission_review_id, rubric_id, due_date, completed_at, completed_by) '
+      'VALUES (%L, 991101, %s, %s, %s, %s, now() + interval ''1 day'', now(), %L)',
+      pg_temp.p(1), v_a, v_sub_s2, v_sr_s2, v_rubric, pg_temp.p(1)
+    ),
+    '42501', v_new_complete, 'an instructor cannot add a review assignment that is already complete');
+  PERFORM pg_temp.expect_error(
+    format('UPDATE public.review_assignments SET completed_at = now(), completed_by = %L WHERE id = %s', pg_temp.p(5), v_own),
+    '42501', v_complete, 'an instructor cannot complete a grader''s review as the grader');
+  PERFORM pg_temp.expect_error(
+    format('UPDATE public.review_assignments SET completed_at = now(), completed_by = %L WHERE id = %s', pg_temp.p(1), v_own),
+    '42501', v_complete, 'an instructor cannot complete a grader''s review as themselves');
+  -- The instructor sees every review assignment in the class.
+  PERFORM pg_temp.ok(
+    NOT EXISTS (SELECT 1 FROM public.review_assignments WHERE assignment_id = v_a AND completed_at IS NOT NULL),
+    'no refused completion went through, and no completed row was added'
+  );
+
+  -- The assignee completes their own, as themselves. check_and_complete_submission_review (SECURITY
+  -- DEFINER) also completes the other pending review of s2's submission, so it is checked above.
+  PERFORM pg_temp.as_user(pg_temp.u('g2'));
+  UPDATE public.review_assignments SET completed_at = now(), completed_by = pg_temp.p(5) WHERE id = v_own;
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  PERFORM pg_temp.ok(v_n = 1, 'the assignee completes their own review assignment: ' || v_n);
+
+  PERFORM pg_temp.as_user(pg_temp.u('inst'));
+  PERFORM pg_temp.expect_error(
+    format('UPDATE public.review_assignments SET completed_at = NULL, completed_by = NULL WHERE id = %s', v_own),
+    '42501', v_complete, 'an instructor cannot reopen a grader''s review');
+  PERFORM pg_temp.as_user(pg_temp.u('g2'));
+  PERFORM pg_temp.expect_error(
+    format('UPDATE public.review_assignments SET completed_by = %L WHERE id = %s', pg_temp.p(1), v_own),
+    '42501', v_complete, 'the assignee cannot record someone else as having completed it');
+  UPDATE public.review_assignments SET completed_at = NULL, completed_by = NULL WHERE id = v_own;
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  PERFORM pg_temp.ok(v_n = 1, 'an assignee who holds the capability reopens their own review assignment: ' || v_n);
+END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+-- Class 991102, where s2 is a Head TA (a grader on a role with manage_review_assignments and
+-- grade_submissions) and the outsider a student with a submission and its grading review.
+DO $$
+DECLARE
+  v_role bigint;
+  v_srs bigint;
+  v_a bigint;
+  v_rubric bigint;
+  v_sub bigint;
+  v_sr bigint;
+BEGIN
+  INSERT INTO public.profiles (id, class_id, is_private_profile, name) VALUES
+    (pg_temp.p(21), 991102, true, 'ga-p21'), (pg_temp.p(22), 991102, false, 'ga-p22'),
+    (pg_temp.p(23), 991102, true, 'ga-p23'), (pg_temp.p(24), 991102, false, 'ga-p24');
+  INSERT INTO public.user_roles (user_id, class_id, role, private_profile_id, public_profile_id, disabled) VALUES
+    (pg_temp.u('s2'), 991102, 'grader', pg_temp.p(21), pg_temp.p(22), false),
+    (pg_temp.u('outsider'), 991102, 'student', pg_temp.p(23), pg_temp.p(24), false);
+  INSERT INTO public.class_roles (class_id, name) VALUES (991102, 'GA Other Head TA') RETURNING id INTO v_role;
+  INSERT INTO public.role_capabilities (role_id, capability)
+  SELECT v_role, c
+  FROM unnest(ARRAY['manage_review_assignments', 'grade_submissions']) AS c
+  WHERE NOT EXISTS (SELECT 1 FROM public.role_capabilities rc WHERE rc.role_id = v_role AND rc.capability = c);
+  UPDATE public.user_roles SET class_role_id = v_role WHERE user_id = pg_temp.u('s2') AND class_id = 991102;
+
+  INSERT INTO public.assignment_self_review_settings (class_id) VALUES (991102) RETURNING id INTO v_srs;
+  INSERT INTO public.assignments (
+    class_id, title, slug, description, release_date, due_date, total_points, autograder_points,
+    group_config, self_review_setting_id, max_late_tokens, require_tokens_before_due_date, skip_repo_setup
+  ) VALUES (
+    991102, 'HW Other Class', 'hw-other-991102', 'desc',
+    now() - interval '5 days', now() + interval '3 days', 100, 0,
+    'individual', v_srs, 0, true, true
+  ) RETURNING id INTO v_a;
+  SELECT grading_rubric_id INTO v_rubric FROM public.assignments WHERE id = v_a;
+  IF v_rubric IS NULL THEN
+    INSERT INTO public.rubrics (assignment_id, class_id, name, review_round)
+    VALUES (v_a, 991102, 'Grading Rubric', 'grading-review')
+    RETURNING id INTO v_rubric;
+    UPDATE public.assignments SET grading_rubric_id = v_rubric WHERE id = v_a;
+  END IF;
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES (v_a, 991102, pg_temp.p(23), 'org/other1', 'shaother1', 1, 1, true, now() - interval '2 days')
+  RETURNING id INTO v_sub;
+  INSERT INTO public.submission_reviews (total_score, total_autograde_score, released, tweak, class_id, submission_id, name, rubric_id)
+  SELECT 0, 0, false, 0, 991102, v_sub, 'Grading Rubric', v_rubric
+  WHERE NOT EXISTS (SELECT 1 FROM public.submission_reviews WHERE submission_id = v_sub AND rubric_id = v_rubric);
+  SELECT id INTO v_sr FROM public.submission_reviews WHERE submission_id = v_sub AND rubric_id = v_rubric;
+
+  INSERT INTO fx (k, v_bigint) VALUES
+    ('y_a', v_a), ('y_rubric', v_rubric), ('y_sub', v_sub), ('y_sr', v_sr);
+END $$;
+
+-- s2's self-review assignment in 991101 is still pending, so the assignee policy's USING lets s2
+-- update it, and the capability policy's WITH CHECK would accept it in 991102. Pointed at a
+-- consistent 991102 review with an assignee who can take it, it would pass every other rule.
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  v_self_ra bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_ra_self');
+BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u('s2'));
+  PERFORM pg_temp.ok(
+    991102 IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))
+    AND NOT (991101 IN (SELECT public.user_class_ids_with_capability('manage_review_assignments')))
+    AND EXISTS (SELECT 1 FROM public.review_assignments WHERE id = v_self_ra AND completed_at IS NULL),
+    'fixture: s2 manages review assignments in 991102 only, and sees its pending self-review in 991101'
+  );
+  PERFORM pg_temp.expect_error(
+    format(
+      'UPDATE public.review_assignments SET class_id = 991102, assignment_id = %s, submission_id = %s, '
+      'rubric_id = %s, submission_review_id = %s, assignee_profile_id = %L WHERE id = %s',
+      (SELECT v_bigint FROM fx WHERE k = 'y_a'), (SELECT v_bigint FROM fx WHERE k = 'y_sub'),
+      (SELECT v_bigint FROM fx WHERE k = 'y_rubric'), (SELECT v_bigint FROM fx WHERE k = 'y_sr'),
+      pg_temp.p(21), v_self_ra
+    ),
+    '42501',
+    'A review assignment can''t move to another class',
+    'an assignee who holds the capability in another class cannot move their review assignment there'
+  );
+END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+-- The self-review's hard deadline has passed.
+DO $$
+DECLARE
+  v_self_ra bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_ra_self');
+BEGIN
+  PERFORM pg_temp.ok(
+    (SELECT class_id = 991101 AND assignee_profile_id = pg_temp.p(11) FROM public.review_assignments WHERE id = v_self_ra),
+    'the self-review assignment stayed in its class with its student'
+  );
+  UPDATE public.review_assignments SET due_date = now() - interval '1 hour' WHERE id = v_self_ra;
+  PERFORM pg_temp.ok(
+    (SELECT hard_deadline FROM public.review_assignments WHERE id = v_self_ra),
+    'fixture: a self-review assignment has a hard deadline'
+  );
+END $$;
+
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  v_self_ra bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_ra_self');
+  v_n integer;
+BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u('s2'));
+  PERFORM pg_temp.expect_error(
+    format(
+      'UPDATE public.review_assignments SET completed_at = now(), completed_by = %L, '
+      'due_date = now() + interval ''30 days'', hard_deadline = false WHERE id = %s',
+      pg_temp.p(11), v_self_ra
+    ),
+    '42501',
+    'Changing a review assignment''s due date, hard deadline or release date needs the manage_review_assignments capability in this class',
+    'a student past the hard deadline cannot move their self-review''s due date while completing it'
+  );
+  UPDATE public.review_assignments SET completed_at = now(), completed_by = pg_temp.p(11) WHERE id = v_self_ra;
+  GET DIAGNOSTICS v_n = ROW_COUNT;
+  PERFORM pg_temp.ok(v_n = 1, 'the student still completes their own self-review: ' || v_n);
+END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+DO $$
+DECLARE
+  v_self_ra bigint := (SELECT v_bigint FROM fx WHERE k = 'dw_ra_self');
+BEGIN
+  PERFORM pg_temp.ok(
+    (SELECT due_date = now() - interval '1 hour' AND hard_deadline AND completed_by = pg_temp.p(11)
+     FROM public.review_assignments WHERE id = v_self_ra),
+    'the self-review kept its due date and hard deadline, and is complete'
+  );
+END $$;
 
 -- No write policy on the two tables still asks for the instructor role, and the new ones exist.
 DO $$
