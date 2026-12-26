@@ -45,12 +45,13 @@
 --      submission whose files have not landed (ingestion_pending, or an upload with no files yet);
 --      the readiness baseline on the new due date; a zero offset when deadline_offset is NULL
 --      (it made the due date NULL and failed the run); and a bounded lookback for long extensions
---      (see the function).
+--      (see the function). Each class runs in its own exception block: an error in one class undoes
+--      that class's writes for the run and is logged as a WARNING, and the other classes go on.
 --
 -- Not here: the group-deadline rule itself (calculate_final_due_date), early-finalization caps and
 -- re-finalization, and readiness gating for PR ingestion leases. Those belong to the deadline and
--- ingestion PRs. Self-review resyncs on lab schedule, lab-section and group-membership changes are not
--- added here either.
+-- ingestion PRs. Existing self-reviews do not move when a student's lab section, lab meetings, lab
+-- time zone or group changes (owner decision); only the coding deadline's own changes move them.
 --
 -- Authorization: calculate_final_due_date raises 42501 when the JWT caller may not read the deadline
 -- (_due_date_lookup_allowed). The triggers here run inside other users' writes, so every call is
@@ -618,174 +619,188 @@ BEGIN
         GROUP BY a.class_id
         ORDER BY a.class_id
     LOOP
-        WITH eligible_assignments AS MATERIALIZED (
+        -- Each class in its own block, i.e. a subtransaction. An error undoes only this class's
+        -- writes in this run (the submission reviews and review assignments of its one statement),
+        -- is logged as a WARNING to the Postgres log, as run_grading_automation_cron_proc does, and
+        -- the loop goes on; the class is tried again next minute. Nothing in the run relies on an
+        -- error aborting it: the cron sets no lock_timeout and takes no advisory lock, a lock
+        -- timeout or deadlock in one class says nothing about the others, and locks taken in a
+        -- block that fails are released with it. OTHERS does not match query_canceled, so a
+        -- statement_timeout or a cancel still stops the whole run.
+        BEGIN
+            WITH eligible_assignments AS MATERIALIZED (
+                SELECT
+                    a.id AS assignment_id,
+                    a.class_id,
+                    a.self_review_rubric_id,
+                    ars.deadline_offset,
+                    ars.release_at
+                FROM public.assignments a
+                INNER JOIN public.assignment_self_review_settings ars ON ars.id = a.self_review_setting_id
+                WHERE a.id = ANY (v_class.assignment_ids)
+            ),
+            students_without_review_assignments AS MATERIALIZED (
+                -- Pre-filter (student, assignment) pairs without a review assignment.
+                SELECT DISTINCT
+                    ur.private_profile_id AS student_profile_id,
+                    ur.class_id,
+                    ea.assignment_id,
+                    ea.self_review_rubric_id,
+                    ea.deadline_offset,
+                    ea.release_at
+                FROM public.user_roles ur
+                CROSS JOIN eligible_assignments ea
+                WHERE ur.role = 'student'
+                    AND ur.disabled = false
+                    AND ur.class_id = ea.class_id
+                    AND NOT EXISTS (
+                        SELECT 1 FROM public.review_assignments ra
+                        WHERE ra.assignment_id = ea.assignment_id
+                            AND ra.assignee_profile_id = ur.private_profile_id
+                    )
+            ),
+            students_past_deadline AS MATERIALIZED (
+                -- Individual submissions. Skipped: files not landed yet (ingestion_pending, or an upload
+                -- with no files). A student in a group has no active individual submission
+                -- (20260424200000's join trigger and guard), so the group branch covers them.
+                SELECT DISTINCT
+                    sw.assignment_id,
+                    sw.class_id,
+                    sw.self_review_rubric_id,
+                    sw.deadline_offset,
+                    sw.release_at,
+                    sw.student_profile_id,
+                    s.id AS submission_id,
+                    NULL::bigint AS assignment_group_id
+                FROM students_without_review_assignments sw
+                INNER JOIN public.submissions s ON (
+                    s.assignment_id = sw.assignment_id
+                    AND s.profile_id = sw.student_profile_id
+                    AND s.is_active = true
+                    AND s.assignment_group_id IS NULL
+                    AND NOT s.ingestion_pending
+                )
+                WHERE (
+                    s.submitted_via IS DISTINCT FROM 'upload'
+                    OR EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
+                )
+                AND (
+                    (sw.release_at IS NOT NULL AND sw.release_at <= NOW())
+                    OR (
+                        sw.release_at IS NULL
+                        AND public.calculate_final_due_date(sw.assignment_id, sw.student_profile_id, NULL) <= NOW()
+                    )
+                )
+
+                UNION ALL
+
+                -- Group submissions (same readiness checks).
+                SELECT DISTINCT
+                    sw.assignment_id,
+                    sw.class_id,
+                    sw.self_review_rubric_id,
+                    sw.deadline_offset,
+                    sw.release_at,
+                    agm.profile_id AS student_profile_id,
+                    s.id AS submission_id,
+                    s.assignment_group_id
+                FROM students_without_review_assignments sw
+                INNER JOIN public.assignment_groups_members agm ON (
+                    agm.profile_id = sw.student_profile_id
+                    AND agm.assignment_id = sw.assignment_id
+                )
+                INNER JOIN public.submissions s ON (
+                    s.assignment_group_id = agm.assignment_group_id
+                    AND s.assignment_id = agm.assignment_id
+                    AND s.is_active = true
+                    AND NOT s.ingestion_pending
+                )
+                WHERE (
+                    s.submitted_via IS DISTINCT FROM 'upload'
+                    OR EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
+                )
+                AND (
+                    (sw.release_at IS NOT NULL AND sw.release_at <= NOW())
+                    OR (
+                        sw.release_at IS NULL
+                        AND public.calculate_final_due_date(sw.assignment_id, agm.profile_id, s.assignment_group_id) <= NOW()
+                    )
+                )
+            ),
+            missing_submission_reviews AS (
+                -- One row per (submission, rubric): group members who pass the deadline in the same run
+                -- share it. ON CONFLICT covers a row finalize_submission_early wrote concurrently.
+                INSERT INTO public.submission_reviews (total_score, released, tweak, class_id, submission_id, name, rubric_id)
+                SELECT DISTINCT ON (spd.submission_id, spd.self_review_rubric_id)
+                    0, false, 0,
+                    spd.class_id,
+                    spd.submission_id,
+                    'Self Review',
+                    spd.self_review_rubric_id
+                FROM students_past_deadline spd
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM public.submission_reviews sr
+                    WHERE sr.submission_id = spd.submission_id
+                        AND sr.rubric_id = spd.self_review_rubric_id
+                )
+                ORDER BY spd.submission_id, spd.self_review_rubric_id
+                ON CONFLICT (submission_id, rubric_id) DO NOTHING
+                RETURNING id, submission_id, rubric_id
+            ),
+            all_submission_reviews AS (
+                -- The final INSERT cannot see rows the CTE above wrote, so take them from RETURNING.
+                SELECT msr.id, msr.submission_id, msr.rubric_id FROM missing_submission_reviews msr
+                UNION ALL
+                SELECT sr.id, sr.submission_id, sr.rubric_id
+                FROM public.submission_reviews sr
+                WHERE EXISTS (
+                    SELECT 1 FROM students_past_deadline spd
+                    WHERE spd.submission_id = sr.submission_id
+                        AND spd.self_review_rubric_id = sr.rubric_id
+                )
+            )
+            -- Create review assignments for every student past their deadline.
+            INSERT INTO public.review_assignments (
+                due_date,
+                assignee_profile_id,
+                submission_id,
+                submission_review_id,
+                assignment_id,
+                rubric_id,
+                class_id
+            )
             SELECT
-                a.id AS assignment_id,
-                a.class_id,
-                a.self_review_rubric_id,
-                ars.deadline_offset,
-                ars.release_at
-            FROM public.assignments a
-            INNER JOIN public.assignment_self_review_settings ars ON ars.id = a.self_review_setting_id
-            WHERE a.id = ANY (v_class.assignment_ids)
-        ),
-        students_without_review_assignments AS MATERIALIZED (
-            -- Pre-filter (student, assignment) pairs without a review assignment.
-            SELECT DISTINCT
-                ur.private_profile_id AS student_profile_id,
-                ur.class_id,
-                ea.assignment_id,
-                ea.self_review_rubric_id,
-                ea.deadline_offset,
-                ea.release_at
-            FROM public.user_roles ur
-            CROSS JOIN eligible_assignments ea
-            WHERE ur.role = 'student'
-                AND ur.disabled = false
-                AND ur.class_id = ea.class_id
-                AND NOT EXISTS (
-                    SELECT 1 FROM public.review_assignments ra
-                    WHERE ra.assignment_id = ea.assignment_id
-                        AND ra.assignee_profile_id = ur.private_profile_id
-                )
-        ),
-        students_past_deadline AS MATERIALIZED (
-            -- Individual submissions. Skipped: files not landed yet (ingestion_pending, or an upload
-            -- with no files). A student in a group has no active individual submission
-            -- (20260424200000's join trigger and guard), so the group branch covers them.
-            SELECT DISTINCT
-                sw.assignment_id,
-                sw.class_id,
-                sw.self_review_rubric_id,
-                sw.deadline_offset,
-                sw.release_at,
-                sw.student_profile_id,
-                s.id AS submission_id,
-                NULL::bigint AS assignment_group_id
-            FROM students_without_review_assignments sw
-            INNER JOIN public.submissions s ON (
-                s.assignment_id = sw.assignment_id
-                AND s.profile_id = sw.student_profile_id
-                AND s.is_active = true
-                AND s.assignment_group_id IS NULL
-                AND NOT s.ingestion_pending
-            )
-            WHERE (
-                s.submitted_via IS DISTINCT FROM 'upload'
-                OR EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
-            )
-            AND (
-                (sw.release_at IS NOT NULL AND sw.release_at <= NOW())
-                OR (
-                    sw.release_at IS NULL
-                    AND public.calculate_final_due_date(sw.assignment_id, sw.student_profile_id, NULL) <= NOW()
-                )
-            )
-
-            UNION ALL
-
-            -- Group submissions (same readiness checks).
-            SELECT DISTINCT
-                sw.assignment_id,
-                sw.class_id,
-                sw.self_review_rubric_id,
-                sw.deadline_offset,
-                sw.release_at,
-                agm.profile_id AS student_profile_id,
-                s.id AS submission_id,
-                s.assignment_group_id
-            FROM students_without_review_assignments sw
-            INNER JOIN public.assignment_groups_members agm ON (
-                agm.profile_id = sw.student_profile_id
-                AND agm.assignment_id = sw.assignment_id
-            )
-            INNER JOIN public.submissions s ON (
-                s.assignment_group_id = agm.assignment_group_id
-                AND s.assignment_id = agm.assignment_id
-                AND s.is_active = true
-                AND NOT s.ingestion_pending
-            )
-            WHERE (
-                s.submitted_via IS DISTINCT FROM 'upload'
-                OR EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
-            )
-            AND (
-                (sw.release_at IS NOT NULL AND sw.release_at <= NOW())
-                OR (
-                    sw.release_at IS NULL
-                    AND public.calculate_final_due_date(sw.assignment_id, agm.profile_id, s.assignment_group_id) <= NOW()
-                )
-            )
-        ),
-        missing_submission_reviews AS (
-            -- One row per (submission, rubric): group members who pass the deadline in the same run
-            -- share it. ON CONFLICT covers a row finalize_submission_early wrote concurrently.
-            INSERT INTO public.submission_reviews (total_score, released, tweak, class_id, submission_id, name, rubric_id)
-            SELECT DISTINCT ON (spd.submission_id, spd.self_review_rubric_id)
-                0, false, 0,
-                spd.class_id,
+                CASE
+                    WHEN spd.release_at IS NOT NULL
+                        THEN spd.release_at + (INTERVAL '1 hour' * COALESCE(spd.deadline_offset, 0))
+                    ELSE public._self_review_readiness_baseline(
+                            spd.submission_id,
+                            public.calculate_final_due_date(spd.assignment_id, spd.student_profile_id, spd.assignment_group_id)
+                        ) + (INTERVAL '1 hour' * COALESCE(spd.deadline_offset, 0))
+                END,
+                spd.student_profile_id,
                 spd.submission_id,
-                'Self Review',
-                spd.self_review_rubric_id
+                sr.id,
+                spd.assignment_id,
+                spd.self_review_rubric_id,
+                spd.class_id
             FROM students_past_deadline spd
-            WHERE NOT EXISTS (
-                SELECT 1 FROM public.submission_reviews sr
-                WHERE sr.submission_id = spd.submission_id
-                    AND sr.rubric_id = spd.self_review_rubric_id
+            INNER JOIN all_submission_reviews sr ON (
+                sr.submission_id = spd.submission_id
+                AND sr.rubric_id = spd.self_review_rubric_id
             )
-            ORDER BY spd.submission_id, spd.self_review_rubric_id
-            ON CONFLICT (submission_id, rubric_id) DO NOTHING
-            RETURNING id, submission_id, rubric_id
-        ),
-        all_submission_reviews AS (
-            -- The final INSERT cannot see rows the CTE above wrote, so take them from RETURNING.
-            SELECT msr.id, msr.submission_id, msr.rubric_id FROM missing_submission_reviews msr
-            UNION ALL
-            SELECT sr.id, sr.submission_id, sr.rubric_id
-            FROM public.submission_reviews sr
-            WHERE EXISTS (
-                SELECT 1 FROM students_past_deadline spd
-                WHERE spd.submission_id = sr.submission_id
-                    AND spd.self_review_rubric_id = sr.rubric_id
-            )
-        )
-        -- Create review assignments for every student past their deadline.
-        INSERT INTO public.review_assignments (
-            due_date,
-            assignee_profile_id,
-            submission_id,
-            submission_review_id,
-            assignment_id,
-            rubric_id,
-            class_id
-        )
-        SELECT
-            CASE
-                WHEN spd.release_at IS NOT NULL
-                    THEN spd.release_at + (INTERVAL '1 hour' * COALESCE(spd.deadline_offset, 0))
-                ELSE public._self_review_readiness_baseline(
-                        spd.submission_id,
-                        public.calculate_final_due_date(spd.assignment_id, spd.student_profile_id, spd.assignment_group_id)
-                    ) + (INTERVAL '1 hour' * COALESCE(spd.deadline_offset, 0))
-            END,
-            spd.student_profile_id,
-            spd.submission_id,
-            sr.id,
-            spd.assignment_id,
-            spd.self_review_rubric_id,
-            spd.class_id
-        FROM students_past_deadline spd
-        INNER JOIN all_submission_reviews sr ON (
-            sr.submission_id = spd.submission_id
-            AND sr.rubric_id = spd.self_review_rubric_id
-        )
-        ON CONFLICT (assignee_profile_id, submission_review_id) DO NOTHING;
+            ON CONFLICT (assignee_profile_id, submission_review_id) DO NOTHING;
+        EXCEPTION WHEN OTHERS THEN
+            RAISE WARNING 'check_assignment_deadlines_passed: class % failed: % (SQLSTATE %)',
+                v_class.class_id, SQLERRM, SQLSTATE;
+        END;
     END LOOP;
 END;
 $$;
 
 COMMENT ON FUNCTION public.check_assignment_deadlines_passed() IS
-    'Every minute: creates self-review assignments for students past their deadline, one class per statement. Window: due_date or release_at within [now-30d, now+7d], plus assignments due 30-180 days ago whose longest extension reaches into that window. Skips submissions whose files have not landed. Due date: release_at + deadline_offset when set, otherwise _self_review_readiness_baseline(submission, calculate_final_due_date) + deadline_offset.';
+    'Every minute: creates self-review assignments for students past their deadline, one class per statement, each class in its own exception block (a failing class is logged as a WARNING and retried next run; the others go on). Window: due_date or release_at within [now-30d, now+7d], plus assignments due 30-180 days ago whose longest extension reaches into that window. Skips submissions whose files have not landed. Due date: release_at + deadline_offset when set, otherwise _self_review_readiness_baseline(submission, calculate_final_due_date) + deadline_offset.';
 
 REVOKE ALL ON FUNCTION public.check_assignment_deadlines_passed() FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.check_assignment_deadlines_passed() TO service_role;
+
