@@ -35,6 +35,7 @@ import {
   PrSubmissionNoFilesError
 } from "../_shared/PrSubmissionFiles.ts";
 import { IngestionSchemaNotReadyError, isIngestionSchemaNotReadyError } from "../_shared/ingestionSchema.ts";
+import { isSupersededPendingPrVersion } from "../_shared/prPendingVersions.ts";
 import { prStateFromPullRequest } from "../_shared/PrState.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
@@ -143,12 +144,14 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<PrLinkC
   // head commit; never calls ingest_pr_submission, so it neither confirms the link nor
   // creates a version for a newer head. complete_submission_ingestion_lease activates
   // the row only if it was waiting to replace the active submission and its PR is still
-  // the confirmed one.
+  // the confirmed one. Only the version the PR panel offers can be retried: the newest
+  // pending version of this PR that is or will become the active submission
+  // (summarizePendingPrVersions in lib/prSubmissionSync.ts).
   if (submission_id !== undefined) {
     const { data: pendingSub, error: pendingSubError } = await adminSupabase
       .from("submissions")
       .select(
-        "id, class_id, assignment_id, profile_id, assignment_group_id, repository, submitted_via, pr_number, head_sha, sha, ingestion_pending"
+        "id, class_id, assignment_id, profile_id, assignment_group_id, repository, submitted_via, pr_number, head_sha, sha, ingestion_pending, is_active, activate_on_ingestion_complete, created_at"
       )
       .eq("id", submission_id)
       .maybeSingle();
@@ -180,6 +183,41 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<PrLinkC
 
     if (!pendingSub.ingestion_pending) {
       return { submission_id: pendingSub.id };
+    }
+
+    if (!pendingSub.is_active && !pendingSub.activate_on_ingestion_complete) {
+      throw new UserVisibleError(
+        "This version of the pull request has been replaced, so its files are not synced. Refresh the page.",
+        409
+      );
+    }
+    let siblingsQuery = adminSupabase
+      .from("submissions")
+      .select("id, created_at")
+      .eq("assignment_id", link.assignment_id)
+      .eq("submitted_via", "pr")
+      .eq("repository", link.pr_repo)
+      .eq("pr_number", link.pr_number)
+      .eq("ingestion_pending", true)
+      .or("is_active.eq.true,activate_on_ingestion_complete.eq.true")
+      .neq("id", pendingSub.id);
+    if (link.assignment_group_id) {
+      siblingsQuery = siblingsQuery.eq("assignment_group_id", link.assignment_group_id);
+    } else if (link.profile_id) {
+      siblingsQuery = siblingsQuery.eq("profile_id", link.profile_id).is("assignment_group_id", null);
+    } else {
+      siblingsQuery = siblingsQuery.is("profile_id", null).is("assignment_group_id", null);
+    }
+    const { data: pendingSiblings, error: pendingSiblingsError } = await siblingsQuery;
+    if (pendingSiblingsError) {
+      Sentry.captureException(pendingSiblingsError, scope);
+      throw new UserVisibleError(`Could not load pull request submission: ${pendingSiblingsError.message}`, 500);
+    }
+    if (isSupersededPendingPrVersion(pendingSub, pendingSiblings ?? [])) {
+      throw new UserVisibleError(
+        "A newer version of this pull request is waiting to sync; retry that one instead. Refresh the page.",
+        409
+      );
     }
 
     const targetHeadSha = pendingSub.head_sha || pendingSub.sha;
