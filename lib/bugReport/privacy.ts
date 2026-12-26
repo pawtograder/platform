@@ -2550,6 +2550,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // boolean: whether this transaction already ran a deferred recompute for the key
   _deferred_recompute_claim: "none",
   _due_date_lookup_allowed: "none",
+  // service_role internal: the cron's daily repo analytics refresh (a count of assignments)
+  _enqueue_daily_repo_analytics_refresh: "none",
   _eval_rubric_report_filter: "none",
   _grade_targets_for_submission: "none",
   // Whether a grader_results.errors payload is a failure; returns a boolean only.

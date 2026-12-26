@@ -14681,6 +14681,10 @@ export type Database = {
         };
         Returns: boolean;
       };
+      _enqueue_daily_repo_analytics_refresh: {
+        Args: { p_now: string };
+        Returns: number;
+      };
       _eval_rubric_report_filter: {
         Args: {
           p_check_ids: number[];
