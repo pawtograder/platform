@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import {
   classifySubmissionActivationBroadcast,
+  ownerGroupMembershipAllowsActivation,
   SUBMISSION_HEADER_SELECT,
   SUBMISSION_SWITCHER_SELECT,
   SubmissionSwitcher,
@@ -61,8 +62,10 @@ jest.mock("@/hooks/useAssignment", () => ({
 }));
 
 let mockIsGraderOrInstructor = false;
+let mockCanGradeSubmissions = false;
 
 jest.mock("@/hooks/useClassProfiles", () => ({
+  useCapability: (name: string) => name === "grade_submissions" && mockCanGradeSubmissions,
   useClassProfiles: () => ({ isReadOnly: false }),
   useIsGraderOrInstructor: () => mockIsGraderOrInstructor
 }));
@@ -308,6 +311,7 @@ describe("submission switcher 'Make active' gates (submission ingestion)", () =>
 
   afterEach(() => {
     mockIsGraderOrInstructor = false;
+    mockCanGradeSubmissions = false;
   });
 
   it("offers 'Make active' only on complete, gradable rows: not while ingesting, not on rejected pushes or fileless uploads", async () => {
@@ -341,8 +345,7 @@ describe("submission switcher 'Make active' gates (submission ingestion)", () =>
     expect(screen.queryByRole("button", { name: "Make submission #6 active" })).toBeNull();
   });
 
-  it("hides 'Make active' on an individual submission once its owner has joined an assignment group", async () => {
-    mockIsGraderOrInstructor = true;
+  it("hides 'Make active' from the student on an individual submission once they have joined an assignment group", async () => {
     mockUseList.mockReturnValue({
       data: { data: [row({ id: 5, ordinal: 2, is_active: true }), row({ id: 4, ordinal: 1 })] },
       isLoading: false
@@ -354,6 +357,45 @@ describe("submission switcher 'Make active' gates (submission ingestion)", () =>
 
     expect(screen.queryByRole("button", { name: "Make submission #1 active" })).toBeNull();
     expect(screen.queryByText(/Could not check group membership/)).toBeNull();
+  });
+
+  it("hides it from staff without grade_submissions too", async () => {
+    mockIsGraderOrInstructor = true;
+    mockUseList.mockReturnValue({
+      data: { data: [row({ id: 5, ordinal: 2, is_active: true }), row({ id: 4, ordinal: 1 })] },
+      isLoading: false
+    });
+    mockOwnerGroupMemberships.mockResolvedValueOnce({ data: [{ id: 77 }], error: null });
+
+    await renderOpenSwitcher();
+    await waitFor(() => expect(mockOwnerGroupMemberships).toHaveBeenCalledTimes(1));
+
+    expect(screen.queryByRole("button", { name: "Make submission #1 active" })).toBeNull();
+  });
+
+  it("offers it to staff who can grade, without checking group membership (submission_set_active lets them)", async () => {
+    mockIsGraderOrInstructor = true;
+    mockCanGradeSubmissions = true;
+    mockUseList.mockReturnValue({
+      data: { data: [row({ id: 5, ordinal: 2, is_active: true }), row({ id: 4, ordinal: 1 })] },
+      isLoading: false
+    });
+
+    await renderOpenSwitcher();
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Make submission #1 active" })).toBeTruthy());
+    expect(mockOwnerGroupMemberships).not.toHaveBeenCalled();
+  });
+
+  it("ownerGroupMembershipAllowsActivation: only a known non-member, unless staff can override", () => {
+    expect(ownerGroupMembershipAllowsActivation("not_needed")).toBe(true);
+    expect(ownerGroupMembershipAllowsActivation("not_in_group")).toBe(true);
+    expect(ownerGroupMembershipAllowsActivation("in_group")).toBe(false);
+    expect(ownerGroupMembershipAllowsActivation("checking")).toBe(false);
+    expect(ownerGroupMembershipAllowsActivation("error")).toBe(false);
+    expect(ownerGroupMembershipAllowsActivation("in_group", { staffOverride: true })).toBe(true);
+    expect(ownerGroupMembershipAllowsActivation("checking", { staffOverride: true })).toBe(true);
+    expect(ownerGroupMembershipAllowsActivation("in_group", { staffOverride: false })).toBe(false);
   });
 
   it("explains a failed group membership check and offers a retry instead of silently hiding 'Make active'", async () => {

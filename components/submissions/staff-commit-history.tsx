@@ -14,6 +14,7 @@ import Link from "@/components/ui/link";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { toaster } from "@/components/ui/toaster";
 import { useCourseController } from "@/hooks/useCourseController";
+import { useCapability } from "@/hooks/useClassProfiles";
 import {
   CommitHistoryEntry,
   getCommitHistorySourceLabel,
@@ -297,15 +298,18 @@ export function StaffCommitHistory({
   const { assignment } = useAssignmentController();
   const repoHost = useRepoWebHost(assignment.git_provider);
   const errorRole = useStaffErrorRole();
-  // An individual submission whose owner has since joined a group can no longer be activated, and
-  // a new run for it would be refused. Fails closed while checking and when the check fails.
+  // A new run for an individual submission whose owner has since joined a group would be refused,
+  // so Create and Re-run are hidden. Activating an existing one is refused too, except for staff
+  // who can grade (submission_set_active). Fails closed while checking and when the check fails.
   const ownerGroup = useOwnerAssignmentGroupMembership({
     assignmentId,
     profileId,
     assignmentGroupId,
     enabled: true
   });
+  const canGrade = useCapability("grade_submissions");
   const canActivateSubmissions = ownerGroupMembershipAllowsActivation(ownerGroup.status);
+  const canActivateExisting = ownerGroupMembershipAllowsActivation(ownerGroup.status, { staffOverride: canGrade });
   const courseController = useCourseController();
   const invalidate = useInvalidate();
   const [githubCommits, setGithubCommits] = useState<Awaited<ReturnType<typeof repositoryListCommits>>["commits"]>([]);
@@ -963,7 +967,7 @@ export function StaffCommitHistory({
                           Currently active
                         </Text>
                       )}
-                      {canActivateSubmissions &&
+                      {canActivateExisting &&
                         submission &&
                         !submission.is_active &&
                         !submission.is_not_graded &&

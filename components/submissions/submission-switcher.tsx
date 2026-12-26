@@ -6,7 +6,7 @@ import Link from "@/components/ui/link";
 import { PopoverBody, PopoverContent, PopoverRoot, PopoverTrigger } from "@/components/ui/popover";
 import { toaster } from "@/components/ui/toaster";
 import { useAssignmentController } from "@/hooks/useAssignment";
-import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
+import { useCapability, useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useAssignmentDueDate, useCourse, useCourseController } from "@/hooks/useCourseController";
 import { isRejectedPushDirectSubmission } from "@/lib/commitHistory";
 import { activateSubmission } from "@/lib/edgeFunctions";
@@ -368,16 +368,25 @@ export function useSubmissionHistory(
 
 export type OwnerGroupMembershipStatus = "not_needed" | "checking" | "not_in_group" | "in_group" | "error";
 
-/** Activation may be offered only once the owner is known not to have joined a group. */
-export function ownerGroupMembershipAllowsActivation(status: OwnerGroupMembershipStatus): boolean {
-  return status === "not_needed" || status === "not_in_group";
+/**
+ * Activation may be offered only once the owner is known not to have joined a group, unless
+ * `staffOverride`: staff who can grade in the class (`grade_submissions`) may still make such a
+ * submission active, as `submission_set_active` allows. The override covers activating an existing
+ * submission only; a new grading run for the owner's individual repository is still refused.
+ */
+export function ownerGroupMembershipAllowsActivation(
+  status: OwnerGroupMembershipStatus,
+  options: { staffOverride?: boolean } = {}
+): boolean {
+  return options.staffOverride === true || status === "not_needed" || status === "not_in_group";
 }
 
 /**
  * Whether the owner of an individual submission has since joined an assignment group on its
- * assignment. Their individual submissions are then obsolete, so the UI offers no way to make one
- * active. Group submissions need no check. Fails closed: callers hide activation while the check
- * runs and when it fails; on failure they show `OwnerGroupMembershipCheckFailed` with `retry`.
+ * assignment. Their individual submissions are then obsolete, so the UI offers students no way to
+ * make one active (staff who can grade still can; see `ownerGroupMembershipAllowsActivation`).
+ * Group submissions need no check. Fails closed: callers hide activation while the check runs and
+ * when it fails; on failure they show `OwnerGroupMembershipCheckFailed` with `retry`.
  */
 export function useOwnerAssignmentGroupMembership({
   assignmentId,
@@ -587,6 +596,10 @@ export function SubmissionSwitcher({
   const { time_zone } = useCourse();
   const tz = time_zone || "America/New_York";
   const isStaff = useIsGraderOrInstructor();
+  // Staff who can grade may activate an individual submission of a student who has since joined a
+  // group; submission_set_active refuses that only for everyone else.
+  const canGrade = useCapability("grade_submissions");
+  const staffGroupOverride = isStaff && canGrade;
   const { isReadOnly } = useClassProfiles();
   const [open, setOpen] = useState(false);
   const { dueDate } = useAssignmentDueDate(assignment, {
@@ -596,14 +609,15 @@ export function SubmissionSwitcher({
   const pastDue = Boolean(dueDate && TZDate.tz(tz).getTime() > dueDate.getTime());
   // Students choose their graded submission only until the due date; staff can at any time.
   const canActivate = isStaff || (!pastDue && !isReadOnly);
-  // An individual submission whose owner has since joined a group can no longer be made active.
+  // An individual submission whose owner has since joined a group can no longer be made active,
+  // except by staff who can grade, who need no check.
   const ownerGroup = useOwnerAssignmentGroupMembership({
     assignmentId: submission.assignment_id,
     profileId: submission.profile_id,
     assignmentGroupId: submission.assignment_group_id,
-    enabled: open && canActivate
+    enabled: open && canActivate && !staffGroupOverride
   });
-  const ownerGroupCheckFailed = canActivate && ownerGroup.status === "error";
+  const ownerGroupCheckFailed = canActivate && !staffGroupOverride && ownerGroup.status === "error";
   const showAutograder = assignment?.repo_mode !== "none" && assignment?.repo_mode !== "no_submission";
 
   return (
@@ -644,7 +658,10 @@ export function SubmissionSwitcher({
               chipsFor={chipsFor}
               graderInterface={graderInterface}
               tz={tz}
-              canActivate={canActivate && ownerGroupMembershipAllowsActivation(ownerGroup.status)}
+              canActivate={
+                canActivate &&
+                ownerGroupMembershipAllowsActivation(ownerGroup.status, { staffOverride: staffGroupOverride })
+              }
               showAutograder={showAutograder}
               onClose={() => setOpen(false)}
             />
