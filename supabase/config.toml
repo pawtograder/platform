@@ -848,6 +848,12 @@ enabled = true
 verify_jwt = false
 entrypoint = "./functions/bug-report-retention-purge/index.ts"
 
+# Called by pg_cron with the edge-function secret, not a user JWT (20261226110000_submission_ingestion_leases.sql).
+[functions.pending-storage-deletions-drain]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/pending-storage-deletions-drain/index.ts"
+
 [functions.index-submission]
 enabled = true
 verify_jwt = false

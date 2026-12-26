@@ -46,6 +46,10 @@ import { Buffer } from "node:buffer";
 import { Json } from "https://esm.sh/@supabase/postgrest-js@1.19.2/dist/cjs/select-query-parser/types.js";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import {
+  drainPendingStorageDeletions,
+  supabasePendingStorageDeletionsStore
+} from "../_shared/pendingStorageDeletions.ts";
 
 const GRADE_WORKFLOW_PATH = ".github/workflows/grade.yml";
 // Submission ingestion lease: considered abandoned 120 s after its last renewal (the SQL
@@ -120,64 +124,6 @@ function combinedHashFromPerFileHexHashes(file_hashes: Record<string, string>): 
 // push-direct). `sha256Hex` / `combinedHashFromPerFileHexHashes` are kept above
 // because the E2E_MOCK_GITHUB fast path still computes the empty hash inline.
 
-// Removes the Storage objects queued in pending_storage_deletions for one submission, then the
-// queue rows. Throws on the first failure; whatever is left stays queued.
-async function drainPendingStorageDeletions({
-  adminSupabase,
-  submissionIdRef
-}: {
-  adminSupabase: SupabaseClient<Database>;
-  submissionIdRef: number;
-}): Promise<void> {
-  const batchSize = 1000;
-  for (;;) {
-    const { data: pendingRows, error: selectErr } = await adminSupabase
-      .from("pending_storage_deletions")
-      .select("id, bucket, storage_key")
-      .eq("submission_id_ref", submissionIdRef)
-      .order("id", { ascending: true })
-      .limit(batchSize);
-    if (selectErr) {
-      throw new Error(
-        `Cleanup failed (select pending_storage_deletions): submission_id=${submissionIdRef}: ${selectErr.message}`
-      );
-    }
-    const rows = pendingRows ?? [];
-    if (rows.length === 0) {
-      return;
-    }
-    const byBucket = new Map<string, { ids: number[]; keys: string[] }>();
-    for (const row of rows) {
-      const entry = byBucket.get(row.bucket) ?? { ids: [], keys: [] };
-      entry.ids.push(row.id);
-      entry.keys.push(row.storage_key);
-      byBucket.set(row.bucket, entry);
-    }
-    for (const [bucket, { ids, keys }] of byBucket.entries()) {
-      const { error: removeErr } = await adminSupabase.storage.from(bucket).remove(keys);
-      if (removeErr) {
-        throw new Error(
-          `Cleanup failed (remove ${bucket} storage): submission_id=${submissionIdRef}: ${removeErr.message}`
-        );
-      }
-      for (let i = 0; i < ids.length; i += 200) {
-        const { error: ackErr } = await adminSupabase
-          .from("pending_storage_deletions")
-          .delete()
-          .in("id", ids.slice(i, i + 200));
-        if (ackErr) {
-          throw new Error(
-            `Cleanup failed (delete pending_storage_deletions): submission_id=${submissionIdRef}: ${ackErr.message}`
-          );
-        }
-      }
-    }
-    if (rows.length < batchSize) {
-      return;
-    }
-  }
-}
-
 // Deletes a submission this path just created and then rejected (empty, too large, no matching
 // files). delete_rejected_submission_with_lease does the database part in one transaction while
 // this worker still holds the ingestion lease: it clears only the child rows the create path
@@ -210,8 +156,16 @@ async function safeCleanupRejectedSubmission(params: {
   }
   onDbDeleted?.();
 
+  // Whatever this leaves queued, the pending-storage-deletions-drain cron removes later.
   try {
-    await drainPendingStorageDeletions({ adminSupabase, submissionIdRef: submissionId });
+    const drained = await drainPendingStorageDeletions(supabasePendingStorageDeletionsStore(adminSupabase), {
+      submissionIdRef: submissionId
+    });
+    if (drained.errors.length > 0) {
+      throw new Error(
+        `Cleanup failed (storage): submission_id=${submissionId}: ${drained.failed} object(s) left queued: ${drained.errors.join("; ")}`
+      );
+    }
   } catch (drainErr) {
     console.error(drainErr);
     Sentry.captureException(drainErr, scope);

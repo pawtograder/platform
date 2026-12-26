@@ -17522,6 +17522,10 @@ export type Database = {
         Args: never;
         Returns: undefined;
       };
+      invoke_pending_storage_deletions_drain_background_task: {
+        Args: never;
+        Returns: undefined;
+      };
       is_allowed_grader_key: {
         Args: { class: number; graderkey: string };
         Returns: boolean;

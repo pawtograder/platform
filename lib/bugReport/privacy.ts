@@ -3448,6 +3448,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   invoke_github_membership_reconciler_background_task: "none",
   invoke_github_repo_reconciler_background_task: "none",
   invoke_gradebook_recalculation_background_task: "none",
+  invoke_pending_storage_deletions_drain_background_task: "none",
   is_allowed_grader_key: "none",
   is_class_active: "none",
   is_in_class: "none",
