@@ -976,10 +976,11 @@ BEGIN
 
   -- A rejected row is normally never active (create_submission_with_ingestion_lease inserts it
   -- inactive). If it was, run the deferred deactivation trigger now so its review assignments
-  -- move before the delete.
+  -- move before the delete, then defer it again, its declared state (INITIALLY DEFERRED). Naming
+  -- it leaves the caller's other deferrable constraints as they were.
   IF COALESCE(v_is_active, false) THEN
-    SET CONSTRAINTS ALL IMMEDIATE;
-    SET CONSTRAINTS ALL DEFERRED;
+    SET CONSTRAINTS public.trigger_update_review_assignments_on_submission_deactivation IMMEDIATE;
+    SET CONSTRAINTS public.trigger_update_review_assignments_on_submission_deactivation DEFERRED;
   END IF;
 
   INSERT INTO public.pending_storage_deletions (submission_id_ref, bucket, storage_key)
@@ -1028,8 +1029,9 @@ GRANT EXECUTE ON FUNCTION public.delete_rejected_submission_with_lease(bigint, u
 -- the lease and activates the submission unless a newer one is already active (or it is a NOT-GRADED
 -- run, a preview, or the individual row of a student now in a group). As on staging before
 -- 20261226110000, the submission stays gradable: staff see it as the student's active submission
--- with an autograder score of 0 and the missing files named, and grade it by hand. Raises when the
--- lease is lost.
+-- with an autograder score of 0 and the missing files named, and can grade it by hand. It has no
+-- submission_files rows (the check runs before any file is written), so the grading view shows no
+-- files; staff read the code in the repository at its commit. Raises when the lease is lost.
 --
 -- The grader result is written after completion, so the lock order is complete's (advisory lock,
 -- counter, submission, lease) and the result's insert triggers see the row already active, as they

@@ -1983,14 +1983,6 @@ async function cleanupPushDirectSubmission(
     const { error: filesErr } = await adminSupabase.from("submission_files").delete().eq("submission_id", submissionId);
     if (filesErr) throw filesErr;
 
-    // The deactivation trigger can move a review assignment onto this incomplete row; if staff
-    // then removed it, a tombstone references the row and would block the delete (NO ACTION).
-    const { error: tombstonesErr } = await adminSupabase
-      .from("auto_assign_review_tombstones")
-      .delete()
-      .eq("submission_id", submissionId);
-    if (tombstonesErr) throw tombstonesErr;
-
     const { error: subErr } = await adminSupabase.from("submissions").delete().eq("id", submissionId);
     if (subErr) throw subErr;
     return true;
