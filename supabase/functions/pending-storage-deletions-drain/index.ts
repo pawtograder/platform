@@ -24,6 +24,10 @@ import {
  * at most 5,000 per run within a 60-second budget; the rest wait for the next run. Logs and the
  * response carry counts only.
  *
+ * A row whose submission still exists is not drained: its objects may be in use. It is kept for a
+ * day, then its queue row alone is deleted and reported once. The run answers 502 only when Storage
+ * or the queue delete failed, so pg_cron's log shows a real failure.
+ *
  * Env: EDGE_FUNCTION_SECRET, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY.
  */
 
@@ -43,6 +47,7 @@ const LOG = "[pending-storage-deletions-drain]";
 const MIN_AGE_MS = 10 * 60 * 1000;
 const MAX_ROWS_PER_RUN = 5_000;
 const TIME_BUDGET_MS = 60_000;
+const DROP_LIVE_AFTER_MS = 24 * 60 * 60 * 1000;
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -72,16 +77,26 @@ Deno.serve(async (req) => {
   try {
     const summary = await drainPendingStorageDeletions(supabasePendingStorageDeletionsStore(supabase), {
       olderThanMs: MIN_AGE_MS,
+      dropLiveOlderThanMs: DROP_LIVE_AFTER_MS,
       maxRows: MAX_ROWS_PER_RUN,
       deadline: Date.now() + TIME_BUDGET_MS
     });
-    const counts = `removed=${summary.removed} failed=${summary.failed} skipped_live=${summary.skipped_live} more=${summary.more}`;
-    const failed = summary.failed > 0 || summary.skipped_live > 0;
-    if (failed) {
-      // A row whose submission still exists means something queued keys before deleting it; a
-      // failure leaves the row for the next run. Either needs a look if it repeats.
-      console.error(`${LOG} Run finished with rows left: ${counts}; ${summary.errors.join("; ")}`);
-      scope.setContext("drain_summary", { ...summary, errors: summary.errors.slice(0, 5) });
+    const counts =
+      `removed=${summary.removed} failed=${summary.failed} skipped_live=${summary.skipped_live} ` +
+      `dropped_live=${summary.dropped_live} more=${summary.more}`;
+    const failed = summary.failed > 0;
+    if (failed || summary.dropped_live > 0) {
+      // A failure leaves the row for the next run. A dropped row means something queued keys of a
+      // submission that still exists; only delete_rejected_submission_with_lease should queue keys.
+      console.error(`${LOG} Run finished with rows left or dropped: ${counts}; ${summary.errors.join("; ")}`);
+      scope.setContext("drain_summary", {
+        removed: summary.removed,
+        failed: summary.failed,
+        skipped_live: summary.skipped_live,
+        dropped_live: summary.dropped_live,
+        more: summary.more,
+        errors: summary.errors.slice(0, 5)
+      });
       scope.setLevel("warning");
       scope.setFingerprint([
         "pending-storage-deletions-drain-failed",
@@ -99,6 +114,7 @@ Deno.serve(async (req) => {
         removed: summary.removed,
         failed: summary.failed,
         skipped_live: summary.skipped_live,
+        dropped_live: summary.dropped_live,
         more: summary.more,
         timestamp: new Date().toISOString()
       },

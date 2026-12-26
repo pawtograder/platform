@@ -12,7 +12,7 @@ import {
 
 const NOW = Date.parse("2026-12-26T12:00:00Z");
 
-type QueuedRow = PendingStorageDeletionRow & { created_at: string };
+type QueuedRow = PendingStorageDeletionRow;
 
 class FakeStore implements PendingStorageDeletionsStore {
   rows: QueuedRow[] = [];
@@ -55,7 +55,7 @@ class FakeStore implements PendingStorageDeletionsStore {
         .filter((row) => createdBefore === undefined || row.created_at < createdBefore)
         .sort((a, b) => a.id - b.id)
         .slice(0, limit)
-        .map(({ created_at: _createdAt, ...row }) => row)
+        .map((row) => ({ ...row }))
     );
   }
 
@@ -86,7 +86,7 @@ Deno.test("drains one submission's rows and leaves the others", async () => {
 
   const result = await drainPendingStorageDeletions(store, { submissionIdRef: 100, now: () => NOW });
 
-  assertEquals(result, { removed: 2, skipped_live: 0, failed: 0, more: false, errors: [] });
+  assertEquals(result, { removed: 2, skipped_live: 0, dropped_live: 0, failed: 0, more: false, errors: [] });
   assertEquals(
     store.rows.map((row) => row.id),
     [2]
@@ -116,12 +116,45 @@ Deno.test("a row whose submission still exists is skipped and kept", async () =>
 
   const result = await drainPendingStorageDeletions(store, { now: () => NOW });
 
-  assertEquals(result, { removed: 1, skipped_live: 1, failed: 0, more: false, errors: [] });
+  assertEquals(result, { removed: 1, skipped_live: 1, dropped_live: 0, failed: 0, more: false, errors: [] });
   assertEquals(
     store.rows.map((row) => row.id),
     [2]
   );
   assertEquals(store.objects.get("submission-files")!.has("live.bin"), true);
+});
+
+Deno.test("a live submission's row is dropped after the threshold, and its objects are kept", async () => {
+  const store = new FakeStore();
+  store.queue(1, 200, "live-old.bin", 2 * 24 * 60);
+  store.queue(2, 200, "live-new.bin", 60);
+  store.queue(3, 100, "gone.bin");
+  store.liveSubmissions.add(200);
+
+  const result = await drainPendingStorageDeletions(store, { dropLiveOlderThanMs: 24 * 60 * 60_000, now: () => NOW });
+
+  assertEquals(result, { removed: 1, skipped_live: 1, dropped_live: 1, failed: 0, more: false, errors: [] });
+  assertEquals(
+    store.rows.map((row) => row.id),
+    [2]
+  );
+  assertEquals(store.objects.get("submission-files")!.has("live-old.bin"), true);
+  assertEquals(store.objects.get("submission-files")!.has("live-new.bin"), true);
+  assertEquals(store.objects.get("submission-files")!.has("gone.bin"), false);
+});
+
+Deno.test("a failed drop of a live row counts as a failure and keeps the row", async () => {
+  const store = new FakeStore();
+  store.queue(1, 200, "live-old.bin", 2 * 24 * 60);
+  store.liveSubmissions.add(200);
+  store.failAck = true;
+
+  const result = await drainPendingStorageDeletions(store, { dropLiveOlderThanMs: 24 * 60 * 60_000, now: () => NOW });
+
+  assertEquals(result.dropped_live, 0);
+  assertEquals(result.failed, 1);
+  assertEquals(result.errors, ["live rows: ack failed"]);
+  assertEquals(store.rows.length, 1);
 });
 
 Deno.test("a failing bucket is reported and kept, and the rest still drain", async () => {
@@ -154,7 +187,7 @@ Deno.test("a failed acknowledgement keeps the rows; a second run removes them ag
 
   store.failAck = false;
   const second = await drainPendingStorageDeletions(store, { now: () => NOW });
-  assertEquals(second, { removed: 1, skipped_live: 0, failed: 0, more: false, errors: [] });
+  assertEquals(second, { removed: 1, skipped_live: 0, dropped_live: 0, failed: 0, more: false, errors: [] });
   assertEquals(store.rows.length, 0);
 });
 
@@ -196,7 +229,7 @@ Deno.test("stops starting batches once the deadline has passed", async () => {
 Deno.test("an empty queue reads once and does nothing", async () => {
   const store = new FakeStore();
   const result = await drainPendingStorageDeletions(store, { now: () => NOW });
-  assertEquals(result, { removed: 0, skipped_live: 0, failed: 0, more: false, errors: [] });
+  assertEquals(result, { removed: 0, skipped_live: 0, dropped_live: 0, failed: 0, more: false, errors: [] });
   assertEquals(store.reads, 1);
 });
 
