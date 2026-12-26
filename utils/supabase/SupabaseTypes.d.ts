@@ -14605,6 +14605,18 @@ export type Database = {
             };
             Returns: string;
           };
+      _check_direct_review_assignment_write: {
+        Args: {
+          p_assignee_profile_id: string;
+          p_assignment_id: number;
+          p_class_id: number;
+          p_rubric_id: number;
+          p_submission_id: number;
+          p_submission_review_id: number;
+          p_target_changed: boolean;
+        };
+        Returns: undefined;
+      };
       _class_review_assignee_profile_ids: {
         Args: { p_class_id: number };
         Returns: string[];

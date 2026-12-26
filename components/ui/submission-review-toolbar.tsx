@@ -29,7 +29,7 @@ import {
 
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Tooltip } from "@/components/ui/tooltip";
-import { useClassProfiles, useIsGraderOrInstructor, useIsStudent } from "@/hooks/useClassProfiles";
+import { useClassProfiles, useIsGraderOrInstructor, useIsReadOnly, useIsStudent } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembersLoadState } from "@/hooks/useCourseController";
 import {
   useAllCommentsForReview,
@@ -532,6 +532,8 @@ export function CompleteReviewAssignmentButton({ size = "md" }: { size?: "sm" | 
   const assignmentSubmissionReview = useSubmissionReview(reviewAssignment?.submission_review_id);
   const [isLoading, setIsLoading] = useState(false);
   const { canGoToNext, afterCompletion } = useAfterCompletion();
+  // Viewing the course as a student: the database lets only the assignee complete their own review.
+  const isReadOnly = useIsReadOnly();
 
   // gradeTargetsBlocked added for the same reason as CompleteReviewButton: the missing_* checks
   // below are always arrays and so never gated anything.
@@ -543,6 +545,16 @@ export function CompleteReviewAssignmentButton({ size = "md" }: { size?: "sm" | 
       <Button size={size} variant="surface" loading={!reviewAssignment?.completed_at}>
         {reviewAssignment?.completed_at ? "Review Assignment Completed" : "Complete Review Assignment"}
       </Button>
+    );
+  }
+
+  if (isReadOnly) {
+    return (
+      <Tooltip content="You are viewing the course as a student. Only the student can complete their own review.">
+        <Button size={size} variant="surface" disabled>
+          Complete Review Assignment
+        </Button>
+      </Tooltip>
     );
   }
 
