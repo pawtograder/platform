@@ -13,11 +13,13 @@ import {
   MIN_UPCOMING_HOURS,
   poolLabel,
   resolveReminderSettingsDraft,
+  reviewAssigneeOptions,
   validateGraderSubsetForPool,
   validateGradingProfileDraft,
   validateReminderSettingsDraft,
   type GradingProfileDraft,
   type ReminderSettingsDraft,
+  type ReviewAssigneeCandidate,
   type StaffMemberOption
 } from "@/lib/gradingAutomation";
 
@@ -335,6 +337,73 @@ describe("gradingAutomation helpers", () => {
 
     it("refuses everyone until the role capabilities have loaded", () => {
       expect(canBeAssignedReviews({ role: "instructor", disabled: false, class_role_id: 20 }, new Set())).toBe(false);
+    });
+  });
+
+  describe("reviewAssigneeOptions", () => {
+    // Role 10 grades; role 30 is a coordinator role without grade_submissions.
+    const gradingRoleIds = gradingRoleIdsFrom([
+      { role_id: 10, capability: "grade_submissions" },
+      { role_id: 30, capability: "manage_review_assignments" }
+    ]);
+    const candidates: ReviewAssigneeCandidate[] = [
+      { private_profile_id: "ok", role: "grader", disabled: false, class_role_id: 10, name: "Ada" },
+      { private_profile_id: "conflicted", role: "grader", disabled: false, class_role_id: 10, name: "Bea" },
+      { private_profile_id: "disabled", role: "grader", disabled: true, class_role_id: 10, name: "Cy" },
+      { private_profile_id: "coordinator", role: "grader", disabled: false, class_role_id: 30, name: "Dee" },
+      { private_profile_id: "nameless", role: "instructor", disabled: false, class_role_id: 10, name: null }
+    ];
+    const conflicts = [
+      { grader_profile_id: "conflicted", student_profile_id: "member" },
+      { grader_profile_id: "ok", student_profile_id: "someone-else" }
+    ];
+
+    it("offers only staff who can be given reviews and have no conflict with the submission", () => {
+      expect(
+        reviewAssigneeOptions({ candidates, gradingRoleIds, conflicts, submissionStudentIds: ["student", "member"] })
+      ).toEqual([
+        { value: "ok", label: "Ada" },
+        { value: "nameless", label: "Name Missing (User ID: nameless)" }
+      ]);
+    });
+
+    it("ignores conflicts with students who are not on the submission", () => {
+      expect(
+        reviewAssigneeOptions({ candidates, gradingRoleIds, conflicts, submissionStudentIds: ["student"] }).map(
+          (option) => option.value
+        )
+      ).toEqual(["ok", "conflicted", "nameless"]);
+    });
+
+    it("keeps the current assignee, with a note, when they no longer pass", () => {
+      const submissionStudentIds = ["member"];
+      expect(
+        reviewAssigneeOptions({
+          candidates,
+          gradingRoleIds,
+          conflicts,
+          submissionStudentIds,
+          currentAssigneeId: "disabled"
+        }).find((option) => option.value === "disabled")
+      ).toEqual({ value: "disabled", label: "Cy (current assignee, can't be given new reviews)" });
+      expect(
+        reviewAssigneeOptions({
+          candidates,
+          gradingRoleIds,
+          conflicts,
+          submissionStudentIds,
+          currentAssigneeId: "conflicted"
+        }).find((option) => option.value === "conflicted")
+      ).toEqual({ value: "conflicted", label: "Bea (current assignee, has a grading conflict)" });
+      expect(
+        reviewAssigneeOptions({ candidates, gradingRoleIds, conflicts, submissionStudentIds, currentAssigneeId: "ok" })
+      ).toContainEqual({ value: "ok", label: "Ada" });
+    });
+
+    it("offers nobody until the role capabilities have loaded", () => {
+      expect(
+        reviewAssigneeOptions({ candidates, gradingRoleIds: new Set(), conflicts, submissionStudentIds: [] })
+      ).toEqual([]);
     });
   });
 });

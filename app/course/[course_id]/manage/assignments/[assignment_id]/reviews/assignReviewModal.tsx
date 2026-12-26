@@ -24,7 +24,12 @@ import { Database } from "@/utils/supabase/SupabaseTypes";
 import { TZDate } from "@date-fns/tz";
 import { PopulatedReviewAssignment } from "./ReviewsTable";
 import { useCourseController } from "@/hooks/useCourseController";
-import TableController from "@/lib/TableController";
+import TableController, {
+  useIsTableControllerReady,
+  useTableControllerLoadFailed,
+  useTableControllerTableValues
+} from "@/lib/TableController";
+import { gradingRoleIdsFrom, reviewAssigneeOptions } from "@/lib/gradingAutomation";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -139,17 +144,32 @@ export default function AssignReviewModal({
       // Add student when self-reviews are implemented
       { field: "role", operator: "in", value: ["grader", "instructor"] }
     ],
-    meta: { select: "private_profile_id, profiles!user_roles_private_profile_id_fkey!inner(id, name)" },
+    meta: {
+      select:
+        "private_profile_id, role, disabled, class_role_id, profiles!user_roles_private_profile_id_fkey!inner(id, name)"
+    },
+    // refine's default page holds 10 rows, which left out staff and conflicts in larger courses.
+    pagination: { pageSize: 1000 },
     queryOptions: { enabled: isOpen }
   });
 
   const { data: gradingConflictsData, isLoading: isLoadingGradingConflicts } = useList<GradingConflictRow>({
     resource: "grading_conflicts",
     filters: [{ field: "class_id", operator: "eq", value: courseId }],
+    pagination: { pageSize: 1000 },
     queryOptions: { enabled: isOpen }
   });
 
-  const { classRealTimeController, client: supabase } = useCourseController();
+  const courseController = useCourseController();
+  const { classRealTimeController, client: supabase } = courseController;
+
+  // The database refuses an assignee who can't be given reviews (an active grader or instructor
+  // whose class role holds grade_submissions) or who has a grading conflict with the submission, so
+  // only those who pass are offered. Until the role capabilities load, nobody passes.
+  const roleCapabilities = useTableControllerTableValues(courseController.roleCapabilities);
+  const gradingRoleIds = useMemo(() => gradingRoleIdsFrom(roleCapabilities), [roleCapabilities]);
+  const roleCapabilitiesReady = useIsTableControllerReady(courseController.roleCapabilities);
+  const roleCapabilitiesFailed = useTableControllerLoadFailed(courseController.roleCapabilities);
 
   // Create a TableController for populated submissions using AssignmentController pattern
   const populatedSubmissionsSelect =
@@ -218,41 +238,32 @@ export default function AssignReviewModal({
   const assigneeOptions = useMemo(() => {
     if (!courseUsersData?.data) return [];
 
-    let availableAssignees = courseUsersData.data;
-
-    if (selectedSubmissionId && submissionsDataArray && gradingConflictsData?.data) {
-      const selectedSubmission = submissionsDataArray.find((sub) => sub.id === selectedSubmissionId);
-      if (selectedSubmission) {
-        const studentIdsForSubmission: string[] = [];
-        if (selectedSubmission.profiles?.id) {
-          studentIdsForSubmission.push(selectedSubmission.profiles.id);
-        }
-        selectedSubmission.assignment_groups?.assignment_groups_members?.forEach((member) => {
-          if (member.profiles?.id) {
-            studentIdsForSubmission.push(member.profiles.id);
-          }
-        });
-
-        if (studentIdsForSubmission.length > 0) {
-          availableAssignees = courseUsersData.data.filter((userRole) => {
-            const isConflicted = gradingConflictsData.data.some(
-              (conflict) =>
-                conflict.grader_profile_id === userRole.private_profile_id &&
-                studentIdsForSubmission.includes(conflict.student_profile_id)
-            );
-            return !isConflicted;
-          });
-        }
-      }
+    const selectedSubmission = selectedSubmissionId
+      ? submissionsDataArray.find((sub) => sub.id === selectedSubmissionId)
+      : undefined;
+    const studentIdsForSubmission: string[] = [];
+    if (selectedSubmission?.profiles?.id) {
+      studentIdsForSubmission.push(selectedSubmission.profiles.id);
     }
+    selectedSubmission?.assignment_groups?.assignment_groups_members?.forEach((member) => {
+      if (member.profiles?.id) {
+        studentIdsForSubmission.push(member.profiles.id);
+      }
+    });
 
-    return availableAssignees.map((userRole) => ({
-      value: userRole.private_profile_id,
-      label: userRole.profiles?.name
-        ? `${userRole.profiles.name}`
-        : `Name Missing (User ID: ${userRole.private_profile_id})`
-    }));
-  }, [courseUsersData, selectedSubmissionId, submissionsDataArray, gradingConflictsData]);
+    return reviewAssigneeOptions({
+      candidates: courseUsersData.data.map((userRole) => ({
+        private_profile_id: userRole.private_profile_id,
+        role: userRole.role,
+        disabled: userRole.disabled,
+        class_role_id: userRole.class_role_id,
+        name: userRole.profiles?.name
+      })),
+      gradingRoleIds,
+      conflicts: gradingConflictsData?.data ?? [],
+      submissionStudentIds: studentIdsForSubmission
+    });
+  }, [courseUsersData, selectedSubmissionId, submissionsDataArray, gradingConflictsData, gradingRoleIds]);
 
   // Review assignments to detect which submissions are already assigned (respecting selected rubric/parts)
   const reviewAssignmentsSelect = "id, submission_id, rubric_id, review_assignment_rubric_parts(rubric_part_id)";
@@ -600,9 +611,11 @@ export default function AssignReviewModal({
       }
     } catch (error) {
       mainOperationSuccessful = false;
+      // refine rejects with a plain object, not an Error, so read the database's message from it. A
+      // refused assignee arrives as 42501 with the reason.
       toaster.error({
         title: "Error in review assignment submission process",
-        description: error instanceof Error ? error.message : "An unknown error occurred during the main operation."
+        description: getUserFacingErrorMessage(error, { role: errorRole })
       });
     } finally {
       if (mainOperationSuccessful && rubricPartsOperationSuccessful) {
@@ -703,12 +716,18 @@ export default function AssignReviewModal({
                       isLoading={
                         isLoadingCourseUsers ||
                         isLoadingGradingConflicts ||
+                        (!roleCapabilitiesReady && !roleCapabilitiesFailed) ||
                         (!!selectedSubmissionId && isLoadingSubmissions)
                       }
                       placeholder={
                         selectedSubmissionId ? "Select Assignee..." : "Select Submission first to see Assignees"
                       }
-                      isDisabled={!selectedSubmissionId || isLoadingCourseUsers || isLoadingGradingConflicts}
+                      isDisabled={
+                        !selectedSubmissionId ||
+                        isLoadingCourseUsers ||
+                        isLoadingGradingConflicts ||
+                        !roleCapabilitiesReady
+                      }
                       onChange={(option) => field.onChange(option?.value)}
                       value={assigneeOptions.find((opt) => opt.value === field.value)}
                       chakraStyles={{ menu: (provided) => ({ ...provided, zIndex: 9999 }) }}
@@ -718,6 +737,12 @@ export default function AssignReviewModal({
                 {errors.assignee_profile_id && (
                   <Text color="red.500" fontSize="sm">
                     {errors.assignee_profile_id.message}
+                  </Text>
+                )}
+                {roleCapabilitiesFailed && (
+                  <Text color="fg.error" fontSize="sm">
+                    Staff grading permissions could not be loaded, so no one can be given a review. Refresh the page to
+                    retry.
                   </Text>
                 )}
               </Field>

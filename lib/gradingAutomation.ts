@@ -274,6 +274,64 @@ export function canBeAssignedReviews(
   );
 }
 
+/** A grader or instructor of the class, as Assign Single Review and the edit dialog load them. */
+export interface ReviewAssigneeCandidate {
+  private_profile_id: string;
+  role: string;
+  disabled?: boolean | null;
+  class_role_id?: number | null;
+  name?: string | null;
+}
+
+/** One entry of an assignee select. */
+export interface ReviewAssigneeOption {
+  value: string;
+  label: string;
+}
+
+/**
+ * The assignees Assign Single Review and the edit dialog offer for one submission. The database
+ * refuses these writes unless the assignee {@link canBeAssignedReviews} and has no grading conflict
+ * with the submission's student or a member of its group, so only those staff are offered.
+ * `submissionStudentIds` holds the submitting student or the group's members.
+ *
+ * The edit dialog passes `currentAssigneeId`. The current assignee stays in the list, with a note,
+ * even when they no longer pass: a save that keeps them and changes only the due date is allowed.
+ */
+export function reviewAssigneeOptions({
+  candidates,
+  gradingRoleIds,
+  conflicts,
+  submissionStudentIds,
+  currentAssigneeId
+}: {
+  candidates: ReadonlyArray<ReviewAssigneeCandidate>;
+  gradingRoleIds: ReadonlySet<number>;
+  conflicts: ReadonlyArray<{ grader_profile_id: string; student_profile_id: string }>;
+  submissionStudentIds: ReadonlyArray<string>;
+  currentAssigneeId?: string | null;
+}): ReviewAssigneeOption[] {
+  const students = new Set(submissionStudentIds);
+  const conflicted = new Set(
+    conflicts
+      .filter((conflict) => students.has(conflict.student_profile_id))
+      .map((conflict) => conflict.grader_profile_id)
+  );
+  const options: ReviewAssigneeOption[] = [];
+  for (const candidate of candidates) {
+    const name = candidate.name || `Name Missing (User ID: ${candidate.private_profile_id})`;
+    const eligible = canBeAssignedReviews(candidate, gradingRoleIds);
+    const hasConflict = conflicted.has(candidate.private_profile_id);
+    if (eligible && !hasConflict) {
+      options.push({ value: candidate.private_profile_id, label: name });
+    } else if (candidate.private_profile_id === currentAssigneeId) {
+      const note = eligible ? "has a grading conflict" : "can't be given new reviews";
+      options.push({ value: candidate.private_profile_id, label: `${name} (current assignee, ${note})` });
+    }
+  }
+  return options;
+}
+
 /** The skip counts `bulk_assign_reviews` reports in a successful result. */
 export interface BulkAssignSkips {
   skipped_auto_assigned?: number | null;
