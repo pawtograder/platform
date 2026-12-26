@@ -26,8 +26,10 @@
 --      PR submission ingestion_pending until its files land. When a fully ingested active
 --      submission already exists, the new row is inserted inactive and activated on completion,
 --      so the old one stays gradable meanwhile. #1537's groups-only check is kept.
---   6. submission_set_active refuses a submission whose files are still being ingested, and a
---      manual activation cancels any deferred activation of a sibling.
+--   6. submission_set_active refuses a submission whose files are still being ingested, an upload
+--      with no files and a rejected push-direct row, and a manual activation cancels any deferred
+--      activation of a sibling. A student can no longer choose an individual submission after
+--      joining a group; staff with grade_submissions still can.
 --   7. The auto-assign engine, its coverage RPC and the cron selector skip pull-request
 --      submissions that have no submission_files rows. New PR rows are already skipped while
 --      ingestion_pending; this also covers rows created before this migration.
@@ -1398,22 +1400,29 @@ BEGIN
 
     -- Nor a row with nothing to grade, which the switcher and commit history also hide: an
     -- upload whose files never arrived, or a push-direct row rejected with a workflow error.
-    -- Nor an individual row whose owner has since joined a group on this assignment
-    -- (complete_submission_ingestion_lease refuses the same), which would leave the student with
-    -- an active individual and an active group submission.
+    -- This holds for staff too.
     IF (submission_record.submitted_via = 'upload'
         AND NOT EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = submission_record.id))
        OR (submission_record.submitted_via = 'git'
            AND COALESCE(submission_record.run_number, 0) = 0
-           AND EXISTS (SELECT 1 FROM public.workflow_run_error wre WHERE wre.submission_id = submission_record.id))
-       OR (submission_record.assignment_group_id IS NULL
-           AND submission_record.profile_id IS NOT NULL
-           AND EXISTS (
-             SELECT 1
-             FROM public.assignment_groups_members agm
-             WHERE agm.assignment_id = submission_record.assignment_id
-               AND agm.profile_id = submission_record.profile_id
-           )) THEN
+           AND EXISTS (SELECT 1 FROM public.workflow_run_error wre WHERE wre.submission_id = submission_record.id)) THEN
+        RETURN FALSE;
+    END IF;
+
+    -- A student cannot choose an individual row once they have joined a group on this assignment
+    -- (complete_submission_ingestion_lease refuses the same), which would leave them with an active
+    -- individual and an active group submission. Staff who can grade in the class still can, as
+    -- before 20261226110000: grade_submissions, read through user_class_ids_with_capability like
+    -- every capability check (docs/capabilities.md). The group's active submission is left as it is.
+    IF submission_record.assignment_group_id IS NULL
+       AND submission_record.profile_id IS NOT NULL
+       AND EXISTS (
+         SELECT 1
+         FROM public.assignment_groups_members agm
+         WHERE agm.assignment_id = submission_record.assignment_id
+           AND agm.profile_id = submission_record.profile_id
+       )
+       AND (submission_record.class_id IN (SELECT public.user_class_ids_with_capability('grade_submissions'))) IS NOT TRUE THEN
         RETURN FALSE;
     END IF;
 

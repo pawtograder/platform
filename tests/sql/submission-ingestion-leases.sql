@@ -418,17 +418,34 @@ BEGIN
     'the manual selection survives the sibling''s completion');
 END $$;
 
--- 5b. Rows with nothing to grade, and individual rows of a student who has joined a group, are
---     refused even for staff (the switcher and commit history hide the same rows).
+-- 5b. Rows with nothing to grade are refused even for staff (the switcher and commit history hide
+--     the same rows). An individual row of a student who has joined a group is refused to the
+--     student and to staff without grade_submissions; staff who can grade may still choose it.
 DO $$
 DECLARE
   v_a bigint := (SELECT v FROM fx WHERE k = 'a');
+  v_ready bigint;
   v_upload bigint;
   v_push bigint;
   v_old bigint;
   v_repo bigint;
   v_group bigint;
+  v_role bigint;
 BEGIN
+  -- u(6): a grader on a custom role that cannot grade (grade_submissions taken off, as in
+  -- tests/sql/grading-automation.sql).
+  INSERT INTO auth.users (id, email) VALUES (pg_temp.u(6), 'ing-6@example.test');
+  INSERT INTO public.profiles (id, class_id, is_private_profile, name)
+  VALUES (pg_temp.p(11), 991201, true, 'ing-p11'), (pg_temp.p(12), 991201, false, 'ing-p12');
+  INSERT INTO public.user_roles (user_id, class_id, role, private_profile_id, public_profile_id, disabled)
+  VALUES (pg_temp.u(6), 991201, 'grader', pg_temp.p(11), pg_temp.p(12), false);
+  INSERT INTO public.class_roles (class_id, name) VALUES (991201, 'Ing Coordinator') RETURNING id INTO v_role;
+  DELETE FROM public.role_capabilities WHERE role_id = v_role AND capability = 'grade_submissions';
+  UPDATE public.user_roles SET class_role_id = v_role WHERE user_id = pg_temp.u(6) AND class_id = 991201;
+
+  SELECT id INTO v_ready FROM public.submissions
+  WHERE assignment_id = v_a AND profile_id = pg_temp.p(9) AND assignment_group_id IS NULL AND is_active;
+
   v_upload := pg_temp.sub(v_a, pg_temp.p(9), 'upl9', false, 'upload', 0);
   v_push := pg_temp.sub(v_a, pg_temp.p(9), 'push9', false, 'git', 0);
   PERFORM pg_temp.add_file(v_push, 'Main.java');
@@ -451,11 +468,24 @@ BEGIN
   INSERT INTO public.assignment_groups_members (assignment_group_id, assignment_id, class_id, profile_id, added_by)
   VALUES (v_group, v_a, 991201, pg_temp.p(9), pg_temp.p(1));
 
-  PERFORM pg_temp.as_user(pg_temp.u(1));
+  PERFORM pg_temp.as_user(pg_temp.u(5));
   PERFORM pg_temp.ok(NOT public.submission_set_active(v_old),
-    'an individual submission of a student now in a group cannot be made active');
+    'a student who has joined a group cannot make an individual submission active');
+  PERFORM pg_temp.as_user(pg_temp.u(6));
+  PERFORM pg_temp.ok(NOT public.submission_set_active(v_old),
+    'nor can a grader whose role lacks grade_submissions');
   PERFORM pg_temp.as_service();
   PERFORM pg_temp.ok(NOT (SELECT is_active FROM public.submissions WHERE id = v_old), 'the refused row stays inactive');
+  PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = v_ready), 'the student''s active row is untouched');
+
+  PERFORM pg_temp.as_user(pg_temp.u(1));
+  PERFORM pg_temp.ok(public.submission_set_active(v_old),
+    'staff who can grade (the instructor holds grade_submissions) can still make it active');
+  PERFORM pg_temp.ok(NOT public.submission_set_active(v_upload), 'the override does not extend to a fileless upload');
+  PERFORM pg_temp.as_service();
+  PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = v_old)
+    AND NOT (SELECT is_active FROM public.submissions WHERE id = v_ready),
+    'the chosen row is active and the student''s other individual row is demoted');
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
