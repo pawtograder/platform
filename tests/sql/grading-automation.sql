@@ -1994,6 +1994,12 @@ BEGIN
     'an assignee cannot move their own review assignment to another submission while completing it'
   );
   PERFORM pg_temp.expect_error(
+    format('UPDATE public.review_assignments SET assignee_profile_id = %L WHERE id = %s', pg_temp.p(5), v_ra_g1),
+    '42501',
+    'Assigning or moving a review needs the manage_review_assignments capability in this class',
+    'an assignee without manage_review_assignments cannot hand their review assignment to another grader'
+  );
+  PERFORM pg_temp.expect_error(
     format('SELECT public.bulk_update_review_assignment_due_dates(991101, %s, %s, now() + interval ''9 days'', false)', v_a, v_rubric),
     '42501',
     'Access denied: manage_review_assignments capability required',
@@ -2026,7 +2032,10 @@ BEGIN
   PERFORM pg_temp.ok(
     (SELECT count(*) FROM public.review_assignments WHERE assignment_id = v_a) = 3
     AND (SELECT due_date < now() + interval '3 days' FROM public.review_assignments WHERE id = v_ra_inst)
-    AND (SELECT submission_id = v_sub_drop AND completed_at IS NULL FROM public.review_assignments WHERE id = v_ra_g1)
+    AND (
+      SELECT submission_id = v_sub_drop AND assignee_profile_id = pg_temp.p(3) AND completed_at IS NULL
+      FROM public.review_assignments WHERE id = v_ra_g1
+    )
     AND NOT EXISTS (SELECT 1 FROM public.review_assignment_rubric_parts WHERE review_assignment_id = v_ra_g1),
     'the default grader changed nothing'
   );
