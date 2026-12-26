@@ -34,9 +34,11 @@
 --      exception.
 --   4. shift_self_review_assignments_on_assignment_due_date_change: per self-review, the shift is the
 --      change in the assignee's lab-adjusted deadline (#815's 4-argument _calculate_effective_due_date,
---      which reads lab times in the lab's time zone), passed through the readiness baseline. It also
---      runs when only minutes_due_after_lab changes, skips explicit release_at self-reviews, and
---      writes in one statement. A manual change to one student's due date is kept (shifted, not reset).
+--      which reads lab times in the lab's time zone, computed once per lab section), passed through
+--      the readiness baseline. It also runs when only minutes_due_after_lab changes, skips explicit
+--      release_at self-reviews, and writes in one statement. A manual change to one student's due
+--      date is kept (shifted, not reset). #1545 replaces the per-assignee lab shift with the change
+--      in the final deadline (see the comment in the function).
 --   5. _refresh_self_review_due_date_on_submission_move: when an incomplete self-review moves to a
 --      replacement submission made on time whose files landed after the deadline, its due date is
 --      pushed out to the readiness baseline + offset (never shortened).
@@ -412,6 +414,79 @@ BEGIN
     -- moved (exceptions are unchanged, so they cancel). The review moves by the change in its
     -- readiness baseline, which equals base_shift unless the files landed after the deadline. A
     -- manual due date is shifted, not reset.
+    --
+    -- #1545 must replace base_shift. Under its group rule (a group's deadline is its latest
+    -- member's) and its early-finalization cap, the change in one assignee's own lab deadline is not
+    -- the change in their final deadline: a member whose lab is on another day can be moved before
+    -- the group's deadline, and a student who finalized early is moved although their deadline is
+    -- fixed. The owner chose the exact shift, which keeps hand-set offsets:
+    --   delta = B(new final) - B(old final), B = _self_review_readiness_baseline(submission, .),
+    --   new final = _final_due_date(NEW.id, assignee, group),
+    --   old final = _final_due_date(NEW.id, assignee, group,
+    --                 p_base_due_date => OLD.due_date,
+    --                 p_base_minutes_due_after_lab => OLD.minutes_due_after_lab).
+    -- It is 0 for a student who finalized early. section_shifts then goes. _final_due_date is
+    -- unchecked (it never raises 42501), so the _due_date_lookup_allowed guard and the
+    -- new_due IS NULL fallback to base_shift can go with it.
+    WITH self_reviews AS MATERIALIZED (
+        SELECT
+            ra2.id,
+            ra2.submission_id,
+            ra2.assignee_profile_id,
+            COALESCE(
+                s.assignment_group_id,
+                (
+                    SELECT agm.assignment_group_id
+                    FROM public.assignment_groups_members agm
+                    WHERE agm.assignment_id = NEW.id
+                      AND agm.profile_id = ra2.assignee_profile_id
+                    LIMIT 1
+                )
+            ) AS group_id,
+            -- The lab section _calculate_effective_due_date reads for the assignee.
+            (
+                SELECT ur.lab_section_id
+                FROM public.user_roles ur
+                WHERE ur.private_profile_id = ra2.assignee_profile_id
+                  AND ur.class_id = NEW.class_id
+                  AND ur.lab_section_id IS NOT NULL
+                LIMIT 1
+            ) AS lab_section_id
+        FROM public.review_assignments ra2
+        JOIN public.rubrics r ON r.id = ra2.rubric_id
+        LEFT JOIN public.submissions s ON s.id = ra2.submission_id
+        WHERE ra2.assignment_id = NEW.id
+          AND (ra2.rubric_id = NEW.self_review_rubric_id OR r.review_round = 'self-review')
+          AND ra2.completed_at IS NULL
+          AND ra2.release_date IS NULL
+    ),
+    section_shifts AS MATERIALIZED (
+        -- _calculate_effective_due_date depends on the student only through their lab section (no
+        -- section: the base due date), so one assignee per section stands for all of them: one
+        -- pair of calls per section instead of per self-review.
+        SELECT
+            g.lab_section_id,
+            public._calculate_effective_due_date(NEW.id, g.profile_id, NEW.due_date, NEW.minutes_due_after_lab)
+              - public._calculate_effective_due_date(NEW.id, g.profile_id, OLD.due_date, OLD.minutes_due_after_lab)
+              AS base_shift
+        FROM (
+            SELECT sr.lab_section_id, (array_agg(sr.assignee_profile_id ORDER BY sr.assignee_profile_id))[1] AS profile_id
+            FROM self_reviews sr
+            GROUP BY sr.lab_section_id
+        ) g
+    ),
+    shifted AS (
+        SELECT
+            sr.id,
+            sr.submission_id,
+            ss.base_shift,
+            CASE
+                WHEN public._due_date_lookup_allowed(NEW.id, sr.assignee_profile_id, sr.group_id)
+                    THEN public.calculate_final_due_date(NEW.id, sr.assignee_profile_id, sr.group_id)
+            END AS new_due
+        FROM self_reviews sr
+        JOIN section_shifts ss ON ss.lab_section_id IS NOT DISTINCT FROM sr.lab_section_id
+    )
     UPDATE public.review_assignments ra
     SET due_date = ra.due_date + d.delta
     FROM (
@@ -422,41 +497,7 @@ BEGIN
                 ELSE public._self_review_readiness_baseline(x.submission_id, x.new_due)
                    - public._self_review_readiness_baseline(x.submission_id, x.new_due - x.base_shift)
             END AS delta
-        FROM (
-            SELECT
-                c.id,
-                c.submission_id,
-                c.new_base - c.old_base AS base_shift,
-                CASE
-                    WHEN public._due_date_lookup_allowed(NEW.id, c.assignee_profile_id, c.group_id)
-                        THEN public.calculate_final_due_date(NEW.id, c.assignee_profile_id, c.group_id)
-                END AS new_due
-            FROM (
-                SELECT
-                    ra2.id,
-                    ra2.submission_id,
-                    ra2.assignee_profile_id,
-                    COALESCE(
-                        s.assignment_group_id,
-                        (
-                            SELECT agm.assignment_group_id
-                            FROM public.assignment_groups_members agm
-                            WHERE agm.assignment_id = NEW.id
-                              AND agm.profile_id = ra2.assignee_profile_id
-                            LIMIT 1
-                        )
-                    ) AS group_id,
-                    public._calculate_effective_due_date(NEW.id, ra2.assignee_profile_id, OLD.due_date, OLD.minutes_due_after_lab) AS old_base,
-                    public._calculate_effective_due_date(NEW.id, ra2.assignee_profile_id, NEW.due_date, NEW.minutes_due_after_lab) AS new_base
-                FROM public.review_assignments ra2
-                JOIN public.rubrics r ON r.id = ra2.rubric_id
-                LEFT JOIN public.submissions s ON s.id = ra2.submission_id
-                WHERE ra2.assignment_id = NEW.id
-                  AND (ra2.rubric_id = NEW.self_review_rubric_id OR r.review_round = 'self-review')
-                  AND ra2.completed_at IS NULL
-                  AND ra2.release_date IS NULL
-            ) c
-        ) x
+        FROM shifted x
     ) d
     WHERE ra.id = d.id
       AND d.delta IS NOT NULL
@@ -467,7 +508,7 @@ END;
 $$;
 
 COMMENT ON FUNCTION public.shift_self_review_assignments_on_assignment_due_date_change() IS
-  'When assignments.due_date or minutes_due_after_lab changes, moves each incomplete self-review (no release_date, no release_at) by the change in its assignee''s lab-adjusted deadline, read through _self_review_readiness_baseline (issue #504).';
+  'When assignments.due_date or minutes_due_after_lab changes, moves each incomplete self-review (no release_date, no release_at) by the change in its assignee''s lab-adjusted deadline (computed once per lab section), read through _self_review_readiness_baseline (issue #504).';
 
 REVOKE ALL ON FUNCTION public.shift_self_review_assignments_on_assignment_due_date_change() FROM PUBLIC, anon, authenticated;
 
