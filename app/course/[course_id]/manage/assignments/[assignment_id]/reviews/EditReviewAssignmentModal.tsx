@@ -172,9 +172,22 @@ export default function EditReviewAssignmentModal({
       gradingRoleIds,
       conflicts: gradingConflictsData?.data ?? [],
       submissionStudentIds: studentIdsForSubmission,
-      currentAssigneeId: initialData.assignee_profile_id
+      currentAssigneeId: initialData.assignee_profile_id,
+      rolesLoaded: roleCapabilitiesReady
     });
-  }, [courseUsersData, selectedSubmissionData, gradingConflictsData, gradingRoleIds, initialData.assignee_profile_id]);
+  }, [
+    courseUsersData,
+    selectedSubmissionData,
+    gradingConflictsData,
+    gradingRoleIds,
+    roleCapabilitiesReady,
+    initialData.assignee_profile_id
+  ]);
+
+  // Before the submission, the conflicts and the role capabilities load, the options can include
+  // someone the database refuses, so the picker waits for all of them.
+  const assigneeOptionsLoaded =
+    !!courseUsersData?.data && !!gradingConflictsData?.data && !!selectedSubmissionData?.data && roleCapabilitiesReady;
 
   const onSubmitHandler = async (data: UpdateAssigneeData) => {
     try {
@@ -277,6 +290,7 @@ export default function EditReviewAssignmentModal({
                           isLoadingSelectedSubmission ||
                           (!roleCapabilitiesReady && !roleCapabilitiesFailed)
                         }
+                        isDisabled={!assigneeOptionsLoaded}
                         placeholder={"Select Assignee..."}
                         onChange={(option) => field.onChange(option?.value)}
                         value={assigneeOptions.find((opt) => opt.value === field.value)}

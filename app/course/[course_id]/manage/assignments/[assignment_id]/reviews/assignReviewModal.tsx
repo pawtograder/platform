@@ -90,7 +90,8 @@ export default function AssignReviewModal({
     control,
     handleSubmit,
     formState: { errors, isSubmitting },
-    watch
+    watch,
+    setValue
   } = useForm<ReviewAssignmentFormData>({
     defaultValues:
       isEditing && initialData
@@ -264,6 +265,23 @@ export default function AssignReviewModal({
       submissionStudentIds: studentIdsForSubmission
     });
   }, [courseUsersData, selectedSubmissionId, submissionsDataArray, gradingConflictsData, gradingRoleIds]);
+
+  // Picking another submission can rule out the assignee already picked, for example one with a
+  // grading conflict with its student. Once the options for the new submission have loaded, a pick
+  // they no longer offer is cleared, so the form asks again instead of sending it.
+  const selectedAssigneeId = watch("assignee_profile_id");
+  const assigneeOptionsLoaded =
+    !!selectedSubmissionId &&
+    !isLoadingSubmissions &&
+    !!courseUsersData?.data &&
+    !!gradingConflictsData?.data &&
+    roleCapabilitiesReady;
+  useEffect(() => {
+    if (!assigneeOptionsLoaded || !selectedAssigneeId) return;
+    if (!assigneeOptions.some((option) => option.value === selectedAssigneeId)) {
+      setValue("assignee_profile_id", "");
+    }
+  }, [assigneeOptionsLoaded, assigneeOptions, selectedAssigneeId, setValue]);
 
   // Review assignments to detect which submissions are already assigned (respecting selected rubric/parts)
   const reviewAssignmentsSelect = "id, submission_id, rubric_id, review_assignment_rubric_parts(rubric_part_id)";
@@ -498,6 +516,8 @@ export default function AssignReviewModal({
           : Number(restOfData.max_allowable_late_tokens)
     };
 
+    // refine's success/errorNotification options do nothing here (no notificationProvider), so the
+    // outcome is reported with the toaster directly.
     try {
       if (isEditing && initialData?.id) {
         reviewAssignmentId = initialData.id;
@@ -505,28 +525,16 @@ export default function AssignReviewModal({
           resource: "review_assignments",
           id: reviewAssignmentId,
           values: valuesToSubmit,
-          successNotification: {
-            message: "Review assignment updated successfully.",
-            type: "success"
-          },
-          errorNotification: {
-            message: "Error updating review assignment.",
-            type: "error"
-          }
+          successNotification: false,
+          errorNotification: false
         });
         mainOperationSuccessful = true; // If it doesn't throw, it's successful
       } else {
         const createdReviewAssignment = await createReviewAssignment({
           resource: "review_assignments",
           values: valuesToSubmit,
-          successNotification: {
-            message: "Review assignment created successfully.",
-            type: "success"
-          },
-          errorNotification: {
-            message: "Error creating review assignment.",
-            type: "error"
-          }
+          successNotification: false,
+          errorNotification: false
         });
         if (!createdReviewAssignment.data?.id) {
           toaster.error({ title: "Error", description: "Failed to get ID of the created review assignment." });
@@ -570,13 +578,7 @@ export default function AssignReviewModal({
                     resource: "review_assignment_rubric_parts",
                     values: partToCreate,
                     successNotification: false,
-                    errorNotification: (error) => {
-                      creationErrorsInLoop = true;
-                      return {
-                        message: `Failed to associate rubric part (ID: ${partToCreate.rubric_part_id}): ${error?.message || "Unknown error"}`,
-                        type: "error"
-                      };
-                    }
+                    errorNotification: false
                   });
                 } catch (partCreateError) {
                   creationErrorsInLoop = true;
@@ -619,6 +621,7 @@ export default function AssignReviewModal({
       });
     } finally {
       if (mainOperationSuccessful && rubricPartsOperationSuccessful) {
+        toaster.success({ title: isEditing ? "Review assignment updated" : "Review assignment created" });
         onSuccess();
       }
       onClose(); // Always close the modal
@@ -722,12 +725,7 @@ export default function AssignReviewModal({
                       placeholder={
                         selectedSubmissionId ? "Select Assignee..." : "Select Submission first to see Assignees"
                       }
-                      isDisabled={
-                        !selectedSubmissionId ||
-                        isLoadingCourseUsers ||
-                        isLoadingGradingConflicts ||
-                        !roleCapabilitiesReady
-                      }
+                      isDisabled={!assigneeOptionsLoaded}
                       onChange={(option) => field.onChange(option?.value)}
                       value={assigneeOptions.find((opt) => opt.value === field.value)}
                       chakraStyles={{ menu: (provided) => ({ ...provided, zIndex: 9999 }) }}

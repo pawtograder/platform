@@ -405,5 +405,21 @@ describe("gradingAutomation helpers", () => {
         reviewAssigneeOptions({ candidates, gradingRoleIds: new Set(), conflicts, submissionStudentIds: [] })
       ).toEqual([]);
     });
+
+    it("does not call the current assignee ineligible while the role capabilities are not loaded", () => {
+      const options = (currentAssigneeId: string) =>
+        reviewAssigneeOptions({
+          candidates,
+          gradingRoleIds: new Set(),
+          conflicts,
+          submissionStudentIds: ["member"],
+          currentAssigneeId,
+          rolesLoaded: false
+        });
+      expect(options("ok")).toEqual([{ value: "ok", label: "Ada" }]);
+      expect(options("conflicted")).toEqual([
+        { value: "conflicted", label: "Bea (current assignee, has a grading conflict)" }
+      ]);
+    });
   });
 });

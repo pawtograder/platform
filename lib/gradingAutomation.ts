@@ -297,19 +297,24 @@ export interface ReviewAssigneeOption {
  *
  * The edit dialog passes `currentAssigneeId`. The current assignee stays in the list, with a note,
  * even when they no longer pass: a save that keeps them and changes only the due date is allowed.
+ * Pass `rolesLoaded: false` while the role capabilities are loading or failed to load. Then
+ * `gradingRoleIds` is empty and says nothing about the current assignee, so they get no note
+ * unless they have a grading conflict.
  */
 export function reviewAssigneeOptions({
   candidates,
   gradingRoleIds,
   conflicts,
   submissionStudentIds,
-  currentAssigneeId
+  currentAssigneeId,
+  rolesLoaded = true
 }: {
   candidates: ReadonlyArray<ReviewAssigneeCandidate>;
   gradingRoleIds: ReadonlySet<number>;
   conflicts: ReadonlyArray<{ grader_profile_id: string; student_profile_id: string }>;
   submissionStudentIds: ReadonlyArray<string>;
   currentAssigneeId?: string | null;
+  rolesLoaded?: boolean;
 }): ReviewAssigneeOption[] {
   const students = new Set(submissionStudentIds);
   const conflicted = new Set(
@@ -325,8 +330,12 @@ export function reviewAssigneeOptions({
     if (eligible && !hasConflict) {
       options.push({ value: candidate.private_profile_id, label: name });
     } else if (candidate.private_profile_id === currentAssigneeId) {
-      const note = eligible ? "has a grading conflict" : "can't be given new reviews";
-      options.push({ value: candidate.private_profile_id, label: `${name} (current assignee, ${note})` });
+      const note =
+        rolesLoaded && !eligible ? "can't be given new reviews" : hasConflict ? "has a grading conflict" : null;
+      options.push({
+        value: candidate.private_profile_id,
+        label: note ? `${name} (current assignee, ${note})` : name
+      });
     }
   }
   return options;
