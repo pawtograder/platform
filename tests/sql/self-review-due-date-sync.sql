@@ -1,16 +1,19 @@
 -- 20261226130000_self_review_due_date_sync.sql: self-review due dates follow the coding deadline.
 --   check_assignment_deadlines_passed (the every-minute cron) creates a self-review per student past
 --   their deadline, once per class, one submission review per group submission, in a single run,
---   only after the submission's files landed, from the readiness baseline, and for long extensions
---   of an older assignment. extend_review_assignments_on_due_date_exception resyncs self-reviews on
---   insert, update and deletion of a finish-early exception, for students and groups, while every
---   other review assignment keeps #1411's insert-only shift. shift_self_review_assignments_on_
---   assignment_due_date_change moves self-reviews by the change in each student's lab-adjusted
---   deadline. _refresh_self_review_due_date_on_submission_move pushes a self-review out when it
---   moves to a replacement submission whose files landed after the deadline. One class's error in
---   the cron does not stop the other classes, while a cancel still stops the run.
---   _enqueue_daily_repo_analytics_refresh enqueues the repo analytics refresh once per UTC day from
---   02:00 UTC, and a failing refresh does not undo the cron's self-reviews.
+--   only after the submission's files landed (uploads and PRs alike), from the readiness baseline,
+--   and for long student or group extensions of an older assignment. A release_at self-review is due
+--   release_at + offset + the student's extensions, whether an extension came before or after it.
+--   extend_review_assignments_on_due_date_exception resyncs self-reviews on insert, update (also when
+--   the exception moves to another student) and deletion of a finish-early exception, for students
+--   and groups, while every other review assignment keeps #1411's insert-only shift.
+--   shift_self_review_assignments_on_assignment_due_date_change moves self-reviews, group members'
+--   too, by the change in each student's lab-adjusted deadline.
+--   _refresh_self_review_due_date_on_submission_move pushes a self-review out when it moves to a
+--   replacement submission whose files landed after the deadline. One class's error in the cron
+--   does not stop the other classes, a cancel still stops the run, and a run in which every class
+--   fails raises. _enqueue_daily_repo_analytics_refresh enqueues the repo analytics refresh once per
+--   UTC day from 02:00 UTC, and a failing refresh does not undo the cron's self-reviews.
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i supabase_db_pawtograder-platform psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 --     < tests/sql/self-review-due-date-sync.sql
@@ -18,9 +21,11 @@
 -- checks passed" at the end; any failed check raises and stops the script (ON_ERROR_STOP is set
 -- here, so the message cannot follow a failure even without -v ON_ERROR_STOP=1). The cron is called
 -- directly, so it also processes whatever else the database holds; those writes roll back too.
+-- Sections 9 and 12 make classes fail on purpose, so their cron runs print WARNINGs; any other
+-- WARNING is unexpected.
 \set ON_ERROR_STOP on
 \set QUIET on
-SET client_min_messages = error;
+SET client_min_messages = warning;
 BEGIN;
 DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
 
@@ -98,15 +103,16 @@ $$;
 --   991305 individual, due 40 days ago     (a 15-day extension still gets a self-review)
 --   991306 individual, due 40 days ago     (no extension: outside the window)
 --   991307 individual, due 2 days ago      (due date changes)
---   991308 individual, due 2 days ago      (explicit release_at yesterday: never moved)
+--   991308 individual, due 2 days ago      (explicit release_at yesterday: moved by extensions only)
 --   991309 individual, due 2 days ago      (the self-review moves to another submission)
 --   991310 lab-scheduled, Oct 19 2026      (class 991263: lab time zone in the due date shift)
---   991311 individual, due 2 days ago      (deadline_offset NULL)
+--   991311 individual, due 2 days ago      (deadline_offset NULL; a PR submission with no files yet)
 --   991312 individual, due 2 days ago      (class 991265: fails in the cron)
 --   991313 individual, due 2 days ago      (class 991266: processed after the failing class)
 --   991314 analytics on, due 2031-03-12    (class 991264, self-review off: refreshed daily)
 --   991315 analytics off, due 2031-03-12   (class 991264: never refreshed)
 --   991316 analytics on, due 2031-03-09    (class 991264: due before the test days, not refreshed)
+--   991317 groups, due 40 days ago         (a 15-day group extension still gets a self-review)
 -- ---------------------------------------------------------------------------------------------
 INSERT INTO auth.users (id, email)
 SELECT pg_temp.u(n), 'srsync-' || n || '@example.test' FROM generate_series(1, 17) n;
@@ -164,7 +170,8 @@ VALUES
   (991283, 991266, true, 2, true, NULL),
   (991284, 991264, false, 2, true, NULL),
   (991285, 991264, false, 2, true, NULL),
-  (991286, 991264, false, 2, true, NULL);
+  (991286, 991264, false, 2, true, NULL),
+  (991287, 991261, true, 2, true, NULL);
 
 -- The insert hook creates each assignment's grading and self-review rubrics.
 INSERT INTO public.assignments (id, class_id, title, slug, due_date, release_date, group_config,
@@ -182,7 +189,8 @@ VALUES
   (991310, 991263, 'Lab', 'srsync-10', '2026-10-19T20:00:00Z', '2026-09-19T20:00:00Z', 'individual', 60, 991280, 100, 50),
   (991311, 991261, 'No offset', 'srsync-11', pg_temp.t('-2 days'), pg_temp.t('-20 days'), 'individual', NULL, 991281, 100, 50),
   (991312, 991265, 'Failing class', 'srsync-12', pg_temp.t('-2 days'), pg_temp.t('-20 days'), 'individual', NULL, 991282, 100, 50),
-  (991313, 991266, 'After the failing class', 'srsync-13', pg_temp.t('-2 days'), pg_temp.t('-20 days'), 'individual', NULL, 991283, 100, 50);
+  (991313, 991266, 'After the failing class', 'srsync-13', pg_temp.t('-2 days'), pg_temp.t('-20 days'), 'individual', NULL, 991283, 100, 50),
+  (991317, 991261, 'Long group extension', 'srsync-17', pg_temp.t('-40 days'), pg_temp.t('-60 days'), 'groups', NULL, 991287, 100, 50);
 
 INSERT INTO public.assignments (id, class_id, title, slug, due_date, release_date, group_config,
   self_review_setting_id, total_points, autograder_points, enable_repo_analytics)
@@ -191,14 +199,18 @@ VALUES
   (991315, 991264, 'No analytics', 'srsync-15', '2031-03-12T04:00:00Z', '2031-03-01T00:00:00Z', 'individual', 991285, 100, 50, false),
   (991316, 991264, 'Analytics, due earlier', 'srsync-16', '2031-03-09T23:00:00Z', '2031-03-01T00:00:00Z', 'individual', 991286, 100, 50, true);
 
-SELECT pg_temp.ok(count(*) = 16 AND bool_and(self_review_rubric_id IS NOT NULL AND grading_rubric_id IS NOT NULL),
+SELECT pg_temp.ok(count(*) = 17 AND bool_and(self_review_rubric_id IS NOT NULL AND grading_rubric_id IS NOT NULL),
                   'precondition: every assignment has a grading and a self-review rubric')
-FROM public.assignments WHERE id BETWEEN 991301 AND 991316;
+FROM public.assignments WHERE id BETWEEN 991301 AND 991317;
 
-INSERT INTO public.assignment_groups (id, name, class_id, assignment_id) VALUES (991501, 'G', 991261, 991303);
+INSERT INTO public.assignment_groups (id, name, class_id, assignment_id)
+VALUES (991501, 'G', 991261, 991303),
+       (991502, 'Long', 991261, 991317);
 INSERT INTO public.assignment_groups_members (assignment_group_id, profile_id, class_id, assignment_id, added_by)
 VALUES (991501, pg_temp.p(9), 991261, 991303, pg_temp.p(1)),
-       (991501, pg_temp.p(10), 991261, 991303, pg_temp.p(1));
+       (991501, pg_temp.p(10), 991261, 991303, pg_temp.p(1)),
+       (991502, pg_temp.p(11), 991261, 991317, pg_temp.p(1)),
+       (991502, pg_temp.p(12), 991261, 991317, pg_temp.p(1));
 
 -- Individual submissions (git unless noted).
 INSERT INTO public.submissions (id, assignment_id, class_id, profile_id, run_attempt, run_number, is_active, ordinal,
@@ -220,11 +232,14 @@ VALUES
   (991415, 991308, 991261, pg_temp.p(3), 1, 1, true, 1, 'srsync-415', 'org/r3', 'git', false, pg_temp.t('-3 days')),
   (991416, 991309, 991261, pg_temp.p(7), 1, 1, true, 1, 'srsync-416', 'org/r7', 'git', false, pg_temp.t('-3 days')),
   (991419, 991310, 991263, pg_temp.p(14), 1, 1, true, 1, 'srsync-419', 'org/r14', 'git', false, '2026-11-01T00:00:00Z'),
-  (991420, 991311, 991261, pg_temp.p(3), 1, 1, true, 1, 'srsync-420', 'org/r3', 'git', false, pg_temp.t('-3 days'));
+  (991420, 991311, 991261, pg_temp.p(3), 1, 1, true, 1, 'srsync-420', 'org/r3', 'git', false, pg_temp.t('-3 days')),
+  (991424, 991308, 991261, pg_temp.p(4), 1, 1, true, 1, 'srsync-424', 'org/r4', 'git', false, pg_temp.t('-3 days')),
+  (991426, 991311, 991261, pg_temp.p(4), 1, 1, true, 1, 'srsync-426', 'org/r4', 'pr', false, pg_temp.t('-3 days'));
 
 INSERT INTO public.submissions (id, assignment_id, class_id, assignment_group_id, run_attempt, run_number, is_active, ordinal,
                                 sha, repository, submitted_via, created_at)
-VALUES (991407, 991303, 991261, 991501, 1, 1, true, 1, 'srsync-407', 'org/g', 'git', pg_temp.t('-3 days'));
+VALUES (991407, 991303, 991261, 991501, 1, 1, true, 1, 'srsync-407', 'org/g', 'git', pg_temp.t('-3 days')),
+       (991425, 991317, 991261, 991502, 1, 1, true, 1, 'srsync-425', 'org/g2', 'git', pg_temp.t('-41 days'));
 
 -- Replacement submissions for 991309, inserted inactive as an ingestion does before it activates
 -- them: 991417 was made before the deadline and its files landed 5 hours after it; 991418 was made
@@ -241,7 +256,7 @@ SELECT pg_temp.ok(count(*) = 2 AND bool_and(NOT is_active), 'precondition: the r
 FROM public.submissions WHERE id IN (991417, 991418);
 
 -- Files. 991402 and 991412 landed 3 hours after their deadline; 991416's on time; 991417's and
--- 991418's late; the upload 991404 has none yet.
+-- 991418's late; the upload 991404 and the PR submission 991426 have none yet.
 INSERT INTO public.submission_files (submission_id, name, contents, class_id, profile_id, created_at)
 VALUES
   (991402, 'Main.java', 'class Main {}', 991261, pg_temp.p(4), pg_temp.t('-2 days +3 hours')),
@@ -250,9 +265,13 @@ VALUES
   (991417, 'Main.java', 'class Main {}', 991261, pg_temp.p(7), pg_temp.t('-2 days +5 hours')),
   (991418, 'Main.java', 'class Main {}', 991261, pg_temp.p(7), pg_temp.t('-2 days +6 hours'));
 
--- Student 11's 15-day extension on 991305, granted before any self-review exists.
+-- Granted before any self-review exists: student 11's 15-day extension on 991305, group 991502's
+-- 15-day extension on 991317, and student 4's 24-hour extension on the release_at assignment 991308.
 INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, creator_id)
-VALUES (991261, 991305, pg_temp.p(11), 360, pg_temp.p(1));
+VALUES (991261, 991305, pg_temp.p(11), 360, pg_temp.p(1)),
+       (991261, 991308, pg_temp.p(4), 24, pg_temp.p(1));
+INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, assignment_group_id, hours, creator_id)
+VALUES (991261, 991317, 991502, 360, pg_temp.p(1));
 
 -- The group submission's self-review submission review is removed, so the cron has to create it
 -- for both members at once.
@@ -285,6 +304,7 @@ BEGIN
     'a submission whose files landed after the deadline gets its window from the files');
   PERFORM pg_temp.ok(pg_temp.self_count(991301, pg_temp.p(5)) = 0, 'no self-review while ingestion is pending');
   PERFORM pg_temp.ok(pg_temp.self_count(991301, pg_temp.p(6)) = 0, 'no self-review for an upload with no files');
+  PERFORM pg_temp.ok(pg_temp.self_count(991311, pg_temp.p(4)) = 0, 'no self-review for a PR submission with no files');
   PERFORM pg_temp.ok(pg_temp.self_count(991301, pg_temp.p(2)) = 0, 'no self-review without a submission');
   PERFORM pg_temp.ok(pg_temp.self_count(991302, pg_temp.p(8)) = 0, 'no self-review before the deadline');
 
@@ -313,9 +333,16 @@ BEGIN
     'an assignment due 40 days ago is processed for a student whose extension ended inside the window');
   PERFORM pg_temp.ok(pg_temp.self_count(991306, pg_temp.p(12)) = 0,
     'an assignment due 40 days ago with no extension is not processed');
+  PERFORM pg_temp.due_is(pg_temp.self_due(991317, pg_temp.p(11)), pg_temp.t('-40 days +362 hours'),
+    'an assignment due 40 days ago is processed for a group whose extension ended inside the window');
+  PERFORM pg_temp.due_is(pg_temp.self_due(991317, pg_temp.p(12)), pg_temp.t('-40 days +362 hours'),
+    'both members of that group get the self-review');
 
   PERFORM pg_temp.due_is(pg_temp.self_due(991308, pg_temp.p(3)), pg_temp.t('-1 day +2 hours'),
     'an explicit release_at anchors the due date');
+  -- release_at yesterday + 2 hours + student 4's 24-hour extension, granted before this run.
+  PERFORM pg_temp.due_is(pg_temp.self_due(991308, pg_temp.p(4)), pg_temp.t('2 hours'),
+    'a release_at self-review is created with the student''s extension added');
   PERFORM pg_temp.due_is(pg_temp.self_due(991311, pg_temp.p(3)), pg_temp.t('-2 days'),
     'a NULL deadline_offset is a zero offset');
   PERFORM pg_temp.due_is(pg_temp.self_due(991309, pg_temp.p(7)), pg_temp.t('-2 days +2 hours'),
@@ -329,7 +356,8 @@ END $$;
 -- ---------------------------------------------------------------------------------------------
 UPDATE public.submissions SET ingestion_pending = false WHERE id = 991403;
 INSERT INTO public.submission_files (submission_id, name, contents, class_id, profile_id, created_at)
-VALUES (991404, 'upload.zip', 'x', 991261, pg_temp.p(6), pg_temp.t('-2 days +10 hours'));
+VALUES (991404, 'upload.zip', 'x', 991261, pg_temp.p(6), pg_temp.t('-2 days +10 hours')),
+       (991426, 'Main.java', 'class Main {}', 991261, pg_temp.p(4), pg_temp.t('-2 days +4 hours'));
 
 SELECT public.check_assignment_deadlines_passed();
 
@@ -340,6 +368,9 @@ BEGIN
   -- The upload was made before the deadline and its file attached 10 hours after it.
   PERFORM pg_temp.due_is(pg_temp.self_due(991301, pg_temp.p(6)), pg_temp.t('-2 days +12 hours'),
     'the upload''s self-review is created once its file is attached, from the file''s time');
+  -- 991311 has no offset: the PR submission's file landed 4 hours after the deadline.
+  PERFORM pg_temp.due_is(pg_temp.self_due(991311, pg_temp.p(4)), pg_temp.t('-2 days +4 hours'),
+    'the PR submission''s self-review is created once its file landed, from the file''s time');
   PERFORM pg_temp.ok(pg_temp.self_count(991301, pg_temp.p(3)) = 1 AND pg_temp.self_count(991303, pg_temp.p(9)) = 1,
     'a second run creates no duplicates');
 END $$;
@@ -407,6 +438,24 @@ WHERE assignment_id = 991302 AND student_id = pg_temp.p(8) AND hours <= 0;
 SELECT pg_temp.due_is(pg_temp.self_due(991302, pg_temp.p(8)), pg_temp.t('3 days +2 hours'),
   'deleting the finish-early exception moves the self-review back to the deadline + offset');
 
+-- A finish-early exception moved to another student restores the first student's deadline. The
+-- exception is entered directly and the self-review pulled in by hand, as finishing early does.
+DO $$
+DECLARE
+  v_exception bigint;
+BEGIN
+  INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, creator_id)
+  VALUES (991261, 991302, pg_temp.p(8), -72, pg_temp.p(1))
+  RETURNING id INTO v_exception;
+  UPDATE public.review_assignments SET due_date = pg_temp.t('2 hours') WHERE id = pg_temp.self_ra(991302, pg_temp.p(8));
+
+  UPDATE public.assignment_due_date_exceptions SET student_id = pg_temp.p(2) WHERE id = v_exception;
+  PERFORM pg_temp.due_is(pg_temp.self_due(991302, pg_temp.p(8)), pg_temp.t('3 days +2 hours'),
+    'moving a finish-early exception to another student restores the first student''s self-review');
+
+  DELETE FROM public.assignment_due_date_exceptions WHERE id = v_exception;
+END $$;
+
 -- ---------------------------------------------------------------------------------------------
 -- 5. Group extensions (991303). Expectations go through calculate_final_due_date, so they hold
 --    whatever rule it uses for a group's deadline.
@@ -426,6 +475,36 @@ SELECT pg_temp.due_is(pg_temp.self_due(991303, pg_temp.p(9)),
 SELECT pg_temp.due_is(pg_temp.self_due(991303, pg_temp.p(10)),
   public.calculate_final_due_date(991303, pg_temp.p(10), 991501) + interval '2 hours',
   'the other member''s self-review follows their own deadline under the group rule');
+
+-- A finish-early group exception, then deleted: both members' self-reviews go back to their
+-- deadline + offset. The self-reviews are pulled in by hand, as finishing early does.
+DO $$
+DECLARE
+  v_exception bigint;
+BEGIN
+  INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, assignment_group_id, hours, creator_id)
+  VALUES (991261, 991303, 991501, -10, pg_temp.p(1))
+  RETURNING id INTO v_exception;
+  UPDATE public.review_assignments SET due_date = pg_temp.t('-2 days')
+  WHERE id IN (pg_temp.self_ra(991303, pg_temp.p(9)), pg_temp.self_ra(991303, pg_temp.p(10)));
+
+  DELETE FROM public.assignment_due_date_exceptions WHERE id = v_exception;
+  PERFORM pg_temp.due_is(pg_temp.self_due(991303, pg_temp.p(9)),
+    public.calculate_final_due_date(991303, pg_temp.p(9), 991501) + interval '2 hours',
+    'deleting a finish-early group exception restores member 9''s self-review');
+  PERFORM pg_temp.due_is(pg_temp.self_due(991303, pg_temp.p(10)),
+    public.calculate_final_due_date(991303, pg_temp.p(10), 991501) + interval '2 hours',
+    'and member 10''s');
+END $$;
+
+-- The assignment's due date moves an hour later: so do both members' deadlines and self-reviews.
+UPDATE public.assignments SET due_date = pg_temp.t('-2 days +1 hour') WHERE id = 991303;
+SELECT pg_temp.due_is(pg_temp.self_due(991303, pg_temp.p(9)),
+  public.calculate_final_due_date(991303, pg_temp.p(9), 991501) + interval '2 hours',
+  'a due date change moves group member 9''s self-review');
+SELECT pg_temp.due_is(pg_temp.self_due(991303, pg_temp.p(10)),
+  public.calculate_final_due_date(991303, pg_temp.p(10), 991501) + interval '2 hours',
+  'and member 10''s');
 
 -- ---------------------------------------------------------------------------------------------
 -- 6. The assignment's due date changes (991307). Student 3: on time, no files after the deadline.
@@ -472,12 +551,26 @@ BEGIN
     'and the hand-set due date back to where it was');
 END $$;
 
--- An explicit release_at: the due date is release_at + offset whatever the deadline does.
+-- An explicit release_at (991308): due release_at + offset + the student's extensions. A due date
+-- change does not move it. An extension does, to where the cron puts a self-review whose extension
+-- came first (student 4, section 1).
 UPDATE public.assignments SET due_date = pg_temp.t('-1 day') WHERE id = 991308;
+SELECT pg_temp.due_is(pg_temp.self_due(991308, pg_temp.p(3)), pg_temp.t('-1 day +2 hours'),
+  'a due date change does not move a release_at self-review');
 INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, creator_id)
 VALUES (991261, 991308, pg_temp.p(3), 24, pg_temp.p(1));
-SELECT pg_temp.due_is(pg_temp.self_due(991308, pg_temp.p(3)), pg_temp.t('-1 day +2 hours'),
-  'a release_at self-review moves with neither the due date nor an extension');
+SELECT pg_temp.due_is(pg_temp.self_due(991308, pg_temp.p(3)), pg_temp.t('2 hours'),
+  'an extension granted after a release_at self-review was created moves it by the extension');
+SELECT pg_temp.due_is(pg_temp.self_due(991308, pg_temp.p(4)), pg_temp.t('2 hours'),
+  'to the same due date as an extension granted before it was created');
+
+-- A negative (finish-early) exception is not an extension: with one of -5 hours, a further
+-- 1-hour extension gives 24 + 1 hours, not 24 - 5 + 1.
+INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, creator_id)
+VALUES (991261, 991308, pg_temp.p(3), -5, pg_temp.p(1)),
+       (991261, 991308, pg_temp.p(3), 1, pg_temp.p(1));
+SELECT pg_temp.due_is(pg_temp.self_due(991308, pg_temp.p(3)), pg_temp.t('3 hours'),
+  'a release_at self-review counts only non-negative exceptions');
 
 -- ---------------------------------------------------------------------------------------------
 -- 7. Lab-scheduled (991310): a Los Angeles lab (Mondays, ends 17:00 Pacific) in a New York class,
@@ -676,6 +769,59 @@ BEGIN
     'the run called the daily refresh once, with now(), and its failure did not undo the self-review');
 END $$;
 ROLLBACK TO SAVEPOINT refresh_fails;
+
+-- ---------------------------------------------------------------------------------------------
+-- 12. Every class fails: the run raises, so pg_cron records it as failed. A statement trigger
+--     refuses every INSERT into review_assignments, so every class the run tries fails, whatever
+--     other classes the database holds. Section 10 claimed a day in 2031, so the real daily refresh
+--     does nothing in these runs.
+-- ---------------------------------------------------------------------------------------------
+SELECT pg_temp.ok(pg_temp.refresh_claim() = '2031-03-11', 'precondition: the daily refresh has nothing to do');
+
+CREATE FUNCTION public.srsync_test_refuse_all() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'injected by tests/sql/self-review-due-date-sync.sql: every class fails'
+    USING ERRCODE = 'P0001';
+END $$;
+CREATE TRIGGER srsync_test_refuse_all BEFORE INSERT ON public.review_assignments
+  FOR EACH STATEMENT EXECUTE FUNCTION public.srsync_test_refuse_all();
+
+DO $$
+DECLARE
+  v_state text;
+  v_message text;
+BEGIN
+  BEGIN
+    PERFORM public.check_assignment_deadlines_passed();
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS v_state = RETURNED_SQLSTATE, v_message = MESSAGE_TEXT;
+  END;
+  PERFORM pg_temp.ok(
+    v_state = 'P0001'
+    AND v_message LIKE 'check_assignment_deadlines_passed: all % classes failed; the last, class %: injected by %',
+    format('a run in which every class fails raises the last class''s error (got %s: %s)', v_state, v_message));
+END $$;
+
+-- The one run a day in which the daily refresh does its work does not raise, so the refresh is not
+-- held up by classes that fail.
+SAVEPOINT refresh_works;
+CREATE OR REPLACE FUNCTION public._enqueue_daily_repo_analytics_refresh(p_now timestamptz)
+RETURNS integer LANGUAGE sql AS $$ SELECT 0 $$;
+DO $$
+DECLARE
+  v_raised boolean := false;
+BEGIN
+  BEGIN
+    PERFORM public.check_assignment_deadlines_passed();
+  EXCEPTION WHEN OTHERS THEN
+    v_raised := true;
+  END;
+  PERFORM pg_temp.ok(NOT v_raised, 'a run whose daily refresh did its work does not raise, though every class failed');
+END $$;
+ROLLBACK TO SAVEPOINT refresh_works;
+
+DROP TRIGGER srsync_test_refuse_all ON public.review_assignments;
+DROP FUNCTION public.srsync_test_refuse_all();
 
 \echo 'self-review-due-date-sync: all checks passed'
 ROLLBACK;
