@@ -31,9 +31,10 @@
 --      activation of a sibling. It returns FALSE, for staff too, on an individual submission whose
 --      student has joined a group, where staging's trg_guard_individual_active_when_in_group
 --      raised check_violation.
---   7. The auto-assign engine, its coverage RPC and the cron selector skip pull-request
---      submissions that have no submission_files rows. New PR rows are already skipped while
---      ingestion_pending; this also covers rows created before this migration.
+--   7. The auto-assign engine, its coverage RPC and the cron selector skip a submission that is not
+--      ready to grade (_submission_review_unready_reason, the rule of item 9): among others an
+--      upload or pull-request submission with no submission_files rows, including rows created
+--      before this migration.
 --   8. delete_assignment_with_all_data and cleanup_individual_repositories_for_assignment delete
 --      submission_ingestion_leases rows (a NO ACTION FK into submissions) before the submissions.
 --   9. A review is not assigned on a submission that is not ready to grade
@@ -1554,10 +1555,73 @@ GRANT EXECUTE ON FUNCTION public.submission_set_active(bigint) TO authenticated,
 
 
 -- ---------------------------------------------------------------------------------------------
--- 7. Auto-assignment skips PR submissions that have no files
+-- 7. Auto-assignment skips submissions that are not ready to grade
 --    Bodies from 20261225110000_grading_automation_profiles_and_reminders.sql (#1530 final).
---    Only the candidate filters change.
+--    Only the candidate filters change: each reads _submission_review_unready_reason, the rule
+--    bulk_assign_reviews and direct assignment use (section 9).
 -- ---------------------------------------------------------------------------------------------
+
+-- Why a submission is not ready to be assigned for grading, or NULL when it is ready or does not
+-- exist. The browser check's rules, in its order:
+--   ingestion_pending      its files are still being ingested;
+--   no_files               an upload or pull-request submission without submission_files rows;
+--   rejected_push          a push-direct row (submitted_via 'git', run_number 0) whose workflow
+--                          recorded an error, i.e. it was refused;
+--   exam_scan_unfinalized  a manual submission linked to an exam scan that is not finalized;
+--   replacement_syncing    the submitter has a newer submission still syncing that becomes active
+--                          when it finishes (pending, deferred activation, lease heartbeat within
+--                          the 120-second TTL; list_live_deferred_replacement_submissions).
+-- A graded run missing required files is ready: it stays active with a score of 0 (section 4,
+-- record_missing_required_files_rejection), as on staging. Whether the row is active is not read,
+-- as bulk_assign_reviews never required it. Internal: called by the auto-assign engine, its coverage
+-- RPC and the cron selector (this section), and by bulk_assign_reviews and
+-- _require_review_assignment_submission_ready (section 9), all SECURITY DEFINER, so nobody else is
+-- granted it. Defined before them because the cron selector is LANGUAGE sql, whose body is checked
+-- when it is created.
+CREATE OR REPLACE FUNCTION public._submission_review_unready_reason(p_submission_id bigint)
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path TO ''
+AS $$
+  SELECT CASE
+    WHEN s.ingestion_pending THEN 'ingestion_pending'
+    WHEN s.submitted_via IN ('upload', 'pr')
+         AND NOT EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
+      THEN 'no_files'
+    WHEN s.submitted_via = 'git' AND COALESCE(s.run_number, 0) = 0
+         AND EXISTS (SELECT 1 FROM public.workflow_run_error w WHERE w.submission_id = s.id)
+      THEN 'rejected_push'
+    WHEN s.submitted_via = 'manual'
+         AND EXISTS (
+           SELECT 1 FROM public.exam_scanned_submissions e
+           WHERE e.submission_id = s.id AND e.finalized_at IS NULL
+         )
+      THEN 'exam_scan_unfinalized'
+    WHEN EXISTS (
+           SELECT 1
+           FROM public.submissions r
+           JOIN public.submission_ingestion_leases l
+             ON l.submission_id = r.id
+            AND l.leased_at > now() - interval '120 seconds'
+           WHERE r.assignment_id = s.assignment_id
+             AND r.id <> s.id
+             AND r.ingestion_pending
+             AND r.activate_on_ingestion_complete
+             AND (
+                   (s.assignment_group_id IS NOT NULL AND r.assignment_group_id = s.assignment_group_id)
+                OR (s.assignment_group_id IS NULL AND r.assignment_group_id IS NULL AND r.profile_id = s.profile_id)
+             )
+         )
+      THEN 'replacement_syncing'
+  END
+  FROM public.submissions s
+  WHERE s.id = p_submission_id;
+$$;
+
+REVOKE ALL ON FUNCTION public._submission_review_unready_reason(bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._submission_review_unready_reason(bigint) TO service_role;
+
 CREATE OR REPLACE FUNCTION public._auto_assign_reviews_for_assignment(p_assignment_id bigint)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1773,12 +1837,11 @@ BEGIN
         OR v_assignment.repo_mode::text = 'no_submission'
         OR s.submitted_via IS DISTINCT FROM 'manual'
       )
-      -- A PR submission with no files yet (created before PR rows were marked
-      -- ingestion_pending, or whose download failed) has nothing to grade.
-      AND (
-        s.submitted_via IS DISTINCT FROM 'pr'
-        OR EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
-      )
+      -- Ready to grade, as bulk assign and direct assignment require: not an upload or PR
+      -- submission with no files (created before PR rows were marked ingestion_pending, or whose
+      -- download failed), a rejected push, an unfinalized exam scan, or a row whose replacement
+      -- is still syncing.
+      AND public._submission_review_unready_reason(s.id) IS NULL
       AND (
         (
           s.assignment_group_id IS NOT NULL
@@ -2239,11 +2302,8 @@ BEGIN
         OR v_assignment.repo_mode = 'no_submission'
         OR s.submitted_via IS DISTINCT FROM 'manual'
       )
-      -- Same fileless-PR rule as _auto_assign_reviews_for_assignment.
-      AND (
-        s.submitted_via IS DISTINCT FROM 'pr'
-        OR EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
-      )
+      -- Same readiness rule as _auto_assign_reviews_for_assignment.
+      AND public._submission_review_unready_reason(s.id) IS NULL
       AND (
         (
           s.assignment_group_id IS NOT NULL
@@ -2390,10 +2450,7 @@ AS $$
             AND s_new.class_id = a.class_id
             AND s_new.is_active = true
             AND COALESCE(s_new.ingestion_pending, false) = false
-            AND (
-              s_new.submitted_via IS DISTINCT FROM 'pr'
-              OR EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s_new.id)
-            )
+            AND public._submission_review_unready_reason(s_new.id) IS NULL
             AND (gp.last_run_at IS NULL OR s_new.created_at > gp.last_run_at)
             AND NOT EXISTS (
               SELECT 1
@@ -2429,10 +2486,7 @@ AS $$
                 AND s.is_active = true
                 AND COALESCE(s.ingestion_pending, false) = false
                 AND (a.assignment_type::text <> 'code' OR a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
-                AND (
-                  s.submitted_via IS DISTINCT FROM 'pr'
-                  OR EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
-                )
+                AND public._submission_review_unready_reason(s.id) IS NULL
                 AND (
                   (
                     s.assignment_group_id IS NOT NULL
@@ -2511,10 +2565,7 @@ AS $$
               AND s.is_active = true
               AND COALESCE(s.ingestion_pending, false) = false
               AND (a.assignment_type::text <> 'code' OR a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
-              AND (
-                s.submitted_via IS DISTINCT FROM 'pr'
-                OR EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
-              )
+              AND public._submission_review_unready_reason(s.id) IS NULL
               AND (
                 (
                   s.assignment_group_id IS NOT NULL
@@ -3436,67 +3487,11 @@ GRANT EXECUTE ON FUNCTION public.delete_assignment_with_all_data(bigint, bigint,
 -- The review pages already keep unready submissions out of Assign Single Review, Bulk Assign and
 -- Reassign (findUnreadyActiveSubmissionIds in lib/gradingAutomation.ts), but only in the browser.
 -- This section makes the database refuse the same work: bulk_assign_reviews skips and reports a
--- draft whose submission is not ready, and a trigger refuses a direct insert of a review assignment
--- on one. The auto-assign engine already leaves out pending and fileless pull-request rows (section
--- 7), and self-review assignments come from SECURITY DEFINER functions the trigger does not reach.
+-- draft whose submission is not ready, and a trigger (20261226110050) refuses a direct insert of a
+-- review assignment on one. The auto-assign engine leaves out the same submissions (section 7), and
+-- self-review assignments come from SECURITY DEFINER functions the trigger does not reach.
 
--- Why a submission is not ready to be assigned for grading, or NULL when it is ready or does not
--- exist. The browser check's rules, in its order:
---   ingestion_pending      its files are still being ingested;
---   no_files               an upload or pull-request submission without submission_files rows;
---   rejected_push          a push-direct row (submitted_via 'git', run_number 0) whose workflow
---                          recorded an error, i.e. it was refused;
---   exam_scan_unfinalized  a manual submission linked to an exam scan that is not finalized;
---   replacement_syncing    the submitter has a newer submission still syncing that becomes active
---                          when it finishes (pending, deferred activation, lease heartbeat within
---                          the 120-second TTL; list_live_deferred_replacement_submissions).
--- A graded run missing required files is ready: it stays active with a score of 0 (section 4,
--- record_missing_required_files_rejection), as on staging. Whether the row is active is not read,
--- as bulk_assign_reviews never required it. Internal: called by bulk_assign_reviews and
--- _require_review_assignment_submission_ready, both SECURITY DEFINER, so nobody else is granted it.
-CREATE OR REPLACE FUNCTION public._submission_review_unready_reason(p_submission_id bigint)
-RETURNS text
-LANGUAGE sql
-STABLE
-SET search_path TO ''
-AS $$
-  SELECT CASE
-    WHEN s.ingestion_pending THEN 'ingestion_pending'
-    WHEN s.submitted_via IN ('upload', 'pr')
-         AND NOT EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
-      THEN 'no_files'
-    WHEN s.submitted_via = 'git' AND COALESCE(s.run_number, 0) = 0
-         AND EXISTS (SELECT 1 FROM public.workflow_run_error w WHERE w.submission_id = s.id)
-      THEN 'rejected_push'
-    WHEN s.submitted_via = 'manual'
-         AND EXISTS (
-           SELECT 1 FROM public.exam_scanned_submissions e
-           WHERE e.submission_id = s.id AND e.finalized_at IS NULL
-         )
-      THEN 'exam_scan_unfinalized'
-    WHEN EXISTS (
-           SELECT 1
-           FROM public.submissions r
-           JOIN public.submission_ingestion_leases l
-             ON l.submission_id = r.id
-            AND l.leased_at > now() - interval '120 seconds'
-           WHERE r.assignment_id = s.assignment_id
-             AND r.id <> s.id
-             AND r.ingestion_pending
-             AND r.activate_on_ingestion_complete
-             AND (
-                   (s.assignment_group_id IS NOT NULL AND r.assignment_group_id = s.assignment_group_id)
-                OR (s.assignment_group_id IS NULL AND r.assignment_group_id IS NULL AND r.profile_id = s.profile_id)
-             )
-         )
-      THEN 'replacement_syncing'
-  END
-  FROM public.submissions s
-  WHERE s.id = p_submission_id;
-$$;
-
-REVOKE ALL ON FUNCTION public._submission_review_unready_reason(bigint) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION public._submission_review_unready_reason(bigint) TO service_role;
+-- _submission_review_unready_reason, which decides readiness, is defined in section 7.
 
 
 -- bulk_assign_reviews: from 20261226100000_review_followups_2.sql (#1543), the newest definition. The
