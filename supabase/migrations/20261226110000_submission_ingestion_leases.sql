@@ -1620,7 +1620,10 @@ GRANT EXECUTE ON FUNCTION public.submission_set_active(bigint) TO authenticated,
 -- 7. Auto-assignment skips submissions that are not ready to grade
 --    Bodies from 20261225110000_grading_automation_profiles_and_reminders.sql (#1530 final).
 --    Only the candidate filters change: each reads _submission_review_unready_reason, the rule
---    bulk_assign_reviews and direct assignment use (section 9).
+--    bulk_assign_reviews and direct assignment use (section 9). The cron selector runs every five
+--    minutes, so there the check sits behind an OFFSET 0 fence and runs only on rows that passed
+--    every cheaper filter; a NOT EXISTS the planner turns into an anti-join would otherwise run
+--    after it whatever its COST.
 -- ---------------------------------------------------------------------------------------------
 
 -- Why a submission is not ready to be assigned for grading, or NULL when it is ready or does not
@@ -1644,6 +1647,11 @@ CREATE OR REPLACE FUNCTION public._submission_review_unready_reason(p_submission
 RETURNS text
 LANGUAGE sql
 STABLE
+-- About five index probes per call (the row, files, workflow errors, exam scans, sibling leases),
+-- roughly 25 planner units. The default COST 100 (0.25 units) let the planner run it before the
+-- cheaper NOT EXISTS filters it sits beside. SET search_path keeps it from being inlined, so the
+-- cost is what the planner sees.
+COST 10000
 SET search_path TO ''
 AS $$
   SELECT CASE
@@ -2507,32 +2515,37 @@ AS $$
         OR gp.next_check_at <= now()
         OR EXISTS (
           SELECT 1
-          FROM public.submissions s_new
-          WHERE s_new.assignment_id = a.id
-            AND s_new.class_id = a.class_id
-            AND s_new.is_active = true
-            AND COALESCE(s_new.ingestion_pending, false) = false
-            AND public._submission_review_unready_reason(s_new.id) IS NULL
-            AND (gp.last_run_at IS NULL OR s_new.created_at > gp.last_run_at)
-            AND NOT EXISTS (
-              SELECT 1
-              FROM public.review_assignments ra
-              WHERE ra.submission_id = s_new.id
-                AND ra.rubric_id = a.grading_rubric_id
-            )
-            AND NOT EXISTS (
-              SELECT 1
-              FROM public.submissions ts
-              JOIN public.auto_assign_review_tombstones t
-                ON t.submission_id = ts.id
-               AND t.rubric_id = a.grading_rubric_id
-              WHERE ts.assignment_id = a.id
-                AND (
-                  ts.id = s_new.id
-                  OR ts.assignment_group_id = s_new.assignment_group_id
-                  OR (s_new.assignment_group_id IS NULL AND ts.assignment_group_id IS NULL AND ts.profile_id = s_new.profile_id)
-                )
-            )
+          FROM (
+            SELECT s_new.id
+            FROM public.submissions s_new
+            WHERE s_new.assignment_id = a.id
+              AND s_new.class_id = a.class_id
+              AND s_new.is_active = true
+              AND COALESCE(s_new.ingestion_pending, false) = false
+              AND (gp.last_run_at IS NULL OR s_new.created_at > gp.last_run_at)
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.review_assignments ra
+                WHERE ra.submission_id = s_new.id
+                  AND ra.rubric_id = a.grading_rubric_id
+              )
+              AND NOT EXISTS (
+                SELECT 1
+                FROM public.submissions ts
+                JOIN public.auto_assign_review_tombstones t
+                  ON t.submission_id = ts.id
+                 AND t.rubric_id = a.grading_rubric_id
+                WHERE ts.assignment_id = a.id
+                  AND (
+                    ts.id = s_new.id
+                    OR ts.assignment_group_id = s_new.assignment_group_id
+                    OR (s_new.assignment_group_id IS NULL AND ts.assignment_group_id IS NULL AND ts.profile_id = s_new.profile_id)
+                  )
+              )
+            -- Fence: the readiness function runs only on rows every check above kept.
+            OFFSET 0
+          ) cand_new
+          WHERE public._submission_review_unready_reason(cand_new.id) IS NULL
         )
       )
       AND (
@@ -2542,13 +2555,98 @@ AS $$
             gp.last_run_at IS NULL
             OR EXISTS (
               SELECT 1
+              FROM (
+                SELECT s.id
+                FROM public.submissions s
+                WHERE s.assignment_id = a.id
+                  AND s.class_id = a.class_id
+                  AND s.is_active = true
+                  AND COALESCE(s.ingestion_pending, false) = false
+                  AND (a.assignment_type::text <> 'code' OR a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
+                  AND (
+                    (
+                      s.assignment_group_id IS NOT NULL
+                      AND EXISTS (
+                        SELECT 1
+                        FROM public.assignment_groups_members agm
+                        JOIN public.user_roles ur_stu
+                          ON ur_stu.private_profile_id = agm.profile_id
+                         AND ur_stu.class_id = a.class_id
+                         AND ur_stu.role = 'student'
+                         AND ur_stu.disabled = false
+                        WHERE agm.assignment_group_id = s.assignment_group_id
+                          AND agm.assignment_id = a.id
+                      )
+                    )
+                    OR (
+                      s.assignment_group_id IS NULL
+                      AND s.profile_id IS NOT NULL
+                      AND EXISTS (
+                        SELECT 1
+                        FROM public.user_roles ur_stu
+                        WHERE ur_stu.private_profile_id = s.profile_id
+                          AND ur_stu.class_id = a.class_id
+                          AND ur_stu.role = 'student'
+                          AND ur_stu.disabled = false
+                      )
+                    )
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.review_assignments ra
+                    WHERE ra.submission_id = s.id
+                      AND ra.rubric_id = a.grading_rubric_id
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.submission_reviews sr
+                    WHERE sr.submission_id = s.id
+                      AND sr.rubric_id = a.grading_rubric_id
+                      AND sr.completed_at IS NOT NULL
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM public.submissions ts
+                    JOIN public.auto_assign_review_tombstones t
+                      ON t.submission_id = ts.id
+                     AND t.rubric_id = a.grading_rubric_id
+                    WHERE ts.assignment_id = a.id
+                      AND (
+                        ts.id = s.id
+                        OR ts.assignment_group_id = s.assignment_group_id
+                        OR (s.assignment_group_id IS NULL AND ts.assignment_group_id IS NULL AND ts.profile_id = s.profile_id)
+                      )
+                  )
+                -- Fence: the readiness function runs only on rows every check above kept.
+                OFFSET 0
+              ) cand_due
+              WHERE public._submission_review_unready_reason(cand_due.id) IS NULL
+            )
+          )
+        )
+        OR (
+          -- Lab-section deadlines and early-finalized submissions (negative due-date exceptions)
+          -- can become due before the assignment's base due_date.
+          a.due_date > now()
+          AND (
+            a.minutes_due_after_lab IS NOT NULL
+            OR EXISTS (
+              SELECT 1
+              FROM public.assignment_due_date_exceptions e
+              WHERE e.assignment_id = a.id
+                AND (e.hours < 0 OR e.minutes < 0)
+            )
+          )
+          AND EXISTS (
+            SELECT 1
+            FROM (
+              SELECT s.id
               FROM public.submissions s
               WHERE s.assignment_id = a.id
                 AND s.class_id = a.class_id
                 AND s.is_active = true
                 AND COALESCE(s.ingestion_pending, false) = false
                 AND (a.assignment_type::text <> 'code' OR a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
-                AND public._submission_review_unready_reason(s.id) IS NULL
                 AND (
                   (
                     s.assignment_group_id IS NOT NULL
@@ -2603,85 +2701,10 @@ AS $$
                       OR (s.assignment_group_id IS NULL AND ts.assignment_group_id IS NULL AND ts.profile_id = s.profile_id)
                     )
                 )
-            )
-          )
-        )
-        OR (
-          -- Lab-section deadlines and early-finalized submissions (negative due-date exceptions)
-          -- can become due before the assignment's base due_date.
-          a.due_date > now()
-          AND (
-            a.minutes_due_after_lab IS NOT NULL
-            OR EXISTS (
-              SELECT 1
-              FROM public.assignment_due_date_exceptions e
-              WHERE e.assignment_id = a.id
-                AND (e.hours < 0 OR e.minutes < 0)
-            )
-          )
-          AND EXISTS (
-            SELECT 1
-            FROM public.submissions s
-            WHERE s.assignment_id = a.id
-              AND s.class_id = a.class_id
-              AND s.is_active = true
-              AND COALESCE(s.ingestion_pending, false) = false
-              AND (a.assignment_type::text <> 'code' OR a.repo_mode::text = 'no_submission' OR s.submitted_via IS DISTINCT FROM 'manual')
-              AND public._submission_review_unready_reason(s.id) IS NULL
-              AND (
-                (
-                  s.assignment_group_id IS NOT NULL
-                  AND EXISTS (
-                    SELECT 1
-                    FROM public.assignment_groups_members agm
-                    JOIN public.user_roles ur_stu
-                      ON ur_stu.private_profile_id = agm.profile_id
-                     AND ur_stu.class_id = a.class_id
-                     AND ur_stu.role = 'student'
-                     AND ur_stu.disabled = false
-                    WHERE agm.assignment_group_id = s.assignment_group_id
-                      AND agm.assignment_id = a.id
-                  )
-                )
-                OR (
-                  s.assignment_group_id IS NULL
-                  AND s.profile_id IS NOT NULL
-                  AND EXISTS (
-                    SELECT 1
-                    FROM public.user_roles ur_stu
-                    WHERE ur_stu.private_profile_id = s.profile_id
-                      AND ur_stu.class_id = a.class_id
-                      AND ur_stu.role = 'student'
-                      AND ur_stu.disabled = false
-                  )
-                )
-              )
-              AND NOT EXISTS (
-                SELECT 1
-                FROM public.review_assignments ra
-                WHERE ra.submission_id = s.id
-                  AND ra.rubric_id = a.grading_rubric_id
-              )
-              AND NOT EXISTS (
-                SELECT 1
-                FROM public.submission_reviews sr
-                WHERE sr.submission_id = s.id
-                  AND sr.rubric_id = a.grading_rubric_id
-                  AND sr.completed_at IS NOT NULL
-              )
-              AND NOT EXISTS (
-                SELECT 1
-                FROM public.submissions ts
-                JOIN public.auto_assign_review_tombstones t
-                  ON t.submission_id = ts.id
-                 AND t.rubric_id = a.grading_rubric_id
-                WHERE ts.assignment_id = a.id
-                  AND (
-                    ts.id = s.id
-                    OR ts.assignment_group_id = s.assignment_group_id
-                    OR (s.assignment_group_id IS NULL AND ts.assignment_group_id IS NULL AND ts.profile_id = s.profile_id)
-                  )
-              )
+              -- Fence: the readiness function runs only on rows every check above kept.
+              OFFSET 0
+            ) cand_lab
+            WHERE public._submission_review_unready_reason(cand_lab.id) IS NULL
           )
         )
       )
