@@ -38,6 +38,10 @@
 --   9. A review is not assigned on a submission that is not ready to grade
 --      (_submission_review_unready_reason): bulk_assign_reviews skips and reports the draft, and a
 --      trigger refuses a direct insert by a signed-in user (Assign Single Review).
+--  10. A pg_cron job calls the pending-storage-deletions-drain edge function every 15 minutes to
+--      remove the Storage objects a worker left queued. Deploy: the edge function ships with the
+--      others (supabase/config.toml); it needs only EDGE_FUNCTION_SECRET, SUPABASE_URL and
+--      SUPABASE_SERVICE_ROLE_KEY.
 --
 -- Lock order for anything that changes which submission is active, shared with
 -- submission_promote_to_active and promote_push_direct_submission (20261223200000):
@@ -104,7 +108,7 @@ CREATE TABLE IF NOT EXISTS public.pending_storage_deletions (
 );
 
 COMMENT ON TABLE public.pending_storage_deletions IS
-  'Storage objects whose submission_files rows were deleted. Written in the same transaction as the delete (delete_rejected_submission_with_lease), removed once the Storage delete succeeds. Service role only.';
+  'Storage objects whose submission_files rows were deleted. Written in the same transaction as the delete (delete_rejected_submission_with_lease), removed once the Storage delete succeeds, by the worker or the pending-storage-deletions-drain cron (section 10). Service role only.';
 
 CREATE INDEX IF NOT EXISTS idx_pending_storage_deletions_submission_id_ref
   ON public.pending_storage_deletions (submission_id_ref);
@@ -4205,3 +4209,56 @@ CREATE TRIGGER review_assignments_require_ready_submission
 BEFORE INSERT OR UPDATE OF submission_id
 ON public.review_assignments
 FOR EACH ROW EXECUTE FUNCTION public.review_assignments_require_ready_submission();
+
+-- ---------------------------------------------------------------------------------------------
+-- 10. The pending-storage-deletions-drain cron
+-- ---------------------------------------------------------------------------------------------
+-- autograder-create-submission removes a rejected submission's Storage objects right after
+-- delete_rejected_submission_with_lease commits. Rows it leaves in pending_storage_deletions (a
+-- Storage error, or a worker stopped between the commit and the drain) are removed by the
+-- pending-storage-deletions-drain edge function, every 15 minutes: rows at least 10 minutes old, at
+-- most 5,000 a run. Keys are scoped to a deleted submission's id, and a row whose submission still
+-- exists is skipped, so the drain is safe while ingestion runs (supabase/functions/_shared/
+-- pendingStorageDeletions.ts). Removing an object or a row twice is harmless, so overlapping runs are
+-- too. The function ships with the other edge functions; until it is deployed the call fails and
+-- the rows wait.
+CREATE OR REPLACE FUNCTION public.invoke_pending_storage_deletions_drain_background_task()
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  PERFORM public.call_edge_function_internal(
+    '/functions/v1/pending-storage-deletions-drain',
+    'POST',
+    '{"Content-type":"application/json","x-supabase-webhook-source":"pending-storage-deletions-drain"}'::jsonb,
+    '{}'::jsonb,
+    5000,
+    NULL, NULL, NULL, NULL, NULL
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.invoke_pending_storage_deletions_drain_background_task() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.invoke_pending_storage_deletions_drain_background_task() TO service_role;
+
+-- Every 15 minutes, off the hour and the other quarter-hour jobs.
+DO $cron$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron') THEN
+    IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'pending-storage-deletions-drain') THEN
+      PERFORM cron.unschedule('pending-storage-deletions-drain');
+    END IF;
+    PERFORM cron.schedule(
+      'pending-storage-deletions-drain',
+      '7-59/15 * * * *',
+      $$SELECT public.invoke_pending_storage_deletions_drain_background_task();$$
+    );
+    RAISE NOTICE 'Pending storage deletions drain cron scheduled every 15 minutes';
+  END IF;
+EXCEPTION
+  WHEN insufficient_privilege THEN
+    RAISE NOTICE 'Skipping pending-storage-deletions-drain cron schedule: insufficient privilege';
+END;
+$cron$;
