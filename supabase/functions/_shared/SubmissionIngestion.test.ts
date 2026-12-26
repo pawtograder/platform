@@ -11,7 +11,9 @@
  *   - the fileFilter restricts ingestion,
  *   - empty detection flips isEmpty when the handout-hash table matches,
  *   - a file whose name carries no extension is classified by its bytes: a
- *     compiled executable goes to storage, a Makefile stays inline.
+ *     compiled executable goes to storage, a Makefile stays inline,
+ *   - with a lease token, writes go through the lease RPCs under a lease-scoped
+ *     key, and a lost lease removes only objects no surviving row references.
  *
  * Run from supabase/functions:  deno test _shared/SubmissionIngestion.test.ts
  * (it pulls npm:jszip + npm:unzipper from the global deno cache; no DB needed).
@@ -727,4 +729,161 @@ Deno.test("ingestSubmissionFilesFromRepo: an archive error status fails the inge
       );
     }
   );
+});
+
+// ---- lease-fenced writes --------------------------------------------------
+
+type LeaseRpcCall = { fn: string; args: Record<string, unknown> };
+
+/**
+ * Fake for the lease-fenced path: every submission_files write goes through
+ * insert_submission_file_with_lease, and the rollback through
+ * delete_submission_files_with_lease. `insertResults` answers the inserts in
+ * order (true = written, false = the lease was lost); `deleteResult` answers the
+ * rollback (false = the database refused it because the lease is gone).
+ */
+function makeLeasedFakeSupabase(opts: { insertResults: boolean[]; deleteResult: boolean }) {
+  const rpcCalls: LeaseRpcCall[] = [];
+  const storageUploads: { key: string; upsert?: boolean }[] = [];
+  const storageRemoves: string[][] = [];
+  const insertResults = [...opts.insertResults];
+  const client = {
+    // deno-lint-ignore require-await
+    async rpc(fn: string, args: Record<string, unknown>) {
+      rpcCalls.push({ fn, args });
+      if (fn === "renew_submission_ingestion_lease") return { data: true, error: null };
+      if (fn === "insert_submission_file_with_lease") return { data: insertResults.shift() ?? true, error: null };
+      if (fn === "delete_submission_files_with_lease") return { data: opts.deleteResult, error: null };
+      throw new Error(`unexpected rpc ${fn}`);
+    },
+    from(table: string) {
+      throw new Error(`the leased path must not touch ${table} directly`);
+    },
+    storage: {
+      from(bucket: string) {
+        assertEquals(bucket, "submission-files");
+        return {
+          // deno-lint-ignore require-await
+          async upload(key: string, _contents: Buffer, options?: { upsert?: boolean }) {
+            storageUploads.push({ key, upsert: options?.upsert });
+            return { error: null };
+          },
+          // deno-lint-ignore require-await
+          async remove(keys: string[]) {
+            storageRemoves.push([...keys]);
+            return { error: null };
+          }
+        };
+      }
+    }
+  };
+  return { client, rpcCalls, storageUploads, storageRemoves };
+}
+
+const LEASE_TOKEN = "11111111-2222-3333-4444-555555555555";
+
+Deno.test("leased ingestion: writes go through the lease RPCs under a lease-scoped key", async () => {
+  const zipBuffer = await buildZip({ "assets/logo.png": PNG_BYTES, "src/Main.java": TEXT_CONTENTS });
+  const { client, rpcCalls, storageUploads, storageRemoves } = makeLeasedFakeSupabase({
+    insertResults: [true, true],
+    deleteResult: true
+  });
+  await ingestSubmissionFilesFromZip({
+    // deno-lint-ignore no-explicit-any
+    adminSupabase: client as any,
+    zipBuffer,
+    submissionId: 42,
+    classId: 7,
+    profileId: "profile-abc",
+    groupId: null,
+    leaseToken: LEASE_TOKEN
+  });
+  assertEquals(rpcCalls[0].fn, "renew_submission_ingestion_lease");
+  assertEquals(rpcCalls.filter((c) => c.fn === "insert_submission_file_with_lease").length, 2);
+  assert(rpcCalls.every((c) => c.args.p_lease_token === LEASE_TOKEN));
+  assertEquals(storageUploads.length, 1);
+  assert(storageUploads[0].key.includes(`/submissions/42/files/${LEASE_TOKEN}/`), storageUploads[0].key);
+  assertEquals(storageUploads[0].upsert, false, "a leased upload never overwrites another worker's object");
+  assertEquals(storageRemoves, []);
+});
+
+Deno.test(
+  "leased ingestion: losing the lease mid-write keeps objects the refused rollback still references",
+  async () => {
+    // The binary file is written first (its row commits), then the lease is lost on the text file.
+    // The database refuses the fenced rollback, so the binary row may still exist: its object stays.
+    const zipBuffer = await buildZip({ "assets/logo.png": PNG_BYTES, "src/Main.java": TEXT_CONTENTS });
+    const { client, rpcCalls, storageRemoves } = makeLeasedFakeSupabase({
+      insertResults: [true, false],
+      deleteResult: false
+    });
+    await assertRejects(
+      () =>
+        ingestSubmissionFilesFromZip({
+          // deno-lint-ignore no-explicit-any
+          adminSupabase: client as any,
+          zipBuffer,
+          submissionId: 42,
+          classId: 7,
+          profileId: "profile-abc",
+          groupId: null,
+          leaseToken: LEASE_TOKEN
+        }),
+      Error,
+      "Lost ingestion lease"
+    );
+    assertEquals(rpcCalls.filter((c) => c.fn === "delete_submission_files_with_lease").length, 1);
+    assertEquals(storageRemoves, [], "no object is removed while a row may still reference it");
+  }
+);
+
+Deno.test("leased ingestion: an accepted rollback removes the objects it wrote", async () => {
+  const zipBuffer = await buildZip({ "assets/logo.png": PNG_BYTES, "src/Main.java": TEXT_CONTENTS });
+  const { client, storageUploads, storageRemoves } = makeLeasedFakeSupabase({
+    insertResults: [true, false],
+    deleteResult: true
+  });
+  await assertRejects(
+    () =>
+      ingestSubmissionFilesFromZip({
+        // deno-lint-ignore no-explicit-any
+        adminSupabase: client as any,
+        zipBuffer,
+        submissionId: 42,
+        classId: 7,
+        profileId: "profile-abc",
+        groupId: null,
+        leaseToken: LEASE_TOKEN
+      }),
+    Error,
+    "Lost ingestion lease"
+  );
+  assertEquals(storageRemoves, [[storageUploads[0].key]]);
+});
+
+Deno.test("leased ingestion: an object whose row the lease refused is removed without a rollback", async () => {
+  // The binary insert itself is refused: its object was never referenced, so it is removed
+  // directly, and with no row written there is nothing to roll back in the database.
+  const zipBuffer = await buildZip({ "assets/logo.png": PNG_BYTES });
+  const { client, rpcCalls, storageUploads, storageRemoves } = makeLeasedFakeSupabase({
+    insertResults: [false],
+    deleteResult: false
+  });
+  await assertRejects(
+    () =>
+      ingestSubmissionFilesFromZip({
+        // deno-lint-ignore no-explicit-any
+        adminSupabase: client as any,
+        zipBuffer,
+        submissionId: 42,
+        classId: 7,
+        profileId: "profile-abc",
+        groupId: null,
+        leaseToken: LEASE_TOKEN
+      }),
+    Error,
+    "Lost ingestion lease"
+  );
+  assertEquals(rpcCalls.filter((c) => c.fn === "delete_submission_files_with_lease").length, 0);
+  assertEquals(storageRemoves, [[storageUploads[0].key]]);
 });
