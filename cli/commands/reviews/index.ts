@@ -318,17 +318,37 @@ export const builder = (yargs: Argv) => {
             assignee_profile_id: string;
             stale_submission_id: number;
             submission_id: number;
-            reason: "grading_conflict" | "assignee_ineligible" | "auto_assigned" | "current_submission_assigned";
+            reason:
+              | "grading_conflict"
+              | "assignee_ineligible"
+              | "auto_assigned"
+              | "current_submission_assigned"
+              | "submission_not_ready";
           }>;
-          if (staleSkipped.length > 0) {
+          // A row whose current submission is not ready to grade is repaired by a later run, so it is
+          // not listed for deletion.
+          const staleNotReady = staleSkipped.filter((entry) => entry.reason === "submission_not_ready");
+          if (staleNotReady.length > 0) {
             logger.warning(
-              `${staleSkipped.length} assignment(s) still point at a superseded submission and were not repointed, ` +
+              `${staleNotReady.length} assignment(s) still point at a superseded submission because the current ` +
+                "submission is not ready to grade (its files are still syncing, missing or rejected, its exam scan " +
+                "is not finalized, or a newer submission is syncing). Run again once it is ready " +
+                `(review assignment ${staleNotReady
+                  .slice(0, 10)
+                  .map((entry) => entry.review_assignment_id)
+                  .join(", ")}${staleNotReady.length > 10 ? ", …" : ""}).`
+            );
+          }
+          const staleToClear = staleSkipped.filter((entry) => entry.reason !== "submission_not_ready");
+          if (staleToClear.length > 0) {
+            logger.warning(
+              `${staleToClear.length} assignment(s) still point at a superseded submission and were not repointed, ` +
                 "because their grader must not have the current one or another grader already has it. " +
                 "Delete these stale assignments on the assignment's Manage Review Assignments page " +
                 "(All Assignments tab); the current submissions go to other graders (run again if any is still " +
                 "unassigned)."
             );
-            for (const entry of staleSkipped.slice(0, 10)) {
+            for (const entry of staleToClear.slice(0, 10)) {
               const why =
                 entry.reason === "grading_conflict"
                   ? "grading conflict or self-review"
@@ -343,8 +363,8 @@ export const builder = (yargs: Argv) => {
                   `${entry.stale_submission_id} (current ${entry.submission_id}): ${why}`
               );
             }
-            if (staleSkipped.length > 10) {
-              logger.info(`  … and ${staleSkipped.length - 10} more`);
+            if (staleToClear.length > 10) {
+              logger.info(`  … and ${staleToClear.length - 10} more`);
             }
           }
 
@@ -396,6 +416,15 @@ export const builder = (yargs: Argv) => {
                   `submission to another grader while the command ran (submission ${ids.slice(0, 10).join(", ")}` +
                   `${ids.length > 10 ? ", …" : ""}). Another grader has that work; assignments that could not be ` +
                   "repointed for this reason are listed above."
+              );
+            }
+            if (data.skipped_unready > 0) {
+              const ids = (data.skipped_unready_submission_ids ?? []) as number[];
+              logger.warning(
+                `${data.skipped_unready} draft(s) were skipped because their submission is not ready to grade ` +
+                  "(its files are still syncing, missing or rejected, its exam scan is not finalized, or a newer " +
+                  `submission is syncing) (submission ${ids.slice(0, 10).join(", ")}${ids.length > 10 ? ", …" : ""}). ` +
+                  "Run again once they are ready."
               );
             }
             if (data.skipped_retargets > 0) {

@@ -35,6 +35,9 @@
 --      ingestion_pending; this also covers rows created before this migration.
 --   8. delete_assignment_with_all_data and cleanup_individual_repositories_for_assignment delete
 --      submission_ingestion_leases rows (a NO ACTION FK into submissions) before the submissions.
+--   9. A review is not assigned on a submission that is not ready to grade
+--      (_submission_review_unready_reason): bulk_assign_reviews skips and reports the draft, and a
+--      trigger refuses a direct insert by a signed-in user (Assign Single Review).
 --
 -- Lock order for anything that changes which submission is active, shared with
 -- submission_promote_to_active and promote_push_direct_submission (20261223200000):
@@ -130,8 +133,10 @@ WITH CHECK (true);
 -- Inserts an autograder submission inactive and ingestion_pending, and its lease, in one
 -- transaction. complete_submission_ingestion_lease activates it once its files are written and
 -- every rejection check has passed, so a rejected or crashed run never displaces the student's
--- current active submission. The insert hook (submissions_insert_hook_optimized) still assigns the
--- ordinal, takes the counter row lock and refuses an individual row for a student in a group.
+-- current active submission. A run missing required files is the exception: as on staging it
+-- becomes the active submission, with a score of 0 (record_missing_required_files_rejection).
+-- The insert hook (submissions_insert_hook_optimized) still assigns the ordinal, takes the counter
+-- row lock and refuses an individual row for a student in a group.
 CREATE OR REPLACE FUNCTION public.create_submission_with_ingestion_lease(
   p_assignment_id bigint,
   p_class_id bigint,
@@ -3378,3 +3383,825 @@ $function$;
 
 REVOKE ALL ON FUNCTION public.delete_assignment_with_all_data(bigint, bigint, boolean, bigint[]) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.delete_assignment_with_all_data(bigint, bigint, boolean, bigint[]) TO service_role, postgres;
+
+-- ---------------------------------------------------------------------------------------------
+-- 9. Review assignment needs a submission that is ready to grade
+-- ---------------------------------------------------------------------------------------------
+-- The review pages already keep unready submissions out of Assign Single Review, Bulk Assign and
+-- Reassign (findUnreadyActiveSubmissionIds in lib/gradingAutomation.ts), but only in the browser.
+-- This section makes the database refuse the same work: bulk_assign_reviews skips and reports a
+-- draft whose submission is not ready, and a trigger refuses a direct insert of a review assignment
+-- on one. The auto-assign engine already leaves out pending and fileless pull-request rows (section
+-- 7), and self-review assignments come from SECURITY DEFINER functions the trigger does not reach.
+
+-- Why a submission is not ready to be assigned for grading, or NULL when it is ready or does not
+-- exist. The browser check's rules, in its order:
+--   ingestion_pending      its files are still being ingested;
+--   no_files               an upload or pull-request submission without submission_files rows;
+--   rejected_push          a push-direct row (submitted_via 'git', run_number 0) whose workflow
+--                          recorded an error, i.e. it was refused;
+--   exam_scan_unfinalized  a manual submission linked to an exam scan that is not finalized;
+--   replacement_syncing    the submitter has a newer submission still syncing that becomes active
+--                          when it finishes (pending, deferred activation, lease heartbeat within
+--                          the 120-second TTL; list_live_deferred_replacement_submissions).
+-- A graded run missing required files is ready: it stays active with a score of 0 (section 4,
+-- record_missing_required_files_rejection), as on staging. Whether the row is active is not read,
+-- as bulk_assign_reviews never required it. Internal: called by bulk_assign_reviews and
+-- _require_review_assignment_submission_ready, both SECURITY DEFINER, so nobody else is granted it.
+CREATE OR REPLACE FUNCTION public._submission_review_unready_reason(p_submission_id bigint)
+RETURNS text
+LANGUAGE sql
+STABLE
+SET search_path TO ''
+AS $$
+  SELECT CASE
+    WHEN s.ingestion_pending THEN 'ingestion_pending'
+    WHEN s.submitted_via IN ('upload', 'pr')
+         AND NOT EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = s.id)
+      THEN 'no_files'
+    WHEN s.submitted_via = 'git' AND COALESCE(s.run_number, 0) = 0
+         AND EXISTS (SELECT 1 FROM public.workflow_run_error w WHERE w.submission_id = s.id)
+      THEN 'rejected_push'
+    WHEN s.submitted_via = 'manual'
+         AND EXISTS (
+           SELECT 1 FROM public.exam_scanned_submissions e
+           WHERE e.submission_id = s.id AND e.finalized_at IS NULL
+         )
+      THEN 'exam_scan_unfinalized'
+    WHEN EXISTS (
+           SELECT 1
+           FROM public.submissions r
+           JOIN public.submission_ingestion_leases l
+             ON l.submission_id = r.id
+            AND l.leased_at > now() - interval '120 seconds'
+           WHERE r.assignment_id = s.assignment_id
+             AND r.id <> s.id
+             AND r.ingestion_pending
+             AND r.activate_on_ingestion_complete
+             AND (
+                   (s.assignment_group_id IS NOT NULL AND r.assignment_group_id = s.assignment_group_id)
+                OR (s.assignment_group_id IS NULL AND r.assignment_group_id IS NULL AND r.profile_id = s.profile_id)
+             )
+         )
+      THEN 'replacement_syncing'
+  END
+  FROM public.submissions s
+  WHERE s.id = p_submission_id;
+$$;
+
+REVOKE ALL ON FUNCTION public._submission_review_unready_reason(bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._submission_review_unready_reason(bigint) TO service_role;
+
+
+-- bulk_assign_reviews: from 20261226100000_review_followups_2.sql (#1543), the newest definition. The
+-- signature is unchanged, so it is replaced in place; its grants and comment are set again below so
+-- this file states them. Only the readiness skip is new:
+--   * Before a reassignment removes anything, the drafted submissions whose review would land on a
+--     submission that is not ready are read once (v_unready_submission_ids). The review lands on the
+--     drafted submission, or, when that is inactive, on the submitter's newest active one, where
+--     Phase 2 moves it. _submission_review_unready_reason decides.
+--   * A reassignment does not remove the replaced grader's reviews of those submissions, as for a
+--     conflicted submission: they stay with the grader whose work was being moved.
+--   * Their drafts are skipped in the loop, before the conflict and automation checks, so a draft is
+--     counted under one skip only. The result reports them (skipped_unready and
+--     skipped_unready_submission_ids, the drafted ids), as it reports the other skips.
+CREATE OR REPLACE FUNCTION "public"."bulk_assign_reviews"(
+    "p_class_id" bigint,
+    "p_assignment_id" bigint,
+    "p_rubric_id" bigint,
+    "p_draft_assignments" "jsonb",
+    "p_due_date" timestamp with time zone,
+    "p_replace_assignee_profile_id" uuid DEFAULT NULL
+) RETURNS "jsonb"
+    LANGUAGE "plpgsql" SECURITY DEFINER
+    SET "search_path" TO 'public'
+    set statement_timeout to '3min'
+AS $$
+DECLARE
+    v_result jsonb := jsonb_build_object('success', true);
+    v_assignment record;
+    v_assignments_created integer := 0;
+    v_assignments_updated integer := 0;
+    v_assignments_retargeted integer := 0;
+    v_assignments_reopened integer := 0;  -- NEW: Track assignments that had completed_at cleared
+    v_parts_created integer := 0;
+    v_submission_reviews_created integer := 0;
+    v_current_review_assignment_id bigint;
+    v_draft_assignment jsonb;
+    v_submission_review_id bigint;
+    v_sr_was_inserted boolean := false;
+    v_assignee_profile_id uuid;
+    v_submission_id bigint;
+    v_rubric_part_id bigint;
+    v_has_specific_parts boolean;
+    v_review_assignment_ids bigint[] := '{}';
+    v_existing_completed_at timestamp with time zone;  -- NEW: Track if existing assignment was completed
+    v_assignments_replaced integer := 0;
+    v_skipped_auto_assigned integer := 0;
+    v_skipped_auto_assigned_submission_ids bigint[] := '{}'::bigint[];
+    v_submission_profile_id uuid;
+    v_submission_group_id bigint;
+    v_skipped_conflicts integer := 0;
+    v_skipped_conflict_submission_ids bigint[] := '{}'::bigint[];
+    v_replace_conflict_submission_ids bigint[] := '{}'::bigint[];
+    v_eligible_assignee_ids uuid[];
+    v_bad_assignee_count integer;
+    v_bad_assignees text;
+    v_replace_tracked_submission_ids bigint[] := '{}'::bigint[];
+    v_track_review_assignment_ids bigint[] := '{}'::bigint[];
+    v_created_review_assignment_ids bigint[] := '{}'::bigint[];
+    v_retarget_skipped_ids bigint[] := '{}'::bigint[];
+    v_retarget_removed_ids bigint[] := '{}'::bigint[];
+    v_retarget_removed_parts integer := 0;
+    v_retarget_reviews_created integer := 0;
+    v_unready_submission_ids bigint[] := '{}'::bigint[];
+    v_skipped_unready integer := 0;
+    v_skipped_unready_submission_ids bigint[] := '{}'::bigint[];
+BEGIN
+    set statement_timeout to '3min';
+
+    -- Authorization (#1010): manage_review_assignments in the class, the check the Manage Review
+    -- Assignments pages, Run Auto-Assign Now and the review_assignments SELECT and DELETE policies
+    -- use. IS NOT TRUE refuses a NULL class id too. The service role holds no capabilities
+    -- (auth.uid() is NULL), so it is refused, as it was by the instructor check this replaces; the
+    -- pages and the CLI all call this as the signed-in user.
+    IF (p_class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))) IS NOT TRUE THEN
+        RAISE EXCEPTION 'Access denied: manage_review_assignments capability required'
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+
+    -- Validate that the assignment belongs to the class
+    SELECT * INTO v_assignment
+    FROM public.assignments
+    WHERE id = p_assignment_id AND class_id = p_class_id;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Assignment % not found in class %', p_assignment_id, p_class_id;
+    END IF;
+
+    -- Validate that the rubric exists and belongs to the assignment
+    IF NOT EXISTS (
+        SELECT 1 FROM public.rubrics
+        WHERE id = p_rubric_id AND assignment_id = p_assignment_id
+    ) THEN
+        RAISE EXCEPTION 'Rubric % not found for assignment %', p_rubric_id, p_assignment_id;
+    END IF;
+
+    -- Grading automation (#1530): _auto_assign_reviews_for_assignment holds this advisory lock
+    -- exclusively while it plans and inserts. Holding it shared here means a cron run or Run Now
+    -- and a manual bulk assignment for the same assignment never interleave, while two manual
+    -- bulk assignments still run side by side as before. Taken before any row is written, so it
+    -- cannot invert a row-lock order. Only the grading rubric is automated, so only it waits.
+    IF p_rubric_id = v_assignment.grading_rubric_id THEN
+        PERFORM pg_advisory_xact_lock_shared(
+            hashtext('pawtograder_auto_assign_reviews'),
+            (p_assignment_id % 2147483647)::integer
+        );
+    END IF;
+
+    -- Who can be given review work, read once for the whole call: the engine's rule
+    -- (_class_review_assignee_profile_ids).
+    v_eligible_assignee_ids := public._class_review_assignee_profile_ids(p_class_id);
+
+    -- The assignee must be able to grade: an active grader or instructor of the class whose
+    -- class role holds grade_submissions. Otherwise a holder of manage_review_assignments
+    -- without grade_submissions could assign a review to itself and then write it as its
+    -- assignee. Refuses the whole call, as the old grader-or-instructor check did. IS NOT TRUE
+    -- refuses a draft with no assignee too. Every draft is checked here, before a reassignment
+    -- removes anything, and the error names every assignee that cannot be given work, in the
+    -- order of the drafts.
+    SELECT count(*), string_agg(COALESCE(b.assignee::text, '(none)'), ', ' ORDER BY b.first_ord)
+    INTO v_bad_assignee_count, v_bad_assignees
+    FROM (
+        SELECT (d.elem->>'assignee_profile_id')::uuid AS assignee, min(d.ord) AS first_ord
+        FROM jsonb_array_elements(p_draft_assignments) WITH ORDINALITY AS d(elem, ord)
+        GROUP BY 1
+    ) b
+    WHERE (b.assignee = ANY (v_eligible_assignee_ids)) IS NOT TRUE;
+    IF v_bad_assignee_count > 0 THEN
+        RAISE EXCEPTION '% % cannot be assigned reviews in class %: they need an active grader or instructor role that holds grade_submissions',
+            CASE WHEN v_bad_assignee_count = 1 THEN 'Assignee' ELSE 'Assignees' END, v_bad_assignees, p_class_id
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+
+    -- Readiness (#1544): the drafted submissions whose review would land on a submission that is not
+    -- ready to grade (_submission_review_unready_reason). That is the drafted submission itself, or,
+    -- when it is inactive, its submitter's newest active one, which Phase 2 moves the review onto.
+    -- Read once, before a reassignment removes anything, like the conflicts below; the loop skips
+    -- these drafts and a reassignment keeps the replaced grader's reviews of them.
+    SELECT COALESCE(array_agg(d.submission_id ORDER BY d.submission_id), '{}'::bigint[])
+    INTO v_unready_submission_ids
+    FROM (
+        SELECT DISTINCT (elem->>'submission_id')::bigint AS submission_id
+        FROM jsonb_array_elements(p_draft_assignments) AS elem
+    ) d
+    JOIN public.submissions s
+      ON s.id = d.submission_id
+     AND s.assignment_id = p_assignment_id
+     AND s.class_id = p_class_id
+    LEFT JOIN LATERAL (
+        SELECT s2.id
+        FROM public.submissions s2
+        WHERE NOT s.is_active
+          AND s2.assignment_id = s.assignment_id
+          AND s2.class_id = s.class_id
+          AND s2.is_active = true
+          AND (
+                (s.assignment_group_id IS NOT NULL AND s2.assignment_group_id = s.assignment_group_id)
+             OR (s.assignment_group_id IS NULL AND s2.assignment_group_id IS NULL AND s2.profile_id = s.profile_id)
+          )
+        ORDER BY s2.created_at DESC
+        LIMIT 1
+    ) current_sub ON TRUE
+    WHERE public._submission_review_unready_reason(COALESCE(current_sub.id, s.id)) IS NOT NULL;
+
+    -- Reassignment (#1530): remove the replaced grader's unfinished reviews of the drafted
+    -- submissions in the same transaction that creates their replacements, so a failed call loses
+    -- nothing. The work is handed to someone else, not unassigned, so no auto-assign tombstone is
+    -- recorded for it.
+    IF p_replace_assignee_profile_id IS NOT NULL THEN
+        -- A submission with a draft whose assignee has a grading conflict with it keeps the
+        -- replaced grader: its drafts are all skipped in the loop below, so removing that
+        -- grader's review would leave the work unassigned. This is the only conflict check on a
+        -- reassignment. The loop does not look again, so a conflict recorded while the call runs
+        -- can't skip a draft whose old review is already gone.
+        SELECT COALESCE(array_agg(DISTINCT s.id), '{}'::bigint[])
+        INTO v_replace_conflict_submission_ids
+        FROM jsonb_array_elements(p_draft_assignments) AS elem
+        JOIN public.submissions s
+          ON s.id = (elem->>'submission_id')::bigint
+         AND s.assignment_id = p_assignment_id
+         AND s.class_id = p_class_id
+        WHERE (elem->>'assignee_profile_id')::uuid = ANY (
+            public._submission_conflicted_grader_profile_ids(p_class_id, p_assignment_id, s.profile_id, s.assignment_group_id)
+        );
+
+        -- The replaced reviews that automation made. Their tracking rows go with them (ON DELETE
+        -- CASCADE), so the replacements created in the loop are tracked in their place.
+        SELECT COALESCE(array_agg(DISTINCT ra.submission_id), '{}'::bigint[])
+        INTO v_replace_tracked_submission_ids
+        FROM public.review_assignments ra
+        JOIN public.auto_assigned_review_assignments aara
+          ON aara.review_assignment_id = ra.id
+        WHERE ra.class_id = p_class_id
+          AND ra.assignment_id = p_assignment_id
+          AND ra.rubric_id = p_rubric_id
+          AND ra.assignee_profile_id = p_replace_assignee_profile_id
+          AND ra.completed_at IS NULL
+          AND ra.submission_id IN (
+              SELECT (elem->>'submission_id')::bigint
+              FROM jsonb_array_elements(p_draft_assignments) AS elem
+          )
+          AND NOT (ra.submission_id = ANY (v_replace_conflict_submission_ids))
+          AND NOT (ra.submission_id = ANY (v_unready_submission_ids));
+
+        PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
+        DELETE FROM public.review_assignments ra
+        WHERE ra.class_id = p_class_id
+          AND ra.assignment_id = p_assignment_id
+          AND ra.rubric_id = p_rubric_id
+          AND ra.assignee_profile_id = p_replace_assignee_profile_id
+          AND ra.completed_at IS NULL
+          AND ra.submission_id IN (
+              SELECT (elem->>'submission_id')::bigint
+              FROM jsonb_array_elements(p_draft_assignments) AS elem
+          )
+          AND NOT (ra.submission_id = ANY (v_replace_conflict_submission_ids))
+          AND NOT (ra.submission_id = ANY (v_unready_submission_ids));
+        GET DIAGNOSTICS v_assignments_replaced = ROW_COUNT;
+        PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+    END IF;
+
+    -- Process each draft assignment
+    FOR v_draft_assignment IN SELECT * FROM jsonb_array_elements(p_draft_assignments)
+    LOOP
+        -- Reset variables for this iteration
+        v_current_review_assignment_id := NULL;
+        v_existing_completed_at := NULL;  -- NEW: Reset for each iteration
+        v_assignee_profile_id := (v_draft_assignment->>'assignee_profile_id')::uuid;
+        v_submission_id := (v_draft_assignment->>'submission_id')::bigint;
+        v_rubric_part_id := CASE
+            WHEN v_draft_assignment->>'rubric_part_id' = 'null' OR v_draft_assignment->>'rubric_part_id' IS NULL
+            THEN NULL
+            ELSE (v_draft_assignment->>'rubric_part_id')::bigint
+        END;
+        v_has_specific_parts := v_rubric_part_id IS NOT NULL;
+
+        -- If specific rubric part specified, validate it belongs to rubric
+        IF v_has_specific_parts THEN
+            PERFORM 1 FROM public.rubric_parts rp WHERE rp.id = v_rubric_part_id AND rp.rubric_id = p_rubric_id;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'Rubric part % does not belong to rubric %', v_rubric_part_id, p_rubric_id
+                USING ERRCODE = 'foreign_key_violation';
+            END IF;
+        END IF;
+
+        -- Validate the submission belongs to this class/assignment (do not require is_active).
+        -- Its student and group are kept for the grading-conflict check below.
+        SELECT s.profile_id, s.assignment_group_id
+        INTO v_submission_profile_id, v_submission_group_id
+        FROM public.submissions s
+        WHERE s.id = v_submission_id
+          AND s.assignment_id = p_assignment_id
+          AND s.class_id = p_class_id;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Invalid submission_id % for assignment % / class %', v_submission_id, p_assignment_id, p_class_id
+                USING ERRCODE = 'foreign_key_violation';
+        END IF;
+
+        -- (#1544) A draft whose review would land on a submission that is not ready to grade is
+        -- skipped and reported, decided before a reassignment removed anything
+        -- (v_unready_submission_ids, above).
+        IF v_submission_id = ANY (v_unready_submission_ids) THEN
+            v_skipped_unready := v_skipped_unready + 1;
+            IF NOT (v_submission_id = ANY (v_skipped_unready_submission_ids)) THEN
+                v_skipped_unready_submission_ids := array_append(v_skipped_unready_submission_ids, v_submission_id);
+            END IF;
+            CONTINUE;
+        END IF;
+
+        -- Never give a grader a submission by a student they have a grading conflict with, or by a
+        -- group with such a member: the engine's rule, from the same function. The draft is skipped
+        -- and reported rather than failing the call. On a reassignment the decision was made before
+        -- the replaced grader's reviews were removed (v_replace_conflict_submission_ids, above):
+        -- every draft of a submission with a conflicted draft is skipped, and no other is.
+        IF (p_replace_assignee_profile_id IS NULL AND v_assignee_profile_id = ANY (
+               public._submission_conflicted_grader_profile_ids(
+                   p_class_id, p_assignment_id, v_submission_profile_id, v_submission_group_id
+               )
+           ))
+           OR v_submission_id = ANY (v_replace_conflict_submission_ids) THEN
+            v_skipped_conflicts := v_skipped_conflicts + 1;
+            IF NOT (v_submission_id = ANY (v_skipped_conflict_submission_ids)) THEN
+                v_skipped_conflict_submission_ids := array_append(v_skipped_conflict_submission_ids, v_submission_id);
+            END IF;
+            CONTINUE;
+        END IF;
+
+        -- Grading automation (#1530) may have assigned this submission to another grader after the
+        -- caller built its drafts (the bulk-assign dialog drafts only unassigned submissions). Skip
+        -- the draft instead of adding a second grader, and report it in the result. A reassignment
+        -- (p_replace_assignee_profile_id) moves existing work rather than filling a gap, so it
+        -- cannot add a grader the submission did not already have, and is not skipped.
+        IF p_replace_assignee_profile_id IS NULL AND EXISTS (
+            SELECT 1
+            FROM public.review_assignments ra_auto
+            JOIN public.auto_assigned_review_assignments aara
+              ON aara.review_assignment_id = ra_auto.id
+            WHERE ra_auto.submission_id = v_submission_id
+              AND ra_auto.rubric_id = p_rubric_id
+              AND ra_auto.assignee_profile_id IS DISTINCT FROM v_assignee_profile_id
+        ) THEN
+            v_skipped_auto_assigned := v_skipped_auto_assigned + 1;
+            IF NOT (v_submission_id = ANY (v_skipped_auto_assigned_submission_ids)) THEN
+                v_skipped_auto_assigned_submission_ids := array_append(v_skipped_auto_assigned_submission_ids, v_submission_id);
+            END IF;
+            CONTINUE;
+        END IF;
+
+        -- Ensure submission_review exists (idempotent operation)
+        INSERT INTO public.submission_reviews (
+            submission_id,
+            rubric_id,
+            class_id,
+            name,
+            total_score,
+            total_autograde_score,
+            tweak
+        ) VALUES (
+            v_submission_id,
+            p_rubric_id,
+            p_class_id,
+            (SELECT name FROM public.rubrics WHERE id = p_rubric_id),
+            0,
+            0,
+            0
+        )
+        ON CONFLICT (submission_id, rubric_id) DO UPDATE SET
+            tweak = public.submission_reviews.tweak
+        RETURNING id, (xmax = 0) AS was_inserted INTO v_submission_review_id, v_sr_was_inserted;
+
+        -- Only increment counter when an actual insert occurred
+        IF v_sr_was_inserted THEN
+            v_submission_reviews_created := v_submission_reviews_created + 1;
+        END IF;
+
+        -- Ensure we have a valid submission_review_id before proceeding
+        IF v_submission_review_id IS NULL THEN
+            SELECT id INTO v_submission_review_id
+            FROM public.submission_reviews
+            WHERE submission_id = v_submission_id AND rubric_id = p_rubric_id;
+        END IF;
+
+        IF v_submission_review_id IS NULL THEN
+            RAISE EXCEPTION 'Failed to create or retrieve submission_review for submission_id % and rubric_id %',
+                v_submission_id, p_rubric_id
+                USING ERRCODE = 'internal_error';
+        END IF;
+
+        -- Check if review_assignment already exists for this assignee + submission_review
+        -- NEW: Also capture completed_at to know if we need to reopen it later
+        SELECT id, completed_at
+        INTO v_current_review_assignment_id, v_existing_completed_at
+        FROM public.review_assignments
+        WHERE assignee_profile_id = v_assignee_profile_id
+          AND submission_review_id = v_submission_review_id;
+
+        IF v_current_review_assignment_id IS NOT NULL THEN
+            -- Row exists, just update due_date (completed_at handling moved to after rubric part insertion)
+            UPDATE public.review_assignments
+            SET due_date = p_due_date
+            WHERE id = v_current_review_assignment_id;
+
+            v_assignments_updated := v_assignments_updated + 1;
+        ELSE
+            -- Row doesn't exist, insert new
+            INSERT INTO public.review_assignments (
+                assignee_profile_id,
+                submission_id,
+                submission_review_id,
+                assignment_id,
+                rubric_id,
+                class_id,
+                due_date,
+                completed_at
+            ) VALUES (
+                v_assignee_profile_id,
+                v_submission_id,
+                v_submission_review_id,
+                p_assignment_id,
+                p_rubric_id,
+                p_class_id,
+                p_due_date,
+                NULL
+            )
+            RETURNING id INTO v_current_review_assignment_id;
+
+            v_assignments_created := v_assignments_created + 1;
+            v_created_review_assignment_ids := array_append(v_created_review_assignment_ids, v_current_review_assignment_id);
+
+            -- A reassignment hands on automation's work: the new review stays automation's. It is
+            -- tracked after Phase 2 (below), so its retarget there keeps the caller's due date.
+            IF v_submission_id = ANY (v_replace_tracked_submission_ids) THEN
+                v_track_review_assignment_ids := array_append(v_track_review_assignment_ids, v_current_review_assignment_id);
+            END IF;
+        END IF;
+
+        -- Track IDs we just touched for later retargeting
+        v_review_assignment_ids := array_append(v_review_assignment_ids, v_current_review_assignment_id);
+
+        -- Handle rubric parts if specified
+        IF v_has_specific_parts THEN
+            -- Check if this part assignment already exists
+            IF NOT EXISTS (
+                SELECT 1 FROM public.review_assignment_rubric_parts
+                WHERE review_assignment_id = v_current_review_assignment_id
+                  AND rubric_part_id = v_rubric_part_id
+            ) THEN
+                INSERT INTO public.review_assignment_rubric_parts (
+                    review_assignment_id,
+                    rubric_part_id,
+                    class_id
+                ) VALUES (
+                    v_current_review_assignment_id,
+                    v_rubric_part_id,
+                    p_class_id
+                );
+
+                v_parts_created := v_parts_created + 1;
+
+                -- FIX: If we just added a NEW rubric part to an existing COMPLETED review_assignment,
+                -- we need to clear completed_at and completed_by so the new work shows as pending.
+                -- This handles the case where a TA completed grading one rubric part, and is now
+                -- being assigned additional rubric parts for the same submission.
+                IF v_existing_completed_at IS NOT NULL THEN
+                    UPDATE public.review_assignments
+                    SET completed_at = NULL,
+                        completed_by = NULL
+                    WHERE id = v_current_review_assignment_id;
+
+                    v_assignments_reopened := v_assignments_reopened + 1;
+                END IF;
+            END IF;
+        END IF;
+    END LOOP;
+
+    -- Phase 2: Retarget any assignments that point at inactive submissions
+    -- to the currently active submission for the same assignment and
+    -- student/group. Also ensure corresponding submission_reviews exist.
+    --
+    -- (#1543 delta L3) A review is not moved onto a current submission that already has a review of
+    -- this rubric overlapping its work (target_taken): the same grader's, which the move would collide
+    -- with (one review per grader and submission review), or another grader's where either review
+    -- covers the whole rubric or both cover a common part. Grading automation can assign the current
+    -- submission between a caller's plan and this call, since a review left on the superseded
+    -- submission does not count as covering it; the move then gave two graders the same work. The
+    -- review stays where it is and is reported (skipped_retargets). One this call created is removed
+    -- below instead, as if its draft had been skipped.
+    WITH candidate_ra AS (
+        SELECT ra.id AS review_assignment_id,
+               ra.rubric_id,
+               ra.assignee_profile_id,
+               ra.submission_id AS old_submission_id,
+               s_old.assignment_id,
+               s_old.class_id,
+               s_old.profile_id,
+               s_old.assignment_group_id
+        FROM public.review_assignments ra
+        JOIN public.submissions s_old ON s_old.id = ra.submission_id
+        WHERE ra.id = ANY (v_review_assignment_ids)
+          AND s_old.is_active = false
+    ), new_active AS (
+        SELECT cra.review_assignment_id,
+               cra.rubric_id,
+               cra.old_submission_id,
+               s_new.id AS new_submission_id,
+               EXISTS (
+                   SELECT 1
+                   FROM public.review_assignments occ
+                   WHERE occ.submission_id = s_new.id
+                     AND occ.rubric_id = cra.rubric_id
+                     AND (
+                         occ.assignee_profile_id = cra.assignee_profile_id
+                         OR NOT EXISTS (
+                             SELECT 1 FROM public.review_assignment_rubric_parts p
+                             WHERE p.review_assignment_id = cra.review_assignment_id
+                         )
+                         OR NOT EXISTS (
+                             SELECT 1 FROM public.review_assignment_rubric_parts p
+                             WHERE p.review_assignment_id = occ.id
+                         )
+                         OR EXISTS (
+                             SELECT 1
+                             FROM public.review_assignment_rubric_parts p_mine
+                             JOIN public.review_assignment_rubric_parts p_occ
+                               ON p_occ.rubric_part_id = p_mine.rubric_part_id
+                             WHERE p_mine.review_assignment_id = cra.review_assignment_id
+                               AND p_occ.review_assignment_id = occ.id
+                         )
+                     )
+               ) AS target_taken
+        FROM candidate_ra cra
+        JOIN LATERAL (
+            SELECT s2.id
+            FROM public.submissions s2
+            WHERE s2.assignment_id = cra.assignment_id
+              AND s2.class_id = cra.class_id
+              AND s2.is_active = true
+              AND (
+                    (cra.assignment_group_id IS NOT NULL AND s2.assignment_group_id = cra.assignment_group_id)
+                 OR (cra.assignment_group_id IS NULL AND s2.assignment_group_id IS NULL AND s2.profile_id = cra.profile_id)
+              )
+            ORDER BY s2.created_at DESC
+            LIMIT 1
+        ) s_new ON TRUE
+    ), retarget AS (
+        SELECT na.review_assignment_id, na.rubric_id, na.old_submission_id, na.new_submission_id
+        FROM new_active na
+        WHERE NOT na.target_taken
+    ), ensured_sr AS (
+        -- Use DISTINCT ON to prevent duplicate (submission_id, rubric_id) inserts
+        -- when multiple review assignments retarget to the same submission/rubric combination
+        INSERT INTO public.submission_reviews (
+            submission_id,
+            rubric_id,
+            class_id,
+            name,
+            total_score,
+            total_autograde_score,
+            tweak
+        )
+        SELECT DISTINCT ON (na.new_submission_id, na.rubric_id)
+               na.new_submission_id,
+               na.rubric_id,
+               p_class_id,
+               (SELECT name FROM public.rubrics WHERE id = na.rubric_id),
+               0,
+               0,
+               0
+        FROM retarget na
+        ORDER BY na.new_submission_id, na.rubric_id, na.review_assignment_id
+        ON CONFLICT (submission_id, rubric_id) DO UPDATE SET tweak = public.submission_reviews.tweak
+        RETURNING submission_id, rubric_id, id, (xmax = 0) AS was_inserted
+    ), updated_ra AS (
+        -- (#1543 delta) Joined to ensured_sr, not to the submission_reviews table: every part of this
+        -- statement reads the table as it was before the statement, so a review row ensured_sr has just
+        -- inserted is not there, and a review whose current submission had none for the rubric was left
+        -- behind without a word. ensured_sr returns every pair, inserted or already present (ON
+        -- CONFLICT DO UPDATE returns the existing row).
+        SELECT ra.id AS review_assignment_id,
+               na.new_submission_id,
+               sr.id AS new_submission_review_id
+        FROM retarget na
+        JOIN public.review_assignments ra ON ra.id = na.review_assignment_id
+        JOIN ensured_sr sr ON sr.submission_id = na.new_submission_id AND sr.rubric_id = na.rubric_id
+    ), retargeted AS (
+        UPDATE public.review_assignments ra
+        SET submission_id = ura.new_submission_id,
+            submission_review_id = ura.new_submission_review_id,
+            completed_at = NULL,
+            completed_by = NULL
+        FROM updated_ra ura
+        WHERE ra.id = ura.review_assignment_id
+        RETURNING ra.id
+    )
+    SELECT (SELECT count(*) FROM retargeted)::integer,
+           COALESCE(
+               (SELECT array_agg(na.review_assignment_id ORDER BY na.review_assignment_id)
+                FROM new_active na
+                WHERE na.target_taken),
+               '{}'::bigint[]
+           ),
+           (SELECT count(*) FROM ensured_sr WHERE ensured_sr.was_inserted)::integer
+    INTO v_assignments_retargeted, v_retarget_skipped_ids, v_retarget_reviews_created;
+
+    -- The review rows Phase 2 created count with the loop's (submission_reviews_created).
+    v_submission_reviews_created := v_submission_reviews_created + v_retarget_reviews_created;
+
+    -- A review this call created and could not move was drafted for a submission superseded since,
+    -- whose current submission is already taken. It is removed, as the loop would have skipped its
+    -- draft, rather than left on the superseded submission. The work is not being unassigned, so no
+    -- auto-assign tombstone is recorded. Each of its rubric parts was created by this call too.
+    v_retarget_removed_ids := ARRAY(
+        SELECT unnest(v_retarget_skipped_ids)
+        INTERSECT
+        SELECT unnest(v_created_review_assignment_ids)
+    );
+    IF cardinality(v_retarget_removed_ids) > 0 THEN
+        SELECT count(*)::integer
+        INTO v_retarget_removed_parts
+        FROM public.review_assignment_rubric_parts rarp
+        WHERE rarp.review_assignment_id = ANY (v_retarget_removed_ids);
+
+        PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '1', true);
+        DELETE FROM public.review_assignments ra
+        WHERE ra.id = ANY (v_retarget_removed_ids);
+        PERFORM set_config('pawtograder.suppress_auto_assign_tombstone', '0', true);
+
+        v_assignments_created := v_assignments_created - cardinality(v_retarget_removed_ids);
+        v_parts_created := v_parts_created - v_retarget_removed_parts;
+    END IF;
+
+    -- (#1543 review L2) Track the reviews that replace automated ones only now. Tracked before Phase 2,
+    -- one drafted on an inactive submission had its retarget above fire
+    -- trg_refresh_auto_assigned_review_due_date, which moved the due date the caller chose to the
+    -- policy's. Later resubmissions and extensions still refresh it, as for any automated review.
+    IF cardinality(v_track_review_assignment_ids) > 0 THEN
+        INSERT INTO public.auto_assigned_review_assignments (review_assignment_id, class_id)
+        SELECT DISTINCT t.review_assignment_id, p_class_id
+        FROM unnest(v_track_review_assignment_ids) AS t(review_assignment_id)
+        WHERE NOT (t.review_assignment_id = ANY (v_retarget_removed_ids))
+        ON CONFLICT (review_assignment_id) DO NOTHING;
+    END IF;
+
+    -- Build result
+    v_result := jsonb_build_object(
+        'success', true,
+        'assignments_created', v_assignments_created,
+        'assignments_updated', v_assignments_updated,
+        'assignments_retargeted', v_assignments_retargeted,
+        'assignments_reopened', v_assignments_reopened,
+        'assignments_replaced', v_assignments_replaced,
+        'parts_created', v_parts_created,
+        'submission_reviews_created', v_submission_reviews_created,
+        'skipped_auto_assigned', v_skipped_auto_assigned,
+        'skipped_auto_assigned_submission_ids', to_jsonb(v_skipped_auto_assigned_submission_ids),
+        'skipped_conflicts', v_skipped_conflicts,
+        'skipped_conflict_submission_ids', to_jsonb(v_skipped_conflict_submission_ids),
+        'skipped_unready', v_skipped_unready,
+        'skipped_unready_submission_ids', to_jsonb(v_skipped_unready_submission_ids),
+        'skipped_retargets', cardinality(v_retarget_skipped_ids),
+        'skipped_retarget_review_assignment_ids', to_jsonb(ARRAY(
+            SELECT t.id
+            FROM unnest(v_retarget_skipped_ids) AS t(id)
+            WHERE NOT (t.id = ANY (v_retarget_removed_ids))
+            ORDER BY t.id
+        )),
+        'total_processed', jsonb_array_length(p_draft_assignments)
+    );
+
+    RETURN v_result;
+
+EXCEPTION
+    WHEN OTHERS THEN
+        RETURN jsonb_build_object(
+            'success', false,
+            'error', SQLERRM,
+            'error_code', SQLSTATE
+        );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.bulk_assign_reviews(bigint, bigint, bigint, jsonb, timestamp with time zone, uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.bulk_assign_reviews(bigint, bigint, bigint, jsonb, timestamp with time zone, uuid) TO authenticated, service_role;
+
+COMMENT ON FUNCTION public.bulk_assign_reviews(bigint, bigint, bigint, jsonb, timestamp with time zone, uuid) IS
+'Bulk assigns review assignments with proper authorization checks. Requires the manage_review_assignments
+capability in the class (#1010); before 20261225110000 it required the instructor role.
+Handles creation of submission_reviews, review_assignments, and review_assignment_rubric_parts atomically.
+Uses explicit SELECT + INSERT/UPDATE to properly handle assigning multiple rubric parts to the same person
+for the same submission by reusing the existing review_assignment row.
+FIX (2026-02-21): Now clears completed_at when adding new rubric parts to an already-completed review_assignment.
+Grading automation (#1530): holds the auto-assign advisory lock shared for the grading rubric. Without
+p_replace_assignee_profile_id it skips drafts whose submission automation already assigned to another grader;
+with it, it replaces that grader''s unfinished reviews of the drafted submissions in the same transaction, and a
+replacement of a review automation made stays tracked as automation''s (auto_assigned_review_assignments).
+It skips and reports (skipped_conflicts) any draft whose assignee has a grading conflict with the submission''s
+student or a member of its group, by the engine''s rule (_submission_conflicted_grader_profile_ids). When
+replacing, conflicts are decided before the replaced grader''s reviews are removed, and a submission with a
+conflicted draft keeps the replaced grader. Every assignee must be an active grader or instructor of the class
+whose class role holds grade_submissions (_class_review_assignee_profile_ids, the engine''s pool rule);
+any other assignee refuses the call with insufficient_privilege, before anything is written or removed.
+A review on a superseded submission is moved onto the student''s current one, except when that already has a
+review of the rubric overlapping it (the same grader''s, or another''s where either covers the whole rubric or
+both cover a part): it stays, or is removed if this call created it, and is reported (skipped_retargets and
+skipped_retarget_review_assignment_ids, the ids of those left in place).
+Readiness (#1544): it skips and reports (skipped_unready, skipped_unready_submission_ids) any draft whose
+review would land on a submission that is not ready to grade (_submission_review_unready_reason): files
+still ingesting, an upload or pull request without files, a rejected push, an unfinalized exam scan, or a
+newer submission still syncing. The target is the drafted submission, or the submitter''s newest active
+one when the drafted one is inactive. When replacing, such a submission keeps the replaced grader.';
+
+
+-- Assign Single Review inserts the review assignment directly, and its edit form can point it at
+-- another submission. Both are refused when the submission is not ready to grade, by the trigger
+-- below. It is a separate trigger from review_assignments_direct_write_rules (#1547), which checks
+-- the capability, target and assignee of the same writes; BEFORE triggers fire in name order, so
+-- that one runs first where both exist.
+--
+-- The check reads rows a grader may not see (leases), so it is SECURITY DEFINER and the trigger
+-- calls it as the signed-in user, who needs EXECUTE. It answers only callers who could write a
+-- review assignment in the class or grade in it (the gate of list_live_deferred_replacement_submissions,
+-- which publishes the same facts), so granting it to authenticated tells a student nothing.
+-- Refuses with SQLSTATE 23514 (check_violation) and names the reason.
+CREATE OR REPLACE FUNCTION public._require_review_assignment_submission_ready(
+  p_class_id bigint,
+  p_submission_id bigint
+)
+RETURNS void
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+DECLARE
+  v_reason text;
+BEGIN
+  IF (
+       public.authorizeforclassgrader(p_class_id)
+       OR p_class_id IN (SELECT public.user_class_ids_with_capability('manage_review_assignments'))
+     ) IS NOT TRUE THEN
+    RAISE EXCEPTION 'Access denied: grader or manage_review_assignments permission is required'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+
+  v_reason := public._submission_review_unready_reason(p_submission_id);
+  IF v_reason IS NOT NULL THEN
+    RAISE EXCEPTION 'Submission % is not ready to be assigned for grading: %', p_submission_id,
+      CASE v_reason
+        WHEN 'ingestion_pending' THEN 'its files are still syncing'
+        WHEN 'no_files' THEN 'it has no files'
+        WHEN 'rejected_push' THEN 'the push was rejected'
+        WHEN 'exam_scan_unfinalized' THEN 'its exam scan is not finalized'
+        WHEN 'replacement_syncing' THEN 'a newer submission is still syncing'
+        ELSE v_reason
+      END
+      USING ERRCODE = 'check_violation',
+            DETAIL = v_reason;
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public._require_review_assignment_submission_ready(bigint, bigint) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public._require_review_assignment_submission_ready(bigint, bigint) TO authenticated;
+
+-- Acts only on statements a signed-in user sends through PostgREST (current_user 'authenticated'),
+-- as review_assignments_direct_write_rules does. The function is SECURITY INVOKER, so inside a
+-- SECURITY DEFINER function current_user is its owner and nothing is checked: bulk_assign_reviews
+-- (which skips instead), the auto-assign engine, finalize_submission_early and
+-- check_assignment_deadlines_passed (self-review assignments), and
+-- update_review_assignments_on_submission_deactivation. The CLI runs as service_role.
+CREATE OR REPLACE FUNCTION public.review_assignments_require_ready_submission()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+BEGIN
+  IF current_user <> 'authenticated' THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE' AND NEW.submission_id IS NOT DISTINCT FROM OLD.submission_id THEN
+    RETURN NEW;
+  END IF;
+  PERFORM public._require_review_assignment_submission_ready(NEW.class_id, NEW.submission_id);
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.review_assignments_require_ready_submission() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS review_assignments_require_ready_submission ON public.review_assignments;
+CREATE TRIGGER review_assignments_require_ready_submission
+BEFORE INSERT OR UPDATE OF submission_id
+ON public.review_assignments
+FOR EACH ROW EXECUTE FUNCTION public.review_assignments_require_ready_submission();

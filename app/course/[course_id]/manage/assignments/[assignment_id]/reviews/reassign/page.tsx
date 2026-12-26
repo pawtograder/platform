@@ -822,6 +822,7 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
       skipped_auto_assigned?: number;
       skipped_conflicts?: number;
       skipped_retargets?: number;
+      skipped_unready?: number;
       error?: string;
     } | null;
 
@@ -836,7 +837,8 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
     });
 
     // The RPC skips a draft whose grader has a grading conflict with the submission's student or a
-    // member of its group, and leaves that submission with the grader being reassigned from.
+    // member of its group, or whose submission is not ready to grade, and leaves that submission
+    // with the grader being reassigned from.
     const skipWarning = describeBulkAssignSkips(typed, { reassigning: true });
     if (skipWarning) {
       toaster.create({ title: "Some drafts were skipped", description: skipWarning, type: "warning" });

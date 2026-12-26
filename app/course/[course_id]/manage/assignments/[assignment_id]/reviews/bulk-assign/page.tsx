@@ -1999,6 +1999,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         skipped_auto_assigned?: number;
         skipped_conflicts?: number;
         skipped_retargets?: number;
+        skipped_unready?: number;
       };
       await exclusionReviewAssignmentsController?.refetchAll();
       await referenceReviewAssignmentsController?.refetchAll();
@@ -2032,7 +2033,8 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
           total_processed: typedResult.total_processed,
           skipped_auto_assigned: typedResult.skipped_auto_assigned ?? 0,
           skipped_conflicts: typedResult.skipped_conflicts ?? 0,
-          skipped_retargets: typedResult.skipped_retargets ?? 0
+          skipped_retargets: typedResult.skipped_retargets ?? 0,
+          skipped_unready: typedResult.skipped_unready ?? 0
         },
         level: "info"
       });
@@ -2051,8 +2053,9 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
       });
 
       // The RPC skips a draft whose submission grading automation assigned while this draft was
-      // open, rather than giving the submission a second grader, and a draft whose grader has a
-      // grading conflict with the submission's student or a member of its group.
+      // open, rather than giving the submission a second grader, a draft whose grader has a
+      // grading conflict with the submission's student or a member of its group, and a draft whose
+      // submission stopped being ready to grade after the readiness check.
       const skipWarning = describeBulkAssignSkips(typedResult);
       if (skipWarning) {
         toaster.create({ title: "Some drafts were skipped", description: skipWarning, type: "warning" });
