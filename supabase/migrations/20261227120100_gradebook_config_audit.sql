@@ -7,6 +7,13 @@
 --
 -- Down path: 20261227120100_gradebook_config_audit.down.sql.txt (not applied by the CLI).
 
+-- Deploy (charts/pawtograder/images/migrations/migrate.sh) runs this file with psql
+-- --single-transaction, so SET LOCAL lasts until it commits. The triggers lock gradebooks,
+-- gradebook_column_groups and gradebook_topics against writes, and the index build in section 2
+-- locks audit (every partition) against writes while it runs. Wait at most 5 seconds for each
+-- lock, then fail. The timeout bounds the wait, not the index build.
+SET LOCAL lock_timeout = '5s';
+
 -- ---------------------------------------------------------------------------------------------
 -- 1. Statement-level audit triggers on gradebooks, gradebook_column_groups, gradebook_topics
 -- ---------------------------------------------------------------------------------------------

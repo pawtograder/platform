@@ -34,6 +34,13 @@
 -- Design record: docs/adr/gradebook-ladders-and-scales.md.
 -- Down path: 20261227120000_gradebook_ladders_and_scales.down.sql.txt (not applied by the CLI).
 
+-- Deploy (charts/pawtograder/images/migrations/migrate.sh) runs this file with psql
+-- --single-transaction, so SET LOCAL lasts until it commits. In order, the ALTER TABLEs below take
+-- ACCESS EXCLUSIVE locks on gradebook_columns, gradebook_column_groups and gradebooks, and hold
+-- each until the deploy commits. Wait at most 5 seconds for each lock, then fail instead of
+-- queueing every gradebook reader behind it. The timeout bounds each wait, not the total time.
+SET LOCAL lock_timeout = '5s';
+
 -- ---------------------------------------------------------------------------------------------
 -- 1. gradebook_columns
 -- ---------------------------------------------------------------------------------------------

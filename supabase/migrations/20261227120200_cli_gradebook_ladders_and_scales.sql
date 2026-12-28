@@ -4,6 +4,11 @@
 --   - gradebooks.grading_policy
 --   - gradebook_columns: scale, optional_for_completeness, pin_order, is_locked, closes_at
 --   - gradebook_column_groups: summary_column_id, collapsed_mode
+--
+-- CREATE OR REPLACE FUNCTION takes no lock on a table. Deploy (charts/pawtograder/images/migrations/
+-- migrate.sh) runs this file with psql --single-transaction, so SET LOCAL lasts until it commits;
+-- give up after 5 seconds rather than queue behind a long transaction.
+SET LOCAL lock_timeout = '5s';
 
 CREATE OR REPLACE FUNCTION public.cli_gradebook_schema_fingerprint_internal(p_gradebook_id bigint)
 RETURNS text
