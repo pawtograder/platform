@@ -68,6 +68,9 @@ describe("GradebookWhatIfController release-only cell change", () => {
     };
     const controller = new GradebookWhatIfController(gradebookController as never, "s1", {} as never);
     expect(controller.getGrade(2)?.report_only).toBe(0);
+    // Prime the listener with the cells as they are, so the next call is a release-only change.
+    listener!([cell(1, false), cell(2, false)]);
+    expect(controller.getGrade(2)?.report_only).toBe(0);
 
     const subscriber = jest.fn();
     controller.subscribe(subscriber);

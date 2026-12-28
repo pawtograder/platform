@@ -181,6 +181,20 @@ describe("gradebookExpressions", () => {
       });
       expect(eagerRes.valid).toBe(true);
       expect(eagerRes.dependencies).toEqual({ gradebook_columns: [1] });
+
+      // Even when the expression never reads the eager binding, the prefix still evaluates
+      // grading_policy() with this column, so the policy columns stay dependencies...
+      const eagerUnread = extractAndValidateDependencies("10", 5, columns, assignments, eagerPrefix, {
+        gradingPolicy: policy
+      });
+      expect(eagerUnread.valid).toBe(true);
+      expect(eagerUnread.dependencies).toEqual({ gradebook_columns: [1] });
+      // ...and a calculated column the policy names (hw-1, id 1) would read its own stale value: a cycle.
+      const eagerUnreadOnPolicyColumn = extractAndValidateDependencies("10", 1, columns, assignments, eagerPrefix, {
+        gradingPolicy: policy
+      });
+      expect(eagerUnreadOnPolicyColumn.valid).toBe(false);
+      expect(eagerUnreadOnPolicyColumn.dependencyErrors.join(" ")).toMatch(/[Cc]ycle/);
     });
   });
 

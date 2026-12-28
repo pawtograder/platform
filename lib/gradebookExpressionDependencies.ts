@@ -151,8 +151,8 @@ function walkReachableExpressionNodes(params: {
  * `expressionPrefix` statement, or transitively through any reachable prefix
  * helper function (respecting local parameter and assignment shadowing).
  *
- * Unlike collectExpressionDependencies, every eager prefix statement counts, read or not: the
- * whole prefix runs with every column, so such a column evaluates grading_policy().
+ * Every eager prefix statement counts, read or not: the whole prefix runs with every column, so
+ * such a column evaluates grading_policy(). collectExpressionDependencies records the same calls.
  */
 export function expressionUsesGradingPolicy(params: {
   parse: (expr: string) => MathNode;

@@ -431,10 +431,11 @@ export function expressionUsesGradingPolicy(
  * `assignments("...")` glob dependencies against the class's current columns
  * and assignments, and detect dependency cycles.
  *
- * Only prefix helper functions actually invoked (directly or transitively) by the
- * column's expression or eager prefix statements contribute dependencies, so an
- * unused prefix helper referencing `grading_policy()` or `gradebook_columns(...)`
- * does not create false dependencies or self-cycles on unrelated columns.
+ * Only prefix definitions the column's expression reaches contribute dependencies,
+ * so an unused prefix helper referencing `grading_policy()` or `gradebook_columns(...)`
+ * does not create false dependencies or self-cycles on unrelated columns. An eager
+ * prefix statement the expression doesn't read contributes only its `grading_policy()`
+ * calls; its other reads are returned as `prefixOnlyDependencies`.
  *
  * Pass `currentColumnId = -1` when validating a brand-new column.
  */

@@ -96,7 +96,9 @@ export type CollectedExpressionDependencies = {
  *
  * `grading_policy(...)` depends on every column the gradebook's grading policy names (`policy`),
  * plus the attempt columns of any topic whose standing column it names (`topics`). Without a
- * policy the call resolves nothing and is reported in `problems`.
+ * policy the call resolves nothing and is reported in `problems`. A call in an eager prefix
+ * statement counts even when the expression doesn't read that statement, because it is evaluated
+ * with every column.
  *
  * A dependency function name shadowed by a local parameter or assignment is a local function, not
  * a dependency.
@@ -293,9 +295,13 @@ export function collectExpressionDependencies(params: {
           });
           return;
         }
+        // Unlike a gradebook_columns(...) read, a grading_policy() call reached from an unread eager
+        // prefix statement is still a real dependency. The whole prefix runs with every column, and
+        // the processor evaluates the policy once per row and caches the result. So this column must
+        // run after every policy column, and a policy column that runs the prefix is a cycle.
         for (const d of resolveGradingPolicyColumns(policy)) {
-          dependencies.gradebook_columns.add(d.id);
-          if (recordingUsed && d.slug !== null) matchedSlugs.gradebook_columns.add(d.slug);
+          usedDependencies.gradebook_columns.add(d.id);
+          if (d.slug !== null) matchedSlugs.gradebook_columns.add(d.slug);
         }
         return;
       }
