@@ -1836,6 +1836,7 @@
       { "name": "notifications_user_id_fkey", "columns": ["user_id"], "ref": "users" }
     ]
   },
+  "pending_storage_deletions": { "kind": "table", "fks": [] },
   "permissions": { "kind": "table", "fks": [] },
   "pg_buffercache": { "kind": "view", "fks": [] },
   "pr_base_tree_cache": { "kind": "table", "fks": [] },
@@ -2659,6 +2660,13 @@
       }
     ]
   },
+  "submission_ingestion_leases": {
+    "kind": "table",
+    "fks": [
+      { "name": "submission_ingestion_leases_submission_id_fkey", "columns": ["submission_id"], "ref": "submissions" }
+    ]
+  },
+  "submission_ingestion_pending_backfill": { "kind": "table", "fks": [] },
   "submission_ordinal_counters": {
     "kind": "table",
     "fks": [

@@ -10,8 +10,17 @@ import { createManualSubmissionsForNonSubmitters } from "@/lib/edgeFunctions";
 import {
   canBeAssignedReviews,
   describeBulkAssignSkips,
+  describeUnreadyDraftRemoval,
+  EMPTY_SUBMISSION_READINESS,
+  findUnreadyActiveSubmissionIds,
   GRADING_CONFLICT_PAIR_SELECT,
-  gradingRoleIdsFrom
+  gradingRoleIdsFrom,
+  isSubmissionKnownUnready,
+  isSubmissionReadinessVerified,
+  submissionReadinessCandidatesFromKey,
+  submissionReadinessKey,
+  watchSubmissionReadiness,
+  type SubmissionReadiness
 } from "@/lib/gradingAutomation";
 import { useActiveSubmissions, useAssignmentController, useRubricParts, useRubrics } from "@/hooks/useAssignment";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
@@ -111,6 +120,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
   const [selectedRubric, setSelectedRubric] = useState<Rubric>();
   const rubricParts = useRubricParts(selectedRubric?.id);
   const [submissionsToDo, setSubmissionsToDo] = useState<SubmissionWithGrading[]>();
+  const [skippedUnreadyCount, setSkippedUnreadyCount] = useState(0);
   const [role, setRole] = useState<string>("Graders");
   const [draftReviews, setDraftReviews] = useState<DraftReviewAssignment[]>([]);
   const [dueDate, setDueDate] = useState<string>(addDays(assignment.due_date, 7).toISOString());
@@ -178,6 +188,38 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
 
   const gradingRubric = rubrics.find((rubric) => rubric.review_round === "grading-review");
   const allActiveSubmissions = useActiveSubmissions();
+
+  // Readiness of this assignment's active submissions (see findUnreadyActiveSubmissionIds).
+  // bulk_assign_reviews does not check it, so this page is the only guard: drafts are made only
+  // after a check has covered every active submission, and only from the ready ones. The watch
+  // restarts when a field the check reads changes, not on every realtime update.
+  const [readiness, setReadiness] = useState<SubmissionReadiness>(EMPTY_SUBMISSION_READINESS);
+  const [readinessRecheckCount, setReadinessRecheckCount] = useState(0);
+  const readinessKey = useMemo(
+    () => submissionReadinessKey(allActiveSubmissions.filter((sub) => sub.assignment_id === Number(assignment_id))),
+    [allActiveSubmissions, assignment_id]
+  );
+  const readinessCandidates = useMemo(() => submissionReadinessCandidatesFromKey(readinessKey), [readinessKey]);
+  const readinessCandidateById = useMemo(
+    () => new Map(readinessCandidates.map((candidate) => [candidate.id, candidate])),
+    [readinessCandidates]
+  );
+  const readinessVerified = isSubmissionReadinessVerified(readinessCandidates, readiness);
+  useEffect(
+    () =>
+      watchSubmissionReadiness({
+        supabase,
+        assignmentId: Number(assignment_id),
+        candidates: readinessCandidates,
+        onChange: setReadiness
+      }),
+    // readinessRecheckCount restarts the watch when the instructor asks for a re-check.
+    [supabase, assignment_id, readinessCandidates, readinessRecheckCount]
+  );
+  const recheckReadiness = useCallback(() => {
+    void assignmentController.submissions.refetchAll().catch(() => undefined);
+    setReadinessRecheckCount((count) => count + 1);
+  }, [assignmentController.submissions]);
 
   const userRoles = useUserRolesWithProfiles();
 
@@ -587,11 +629,34 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
   ]);
 
   /**
+   * When a drafted submission stops being ready (a check finds it, or a newer version starts
+   * syncing), drop only its rows and say so; the rest of the draft, edits included, stays. Not
+   * while the draft is being saved: those rows are already in the request.
+   */
+  useEffect(() => {
+    if (isAssigningReviews) return;
+    const unreadyDraftIds = new Set<number>();
+    for (const draft of draftReviews) {
+      const live = readinessCandidateById.get(draft.submission.id);
+      if (live && isSubmissionKnownUnready(live, readiness)) unreadyDraftIds.add(draft.submission.id);
+    }
+    if (unreadyDraftIds.size === 0) return;
+    const removedRows = draftReviews.filter((draft) => unreadyDraftIds.has(draft.submission.id)).length;
+    setDraftReviews((prev) => prev.filter((draft) => !unreadyDraftIds.has(draft.submission.id)));
+    toaster.create({
+      title: "Draft updated",
+      description: describeUnreadyDraftRemoval(removedRows, unreadyDraftIds.size),
+      type: "warning"
+    });
+  }, [draftReviews, readiness, readinessCandidateById, isAssigningReviews]);
+
+  /**
    * Populate submissions to do for assigning grading
    */
   useEffect(() => {
     if (!selectedRubric) {
       setSubmissionsToDo([]);
+      setSkippedUnreadyCount(0);
       return;
     }
 
@@ -641,6 +706,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     // submission kind. With the toggle on, stubs are included like any other.
     const excludeStubs = !includeNonSubmitters && assignment.repo_mode !== "no_submission";
 
+    let skippedUnready = 0;
     const filtered = allActiveSubmissions
       .filter((sub) => sub.assignment_id === Number(assignment_id))
       .filter((sub) => !(excludeStubs && sub.submitted_via === "manual"))
@@ -682,6 +748,13 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         );
         return anyActive;
       })
+      .filter((sub) => {
+        if (isSubmissionKnownUnready(sub, readiness)) {
+          skippedUnready += 1;
+          return false;
+        }
+        return true;
+      })
       .map((sub) => {
         const memberIds = buildMemberIds(sub);
         return {
@@ -693,6 +766,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         } as SubmissionWithGrading;
       });
 
+    setSkippedUnreadyCount(skippedUnready);
     setSubmissionsToDo(filtered);
   }, [
     selectedRubric,
@@ -710,7 +784,8 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
     reviewAssignmentPartsById,
     assignment_id,
     includeNonSubmitters,
-    assignment.repo_mode
+    assignment.repo_mode,
+    readiness
   ]);
 
   /**
@@ -1838,6 +1913,35 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         return false;
       }
 
+      // bulk_assign_reviews does not check readiness, and a drafted submission may have stopped
+      // being ready since the last check, so check the drafted submissions again first.
+      const draftSubmissions = Array.from(
+        new Map(draftReviews.map((review) => [review.submission.id, review.submission])).values()
+      );
+      let unreadyDraftIds: Set<number>;
+      try {
+        unreadyDraftIds = await findUnreadyActiveSubmissionIds(supabase, draftSubmissions, Number(assignment_id), {
+          recheckActiveStatus: true
+        });
+      } catch (err) {
+        Sentry.captureException(err);
+        toaster.error({
+          title: "Could not verify submission readiness",
+          description: "Nothing was assigned. Try again in a moment."
+        });
+        return false;
+      }
+      if (unreadyDraftIds.size > 0) {
+        const removedRows = draftReviews.filter((review) => unreadyDraftIds.has(review.submission.id)).length;
+        setDraftReviews((prev) => prev.filter((review) => !unreadyDraftIds.has(review.submission.id)));
+        recheckReadiness();
+        toaster.error({
+          title: "Nothing was assigned",
+          description: describeUnreadyDraftRemoval(removedRows, unreadyDraftIds.size)
+        });
+        return false;
+      }
+
       // Add Sentry breadcrumb for tracking
       Sentry.addBreadcrumb({
         message: "Starting bulk review assignment",
@@ -1895,6 +1999,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         skipped_auto_assigned?: number;
         skipped_conflicts?: number;
         skipped_retargets?: number;
+        skipped_unready?: number;
       };
       await exclusionReviewAssignmentsController?.refetchAll();
       await referenceReviewAssignmentsController?.refetchAll();
@@ -1928,7 +2033,8 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
           total_processed: typedResult.total_processed,
           skipped_auto_assigned: typedResult.skipped_auto_assigned ?? 0,
           skipped_conflicts: typedResult.skipped_conflicts ?? 0,
-          skipped_retargets: typedResult.skipped_retargets ?? 0
+          skipped_retargets: typedResult.skipped_retargets ?? 0,
+          skipped_unready: typedResult.skipped_unready ?? 0
         },
         level: "info"
       });
@@ -1947,8 +2053,9 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
       });
 
       // The RPC skips a draft whose submission grading automation assigned while this draft was
-      // open, rather than giving the submission a second grader, and a draft whose grader has a
-      // grading conflict with the submission's student or a member of its group.
+      // open, rather than giving the submission a second grader, a draft whose grader has a
+      // grading conflict with the submission's student or a member of its group, and a draft whose
+      // submission stopped being ready to grade after the readiness check.
       const skipWarning = describeBulkAssignSkips(typedResult);
       if (skipWarning) {
         toaster.create({ title: "Some drafts were skipped", description: skipWarning, type: "warning" });
@@ -2203,6 +2310,33 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
                     ? `There are ${submissionsToDo.length} active submissions that match your criteria and are unassigned for at least one selected rubric part. Choose who to assign them to below.`
                     : `No submissions match your criteria or all submissions have been assigned for all selected rubric parts.`}
             </Alert>
+            {readiness.checkFailed ? (
+              <Alert status="error" title="Could not verify submission readiness">
+                <HStack justify="space-between" gap={3} flexWrap="wrap">
+                  <Text>Submissions whose readiness could not be checked are left out until a check succeeds.</Text>
+                  <Button size="xs" variant="outline" onClick={recheckReadiness}>
+                    Retry
+                  </Button>
+                </HStack>
+              </Alert>
+            ) : !readinessVerified ? (
+              <Text fontSize="sm" color="fg.muted">
+                Checking which submissions are ready for grading…
+              </Text>
+            ) : skippedUnreadyCount > 0 ? (
+              <Alert status="warning" title="Submissions not ready for grading">
+                <HStack justify="space-between" gap={3} flexWrap="wrap">
+                  <Text>
+                    Left out {skippedUnreadyCount} matching submission{skippedUnreadyCount === 1 ? "" : "s"} whose files
+                    are still syncing, missing or rejected, whose exam scan is not finalized, or whose submitter has a
+                    newer submission syncing.
+                  </Text>
+                  <Button size="xs" variant="outline" onClick={recheckReadiness}>
+                    Re-check
+                  </Button>
+                </HStack>
+              </Alert>
+            ) : null}
           </VStack>
         </Fieldset.Content>
       </Fieldset.Root>
@@ -2729,7 +2863,8 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
                 ((assignmentMode as string) !== "by_lab_leaders" &&
                   (assignmentMode as string) !== "by_group_mentors" &&
                   (!role || handPicksAllRemoved)) ||
-                (!includeNonSubmitters && submissionsToDo?.length === 0)
+                (!includeNonSubmitters && submissionsToDo?.length === 0) ||
+                !readinessVerified
               }
               loading={isGeneratingReviews}
             >
@@ -2805,6 +2940,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
                 colorPalette="green"
                 onClick={() => assignReviews()}
                 loading={isAssigningReviews}
+                disabled={!readinessVerified}
               >
                 Confirm Assignments
               </Button>

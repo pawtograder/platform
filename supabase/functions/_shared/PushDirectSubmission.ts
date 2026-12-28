@@ -1976,7 +1976,7 @@ async function cleanupPushDirectSubmission(
     if (keys.length > 0) {
       // Abort on a storage failure rather than deleting the rows anyway: the rows are the
       // only record of these object keys, so dropping them would orphan the blobs
-      // permanently. Mirrors safeCleanupRejectedSubmission.
+      // permanently. (autograder-create-submission records them in pending_storage_deletions.)
       const { error: storageErr } = await adminSupabase.storage.from("submission-files").remove(keys);
       if (storageErr) throw storageErr;
     }

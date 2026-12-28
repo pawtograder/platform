@@ -638,9 +638,11 @@ export type PrLinkConfirmResponse = { submission_id: number | null };
  * Confirms which candidate pull request is the submission PR for a pr-mode
  * assignment and ingests its current state as a submission. Used by the student
  * "which PR is your submission?" picker and by staff linking a PR manually.
+ * With `submission_id`, it instead retries the file sync of that existing PR
+ * submission of the link ("Retry file sync" in the PR panel).
  */
 export async function confirmPrLink(
-  params: { link_id: number },
+  params: { link_id: number; submission_id?: number },
   supabase: SupabaseClient<Database>
 ): Promise<PrLinkConfirmResponse> {
   return await invokeEdgeFunction<PrLinkConfirmResponse>(supabase, "pr-link-confirm", {

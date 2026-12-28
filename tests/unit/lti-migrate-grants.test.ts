@@ -19,7 +19,15 @@ describe("migrate.sh Phase 3.5 — service-internal LTI tables excluded from bla
     const match = script.match(/relname <> ALL \(ARRAY\[([\s\S]*?)\]\)/);
     expect(match).not.toBeNull();
     const exclusion = match![1];
-    for (const table of ["lti_nonces", "lti_users", "lti_grade_sync_state", "lti_grade_sync_queue"]) {
+    for (const table of [
+      "lti_nonces",
+      "lti_users",
+      "lti_grade_sync_state",
+      "lti_grade_sync_queue",
+      "submission_ingestion_leases",
+      "pending_storage_deletions",
+      "submission_ingestion_pending_backfill"
+    ]) {
       expect(exclusion).toContain(`'${table}'`);
     }
   });
