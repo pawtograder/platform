@@ -872,6 +872,42 @@ describe("settings that are easy to change by accident (#1282)", () => {
     expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ source_assignment_id: 1 });
   });
 
+  test("a saved pull-request continuation saves even if its prior assignment has the autograder on", async () => {
+    mockSources = [A, B];
+    mockQueryData = {
+      ...CODE,
+      repo_mode: "fork_from_prior_assignment",
+      submission_mode: "pr",
+      source_assignment_id: 1,
+      template_repo: "org/a",
+      has_autograder: false
+    };
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(kindRadio("nothing")).not.toBeDisabled());
+    expect(source()).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/^Title/), { target: { value: "HW 3 renamed" } });
+    await save();
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ title: "HW 3 renamed", source_assignment_id: 1 });
+  });
+
+  test("pull requests can't continue from a newly chosen assignment with the autograder on", async () => {
+    mockSources = [A, B];
+    mockQueryData = {
+      ...CODE,
+      repo_mode: "fork_from_prior_assignment",
+      submission_mode: "pr",
+      source_assignment_id: 2,
+      template_repo: null,
+      has_autograder: false
+    };
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(source()).not.toBeDisabled());
+    await act(async () => fireEvent.change(source(), { target: { value: "1" } }));
+    await submit();
+    expect(await screen.findByText(/has the autograder on, which pull requests can't use/)).toBeInTheDocument();
+    expect(mockRefineOnFinish).not.toHaveBeenCalled();
+  });
+
   test("a failed read of the self-evaluation settings says so and never overwrites them", async () => {
     mockSelfReviewFetched = false;
     mockSelfReviewFailed = true;
