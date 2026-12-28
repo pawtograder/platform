@@ -426,13 +426,16 @@ $function$;
 REVOKE ALL ON FUNCTION public.calculate_final_due_date(bigint, uuid, bigint) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.calculate_final_due_date(bigint, uuid, bigint) TO authenticated, service_role;
 
--- The deadline without the early-finalization cap: what a new positive exception (which reopens a
+-- The deadline ignoring an early finalization: what a new positive exception (which reopens a
 -- finalized submission) is added to. insert_assignment_due_date_exceptions_batch's target-date
--- mode uses it. Same check as calculate_final_due_date.
+-- mode uses it. Same check as calculate_final_due_date. No view calls it per row, so unlike
+-- calculate_final_due_date it pins search_path (every name in it and in _final_due_date is
+-- schema-qualified).
 CREATE OR REPLACE FUNCTION public.calculate_uncapped_final_due_date(assignment_id_param bigint, student_profile_id_param uuid, assignment_group_id_param bigint DEFAULT NULL::bigint)
  RETURNS timestamp with time zone
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
+ SET search_path TO ''
 AS $function$
 BEGIN
     IF NOT public._due_date_lookup_allowed(assignment_id_param, student_profile_id_param, assignment_group_id_param) THEN
@@ -601,9 +604,32 @@ AS $$
 DECLARE
   v_lock_key bigint;
   v_inserted_ids bigint[];
+  v_granter_class_ids bigint[];
 BEGIN
   IF p_rows IS NULL OR jsonb_typeof(p_rows) <> 'array' THEN
     RAISE EXCEPTION 'p_rows must be a JSON array';
+  END IF;
+
+  -- Authorize before taking any lock, so a caller who may not grant extensions cannot hold
+  -- other students' keys even briefly: every row's class must be one where the caller holds
+  -- grant_extensions (the staff branch of the INSERT policy), and its assignment must belong to
+  -- that class. The INSERT policy still checks each row in full. service_role is not checked.
+  IF current_user IN ('authenticated', 'anon') THEN
+    v_granter_class_ids := ARRAY(SELECT public.user_class_ids_with_capability('grant_extensions'));
+    IF EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(p_rows) AS elem
+      WHERE NOT COALESCE((elem->>'class_id')::bigint = ANY (v_granter_class_ids), false)
+         OR NOT EXISTS (
+           SELECT 1
+           FROM public.assignments a
+           WHERE a.id = (elem->>'assignment_id')::bigint
+             AND a.class_id = (elem->>'class_id')::bigint
+         )
+    ) THEN
+      RAISE EXCEPTION 'Only staff who may grant extensions in the class can add exceptions in bulk'
+        USING ERRCODE = 'insufficient_privilege';
+    END IF;
   END IF;
 
   FOR v_lock_key IN
@@ -1175,6 +1201,7 @@ GRANT EXECUTE ON FUNCTION public.get_group_assignment_late_tokens_used(bigint, b
 -- ---------------------------------------------------------------------------------------------
 -- 7. finalize_submission_early
 --    Newest body: 20260530120000 (grants 20261015120000). Changes:
+--      * a disabled (dropped) student is not authorized;
 --      * locks promote lock -> counter -> exception keys, so it serializes with pushes,
 --        submission_set_active and new submissions;
 --      * enforces assignment_self_review_settings.allow_early;
@@ -1236,12 +1263,14 @@ BEGIN
     END IF;
 
     -- Confirm this is a private profile for a student in this class, else abort
+    -- A dropped (disabled) student cannot finalize, as they cannot submit.
     IF NOT EXISTS (
         SELECT 1 FROM public.user_roles
         WHERE private_profile_id = this_profile_id
         AND role = 'student'
         AND class_id = this_assignment.class_id
         AND user_id = auth.uid()
+        AND disabled IS NOT TRUE
     ) THEN
         RETURN json_build_object('success', false, 'error', 'Not authorized');
     END IF;
