@@ -2162,3 +2162,944 @@ ALTER POLICY "Extension granters and students using late tokens can add" ON publ
       )
     )
   );
+
+-- ---------------------------------------------------------------------------------------------
+-- 13. Every submission path refuses a finalized submitter
+-- ---------------------------------------------------------------------------------------------
+-- Owner decisions: a GitHub Actions run, an upload and a pull-request version that arrive after the
+-- student (or group) finalized early are refused, as push-direct already is (section 9), even when
+-- the push was made before they finalized; the submission they finalized stays theirs. Who is
+-- exempt follows push-direct, where staff pushing to their own repository and NOT-GRADED pushes
+-- are: each path keeps the exemptions it already makes on staff grounds, plus NOT-GRADED rows and
+-- staged regrade previews, which never become active on their own. Students are never exempt.
+--   * Actions runs (create_submission_with_ingestion_lease): staff-triggered runs, NOT-GRADED runs
+--     and staged regrade previews are exempt.
+--   * An ingestion that completes after the finalization (complete_submission_ingestion_lease,
+--     also reached through clear_stale_ingestion_pending) finishes, but its row is not activated
+--     unless staff triggered it.
+--   * Pull requests (ingest_pr_submission, called by the webhook and by pr-link-confirm): no
+--     exemption. Only a student's own profile or their group can hold a finalization
+--     (finalize_submission_early requires the student role), so staff-owned links never match.
+--   * Uploads: create_no_repo_submission (students only) is refused; attach_no_repo_submission_files
+--     is refused for the owner and group members, and staff attaching on a student's behalf are
+--     exempt. create_submission_for_student (staff) is unchanged.
+-- Each check runs under a lock finalize_submission_early holds while it writes the finalization
+-- (the submitter's promote_push_direct_submission lock, or the counter row after it), so a
+-- submission and a finalization cannot cross. A refusal raises with DETAIL 'finalized_early', which
+-- the edge functions map to the student-facing message.
+
+-- create_submission_with_ingestion_lease: newest body 20261226110000 §4 (#1544). Checked after
+-- the insert, so the insert hook has already taken the submitter's counter row and decided
+-- whether the run is a staged regrade preview; the raise rolls the row back.
+CREATE OR REPLACE FUNCTION public.create_submission_with_ingestion_lease(
+  p_assignment_id bigint,
+  p_class_id bigint,
+  p_repository text,
+  p_repository_id bigint,
+  p_sha text,
+  p_run_number bigint,
+  p_run_attempt bigint,
+  p_lease_token uuid,
+  p_profile_id uuid DEFAULT NULL,
+  p_assignment_group_id bigint DEFAULT NULL,
+  p_repository_check_run_id bigint DEFAULT NULL,
+  p_is_not_graded boolean DEFAULT false,
+  p_staff_triggered boolean DEFAULT false,
+  p_is_staged boolean DEFAULT false,
+  p_staged_generation integer DEFAULT NULL
+)
+RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_submission_id bigint;
+  v_is_staged boolean;
+BEGIN
+  IF p_lease_token IS NULL THEN
+    RAISE EXCEPTION 'p_lease_token is required' USING ERRCODE = '22004';
+  END IF;
+
+  -- 20261213120400's GUC: the insert hook leaves NEW.is_active = false and demotes nothing.
+  PERFORM pg_catalog.set_config('pawtograder.insert_inactive_submission', 'on', true);
+
+  INSERT INTO public.submissions (
+    profile_id,
+    assignment_group_id,
+    assignment_id,
+    repository,
+    repository_id,
+    sha,
+    run_number,
+    run_attempt,
+    class_id,
+    repository_check_run_id,
+    is_not_graded,
+    is_staged,
+    staged_generation,
+    is_active,
+    ingestion_pending,
+    ingestion_leased_at,
+    ingestion_claimed_at,
+    staff_triggered
+  ) VALUES (
+    p_profile_id,
+    p_assignment_group_id,
+    p_assignment_id,
+    p_repository,
+    p_repository_id,
+    p_sha,
+    p_run_number,
+    p_run_attempt,
+    p_class_id,
+    p_repository_check_run_id,
+    COALESCE(p_is_not_graded, false),
+    COALESCE(p_is_staged, false),
+    p_staged_generation,
+    false,
+    true,
+    now(),
+    now(),
+    COALESCE(p_staff_triggered, false)
+  )
+  RETURNING id, is_staged INTO v_submission_id, v_is_staged;
+
+  PERFORM pg_catalog.set_config('pawtograder.insert_inactive_submission', '', true);
+
+  -- A submitter with an early finalization in force keeps the submission they finalized.
+  IF NOT COALESCE(p_is_not_graded, false)
+     AND NOT v_is_staged
+     AND NOT COALESCE(p_staff_triggered, false)
+     AND (p_assignment_group_id IS NOT NULL OR p_profile_id IS NOT NULL)
+     AND public._active_early_finalization_at(
+           p_assignment_id,
+           CASE WHEN p_assignment_group_id IS NULL THEN p_profile_id END,
+           p_assignment_group_id
+         ) IS NOT NULL THEN
+    RAISE EXCEPTION 'Submission already finalized'
+      USING ERRCODE = 'P0001',
+            DETAIL = 'finalized_early',
+            HINT = 'The student or group finalized early; an instructor reopens them with an extension.';
+  END IF;
+
+  -- The insert hook can turn a run into a staged regrade preview; a preview and a NOT-GRADED run
+  -- never activate on their own.
+  IF NOT COALESCE(p_is_not_graded, false) AND NOT v_is_staged THEN
+    UPDATE public.submissions
+    SET activate_on_ingestion_complete = true
+    WHERE id = v_submission_id;
+  END IF;
+
+  INSERT INTO public.submission_ingestion_leases (submission_id, lease_token, leased_at)
+  VALUES (v_submission_id, p_lease_token, now());
+
+  RETURN v_submission_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.create_submission_with_ingestion_lease(bigint, bigint, text, bigint, text, bigint, bigint, uuid, uuid, bigint, bigint, boolean, boolean, boolean, integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.create_submission_with_ingestion_lease(bigint, bigint, text, bigint, text, bigint, bigint, uuid, uuid, bigint, bigint, boolean, boolean, boolean, integer) TO service_role;
+
+-- complete_submission_ingestion_lease: newest body 20261226110000 §4 (#1544). A row that may
+-- activate is checked under the promote lock and counter it already takes; with an early
+-- finalization in force it completes without becoming active (unless staff triggered it), and
+-- its deferred activation is cleared as usual.
+CREATE OR REPLACE FUNCTION public.complete_submission_ingestion_lease(
+  p_submission_id bigint,
+  p_lease_token uuid,
+  p_activate_if_latest boolean DEFAULT true
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_sub record;
+  v_token uuid;
+  v_submitter text;
+  v_counter_group_id bigint;
+  v_counter_profile_id uuid;
+  v_may_activate boolean := false;
+  v_pr_link_confirmed boolean := true;
+  v_in_group boolean := false;
+  v_newer_active_exists boolean := false;
+  v_activated boolean := false;
+  r record;
+BEGIN
+  -- Unlocked read for the submitter key, so the advisory and counter locks are taken before the
+  -- row lock (see the lock order in the header).
+  SELECT s.assignment_id, s.profile_id, s.assignment_group_id, s.is_not_graded, s.is_staged,
+         s.staff_triggered
+  INTO v_sub
+  FROM public.submissions s
+  WHERE s.id = p_submission_id;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  v_may_activate := COALESCE(p_activate_if_latest, false)
+    AND NOT COALESCE(v_sub.is_not_graded, false)
+    AND NOT COALESCE(v_sub.is_staged, false)
+    AND (v_sub.assignment_group_id IS NOT NULL OR v_sub.profile_id IS NOT NULL);
+
+  IF v_may_activate THEN
+    v_submitter := coalesce('g' || v_sub.assignment_group_id::text, 'p' || v_sub.profile_id::text);
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('promote_push_direct_submission:' || v_sub.assignment_id::text || ':' || v_submitter, 0)
+    );
+
+    IF v_sub.assignment_group_id IS NOT NULL THEN
+      v_counter_group_id := v_sub.assignment_group_id;
+      v_counter_profile_id := '00000000-0000-0000-0000-000000000000'::uuid;
+    ELSE
+      v_counter_group_id := 0;
+      v_counter_profile_id := v_sub.profile_id;
+    END IF;
+
+    INSERT INTO public.submission_ordinal_counters
+      (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+    VALUES (v_sub.assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+    ON CONFLICT (assignment_id, assignment_group_id, profile_id) DO NOTHING;
+
+    PERFORM 1
+    FROM public.submission_ordinal_counters
+    WHERE assignment_id = v_sub.assignment_id
+      AND assignment_group_id = v_counter_group_id
+      AND profile_id = v_counter_profile_id
+    FOR UPDATE;
+
+    -- An early finalization in force keeps the submission the student finalized: a run or PR
+    -- version created before it completes here but does not take over. finalize_submission_early
+    -- writes the finalization under this promote lock and counter.
+    IF NOT COALESCE(v_sub.staff_triggered, false)
+       AND public._active_early_finalization_at(
+             v_sub.assignment_id,
+             CASE WHEN v_sub.assignment_group_id IS NULL THEN v_sub.profile_id END,
+             v_sub.assignment_group_id
+           ) IS NOT NULL THEN
+      v_may_activate := false;
+    END IF;
+  END IF;
+
+  SELECT s.id, s.assignment_id, s.profile_id, s.assignment_group_id, s.is_active, s.is_not_graded,
+         s.is_staged, s.ordinal, s.activate_on_ingestion_complete, s.submitted_via, s.repository,
+         s.pr_number
+  INTO v_sub
+  FROM public.submissions s
+  WHERE s.id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  SELECT l.lease_token
+  INTO v_token
+  FROM public.submission_ingestion_leases l
+  WHERE l.submission_id = p_submission_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_token IS DISTINCT FROM p_lease_token THEN
+    RETURN false;
+  END IF;
+
+  DELETE FROM public.submission_ingestion_leases
+  WHERE submission_id = p_submission_id;
+
+  IF v_may_activate
+     AND COALESCE(v_sub.activate_on_ingestion_complete, false)
+     AND NOT COALESCE(v_sub.is_active, false)
+     AND NOT COALESCE(v_sub.is_not_graded, false)
+     AND NOT COALESCE(v_sub.is_staged, false) THEN
+
+    IF v_sub.submitted_via = 'pr' THEN
+      SELECT EXISTS (
+        SELECT 1
+        FROM public.submission_pr_links l
+        WHERE l.assignment_id = v_sub.assignment_id
+          AND l.pr_repo = v_sub.repository
+          AND l.pr_number = v_sub.pr_number
+          AND l.confirmed = true
+          AND (
+            (v_sub.assignment_group_id IS NOT NULL AND l.assignment_group_id = v_sub.assignment_group_id)
+            OR (v_sub.assignment_group_id IS NULL AND l.profile_id = v_sub.profile_id AND l.assignment_group_id IS NULL)
+          )
+      ) INTO v_pr_link_confirmed;
+    END IF;
+
+    IF v_sub.assignment_group_id IS NULL THEN
+      SELECT EXISTS (
+        SELECT 1
+        FROM public.assignment_groups_members agm
+        WHERE agm.assignment_id = v_sub.assignment_id
+          AND agm.profile_id = v_sub.profile_id
+      ) INTO v_in_group;
+    END IF;
+
+    IF v_pr_link_confirmed AND NOT v_in_group THEN
+      -- A newer row that is itself still pending with a deferred activation does not block: it
+      -- activates on its own if it completes, and this one should be active until then.
+      SELECT EXISTS (
+        SELECT 1
+        FROM public.submissions s
+        WHERE s.assignment_id = v_sub.assignment_id
+          AND (
+            (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
+            OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
+          )
+          AND s.is_active = true
+          AND s.id <> p_submission_id
+          AND (
+            COALESCE(s.ingestion_pending, false) = false
+            OR COALESCE(s.activate_on_ingestion_complete, false) = false
+          )
+          AND (
+            v_sub.submitted_via IS DISTINCT FROM 'pr'
+            OR (s.repository = v_sub.repository AND s.pr_number = v_sub.pr_number)
+          )
+          AND (
+            COALESCE(s.ordinal, 0) > COALESCE(v_sub.ordinal, 0)
+            OR (COALESCE(s.ordinal, 0) = COALESCE(v_sub.ordinal, 0) AND s.id > p_submission_id)
+          )
+      ) INTO v_newer_active_exists;
+
+      IF NOT v_newer_active_exists THEN
+        UPDATE public.submissions s
+        SET is_active = false
+        WHERE s.assignment_id = v_sub.assignment_id
+          AND (
+            (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
+            OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
+          )
+          AND s.is_active = true
+          AND s.id <> p_submission_id;
+
+        IF v_sub.assignment_group_id IS NOT NULL THEN
+          -- Same demotion of members' individual rows as submissions_insert_hook_optimized.
+          FOR r IN (
+            WITH demoted AS (
+              UPDATE public.submissions s
+              SET is_active = false
+              FROM public.assignment_groups_members agm
+              WHERE agm.assignment_id = v_sub.assignment_id
+                AND agm.assignment_group_id = v_sub.assignment_group_id
+                AND s.assignment_id = v_sub.assignment_id
+                AND s.profile_id = agm.profile_id
+                AND s.assignment_group_id IS NULL
+                AND s.is_active = true
+              RETURNING s.profile_id
+            )
+            SELECT DISTINCT gcs.class_id, gcs.gradebook_id, gcs.student_id, gcs.is_private
+            FROM demoted d
+            JOIN public.gradebook_column_students gcs ON gcs.student_id = d.profile_id
+            JOIN public.gradebook_columns gc
+              ON gc.id = gcs.gradebook_column_id
+             AND gc.dependencies->'assignments' @> to_jsonb(ARRAY[v_sub.assignment_id]::bigint[])
+          ) LOOP
+            PERFORM public.enqueue_gradebook_row_recalculation(
+              r.class_id, r.gradebook_id, r.student_id, r.is_private, 'group_submission_demote_individual', NULL
+            );
+          END LOOP;
+        END IF;
+
+        v_activated := true;
+      END IF;
+    END IF;
+  END IF;
+
+  UPDATE public.submissions
+  SET ingestion_pending = false,
+      ingestion_leased_at = NULL,
+      activate_on_ingestion_complete = false,
+      is_active = CASE WHEN v_activated THEN true ELSE is_active END
+  WHERE id = p_submission_id;
+
+  -- Once this row is (or stays) the active one, older rows of the same submitter (and, for a PR
+  -- row, rows of other PRs) must not activate later and override it.
+  IF v_may_activate AND (v_activated OR COALESCE(v_sub.is_active, false)) AND v_pr_link_confirmed THEN
+    UPDATE public.submissions s
+    SET activate_on_ingestion_complete = false
+    WHERE s.assignment_id = v_sub.assignment_id
+      AND (
+        (v_sub.assignment_group_id IS NOT NULL AND s.assignment_group_id = v_sub.assignment_group_id)
+        OR (v_sub.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = v_sub.profile_id)
+      )
+      AND s.id <> p_submission_id
+      AND s.activate_on_ingestion_complete = true
+      AND (
+        COALESCE(s.ordinal, 0) < COALESCE(v_sub.ordinal, 0)
+        OR (COALESCE(s.ordinal, 0) = COALESCE(v_sub.ordinal, 0) AND s.id < p_submission_id)
+        OR (
+          v_sub.submitted_via = 'pr'
+          AND (s.repository IS DISTINCT FROM v_sub.repository OR s.pr_number IS DISTINCT FROM v_sub.pr_number)
+        )
+      );
+  END IF;
+
+  -- A submission that just became gradable may be due for auto-assignment now, even when the
+  -- policy's next_check_at was deferred. Skip a policy row the engine is updating right now
+  -- rather than wait on it; that run re-reads the submissions anyway.
+  IF v_activated OR COALESCE(v_sub.is_active, false) THEN
+    UPDATE public.assignment_grading_policies gp
+    SET next_check_at = NULL
+    WHERE gp.assignment_id IN (
+      SELECT p.assignment_id
+      FROM public.assignment_grading_policies p
+      WHERE p.assignment_id = v_sub.assignment_id
+        AND p.enabled = true
+        AND p.next_check_at IS NOT NULL
+      FOR UPDATE SKIP LOCKED
+    );
+  END IF;
+
+  RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.complete_submission_ingestion_lease(bigint, uuid, boolean) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.complete_submission_ingestion_lease(bigint, uuid, boolean) TO service_role;
+
+-- ingest_pr_submission: newest body 20261226110000 §5 (#1544, from #1537). A new version for a
+-- submitter with an early finalization in force is refused under the counter row lock, which
+-- finalize_submission_early holds while it writes the finalization. A redelivery of a version that
+-- already exists still returns it.
+create or replace function public.ingest_pr_submission(
+  p_assignment_id bigint,
+  p_pr_repo text,
+  p_pr_number integer,
+  p_base_sha text default null,
+  p_head_sha text default null,
+  p_pr_state text default null,
+  p_profile_id uuid default null,
+  p_assignment_group_id bigint default null,
+  p_auto_confirm boolean default true
+) returns bigint
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_class_id bigint;
+  v_group_config public.assignment_group_mode;
+  v_link_id bigint;
+  v_link_confirmed boolean;
+  v_total int;
+  v_confirmed int;
+  v_existing bigint;
+  v_submission_id bigint;
+  v_ordinal int;
+  v_counter_group_id bigint;
+  v_counter_profile_id uuid;
+  v_defer_activation boolean;
+begin
+  if (p_profile_id is null) = (p_assignment_group_id is null) then
+    raise exception 'Exactly one of p_profile_id or p_assignment_group_id must be provided';
+  end if;
+  if p_pr_repo is null or p_pr_number is null then
+    raise exception 'p_pr_repo and p_pr_number are required';
+  end if;
+
+  select a.class_id, a.group_config
+    into v_class_id, v_group_config
+    from public.assignments a where a.id = p_assignment_id;
+  if v_class_id is null then
+    raise exception 'Assignment % not found', p_assignment_id;
+  end if;
+
+  -- #1195: Groups-only assignments reject individual student PR submissions.
+  -- Staff profiles (instructor/grader/admin) remain allowed for Instructor Test Assignment.
+  if v_group_config = 'groups' and p_assignment_group_id is null then
+    if not exists (
+      select 1
+        from public.user_roles ur
+       where ur.class_id = v_class_id
+         and ur.private_profile_id = p_profile_id
+         and ur.role in ('instructor', 'grader', 'admin')
+         and ur.disabled = false
+    ) then
+      raise exception 'This assignment requires group submissions. You must be in a group to submit.'
+        using errcode = '42501';
+    end if;
+  end if;
+
+  -- Serialize concurrent ingests for this assignment + submitter so links and
+  -- submission ordinals stay consistent under rapid pushes / webhook retries.
+  perform pg_advisory_xact_lock(
+    hashtextextended(
+      format(
+        'ingest_pr_submission:%s:%s:%s',
+        p_assignment_id,
+        coalesce(p_assignment_group_id::text, ''),
+        coalesce(p_profile_id::text, '')
+      ),
+      0
+    )
+  );
+
+  -- Record (or no-op) the candidate link for this PR.
+  insert into public.submission_pr_links(
+    class_id, assignment_id, profile_id, assignment_group_id, pr_repo, pr_number, confirmed
+  ) values (
+    v_class_id, p_assignment_id, p_profile_id, p_assignment_group_id, p_pr_repo, p_pr_number, false
+  )
+  on conflict (assignment_id, profile_id, assignment_group_id, pr_repo, pr_number) do nothing;
+
+  select id, confirmed into v_link_id, v_link_confirmed
+    from public.submission_pr_links
+   where assignment_id = p_assignment_id
+     and profile_id is not distinct from p_profile_id
+     and assignment_group_id is not distinct from p_assignment_group_id
+     and pr_repo = p_pr_repo
+     and pr_number = p_pr_number;
+
+  -- How many candidates does this submitter have, and is any confirmed?
+  select count(*), count(*) filter (where confirmed)
+    into v_total, v_confirmed
+    from public.submission_pr_links
+   where assignment_id = p_assignment_id
+     and profile_id is not distinct from p_profile_id
+     and assignment_group_id is not distinct from p_assignment_group_id;
+
+  -- Auto-confirm the sole candidate when identification allows it.
+  if p_auto_confirm and not v_link_confirmed and v_confirmed = 0 and v_total = 1 then
+    update public.submission_pr_links set confirmed = true where id = v_link_id;
+    v_link_confirmed := true;
+  end if;
+
+  -- Nothing to ingest until this specific PR is the confirmed one.
+  if not v_link_confirmed then
+    return null;
+  end if;
+
+  -- Idempotent on webhook re-delivery: a version for this head already exists.
+  select id into v_existing
+    from public.submissions
+   where assignment_id = p_assignment_id
+     and pr_number = p_pr_number
+     and head_sha = p_head_sha
+     and (
+       (p_assignment_group_id is not null and assignment_group_id = p_assignment_group_id)
+       or (p_assignment_group_id is null and profile_id = p_profile_id and assignment_group_id is null)
+     )
+   limit 1;
+  if v_existing is not null then
+    update public.submissions
+       set pr_state = coalesce(p_pr_state, pr_state),
+           base_sha = coalesce(p_base_sha, base_sha)
+     where id = v_existing;
+    return v_existing;
+  end if;
+
+  -- Lock the submitter's submission_ordinal_counters row before touching any submission, the
+  -- order complete_submission_ingestion_lease, submission_set_active and apply_deadline_regrade
+  -- use. (The deactivation below used to run first and take row locks before the insert hook took
+  -- the counter row.)
+  v_counter_group_id := coalesce(p_assignment_group_id, 0);
+  v_counter_profile_id := case
+    when p_assignment_group_id is not null then '00000000-0000-0000-0000-000000000000'::uuid
+    else p_profile_id
+  end;
+  insert into public.submission_ordinal_counters
+    (assignment_id, assignment_group_id, profile_id, next_ordinal, updated_at)
+  values (p_assignment_id, v_counter_group_id, v_counter_profile_id, 1, now())
+  on conflict (assignment_id, assignment_group_id, profile_id) do nothing;
+  perform 1
+    from public.submission_ordinal_counters
+   where assignment_id = p_assignment_id
+     and assignment_group_id = v_counter_group_id
+     and profile_id = v_counter_profile_id
+     for update;
+
+  -- The submitter finalized early: the submission they finalized stays theirs.
+  if public._active_early_finalization_at(
+       p_assignment_id,
+       case when p_assignment_group_id is null then p_profile_id end,
+       p_assignment_group_id
+     ) is not null then
+    raise exception 'Submission already finalized'
+      using errcode = 'P0001',
+            detail = 'finalized_early',
+            hint = 'The student or group finalized early; an instructor reopens them with an extension.';
+  end if;
+
+  -- Every new version starts ingestion_pending: its files are written afterwards by the webhook
+  -- or pr-link-confirm under an ingestion lease, and complete_submission_ingestion_lease clears
+  -- the flag. While it is pending, grading automation skips it.
+  --
+  -- If the submitter already has a fully ingested active submission, keep it active and insert
+  -- the new version inactive, to be activated when its files land
+  -- (activate_on_ingestion_complete). A failed or slow download then never leaves the submitter
+  -- with only an empty active submission.
+  select exists (
+    select 1
+      from public.submissions s
+     where s.assignment_id = p_assignment_id
+       and s.is_active = true
+       and coalesce(s.ingestion_pending, false) = false
+       and (
+         (p_assignment_group_id is not null and s.assignment_group_id = p_assignment_group_id)
+         or (p_assignment_group_id is null and s.profile_id = p_profile_id and s.assignment_group_id is null)
+       )
+       and (
+         s.submitted_via is distinct from 'pr'
+         or exists (select 1 from public.submission_files sf where sf.submission_id = s.id)
+       )
+  ) into v_defer_activation;
+
+  if not v_defer_activation then
+    -- New version becomes active now: deactivate the submitter's current active submission,
+    -- including any active row in the *other* scope (per-profile vs per-group) so a student
+    -- never ends up with two active submissions on one assignment.
+    if p_assignment_group_id is not null then
+      update public.submissions s
+         set is_active = false
+       where s.assignment_id = p_assignment_id
+         and s.is_active = true
+         and (
+           s.assignment_group_id = p_assignment_group_id
+           or (
+             s.assignment_group_id is null
+             and s.profile_id in (
+               select agm.profile_id from public.assignment_groups_members agm
+                where agm.assignment_group_id = p_assignment_group_id
+             )
+           )
+         );
+    else
+      update public.submissions s
+         set is_active = false
+       where s.assignment_id = p_assignment_id
+         and s.is_active = true
+         and (
+           (s.profile_id = p_profile_id and s.assignment_group_id is null)
+           or s.assignment_group_id in (
+             select agm.assignment_group_id from public.assignment_groups_members agm
+              where agm.profile_id = p_profile_id
+           )
+         );
+    end if;
+  else
+    -- 20261213120400's GUC: the insert hook leaves NEW.is_active = false and demotes nothing.
+    perform pg_catalog.set_config('pawtograder.insert_inactive_submission', 'on', true);
+  end if;
+
+  select coalesce(max(ordinal), 0) + 1 into v_ordinal
+    from public.submissions
+   where assignment_id = p_assignment_id
+     and (
+       (p_assignment_group_id is not null and assignment_group_id = p_assignment_group_id)
+       or (p_assignment_group_id is null and profile_id = p_profile_id and assignment_group_id is null)
+     );
+
+  -- run_number / run_attempt mean "GitHub Actions run number / attempt" everywhere
+  -- else (views, exports, the workflow-runs UI). PR-mode submissions are not backed
+  -- by an Actions run, so run_number is 0 -- the same sentinel the push-direct path
+  -- (`createPushDirectSubmission` in github-repo-webhook) uses. The PR number lives
+  -- solely in the dedicated `pr_number` column; never overload run_number with it.
+  --
+  -- run_attempt carries the per-submitter version ordinal (NOT 0). In PR mode the
+  -- repository is the shared UPSTREAM repo (not a per-student repo), so uniqueness
+  -- is keyed per submitter by the `submissions_pr_repository_sha_run_unique` partial
+  -- index (20260605010000_pr_submission_ingest.sql, Step 5): (repository, sha, run_number, run_attempt, profile_id,
+  -- assignment_group_id). Keying run_attempt to the ordinal keeps successive
+  -- versions of ONE submitter distinct (e.g. close a PR, reopen a new one from the
+  -- same branch tip) without resurrecting the PR-number overload, while the submitter
+  -- columns in the index keep DIFFERENT students from colliding on a shared head sha.
+  insert into public.submissions(
+    assignment_id, class_id, profile_id, assignment_group_id,
+    repository, sha, head_sha, base_sha, pr_number, pr_state,
+    run_attempt, run_number, ordinal, is_active, submitted_via,
+    ingestion_pending, activate_on_ingestion_complete
+  ) values (
+    p_assignment_id, v_class_id, p_profile_id, p_assignment_group_id,
+    p_pr_repo, p_head_sha, p_head_sha, p_base_sha, p_pr_number, p_pr_state,
+    v_ordinal, 0, v_ordinal, not v_defer_activation, 'pr',
+    true, v_defer_activation
+  )
+  returning id into v_submission_id;
+
+  if v_defer_activation then
+    perform pg_catalog.set_config('pawtograder.insert_inactive_submission', '', true);
+  end if;
+
+  return v_submission_id;
+end;
+$$;
+
+revoke all on function public.ingest_pr_submission(bigint, text, integer, text, text, text, uuid, bigint, boolean) from public, anon, authenticated;
+grant execute on function public.ingest_pr_submission(bigint, text, integer, text, text, text, uuid, bigint, boolean) to service_role;
+
+-- create_no_repo_submission: newest body 20261224170000 §3 (#1537; grants 20261015120000). A
+-- student with an early finalization in force (for a group member, the group's) is refused, under
+-- the submitter's promote lock, which finalize_submission_early holds while it writes the
+-- finalization. The lock comes before create_no_repo_submission_internal's own advisory lock and
+-- the counter its insert takes, the order the header gives.
+create or replace function public.create_no_repo_submission(
+  p_assignment_id bigint,
+  p_files jsonb  -- array of { name, storage_key, file_size, mime_type }
+) returns bigint
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_user_id uuid := auth.uid();
+  v_class_id bigint;
+  v_repo_mode public.assignment_repo_mode;
+  v_assignment_type public.assignment_type;
+  v_group_config public.assignment_group_mode;
+  v_release timestamptz;
+  v_profile_id uuid;
+  v_assignment_group_id bigint;
+  v_submission_id bigint;
+begin
+  if v_user_id is null then
+    raise exception 'Must be authenticated' using errcode = '42501';
+  end if;
+
+  select a.class_id, a.repo_mode, a.assignment_type, a.group_config, a.release_date
+    into v_class_id, v_repo_mode, v_assignment_type, v_group_config, v_release
+    from public.assignments a
+   where a.id = p_assignment_id;
+
+  if v_class_id is null then
+    raise exception 'Assignment % not found', p_assignment_id;
+  end if;
+  if v_repo_mode <> 'none' then
+    -- 'no_submission' deliberately falls through to this branch: students
+    -- cannot upload anything for that mode, instructors call
+    -- create_manual_submission instead.
+    raise exception 'Assignment % does not accept student uploads (repo_mode=%)', p_assignment_id, v_repo_mode;
+  end if;
+  -- #1459: exams, quizzes and surveys are repo_mode 'none' too, but their submission comes from
+  -- somewhere else (the staff-created scan, quiz_submit, survey completion). An upload here would
+  -- become the active submission and push the graded one aside.
+  if v_assignment_type <> 'code' then
+    raise exception 'Assignment % is a % and does not accept student uploads', p_assignment_id, v_assignment_type
+      using errcode = '42501';
+  end if;
+
+  -- Must be an active student in this class.
+  if not exists (
+    select 1 from public.user_roles ur
+    where ur.user_id = v_user_id
+      and ur.class_id = v_class_id
+      and ur.role = 'student'
+      and ur.disabled = false
+  ) then
+    raise exception 'User is not an active student in class %', v_class_id;
+  end if;
+
+  if v_release is null or v_release > now() then
+    raise exception 'Assignment % is not yet released', p_assignment_id;
+  end if;
+
+  -- Resolve profile / group.
+  select ur.private_profile_id into v_profile_id
+    from public.user_roles ur
+   where ur.user_id = v_user_id and ur.class_id = v_class_id and ur.role = 'student' and ur.disabled = false
+   limit 1;
+
+  select agm.assignment_group_id into v_assignment_group_id
+    from public.assignment_groups_members agm
+    join public.assignment_groups ag on ag.id = agm.assignment_group_id
+   where ag.assignment_id = p_assignment_id and agm.profile_id = v_profile_id
+   limit 1;
+
+  -- #1195: Groups-only assignments require the student to belong to a group to submit.
+  if v_group_config = 'groups' and v_assignment_group_id is null then
+    raise exception 'This assignment requires group submissions. You must be in a group to submit.'
+      using errcode = '42501';
+  end if;
+
+  perform pg_advisory_xact_lock(
+    hashtextextended(
+      'promote_push_direct_submission:' || p_assignment_id::text || ':'
+        || coalesce('g' || v_assignment_group_id::text, 'p' || v_profile_id::text),
+      0
+    )
+  );
+  if public._active_early_finalization_at(
+       p_assignment_id,
+       case when v_assignment_group_id is null then v_profile_id end,
+       v_assignment_group_id
+     ) is not null then
+    raise exception 'Submission already finalized'
+      using errcode = 'P0001',
+            detail = 'finalized_early',
+            hint = 'You finalized early; an instructor reopens your submission with an extension.';
+  end if;
+
+  -- Files are registered in a second phase (attach_no_repo_submission_files)
+  -- once the submission id exists, so their storage keys can be scoped to the
+  -- submission and satisfy the submission-files read RLS. Reject inline files
+  -- here so a caller can't persist keys that would never be readable.
+  if p_files is not null and jsonb_array_length(p_files) > 0 then
+    raise exception 'Pass files to attach_no_repo_submission_files after creating the submission, not to create_no_repo_submission'
+      using errcode = '22023';
+  end if;
+
+  -- Create the empty active 'upload' submission (deactivating any prior active
+  -- one for this scope) via the shared internal helper, so the staff
+  -- "create on behalf of a student" RPC produces identical rows.
+  v_submission_id := public.create_no_repo_submission_internal(p_assignment_id, v_profile_id, v_assignment_group_id);
+
+  return v_submission_id;
+end;
+$$;
+
+revoke all on function public.create_no_repo_submission(bigint, jsonb) from public, anon;
+grant execute on function public.create_no_repo_submission(bigint, jsonb) to authenticated, service_role;
+
+-- attach_no_repo_submission_files: newest body 20260530120200 (B1); grants 20261015120000. The
+-- owner or a group member cannot add files once the submitter finalized early: the files are the
+-- finalized submission's. Staff attaching on a student's behalf are exempt. Checked under the
+-- submitter's promote lock, as create_no_repo_submission does.
+create or replace function public.attach_no_repo_submission_files(
+  p_submission_id bigint,
+  p_files jsonb  -- array of { name, storage_key, file_size, mime_type }
+) returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_user_id uuid := auth.uid();
+  v_class_id bigint;
+  v_profile_id uuid;
+  v_assignment_group_id bigint;
+  v_submitted_via text;
+  v_is_active boolean;
+  v_expected_prefix text;
+  v_file jsonb;
+  v_storage_key text;
+  v_is_binary boolean;
+  v_assignment_id bigint;
+begin
+  if v_user_id is null then
+    raise exception 'Must be authenticated' using errcode = '42501';
+  end if;
+
+  select s.class_id, s.profile_id, s.assignment_group_id, s.submitted_via, s.is_active, s.assignment_id
+    into v_class_id, v_profile_id, v_assignment_group_id, v_submitted_via, v_is_active, v_assignment_id
+    from public.submissions s
+   where s.id = p_submission_id;
+
+  if v_class_id is null then
+    raise exception 'Submission % not found', p_submission_id;
+  end if;
+  -- The submission owner / group members can attach their own uploads;
+  -- instructors and graders can attach when submitting on behalf of a student.
+  -- Inline user_privileges check (was authorize_for_submission OR
+  -- authorizeforclassgrader): admin anywhere, staff in the class, the direct
+  -- profile owner, or a member of the owning assignment group. Uses the
+  -- submission columns already loaded above (v_profile_id, v_assignment_group_id).
+  if not exists (
+    select 1 from public.user_privileges up
+    where up.user_id = v_user_id
+      and (
+        up.role = 'admin'
+        or (up.class_id = v_class_id and up.role in ('instructor', 'grader'))
+        or up.private_profile_id = v_profile_id
+        or (
+          v_assignment_group_id is not null
+          and exists (
+            select 1 from public.assignment_groups_members mem
+            where mem.assignment_group_id = v_assignment_group_id
+              and mem.profile_id = up.private_profile_id
+          )
+        )
+      )
+  ) then
+    raise exception 'Access denied for submission %', p_submission_id using errcode = '42501';
+  end if;
+  if v_submitted_via is distinct from 'upload' then
+    raise exception 'Submission % is not an upload submission', p_submission_id;
+  end if;
+  if not v_is_active then
+    raise exception 'Submission % is not active', p_submission_id;
+  end if;
+
+  if (v_assignment_group_id is not null or v_profile_id is not null)
+     and not exists (
+       select 1 from public.user_privileges up
+       where up.user_id = v_user_id
+         and (up.role = 'admin' or (up.class_id = v_class_id and up.role in ('instructor', 'grader')))
+     ) then
+    perform pg_advisory_xact_lock(
+      hashtextextended(
+        'promote_push_direct_submission:' || v_assignment_id::text || ':'
+          || coalesce('g' || v_assignment_group_id::text, 'p' || v_profile_id::text),
+        0
+      )
+    );
+    if public._active_early_finalization_at(
+         v_assignment_id,
+         case when v_assignment_group_id is null then v_profile_id end,
+         v_assignment_group_id
+       ) is not null then
+      raise exception 'Submission already finalized'
+        using errcode = 'P0001',
+              detail = 'finalized_early',
+              hint = 'You finalized early; an instructor reopens your submission with an extension.';
+    end if;
+  end if;
+
+  v_expected_prefix := format(
+    'classes/%s/profiles/%s/submissions/%s/files/',
+    v_class_id,
+    coalesce(v_assignment_group_id::text, v_profile_id::text),
+    p_submission_id
+  );
+
+  if p_files is not null and jsonb_array_length(p_files) > 0 then
+    for v_file in select * from jsonb_array_elements(p_files) loop
+      v_storage_key := v_file->>'storage_key';
+      -- Text files (e.g. markdown, source) are stored inline in `contents` with
+      -- is_binary=false, exactly like git-pushed text files, so the existing
+      -- file viewer renders them (markdown source + preview). Binary files keep
+      -- their bytes in storage and must reference a key under this submission.
+      -- A binary file always carries a storage_key and an inline file never
+      -- does, so infer from that when the explicit is_binary flag is absent.
+      v_is_binary := coalesce((v_file->>'is_binary')::boolean, v_storage_key is not null);
+      if v_is_binary then
+        if v_storage_key is null
+           or left(v_storage_key, length(v_expected_prefix)) <> v_expected_prefix then
+          raise exception 'storage_key % is outside this submission''s scope (expected prefix %)',
+            coalesce(v_storage_key, '(null)'), v_expected_prefix
+            using errcode = '42501';
+        end if;
+      else
+        v_storage_key := null;  -- inline text has no storage object
+        -- Cap inline text so a direct RPC caller can't bloat the row store
+        -- (the browser already only inlines files under ~1 MB).
+        if char_length(coalesce(v_file->>'contents', '')) > 5 * 1024 * 1024 then
+          raise exception 'Inline file % is too large (max 5 MB); upload larger files as binary', v_file->>'name'
+            using errcode = '22001';
+        end if;
+      end if;
+      insert into public.submission_files(
+        class_id, submission_id, profile_id, assignment_group_id,
+        name, contents, is_binary, file_size, mime_type, storage_key
+      ) values (
+        v_class_id,
+        p_submission_id,
+        v_profile_id,
+        v_assignment_group_id,
+        v_file->>'name',
+        case when v_is_binary then null else v_file->>'contents' end,
+        v_is_binary,
+        coalesce((v_file->>'file_size')::bigint, 0),
+        v_file->>'mime_type',
+        v_storage_key
+      );
+    end loop;
+  end if;
+end;
+$$;
+
+revoke all on function public.attach_no_repo_submission_files(bigint, jsonb) from public, anon;
+grant execute on function public.attach_no_repo_submission_files(bigint, jsonb) to authenticated, service_role;
