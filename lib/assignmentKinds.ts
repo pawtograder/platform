@@ -7,10 +7,12 @@
  * combinations the rest of the system supports can be chosen.
  */
 import {
+  handoutFollowsSave,
   hasHandout,
   normalizeAssignmentType,
   swapsHandoutOwner,
-  type AssignmentFormCapabilities
+  type AssignmentFormCapabilities,
+  type RepoSourceContext
 } from "@/lib/assignmentFormMatrix";
 import {
   repoModeUnavailableReason,
@@ -137,13 +139,15 @@ export function assignmentKindUnavailableReason({
   provider,
   saved,
   examsEnabled,
-  released
-}: {
+  released,
+  githubOrg,
+  handoutSetupState
+}: RepoSourceContext & {
   kind: AssignmentKind;
   current: AssignmentKindColumns;
   capabilities: Pick<AssignmentFormCapabilities, "mode" | "assignmentType" | "locks">;
   provider: string | null | undefined;
-  saved: SavedHostValues | undefined;
+  saved: (SavedHostValues & { skip_repo_setup?: boolean | null }) | undefined;
   examsEnabled: boolean;
   /** Whether the release date on the form has passed. */
   released: boolean;
@@ -156,10 +160,15 @@ export function assignmentKindUnavailableReason({
     if (swapsHandoutOwner(saved, target.repo_mode)) {
       return "Needs a new assignment, because this one already has a handout.";
     }
-    // The handout is created after this save, too late for an assignment students can already see.
-    // The database refuses the same change (assignments_require_repo_source).
+    // Once the release date has passed, the database refuses a switch to a handout the assignment
+    // doesn't have yet (assignments_require_repo_source), unless the handout follows the save.
     const startsUsingHandout = !usesHandout(saved?.repo_mode) && usesHandout(target.repo_mode);
-    if (released && startsUsingHandout && !hasHandout(saved)) {
+    if (
+      released &&
+      startsUsingHandout &&
+      !hasHandout(saved) &&
+      !handoutFollowsSave({ saved, provider, repoMode: target.repo_mode, githubOrg, handoutSetupState })
+    ) {
       return "Move the release date to the future first, so the handout can be created.";
     }
   }

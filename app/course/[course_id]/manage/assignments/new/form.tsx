@@ -20,6 +20,7 @@ import {
   validateAssignmentReleaseDate,
   validateAssignmentSuggestedDueDate,
   type AssignmentFormCapabilities,
+  type RepoSourceContext,
   type SubmissionLockStatus
 } from "@/lib/assignmentFormMatrix";
 import {
@@ -950,7 +951,8 @@ export default function AssignmentForm({
   onRetrySelfReview,
   kindNote,
   banner,
-  status
+  status,
+  handoutSetupState
 }: {
   form: UseFormReturnType<Assignment>;
   onSubmit: (values: FieldValues) => void;
@@ -965,6 +967,8 @@ export default function AssignmentForm({
   banner?: ReactNode;
   /** Replaces the plan in the side panel for an existing assignment. */
   status?: ReactNode;
+  /** On edit, the state of the handout's setup row. The database reads it before a switch to a handout. */
+  handoutSetupState?: string | null;
 }) {
   const errorRole = useStaffErrorRole();
   const {
@@ -1008,6 +1012,7 @@ export default function AssignmentForm({
   const isReleased = !!releaseAt && releaseAt.getTime() <= Date.now();
   const prior = usePriorAssignment(form);
   const labMinutes = values.minutes_due_after_lab as unknown;
+  const repoSource: RepoSourceContext = { githubOrg: liveCourse?.github_org, handoutSetupState };
 
   const capabilities = resolveAssignmentFormCapabilities({
     mode: isEditing ? "edit" : "create",
@@ -1032,6 +1037,8 @@ export default function AssignmentForm({
   capabilitiesRef.current = capabilities;
   const priorAutograderRef = useRef(prior.autograder);
   priorAutograderRef.current = prior.autograder;
+  const repoSourceRef = useRef(repoSource);
+  repoSourceRef.current = repoSource;
   const validateRelease = (value: string): true | string => {
     const valid = validateAssignmentReleaseDate(value, timezone, capabilitiesRef.current);
     if (valid !== true) return valid;
@@ -1041,6 +1048,8 @@ export default function AssignmentForm({
         saved: savedAssignmentRef.current,
         assignmentType: current.assignment_type,
         repoMode: current.repo_mode,
+        provider: current.git_provider,
+        ...repoSourceRef.current,
         release: parseZonedFormDate(toDateTimeLocalValue(value, timezone), timezone)
       }) || "Choose a future date. This assignment has no handout yet, so students' repositories can't be created."
     );
@@ -1197,7 +1206,8 @@ export default function AssignmentForm({
                       provider,
                       saved,
                       examsEnabled,
-                      released: isReleased
+                      released: isReleased,
+                      ...repoSource
                     })
                   }
                 />

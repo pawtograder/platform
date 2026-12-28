@@ -139,7 +139,9 @@ describe("issue #1196: the assignment form only offers paper exams where they wo
       provider: "github",
       saved: undefined,
       examsEnabled,
-      released: false
+      released: false,
+      githubOrg: null,
+      handoutSetupState: undefined
     });
 
   it("offers it only when the course opted in", () => {

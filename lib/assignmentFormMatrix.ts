@@ -230,21 +230,69 @@ export function swapsHandoutOwner(
   return (saved?.repo_mode === "fork_from_prior_assignment") !== (repoMode === "fork_from_prior_assignment");
 }
 
+/** What `assignments_require_repo_source` reads besides the assignment row. */
+export type RepoSourceContext = {
+  /** The course's `github_org`. */
+  githubOrg: string | null | undefined;
+  /** The state of the assignment's handout row in `assignment_repo_setup`, if it has one. */
+  handoutSetupState: string | null | undefined;
+};
+
+/**
+ * Whether the handout for `repoMode` comes after the save, so that `assignments_require_repo_source`
+ * lets an assignment without repositories switch to it after its release date. On GitHub the same
+ * update queues the handout job (`enqueue_assignment_repo_setup_on_repo_mode_change`). On Forgejo
+ * the Retry button on the setup panel creates the handout, and only for `template_only_staff`.
+ */
+export function handoutFollowsSave({
+  saved,
+  provider,
+  repoMode,
+  githubOrg,
+  handoutSetupState
+}: RepoSourceContext & {
+  saved: (SavedHostValues & { skip_repo_setup?: boolean | null }) | null | undefined;
+  /** The host the assignment is saved with. */
+  provider: string | null | undefined;
+  repoMode: string | null | undefined;
+}): boolean {
+  if (saved?.repo_mode !== "none" && saved?.repo_mode !== "no_submission") return false;
+  if (handoutSetupState === "ready") return false;
+  if (provider === "forgejo") return repoMode === "template_only_staff";
+  return (
+    (repoMode === "template_only_staff" || repoMode === "template_with_student_forks") &&
+    !saved.skip_repo_setup &&
+    !!githubOrg
+  );
+}
+
 /**
  * Whether saving `next` would leave a released assignment with no handout to copy. Mirrors the
- * `assignments_require_repo_source` trigger, including its exception for an assignment that was
- * already released that way, so other settings on it can still be edited.
+ * `assignments_require_repo_source` trigger, including its exceptions for an assignment that was
+ * already released that way, so other settings on it can still be edited, and for a switch from no
+ * repositories whose handout follows the save (`handoutFollowsSave`).
  */
 export function releasesWithoutHandout({
   saved,
   assignmentType,
   repoMode,
+  provider,
+  githubOrg,
+  handoutSetupState,
   release,
   now = new Date()
-}: {
-  saved: (SavedHostValues & { release_date?: string | null; source_assignment_id?: number | null }) | null | undefined;
+}: RepoSourceContext & {
+  saved:
+    | (SavedHostValues & {
+        release_date?: string | null;
+        source_assignment_id?: number | null;
+        skip_repo_setup?: boolean | null;
+      })
+    | null
+    | undefined;
   assignmentType: string | null | undefined;
   repoMode: string | null | undefined;
+  provider: string | null | undefined;
   release: Date | null;
   now?: Date;
 }): boolean {
@@ -257,7 +305,8 @@ export function releasesWithoutHandout({
     saved.repo_mode === "template_only_staff" ||
     saved.repo_mode === "template_with_student_forks" ||
     (saved.repo_mode === "fork_from_prior_assignment" && !saved.source_assignment_id);
-  return !(wasReleased && lackedSource);
+  if (wasReleased && lackedSource) return false;
+  return !handoutFollowsSave({ saved, provider, repoMode, githubOrg, handoutSetupState });
 }
 
 /** Why students can't continue from `source`, or null when they can. */

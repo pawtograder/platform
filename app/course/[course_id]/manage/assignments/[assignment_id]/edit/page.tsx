@@ -1113,6 +1113,7 @@ export default function EditAssignment() {
         hasSubmissions={submissionLockState.hasSubmissions}
         submissionLockStatus={submissionLockState.status}
         selfReviewReady={selfReviewSettingId === undefined || selfReviewSettingLoaded}
+        handoutSetupState={handoutSetupState}
         onRetrySelfReview={
           selfReviewSettingFailed && !selfReviewSettingLoaded ? () => void refetchSelfReviewSetting() : undefined
         }

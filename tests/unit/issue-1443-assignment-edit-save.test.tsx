@@ -699,6 +699,58 @@ describe("an assignment that can't create its repositories (#1282)", () => {
   });
 });
 
+describe("a released assignment without repositories (#1282)", () => {
+  beforeEach(() => {
+    mockQueryData = {
+      id: 77,
+      class_id: 156,
+      title: "Project groups",
+      slug: "groups",
+      total_points: 10,
+      assignment_type: "code",
+      git_provider: "github",
+      release_date: "2020-02-01T14:00:00Z",
+      due_date: "2020-02-10T23:59:00Z",
+      repo_mode: "no_submission",
+      submission_mode: "push",
+      group_config: "groups",
+      min_group_size: 2,
+      max_group_size: 4,
+      max_late_tokens: 0,
+      require_tokens_before_due_date: true,
+      template_repo: null,
+      has_autograder: false,
+      skip_repo_setup: false,
+      self_review_setting_id: 50
+    };
+  });
+
+  test("can switch to a handout, because the same save queues the job that creates it", async () => {
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(kindRadio("handout")).not.toBeDisabled());
+    await chooseKind("handout");
+    await save();
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({
+      repo_mode: "template_only_staff",
+      submission_mode: "push"
+    });
+  });
+
+  test("can't when nothing would create the handout", async () => {
+    mockQueryData = { ...mockQueryData, skip_repo_setup: true };
+    const { unmount } = render(wrap(<EditAssignment />));
+    await waitFor(() => expect(kindRadio("upload")).not.toBeDisabled());
+    expect(kindRadio("handout")).toBeDisabled();
+    unmount();
+
+    mockQueryData = { ...mockQueryData, skip_repo_setup: false };
+    mockSetupRows = { handout: { kind: "handout", state: "ready" } };
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(kindRadio("upload")).not.toBeDisabled());
+    expect(kindRadio("handout")).toBeDisabled();
+  });
+});
+
 describe("settings that are easy to change by accident (#1282)", () => {
   const CODE = {
     id: 77,

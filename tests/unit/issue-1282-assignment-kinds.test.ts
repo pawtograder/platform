@@ -134,6 +134,8 @@ describe("assignmentKindUnavailableReason", () => {
       saved: undefined,
       examsEnabled: true,
       released: false,
+      githubOrg: "org",
+      handoutSetupState: undefined,
       ...rest
     });
   };
@@ -160,16 +162,50 @@ describe("assignmentKindUnavailableReason", () => {
     expect(reason("nothing", handout, { edit: true, submissions: true })).toBeTruthy();
     expect(reason("handout", handout, { edit: true, submissions: true })).toBeNull();
   });
-  test("a released assignment without a handout can't start creating repositories", () => {
+  test("without a GitHub organization, a released assignment can't start creating repositories", () => {
+    // No job would create the handout.
     const saved = { repo_mode: "no_submission", template_repo: null };
-    expect(reason("handout", nothing, { edit: true, saved, released: true })).toMatch(/release date/);
-    expect(reason("handout", nothing, { edit: true, saved, released: false })).toBeNull();
-    expect(reason("upload", nothing, { edit: true, saved, released: true })).toBeNull();
+    const over = { edit: true, saved, githubOrg: null };
+    expect(reason("handout", nothing, { ...over, released: true })).toMatch(/release date/);
+    expect(reason("handout", nothing, { ...over, released: false })).toBeNull();
+    expect(reason("upload", nothing, { ...over, released: true })).toBeNull();
     // Continuing a prior assignment brings its own source, and a saved handout is enough on its own.
-    expect(reason("prior", nothing, { edit: true, saved, released: true })).toBeNull();
+    expect(reason("prior", nothing, { ...over, released: true })).toBeNull();
     expect(
-      reason("handout", nothing, { edit: true, saved: { ...saved, template_repo: "org/h" }, released: true })
+      reason("handout", nothing, { ...over, saved: { ...saved, template_repo: "org/h" }, released: true })
     ).toBeNull();
+  });
+  test("a released assignment without repositories can switch to a handout that follows the save", () => {
+    for (const [repo_mode, from] of [
+      ["none", columnsForAssignmentKind("upload", {})],
+      ["no_submission", nothing]
+    ] as const) {
+      const saved = { repo_mode, template_repo: null, skip_repo_setup: false };
+      // GitHub: the same update queues the handout job.
+      expect(reason("handout", from, { edit: true, saved, released: true })).toBeNull();
+      expect(reason("pull_request", from, { edit: true, saved, released: true })).toBeNull();
+      // Forgejo: the Retry button creates the handout.
+      const forgejo = {
+        edit: true,
+        saved: { ...saved, git_provider: "forgejo" },
+        provider: "forgejo",
+        githubOrg: null
+      };
+      expect(reason("handout", from, { ...forgejo, released: true })).toBeNull();
+    }
+  });
+  test("still refuses the switch when nothing would create the handout", () => {
+    const saved = { repo_mode: "no_submission", template_repo: null, skip_repo_setup: false };
+    const over = { edit: true, saved, released: true };
+    expect(reason("handout", nothing, { ...over, saved: { ...saved, skip_repo_setup: true } })).toMatch(/release date/);
+    expect(reason("handout", nothing, { ...over, githubOrg: "" })).toMatch(/release date/);
+    // The repository-mode trigger skips a handout row that is already ready, so no job is queued.
+    expect(reason("handout", nothing, { ...over, handoutSetupState: "ready" })).toMatch(/release date/);
+    const forgejo = { ...over, saved: { ...saved, git_provider: "forgejo" }, provider: "forgejo" };
+    expect(reason("handout", nothing, { ...forgejo, handoutSetupState: "ready" })).toMatch(/release date/);
+    // Only from no repositories: a switch from continuing a prior assignment queues no handout.
+    const prior = { repo_mode: "fork_from_prior_assignment", source_assignment_id: 1, template_repo: null };
+    expect(reason("handout", columnsForAssignmentKind("prior", {}), { ...over, saved: prior })).toMatch(/release date/);
   });
 });
 
@@ -182,7 +218,9 @@ describe("an assignment that already has a handout", () => {
       provider: "github",
       saved,
       examsEnabled: true,
-      released: false
+      released: false,
+      githubOrg: "org",
+      handoutSetupState: undefined
     });
   const handout = { ...columnsForAssignmentKind("handout", {}), template_repo: "org/h" };
   const prior = { ...columnsForAssignmentKind("prior", {}), template_repo: "org/h", source_assignment_id: 1 };
@@ -208,14 +246,31 @@ describe("releasesWithoutHandout", () => {
   const now = new Date("2027-01-10T00:00:00Z");
   const past = "2027-01-01T00:00:00Z";
   const future = "2027-02-01T00:00:00Z";
-  const check = (saved: Record<string, unknown>, repoMode: string, release: string) =>
-    releasesWithoutHandout({ saved, assignmentType: "code", repoMode, release: new Date(release), now });
+  type Context = Pick<Parameters<typeof releasesWithoutHandout>[0], "provider" | "githubOrg" | "handoutSetupState">;
+  const GITHUB: Context = { provider: "github", githubOrg: "org", handoutSetupState: undefined };
+  const FORGEJO: Context = { provider: "forgejo", githubOrg: null, handoutSetupState: undefined };
+  const check = (saved: Record<string, unknown>, repoMode: string, release: string, context: Context = GITHUB) =>
+    releasesWithoutHandout({ saved, assignmentType: "code", repoMode, ...context, release: new Date(release), now });
   const HANDOUT = "template_only_staff";
+  const FORKS = "template_with_student_forks";
 
   test("refuses only a save that newly leaves a released assignment without a handout", () => {
     expect(check({ repo_mode: HANDOUT, template_repo: null, release_date: future }, HANDOUT, past)).toBe(true);
-    expect(check({ repo_mode: "none", template_repo: null, release_date: past }, HANDOUT, past)).toBe(true);
     expect(check({ repo_mode: HANDOUT, template_repo: " ", release_date: future }, HANDOUT, past)).toBe(true);
+  });
+  test("refuses a switch from no repositories when nothing would create the handout", () => {
+    const saved = { repo_mode: "none", template_repo: null, release_date: past, skip_repo_setup: false };
+    expect(check({ ...saved, skip_repo_setup: true }, HANDOUT, past)).toBe(true);
+    expect(check(saved, HANDOUT, past, { ...GITHUB, githubOrg: null })).toBe(true);
+    expect(check(saved, HANDOUT, past, { ...GITHUB, githubOrg: "" })).toBe(true);
+    // The repository-mode trigger skips a handout row that is already ready, so no job is queued.
+    expect(check(saved, HANDOUT, past, { ...GITHUB, handoutSetupState: "ready" })).toBe(true);
+    // Forgejo only creates a handout for a fresh copy.
+    expect(check(saved, FORKS, past, FORGEJO)).toBe(true);
+    expect(check(saved, HANDOUT, past, { ...FORGEJO, handoutSetupState: "ready" })).toBe(true);
+    // A switch from continuing a prior assignment queues no handout.
+    const prior = { repo_mode: "fork_from_prior_assignment", source_assignment_id: 1, template_repo: null };
+    expect(check({ ...prior, release_date: past }, HANDOUT, past)).toBe(true);
   });
   test("allows everything the database allows", () => {
     expect(check({ repo_mode: HANDOUT, template_repo: null, release_date: past }, HANDOUT, past)).toBe(false);
@@ -223,6 +278,15 @@ describe("releasesWithoutHandout", () => {
     expect(check({ repo_mode: HANDOUT, template_repo: "org/h", release_date: future }, HANDOUT, past)).toBe(false);
     expect(check({ repo_mode: HANDOUT, template_repo: null, release_date: future }, HANDOUT, future)).toBe(false);
     expect(check({ repo_mode: "none", template_repo: null, release_date: past }, "no_submission", past)).toBe(false);
+    for (const repo_mode of ["none", "no_submission"]) {
+      const saved = { repo_mode, template_repo: null, release_date: past, skip_repo_setup: false };
+      // On GitHub the same update queues the handout job.
+      expect(check(saved, HANDOUT, past)).toBe(false);
+      expect(check(saved, FORKS, past)).toBe(false);
+      expect(check(saved, HANDOUT, past, { ...GITHUB, handoutSetupState: "failed" })).toBe(false);
+      // On Forgejo the Retry button creates it.
+      expect(check(saved, HANDOUT, past, FORGEJO)).toBe(false);
+    }
   });
 });
 
