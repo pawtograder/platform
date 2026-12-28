@@ -1,15 +1,22 @@
 -- Disposable-database checks for
--- supabase/migrations/20261226120000_group_deadlines_late_tokens_early_finalization.sql: the group
+-- supabase/migrations/20261228120000_group_deadlines_late_tokens_early_finalization.sql: the group
 -- deadline (the latest of the members' deadlines) and the callers that must agree on it (the
 -- effective-due-date view, the student dashboard, the regrade candidate search), lab sections read
 -- in their own time zone, the lab-schedule trigger, group late tokens, early finalization and the
 -- guards that respect it, the created_at ordering of exception writes, and the staff bulk RPC.
+-- Then the early-finalization flag (only finalize_submission_early sets it; nobody writes it
+-- directly; a staff negative exception only shortens a deadline) and the rule that backfilled it;
+-- every submission path refusing a finalized submitter (Actions runs, PR versions, uploads); the
+-- exact self-review shift on a due date change; the self-review cron's readiness rule (#1544's);
+-- and the release_at self-review finalize creates.
 --
 -- Run against a fully migrated, disposable Supabase database, never production:
 --   docker exec -i supabase_db_<project> psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
 --     < tests/sql/group-deadlines-late-tokens.sql
--- Everything runs in one transaction that is rolled back. Prints "group-deadlines-late-tokens: all
--- checks passed" at the end; any failed check raises and stops the script.
+-- It also runs as supabase_admin. Everything runs in one transaction that is rolled back. Prints
+-- "group-deadlines-late-tokens: all checks passed" at the end; any failed check raises and stops
+-- the script. Section 15 calls the self-review cron directly, so it also processes whatever else
+-- the database holds; those writes roll back too.
 \set QUIET on
 -- Discard the result rows of the helper SELECTs; failures still raise.
 \o /dev/null
@@ -32,6 +39,22 @@ BEGIN
   END;
   IF v_state IS DISTINCT FROM p_state THEN
     RAISE EXCEPTION 'FAIL: % (expected SQLSTATE %, got %)', msg, p_state, coalesce(v_state, 'no error');
+  END IF;
+END $$;
+
+-- A refusal of a finalized submitter: SQLSTATE P0001 with DETAIL finalized_early, which the edge
+-- functions map to their student-facing message.
+CREATE FUNCTION pg_temp.expect_finalized(p_sql text, msg text) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_state text; v_detail text;
+BEGIN
+  BEGIN
+    EXECUTE p_sql;
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS v_state = RETURNED_SQLSTATE, v_detail = PG_EXCEPTION_DETAIL;
+  END;
+  IF v_state IS DISTINCT FROM 'P0001' OR v_detail IS DISTINCT FROM 'finalized_early' THEN
+    RAISE EXCEPTION 'FAIL: % (expected P0001 finalized_early, got % %)', msg, coalesce(v_state, 'no error'),
+      coalesce(v_detail, '');
   END IF;
 END $$;
 
@@ -89,8 +112,17 @@ GRANT EXECUTE ON FUNCTION pg_temp.d0() TO authenticated;
 GRANT EXECUTE ON FUNCTION pg_temp.dp() TO authenticated;
 GRANT EXECUTE ON FUNCTION pg_temp.id(text) TO authenticated;
 GRANT EXECUTE ON FUNCTION pg_temp.grant_exception(bigint, text, bigint, integer) TO authenticated;
+GRANT EXECUTE ON FUNCTION pg_temp.expect_finalized(text, text) TO authenticated;
 GRANT SELECT ON fx TO authenticated;
 GRANT SELECT, INSERT ON ids TO authenticated;
+-- Sections 11 and 13 also run checks as service_role.
+GRANT EXECUTE ON FUNCTION pg_temp.ok(boolean, text) TO service_role;
+GRANT EXECUTE ON FUNCTION pg_temp.expect_state(text, text, text) TO service_role;
+GRANT EXECUTE ON FUNCTION pg_temp.expect_finalized(text, text) TO service_role;
+GRANT EXECUTE ON FUNCTION pg_temp.id(text) TO service_role;
+GRANT EXECUTE ON FUNCTION pg_temp.p(text) TO service_role;
+GRANT EXECUTE ON FUNCTION pg_temp.n(text) TO service_role;
+GRANT SELECT ON ids TO service_role;
 
 -- ---------------------------------------------------------------------------------------------
 -- Fixtures. Class 992601 (Eastern time, 3 late tokens per student): an instructor and six
@@ -182,7 +214,8 @@ BEGIN
   PERFORM pg_temp.ok(public.calculate_final_due_date(992601, pg_temp.p('alice'), 992610) = pg_temp.d0(),
     'no exceptions: the group deadline is the assignment''s');
 
-  -- A member's own negative total counts as zero, and does not finalize the group.
+  -- A member's own negative total (here a staff-entered one) counts as zero, and does not finalize
+  -- the group.
   PERFORM pg_temp.grant_exception(992601, 'alice', NULL, -600);
   PERFORM pg_temp.ok(public.calculate_final_due_date(992601, pg_temp.p('alice'), 992610) = pg_temp.d0(),
     'a member''s negative total does not pull the group deadline earlier');
@@ -403,6 +436,12 @@ DECLARE v_fin timestamptz; v_res jsonb;
 BEGIN
   v_fin := public._active_early_finalization_at(992601, pg_temp.p('carol'), NULL);
   PERFORM pg_temp.ok(v_fin IS NOT NULL, 'carol has an early finalization in force');
+  PERFORM pg_temp.ok(
+    (SELECT count(*) = 1 AND bool_and(e.hours < 0 OR e.minutes < 0) AND bool_and(e.creator_id = pg_temp.p('carol'))
+            AND bool_and(e.tokens_consumed = 0)
+     FROM public.assignment_due_date_exceptions e
+     WHERE e.assignment_id = 992601 AND e.student_id = pg_temp.p('carol') AND e.is_early_finalization),
+    'finalize_submission_early wrote one negative exception marked is_early_finalization');
   PERFORM pg_temp.ok(public.calculate_final_due_date(992601, pg_temp.p('carol'), NULL) = v_fin,
     'her deadline is the moment she finalized');
   PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = pg_temp.id('carol_1')),
@@ -467,24 +506,28 @@ END $$;
 
 -- ---------------------------------------------------------------------------------------------
 -- 6b. "Latest exception" follows the order the writes were serialized in: an insert that waited
---     behind a write dated after its own transaction start is dated after that write.
+--     behind a write dated after its own transaction start is dated after that write (frank on A2).
+--     The finalization is written as finalize_submission_early writes it: marked, with
+--     pawtograder.finalizing_submission_early on.
 -- ---------------------------------------------------------------------------------------------
 DO $$
-DECLARE v_pos bigint; v_neg bigint;
+DECLARE v_pos bigint; v_fin bigint;
 BEGIN
   INSERT INTO public.assignment_due_date_exceptions
     (class_id, assignment_id, student_id, hours, minutes, tokens_consumed, creator_id, created_at)
-  VALUES (992601, 992601, pg_temp.p('frank'), 1, 0, 0, pg_temp.p('instructor'), clock_timestamp() + interval '500 milliseconds')
+  VALUES (992601, 992602, pg_temp.p('frank'), 1, 0, 0, pg_temp.p('instructor'), clock_timestamp() + interval '500 milliseconds')
   RETURNING id INTO v_pos;
+  PERFORM set_config('pawtograder.finalizing_submission_early', 'on', true);
   INSERT INTO public.assignment_due_date_exceptions
-    (class_id, assignment_id, student_id, hours, minutes, tokens_consumed, creator_id)
-  VALUES (992601, 992601, pg_temp.p('frank'), -2, 0, 0, pg_temp.p('instructor'))
-  RETURNING id INTO v_neg;
-  PERFORM pg_temp.ok((SELECT created_at FROM public.assignment_due_date_exceptions WHERE id = v_neg)
+    (class_id, assignment_id, student_id, hours, minutes, tokens_consumed, creator_id, is_early_finalization)
+  VALUES (992601, 992602, pg_temp.p('frank'), -2, 0, 0, pg_temp.p('frank'), true)
+  RETURNING id INTO v_fin;
+  PERFORM set_config('pawtograder.finalizing_submission_early', '', true);
+  PERFORM pg_temp.ok((SELECT created_at FROM public.assignment_due_date_exceptions WHERE id = v_fin)
                        > (SELECT created_at FROM public.assignment_due_date_exceptions WHERE id = v_pos),
     'the second write is dated after the first');
-  PERFORM pg_temp.ok(public._active_early_finalization_at(992601, pg_temp.p('frank'), NULL) IS NOT NULL,
-    'so the negative exception written second is the one in force');
+  PERFORM pg_temp.ok(public._active_early_finalization_at(992602, pg_temp.p('frank'), NULL) IS NOT NULL,
+    'so the finalization written second is the one in force');
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
@@ -623,6 +666,466 @@ SELECT pg_temp.ok(
   (SELECT bool_and(is_active = (id = pg_temp.id('erin_2'))) FROM public.submissions
    WHERE id IN (pg_temp.id('erin_1'), pg_temp.id('erin_2'), pg_temp.id('erin_staged'))),
   'only the chosen submission is active');
+
+-- ---------------------------------------------------------------------------------------------
+-- 11. The early-finalization flag. Only finalize_submission_early sets it (sections 6, 7 and 13);
+--     no direct write may set or clear it: not the database owner, not service_role, not a
+--     student, not staff. A staff-entered negative exception (erin on A2) only shortens the
+--     deadline.
+-- ---------------------------------------------------------------------------------------------
+INSERT INTO ids
+SELECT 'carol_fin', e.id FROM public.assignment_due_date_exceptions e
+WHERE e.assignment_id = 992601 AND e.student_id = pg_temp.p('carol') AND e.is_early_finalization
+ORDER BY e.created_at DESC, e.id DESC
+LIMIT 1;
+
+DO $$
+BEGIN
+  PERFORM pg_temp.expect_state(format(
+    'UPDATE public.assignment_due_date_exceptions SET is_early_finalization = false WHERE id = %s', pg_temp.id('carol_fin')),
+    '42501', 'the database owner cannot clear the flag');
+  PERFORM pg_temp.expect_state(format(
+    'INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, minutes, tokens_consumed, creator_id, is_early_finalization) '
+    'VALUES (992601, 992602, %L, -1, 0, 0, %L, true)', pg_temp.p('erin'), pg_temp.p('erin')),
+    '42501', 'nor mark a row outside finalize_submission_early');
+  -- Inside finalize (its setting on), a marked row must still be negative.
+  PERFORM set_config('pawtograder.finalizing_submission_early', 'on', true);
+  PERFORM pg_temp.expect_state(format(
+    'INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, minutes, tokens_consumed, creator_id, is_early_finalization) '
+    'VALUES (992601, 992602, %L, 1, 0, 0, %L, true)', pg_temp.p('erin'), pg_temp.p('erin')),
+    '23514', 'a marked row is negative');
+  PERFORM set_config('pawtograder.finalizing_submission_early', '', true);
+END $$;
+
+SET LOCAL ROLE service_role;
+DO $$
+BEGIN
+  PERFORM pg_temp.expect_state(format(
+    'UPDATE public.assignment_due_date_exceptions SET is_early_finalization = false WHERE id = %s', pg_temp.id('carol_fin')),
+    '42501', 'service_role cannot clear the flag');
+  PERFORM set_config('pawtograder.finalizing_submission_early', 'on', true);
+  PERFORM pg_temp.expect_state(format(
+    'INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, minutes, tokens_consumed, creator_id, is_early_finalization) '
+    'VALUES (992601, 992602, %L, -1, 0, 0, %L, true)', pg_temp.p('erin'), pg_temp.p('erin')),
+    '42501', 'nor set it, even with finalize''s setting on');
+  PERFORM set_config('pawtograder.finalizing_submission_early', '', true);
+END $$;
+RESET ROLE;
+
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('carol'));
+DO $$
+BEGIN
+  -- A late token the INSERT policy would otherwise accept.
+  PERFORM pg_temp.expect_state(format(
+    'INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, minutes, tokens_consumed, creator_id, is_early_finalization) '
+    'VALUES (992601, 992602, %L, 24, 0, 1, %L, true)', pg_temp.p('carol'), pg_temp.p('carol')),
+    '42501', 'a student cannot mark her own exception as a finalization');
+  -- No UPDATE policy lets a student edit her exceptions, so this matches no row.
+  BEGIN
+    UPDATE public.assignment_due_date_exceptions SET is_early_finalization = false WHERE id = pg_temp.id('carol_fin');
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+END $$;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+INSERT INTO ids SELECT 'erin_short', pg_temp.grant_exception(992602, 'erin', NULL, -60);
+DO $$
+BEGIN
+  PERFORM pg_temp.expect_state(format(
+    'INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, minutes, tokens_consumed, creator_id, is_early_finalization) '
+    'VALUES (992601, 992602, %L, -1, 0, 0, %L, true)', pg_temp.p('erin'), pg_temp.p('instructor')),
+    '42501', 'staff cannot record an early finalization');
+  PERFORM pg_temp.expect_state(format(
+    'UPDATE public.assignment_due_date_exceptions SET is_early_finalization = true WHERE id = %s', pg_temp.id('erin_short')),
+    '42501', 'nor turn their own negative exception into one');
+  -- Staff edit only the exceptions they created, so this matches no row.
+  BEGIN
+    UPDATE public.assignment_due_date_exceptions SET is_early_finalization = false WHERE id = pg_temp.id('carol_fin');
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+END $$;
+RESET ROLE;
+SELECT pg_temp.as_service();
+DO $$
+BEGIN
+  PERFORM pg_temp.ok((SELECT is_early_finalization FROM public.assignment_due_date_exceptions WHERE id = pg_temp.id('carol_fin')),
+    'carol''s finalization is still marked');
+  PERFORM pg_temp.ok(NOT (SELECT is_early_finalization FROM public.assignment_due_date_exceptions WHERE id = pg_temp.id('erin_short')),
+    'the staff-entered negative exception is not marked');
+  PERFORM pg_temp.ok(public._active_early_finalization_at(992602, pg_temp.p('erin'), NULL) IS NULL,
+    'a staff-entered negative exception is not a finalization');
+  PERFORM pg_temp.ok(public.calculate_final_due_date(992602, pg_temp.p('erin'), NULL) = pg_temp.d0() + interval '71 hours',
+    'it shortens erin''s deadline by the hour (72 hours of late tokens, less 1)');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 12. The backfill rule, on rows of each shape written unmarked, as they were before the migration
+--     (A9). The predicate below is the WHERE clause of the migration's backfill UPDATE, verbatim:
+--     the shape every version of finalize_submission_early wrote (negative, no tokens, no note, the
+--     student's own profile as creator, and student_id NULL for a group).
+-- ---------------------------------------------------------------------------------------------
+INSERT INTO public.assignment_self_review_settings (id, class_id, enabled, deadline_offset, allow_early)
+VALUES (992609, 992601, false, 0, false);
+INSERT INTO public.assignments (id, class_id, title, slug, due_date, release_date, group_config, has_autograder,
+                                self_review_setting_id)
+VALUES (992609, 992601, 'Backfill shapes', 'gdl-a9', pg_temp.d0(), now() - interval '10 days', 'both', true, 992609);
+INSERT INTO public.assignment_groups (id, class_id, assignment_id, name) VALUES (992690, 992601, 992609, 'g9');
+DO $$
+DECLARE c record; v_id bigint; v_matched boolean;
+BEGIN
+  FOR c IN
+    SELECT * FROM (VALUES
+      ('a student''s own finalization', 'alice', NULL::bigint, 'alice', -3, 0, 0, NULL::text, true),
+      ('a group finalization', NULL, 992690, 'bob', -1, -30, 0, NULL, true),
+      ('a finalization under an hour (negative minutes only)', 'carol', NULL, 'carol', 0, -30, 0, NULL, true),
+      ('a finalization by a student since dropped', 'dan', NULL, 'dan', -1, 0, 0, NULL, true),
+      ('a staff shortening', 'erin', NULL, 'instructor', -2, 0, 0, NULL, false),
+      ('a staff shortening of a group', NULL, 992690, 'instructor', -2, 0, 0, NULL, false),
+      ('a student''s negative row that handed tokens back', 'frank', NULL, 'frank', -24, 0, -1, NULL, false),
+      ('a negative row with a note', 'alice', NULL, 'alice', -1, 0, 0, 'Shortened', false),
+      ('a student''s negative row for someone else', 'bob', NULL, 'alice', -1, 0, 0, NULL, false),
+      ('a student''s late token', 'carol', NULL, 'carol', 24, 0, 1, NULL, false)
+    ) AS t(label, student, grp, creator, hours, minutes, tokens, note, expected)
+  LOOP
+    INSERT INTO public.assignment_due_date_exceptions
+      (class_id, assignment_id, student_id, assignment_group_id, hours, minutes, tokens_consumed, note, creator_id)
+    VALUES (992601, 992609, CASE WHEN c.student IS NULL THEN NULL ELSE pg_temp.p(c.student) END, c.grp,
+            c.hours, c.minutes, c.tokens, c.note, pg_temp.p(c.creator))
+    RETURNING id INTO v_id;
+    PERFORM pg_temp.ok(NOT (SELECT is_early_finalization FROM public.assignment_due_date_exceptions WHERE id = v_id),
+      format('%s, written directly, is not marked', c.label));
+    SELECT EXISTS (
+      SELECT 1 FROM public.assignment_due_date_exceptions e
+      WHERE e.id = v_id
+        -- The migration's backfill predicate:
+        AND (e.hours < 0 OR e.minutes < 0)
+        AND e.tokens_consumed = 0
+        AND e.note IS NULL
+        AND (
+          (e.assignment_group_id IS NULL AND e.student_id = e.creator_id)
+          OR (e.assignment_group_id IS NOT NULL AND e.student_id IS NULL)
+        )
+        AND EXISTS (
+          SELECT 1
+          FROM public.user_roles ur
+          WHERE ur.private_profile_id = e.creator_id
+            AND ur.class_id = e.class_id
+            AND ur.role = 'student'
+        )
+    ) INTO v_matched;
+    PERFORM pg_temp.ok(v_matched = c.expected,
+      format('the backfill %s %s', CASE WHEN c.expected THEN 'marks' ELSE 'does not mark' END, c.label));
+  END LOOP;
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 13. Every submission path refuses a finalized submitter (owner decisions 5 and 6).
+--     Actions runs (create_submission_with_ingestion_lease) for carol and G1, finalized in sections
+--     6 and 7: a graded run is refused; NOT-GRADED and staff-triggered runs are recorded. A run frank
+--     started before he finalized completes without becoming active, and one arriving after is
+--     refused. Pull-request versions (ingest_pr_submission) are refused. Uploads (A8):
+--     create_no_repo_submission and the student's attach are refused; staff attaching for the
+--     student are not. Push-direct is in sections 6 and 7.
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE v_id bigint;
+BEGIN
+  PERFORM pg_temp.expect_finalized(format(
+    'SELECT public.create_submission_with_ingestion_lease(992601, 992601, %L, 992624, %L, 11, 1, gen_random_uuid(), %L)',
+    'org/gdl-carol', 'carol-run', pg_temp.p('carol')),
+    'an Actions run for a finalized student is refused');
+  PERFORM pg_temp.expect_finalized(
+    'SELECT public.create_submission_with_ingestion_lease(992601, 992601, ''org/gdl-g1'', 992620, ''g1-run'', 11, 1, '
+    'gen_random_uuid(), NULL, 992610)',
+    'an Actions run for a finalized group is refused');
+  v_id := public.create_submission_with_ingestion_lease(992601, 992601, 'org/gdl-carol', 992624, 'carol-practice-run', 12, 1,
+    gen_random_uuid(), pg_temp.p('carol'), p_is_not_graded => true);
+  PERFORM pg_temp.ok(v_id IS NOT NULL, 'a NOT-GRADED run is still recorded');
+  v_id := public.create_submission_with_ingestion_lease(992601, 992601, 'org/gdl-carol', 992624, 'carol-staff-run', 13, 1,
+    gen_random_uuid(), pg_temp.p('carol'), p_staff_triggered => true);
+  PERFORM pg_temp.ok(v_id IS NOT NULL, 'a staff-triggered run is still recorded');
+
+  PERFORM pg_temp.expect_finalized(format(
+    'SELECT public.ingest_pr_submission(992601, %L, 7, %L, %L, %L, %L)',
+    'org/gdl-carol-pr', 'base-7', 'head-7', 'open', pg_temp.p('carol')),
+    'a pull-request version for a finalized student is refused');
+  PERFORM pg_temp.expect_finalized(
+    'SELECT public.ingest_pr_submission(992601, ''org/gdl-g1-pr'', 8, ''base-8'', ''head-8'', ''open'', NULL, 992610)',
+    'a pull-request version for a finalized group is refused');
+END $$;
+
+-- frank on A1: a run is still ingesting when he finalizes. Its lease is older than #1544's 120
+-- seconds (the worker went quiet), so his active submission counts as ready.
+INSERT INTO public.repositories (id, class_id, assignment_id, profile_id, assignment_group_id, repository)
+VALUES (992627, 992601, 992601, pg_temp.p('frank'), NULL, 'org/gdl-frank');
+INSERT INTO ids SELECT 'frank_1', pg_temp.submit(992627, 'frank-1');
+INSERT INTO ids
+SELECT 'frank_run', public.create_submission_with_ingestion_lease(992601, 992601, 'org/gdl-frank', 992627, 'frank-run', 2, 1,
+  '00000000-0000-4000-8000-000099261901'::uuid, pg_temp.p('frank'));
+UPDATE public.submission_ingestion_leases SET leased_at = now() - interval '10 minutes'
+WHERE submission_id = pg_temp.id('frank_run');
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('frank'));
+DO $$
+DECLARE v_res json;
+BEGIN
+  v_res := public.finalize_submission_early(992601, pg_temp.p('frank'));
+  PERFORM pg_temp.ok((v_res->>'success')::boolean, 'frank finalizes while a run is still ingesting: ' || v_res::text);
+END $$;
+RESET ROLE;
+SELECT pg_temp.as_service();
+DO $$
+BEGIN
+  PERFORM pg_temp.ok(
+    public.complete_submission_ingestion_lease(pg_temp.id('frank_run'), '00000000-0000-4000-8000-000099261901'::uuid),
+    'the run started before the finalization completes');
+  PERFORM pg_temp.ok(
+    (SELECT NOT is_active AND NOT ingestion_pending AND NOT activate_on_ingestion_complete
+     FROM public.submissions WHERE id = pg_temp.id('frank_run')),
+    'but does not become active');
+  PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = pg_temp.id('frank_1')),
+    'the submission frank finalized stays active');
+  PERFORM pg_temp.expect_finalized(format(
+    'SELECT public.create_submission_with_ingestion_lease(992601, 992601, %L, 992627, %L, 3, 1, gen_random_uuid(), %L)',
+    'org/gdl-frank', 'frank-later', pg_temp.p('frank')),
+    'a run for a push made before the finalization, reaching Pawtograder after it, is refused');
+END $$;
+
+-- Uploads (A8, repo_mode none).
+INSERT INTO public.assignment_self_review_settings (id, class_id, enabled, deadline_offset, allow_early)
+VALUES (992608, 992601, true, 2, true);
+INSERT INTO public.assignments (id, class_id, title, slug, due_date, release_date, group_config, repo_mode,
+                                protect_block_force_push, self_review_setting_id)
+VALUES (992608, 992601, 'Uploads', 'gdl-a8', pg_temp.d0(), now() - interval '10 days', 'individual', 'none', false, 992608);
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('frank'));
+DO $$
+DECLARE v_sub bigint; v_res json;
+BEGIN
+  v_sub := public.create_no_repo_submission(992608, '[]'::jsonb);
+  PERFORM public.attach_no_repo_submission_files(v_sub, '[{"name": "notes.md", "contents": "# Notes", "is_binary": false}]'::jsonb);
+  INSERT INTO ids VALUES ('frank_upload', v_sub);
+  v_res := public.finalize_submission_early(992608, pg_temp.p('frank'));
+  PERFORM pg_temp.ok((v_res->>'success')::boolean, 'frank finalizes his upload: ' || v_res::text);
+  PERFORM pg_temp.expect_finalized('SELECT public.create_no_repo_submission(992608, ''[]''::jsonb)',
+    'a new upload after the finalization is refused');
+  PERFORM pg_temp.expect_finalized(format('SELECT public.attach_no_repo_submission_files(%s, %L::jsonb)',
+    v_sub, '[{"name": "late.md", "contents": "late", "is_binary": false}]'),
+    'adding files to the finalized upload is refused');
+END $$;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+SELECT public.attach_no_repo_submission_files(pg_temp.id('frank_upload'),
+  '[{"name": "from-staff.md", "contents": "attached by staff", "is_binary": false}]'::jsonb);
+RESET ROLE;
+SELECT pg_temp.as_service();
+SELECT pg_temp.ok((SELECT count(*) FROM public.submission_files WHERE submission_id = pg_temp.id('frank_upload')) = 2,
+  'staff attaching files on the student''s behalf are exempt');
+
+-- ---------------------------------------------------------------------------------------------
+-- 14. The exact self-review shift: when the due date or lab offset changes, a self-review moves by
+--     the change in its assignee's final deadline (_final_due_date with their group), read through
+--     #1546's readiness baseline.
+--   a. G3 on A3 (lab-scheduled): since section 4, alice's and bob's labs both end at 21:00Z on
+--      Mondays and bob's Oct 19 meeting is cancelled, so bob's own deadline is a week before the
+--      group's (alice's). Moving the due date a week later moves bob's own deadline two weeks and
+--      the group's one: both self-reviews move a week, and bob's hand-set due date keeps its offset.
+--   b. A1: erin's hand-set self-review moves with her deadline; carol, frank and G1, finalized
+--      early, do not move.
+-- ---------------------------------------------------------------------------------------------
+-- The submission's self-review submission review, created if the insert hook did not.
+CREATE FUNCTION pg_temp.self_sr(p_submission bigint) RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE v_id bigint;
+BEGIN
+  INSERT INTO public.submission_reviews (total_score, released, tweak, class_id, submission_id, name, rubric_id)
+  SELECT 0, false, 0, s.class_id, s.id, 'Self Review', a.self_review_rubric_id
+  FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+  WHERE s.id = p_submission
+  ON CONFLICT (submission_id, rubric_id) DO NOTHING;
+  SELECT sr.id INTO v_id
+  FROM public.submission_reviews sr
+  JOIN public.submissions s ON s.id = sr.submission_id
+  JOIN public.assignments a ON a.id = s.assignment_id
+  WHERE sr.submission_id = p_submission AND sr.rubric_id = a.self_review_rubric_id;
+  RETURN v_id;
+END $$;
+-- A self-review assignment as the cron or an instructor makes it.
+CREATE FUNCTION pg_temp.add_self_review(p_submission bigint, p_student text, p_due timestamptz) RETURNS bigint
+LANGUAGE sql AS $$
+  INSERT INTO public.review_assignments (due_date, assignee_profile_id, submission_id, submission_review_id,
+                                         assignment_id, rubric_id, class_id)
+  SELECT p_due, pg_temp.p(p_student), s.id, pg_temp.self_sr(s.id), s.assignment_id, a.self_review_rubric_id, s.class_id
+  FROM public.submissions s JOIN public.assignments a ON a.id = s.assignment_id
+  WHERE s.id = p_submission
+  RETURNING id;
+$$;
+-- The student's self-review assignment on an assignment.
+CREATE FUNCTION pg_temp.self_ra(p_assignment bigint, p_student text) RETURNS bigint LANGUAGE sql STABLE AS $$
+  SELECT ra.id FROM public.review_assignments ra
+  JOIN public.assignments a ON a.id = ra.assignment_id
+  WHERE ra.assignment_id = p_assignment AND ra.assignee_profile_id = pg_temp.p(p_student)
+    AND ra.rubric_id = a.self_review_rubric_id
+$$;
+CREATE FUNCTION pg_temp.self_due(p_assignment bigint, p_student text) RETURNS timestamptz LANGUAGE sql STABLE AS $$
+  SELECT due_date FROM public.review_assignments WHERE id = pg_temp.self_ra(p_assignment, p_student)
+$$;
+
+UPDATE public.assignment_self_review_settings SET enabled = true, deadline_offset = 2 WHERE id = 992603;
+INSERT INTO public.repositories (id, class_id, assignment_id, profile_id, assignment_group_id, repository)
+VALUES (992630, 992601, 992603, NULL, 992630, 'org/gdl-g3');
+INSERT INTO ids SELECT 'g3_1', pg_temp.submit(992630, 'g3-1');
+DO $$
+DECLARE
+  v_group_old timestamptz := public._final_due_date(992603, pg_temp.p('alice'), 992630);
+  v_bob_old timestamptz := public._final_due_date(992603, pg_temp.p('bob'), NULL);
+  v_group_new timestamptz;
+  v_bob_new timestamptz;
+BEGIN
+  PERFORM pg_temp.ok(v_group_old = '2026-10-19T22:00:00Z'::timestamptz AND v_bob_old = '2026-10-12T22:00:00Z'::timestamptz,
+    format('fixture: the group deadline is alice''s lab deadline, a week after bob''s (got %s and %s)', v_group_old, v_bob_old));
+  PERFORM pg_temp.add_self_review(pg_temp.id('g3_1'), 'alice', v_group_old + interval '2 hours');
+  PERFORM pg_temp.add_self_review(pg_temp.id('g3_1'), 'bob', '2026-10-25T00:00:00Z');
+
+  UPDATE public.assignments SET due_date = '2026-10-27T03:59:59Z' WHERE id = 992603;
+  v_group_new := public._final_due_date(992603, pg_temp.p('alice'), 992630);
+  v_bob_new := public._final_due_date(992603, pg_temp.p('bob'), NULL);
+  PERFORM pg_temp.ok(v_group_new - v_group_old = interval '7 days' AND v_bob_new - v_bob_old = interval '14 days',
+    format('fixture: the group deadline moves a week, bob''s own two (got %s and %s)',
+           v_group_new - v_group_old, v_bob_new - v_bob_old));
+  PERFORM pg_temp.ok(pg_temp.self_due(992603, 'alice') = v_group_new + interval '2 hours',
+    'alice''s self-review moves with the group deadline');
+  PERFORM pg_temp.ok(pg_temp.self_due(992603, 'bob') = '2026-11-01T00:00:00Z'::timestamptz,
+    format('bob''s hand-set self-review moves a week with the group, not two with his own lab (got %s)',
+           pg_temp.self_due(992603, 'bob')));
+END $$;
+
+DO $$
+DECLARE
+  v_carol timestamptz := pg_temp.self_due(992601, 'carol');
+  v_frank timestamptz := pg_temp.self_due(992601, 'frank');
+  v_alice timestamptz := pg_temp.self_due(992601, 'alice');
+  v_erin_old timestamptz := public.calculate_final_due_date(992601, pg_temp.p('erin'), NULL);
+BEGIN
+  PERFORM pg_temp.ok(v_carol IS NOT NULL AND v_frank IS NOT NULL AND v_alice IS NOT NULL,
+    'fixture: carol, frank and alice got self-reviews when they finalized');
+  PERFORM pg_temp.add_self_review(pg_temp.id('erin_2'), 'erin', pg_temp.d0() + interval '5 days');
+
+  UPDATE public.assignments SET due_date = pg_temp.d0() + interval '3 hours' WHERE id = 992601;
+  PERFORM pg_temp.ok(public.calculate_final_due_date(992601, pg_temp.p('erin'), NULL) = v_erin_old + interval '3 hours',
+    'fixture: erin''s deadline moved 3 hours');
+  PERFORM pg_temp.ok(pg_temp.self_due(992601, 'erin') = pg_temp.d0() + interval '5 days 3 hours',
+    'erin''s hand-set self-review moves the 3 hours and keeps its offset');
+  PERFORM pg_temp.ok(pg_temp.self_due(992601, 'carol') = v_carol, 'carol, finalized early, does not move');
+  PERFORM pg_temp.ok(pg_temp.self_due(992601, 'frank') = v_frank, 'nor does frank');
+  PERFORM pg_temp.ok(pg_temp.self_due(992601, 'alice') = v_alice, 'nor alice, whose group finalized early');
+
+  UPDATE public.assignments SET due_date = pg_temp.d0() WHERE id = 992601;
+  PERFORM pg_temp.ok(pg_temp.self_due(992601, 'erin') = pg_temp.d0() + interval '5 days',
+    'moving the due date back moves erin''s self-review back');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 15. The self-review cron waits until the active submission is ready by #1544's rule, the one
+--     review assignments and finalize use (A6, past due). frank's submission is ready. erin's is
+--     not, because a newer run is syncing to replace it, which #1546's filter let through. Once
+--     that run completes, the next cron run gives erin her self-review, on it.
+-- ---------------------------------------------------------------------------------------------
+INSERT INTO public.assignment_self_review_settings (id, class_id, enabled, deadline_offset, allow_early)
+VALUES (992606, 992601, true, 2, true);
+INSERT INTO public.assignments (id, class_id, title, slug, due_date, release_date, group_config, has_autograder,
+                                self_review_setting_id)
+VALUES (992606, 992601, 'Self-review cron', 'gdl-a6', pg_temp.dp(), now() - interval '10 days', 'individual', true, 992606);
+INSERT INTO public.repositories (id, class_id, assignment_id, profile_id, assignment_group_id, repository)
+VALUES (992661, 992601, 992606, pg_temp.p('erin'), NULL, 'org/gdl-a6-erin'),
+       (992662, 992601, 992606, pg_temp.p('frank'), NULL, 'org/gdl-a6-frank');
+INSERT INTO ids SELECT 'a6_erin_1', pg_temp.submit(992661, 'a6-erin-1');
+INSERT INTO ids SELECT 'a6_frank_1', pg_temp.submit(992662, 'a6-frank-1');
+INSERT INTO ids
+SELECT 'a6_erin_2', public.create_submission_with_ingestion_lease(992606, 992601, 'org/gdl-a6-erin', 992661, 'a6-erin-2', 2, 1,
+  '00000000-0000-4000-8000-000099261902'::uuid, pg_temp.p('erin'));
+SELECT pg_temp.ok(public._submission_review_unready_reason(pg_temp.id('a6_erin_1')) = 'replacement_syncing',
+  'fixture: erin''s active submission is being replaced');
+
+SELECT public.check_assignment_deadlines_passed();
+DO $$
+BEGIN
+  PERFORM pg_temp.ok(pg_temp.self_due(992606, 'frank') = pg_temp.dp() + interval '2 hours',
+    'the cron gives frank, whose submission is ready, his self-review');
+  PERFORM pg_temp.ok(pg_temp.self_ra(992606, 'erin') IS NULL,
+    'but not erin while a newer run is syncing to replace her submission');
+  PERFORM pg_temp.ok(
+    public.complete_submission_ingestion_lease(pg_temp.id('a6_erin_2'), '00000000-0000-4000-8000-000099261902'::uuid),
+    'fixture: erin''s run completes');
+  PERFORM pg_temp.ok((SELECT is_active FROM public.submissions WHERE id = pg_temp.id('a6_erin_2')),
+    'fixture: and becomes her active submission');
+END $$;
+SELECT public.check_assignment_deadlines_passed();
+SELECT pg_temp.ok(
+  (SELECT submission_id FROM public.review_assignments WHERE id = pg_temp.self_ra(992606, 'erin')) = pg_temp.id('a6_erin_2'),
+  'the next run gives erin her self-review, on the run that completed');
+
+-- ---------------------------------------------------------------------------------------------
+-- 16. A release_at self-review that finalize_submission_early creates (A7, release_at tomorrow) is
+--     due release_at + offset + the student's non-negative exceptions, as the cron makes one, and
+--     the syncs move it when a later extension comes, also after the student finalizes again.
+-- ---------------------------------------------------------------------------------------------
+INSERT INTO public.assignment_self_review_settings (id, class_id, enabled, deadline_offset, allow_early, release_at)
+VALUES (992607, 992601, true, 2, true, date_trunc('minute', now()) + interval '1 day');
+INSERT INTO public.assignments (id, class_id, title, slug, due_date, release_date, group_config, has_autograder,
+                                self_review_setting_id)
+VALUES (992607, 992601, 'Release at', 'gdl-a7', pg_temp.d0(), now() - interval '10 days', 'individual', true, 992607);
+INSERT INTO public.repositories (id, class_id, assignment_id, profile_id, assignment_group_id, repository)
+VALUES (992672, 992601, 992607, pg_temp.p('frank'), NULL, 'org/gdl-a7-frank');
+INSERT INTO ids SELECT 'a7_frank_1', pg_temp.submit(992672, 'a7-frank-1');
+SELECT pg_temp.grant_exception(992607, 'frank', NULL, 300);
+
+CREATE FUNCTION pg_temp.a7_release_at() RETURNS timestamptz LANGUAGE sql STABLE AS $$
+  SELECT release_at FROM public.assignment_self_review_settings WHERE id = 992607
+$$;
+CREATE FUNCTION pg_temp.a7_finalize() RETURNS void LANGUAGE plpgsql AS $$
+DECLARE v_res json;
+BEGIN
+  v_res := public.finalize_submission_early(992607, pg_temp.p('frank'));
+  PERFORM pg_temp.ok((v_res->>'success')::boolean, 'frank finalizes A7: ' || v_res::text);
+END $$;
+GRANT EXECUTE ON FUNCTION pg_temp.a7_finalize() TO authenticated;
+
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('frank'));
+SELECT pg_temp.a7_finalize();
+RESET ROLE;
+SELECT pg_temp.as_service();
+DO $$
+BEGIN
+  PERFORM pg_temp.ok(
+    (SELECT release_date FROM public.review_assignments WHERE id = pg_temp.self_ra(992607, 'frank')) = pg_temp.a7_release_at(),
+    'finalize keeps the self-review hidden until release_at');
+  PERFORM pg_temp.ok(pg_temp.self_due(992607, 'frank') = pg_temp.a7_release_at() + interval '7 hours',
+    'and makes it due release_at + 2 hours + frank''s 5-hour extension');
+  PERFORM pg_temp.grant_exception(992607, 'frank', NULL, 180);
+  PERFORM pg_temp.ok(public._active_early_finalization_at(992607, pg_temp.p('frank'), NULL) IS NULL,
+    'fixture: the extension reopens frank');
+  PERFORM pg_temp.ok(pg_temp.self_due(992607, 'frank') = pg_temp.a7_release_at() + interval '10 hours',
+    'a later extension moves it');
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('frank'));
+SELECT pg_temp.a7_finalize();
+RESET ROLE;
+SELECT pg_temp.as_service();
+DO $$
+BEGIN
+  PERFORM pg_temp.ok(
+    (SELECT count(*) = 1 AND bool_and(ra.release_date = pg_temp.a7_release_at())
+            AND bool_and(ra.due_date = pg_temp.a7_release_at() + interval '10 hours')
+     FROM public.review_assignments ra
+     JOIN public.assignments a ON a.id = ra.assignment_id
+     WHERE ra.assignment_id = 992607 AND ra.assignee_profile_id = pg_temp.p('frank')
+       AND ra.rubric_id = a.self_review_rubric_id),
+    'finalizing again reuses the self-review and leaves it as it was');
+  PERFORM pg_temp.grant_exception(992607, 'frank', NULL, 60);
+  PERFORM pg_temp.ok(pg_temp.self_due(992607, 'frank') = pg_temp.a7_release_at() + interval '11 hours',
+    'so a further extension still moves it');
+END $$;
 
 RESET ROLE;
 \echo group-deadlines-late-tokens: all checks passed
