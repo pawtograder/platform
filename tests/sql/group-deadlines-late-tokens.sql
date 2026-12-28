@@ -8,7 +8,9 @@
 -- directly; a staff negative exception only shortens a deadline) and the rule that backfilled it;
 -- every submission path refusing a finalized submitter (Actions runs, PR versions, uploads); the
 -- exact self-review shift on a due date change; the self-review cron's readiness rule (#1544's);
--- and the release_at self-review finalize creates.
+-- the release_at self-review finalize creates; and what a finalization withstands (section 17): a
+-- client-chosen created_at, a due date moved before it, a student's own later late token, an
+-- individual automatic token for a group member, and a student calling the staff bulk RPC.
 --
 -- Run against a fully migrated, disposable Supabase database, never production:
 --   docker exec -i supabase_db_<project> psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
@@ -1125,6 +1127,154 @@ BEGIN
   PERFORM pg_temp.grant_exception(992607, 'frank', NULL, 60);
   PERFORM pg_temp.ok(pg_temp.self_due(992607, 'frank') = pg_temp.a7_release_at() + interval '11 hours',
     'so a further extension still moves it');
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 17. What a finalization withstands (review round 3), on A12 (alice, individual, 2 late tokens).
+--   a. A client cannot date its own exception: a late token alice writes with created_at 2099 is
+--      dated by the server, so the finalization she writes next is the later row and is in force
+--      (before, the 2099 row read as a later positive exception and reopened her). Nor may a
+--      client change created_at or id afterwards.
+--   b. While finalized, alice's deadline is the moment she finalized: moving the due date to before
+--      it moves neither her deadline nor her self-review.
+--   c. A student's own late token dated after the finalization (only possible from before this
+--      migration, so written here as the database owner) never reopens; a staff extension does.
+--      Likewise for a group: a member's token on G1 leaves the group finalized.
+--   d. A group member gets no individual automatic late token (frank on A5, in G5), before any
+--      charge; a student cannot call the staff bulk RPC; a disabled student cannot finalize;
+--      calculate_uncapped_final_due_date pins search_path.
+--   e. A student's finalization is among their individual rows: a staff row naming both carol and
+--      G1 reopens the group, not carol.
+-- ---------------------------------------------------------------------------------------------
+INSERT INTO public.assignment_self_review_settings (id, class_id, enabled, deadline_offset, allow_early)
+VALUES (992612, 992601, true, 2, true);
+INSERT INTO public.assignments (id, class_id, title, slug, due_date, release_date, group_config, has_autograder,
+                                max_late_tokens, require_tokens_before_due_date, self_review_setting_id)
+VALUES (992612, 992601, 'Planted dates', 'gdl-a12', pg_temp.d0(), now() - interval '10 days', 'individual', true,
+        2, true, 992612);
+INSERT INTO public.repositories (id, class_id, assignment_id, profile_id, assignment_group_id, repository)
+VALUES (992681, 992601, 992612, pg_temp.p('alice'), NULL, 'org/gdl-a12-alice');
+INSERT INTO ids SELECT 'a12_alice_1', pg_temp.submit(992681, 'a12-alice-1');
+
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('alice'));
+-- Through the INSERT policy, as a client could post it to PostgREST.
+INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, minutes, tokens_consumed,
+                                                   creator_id, created_at)
+VALUES (992601, 992612, pg_temp.p('alice'), 24, 0, 1, pg_temp.p('alice'), '2099-01-01T00:00:00Z');
+DO $$
+DECLARE v_res json;
+BEGIN
+  v_res := public.finalize_submission_early(992612, pg_temp.p('alice'));
+  PERFORM pg_temp.ok((v_res->>'success')::boolean, 'alice finalizes after her token: ' || v_res::text);
+END $$;
+SELECT pg_temp.as_user(pg_temp.u('instructor'));
+DO $$
+BEGIN
+  PERFORM pg_temp.expect_state(format(
+    'UPDATE public.assignment_due_date_exceptions SET created_at = %L WHERE id = %s', '2099-01-01T00:00:00Z',
+    pg_temp.id('erin_short')),
+    '42501', 'staff cannot redate an exception they wrote');
+  PERFORM pg_temp.expect_state(format(
+    'UPDATE public.assignment_due_date_exceptions SET id = id + 1000000 WHERE id = %s', pg_temp.id('erin_short')),
+    '42501', 'nor renumber it');
+  UPDATE public.assignment_due_date_exceptions SET note = 'Shortened by an hour' WHERE id = pg_temp.id('erin_short');
+END $$;
+RESET ROLE;
+SELECT pg_temp.as_service();
+DO $$
+DECLARE v_fin timestamptz; v_self timestamptz;
+BEGIN
+  PERFORM pg_temp.ok(
+    (SELECT note FROM public.assignment_due_date_exceptions WHERE id = pg_temp.id('erin_short')) = 'Shortened by an hour',
+    'an edit that leaves created_at and id alone still goes through');
+  PERFORM pg_temp.ok(
+    (SELECT count(*) = 1 AND bool_and(e.created_at < '2099-01-01T00:00:00Z' AND e.created_at <= clock_timestamp())
+     FROM public.assignment_due_date_exceptions e
+     WHERE e.assignment_id = 992612 AND e.student_id = pg_temp.p('alice') AND e.tokens_consumed = 1),
+    'the server dated alice''s token, not her 2099');
+  v_fin := public._active_early_finalization_at(992612, pg_temp.p('alice'), NULL);
+  PERFORM pg_temp.ok(v_fin IS NOT NULL, 'alice''s finalization is in force');
+  PERFORM pg_temp.ok(public.create_push_direct_submission_row(
+      992612, 992601, 'org/gdl-a12-alice', 992681, 'a12-alice-2', pg_temp.p('alice')) IS NULL,
+    'so a later push is refused');
+
+  -- b. The due date moves to before the finalization.
+  v_self := pg_temp.self_due(992612, 'alice');
+  PERFORM pg_temp.ok(v_self IS NOT NULL, 'fixture: finalizing gave alice a self-review');
+  PERFORM pg_temp.ok(public.calculate_final_due_date(992612, pg_temp.p('alice'), NULL) = v_fin,
+    'her deadline is the moment she finalized');
+  UPDATE public.assignments SET due_date = now() - interval '1 day' WHERE id = 992612;
+  PERFORM pg_temp.ok(public._final_due_date(992612, pg_temp.p('alice'), NULL, p_cap_at_early_finalization => false) < v_fin,
+    'fixture: the schedule now ends before she finalized');
+  PERFORM pg_temp.ok(public.calculate_final_due_date(992612, pg_temp.p('alice'), NULL) = v_fin,
+    'moving the due date before the finalization leaves her deadline at the finalization');
+  PERFORM pg_temp.ok(pg_temp.self_due(992612, 'alice') = v_self,
+    format('and leaves her self-review where it was (got %s, was %s)', pg_temp.self_due(992612, 'alice'), v_self));
+  UPDATE public.assignments SET due_date = pg_temp.d0() WHERE id = 992612;
+  PERFORM pg_temp.ok(pg_temp.self_due(992612, 'alice') = v_self, 'nor does moving it back');
+
+  -- c. A student's own late token after the finalization, as one written before this migration.
+  INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, hours, minutes, tokens_consumed, creator_id)
+  VALUES (992601, 992612, pg_temp.p('alice'), 24, 0, 1, pg_temp.p('alice'));
+  PERFORM pg_temp.ok(public._active_early_finalization_at(992612, pg_temp.p('alice'), NULL) = v_fin,
+    'alice''s own late token after the finalization does not reopen her');
+  PERFORM pg_temp.ok(public.calculate_final_due_date(992612, pg_temp.p('alice'), NULL) = v_fin,
+    'nor move her deadline');
+  INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, assignment_group_id, hours, minutes, tokens_consumed, creator_id)
+  VALUES (992601, 992601, 992610, 24, 0, 1, pg_temp.p('bob'));
+  PERFORM pg_temp.ok(public._active_early_finalization_at(992601, NULL, 992610) IS NOT NULL,
+    'a member''s group token after the group finalized does not reopen G1');
+  PERFORM pg_temp.grant_exception(992612, 'alice', NULL, 60);
+  PERFORM pg_temp.ok(public._active_early_finalization_at(992612, pg_temp.p('alice'), NULL) IS NULL,
+    'a staff extension after it does');
+END $$;
+
+-- d. No individual token for a group member: frank is in G5 on A5. His own allowance on A5 and one
+--    course token would otherwise cover it.
+DO $$
+DECLARE v_res jsonb; v_before bigint;
+BEGIN
+  SELECT count(*) INTO v_before FROM public.assignment_due_date_exceptions WHERE assignment_id = 992605;
+  v_res := public.apply_late_token_extension(992605, pg_temp.p('frank'), NULL, 992601, pg_temp.p('frank'), 24, 1);
+  PERFORM pg_temp.ok(NOT (v_res->>'success')::boolean AND v_res->>'reason' = 'in_group',
+    'an automatic individual token for a group member is refused: ' || v_res::text);
+  PERFORM pg_temp.ok((SELECT count(*) FROM public.assignment_due_date_exceptions WHERE assignment_id = 992605) = v_before,
+    'and nothing is charged');
+  PERFORM pg_temp.ok(
+    EXISTS (SELECT 1 FROM pg_proc p, unnest(p.proconfig) c
+            WHERE p.oid = 'public.calculate_uncapped_final_due_date(bigint, uuid, bigint)'::regprocedure
+              AND c LIKE 'search_path=%'),
+    'calculate_uncapped_final_due_date pins search_path');
+END $$;
+SET LOCAL ROLE authenticated;
+SELECT pg_temp.as_user(pg_temp.u('carol'));
+SELECT pg_temp.expect_state(format(
+  'SELECT public.insert_assignment_due_date_exceptions_batch(jsonb_build_array(jsonb_build_object('
+  '''class_id'', 992601, ''assignment_id'', 992602, ''student_id'', %L, ''creator_id'', %L, ''hours'', 24, ''tokens_consumed'', 1)))',
+  pg_temp.p('carol'), pg_temp.p('carol')),
+  '42501', 'a student cannot call the staff bulk RPC');
+SELECT pg_temp.as_user(pg_temp.u('dan'));
+DO $$
+DECLARE v_res json;
+BEGIN
+  v_res := public.finalize_submission_early(992601, pg_temp.p('dan'));
+  PERFORM pg_temp.ok(v_res->>'error' = 'Not authorized', 'a disabled student cannot finalize: ' || v_res::text);
+END $$;
+RESET ROLE;
+SELECT pg_temp.as_service();
+
+-- e. A staff row naming both carol and G1 is the group's, not carol's.
+DO $$
+BEGIN
+  PERFORM pg_temp.ok(public._active_early_finalization_at(992601, pg_temp.p('carol'), NULL) IS NOT NULL,
+    'fixture: carol is finalized');
+  INSERT INTO public.assignment_due_date_exceptions (class_id, assignment_id, student_id, assignment_group_id, hours, minutes, creator_id)
+  VALUES (992601, 992601, pg_temp.p('carol'), 992610, 1, 0, pg_temp.p('instructor'));
+  PERFORM pg_temp.ok(public._active_early_finalization_at(992601, pg_temp.p('carol'), NULL) IS NOT NULL,
+    'it does not reopen carol');
+  PERFORM pg_temp.ok(public._active_early_finalization_at(992601, NULL, 992610) IS NULL,
+    'it reopens the group');
 END $$;
 
 RESET ROLE;
