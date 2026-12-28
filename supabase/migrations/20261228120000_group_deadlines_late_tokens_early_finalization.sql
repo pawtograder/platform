@@ -18,9 +18,11 @@
 --   2. Early finalization stays in force, and is marked explicitly. finalize_submission_early
 --      records a negative exception flagged is_early_finalization; nothing else may set the flag,
 --      and it never changes (section 1), so a staff member shortening a deadline no longer
---      finalizes the student. Existing finalize rows are backfilled. The deadline is capped at
---      the finalization until an instructor reopens it with a later positive exception, so moving
---      the assignment's due date or lab schedule no longer reopens a finalized submission. Every
+--      finalizes the student. Existing finalize rows are backfilled. While it is in force the
+--      deadline is the moment of the finalization, until staff reopen it with a later positive
+--      exception (one a student cannot write: its creator is not the student or a group member),
+--      so moving the assignment's due date or lab schedule, earlier or later, neither reopens nor
+--      moves a finalized submission. Clients cannot date an exception themselves. Every
 --      way in refuses a finalized submitter: Actions runs (even for a push made before finalizing),
 --      push-direct, pull-request versions, uploads, submission_set_active and late tokens; a run
 --      already ingesting when the student finalized completes without becoming active (sections
@@ -265,12 +267,17 @@ GRANT EXECUTE ON FUNCTION public._active_early_finalization_at(bigint, uuid, big
 -- The final deadline of a student (p_assignment_group_id NULL) or a group, unchecked. Callers that
 -- answer end users check _due_date_lookup_allowed first (calculate_final_due_date,
 -- calculate_uncapped_final_due_date).
---   * Student: lab-adjusted due date + the student's exceptions, capped at an early finalization in
---     force. Same as staging's calculate_final_due_date apart from the cap.
+--   * Student: lab-adjusted due date + the student's exceptions. Same as staging's
+--     calculate_final_due_date, except while an early finalization is in force (below).
 --   * Group: the latest, over members not disabled in the class, of (lab-adjusted due date + the
---     member's own exceptions, a negative total counted as zero), plus the group's exceptions,
---     capped at a group finalization in force. With no such member, p_profile_id's deadline stands
---     in for the latest.
+--     member's own exceptions, a negative total counted as zero), plus the group's exceptions.
+--     With no such member, p_profile_id's deadline stands in for the latest.
+-- While an early finalization is in force (the student's own, or for a group the group's), the
+-- deadline is the moment of that finalization, whatever the schedule says: a finalized student
+-- does not move when the due date or lab schedule moves, earlier or later. (It used to be the
+-- earlier of the two, so moving the due date before the finalization moved the finalized
+-- student's deadline and self-review with it.) p_cap_at_early_finalization false ignores the
+-- finalization: the deadline a reopening positive exception is added to.
 -- p_base_due_date / p_base_minutes_due_after_lab give a whole schedule other than the assignment's
 -- current one (the regrade window's old schedule); with p_base_due_date NULL the current schedule
 -- is used. Lab dates come from the 4-argument _calculate_effective_due_date (#815), which reads lab
@@ -386,8 +393,10 @@ BEGIN
     END IF;
   END IF;
 
-  -- LEAST ignores a NULL argument.
-  RETURN LEAST(v_due, v_finalized_at);
+  IF v_finalized_at IS NOT NULL THEN
+    RETURN v_finalized_at;
+  END IF;
+  RETURN v_due;
 END;
 $$;
 
@@ -4012,9 +4021,10 @@ BEGIN
     --   new final = _final_due_date(NEW.id, assignee, group),
     --   old final = the same under the old schedule (OLD.due_date, OLD.minutes_due_after_lab).
     -- The final deadline is the group's for a group member (the latest of its members' lab
-    -- deadlines, so members in different lab sections move together), and is capped at an early
-    -- finalization in force, so a student who finalized early does not move. Exceptions are the
-    -- same on both sides. A manual due date is shifted, not reset, so a hand-set offset is kept.
+    -- deadlines, so members in different lab sections move together). While an early
+    -- finalization is in force it is the finalization's moment under both schedules, so a student
+    -- who finalized early does not move, whether the due date moves later or earlier. Exceptions
+    -- are the same on both sides. A manual due date is shifted, not reset, so a hand-set offset is kept.
     -- _final_due_date is unchecked (it never raises 42501), so no _due_date_lookup_allowed guard.
     WITH self_reviews AS MATERIALIZED (
         SELECT
