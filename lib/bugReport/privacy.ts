@@ -65,6 +65,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   // UNCERTAIN: extension or late-token use can reveal an accommodation; grade blocks it rather than matching it
   "assignment_due_date_exceptions.hours": "grade",
   "assignment_due_date_exceptions.id": "none",
+  // Whether finalize_submission_early wrote the row; the hours and minutes beside it stay grade.
+  "assignment_due_date_exceptions.is_early_finalization": "none",
   // UNCERTAIN: extension or late-token use can reveal an accommodation; grade blocks it rather than matching it
   "assignment_due_date_exceptions.minutes": "grade",
   "assignment_due_date_exceptions.note": "free_text",

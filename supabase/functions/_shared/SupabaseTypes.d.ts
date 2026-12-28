@@ -339,6 +339,7 @@ export type Database = {
           creator_id: string;
           hours: Pii<"grade", number>;
           id: number;
+          is_early_finalization: boolean;
           minutes: Pii<"grade", number>;
           note: Pii<"free_text", string> | null;
           student_id: string | null;
@@ -353,6 +354,7 @@ export type Database = {
           creator_id: string;
           hours: number;
           id?: number;
+          is_early_finalization?: boolean;
           minutes?: number;
           note?: string | null;
           student_id?: string | null;
@@ -367,6 +369,7 @@ export type Database = {
           creator_id?: string;
           hours?: number;
           id?: number;
+          is_early_finalization?: boolean;
           minutes?: number;
           note?: string | null;
           student_id?: string | null;
