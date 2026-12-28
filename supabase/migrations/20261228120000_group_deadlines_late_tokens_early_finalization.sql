@@ -3723,3 +3723,596 @@ $$;
 
 REVOKE ALL ON FUNCTION public._auto_assign_reviews_for_assignment(bigint) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public._auto_assign_reviews_for_assignment(bigint) TO service_role;
+
+-- ---------------------------------------------------------------------------------------------
+-- 15. Self-review due dates (#1546 hand-offs)
+-- ---------------------------------------------------------------------------------------------
+-- The bodies are 20261226130000's (#1546), which this migration sorts after.
+--   * _sync_group_self_review_due_dates, _sync_individual_self_review_due_dates: with an explicit
+--     release_at, a self-review whose release_date is release_at is synced too, not only one
+--     without a release_date. finalize_submission_early creates its self-review with
+--     release_date = release_at (to keep the rubric hidden until then), so an extension granted
+--     after it never moved it (#1546 review D-L3). The target is unchanged: release_at + offset +
+--     the student's and group's non-negative exceptions, which finalize now uses too (section 7).
+--     Without release_at only rows without a release_date are synced, as before.
+--   * shift_self_review_assignments_on_assignment_due_date_change: the exact shift the owner
+--     chose, replacing #1546's per-lab-section base_shift (see the comment there).
+--   * check_assignment_deadlines_passed: the readiness filter is #1544's
+--     _submission_review_unready_reason, the rule bulk assignment, the review-assignment trigger
+--     and finalize_submission_early use, so the cron also waits while a newer submission is still
+--     syncing to replace the active one. _self_review_readiness_baseline stays: it is not a filter
+--     but the start of the self-review window (when the files of an on-time push landed late).
+-- extend_review_assignments_on_due_date_exception (#1546) is not redefined. Its tests on a negative
+-- exception are deadline arithmetic, not "finalized": inserting any negative exception only
+-- shortens a deadline and the syncs never shorten, and deleting one (a finalization or a staff
+-- shortening) can only lengthen it, so both cases are right as written. is_early_finalization never
+-- changes after insert (section 1), so no sync is needed on it.
+
+CREATE OR REPLACE FUNCTION public._sync_group_self_review_due_dates(
+  p_assignment_id bigint,
+  p_assignment_group_id bigint
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_self_review_rubric_id bigint;
+  v_deadline_offset bigint;
+  v_release_at timestamptz;
+BEGIN
+  IF p_assignment_id IS NULL OR p_assignment_group_id IS NULL THEN
+    RETURN;
+  END IF;
+
+  SELECT a.self_review_rubric_id, ars.deadline_offset, ars.release_at
+  INTO v_self_review_rubric_id, v_deadline_offset, v_release_at
+  FROM public.assignments a
+  LEFT JOIN public.assignment_self_review_settings ars ON ars.id = a.self_review_setting_id
+  WHERE a.id = p_assignment_id;
+
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  -- Current members only, each with the due date check_assignment_deadlines_passed creates their
+  -- self-review with: release_at + offset + the member's and the group's non-negative exceptions
+  -- when the settings have a release_at, otherwise the readiness baseline on
+  -- calculate_final_due_date(assignment, member, group) + offset. A NULL target moves nothing.
+  UPDATE public.review_assignments ra
+  SET due_date = t.target_due
+  FROM (
+    SELECT
+      ra2.id,
+      CASE
+        WHEN NOT public._due_date_lookup_allowed(p_assignment_id, ra2.assignee_profile_id, p_assignment_group_id)
+          THEN NULL
+        WHEN v_release_at IS NOT NULL
+          THEN v_release_at
+            + (INTERVAL '1 hour' * COALESCE(v_deadline_offset, 0))
+            + (
+              SELECT COALESCE(SUM(make_interval(hours => e.hours, mins => e.minutes)), INTERVAL '0')
+              FROM public.assignment_due_date_exceptions e
+              WHERE e.assignment_id = p_assignment_id
+                AND (e.student_id = ra2.assignee_profile_id OR e.assignment_group_id = p_assignment_group_id)
+                AND e.hours >= 0
+                AND e.minutes >= 0
+            )
+        ELSE public._self_review_readiness_baseline(
+               ra2.submission_id,
+               public.calculate_final_due_date(p_assignment_id, ra2.assignee_profile_id, p_assignment_group_id)
+             ) + (INTERVAL '1 hour' * COALESCE(v_deadline_offset, 0))
+      END AS target_due
+    FROM public.review_assignments ra2
+    JOIN public.rubrics r ON r.id = ra2.rubric_id
+    WHERE ra2.assignment_id = p_assignment_id
+      AND (ra2.rubric_id = v_self_review_rubric_id OR r.review_round = 'self-review')
+      AND ra2.completed_at IS NULL
+      -- finalize_submission_early stamps release_at as release_date (section 7).
+      AND (ra2.release_date IS NULL OR (v_release_at IS NOT NULL AND ra2.release_date = v_release_at))
+      AND EXISTS (
+        SELECT 1
+        FROM public.assignment_groups_members agm
+        WHERE agm.assignment_group_id = p_assignment_group_id
+          AND agm.assignment_id = p_assignment_id
+          AND agm.profile_id = ra2.assignee_profile_id
+      )
+  ) t
+  WHERE ra.id = t.id
+    AND ra.due_date < t.target_due;
+END;
+$$;
+
+COMMENT ON FUNCTION public._sync_group_self_review_due_dates(bigint, bigint) IS
+  'Moves each current group member''s incomplete self-review (no release_date, or with release_at set a release_date equal to it) to the due date the cron creates it with, when that is later: release_at + deadline_offset + the member''s and the group''s non-negative exceptions when the settings have a release_at, otherwise the readiness baseline on calculate_final_due_date(assignment, member, group) + deadline_offset. Never shortens a due date.';
+
+REVOKE ALL ON FUNCTION public._sync_group_self_review_due_dates(bigint, bigint) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._sync_group_self_review_due_dates(bigint, bigint) TO service_role;
+
+CREATE OR REPLACE FUNCTION public._sync_individual_self_review_due_dates(
+  p_assignment_id bigint,
+  p_profile_id uuid
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  v_group_id bigint;
+  v_self_review_rubric_id bigint;
+  v_deadline_offset bigint;
+  v_release_at timestamptz;
+  v_coding_due timestamptz;
+  v_release_at_due timestamptz;
+BEGIN
+  IF p_assignment_id IS NULL OR p_profile_id IS NULL THEN
+    RETURN;
+  END IF;
+
+  -- A student in a group has the group's deadline: an extension of their own can move the whole
+  -- group's (calculate_final_due_date decides), so resync the group.
+  SELECT agm.assignment_group_id
+  INTO v_group_id
+  FROM public.assignment_groups_members agm
+  WHERE agm.assignment_id = p_assignment_id
+    AND agm.profile_id = p_profile_id
+  LIMIT 1;
+
+  IF v_group_id IS NOT NULL THEN
+    PERFORM public._sync_group_self_review_due_dates(p_assignment_id, v_group_id);
+    RETURN;
+  END IF;
+
+  SELECT a.self_review_rubric_id, ars.deadline_offset, ars.release_at
+  INTO v_self_review_rubric_id, v_deadline_offset, v_release_at
+  FROM public.assignments a
+  LEFT JOIN public.assignment_self_review_settings ars ON ars.id = a.self_review_setting_id
+  WHERE a.id = p_assignment_id;
+
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  IF NOT public._due_date_lookup_allowed(p_assignment_id, p_profile_id, NULL) THEN
+    RETURN;
+  END IF;
+
+  IF v_release_at IS NOT NULL THEN
+    -- release_at + offset + the student's non-negative exceptions (the student is in no group).
+    SELECT v_release_at
+           + (INTERVAL '1 hour' * COALESCE(v_deadline_offset, 0))
+           + COALESCE(SUM(make_interval(hours => e.hours, mins => e.minutes)), INTERVAL '0')
+    INTO v_release_at_due
+    FROM public.assignment_due_date_exceptions e
+    WHERE e.assignment_id = p_assignment_id
+      AND e.student_id = p_profile_id
+      AND e.hours >= 0
+      AND e.minutes >= 0;
+  ELSE
+    v_coding_due := public.calculate_final_due_date(p_assignment_id, p_profile_id, NULL);
+    IF v_coding_due IS NULL THEN
+      RETURN;
+    END IF;
+  END IF;
+
+  UPDATE public.review_assignments ra
+  SET due_date = t.target_due
+  FROM (
+    SELECT
+      ra2.id,
+      COALESCE(
+        v_release_at_due,
+        public._self_review_readiness_baseline(ra2.submission_id, v_coding_due)
+          + (INTERVAL '1 hour' * COALESCE(v_deadline_offset, 0))
+      ) AS target_due
+    FROM public.review_assignments ra2
+    JOIN public.rubrics r ON r.id = ra2.rubric_id
+    WHERE ra2.assignment_id = p_assignment_id
+      AND ra2.assignee_profile_id = p_profile_id
+      AND (ra2.rubric_id = v_self_review_rubric_id OR r.review_round = 'self-review')
+      AND ra2.completed_at IS NULL
+      -- finalize_submission_early stamps release_at as release_date (section 7).
+      AND (ra2.release_date IS NULL OR (v_release_at IS NOT NULL AND ra2.release_date = v_release_at))
+  ) t
+  WHERE ra.id = t.id
+    AND ra.due_date < t.target_due;
+END;
+$$;
+
+COMMENT ON FUNCTION public._sync_individual_self_review_due_dates(bigint, uuid) IS
+  'Moves a student''s incomplete self-review (no release_date, or with release_at set a release_date equal to it) to the due date the cron creates it with, when that is later: release_at + deadline_offset + the student''s non-negative exceptions when the settings have a release_at, otherwise the readiness baseline on calculate_final_due_date(assignment, student) + deadline_offset. For a student in a group, resyncs the group instead. Never shortens a due date.';
+
+REVOKE ALL ON FUNCTION public._sync_individual_self_review_due_dates(bigint, uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public._sync_individual_self_review_due_dates(bigint, uuid) TO service_role;
+
+CREATE OR REPLACE FUNCTION public.shift_self_review_assignments_on_assignment_due_date_change()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_release_at timestamptz;
+BEGIN
+    IF TG_OP <> 'UPDATE'
+       OR (NEW.due_date IS NOT DISTINCT FROM OLD.due_date
+           AND NEW.minutes_due_after_lab IS NOT DISTINCT FROM OLD.minutes_due_after_lab) THEN
+        RETURN NEW;
+    END IF;
+
+    SELECT ars.release_at
+    INTO v_release_at
+    FROM public.assignment_self_review_settings ars
+    WHERE ars.id = NEW.self_review_setting_id;
+
+    -- Self-reviews with an explicit release time are due at release_at + offset + extensions. A
+    -- change to the assignment's due date is not an extension, so they stay.
+    IF v_release_at IS NOT NULL THEN
+        RETURN NEW;
+    END IF;
+
+    -- For each incomplete self-review, the exact shift (owner decision):
+    --   delta = B(new final) - B(old final), B = _self_review_readiness_baseline(submission, .),
+    --   new final = _final_due_date(NEW.id, assignee, group),
+    --   old final = the same under the old schedule (OLD.due_date, OLD.minutes_due_after_lab).
+    -- The final deadline is the group's for a group member (the latest of its members' lab
+    -- deadlines, so members in different lab sections move together), and is capped at an early
+    -- finalization in force, so a student who finalized early does not move. Exceptions are the
+    -- same on both sides. A manual due date is shifted, not reset, so a hand-set offset is kept.
+    -- _final_due_date is unchecked (it never raises 42501), so no _due_date_lookup_allowed guard.
+    WITH self_reviews AS MATERIALIZED (
+        SELECT
+            ra2.id,
+            ra2.submission_id,
+            ra2.assignee_profile_id,
+            COALESCE(
+                s.assignment_group_id,
+                (
+                    SELECT agm.assignment_group_id
+                    FROM public.assignment_groups_members agm
+                    WHERE agm.assignment_id = NEW.id
+                      AND agm.profile_id = ra2.assignee_profile_id
+                    LIMIT 1
+                )
+            ) AS group_id
+        FROM public.review_assignments ra2
+        JOIN public.rubrics r ON r.id = ra2.rubric_id
+        LEFT JOIN public.submissions s ON s.id = ra2.submission_id
+        WHERE ra2.assignment_id = NEW.id
+          AND (ra2.rubric_id = NEW.self_review_rubric_id OR r.review_round = 'self-review')
+          AND ra2.completed_at IS NULL
+          AND ra2.release_date IS NULL
+    ),
+    -- One pair of _final_due_date calls per (assignee, group), not per self-review.
+    finals AS MATERIALIZED (
+        SELECT
+            p.assignee_profile_id,
+            p.group_id,
+            public._final_due_date(NEW.id, p.assignee_profile_id, p.group_id) AS new_final,
+            public._final_due_date(
+                NEW.id, p.assignee_profile_id, p.group_id,
+                p_base_due_date => OLD.due_date,
+                p_base_minutes_due_after_lab => OLD.minutes_due_after_lab
+            ) AS old_final
+        FROM (SELECT DISTINCT sr.assignee_profile_id, sr.group_id FROM self_reviews sr) p
+    ),
+    -- MATERIALIZED so the baselines run once per self-review.
+    deltas AS MATERIALIZED (
+        SELECT
+            sr.id,
+            public._self_review_readiness_baseline(sr.submission_id, f.new_final)
+              - public._self_review_readiness_baseline(sr.submission_id, f.old_final) AS delta
+        FROM self_reviews sr
+        JOIN finals f
+          ON f.assignee_profile_id = sr.assignee_profile_id
+         AND f.group_id IS NOT DISTINCT FROM sr.group_id
+    )
+    UPDATE public.review_assignments ra
+    SET due_date = ra.due_date + d.delta
+    FROM deltas d
+    WHERE ra.id = d.id
+      AND d.delta IS NOT NULL
+      AND d.delta <> INTERVAL '0';
+
+    RETURN NEW;
+END;
+$$;
+
+COMMENT ON FUNCTION public.shift_self_review_assignments_on_assignment_due_date_change() IS
+  'When assignments.due_date or minutes_due_after_lab changes, moves each incomplete self-review (no release_date, no release_at) by the change in its assignee''s final deadline (_final_due_date with their group, old schedule against new, once per assignee and group), read through _self_review_readiness_baseline (issue #504). A hand-set due date keeps its offset; a student with an early finalization in force does not move.';
+
+REVOKE ALL ON FUNCTION public.shift_self_review_assignments_on_assignment_due_date_change() FROM PUBLIC, anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.check_assignment_deadlines_passed()
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_class record;
+    v_attempted integer := 0;
+    v_failed integer := 0;
+    v_last_class bigint;
+    v_last_state text;
+    v_last_error text;
+    v_refreshed integer;
+BEGIN
+    -- One statement per class: broadcast_submission_reviews_statement() refuses a statement that
+    -- writes submission_reviews in more than one class.
+    --
+    -- Window: due_date or release_at in [now - 30 days, now + 7 days], as before. Lookback: an
+    -- assignment due 30 to 180 days ago, without release_at, whose latest possible deadline still
+    -- falls inside the window. That bound is due_date + minutes_due_after_lab (the lab deadline is
+    -- the last lab meeting before due_date plus that offset) + the largest individual extension +
+    -- the largest group extension on the assignment. It reads only assignment_due_date_exceptions
+    -- (indexed by assignment_id), so a student with a long extension still gets a self-review
+    -- without scanning submissions for every recent assignment each minute.
+    FOR v_class IN
+        SELECT a.class_id, ARRAY_AGG(a.id ORDER BY a.id) AS assignment_ids
+        FROM public.assignments a
+        INNER JOIN public.assignment_self_review_settings ars ON ars.id = a.self_review_setting_id
+        WHERE a.archived_at IS NULL
+            AND ars.enabled = true
+            AND a.self_review_rubric_id IS NOT NULL
+            AND (
+                a.due_date BETWEEN (NOW() - INTERVAL '30 days') AND (NOW() + INTERVAL '7 days')
+                OR (
+                    ars.release_at IS NOT NULL
+                    AND ars.release_at BETWEEN (NOW() - INTERVAL '30 days') AND (NOW() + INTERVAL '7 days')
+                )
+                OR (
+                    ars.release_at IS NULL
+                    AND a.due_date >= NOW() - INTERVAL '180 days'
+                    AND a.due_date < NOW() - INTERVAL '30 days'
+                    AND a.due_date
+                        + (GREATEST(COALESCE(a.minutes_due_after_lab, 0), 0) * INTERVAL '1 minute')
+                        + COALESCE((
+                            SELECT (COALESCE(MAX(x.total) FILTER (WHERE x.is_group), 0)
+                                    + COALESCE(MAX(x.total) FILTER (WHERE NOT x.is_group), 0))
+                                   * INTERVAL '1 minute'
+                            FROM (
+                                SELECT
+                                    e.assignment_group_id IS NOT NULL AS is_group,
+                                    SUM(GREATEST(COALESCE(e.hours, 0) * 60 + COALESCE(e.minutes, 0), 0)) AS total
+                                FROM public.assignment_due_date_exceptions e
+                                WHERE e.assignment_id = a.id
+                                GROUP BY e.assignment_group_id, CASE WHEN e.assignment_group_id IS NULL THEN e.student_id END
+                            ) x
+                        ), INTERVAL '0')
+                        >= NOW() - INTERVAL '30 days'
+                )
+            )
+        GROUP BY a.class_id
+        ORDER BY a.class_id
+    LOOP
+        -- Each class in its own block, i.e. a subtransaction. An error undoes only this class's
+        -- writes in this run (the submission reviews and review assignments of its one statement),
+        -- is logged as a WARNING to the Postgres log, as run_grading_automation_cron_proc does, and
+        -- the loop goes on; the class is tried again next minute. Nothing in the run relies on an
+        -- error aborting it: the cron sets no lock_timeout and takes no advisory lock, a lock
+        -- timeout or deadlock in one class says nothing about the others, and locks taken in a
+        -- block that fails are released with it. OTHERS does not match query_canceled, so a
+        -- statement_timeout or a cancel still stops the whole run. When every class fails, the run
+        -- raises after the loop (below).
+        v_attempted := v_attempted + 1;
+        BEGIN
+            WITH eligible_assignments AS MATERIALIZED (
+                SELECT
+                    a.id AS assignment_id,
+                    a.class_id,
+                    a.self_review_rubric_id,
+                    ars.deadline_offset,
+                    ars.release_at
+                FROM public.assignments a
+                INNER JOIN public.assignment_self_review_settings ars ON ars.id = a.self_review_setting_id
+                WHERE a.id = ANY (v_class.assignment_ids)
+            ),
+            students_without_review_assignments AS MATERIALIZED (
+                -- Pre-filter (student, assignment) pairs without a review assignment.
+                SELECT DISTINCT
+                    ur.private_profile_id AS student_profile_id,
+                    ur.class_id,
+                    ea.assignment_id,
+                    ea.self_review_rubric_id,
+                    ea.deadline_offset,
+                    ea.release_at
+                FROM public.user_roles ur
+                CROSS JOIN eligible_assignments ea
+                WHERE ur.role = 'student'
+                    AND ur.disabled = false
+                    AND ur.class_id = ea.class_id
+                    AND NOT EXISTS (
+                        SELECT 1 FROM public.review_assignments ra
+                        WHERE ra.assignment_id = ea.assignment_id
+                            AND ra.assignee_profile_id = ur.private_profile_id
+                    )
+            ),
+            students_past_deadline AS MATERIALIZED (
+                -- Individual submissions. A student in a group has no active individual submission
+                -- (20260424200000's join trigger and guard), so the group branch covers them.
+                --
+                -- Skipped until ready for review by #1544's _submission_review_unready_reason, the
+                -- rule review assignments use: files still being ingested; an upload or PR submission
+                -- with no files yet; a refused push; an exam scan not finalized; or a newer submission
+                -- still syncing that will replace this one. COST 10000, so the planner runs it after
+                -- the cheaper filters; NOT s.ingestion_pending in the join drops the common case first.
+                SELECT DISTINCT
+                    sw.assignment_id,
+                    sw.class_id,
+                    sw.self_review_rubric_id,
+                    sw.deadline_offset,
+                    sw.release_at,
+                    sw.student_profile_id,
+                    s.id AS submission_id,
+                    NULL::bigint AS assignment_group_id
+                FROM students_without_review_assignments sw
+                INNER JOIN public.submissions s ON (
+                    s.assignment_id = sw.assignment_id
+                    AND s.profile_id = sw.student_profile_id
+                    AND s.is_active = true
+                    AND s.assignment_group_id IS NULL
+                    AND NOT s.ingestion_pending
+                )
+                WHERE public._submission_review_unready_reason(s.id) IS NULL
+                AND (
+                    (sw.release_at IS NOT NULL AND sw.release_at <= NOW())
+                    OR (
+                        sw.release_at IS NULL
+                        AND public.calculate_final_due_date(sw.assignment_id, sw.student_profile_id, NULL) <= NOW()
+                    )
+                )
+
+                UNION ALL
+
+                -- Group submissions (the same readiness filter).
+                SELECT DISTINCT
+                    sw.assignment_id,
+                    sw.class_id,
+                    sw.self_review_rubric_id,
+                    sw.deadline_offset,
+                    sw.release_at,
+                    agm.profile_id AS student_profile_id,
+                    s.id AS submission_id,
+                    s.assignment_group_id
+                FROM students_without_review_assignments sw
+                INNER JOIN public.assignment_groups_members agm ON (
+                    agm.profile_id = sw.student_profile_id
+                    AND agm.assignment_id = sw.assignment_id
+                )
+                INNER JOIN public.submissions s ON (
+                    s.assignment_group_id = agm.assignment_group_id
+                    AND s.assignment_id = agm.assignment_id
+                    AND s.is_active = true
+                    AND NOT s.ingestion_pending
+                )
+                WHERE public._submission_review_unready_reason(s.id) IS NULL
+                AND (
+                    (sw.release_at IS NOT NULL AND sw.release_at <= NOW())
+                    OR (
+                        sw.release_at IS NULL
+                        AND public.calculate_final_due_date(sw.assignment_id, agm.profile_id, s.assignment_group_id) <= NOW()
+                    )
+                )
+            ),
+            missing_submission_reviews AS (
+                -- One row per (submission, rubric): group members who pass the deadline in the same run
+                -- share it. ON CONFLICT covers a row finalize_submission_early wrote concurrently.
+                INSERT INTO public.submission_reviews (total_score, released, tweak, class_id, submission_id, name, rubric_id)
+                SELECT DISTINCT ON (spd.submission_id, spd.self_review_rubric_id)
+                    0, false, 0,
+                    spd.class_id,
+                    spd.submission_id,
+                    'Self Review',
+                    spd.self_review_rubric_id
+                FROM students_past_deadline spd
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM public.submission_reviews sr
+                    WHERE sr.submission_id = spd.submission_id
+                        AND sr.rubric_id = spd.self_review_rubric_id
+                )
+                ORDER BY spd.submission_id, spd.self_review_rubric_id
+                ON CONFLICT (submission_id, rubric_id) DO NOTHING
+                RETURNING id, submission_id, rubric_id
+            ),
+            all_submission_reviews AS (
+                -- The final INSERT cannot see rows the CTE above wrote, so take them from RETURNING.
+                SELECT msr.id, msr.submission_id, msr.rubric_id FROM missing_submission_reviews msr
+                UNION ALL
+                SELECT sr.id, sr.submission_id, sr.rubric_id
+                FROM public.submission_reviews sr
+                WHERE EXISTS (
+                    SELECT 1 FROM students_past_deadline spd
+                    WHERE spd.submission_id = sr.submission_id
+                        AND spd.self_review_rubric_id = sr.rubric_id
+                )
+            )
+            -- Create review assignments for every student past their deadline.
+            INSERT INTO public.review_assignments (
+                due_date,
+                assignee_profile_id,
+                submission_id,
+                submission_review_id,
+                assignment_id,
+                rubric_id,
+                class_id
+            )
+            SELECT
+                CASE
+                    -- release_at + offset + the student's extensions: the non-negative exceptions
+                    -- of the student and of their group, the rows #1411 added to review assignments.
+                    -- The syncs give the same target, so an extension moves the self-review to the
+                    -- same place whether it was granted before or after this run.
+                    WHEN spd.release_at IS NOT NULL
+                        THEN spd.release_at
+                            + (INTERVAL '1 hour' * COALESCE(spd.deadline_offset, 0))
+                            + (
+                                SELECT COALESCE(SUM(make_interval(hours => e.hours, mins => e.minutes)), INTERVAL '0')
+                                FROM public.assignment_due_date_exceptions e
+                                WHERE e.assignment_id = spd.assignment_id
+                                    AND (e.student_id = spd.student_profile_id
+                                         OR e.assignment_group_id = spd.assignment_group_id)
+                                    AND e.hours >= 0
+                                    AND e.minutes >= 0
+                            )
+                    ELSE public._self_review_readiness_baseline(
+                            spd.submission_id,
+                            public.calculate_final_due_date(spd.assignment_id, spd.student_profile_id, spd.assignment_group_id)
+                        ) + (INTERVAL '1 hour' * COALESCE(spd.deadline_offset, 0))
+                END,
+                spd.student_profile_id,
+                spd.submission_id,
+                sr.id,
+                spd.assignment_id,
+                spd.self_review_rubric_id,
+                spd.class_id
+            FROM students_past_deadline spd
+            INNER JOIN all_submission_reviews sr ON (
+                sr.submission_id = spd.submission_id
+                AND sr.rubric_id = spd.self_review_rubric_id
+            )
+            ON CONFLICT (assignee_profile_id, submission_review_id) DO NOTHING;
+        EXCEPTION WHEN OTHERS THEN
+            v_failed := v_failed + 1;
+            v_last_class := v_class.class_id;
+            v_last_state := SQLSTATE;
+            v_last_error := SQLERRM;
+            RAISE WARNING 'check_assignment_deadlines_passed: class % failed: % (SQLSTATE %)',
+                v_class.class_id, SQLERRM, SQLSTATE;
+        END;
+    END LOOP;
+
+    -- After the classes, and in its own block: an error in the daily repo analytics refresh is
+    -- logged and never undoes the self-reviews above. Before 02:00 UTC, or once the day's refresh
+    -- is done, it only reads one system_settings row.
+    BEGIN
+        v_refreshed := public._enqueue_daily_repo_analytics_refresh(now());
+    EXCEPTION WHEN OTHERS THEN
+        RAISE WARNING 'check_assignment_deadlines_passed: daily repo analytics refresh failed: % (SQLSTATE %)',
+            SQLERRM, SQLSTATE;
+    END;
+
+    -- Every class failed: nothing was written, so fail the run, and cron.job_run_details records
+    -- it as failed with this message (a WARNING alone is only in the Postgres log, and nothing
+    -- alerts on it). An error that hits every class, such as a column a later migration renamed,
+    -- shows there every minute. The raise rolls back the whole run, so the one run a day in which
+    -- the daily refresh did its work (it returned a count) does not raise: otherwise a failure
+    -- of every class would also stop the refresh until it was fixed.
+    IF v_attempted > 0 AND v_failed = v_attempted AND v_refreshed IS NULL THEN
+        RAISE EXCEPTION USING
+            ERRCODE = v_last_state,
+            MESSAGE = format(
+                'check_assignment_deadlines_passed: all %s classes failed; the last, class %s: %s',
+                v_attempted, v_last_class, v_last_error
+            );
+    END IF;
+END;
+$$;
+
+COMMENT ON FUNCTION public.check_assignment_deadlines_passed() IS
+    'Every minute: creates self-review assignments for students past their deadline, one class per statement, each class in its own exception block (a failing class is logged as a WARNING and retried next run; the others go on). Window: due_date or release_at within [now-30d, now+7d], plus assignments due 30-180 days ago whose longest extension reaches into that window. Skips submissions not ready for review by _submission_review_unready_reason (files still being ingested, an upload or PR with no files, a refused push, an exam scan not finalized, a newer submission still syncing to replace it). Due date: release_at + deadline_offset + the student''s and group''s non-negative exceptions when release_at is set, otherwise _self_review_readiness_baseline(submission, calculate_final_due_date) + deadline_offset. Then, in its own block, _enqueue_daily_repo_analytics_refresh(now()). Raises when every class failed, unless that refresh did its work in the run.';
+
+REVOKE ALL ON FUNCTION public.check_assignment_deadlines_passed() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.check_assignment_deadlines_passed() TO service_role;
