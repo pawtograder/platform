@@ -2027,7 +2027,7 @@ export function formatWithTimeZone(date: string, timeZone: string) {
 
 type DueDateExceptionOrderFields = Pick<
   AssignmentDueDateException,
-  "id" | "hours" | "minutes" | "created_at" | "is_early_finalization"
+  "id" | "hours" | "minutes" | "created_at" | "is_early_finalization" | "creator_id"
 >;
 
 /** Whether `a` comes after `b` in (created_at, id) order. Timestamps are compared as instants, not strings. */
@@ -2038,12 +2038,17 @@ function isExceptionAfter(a: DueDateExceptionOrderFields, b: DueDateExceptionOrd
 }
 
 /**
- * When an early finalization caps these exceptions' deadline, matching _active_early_finalization_at:
- * the latest exception finalize_submission_early wrote (is_early_finalization) in (created_at, id)
- * order, unless a positive exception comes after it (an instructor reopened submissions). A
- * staff-entered negative exception only shortens the deadline. Null when nothing is finalized.
+ * When the early finalization in force happened, matching _active_early_finalization_at: the latest
+ * exception finalize_submission_early wrote (is_early_finalization) in (created_at, id) order,
+ * unless staff reopened it with a positive exception after it. A reopen is one a student cannot
+ * write: its creator is not one of `submitterIds` (the student, or the group's members). A
+ * student's own late token never reopens. A staff-entered negative exception only shortens the
+ * deadline. Null when nothing is finalized.
  */
-export function activeEarlyFinalizationAt(exceptions: DueDateExceptionOrderFields[]): Date | null {
+export function activeEarlyFinalizationAt(
+  exceptions: DueDateExceptionOrderFields[],
+  submitterIds: readonly string[]
+): Date | null {
   let latestFinalization: DueDateExceptionOrderFields | null = null;
   for (const e of exceptions) {
     if (e.is_early_finalization && (!latestFinalization || isExceptionAfter(e, latestFinalization))) {
@@ -2052,7 +2057,9 @@ export function activeEarlyFinalizationAt(exceptions: DueDateExceptionOrderField
   }
   const finalization = latestFinalization;
   if (!finalization) return null;
-  const reopened = exceptions.some((e) => e.hours * 60 + e.minutes > 0 && isExceptionAfter(e, finalization));
+  const reopened = exceptions.some(
+    (e) => e.hours * 60 + e.minutes > 0 && isExceptionAfter(e, finalization) && !submitterIds.includes(e.creator_id)
+  );
   return reopened ? null : new Date(finalization.created_at);
 }
 
@@ -2176,10 +2183,10 @@ const sumTokens = (rows: AssignmentDueDateException[]) => rows.reduce((acc, e) =
 /**
  * The deadline for a student or, with `assignmentGroupId`, a group.
  *
- * A student's deadline is their lab-based due date plus their exceptions, capped at an active early
- * finalization. A group's is the latest of its active members' deadlines (each member's lab-based due
- * date plus their own exceptions, floored at zero), plus the group's exceptions, capped only by a
- * group finalization. Students cannot see their teammates' roles or exceptions, so for groups
+ * A student's deadline is their lab-based due date plus their exceptions. A group's is the latest of
+ * its active members' deadlines (each member's lab-based due date plus their own exceptions, floored
+ * at zero), plus the group's exceptions. While an early finalization is in force (for a group, only
+ * the group's), the deadline is the moment of that finalization. Students cannot see their teammates' roles or exceptions, so for groups
  * calculate_final_due_date and get_group_assignment_late_tokens_used are authoritative and the local
  * computation only stands in while they load.
  */
@@ -2344,7 +2351,7 @@ export function useAssignmentDueDate(
     if (assignmentGroupId) {
       const groupRows = exceptions.filter((e) => e.assignment_group_id === assignmentGroupId);
       const groupMinutes = sumMinutes(groupRows);
-      const groupFinalizedAt = activeEarlyFinalizationAt(groupRows);
+      const groupFinalizedAt = activeEarlyFinalizationAt(groupRows, groupMemberIds);
       const ownRows = (profileId: string | null) =>
         exceptions.filter(
           (e) => !!profileId && e.student_id === profileId && e.assignment_group_id !== assignmentGroupId
@@ -2370,8 +2377,8 @@ export function useAssignmentDueDate(
         maxMemberTokens = Math.max(maxMemberTokens, sumTokens(ownRows(profileId)));
       }
       const localUncapped = latest!.dueDate;
-      const localDueDate =
-        groupFinalizedAt && localUncapped.getTime() > groupFinalizedAt.getTime() ? groupFinalizedAt : localUncapped;
+      // While finalized, the deadline is the finalization's moment, as _final_due_date returns.
+      const localDueDate = groupFinalizedAt ?? localUncapped;
 
       const snapshot = groupDueDateSnapshot;
       const serverDueDate = snapshot.dueDateIso ? new TZDate(snapshot.dueDateIso, time_zone) : null;
@@ -2421,15 +2428,12 @@ export function useAssignmentDueDate(
     const hoursExtended = exceptions.reduce((acc, curr) => acc + curr.hours, 0);
     const minutesExtended = exceptions.reduce((acc, curr) => acc + curr.minutes, 0);
     const lateTokensConsumed = sumTokens(exceptions);
-    const finalizedAt = activeEarlyFinalizationAt(exceptions);
+    const finalizedAt = activeEarlyFinalizationAt(exceptions, studentPrivateProfileId ? [studentPrivateProfileId] : []);
 
-    // Apply extensions on top of the effective due date, capped at an active early finalization
-    // as calculate_final_due_date does.
+    // Apply extensions on top of the effective due date. While an early finalization is in force
+    // the deadline is the finalization's moment, as calculate_final_due_date returns.
     const uncappedDueDate = addMinutes(addHours(effectiveDueDate, hoursExtended), minutesExtended);
-    const finalDueDate =
-      finalizedAt && uncappedDueDate.getTime() > finalizedAt.getTime()
-        ? new TZDate(finalizedAt, time_zone)
-        : uncappedDueDate;
+    const finalDueDate = finalizedAt ? new TZDate(finalizedAt, time_zone) : uncappedDueDate;
 
     return {
       originalDueDate,

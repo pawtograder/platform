@@ -167,8 +167,9 @@ const MAX_NAMED_FINALIZED = 5;
  * `is_early_finalization`, on the student, or on the group for a group member; a staff-entered
  * negative exception only shortens the deadline. An extension after a finalization reopens the
  * target, so a bulk extension would silently reopen submissions.
- * As in _active_early_finalization_at, a later positive exception has already reopened a target,
- * and only the group's own exceptions finalize a group: a member's individual finalization (for
+ * As in _active_early_finalization_at, a later positive exception has already reopened a target
+ * unless one of the target's own students wrote it (a late token never reopens), and only the
+ * group's own exceptions finalize a group: a member's individual finalization (for
  * example, one recorded before they joined) does not cap the group's deadline.
  */
 function useFinalizedTargets(targets: BulkExceptionTarget[], assignmentId: number, includeFinalized: boolean) {
@@ -193,7 +194,7 @@ function useFinalizedTargets(targets: BulkExceptionTarget[], assignmentId: numbe
     }
     const isFinalized = (t: BulkExceptionTarget) => {
       const key = t.assignment_group_id ? `group:${t.assignment_group_id}` : `student:${t.student_id}`;
-      return activeEarlyFinalizationAt(byTarget.get(key) ?? []) !== null;
+      return activeEarlyFinalizationAt(byTarget.get(key) ?? [], t.member_student_ids) !== null;
     };
     const finalized = targets.filter(isFinalized);
     const eligible = includeFinalized ? targets : targets.filter((t) => !isFinalized(t));

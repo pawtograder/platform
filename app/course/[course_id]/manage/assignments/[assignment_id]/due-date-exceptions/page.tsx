@@ -842,8 +842,13 @@ export default function DueDateExceptions() {
 
     // Lookups built once, so each row is O(1) rather than a scan of groups and exceptions.
     const groupByStudent = new Map<string, AssignmentGroup>();
+    const memberIdsByGroupId = new Map<number, string[]>();
     for (const g of groups ?? []) {
       for (const m of g.assignment_groups_members) groupByStudent.set(m.profile_id, g);
+      memberIdsByGroupId.set(
+        g.id,
+        g.assignment_groups_members.map((m) => m.profile_id)
+      );
     }
     const extensionsByStudent = new Map<string, AssignmentDueDateException[]>();
     const extensionsByGroup = new Map<number, AssignmentDueDateException[]>();
@@ -880,11 +885,12 @@ export default function DueDateExceptions() {
     };
     const sumMinutes = (list: AssignmentDueDateException[]) =>
       list.reduce((acc, ext) => acc + ext.hours * 60 + (ext.minutes || 0), 0);
-    const capAt = (date: Date | null, cap: Date | null) => (date && cap && date.getTime() > cap.getTime() ? cap : date);
+    // While an early finalization is in force the deadline is its moment, as _final_due_date returns.
+    const atFinalization = (date: Date | null, finalizedAt: Date | null) => finalizedAt ?? date;
 
     // Each member's own deadline as calculate_final_due_date weighs it for the group: their
     // lab-based due date plus their own exceptions (floored at zero) plus the group's. The group's
-    // deadline is the latest of its active members', capped only by a group early finalization.
+    // deadline is the latest of its active members', or a group early finalization's moment.
     const memberDueDate = (role: (typeof studentRoles)[number], group: AssignmentGroup) => {
       const base = labBasedDueDate(role);
       const own = (extensionsByStudent.get(role.profiles.id) ?? []).filter(
@@ -900,7 +906,10 @@ export default function DueDateExceptions() {
       const due = memberDueDate(role, group);
       const current = groupDeadlines.get(group.id);
       if (!current) {
-        const finalizedAt = activeEarlyFinalizationAt(extensionsByGroup.get(group.id) ?? []);
+        const finalizedAt = activeEarlyFinalizationAt(
+          extensionsByGroup.get(group.id) ?? [],
+          memberIdsByGroupId.get(group.id) ?? []
+        );
         groupDeadlines.set(group.id, { uncapped: due, finalizedAt });
       } else if (due && (!current.uncapped || due.getTime() > current.uncapped.getTime())) {
         current.uncapped = due;
@@ -932,14 +941,21 @@ export default function DueDateExceptions() {
       if (group) {
         const shared = groupDeadlines.get(group.id)!;
         uncappedFinalDueDate = shared.uncapped;
-        finalDueDate = capAt(shared.uncapped, shared.finalizedAt);
+        finalDueDate = atFinalization(shared.uncapped, shared.finalizedAt);
         hasSharedGroupDeadline =
-          capAt(memberDueDate(role, group), shared.finalizedAt)?.getTime() !== finalDueDate?.getTime();
+          atFinalization(memberDueDate(role, group), shared.finalizedAt)?.getTime() !== finalDueDate?.getTime();
       } else {
         uncappedFinalDueDate = effectiveDueDate
           ? addMinutes(addHours(effectiveDueDate, hoursExtended), minutesExtended)
           : null;
-        finalDueDate = capAt(uncappedFinalDueDate, activeEarlyFinalizationAt(ownExtensions));
+        // A student's finalization is among their individual rows, as in _active_early_finalization_at.
+        finalDueDate = atFinalization(
+          uncappedFinalDueDate,
+          activeEarlyFinalizationAt(
+            ownExtensions.filter((ext) => !ext.assignment_group_id),
+            [student.id]
+          )
+        );
       }
 
       return {
