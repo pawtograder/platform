@@ -1,9 +1,9 @@
--- Down path for 20261222140200_cli_gradebook_ladders_and_scales.sql. Not applied by the Supabase CLI
--- (wrong extension); run by hand with psql --single-transaction before the 20261222140000 down path.
+-- Down path for 20261227120200_cli_gradebook_ladders_and_scales.sql. Not applied by the Supabase CLI
+-- (wrong extension); run by hand with psql --single-transaction before the 20261227120000 down path.
 --
 -- Restores the pre-PR (20261217080100_cli_gradebook_schema_apply.sql) definitions of
 -- cli_gradebook_schema_fingerprint_internal and cli_gradebook_schema_apply so they do not
--- reference the ladders, scales, and group-rollup columns dropped in 20261222140000.
+-- reference the ladders, scales, and group-rollup columns dropped in 20261227120000.
 
 CREATE OR REPLACE FUNCTION public.cli_gradebook_schema_fingerprint_internal(p_gradebook_id bigint)
 RETURNS text
