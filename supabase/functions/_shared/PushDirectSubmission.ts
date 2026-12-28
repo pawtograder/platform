@@ -135,6 +135,39 @@ export async function createPushDirectSubmission(
     return;
   }
 
+  // Once the owner of an individual repository has joined a group for the assignment, its pushes
+  // create no submission: the submissions insert trigger refuses an individual row then (the
+  // "group_transition" 23514 skip below), and the Actions path refuses the run. Checked here, before
+  // the due date and any late-token spend, so the skip never costs a token (an individual token is
+  // not theirs to spend either: apply_late_token_extension refuses it, reason "in_group"). Staff
+  // pushing to their own repository are exempt, as above.
+  if (
+    !actorIsStaffOwner &&
+    groupConfig !== "individual" &&
+    studentRepo.profile_id &&
+    !studentRepo.assignment_group_id
+  ) {
+    const { data: teamMembership, error: teamMembershipError } = await adminSupabase
+      .from("assignment_groups_members")
+      .select("assignment_group_id")
+      .eq("assignment_id", studentRepo.assignment_id)
+      .eq("profile_id", studentRepo.profile_id)
+      .limit(1)
+      .maybeSingle();
+    if (teamMembershipError) {
+      Sentry.captureException(teamMembershipError, scope);
+      throw teamMembershipError;
+    }
+    if (teamMembership) {
+      scope.setTag("push_direct_submission_skipped", "group_transition");
+      console.log(
+        `Skipping push-direct submission for ${repoName}@${sha}: the owner of individual repository ` +
+          `${studentRepo.id} is in group ${teamMembership.assignment_group_id} for assignment ${studentRepo.assignment_id}`
+      );
+      return;
+    }
+  }
+
   const isNotGraded = push.headCommitMessage.toUpperCase().includes("#NOT-GRADED");
 
   // Resolve a profile id for the due-date calculation. For group repos use any
@@ -300,7 +333,7 @@ export async function createPushDirectSubmission(
   // Early finalization is checked whether or not the push is late (for students' gradable pushes):
   // a delayed delivery of a push made just before finalizing is on time, yet must not displace the
   // finalized submission. It stays separate from `stillLate` so such a push is reported as
-  // finalized, not late. The deadline is capped at the finalization, so a later push is both.
+  // finalized, not late. The deadline is the finalization's moment, so a later push is both.
   const finalizedEarly =
     !actorIsStaffOwner && !isNotGraded ? await hasFinalizedEarly(adminSupabase, studentRepo, scope) : false;
   if (finalizedEarly) {
@@ -1315,9 +1348,9 @@ async function hasFinalizedEarly(
     return false;
   }
   // _active_early_finalization_at is the database's definition: the latest exception that
-  // finalize_submission_early flagged is_early_finalization, unless an instructor reopened with a
-  // later positive one. A staff-entered negative exception only shortens the deadline. A group is
-  // finalized only by a group-scoped exception.
+  // finalize_submission_early flagged is_early_finalization, unless staff reopened with a later
+  // positive one (a student's own late token never reopens). A staff-entered negative exception
+  // only shortens the deadline. A group is finalized only by a group-scoped exception.
   const { data: activeFinalizedAt, error } = await adminSupabase.rpc("_active_early_finalization_at", {
     p_assignment_id: studentRepo.assignment_id,
     // Exactly one is set; the SQL parameters are nullable but the generated types mark them required.
@@ -1388,6 +1421,12 @@ async function applyAutomaticLateTokens(params: {
   if (parsed?.reason === "finalized_early") {
     scope.setTag("late_token_finalized_early", "true");
     return "finalized_early";
+  }
+  // Joined a group since the membership check above: no individual token. The insert trigger then
+  // skips the submission as a group transition.
+  if (parsed?.reason === "in_group") {
+    scope.setTag("late_token_in_group", "true");
+    return "not_applied";
   }
   scope.setTag("late_token_insufficient", "true");
   return "not_applied";

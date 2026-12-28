@@ -1249,6 +1249,36 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         scope?.setTag("rerun_target_submission_id", rerunTargetSubmissionId.toString());
       }
 
+      // Group assignment: once a student is on a team, personal-repo pushes must not create submissions.
+      // For a student's run this is checked before the deadline and the automatic late-token spend,
+      // so a run it rejects never spends a token (apply_late_token_extension also refuses an
+      // individual token to a group member, reason "in_group"); a staff-triggered run is checked
+      // where it always was, after the existing-submission lookup.
+      const rejectPersonalRepoRunOfTeamMember = async () => {
+        if (
+          !repoData.profile_id ||
+          (repoData.assignment_group_id !== null && repoData.assignment_group_id !== undefined)
+        ) {
+          return;
+        }
+        const { data: teamMembership, error: teamMembershipError } = await adminSupabase
+          .from("assignment_groups_members")
+          .select("assignment_group_id, assignment_groups(name)")
+          .eq("assignment_id", assignment_id)
+          .eq("profile_id", repoData.profile_id)
+          .maybeSingle();
+        if (teamMembershipError) {
+          Sentry.captureException(teamMembershipError, scope);
+          throw new UserVisibleError(`Internal error: ${teamMembershipError.message}`);
+        }
+        if (teamMembership) {
+          const groupName = teamMembership.assignment_groups?.name ?? `group ${teamMembership.assignment_group_id}`;
+          throw new UserVisibleError(
+            `Your assignment is now being submitted as a group. Please push to your group repository instead of your personal repository. (assignment: ${assignment_id}, group: ${groupName}) If the group repository is not ready yet, wait for it to be provisioned or ask your instructor or TA.`
+          );
+        }
+      };
+
       // Validate that the submission can be created
       if (!isRegressionRerun && !isStaffTriggeredSubmission) {
         const enrollmentCheck = await hasActiveRepositoryEnrollment(adminSupabase, repoData, scope);
@@ -1363,6 +1393,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           );
           throw new UserVisibleError(GROUPS_ONLY_SUBMISSION_ERROR_MESSAGE, 403);
         }
+        await rejectPersonalRepoRunOfTeamMember();
         // Check if it's too late to submit using the lab-aware due date calculation
         console.log(`Timezone: ${timeZone}`);
         console.log(`Assignment ID: ${repoData.assignment_id}`);
@@ -1393,8 +1424,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         // push-direct refuses. Checked before the deadline so it is reported as finalized, not
         // late. NOT-GRADED practice runs are still recorded, and never become active.
         // _active_early_finalization_at is the database's definition: the latest exception
-        // finalize_submission_early flagged, unless an instructor's later positive exception
-        // reopened it; a group is finalized only by a group-scoped exception.
+        // finalize_submission_early flagged, unless staff reopened it with a later positive
+        // exception (a student's own late token never reopens); a group is finalized only by a
+        // group-scoped exception.
         // create_submission_with_ingestion_lease checks again under the submitter's counter lock.
         if (!isNotGradedSubmission) {
           if (!repoData.assignment_group_id && !repoData.profile_id) {
@@ -1500,6 +1532,11 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
                 // Finalized after the check above: apply_late_token_extension checks under the lock.
                 if (lateTokenResult?.reason === "finalized_early") {
                   throw new UserVisibleError(FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE, 400);
+                }
+                // Joined a group after the check above: no individual token, and the run is refused
+                // as rejectPersonalRepoRunOfTeamMember refuses it.
+                if (lateTokenResult?.reason === "in_group") {
+                  await rejectPersonalRepoRunOfTeamMember();
                 }
                 // A course with no allotment makes every assignment-level allowance moot; saying
                 // "only 0 remaining" reads as though the student spent tokens they never had.
@@ -1620,27 +1657,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         if (completed) endIngestionLease();
       };
       if (!isRegressionRerun) {
-        // Group assignment: once a student is on a team, personal-repo pushes must not create submissions.
-        if (
-          repoData.profile_id &&
-          (repoData.assignment_group_id === null || repoData.assignment_group_id === undefined)
-        ) {
-          const { data: teamMembership, error: teamMembershipError } = await adminSupabase
-            .from("assignment_groups_members")
-            .select("assignment_group_id, assignment_groups(name)")
-            .eq("assignment_id", assignment_id)
-            .eq("profile_id", repoData.profile_id)
-            .maybeSingle();
-          if (teamMembershipError) {
-            Sentry.captureException(teamMembershipError, scope);
-            throw new UserVisibleError(`Internal error: ${teamMembershipError.message}`);
-          }
-          if (teamMembership) {
-            const groupName = teamMembership.assignment_groups?.name ?? `group ${teamMembership.assignment_group_id}`;
-            throw new UserVisibleError(
-              `Your assignment is now being submitted as a group. Please push to your group repository instead of your personal repository. (assignment: ${assignment_id}, group: ${groupName}) If the group repository is not ready yet, wait for it to be provisioned or ask your instructor or TA.`
-            );
-          }
+        // Students' runs were checked before the deadline and the late-token spend.
+        if (isStaffTriggeredSubmission) {
+          await rejectPersonalRepoRunOfTeamMember();
         }
         if (existingSubmission) {
           // Completed submissions can only be reused idempotently within 3 minutes; crashed pending
