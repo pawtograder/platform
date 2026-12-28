@@ -161,7 +161,9 @@ export function assignmentKindUnavailableReason({
       return "Needs a new assignment, because this one already has a handout.";
     }
     // Once the release date has passed, the database refuses a switch to a handout the assignment
-    // doesn't have yet (assignments_require_repo_source), unless the handout follows the save.
+    // doesn't have yet (assignments_require_repo_source), unless the handout follows the save. This
+    // is stricter in one case: the database allows the switch from a released "Continue a prior
+    // assignment" row with no prior assignment chosen, which only the API or CLI can produce.
     const startsUsingHandout = !usesHandout(saved?.repo_mode) && usesHandout(target.repo_mode);
     if (
       released &&

@@ -452,8 +452,10 @@ function RepositorySettings({
   const sourceHasNoHandoutRef = useRef(sourceHasNoHandout);
   sourceHasNoHandoutRef.current = sourceHasNoHandout;
   // Pull-request work is graded without the autograder, so its source can't have one either. A saved
-  // source is exempt, so a saved pair that disagrees doesn't block other changes.
-  const prSourceConflict = capabilities.isPrMode && sourceAutograder === true && !!source && !isSavedSource(source);
+  // pull-request pair is exempt, so one that disagrees doesn't block other changes. Switching a saved
+  // push assignment to pull requests is a new choice, so it is still checked.
+  const savedPrPair = !!source && isSavedSource(source) && saved?.submission_mode === "pr";
+  const prSourceConflict = capabilities.isPrMode && sourceAutograder === true && !savedPrPair;
   const prSourceConflictRef = useRef(prSourceConflict);
   prSourceConflictRef.current = prSourceConflict;
 

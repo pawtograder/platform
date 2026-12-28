@@ -906,6 +906,27 @@ describe("settings that are easy to change by accident (#1282)", () => {
     expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ title: "HW 3 renamed", source_assignment_id: 1 });
   });
 
+  test("a saved push continuation can't switch to pull requests while its prior assignment has the autograder on", async () => {
+    mockSources = [A, B];
+    mockQueryData = {
+      ...CODE,
+      repo_mode: "fork_from_prior_assignment",
+      submission_mode: "push",
+      source_assignment_id: 1,
+      template_repo: "org/a",
+      has_autograder: true
+    };
+    render(wrap(<EditAssignment />));
+    await waitFor(() => expect(kindRadio("nothing")).not.toBeDisabled());
+    await act(async () => {
+      const submitBy = screen.getByRole("radiogroup", { name: "How students submit", hidden: true });
+      fireEvent.click(within(submitBy).getByRole("radio", { name: /Pull request/, hidden: true }));
+    });
+    await submit();
+    expect(await screen.findByText(/has the autograder on, which pull requests can't use/)).toBeInTheDocument();
+    expect(mockRefineOnFinish).not.toHaveBeenCalled();
+  });
+
   test("pull requests can't continue from a newly chosen assignment with the autograder on", async () => {
     mockSources = [A, B];
     mockQueryData = {
