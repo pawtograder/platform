@@ -1103,12 +1103,19 @@ GRANT EXECUTE ON FUNCTION public.get_group_assignment_late_tokens_used(bigint, b
 --        land an hour early);
 --      * a group member finalizes the group's active submission, never an individual one left from
 --        before the group;
---      * refuses while the active submission is still syncing (ingestion_pending) or is an upload
---        with no files;
+--      * refuses while the active submission is not ready for review, by #1544's
+--        _submission_review_unready_reason (still syncing, an upload or PR without files, a
+--        refused push, or a newer submission still syncing that will replace it), the rule the
+--        self-review cron and review assignment use;
 --      * marks its exception is_early_finalization (section 1), the only writer that may;
 --      * locks the self-review submission_reviews row, then review_assignments (the completion
 --        trigger's order), refuses if the self-review is complete, and reuses an incomplete self-
---        review assignment (left by a reopen) instead of refusing "Self review already assigned".
+--        review assignment (left by a reopen) instead of refusing "Self review already assigned";
+--      * with release_at, the self-review is due release_at + offset + the student's and the
+--        group's non-negative exceptions, as check_assignment_deadlines_passed creates it, so the
+--        two agree and a later extension moves it (section 15 lets the syncs match a row whose
+--        release_date is release_at). A reused row gets release_date only when it has none and
+--        release_at is still ahead, and then exactly release_at, so it stays in the syncs.
 -- ---------------------------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.finalize_submission_early(this_assignment_id bigint, this_profile_id uuid)
 RETURNS json
@@ -1121,8 +1128,8 @@ DECLARE
     this_group_id bigint;
     this_self_review_setting public.assignment_self_review_settings;
     this_active_submission_id bigint;
-    this_active_ingestion_pending boolean := false;
     this_active_submitted_via text;
+    this_unready_reason text;
     existing_submission_review_id bigint;
     existing_ra_submission_review_id bigint;
     existing_review_assignment_id bigint;
@@ -1230,8 +1237,8 @@ BEGIN
     minutes_to_subtract := -(total_minutes_to_subtract % 60);
 
     -- The active submission: the group's for a group member, else the student's individual one.
-    SELECT id, COALESCE(ingestion_pending, false), submitted_via
-    INTO this_active_submission_id, this_active_ingestion_pending, this_active_submitted_via
+    SELECT id, submitted_via
+    INTO this_active_submission_id, this_active_submitted_via
     FROM public.submissions
     WHERE assignment_id = this_assignment_id
       AND is_active = true
@@ -1246,22 +1253,25 @@ BEGIN
         RETURN json_build_object('success', false, 'error', 'No active submission found');
     END IF;
 
-    IF this_active_ingestion_pending THEN
+    -- The self-review is about the active submission, so it must be ready for review by the rule
+    -- the self-review cron and review assignments use (#1544). A two-phase upload
+    -- (create_no_repo_submission, then attach_no_repo_submission_files) is active before its files
+    -- are registered.
+    this_unready_reason := public._submission_review_unready_reason(this_active_submission_id);
+    IF this_unready_reason IN ('ingestion_pending', 'replacement_syncing') THEN
         RETURN json_build_object(
             'success', false,
             'error', 'A submission is still syncing. Please wait for synchronization to finish before finalizing early.'
         );
-    END IF;
-
-    -- A two-phase upload (create_no_repo_submission, then attach_no_repo_submission_files) is
-    -- active before its files are registered.
-    IF this_active_submitted_via = 'upload'
-       AND NOT EXISTS (
-           SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = this_active_submission_id
-       ) THEN
+    ELSIF this_unready_reason = 'no_files' AND this_active_submitted_via = 'upload' THEN
         RETURN json_build_object(
             'success', false,
             'error', 'Your upload submission has no files attached yet. Please finish uploading before finalizing early.'
+        );
+    ELSIF this_unready_reason IS NOT NULL THEN
+        RETURN json_build_object(
+            'success', false,
+            'error', 'Your active submission is not ready for review yet, so it cannot be finalized early.'
         );
     END IF;
 
@@ -1334,17 +1344,35 @@ BEGIN
     PERFORM set_config('pawtograder.finalizing_submission_early', '', true);
 
     -- When release_at is set, keep the rubric hidden until release_at by setting release_date, and
-    -- anchor the review due_date on release_at; otherwise preserve the early-finalize behavior.
-    new_self_review_due := CASE
-        WHEN this_self_review_setting.release_at IS NOT NULL
-            THEN this_self_review_setting.release_at + (INTERVAL '1 hour' * this_self_review_setting.deadline_offset)
-        ELSE utc_now + (INTERVAL '1 hour' * this_self_review_setting.deadline_offset)
-    END;
+    -- make the review due when check_assignment_deadlines_passed would: release_at + offset + the
+    -- student's and the group's non-negative exceptions (the finalization just written is
+    -- negative, so it is not among them). Otherwise it is due offset hours from now.
+    IF this_self_review_setting.release_at IS NOT NULL THEN
+        new_self_review_due := this_self_review_setting.release_at
+            + (INTERVAL '1 hour' * COALESCE(this_self_review_setting.deadline_offset, 0))
+            + (
+                SELECT COALESCE(SUM(make_interval(hours => e.hours, mins => e.minutes)), INTERVAL '0')
+                FROM public.assignment_due_date_exceptions e
+                WHERE e.assignment_id = this_assignment_id
+                  AND (e.student_id = this_profile_id OR e.assignment_group_id = this_group_id)
+                  AND e.hours >= 0
+                  AND e.minutes >= 0
+            );
+    ELSE
+        new_self_review_due := utc_now + (INTERVAL '1 hour' * COALESCE(this_self_review_setting.deadline_offset, 0));
+    END IF;
 
     IF existing_review_assignment_id IS NOT NULL THEN
+        -- Never shortened. release_date only when the row has none and release_at is still ahead
+        -- (the cron creates release_at rows without one, once release_at has passed), and then
+        -- exactly release_at: the syncs match release_date NULL or release_at (section 15).
         UPDATE public.review_assignments
         SET due_date = GREATEST(due_date, new_self_review_due),
-            release_date = COALESCE(release_date, this_self_review_setting.release_at)
+            release_date = CASE
+                WHEN release_date IS NULL AND this_self_review_setting.release_at > now()
+                    THEN this_self_review_setting.release_at
+                ELSE release_date
+            END
         WHERE id = existing_review_assignment_id
           AND completed_at IS NULL;
 
