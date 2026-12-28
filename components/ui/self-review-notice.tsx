@@ -1,7 +1,11 @@
 "use client";
 import FinalizeSubmissionEarly from "@/app/course/[course_id]/assignments/[assignment_id]/finalizeSubmissionEarly";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
-import { selfReviewDeadline } from "@/components/ui/self-review-due-date-information";
+import {
+  canFinalizeAgain,
+  GroupDeadlineUnavailable,
+  selfReviewDeadline
+} from "@/components/ui/self-review-due-date-information";
 import { useMyReviewAssignments, useRubric } from "@/hooks/useAssignment";
 import { useAssignmentDueDate, useAssignmentGroupForUser } from "@/hooks/useCourseController";
 import { Assignment, SelfReviewSettings, Submission, SubmissionReview, UserRole } from "@/utils/supabase/DatabaseTypes";
@@ -26,10 +30,15 @@ function SelfReviewNoticeInner({
 }) {
   const { course_id, assignment_id } = useParams();
   const ourAssignmentGroup = useAssignmentGroupForUser({ assignment_id: assignment.id });
-  const { dueDate } = useAssignmentDueDate(assignment, {
-    studentPrivateProfileId: enrollment.private_profile_id,
-    assignmentGroupId: ourAssignmentGroup?.id
-  });
+  const { dueDate, isGroupDueDateLoading, isGroupDueDateError, retryGroupDueDate, hasReopenedFinalization } =
+    useAssignmentDueDate(assignment, {
+      studentPrivateProfileId: enrollment.private_profile_id,
+      assignmentGroupId: ourAssignmentGroup?.id
+    });
+  // A group's deadline comes from the server (it reads every member's deadline); until it is known
+  // the local estimate must not decide whether the student may finalize.
+  const groupDeadlinePending = Boolean(ourAssignmentGroup?.id) && isGroupDueDateLoading;
+  const groupDeadlineFailed = Boolean(ourAssignmentGroup?.id) && isGroupDueDateError;
   const myReviewAssignments = useMyReviewAssignments();
   const selfReviewRubric = useRubric("self-review");
   const selfReviewRubricId = assignment.self_review_rubric_id ?? selfReviewRubric?.id;
@@ -106,6 +115,17 @@ function SelfReviewNoticeInner({
           effectiveDueDate: dueDate,
           deadlineOffsetHours: review_settings.deadline_offset
         });
+    // An instructor reopened a finalized submission: the student may change it until the deadline
+    // and then finalize again, which keeps this self-review (finalize_submission_early reuses it).
+    const finalizeAgain =
+      !groupDeadlinePending &&
+      !groupDeadlineFailed &&
+      canFinalizeAgain({
+        hasReopenedFinalization,
+        allowEarly: review_settings.allow_early,
+        releaseAt: review_settings.release_at,
+        dueDate
+      });
 
     return (
       <VStack gap="1" alignItems="flex-start" w="100%">
@@ -132,11 +152,39 @@ function SelfReviewNoticeInner({
             <Link href={reviewLink}>Complete Self Review</Link>
           </Button>
         </Flex>
+        {hasReopenedFinalization && groupDeadlineFailed && <GroupDeadlineUnavailable onRetry={retryGroupDueDate} />}
+        {hasReopenedFinalization && groupDeadlinePending && <Skeleton height="20px" width="160px" />}
+        {finalizeAgain && dueDate && (
+          <Flex
+            mt="2"
+            w="100%"
+            gap="2"
+            justifyContent="space-between"
+            alignItems={{ base: "flex-start", md: "center" }}
+            flexDir={{ base: "column", md: "row" }}
+            data-testid="self-review-reopened"
+          >
+            <Text fontSize="sm" color="fg.muted">
+              Your submission was reopened until <TimeZoneAwareDate date={dueDate} format="MMM d, h:mm a" />. When you
+              are done changing it, finalize it again.
+            </Text>
+            <FinalizeSubmissionEarly
+              assignment={assignment}
+              private_profile_id={enrollment?.private_profile_id}
+              enabled={true}
+              setLoading={setIsLoading}
+              loading={isLoading}
+            />
+          </Flex>
+        )}
       </VStack>
     );
   }
 
-  if (!dueDate) {
+  if (groupDeadlineFailed) {
+    return <GroupDeadlineUnavailable onRetry={retryGroupDueDate} />;
+  }
+  if (!dueDate || groupDeadlinePending) {
     return <Skeleton height="20px" width="80px" />;
   }
 

@@ -62,6 +62,9 @@ const GRADE_WORKFLOW_PATH = ".github/workflows/grade.yml";
 const INGESTION_LEASE_STALE_SECONDS = 120;
 const INGESTION_LEASE_HEARTBEAT_MS = 30_000;
 const STAFF_ROLES = new Set(["admin", "instructor", "grader"]);
+/** Shown when a push arrives after the submitter finalized early and no instructor has reopened it. */
+const FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE =
+  "You have already finalized your submission for this assignment. You cannot submit additional code after finalization.";
 
 // Safety guards for the in-memory repo unzip further below. create-submission
 // downloads the student repo as a zipball and unzips it inside the edge isolate,
@@ -1246,6 +1249,36 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         scope?.setTag("rerun_target_submission_id", rerunTargetSubmissionId.toString());
       }
 
+      // Group assignment: once a student is on a team, personal-repo pushes must not create submissions.
+      // For a student's run this is checked before the deadline and the automatic late-token spend,
+      // so a run it rejects never spends a token (apply_late_token_extension also refuses an
+      // individual token to a group member, reason "in_group"); a staff-triggered run is checked
+      // where it always was, after the existing-submission lookup.
+      const rejectPersonalRepoRunOfTeamMember = async () => {
+        if (
+          !repoData.profile_id ||
+          (repoData.assignment_group_id !== null && repoData.assignment_group_id !== undefined)
+        ) {
+          return;
+        }
+        const { data: teamMembership, error: teamMembershipError } = await adminSupabase
+          .from("assignment_groups_members")
+          .select("assignment_group_id, assignment_groups(name)")
+          .eq("assignment_id", assignment_id)
+          .eq("profile_id", repoData.profile_id)
+          .maybeSingle();
+        if (teamMembershipError) {
+          Sentry.captureException(teamMembershipError, scope);
+          throw new UserVisibleError(`Internal error: ${teamMembershipError.message}`);
+        }
+        if (teamMembership) {
+          const groupName = teamMembership.assignment_groups?.name ?? `group ${teamMembership.assignment_group_id}`;
+          throw new UserVisibleError(
+            `Your assignment is now being submitted as a group. Please push to your group repository instead of your personal repository. (assignment: ${assignment_id}, group: ${groupName}) If the group repository is not ready yet, wait for it to be provisioned or ask your instructor or TA.`
+          );
+        }
+      };
+
       // Validate that the submission can be created
       if (!isRegressionRerun && !isStaffTriggeredSubmission) {
         const enrollmentCheck = await hasActiveRepositoryEnrollment(adminSupabase, repoData, scope);
@@ -1360,6 +1393,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           );
           throw new UserVisibleError(GROUPS_ONLY_SUBMISSION_ERROR_MESSAGE, 403);
         }
+        await rejectPersonalRepoRunOfTeamMember();
         // Check if it's too late to submit using the lab-aware due date calculation
         console.log(`Timezone: ${timeZone}`);
         console.log(`Assignment ID: ${repoData.assignment_id}`);
@@ -1384,10 +1418,48 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             profileId = assignmentGroupmembers.profile_id;
           }
         }
-        // Use the database function to calculate the final due date (includes lab scheduling + extensions)
+        // A submitter who finalized early keeps the submission they finalized: a graded run that
+        // reaches here afterwards is refused even when its push was made before they finalized
+        // (a delayed delivery is on time, yet must not displace the finalized submission), as
+        // push-direct refuses. Checked before the deadline so it is reported as finalized, not
+        // late. NOT-GRADED practice runs are still recorded, and never become active.
+        // _active_early_finalization_at is the database's definition: the latest exception
+        // finalize_submission_early flagged, unless staff reopened it with a later positive
+        // exception (a student's own late token never reopens); a group is finalized only by a
+        // group-scoped exception.
+        // create_submission_with_ingestion_lease checks again under the submitter's counter lock.
+        if (!isNotGradedSubmission) {
+          if (!repoData.assignment_group_id && !repoData.profile_id) {
+            throw new UserVisibleError("No assignment group or profile ID found for submission.");
+          }
+          const { data: activeFinalizedAt, error: activeFinalizationError } = await adminSupabase.rpc(
+            "_active_early_finalization_at",
+            {
+              p_assignment_id: repoData.assignment_id,
+              // Exactly one is set; the SQL parameters are nullable but the generated types mark them required.
+              p_profile_id: (repoData.assignment_group_id ? null : repoData.profile_id) as string,
+              p_assignment_group_id: (repoData.assignment_group_id ?? null) as number
+            }
+          );
+          if (activeFinalizationError) {
+            Sentry.captureException(activeFinalizationError, scope);
+            throw new UserVisibleError(
+              `Internal error: Failed to check early finalization status: ${activeFinalizationError.message}`
+            );
+          }
+          if (activeFinalizedAt != null) {
+            scope?.setTag("skipped_reason", "finalized_early");
+            throw new UserVisibleError(FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE, 400);
+          }
+        }
+
+        // Use the database function to calculate the final due date (includes lab scheduling + extensions).
+        // For a group it is the latest of the members' deadlines; the profile only stands in when no
+        // member is active. With no profile at all, pass null (as PushDirectSubmission does): a
+        // non-UUID string makes Postgres reject the call.
         const { data: finalDueDateResult, error: dueDateError } = await adminSupabase.rpc("calculate_final_due_date", {
           assignment_id_param: repoData.assignment_id,
-          student_profile_id_param: profileId || "0xd34db34f",
+          student_profile_id_param: (profileId || null) as string,
           assignment_group_id_param: repoData.assignment_group_id || undefined
         });
 
@@ -1421,37 +1493,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             );
           } else {
             //Fail the check run
-
-            //For usability, we should check to see if the user finalized their submission early, and if so, show THAT message
-            let query = adminSupabase
-              .from("assignment_due_date_exceptions")
-              .select("*")
-              .eq("assignment_id", repoData.assignment_id);
-            if (repoData.assignment_group_id) {
-              query = query.eq("assignment_group_id", repoData.assignment_group_id);
-            } else if (repoData.profile_id) {
-              query = query.eq("student_id", repoData.profile_id!);
-            } else {
-              throw new UserVisibleError("No assignment group or profile ID found for submission.");
-            }
-            const { data: negativeDueDateExceptions, error: negativeDueDateExceptionsError } = await query.limit(1000);
-            if (negativeDueDateExceptionsError) {
-              Sentry.captureException(negativeDueDateExceptionsError, scope);
-              throw new UserVisibleError(
-                `Internal error: Failed to find negative due date exceptions: ${negativeDueDateExceptionsError.message}`
-              );
-            }
-            let errorMessage = `You cannot submit after the due date. Your due date: ${finalDueDateInCourseTimeZone.toLocaleString()}, push time: ${pushTime.toLocaleString()}`;
-            if (negativeDueDateExceptions && negativeDueDateExceptions.length > 0) {
-              const hasNegativeException = negativeDueDateExceptions.some(
-                (exception) => exception.hours < 0 || exception.minutes < 0
-              );
-              if (hasNegativeException) {
-                errorMessage =
-                  "You have already finalized your submission for this assignment. You cannot submit additional code after finalization.";
-                throw new UserVisibleError(errorMessage, 400);
-              }
-            }
+            // (An early finalization in force was refused above, before the deadline check.)
+            const errorMessage = `You cannot submit after the due date. Your due date: ${finalDueDateInCourseTimeZone.toLocaleString()}, push time: ${pushTime.toLocaleString()}`;
 
             // Auto-apply a late token if the assignment allows it
             if (
@@ -1479,7 +1522,22 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
                 throw new UserVisibleError(`Failed to auto-apply late token: ${rpcError.message}`);
               }
 
-              if (!result.success) {
+              const lateTokenResult = result as {
+                success?: boolean;
+                reason?: string;
+                tokens_needed?: number;
+                tokens_remaining?: number;
+              } | null;
+              if (!lateTokenResult?.success) {
+                // Finalized after the check above: apply_late_token_extension checks under the lock.
+                if (lateTokenResult?.reason === "finalized_early") {
+                  throw new UserVisibleError(FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE, 400);
+                }
+                // Joined a group after the check above: no individual token, and the run is refused
+                // as rejectPersonalRepoRunOfTeamMember refuses it.
+                if (lateTokenResult?.reason === "in_group") {
+                  await rejectPersonalRepoRunOfTeamMember();
+                }
                 // A course with no allotment makes every assignment-level allowance moot; saying
                 // "only 0 remaining" reads as though the student spent tokens they never had.
                 if ((repoData.assignments.classes?.late_tokens_per_student ?? 0) <= 0) {
@@ -1489,7 +1547,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
                   );
                 }
                 throw new UserVisibleError(
-                  `You don't have enough late tokens to submit. You need ${result.tokens_needed} token(s) but only have ${result.tokens_remaining} remaining.`,
+                  `You don't have enough late tokens to submit. You need ${lateTokenResult?.tokens_needed} token(s) but only have ${lateTokenResult?.tokens_remaining} remaining.`,
                   400
                 );
               }
@@ -1599,27 +1657,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         if (completed) endIngestionLease();
       };
       if (!isRegressionRerun) {
-        // Group assignment: once a student is on a team, personal-repo pushes must not create submissions.
-        if (
-          repoData.profile_id &&
-          (repoData.assignment_group_id === null || repoData.assignment_group_id === undefined)
-        ) {
-          const { data: teamMembership, error: teamMembershipError } = await adminSupabase
-            .from("assignment_groups_members")
-            .select("assignment_group_id, assignment_groups(name)")
-            .eq("assignment_id", assignment_id)
-            .eq("profile_id", repoData.profile_id)
-            .maybeSingle();
-          if (teamMembershipError) {
-            Sentry.captureException(teamMembershipError, scope);
-            throw new UserVisibleError(`Internal error: ${teamMembershipError.message}`);
-          }
-          if (teamMembership) {
-            const groupName = teamMembership.assignment_groups?.name ?? `group ${teamMembership.assignment_group_id}`;
-            throw new UserVisibleError(
-              `Your assignment is now being submitted as a group. Please push to your group repository instead of your personal repository. (assignment: ${assignment_id}, group: ${groupName}) If the group repository is not ready yet, wait for it to be provisioned or ask your instructor or TA.`
-            );
-          }
+        // Students' runs were checked before the deadline and the late-token spend.
+        if (isStaffTriggeredSubmission) {
+          await rejectPersonalRepoRunOfTeamMember();
         }
         if (existingSubmission) {
           // Completed submissions can only be reused idempotently within 3 minutes; crashed pending
@@ -2030,6 +2070,11 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
                   409
                 );
               }
+            } else if (error?.details === "finalized_early") {
+              // create_submission_with_ingestion_lease refused under the counter lock: the submitter
+              // finalized early after the check above.
+              scope?.setTag("skipped_reason", "finalized_early");
+              throw new UserVisibleError(FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE, 400);
             } else {
               throwIfIngestionSchemaNotReady(error);
               scope?.setTag("db_error", "submission_creation_failed");

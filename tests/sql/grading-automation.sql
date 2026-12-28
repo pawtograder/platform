@@ -402,8 +402,13 @@ BEGIN
     'cron selector skips assignment whose next_check_at is still in the future');
 
   -- Student finalizes early (negative due-date exception) -> trigger clears next_check_at and engine assigns immediately!
-  INSERT INTO public.assignment_due_date_exceptions (assignment_id, class_id, student_id, creator_id, hours, minutes, tokens_consumed, note)
-  VALUES (v_a_tok, 991101, pg_temp.p(15), pg_temp.p(15), -1, 0, 0, 'Early finalize');
+  -- Written as finalize_submission_early writes it (the deadline has passed, so the RPC itself would
+  -- refuse): only a row marked is_early_finalization is a finalization, and only with
+  -- pawtograder.finalizing_submission_early on may a row be marked.
+  PERFORM set_config('pawtograder.finalizing_submission_early', 'on', true);
+  INSERT INTO public.assignment_due_date_exceptions (assignment_id, class_id, student_id, creator_id, hours, minutes, tokens_consumed, note, is_early_finalization)
+  VALUES (v_a_tok, 991101, pg_temp.p(15), pg_temp.p(15), -1, 0, 0, 'Early finalize', true);
+  PERFORM set_config('pawtograder.finalizing_submission_early', '', true);
 
   SELECT next_check_at INTO v_next_check FROM public.assignment_grading_policies WHERE assignment_id = v_a_tok;
   PERFORM pg_temp.ok(v_next_check IS NULL, 'negative due-date exception clears next_check_at');
