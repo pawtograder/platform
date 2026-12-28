@@ -7,9 +7,11 @@ import { addDays, addHours } from "date-fns";
 import { formatInTimeZone } from "date-fns-tz";
 import { expect, test } from "../global-setup";
 import {
+  createAuthenticatedClient,
   createClass,
   createLabSectionWithStudents,
   createUsersInClass,
+  insertPreBakedSubmission,
   loginAsUser,
   supabase,
   TestingUser
@@ -125,23 +127,30 @@ async function exceptions() {
     .select("student_id, assignment_group_id, hours, minutes, tokens_consumed")
     .eq("assignment_id", assignment.id);
   if (error) throw new Error(`Failed to read exceptions: ${error.message}`);
-  // Leave out the negative exceptions that finalizeEarly writes.
+  // Leave out negative exceptions: early finalizations and staff-entered shortenings.
   return data.filter((e) => e.hours >= 0 && e.minutes >= 0);
 }
 
-/** What finalize_submission_early writes: a negative exception that pulls the deadline to about now. */
-async function finalizeEarly(student: TestingUser) {
-  const minutesLeft = Math.floor((dueDate.getTime() - Date.now()) / 60_000);
-  const { error } = await supabase.from("assignment_due_date_exceptions").insert({
-    class_id: course.id,
+/**
+ * Finalizes early as the student does: their own finalize_submission_early call on an active
+ * submission (the group's when groupId is given). Only that call marks an exception as an early
+ * finalization; a negative exception written any other way just shortens the deadline.
+ */
+async function finalizeEarly(student: TestingUser, assignmentGroupId?: number) {
+  await insertPreBakedSubmission({
     assignment_id: assignment.id,
-    student_id: student.private_profile_id,
-    creator_id: student.private_profile_id,
-    hours: -Math.trunc(minutesLeft / 60),
-    minutes: -(minutesLeft % 60),
-    tokens_consumed: 0
+    class_id: course.id,
+    student_profile_id: student.private_profile_id,
+    assignment_group_id: assignmentGroupId
+  });
+  const client = await createAuthenticatedClient(student);
+  const { data, error } = await client.rpc("finalize_submission_early", {
+    this_assignment_id: assignment.id,
+    this_profile_id: student.private_profile_id
   });
   if (error) throw new Error(`Failed to finalize early: ${error.message}`);
+  const result = data as { success?: boolean; error?: string } | null;
+  if (!result?.success) throw new Error(`Failed to finalize early: ${result?.error ?? "no result"}`);
 }
 
 test.describe("Due date exceptions table", () => {
@@ -262,18 +271,8 @@ test.describe("Due date exceptions table", () => {
   });
 
   test("set due date skips a group that finalized early", async ({ page }) => {
-    // Group members finalize as a group: the negative exception is keyed by assignment_group_id.
-    const minutesLeft = Math.floor((dueDate.getTime() - Date.now()) / 60_000);
-    const { error } = await supabase.from("assignment_due_date_exceptions").insert({
-      class_id: course.id,
-      assignment_id: assignment.id,
-      assignment_group_id: groupId,
-      creator_id: alpha.private_profile_id,
-      hours: -Math.trunc(minutesLeft / 60),
-      minutes: -(minutesLeft % 60),
-      tokens_consumed: 0
-    });
-    expect(error).toBeNull();
+    // Group members finalize as a group: the finalization is keyed by assignment_group_id.
+    await finalizeEarly(alpha, groupId);
     await openPage(page);
     await page.getByRole("button", { name: "All matching filters" }).click();
     await page.getByRole("button", { name: "Set due date to..." }).click();
@@ -292,9 +291,17 @@ test.describe("Due date exceptions table", () => {
   test("bulk add extension does not skip a group when a member only has a prior individual finalization", async ({
     page
   }) => {
-    // Only group-scoped negative exceptions finalize a group; a member's prior individual
-    // finalization from before joining the group does not finalize the group.
-    await finalizeEarly(alpha);
+    // Only a group-scoped finalization finalizes a group. Charlie finalizes alone, then joins the
+    // group: that individual finalization does not finalize the group.
+    await finalizeEarly(charlie);
+    const { error } = await supabase.from("assignment_groups_members").insert({
+      assignment_group_id: groupId,
+      profile_id: charlie.private_profile_id,
+      assignment_id: assignment.id,
+      class_id: course.id,
+      added_by: instructor.private_profile_id
+    });
+    expect(error).toBeNull();
     await openPage(page);
     await page.getByRole("button", { name: "All matching filters" }).click();
     await page.getByRole("button", { name: "Add extension" }).click();
@@ -303,13 +310,36 @@ test.describe("Due date exceptions table", () => {
     await dialog.getByLabel("Hours Extended").fill("24");
     await dialog.getByRole("button", { name: "Add Due Date Exceptions" }).click();
 
-    await expect.poll(async () => (await exceptions()).length).toBe(2);
-    const written = await exceptions();
-    expect(written).toContainEqual(
+    await expect.poll(async () => (await exceptions()).length).toBe(1);
+    expect(await exceptions()).toEqual([
       expect.objectContaining({ assignment_group_id: groupId, student_id: null, hours: 24 })
-    );
-    expect(written).toContainEqual(
-      expect.objectContaining({ student_id: charlie.private_profile_id, assignment_group_id: null, hours: 24 })
+    ]);
+  });
+
+  test("a staff-entered negative exception is not an early finalization", async ({ page }) => {
+    // Shortening Charlie's deadline by hand does not mark Charlie as finalized, so a bulk
+    // extension does not skip Charlie.
+    const { error } = await supabase.from("assignment_due_date_exceptions").insert({
+      class_id: course.id,
+      assignment_id: assignment.id,
+      student_id: charlie.private_profile_id,
+      creator_id: instructor.private_profile_id,
+      hours: -24,
+      minutes: 0,
+      tokens_consumed: 0
+    });
+    expect(error).toBeNull();
+    await openPage(page);
+    await page.getByRole("button", { name: "All matching filters" }).click();
+    await page.getByRole("button", { name: "Add extension" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByTestId("bulk-finalized-warning")).toHaveCount(0);
+    await dialog.getByLabel("Hours Extended").fill("2");
+    await dialog.getByRole("button", { name: "Add Due Date Exceptions" }).click();
+
+    await expect.poll(async () => (await exceptions()).length).toBe(2);
+    expect(await exceptions()).toContainEqual(
+      expect.objectContaining({ student_id: charlie.private_profile_id, assignment_group_id: null, hours: 2 })
     );
   });
 
