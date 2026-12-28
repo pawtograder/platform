@@ -762,7 +762,11 @@ GRANT EXECUTE ON FUNCTION public._group_assignment_late_tokens_used(bigint, bigi
 -- apply_late_token_extension: newest body 20260413234501 (grants 20261015120000). Adds the class
 -- token locks, the early-finalization refusal (reason 'finalized_early') and the group policy.
 -- The finalization check comes before the deadline check: finalize_submission_early rounds up to
--- the next minute, so a push in that minute would otherwise count as on time.
+-- the next minute, so a push in that minute would otherwise count as on time. A student in a group
+-- for the assignment gets no individual token there (reason 'in_group', before any lock or
+-- charge), as authorize_to_create_own_due_date_extension refuses one: the group's shared tokens
+-- apply, and an individual row would move the group's deadline (a member's own exceptions count
+-- toward it) while charging one member and skipping the group's per-assignment cap.
 CREATE OR REPLACE FUNCTION public.apply_late_token_extension(
   p_assignment_id bigint,
   p_student_id uuid,
@@ -784,6 +788,21 @@ DECLARE
   v_tokens_remaining integer;
   v_lock_profile_id uuid;
 BEGIN
+  IF p_assignment_group_id IS NULL
+     AND EXISTS (
+       SELECT 1
+       FROM public.assignment_groups_members agm
+       WHERE agm.assignment_id = p_assignment_id
+         AND agm.profile_id = COALESCE(p_student_id, p_creator_id)
+     ) THEN
+    RETURN jsonb_build_object(
+      'success', false,
+      'tokens_needed', p_tokens_needed,
+      'tokens_remaining', 0,
+      'reason', 'in_group'
+    );
+  END IF;
+
   -- Prevent concurrent RPC calls from same student or group on this assignment.
   PERFORM public.acquire_assignment_due_date_exception_lock(p_assignment_id, COALESCE(p_student_id, p_creator_id), p_assignment_group_id);
 
