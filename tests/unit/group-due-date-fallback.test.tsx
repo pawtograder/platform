@@ -5,7 +5,8 @@
  * computation stands in while it loads, and every consumer of one group shares one request.
  *
  * Fixture: due 2026-10-20T01:00Z, no lab scheduling. Group 5 has members m1 (+3h of their own),
- * m2 (finalized on their own, -10h) and m3 (disabled, +20h), and a +2h group exception.
+ * m2 (finalized on their own, -10h) and m3 (disabled, +20h), and a +2h group exception. Only rows
+ * finalize_submission_early wrote are flagged is_early_finalization.
  */
 import { act, renderHook, waitFor } from "@testing-library/react";
 
@@ -15,7 +16,13 @@ const at = (hoursAfterDue: number) => new Date(Date.parse(DUE_ISO) + hoursAfterD
 
 const exception = (
   id: number,
-  fields: { student_id?: string; assignment_group_id?: number; hours: number; created_at?: string }
+  fields: {
+    student_id?: string;
+    assignment_group_id?: number;
+    hours: number;
+    created_at?: string;
+    is_early_finalization?: boolean;
+  }
 ) => ({
   id,
   class_id: 1,
@@ -25,12 +32,13 @@ const exception = (
   hours: fields.hours,
   minutes: 0,
   tokens_consumed: 0,
+  is_early_finalization: fields.is_early_finalization ?? false,
   created_at: fields.created_at ?? "2026-10-01T00:00:00Z"
 });
 const BASE_EXCEPTIONS = [
   exception(10, { assignment_group_id: 5, hours: 2 }),
   exception(11, { student_id: "m1", hours: 3 }),
-  exception(12, { student_id: "m2", hours: -10 }),
+  exception(12, { student_id: "m2", hours: -10, is_early_finalization: true }),
   exception(13, { student_id: "m3", hours: 20 })
 ];
 let exceptionRows: ReturnType<typeof exception>[] = BASE_EXCEPTIONS;
@@ -100,13 +108,31 @@ beforeEach(() => {
 });
 
 describe("activeEarlyFinalizationAt", () => {
-  const negative = (id: number, created_at: string) => ({ id, hours: -1, minutes: 0, created_at });
-  const positive = (id: number, created_at: string) => ({ id, hours: 1, minutes: 0, created_at });
+  const negative = (id: number, created_at: string) => ({
+    id,
+    hours: -1,
+    minutes: 0,
+    created_at,
+    is_early_finalization: true
+  });
+  const positive = (id: number, created_at: string) => ({
+    id,
+    hours: 1,
+    minutes: 0,
+    created_at,
+    is_early_finalization: false
+  });
 
   test("orders by instant, not by the timestamp string", () => {
     // 05:00+05:00 is 00:00Z, before the 01:00Z extension, though it sorts after it as a string.
     expect(
       activeEarlyFinalizationAt([negative(1, "2026-10-02T05:00:00+05:00"), positive(2, "2026-10-02T01:00:00Z")])
+    ).toBeNull();
+  });
+
+  test("a staff-entered negative exception is not a finalization", () => {
+    expect(
+      activeEarlyFinalizationAt([{ ...negative(1, "2026-10-02T00:00:00Z"), is_early_finalization: false }])
     ).toBeNull();
   });
 
@@ -137,13 +163,38 @@ describe("useAssignmentDueDate for a group", () => {
 
   test("only a group finalization caps the group's deadline", () => {
     const finalizedAt = at(-24);
-    exceptionRows = [...BASE_EXCEPTIONS, exception(14, { assignment_group_id: 5, hours: -1, created_at: finalizedAt })];
+    exceptionRows = [
+      ...BASE_EXCEPTIONS,
+      exception(14, { assignment_group_id: 5, hours: -1, created_at: finalizedAt, is_early_finalization: true })
+    ];
     const result = renderGroupDueDate("m1");
     expect(result.current.isFinalizedEarly).toBe(true);
     expect(iso(result.current.dueDate)).toBe(finalizedAt);
     // Uncapped (m1: +3h own, +1h net group) less the group's exceptions, which the Adjust Due Date
     // dialog adds back to measure a reopening extension from.
     expect(iso(result.current.effectiveDueDate)).toBe(at(3));
+  });
+
+  test("a staff-entered negative group exception shortens the deadline without finalizing", () => {
+    exceptionRows = [...BASE_EXCEPTIONS, exception(14, { assignment_group_id: 5, hours: -1, created_at: at(-24) })];
+    const result = renderGroupDueDate("m1");
+    expect(result.current.isFinalizedEarly).toBe(false);
+    expect(result.current.hasReopenedFinalization).toBe(false);
+    // m1: +3h own, +2h - 1h group.
+    expect(iso(result.current.dueDate)).toBe(at(4));
+  });
+
+  test("a later group extension reopens a group finalization", () => {
+    exceptionRows = [
+      ...BASE_EXCEPTIONS,
+      exception(14, { assignment_group_id: 5, hours: -1, created_at: at(-24), is_early_finalization: true }),
+      exception(15, { assignment_group_id: 5, hours: 6, created_at: at(-12) })
+    ];
+    const result = renderGroupDueDate("m1");
+    expect(result.current.isFinalizedEarly).toBe(false);
+    expect(result.current.hasReopenedFinalization).toBe(true);
+    // m1: +3h own, +2h - 1h + 6h group.
+    expect(iso(result.current.dueDate)).toBe(at(10));
   });
 
   test("consumers of one group share one request and show the server's deadline", async () => {
