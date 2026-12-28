@@ -1314,9 +1314,10 @@ async function hasFinalizedEarly(
     // Neither owner resolvable: no exception can be attributed, so nothing to find.
     return false;
   }
-  // _active_early_finalization_at is the database's definition: the latest negative exception,
-  // unless an instructor reopened with a later positive one. A group is finalized only by a
-  // group-scoped exception.
+  // _active_early_finalization_at is the database's definition: the latest exception that
+  // finalize_submission_early flagged is_early_finalization, unless an instructor reopened with a
+  // later positive one. A staff-entered negative exception only shortens the deadline. A group is
+  // finalized only by a group-scoped exception.
   const { data: activeFinalizedAt, error } = await adminSupabase.rpc("_active_early_finalization_at", {
     p_assignment_id: studentRepo.assignment_id,
     // Exactly one is set; the SQL parameters are nullable but the generated types mark them required.

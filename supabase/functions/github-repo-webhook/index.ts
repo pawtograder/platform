@@ -2653,6 +2653,14 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
     p_pr_state: prState,
     p_auto_confirm: a.pr_identification !== "manual"
   });
+  if (ingestError?.details === "finalized_early") {
+    // The submitter finalized early, so no new version is recorded until an instructor reopens
+    // them (ingest_pr_submission refuses under the submitter's counter lock). Not transient:
+    // let the delivery complete instead of having GitHub redeliver it.
+    console.log(`[PR_INGEST] skip assignment=${a.id}: the submitter finalized early ${ctx}`);
+    scope?.setTag("pr_ingest_skipped", "finalized_early");
+    return;
+  }
   if (ingestError) {
     console.log(`[PR_INGEST] error assignment=${a.id}: ingest_pr_submission failed: ${ingestError.message} ${ctx}`);
     Sentry.captureException(ingestError, scope);

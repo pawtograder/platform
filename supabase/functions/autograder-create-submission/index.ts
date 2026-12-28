@@ -1387,6 +1387,40 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             profileId = assignmentGroupmembers.profile_id;
           }
         }
+        // A submitter who finalized early keeps the submission they finalized: a graded run that
+        // reaches here afterwards is refused even when its push was made before they finalized
+        // (a delayed delivery is on time, yet must not displace the finalized submission), as
+        // push-direct refuses. Checked before the deadline so it is reported as finalized, not
+        // late. NOT-GRADED practice runs are still recorded, and never become active.
+        // _active_early_finalization_at is the database's definition: the latest exception
+        // finalize_submission_early flagged, unless an instructor's later positive exception
+        // reopened it; a group is finalized only by a group-scoped exception.
+        // create_submission_with_ingestion_lease checks again under the submitter's counter lock.
+        if (!isNotGradedSubmission) {
+          if (!repoData.assignment_group_id && !repoData.profile_id) {
+            throw new UserVisibleError("No assignment group or profile ID found for submission.");
+          }
+          const { data: activeFinalizedAt, error: activeFinalizationError } = await adminSupabase.rpc(
+            "_active_early_finalization_at",
+            {
+              p_assignment_id: repoData.assignment_id,
+              // Exactly one is set; the SQL parameters are nullable but the generated types mark them required.
+              p_profile_id: (repoData.assignment_group_id ? null : repoData.profile_id) as string,
+              p_assignment_group_id: (repoData.assignment_group_id ?? null) as number
+            }
+          );
+          if (activeFinalizationError) {
+            Sentry.captureException(activeFinalizationError, scope);
+            throw new UserVisibleError(
+              `Internal error: Failed to check early finalization status: ${activeFinalizationError.message}`
+            );
+          }
+          if (activeFinalizedAt != null) {
+            scope?.setTag("skipped_reason", "finalized_early");
+            throw new UserVisibleError(FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE, 400);
+          }
+        }
+
         // Use the database function to calculate the final due date (includes lab scheduling + extensions).
         // For a group it is the latest of the members' deadlines; the profile only stands in when no
         // member is active. With no profile at all, pass null (as PushDirectSubmission does): a
@@ -1427,33 +1461,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             );
           } else {
             //Fail the check run
-
-            // For usability, check whether the submitter finalized early (the deadline is capped at the
-            // finalization), and if so, show THAT message. _active_early_finalization_at is the
-            // database's definition: an instructor's later positive exception reopens, and a group is
-            // finalized only by a group-scoped exception.
-            if (!repoData.assignment_group_id && !repoData.profile_id) {
-              throw new UserVisibleError("No assignment group or profile ID found for submission.");
-            }
-            const { data: activeFinalizedAt, error: activeFinalizationError } = await adminSupabase.rpc(
-              "_active_early_finalization_at",
-              {
-                p_assignment_id: repoData.assignment_id,
-                // Exactly one is set; the SQL parameters are nullable but the generated types mark them required.
-                p_profile_id: (repoData.assignment_group_id ? null : repoData.profile_id) as string,
-                p_assignment_group_id: (repoData.assignment_group_id ?? null) as number
-              }
-            );
-            if (activeFinalizationError) {
-              Sentry.captureException(activeFinalizationError, scope);
-              throw new UserVisibleError(
-                `Internal error: Failed to check early finalization status: ${activeFinalizationError.message}`
-              );
-            }
+            // (An early finalization in force was refused above, before the deadline check.)
             const errorMessage = `You cannot submit after the due date. Your due date: ${finalDueDateInCourseTimeZone.toLocaleString()}, push time: ${pushTime.toLocaleString()}`;
-            if (activeFinalizedAt != null) {
-              throw new UserVisibleError(FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE, 400);
-            }
 
             // Auto-apply a late token if the assignment allows it
             if (
@@ -2042,6 +2051,11 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
                   409
                 );
               }
+            } else if (error?.details === "finalized_early") {
+              // create_submission_with_ingestion_lease refused under the counter lock: the submitter
+              // finalized early after the check above.
+              scope?.setTag("skipped_reason", "finalized_early");
+              throw new UserVisibleError(FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE, 400);
             } else {
               throwIfIngestionSchemaNotReady(error);
               scope?.setTag("db_error", "submission_creation_failed");

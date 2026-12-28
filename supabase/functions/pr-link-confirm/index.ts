@@ -43,6 +43,10 @@ import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions
 
 type RequestBody = { link_id: number; submission_id?: number };
 
+/** Shown when the student or group finalized early and no instructor has reopened them. */
+const FINALIZED_EARLY_PR_ERROR_MESSAGE =
+  "You have already finalized your submission for this assignment, so a different pull request cannot be submitted.";
+
 export type PrLinkConfirmResponse = { submission_id: number | null };
 
 async function handleRequest(req: Request, scope: Sentry.Scope): Promise<PrLinkConfirmResponse> {
@@ -252,6 +256,32 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<PrLinkC
     return { submission_id: pendingSub.id };
   }
 
+  // A student or group that finalized early keeps the submission they finalized: confirming a
+  // pull request would make a new version, which ingest_pr_submission refuses under the
+  // submitter's counter lock. Checked first, so a refused confirm does not unconfirm the
+  // currently confirmed link through the single-confirmed trigger. Staff confirming for a
+  // student are refused too; an instructor reopens the student with an extension first.
+  // (The retry above only syncs files of an existing version, which does not become active
+  // while the finalization is in force.)
+  if (link.assignment_group_id || link.profile_id) {
+    const { data: activeFinalizedAt, error: finalizationError } = await adminSupabase.rpc(
+      "_active_early_finalization_at",
+      {
+        p_assignment_id: link.assignment_id,
+        // Exactly one is set; the SQL parameters are nullable but the generated types mark them required.
+        p_profile_id: (link.assignment_group_id ? null : link.profile_id) as string,
+        p_assignment_group_id: (link.assignment_group_id ?? null) as number
+      }
+    );
+    if (finalizationError) {
+      Sentry.captureException(finalizationError, scope);
+      throw new UserVisibleError(`Could not check early finalization: ${finalizationError.message}`);
+    }
+    if (activeFinalizedAt != null) {
+      throw new UserVisibleError(FINALIZED_EARLY_PR_ERROR_MESSAGE, 400);
+    }
+  }
+
   // Read the PR's current head/base straight from GitHub (the webhook payload that
   // created the candidate may be stale by now) BEFORE mutating any DB state.
   // getPullRequest can throw (PR deleted, GitHub outage / rate-limit); doing it
@@ -293,6 +323,9 @@ async function handleRequest(req: Request, scope: Sentry.Scope): Promise<PrLinkC
       .eq("id", link.id);
     if (revertError) {
       Sentry.captureException(revertError, scope);
+    }
+    if (ingestError.details === "finalized_early") {
+      throw new UserVisibleError(FINALIZED_EARLY_PR_ERROR_MESSAGE, 400);
     }
     throw new UserVisibleError(`Could not ingest pull request submission: ${ingestError.message}`);
   }
