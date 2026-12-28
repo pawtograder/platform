@@ -15,14 +15,18 @@
 --      and PushDirectSubmission, the student dashboard from #1532, submission_set_active and
 --      apply_deadline_regrade), the late-token functions, the bulk exception RPC, and the regrade
 --      candidate search from #815/#1537.
---   2. Early finalization stays in force. finalize_submission_early records a negative exception;
---      the deadline is now capped at that moment until an instructor reopens it with a later
---      positive exception, so moving the assignment's due date or lab schedule no longer reopens
---      a finalized submission. Pushes (Actions and push-direct), submission_set_active and late
---      tokens all refuse a finalized submitter. finalize_submission_early enforces the self-review
---      setting's allow_early, can finalize again after a reopen (reusing an incomplete self-review
---      assignment), and refuses while the active submission is still syncing or an upload has no
---      files.
+--   2. Early finalization stays in force, and is marked explicitly. finalize_submission_early
+--      records a negative exception flagged is_early_finalization; nothing else may set the flag,
+--      and it never changes (section 1), so a staff member shortening a deadline no longer
+--      finalizes the student. Existing finalize rows are backfilled. The deadline is capped at
+--      the finalization until an instructor reopens it with a later positive exception, so moving
+--      the assignment's due date or lab schedule no longer reopens a finalized submission. Every
+--      way in refuses a finalized submitter: Actions runs (even for a push made before finalizing),
+--      push-direct, pull-request versions, uploads, submission_set_active and late tokens; a run
+--      already ingesting when the student finalized completes without becoming active (sections
+--      9 and 13). finalize_submission_early enforces the self-review setting's allow_early, can
+--      finalize again after a reopen (reusing an incomplete self-review assignment), and refuses
+--      while the active submission is not ready for review (#1544's rule).
 --   3. Group late tokens: a group may spend a token when at least one active member has
 --      assignment and course balance left, and a group's tokens count against every member's
 --      course allowance. Students can no longer write a non-positive extension for themselves
@@ -31,6 +35,11 @@
 --   4. Staff bulk extensions go through insert_assignment_due_date_exceptions_batch, which takes
 --      every advisory lock for the batch in ascending key order before writing, can set a target
 --      due date instead of hours, and can skip students or groups that finalized early.
+--   5. Self-reviews (#1546 hand-offs, section 15): when the assignment's due date or lab offset
+--      changes, each self-review moves by the change in its assignee's final deadline (so a group
+--      moves together and a finalized student stays put); the self-review cron uses #1544's
+--      readiness rule; and a release_at self-review created by finalize includes the student's
+--      extensions and follows later ones.
 --
 -- Lock order. Writers that change which submission is active or what a deadline is take, in this
 -- order and skipping what they do not need:
@@ -44,20 +53,110 @@
 -- touches a staged preview after taking the counter: submission_set_active returns on a staged
 -- preview before taking any lock, as #815 did.
 --
--- Deploy: CREATE TRIGGER takes SHARE ROW EXCLUSIVE on assignment_due_date_exceptions, lab_sections
--- and lab_section_meetings (writes wait, reads do not) until commit, ALTER POLICY takes ACCESS
--- EXCLUSIVE on assignment_due_date_exceptions until commit, and DROP FUNCTION on
+-- Deploy: ALTER TABLE (the new column and its CHECK) and ALTER POLICY take ACCESS EXCLUSIVE on
+-- assignment_due_date_exceptions until commit; the CHECK and the backfill read the whole table
+-- once. CREATE TRIGGER takes SHARE ROW EXCLUSIVE on lab_sections and lab_section_meetings (writes
+-- wait, reads do not) until commit, and DROP FUNCTION on
 -- promote_push_direct_submission(bigint, bigint, bigint) waits for running calls. The migrations
 -- job runs this file with psql --single-transaction, so SET LOCAL lasts until then; give up after
 -- 10 seconds rather than queue writes behind a long transaction.
 SET LOCAL lock_timeout = '10s';
 
 -- ---------------------------------------------------------------------------------------------
--- 1. Early finalization in force (new)
+-- 1. Early finalization: the flag, and when a finalization is in force (new)
 -- ---------------------------------------------------------------------------------------------
--- When the submitter's latest early finalization happened, or NULL when there is none in force.
--- finalize_submission_early records finalization as a negative exception; an instructor reopens by
--- granting a positive exception after it (deleting the negative one also reopens). A group is
+-- finalize_submission_early records a finalization as a negative exception, and until now every
+-- reader took "a negative exception" to mean "finalized", so a staff member who shortened a
+-- student's deadline also finalized them. is_early_finalization marks the rows finalize wrote;
+-- nothing else sets it, and nothing changes it after the insert.
+--
+-- ADD COLUMN with a constant default rewrites nothing. The CHECK scans the table once under the
+-- ACCESS EXCLUSIVE lock the ALTER takes (the ALTER POLICY in section 12 takes the same lock).
+ALTER TABLE public.assignment_due_date_exceptions
+  ADD COLUMN is_early_finalization boolean NOT NULL DEFAULT false;
+
+ALTER TABLE public.assignment_due_date_exceptions
+  ADD CONSTRAINT assignment_due_date_exceptions_early_finalization_negative
+  CHECK (NOT is_early_finalization OR hours < 0 OR minutes < 0);
+
+COMMENT ON COLUMN public.assignment_due_date_exceptions.is_early_finalization IS
+  'True only on the negative exception finalize_submission_early writes when a student (or their group) finalizes early. Set by that function alone and never changed afterwards (trigger assignment_due_date_exceptions_guard_early_finalization). A staff-entered negative exception shortens the deadline without finalizing.';
+
+-- Backfill: the rows finalize_submission_early wrote. Every version of it (20250703014545,
+-- 20250712150000, 20250811200000, 20260413234500, 20260522180000, 20260530120000) inserted, for the
+-- calling student's own private profile:
+--   * a negative hours/minutes pair (it refused when nothing was left to subtract),
+--   * tokens_consumed 0 and no note,
+--   * creator_id = that student profile,
+--   * for a group, assignment_group_id set and student_id NULL; otherwise student_id = creator_id
+--     and assignment_group_id NULL.
+-- Staff rows have a staff creator (the dialogs and the bulk RPC write the staff member's profile;
+-- class-wide extensions write the instructor's), and a student's own late-token row is positive
+-- with tokens. Before 20250703014545 the app wrote the same shape directly, so those rows match
+-- too. A negative row a student wrote through the old INSERT policy (section 12 closes it) has the
+-- same shape and cannot be told apart; it counted as a finalization before this migration as well.
+-- Runs before the guard and lock triggers below exist. The row-level realtime broadcast and audit
+-- triggers fire once per matched row; the self-review and auto-assign triggers listen only to
+-- other columns.
+UPDATE public.assignment_due_date_exceptions e
+SET is_early_finalization = true
+WHERE (e.hours < 0 OR e.minutes < 0)
+  AND e.tokens_consumed = 0
+  AND e.note IS NULL
+  AND (
+    (e.assignment_group_id IS NULL AND e.student_id = e.creator_id)
+    OR (e.assignment_group_id IS NOT NULL AND e.student_id IS NULL)
+  )
+  AND EXISTS (
+    SELECT 1
+    FROM public.user_roles ur
+    WHERE ur.private_profile_id = e.creator_id
+      AND ur.class_id = e.class_id
+      AND ur.role = 'student'
+  );
+
+-- Nobody writes the flag directly: not a student, not staff, not the service role, whether through
+-- PostgREST or a SECURITY INVOKER function. An insert may set it only inside
+-- finalize_submission_early, which sets the transaction-local pawtograder.finalizing_submission_early
+-- around its insert and runs as the function owner. An update may never change it. Column grants
+-- cannot do this: migrate.sh Phase 3.5 grants table-level DML on every RLS-enabled table, and a
+-- column-level grant would make it grant SELECT only. SECURITY INVOKER, so current_user is the
+-- writer (inside a SECURITY DEFINER function, its owner). Named to fire before
+-- trg_assignment_due_date_exceptions_acquire_lock (BEFORE triggers fire in name order), so a
+-- refused write takes no lock.
+CREATE OR REPLACE FUNCTION public.assignment_due_date_exceptions_guard_early_finalization()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.is_early_finalization
+       AND (
+         current_user IN ('authenticated', 'anon', 'service_role')
+         OR COALESCE(current_setting('pawtograder.finalizing_submission_early', true), '') <> 'on'
+       ) THEN
+      RAISE EXCEPTION 'Only finalize_submission_early can record an early finalization'
+        USING ERRCODE = 'insufficient_privilege';
+    END IF;
+  ELSIF NEW.is_early_finalization IS DISTINCT FROM OLD.is_early_finalization THEN
+    RAISE EXCEPTION 'is_early_finalization cannot be changed'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.assignment_due_date_exceptions_guard_early_finalization() FROM PUBLIC, anon, authenticated;
+
+CREATE TRIGGER assignment_due_date_exceptions_guard_early_finalization
+BEFORE INSERT OR UPDATE ON public.assignment_due_date_exceptions
+FOR EACH ROW
+EXECUTE FUNCTION public.assignment_due_date_exceptions_guard_early_finalization();
+
+-- When the submitter's latest early finalization happened, or NULL when there is none in force:
+-- the latest flagged exception in (created_at, id) order, unless an instructor reopened by
+-- granting a positive exception after it (deleting the flagged row also reopens). A group is
 -- finalized only by a group-scoped exception: a member's own finalization from before they joined
 -- does not finalize the group. p_excluded_exception_ids leaves exceptions out, for "what was the
 -- state before these were granted" (the regrade window).
@@ -77,7 +176,7 @@ LANGUAGE sql
 STABLE
 AS $$
   WITH scoped AS (
-    SELECT e.id, e.created_at, e.hours, e.minutes
+    SELECT e.id, e.created_at, e.hours, e.minutes, e.is_early_finalization
     FROM public.assignment_due_date_exceptions e
     WHERE e.assignment_id = p_assignment_id
       AND (
@@ -89,7 +188,7 @@ AS $$
   latest_finalization AS (
     SELECT s.id, s.created_at
     FROM scoped s
-    WHERE s.hours < 0 OR s.minutes < 0
+    WHERE s.is_early_finalization
     ORDER BY s.created_at DESC, s.id DESC
     LIMIT 1
   )
@@ -1006,6 +1105,7 @@ GRANT EXECUTE ON FUNCTION public.get_group_assignment_late_tokens_used(bigint, b
 --        before the group;
 --      * refuses while the active submission is still syncing (ingestion_pending) or is an upload
 --        with no files;
+--      * marks its exception is_early_finalization (section 1), the only writer that may;
 --      * locks the self-review submission_reviews row, then review_assignments (the completion
 --        trigger's order), refuses if the self-review is complete, and reuses an incomplete self-
 --        review assignment (left by a reopen) instead of refusing "Self review already assigned".
@@ -1206,22 +1306,28 @@ BEGIN
         -- it is reused below.
     END IF;
 
-    -- Insert the negative due date exception only after validation checks pass
+    -- Insert the negative due date exception only after validation checks pass. It is the only
+    -- insert allowed to set is_early_finalization (section 1's guard reads this setting); the
+    -- setting is cleared again right after, and an error rolls it back with the insert.
+    PERFORM set_config('pawtograder.finalizing_submission_early', 'on', true);
     IF this_group_id IS NOT NULL THEN
         INSERT INTO public.assignment_due_date_exceptions (
-            class_id, assignment_id, assignment_group_id, creator_id, hours, minutes, tokens_consumed
+            class_id, assignment_id, assignment_group_id, creator_id, hours, minutes, tokens_consumed,
+            is_early_finalization
         ) VALUES (
             this_assignment.class_id, this_assignment_id, this_group_id, this_profile_id,
-            hours_to_subtract, minutes_to_subtract, 0
+            hours_to_subtract, minutes_to_subtract, 0, true
         );
     ELSE
         INSERT INTO public.assignment_due_date_exceptions (
-            class_id, assignment_id, student_id, creator_id, hours, minutes, tokens_consumed
+            class_id, assignment_id, student_id, creator_id, hours, minutes, tokens_consumed,
+            is_early_finalization
         ) VALUES (
             this_assignment.class_id, this_assignment_id, this_profile_id, this_profile_id,
-            hours_to_subtract, minutes_to_subtract, 0
+            hours_to_subtract, minutes_to_subtract, 0, true
         );
     END IF;
+    PERFORM set_config('pawtograder.finalizing_submission_early', '', true);
 
     -- When release_at is set, keep the rubric hidden until release_at by setting release_date, and
     -- anchor the review due_date on release_at; otherwise preserve the early-finalize behavior.
@@ -1923,7 +2029,8 @@ EXECUTE FUNCTION public._invalidate_auto_assign_next_check_on_lab_schedule();
 -- The INSERT policy from 20261207120300 (#1411) passes only `hours` to
 -- authorize_to_create_own_due_date_extension, which prices the extension in tokens. `minutes` was
 -- never checked, so a student could add any number of minutes for one token, or write a negative
--- `minutes` that reads as an early finalization (bypassing allow_early). The app's late-token
+-- `minutes` (which, before is_early_finalization, read as an early finalization that bypassed
+-- allow_early). The app's late-token
 -- button writes whole hours with minutes left at 0. Same policy otherwise; ALTER POLICY keeps its
 -- name and roles.
 ALTER POLICY "Extension granters and students using late tokens can add" ON public.assignment_due_date_exceptions
