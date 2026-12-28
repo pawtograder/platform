@@ -1124,6 +1124,7 @@ DECLARE
     this_active_ingestion_pending boolean := false;
     this_active_submitted_via text;
     existing_submission_review_id bigint;
+    existing_ra_submission_review_id bigint;
     existing_review_assignment_id bigint;
     existing_ra_completed_at timestamp with time zone;
     existing_sr_completed_at timestamp with time zone;
@@ -1280,15 +1281,18 @@ BEGIN
     END IF;
 
     -- Scoped to the active submission and the self-review rubric, so an unrelated review task
-    -- (a peer review, say) does not count.
-    SELECT ra.id, COALESCE(existing_submission_review_id, ra.submission_review_id)
-    INTO existing_review_assignment_id, existing_submission_review_id
+    -- (a peer review, say) does not count. Into variables of its own: SELECT ... INTO with no row
+    -- sets every target to NULL, which would forget the submission review found above and make
+    -- the insert below collide with it on (submission_id, rubric_id).
+    SELECT ra.id, ra.submission_review_id
+    INTO existing_review_assignment_id, existing_ra_submission_review_id
     FROM public.review_assignments ra
     WHERE ra.assignment_id = this_assignment.id
       AND ra.assignee_profile_id = this_profile_id
       AND ra.submission_id = this_active_submission_id
       AND ra.rubric_id = this_assignment.self_review_rubric_id
     LIMIT 1;
+    existing_submission_review_id := COALESCE(existing_submission_review_id, existing_ra_submission_review_id);
 
     IF existing_review_assignment_id IS NOT NULL THEN
         SELECT ra.completed_at
