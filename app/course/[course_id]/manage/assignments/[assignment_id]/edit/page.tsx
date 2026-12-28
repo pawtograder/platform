@@ -33,7 +33,7 @@ import {
   LateCommitRegradePrompt,
   type LateCommitRegradePromptState
 } from "@/components/assignments/late-commit-regrade-prompt";
-import { useIsInstructor } from "@/hooks/useClassProfiles";
+import { useCapability, useIsInstructor } from "@/hooks/useClassProfiles";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, SelfReviewSettings } from "@/utils/supabase/DatabaseTypes";
@@ -169,8 +169,11 @@ export default function EditAssignment() {
     if (handoutCreatedSinceLoad) void refetchAssignment?.();
   }, [handoutCreatedSinceLoad, refetchAssignment]);
   const [clearUnfinished, setClearUnfinished] = useState(true);
-  // Clearing is only done when it was offered, which needs the counts.
+  // Clearing is only done when it was offered, which needs the counts and the capability
+  // cleanup_unprovisioned_repositories checks.
+  const canClearRepositories = useCapability("manage_student_repositories");
   const hasUnfinishedRepos = health !== null && health.repos_failed + health.repos_pending > 0;
+  const offersClearing = canClearRepositories && hasUnfinishedRepos;
   const [submissionLockState, setSubmissionLockState] = useState<{
     status: SubmissionLockStatus;
     hasSubmissions: boolean;
@@ -1014,7 +1017,7 @@ export default function EditAssignment() {
         // there was nothing to create them from.
         if (
           clearUnfinished &&
-          hasUnfinishedRepos &&
+          offersClearing &&
           isNoRepo &&
           savedSnapshot?.repo_mode &&
           !NO_REPO_MODES.has(savedSnapshot.repo_mode)
@@ -1072,7 +1075,7 @@ export default function EditAssignment() {
       selfReviewSettingLoaded,
       submissionLockState,
       clearUnfinished,
-      hasUnfinishedRepos,
+      offersClearing,
       handoutSetupState,
       updateAsync,
       queryData,
@@ -1119,7 +1122,7 @@ export default function EditAssignment() {
         }
         kindNote={
           stopsCreatingRepositories &&
-          hasUnfinishedRepos && (
+          offersClearing && (
             <Field
               mt={4}
               helperText="Only removes records of repositories that failed because there was nothing to copy. Repositories that exist, and any still being created, are kept."

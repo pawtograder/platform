@@ -51,6 +51,7 @@ const HEALTHY = {
 };
 let mockHealth: Record<string, unknown> = HEALTHY;
 let mockSetupRows: Record<string, unknown> = {};
+let mockCapabilities = new Set(["manage_assignments", "manage_student_repositories"]);
 const mockRpc = jest.fn();
 
 const STABLE_PARAMS = { course_id: "156", assignment_id: "77" };
@@ -91,7 +92,8 @@ jest.mock("@/components/ui/toaster", () => ({
 }));
 jest.mock("@/hooks/useClassProfiles", () => ({
   useClassProfiles: () => STABLE_CLASS_PROFILES,
-  useIsInstructor: () => true
+  useIsInstructor: () => true,
+  useCapability: (name: string) => mockCapabilities.has(name)
 }));
 jest.mock("@/hooks/useCourseController", () => ({
   useCourse: () => STABLE_COURSE,
@@ -231,6 +233,7 @@ beforeEach(() => {
   mockSubmissionCount = 0;
   mockHealth = HEALTHY;
   mockSetupRows = {};
+  mockCapabilities = new Set(["manage_assignments", "manage_student_repositories"]);
   mockSelfReviewFetched = true;
   mockSelfReviewFailed = false;
   mockChecks = null;
@@ -598,6 +601,19 @@ describe("an assignment that can't create its repositories (#1282)", () => {
     const clear = await screen.findByRole("checkbox", { name: /could never be created/ });
     expect(clear).toBeChecked();
     await act(async () => fireEvent.click(clear));
+    await save();
+    expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ repo_mode: "no_submission" });
+    expect(mockRpc).not.toHaveBeenCalledWith("cleanup_unprovisioned_repositories", expect.anything());
+  });
+
+  test("isn't offered to someone without manage_student_repositories, and nothing is cleared", async () => {
+    mockCapabilities = new Set(["manage_assignments"]);
+    render(wrap(<EditAssignment />));
+    expect(await screen.findByText("6 repositories can't be created")).toBeInTheDocument();
+    await waitFor(() => expect(kindRadio("nothing")).not.toBeDisabled());
+    await chooseKind("nothing");
+    expect(await screen.findByText("Save changes to finish")).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /could never be created/ })).not.toBeInTheDocument();
     await save();
     expect(mockRefineOnFinish.mock.calls[0][0]).toMatchObject({ repo_mode: "no_submission" });
     expect(mockRpc).not.toHaveBeenCalledWith("cleanup_unprovisioned_repositories", expect.anything());
