@@ -154,12 +154,57 @@ BEFORE INSERT OR UPDATE ON public.assignment_due_date_exceptions
 FOR EACH ROW
 EXECUTE FUNCTION public.assignment_due_date_exceptions_guard_early_finalization();
 
+-- created_at orders a submitter's exceptions, and the latest finalization stays in force unless a
+-- reopen is dated after it (_active_early_finalization_at below). The column only defaults to
+-- now(), so a client writing through PostgREST could date its own row (say in 2099), after every
+-- finalization still to come. For a client's write (current_user authenticated or anon) the server
+-- sets created_at on INSERT, and no client may change created_at or id afterwards. It sets now(),
+-- the default, so trg_assignment_due_date_exceptions_acquire_lock, which fires after this trigger
+-- (BEFORE triggers fire in name order), still dates the row after any write it waited behind.
+-- SECURITY INVOKER, so current_user is the writer; the SECURITY DEFINER writers
+-- (finalize_submission_early, apply_late_token_extension) run as their owner and leave the default.
+CREATE OR REPLACE FUNCTION public.assignment_due_date_exceptions_server_created_at()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $$
+BEGIN
+  IF current_user NOT IN ('authenticated', 'anon') THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'INSERT' THEN
+    NEW.created_at := now();
+  ELSIF NEW.created_at IS DISTINCT FROM OLD.created_at OR NEW.id IS DISTINCT FROM OLD.id THEN
+    RAISE EXCEPTION 'The created_at and id of a due date exception cannot be changed'
+      USING ERRCODE = 'insufficient_privilege';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.assignment_due_date_exceptions_server_created_at() FROM PUBLIC, anon, authenticated;
+
+CREATE TRIGGER assignment_due_date_exceptions_server_created_at
+BEFORE INSERT OR UPDATE ON public.assignment_due_date_exceptions
+FOR EACH ROW
+EXECUTE FUNCTION public.assignment_due_date_exceptions_server_created_at();
+
 -- When the submitter's latest early finalization happened, or NULL when there is none in force:
--- the latest flagged exception in (created_at, id) order, unless an instructor reopened by
--- granting a positive exception after it (deleting the flagged row also reopens). A group is
--- finalized only by a group-scoped exception: a member's own finalization from before they joined
--- does not finalize the group. p_excluded_exception_ids leaves exceptions out, for "what was the
--- state before these were granted" (the regrade window).
+-- the latest flagged exception in (created_at, id) order, unless it was reopened by a positive
+-- exception after it that a student cannot write (deleting the flagged row also reopens). Students
+-- write only rows whose creator is themselves: the INSERT policy's student branch
+-- (authorize_to_create_own_due_date_extension) requires the caller's own profile as creator, and
+-- for a group membership, and the automatic late token (apply_late_token_extension) records the
+-- pushing student. Staff rows carry the staff member's profile (the policy's staff branch requires
+-- one of the caller's own). So a reopen is a later positive row whose creator is not the student
+-- (individual) or not a member of the group, whether or not it charged tokens. A student's own late
+-- token never reopens, even one dated after the finalization (a row from before this migration,
+-- when tokens were not refused after finalizing). The UI mirror, activeEarlyFinalizationAt in
+-- hooks/useCourseController.tsx, applies the same rule.
+-- A group is finalized only by a group-scoped exception: a member's own finalization from before
+-- they joined does not finalize the group. A student's scope is their individual rows
+-- (assignment_group_id NULL), as the lock trigger and finalize use. p_excluded_exception_ids leaves
+-- exceptions out, for "what was the state before these were granted" (the regrade window).
 --
 -- SECURITY INVOKER with no SET clause: calculate_final_due_date calls it (through _final_due_date)
 -- once per row of the security_invoker views, so it must stay cheap. Every name is
@@ -176,12 +221,12 @@ LANGUAGE sql
 STABLE
 AS $$
   WITH scoped AS (
-    SELECT e.id, e.created_at, e.hours, e.minutes, e.is_early_finalization
+    SELECT e.id, e.created_at, e.hours, e.minutes, e.is_early_finalization, e.creator_id
     FROM public.assignment_due_date_exceptions e
     WHERE e.assignment_id = p_assignment_id
       AND (
         (p_assignment_group_id IS NOT NULL AND e.assignment_group_id = p_assignment_group_id)
-        OR (p_assignment_group_id IS NULL AND e.student_id = p_profile_id)
+        OR (p_assignment_group_id IS NULL AND e.student_id = p_profile_id AND e.assignment_group_id IS NULL)
       )
       AND NOT (e.id = ANY (COALESCE(p_excluded_exception_ids, '{}'::bigint[])))
   ),
@@ -199,6 +244,15 @@ AS $$
     FROM scoped r
     WHERE r.hours::bigint * 60 + r.minutes > 0
       AND (r.created_at, r.id) > (f.created_at, f.id)
+      AND CASE
+            WHEN p_assignment_group_id IS NULL THEN r.creator_id IS DISTINCT FROM p_profile_id
+            ELSE NOT EXISTS (
+              SELECT 1
+              FROM public.assignment_groups_members agm
+              WHERE agm.assignment_group_id = p_assignment_group_id
+                AND agm.profile_id = r.creator_id
+            )
+          END
   );
 $$;
 
