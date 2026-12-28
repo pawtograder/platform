@@ -1415,12 +1415,17 @@ GRANT EXECUTE ON FUNCTION public.finalize_submission_early(bigint, uuid) TO auth
 
 -- ---------------------------------------------------------------------------------------------
 -- 8. submission_set_active
---    Newest body: 20261223200000 §8c (#815). Changes:
+--    Newest body: 20261226110000 §6 (#1544, from #815's 20261223200000 §8c). #1544's refusals are
+--    kept as it wrote them: a row still ingesting, an upload without files, a refused push, and an
+--    individual row of a student now in a group; and a manual choice still cancels every sibling's
+--    deferred activation. Changes:
 --      * NOT-GRADED and staged-preview rows return before any lock (review M2: a staged preview
---        must never be locked after the counter, because apply_deadline_regrade locks it first);
+--        must never be locked after the counter, because apply_deadline_regrade locks it first),
+--        and so do #1544's refusals, which read the same unlocked row;
 --      * the promote lock is taken before the counter (lock order in the header);
 --      * a non-staff caller also takes the exception keys and is refused while an early
---        finalization is in force, and the deadline check runs under those locks.
+--        finalization is in force, and the deadline check runs under those locks (#1544 ran it
+--        unlocked, before the NOT-GRADED check).
 --    The staff check, the deactivation statements and the grants are #815's.
 -- ---------------------------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.submission_set_active(_submission_id bigint)
@@ -1469,6 +1474,40 @@ BEGIN
     -- preview row is locked by apply_deadline_regrade before the counter, so it must not be
     -- touched here after the counter. is_staged only ever goes from true to false.
     IF submission_record.is_staged THEN
+        RETURN FALSE;
+    END IF;
+
+    -- A submission whose files are still being ingested (or never arrived) cannot be made active;
+    -- complete_submission_ingestion_lease activates it once they land. Read unlocked, like the
+    -- checks above: a row that completes meanwhile can be selected again.
+    IF COALESCE(submission_record.ingestion_pending, false) THEN
+        RETURN FALSE;
+    END IF;
+
+    -- Nor a row with nothing to grade, which the switcher and commit history also hide: an
+    -- upload whose files never arrived, or a push-direct row rejected with a workflow error.
+    -- This holds for staff too.
+    IF (submission_record.submitted_via = 'upload'
+        AND NOT EXISTS (SELECT 1 FROM public.submission_files sf WHERE sf.submission_id = submission_record.id))
+       OR (submission_record.submitted_via = 'git'
+           AND COALESCE(submission_record.run_number, 0) = 0
+           AND EXISTS (SELECT 1 FROM public.workflow_run_error wre WHERE wre.submission_id = submission_record.id)) THEN
+        RETURN FALSE;
+    END IF;
+
+    -- Nobody, staff included, can choose an individual row once its student has joined a group on
+    -- this assignment: it would leave them with an active individual and an active group
+    -- submission. trg_guard_individual_active_when_in_group (20260424200000) already raises
+    -- check_violation for this; refusing here first returns FALSE like the other refusals.
+    -- complete_submission_ingestion_lease refuses the same.
+    IF submission_record.assignment_group_id IS NULL
+       AND submission_record.profile_id IS NOT NULL
+       AND EXISTS (
+         SELECT 1
+         FROM public.assignment_groups_members agm
+         WHERE agm.assignment_id = submission_record.assignment_id
+           AND agm.profile_id = submission_record.profile_id
+       ) THEN
         RETURN FALSE;
     END IF;
 
@@ -1549,9 +1588,23 @@ BEGIN
         AND NOT is_staged;
     END IF;
 
+    -- A manual choice wins over a deferred activation still in flight: a sibling that is still
+    -- ingesting must not take over when its files land. Never a staged preview (see above).
+    UPDATE public.submissions s
+    SET activate_on_ingestion_complete = false
+    WHERE s.assignment_id = submission_record.assignment_id
+      AND s.id != _submission_id
+      AND s.activate_on_ingestion_complete
+      AND NOT s.is_staged
+      AND (
+        (submission_record.assignment_group_id IS NOT NULL AND s.assignment_group_id = submission_record.assignment_group_id)
+        OR (submission_record.assignment_group_id IS NULL AND s.assignment_group_id IS NULL AND s.profile_id = submission_record.profile_id)
+      );
+
     -- Set this submission as active
     UPDATE submissions
-    SET is_active = true
+    SET is_active = true,
+        activate_on_ingestion_complete = false
     WHERE id = _submission_id;
 
     RETURN TRUE;
