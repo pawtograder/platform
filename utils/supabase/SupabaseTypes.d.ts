@@ -14777,6 +14777,10 @@ export type Database = {
         };
         Returns: boolean;
       };
+      _enqueue_daily_repo_analytics_refresh: {
+        Args: { p_now: string };
+        Returns: number;
+      };
       _eval_rubric_report_filter: {
         Args: {
           p_check_ids: number[];
@@ -14853,6 +14857,10 @@ export type Database = {
         Args: never;
         Returns: number[];
       };
+      _self_review_readiness_baseline: {
+        Args: { p_coding_due: string; p_submission_id: number };
+        Returns: string;
+      };
       _submission_conflicted_grader_profile_ids: {
         Args: {
           p_assignment_group_id: number;
@@ -14873,6 +14881,14 @@ export type Database = {
       _submission_review_unready_reason: {
         Args: { p_submission_id: number };
         Returns: string;
+      };
+      _sync_group_self_review_due_dates: {
+        Args: { p_assignment_group_id: number; p_assignment_id: number };
+        Returns: undefined;
+      };
+      _sync_individual_self_review_due_dates: {
+        Args: { p_assignment_id: number; p_profile_id: string };
+        Returns: undefined;
       };
       _unassigned_assign_to_student_message: {
         Args: { p_part_names: string[] };
