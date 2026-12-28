@@ -2025,7 +2025,10 @@ export function formatWithTimeZone(date: string, timeZone: string) {
   return `${dateObj.toLocaleString("en-US", { timeZone })} ${offsetStr}`;
 }
 
-type DueDateExceptionOrderFields = Pick<AssignmentDueDateException, "id" | "hours" | "minutes" | "created_at">;
+type DueDateExceptionOrderFields = Pick<
+  AssignmentDueDateException,
+  "id" | "hours" | "minutes" | "created_at" | "is_early_finalization"
+>;
 
 /** Whether `a` comes after `b` in (created_at, id) order. Timestamps are compared as instants, not strings. */
 function isExceptionAfter(a: DueDateExceptionOrderFields, b: DueDateExceptionOrderFields) {
@@ -2036,17 +2039,18 @@ function isExceptionAfter(a: DueDateExceptionOrderFields, b: DueDateExceptionOrd
 
 /**
  * When an early finalization caps these exceptions' deadline, matching _active_early_finalization_at:
- * the latest negative exception in (created_at, id) order, unless a positive exception comes after it
- * (an instructor reopened submissions). Null when nothing is finalized.
+ * the latest exception finalize_submission_early wrote (is_early_finalization) in (created_at, id)
+ * order, unless a positive exception comes after it (an instructor reopened submissions). A
+ * staff-entered negative exception only shortens the deadline. Null when nothing is finalized.
  */
 export function activeEarlyFinalizationAt(exceptions: DueDateExceptionOrderFields[]): Date | null {
-  let latestNegative: DueDateExceptionOrderFields | null = null;
+  let latestFinalization: DueDateExceptionOrderFields | null = null;
   for (const e of exceptions) {
-    if ((e.hours < 0 || e.minutes < 0) && (!latestNegative || isExceptionAfter(e, latestNegative))) {
-      latestNegative = e;
+    if (e.is_early_finalization && (!latestFinalization || isExceptionAfter(e, latestFinalization))) {
+      latestFinalization = e;
     }
   }
-  const finalization = latestNegative;
+  const finalization = latestFinalization;
   if (!finalization) return null;
   const reopened = exceptions.some((e) => e.hours * 60 + e.minutes > 0 && isExceptionAfter(e, finalization));
   return reopened ? null : new Date(finalization.created_at);
@@ -2391,7 +2395,7 @@ export function useAssignmentDueDate(
             : Math.trunc(latest!.minutesExtended / 60),
         lateTokensConsumed: snapshot.tokensUsed ?? localTokens,
         isFinalizedEarly: groupFinalizedAt !== null,
-        hasReopenedFinalization: !groupFinalizedAt && groupRows.some((e) => e.hours < 0 || e.minutes < 0),
+        hasReopenedFinalization: !groupFinalizedAt && groupRows.some((e) => e.is_early_finalization),
         isGroupDueDateLoading: !snapshot.dueDateLoaded && !snapshot.hasSettled,
         isGroupDueDateError: snapshot.hasSettled && !snapshot.dueDateLoaded,
         isGroupTokensLoading: !snapshot.dueDateLoaded || !snapshot.tokensLoaded,
@@ -2434,7 +2438,7 @@ export function useAssignmentDueDate(
       hoursExtended,
       lateTokensConsumed,
       isFinalizedEarly: finalizedAt !== null,
-      hasReopenedFinalization: !finalizedAt && exceptions.some((e) => e.hours < 0 || e.minutes < 0),
+      hasReopenedFinalization: !finalizedAt && exceptions.some((e) => e.is_early_finalization),
       ...notAGroup,
       hasLabScheduling,
       labSectionId,

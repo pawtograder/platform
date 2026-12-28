@@ -163,9 +163,10 @@ const MAX_NAMED_FINALIZED = 5;
 
 /**
  * Split targets into those a bulk action writes for and those skipped because they finalized
- * early. `finalize_submission_early` records finalization as a negative exception on the student,
- * or on the group for a group member, and the autograder only honors it once the due date has
- * passed. An extension moves the due date back out, so it would silently reopen submissions.
+ * early. `finalize_submission_early` records finalization as a negative exception flagged
+ * `is_early_finalization`, on the student, or on the group for a group member; a staff-entered
+ * negative exception only shortens the deadline. An extension after a finalization reopens the
+ * target, so a bulk extension would silently reopen submissions.
  * As in _active_early_finalization_at, a later positive exception has already reopened a target,
  * and only the group's own exceptions finalize a group: a member's individual finalization (for
  * example, one recorded before they joined) does not cap the group's deadline.
