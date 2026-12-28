@@ -4,7 +4,7 @@
 
 import type { Argv } from "yargs";
 import { apiCall } from "@/cli/utils/api";
-import { handleError, logger } from "@/cli/utils/logger";
+import { CLIError, handleError, logger } from "@/cli/utils/logger";
 import { addJsonOption, emitJson, printTable, truncate } from "@/cli/utils/output";
 import { addClassOption, addConfirmOption, parseListArg, requireConfirmation } from "./helpers";
 
@@ -29,12 +29,14 @@ export function buildGroupsCommands(yargs: Argv): Argv {
             return;
           }
           printTable(
-            ["ID", "Name", "Count", "Columns"],
+            ["ID", "Name", "Count", "Summary", "Collapsed", "Columns"],
             groups.map((g) => [
               g.id as number,
               g.name as string,
               g.column_count as number,
-              truncate(((g.columns as Array<{ slug: string }>) ?? []).map((c) => c.slug).join(", "), 60)
+              (g.summary_column_slug as string | null) ?? "-",
+              (g.collapsed_mode as string | null) ?? "auto",
+              truncate(((g.columns as Array<{ slug: string }>) ?? []).map((c) => c.slug).join(", "), 50)
             ])
           );
         } catch (error) {
@@ -54,6 +56,14 @@ export function buildGroupsCommands(yargs: Argv): Argv {
               demandOption: true
             })
             .option("columns", { describe: "Initial column IDs, slugs, or globs", type: "array", demandOption: true })
+            .option("summary-column", {
+              describe: "Column ID, slug, or name shown when the group is collapsed",
+              type: "string"
+            })
+            .option("collapsed-mode", {
+              describe: "How a collapsed group summarizes its items",
+              choices: ["auto", "summary_column", "counts", "latest"] as const
+            })
             .option("dry-run", { describe: "Preview without creating", type: "boolean", default: false })
         ),
       async (args) => {
@@ -63,6 +73,8 @@ export function buildGroupsCommands(yargs: Argv): Argv {
             class: args.class as string,
             name: args.name,
             columns: cols,
+            ...(args.summaryColumn !== undefined ? { summary_column: args.summaryColumn } : {}),
+            ...(args.collapsedMode !== undefined ? { collapsed_mode: args.collapsedMode } : {}),
             dry_run: Boolean(args.dryRun)
           });
           if (emitJson(args, data)) return;
@@ -103,6 +115,59 @@ export function buildGroupsCommands(yargs: Argv): Argv {
               ? `Dry run: would rename group "${data.from}" -> "${data.to}"`
               : `Renamed group to "${(data.group as Record<string, unknown>).name}"`
           );
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "update <group>",
+      "Update a column group's name, summary column, or collapsed display mode",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .positional("group", { describe: "Group ID or current name", type: "string", demandOption: true })
+            .option("name", { describe: "New group name", type: "string" })
+            .option("summary-column", {
+              describe: "Column ID, slug, or name shown when the group is collapsed",
+              type: "string"
+            })
+            .option("clear-summary-column", {
+              describe: "Clear the collapsed summary column",
+              type: "boolean",
+              default: false
+            })
+            .option("collapsed-mode", {
+              describe: "How a collapsed group summarizes its items",
+              choices: ["auto", "summary_column", "counts", "latest"] as const
+            })
+            .option("dry-run", { describe: "Preview changes without saving", type: "boolean", default: false })
+        ),
+      async (args) => {
+        try {
+          if (args.clearSummaryColumn && args.summaryColumn !== undefined) {
+            throw new CLIError("Cannot combine --clear-summary-column with --summary-column.");
+          }
+          const payload: Record<string, unknown> = {
+            class: args.class as string,
+            group: args.group as string,
+            dry_run: Boolean(args.dryRun)
+          };
+          if (args.name !== undefined) payload.name = args.name;
+          if (args.clearSummaryColumn) payload.clear_summary_column = true;
+          else if (args.summaryColumn !== undefined) payload.summary_column = args.summaryColumn;
+          if (args.collapsedMode !== undefined) payload.collapsed_mode = args.collapsedMode;
+
+          const data = await apiCall("gradebook.groups.update", payload);
+          if (emitJson(args, data)) return;
+          const changedKeys = Object.keys((data.changes ?? {}) as Record<string, unknown>);
+          if (changedKeys.length === 0) {
+            logger.info("No changes detected.");
+          } else {
+            logger.success(
+              `${args.dryRun ? "Dry run: would update" : "Updated"} ${changedKeys.join(", ")} on group "${args.group}"`
+            );
+          }
         } catch (error) {
           handleError(error);
         }

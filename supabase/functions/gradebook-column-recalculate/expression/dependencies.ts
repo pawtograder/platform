@@ -3,16 +3,33 @@
  * (lib/gradebookExpressionDependencies.ts), the CLI (cli/utils/gradebookExpressions.ts) and the
  * gradebook-column-inserted hook, so all three store the same `dependencies` for an expression.
  *
- * Imports only mathjs types and minimatch, so Jest, Next.js and Deno all load it.
+ * Imports mathjs types, minimatch and the dependency-free grading-policy helpers, so Jest, Next.js
+ * and Deno all load it.
  */
 import type { ConstantNode, FunctionAssignmentNode, FunctionNode, MathNode, SymbolNode } from "mathjs";
 import { minimatch } from "minimatch";
+import {
+  collectGradingPolicyPatterns,
+  expandSlugPatterns,
+  type GradebookGradingPolicyV1
+} from "../../cli/utils/gradebookPolicySolver.ts";
+import { VALID_GRADING_POLICY_MODES } from "./commonMathFunctions.ts";
 
 export type ExpressionDependencyCandidate = {
   id: number;
   slug: string | null;
   dependencies?: unknown;
+  topic_id?: number | null;
 };
+
+/**
+ * A topic as `grading_policy(...)` dependency expansion needs it: when the policy names a topic's
+ * standing column, the topic's attempt columns are dependencies too, so recalculation runs them
+ * first. The CLI's schema files name them by slug; the database rows link them by id.
+ */
+export type ExpressionDependencyTopic =
+  | { standing_column_slug: string; attempt_slugs: readonly string[] }
+  | { id: number; standing_column_id: number | null };
 
 /** A dependency call that could not be resolved. Each caller words its own message. */
 export type ExpressionDependencyProblem =
@@ -31,6 +48,11 @@ export type ExpressionDependencyProblem =
       functionName: string;
       dependencyKey: "assignments" | "gradebook_columns";
       pattern: string;
+    }
+  | {
+      /** A `grading_policy(...)` call with a bad mode argument, or on a gradebook with no policy. */
+      kind: "grading_policy";
+      message: string;
     };
 
 export type CollectedExpressionDependencies = {
@@ -72,6 +94,15 @@ export type CollectedExpressionDependencies = {
  * column: what they read is returned separately as `prefixOnlyDependencies`, and a call in them
  * that resolves to nothing is still reported in `problems`.
  *
+ * `grading_policy(...)` depends on every column the gradebook's grading policy names (`policy`),
+ * plus the attempt columns of any topic whose standing column it names (`topics`). Without a
+ * policy the call resolves nothing and is reported in `problems`. A call in an eager prefix
+ * statement counts even when the expression doesn't read that statement, because it is evaluated
+ * with every column.
+ *
+ * A dependency function name shadowed by a local parameter or assignment is a local function, not
+ * a dependency.
+ *
  * Throws only when the expression or the prefix fails to parse (the prefix error is prefixed with
  * "Gradebook expression prefix error: ").
  */
@@ -81,8 +112,10 @@ export function collectExpressionDependencies(params: {
   columns: readonly ExpressionDependencyCandidate[];
   assignments: readonly ExpressionDependencyCandidate[];
   expressionPrefix?: string | null;
+  policy?: GradebookGradingPolicyV1 | null;
+  topics?: readonly ExpressionDependencyTopic[];
 }): CollectedExpressionDependencies {
-  const { parse, expr, columns, assignments, expressionPrefix } = params;
+  const { parse, expr, columns, assignments, expressionPrefix, policy, topics } = params;
   const result: CollectedExpressionDependencies = {
     dependencies: {},
     matchedSlugs: { assignments: [], gradebook_columns: [] },
@@ -161,6 +194,34 @@ export function collectExpressionDependencies(params: {
     gradebook_columns: columns
   };
 
+  // The columns grading_policy(...) reads, worked out on the first call that needs them.
+  let gradingPolicyColumns: ExpressionDependencyCandidate[] | null = null;
+  const resolveGradingPolicyColumns = (gradingPolicy: GradebookGradingPolicyV1): ExpressionDependencyCandidate[] => {
+    if (gradingPolicyColumns) return gradingPolicyColumns;
+    const matchedSlugSet = new Set(
+      expandSlugPatterns(
+        collectGradingPolicyPatterns(gradingPolicy),
+        columns.map((c) => c.slug).filter((s): s is string => s !== null)
+      ).slugs
+    );
+    for (const topic of topics ?? []) {
+      if ("standing_column_slug" in topic) {
+        if (matchedSlugSet.has(topic.standing_column_slug)) {
+          for (const attemptSlug of topic.attempt_slugs) matchedSlugSet.add(attemptSlug);
+        }
+      } else if (topic.standing_column_id != null) {
+        const standing = columns.find((c) => c.id === topic.standing_column_id);
+        if (standing?.slug && matchedSlugSet.has(standing.slug)) {
+          for (const col of columns) {
+            if (col.topic_id === topic.id && col.slug) matchedSlugSet.add(col.slug);
+          }
+        }
+      }
+    }
+    gradingPolicyColumns = columns.filter((c) => c.slug !== null && matchedSlugSet.has(c.slug));
+    return gradingPolicyColumns;
+  };
+
   const visited = new Set<string>();
   const queue: MathNode[] = [exprNode];
   // Follow a prefix name the walk reaches: every helper and value statement that binds it.
@@ -208,11 +269,47 @@ export function collectExpressionDependencies(params: {
     if (node.type === "FunctionNode") {
       const fnNode = node as FunctionNode;
       const functionName = fnNode.fn.name;
+      if (functionName === "grading_policy" && !shadowed.has(functionName)) {
+        if (fnNode.args.length > 1) {
+          result.problems.push({
+            kind: "grading_policy",
+            message: "grading_policy() accepts at most one optional mode argument"
+          });
+          return;
+        }
+        if (fnNode.args.length === 1) {
+          const arg0 = fnNode.args[0];
+          const modeVal: unknown = arg0?.type === "ConstantNode" ? (arg0 as ConstantNode).value : undefined;
+          if (typeof modeVal !== "string" || !(VALID_GRADING_POLICY_MODES as readonly string[]).includes(modeVal)) {
+            result.problems.push({
+              kind: "grading_policy",
+              message: `grading_policy() mode must be one of: ${VALID_GRADING_POLICY_MODES.join(", ")}`
+            });
+            return;
+          }
+        }
+        if (!policy) {
+          result.problems.push({
+            kind: "grading_policy",
+            message: "grading_policy() requires a grading policy to be configured on this gradebook"
+          });
+          return;
+        }
+        // Unlike a gradebook_columns(...) read, a grading_policy() call reached from an unread eager
+        // prefix statement is still a real dependency. The whole prefix runs with every column, and
+        // the processor evaluates the policy once per row and caches the result. So this column must
+        // run after every policy column, and a policy column that runs the prefix is a cycle.
+        for (const d of resolveGradingPolicyColumns(policy)) {
+          usedDependencies.gradebook_columns.add(d.id);
+          if (d.slug !== null) matchedSlugs.gradebook_columns.add(d.slug);
+        }
+        return;
+      }
       // assignment_released("slug") reads the same assignment as assignments("slug"), so it records
       // an "assignments" dependency. It takes an exact slug: its key is never expanded as a glob.
       const releaseCheck = functionName === "assignment_released";
       const dependencyKey = releaseCheck ? "assignments" : functionName;
-      if (dependencyKey === "assignments" || dependencyKey === "gradebook_columns") {
+      if ((dependencyKey === "assignments" || dependencyKey === "gradebook_columns") && !shadowed.has(functionName)) {
         const firstArg = fnNode.args[0];
         const literal: unknown = firstArg?.type === "ConstantNode" ? (firstArg as ConstantNode).value : undefined;
         if (typeof literal !== "string") {
@@ -426,14 +523,18 @@ export function extractAndValidateExpressionDependencies(params: {
   columns: readonly ExpressionDependencyCandidate[];
   assignments: readonly ExpressionDependencyCandidate[];
   expressionPrefix?: string | null;
+  policy?: GradebookGradingPolicyV1 | null;
+  topics?: readonly ExpressionDependencyTopic[];
 }): Record<string, number[]> | null {
   const collected = collectExpressionDependencies(params);
   const errors = collected.problems.map((p) =>
-    p.kind === "non_literal"
-      ? p.releaseCheck
-        ? `${p.functionName}(${p.shown}) must name its assignment with a string literal slug, e.g. ${p.functionName}("hw-1")`
-        : `${p.functionName}(${p.shown}) must name its dependency with a string literal slug or glob, e.g. ${p.functionName}("hw-*")`
-      : `Invalid dependency: ${p.pattern} for function ${p.functionName}`
+    p.kind === "grading_policy"
+      ? p.message
+      : p.kind === "non_literal"
+        ? p.releaseCheck
+          ? `${p.functionName}(${p.shown}) must name its assignment with a string literal slug, e.g. ${p.functionName}("hw-1")`
+          : `${p.functionName}(${p.shown}) must name its dependency with a string literal slug or glob, e.g. ${p.functionName}("hw-*")`
+        : `Invalid dependency: ${p.pattern} for function ${p.functionName}`
   );
   const columnDeps = collected.dependencies.gradebook_columns;
   if (errors.length === 0 && columnDeps && dependencyCycleToSelf(params.columnId, columnDeps, params.columns)) {

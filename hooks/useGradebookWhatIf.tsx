@@ -1,4 +1,4 @@
-import { GradebookColumnStudent, GradebookColumnWithEntries } from "@/utils/supabase/DatabaseTypes";
+import { GradebookColumn, GradebookColumnStudent, GradebookColumnWithEntries } from "@/utils/supabase/DatabaseTypes";
 import { all, create, FunctionNode, MathNode } from "mathjs";
 import { minimatch } from "minimatch";
 import React, { createContext, useContext, useEffect, useRef, useState } from "react";
@@ -13,6 +13,7 @@ import {
   assignmentRoundReleased,
   cellReleasedToStudent,
   dedupeIncompleteValues,
+  isOptionalForCompleteness,
   pushMissingDependenciesToContext
 } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
 import {
@@ -22,20 +23,27 @@ import {
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
 import type { IncompleteValuesAdvice } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
 import {
+  evaluateGradingPolicy,
+  isColumnClosed,
+  policyGradeToNumericRank,
+  type GradingPolicyStudentValue
+} from "@/lib/gradebookGradingPolicy";
+import {
   assignmentPublicScoresBySlug,
   expressionsCallFunction,
   whatIfCellInputs,
-  whatIfCellInputsChanged,
   type AssignmentPublicScoresBySlug
 } from "@/lib/gradebookReleaseStatus";
 
 const TRACE_WHAT_IF_CALCULATIONS = false;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export type ExpressionContext = {
   student_id: string;
   is_private_calculation: boolean;
   incomplete_values: IncompleteValuesAdvice | null;
   incomplete_values_policy: "assume_max" | "assume_zero" | "report_only";
+  evaluateGradingPolicy?: (mode: string) => number | undefined;
   scope: Sentry.Scope;
   class_id: number;
 };
@@ -62,6 +70,7 @@ export type GradebookColumnStudentWithMaxScore = Omit<GradebookColumnStudent, "s
   score: number | null;
   max_score: number;
   column_slug: string;
+  optional_for_completeness?: boolean;
   /** Actual per-student release flag prior to what-if/override substitutions. See `is_released(...)`. */
   is_released?: boolean;
 };
@@ -76,7 +85,7 @@ export class GradebookWhatIfController {
   private _subscribers: (() => void)[] = [];
   // Tracks columns explicitly set by user input (vs derived what-if values).
   private _userSetWhatIfColumns = new Set<number>();
-  private _gradebookUnsubscribe: (() => void) | null = null;
+  private _unsubscribes: (() => void)[] = [];
   private _assignments: AssignmentForStudentDashboard[] = [];
   // Per-assignment slug → review round → public (released) score, loaded from
   // submissions_with_reviews_by_round_for_assignment when any column uses assignment_released().
@@ -85,10 +94,11 @@ export class GradebookWhatIfController {
   private _assignmentReleaseSeq = 0;
   // Pending throttled refresh of the release map (see scheduleAssignmentReleaseRefresh).
   private _assignmentReleaseTimer: ReturnType<typeof setTimeout> | null = null;
-  // Per column, the cell's released flag last seen, which is_released(...) reads.
-  private _releasedByColumn = new Map<number, boolean>();
   // Track shown errors to avoid spamming the user with duplicate toasts (scoped per controller instance)
   private _shownExpressionErrors = new Set<string>();
+  private _closesAtTimer: ReturnType<typeof setTimeout> | null = null;
+  private _closedColumnIds = new Set<number>();
+  private _cleanedUp = false;
 
   constructor(
     private gradebookController: GradebookController,
@@ -138,7 +148,6 @@ export class GradebookWhatIfController {
       const columnStudent = this.gradebookController.getGradebookColumnStudent(column.id, this.private_profile_id);
       // Initialize grade entry for all columns, even if student doesn't have an existing entry
       const gradebookScore = columnStudent ? whatIfCellInputs(columnStudent).score : undefined;
-      this._releasedByColumn.set(column.id, columnStudent?.released === true);
 
       this._grades[column.id] = {
         what_if: undefined,
@@ -153,54 +162,146 @@ export class GradebookWhatIfController {
   }
 
   private setupGradebookListener() {
-    // Subscribe to gradebook column student changes for this specific student
-    this._gradebookUnsubscribe = this.gradebookController.subscribeColumnsForStudent(
-      this.private_profile_id,
-      (students) => {
-        let hasChanges = false;
-        const changedColumnIds: number[] = [];
-
-        for (const student of students) {
-          const inputs = whatIfCellInputs(student);
-          const gradebookScore = inputs.score;
-          const existingGrade = this._grades[student.gradebook_column_id];
-          const previous = existingGrade
-            ? {
-                score: existingGrade.gradebook_score,
-                released: this._releasedByColumn.get(student.gradebook_column_id) ?? false
-              }
-            : undefined;
-          // A release-only change (for example of a cell with no score) still changes what
-          // is_released(...) returns to the columns that depend on it.
-          if (whatIfCellInputsChanged(previous, inputs)) {
-            this._releasedByColumn.set(student.gradebook_column_id, inputs.released);
-            if (!existingGrade) {
-              this._grades[student.gradebook_column_id] = {
-                what_if: undefined,
-                report_only: undefined,
-                assume_max: undefined,
-                assume_zero: undefined,
-                gradebook_score: gradebookScore
-              };
-            } else {
-              existingGrade.gradebook_score = gradebookScore;
+    type DependencyGrade = Pick<GradebookColumnStudent, "released" | "is_missing" | "is_excused"> & {
+      score: number | undefined;
+    };
+    let previousGrades = new Map<number, DependencyGrade>();
+    this._unsubscribes.push(
+      this.gradebookController.subscribeColumnsForStudent(this.private_profile_id, (students) => {
+        const grades = new Map<number, DependencyGrade>(
+          students.map((student) => [
+            student.gradebook_column_id,
+            {
+              score: student.score_override ?? student.score ?? undefined,
+              released: student.released,
+              is_missing: student.is_missing,
+              is_excused: student.is_excused
             }
-            hasChanges = true;
-            changedColumnIds.push(student.gradebook_column_id);
-          }
+          ])
+        );
+        const changed = new Set<number>();
+        for (const [id, grade] of grades) {
+          const prev = previousGrades.get(id);
+          if (
+            !prev ||
+            prev.score !== grade.score ||
+            prev.released !== grade.released ||
+            prev.is_missing !== grade.is_missing ||
+            prev.is_excused !== grade.is_excused
+          )
+            changed.add(id);
         }
+        for (const id of previousGrades.keys()) {
+          if (!grades.has(id)) changed.add(id);
+        }
+        previousGrades = grades;
+        if (!changed.size) return;
+        for (const id of changed) {
+          this._grades[id] = {
+            what_if: this._grades[id]?.what_if,
+            report_only: this._grades[id]?.report_only,
+            assume_max: this._grades[id]?.assume_max,
+            assume_zero: this._grades[id]?.assume_zero,
+            gradebook_score: grades.get(id)?.score
+          };
+        }
+        this.recalculateDependentColumns([...changed]);
+        this.notify();
+        // A review release reaches the student as a change to an assignment column's cell, so
+        // reload what assignment_released(...) reads too.
+        if (this.usesAssignmentReleased()) this.scheduleAssignmentReleaseRefresh();
+      })
+    );
 
-        // If there were changes, recalculate any what-if grades that depend on these columns
-        if (hasChanges) {
-          this.recalculateDependentColumns(changedColumnIds);
-          // recalculate() replaces grade objects; useWhatIfGrade only sees them once notified.
-          this.notify();
-          // A review release reaches the student as a change to an assignment column's cell, so
-          // reload what assignment_released(...) reads too.
-          if (this.usesAssignmentReleased()) this.scheduleAssignmentReleaseRefresh();
+    const columnStateKey = (column: GradebookColumn) =>
+      `${Boolean(column.optional_for_completeness)}|${Boolean(column.is_locked)}|${column.closes_at ?? ""}`;
+    const stateById = (columns: GradebookColumn[]) =>
+      new Map(columns.map((column) => [column.id, columnStateKey(column)]));
+    let previousColumnState = stateById(this.gradebookController.columns);
+    const initialNowMs = Date.now();
+    this._syncClosedColumnIds(this.gradebookController.columns, initialNowMs);
+    this._scheduleNextClosesAtTimer(initialNowMs);
+    this._unsubscribes.push(
+      this.gradebookController.gradebook_columns.list((columns) => {
+        const nowMs = Date.now();
+        const next = stateById(columns);
+        const changed = [...next.keys()].filter(
+          (id) => previousColumnState.has(id) && previousColumnState.get(id) !== next.get(id)
+        );
+        previousColumnState = next;
+        const newlyClosed = this._syncClosedColumnIds(columns, nowMs);
+        this._scheduleNextClosesAtTimer(nowMs);
+        const toRecalc = newlyClosed.length > 0 ? Array.from(new Set([...changed, ...newlyClosed])) : changed;
+        if (!toRecalc.length) return;
+        this.recalculateDependentColumns(toRecalc);
+        this.notify();
+      }).unsubscribe
+    );
+  }
+
+  private _syncClosedColumnIds(columns: readonly GradebookColumn[], nowMs: number = Date.now()): number[] {
+    const nextClosed = new Set<number>();
+    const newlyClosed: number[] = [];
+    for (const column of columns) {
+      if (isColumnClosed(column, nowMs)) {
+        nextClosed.add(column.id);
+        if (!this._closedColumnIds.has(column.id)) {
+          newlyClosed.push(column.id);
         }
       }
-    );
+    }
+    this._closedColumnIds = nextClosed;
+    return newlyClosed;
+  }
+
+  private _clearClosesAtTimer() {
+    if (this._closesAtTimer !== null) {
+      clearTimeout(this._closesAtTimer);
+      this._closesAtTimer = null;
+    }
+  }
+
+  private _scheduleNextClosesAtTimer(nowMs: number = Date.now()) {
+    this._clearClosesAtTimer();
+    if (this._cleanedUp) return;
+    let earliestMs: number | null = null;
+    for (const column of this.gradebookController.columns) {
+      if (column.is_locked || !column.closes_at) continue;
+      const closesMs = Date.parse(column.closes_at);
+      if (!Number.isFinite(closesMs) || closesMs <= nowMs) continue;
+      if (earliestMs === null || closesMs < earliestMs) {
+        earliestMs = closesMs;
+      }
+    }
+    if (earliestMs === null) return;
+    const remainingMs = earliestMs - nowMs;
+    const delayMs = remainingMs > MAX_TIMEOUT_MS ? MAX_TIMEOUT_MS : Math.max(0, remainingMs);
+    this._closesAtTimer = setTimeout(() => {
+      this._handleClosesAtTick();
+    }, delayMs);
+  }
+
+  private _handleClosesAtTick() {
+    this._closesAtTimer = null;
+    if (this._cleanedUp) return;
+    const nowMs = Date.now();
+    const allColumns = this.gradebookController.columns;
+    const newlyClosedIds: number[] = [];
+    const nextClosedIds = new Set<number>();
+    for (const column of allColumns) {
+      if (isColumnClosed(column, nowMs)) {
+        nextClosedIds.add(column.id);
+        if (!this._closedColumnIds.has(column.id)) {
+          newlyClosedIds.push(column.id);
+        }
+      }
+    }
+    this._closedColumnIds = nextClosedIds;
+    if (newlyClosedIds.length > 0) {
+      this.recalculateDependentColumns(newlyClosedIds);
+      this.notify();
+    }
+    this._scheduleNextClosesAtTimer(nowMs);
   }
 
   /** Whether a score expression or the gradebook expression_prefix calls assignment_released(...). */
@@ -346,6 +447,18 @@ export class GradebookWhatIfController {
     this.notify();
   }
 
+  /** Columns the student set a hypothetical value on (not the values derived from them). */
+  getUserSetColumnIds(): number[] {
+    return [...this._userSetWhatIfColumns];
+  }
+
+  /** Drop every hypothetical value, returning the page to the released grades. */
+  clearAll() {
+    for (const columnId of [...this._userSetWhatIfColumns]) {
+      this.clearGrade(columnId);
+    }
+  }
+
   // Clear what-if grades for a column
   clearGrade(columnId: number) {
     const existingGrade = this._grades[columnId];
@@ -408,7 +521,8 @@ export class GradebookWhatIfController {
             let score: number | undefined;
             const actualReleased = columnStudent?.released ?? false;
             let released = actualReleased;
-            let is_missing = columnStudent?.is_missing ?? true;
+            let is_missing = columnStudent?.is_missing ?? false;
+            const isExcused = columnStudent?.is_excused ?? false;
             if (TRACE_WHAT_IF_CALCULATIONS) {
               console.log("===========Getting Score For Column =============");
               console.log("columnStudent", columnStudent);
@@ -419,18 +533,25 @@ export class GradebookWhatIfController {
               console.log("================================================");
             }
 
-            if (columnStudent?.score_override !== null && columnStudent?.score_override !== undefined) {
-              score = columnStudent.score_override;
+            const isClosed = isColumnClosed(thisColumn);
+            const hasScoreOverride = columnStudent?.score_override != null;
+            const hasExplicitWhatIf = whatIfVal?.what_if !== undefined && whatIfVal.what_if !== null;
+            const hasStoredScore = columnStudent?.score != null;
+            const isClosedBlank = isClosed && !isExcused && !hasScoreOverride && !hasExplicitWhatIf && !hasStoredScore;
+
+            if (isExcused) {
+              score = columnStudent?.score_override ?? columnStudent?.score ?? undefined;
+            } else if (hasScoreOverride) {
+              score = columnStudent.score_override!;
               is_missing = false;
               released = true;
-              if (incompleteValues) {
-                delete incompleteValues.missing;
-                delete incompleteValues.not_released;
-              }
-            } else if (whatIfVal?.what_if !== undefined && whatIfVal.what_if !== null) {
-              score = whatIfVal.what_if;
+            } else if (hasExplicitWhatIf) {
+              score = whatIfVal!.what_if!;
               is_missing = false;
               released = true;
+            } else if (isClosedBlank) {
+              score = undefined;
+              is_missing = true;
             } else if (!released && context.incomplete_values_policy !== "report_only") {
               if (context.incomplete_values_policy === "assume_max") {
                 is_missing = false;
@@ -449,15 +570,18 @@ export class GradebookWhatIfController {
                   score = 0;
                 }
               }
-            } else if (columnStudent?.score !== null && columnStudent?.score !== undefined) {
-              score = columnStudent.score;
+            } else if (hasStoredScore) {
+              score = columnStudent.score!;
             } else {
               score = undefined;
             }
 
-            const ret: GradebookColumnStudentWithMaxScore = {
-              is_missing: is_missing,
-              is_excused: false,
+            const effectiveMissing = is_missing || (isClosed && (score === undefined || score === null) && !isExcused);
+            const existingIncompleteValues = columnStudent?.score_override != null ? null : incompleteValues;
+            const ret: GradebookColumnStudentWithMaxScore & { is_closed?: boolean } = {
+              is_missing: effectiveMissing,
+              is_closed: isClosed,
+              is_excused: isExcused,
               is_droppable: true,
               score: score ?? null,
               score_override: null,
@@ -472,15 +596,18 @@ export class GradebookWhatIfController {
               score_override_note: null,
               student_id: this.private_profile_id,
               max_score: thisColumn?.max_score ?? 0,
-              incomplete_values: incompleteValues,
+              incomplete_values: existingIncompleteValues,
               is_private: false,
               is_recalculating: false,
               column_slug: thisColumn!.slug!,
-              updated_at: column.updated_at
+              updated_at: column.updated_at,
+              optional_for_completeness: thisColumn.optional_for_completeness ?? false
             };
+            // A column marked optional_for_completeness never makes its dependents incomplete:
+            // not when it is blank, missing or unreleased, and not through what it depends on.
+            const optionalForCompleteness = isOptionalForCompleteness(ret);
             //Find any not released or missing values that this column depends on
-            const existingIncompleteValues = this.getIncompleteValues(columnId);
-            if (existingIncompleteValues && ret.score_override === null) {
+            if (existingIncompleteValues && !isExcused && !optionalForCompleteness) {
               if (existingIncompleteValues.missing?.gradebook_columns) {
                 if (!context.incomplete_values) {
                   context.incomplete_values = {};
@@ -512,7 +639,13 @@ export class GradebookWhatIfController {
             }
 
             // Track not-released values when the dependency has no score yet.
-            if (!ret.released && !ret.is_private && (score === null || score === undefined)) {
+            if (
+              !optionalForCompleteness &&
+              !isExcused &&
+              !ret.released &&
+              !ret.is_private &&
+              (score === null || score === undefined)
+            ) {
               if (!context.incomplete_values) {
                 context.incomplete_values = {};
               }
@@ -524,7 +657,12 @@ export class GradebookWhatIfController {
               }
               context.incomplete_values.not_released.gradebook_columns.push(ret.column_slug!);
             }
-            pushMissingDependenciesToContext(context, ret);
+            // Avoid classifying an unreleased open blank as `missing` (it is already recorded
+            // under `not_released` above); only push to `missing` when released, private, explicitly
+            // missing, or closed-blank.
+            if (ret.released || ret.is_private || ret.is_missing) {
+              pushMissingDependenciesToContext(context, ret);
+            }
             return ret;
           };
           if (matchingColumns.length === 1 && !slug.includes("*")) {
@@ -621,12 +759,50 @@ export class GradebookWhatIfController {
           assume_zero: undefined,
           gradebook_score: this._grades[columnId]?.gradebook_score
         };
+        const evaluateGradingPolicyForWhatIf = (mode: string): number | undefined => {
+          const gradingPolicy = this.gradebookController.gradingPolicy;
+          if (!gradingPolicy) return undefined;
+          const topics = this.gradebookController.gradebook_topics?.rows ?? [];
+          const studentValues: Record<string, GradingPolicyStudentValue> = {};
+          for (const c of allColumns) {
+            const gcs = this.gradebookController.getGradebookColumnStudent(c.id, this.private_profile_id);
+            const actual = gcs ? (gcs.score_override ?? gcs.score ?? null) : null;
+            const isOverridden = gcs?.score_override != null;
+            const isExcused = Boolean(gcs?.is_excused);
+            const hypothetical = this._grades[c.id]?.what_if;
+            const isWhatIf =
+              !isOverridden &&
+              !isExcused &&
+              hypothetical !== undefined &&
+              hypothetical !== null &&
+              hypothetical !== actual;
+            studentValues[c.slug] = {
+              score: isWhatIf ? hypothetical : actual,
+              score_override: isWhatIf ? null : (gcs?.score_override ?? null),
+              is_missing: isWhatIf ? false : Boolean(gcs?.is_missing),
+              is_excused: isExcused
+            };
+          }
+          const ev = evaluateGradingPolicy(gradingPolicy, allColumns, studentValues, { topics });
+          const grade =
+            mode === "highest_reachable"
+              ? ev.headlineGrade
+              : mode === "without_bonuses" || mode === "base_highest_reachable"
+                ? ev.baseHeadlineGrade
+                : mode === "earned_pre_cap"
+                  ? ev.earnedPreCapGrade
+                  : ev.earnedGrade;
+          const rank = policyGradeToNumericRank(gradingPolicy, grade);
+          return rank === null ? undefined : rank;
+        };
+
         for (const policy of ["assume_max", "assume_zero", "report_only"]) {
           const context: ExpressionContext = {
             student_id: this.private_profile_id,
             is_private_calculation: false,
             incomplete_values: {},
             incomplete_values_policy: policy as "assume_max" | "assume_zero" | "report_only",
+            evaluateGradingPolicy: evaluateGradingPolicyForWhatIf,
             scope: new Sentry.Scope(),
             class_id: this.gradebookController.class_id
           };
@@ -736,10 +912,10 @@ export class GradebookWhatIfController {
 
   // Cleanup method to unsubscribe from gradebook listener
   cleanup() {
-    if (this._gradebookUnsubscribe) {
-      this._gradebookUnsubscribe();
-      this._gradebookUnsubscribe = null;
-    }
+    this._cleanedUp = true;
+    this._clearClosesAtTimer();
+    for (const unsubscribe of this._unsubscribes) unsubscribe();
+    this._unsubscribes = [];
     if (this._assignmentReleaseTimer) {
       clearTimeout(this._assignmentReleaseTimer);
       this._assignmentReleaseTimer = null;

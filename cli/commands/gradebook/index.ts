@@ -8,11 +8,13 @@
  *   pawtograder gradebook features -c <class> [--enable <feature> | --disable <feature>] [--dry-run]
  *   pawtograder gradebook export -c <class> [--format csv|json|ndjson] [--columns ...] [--render-expressions] [-o file]
  *   pawtograder gradebook import -c <class> --file <grades.csv|json|ndjson> [--dry-run] [--wait]
- *   pawtograder gradebook columns <list|get|create|update|delete|release|unrelease|reorder|move|auto-layout|convert-missing|validate-expression>
- *   pawtograder gradebook groups <list|create|rename|delete|add-columns|remove-columns|auto-group>
+ *   pawtograder gradebook columns <list|get|create|update|delete|release|unrelease|lock|unlock|reorder|move|auto-layout|convert-missing|validate-expression|test-expression>
+ *   pawtograder gradebook groups <list|create|update|rename|delete|add-columns|remove-columns|auto-group>
  *   pawtograder gradebook topics <list|create|rename|delete|set-attempt|remove-attempt|set-standing|suggest>
  *   pawtograder gradebook cells <list|set>
- *   pawtograder gradebook schema <export|apply>
+ *   pawtograder gradebook policy <get|validate|test|set|clear>
+ *   pawtograder gradebook schema <export|simulate|apply>
+ *   pawtograder gradebook history -c <class> [--scope all|policy|columns|groups|topics] [--search ...] [--limit 50]
  *   pawtograder gradebook recalc <status|trigger|wait>
  */
 
@@ -22,11 +24,12 @@ import type { Argv } from "yargs";
 import { apiCall } from "@/cli/utils/api";
 import { streamApiCall } from "@/cli/utils/streamApi";
 import { CLIError, handleError, logger } from "@/cli/utils/logger";
-import { addJsonOption, emitJson } from "@/cli/utils/output";
+import { addJsonOption, emitJson, printTable, truncate } from "@/cli/utils/output";
 import { buildColumnsCommands } from "./columns";
 import { buildGroupsCommands } from "./groups";
 import { buildTopicsCommands } from "./topics";
 import { buildCellsCommands } from "./cells";
+import { buildPolicyCommands } from "./policy";
 import { buildSchemaCommands } from "./schema";
 import { buildRecalcCommands } from "./recalc";
 import {
@@ -107,7 +110,10 @@ export const builder = (yargs: Argv) => {
     .command("groups", "Manage gradebook column groups", (y) => buildGroupsCommands(y))
     .command("topics", "Manage gradebook topics, attempts, and standing rules", (y) => buildTopicsCommands(y))
     .command("cells", "Inspect and update individual or filtered gradebook cells", (y) => buildCellsCommands(y))
-    .command("schema", "Declarative YAML/JSON export and diff/apply for gradebook structure", (y) =>
+    .command("policy", "Inspect, validate, test, set, or clear the gradebook grading policy (ladders & triage)", (y) =>
+      buildPolicyCommands(y)
+    )
+    .command("schema", "Declarative YAML/JSON export, simulate, and diff/apply for gradebook structure", (y) =>
       buildSchemaCommands(y)
     )
     .command("recalc", "Inspect, trigger, and wait on background gradebook recalculations", (y) =>
@@ -136,12 +142,20 @@ export const builder = (yargs: Argv) => {
           logger.info(
             `Expression prefix: ${gb.expression_prefix ? `${String(gb.expression_prefix).length} chars` : "(none)"}`
           );
+          const policySummary = gb.grading_policy_summary as Record<string, unknown> | null | undefined;
+          logger.info(
+            `Grading policy: ${
+              policySummary
+                ? `${policySummary.tier_count ?? 0} tiers, ${policySummary.modifier_count ?? 0} modifiers (${policySummary.bonus_projection_mode ?? "assume_available"})`
+                : "(none)"
+            }`
+          );
           logger.blank();
           logger.info(
             `Features: column-groups=${features["gradebook-column-groups"] ? "on" : "off"}, topics=${features["gradebook-topics"] ? "on" : "off"}, what-if=${features["gradebook-what-if"] ? "on" : "off"}`
           );
           logger.info(
-            `Columns: ${counts.columns} total (${counts.manual_columns} manual, ${counts.calculated_columns} calculated, ${counts.released_columns} released, ${counts.instructor_only_columns} instructor-only)`
+            `Columns: ${counts.columns} total (${counts.manual_columns} manual, ${counts.calculated_columns} calculated, ${counts.released_columns} released, ${counts.instructor_only_columns} instructor-only, ${counts.scaled_columns ?? 0} scaled, ${counts.locked_columns ?? 0} locked, ${counts.pinned_columns ?? 0} pinned)`
           );
           logger.info(
             `Groups: ${counts.groups}  |  Topics: ${counts.topics}  |  Active students: ${counts.active_students}`
@@ -295,7 +309,13 @@ export const builder = (yargs: Argv) => {
             default: false
           })
           .option("render-expressions", {
-            describe: "Evaluate column render expressions server-side",
+            describe: "Evaluate column render expressions and categorical scale labels server-side",
+            type: "boolean",
+            default: false
+          })
+          .option("include-policy", {
+            describe:
+              "Append grading policy summary columns (Policy Earned, Policy Highest Reachable, Policy Without Bonuses, Policy Flags)",
             type: "boolean",
             default: false
           }),
@@ -317,6 +337,7 @@ export const builder = (yargs: Argv) => {
           const students = parseListArg(args.student);
 
           let exportColumns: Array<{ slug: string; name: string }> = [];
+          let includePolicyInExport = false;
           let jsonStarted = false;
           let jsonRowCount = 0;
           let ended = false;
@@ -334,7 +355,8 @@ export const builder = (yargs: Argv) => {
               view: args.view,
               include_dropped: Boolean(args.includeDropped),
               include_metadata: format !== "csv" && Boolean(args.includeMetadata),
-              render_expressions: Boolean(args.renderExpressions)
+              render_expressions: Boolean(args.renderExpressions),
+              include_policy: Boolean(args.includePolicy)
             }
           });
 
@@ -346,6 +368,7 @@ export const builder = (yargs: Argv) => {
             }
             if (kind === "metadata") {
               exportColumns = (record.columns as Array<{ slug: string; name: string }>) ?? [];
+              includePolicyInExport = Boolean(record.include_policy);
               if (format === "csv") {
                 const header = formatCsvRow([
                   "Name",
@@ -354,7 +377,10 @@ export const builder = (yargs: Argv) => {
                   "Course Section",
                   "Lab Section",
                   "Tags",
-                  ...exportColumns.map((c) => c.name)
+                  ...exportColumns.map((c) => c.name),
+                  ...(includePolicyInExport
+                    ? ["Policy Earned", "Policy Highest Reachable", "Policy Without Bonuses", "Policy Flags"]
+                    : [])
                 ]);
                 await writeChunk(out, header + "\n");
               } else if (format === "ndjson") {
@@ -370,12 +396,26 @@ export const builder = (yargs: Argv) => {
                 await writeChunk(out, JSON.stringify(record) + "\n");
               } else if (format === "json") {
                 const prefix = jsonRowCount > 0 ? ",\n" : "\n";
-                await writeChunk(out, prefix + JSON.stringify({ ...(record.student as object), cells: record.cells }));
+                await writeChunk(
+                  out,
+                  prefix +
+                    JSON.stringify({
+                      ...(record.student as object),
+                      cells: record.cells,
+                      ...(record.policy ? { policy: record.policy } : {})
+                    })
+                );
                 jsonRowCount++;
               } else if (format === "csv") {
                 const st = (record.student ?? {}) as Record<string, unknown>;
                 const cells = (record.cells ?? {}) as Record<string, unknown>;
                 const tags = Array.isArray(st.tags) ? st.tags.join(" ") : "";
+                const policy = (record.policy ?? null) as {
+                  earned?: string;
+                  highest_reachable?: string;
+                  without_bonuses?: string;
+                  flags?: string[];
+                } | null;
                 const rowFields = [
                   st.name ?? "",
                   st.email ?? "",
@@ -391,7 +431,15 @@ export const builder = (yargs: Argv) => {
                       return obj.rendered ?? obj.effective_score ?? "";
                     }
                     return val;
-                  })
+                  }),
+                  ...(includePolicyInExport
+                    ? [
+                        policy?.earned ?? "",
+                        policy?.highest_reachable ?? "",
+                        policy?.without_bonuses ?? "",
+                        Array.isArray(policy?.flags) ? policy.flags.join("; ") : ""
+                      ]
+                    : [])
                 ];
                 await writeChunk(out, formatCsvRow(rowFields) + "\n");
               }
@@ -706,6 +754,82 @@ export const builder = (yargs: Argv) => {
           if (plan.unmappedColumns.length > 0) {
             logger.warning(
               `Skipped ${plan.unmappedColumns.length} unmapped column(s): ${plan.unmappedColumns.join(", ")}`
+            );
+          }
+        } catch (error) {
+          handleError(error);
+        }
+      }
+    )
+    .command(
+      "history",
+      "Inspect audited gradebook configuration changes (policy, columns, groups, topics)",
+      (y) =>
+        addJsonOption(
+          addClassOption(y)
+            .option("scope", {
+              describe: "Filter history scope",
+              choices: ["all", "policy", "columns", "groups", "topics"] as const,
+              default: "all"
+            })
+            .option("search", { describe: "Filter by slug, name, field, or staff actor", type: "string" })
+            .option("limit", { describe: "Maximum rows to return (up to 200)", type: "number", default: 50 })
+            .option("before", { describe: "Cursor ISO timestamp for pagination (from previous page)", type: "string" })
+            .option("before-id", { describe: "Cursor audit row ID for tie-breaking pagination", type: "number" })
+        ),
+      async (args) => {
+        try {
+          if (args.limit !== undefined && (!Number.isInteger(args.limit) || (args.limit as number) <= 0)) {
+            throw new CLIError("--limit must be a positive integer");
+          }
+          if (args.beforeId !== undefined && (!Number.isInteger(args.beforeId) || (args.beforeId as number) <= 0)) {
+            throw new CLIError("--before-id must be a positive integer");
+          }
+          const data = await apiCall("gradebook.history", {
+            class: args.class as string,
+            scope: args.scope,
+            search: args.search,
+            limit: args.limit,
+            ...(args.before ? { before: args.before } : {}),
+            ...(args.beforeId !== undefined ? { before_id: args.beforeId } : {})
+          });
+          if (emitJson(args, data)) return;
+
+          const entries = (data.entries ?? []) as Array<Record<string, unknown>>;
+          const nextCursor = data.next_cursor as { before?: string; before_id?: number } | null | undefined;
+          logger.step(
+            `Gradebook config history for ${data.class.name} (${entries.length} entries, scope=${data.scope})`
+          );
+          if (entries.length === 0) {
+            logger.info("No matching audit entries in this window.");
+            if (data.has_more && nextCursor?.before) {
+              logger.info(
+                `Older audit entries exist. Continue scanning: --before "${nextCursor.before}"${
+                  nextCursor.before_id ? ` --before-id ${nextCursor.before_id}` : ""
+                }`
+              );
+            }
+            return;
+          }
+          printTable(
+            ["ID", "When", "Actor", "Table", "Action", "Target", "Changed"],
+            entries.map((e) => [
+              String(e.id ?? ""),
+              String(e.created_at ?? "")
+                .slice(0, 19)
+                .replace("T", " "),
+              truncate((e.actor_name as string | null) ?? "-", 20),
+              String(e.table_name ?? ""),
+              String(e.action ?? ""),
+              truncate(String(e.target_label ?? ""), 32),
+              truncate(((e.changed_fields as string[] | undefined) ?? []).join(", "), 36)
+            ])
+          );
+          if (data.has_more && nextCursor?.before) {
+            logger.info(
+              `More entries available. Next page: --before "${nextCursor.before}"${
+                nextCursor.before_id ? ` --before-id ${nextCursor.before_id}` : ""
+              }`
             );
           }
         } catch (error) {
