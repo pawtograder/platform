@@ -170,7 +170,7 @@ export function isDefaultBranchPush(push: RepoPush, scope: Sentry.Scope): boolea
 // `assignments` carries an unbounded `description` body that nothing here reads. Naming them also
 // keeps the column dependency visible to a rename.
 const PUSH_ASSIGNMENT_COLUMNS =
-  "id, submission_mode, has_autograder, repo_mode, allow_not_graded_submissions, permit_empty_submissions, latest_template_sha, max_late_tokens, require_tokens_before_due_date, classes(late_tokens_per_student)";
+  "id, submission_mode, has_autograder, repo_mode, group_config, allow_not_graded_submissions, permit_empty_submissions, latest_template_sha, max_late_tokens, require_tokens_before_due_date, classes(late_tokens_per_student)";
 
 /** The assignment fields push handling reads. */
 export type PushAssignment = {
@@ -178,6 +178,7 @@ export type PushAssignment = {
   submission_mode: string | null;
   has_autograder: boolean | null;
   repo_mode: string | null;
+  group_config?: string | null;
   allow_not_graded_submissions: boolean | null;
   permit_empty_submissions: boolean | null;
   latest_template_sha: string | null;
@@ -237,8 +238,9 @@ export async function acceptStudentRepoPush(
     return null;
   }
 
-  if (push.ref.includes("refs/tags/pawtograder-submit/")) {
-    // If we make a #submit commit or otherwise create a submission, it will trigger creating the tag, so don't do anything on the tag push.
+  if (push.ref.includes("refs/tags/pawtograder-submit/") || push.ref.includes("refs/tags/pawtograder-preview/")) {
+    // If we make a #submit commit, create a submission, or dispatch a deadline-regrade preview,
+    // creating the tag fires a push webhook — ignore it on both GitHub and Forgejo.
     return null;
   }
   if (!push.headCommit) {

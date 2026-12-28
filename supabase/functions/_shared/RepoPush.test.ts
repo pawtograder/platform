@@ -212,6 +212,7 @@ Deno.test("acceptStudentRepoPush drops pushes Pawtograder doesn't act on", async
     ["repo_mode none", { repo_mode: "none" }, push],
     ["repo_mode no_submission", { repo_mode: "no_submission" }, push],
     ["submission tag", {}, { ...push, ref: "refs/tags/pawtograder-submit/1" }],
+    ["preview tag", {}, { ...push, ref: "refs/tags/pawtograder-preview/2/deadbeef" }],
     ["no head commit", {}, { ...push, headCommit: null }]
   ];
   for (const [label, assignment, input] of cases) {
@@ -299,4 +300,22 @@ Deno.test("hasActiveRepositoryEnrollment checks active individual, staff, and gr
     active: false,
     reason: "no_repo_owner"
   });
+});
+
+Deno.test("acceptStudentRepoPush returns assignment group_config for push-direct enforcement", async () => {
+  const t = tables();
+  t.assignments = [
+    {
+      id: 100,
+      git_provider: "github",
+      submission_mode: "push",
+      has_autograder: false,
+      repo_mode: "template_only_staff",
+      group_config: "groups"
+    } as unknown as (typeof t.assignments)[number]
+  ];
+  const { client } = fakeSupabase(t);
+  const scope = new Sentry.Scope();
+  const accepted = await acceptStudentRepoPush(client, fromGitHubPush(gitHubPayload()), repositoryRow(), scope);
+  assertEquals(accepted?.assignment?.group_config, "groups");
 });

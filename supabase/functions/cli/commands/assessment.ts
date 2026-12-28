@@ -240,7 +240,7 @@ async function streamSections(
 
   const { data: classSections, error: csErr } = await supabase
     .from("class_sections")
-    .select("id, name, meeting_times, meeting_location, campus")
+    .select("id, name, meeting_times, meeting_location, campus, time_zone")
     .eq("class_id", classId)
     .order("id", { ascending: true });
   if (csErr) throw new CLICommandError(`Failed to load class sections: ${csErr.message}`, 500);
@@ -254,14 +254,16 @@ async function streamSections(
       name: sec.name,
       meeting_times: sec.meeting_times,
       meeting_location: sec.meeting_location,
-      campus: sec.campus
+      campus: sec.campus,
+      // NULL means the course time zone (#986).
+      time_zone: sec.time_zone
     });
     total += 1;
   }
 
   const { data: labSections, error: lsErr } = await supabase
     .from("lab_sections")
-    .select("id, name, meeting_times, meeting_location, campus, day_of_week, start_time, end_time")
+    .select("id, name, meeting_times, meeting_location, campus, day_of_week, start_time, end_time, time_zone")
     .eq("class_id", classId)
     .order("id", { ascending: true });
   if (lsErr) throw new CLICommandError(`Failed to load lab sections: ${lsErr.message}`, 500);
@@ -278,7 +280,8 @@ async function streamSections(
       campus: sec.campus,
       day_of_week: sec.day_of_week,
       start_time: sec.start_time,
-      end_time: sec.end_time
+      end_time: sec.end_time,
+      time_zone: sec.time_zone
     });
     total += 1;
   }

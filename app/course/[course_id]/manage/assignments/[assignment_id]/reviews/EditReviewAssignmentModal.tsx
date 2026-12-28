@@ -20,10 +20,16 @@ import { useEffect, useMemo } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { FaPlus } from "react-icons/fa";
 import { PopulatedReviewAssignment } from "./ReviewsTable";
-import { TZDate } from "@date-fns/tz";
-import { format } from "date-fns";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import { useCourse, useCourseController } from "@/hooks/useCourseController";
+import { appendTimezoneOffset, toDateTimeLocalValue } from "@/lib/utils";
+import { gradingRoleIdsFrom, reviewAssigneeOptions } from "@/lib/gradingAutomation";
+import {
+  useIsTableControllerReady,
+  useTableControllerLoadFailed,
+  useTableControllerTableValues
+} from "@/lib/TableController";
 
 type ReviewAssignmentRow = Database["public"]["Tables"]["review_assignments"]["Row"];
 type ProfileRow = Database["public"]["Tables"]["profiles"]["Row"];
@@ -67,6 +73,11 @@ export default function EditReviewAssignmentModal({
   isSelfReview = false
 }: EditReviewAssignmentModalProps) {
   const errorRole = useStaffErrorRole();
+  // The due date is shown and entered in the course's time zone, not the browser's: the input's
+  // wall clock was read in the browser's zone and saved without an offset, so staff away from the
+  // course's zone moved the deadline by the difference.
+  const { time_zone } = useCourse();
+  const courseTimeZone = time_zone || "America/New_York";
   const {
     control,
     handleSubmit,
@@ -76,16 +87,16 @@ export default function EditReviewAssignmentModal({
   } = useForm<UpdateAssigneeData>({
     defaultValues: {
       assignee_profile_id: initialData.assignee_profile_id,
-      due_date: initialData.due_date ? format(new TZDate(initialData.due_date), "yyyy-MM-dd'T'HH:mm") : ""
+      due_date: toDateTimeLocalValue(initialData.due_date, courseTimeZone)
     }
   });
 
   useEffect(() => {
     reset({
       assignee_profile_id: initialData.assignee_profile_id,
-      due_date: initialData.due_date ? format(new TZDate(initialData.due_date), "yyyy-MM-dd'T'HH:mm") : ""
+      due_date: toDateTimeLocalValue(initialData.due_date, courseTimeZone)
     });
-  }, [initialData, reset]);
+  }, [initialData, reset, courseTimeZone]);
 
   const { mutateAsync: updateReviewAssignment } = useUpdate<ReviewAssignmentRow, HttpError, ReviewAssignmentUpdate>();
 
@@ -96,7 +107,10 @@ export default function EditReviewAssignmentModal({
       { field: "class_id", operator: "eq", value: courseId },
       { field: "role", operator: "in", value: ["grader", "instructor"] }
     ],
-    meta: { select: "private_profile_id, profiles!user_roles_private_profile_id_fkey!inner(id, name)" },
+    meta: {
+      select:
+        "private_profile_id, role, disabled, class_role_id, profiles!user_roles_private_profile_id_fkey!inner(id, name)"
+    },
     pagination: {
       pageSize: 1000
     },
@@ -124,51 +138,66 @@ export default function EditReviewAssignmentModal({
     queryOptions: { enabled: isOpen && !!initialData.submission_id }
   });
 
+  // The database refuses a new assignee who can't be given reviews (an active grader or instructor
+  // whose class role holds grade_submissions) or who has a grading conflict with the submission, so
+  // only those who pass are offered. Until the role capabilities load, nobody passes.
+  const courseController = useCourseController();
+  const roleCapabilities = useTableControllerTableValues(courseController.roleCapabilities);
+  const gradingRoleIds = useMemo(() => gradingRoleIdsFrom(roleCapabilities), [roleCapabilities]);
+  const roleCapabilitiesReady = useIsTableControllerReady(courseController.roleCapabilities);
+  const roleCapabilitiesFailed = useTableControllerLoadFailed(courseController.roleCapabilities);
+
   const assigneeOptions = useMemo(() => {
     if (!courseUsersData?.data) return [];
 
-    let availableAssignees = courseUsersData.data;
-
     const selectedSubmission = selectedSubmissionData?.data;
-    if (selectedSubmission && gradingConflictsData?.data) {
-      const studentIdsForSubmission: string[] = [];
-      if (selectedSubmission.profiles?.id) {
-        studentIdsForSubmission.push(selectedSubmission.profiles.id);
-      }
-      selectedSubmission.assignment_groups?.assignment_groups_members?.forEach((member) => {
-        if (member.profiles?.id) {
-          studentIdsForSubmission.push(member.profiles.id);
-        }
-      });
-
-      if (studentIdsForSubmission.length > 0) {
-        availableAssignees = courseUsersData.data.filter((userRole) => {
-          const isConflicted = gradingConflictsData.data.some(
-            (conflict) =>
-              conflict.grader_profile_id === userRole.private_profile_id &&
-              studentIdsForSubmission.includes(conflict.student_profile_id)
-          );
-          return !isConflicted;
-        });
-      }
+    const studentIdsForSubmission: string[] = [];
+    if (selectedSubmission?.profiles?.id) {
+      studentIdsForSubmission.push(selectedSubmission.profiles.id);
     }
+    selectedSubmission?.assignment_groups?.assignment_groups_members?.forEach((member) => {
+      if (member.profiles?.id) {
+        studentIdsForSubmission.push(member.profiles.id);
+      }
+    });
 
-    return availableAssignees.map((userRole) => ({
-      value: userRole.private_profile_id,
-      label: userRole.profiles?.name
-        ? `${userRole.profiles.name}`
-        : `Name Missing (User ID: ${userRole.private_profile_id})`
-    }));
-  }, [courseUsersData, selectedSubmissionData, gradingConflictsData]);
+    return reviewAssigneeOptions({
+      candidates: courseUsersData.data.map((userRole) => ({
+        private_profile_id: userRole.private_profile_id,
+        role: userRole.role,
+        disabled: userRole.disabled,
+        class_role_id: userRole.class_role_id,
+        name: userRole.profiles?.name
+      })),
+      gradingRoleIds,
+      conflicts: gradingConflictsData?.data ?? [],
+      submissionStudentIds: studentIdsForSubmission,
+      currentAssigneeId: initialData.assignee_profile_id,
+      rolesLoaded: roleCapabilitiesReady
+    });
+  }, [
+    courseUsersData,
+    selectedSubmissionData,
+    gradingConflictsData,
+    gradingRoleIds,
+    roleCapabilitiesReady,
+    initialData.assignee_profile_id
+  ]);
+
+  // Before the submission, the conflicts and the role capabilities load, the options can include
+  // someone the database refuses, so the picker waits for all of them.
+  const assigneeOptionsLoaded =
+    !!courseUsersData?.data && !!gradingConflictsData?.data && !!selectedSubmissionData?.data && roleCapabilitiesReady;
 
   const onSubmitHandler = async (data: UpdateAssigneeData) => {
     try {
+      const dueDate = appendTimezoneOffset(data.due_date, courseTimeZone) ?? data.due_date;
       await updateReviewAssignment({
         resource: "review_assignments",
         id: initialData.id,
         values: isSelfReview
-          ? { due_date: data.due_date }
-          : { assignee_profile_id: data.assignee_profile_id, due_date: data.due_date },
+          ? { due_date: dueDate }
+          : { assignee_profile_id: data.assignee_profile_id, due_date: dueDate },
         successNotification: false,
         errorNotification: false
       });
@@ -231,7 +260,7 @@ export default function EditReviewAssignmentModal({
                 <Text>{rubricPartsText}</Text>
               </Box>
 
-              <Field label="Due Date" invalid={!!errors.due_date}>
+              <Field label={`Due Date (${courseTimeZone})`} invalid={!!errors.due_date}>
                 <Input
                   id="due_date"
                   type="datetime-local"
@@ -255,7 +284,13 @@ export default function EditReviewAssignmentModal({
                         {...field}
                         inputId="assignee_profile_id_edit"
                         options={assigneeOptions}
-                        isLoading={isLoadingCourseUsers || isLoadingGradingConflicts || isLoadingSelectedSubmission}
+                        isLoading={
+                          isLoadingCourseUsers ||
+                          isLoadingGradingConflicts ||
+                          isLoadingSelectedSubmission ||
+                          (!roleCapabilitiesReady && !roleCapabilitiesFailed)
+                        }
+                        isDisabled={!assigneeOptionsLoaded}
                         placeholder={"Select Assignee..."}
                         onChange={(option) => field.onChange(option?.value)}
                         value={assigneeOptions.find((opt) => opt.value === field.value)}
@@ -266,6 +301,12 @@ export default function EditReviewAssignmentModal({
                   {errors.assignee_profile_id && (
                     <Text color="red.500" fontSize="sm">
                       {errors.assignee_profile_id.message}
+                    </Text>
+                  )}
+                  {roleCapabilitiesFailed && (
+                    <Text color="fg.error" fontSize="sm">
+                      Staff grading permissions could not be loaded, so no one else can be picked. Refresh the page to
+                      retry.
                     </Text>
                   )}
                 </Field>

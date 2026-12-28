@@ -19,6 +19,8 @@ import micromatch from "npm:micromatch";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { resolveEmptySubmissionVerdict } from "./emptySubmissionVerdict.ts";
 import { END_TO_END_REPO_PREFIX } from "./GitHubWrapper.ts";
+import { isGroupsOnlyIndividualSubmissionRejected } from "./groupSubmissionPolicy.ts";
+import { deleteRejectedSubmissionReviewAssignments } from "./rejectedSubmissionCleanup.ts";
 import type { PawtograderConfig } from "./PawtograderYml.d.ts";
 import { type GitProviderName, ilikeLiteral } from "./RepoPush.ts";
 import {
@@ -95,6 +97,12 @@ export async function createPushDirectSubmission(
      */
     lateTokenPolicy: { maxLateTokens: number; requireTokensBeforeDueDate: boolean; classLateTokensPerStudent: number };
     /**
+     * The assignment's `group_config` (`'individual' | 'groups' | 'both'`). When `'groups'`,
+     * pushes to a non-group (individual) student repository are rejected before due-date /
+     * late-token evaluation so ungrouped students cannot submit via stray solo repos (#1195).
+     */
+    groupConfig?: string | null;
+    /**
      * The pusher is course staff pushing to a repository that is their own — the Instructor Test
      * Assignment case. The Actions path exempts staff-triggered submissions from the deadline,
      * token and empty-submission gates, and this path must do the same or a repo-only test
@@ -104,8 +112,29 @@ export async function createPushDirectSubmission(
     scope: Sentry.Scope;
   }
 ): Promise<void> {
-  const { allowNotGradedSubmissions, permitEmptySubmissions, lateTokenPolicy, actorIsStaffOwner, scope } = opts;
+  const { allowNotGradedSubmissions, permitEmptySubmissions, lateTokenPolicy, groupConfig, actorIsStaffOwner, scope } =
+    opts;
   const { repoName, sha } = push;
+
+  // Groups-only assignments reject pushes to individual student repositories before
+  // calculating due dates, spending automatic late tokens, or inserting a submission (#1195).
+  // Staff pushing to their own test repo (actorIsStaffOwner) remains allowed.
+  if (
+    isGroupsOnlyIndividualSubmissionRejected({
+      groupConfig,
+      assignmentGroupId: studentRepo.assignment_group_id,
+      isStaffBypass: actorIsStaffOwner
+    })
+  ) {
+    scope.setTag("skipped_reason", "groups_only_individual_repo");
+    scope.setTag("push_direct_submission_skipped", "groups_only_individual_repo");
+    console.log(
+      `Skipping push-direct submission for ${repoName}@${sha}: assignment ${studentRepo.assignment_id} ` +
+        `requires group submissions (group_config='groups'), but repository ${studentRepo.id} is an individual repo`
+    );
+    return;
+  }
+
   const isNotGraded = push.headCommitMessage.toUpperCase().includes("#NOT-GRADED");
 
   // Resolve a profile id for the due-date calculation. For group repos use any
@@ -171,7 +200,7 @@ export async function createPushDirectSubmission(
   // submissions_repository_id_sha_run_unique carries the same key, so the insert below agrees.
   const { data: existing, error: existingErr } = await adminSupabase
     .from("submissions")
-    .select("id, is_active, is_not_graded, ingestion_pending, created_at")
+    .select("id, is_active, is_not_graded, is_staged, ingestion_pending, created_at")
     .eq("repository_id", studentRepo.id)
     .eq("repository", repoName)
     .eq("sha", sha)
@@ -1295,13 +1324,17 @@ async function applyAutomaticLateTokens(params: {
 async function promoteSubmissionForCurrentHead(
   adminSupabase: SupabaseClient<Database>,
   studentRepo: Database["public"]["Tables"]["repositories"]["Row"],
-  existing: { id: number; is_not_graded: boolean | null },
+  existing: { id: number; is_not_graded: boolean | null; is_staged?: boolean | null },
   push: PushDirectPush,
   scope: Sentry.Scope
 ): Promise<void> {
   const { repoName, sha } = push;
   if (existing.is_not_graded) {
     scope.setTag("force_push_promote_skipped", "is_not_graded");
+    return;
+  }
+  if (existing.is_staged) {
+    scope.setTag("force_push_promote_skipped", "is_staged");
     return;
   }
   if (await getRejectionErrorType(adminSupabase, existing.id)) {
@@ -1395,13 +1428,21 @@ async function findActiveSubmissionId(
   return data?.id ?? null;
 }
 
-/** The submitter's most recently inserted submission for this assignment, if any. */
+/**
+ * The submitter's most recently inserted submission for this assignment, if any. A staged
+ * deadline-regrade preview is not counted: it never becomes active on its own, so it is not a newer
+ * delivery that should stop a promotion (promote_push_direct_submission skips it too).
+ */
 async function findNewestSubmissionId(
   adminSupabase: SupabaseClient<Database>,
   studentRepo: RepositoryRow
 ): Promise<number | null> {
   const { data, error } = await forSubmitter(
-    adminSupabase.from("submissions").select("id").eq("assignment_id", studentRepo.assignment_id),
+    adminSupabase
+      .from("submissions")
+      .select("id")
+      .eq("assignment_id", studentRepo.assignment_id)
+      .eq("is_staged", false),
     studentRepo
   )
     .order("id", { ascending: false })
@@ -1524,7 +1565,7 @@ async function reactivatePreviousSubmission(
       const { data: preferred, error: preferredErr } = await forSubmitter(
         adminSupabase
           .from("submissions")
-          .select("id, is_not_graded, ingestion_pending")
+          .select("id, is_not_graded, is_staged, ingestion_pending")
           .eq("id", preferredId)
           .eq("assignment_id", studentRepo.assignment_id),
         studentRepo
@@ -1533,6 +1574,7 @@ async function reactivatePreviousSubmission(
       if (
         preferred &&
         !preferred.is_not_graded &&
+        !preferred.is_staged &&
         !preferred.ingestion_pending &&
         !(await getRejectionErrorType(adminSupabase, preferred.id))
       ) {
@@ -1573,6 +1615,8 @@ async function reactivatePreviousSubmission(
         // promoting one would activate a submission the student asked not to be
         // graded. Only ever restore a gradeable submission.
         .eq("is_not_graded", false)
+        // Staged deadline-regrade previews are staff-only until explicitly promoted.
+        .eq("is_staged", false)
         // Nor a row whose ingestion is unfinished, or whose cleanup started and stopped partway:
         // its files may be missing. A completed submission with no files keeps the flag false.
         // submission_promote_to_active refuses the same rows, so the scan skips them.
@@ -1911,6 +1955,11 @@ async function cleanupPushDirectSubmission(
       .eq("id", submissionId);
     if (unlinkErr) throw unlinkErr;
 
+    // Grading automation may have assigned the submission before this rollback: its review
+    // assignments, then the tombstones their delete records, go before the reviews. Mirrors
+    // safeCleanupRejectedSubmission. (#1530 review L9, #1543 review L1)
+    await deleteRejectedSubmissionReviewAssignments(adminSupabase, submissionId);
+
     const { error: reviewsErr } = await adminSupabase
       .from("submission_reviews")
       .delete()
@@ -1927,7 +1976,7 @@ async function cleanupPushDirectSubmission(
     if (keys.length > 0) {
       // Abort on a storage failure rather than deleting the rows anyway: the rows are the
       // only record of these object keys, so dropping them would orphan the blobs
-      // permanently. Mirrors safeCleanupRejectedSubmission.
+      // permanently. (autograder-create-submission records them in pending_storage_deletions.)
       const { error: storageErr } = await adminSupabase.storage.from("submission-files").remove(keys);
       if (storageErr) throw storageErr;
     }

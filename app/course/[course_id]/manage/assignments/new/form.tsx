@@ -32,8 +32,9 @@ import {
   type AssignmentFormCapabilities,
   type SubmissionLockStatus
 } from "@/lib/assignmentFormMatrix";
-import { calculateLabBasedDueDate } from "@/lib/labDueDate";
-import { appendTimezoneOffset, toDateTimeLocalValue } from "@/lib/utils";
+import { calculateSectionLabDueDate } from "@/lib/labDueDate";
+import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
+import { appendTimezoneOffset, parseZonedFormDate, toDateTimeLocalValue } from "@/lib/utils";
 import { Assignment } from "@/utils/supabase/DatabaseTypes";
 import { TZDate } from "@date-fns/tz";
 import { addMinutes } from "date-fns";
@@ -113,16 +114,16 @@ function calculateLabSectionDueDate(
   minutesDueAfterLab: number,
   timezone: string
 ): Date | null {
-  return calculateLabBasedDueDate({
+  return calculateSectionLabDueDate({
     meetings: labSectionMeetings.filter((meeting) => meeting.lab_section_id === labSection.id),
-    endTime: labSection.end_time,
-    timeZone: timezone,
+    labSection,
+    courseTimeZone: timezone,
     assignmentDueDate: originalDueDate,
     minutesDueAfterLab
   });
 }
 
-function LabDueDatePreview({ form, timezone }: { form: UseFormReturnType<Assignment>; timezone: string }) {
+export function LabDueDatePreview({ form, timezone }: { form: UseFormReturnType<Assignment>; timezone: string }) {
   const dueDate = form.watch("due_date");
   const minutesDueAfterLab = form.watch("minutes_due_after_lab");
   const controller = useCourseController();
@@ -160,7 +161,14 @@ function LabDueDatePreview({ form, timezone }: { form: UseFormReturnType<Assignm
     );
   }
 
-  const originalDueDate = new TZDate(dueDate, timezone);
+  // The edited deadline is a datetime-local wall clock in the course zone, as on save
+  // (appendTimezoneOffset). `new TZDate(dueDate, timezone)` read it in the browser's zone instead,
+  // so an instructor outside the course zone previewed a different cutoff, and could see a lab
+  // qualify that the saved deadline excludes.
+  const originalDueDate = parseZonedFormDate(dueDate, timezone);
+  if (!originalDueDate) {
+    return null;
+  }
 
   return (
     <Field label="Lab Section Due Date Preview" helperText="Shows when the assignment will be due for each lab section">
@@ -186,10 +194,15 @@ function LabDueDatePreview({ form, timezone }: { form: UseFormReturnType<Assignm
                 timezone
               );
 
+              // Effective due dates are shown in the course time zone, but a section that meets in
+              // another zone has its lab end read in that zone; name the zone so the preview explains
+              // why that section's deadline is offset.
+              const zoneLabel = sectionTimeZoneLabel(labSection.time_zone, timezone);
               return (
                 <Table.Row key={labSection.id}>
                   <Table.Cell py="1.5" fontSize="sm" fontWeight="medium">
                     {labSection.name}
+                    {zoneLabel && ` (${zoneLabel})`}
                   </Table.Cell>
                   <Table.Cell
                     py="1.5"

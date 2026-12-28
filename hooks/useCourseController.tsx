@@ -3,7 +3,8 @@
 import { toaster } from "@/components/ui/toaster";
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import { isDiscussionTeaserVisibleToStudent } from "@/lib/viewAsStudentDataMask";
-import { calculateLabBasedDueDate } from "@/lib/labDueDate";
+import { calculateSectionLabDueDate } from "@/lib/labDueDate";
+import { sameStudentRoster } from "@/lib/studentRoster";
 import { useViewAsStudentDataMask } from "@/hooks/useViewAsStudentDataMask";
 import TableController, {
   useFindTableControllerValue,
@@ -46,7 +47,8 @@ import useAuthState from "./useAuthState";
 import { useClassProfiles, useIsReadOnly } from "./useClassProfiles";
 import { useCourseNotificationsQuery } from "./useCourseNotificationsQuery";
 
-const CourseContext = createContext<Course | null>(null);
+// Exported so unit tests can supply a course and controller without the realtime stack.
+export const CourseContext = createContext<Course | null>(null);
 import { DiscussionThreadReadWithAllDescendants } from "./useDiscussionThreadRootController";
 
 export function useAssignmentGroupWithMembers({
@@ -170,14 +172,7 @@ export function useAllStudentRoles() {
   useEffect(() => {
     const { data, unsubscribe } = controller.list((data) => {
       const students = data.filter((r) => r.role === "student" && !r.disabled);
-      setRoles((old) => {
-        if (old && old.length == students.length) {
-          if (old.every((r) => students.some((s) => s.id === r.id))) {
-            return old;
-          }
-        }
-        return students;
-      });
+      setRoles((old) => (old && sameStudentRoster(old, students) ? old : students));
     });
     setRoles(data.filter((r) => r.role === "student" && !r.disabled));
     // Consumers of this hook (e.g., the bulk/create-group modals) need an
@@ -1118,7 +1113,20 @@ export class CourseController {
         selectForSingleRow:
           "*, assignment_groups_members(*), mentor:profiles!assignment_groups_mentor_profile_id_fkey(name)",
         classRealTimeController: this.classRealTimeController,
-        initialData: this._initialData?.assignmentGroupsWithMembers
+        initialData: this._initialData?.assignmentGroupsWithMembers,
+        // Staff receive group and membership broadcasts. assignment_groups has no updated_at, so
+        // without this a staff channel reconnect would not refetch and changes broadcast while
+        // disconnected would be lost. With no updated_at to fetch since, each catch-up reloads
+        // every group in the class with its members: on every staff channel reconnect (a dropped
+        // connection, or a tab shown again after ClassRealTimeController's inactive-tab
+        // disconnect), and once after an SSR-hydrated load, because the staff channel is relevant
+        // to assignment_groups and the post-SSR catch-up runs whatever this is set to.
+        //
+        // Students get no assignment_groups broadcasts and none of their channels is relevant, so
+        // nothing refreshes a student's copy when someone else changes a group. The student
+        // assignment page finds the student's own group in it, so an instructor's move or publish
+        // shows there only after the page loads again.
+        enableAutoRefetch: this.isStaff
       });
     }
     return this._assignmentGroupsWithMembers;
@@ -1698,10 +1706,10 @@ export class CourseController {
     // comparison this used to do dropped a meeting that ended before a late-in-the-day deadline.
     const assignmentDueDate = new Date(assignment.due_date);
     const labMeetingResult = this.labSectionMeetings.list();
-    const effectiveDueDate = calculateLabBasedDueDate({
+    const effectiveDueDate = calculateSectionLabDueDate({
       meetings: labMeetingResult.data.filter((meeting) => meeting.lab_section_id === labSectionId),
-      endTime: labSection.end_time,
-      timeZone: this.course.time_zone ?? "America/New_York",
+      labSection,
+      courseTimeZone: this.course.time_zone ?? "America/New_York",
       assignmentDueDate,
       minutesDueAfterLab: assignment.minutes_due_after_lab
     });
@@ -1901,7 +1909,7 @@ function CourseControllerProviderImpl({ controller }: { controller: CourseContro
 
   return <></>;
 }
-const CourseControllerContext = createContext<CourseController | null>(null);
+export const CourseControllerContext = createContext<CourseController | null>(null);
 
 export function CourseControllerProvider({
   course_id,
@@ -2082,10 +2090,10 @@ export function useAssignmentDueDate(
           // end timestamp used to select a lab that had not finished yet, showing a deadline a
           // whole meeting cycle later than the one submission enforcement applies.
           const assignmentDueDate = new Date(assignment.due_date);
-          const labBasedDueDate = calculateLabBasedDueDate({
+          const labBasedDueDate = calculateSectionLabDueDate({
             meetings: labSectionMeetings.filter((meeting) => meeting.lab_section_id === labSectionId),
-            endTime: labSection.end_time,
-            timeZone: time_zone,
+            labSection,
+            courseTimeZone: time_zone,
             assignmentDueDate,
             minutesDueAfterLab: assignment.minutes_due_after_lab
           });

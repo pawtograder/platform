@@ -96,6 +96,8 @@ export function templateMatches(template: string, livePhrase: string, replayBind
  * Prefix form at a word boundary: real assistive tech can compute a LONGER
  * accessible name than the virtual SR for the same control (observed live:
  * VSR-recorded milestone "post" vs VoiceOver's "Post as Agent Student").
+ * A colon ends a word too: "Privacy (Optional): Private" satisfies the older
+ * milestone "privacy (optional)".
  * Guarded to templates of ≥4 chars so trivial fragments can't hijack a
  * resync walk.
  */
@@ -103,5 +105,5 @@ export function templatePrefixMatches(template: string, livePhrase: string, repl
   if (template.length < 4) return false;
   const liveNormalized = normalizePhrase(livePhrase, replayBindings);
   if (liveNormalized === null) return false;
-  return new RegExp(`^${templateToPattern(template)}([\\s,]|$)`).test(liveNormalized);
+  return new RegExp(`^${templateToPattern(template)}([\\s,:]|$)`).test(liveNormalized);
 }

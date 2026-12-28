@@ -5,12 +5,14 @@ import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import {
   useAllStudentProfiles,
   useClassSections,
+  useCourse,
   useCourseController,
   useIsDroppedStudent,
   useLabSections,
   useUserRolesWithProfiles
 } from "@/hooks/useCourseController";
 import { useUserProfile } from "@/hooks/useUserProfiles";
+import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
 import {
   useListTableControllerValues,
   useTableControllerTableValues,
@@ -100,6 +102,7 @@ export default function StudentPage() {
   const { course_id, student_id } = useParams();
   const router = useRouter();
   const controller = useCourseController();
+  const { time_zone: courseTimeZone } = useCourse();
   const { client, gradebookColumns, assignmentGroupsWithMembers } = controller;
   const { realRole, isViewingAsStudent, enterViewAs } = useClassProfiles();
   // The gradebook's private grades follow manage_gradebook (#1010); get_student_summary leaves them
@@ -201,7 +204,8 @@ export default function StudentPage() {
       : "";
 
     if (day && startTime) {
-      return `${day} ${startTime}${endTime ? ` - ${endTime}` : ""}`;
+      const zone = sectionTimeZoneLabel(section.time_zone, courseTimeZone);
+      return `${day} ${startTime}${endTime ? ` - ${endTime}` : ""}${zone ? ` ${zone}` : ""}`;
     }
     return "";
   };
@@ -329,6 +333,8 @@ export default function StudentPage() {
               {lectureSection.meeting_times && (
                 <Text fontSize="xs" color="fg.muted">
                   {lectureSection.meeting_times}
+                  {sectionTimeZoneLabel(lectureSection.time_zone, courseTimeZone) &&
+                    ` ${sectionTimeZoneLabel(lectureSection.time_zone, courseTimeZone)}`}
                 </Text>
               )}
               {lectureSection.meeting_location && (

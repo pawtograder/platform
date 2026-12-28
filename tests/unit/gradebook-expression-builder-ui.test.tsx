@@ -28,7 +28,8 @@ jest.mock("@/hooks/useStaffErrorRole", () => ({
 
 const COLUMNS = [
   { id: 1, slug: "qa-quiz-1", name: "Quiz 1", max_score: 20 },
-  { id: 2, slug: "qa-quiz-3", name: "Quiz 3", max_score: 20 }
+  { id: 2, slug: "qa-quiz-3", name: "Quiz 3", max_score: 20 },
+  { id: 3, slug: "qa-hw-total", name: "HW total", max_score: 100, score_expression: 'assignments("hw")' }
 ];
 
 const STUDENTS = [
@@ -93,11 +94,35 @@ const mockController = {
 };
 
 let mockExpressionPrefix = "";
+let mockReleaseSummary: Map<number, Map<string, { graded: number; released: number }>> | null = null;
 
 jest.mock("@/hooks/useGradebook", () => ({
   useGradebookController: () => mockController,
   useGradebookColumns: () => COLUMNS,
-  useGradebookExpressionPrefix: () => mockExpressionPrefix
+  useGradebookExpressionPrefix: () => mockExpressionPrefix,
+  useAssignmentReleaseSummary: () => mockReleaseSummary
+}));
+
+// submissions_with_reviews_by_round_for_assignment requests, by student.
+const mockReleaseMapRequests: string[] = [];
+jest.mock("@/utils/supabase/client", () => ({
+  createClient: () => ({
+    from: () => {
+      const filters: Record<string, unknown> = {};
+      const chain = {
+        select: () => chain,
+        eq: (field: string, value: unknown) => {
+          filters[field] = value;
+          return chain;
+        },
+        then: (resolve: (r: { data: unknown[]; error: null }) => void) => {
+          mockReleaseMapRequests.push(String(filters.student_private_profile_id));
+          resolve({ data: [], error: null });
+        }
+      };
+      return chain;
+    }
+  })
 }));
 
 jest.mock("@/hooks/useCourseController", () => ({
@@ -131,6 +156,8 @@ function renderBuilder(props: {
 describe("ExpressionBuilder UI validation (H-5 & GH #841)", () => {
   beforeEach(() => {
     mockExpressionPrefix = "";
+    mockReleaseSummary = null;
+    mockReleaseMapRequests.length = 0;
   });
 
   it("flags sum(5) and blocks Save even in the collapsed modal (#841)", async () => {
@@ -237,5 +264,51 @@ describe("ExpressionBuilder UI validation (H-5 & GH #841)", () => {
     expect(screen.queryByTestId("expression-eval-error")).not.toBeInTheDocument();
     expect(shouldBlockSave(latestValidation, 'hw_avg(gradebook_columns("qa-quiz-*"))')).toBe(false);
     expect(latestValidation?.evaluation?.rawResult).toBeCloseTo(88.75, 5);
+  });
+
+  it("reloads the selected student's assignment release map when the class release summary changes", async () => {
+    // Review on #809: a release in another tab left the preview reading the old map.
+    const props = { expression: 'assignment_released("hw-1") ? 1 : 0', isExpanded: true };
+    const { rerender } = renderBuilder(props);
+    await waitFor(() => expect(mockReleaseMapRequests).toEqual(["student-1"]));
+    mockReleaseSummary = new Map([[7, new Map([["grading-review", { graded: 1, released: 1 }]])]]);
+    rerender(
+      <ChakraProvider value={defaultSystem}>
+        <ExpressionBuilder
+          expression={props.expression}
+          onExpressionChange={jest.fn()}
+          editingColumnId={null}
+          isExpanded={props.isExpanded}
+          onExpandToggle={jest.fn()}
+          math={mathjs}
+        />
+      </ChakraProvider>
+    );
+    await waitFor(() => expect(mockReleaseMapRequests).toEqual(["student-1", "student-1"]));
+  });
+
+  it("warns, without blocking Save, when is_released reads a calculated column", async () => {
+    let latestValidation: ValidationResult | null = null;
+    const expression = 'is_released(gradebook_columns("qa-hw-total")) ? 1 : 0';
+    renderBuilder({
+      expression,
+      isExpanded: false,
+      onValidationChange: (v) => {
+        latestValidation = v;
+      }
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("expression-is-released-warning")).toHaveTextContent(
+        'is_released(gradebook_columns("qa-hw-total")) is always false for qa-hw-total is calculated'
+      );
+    });
+    expect(screen.getByTestId("expression-is-released-warning")).toHaveTextContent("assignment_released");
+    expect(shouldBlockSave(latestValidation, expression)).toBe(false);
+  });
+
+  it("does not warn when is_released reads a normal column", async () => {
+    renderBuilder({ expression: 'is_released(gradebook_columns("qa-quiz-3")) ? 1 : 0', isExpanded: false });
+    await waitFor(() => expect(screen.getByTestId("expression-ok-syntax")).toBeInTheDocument());
+    expect(screen.queryByTestId("expression-is-released-warning")).not.toBeInTheDocument();
   });
 });

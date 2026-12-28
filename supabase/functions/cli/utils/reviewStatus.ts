@@ -34,6 +34,8 @@ export interface AssignableSubmissionRow {
   profile_id: string | null;
   assignment_group_id: number | null;
   submitted_via: string | null;
+  /** Its files are still being ingested (or ingestion failed); see `submissions.ingestion_pending`. */
+  ingestion_pending?: boolean | null;
 }
 
 export interface AssignablePoolInput<T extends AssignableSubmissionRow> {
@@ -51,7 +53,7 @@ export interface AssignablePoolInput<T extends AssignableSubmissionRow> {
 
 export interface AssignablePoolResult<T> {
   submissions: T[];
-  excluded: { stubs: number; dropped_students: number };
+  excluded: { stubs: number; dropped_students: number; ingestion_pending: number };
 }
 
 /**
@@ -59,6 +61,10 @@ export interface AssignablePoolResult<T> {
  * pool (`manage/assignments/[assignment_id]/reviews/bulk-assign/page.tsx`). Without
  * these rules the CLI dealt placeholder stubs and dropped students' work out as real
  * grading, and counted them in each grader's load.
+ *
+ * A submission whose files are still being ingested (`ingestion_pending`) is left out too,
+ * as the auto-assign engine leaves it out (_auto_assign_reviews_for_assignment): a grader
+ * handed it would find no files yet.
  */
 export function selectAssignableSubmissions<T extends AssignableSubmissionRow>(
   input: AssignablePoolInput<T>
@@ -75,7 +81,12 @@ export function selectAssignableSubmissions<T extends AssignableSubmissionRow>(
 
   let stubs = 0;
   let droppedStudents = 0;
+  let ingestionPending = 0;
   const kept = submissions.filter((row) => {
+    if (row.ingestion_pending === true) {
+      ingestionPending++;
+      return false;
+    }
     if (excludeStubs && row.submitted_via === "manual") {
       stubs++;
       return false;
@@ -87,5 +98,8 @@ export function selectAssignableSubmissions<T extends AssignableSubmissionRow>(
     return true;
   });
 
-  return { submissions: kept, excluded: { stubs, dropped_students: droppedStudents } };
+  return {
+    submissions: kept,
+    excluded: { stubs, dropped_students: droppedStudents, ingestion_pending: ingestionPending }
+  };
 }

@@ -15,9 +15,12 @@ import { addHours } from "date-fns";
 import { useState } from "react";
 
 /**
- * The self-review deadline the database schedules (see `auto_assign_self_reviews`): `release_at +
- * deadline_offset` when the instructor set a release time, otherwise the student's effective due
- * date (lab scheduling and their own or their group's extensions) plus the offset.
+ * The self-review deadline the database schedules (see `check_assignment_deadlines_passed`):
+ * `release_at + deadline_offset` when the instructor set a release time, otherwise the student's
+ * effective due date (lab scheduling and their own or their group's extensions) plus the offset.
+ * This is the estimate shown before the self-review exists. Once it does, its own due date is the
+ * one that counts: for a submission made on time whose files landed after the deadline, the window
+ * starts when the files landed, and later extensions and due date changes move it.
  */
 export function selfReviewDeadline({
   releaseAt,
@@ -58,7 +61,11 @@ export default function SelfReviewDueDateInformation({ variant = "full" }: { var
     deadlineOffsetHours: settings.deadline_offset
   });
   const deadlineBasis = settings.release_at ? "the self-review release time" : "the coding assignment due date";
-  const selfReviewAssignment = myReviewAssignments.find((a) => a.rubric_id === selfReviewRubric?.id);
+  // The assignment names its self-review rubric, so an existing self-review is found before the
+  // rubrics load; matching on useRubric alone showed the estimate and the finalize button until then.
+  const selfReviewRubricId = assignment.self_review_rubric_id ?? selfReviewRubric?.id;
+  const selfReviewAssignment =
+    selfReviewRubricId == null ? undefined : myReviewAssignments.find((a) => a.rubric_id === selfReviewRubricId);
   const [isLoading, setIsLoading] = useState(false);
   const isGrader = useIsGraderOrInstructor();
 

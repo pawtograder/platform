@@ -446,6 +446,82 @@ export type Database = {
           }
         ];
       };
+      assignment_grading_policies: {
+        Row: {
+          assignee_pool: string;
+          assignment_id: number;
+          class_id: number;
+          created_at: string;
+          enabled: boolean;
+          exclude_from_reminders: boolean;
+          grader_subset_profile_ids: string[];
+          last_assigned_count: number;
+          last_error: Pii<"free_text", string> | null;
+          last_run_at: string | null;
+          last_unassigned_count: number;
+          next_check_at: string | null;
+          profile_id: number | null;
+          review_due_hours: number;
+          updated_at: string;
+        };
+        Insert: {
+          assignee_pool?: string;
+          assignment_id: number;
+          class_id: number;
+          created_at?: string;
+          enabled?: boolean;
+          exclude_from_reminders?: boolean;
+          grader_subset_profile_ids?: string[];
+          last_assigned_count?: number;
+          last_error?: string | null;
+          last_run_at?: string | null;
+          last_unassigned_count?: number;
+          next_check_at?: string | null;
+          profile_id?: number | null;
+          review_due_hours?: number;
+          updated_at?: string;
+        };
+        Update: {
+          assignee_pool?: string;
+          assignment_id?: number;
+          class_id?: number;
+          created_at?: string;
+          enabled?: boolean;
+          exclude_from_reminders?: boolean;
+          grader_subset_profile_ids?: string[];
+          last_assigned_count?: number;
+          last_error?: string | null;
+          last_run_at?: string | null;
+          last_unassigned_count?: number;
+          next_check_at?: string | null;
+          profile_id?: number | null;
+          review_due_hours?: number;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "assignment_grading_policies_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_policies_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "assignment_grading_policies_profile_fkey";
+            columns: ["profile_id", "class_id"];
+            isOneToOne: false;
+            referencedRelation: "course_grading_profiles";
+            referencedColumns: ["id", "class_id"];
+          }
+        ];
+      };
       assignment_group_invitations: {
         Row: {
           assignment_group_id: number;
@@ -1623,6 +1699,92 @@ export type Database = {
           }
         ];
       };
+      auto_assign_review_tombstones: {
+        Row: {
+          assignment_id: number;
+          class_id: number;
+          rubric_id: number;
+          submission_id: number;
+          suppressed_at: string;
+        };
+        Insert: {
+          assignment_id: number;
+          class_id: number;
+          rubric_id: number;
+          submission_id: number;
+          suppressed_at?: string;
+        };
+        Update: {
+          assignment_id?: number;
+          class_id?: number;
+          rubric_id?: number;
+          submission_id?: number;
+          suppressed_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "auto_assign_review_tombstones_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "auto_assign_review_tombstones_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "auto_assign_review_tombstones_rubric_id_fkey";
+            columns: ["rubric_id"];
+            isOneToOne: false;
+            referencedRelation: "rubrics";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "auto_assign_review_tombstones_submission_id_fkey";
+            columns: ["submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      auto_assigned_review_assignments: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          review_assignment_id: number;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          review_assignment_id: number;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          review_assignment_id?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "auto_assigned_review_assignments_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "auto_assigned_review_assignments_review_assignment_id_fkey";
+            columns: ["review_assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "review_assignments";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
       autograder: {
         Row: {
           class_id: number | null;
@@ -2143,6 +2305,7 @@ export type Database = {
           meeting_times: string | null;
           name: string;
           sis_crn: number | null;
+          time_zone: string | null;
           updated_at: string;
         };
         Insert: {
@@ -2157,6 +2320,7 @@ export type Database = {
           meeting_times?: string | null;
           name: string;
           sis_crn?: number | null;
+          time_zone?: string | null;
           updated_at?: string;
         };
         Update: {
@@ -2171,6 +2335,7 @@ export type Database = {
           meeting_times?: string | null;
           name?: string;
           sis_crn?: number | null;
+          time_zone?: string | null;
           updated_at?: string;
         };
         Relationships: [
@@ -2531,6 +2696,464 @@ export type Database = {
           }
         ];
       };
+      course_grading_profiles: {
+        Row: {
+          assignee_pool: string;
+          class_id: number;
+          created_at: string;
+          description: Pii<"free_text", string> | null;
+          grader_subset_profile_ids: string[];
+          id: number;
+          is_default: boolean;
+          name: Pii<"free_text", string>;
+          review_due_hours: number;
+          updated_at: string;
+        };
+        Insert: {
+          assignee_pool?: string;
+          class_id: number;
+          created_at?: string;
+          description?: string | null;
+          grader_subset_profile_ids?: string[];
+          id?: number;
+          is_default?: boolean;
+          name: string;
+          review_due_hours?: number;
+          updated_at?: string;
+        };
+        Update: {
+          assignee_pool?: string;
+          class_id?: number;
+          created_at?: string;
+          description?: string | null;
+          grader_subset_profile_ids?: string[];
+          id?: number;
+          is_default?: boolean;
+          name?: string;
+          review_due_hours?: number;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "course_grading_profiles_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      course_grading_reminder_settings: {
+        Row: {
+          cc_staff_profile_ids: string[];
+          class_id: number;
+          created_at: string;
+          last_checked_at: string | null;
+          last_overdue_sent_at: string | null;
+          last_upcoming_sent_at: string | null;
+          overdue_cc_mode: string;
+          overdue_enabled: boolean;
+          overdue_grace_hours: number;
+          overdue_interval_hours: number;
+          reply_to_profile_id: string | null;
+          upcoming_cc_mode: string;
+          upcoming_enabled: boolean;
+          upcoming_hours_before: number;
+          updated_at: string;
+        };
+        Insert: {
+          cc_staff_profile_ids?: string[];
+          class_id: number;
+          created_at?: string;
+          last_checked_at?: string | null;
+          last_overdue_sent_at?: string | null;
+          last_upcoming_sent_at?: string | null;
+          overdue_cc_mode?: string;
+          overdue_enabled?: boolean;
+          overdue_grace_hours?: number;
+          overdue_interval_hours?: number;
+          reply_to_profile_id?: string | null;
+          upcoming_cc_mode?: string;
+          upcoming_enabled?: boolean;
+          upcoming_hours_before?: number;
+          updated_at?: string;
+        };
+        Update: {
+          cc_staff_profile_ids?: string[];
+          class_id?: number;
+          created_at?: string;
+          last_checked_at?: string | null;
+          last_overdue_sent_at?: string | null;
+          last_upcoming_sent_at?: string | null;
+          overdue_cc_mode?: string;
+          overdue_enabled?: boolean;
+          overdue_grace_hours?: number;
+          overdue_interval_hours?: number;
+          reply_to_profile_id?: string | null;
+          upcoming_cc_mode?: string;
+          upcoming_enabled?: boolean;
+          upcoming_hours_before?: number;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "course_grading_reminder_settings_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: true;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "course_grading_reminder_settings_reply_to_profile_id_fkey";
+            columns: ["reply_to_profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      course_grading_reminder_throttle: {
+        Row: {
+          class_id: number;
+          last_overdue_reminded_at: string | null;
+          last_upcoming_reminded_at: string | null;
+          recipient_profile_id: string;
+        };
+        Insert: {
+          class_id: number;
+          last_overdue_reminded_at?: string | null;
+          last_upcoming_reminded_at?: string | null;
+          recipient_profile_id: string;
+        };
+        Update: {
+          class_id?: number;
+          last_overdue_reminded_at?: string | null;
+          last_upcoming_reminded_at?: string | null;
+          recipient_profile_id?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "course_grading_reminder_throttle_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "course_grading_reminder_throttle_recipient_profile_id_fkey";
+            columns: ["recipient_profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      deadline_regrade_batches: {
+        Row: {
+          assignment_id: number;
+          class_id: number;
+          created_at: string;
+          created_by: string | null;
+          id: number;
+          new_due_date: string;
+          old_due_date: string;
+          old_minutes_due_after_lab: number | null;
+          status: string;
+          updated_at: string;
+        };
+        Insert: {
+          assignment_id: number;
+          class_id: number;
+          created_at?: string;
+          created_by?: string | null;
+          id?: number;
+          new_due_date: string;
+          old_due_date: string;
+          old_minutes_due_after_lab?: number | null;
+          status?: string;
+          updated_at?: string;
+        };
+        Update: {
+          assignment_id?: number;
+          class_id?: number;
+          created_at?: string;
+          created_by?: string | null;
+          id?: number;
+          new_due_date?: string;
+          old_due_date?: string;
+          old_minutes_due_after_lab?: number | null;
+          status?: string;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "deadline_regrade_batches_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_batches_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_batches_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_batches_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_batches_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_batches_created_by_fkey";
+            columns: ["created_by"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_batches_created_by_fkey";
+            columns: ["created_by"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["student_private_profile_id"];
+          }
+        ];
+      };
+      deadline_regrade_candidates: {
+        Row: {
+          assignment_group_id: number | null;
+          assignment_id: number;
+          batch_id: number;
+          class_id: number;
+          commit_date: string | null;
+          commit_message: Pii<"free_text", string> | null;
+          created_at: string;
+          current_score: Pii<"grade", number> | null;
+          current_submission_id: number | null;
+          decision: string;
+          id: number;
+          preview_in_flight: boolean;
+          profile_id: string | null;
+          pushed_at: string | null;
+          repository: Pii<"handle", string>;
+          repository_id: number;
+          reservation_generation: number;
+          sha: string;
+          staged_error: Pii<"free_text", string> | null;
+          staged_run_url: Pii<"handle", string> | null;
+          staged_score: Pii<"grade", number> | null;
+          staged_started_at: string | null;
+          staged_status: string;
+          staged_submission_id: number | null;
+          staged_triggered_at: string | null;
+          updated_at: string;
+          window_start: Pii<"grade", string> | null;
+        };
+        Insert: {
+          assignment_group_id?: number | null;
+          assignment_id: number;
+          batch_id: number;
+          class_id: number;
+          commit_date?: string | null;
+          commit_message?: string | null;
+          created_at?: string;
+          current_score?: number | null;
+          current_submission_id?: number | null;
+          decision?: string;
+          id?: number;
+          preview_in_flight?: boolean;
+          profile_id?: string | null;
+          pushed_at?: string | null;
+          repository: string;
+          repository_id: number;
+          reservation_generation?: number;
+          sha: string;
+          staged_error?: string | null;
+          staged_run_url?: string | null;
+          staged_score?: number | null;
+          staged_started_at?: string | null;
+          staged_status?: string;
+          staged_submission_id?: number | null;
+          staged_triggered_at?: string | null;
+          updated_at?: string;
+          window_start?: string | null;
+        };
+        Update: {
+          assignment_group_id?: number | null;
+          assignment_id?: number;
+          batch_id?: number;
+          class_id?: number;
+          commit_date?: string | null;
+          commit_message?: string | null;
+          created_at?: string;
+          current_score?: number | null;
+          current_submission_id?: number | null;
+          decision?: string;
+          id?: number;
+          preview_in_flight?: boolean;
+          profile_id?: string | null;
+          pushed_at?: string | null;
+          repository?: string;
+          repository_id?: number;
+          reservation_generation?: number;
+          sha?: string;
+          staged_error?: string | null;
+          staged_run_url?: string | null;
+          staged_score?: number | null;
+          staged_started_at?: string | null;
+          staged_status?: string;
+          staged_submission_id?: number | null;
+          staged_triggered_at?: string | null;
+          updated_at?: string;
+          window_start?: string | null;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "deadline_regrade_candidates_assignment_group_id_fkey";
+            columns: ["assignment_group_id"];
+            isOneToOne: false;
+            referencedRelation: "assignment_groups";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignment_overview";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "assignments_with_effective_due_dates";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_assignment_id_fkey";
+            columns: ["assignment_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["assignment_id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_batch_id_fkey";
+            columns: ["batch_id"];
+            isOneToOne: false;
+            referencedRelation: "deadline_regrade_batches";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_current_submission_id_fkey";
+            columns: ["current_submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_current_submission_id_fkey";
+            columns: ["current_submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_agg";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_current_submission_id_fkey";
+            columns: ["current_submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["activesubmissionid"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_current_submission_id_fkey";
+            columns: ["current_submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["activesubmissionid"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_profile_id_fkey";
+            columns: ["profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_profile_id_fkey";
+            columns: ["profile_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["student_private_profile_id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_repository_id_fkey";
+            columns: ["repository_id"];
+            isOneToOne: false;
+            referencedRelation: "repositories";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_staged_submission_id_fkey";
+            columns: ["staged_submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_staged_submission_id_fkey";
+            columns: ["staged_submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_agg";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_staged_submission_id_fkey";
+            columns: ["staged_submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_and_regression_test";
+            referencedColumns: ["activesubmissionid"];
+          },
+          {
+            foreignKeyName: "deadline_regrade_candidates_staged_submission_id_fkey";
+            columns: ["staged_submission_id"];
+            isOneToOne: false;
+            referencedRelation: "submissions_with_grades_for_assignment_nice";
+            referencedColumns: ["activesubmissionid"];
+          }
+        ];
+      };
       discord_async_errors: {
         Row: {
           created_at: string;
@@ -2797,6 +3420,8 @@ export type Database = {
         Row: {
           class_id: number;
           created_at: string;
+          delete_failed_at: string | null;
+          delete_failed_reason: string | null;
           discord_channel_id: string;
           discord_message_id: string;
           id: number;
@@ -2807,6 +3432,8 @@ export type Database = {
         Insert: {
           class_id: number;
           created_at?: string;
+          delete_failed_at?: string | null;
+          delete_failed_reason?: string | null;
           discord_channel_id: string;
           discord_message_id: string;
           id?: number;
@@ -2817,6 +3444,8 @@ export type Database = {
         Update: {
           class_id?: number;
           created_at?: string;
+          delete_failed_at?: string | null;
+          delete_failed_reason?: string | null;
           discord_channel_id?: string;
           discord_message_id?: string;
           id?: number;
@@ -6088,6 +6717,58 @@ export type Database = {
           }
         ];
       };
+      help_queue_notification_overrides: {
+        Row: {
+          class_id: number;
+          created_at: string;
+          help_queue_id: number;
+          id: number;
+          setting: Database["public"]["Enums"]["help_request_creation_notification"];
+          updated_at: string;
+          user_id: string;
+        };
+        Insert: {
+          class_id: number;
+          created_at?: string;
+          help_queue_id: number;
+          id?: number;
+          setting: Database["public"]["Enums"]["help_request_creation_notification"];
+          updated_at?: string;
+          user_id: string;
+        };
+        Update: {
+          class_id?: number;
+          created_at?: string;
+          help_queue_id?: number;
+          id?: number;
+          setting?: Database["public"]["Enums"]["help_request_creation_notification"];
+          updated_at?: string;
+          user_id?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "help_queue_notification_overrides_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "help_queue_notification_overrides_queue_fkey";
+            columns: ["help_queue_id", "class_id"];
+            isOneToOne: false;
+            referencedRelation: "help_queues";
+            referencedColumns: ["id", "class_id"];
+          },
+          {
+            foreignKeyName: "help_queue_notification_overrides_user_id_fkey";
+            columns: ["user_id"];
+            isOneToOne: false;
+            referencedRelation: "users";
+            referencedColumns: ["user_id"];
+          }
+        ];
+      };
       help_queues: {
         Row: {
           available: boolean;
@@ -7277,6 +7958,7 @@ export type Database = {
           name: string;
           sis_crn: number | null;
           start_time: string | null;
+          time_zone: string | null;
           updated_at: string;
         };
         Insert: {
@@ -7292,6 +7974,7 @@ export type Database = {
           name: string;
           sis_crn?: number | null;
           start_time?: string | null;
+          time_zone?: string | null;
           updated_at?: string;
         };
         Update: {
@@ -7307,6 +7990,7 @@ export type Database = {
           name?: string;
           sis_crn?: number | null;
           start_time?: string | null;
+          time_zone?: string | null;
           updated_at?: string;
         };
         Relationships: [
@@ -8094,9 +8778,9 @@ export type Database = {
           created_at: string;
           discussion_discord_notification: Database["public"]["Enums"]["discussion_discord_notification_type"];
           discussion_notification: Database["public"]["Enums"]["discussion_notification_type"];
-          help_request_creation_notification: Database["public"]["Enums"]["help_request_creation_notification"];
+          help_request_creation_notification: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           id: number;
-          regrade_request_notification: Database["public"]["Enums"]["help_request_creation_notification"];
+          regrade_request_notification: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           updated_at: string;
           user_id: string;
         };
@@ -8105,9 +8789,9 @@ export type Database = {
           created_at?: string;
           discussion_discord_notification?: Database["public"]["Enums"]["discussion_discord_notification_type"];
           discussion_notification?: Database["public"]["Enums"]["discussion_notification_type"];
-          help_request_creation_notification: Database["public"]["Enums"]["help_request_creation_notification"];
+          help_request_creation_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           id?: number;
-          regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"];
+          regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           updated_at?: string;
           user_id: string;
         };
@@ -8116,9 +8800,9 @@ export type Database = {
           created_at?: string;
           discussion_discord_notification?: Database["public"]["Enums"]["discussion_discord_notification_type"];
           discussion_notification?: Database["public"]["Enums"]["discussion_notification_type"];
-          help_request_creation_notification?: Database["public"]["Enums"]["help_request_creation_notification"];
+          help_request_creation_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           id?: number;
-          regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"];
+          regrade_request_notification?: Database["public"]["Enums"]["help_request_creation_notification"] | null;
           updated_at?: string;
           user_id?: string;
         };
@@ -8189,6 +8873,30 @@ export type Database = {
             referencedColumns: ["user_id"];
           }
         ];
+      };
+      pending_storage_deletions: {
+        Row: {
+          bucket: string;
+          created_at: string;
+          id: number;
+          storage_key: string;
+          submission_id_ref: number;
+        };
+        Insert: {
+          bucket: string;
+          created_at?: string;
+          id?: number;
+          storage_key: string;
+          submission_id_ref: number;
+        };
+        Update: {
+          bucket?: string;
+          created_at?: string;
+          id?: number;
+          storage_key?: string;
+          submission_id_ref?: number;
+        };
+        Relationships: [];
       };
       permissions: {
         Row: {
@@ -9161,6 +9869,52 @@ export type Database = {
             columns: ["rubric_part_id"];
             isOneToOne: false;
             referencedRelation: "rubric_parts";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      review_assignment_upcoming_reminders: {
+        Row: {
+          class_id: number;
+          reminded_assignee_profile_id: string;
+          reminded_due_date: string;
+          review_assignment_id: number;
+          sent_at: string;
+        };
+        Insert: {
+          class_id: number;
+          reminded_assignee_profile_id: string;
+          reminded_due_date: string;
+          review_assignment_id: number;
+          sent_at?: string;
+        };
+        Update: {
+          class_id?: number;
+          reminded_assignee_profile_id?: string;
+          reminded_due_date?: string;
+          review_assignment_id?: number;
+          sent_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "review_assignment_upcoming_reminders_class_id_fkey";
+            columns: ["class_id"];
+            isOneToOne: false;
+            referencedRelation: "classes";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "review_assignment_upcoming_reminders_reminded_assignee_profile_id_fkey";
+            columns: ["reminded_assignee_profile_id"];
+            isOneToOne: false;
+            referencedRelation: "profiles";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "review_assignment_upcoming_reminders_review_assignment_id_fkey";
+            columns: ["review_assignment_id"];
+            isOneToOne: true;
+            referencedRelation: "review_assignments";
             referencedColumns: ["id"];
           }
         ];
@@ -11023,6 +11777,50 @@ export type Database = {
           }
         ];
       };
+      submission_ingestion_leases: {
+        Row: {
+          lease_token: string;
+          leased_at: string;
+          submission_id: number;
+        };
+        Insert: {
+          lease_token: string;
+          leased_at?: string;
+          submission_id: number;
+        };
+        Update: {
+          lease_token?: string;
+          leased_at?: string;
+          submission_id?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "submission_ingestion_leases_submission_id_fkey";
+            columns: ["submission_id"];
+            isOneToOne: true;
+            referencedRelation: "submissions";
+            referencedColumns: ["id"];
+          }
+        ];
+      };
+      submission_ingestion_pending_backfill: {
+        Row: {
+          marked_at: string;
+          migration: string;
+          submission_id: number;
+        };
+        Insert: {
+          marked_at?: string;
+          migration: string;
+          submission_id: number;
+        };
+        Update: {
+          marked_at?: string;
+          migration?: string;
+          submission_id?: number;
+        };
+        Relationships: [];
+      };
       submission_ordinal_counters: {
         Row: {
           assignment_group_id: number;
@@ -11706,6 +12504,7 @@ export type Database = {
       };
       submissions: {
         Row: {
+          activate_on_ingestion_complete: boolean;
           assignment_group_id: number | null;
           assignment_id: number;
           base_sha: string | null;
@@ -11714,10 +12513,13 @@ export type Database = {
           grading_review_id: number | null;
           head_sha: string | null;
           id: number;
+          ingestion_claimed_at: string | null;
+          ingestion_leased_at: string | null;
           ingestion_pending: boolean;
           is_active: boolean;
           is_empty_submission: boolean;
           is_not_graded: boolean;
+          is_staged: boolean;
           ordinal: number;
           pr_number: number | null;
           pr_state: string | null;
@@ -11729,9 +12531,12 @@ export type Database = {
           run_attempt: number;
           run_number: number;
           sha: string | null;
+          staff_triggered: boolean;
+          staged_generation: number | null;
           submitted_via: string | null;
         };
         Insert: {
+          activate_on_ingestion_complete?: boolean;
           assignment_group_id?: number | null;
           assignment_id: number;
           base_sha?: string | null;
@@ -11740,10 +12545,13 @@ export type Database = {
           grading_review_id?: number | null;
           head_sha?: string | null;
           id?: number;
+          ingestion_claimed_at?: string | null;
+          ingestion_leased_at?: string | null;
           ingestion_pending?: boolean;
           is_active?: boolean;
           is_empty_submission?: boolean;
           is_not_graded?: boolean;
+          is_staged?: boolean;
           ordinal?: number;
           pr_number?: number | null;
           pr_state?: string | null;
@@ -11755,9 +12563,12 @@ export type Database = {
           run_attempt: number;
           run_number: number;
           sha?: string | null;
+          staff_triggered?: boolean;
+          staged_generation?: number | null;
           submitted_via?: string | null;
         };
         Update: {
+          activate_on_ingestion_complete?: boolean;
           assignment_group_id?: number | null;
           assignment_id?: number;
           base_sha?: string | null;
@@ -11766,10 +12577,13 @@ export type Database = {
           grading_review_id?: number | null;
           head_sha?: string | null;
           id?: number;
+          ingestion_claimed_at?: string | null;
+          ingestion_leased_at?: string | null;
           ingestion_pending?: boolean;
           is_active?: boolean;
           is_empty_submission?: boolean;
           is_not_graded?: boolean;
+          is_staged?: boolean;
           ordinal?: number;
           pr_number?: number | null;
           pr_state?: string | null;
@@ -11781,6 +12595,8 @@ export type Database = {
           run_attempt?: number;
           run_number?: number;
           sha?: string | null;
+          staff_triggered?: boolean;
+          staged_generation?: number | null;
           submitted_via?: string | null;
         };
         Relationships: [
@@ -13944,9 +14760,46 @@ export type Database = {
       };
     };
     Functions: {
-      _calculate_effective_due_date: {
-        Args: { assignment_id_param: number; student_profile_id_param: string };
-        Returns: string;
+      _auto_assign_reviews_for_assignment: {
+        Args: { p_assignment_id: number };
+        Returns: Json;
+      };
+      _calculate_effective_due_date:
+        | {
+            Args: {
+              assignment_id_param: number;
+              student_profile_id_param: string;
+            };
+            Returns: string;
+          }
+        | {
+            Args: {
+              assignment_id_param: number;
+              base_due_date_param: string;
+              base_minutes_due_after_lab_param: number;
+              student_profile_id_param: string;
+            };
+            Returns: string;
+          };
+      _backfill_pending_fileless_submissions: {
+        Args: { p_limit?: number };
+        Returns: number;
+      };
+      _check_direct_review_assignment_write: {
+        Args: {
+          p_assignee_profile_id: string;
+          p_assignment_id: number;
+          p_class_id: number;
+          p_rubric_id: number;
+          p_submission_id: number;
+          p_submission_review_id: number;
+          p_target_changed: boolean;
+        };
+        Returns: undefined;
+      };
+      _class_review_assignee_profile_ids: {
+        Args: { p_class_id: number };
+        Returns: string[];
       };
       _cli_resolve_submission_file_id: {
         Args: { p_file_name: string; p_submission_id: number };
@@ -13956,6 +14809,61 @@ export type Database = {
         Args: { p_check_ids: number[]; p_class_id: number; p_rubric_id: number };
         Returns: Json;
       };
+      _deadline_regrade_active_state: {
+        Args: {
+          p_assignment_group_id: number;
+          p_assignment_id: number;
+          p_profile_id: string;
+        };
+        Returns: {
+          autograder_score: number;
+          comment_count: number;
+          completed: boolean;
+          hand_graded: boolean;
+          hand_points: number;
+          per_student_totals: Json;
+          pushed_at: string;
+          released: boolean;
+          score: number;
+          state_token: string;
+          student_tweak_count: number;
+          submission_id: number;
+        }[];
+      };
+      _deadline_regrade_enumerate: {
+        Args: {
+          p_assignment_id: number;
+          p_class_id: number;
+          p_exception_ids: number[];
+          p_old_due_date: string;
+          p_old_minutes_due_after_lab: number;
+        };
+        Returns: number;
+      };
+      _deadline_regrade_group_member: {
+        Args: { p_assignment_group_id: number };
+        Returns: string;
+      };
+      _deadline_regrade_preview_busy: {
+        Args: {
+          p_in_flight: boolean;
+          p_started_at: string;
+          p_triggered_at: string;
+        };
+        Returns: boolean;
+      };
+      _deadline_regrade_settle_lock: {
+        Args: { p_assignment_id: number };
+        Returns: undefined;
+      };
+      _deadline_regrade_submission_pushed_at: {
+        Args: { p_submission_id: number };
+        Returns: string;
+      };
+      _deadline_regrade_submission_score: {
+        Args: { p_submission_id: number };
+        Returns: number;
+      };
       _deferred_recompute_claim: { Args: { p_key: string }; Returns: boolean };
       _due_date_lookup_allowed: {
         Args: {
@@ -13964,6 +14872,10 @@ export type Database = {
           p_profile_id: string;
         };
         Returns: boolean;
+      };
+      _enqueue_daily_repo_analytics_refresh: {
+        Args: { p_now: string };
+        Returns: number;
       };
       _eval_rubric_report_filter: {
         Args: {
@@ -13979,6 +14891,10 @@ export type Database = {
       _grade_targets_for_submission: {
         Args: { p_submission_id: number };
         Returns: string[];
+      };
+      _grader_result_errors_indicate_failure: {
+        Args: { p_errors: Json };
+        Returns: boolean;
       };
       _help_request_public_payload: {
         Args: {
@@ -14000,6 +14916,19 @@ export type Database = {
         };
         Returns: Record<string, unknown>;
       };
+      _require_review_assignment_submission_ready: {
+        Args: { p_class_id: number; p_submission_id: number };
+        Returns: undefined;
+      };
+      _resolve_course_staff_cc_emails: {
+        Args: {
+          p_cc_mode: string;
+          p_class_id: number;
+          p_exclude_user_id: string;
+          p_selected_profile_ids: string[];
+        };
+        Returns: Json;
+      };
       _rubric_check_application_stats: {
         Args: { p_assignment_id: number; p_filter: Json; p_rubric_id: number };
         Returns: Json;
@@ -14008,12 +14937,53 @@ export type Database = {
         Args: { p_assignment_id: number; p_filter: Json; p_rubric_id: number };
         Returns: number[];
       };
+      _run_grading_automation_cron_assignment: {
+        Args: { p_assignment_id: number };
+        Returns: string;
+      };
+      _run_grading_automation_cron_reminders: {
+        Args: { p_class_id: number };
+        Returns: string;
+      };
+      _select_grading_automation_cron_assignments: {
+        Args: never;
+        Returns: number[];
+      };
+      _select_grading_reminder_cron_classes: {
+        Args: never;
+        Returns: number[];
+      };
+      _self_review_readiness_baseline: {
+        Args: { p_coding_due: string; p_submission_id: number };
+        Returns: string;
+      };
+      _submission_conflicted_grader_profile_ids: {
+        Args: {
+          p_assignment_group_id: number;
+          p_assignment_id: number;
+          p_class_id: number;
+          p_profile_id: string;
+        };
+        Returns: string[];
+      };
       _submission_review_is_completable: {
         Args: { p_submission_review_id: number };
         Returns: boolean;
       };
       _submission_review_recompute_scores: {
         Args: { p_submission_review_id: number };
+        Returns: undefined;
+      };
+      _submission_review_unready_reason: {
+        Args: { p_submission_id: number };
+        Returns: string;
+      };
+      _sync_group_self_review_due_dates: {
+        Args: { p_assignment_group_id: number; p_assignment_id: number };
+        Returns: undefined;
+      };
+      _sync_individual_self_review_due_dates: {
+        Args: { p_assignment_id: number; p_profile_id: string };
         Returns: undefined;
       };
       _unassigned_assign_to_student_message: {
@@ -14390,6 +15360,18 @@ export type Database = {
         };
         Returns: Json;
       };
+      apply_deadline_regrade: {
+        Args: {
+          p_acknowledge_hand_grading?: boolean;
+          p_candidate_id: number;
+          p_expected_current_score: number;
+          p_expected_current_state?: string;
+          p_expected_current_submission_id: number;
+          p_expected_staged_score: number;
+          p_expected_staged_submission_id: number;
+        };
+        Returns: Json;
+      };
       apply_late_token_extension: {
         Args: {
           p_assignment_group_id: number;
@@ -14409,6 +15391,14 @@ export type Database = {
           _student_id: string;
         };
         Returns: number;
+      };
+      assignment_has_repo_source: {
+        Args: {
+          p_repo_mode: Database["public"]["Enums"]["assignment_repo_mode"];
+          p_source_assignment_id: number;
+          p_template_repo: string;
+        };
+        Returns: boolean;
       };
       assignment_repo_setup_jobs_dead_lettered: {
         Args: never;
@@ -14527,6 +15517,7 @@ export type Database = {
           p_class_id: number;
           p_draft_assignments: Json;
           p_due_date: string;
+          p_replace_assignee_profile_id?: string;
           p_rubric_id: number;
         };
         Returns: Json;
@@ -14622,6 +15613,10 @@ export type Database = {
         Args: { p_profile_id: string; p_survey_id: string };
         Returns: boolean;
       };
+      cancel_deadline_regrade_preview: {
+        Args: { p_candidate_id: number; p_generation: number };
+        Returns: Json;
+      };
       cbtf_hid_config_is_valid: { Args: { cfg: Json }; Returns: boolean };
       cbtf_json_is_int_between: {
         Args: { hi: number; lo: number; v: Json };
@@ -14674,6 +15669,14 @@ export type Database = {
           p_targets: string[];
         };
         Returns: boolean;
+      };
+      check_self_review_filter_for_submissions: {
+        Args: {
+          p_allowed_statuses: string[];
+          p_assignment_id: number;
+          p_submission_ids: number[];
+        };
+        Returns: Json;
       };
       check_unified_realtime_authorization: {
         Args: { topic_text: string };
@@ -14739,6 +15742,14 @@ export type Database = {
         };
         Returns: boolean;
       };
+      claim_submission_ingestion_lease: {
+        Args: {
+          p_lease_token: string;
+          p_stale_after_seconds?: number;
+          p_submission_id: number;
+        };
+        Returns: string;
+      };
       class_team_member_usernames: {
         Args: { p_class_id: number; p_kind: string };
         Returns: string[];
@@ -14753,9 +15764,17 @@ export type Database = {
         Args: { p_assignment_id: number; p_class_id: number };
         Returns: Json;
       };
+      cleanup_unprovisioned_repositories: {
+        Args: { p_assignment_id: number };
+        Returns: number;
+      };
       clear_all_incomplete_review_assignments: {
         Args: { p_assignment_id: number; p_class_id: number };
         Returns: Json;
+      };
+      clear_auto_assign_review_tombstones: {
+        Args: { p_assignment_id: number };
+        Returns: number;
       };
       clear_discord_tracking_for_class: {
         Args: { p_class_id: number };
@@ -14777,6 +15796,10 @@ export type Database = {
       };
       clear_org_self_departure_and_repair: {
         Args: { p_max_left_at?: string; p_org: string; p_user_id: string };
+        Returns: number;
+      };
+      clear_stale_ingestion_pending: {
+        Args: { p_limit?: number; p_lookback_hours?: number };
         Returns: number;
       };
       clear_unfinished_review_assignments: {
@@ -14916,6 +15939,14 @@ export type Database = {
       complete_eligible_grading_reviews: {
         Args: { p_assignment_id: number };
         Returns: number;
+      };
+      complete_submission_ingestion_lease: {
+        Args: {
+          p_activate_if_latest?: boolean;
+          p_lease_token: string;
+          p_submission_id: number;
+        };
+        Returns: boolean;
       };
       consume_proctor_rate_limit: {
         Args: {
@@ -15090,6 +16121,26 @@ export type Database = {
         };
         Returns: number;
       };
+      create_submission_with_ingestion_lease: {
+        Args: {
+          p_assignment_group_id?: number;
+          p_assignment_id: number;
+          p_class_id: number;
+          p_is_not_graded?: boolean;
+          p_is_staged?: boolean;
+          p_lease_token: string;
+          p_profile_id?: string;
+          p_repository: string;
+          p_repository_check_run_id?: number;
+          p_repository_id: number;
+          p_run_attempt: number;
+          p_run_number: number;
+          p_sha: string;
+          p_staff_triggered?: boolean;
+          p_staged_generation?: number;
+        };
+        Returns: number;
+      };
       create_survey_assignments: {
         Args: { p_profile_ids: string[]; p_survey_id: string };
         Returns: undefined;
@@ -15158,6 +16209,26 @@ export type Database = {
       };
       custom_access_token_hook: { Args: { event: Json }; Returns: Json };
       deactivate_expired_polls: { Args: never; Returns: undefined };
+      deadline_regrade_comparisons: {
+        Args: { p_batch_id: number };
+        Returns: {
+          candidate_id: number;
+          current_autograder_score: number | null;
+          current_comment_count: number | null;
+          current_completed: boolean | null;
+          current_hand_points: number | null;
+          current_pushed_at: string | null;
+          current_released: boolean | null;
+          current_score: number | null;
+          current_state: string | null;
+          current_student_tweak_count: number | null;
+          current_submission_id: number | null;
+          needs_acknowledgement: boolean;
+          newer_than_candidate: boolean;
+          staged_score: number | null;
+          staged_submission_id: number | null;
+        }[];
+      };
       delete_assignment_with_all_data: {
         Args: {
           p_assignment_id: number;
@@ -15178,9 +16249,21 @@ export type Database = {
         Args: { p_class_id: number };
         Returns: number;
       };
+      delete_rejected_submission_with_lease: {
+        Args: { p_lease_token: string; p_submission_id: number };
+        Returns: boolean;
+      };
       delete_repository_rows: {
         Args: { p_repository_ids: number[] };
         Returns: number;
+      };
+      delete_submission_files_with_lease: {
+        Args: {
+          p_clear_workflow_run_errors?: boolean;
+          p_lease_token: string;
+          p_submission_id: number;
+        };
+        Returns: boolean;
       };
       delete_system_notifications_by_campaign: {
         Args: { p_campaign_id: string; p_deleted_by?: string };
@@ -15208,6 +16291,10 @@ export type Database = {
       discussion_threads_readable_by: {
         Args: { p_thread_ids: number[]; p_user_id: string };
         Returns: number[];
+      };
+      dismiss_deadline_regrade_batch: {
+        Args: { p_batch_id: number; p_status?: string };
+        Returns: undefined;
       };
       dual_active_invariants_version: { Args: never; Returns: number };
       enqueue_assignment_repo_setup: {
@@ -15393,6 +16480,18 @@ export type Database = {
       enqueue_sync_repo_permissions_for_repo: {
         Args: { p_repo_id: number };
         Returns: undefined;
+      };
+      enumerate_deadline_regrade_candidates: {
+        Args: {
+          p_assignment_id: number;
+          p_old_due_date: string;
+          p_old_minutes_due_after_lab: number;
+        };
+        Returns: number;
+      };
+      enumerate_exception_regrade_candidates: {
+        Args: { p_exception_ids: number[] };
+        Returns: number;
       };
       escalate_help_request: {
         Args: { p_help_request_id: number; p_note: string };
@@ -15629,6 +16728,18 @@ export type Database = {
       generate_anon_name: { Args: never; Returns: string };
       get_all_class_metrics: { Args: never; Returns: Json };
       get_assessment_export_pepper: { Args: never; Returns: string };
+      get_assignment_auto_assign_coverage: {
+        Args: { p_assignment_id: number };
+        Returns: Json;
+      };
+      get_assignment_config_health: {
+        Args: { p_assignment_id: number };
+        Returns: Json;
+      };
+      get_assignment_ids_with_hand_grading: {
+        Args: { p_class_id: number };
+        Returns: number[];
+      };
       get_assignment_llm_metrics: { Args: never; Returns: Json };
       get_assignment_repo_setup_checks: {
         Args: { p_assignment_id: number };
@@ -15657,6 +16768,7 @@ export type Database = {
           grader_result_id: number;
           grader_result_max_score: number;
           grader_result_score: number;
+          grader_run_failed: boolean;
           grading_rubric_id: number;
           grading_submission_review_completed_at: string;
           grading_submission_review_id: number;
@@ -15769,6 +16881,10 @@ export type Database = {
         Returns: Json;
       };
       get_course_gemini_key_status: {
+        Args: { p_class_id: number };
+        Returns: Json;
+      };
+      get_course_grading_reminder_summary: {
         Args: { p_class_id: number };
         Returns: Json;
       };
@@ -15929,6 +17045,14 @@ export type Database = {
         }[];
       };
       get_llm_tags_breakdown: { Args: never; Returns: Json };
+      get_my_help_request_creation_notification_setting: {
+        Args: { p_class_id: number };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
+      };
+      get_my_regrade_request_notification_setting: {
+        Args: { p_class_id: number };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
+      };
       get_rubric_check_application_stats: {
         Args: {
           p_assignment_id: number;
@@ -15944,6 +17068,10 @@ export type Database = {
           p_review_round?: string;
         };
         Returns: number[];
+      };
+      get_self_review_status_for_assignment: {
+        Args: { p_assignment_id: number };
+        Returns: Json;
       };
       get_stuck_discord_membership_alerts: {
         Args: { p_hours?: number };
@@ -16217,6 +17345,15 @@ export type Database = {
         Returns: boolean;
       };
       github_team_slugify: { Args: { p_value: string }; Returns: string };
+      gradebook_assignment_release_summary: {
+        Args: { p_class_id: number };
+        Returns: {
+          assignment_id: number;
+          graded_count: number;
+          released_count: number;
+          review_round: string;
+        }[];
+      };
       gradebook_auto_layout: {
         Args: { p_gradebook_id: number };
         Returns: undefined;
@@ -16224,6 +17361,15 @@ export type Database = {
       gradebook_auto_layout_inner: {
         Args: { p_gradebook_id: number };
         Returns: undefined;
+      };
+      gradebook_column_clear_public_cells: {
+        Args: {
+          p_class_id: number;
+          p_column_id: number;
+          p_queue_dependents: boolean;
+          p_student_ids: string[];
+        };
+        Returns: string[];
       };
       gradebook_column_family_display_name: {
         Args: { p_family: string };
@@ -16335,6 +17481,10 @@ export type Database = {
         Args: { p_ordered_column_ids: number[] };
         Returns: undefined;
       };
+      gradebook_columns_set_dependencies_and_recalculate: {
+        Args: { p_columns: Json; p_gradebook_id: number };
+        Returns: number;
+      };
       gradebook_columns_set_group: {
         Args: { p_column_ids: number[]; p_group_id: number };
         Returns: undefined;
@@ -16421,9 +17571,17 @@ export type Database = {
         };
         Returns: undefined;
       };
+      grader_result_is_staged_preview: {
+        Args: { p_grader_result_id: number };
+        Returns: boolean;
+      };
       help_request_caller_profile: {
         Args: { p_class_id: number };
         Returns: string;
+      };
+      help_request_creation_notification_setting: {
+        Args: { p_class_id: number; p_help_queue_id: number; p_user_id: string };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
       };
       help_request_is_private: {
         Args: { p_help_request_id: number };
@@ -16474,6 +17632,22 @@ export type Database = {
         };
         Returns: undefined;
       };
+      insert_submission_file_with_lease: {
+        Args: {
+          p_assignment_group_id?: number;
+          p_class_id: number;
+          p_contents?: string;
+          p_file_size: number;
+          p_is_binary: boolean;
+          p_lease_token: string;
+          p_mime_type?: string;
+          p_name: string;
+          p_profile_id?: string;
+          p_storage_key?: string;
+          p_submission_id: number;
+        };
+        Returns: boolean;
+      };
       invoke_bug_report_retention_purge_background_task: {
         Args: never;
         Returns: undefined;
@@ -16519,6 +17693,10 @@ export type Database = {
         Args: never;
         Returns: undefined;
       };
+      invoke_pending_storage_deletions_drain_background_task: {
+        Args: never;
+        Returns: undefined;
+      };
       is_allowed_grader_key: {
         Args: { class: number; graderkey: string };
         Returns: boolean;
@@ -16542,6 +17720,14 @@ export type Database = {
       leave_forgejo_assignment_group: {
         Args: { p_membership_id: number };
         Returns: boolean;
+      };
+      list_live_deferred_replacement_submissions: {
+        Args: { p_assignment_id: number };
+        Returns: {
+          assignment_group_id: number | null;
+          id: number;
+          profile_id: string | null;
+        }[];
       };
       lock_submission_review_for_comment: {
         Args: { p_submission_review_id: number };
@@ -16679,6 +17865,10 @@ export type Database = {
           count: number;
         }[];
       };
+      notification_setting_default: {
+        Args: { p_class_id: number; p_user_id: string };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
+      };
       office_hours_queue_health: {
         Args: { p_class_id: number };
         Returns: {
@@ -16784,6 +17974,10 @@ export type Database = {
         Returns: Json;
       };
       process_calendar_announcements: { Args: never; Returns: Json };
+      process_course_grading_reminders: {
+        Args: { p_class_id: number };
+        Returns: Json;
+      };
       promote_push_direct_submission: {
         Args: {
           p_expected_promotion_version: number;
@@ -16915,6 +18109,14 @@ export type Database = {
         Args: { p_error_data: Json; p_method: string; p_org: string };
         Returns: undefined;
       };
+      record_missing_required_files_rejection: {
+        Args: {
+          p_error_message: string;
+          p_lease_token: string;
+          p_submission_id: number;
+        };
+        Returns: undefined;
+      };
       record_rejected_push_submission: {
         Args: {
           p_assignment_group_id?: number;
@@ -16952,6 +18154,36 @@ export type Database = {
         };
         Returns: undefined;
       };
+      regrade_claim_preview_run: {
+        Args: { p_generation: number; p_repository_id: number; p_sha: string };
+        Returns: number;
+      };
+      regrade_fail_preview_run: {
+        Args: {
+          p_generation: number;
+          p_reason?: string;
+          p_repository_id: number;
+          p_run_url?: string;
+          p_sha: string;
+        };
+        Returns: undefined;
+      };
+      regrade_finalize_preview_result: {
+        Args: { p_grader_result_id: number };
+        Returns: boolean;
+      };
+      regrade_release_preview_run: {
+        Args: { p_candidate_id: number; p_generation: number };
+        Returns: undefined;
+      };
+      regrade_request_notification_setting: {
+        Args: { p_class_id: number; p_user_id: string };
+        Returns: Database["public"]["Enums"]["help_request_creation_notification"];
+      };
+      regrade_reserve_preview_run: {
+        Args: { p_batch_id?: number; p_repository_id: number; p_sha: string };
+        Returns: Json;
+      };
       release_all_grading_reviews_for_assignment: {
         Args: { assignment_id: number };
         Returns: number;
@@ -16964,11 +18196,27 @@ export type Database = {
         Args: { p_assignment_id: number; p_submission_ids: number[] };
         Returns: number;
       };
+      release_grading_reviews_if_self_review_matches: {
+        Args: {
+          p_allowed_statuses: string[];
+          p_assignment_id: number;
+          p_submission_ids: number[];
+        };
+        Returns: Json;
+      };
       release_instructor_only_gradebook_column: {
         Args: { p_column_id: number };
         Returns: undefined;
       };
+      release_submission_ingestion_lease: {
+        Args: { p_lease_token: string; p_submission_id: number };
+        Returns: boolean;
+      };
       remove_course_gemini_key: { Args: { p_class_id: number }; Returns: Json };
+      renew_submission_ingestion_lease: {
+        Args: { p_lease_token: string; p_submission_id: number };
+        Returns: boolean;
+      };
       reorder_surveys_in_series: {
         Args: { p_ordinal_updates: Json; p_series_id: string };
         Returns: undefined;
@@ -16981,6 +18229,7 @@ export type Database = {
         }[];
       };
       repo_ids_with_queued_create: { Args: never; Returns: string[] };
+      repo_source_name: { Args: { p_name: string }; Returns: string };
       request_discord_reinvite: {
         Args: { p_class_id: number; p_user_id?: string };
         Returns: {
@@ -16988,6 +18237,10 @@ export type Database = {
           queued: number;
           roles_repaired: number;
         }[];
+      };
+      requeue_uncreated_repositories: {
+        Args: { p_assignment_id: number };
+        Returns: undefined;
       };
       reserve_github_staff_repo: {
         Args: {
@@ -17047,6 +18300,10 @@ export type Database = {
         Args: { p_data: Json };
         Returns: boolean;
       };
+      run_auto_assign_reviews_for_assignment: {
+        Args: { p_assignment_id: number };
+        Returns: Json;
+      };
       safe_broadcast: {
         Args: {
           p_channel: string;
@@ -17078,6 +18335,13 @@ export type Database = {
         Args: { p_class_id: number };
         Returns: undefined;
       };
+      self_review_statuses: {
+        Args: { p_assignment_id: number; p_self_review_rubric_id: number };
+        Returns: {
+          status: string;
+          student_profile_id: string;
+        }[];
+      };
       send_signup_welcome_message: {
         Args: { p_user_id: string };
         Returns: boolean;
@@ -17098,6 +18362,17 @@ export type Database = {
         Args: { p_instructors_only: boolean; p_thread_id: number };
         Returns: undefined;
       };
+      set_gradebook_column_students_released: {
+        Args: { p_column_id: number; p_released: boolean; p_student_ids: Json };
+        Returns: undefined;
+      };
+      set_help_queue_notification_override: {
+        Args: {
+          p_help_queue_id: number;
+          p_setting?: Database["public"]["Enums"]["help_request_creation_notification"];
+        };
+        Returns: undefined;
+      };
       set_pr_state: {
         Args: {
           p_assignment_id: number;
@@ -17107,9 +18382,30 @@ export type Database = {
         };
         Returns: undefined;
       };
+      should_notify_help_request_creation: {
+        Args: { p_class_id: number; p_help_queue_id: number; p_user_id: string };
+        Returns: boolean;
+      };
+      should_notify_help_request_creation_batch: {
+        Args: {
+          p_class_ids: number[];
+          p_help_queue_ids: number[];
+          p_user_ids: string[];
+        };
+        Returns: {
+          class_id: number;
+          help_queue_id: number;
+          notify: boolean;
+          user_id: string;
+        }[];
+      };
       sis_sync_enrollment: {
         Args: { p_class_id: number; p_roster_data: Json; p_sync_options?: Json };
         Returns: Json;
+      };
+      skip_deadline_regrade: {
+        Args: { p_candidate_id: number };
+        Returns: undefined;
       };
       soft_delete_survey: {
         Args: { p_survey_id: string; p_survey_logical_id: string };
@@ -17139,6 +18435,10 @@ export type Database = {
           stored: boolean;
           superseded: boolean;
         }[];
+      };
+      submission_is_staged_preview: {
+        Args: { p_submission_id: number };
+        Returns: boolean;
       };
       submission_promote_to_active: {
         Args: {
@@ -17263,6 +18563,14 @@ export type Database = {
         Args: { p_assignment_id: number; p_submission_ids: number[] };
         Returns: number;
       };
+      unrelease_grading_reviews_if_self_review_matches: {
+        Args: {
+          p_allowed_statuses: string[];
+          p_assignment_id: number;
+          p_submission_ids: number[];
+        };
+        Returns: Json;
+      };
       update_api_gateway_call: {
         Args: { p_latency_ms?: number; p_log_id: number; p_status_code: number };
         Returns: undefined;
@@ -17282,6 +18590,10 @@ export type Database = {
       };
       update_class_section_name: {
         Args: { p_class_section_id: number; p_name: string };
+        Returns: boolean;
+      };
+      update_class_section_time_zone: {
+        Args: { p_class_section_id: number; p_time_zone: string };
         Returns: boolean;
       };
       update_gradebook_column_student_with_recalc: {
@@ -17409,6 +18721,14 @@ export type Database = {
           p_target_url?: string;
         };
         Returns: number;
+      };
+      user_can_see_help_request: {
+        Args: { p_help_request_id: number; p_user_id: string };
+        Returns: boolean;
+      };
+      user_can_see_regrade_request: {
+        Args: { p_regrade_request_id: number; p_user_id: string };
+        Returns: boolean;
       };
       user_class_capabilities: {
         Args: never;

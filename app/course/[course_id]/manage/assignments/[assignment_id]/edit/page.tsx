@@ -15,7 +15,18 @@ import {
   type SavedAssignmentSnapshot,
   type SubmissionLockStatus
 } from "@/lib/assignmentFormMatrix";
+import {
+  dismissDeadlineRegradeBatch,
+  enumerateDeadlineRegradeCandidates,
+  fetchOpenRegradeBatch,
+  fetchRegradeCandidates
+} from "@/lib/deadlineRegrade";
 import { FORGEJO_DETACH_REASON } from "@/lib/gitProviderOptions";
+import {
+  LateCommitRegradePrompt,
+  type LateCommitRegradePromptState
+} from "@/components/assignments/late-commit-regrade-prompt";
+import { useIsInstructor } from "@/hooks/useClassProfiles";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, SelfReviewSettings } from "@/utils/supabase/DatabaseTypes";
@@ -31,6 +42,7 @@ import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 export default function EditAssignment() {
   const errorRole = useStaffErrorRole();
+  const isInstructor = useIsInstructor();
   const { course_id, assignment_id } = useParams();
   const form = useForm<Assignment>({
     refineCoreProps: { resource: "assignments", action: "edit", id: Number.parseInt(assignment_id as string) }
@@ -38,6 +50,8 @@ export default function EditAssignment() {
   const { reset, setValue, refineCore } = form;
   const queryData = refineCore.query?.data?.data;
   const { mutateAsync: updateAsync } = useUpdate();
+  // When the deadline is extended, offer to review late commits for re-grading.
+  const [regradePrompt, setRegradePrompt] = useState<LateCommitRegradePromptState | null>(null);
 
   useEffect(() => {
     if (queryData) {
@@ -692,6 +706,72 @@ export default function EditAssignment() {
             throw syncError;
           }
         }
+        // If the deadline moved later -- through the due date or through the
+        // lab offset alone -- offer to re-grade late commits. This is
+        // best-effort: any failure here must not fail the assignment update.
+        // Runs on every path that keeps the new schedule, including a Forgejo
+        // autograder sync failure that restores the old has_autograder flag.
+        const followUpDeadlineChange = async (hasAutograder: boolean) => {
+          const oldDue = queryData?.due_date;
+          const newDue = values.due_date as string | undefined;
+          const oldMinutes = queryData?.minutes_due_after_lab ?? null;
+          const newMinutes = (values.minutes_due_after_lab as number | null | undefined) ?? null;
+          const dueMovedLater = !!oldDue && !!newDue && new Date(newDue).getTime() > new Date(oldDue).getTime();
+          const labOffsetChanged = values.minutes_due_after_lab !== undefined && newMinutes !== oldMinutes;
+          // Only autograded assignments have a grading workflow to re-run, and
+          // deadline-regrade reviews are instructor-only (a TA with
+          // manage_assignments can edit the due date without holding instructor).
+          if (isInstructor && hasAutograder && oldDue && (dueMovedLater || labOffsetChanged)) {
+            // The old schedule is captured here, so a failed scan can be retried
+            // from the toast even after the form reloads with the new values.
+            const scanLateCommits = async () => {
+              try {
+                const openBefore = await fetchOpenRegradeBatch(supabase, Number.parseInt(assignment_id as string));
+                const batchId = await enumerateDeadlineRegradeCandidates(supabase, {
+                  assignment_id: Number.parseInt(assignment_id as string),
+                  old_due_date: oldDue,
+                  old_minutes_due_after_lab: oldMinutes
+                });
+                const rows = await fetchRegradeCandidates(supabase, batchId);
+                if (rows.length > 0) {
+                  setRegradePrompt({
+                    batchId,
+                    count: rows.length,
+                    cause: "class",
+                    replacesOpenReview: openBefore !== null && openBefore.id !== batchId
+                  });
+                }
+              } catch (regradeError) {
+                // Surface softly; the deadline change itself succeeded.
+                toaster.create({
+                  title: "Could not scan for late commits",
+                  description: getUserFacingErrorMessage(regradeError, { role: errorRole }),
+                  type: "warning",
+                  action: { label: "Retry", onClick: () => void scanLateCommits() }
+                });
+              }
+            };
+            await scanLateCommits();
+          } else if (isInstructor && oldDue && newDue && new Date(newDue).getTime() < new Date(oldDue).getTime()) {
+            // The deadline was shortened: an open review was built for a longer
+            // one, so close it rather than leave stale candidates on the
+            // dashboard. (Promotion also re-checks each commit against the
+            // current deadline.) Best-effort, like the scan above.
+            try {
+              const openBatch = await fetchOpenRegradeBatch(supabase, Number.parseInt(assignment_id as string));
+              if (openBatch) {
+                await dismissDeadlineRegradeBatch(supabase, openBatch.id);
+              }
+            } catch (dismissError) {
+              toaster.create({
+                title: "Could not close the open late-commit review",
+                description: getUserFacingErrorMessage(dismissError, { role: errorRole }),
+                type: "warning"
+              });
+            }
+          }
+        };
+        let effectiveHasAutograder = (values.has_autograder ?? queryData?.has_autograder) !== false;
         if (
           values.template_repo &&
           isForgejo &&
@@ -761,6 +841,14 @@ export default function EditAssignment() {
                 type: "error"
               });
             }
+            // The new schedule was saved whatever happened to the flag, so the
+            // late-commit scan still applies, judged on the flag as stored now.
+            const { data: storedFlag } = await supabase
+              .from("assignments")
+              .select("has_autograder")
+              .eq("id", syncTarget.assignmentId)
+              .maybeSingle();
+            await followUpDeadlineChange(storedFlag?.has_autograder === true);
             return;
           }
           if (forgejoSyncResult?.forgejo_workflow_record_failed) {
@@ -774,6 +862,9 @@ export default function EditAssignment() {
                 `${forgejoSyncResult.has_autograder ? "on" : "off"} while this one was being applied, so that setting was kept.`,
               type: "info"
             });
+          }
+          if (forgejoSyncResult?.has_autograder !== undefined) {
+            effectiveHasAutograder = forgejoSyncResult.has_autograder;
           }
           toastForgejoRepositoriesUnchanged(
             forgejoSyncResult?.forgejo_existing_repositories_unchanged,
@@ -794,6 +885,8 @@ export default function EditAssignment() {
             type: "warning"
           });
         }
+
+        await followUpDeadlineChange(effectiveHasAutograder);
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : "An unknown error occurred.";
         toaster.create({
@@ -815,6 +908,7 @@ export default function EditAssignment() {
       updateAsync,
       queryData,
       refineCore.queryResult?.data?.data,
+      isInstructor,
       revalidateServerCaches,
       errorRole
     ]
@@ -832,6 +926,13 @@ export default function EditAssignment() {
         hasSubmissions={submissionLockState.hasSubmissions}
         submissionLockStatus={submissionLockState.status}
         selfReviewReady={selfReviewSettingId === undefined || selfReviewSettingFetched}
+      />
+
+      <LateCommitRegradePrompt
+        prompt={regradePrompt}
+        onClose={() => setRegradePrompt(null)}
+        courseId={course_id as string}
+        assignmentId={assignment_id as string}
       />
     </Box>
   );

@@ -18,6 +18,7 @@ import {
   COMMON_CONTEXT_FUNCTIONS,
   extractFinalScore
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
+import type { AssignmentPublicScoresBySlug } from "@/lib/gradebookReleaseStatus";
 import {
   evaluateGradingPolicy,
   isColumnClosed,
@@ -27,6 +28,8 @@ import {
   type GradingPolicyStudentValue
 } from "@/lib/gradebookGradingPolicy";
 import {
+  assignmentRoundReleased,
+  cellReleasedToStudent,
   dedupeIncompleteValues,
   isOptionalForCompleteness,
   pushMissingDependenciesToContext,
@@ -40,7 +43,7 @@ import type { GradebookController } from "@/hooks/useGradebook";
 // these are never permission errors.
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 
-const CONTEXT_FUNCTIONS = [...COMMON_CONTEXT_FUNCTIONS, "gradebook_columns", "assignments"];
+const CONTEXT_FUNCTIONS = [...COMMON_CONTEXT_FUNCTIONS, "gradebook_columns", "assignments", "assignment_released"];
 
 export type IntermediateValue = {
   /** Original substring of the expression (e.g. `mean(gradebook_columns("hw-*"))`) */
@@ -383,7 +386,12 @@ type ColumnWithEntries = GradebookColumnWithEntries;
  * All functions receive a leading `context` argument that the AST transform
  * injects before evaluation.
  */
-function buildImports(math: MathJSInstance, gradebookController: GradebookController, studentId: string) {
+function buildImports(
+  math: MathJSInstance,
+  gradebookController: GradebookController,
+  studentId: string,
+  assignmentRelease: AssignmentPublicScoresBySlug | undefined
+) {
   type ImportFunction = (...args: never[]) => unknown;
   const imports: Record<string, ImportFunction> = {};
   const allColumns = gradebookController.columns as ColumnWithEntries[];
@@ -432,7 +440,12 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
           is_private: columnStudent?.is_private ?? false,
           incomplete_values: columnStudent?.incomplete_values ?? null,
           released,
-          optional_for_completeness: thisColumn.optional_for_completeness ?? false
+          optional_for_completeness: thisColumn.optional_for_completeness ?? false,
+          // is_released reflects the *actual* per-student release flag, not the override-inflated
+          // `released` above (which is forced true for any score_override), and is false for
+          // staff-only and calculated columns. This keeps the static preview's is_released(...) in
+          // agreement with the live what-if and the server recalc (cellReleasedToStudent).
+          is_released: cellReleasedToStudent(columnStudent?.released ?? false, thisColumn)
         };
         // Propagate not_released / missing for report_only policy so the
         // caller can see which slugs caused undefined intermediates. A column marked
@@ -524,6 +537,16 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
     };
     if (Array.isArray(slugInput)) return slugInput.map(findOne);
     return findOne(slugInput);
+  }) as ImportFunction;
+
+  // assignment_released(slug, round?): true when the previewed student can see that round's score,
+  // read from their per-round public scores like the recalculation and the what-if do. Until those
+  // are loaded (or for a placeholder student) nothing reads as released.
+  imports["assignment_released"] = ((_context: unknown, slugInput: string | string[], reviewRound?: unknown) => {
+    const round = typeof reviewRound === "string" ? reviewRound : "grading-review";
+    const releasedFor = (slug: string) => assignmentRoundReleased(assignmentRelease?.get(slug), round);
+    if (Array.isArray(slugInput)) return slugInput.map(releasedFor);
+    return releasedFor(slugInput);
   }) as ImportFunction;
 
   addCommonExpressionFunctions(imports, {
@@ -674,6 +697,8 @@ export function evaluateForStudent(params: {
   editingColumnId: number | null;
   captureIntermediates?: boolean;
   expressionPrefix?: string;
+  /** The previewed student's per-round public assignment scores, for assignment_released(...). */
+  assignmentRelease?: AssignmentPublicScoresBySlug;
 }): ValidationResult {
   const { math, gradebookController, expression, studentId, editingColumnId, expressionPrefix } = params;
   const trimmed = expression.trim();
@@ -714,7 +739,7 @@ export function evaluateForStudent(params: {
   // Build a fresh math instance to avoid polluting the shared one used by
   // render expressions.
   const localMath: MathJSInstance = math.create(math.all, {});
-  buildImports(localMath, gradebookController, studentId);
+  buildImports(localMath, gradebookController, studentId, params.assignmentRelease);
 
   const parsed = localMath.parse(trimmed);
   // For every context-aware function call, prepend the `context` symbol to

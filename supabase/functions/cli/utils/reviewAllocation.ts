@@ -343,6 +343,35 @@ export interface ExistingAssignmentRow {
   dueDate: string;
 }
 
+/**
+ * Why a stale row is not moved onto the current submission:
+ * - `grading_conflict`: its reviewer has a grading conflict with, or is, one of its submitters;
+ * - `assignee_ineligible`: its reviewer can no longer be given reviews (their role is disabled,
+ *   or their class role does not hold grade_submissions), so bulk_assign_reviews would refuse it;
+ * - `auto_assigned`: only after the write. bulk_assign_reviews skipped the repair because grading
+ *   automation had given the stale submission to another grader, so this row is redundant.
+ * - `current_submission_assigned`: only after the write. The current submission already had an
+ *   overlapping review, so bulk_assign_reviews left the row where it was.
+ * - `submission_not_ready`: only after the write. bulk_assign_reviews skipped the repair because the
+ *   current submission is not ready to grade (its files are still syncing, missing or rejected, its
+ *   exam scan is not finalized, or a newer submission is syncing). A later run can repair the row.
+ */
+export type StaleRetargetBlock =
+  | "grading_conflict"
+  | "assignee_ineligible"
+  | "auto_assigned"
+  | "current_submission_assigned"
+  | "submission_not_ready";
+
+/** A stale row that is not repointed, because its reviewer must not have the current submission. */
+export interface BlockedStaleRow {
+  review_assignment_id: number;
+  assignee_profile_id: string;
+  stale_submission_id: number;
+  submission_id: number;
+  reason: StaleRetargetBlock;
+}
+
 export interface StaleRetargetPlan {
   /** Coverage as it will read after repair, for seeding the allocator. */
   existing: DraftAssignment[];
@@ -352,6 +381,12 @@ export interface StaleRetargetPlan {
   staleDueDates: Map<number, string>;
   /** Stale rows left alone because repairing them would collide. */
   contestedRowIds: number[];
+  /**
+   * Stale rows left alone because their reviewer must not have the current submission. They
+   * don't count as coverage, so the allocator can give the current submission to someone else;
+   * the stale rows themselves want clearing.
+   */
+  blockedRows: BlockedStaleRow[];
 }
 
 /**
@@ -366,10 +401,18 @@ export interface StaleRetargetPlan {
  *
  * A contested row is left alone rather than repaired: with the same assignee the retarget
  * collides, and with a different assignee two reviewers end up holding the same work.
- * Neither is fixable from here — the redundant stale row wants deleting, which is
- * `reviews clear`'s job — so it is reported instead.
+ * Neither is fixable from here — the redundant stale row wants deleting, which staff do on the
+ * assignment's Manage Review Assignments page, since the CLI has no command for it — so it is
+ * reported instead.
  */
-export function planStaleRetargets(rows: ExistingAssignmentRow[]): StaleRetargetPlan {
+export function planStaleRetargets(
+  rows: ExistingAssignmentRow[],
+  /**
+   * Why this stale row's reviewer must not be moved onto its current submission, or null when
+   * they may. Asked once per uncontested stale row.
+   */
+  blockRetarget: (row: ExistingAssignmentRow) => StaleRetargetBlock | null = () => null
+): StaleRetargetPlan {
   // Occupancy per active submission, split into whole-rubric claims and per-part ones.
   //
   // Whole-rubric coverage overlaps *every* part, so `submission:all` and
@@ -408,10 +451,31 @@ export function planStaleRetargets(rows: ExistingAssignmentRow[]): StaleRetarget
     if (overlappingClaims(row) > 1) contested.add(row.rowId);
   }
 
+  // Per row, like `contested`: the RPC moves a whole row, and every part of a row has the same
+  // reviewer and submission. bulk_assign_reviews would skip a conflicted retarget, leaving the
+  // stale row in place while the command reported it repaired, and it refuses the whole call for
+  // a reviewer who can no longer be given reviews.
+  const blocked = new Map<number, BlockedStaleRow>();
+  for (const row of rows) {
+    if (row.activeSubmissionId === row.rawSubmissionId || contested.has(row.rowId) || blocked.has(row.rowId)) continue;
+    const reason = blockRetarget(row);
+    if (reason === null) continue;
+    blocked.set(row.rowId, {
+      review_assignment_id: row.rowId,
+      assignee_profile_id: row.assignee,
+      stale_submission_id: row.rawSubmissionId,
+      submission_id: row.activeSubmissionId,
+      reason
+    });
+  }
+
   const existing: DraftAssignment[] = [];
   const retargetDrafts: DraftAssignment[] = [];
   const staleDueDates = new Map<number, string>();
   for (const row of rows) {
+    // A blocked row covers nothing: its reviewer must not have the current submission, so
+    // the allocator is left free to give it to someone else.
+    if (blocked.has(row.rowId)) continue;
     // Coverage is recorded against the active submission either way: a repaired row will
     // point there, and a contested one is already covered there by whatever contests it.
     existing.push({
@@ -429,5 +493,113 @@ export function planStaleRetargets(rows: ExistingAssignmentRow[]): StaleRetarget
     staleDueDates.set(row.rowId, row.dueDate);
   }
 
-  return { existing, retargetDrafts, staleDueDates, contestedRowIds: [...contested] };
+  return {
+    existing,
+    retargetDrafts,
+    staleDueDates,
+    contestedRowIds: [...contested],
+    blockedRows: [...blocked.values()]
+  };
+}
+
+/** What became of the planned retargets after bulk_assign_reviews ran. */
+export interface RetargetOutcome {
+  /** Distinct rows repointed at their current submission. */
+  retargetedCount: number;
+  /**
+   * Rows the RPC left on their stale submission: a grading conflict was recorded after the plan,
+   * grading automation assigned the stale submission to another grader, the current submission was
+   * not ready to grade (`submission_not_ready`), or it already had an overlapping review
+   * (`current_submission_assigned`). Only the last kind had its due date rewritten by the RPC: the
+   * other drafts were skipped before it touched the row.
+   */
+  skippedRows: BlockedStaleRow[];
+  /** Rows on a submission the RPC reported whose state could not be read back. */
+  unverifiedRowIds: number[];
+}
+
+/**
+ * Which planned retargets bulk_assign_reviews repaired and which it skipped.
+ *
+ * The RPC moves a stale row onto its current submission unless one of four checks stops it. Three
+ * skip the draft before the row is touched: the current submission is not ready to grade, the
+ * reviewer has a grading conflict with the submission (the plan left those out, so only a conflict
+ * recorded while the command ran does this), or the stale submission has a review grading
+ * automation made for another grader. For those the RPC reports the skipped submission ids, not
+ * the drafts. The fourth runs when the row is about to be moved: the current submission already
+ * has an overlapping review, as when automation assigned it after the plan. The RPC names those
+ * rows (`retargetSkippedRowIds`) and leaves them on the stale submission.
+ *
+ * The readiness check comes first and skips every draft of the submission, so a row on a stale
+ * submission in `unreadySubmissionIds` was skipped for that reason; it needs no read back.
+ *
+ * A retarget draft names the stale submission, which no new draft does, but under by-part grading
+ * two rows with different reviewers can share one stale submission, and only one of them may have
+ * been skipped. So each row on a reported submission is decided by where it points now
+ * (`currentSubmissionByRowId`, read back from review_assignments): still at the stale submission
+ * means skipped, anywhere else repaired. A row the read did not return, or every such row when the
+ * read failed (null), is unverified: it is reported neither as repaired nor as needing clearing,
+ * and a later run that still finds it stale plans it again.
+ *
+ * A skipped row on a submission in both lists was skipped for whichever applies to its reviewer.
+ * `conflictedNow` says whether the reviewer has a grading conflict with the submission now; it is
+ * asked only for such rows, and when it does not know (undefined) the row is reported as a grading
+ * conflict, the check the RPC makes first.
+ *
+ * Rows are counted once, however many rubric parts they cover, so the count matches the
+ * per-row `stale_skipped` list printed next to it.
+ */
+export function reconcileRetargetOutcome(
+  retargetRows: ExistingAssignmentRow[],
+  skipped: {
+    conflictSubmissionIds: Iterable<number>;
+    autoAssignedSubmissionIds: Iterable<number>;
+    retargetSkippedRowIds?: Iterable<number>;
+    unreadySubmissionIds?: Iterable<number>;
+  },
+  currentSubmissionByRowId: ReadonlyMap<number, number> | null,
+  conflictedNow: (row: ExistingAssignmentRow) => boolean | undefined = () => undefined
+): RetargetOutcome {
+  const conflicted = new Set(skipped.conflictSubmissionIds);
+  const autoAssigned = new Set(skipped.autoAssignedSubmissionIds);
+  const notMoved = new Set(skipped.retargetSkippedRowIds ?? []);
+  const unready = new Set(skipped.unreadySubmissionIds ?? []);
+  const seen = new Set<number>();
+  const outcome: RetargetOutcome = { retargetedCount: 0, skippedRows: [], unverifiedRowIds: [] };
+  const skip = (row: ExistingAssignmentRow, reason: StaleRetargetBlock) =>
+    outcome.skippedRows.push({
+      review_assignment_id: row.rowId,
+      assignee_profile_id: row.assignee,
+      stale_submission_id: row.rawSubmissionId,
+      submission_id: row.activeSubmissionId,
+      reason
+    });
+  for (const row of retargetRows) {
+    if (seen.has(row.rowId)) continue;
+    seen.add(row.rowId);
+    if (notMoved.has(row.rowId)) {
+      skip(row, "current_submission_assigned");
+      continue;
+    }
+    if (unready.has(row.rawSubmissionId)) {
+      skip(row, "submission_not_ready");
+      continue;
+    }
+    const inConflicts = conflicted.has(row.rawSubmissionId);
+    const inAutoAssigned = autoAssigned.has(row.rawSubmissionId);
+    if (!inConflicts && !inAutoAssigned) {
+      outcome.retargetedCount++;
+      continue;
+    }
+    const current = currentSubmissionByRowId?.get(row.rowId);
+    if (current === undefined) {
+      outcome.unverifiedRowIds.push(row.rowId);
+    } else if (current === row.rawSubmissionId) {
+      const conflictApplies = inConflicts && (!inAutoAssigned || conflictedNow(row) !== false);
+      skip(row, conflictApplies ? "grading_conflict" : "auto_assigned");
+    } else {
+      outcome.retargetedCount++;
+    }
+  }
+  return outcome;
 }

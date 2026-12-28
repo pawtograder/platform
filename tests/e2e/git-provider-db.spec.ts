@@ -146,6 +146,9 @@ for (const provider of ["github", "forgejo"] as const) {
   for (const qualified of [false, true]) {
     test(`${provider} queues respect ${qualified ? "owner/name" : "short"} names`, async () => {
       const f = await fixture(provider);
+      // Without a handout, a repository that is not ready yet gets no permission sync (#1282).
+      const handout = supabase.from("assignments").update({ template_repo: "e2e-ignore/template" });
+      await ok(handout.eq("id", f.assignment.id).select("id").single());
       const repoName = `e2e-ignore-${crypto.randomUUID()}`;
       const common = { p_class_id: f.course.id, p_org: "e2e-ignore", p_debug_id: `cw10-${crypto.randomUUID()}` };
       const creation = await ok(

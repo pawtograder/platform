@@ -14,6 +14,7 @@ import Link from "@/components/ui/link";
 import { PageContainer } from "@/components/ui/page-container";
 import { ResponsiveTable } from "@/components/ui/responsive-table";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useAssignmentIdsWithHandGrading } from "@/hooks/useAssignmentIdsWithHandGrading";
 import { useAssignments } from "@/hooks/useCourseController";
 import { useSuggestedDueDateEmphasisEnabled } from "@/hooks/useCourseFeatures";
 import { useIdentity } from "@/hooks/useIdentities";
@@ -60,6 +61,7 @@ export default function StudentAssignmentsList() {
   const { role } = useClassProfiles();
   const course = role.classes;
   const [query, setQuery] = useState("");
+  const handGradedAssignmentIds = useAssignmentIdsWithHandGrading(Number(course_id));
 
   const private_profile_id = role.private_profile_id;
   const { data: groupsData } = useList<AssignmentGroupMemberWithGroupAndRepo>({
@@ -197,7 +199,8 @@ export default function StudentAssignmentsList() {
           ...assignment,
           repo_mode: courseAssignment?.repo_mode,
           submission_mode: courseAssignment?.submission_mode,
-          assignment_type: courseAssignment?.assignment_type
+          assignment_type: courseAssignment?.assignment_type,
+          has_hand_grading: handGradedAssignmentIds?.has(assignment.id)
         }),
         submission_link: assignment.submission_id
           ? `/course/${course_id}/assignments/${assignment.id}/submissions/${assignment.submission_id}`
@@ -265,7 +268,8 @@ export default function StudentAssignmentsList() {
     suggestedDueDateById,
     showSuggestedDueDate,
     courseAssignments,
-    forgejoHost
+    forgejoHost,
+    handGradedAssignmentIds
   ]);
 
   const filterWork = (rows: AssignmentUnit[]) => {

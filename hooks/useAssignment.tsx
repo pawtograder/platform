@@ -474,7 +474,14 @@ export class AssignmentController {
       client: client,
       table: "assignment_groups",
       classRealTimeController,
-      initialData: initialData?.assignmentGroups
+      initialData: initialData?.assignmentGroups,
+      // Staff receive broadcasts for every group in the class; keep this assignment's only.
+      realtimeFilter: { assignment_id },
+      // Catch up after a staff channel reconnect, as the course groups controller does: a full
+      // reload of this assignment's groups (assignment_groups has no updated_at), on every
+      // reconnect and once after an SSR-hydrated load. Students get no assignment_groups
+      // broadcasts, so they have no reconnect to catch up after.
+      enableAutoRefetch: classRealTimeController.isStaff
     });
     this.reviewAssignments = new TableController({
       query: client

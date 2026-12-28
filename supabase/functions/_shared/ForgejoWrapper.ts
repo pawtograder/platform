@@ -3,6 +3,7 @@
 // Admin Basic auth, not an admin token: a token can't act on other users' behalf (Forgejo answers
 // 401 "auth method not allowed"), which repo provisioning (#1093) needs.
 
+import { gradingTagForSha, type GradingTagRef, markPreDispatchError } from "./GradingTag.ts";
 import { redactSecret } from "./SentryScrub.ts";
 
 export type ForgejoConfig = {
@@ -716,7 +717,15 @@ export class ForgejoStatusError extends Error {
 }
 
 async function statusFailure(res: Response, what: string): Promise<ForgejoStatusError> {
-  return new ForgejoStatusError(`Forgejo ${what} failed: ${res.status} ${reason(await res.text())}`, res.status);
+  // The status is the evidence callers act on (a definite 4xx rejection vs. an ambiguous failure),
+  // so an unreadable body must not replace it with a status-less error.
+  let detail: string;
+  try {
+    detail = reason(await res.text());
+  } catch {
+    detail = "(response body unreadable)";
+  }
+  return new ForgejoStatusError(`Forgejo ${what} failed: ${res.status} ${detail}`, res.status);
 }
 
 /** A path inside a repo, for the contents API. A "." or ".." segment, or an empty one, never reaches the URL. */
@@ -817,16 +826,25 @@ export async function writeRepoFile(
 }
 
 /**
- * Runs grade.yml at `sha`, as GitHub's triggerWorkflow does: tag the commit pawtograder-submit/<sha>
- * and dispatch the workflow at that tag.
+ * Runs grade.yml at `sha`, as GitHub's triggerWorkflow does: tag the commit (pawtograder-submit/<sha>
+ * or pawtograder-preview/<generation>/<sha>) and dispatch the workflow at that tag.
  */
-export async function startGrading(config: ForgejoConfig, repository: string, sha: string): Promise<void> {
-  const tag = `pawtograder-submit/${sha}`;
-  await tagCommit(config, repository, tag, sha);
+export async function startGrading(
+  config: ForgejoConfig,
+  repository: string,
+  sha: string,
+  tagRef: GradingTagRef = { kind: "submit" }
+): Promise<void> {
+  const tag = gradingTagForSha(sha, tagRef);
+  try {
+    await tagCommit(config, repository, tag, sha);
+  } catch (err) {
+    throw markPreDispatchError(err);
+  }
   const res = await forgejo(config, "POST", `/repos/${repoPath(repository)}/actions/workflows/grade.yml/dispatches`, {
     ref: tag
   });
-  if (!res.ok) throw await failure(res, "workflow dispatch");
+  if (!res.ok) throw await statusFailure(res, "workflow dispatch");
 }
 
 /**

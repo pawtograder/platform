@@ -42,7 +42,9 @@ test.describe("Student assignments dashboard score display", () => {
     await loginAsUser(page, student, course);
     await page.goto(`/course/${course.id}/assignments`, { waitUntil: "networkidle", timeout: 30000 });
 
-    await expect(page.getByRole("link", { name: "#1 (5/10)" })).toBeVisible();
+    // insertAssignment's grading rubric has checks, so until release the label says hand grading
+    // is pending (#1201; every rubric mode is covered in manual-grading-pending-rubric-modes.spec.ts).
+    await expect(page.getByRole("link", { name: "#1 (5/10 autograder, manual grading pending)" })).toBeVisible();
 
     const finalTotal = 88;
     await updateSubmissionReviewWithTargetScore(grading_review_id, finalTotal, {
@@ -53,7 +55,7 @@ test.describe("Student assignments dashboard score display", () => {
     await page.reload({ waitUntil: "networkidle", timeout: 30000 });
 
     await expect(page.getByRole("link", { name: new RegExp(`#\\d+ \\(${finalTotal}/100\\)`) })).toBeVisible();
-    await expect(page.getByRole("link", { name: "#1 (5/10)" })).not.toBeVisible();
+    await expect(page.getByRole("link", { name: "#1 (5/10 autograder, manual grading pending)" })).not.toBeVisible();
     await assertStudentPageAccessible(page, "student assignments dashboard after grading");
   });
 });

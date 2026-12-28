@@ -87,8 +87,10 @@ export async function assertUserCanAccessClass(
 /**
  * Throws 403 unless `userId` has an active instructor role in the class.
  * Graders are deliberately excluded: commands gated on this mutate
- * course-wide state (closing another person's help request, creating review
- * assignments for the whole staff) rather than acting on the caller's own work.
+ * course-wide state (closing another person's help request, deleting an
+ * assignment) rather than acting on the caller's own work. Where a capability
+ * covers the action, use {@link assertUserHasClassCapability} instead, as
+ * `reviews.assign` does with `manage_review_assignments`.
  */
 export async function assertUserIsClassInstructor(
   supabase: SupabaseClient<Database>,

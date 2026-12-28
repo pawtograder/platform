@@ -19,6 +19,7 @@ import {
   PrimaryRateLimitError,
   SecondaryRateLimitError,
   NonRetryableGitHubError,
+  missingRepoSourceMessage,
   NonRetryableRepoError,
   NonRetryableUserError,
   RepositoryMissingError,
@@ -1877,6 +1878,11 @@ export async function processEnvelope(
         //
         // createRepo patches repo settings after generate/fork (squash merge on, template flag, branch ruleset, …).
         const effectiveSource = sourceRepo ?? templateRepo;
+        // A job queued before enqueue_github_create_repo refused these (#1282). Non-retryable, so the row gets the
+        // reason now, without five retries that count against the organization's circuit breaker.
+        if (!effectiveSource?.trim()) {
+          throw new NonRetryableRepoError(missingRepoSourceMessage(`${org}/${repoName}`));
+        }
         const headSha = await limiter.schedule(() =>
           getGitProvider().createRepo(
             org,
