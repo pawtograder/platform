@@ -19,6 +19,10 @@ dotenv.config({ path: ".env.local", quiet: true });
 const NO_KEY_ACCOUNT = "rate_limit_e2e_no_key";
 const MISSING_KEY_ERROR = `OpenAI API key is required, must set env var OPENAI_API_KEY_${NO_KEY_ACCOUNT}`;
 const ASSIGNMENT_TOTAL = 3;
+const COOLDOWN_MINUTES = 60;
+// The remaining minutes depend on when the request lands, so match any count.
+const COOLDOWN_ERROR =
+  /^Rate limit: Please wait \d+ more minute\(s\) before requesting Feedbot feedback for this assignment\.$/;
 
 let atLimitStudent: TestingUser;
 let underLimitStudent: TestingUser;
@@ -26,6 +30,10 @@ let atLimitTestId: number;
 let underLimitTestId: number;
 let cooldownStudent: TestingUser;
 let cooldownTestId: number;
+let cooldownBlockedStudent: TestingUser;
+let cooldownBlockedTestId: number;
+let cooldownOtherStudent: TestingUser;
+let cooldownOtherTestId: number;
 
 async function getFirstGraderResultTestId(submission_id: number): Promise<number> {
   const { data, error } = await supabase
@@ -136,9 +144,11 @@ test.beforeAll(async () => {
   const users = await createUsersInClass([
     { role: "student", class_id: course.id },
     { role: "student", class_id: course.id },
+    { role: "student", class_id: course.id },
+    { role: "student", class_id: course.id },
     { role: "student", class_id: course.id }
   ]);
-  [atLimitStudent, underLimitStudent, cooldownStudent] = users;
+  [atLimitStudent, underLimitStudent, cooldownStudent, cooldownBlockedStudent, cooldownOtherStudent] = users;
   const assignment = await insertAssignment({
     class_id: course.id,
     due_date: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
@@ -162,8 +172,8 @@ test.beforeAll(async () => {
     rate_limit: { assignment_total: ASSIGNMENT_TOTAL }
   });
 
-  // The cooldown check looks at all usage on the assignment, so this case gets an assignment
-  // with no usage at all. The cooldown lookup then finds zero rows, which must not be treated as an error.
+  // This case gets an assignment with no usage at all, so the cooldown lookup finds zero rows,
+  // which must not be treated as an error.
   const cooldownAssignment = await insertAssignment({
     class_id: course.id,
     due_date: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
@@ -174,7 +184,29 @@ test.beforeAll(async () => {
     class_id: course.id,
     assignment_id: cooldownAssignment.id,
     priorUses: 0,
-    rate_limit: { cooldown: 60 }
+    rate_limit: { cooldown: COOLDOWN_MINUTES }
+  });
+
+  // One student has just used a hint on this assignment and the other has not. The cooldown is
+  // per student, so it blocks only the student who used the hint.
+  const cooldownScopeAssignment = await insertAssignment({
+    class_id: course.id,
+    due_date: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+    name: "LLM Hint Cooldown Scope Assignment"
+  });
+  cooldownBlockedTestId = await setUpStudent({
+    student: cooldownBlockedStudent,
+    class_id: course.id,
+    assignment_id: cooldownScopeAssignment.id,
+    priorUses: 1,
+    rate_limit: { cooldown: COOLDOWN_MINUTES }
+  });
+  cooldownOtherTestId = await setUpStudent({
+    student: cooldownOtherStudent,
+    class_id: course.id,
+    assignment_id: cooldownScopeAssignment.id,
+    priorUses: 0,
+    rate_limit: { cooldown: COOLDOWN_MINUTES }
   });
 });
 
@@ -196,6 +228,19 @@ test.describe("LLM Hint API rate limits", () => {
 
   test("does not block the first hint on an assignment when a cooldown is configured", async ({ request }) => {
     const { status, body } = await callLLMHintAPI(request, cooldownTestId, cooldownStudent);
+    expect(status).toBe(500);
+    expect(body.error).toBe(MISSING_KEY_ERROR);
+  });
+
+  test("returns 429 during the cooldown after the student's own hint on another submission", async ({ request }) => {
+    const { status, body } = await callLLMHintAPI(request, cooldownBlockedTestId, cooldownBlockedStudent);
+    expect(status).toBe(429);
+    expect(body.error).toMatch(COOLDOWN_ERROR);
+  });
+
+  test("does not start the cooldown for other students on the assignment", async ({ request }) => {
+    // cooldownBlockedStudent used a hint on this assignment moments ago.
+    const { status, body } = await callLLMHintAPI(request, cooldownOtherTestId, cooldownOtherStudent);
     expect(status).toBe(500);
     expect(body.error).toBe(MISSING_KEY_ERROR);
   });
