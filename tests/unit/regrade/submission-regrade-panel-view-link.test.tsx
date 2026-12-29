@@ -1,12 +1,17 @@
 /**
- * #985: the student's View link in SubmissionRegradeRequestsPanel must open the submission's Files
- * tab, the only tab that renders the `#regrade-request-<id>` anchor (in the rubric sidebar).
+ * #985: the View link in SubmissionRegradeRequestsPanel must reach the `#regrade-request-<id>`
+ * anchor in the rubric sidebar, which every tab but Grade renders. From Grade it opens Files; on
+ * the other tabs it stays in-page.
  */
 import React from "react";
 import { render, screen } from "@testing-library/react";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import type { RegradeRequest } from "@/utils/supabase/DatabaseTypes";
-import { regradeRequestFilesHref, regradeRequestHrefFromSubmissionView } from "@/lib/regradeRequestLinks";
+import {
+  isRegradeRequestOutsideReviewAssignment,
+  regradeRequestFilesHref,
+  regradeRequestHrefFromSubmissionView
+} from "@/lib/regradeRequestLinks";
 
 let mockPathname = "/course/7/assignments/42/submissions/99/grade";
 let mockSearch = "";
@@ -17,10 +22,33 @@ jest.mock("next/navigation", () => ({
 
 let mockRepoMode = "repo";
 let mockRequests: RegradeRequest[] = [];
+// Check 3 sits in part 30 of rubric 1; check 4 in part 40 of rubric 1; check 5 in part 50 of rubric 2.
+const mockChecks: Record<number, { id: number; rubric_id: number; rubric_criteria_id: number }> = {
+  3: { id: 3, rubric_id: 1, rubric_criteria_id: 300 },
+  4: { id: 4, rubric_id: 1, rubric_criteria_id: 400 },
+  5: { id: 5, rubric_id: 2, rubric_criteria_id: 500 }
+};
+const mockCriteria: Record<number, { id: number; rubric_id: number; rubric_part_id: number }> = {
+  300: { id: 300, rubric_id: 1, rubric_part_id: 30 },
+  400: { id: 400, rubric_id: 1, rubric_part_id: 40 },
+  500: { id: 500, rubric_id: 2, rubric_part_id: 50 }
+};
+let mockAssignedPartIds: number[] = [];
 jest.mock("@/hooks/useAssignment", () => ({
   useAssignmentController: () => ({ assignment: { repo_mode: mockRepoMode } }),
   useRegradeRequestsBySubmission: () => mockRequests,
-  useRubricCheck: () => undefined
+  useRubricCheck: (id: number | null | undefined) => (id == null ? undefined : mockChecks[id]),
+  useRubricCriteria: (id: number | null | undefined) => (id == null ? undefined : mockCriteria[id]),
+  useReviewAssignmentRubricParts: (id: number | undefined) =>
+    id === undefined ? [] : mockAssignedPartIds.map((rubric_part_id) => ({ review_assignment_id: id, rubric_part_id }))
+}));
+
+let mockReviewAssignment:
+  | { id: number; rubric_id: number; submission_review_id: number; completed_at: null }
+  | undefined;
+jest.mock("@/hooks/useSubmissionReview", () => ({
+  useActiveReviewAssignmentId: () => mockReviewAssignment?.id,
+  useActiveReviewAssignment: () => mockReviewAssignment
 }));
 
 let mockOrphaned = false;
@@ -74,6 +102,8 @@ describe("SubmissionRegradeRequestsPanel View link", () => {
     mockRepoMode = "repo";
     mockRequests = [makeRequest()];
     mockOrphaned = false;
+    mockReviewAssignment = undefined;
+    mockAssignedPartIds = [];
     mockUseScrollToHashTarget.mockClear();
   });
 
@@ -86,13 +116,26 @@ describe("SubmissionRegradeRequestsPanel View link", () => {
   });
 
   it("keeps staff in the grading route tree", () => {
-    mockPathname = "/course/7/grade/assignments/42/submissions/99/results";
+    mockPathname = "/course/7/grade/assignments/42/submissions/99";
     renderPanel();
     expect(screen.getByRole("link", { name: "View" })).toHaveAttribute(
       "href",
       "/course/7/grade/assignments/42/submissions/99/files#regrade-request-555"
     );
   });
+
+  it.each(["results", "checks", "deployments", "survey", "repo-analytics", "files"])(
+    "stays on the %s tab, whose rubric sidebar already holds the anchor",
+    (tab) => {
+      mockPathname = `/course/7/grade/assignments/42/submissions/99/${tab}`;
+      mockSearch = "file_id=34";
+      renderPanel();
+      expect(screen.getByRole("link", { name: "View" })).toHaveAttribute(
+        "href",
+        `/course/7/grade/assignments/42/submissions/99/${tab}?file_id=34#regrade-request-555`
+      );
+    }
+  );
 
   it("keeps the current query string so the active review and file survive the jump", () => {
     mockSearch = "review_assignment_id=12&file_id=34";
@@ -111,6 +154,58 @@ describe("SubmissionRegradeRequestsPanel View link", () => {
       "href",
       "/course/7/assignments/42/submissions/99/grade?review_assignment_id=12#regrade-request-555"
     );
+  });
+
+  describe("part-scoped review assignments", () => {
+    beforeEach(() => {
+      mockPathname = "/course/7/grade/assignments/42/submissions/99/files";
+      mockSearch = "review_assignment_id=12&file_id=34";
+      mockReviewAssignment = { id: 12, rubric_id: 1, submission_review_id: 88, completed_at: null };
+      mockAssignedPartIds = [30];
+    });
+
+    it("keeps the review assignment for a request in an assigned part", () => {
+      renderPanel();
+      expect(screen.getByRole("link", { name: "View" })).toHaveAttribute(
+        "href",
+        "/course/7/grade/assignments/42/submissions/99/files?review_assignment_id=12&file_id=34#regrade-request-555"
+      );
+    });
+
+    it("opens the full rubric for a request in a part the assignment hides", () => {
+      mockRequests = [makeRequest({ rubric_check_id: 4 })];
+      renderPanel();
+      const href = screen.getByRole("link", { name: "View" }).getAttribute("href")!;
+      const url = new URL(href, "http://localhost");
+      expect(url.pathname).toBe("/course/7/grade/assignments/42/submissions/99/files");
+      expect(url.hash).toBe("#regrade-request-555");
+      // Same params as the sidebar's Full Rubric toggle: without ignore_review the provider would
+      // auto-select the incomplete assignment again and hide the part.
+      expect(url.searchParams.has("review_assignment_id")).toBe(false);
+      expect(url.searchParams.get("ignore_review")).toBe("true");
+      expect(url.searchParams.get("return_review_assignment_id")).toBe("12");
+      expect(url.searchParams.get("selected_review_id")).toBe("88");
+      expect(url.searchParams.get("file_id")).toBe("34");
+    });
+
+    it("keeps the review assignment for a request on another rubric, which renders in full", () => {
+      mockRequests = [makeRequest({ rubric_check_id: 5 })];
+      renderPanel();
+      expect(screen.getByRole("link", { name: "View" })).toHaveAttribute(
+        "href",
+        "/course/7/grade/assignments/42/submissions/99/files?review_assignment_id=12&file_id=34#regrade-request-555"
+      );
+    });
+
+    it("keeps the review assignment when it covers the whole rubric", () => {
+      mockRequests = [makeRequest({ rubric_check_id: 4 })];
+      mockAssignedPartIds = [];
+      renderPanel();
+      expect(screen.getByRole("link", { name: "View" })).toHaveAttribute(
+        "href",
+        "/course/7/grade/assignments/42/submissions/99/files?review_assignment_id=12&file_id=34#regrade-request-555"
+      );
+    });
   });
 
   it("gives an orphaned request its own anchor and a deep-link scroll", () => {
@@ -155,7 +250,7 @@ describe("regrade request link helpers", () => {
         searchParams
       })
     ).toBe(
-      "/course/7/grade/assignments/42/submissions/99/files?review_assignment_id=12&file_id=34#regrade-request-555"
+      "/course/7/grade/assignments/42/submissions/99/results?review_assignment_id=12&file_id=34#regrade-request-555"
     );
     // Another page's query string means nothing on the submission.
     expect(regradeRequestHrefFromSubmissionView("/course/7/regrade-requests", target, { searchParams })).toBe(
@@ -204,6 +299,23 @@ describe("regrade request link helpers", () => {
       expect(regradeRequestHrefFromSubmissionView("/course/7/regrade-requests", target, opts)).toBe(
         regradeRequestFilesHref(target)
       );
+    });
+  });
+
+  describe("isRegradeRequestOutsideReviewAssignment", () => {
+    const base = { reviewAssignmentRubricId: 1, assignedRubricPartIds: [30], checkRubricId: 1, checkRubricPartId: 40 };
+
+    it("is true only for an unassigned part of the assignment's own rubric", () => {
+      expect(isRegradeRequestOutsideReviewAssignment(base)).toBe(true);
+      expect(isRegradeRequestOutsideReviewAssignment({ ...base, checkRubricPartId: 30 })).toBe(false);
+      expect(isRegradeRequestOutsideReviewAssignment({ ...base, checkRubricId: 2 })).toBe(false);
+      expect(isRegradeRequestOutsideReviewAssignment({ ...base, assignedRubricPartIds: [] })).toBe(false);
+      expect(isRegradeRequestOutsideReviewAssignment({ ...base, reviewAssignmentRubricId: undefined })).toBe(false);
+    });
+
+    it("keeps the assignment while the check or its criteria are unknown", () => {
+      expect(isRegradeRequestOutsideReviewAssignment({ ...base, checkRubricId: undefined })).toBe(false);
+      expect(isRegradeRequestOutsideReviewAssignment({ ...base, checkRubricPartId: null })).toBe(false);
     });
   });
 });

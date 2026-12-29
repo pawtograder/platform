@@ -32,9 +32,13 @@ export function regradeRequestFilesHref({
  * `useSubmissionReview` does not switch reviews and `router.replace` the URL without the hash.
  * From anywhere else it falls back to {@link regradeRequestFilesHref}.
  *
- * No-submission assignments have no Files tab: the layout renders the rubric (which holds the
- * anchor) on every sub-route except Survey, and the student route redirects everything else to
- * `/grade`. There the link stays on the current page, or goes to `/grade` from Survey.
+ * The rubric sidebar, which holds the anchor, renders beside every tab except Grade, so on Results,
+ * Checks, Files and the rest the link is an in-page anchor and the tab keeps its state. From Grade
+ * or the bare submission root it goes to Files.
+ *
+ * No-submission assignments have no Files tab: the layout renders the rubric on every sub-route
+ * except Survey, and the student route redirects everything else to `/grade`. There the link stays
+ * on the current page, or goes to `/grade` from Survey and the bare root.
  */
 export function regradeRequestHrefFromSubmissionView(
   currentPathname: string | null | undefined,
@@ -54,13 +58,43 @@ export function regradeRequestHrefFromSubmissionView(
     return regradeRequestFilesHref(target);
   }
   const [, root, currentSubPage] = submissionRoot;
-  let subPage = "files";
-  if (isNoSubmissionAssignment) {
+  const subPageWithoutRubric = isNoSubmissionAssignment ? "survey" : "grade";
+  let subPage: string;
+  if (currentSubPage && currentSubPage !== subPageWithoutRubric) {
+    subPage = currentSubPage;
+  } else if (isNoSubmissionAssignment) {
     // The staff grading route has no /grade page; every one of its sub-routes renders the rubric.
     const isStaffGradeRoute = /^\/course\/[^/]+\/grade\//.test(root);
-    if (currentSubPage && currentSubPage !== "survey") subPage = currentSubPage;
-    else subPage = isStaffGradeRoute ? "files" : "grade";
+    subPage = isStaffGradeRoute ? "files" : "grade";
+  } else {
+    subPage = "files";
   }
   const query = searchParams?.toString() ?? "";
   return `${root}/${subPage}${query ? `?${query}` : ""}#${regradeRequestAnchorId(target.regradeRequestId)}`;
+}
+
+/**
+ * True when the active review assignment hides the request's rubric check. An assignment limited to
+ * some rubric parts shows only those parts of its rubric, so a link that keeps its
+ * `review_assignment_id` would land on a page without the anchor.
+ */
+export function isRegradeRequestOutsideReviewAssignment({
+  reviewAssignmentRubricId,
+  assignedRubricPartIds,
+  checkRubricId,
+  checkRubricPartId
+}: {
+  /** Rubric of the active review assignment; undefined when none is active. */
+  reviewAssignmentRubricId: number | null | undefined;
+  /** Parts the assignment is limited to; empty when it covers the whole rubric. */
+  assignedRubricPartIds: readonly number[];
+  checkRubricId: number | null | undefined;
+  checkRubricPartId: number | null | undefined;
+}): boolean {
+  if (reviewAssignmentRubricId == null || assignedRubricPartIds.length === 0) return false;
+  // Unknown check or criteria (still loading, or no check): keep the assignment.
+  if (checkRubricId == null || checkRubricPartId == null) return false;
+  // Other rubrics render in full alongside the assigned one.
+  if (checkRubricId !== reviewAssignmentRubricId) return false;
+  return !assignedRubricPartIds.includes(checkRubricPartId);
 }

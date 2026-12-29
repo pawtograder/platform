@@ -74,6 +74,22 @@ describe("scrollToHashTargetWhenReady", () => {
     expect(el.scrollIntoView).toHaveBeenCalledTimes(1);
   });
 
+  it("stops polling after the settle window when a scrolled target unmounts", () => {
+    const el = addTarget(() => 300);
+    const getElement = jest.fn(() => document.getElementById(TARGET));
+    scrollToHashTargetWhenReady(TARGET, getElement, { pollMs: 100, settleMs: 1000 });
+    expect(el.scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(1);
+
+    el.remove(); // e.g. the rubric re-renders or the user switches reviews
+    jest.advanceTimersByTime(1000);
+    expect(jest.getTimerCount()).toBe(0);
+
+    const callsAfterStop = getElement.mock.calls.length;
+    jest.advanceTimersByTime(5000);
+    expect(getElement).toHaveBeenCalledTimes(callsAfterStop);
+  });
+
   it("gives up when the target never renders", () => {
     const stop = scrollToHashTargetWhenReady(TARGET, undefined, { pollMs: 100, waitMs: 500 });
     jest.advanceTimersByTime(600);

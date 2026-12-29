@@ -51,6 +51,12 @@ export function scrollToHashTargetWhenReady(
       return;
     }
     const now = Date.now();
+    // Checked before looking for the target: one that rendered, was scrolled to and then unmounted
+    // would otherwise keep the interval running forever.
+    if (firstScrollAt !== null && now - firstScrollAt >= settleMs) {
+      stop();
+      return;
+    }
     const element = getElement();
     if (!element || !element.isConnected) {
       if (firstScrollAt === null && now - startedAt >= waitMs) stop();
@@ -64,7 +70,6 @@ export function scrollToHashTargetWhenReady(
       lastTop = element.getBoundingClientRect().top;
       firstScrollAt ??= now;
     }
-    if (firstScrollAt !== null && now - firstScrollAt >= settleMs) stop();
   };
 
   const timer = setInterval(tick, pollMs);

@@ -2,9 +2,16 @@
 
 import { Alert } from "@/components/ui/alert";
 import RegradeRequestWrapper from "@/components/ui/regrade-request-wrapper";
-import { useAssignmentController, useRegradeRequestsBySubmission, useRubricCheck } from "@/hooks/useAssignment";
+import {
+  useAssignmentController,
+  useRegradeRequestsBySubmission,
+  useReviewAssignmentRubricParts,
+  useRubricCheck,
+  useRubricCriteria
+} from "@/hooks/useAssignment";
+import { useActiveReviewAssignment, useActiveReviewAssignmentId } from "@/hooks/useSubmissionReview";
 import { useIsOrphanedRegradeRequest, useRegradeRequestCheckName } from "@/hooks/useOrphanedRegradeRequest";
-import type { RegradeRequest, RegradeStatus } from "@/utils/supabase/DatabaseTypes";
+import type { RegradeRequest, RegradeStatus, ReviewAssignments } from "@/utils/supabase/DatabaseTypes";
 import { Badge, Box, Heading, HStack, Icon, Link as ChakraLink, Text, VStack } from "@chakra-ui/react";
 import { formatRelative } from "date-fns";
 import { AlertCircle, ArrowUp, CheckCircle, Clock, XCircle } from "lucide-react";
@@ -14,7 +21,12 @@ import NextLink from "next/link";
 import { useMemo, useRef } from "react";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { useScrollToHashTarget } from "@/hooks/useScrollToHashTarget";
-import { regradeRequestAnchorId, regradeRequestHrefFromSubmissionView } from "@/lib/regradeRequestLinks";
+import { ignoreAssignedReviewParams } from "@/lib/ignoreAssignedReviewParams";
+import {
+  isRegradeRequestOutsideReviewAssignment,
+  regradeRequestAnchorId,
+  regradeRequestHrefFromSubmissionView
+} from "@/lib/regradeRequestLinks";
 
 // Mirror of statusConfig used across the regrade request UIs (InstructorRegradeTableShared,
 // RegradeRequestsTable). Kept local so this panel renders consistent status badges.
@@ -103,22 +115,52 @@ function OrphanedRegradeRequestPanel({ request }: { request: RegradeRequest }) {
   );
 }
 
+/** The review assignment the viewer is working on, and the rubric parts it is limited to. */
+type ActiveReviewAssignmentScope = {
+  reviewAssignment: ReviewAssignments | undefined;
+  assignedRubricPartIds: number[];
+};
+
 /**
  * Compact summary row for regrade requests that still have a live anchor in the rubric sidebar.
  */
-function AnchoredRegradeRequestRow({ request }: { request: RegradeRequest }) {
+function AnchoredRegradeRequestRow({
+  request,
+  reviewAssignmentScope
+}: {
+  request: RegradeRequest;
+  reviewAssignmentScope: ActiveReviewAssignmentScope;
+}) {
   const rubricCheck = useRubricCheck(request.rubric_check_id);
+  const rubricCriteria = useRubricCriteria(rubricCheck?.rubric_criteria_id);
   const checkName = useRegradeRequestCheckName(request);
   const config = statusConfig[request.status as RegradeStatus] ?? statusConfig.opened;
   const StatusIcon = config.icon;
 
   // Final points: prefer instructor's closed_points, fall back to grader's resolved_points.
   const finalPoints = request.closed_points ?? request.resolved_points;
-  // The anchor lives in the rubric sidebar on the Files tab, not on the Grade tab this panel also renders
-  // on. No-submission assignments render that rubric on /grade instead and have no Files tab.
+  // The anchor lives in the rubric sidebar, which every tab but Grade renders (this panel sits in
+  // that sidebar too). No-submission assignments render the rubric on /grade and have no Files tab.
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const { assignment } = useAssignmentController();
+  const { reviewAssignment, assignedRubricPartIds } = reviewAssignmentScope;
+  // A part-scoped review assignment hides the rest of its rubric, anchor included. For a request
+  // outside it, link to the full rubric the way the sidebar's Full Rubric toggle does; dropping
+  // review_assignment_id alone would let the provider auto-select the assignment again.
+  const outsideReviewAssignment = isRegradeRequestOutsideReviewAssignment({
+    reviewAssignmentRubricId: reviewAssignment?.rubric_id,
+    assignedRubricPartIds,
+    checkRubricId: rubricCheck?.rubric_id,
+    checkRubricPartId: rubricCriteria?.rubric_part_id
+  });
+  const linkSearchParams =
+    outsideReviewAssignment && reviewAssignment
+      ? ignoreAssignedReviewParams(new URLSearchParams(searchParams?.toString() ?? ""), true, {
+          activeReviewAssignmentId: reviewAssignment.id,
+          myAssignedReviews: [reviewAssignment]
+        })
+      : searchParams;
   const viewHref = regradeRequestHrefFromSubmissionView(
     pathname,
     {
@@ -127,7 +169,7 @@ function AnchoredRegradeRequestRow({ request }: { request: RegradeRequest }) {
       submissionId: request.submission_id,
       regradeRequestId: request.id
     },
-    { searchParams, isNoSubmissionAssignment: assignment?.repo_mode === "no_submission" }
+    { searchParams: linkSearchParams, isNoSubmissionAssignment: assignment?.repo_mode === "no_submission" }
   );
 
   return (
@@ -186,14 +228,20 @@ function AnchoredRegradeRequestRow({ request }: { request: RegradeRequest }) {
   );
 }
 
-function RegradeRequestRow({ request }: { request: RegradeRequest }) {
+function RegradeRequestRow({
+  request,
+  reviewAssignmentScope
+}: {
+  request: RegradeRequest;
+  reviewAssignmentScope: ActiveReviewAssignmentScope;
+}) {
   const isOrphaned = useIsOrphanedRegradeRequest(request);
 
   if (isOrphaned) {
     return <OrphanedRegradeRequestPanel request={request} />;
   }
 
-  return <AnchoredRegradeRequestRow request={request} />;
+  return <AnchoredRegradeRequestRow request={request} reviewAssignmentScope={reviewAssignmentScope} />;
 }
 
 /**
@@ -206,6 +254,16 @@ function RegradeRequestRow({ request }: { request: RegradeRequest }) {
  */
 export default function SubmissionRegradeRequestsPanel({ submissionId }: { submissionId: number }) {
   const requests = useRegradeRequestsBySubmission(submissionId);
+  const activeReviewAssignmentId = useActiveReviewAssignmentId();
+  const activeReviewAssignment = useActiveReviewAssignment();
+  const assignedRubricParts = useReviewAssignmentRubricParts(activeReviewAssignmentId);
+  const reviewAssignmentScope = useMemo<ActiveReviewAssignmentScope>(
+    () => ({
+      reviewAssignment: activeReviewAssignment,
+      assignedRubricPartIds: assignedRubricParts.map((part) => part.rubric_part_id)
+    }),
+    [activeReviewAssignment, assignedRubricParts]
+  );
 
   const sortedRequests = useMemo(() => {
     return [...(requests ?? [])].sort((a, b) => {
@@ -231,7 +289,7 @@ export default function SubmissionRegradeRequestsPanel({ submissionId }: { submi
       </Heading>
       <VStack align="stretch" gap={2}>
         {sortedRequests.map((request) => (
-          <RegradeRequestRow key={request.id} request={request} />
+          <RegradeRequestRow key={request.id} request={request} reviewAssignmentScope={reviewAssignmentScope} />
         ))}
       </VStack>
     </Box>
