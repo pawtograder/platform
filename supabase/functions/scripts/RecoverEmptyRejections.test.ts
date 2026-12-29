@@ -4,7 +4,7 @@
  * Run from supabase/functions:
  *   deno test --no-check --allow-env scripts/RecoverEmptyRejections.test.ts
  */
-import { assert, assertEquals, assertRejects, assertThrows } from "jsr:@std/assert@^1";
+import { assert, assertEquals, assertRejects, assertStringIncludes, assertThrows } from "jsr:@std/assert@^1";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import JSZip from "npm:jszip@3.10.1";
@@ -24,12 +24,22 @@ async function generateDummyPkcs8Pem(): Promise<string> {
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", await generateDummyPkcs8Pem());
 Deno.env.set("GITHUB_APP_ID", "1");
 
-const { classifyZip, parseArgs, processSubmitter, reconcileActive, recoverOne } = await import(
-  "./RecoverEmptyRejections.ts"
-);
+const {
+  classifyZip,
+  currentHandoutHashes,
+  emptyTally,
+  exitCode,
+  gradingProgress,
+  loadCandidates,
+  parseArgs,
+  processSubmitter,
+  reconcileActive,
+  recoverOne,
+  run
+} = await import("./RecoverEmptyRejections.ts");
 type Submission = import("./RecoverEmptyRejections.ts").Submission;
-type Outcome = import("./RecoverEmptyRejections.ts").Outcome;
-type RecoverOneContext = import("./RecoverEmptyRejections.ts").RecoverOneContext;
+type RunContext = import("./RecoverEmptyRejections.ts").RunContext;
+type HandoutDeps = import("./RecoverEmptyRejections.ts").HandoutDeps;
 type Client = Parameters<typeof import("./RecoverEmptyRejections.ts").recoverOne>[0];
 
 function sha256Hex(buf: Uint8Array): string {
@@ -53,13 +63,27 @@ async function makeZip(files: Record<string, string | Uint8Array>): Promise<Buff
   return Buffer.from(await zip.generateAsync({ type: "uint8array" }));
 }
 
-function emptyTally(): Record<Outcome, number> {
-  return { recovered: 0, would_recover: 0, still_empty: 0, unknown: 0, too_large: 0, error: 0 };
+/* eslint-disable no-console -- swaps the console to capture what the script prints */
+/** Run `fn` with console.log and console.error captured. */
+async function captureLogs<T>(fn: () => Promise<T>): Promise<{ result: T; lines: string[] }> {
+  const lines: string[] = [];
+  const { log, error } = console;
+  console.log = (...args: unknown[]) => void lines.push(args.join(" "));
+  console.error = (...args: unknown[]) => void lines.push(args.join(" "));
+  try {
+    return { result: await fn(), lines };
+  } finally {
+    console.log = log;
+    console.error = error;
+  }
 }
+/* eslint-enable no-console */
 
 const HANDOUT = { "README.md": "# Starter\n" };
 const STUDENT_WORK = { "README.md": "# Starter\n", "src/index.ts": "export const answer = 42;\n" };
 const matcher = (p: string) => p.endsWith(".ts") || p.endsWith(".md");
+const SHA_A = "a".repeat(40);
+const SHA_B = "b".repeat(40);
 
 type FakeSubmissionRow = {
   id: number;
@@ -70,6 +94,8 @@ type FakeSubmissionRow = {
   repository: string;
   sha: string | null;
   ordinal: number;
+  run_number: number;
+  run_attempt: number;
   is_active: boolean;
   is_not_graded: boolean;
   is_staged: boolean;
@@ -79,6 +105,26 @@ type FakeSubmissionRow = {
 };
 
 type FakeErrorRow = { id: number; submission_id: number; data: { error_type?: string } };
+type FakeFile = { id: number; submission_id: number; name: string; is_binary: boolean; storage_key: string | null };
+type FakeReview = {
+  id: number;
+  submission_id: number;
+  released: boolean;
+  completed_at: string | null;
+  tweak: number;
+  total_score: number;
+};
+type FakeReviewAssignment = { id: number; submission_id: number; completed_at: string | null };
+type CommentTable = "submission_comments" | "submission_file_comments" | "submission_artifact_comments";
+type FakeComment = { table: CommentTable; id: number; submission_id: number; deleted_at: string | null };
+type FakeHandoutRow = { id: number; assignment_id: number; sha: string; combined_hash: string };
+type FakeAssignment = {
+  id: number;
+  template_repo: string | null;
+  class_id: number;
+  git_provider: string;
+  permit_empty_submissions: boolean;
+};
 
 type PromoteArgs = { p_submission_id: number; p_expected_active_submission_id?: number };
 
@@ -90,6 +136,8 @@ function sub(overrides: Partial<FakeSubmissionRow> & { id: number; ordinal: numb
     assignment_group_id: null,
     repository: "org/repo",
     sha: `sha${overrides.id}`,
+    run_number: 0,
+    run_attempt: 0,
     is_active: false,
     is_not_graded: false,
     is_staged: false,
@@ -105,8 +153,49 @@ function rejected(id: number, ordinal: number, extra: Partial<FakeSubmissionRow>
   return sub({ id, ordinal, is_empty_submission: true, ...extra });
 }
 
-function emptyMarker(id: number, submissionId: number): FakeErrorRow {
-  return { id, submission_id: submissionId, data: { error_type: "empty_submission" } };
+function emptyMarker(id: number, submissionId: number, errorType = "empty_submission"): FakeErrorRow {
+  return { id, submission_id: submissionId, data: { error_type: errorType } };
+}
+
+function review(submissionId: number, extra: Partial<FakeReview> = {}): FakeReview {
+  return {
+    id: 100 + submissionId,
+    submission_id: submissionId,
+    released: false,
+    completed_at: null,
+    tweak: 0,
+    total_score: 0,
+    ...extra
+  };
+}
+
+/** Filters recorded by the fake query builder, applied to a row. */
+function matches(row: Record<string, unknown>, f: Record<string, unknown>): boolean {
+  return Object.entries(f).every(([k, v]) => {
+    if (k.startsWith("__")) return true;
+    if (k.startsWith("is:")) return row[k.slice(3)] === v;
+    if (k.startsWith("not.is:")) return row[k.slice(7)] !== v;
+    if (k.startsWith("in:")) return (v as unknown[]).includes(row[k.slice(3)]);
+    if (k.includes("->>")) {
+      const [col, key] = k.split("->>");
+      return (row[col] as Record<string, unknown> | null)?.[key] === v;
+    }
+    return row[k] === v;
+  });
+}
+
+/** Rows in the recorded order, then the recorded range. */
+function page<T>(rows: T[], f: Record<string, unknown>) {
+  const order = (f.__order as [string, boolean][] | undefined) ?? [];
+  const sorted = [...rows].sort((a, b) => {
+    for (const [col, asc] of order) {
+      const d = ((a as Record<string, unknown>)[col] as number) - ((b as Record<string, unknown>)[col] as number);
+      if (d) return asc ? d : -d;
+    }
+    return 0;
+  });
+  const [from, to] = (f.__range as [number, number] | undefined) ?? [0, sorted.length];
+  return { data: sorted.slice(from, to + 1), error: null };
 }
 
 /**
@@ -117,18 +206,25 @@ function emptyMarker(id: number, submissionId: number): FakeErrorRow {
 function makeFakeSupabase(opts: {
   submissions: FakeSubmissionRow[];
   errors?: FakeErrorRow[];
+  files?: FakeFile[];
+  /** Hashes ingestion's own lookup finds, in addition to those of `handoutRows`. */
   handoutHashes?: Set<string>;
+  handoutRows?: FakeHandoutRow[];
   groupMemberships?: { assignment_id: number; profile_id: string; assignment_group_id: number }[];
+  reviews?: FakeReview[];
+  reviewAssignments?: FakeReviewAssignment[];
+  comments?: FakeComment[];
+  autograder?: { id: number; config: unknown }[];
+  assignments?: FakeAssignment[];
   promote?: (args: PromoteArgs) => { data: string | null; error: { message: string } | null };
   failMarkerDelete?: boolean;
 }) {
   const submissions = opts.submissions.map((s) => ({ ...s }));
   const errors = (opts.errors ?? []).map((e) => ({ ...e }));
-  const handoutHashes = opts.handoutHashes ?? new Set<string>();
-  const files: { id: number; submission_id: number; name: string; is_binary: boolean; storage_key: string | null }[] =
-    [];
+  const files: FakeFile[] = (opts.files ?? []).map((f) => ({ ...f }));
+  const handoutRows = (opts.handoutRows ?? []).map((h) => ({ ...h }));
   const log: string[] = [];
-  let nextFileId = 1;
+  let nextFileId = 1000;
 
   const defaultPromote = ({ p_submission_id, p_expected_active_submission_id }: PromoteArgs) => {
     const target = submissions.find((s) => s.id === p_submission_id);
@@ -160,8 +256,11 @@ function makeFakeSupabase(opts: {
     let patch: unknown = undefined;
     const q: Record<string, unknown> = {
       select: () => q,
-      order: () => q,
       limit: () => q,
+      order: (col: string, o?: { ascending?: boolean }) => {
+        f.__order = [...((f.__order as [string, boolean][] | undefined) ?? []), [col, o?.ascending ?? true]];
+        return q;
+      },
       delete: () => {
         mode = "delete";
         return q;
@@ -184,6 +283,10 @@ function makeFakeSupabase(opts: {
         f[`is:${col}`] = val;
         return q;
       },
+      not: (col: string, op: string, val: unknown) => {
+        f[`not.${op}:${col}`] = val;
+        return q;
+      },
       in: (col: string, vals: unknown[]) => {
         f[`in:${col}`] = vals;
         return q;
@@ -193,6 +296,7 @@ function makeFakeSupabase(opts: {
         return q;
       },
       maybeSingle: () => Promise.resolve(run(f, "maybeSingle", patch)),
+      single: () => Promise.resolve(run(f, "single", patch)),
       then: (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
         Promise.resolve()
           .then(() => run(f, mode, patch))
@@ -201,9 +305,16 @@ function makeFakeSupabase(opts: {
     return q;
   }
 
-  function page<T>(rows: T[], f: Record<string, unknown>) {
-    const [from, to] = (f.__range as [number, number] | undefined) ?? [0, rows.length];
-    return { data: rows.slice(from, to + 1), error: null };
+  /** A read-only table: a list, or one row for single/maybeSingle. */
+  function table<T>(rows: T[]) {
+    return query((f, mode) => {
+      const hits = rows.filter((r) => matches(r as Record<string, unknown>, f));
+      if (mode === "single") {
+        return hits.length === 1 ? { data: hits[0], error: null } : { data: null, error: { message: "not one row" } };
+      }
+      if (mode === "maybeSingle") return { data: hits[0] ?? null, error: null };
+      return page(hits, f);
+    });
   }
 
   const client = {
@@ -220,20 +331,36 @@ function makeFakeSupabase(opts: {
       log.push(`promote:${args.p_submission_id}:expected=${args.p_expected_active_submission_id}`);
       return Promise.resolve((opts.promote ?? defaultPromote)(args));
     },
-    from(table: string) {
-      switch (table) {
+    from(name: string) {
+      switch (name) {
         case "assignment_groups_members":
-          return query((f) => {
-            const m = (opts.groupMemberships ?? []).find(
-              (g) => g.assignment_id === f.assignment_id && g.profile_id === f.profile_id
-            );
-            return { data: m ? { assignment_group_id: m.assignment_group_id } : null, error: null };
-          });
+          return table(opts.groupMemberships ?? []);
+        case "autograder":
+          return table(opts.autograder ?? []);
+        case "assignments":
+          return table(opts.assignments ?? []);
+        case "submission_reviews":
+          return table(opts.reviews ?? []);
+        case "review_assignments":
+          return table(opts.reviewAssignments ?? []);
+        case "submission_comments":
+        case "submission_file_comments":
+        case "submission_artifact_comments":
+          return table((opts.comments ?? []).filter((c) => c.table === name));
         case "assignment_handout_file_hashes":
-          return query((f) => ({
-            data: handoutHashes.has(String(f.combined_hash)) ? { id: 1 } : null,
-            error: null
-          }));
+          return query((f) => {
+            // Ingestion's lookup by hash, or the script's listing of the recorded revisions.
+            if (f.combined_hash !== undefined) {
+              const known =
+                (opts.handoutHashes ?? new Set<string>()).has(String(f.combined_hash)) ||
+                handoutRows.some((h) => h.combined_hash === f.combined_hash);
+              return { data: known ? { id: 1 } : null, error: null };
+            }
+            return page(
+              handoutRows.filter((h) => matches(h, f)),
+              f
+            );
+          });
         case "submission_files":
           return query((f, mode, patch) => {
             if (mode === "insert") {
@@ -247,10 +374,7 @@ function makeFakeSupabase(opts: {
               });
               return { error: null };
             }
-            const match = (x: (typeof files)[number]) =>
-              (f.submission_id === undefined || x.submission_id === f.submission_id) &&
-              (f.is_binary === undefined || x.is_binary === f.is_binary) &&
-              (f["in:name"] === undefined || (f["in:name"] as string[]).includes(x.name));
+            const match = (x: FakeFile) => matches(x, f);
             if (mode === "delete") {
               log.push(`clear_files:${f.submission_id}`);
               for (let i = files.length - 1; i >= 0; i--) if (match(files[i])) files.splice(i, 1);
@@ -284,33 +408,49 @@ function makeFakeSupabase(opts: {
               log.push(`update:${f.id}:${JSON.stringify(patch)}`);
               return { error: null };
             }
-            const rows = submissions
-              .filter(
-                (s) =>
-                  (f.assignment_id === undefined || s.assignment_id === f.assignment_id) &&
-                  (f.assignment_group_id === undefined || s.assignment_group_id === f.assignment_group_id) &&
-                  (f.profile_id === undefined || s.profile_id === f.profile_id) &&
-                  (f["is:assignment_group_id"] !== null || s.assignment_group_id === null)
-              )
-              .sort((a, b) => b.ordinal - a.ordinal || b.id - a.id);
-            return page(rows, f);
+            return page(
+              submissions.filter((s) => matches(s, f)),
+              f
+            );
           });
         default:
-          throw new Error(`Unexpected table ${table}`);
+          throw new Error(`Unexpected table ${name}`);
       }
     }
   };
 
-  return { client: client as unknown as Client, submissions, errors, files, log };
+  return { client: client as unknown as Client, submissions, errors, files, handoutRows, log };
 }
 
-function ctx(apply: boolean, zips: Record<string, Buffer>, handoutHashes = new Set<string>()): RecoverOneContext {
+/** Two files on a row, as a finished re-ingest leaves it. */
+function ingestedFiles(submissionId: number): FakeFile[] {
+  return [
+    { id: submissionId * 10 + 1, submission_id: submissionId, name: "README.md", is_binary: false, storage_key: null },
+    {
+      id: submissionId * 10 + 2,
+      submission_id: submissionId,
+      name: "src/index.ts",
+      is_binary: false,
+      storage_key: null
+    }
+  ];
+}
+
+function ctx(
+  apply: boolean,
+  zips: Record<string, Buffer>,
+  handoutHashes = new Set<string>(),
+  extra: Partial<RunContext> = {}
+): RunContext {
   return {
     assignmentId: 10,
     matcher,
     handoutHashes,
     apply,
-    cloneRepo: (_repo: string, sha: string) => Promise.resolve(zips[sha])
+    cloneRepo: (_repo: string, sha: string) =>
+      zips[sha] ? Promise.resolve(zips[sha]) : Promise.reject(new Error(`clone of ${sha} not expected`)),
+    branchHead: () => Promise.resolve(undefined),
+    ...extra
   };
 }
 
@@ -318,23 +458,40 @@ function asSubmission(row: FakeSubmissionRow): Submission {
   return row as unknown as Submission;
 }
 
+function promotions(log: string[]): string[] {
+  return log.filter((l) => l.startsWith("promote") || l.startsWith("delete_markers"));
+}
+
 // ---- parseArgs -------------------------------------------------------------
 
 Deno.test("parseArgs: dry run by default; --apply and --repo in either form", () => {
-  assertEquals(parseArgs(["42"]), { assignmentId: 42, apply: false });
+  const defaults = { apply: false, keepActiveWhenGraded: false, skipHandouts: [] };
+  assertEquals(parseArgs(["42"]), { assignmentId: 42, ...defaults });
   assertEquals(parseArgs(["42", "--apply", "--repo", "org/repo"]), {
+    ...defaults,
     assignmentId: 42,
     apply: true,
     repo: "org/repo"
   });
-  assertEquals(parseArgs(["--repo=org/repo", "42"]), { assignmentId: 42, apply: false, repo: "org/repo" });
+  assertEquals(parseArgs(["--repo=org/repo", "42"]), { ...defaults, assignmentId: 42, repo: "org/repo" });
 });
 
-Deno.test("parseArgs: a bad --repo or assignment id fails instead of widening the run", () => {
+Deno.test("parseArgs: --keep-active-when-graded, and --skip-handout repeated in either form", () => {
+  assertEquals(parseArgs(["42", "--keep-active-when-graded", "--skip-handout", SHA_A, `--skip-handout=${SHA_B}`]), {
+    assignmentId: 42,
+    apply: false,
+    keepActiveWhenGraded: true,
+    skipHandouts: [SHA_A, SHA_B]
+  });
+});
+
+Deno.test("parseArgs: a bad --repo, --skip-handout or assignment id fails instead of widening the run", () => {
   assertThrows(() => parseArgs(["42", "--apply", "--repo"]), Error, "non-empty");
   assertThrows(() => parseArgs(["42", "--repo="]), Error, "non-empty");
   assertThrows(() => parseArgs(["42", "--repo", "--apply"]), Error, "non-empty");
   assertThrows(() => parseArgs(["42", "--repo", "a/b", "--repo", "c/d"]), Error, "Duplicate");
+  assertThrows(() => parseArgs(["42", "--skip-handout"]), Error, "40-character");
+  assertThrows(() => parseArgs(["42", "--skip-handout", "abc1234"]), Error, "40-character");
   assertThrows(() => parseArgs(["--apply"]), Error, "Usage");
   assertThrows(() => parseArgs(["0"]), Error, "Invalid assignment_id");
 });
@@ -391,7 +548,7 @@ Deno.test("recoverOne: re-ingests into the same row, clears the flag and leaves 
 });
 
 Deno.test("recoverOne: a push still identical to the handout goes back to a fileless rejection", async () => {
-  // Flag already cleared, as an interrupted run would leave it before the globs changed again.
+  // Flag cleared and no files: an earlier ingest that never finished.
   const fake = makeFakeSupabase({
     submissions: [rejected(1, 1, { is_empty_submission: false })],
     errors: [emptyMarker(1, 1)],
@@ -408,14 +565,65 @@ Deno.test("recoverOne: a push still identical to the handout goes back to a file
   assertEquals(fake.errors.length, 1);
 });
 
-Deno.test("recoverOne: refuses a row a webhook delivery is still working on", async () => {
-  const fake = makeFakeSupabase({ submissions: [rejected(1, 1, { ingestion_pending: true })] });
+Deno.test("recoverOne: a young pending row means the assignment is not quiet", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [rejected(1, 1, { ingestion_pending: true, created_at: new Date().toISOString() })]
+  });
   await assertRejects(
     () => recoverOne(fake.client, asSubmission(fake.submissions[0]), ctx(true, {})),
     Error,
-    "ingestion_pending"
+    "not quiet"
   );
   assertEquals(fake.log, []);
+});
+
+Deno.test("recoverOne: a pending row older than the webhook's stale limit is reported as abandoned", async () => {
+  const fake = makeFakeSupabase({ submissions: [rejected(1, 1, { ingestion_pending: true })] });
+  const error = await assertRejects(
+    () => recoverOne(fake.client, asSubmission(fake.submissions[0]), ctx(true, {})),
+    Error,
+    "abandoned"
+  );
+  assert(!error.message.includes("not quiet"));
+  assertEquals(fake.log, []);
+});
+
+Deno.test("recoverOne: a row an earlier run finished is neither cloned nor re-ingested (L3)", async () => {
+  // Files present and the flag cleared: only this script's finished re-ingest leaves a marked row so.
+  const rows = [rejected(1, 1, { is_empty_submission: false, is_active: true })];
+  for (const apply of [true, false]) {
+    const fake = makeFakeSupabase({ submissions: rows, errors: [emptyMarker(1, 1)], files: ingestedFiles(1) });
+    // No zips: a clone would reject.
+    const outcome = await recoverOne(fake.client, asSubmission(fake.submissions[0]), ctx(apply, {}));
+    assertEquals(outcome, apply ? "recovered" : "would_recover");
+    assertEquals(fake.log, []);
+    assertEquals(fake.files.length, 2);
+  }
+});
+
+Deno.test("recoverOne: files under a still-set flag are leftovers, so the row is re-ingested", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [rejected(1, 1)],
+    errors: [emptyMarker(1, 1)],
+    files: [{ id: 1, submission_id: 1, name: "partial.ts", is_binary: false, storage_key: null }]
+  });
+  const outcome = await recoverOne(
+    fake.client,
+    asSubmission(fake.submissions[0]),
+    ctx(true, { sha1: await makeZip(STUDENT_WORK) })
+  );
+  assertEquals(outcome, "recovered");
+  assertEquals(fake.files.map((f) => f.name).sort(), ["README.md", "src/index.ts"]);
+});
+
+Deno.test("recoverOne: an unfinished row gets its flag back before its files are touched", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [rejected(1, 1, { is_empty_submission: false })],
+    errors: [emptyMarker(1, 1)]
+  });
+  await recoverOne(fake.client, asSubmission(fake.submissions[0]), ctx(true, { sha1: await makeZip(STUDENT_WORK) }));
+  assertEquals(fake.log.slice(0, 2), ['update:1:{"is_empty_submission":true}', "clear_files:1"]);
+  assertEquals(fake.log.at(-1), 'update:1:{"is_empty_submission":false}');
 });
 
 // ---- processSubmitter ------------------------------------------------------
@@ -435,8 +643,7 @@ Deno.test("processSubmitter: recovers oldest first, promotes the newest push, re
     ctx(true, { sha2: zip, sha3: zip }),
     tally
   );
-  assertEquals(tally.recovered, 2);
-  assertEquals(tally.error, 0);
+  assertEquals(tally, { ...emptyTally(), recovered: 2 });
   assertEquals(
     fake.submissions.map((s) => [s.id, s.is_active]),
     [
@@ -464,17 +671,18 @@ Deno.test("processSubmitter: a failed activation keeps the markers, and a rerun 
   assertEquals(tally.error, 1);
   assertEquals(fake.errors.length, 1, "the marker keeps the submitter a candidate");
 
-  // Rerun from the state the failed run left behind.
-  const rerun = makeFakeSupabase({ submissions: fake.submissions, errors: fake.errors });
+  // Rerun from the state the failed run left behind: the finished row is not re-ingested.
+  const rerun = makeFakeSupabase({ submissions: fake.submissions, errors: fake.errors, files: fake.files });
   const tally2 = emptyTally();
-  await processSubmitter(rerun.client, [asSubmission(rerun.submissions[1])], ctx(true, { sha2: zip }), tally2);
+  await processSubmitter(rerun.client, [asSubmission(rerun.submissions[1])], ctx(true, {}), tally2);
   assertEquals(tally2, { ...emptyTally(), recovered: 1 });
   assertEquals(rerun.submissions.find((s) => s.is_active)?.id, 2);
   assertEquals(rerun.errors.length, 0);
   assertEquals(rerun.files.filter((f) => f.submission_id === 2).length, 2);
+  assert(!rerun.log.some((l) => l.startsWith("clear_files")));
 });
 
-Deno.test("processSubmitter: a failed marker delete is an error, and a rerun converges", async () => {
+Deno.test("processSubmitter: after a failed marker delete, the rerun leaves the active row's files alone", async () => {
   const zip = await makeZip(STUDENT_WORK);
   const fake = makeFakeSupabase({
     submissions: [rejected(2, 2)],
@@ -486,14 +694,14 @@ Deno.test("processSubmitter: a failed marker delete is an error, and a rerun con
   assertEquals(tally.error, 1);
   assertEquals(fake.submissions[0].is_active, true);
 
-  // The rerun re-ingests the already active row and finds it active already.
-  const rerun = makeFakeSupabase({ submissions: fake.submissions, errors: fake.errors });
+  // The rerun would fail any clone or handout lookup; it needs neither.
+  const rerun = makeFakeSupabase({ submissions: fake.submissions, errors: fake.errors, files: fake.files });
   const tally2 = emptyTally();
-  await processSubmitter(rerun.client, [asSubmission(rerun.submissions[0])], ctx(true, { sha2: zip }), tally2);
+  await processSubmitter(rerun.client, [asSubmission(rerun.submissions[0])], ctx(true, {}), tally2);
   assertEquals(tally2, { ...emptyTally(), recovered: 1 });
   assertEquals(rerun.errors.length, 0);
   assertEquals(rerun.files.length, 2);
-  assertEquals(rerun.log.filter((l) => l.startsWith("promote")).length, 0);
+  assertEquals(rerun.log, ["delete_markers:2"]);
 });
 
 Deno.test("processSubmitter: an error on any push skips activation and marker removal", async () => {
@@ -514,10 +722,31 @@ Deno.test("processSubmitter: an error on any push skips activation and marker re
   );
   assertEquals(tally.recovered, 1);
   assertEquals(tally.error, 1);
-  assertEquals(
-    fake.log.filter((l) => l.startsWith("promote") || l.startsWith("delete_markers")),
-    []
+  assertEquals(promotions(fake.log), []);
+  assertEquals(fake.errors.length, 2);
+});
+
+Deno.test("processSubmitter: too_large is a failure, and its files are cleared (L7)", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [sub({ id: 1, ordinal: 1, is_active: true }), rejected(2, 2), rejected(3, 3)],
+    errors: [emptyMarker(20, 2), emptyMarker(30, 3)]
+  });
+  const tally = emptyTally();
+  await processSubmitter(
+    fake.client,
+    [asSubmission(fake.submissions[1]), asSubmission(fake.submissions[2])],
+    ctx(true, {
+      sha2: await makeZip({ "big.bin": new Uint8Array(51 * 1024 * 1024), ...STUDENT_WORK }),
+      sha3: await makeZip(STUDENT_WORK)
+    }),
+    tally
   );
+  assertEquals(tally, { ...emptyTally(), too_large: 1, recovered: 1 });
+  assertEquals(exitCode(tally), 1);
+  assertEquals(fake.files.filter((f) => f.submission_id === 2).length, 0);
+  assertEquals(fake.log.filter((l) => l === "clear_files:2").length, 2, "cleared before and after the ingest");
+  assertEquals(fake.submissions[1].is_empty_submission, true);
+  assertEquals(promotions(fake.log), []);
   assertEquals(fake.errors.length, 2);
 });
 
@@ -527,36 +756,222 @@ Deno.test("processSubmitter (dry run): reports the swap it would make and writes
     errors: [emptyMarker(20, 2)]
   });
   const tally = emptyTally();
-  await processSubmitter(
-    fake.client,
-    [asSubmission(fake.submissions[1])],
-    ctx(false, { sha2: await makeZip(STUDENT_WORK) }),
-    tally
+  const { lines } = await captureLogs(async () =>
+    processSubmitter(
+      fake.client,
+      [asSubmission(fake.submissions[1])],
+      ctx(false, { sha2: await makeZip(STUDENT_WORK) }),
+      tally
+    )
   );
   assertEquals(tally.would_recover, 1);
   assertEquals(fake.log, []);
   assertEquals(fake.submissions[0].is_active, true);
+  assert(lines.includes("  would set active #1 (1) -> #2 (2)"), lines.join("\n"));
 });
 
-// ---- reconcileActive -------------------------------------------------------
+Deno.test("processSubmitter: a hand-activated rejection with nothing recovered is replaced", async () => {
+  // #2 is still identical to the handout, but staff activated it by hand; #1 was accepted.
+  const fake = makeFakeSupabase({
+    submissions: [sub({ id: 1, ordinal: 1 }), rejected(2, 2, { is_active: true })],
+    errors: [emptyMarker(20, 2)],
+    handoutHashes: new Set([combinedHash(HANDOUT)])
+  });
+  const tally = emptyTally();
+  await processSubmitter(
+    fake.client,
+    [asSubmission(fake.submissions[1])],
+    ctx(true, { sha2: await makeZip(HANDOUT) }),
+    tally
+  );
+  assertEquals(tally, { ...emptyTally(), still_empty: 1 });
+  assertEquals(
+    fake.log.filter((l) => l.startsWith("promote")),
+    ["promote:1:expected=2"]
+  );
+  assertEquals(fake.errors.length, 1, "the still-empty push keeps its marker");
+});
 
-Deno.test("reconcileActive: a recovered push replaces a fileless grade-anyway stub", async () => {
+Deno.test("processSubmitter: superseded keeps the markers and counts as held", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [sub({ id: 1, ordinal: 1, is_active: true }), rejected(2, 2)],
+    errors: [emptyMarker(20, 2)],
+    promote: () => ({ data: "superseded", error: null })
+  });
+  const tally = emptyTally();
+  const { lines } = await captureLogs(async () =>
+    processSubmitter(
+      fake.client,
+      [asSubmission(fake.submissions[1])],
+      ctx(true, { sha2: await makeZip(STUDENT_WORK) }),
+      tally
+    )
+  );
+  assertEquals(tally, { ...emptyTally(), recovered: 1, held: 1 });
+  assertEquals(exitCode(tally), 1);
+  assertEquals(fake.errors.length, 1);
+  assert(!fake.log.some((l) => l.startsWith("delete_markers")));
+  assert(lines.some((l) => l.includes("HELD: active #1 (1) -> #2 (2) skipped: the active submission changed")));
+});
+
+// ---- grading progress (H1) -------------------------------------------------
+
+Deno.test("gradingProgress: each signal, and none for a fresh deduct-from-total review", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [],
+    reviews: [
+      review(1, { released: true, completed_at: "2026-10-01T00:00:00Z", tweak: -2 }),
+      review(2, { total_score: 30 })
+    ],
+    reviewAssignments: [
+      { id: 1, submission_id: 1, completed_at: "2026-10-01T00:00:00Z" },
+      { id: 2, submission_id: 1, completed_at: "2026-10-02T00:00:00Z" },
+      { id: 3, submission_id: 2, completed_at: null }
+    ],
+    comments: [
+      { table: "submission_comments", id: 1, submission_id: 1, deleted_at: null },
+      { table: "submission_file_comments", id: 2, submission_id: 1, deleted_at: null },
+      { table: "submission_artifact_comments", id: 3, submission_id: 1, deleted_at: null },
+      { table: "submission_comments", id: 4, submission_id: 2, deleted_at: "2026-10-01T00:00:00Z" }
+    ]
+  });
+  assertEquals(await gradingProgress(fake.client, 1), [
+    "a released review",
+    "a completed review",
+    "a score tweak",
+    "2 completed review assignment(s)",
+    "comments",
+    "file comments",
+    "artifact comments"
+  ]);
+  // Full marks before anyone graded, an open assignment and a deleted comment are not progress.
+  assertEquals(await gradingProgress(fake.client, 2), []);
+});
+
+Deno.test("processSubmitter: a graded grade-anyway stub is held in the dry run and under --apply", async () => {
+  for (const apply of [false, true]) {
+    const fake = makeFakeSupabase({
+      submissions: [rejected(2, 2), sub({ id: 9, ordinal: 3, sha: null, is_active: true })],
+      errors: [emptyMarker(20, 2)],
+      reviews: [review(9, { released: true, total_score: 7 })]
+    });
+    const tally = emptyTally();
+    const { lines } = await captureLogs(async () =>
+      processSubmitter(
+        fake.client,
+        [asSubmission(fake.submissions[0])],
+        ctx(apply, { sha2: await makeZip(STUDENT_WORK) }),
+        tally
+      )
+    );
+    assertEquals(tally.held, 1);
+    assertEquals(exitCode(tally), 1);
+    assertEquals(promotions(fake.log), []);
+    assertEquals(fake.submissions[1].is_active, true);
+    assertEquals(fake.errors.length, 1, "markers kept");
+    const heldLine = lines.find((l) => l.includes("HELD"));
+    assertStringIncludes(heldLine ?? "", "active #3 (9, manual stub) has a released review");
+    assertStringIncludes(heldLine ?? "", apply ? "Did not set #2 (2) active" : "Would not set #2 (2) active");
+  }
+});
+
+Deno.test("processSubmitter: a graded accepted push is held rather than demoted", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [sub({ id: 1, ordinal: 1, is_active: true }), rejected(2, 2)],
+    errors: [emptyMarker(20, 2)],
+    reviewAssignments: [{ id: 1, submission_id: 1, completed_at: "2026-10-01T00:00:00Z" }],
+    comments: [{ table: "submission_file_comments", id: 1, submission_id: 1, deleted_at: null }]
+  });
+  const tally = emptyTally();
+  const { lines } = await captureLogs(async () =>
+    processSubmitter(
+      fake.client,
+      [asSubmission(fake.submissions[1])],
+      ctx(true, { sha2: await makeZip(STUDENT_WORK) }),
+      tally
+    )
+  );
+  assertEquals(tally, { ...emptyTally(), recovered: 1, held: 1 });
+  assertEquals(fake.submissions[0].is_active, true);
+  assertEquals(fake.errors.length, 1);
+  assertStringIncludes(
+    lines.find((l) => l.includes("HELD")) ?? "",
+    "active #1 (1) has 1 completed review assignment(s), file comments"
+  );
+  // The re-ingest itself went ahead, so a rerun does not need to repeat it.
+  assertEquals(fake.submissions[1].is_empty_submission, false);
+});
+
+Deno.test("processSubmitter: --keep-active-when-graded keeps the graded row and removes the markers", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [sub({ id: 1, ordinal: 1, is_active: true }), rejected(2, 2, { is_empty_submission: false })],
+    errors: [emptyMarker(20, 2)],
+    files: ingestedFiles(2),
+    reviews: [review(1, { completed_at: "2026-10-01T00:00:00Z" })]
+  });
+  const tally = emptyTally();
+  const { lines } = await captureLogs(() =>
+    processSubmitter(
+      fake.client,
+      [asSubmission(fake.submissions[1])],
+      ctx(true, {}, new Set(), { keepActiveWhenGraded: true }),
+      tally
+    )
+  );
+  assertEquals(tally, { ...emptyTally(), recovered: 1 });
+  assertEquals(exitCode(tally), 0);
+  assertEquals(fake.log, ["delete_markers:2"]);
+  assertEquals(fake.submissions[0].is_active, true);
+  assert(lines.includes("  active stays #1 (1) (--keep-active-when-graded): active #1 (1) has a completed review"));
+});
+
+Deno.test("reconcileActive: grading on the push that would become active also holds", async () => {
+  // The trigger clears completed_at on the new row's reviews and unreleases its grading review.
   const fake = makeFakeSupabase({
     submissions: [
       rejected(2, 2, { is_empty_submission: false }),
       sub({ id: 9, ordinal: 3, sha: null, is_active: true })
     ],
-    errors: [emptyMarker(20, 2)]
+    errors: [emptyMarker(20, 2)],
+    reviews: [review(2, { released: true })]
   });
-  const msg = await reconcileActive(fake.client, 10, asSubmission(fake.submissions[0]), true, new Set([2]));
-  assertEquals(msg, "set active #3 (9, manual stub) -> #2 (2)");
+  const result = await reconcileActive(fake.client, asSubmission(fake.submissions[0]), new Set([2]), ctx(true, {}));
+  assertEquals(result.settled, false);
+  assertStringIncludes(result.message, "#2 (2) has a released review");
+  assertEquals(fake.log, []);
+});
+
+Deno.test("reconcileActive: no active row means nothing to demote, so grading elsewhere does not hold", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [rejected(2, 2, { is_empty_submission: false })],
+    errors: [emptyMarker(20, 2)],
+    reviews: [review(2, { released: true })]
+  });
+  const result = await reconcileActive(fake.client, asSubmission(fake.submissions[0]), new Set([2]), ctx(true, {}));
+  assertEquals(result, { message: "set active none -> #2 (2)", settled: true });
+});
+
+// ---- reconcileActive -------------------------------------------------------
+
+Deno.test("reconcileActive: a recovered push replaces an ungraded grade-anyway stub", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [
+      rejected(2, 2, { is_empty_submission: false }),
+      sub({ id: 9, ordinal: 3, sha: null, is_active: true })
+    ],
+    errors: [emptyMarker(20, 2)],
+    // A deduct-from-total rubric scores full marks before anyone grades: not progress.
+    reviews: [review(9, { total_score: 30 })]
+  });
+  const result = await reconcileActive(fake.client, asSubmission(fake.submissions[0]), new Set([2]), ctx(true, {}));
+  assertEquals(result, { message: "set active #3 (9, manual stub) -> #2 (2)", settled: true });
   assertEquals(fake.log, ["promote:2:expected=9"]);
 });
 
 Deno.test(
   "reconcileActive: keeps an active accepted push when the newest gradeable push was not recovered",
   async () => {
-    // Student pushed #1 and #3 (accepted) and force-pushed back to #1; #2 is an older rejection.
+    // Student pushed #1 and #3 (accepted), staff then chose #1; #2 is an older rejection.
     const fake = makeFakeSupabase({
       submissions: [
         sub({ id: 1, ordinal: 1, is_active: true }),
@@ -565,11 +980,99 @@ Deno.test(
       ],
       errors: [emptyMarker(20, 2)]
     });
-    const msg = await reconcileActive(fake.client, 10, asSubmission(fake.submissions[1]), true, new Set([2]));
-    assertEquals(msg, "active stays #1 (1) (newest gradeable push #3 (3) was not recovered)");
+    const result = await reconcileActive(fake.client, asSubmission(fake.submissions[1]), new Set([2]), ctx(true, {}));
+    assertEquals(result, {
+      message: "active stays #1 (1) (the newest gradeable push, #3 (3), was not recovered)",
+      settled: true
+    });
     assertEquals(fake.log, []);
   }
 );
+
+Deno.test("reconcileActive: a force-push revert to the active push survives a newer recovered push (L2)", async () => {
+  // A (#1) active; R (#2) rejected; the student reset and force-pushed back to A, so A is the head.
+  const fake = makeFakeSupabase({
+    submissions: [sub({ id: 1, ordinal: 1, is_active: true }), rejected(2, 2, { is_empty_submission: false })],
+    errors: [emptyMarker(20, 2)],
+    files: ingestedFiles(2)
+  });
+  const head = ctx(true, {}, new Set(), { branchHead: () => Promise.resolve("sha1") });
+  const result = await reconcileActive(fake.client, asSubmission(fake.submissions[1]), new Set([2]), head);
+  assertEquals(result, { message: "active stays #1 (1): it is the branch head (newer #2 (2))", settled: true });
+  assertEquals(fake.log, []);
+
+  // Settled, not held: the marker goes, and R becomes an ordinary inactive push.
+  const tally = emptyTally();
+  await captureLogs(() => processSubmitter(fake.client, [asSubmission(fake.submissions[1])], head, tally));
+  assertEquals(tally, { ...emptyTally(), recovered: 1 });
+  assertEquals(fake.log, ["delete_markers:2"]);
+  assertEquals(fake.submissions[0].is_active, true);
+});
+
+Deno.test("reconcileActive: the branch head wins over a newer recovered push", async () => {
+  // #2 and #3 both rejected; the student force-pushed back to #2, so it is the head.
+  const fake = makeFakeSupabase({
+    submissions: [
+      sub({ id: 1, ordinal: 1, is_active: true }),
+      rejected(2, 2, { is_empty_submission: false }),
+      rejected(3, 3, { is_empty_submission: false })
+    ],
+    errors: [emptyMarker(20, 2), emptyMarker(30, 3)]
+  });
+  const result = await reconcileActive(
+    fake.client,
+    asSubmission(fake.submissions[1]),
+    new Set([2, 3]),
+    ctx(true, {}, new Set(), { branchHead: () => Promise.resolve("sha2") })
+  );
+  assertEquals(result, { message: "set active #1 (1) -> #2 (2)", settled: true });
+  assertEquals(fake.log, ["promote:2:expected=1"]);
+});
+
+Deno.test("processSubmitter: an unreadable branch head is an error and keeps the markers", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [sub({ id: 1, ordinal: 1, is_active: true }), rejected(2, 2, { is_empty_submission: false })],
+    errors: [emptyMarker(20, 2)],
+    files: ingestedFiles(2)
+  });
+  const tally = emptyTally();
+  await captureLogs(() =>
+    processSubmitter(
+      fake.client,
+      [asSubmission(fake.submissions[1])],
+      ctx(true, {}, new Set(), { branchHead: () => Promise.reject(new Error("GitHub 502")) }),
+      tally
+    )
+  );
+  assertEquals(tally, { ...emptyTally(), recovered: 1, error: 1 });
+  assertEquals(fake.log, []);
+  assertEquals(fake.errors.length, 1);
+});
+
+Deno.test("reconcileActive: a group submitter is reconciled within the group only", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [
+      sub({ id: 1, ordinal: 1, profile_id: "p1", assignment_group_id: 5, is_active: true }),
+      rejected(2, 2, { profile_id: "p2", assignment_group_id: 5, is_empty_submission: false }),
+      // Another submitter's newer push, and a member's own individual row, must not be chosen.
+      sub({ id: 3, ordinal: 3, profile_id: "p9", assignment_group_id: 6 }),
+      sub({ id: 4, ordinal: 4, profile_id: "p2", assignment_group_id: null })
+    ],
+    errors: [emptyMarker(20, 2)]
+  });
+  const result = await reconcileActive(fake.client, asSubmission(fake.submissions[1]), new Set([2]), ctx(true, {}));
+  assertEquals(result, { message: "set active #1 (1) -> #2 (2)", settled: true });
+  assertEquals(fake.log, ["promote:2:expected=1"]);
+});
+
+Deno.test("reconcileActive: a recovered #NOT-GRADED push is never made active", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [sub({ id: 1, ordinal: 1 }), rejected(2, 2, { is_empty_submission: false, is_not_graded: true })],
+    errors: [emptyMarker(20, 2)]
+  });
+  const result = await reconcileActive(fake.client, asSubmission(fake.submissions[1]), new Set([2]), ctx(false, {}));
+  assertEquals(result, { message: "would set active none -> #1 (1)", settled: true });
+});
 
 Deno.test("reconcileActive: skips staged previews and still-rejected rows when choosing", async () => {
   const fake = makeFakeSupabase({
@@ -580,20 +1083,20 @@ Deno.test("reconcileActive: skips staged previews and still-rejected rows when c
     ],
     errors: [emptyMarker(20, 2), emptyMarker(30, 3)]
   });
-  const msg = await reconcileActive(fake.client, 10, asSubmission(fake.submissions[0]), false, new Set([2]));
-  assertEquals(msg, "would set active none -> #2 (2)");
+  const result = await reconcileActive(fake.client, asSubmission(fake.submissions[0]), new Set([2]), ctx(false, {}));
+  assertEquals(result, { message: "would set active none -> #2 (2)", settled: true });
 });
 
-Deno.test("reconcileActive: superseded is left alone; not_promotable is an error", async () => {
+Deno.test("reconcileActive: superseded is held; not_promotable is an error", async () => {
   const rows = [sub({ id: 1, ordinal: 1, is_active: true }), rejected(2, 2, { is_empty_submission: false })];
   const superseded = makeFakeSupabase({ submissions: rows, promote: () => ({ data: "superseded", error: null }) });
-  assertEquals(
-    await reconcileActive(superseded.client, 10, asSubmission(rows[1]), true, new Set([2])),
-    "skipped active #1 (1) -> #2 (2): the active submission changed during the run; left as is"
-  );
+  assertEquals(await reconcileActive(superseded.client, asSubmission(rows[1]), new Set([2]), ctx(true, {})), {
+    message: "HELD: active #1 (1) -> #2 (2) skipped: the active submission changed during the run",
+    settled: false
+  });
   const refused = makeFakeSupabase({ submissions: rows, promote: () => ({ data: "not_promotable", error: null }) });
   await assertRejects(
-    () => reconcileActive(refused.client, 10, asSubmission(rows[1]), true, new Set([2])),
+    () => reconcileActive(refused.client, asSubmission(rows[1]), new Set([2]), ctx(true, {})),
     Error,
     "set active refused (not_promotable)"
   );
@@ -607,7 +1110,7 @@ Deno.test("reconcileActive: refuses to touch a submitter whose active push is st
     ]
   });
   await assertRejects(
-    () => reconcileActive(fake.client, 10, asSubmission(fake.submissions[0]), true, new Set([2])),
+    () => reconcileActive(fake.client, asSubmission(fake.submissions[0]), new Set([2]), ctx(true, {})),
     Error,
     "not quiet"
   );
@@ -619,9 +1122,259 @@ Deno.test("reconcileActive: skips individual activation once the student is in a
     submissions: [rejected(2, 2, { is_empty_submission: false })],
     groupMemberships: [{ assignment_id: 10, profile_id: "p1", assignment_group_id: 77 }]
   });
-  assertEquals(
-    await reconcileActive(fake.client, 10, asSubmission(fake.submissions[0]), true, new Set([2])),
-    "skipped individual activation (student is now in group 77)"
-  );
+  assertEquals(await reconcileActive(fake.client, asSubmission(fake.submissions[0]), new Set([2]), ctx(true, {})), {
+    message: "skipped individual activation (student is now in group 77)",
+    settled: true
+  });
   assertEquals(fake.log, []);
+});
+
+// ---- handout hashes (M1, L4) -----------------------------------------------
+
+const FRESH = combinedHash(HANDOUT);
+
+/** Injected GitHub side of the handout rehash: every revision hashes to FRESH unless listed. */
+function handoutDeps(fake: ReturnType<typeof makeFakeSupabase>, overrides: Record<string, string | Error> = {}) {
+  const computed: string[] = [];
+  const seeded: string[] = [];
+  const deps: HandoutDeps = {
+    computeHandoutHashes: ((p: { commitSha: string }) => {
+      computed.push(p.commitSha);
+      const o = overrides[p.commitSha];
+      if (o instanceof Error) return Promise.reject(o);
+      return Promise.resolve({ file_hashes: {}, combined_hash: o ?? FRESH });
+    }) as unknown as HandoutDeps["computeHandoutHashes"],
+    seedHandoutHashes: ((p: { commitSha: string }) => {
+      seeded.push(p.commitSha);
+      const row = fake.handoutRows.find((h) => h.sha === p.commitSha)!;
+      row.combined_hash = FRESH;
+      return Promise.resolve({ seeded: true });
+    }) as unknown as HandoutDeps["seedHandoutHashes"]
+  };
+  return { deps, computed, seeded };
+}
+
+function handoutParams(extra: Partial<Parameters<typeof currentHandoutHashes>[1]> = {}) {
+  return {
+    assignmentId: 10,
+    classId: 1,
+    templateRepo: "org/handout",
+    patterns: ["**/*.ts", "**/*.md"],
+    apply: false,
+    repoScoped: false,
+    skipHandouts: [],
+    ...extra
+  };
+}
+
+function handoutFake() {
+  return makeFakeSupabase({
+    submissions: [],
+    handoutRows: [
+      { id: 1, assignment_id: 10, sha: SHA_A, combined_hash: "stale-under-old-globs" },
+      { id: 2, assignment_id: 10, sha: SHA_B, combined_hash: FRESH }
+    ]
+  });
+}
+
+Deno.test("currentHandoutHashes: the dry run reports a stale row and rewrites nothing", async () => {
+  const fake = handoutFake();
+  const { deps, computed, seeded } = handoutDeps(fake);
+  const { result, lines } = await captureLogs(() => currentHandoutHashes(fake.client, handoutParams(), deps));
+  assertEquals([...result], [FRESH]);
+  assertEquals(computed, [SHA_A, SHA_B]);
+  assertEquals(seeded, []);
+  assertEquals(fake.handoutRows[0].combined_hash, "stale-under-old-globs");
+  assertEquals(lines, ["Handout aaaaaaa: stored hash is stale for the current globs; --apply rewrites it"]);
+});
+
+Deno.test(
+  "currentHandoutHashes: --apply rewrites only the stale row, and says it is assignment-wide under --repo",
+  async () => {
+    const fake = handoutFake();
+    const { deps, seeded } = handoutDeps(fake);
+    const { result, lines } = await captureLogs(() =>
+      currentHandoutHashes(fake.client, handoutParams({ apply: true, repoScoped: true }), deps)
+    );
+    assertEquals([...result], [FRESH]);
+    assertEquals(seeded, [SHA_A]);
+    assertEquals(lines, [
+      "Handout aaaaaaa: rewrote stale hash for the current globs (assignment-wide: --repo does not limit this step)"
+    ]);
+  }
+);
+
+Deno.test("currentHandoutHashes: a failed reseed throws", async () => {
+  const fake = handoutFake();
+  const { deps } = handoutDeps(fake);
+  deps.seedHandoutHashes = (() =>
+    Promise.resolve({ seeded: false, failureReason: "upsert failed" })) as unknown as HandoutDeps["seedHandoutHashes"];
+  await assertRejects(
+    () => captureLogs(() => currentHandoutHashes(fake.client, handoutParams({ apply: true }), deps)),
+    Error,
+    `Reseeding handout ${SHA_A} failed: upsert failed`
+  );
+});
+
+Deno.test("currentHandoutHashes: an unreadable revision names itself and the way to skip it", async () => {
+  const fake = handoutFake();
+  const { deps } = handoutDeps(fake, { [SHA_A]: new Error("Not Found") });
+  const error = await assertRejects(() => currentHandoutHashes(fake.client, handoutParams(), deps), Error);
+  assertStringIncludes(error.message, `Handout ${SHA_A} cannot be read from org/handout: Not Found`);
+  assertStringIncludes(error.message, `--skip-handout ${SHA_A}`);
+});
+
+Deno.test("currentHandoutHashes: --skip-handout compares against the stored hash and does not fetch it", async () => {
+  const fake = handoutFake();
+  const { deps, computed, seeded } = handoutDeps(fake, { [SHA_A]: new Error("Not Found") });
+  const { result } = await captureLogs(() =>
+    currentHandoutHashes(fake.client, handoutParams({ apply: true, skipHandouts: [SHA_A] }), deps)
+  );
+  assertEquals([...result].sort(), [FRESH, "stale-under-old-globs"].sort());
+  assertEquals(computed, [SHA_B]);
+  assertEquals(seeded, []);
+  await assertRejects(
+    () => currentHandoutHashes(fake.client, handoutParams({ skipHandouts: ["c".repeat(40)] }), deps),
+    Error,
+    "not a recorded handout revision"
+  );
+});
+
+// ---- candidates and run() (M1, L6) -----------------------------------------
+
+Deno.test("loadCandidates: only push-direct rows whose sole rejection is empty_submission, oldest first", async () => {
+  const fake = makeFakeSupabase({
+    submissions: [
+      rejected(5, 5, { repository: "org/b" }),
+      rejected(1, 1),
+      rejected(2, 2),
+      sub({ id: 3, ordinal: 3 }),
+      rejected(4, 4, { run_number: 1 }),
+      rejected(6, 6, { assignment_id: 11 })
+    ],
+    errors: [
+      emptyMarker(10, 1),
+      emptyMarker(20, 2),
+      emptyMarker(21, 2, "after_due_date"),
+      emptyMarker(40, 4),
+      emptyMarker(50, 5),
+      emptyMarker(60, 6)
+    ]
+  });
+  assertEquals(
+    (await loadCandidates(fake.client, 10)).map((s) => s.id),
+    [1, 5]
+  );
+  assertEquals(
+    (await loadCandidates(fake.client, 10, "org/b")).map((s) => s.id),
+    [5]
+  );
+  assertEquals(await loadCandidates(fake.client, 10, "org/missing"), []);
+});
+
+function assignmentFake(extra: Partial<Parameters<typeof makeFakeSupabase>[0]> = {}) {
+  return makeFakeSupabase({
+    submissions: [
+      sub({ id: 1, ordinal: 1, repository: "org/a", is_active: true }),
+      rejected(2, 2, { repository: "org/a" }),
+      rejected(3, 1, { repository: "org/b", profile_id: "p2" })
+    ],
+    errors: [emptyMarker(20, 2), emptyMarker(30, 3)],
+    handoutRows: [
+      { id: 1, assignment_id: 10, sha: SHA_A, combined_hash: "stale-under-old-globs" },
+      { id: 2, assignment_id: 10, sha: SHA_B, combined_hash: FRESH }
+    ],
+    autograder: [{ id: 10, config: { submissionFiles: { files: ["**/*.ts", "**/*.md"], testFiles: [] } } }],
+    assignments: [
+      { id: 10, template_repo: "org/handout", class_id: 1, git_provider: "github", permit_empty_submissions: false }
+    ],
+    ...extra
+  });
+}
+
+async function runDeps(fake: ReturnType<typeof makeFakeSupabase>) {
+  const zip = await makeZip(STUDENT_WORK);
+  return {
+    ...handoutDeps(fake).deps,
+    cloneRepo: () => Promise.resolve(zip),
+    branchHead: () => Promise.resolve(undefined)
+  };
+}
+
+Deno.test("run (dry run): reports every submitter, writes nothing and exits 0", async () => {
+  const fake = assignmentFake();
+  const { result, lines } = await captureLogs(async () => run(fake.client, parseArgs(["10"]), await runDeps(fake)));
+  assertEquals(result, 0);
+  assertEquals(fake.log, []);
+  assertEquals(fake.handoutRows[0].combined_hash, "stale-under-old-globs");
+  assert(lines.some((l) => l.startsWith("DRY RUN: assignment 10, globs [**/*.ts, **/*.md], 1 handout hash(es)")));
+  assert(lines.some((l) => l.includes("2 empty rejection(s) across 2 submitter(s)")));
+  assert(lines.includes("  would set active #1 (1) -> #2 (2)"));
+  assert(lines.includes("  would set active none -> #1 (3)"));
+});
+
+Deno.test("run --repo --apply: rewrites handout rows assignment-wide, recovers only that repository", async () => {
+  const fake = assignmentFake();
+  const { result, lines } = await captureLogs(async () =>
+    run(fake.client, parseArgs(["10", "--repo", "org/a", "--apply"]), await runDeps(fake))
+  );
+  assertEquals(result, 0);
+  assertEquals(fake.handoutRows[0].combined_hash, FRESH);
+  assert(lines.some((l) => l.includes("rewrote stale hash") && l.includes("assignment-wide")));
+  assertEquals(promotions(fake.log), ["promote:2:expected=1", "delete_markers:2"]);
+  assertEquals(
+    fake.errors.map((e) => e.submission_id),
+    [3]
+  );
+  assertEquals(fake.submissions[2].is_empty_submission, true, "org/b was not touched");
+});
+
+Deno.test("run: a held submitter exits 1", async () => {
+  const fake = assignmentFake({ reviews: [review(1, { released: true })] });
+  const { result, lines } = await captureLogs(async () =>
+    run(fake.client, parseArgs(["10", "--apply"]), await runDeps(fake))
+  );
+  assertEquals(result, 1);
+  assert(lines.some((l) => l.startsWith("1 submitter(s) HELD")));
+  assertEquals(
+    fake.errors.map((e) => e.submission_id),
+    [2],
+    "org/a keeps its marker; org/b is settled"
+  );
+});
+
+Deno.test(
+  "run: refuses an assignment that permits empty submissions, or uses Forgejo, before writing (L6)",
+  async () => {
+    const permitted = assignmentFake({
+      assignments: [
+        { id: 10, template_repo: "org/handout", class_id: 1, git_provider: "github", permit_empty_submissions: true }
+      ]
+    });
+    await assertRejects(
+      async () => run(permitted.client, parseArgs(["10", "--apply"]), await runDeps(permitted)),
+      Error,
+      "permits empty submissions"
+    );
+    assertEquals(permitted.log, []);
+    assertEquals(permitted.handoutRows[0].combined_hash, "stale-under-old-globs");
+
+    const forgejo = assignmentFake({
+      assignments: [
+        { id: 10, template_repo: "org/handout", class_id: 1, git_provider: "forgejo", permit_empty_submissions: false }
+      ]
+    });
+    await assertRejects(
+      async () => run(forgejo.client, parseArgs(["10", "--apply"]), await runDeps(forgejo)),
+      Error,
+      "Forgejo"
+    );
+  }
+);
+
+Deno.test("exitCode: any failure or hold is 1", () => {
+  assertEquals(exitCode({ ...emptyTally(), recovered: 3, still_empty: 1, would_recover: 2 }), 0);
+  for (const key of ["error", "unknown", "too_large", "held"] as const) {
+    assertEquals(exitCode({ ...emptyTally(), recovered: 1, [key]: 1 }), 1, key);
+  }
 });
