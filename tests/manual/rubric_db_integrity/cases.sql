@@ -458,3 +458,130 @@ BEGIN
   PERFORM pg_temp.ok((SELECT points FROM public.submission_comments WHERE id = 123) = 7,
     'control: the fallback comment moves to 7');
 END $$;
+
+-- ============================================================================================
+\echo '=== #1403 a regrade or score edit equal to the fallback stays custom and survives a fallback change ==='
+-- ============================================================================================
+DO $$
+DECLARE v_rubric bigint; v_r bigint; v_req public.submission_regrade_requests; v_mat bigint;
+BEGIN
+  -- R's fallback is 5 and no option is worth 5.
+  PERFORM public.update_rubric_full_with_report(
+    '{"class_id":1,"assignment_id":13,"review_round":"grading-review","name":"g13","parts":[
+       {"name":"P","criteria":[{"name":"C","checks":[
+         {"name":"R","points":5,"data":{"options":[{"label":"Partial","points":3},{"label":"Good","points":4}]}}]}]}]}'::jsonb);
+  SELECT id INTO v_rubric FROM public.rubrics WHERE assignment_id = 13;
+  SELECT id INTO v_r FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'R';
+
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id, points_source) VALUES
+    (131, v_r, 3, E'Partial\nmissing case', 90, 'option'),
+    (133, v_r, 5, 'fallback', 90, 'check'),
+    (134, v_r, 3, E'Partial\nok', 90, 'option'),
+    (135, v_r, 5, 'fallback control', 90, 'check');
+  INSERT INTO public.submission_file_comments (id, rubric_check_id, points, comment, submission_review_id, points_source) VALUES
+    (137, v_r, 3, 'Partial', 90, 'option');
+  ALTER TABLE public.submission_comments DISABLE TRIGGER submission_comments_points_source;
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id) VALUES
+    (132, v_r, 3, E'Partial\nlegacy', 90);
+  ALTER TABLE public.submission_comments ENABLE TRIGGER submission_comments_points_source;
+
+  -- The statements update_regrade_request_status (resolve, close) and update_regrade_request_points
+  -- run: points only, no source.
+  UPDATE public.submission_comments SET points = 5 WHERE id = 131;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 131) = 'custom',
+    'regrade 3 -> 5 (= fallback, no option 5) on an option comment -> custom');
+  UPDATE public.submission_comments SET points = 5 WHERE id = 132;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 132) = 'custom',
+    'regrade 3 -> 5 (= fallback) on a legacy comment with no source -> custom');
+  UPDATE public.submission_comments SET points = 3 WHERE id = 133;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 133) = 'custom',
+    'regrade 5 -> 3 on a fallback comment -> custom, though 3 is an option''s points');
+  UPDATE public.submission_file_comments SET points = 5 WHERE id = 137;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_file_comments WHERE id = 137) = 'custom',
+    'file comment: regrade 3 -> 5 (= fallback) -> custom');
+  -- The grading UI's score control picks another option and restates 'option'.
+  UPDATE public.submission_comments SET points = 4, points_source = 'option' WHERE id = 134;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 134) = 'option',
+    'score control 3 -> 4 (another option) restating option stays option');
+
+  -- A regrade on a check that was never applied materializes the comment with the decided points.
+  PERFORM setval(pg_get_serial_sequence('public.submission_comments', 'id'), 10000);
+  INSERT INTO public.submission_regrade_requests (rubric_check_id, submission_id, class_id, submission_review_id, status)
+  VALUES (v_r, 13, 1, 90, 'opened') RETURNING * INTO v_req;
+  SELECT m.o_submission_comment_id INTO v_mat
+  FROM public._materialize_bare_check_regrade_comment(
+    v_req, '00000000-0000-0000-0000-0000000000aa', 5, v_req.id, NULL, NULL, NULL) m;
+  PERFORM set_config('t.mat', v_mat::text, false);
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = v_mat) = '5/custom',
+    'regrade materializing an unapplied check at 5 (= fallback) -> custom');
+
+  -- R's fallback 5 -> 8: only the untouched fallback comment moves.
+  PERFORM public.update_rubric_full_with_report(pg_temp.rubric_payload(v_rubric, '{"R":{"points":8}}'::jsonb));
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 131) = '5/custom',
+    'fallback change keeps the regraded option comment at 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 132) = '5/custom',
+    'fallback change keeps the regraded legacy comment at 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 133) = '3/custom',
+    'fallback change keeps the regraded fallback comment at 3');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 134) = '4/option',
+    'fallback change keeps the re-picked option at 4');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_file_comments WHERE id = 137) = '5/custom',
+    'fallback change keeps the regraded file comment at 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = v_mat) = '5/custom',
+    'fallback change keeps the materialized regrade comment at 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 135) = '8/check',
+    'control: the cascade moves the fallback comment to 8 and it stays check');
+  PERFORM pg_temp.ok(COALESCE(current_setting('pawtograder.rubric_cascade', true), '') <> 'on',
+    'the cascade setting is cleared after the save');
+
+  -- After the save, in the same transaction, a points-only change is still a person's.
+  UPDATE public.submission_comments SET points = 8 WHERE id = 133;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 133) = 'custom',
+    'a score edit to the new fallback after a save in the same transaction -> custom');
+END $$;
+
+-- ============================================================================================
+\echo '=== #1403 an option label counts only as the whole first line ==='
+-- ============================================================================================
+DO $$
+DECLARE v_rubric bigint; v_l bigint;
+BEGIN
+  -- L's option "No" is worth the fallback, so only the label tells them apart.
+  PERFORM public.update_rubric_full_with_report(
+    '{"class_id":1,"assignment_id":14,"review_round":"grading-review","name":"g14","parts":[
+       {"name":"P","criteria":[{"name":"C","checks":[
+         {"name":"L","points":5,"data":{"options":[{"label":"No","points":5},{"label":"Yes","points":0}]}}]}]}]}'::jsonb);
+  SELECT id INTO v_rubric FROM public.rubrics WHERE assignment_id = 14;
+  SELECT id INTO v_l FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'L';
+
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id) VALUES
+    (141, v_l, 5, 'Not enough detail', 91),
+    (142, v_l, 5, 'No', 91),
+    (143, v_l, 5, E'No\nextra', 91),
+    (144, v_l, 5, E'No\r\nextra', 91),
+    (145, v_l, 5, 'No extra', 91);
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 141) = 'check',
+    '"Not enough detail" with option "No" -> check');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 142) = 'option',
+    '"No" alone -> option');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 143) = 'option',
+    '"No\nextra" -> option');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 144) = 'option',
+    '"No\r\nextra" -> option');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 145) = 'check',
+    '"No extra" on one line -> check');
+
+  -- The same rule classifies legacy rows when a save changes the fallback.
+  ALTER TABLE public.submission_comments DISABLE TRIGGER submission_comments_points_source;
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id) VALUES
+    (146, v_l, 5, 'Not enough detail', 91),
+    (147, v_l, 5, E'No\nlegacy', 91);
+  ALTER TABLE public.submission_comments ENABLE TRIGGER submission_comments_points_source;
+  PERFORM public.update_rubric_full_with_report(pg_temp.rubric_payload(v_rubric, '{"L":{"points":6}}'::jsonb));
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 146) = '6/check',
+    'legacy "Not enough detail" classified check and moved to 6');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 147) = '5/option',
+    'legacy "No\nlegacy" classified option and kept at 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 141) = '6/check',
+    '"Not enough detail" follows the fallback to 6');
+END $$;

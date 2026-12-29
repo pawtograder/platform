@@ -1,8 +1,8 @@
 /**
  * Static checks on supabase/migrations/20261229120200_rubric_round_uniqueness_and_comment_points_source.sql
  * (#1402, #1403). Jest has no database here, so the behaviour itself is proved by the SQL harness
- * tests/manual/rubric_db_integrity/run.sh (50 cases on PostgreSQL 16, with a --baseline control
- * that fails 19 of them against the previous function body). These checks keep the properties that
+ * tests/manual/rubric_db_integrity/run.sh (99 cases on PostgreSQL 16; --baseline and RUBRIC_MIGRATION=
+ * run them against earlier function bodies as controls). These checks keep the properties that
  * harness relies on from being lost when the function is next copied forward into a new migration.
  */
 import { readdirSync, readFileSync } from "fs";
@@ -158,6 +158,56 @@ describe("#1403 points_source and the fallback cascade", () => {
     expect(trigger).toContain("NEW.points_source = 'custom'");
     expect(trigger).toContain("(NEW.points_source = 'check' AND (NEW.points IS NULL OR NEW.points = v_check_points))");
     expect(trigger).toContain("(NEW.points_source = 'option' AND v_matches_option)");
+  });
+
+  test("a points-only change outside the cascade is a person's score, not the fallback", () => {
+    const trigger = functionBody(sql, "set_rubric_comment_points_source");
+    const rule = trigger.slice(trigger.indexOf("IF TG_OP = 'UPDATE'\n     AND NEW.points IS NOT NULL"));
+    expect(rule).toMatch(
+      /^IF TG_OP = 'UPDATE'\n {5}AND NEW\.points IS NOT NULL\n {5}AND NEW\.points IS DISTINCT FROM OLD\.points\n {5}AND NEW\.rubric_check_id IS NOT DISTINCT FROM OLD\.rubric_check_id\n {5}AND NEW\.points_source IS NOT DISTINCT FROM OLD\.points_source\n {5}AND COALESCE\(pg_catalog\.current_setting\('pawtograder\.rubric_cascade', true\), ''\) <> 'on' THEN/
+    );
+    expect(rule.slice(0, rule.indexOf("END IF;"))).toContain("ELSE 'custom'");
+    // The rule runs before a carried-over source is checked against the new points.
+    expect(trigger.indexOf("IF TG_OP = 'UPDATE'\n     AND NEW.points IS NOT NULL")).toBeLessThan(
+      trigger.indexOf("IF NEW.points_source = 'custom'")
+    );
+  });
+
+  test("the cascade marks itself while it moves 'check' comments, and clears the mark", () => {
+    const on = afterResolve.indexOf("set_config('pawtograder.rubric_cascade', 'on', true)");
+    const off = afterResolve.indexOf("set_config('pawtograder.rubric_cascade', 'off', true)");
+    const first = afterResolve.indexOf("SET points = rc.points");
+    const last = afterResolve.lastIndexOf("SET points = rc.points");
+    expect(on).toBeGreaterThan(0);
+    expect(first).toBeGreaterThan(on);
+    expect(off).toBeGreaterThan(last);
+  });
+
+  test("an option label counts only when it is the whole first line", () => {
+    const trigger = functionBody(sql, "set_rubric_comment_points_source");
+    expect(trigger).not.toContain("starts_with(COALESCE(NEW.comment, ''), o->>'label')");
+    expect(trigger).toContain("pg_catalog.btrim(COALESCE(NEW.comment, '')) = o->>'label'");
+    expect(trigger).toContain("pg_catalog.starts_with(COALESCE(NEW.comment, ''), (o->>'label') || E'\\n')");
+    expect(trigger).toContain("pg_catalog.starts_with(COALESCE(NEW.comment, ''), (o->>'label') || E'\\r\\n')");
+  });
+
+  test("a comment materialized by a regrade states custom", () => {
+    const definers = readdirSync(MIGRATIONS_DIR)
+      .filter((f) => f.endsWith(".sql"))
+      .sort()
+      .filter((f) =>
+        readFileSync(join(MIGRATIONS_DIR, f), "utf8").includes(
+          "CREATE OR REPLACE FUNCTION public._materialize_bare_check_regrade_comment("
+        )
+      );
+    expect(definers[definers.length - 1]).toBe(MIGRATION);
+    const materialize = functionBody(sql, "_materialize_bare_check_regrade_comment");
+    for (const table of TABLES) {
+      const insert = materialize.slice(materialize.indexOf(`insert into public.${table} (`));
+      const statement = insert.slice(0, insert.indexOf(";"));
+      expect(statement).toMatch(/target_student_profile_id,\n\s+points_source\n\s+\) values \(/);
+      expect(statement).toMatch(/v_target_student_profile_id,\n\s+'custom'\n\s+\) returning/);
+    }
   });
 });
 

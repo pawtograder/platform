@@ -41,8 +41,9 @@ COMMENT ON TYPE public.rubric_comment_points_source IS
 --   * stated 'option' and points = an option's points -> kept
 --   * anything else, or NULL              -> inferred:
 --       points = fallback (or NULL, which scores as the fallback did before) -> 'check', unless
---         an option is worth the same and the comment text starts with that option's label
---         (every grading path that applies an option writes its label first) -> 'option';
+--         an option is worth the same and the comment text is that option's whole label,
+--         alone or followed by a line break (every grading path that applies an option writes
+--         it that way) -> 'option';
 --       points = an option's points        -> 'option';
 --       otherwise                          -> 'custom'.
 -- Moving a comment to another check is judged the same way: the source in NEW is checked
@@ -52,13 +53,20 @@ COMMENT ON TYPE public.rubric_comment_points_source IS
 -- check has options; clearing it would turn an option worth the new fallback into 'check', and
 -- the next fallback change would overwrite the grader's choice). A carried-over source that
 -- does not hold on the new check is inferred again, and 'custom' stays 'custom': those points
--- were set by a person, and the move did not change them. Changing only the points keeps a
--- source that still holds, so the fallback cascade (which keeps 'check' rows at the new
--- fallback) leaves them 'check'.
+-- were set by a person, and the move did not change them.
 --
--- The tie between an option and the fallback, with no label to go by, resolves to 'check':
--- that is how every such comment was treated before, so writers that do not state a source
--- (the autograder, CLI import, regrade decisions) change no behaviour there.
+-- Changing only the points, without stating a new source, is a person's score change: a regrade
+-- resolution or closure, update_regrade_request_points, a score edit. Those rows become 'custom'
+-- (or stay 'option' when the new points are an option's), even when the new points equal the
+-- fallback, so a later fallback change cannot overwrite the decision. The one exception is the
+-- fallback cascade in update_rubric_full_with_report, which sets the transaction-local setting
+-- pawtograder.rubric_cascade = 'on' while it moves 'check' rows to the new fallback; those keep
+-- 'check'.
+--
+-- On insert, the tie between an option and the fallback, with no label to go by, resolves to
+-- 'check': that is how every such comment was treated before, so writers that do not state a
+-- source (the autograder, CLI import) change no behaviour there. A comment materialized by a
+-- regrade (_materialize_bare_check_regrade_comment, redefined below) states 'custom'.
 --
 -- SECURITY DEFINER so the check is read whatever the writer's RLS shows them (a student
 -- applying a self-review check); it reads only the check's points and options and writes only
@@ -107,6 +115,25 @@ BEGIN
       AND (o->>'points')::numeric = NEW.points
   );
 
+  -- A score change on the same check that does not state a new source (a regrade resolution or
+  -- closure, update_regrade_request_points, a score edit) was set by a person. Keep 'option' if
+  -- the new points are still one of the check's options; anything else is 'custom', even when the
+  -- points equal the fallback. Inferring 'check' there would let the next fallback change
+  -- overwrite the decision. update_rubric_full_with_report sets pawtograder.rubric_cascade while
+  -- it copies a new fallback onto 'check' comments, and those rows stay 'check'.
+  IF TG_OP = 'UPDATE'
+     AND NEW.points IS NOT NULL
+     AND NEW.points IS DISTINCT FROM OLD.points
+     AND NEW.rubric_check_id IS NOT DISTINCT FROM OLD.rubric_check_id
+     AND NEW.points_source IS NOT DISTINCT FROM OLD.points_source
+     AND COALESCE(pg_catalog.current_setting('pawtograder.rubric_cascade', true), '') <> 'on' THEN
+    NEW.points_source := CASE
+      WHEN NEW.points_source = 'option' AND v_matches_option THEN 'option'
+      ELSE 'custom'
+    END::public.rubric_comment_points_source;
+    RETURN NEW;
+  END IF;
+
   IF NEW.points_source = 'custom'
      OR (NEW.points_source = 'check' AND (NEW.points IS NULL OR NEW.points = v_check_points))
      OR (NEW.points_source = 'option' AND v_matches_option) THEN
@@ -120,7 +147,11 @@ BEGIN
       WHERE pg_catalog.jsonb_typeof(o->'points') = 'number'
         AND (o->>'points')::numeric = NEW.points
         AND COALESCE(o->>'label', '') <> ''
-        AND pg_catalog.starts_with(COALESCE(NEW.comment, ''), o->>'label')
+        -- The whole label: alone, or followed by a line break and the grader's text. A label
+        -- that is only a prefix of the first line ("No" in "Not enough detail") does not count.
+        AND (pg_catalog.btrim(COALESCE(NEW.comment, '')) = o->>'label'
+             OR pg_catalog.starts_with(COALESCE(NEW.comment, ''), (o->>'label') || E'\n')
+             OR pg_catalog.starts_with(COALESCE(NEW.comment, ''), (o->>'label') || E'\r\n'))
     );
     NEW.points_source := CASE WHEN v_label_matches_option THEN 'option' ELSE 'check' END;
   ELSIF v_matches_option THEN
@@ -1209,6 +1240,10 @@ BEGIN
   -- scored from one of the check's options, or given its points by hand (an exam check's points
   -- box, a regrade decision), keeps them. Deleted comments follow the same rule as before.
   IF array_length(v_points_changed_check_ids, 1) > 0 THEN
+    -- Tells set_rubric_comment_points_source() these points follow the fallback, so the rows stay
+    -- 'check' instead of being read as a person's score change. Cleared right after.
+    PERFORM pg_catalog.set_config('pawtograder.rubric_cascade', 'on', true);
+
     UPDATE public.submission_comments sc
     SET points = rc.points
     FROM public.rubric_checks rc
@@ -1229,6 +1264,8 @@ BEGIN
     WHERE sac.rubric_check_id = rc.id
       AND rc.id = ANY(v_points_changed_check_ids)
       AND sac.points_source = 'check';
+
+    PERFORM pg_catalog.set_config('pawtograder.rubric_cascade', 'off', true);
 
     SELECT
       (SELECT count(*)::int FROM public.submission_comments
@@ -1517,3 +1554,189 @@ CREATE TRIGGER submission_file_comments_points_source
 CREATE TRIGGER submission_artifact_comments_points_source
   BEFORE INSERT OR UPDATE OF points, rubric_check_id, points_source ON public.submission_artifact_comments
   FOR EACH ROW EXECUTE FUNCTION public.set_rubric_comment_points_source();
+
+-- =============================================================================================
+-- 5. A comment materialized by a regrade states 'custom' (#1403)
+-- =============================================================================================
+-- Resolving or closing a regrade request on a check that was never applied inserts the comment
+-- here, with the points the grader or instructor decided. Its text is fixed, so the trigger has
+-- no option label to go by and would infer 'check' when those points equal the fallback; the
+-- next fallback change would then overwrite the regrade. Unchanged from 20260520130000 except
+-- for points_source. CREATE OR REPLACE keeps the grants from 20261015120000 (service_role only).
+CREATE OR REPLACE FUNCTION public._materialize_bare_check_regrade_comment(
+    p_request public.submission_regrade_requests,
+    p_author uuid,
+    p_points numeric,
+    p_regrade_request_id bigint,
+    p_submission_file_id bigint,
+    p_line integer,
+    p_submission_artifact_id bigint,
+    OUT o_submission_comment_id bigint,
+    OUT o_submission_file_comment_id bigint,
+    OUT o_submission_artifact_comment_id bigint
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'public'
+AS $function$
+declare
+    v_check record;
+    v_target_student_profile_id uuid;
+    v_comment_text constant text := 'Added via regrade request for a rubric check that was not originally applied.';
+    v_file_name text;
+    v_artifact_name text;
+begin
+    o_submission_comment_id := null;
+    o_submission_file_comment_id := null;
+    o_submission_artifact_comment_id := null;
+
+    select rc.id, rc.is_annotation, rc.annotation_target, rc.file, rc.artifact,
+           rp.is_individual_grading
+    into v_check
+    from public.rubric_checks rc
+    inner join public.rubric_criteria rcr on rcr.id = rc.rubric_criteria_id
+    inner join public.rubric_parts rp on rp.id = rcr.rubric_part_id
+    where rc.id = p_request.rubric_check_id;
+
+    if not found then
+        raise exception 'Rubric check not found for bare-check regrade request';
+    end if;
+
+    v_target_student_profile_id := case
+        when v_check.is_individual_grading then p_request.created_by
+        else null
+    end;
+
+    if v_check.is_annotation and coalesce(v_check.annotation_target, 'file') = 'artifact' then
+        if p_submission_artifact_id is null then
+            raise exception 'submission_artifact_id is required to resolve this rubric check regrade request';
+        end if;
+
+        select sa.name
+        into v_artifact_name
+        from public.submission_artifacts sa
+        where sa.id = p_submission_artifact_id
+          and sa.submission_id = p_request.submission_id;
+
+        if not found then
+            raise exception 'Artifact does not belong to this submission';
+        end if;
+
+        if v_check.artifact is not null and v_check.artifact is distinct from v_artifact_name then
+            raise exception 'Artifact must match rubric check artifact %', v_check.artifact;
+        end if;
+
+        insert into public.submission_artifact_comments (
+            submission_id,
+            submission_artifact_id,
+            author,
+            comment,
+            points,
+            class_id,
+            rubric_check_id,
+            submission_review_id,
+            released,
+            regrade_request_id,
+            target_student_profile_id,
+            points_source
+        ) values (
+            p_request.submission_id,
+            p_submission_artifact_id,
+            p_author,
+            v_comment_text,
+            p_points,
+            p_request.class_id,
+            p_request.rubric_check_id,
+            p_request.submission_review_id,
+            true,
+            p_regrade_request_id,
+            v_target_student_profile_id,
+            'custom'
+        ) returning id into o_submission_artifact_comment_id;
+
+    elsif v_check.is_annotation then
+        if p_submission_file_id is null or p_line is null then
+            raise exception 'submission_file_id and line are required to resolve this rubric check regrade request';
+        end if;
+
+        if p_line < 1 then
+            raise exception 'line must be a positive integer';
+        end if;
+
+        select sf.name
+        into v_file_name
+        from public.submission_files sf
+        where sf.id = p_submission_file_id
+          and sf.submission_id = p_request.submission_id;
+
+        if not found then
+            raise exception 'File does not belong to this submission';
+        end if;
+
+        if v_check.file is not null and v_check.file is distinct from v_file_name then
+            raise exception 'File must match rubric check file %', v_check.file;
+        end if;
+
+        insert into public.submission_file_comments (
+            submission_id,
+            submission_file_id,
+            author,
+            comment,
+            line,
+            points,
+            class_id,
+            rubric_check_id,
+            submission_review_id,
+            released,
+            regrade_request_id,
+            target_student_profile_id,
+            points_source
+        ) values (
+            p_request.submission_id,
+            p_submission_file_id,
+            p_author,
+            v_comment_text,
+            p_line,
+            p_points,
+            p_request.class_id,
+            p_request.rubric_check_id,
+            p_request.submission_review_id,
+            true,
+            p_regrade_request_id,
+            v_target_student_profile_id,
+            'custom'
+        ) returning id into o_submission_file_comment_id;
+
+    else
+        if p_submission_file_id is not null or p_line is not null or p_submission_artifact_id is not null then
+            raise exception 'Global rubric checks do not accept file or artifact location parameters';
+        end if;
+
+        insert into public.submission_comments (
+            submission_id,
+            author,
+            comment,
+            points,
+            class_id,
+            rubric_check_id,
+            submission_review_id,
+            released,
+            regrade_request_id,
+            target_student_profile_id,
+            points_source
+        ) values (
+            p_request.submission_id,
+            p_author,
+            v_comment_text,
+            p_points,
+            p_request.class_id,
+            p_request.rubric_check_id,
+            p_request.submission_review_id,
+            true,
+            p_regrade_request_id,
+            v_target_student_profile_id,
+            'custom'
+        ) returning id into o_submission_comment_id;
+    end if;
+end;
+$function$;
