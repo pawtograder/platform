@@ -88,7 +88,7 @@ const mockController = {
 const mockWhatIf = {
   setWhatIfGrade: () => {},
   clearGrade: () => {},
-  getIncompleteValues: () => undefined,
+  getWhatIfIncompleteValues: () => undefined,
   subscribe: () => () => {},
   getGrade: () => undefined,
   getUserSetColumnIds: () => [],

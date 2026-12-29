@@ -377,6 +377,30 @@ export class GradebookWhatIfController {
     return this._incompleteValues[columnId] ?? null;
   }
 
+  /**
+   * What the simulation says is still incomplete about a column, for display. `undefined` means
+   * the column does not reflect any hypothetical value (neither it nor anything it depends on was
+   * set by the student), so the stored `incomplete_values` still apply. `null` means the column was
+   * simulated and nothing is missing: the stored advice predates the simulation and must not be
+   * shown.
+   */
+  getWhatIfIncompleteValues(columnId: number): IncompleteValuesAdvice | null | undefined {
+    if (!this.reflectsUserSetWhatIf(columnId)) return undefined;
+    if (!(columnId in this._incompleteValues)) return undefined;
+    return this._incompleteValues[columnId] ?? null;
+  }
+
+  /** Whether the column, or anything it transitively depends on, has a student-set what-if value. */
+  private reflectsUserSetWhatIf(columnId: number, visited = new Set<number>()): boolean {
+    if (this._userSetWhatIfColumns.has(columnId)) return true;
+    if (visited.has(columnId)) return false;
+    visited.add(columnId);
+    const allColumns = this.gradebookController.columns as GradebookColumnWithEntries[];
+    const column = allColumns.find((c) => c.id === columnId);
+    const dependencies = column?.dependencies?.gradebook_columns ?? [];
+    return dependencies.some((depId) => this.reflectsUserSetWhatIf(depId, visited));
+  }
+
   // Check if a column depends on other columns that have user-set what-if values
   private hasWhatIfDependencies(columnId: number): boolean {
     const allColumns = this.gradebookController.columns as GradebookColumnWithEntries[];
