@@ -7,8 +7,12 @@ import {
   buildScoreUpdates,
   ColumnImportError,
   importColumnsWithRollback,
+  isConfirmedServerError,
   numberCsvRows,
+  parseStudentSid,
   resolveStudentRows,
+  SCORES_OUTCOME_UNKNOWN,
+  SupabaseRequestError,
   type ImportPreviewStudent
 } from "@/lib/gradebookCsvImport";
 import { parse } from "csv-parse/sync";
@@ -267,9 +271,6 @@ function fakeGradebook(existing: string[]) {
     commitScores(columnId: number, values: number[]) {
       scores.set(columnId, [...(scores.get(columnId) ?? []), ...values]);
     },
-    countCommittedScores: jest.fn(async (ids: readonly number[]) =>
-      ids.reduce((n, id) => n + (scores.get(id)?.length ?? 0), 0)
-    ),
     deleteColumn: jest.fn(async (id: number) => {
       deleted.push(id);
       scores.delete(id);
@@ -278,15 +279,47 @@ function fakeGradebook(existing: string[]) {
   };
 }
 
+/** An error response from PostgreSQL, as supabase-js returns it (here, a RAISE EXCEPTION). */
+const dbError = (message: string, code = "P0001") => new SupabaseRequestError({ message, code });
+/** What supabase-js returns when fetch itself fails: no response, empty code. */
+const fetchFailed = () => new SupabaseRequestError({ message: "TypeError: Failed to fetch", code: "" });
+/** A gateway timeout: the body is the gateway's, not PostgREST's, so there is no code. */
+const gatewayTimeout = () => new SupabaseRequestError({ message: "504 Gateway Timeout" });
+
+describe("isConfirmedServerError", () => {
+  it.each(["P0001", "23505", "23514", "42501", "57014", "40001", "XX000", "PGRST116", "PGRST301"])(
+    "treats %s as a confirmed database error",
+    (code) => {
+      expect(isConfirmedServerError({ message: "x", code })).toBe(true);
+      expect(isConfirmedServerError(dbError("x", code))).toBe(true);
+    }
+  );
+
+  it.each([
+    ["no code", { message: "504 Gateway Timeout" }],
+    ["an empty code (failed fetch)", { message: "TypeError: Failed to fetch", code: "" }],
+    ["an OS error code", { message: "socket hang up", code: "ECONNRESET" }],
+    ["a 5-letter OS error code", { message: "broken pipe", code: "EPIPE" }],
+    ["a connection-exception SQLSTATE", { message: "connection failure", code: "08006" }],
+    ["PGRST001", { message: "internal connection error", code: "PGRST001" }],
+    ["a numeric code", { message: "x", code: 23505 }],
+    ["a lowercase code", { message: "x", code: "p0001" }],
+    ["a plain Error", new Error("Failed to fetch")],
+    ["null", null],
+    ["a string", "timeout"]
+  ])("treats an error with %s as ambiguous", (_label, error) => {
+    expect(isConfirmedServerError(error)).toBe(false);
+  });
+});
+
 describe("importColumnsWithRollback (#1393)", () => {
-  it("deletes only the newly created columns when the score import fails", async () => {
+  it("deletes only the newly created columns when the RPC fails with a confirmed database error", async () => {
     const db = fakeGradebook(["HW1", "HW2"]);
-    const rpcError = new Error("import_gradebook_scores failed");
+    const rpcError = dbError("import_gradebook_scores failed");
 
     const attempt = importColumnsWithRollback({
       newColumns: ["Quiz 1", "Quiz 2"],
       createColumn: db.createColumn,
-      countCommittedScores: db.countCommittedScores,
       deleteColumn: db.deleteColumn,
       importScores: async () => {
         throw rpcError;
@@ -302,7 +335,6 @@ describe("importColumnsWithRollback (#1393)", () => {
       expect(error.message).toContain("import_gradebook_scores failed");
       expect(error.message).toContain("were removed");
     });
-    expect(db.countCommittedScores).toHaveBeenCalledWith([100, 101]);
     expect(db.deleted.sort()).toEqual([100, 101]);
     // The pre-existing columns are untouched and never passed to deleteColumn.
     expect([...db.columns.entries()]).toEqual([
@@ -313,10 +345,10 @@ describe("importColumnsWithRollback (#1393)", () => {
     expect(db.deleteColumn).not.toHaveBeenCalledWith(2);
   });
 
-  it("deletes the columns created so far when a later column fails to insert", async () => {
+  it("deletes the columns created so far when a later column insert fails with a confirmed database error", async () => {
     const db = fakeGradebook(["HW1"]);
     const createColumn = jest.fn(async (name: string) => {
-      if (name === "Quiz 2") throw new Error("insert failed");
+      if (name === "Quiz 2") throw dbError("duplicate key value violates unique constraint", "23505");
       return db.createColumn(name);
     });
     const importScores = jest.fn();
@@ -325,37 +357,34 @@ describe("importColumnsWithRollback (#1393)", () => {
       importColumnsWithRollback({
         newColumns: ["Quiz 1", "Quiz 2", "Quiz 3"],
         createColumn,
-        countCommittedScores: db.countCommittedScores,
         deleteColumn: db.deleteColumn,
         importScores
       })
     ).rejects.toMatchObject({
       createdColumnIds: [100],
       rollback: { status: "rolled-back" },
-      message: expect.stringContaining("insert failed")
+      outcomeUnknown: false,
+      message: expect.stringContaining("duplicate key")
     });
 
     expect(importScores).not.toHaveBeenCalled();
-    // The RPC never ran, so there is nothing to reconcile.
-    expect(db.countCommittedScores).not.toHaveBeenCalled();
     expect(createColumn).toHaveBeenCalledTimes(2);
     expect(db.deleted).toEqual([100]);
     expect([...db.columns.values()]).toEqual(["HW1"]);
   });
 
-  it("does not duplicate columns when the import is retried after a failure", async () => {
+  it("does not duplicate columns when the import is retried after a confirmed failure", async () => {
     const db = fakeGradebook(["HW1"]);
     let rpcCalls = 0;
     const importScores = async (createdIds: ReadonlyMap<string, number>) => {
       rpcCalls++;
-      if (rpcCalls === 1) throw new Error("timeout");
+      if (rpcCalls === 1) throw dbError("canceling statement due to statement timeout", "57014");
       return Array.from(createdIds.values());
     };
     const run = () =>
       importColumnsWithRollback({
         newColumns: ["Quiz 1"],
         createColumn: db.createColumn,
-        countCommittedScores: db.countCommittedScores,
         deleteColumn: db.deleteColumn,
         importScores
       });
@@ -364,7 +393,6 @@ describe("importColumnsWithRollback (#1393)", () => {
     expect([...db.columns.values()]).toEqual(["HW1"]);
 
     await expect(run()).resolves.toEqual([101]);
-    expect([...db.columns.values()]).toEqual(["HW1", "Quiz 1"]);
     expect([...db.columns.values()].filter((n) => n === "Quiz 1")).toHaveLength(1);
   });
 
@@ -373,33 +401,30 @@ describe("importColumnsWithRollback (#1393)", () => {
     const result = await importColumnsWithRollback({
       newColumns: ["A", "B"],
       createColumn: db.createColumn,
-      countCommittedScores: db.countCommittedScores,
       deleteColumn: db.deleteColumn,
       importScores: async (ids) => [ids.get("A"), ids.get("B")]
     });
     expect(result).toEqual([100, 101]);
     expect(db.deleteColumn).not.toHaveBeenCalled();
-    expect(db.countCommittedScores).not.toHaveBeenCalled();
   });
 
-  it("does not delete anything when the import fails before creating a column", async () => {
+  it("does not delete anything when the import fails with a confirmed error before creating a column", async () => {
     const db = fakeGradebook(["HW1"]);
     const attempt = importColumnsWithRollback({
       newColumns: [] as string[],
       createColumn: db.createColumn,
-      countCommittedScores: db.countCommittedScores,
       deleteColumn: db.deleteColumn,
       importScores: async () => {
-        throw new Error("rpc failed");
+        throw dbError("rpc failed");
       }
     });
     await expect(attempt).rejects.toMatchObject({
       createdColumnIds: [],
       rollback: { status: "nothing-created" },
+      outcomeUnknown: false,
       message: "rpc failed"
     });
     expect(db.deleteColumn).not.toHaveBeenCalled();
-    expect(db.countCommittedScores).not.toHaveBeenCalled();
     expect([...db.columns.values()]).toEqual(["HW1"]);
   });
 
@@ -413,10 +438,9 @@ describe("importColumnsWithRollback (#1393)", () => {
     const error: ColumnImportError = await importColumnsWithRollback({
       newColumns: ["Quiz 1", "Quiz 2"],
       createColumn: db.createColumn,
-      countCommittedScores: db.countCommittedScores,
       deleteColumn,
       importScores: async () => {
-        throw new Error("rpc failed");
+        throw dbError("rpc failed");
       }
     }).catch((e) => e);
 
@@ -433,87 +457,183 @@ describe("importColumnsWithRollback (#1393)", () => {
   });
 });
 
-describe("importColumnsWithRollback when the RPC outcome is unknown (#1393)", () => {
-  /** The RPC commits, then the response is lost: the client sees a gateway timeout. */
-  const commitThenTimeOut = (db: ReturnType<typeof fakeGradebook>) => async (ids: ReadonlyMap<string, number>) => {
-    db.commitScores(ids.get("Quiz 1")!, [90, 85]);
-    throw new Error("504 Gateway Timeout");
-  };
-
-  it("keeps the new columns when reconciliation finds committed scores", async () => {
+describe("importColumnsWithRollback after an ambiguous RPC error (#1393)", () => {
+  it.each([
+    ["a gateway timeout", gatewayTimeout],
+    ["a failed fetch", fetchFailed],
+    ["a plain Error", () => new Error("timeout")]
+  ])("keeps the new columns after %s, even when no scores are saved yet", async (_label, makeError) => {
+    // The client gives up while import_gradebook_scores is still running: at this point the new
+    // columns hold no scores, so a count would read 0, but the RPC is about to commit.
     const db = fakeGradebook(["HW1"]);
+    let finishRpc: () => void = () => {};
     const error: ColumnImportError = await importColumnsWithRollback({
       newColumns: ["Quiz 1", "Quiz 2"],
       createColumn: db.createColumn,
-      countCommittedScores: db.countCommittedScores,
       deleteColumn: db.deleteColumn,
-      importScores: commitThenTimeOut(db)
+      importScores: async (ids) => {
+        finishRpc = () => db.commitScores(ids.get("Quiz 1")!, [90, 85]);
+        throw makeError();
+      }
     }).catch((e) => e);
+    finishRpc();
 
     expect(error).toBeInstanceOf(ColumnImportError);
-    expect(error.rollback).toEqual({ status: "kept-scores-committed", committedScores: 2 });
+    expect(error.rollback).toEqual({ status: "scores-outcome-unknown" });
     expect(error.outcomeUnknown).toBe(true);
-    expect(error.message).toContain("504 Gateway Timeout");
-    expect(error.message).toContain("Refresh the page");
+    expect(error.message.startsWith("Import may have finished: refresh and check before retrying.")).toBe(true);
+    expect(error.message.startsWith(SCORES_OUTCOME_UNKNOWN)).toBe(true);
     expect(error.message).toContain("#100, #101");
+    expect(error.message).toContain("were kept");
     expect(db.deleteColumn).not.toHaveBeenCalled();
+    // The grades the RPC committed after the client gave up are still there.
     expect([...db.columns.values()]).toEqual(["HW1", "Quiz 1", "Quiz 2"]);
     expect(db.scores.get(100)).toEqual([90, 85]);
   });
 
-  it("keeps the new columns when reconciliation itself fails", async () => {
-    const db = fakeGradebook([]);
-    const error: ColumnImportError = await importColumnsWithRollback({
-      newColumns: ["Quiz 1"],
-      createColumn: db.createColumn,
-      countCommittedScores: async () => {
-        throw new Error("Failed to fetch");
-      },
-      deleteColumn: db.deleteColumn,
-      importScores: commitThenTimeOut(db)
-    }).catch((e) => e);
-
-    expect(error.rollback).toMatchObject({ status: "kept-unverified" });
-    expect(error.outcomeUnknown).toBe(true);
-    expect(error.message).toContain("Could not check whether the scores were saved (Failed to fetch)");
-    expect(error.message).toContain("Refresh the page");
-    expect(db.deleteColumn).not.toHaveBeenCalled();
-    expect([...db.columns.values()]).toEqual(["Quiz 1"]);
-  });
-
-  it("rolls back cleanly after an ambiguous error when no scores were committed", async () => {
+  it("reports an unknown outcome when the RPC times out and the import created no columns", async () => {
     const db = fakeGradebook(["HW1"]);
     const error: ColumnImportError = await importColumnsWithRollback({
-      newColumns: ["Quiz 1"],
+      newColumns: [] as string[],
       createColumn: db.createColumn,
-      countCommittedScores: db.countCommittedScores,
       deleteColumn: db.deleteColumn,
       importScores: async () => {
-        throw new Error("504 Gateway Timeout");
+        throw gatewayTimeout();
       }
     }).catch((e) => e);
 
-    expect(db.countCommittedScores).toHaveBeenCalledWith([100]);
-    expect(error.rollback).toEqual({ status: "rolled-back" });
-    expect(error.outcomeUnknown).toBe(false);
-    expect([...db.columns.values()]).toEqual(["HW1"]);
+    expect(error.rollback).toEqual({ status: "scores-outcome-unknown" });
+    expect(error.outcomeUnknown).toBe(true);
+    expect(error.message).toBe(`${SCORES_OUTCOME_UNKNOWN} (504 Gateway Timeout)`);
+    expect(db.deleteColumn).not.toHaveBeenCalled();
+  });
+});
+
+describe("importColumnsWithRollback after an ambiguous column insert error (#1393)", () => {
+  it("removes the confirmed columns and reports the unconfirmed one as unknown", async () => {
+    const db = fakeGradebook(["HW1"]);
+    // The insert of "Quiz 2" commits, but the response is lost, so its id never reaches the client.
+    const createColumn = jest.fn(async (name: string) => {
+      const id = await db.createColumn(name);
+      if (name === "Quiz 2") throw gatewayTimeout();
+      return id;
+    });
+    const importScores = jest.fn(async () => undefined);
+
+    const error: ColumnImportError = await importColumnsWithRollback({
+      newColumns: [{ name: "Quiz 1" }, { name: "Quiz 2" }, { name: "Quiz 3" }].map((c) => c.name),
+      createColumn,
+      deleteColumn: db.deleteColumn,
+      importScores
+    }).catch((e) => e);
+
+    expect(error).toBeInstanceOf(ColumnImportError);
+    expect(importScores).not.toHaveBeenCalled();
+    expect(error.createdColumnIds).toEqual([100]);
+    expect(error.rollback).toEqual({ status: "column-outcome-unknown", column: "Quiz 2", failures: [] });
+    expect(error.outcomeUnknown).toBe(true);
+    expect(error.message).toContain("outcome unknown: refresh and check before retrying");
+    expect(error.message).toContain('If "Quiz 2" is in the gradebook, delete it');
+    expect(error.message).toContain("504 Gateway Timeout");
+    // The message must not claim that every new column was cleaned up.
+    expect(error.message).not.toContain("so you can try again");
+    expect(error.message).toContain("The other new column(s) #100 were removed.");
+    // Quiz 1 was confirmed and empty, so it is gone. Quiz 2 (id 101) is the one to check.
+    expect(db.deleted).toEqual([100]);
+    expect([...db.columns.entries()]).toEqual([
+      [1, "HW1"],
+      [101, "Quiz 2"]
+    ]);
   });
 
-  it("rolls back after a confirmed Postgres error, which commits nothing", async () => {
+  it("reports an unknown outcome when the first column insert fails with a network error", async () => {
     const db = fakeGradebook([]);
     const error: ColumnImportError = await importColumnsWithRollback({
-      newColumns: ["Quiz 1", "Quiz 2"],
-      createColumn: db.createColumn,
-      countCommittedScores: db.countCommittedScores,
+      newColumns: [{ name: "Quiz 1" }],
+      createColumn: async () => {
+        throw fetchFailed();
+      },
       deleteColumn: db.deleteColumn,
-      importScores: async () => {
-        throw Object.assign(new Error("new row violates check constraint"), { code: "23514" });
-      }
+      importScores: jest.fn(async () => undefined),
+      describeColumn: (c) => c.name
     }).catch((e) => e);
 
-    expect(error.rollback).toEqual({ status: "rolled-back" });
-    expect(db.deleted.sort()).toEqual([100, 101]);
-    expect(db.columns.size).toBe(0);
+    expect(error.rollback).toEqual({ status: "column-outcome-unknown", column: "Quiz 1", failures: [] });
+    expect(error.outcomeUnknown).toBe(true);
+    expect(error.message).toContain('Creating column "Quiz 1" failed with outcome unknown');
+    expect(error.message).not.toContain("were removed");
+    expect(db.deleteColumn).not.toHaveBeenCalled();
+  });
+
+  it("lists the confirmed columns it could not remove", async () => {
+    const db = fakeGradebook([]);
+    let calls = 0;
+    const error: ColumnImportError = await importColumnsWithRollback({
+      newColumns: ["Quiz 1", "Quiz 2"],
+      createColumn: async (name) => {
+        if (calls++ === 1) throw gatewayTimeout();
+        return db.createColumn(name);
+      },
+      deleteColumn: async () => {
+        throw dbError("permission denied", "42501");
+      },
+      importScores: jest.fn(async () => undefined)
+    }).catch((e) => e);
+
+    expect(error.rollback).toMatchObject({ status: "column-outcome-unknown", column: "Quiz 2" });
+    expect(error.message).toContain("could not be removed and are still in the gradebook: #100 (permission denied)");
+  });
+});
+
+describe("parseStudentSid", () => {
+  it.each([
+    ["123", 123],
+    ["00123", 123],
+    ["  456  ", 456]
+  ])("parses %j as %d", (input, expected) => {
+    expect(parseStudentSid(input)).toBe(expected);
+  });
+
+  it.each([
+    "123abc",
+    "abc123",
+    "12 3",
+    "12.5",
+    "1e3",
+    "-5",
+    "+5",
+    "0",
+    "000",
+    "",
+    "  ",
+    "0x1F",
+    "99999999999999999999"
+  ])("rejects %j", (input) => {
+    expect(parseStudentSid(input)).toBeNull();
+  });
+
+  it('does not let "123abc" overwrite student 123', () => {
+    const profilesBySid = new Map([[123, "profile-123"]]);
+    const resolve = (identifier: string) => {
+      const sid = parseStudentSid(identifier);
+      return sid === null ? null : (profilesBySid.get(sid) ?? null);
+    };
+    const { rows, duplicates } = resolveStudentRows(
+      [
+        ["123", "90"],
+        ["123abc", "10"]
+      ],
+      0,
+      "sid",
+      resolve
+    );
+    expect(duplicates).toEqual([]);
+    expect(rows.map((r) => [r.identifier, r.privateProfileId])).toEqual([
+      ["123", "profile-123"],
+      ["123abc", null]
+    ]);
+    const { updates } = buildScoreUpdates([{ columnId: 1, students: previewStudents(rows, 1) }]);
+    expect(updates).toEqual([{ gradebook_column_id: 1, entries: [{ student_id: "profile-123", score: 90 }] }]);
   });
 });
 
@@ -524,7 +644,7 @@ describe("buildPreviewRows matches by profile id", () => {
     { privateProfileId: "profile-456", identifier: "456", entry: { name: "Bob" } }
   ];
   const resolveSid = (id: string) => {
-    const sid = parseInt(id, 10);
+    const sid = parseStudentSid(id);
     return sid === 123 ? "profile-123" : sid === 456 ? "profile-456" : null;
   };
 

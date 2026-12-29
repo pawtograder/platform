@@ -6,8 +6,21 @@
  * disagree about which CSV row a student's grade comes from (#979), and the preview table matches
  * rows to students by the profile id the import writes to. The rollback orchestration removes the
  * columns an import created when a later step fails, so a retry doesn't create them a second time
- * (#1393), but keeps them when the database shows the scores were saved anyway.
+ * (#1393). It deletes only after a confirmed database error, never after a timeout or network
+ * error, because the server may still commit after the client has given up.
  */
+
+/**
+ * Parses a student ID cell. The trimmed text must be all digits, so `00123` is 123 but `123abc`,
+ * `12.5` and `1e3` are not IDs (`parseInt("123abc")` would return 123 and overwrite that
+ * student's grade). Returns null for anything that isn't a positive safe integer.
+ */
+export function parseStudentSid(identifier: string): number | null {
+  const trimmed = identifier.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const sid = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(sid) && sid > 0 ? sid : null;
+}
 
 /**
  * Numbers parsed CSV records by their 1-based row in the file, then drops blank rows. Parse with
@@ -264,21 +277,63 @@ export function buildPreviewRows<S extends ImportPreviewStudent, R>(
   return rows;
 }
 
+/**
+ * A PostgreSQL SQLSTATE: a 5-character code whose class (first two characters) is one PostgreSQL
+ * defines. Classes are a digit followed by a digit or letter, or one of F0, HV, P0, XX. This keeps
+ * out 5-letter OS error codes such as `EPIPE` that a failed fetch can carry.
+ */
+const SQLSTATE = /^(?:[0-9][0-9A-Z]|F0|HV|P0|XX)[0-9A-Z]{3}$/;
+const POSTGREST_CODE = /^PGRST\d{3}$/;
+
+/**
+ * True when `error` is an error response from PostgREST or PostgreSQL, which means the request's
+ * transaction has ended and rolled back. A network error, a timeout, or a 502/503/504 from the
+ * gateway has no such code (supabase-js reports a failed fetch with an empty or OS-level `code`),
+ * and the server may still be running, or may have committed, the request.
+ *
+ * Connection-exception codes (SQLSTATE class 08) and PGRST001 (internal database connection
+ * error) count as ambiguous, because a connection can drop while a COMMIT is in flight.
+ */
+export function isConfirmedServerError(error: unknown): boolean {
+  if (!error || typeof error !== "object" || !("code" in error)) return false;
+  const { code } = error as { code: unknown };
+  if (typeof code !== "string") return false;
+  if (POSTGREST_CODE.test(code)) return code !== "PGRST001";
+  return SQLSTATE.test(code) && !code.startsWith("08");
+}
+
+/** An Error that keeps the PostgREST/PostgreSQL `code`, so {@link isConfirmedServerError} can read it. */
+export class SupabaseRequestError extends Error {
+  readonly code: string | undefined;
+  constructor(error: { message: string; code?: string | null }) {
+    super(error.message);
+    this.name = "SupabaseRequestError";
+    this.code = error.code ?? undefined;
+  }
+}
+
 /** What happened to the columns an import created, after it failed. */
 export type RollbackOutcome =
-  /** The import created no columns, so there was nothing to remove. */
+  /** The import created no columns, and the error was confirmed, so there was nothing to remove. */
   | { status: "nothing-created" }
   /** Every created column was removed. */
   | { status: "rolled-back" }
   /** Some created columns could not be removed and are still in the gradebook. */
   | { status: "partially-rolled-back"; failures: { columnId: number; error: unknown }[] }
   /**
-   * The scores RPC reported an error, but the new columns hold imported scores, so the RPC
-   * committed (for example, the response was lost to a timeout). The columns were kept.
+   * Inserting `column` failed without a confirmed database error, so it may exist without its id
+   * having reached the client. The columns created before it were confirmed and empty, so they
+   * were removed (`failures` lists any that could not be).
    */
-  | { status: "kept-scores-committed"; committedScores: number }
-  /** Checking whether the RPC committed failed too, so the columns were kept to be safe. */
-  | { status: "kept-unverified"; reconcileError: unknown };
+  | { status: "column-outcome-unknown"; column: string; failures: { columnId: number; error: unknown }[] }
+  /**
+   * The rest of the import (the scores RPC) failed without a confirmed database error, so it may
+   * still commit or may already have. Nothing was deleted, so no saved grade can be lost.
+   */
+  | { status: "scores-outcome-unknown" };
+
+/** The start of the message when the scores RPC's outcome is unknown. */
+export const SCORES_OUTCOME_UNKNOWN = "Import may have finished: refresh and check before retrying.";
 
 /** Thrown when an import fails. `rollback` says what happened to the columns it created. */
 export class ColumnImportError extends Error {
@@ -291,27 +346,39 @@ export class ColumnImportError extends Error {
     this.name = "ColumnImportError";
   }
 
-  /** True when the import may have saved scores, so the instructor must check the gradebook. */
+  /** True when the database may hold changes from this import, so the instructor must check. */
   get outcomeUnknown(): boolean {
-    return this.rollback.status === "kept-scores-committed" || this.rollback.status === "kept-unverified";
+    return this.rollback.status === "column-outcome-unknown" || this.rollback.status === "scores-outcome-unknown";
   }
 
   private static describe(cause: unknown, createdColumnIds: number[], rollback: RollbackOutcome): string {
     const reason = errorText(cause);
     const ids = createdColumnIds.map((id) => `#${id}`).join(", ");
+    const leftOver = (failures: { columnId: number; error: unknown }[]) =>
+      failures.map((f) => `#${f.columnId} (${errorText(f.error)})`).join(", ");
     switch (rollback.status) {
       case "nothing-created":
         return reason;
       case "rolled-back":
         return `${reason} The ${createdColumnIds.length} new column(s) created by this import were removed, so you can try again.`;
-      case "partially-rolled-back": {
-        const left = rollback.failures.map((f) => `#${f.columnId} (${errorText(f.error)})`).join(", ");
-        return `${reason} Some new columns created by this import could not be removed and are still in the gradebook: ${left}. Delete them before you import again, or they will be duplicated.`;
+      case "partially-rolled-back":
+        return `${reason} Some new columns created by this import could not be removed and are still in the gradebook: ${leftOver(rollback.failures)}. Delete them before you import again, or they will be duplicated.`;
+      case "column-outcome-unknown": {
+        const others =
+          createdColumnIds.length === 0
+            ? ""
+            : rollback.failures.length === 0
+              ? ` The other new column(s) ${ids} were removed.`
+              : ` Some other new columns could not be removed and are still in the gradebook: ${leftOver(rollback.failures)}.`;
+        return `Creating column "${rollback.column}" failed with outcome unknown: refresh and check before retrying. (${reason}) If "${rollback.column}" is in the gradebook, delete it before you import again, or it will be duplicated.${others}`;
       }
-      case "kept-scores-committed":
-        return `${reason} The server saved ${rollback.committedScores} score(s) in the new column(s) ${ids} anyway, so the import probably finished. The columns were kept. Refresh the page and check the imported columns before you import again.`;
-      case "kept-unverified":
-        return `${reason} Could not check whether the scores were saved (${errorText(rollback.reconcileError)}), so the new column(s) ${ids} were kept. Refresh the page and check them. If they are empty, delete them before you import again.`;
+      case "scores-outcome-unknown": {
+        const kept =
+          createdColumnIds.length === 0
+            ? ""
+            : ` The new column(s) ${ids} were kept so that no saved grades are lost. If they are empty after you refresh, delete them before you import again.`;
+        return `${SCORES_OUTCOME_UNKNOWN} (${reason})${kept}`;
+      }
     }
   }
 }
@@ -325,61 +392,57 @@ function errorText(error: unknown): string {
 }
 
 /**
- * Creates the new columns, then runs the rest of the import. If creating a later column fails,
- * the columns created so far are deleted. If `importScores` fails, the outcome can be unknown: a
- * lost response or a gateway timeout returns an error after PostgreSQL has committed. So before
- * deleting anything, `countCommittedScores` asks the database how many imported scores the new
- * columns hold. The columns are deleted only when it answers zero. When it finds scores, or the
- * check fails, they are kept. Either way the error is rethrown as a {@link ColumnImportError}.
- * Columns that existed before the call are never passed to `deleteColumn`.
+ * Creates the new columns, then runs the rest of the import, and cleans up after a failure
+ * without ever deleting data the server may have committed. The errors thrown by `createColumn`
+ * and `importScores` decide what happens (see {@link isConfirmedServerError}):
  *
- * If the RPC committed but wrote no scores to the new columns (every new cell was blank), the
- * columns are empty and deleting them loses nothing; a retry recreates them and rewrites the
- * same values to the existing columns.
+ * - A confirmed database error means the failed request rolled back. The columns created so far
+ *   hold no imported scores, so they are deleted.
+ * - Any other error (a timeout, a lost response, a 502/503/504) leaves the outcome unknown. A
+ *   gateway timeout can return while `import_gradebook_scores` is still running, so even a count
+ *   of zero saved scores proves nothing. If `importScores` failed this way, nothing is deleted.
+ *   If `createColumn` failed this way, that column may exist without its id reaching the client;
+ *   the columns created before it are confirmed and empty, so they are deleted, and the error
+ *   names the column to check.
+ *
+ * Either way the error is rethrown as a {@link ColumnImportError}. Columns that existed before
+ * the call are never passed to `deleteColumn`.
  *
  * @param newColumns the columns to create, in order.
- * @param createColumn inserts one column and returns its id.
- * @param importScores runs the rest of the import, given the id created for each new column.
- * @param countCommittedScores counts the cells in the given columns with a non-null score or
- *   score override. Should throw when the count can't be read.
+ * @param createColumn inserts one column and returns its id. Its errors must keep the database
+ *   `code` (see {@link SupabaseRequestError}).
+ * @param importScores runs the rest of the import, given the id created for each new column. Its
+ *   errors must keep the database `code`.
  * @param deleteColumn removes one created column (and its cells). Should throw when it fails.
+ * @param describeColumn names a column in error messages. Defaults to `String`.
  */
 export async function importColumnsWithRollback<C, R>({
   newColumns,
   createColumn,
   importScores,
-  countCommittedScores,
-  deleteColumn
+  deleteColumn,
+  describeColumn = String
 }: {
   newColumns: readonly C[];
   createColumn: (column: C) => Promise<number>;
   importScores: (createdIds: ReadonlyMap<C, number>) => Promise<R>;
-  countCommittedScores: (columnIds: readonly number[]) => Promise<number>;
   deleteColumn: (columnId: number) => Promise<void>;
+  describeColumn?: (column: C) => string;
 }): Promise<R> {
   const createdIds = new Map<C, number>();
-  let scoresAttempted = false;
+  let inserting: { column: C } | null = null;
   try {
     for (const column of newColumns) {
+      inserting = { column };
       createdIds.set(column, await createColumn(column));
+      inserting = null;
     }
-    scoresAttempted = true;
     return await importScores(createdIds);
   } catch (error) {
     const created = Array.from(createdIds.values());
-    if (created.length === 0) {
-      throw new ColumnImportError(error, created, { status: "nothing-created" });
-    }
-    if (scoresAttempted) {
-      let committedScores: number;
-      try {
-        committedScores = await countCommittedScores(created);
-      } catch (reconcileError) {
-        throw new ColumnImportError(error, created, { status: "kept-unverified", reconcileError });
-      }
-      if (committedScores > 0) {
-        throw new ColumnImportError(error, created, { status: "kept-scores-committed", committedScores });
-      }
+    const confirmed = isConfirmedServerError(error);
+    if (!inserting && !confirmed) {
+      throw new ColumnImportError(error, created, { status: "scores-outcome-unknown" });
     }
     const failures: { columnId: number; error: unknown }[] = [];
     for (const columnId of [...created].reverse()) {
@@ -388,6 +451,16 @@ export async function importColumnsWithRollback<C, R>({
       } catch (deleteError) {
         failures.push({ columnId, error: deleteError });
       }
+    }
+    if (inserting && !confirmed) {
+      throw new ColumnImportError(error, created, {
+        status: "column-outcome-unknown",
+        column: describeColumn(inserting.column),
+        failures
+      });
+    }
+    if (created.length === 0) {
+      throw new ColumnImportError(error, created, { status: "nothing-created" });
     }
     throw new ColumnImportError(
       error,

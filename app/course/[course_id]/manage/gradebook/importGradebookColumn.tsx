@@ -12,7 +12,9 @@ import {
   ColumnImportError,
   importColumnsWithRollback,
   numberCsvRows,
+  parseStudentSid,
   resolveStudentRows,
+  SupabaseRequestError,
   type DuplicateStudentRows,
   type ImportPreviewStudent,
   type PreviewRosterStudent,
@@ -92,7 +94,8 @@ export default function ImportGradebookColumns() {
     try {
       const touchedGradebookColumnIds = new Set<number>();
       // 1. Create the new columns, then import the scores. If anything after the first insert
-      //    fails, importColumnsWithRollback deletes the columns this attempt created (#1393).
+      //    fails with a confirmed database error, importColumnsWithRollback deletes the columns
+      //    this attempt created (#1393). After a timeout or network error it keeps them.
       const newCols = previewData.previewCols.filter((col) => col.isNew);
       let sortOrder = existingColumnsNotFromHook.length;
       const { preservedGradesCount, updatesPayload, createdColumnIds } = await importColumnsWithRollback({
@@ -126,20 +129,12 @@ export default function ImportGradebookColumns() {
           };
           const { data, error } = await supabase.from("gradebook_columns").insert(insertObj).select().single();
           if (error) {
-            throw new Error(error.message);
+            // Keep the code: without a confirmed database error the column may exist anyway.
+            throw new SupabaseRequestError(error);
           }
           return data.id;
         },
-        countCommittedScores: async (columnIds) => {
-          const { error, count } = await supabase
-            .from("gradebook_column_students")
-            .select("id", { count: "exact", head: true })
-            .in("gradebook_column_id", [...columnIds])
-            .or("score.not.is.null,score_override.not.is.null");
-          if (error) throw new Error(error.message);
-          if (count === null) throw new Error("the server returned no count");
-          return count;
-        },
+        describeColumn: (col) => col.name,
         deleteColumn: async (columnId) => {
           // gradebook_column_students has no ON DELETE CASCADE, so remove the cells first, as the
           // Delete Column dialog does.
@@ -181,7 +176,7 @@ export default function ImportGradebookColumns() {
                   })
                   .eq("id", col.id);
                 if (error) {
-                  throw new Error(error.message);
+                  throw new SupabaseRequestError(error);
                 }
                 touchedGradebookColumnIds.add(col.id);
                 return true;
@@ -201,7 +196,8 @@ export default function ImportGradebookColumns() {
               p_class_id: gradebookController.class_id,
               p_updates: updates
             });
-            if (rpcError) throw new Error(rpcError.message);
+            // Keep the code: only a confirmed database error proves the RPC rolled back.
+            if (rpcError) throw new SupabaseRequestError(rpcError);
           }
           return { preservedGradesCount, updatesPayload: updates, createdColumnIds: Array.from(createdIds.values()) };
         }
@@ -246,9 +242,14 @@ export default function ImportGradebookColumns() {
     } catch (err: unknown) {
       const error = err as Error;
       Sentry.captureException(error);
-      const outcomeUnknown = error instanceof ColumnImportError && error.outcomeUnknown;
+      const rollbackStatus = error instanceof ColumnImportError ? error.rollback.status : null;
       toaster.error({
-        title: outcomeUnknown ? "Import may have finished: refresh and check" : "Import failed",
+        title:
+          rollbackStatus === "scores-outcome-unknown"
+            ? "Import may have finished: refresh and check"
+            : rollbackStatus === "column-outcome-unknown"
+              ? "Import failed: outcome unknown"
+              : "Import failed",
         description: error.message || "An error occurred during import."
       });
     } finally {
@@ -651,8 +652,8 @@ export default function ImportGradebookColumns() {
                                   ?.private_profile_id ?? null
                               );
                             }
-                            const sid = parseInt(identifier, 10);
-                            if (isNaN(sid) || !isFinite(sid) || sid <= 0) return null;
+                            const sid = parseStudentSid(identifier);
+                            if (sid === null) return null;
                             return courseController.getProfileBySisId(sid)?.id ?? null;
                           };
                           const { rows: studentRows, duplicates } = resolveStudentRows(
