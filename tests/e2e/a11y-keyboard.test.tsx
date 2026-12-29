@@ -5,6 +5,7 @@ import {
   createClass,
   createUsersInClass,
   insertAssignment,
+  insertHelpRequest,
   insertPreBakedSubmission,
   loginAsUser,
   TestingUser
@@ -207,5 +208,37 @@ test.describe("focus order (WCAG 2.4.3)", () => {
         `tab stop #${i + 1} (${stop.text || stop.ariaLabel || "?"}) follows the previous stop in DOM order`
       ).toBe(true);
     }
+  });
+});
+
+test.describe("floating help request card (WCAG 2.4.3/4.1.2)", () => {
+  // The card is hidden in screenshot mode (data-visual-test="removed").
+  test.use({ visualTestMasking: false });
+
+  test("expands and minimizes from the keyboard without losing focus", async ({ page }) => {
+    // Its own student, so the card does not appear in the other tests' tab order.
+    const [helpStudent] = await createUsersInClass([
+      { role: "student", class_id: course.id, name: "Help Card Student", useMagicLink: true }
+    ]);
+    await insertHelpRequest({
+      class_id: course.id,
+      student_profile_id: helpStudent.private_profile_id,
+      request: "Keyboard test: how do I read the autograder output?"
+    });
+    await loginAsUser(page, helpStudent, course);
+    await page.goto(`/course/${course.id}/assignments`);
+
+    const expand = page.getByRole("button", { name: "Expand chat" });
+    await expect(expand).toBeVisible({ timeout: 15_000 });
+    const nested = await expand.evaluate((el) => Boolean(el.parentElement?.closest('button, a, [role="button"]')));
+    expect(nested, "the card is not itself a button wrapping other buttons").toBe(false);
+
+    await expand.focus();
+    await page.keyboard.press("Enter");
+    const minimize = page.getByRole("button", { name: "Minimize" });
+    await expect(minimize, "focus moves to the control that replaced the pressed one").toBeFocused();
+
+    await page.keyboard.press("Enter");
+    await expect(expand).toBeFocused();
   });
 });

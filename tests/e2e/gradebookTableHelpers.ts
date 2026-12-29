@@ -17,9 +17,19 @@ export async function headerUnits(page: Page): Promise<string[]> {
     .locator("thead tr")
     .first()
     .evaluate((row) =>
-      Array.from(row.querySelectorAll("p"))
-        .map((p) => (p.textContent ?? "").trim())
+      Array.from(row.querySelectorAll("[data-gradebook-group-label]"))
+        .map((label) => (label.textContent ?? "").trim())
         .filter((t) => t.length > 0)
+    );
+}
+
+/** Group/topic header titles in the instructor table, left to right: "Labs · 4 columns". */
+export async function headerUnitTitles(page: Page): Promise<string[]> {
+  return tableRegion(page)
+    .locator("thead tr")
+    .first()
+    .evaluate((row) =>
+      Array.from(row.querySelectorAll("[data-gradebook-header-unit]")).map((el) => el.getAttribute("title") ?? "")
     );
 }
 
@@ -162,10 +172,12 @@ export async function waitForToastsGone(page: Page) {
   await expect(page.locator('[data-scope="toast"][data-state="open"]')).toHaveCount(0, { timeout: 15_000 });
 }
 
-export async function openInstructorGradebook(page: Page, courseId: number) {
+export async function openInstructorGradebook(page: Page, courseId: number, studentCount = 6) {
   await page.goto(`/course/${courseId}/manage/gradebook`);
   await expect(tableRegion(page)).toBeVisible({ timeout: 60_000 });
-  await expect(page.getByText(/Showing 6 students/)).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText(`Showing ${studentCount} student${studentCount === 1 ? "" : "s"}`)).toBeVisible({
+    timeout: 60_000
+  });
   await waitForVirtualizerIdle(page);
 }
 

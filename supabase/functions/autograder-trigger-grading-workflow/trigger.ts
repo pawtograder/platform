@@ -11,6 +11,7 @@ import {
 } from "../_shared/ForgejoWrapper.ts";
 import { type GetCommitResponse, getCommit, repoHasFileAtRef } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
+import { type GradingTagRef, isDefiniteDispatchRejection, isPreDispatchError } from "../_shared/GradingTag.ts";
 import { SecurityError, UserVisibleError } from "../_shared/HandlerUtils.ts";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 
@@ -38,18 +39,19 @@ export function extractHttpStatus(err: unknown): number | null {
 async function markCheckRunRequested({
   adminSupabase,
   checkRun,
-  triggeredBy,
+  staffMarker,
   requestedAt
 }: {
   adminSupabase: SupabaseClient<Database>;
   checkRun: RepositoryCheckRunRow;
-  triggeredBy: string;
+  /** Written to `triggered_by` (the staff exemption); null leaves the column as it is. */
+  staffMarker: string | null;
   requestedAt: string;
 }): Promise<RepositoryCheckRunRow> {
   const { data: updated, error: updateError } = await adminSupabase
     .from("repository_check_runs")
     .update({
-      triggered_by: triggeredBy,
+      ...(staffMarker !== null ? { triggered_by: staffMarker } : {}),
       status: {
         ...statusObject(checkRun.status),
         requested_at: requestedAt
@@ -68,12 +70,15 @@ async function upsertManualCheckRun({
   adminSupabase,
   repoData,
   commit,
-  triggeredBy
+  triggeredBy,
+  staffMarker
 }: {
   adminSupabase: SupabaseClient<Database>;
   repoData: RepositoryRow;
   commit: GetCommitResponse["data"] | ForgejoCommit;
   triggeredBy: string;
+  /** See markCheckRunRequested. */
+  staffMarker: string | null;
 }): Promise<RepositoryCheckRunRow> {
   // `commit.sha` is the canonical full lowercase sha returned by the host's API.
   // Always key DB lookups off it so short / mixed-case input from callers does
@@ -91,7 +96,7 @@ async function upsertManualCheckRun({
   }
   const now = new Date().toISOString();
   if (existing) {
-    return await markCheckRunRequested({ adminSupabase, checkRun: existing, triggeredBy, requestedAt: now });
+    return await markCheckRunRequested({ adminSupabase, checkRun: existing, staffMarker, requestedAt: now });
   }
 
   const commitDate = commit.commit.author?.date ?? commit.commit.committer?.date ?? null;
@@ -106,7 +111,7 @@ async function upsertManualCheckRun({
       commit_message: commit.commit.message || "No commit message",
       sha: canonicalSha,
       profile_id: repoData.profile_id,
-      triggered_by: triggeredBy,
+      triggered_by: staffMarker,
       status: {
         created_at: now,
         commit_author: commitAuthor,
@@ -135,7 +140,7 @@ async function upsertManualCheckRun({
       `Failed to recover raced repository check run insert: ${racedError?.message ?? "not found"}`
     );
   }
-  return await markCheckRunRequested({ adminSupabase, checkRun: raced, triggeredBy, requestedAt: now });
+  return await markCheckRunRequested({ adminSupabase, checkRun: raced, staffMarker, requestedAt: now });
 }
 
 export type TriggerGradingWorkflowDeps = {
@@ -145,7 +150,7 @@ export type TriggerGradingWorkflowDeps = {
   startForgejoGrading?: typeof startForgejoGrading;
   getGitHubCommit?: typeof getCommit;
   repoHasGitHubFileAtRef?: typeof repoHasFileAtRef;
-  startGitHubGrading?: (repository: string, sha: string, scope?: Sentry.Scope) => Promise<void>;
+  startGitHubGrading?: (repository: string, sha: string, scope?: Sentry.Scope, tagRef?: GradingTagRef) => Promise<void>;
 };
 
 export async function triggerGradingWorkflowForRepository({
@@ -154,6 +159,8 @@ export async function triggerGradingWorkflowForRepository({
   repository,
   sha,
   triggeredBy,
+  stageOnly = false,
+  regradeBatchId = null,
   scope,
   deps = {}
 }: {
@@ -162,6 +169,9 @@ export async function triggerGradingWorkflowForRepository({
   repository: string;
   sha: string;
   triggeredBy: string;
+  stageOnly?: boolean;
+  /** With stageOnly: the review the request was made from (regrade_reserve_preview_run's p_batch_id). */
+  regradeBatchId?: number | null;
   scope?: Sentry.Scope;
   deps?: TriggerGradingWorkflowDeps;
 }): Promise<{ message: string; repository_check_run_id: number }> {
@@ -172,7 +182,11 @@ export async function triggerGradingWorkflowForRepository({
   const loadGitHubCommit = deps.getGitHubCommit ?? getCommit;
   const checkGitHubFile = deps.repoHasGitHubFileAtRef ?? repoHasFileAtRef;
   const dispatchGitHubGrading =
-    deps.startGitHubGrading ?? ((repo, commitSha, s) => getGitProvider().startGrading(repo, commitSha, s));
+    deps.startGitHubGrading ??
+    ((repo, commitSha, s, tag) =>
+      getGitProvider()
+        .startGrading(repo, commitSha, s, tag)
+        .then(() => undefined));
 
   // Resolve any abbreviated / mixed-case sha to the canonical full lowercase
   // sha before touching the DB so SELECT/INSERT/race-recovery all key off the
@@ -209,29 +223,89 @@ export async function triggerGradingWorkflowForRepository({
     );
   }
 
-  const checkRun = await upsertManualCheckRun({
-    adminSupabase,
-    repoData,
-    commit,
-    triggeredBy
-  });
+  // Reserve the pending candidate FIRST, before anything is written for this
+  // request: the reservation authorizes the preview (it rejects a stage_only
+  // request with no pending candidate in an open review) and marks it in
+  // flight. The run is dispatched on
+  // refs/tags/pawtograder-preview/<generation>/<sha>, and
+  // autograder-create-submission stages it and exempts it from the student
+  // checks only after regrade_claim_preview_run finds that generation still in
+  // flight. So a preview never writes the commit-wide `triggered_by` staff
+  // marker: any other run of the commit that read it would skip the student
+  // checks and could become the active submission without Promote.
+  let reservation: { candidate_id: number; generation: number } | null = null;
+  if (stageOnly) {
+    const { data: reserved, error: reserveError } = await adminSupabase.rpc("regrade_reserve_preview_run", {
+      p_repository_id: repoData.id,
+      p_sha: commit.sha,
+      ...(regradeBatchId !== null ? { p_batch_id: regradeBatchId } : {})
+    });
+    if (reserveError) {
+      throw new UserVisibleError(`Could not start a regrade preview: ${reserveError.message}`);
+    }
+    reservation = reserved as unknown as { candidate_id: number; generation: number };
+  }
 
+  const tagRef: GradingTagRef = reservation
+    ? { kind: "preview", generation: reservation.generation }
+    : { kind: "submit" };
+
+  let checkRun: RepositoryCheckRunRow;
+  let dispatchAttempted = false;
   try {
+    checkRun = await upsertManualCheckRun({
+      adminSupabase,
+      repoData,
+      commit,
+      triggeredBy,
+      staffMarker: reservation ? null : triggeredBy
+    });
+    dispatchAttempted = true;
     if (forgejo) {
-      await dispatchForgejoGrading(forgejo, repository, commit.sha);
+      await dispatchForgejoGrading(forgejo, repository, commit.sha, tagRef);
     } else {
-      await dispatchGitHubGrading(repository, commit.sha, scope);
+      await dispatchGitHubGrading(repository, commit.sha, scope, tagRef);
     }
-  } catch (err) {
-    if (err instanceof UserVisibleError) throw err;
-    const status = extractHttpStatus(err);
-    if (status === 404 || status === 422) {
-      throw new UserVisibleError(
-        `Could not dispatch ${GRADE_WORKFLOW_PATH} for commit ${commit.sha.slice(0, 7)}: ensure the repository has a grading workflow with a workflow_dispatch trigger.`,
-        422
-      );
+  } catch (dispatchError) {
+    const dispatchHttpStatus = dispatchAttempted ? extractHttpStatus(dispatchError) : null;
+    // Release the reservation only when we know no workflow was dispatched
+    // (failed before the dispatch call, or a definite non-timeout 4xx rejection).
+    // Ambiguous transport/5xx errors may have been accepted by GitHub/Forgejo
+    // with the response lost; keeping the reservation ensures the UI keeps
+    // polling and Finish stays disabled until the run completes or goes stale.
+    if (reservation !== null) {
+      if (
+        !dispatchAttempted ||
+        isDefiniteDispatchRejection(dispatchError) ||
+        dispatchHttpStatus === 404 ||
+        dispatchHttpStatus === 422
+      ) {
+        const { error: releaseError } = await adminSupabase.rpc("regrade_release_preview_run", {
+          p_candidate_id: reservation.candidate_id,
+          p_generation: reservation.generation
+        });
+        if (releaseError) {
+          scope?.setTag("preview_release_error", releaseError.message);
+        }
+      } else {
+        scope?.setTag("preview_release_skipped", "ambiguous_dispatch_failure");
+      }
     }
-    throw err;
+    if (dispatchAttempted && !(dispatchError instanceof UserVisibleError)) {
+      if ((dispatchHttpStatus === 404 || dispatchHttpStatus === 422) && isPreDispatchError(dispatchError)) {
+        throw new UserVisibleError(
+          `Could not create the grading tag for commit ${commit.sha.slice(0, 7)} (HTTP ${dispatchHttpStatus}): check that the Pawtograder app can write to ${repository}.`,
+          422
+        );
+      }
+      if (dispatchHttpStatus === 404 || dispatchHttpStatus === 422) {
+        throw new UserVisibleError(
+          `Could not dispatch ${GRADE_WORKFLOW_PATH} for commit ${commit.sha.slice(0, 7)}: ensure the repository has a grading workflow with a workflow_dispatch trigger.`,
+          422
+        );
+      }
+    }
+    throw dispatchError;
   }
 
   const triggeredAt = new Date().toISOString();
@@ -247,7 +321,7 @@ export async function triggerGradingWorkflowForRepository({
   const { error: triggerStatusUpdateError } = await adminSupabase
     .from("repository_check_runs")
     .update({
-      triggered_by: triggeredBy,
+      ...(reservation ? {} : { triggered_by: triggeredBy }),
       status: {
         ...latestStatus,
         requested_at: latestStatus.requested_at ?? triggeredAt,

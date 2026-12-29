@@ -104,6 +104,9 @@ import { SubmissionLandingContext } from "@/components/submissions/submission-la
 import { useStudentSubmissionFeedback } from "@/hooks/useStudentSubmissionFeedback";
 import { clickReplacesLanding, isSubmissionIndexPath, submissionLandingTab } from "@/lib/submissionLanding";
 import { submissionHref } from "@/lib/studentSubmissionFeedback";
+import { isGradingTotalProvisional } from "@/lib/studentGradeLabels";
+import { useAssignmentHasHandGrading } from "@/hooks/useAssignmentIdsWithHandGrading";
+import ProvisionalTotalBadge from "@/components/grade/ProvisionalTotalBadge";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import { ElementType as ReactElementType, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BsFileEarmarkCodeFill, BsThreeDots } from "react-icons/bs";
@@ -2000,6 +2003,9 @@ function RubricView({
   // instead of after the tweak, release and automated check blocks, where it started below the
   // fold and a grader scrolled for every answer (#1268). Other assignments keep the order they had.
   const rubricFirst = assignment.assignment_type === "exam";
+  // Staff see the live total before release; mark it so it isn't read as the student's grade (#1201).
+  const hasHandGrading = useAssignmentHasHandGrading(submission.class_id, submission.assignment_id);
+  const showProvisional = isGraderOrInstructor && isGradingTotalProvisional(gradingReview, hasHandGrading, submission);
 
   return (
     <Box
@@ -2063,14 +2069,18 @@ function RubricView({
           gradingReview &&
           gradingReview.total_score !== null &&
           gradingReview.total_score !== undefined && (
-            <Heading as="h2" size="xl">
-              Overall Score (
-              <ReportBlock>
-                {gradingReview.total_score}/{assignment.total_points}
-              </ReportBlock>
-              )
-            </Heading>
+            <HStack gap={2} align="center">
+              <Heading as="h2" size="xl">
+                Overall Score (
+                <ReportBlock>
+                  {gradingReview.total_score}/{assignment.total_points}
+                </ReportBlock>
+                )
+              </Heading>
+              {showProvisional && <ProvisionalTotalBadge />}
+            </HStack>
           )}
+        {showPerStudentGradingTotals && showProvisional && <ProvisionalTotalBadge />}
         {showPerStudentGradingTotals && (
           <PerStudentGradingTotalsDisplay
             totals={gradingReview.per_student_grading_totals as IndividualScores}
@@ -2249,13 +2259,18 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   // Staff and students both get the Survey tab. RLS decides which surveys come back, and
   // the RPC behind the panel decides whose responses are in it, so there is no role gate
   // here — only "is there a survey linked to this assignment that you can see".
-  const { dueDate, hoursExtended, time_zone } = useAssignmentDueDate(assignment, {
-    studentPrivateProfileId: submission.profile_id || undefined,
-    assignmentGroupId: submission.assignment_group_id || undefined
-  });
+  const { dueDate, hoursExtended, time_zone, isGroupDueDateLoading, isGroupDueDateError, retryGroupDueDate } =
+    useAssignmentDueDate(assignment, {
+      studentPrivateProfileId: submission.assignment_group_id ? undefined : submission.profile_id || undefined,
+      assignmentGroupId: submission.assignment_group_id || undefined
+    });
   const safeTimeZone = time_zone || "UTC";
-  const hasExtension = hoursExtended && hoursExtended > 0;
+  const isGroupDueDatePending = Boolean(submission.assignment_group_id && isGroupDueDateLoading);
+  const isGroupDueDateUnverified = Boolean(submission.assignment_group_id && isGroupDueDateError);
+  const isGroupDueDateResolved = !isGroupDueDatePending && !isGroupDueDateUnverified;
+  const hasExtension = isGroupDueDateResolved && Boolean(hoursExtended && hoursExtended > 0);
   const canStillSubmit =
+    isGroupDueDateResolved &&
     assignmentSupportsStudentResubmission(assignment) &&
     Boolean(dueDate && isAfter(dueDate, new TZDate(new Date(), safeTimeZone)));
   const isDroppedStudent = useIsDroppedStudent(submission.profile_id);
@@ -2396,6 +2411,14 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
       chipLabel: "Can still submit",
       title: "The student can still make a new submission.",
       body: "Grading checks will not transfer. Only begin grading this submission if you are certain that the student will not make new submissions."
+    });
+  } else if (isGraderOrInstructor && isGroupDueDateUnverified && assignmentSupportsStudentResubmission(assignment)) {
+    headerNotices.push({
+      id: "group-due-date-unverified",
+      tone: "warning",
+      chipLabel: "Due date unverified",
+      title: "Could not verify this group's due date.",
+      body: "A teammate may have an extension or later lab schedule that still allows resubmission. Retry before grading."
     });
   }
   // Every other submission with released feedback stays one click away. The feedback lookup
@@ -2554,22 +2577,39 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
               )}
             </HStack>
             <Box flex="1" />
-            {isGraderOrInstructor && dueDate && (
+            {isGraderOrInstructor && (isGroupDueDatePending || isGroupDueDateUnverified || dueDate) && (
               <HStack
                 gap={1}
                 fontSize="sm"
-                borderWidth={hasExtension ? "1px" : 0}
+                borderWidth={hasExtension || isGroupDueDateUnverified ? "1px" : 0}
                 borderColor="border.warning"
                 borderRadius="md"
-                px={hasExtension ? 2 : 0}
+                px={hasExtension || isGroupDueDateUnverified ? 2 : 0}
                 data-testid="staff-student-due-date"
               >
-                <Tooltip content="The student's own due date, including any extension">
-                  <Text whiteSpace="nowrap">
-                    Due <TimeZoneAwareDate date={dueDate} format="MMM d, h:mm a" />
-                    {Boolean(hasExtension) && ` (+${hoursExtended}h)`}
+                {isGroupDueDatePending ? (
+                  <Text whiteSpace="nowrap" color="fg.muted">
+                    Verifying group due date…
                   </Text>
-                </Tooltip>
+                ) : isGroupDueDateUnverified ? (
+                  <>
+                    <Text whiteSpace="nowrap" color="fg.warning">
+                      Due date unverified
+                    </Text>
+                    <Button size="2xs" variant="ghost" onClick={retryGroupDueDate}>
+                      Retry
+                    </Button>
+                  </>
+                ) : (
+                  dueDate && (
+                    <Tooltip content="The student's own due date, including any extension">
+                      <Text whiteSpace="nowrap">
+                        Due <TimeZoneAwareDate date={dueDate} format="MMM d, h:mm a" />
+                        {Boolean(hasExtension) && ` (+${hoursExtended}h)`}
+                      </Text>
+                    </Tooltip>
+                  )
+                )}
                 <AdjustDueDateDialog
                   student_id={submission.profile_id || ""}
                   group={assignmentGroupWithMembers || undefined}
@@ -2758,7 +2798,9 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             </Group>
           </Box>
         ) : (
-          <Flex flexDirection={{ base: "column", lg: "row" }} wrap="wrap">
+          // nowrap while stacked: a wrapping column sizes its line to the widest child, which
+          // pushed the page past 320px (WCAG 1.4.10).
+          <Flex flexDirection={{ base: "column", lg: "row" }} wrap={{ base: "nowrap", lg: "wrap" }}>
             <Box flex={{ base: "1 1 100%", lg: "1 1 0" }} minWidth={0} pr={{ base: 0, lg: 4 }} key={pathname}>
               {children}
             </Box>

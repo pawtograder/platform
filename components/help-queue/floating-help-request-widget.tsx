@@ -11,7 +11,7 @@ import { COURSE_FEATURES } from "@/lib/courseFeatures";
 import { useHelpDrawer } from "@/hooks/useHelpDrawer";
 import { Badge, Box, Button, Card, Flex, HStack, Icon, IconButton, Stack, Text } from "@chakra-ui/react";
 import { useParams, usePathname, useRouter } from "next/navigation";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { BsArrowRight, BsChatDots, BsCheckCircle, BsChevronDown, BsChevronUp, BsQuestionCircle } from "react-icons/bs";
 import { useHelpQueues, useHelpQueueAssignments, useStudentVisibleHelpRequests } from "@/hooks/useOfficeHoursRealtime";
@@ -166,21 +166,21 @@ export function FloatingHelpRequestWidget() {
     [activeRequest, private_profile_id, helpRequests, studentHelpActivity, allHelpRequestStudents, errorRole]
   );
 
+  // Expanding or minimizing unmounts the button that was pressed, which would drop keyboard
+  // focus to <body>. Move it to the button that replaces it (WCAG 2.4.3).
+  const toggleButtonRef = useRef<HTMLButtonElement>(null);
+  const focusToggleAfterRender = useRef(false);
+
   const handleToggleExpand = useCallback(() => {
+    focusToggleAfterRender.current = true;
     setIsExpanded((prev) => !prev);
   }, []);
 
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === "Enter" || e.key === " ") {
-        if (e.key === " ") {
-          e.preventDefault();
-        }
-        handleToggleExpand();
-      }
-    },
-    [handleToggleExpand]
-  );
+  useEffect(() => {
+    if (!focusToggleAfterRender.current) return;
+    focusToggleAfterRender.current = false;
+    toggleButtonRef.current?.focus();
+  }, [isExpanded]);
 
   // Only show for students when feature is enabled
   if (role.role !== "student" || !featureEnabled || isReadOnly) {
@@ -247,16 +247,15 @@ export function FloatingHelpRequestWidget() {
       <Card.Root>
         <Card.Body p={0}>
           {!isExpanded ? (
-            // Minimized state
+            // Minimized state. Clicking anywhere on the card expands it, but only as a mouse
+            // convenience: the card holds buttons, so it cannot be a button itself (WCAG 4.1.2).
+            // "Expand chat" is the keyboard and screen-reader control.
             <Flex
               align="center"
               gap={3}
               p={4}
               cursor="pointer"
-              role="button"
-              tabIndex={0}
               onClick={handleToggleExpand}
-              onKeyDown={handleKeyDown}
               _hover={{ bg: "bg.subtle" }}
               borderLeftWidth={unreadCount > 0 ? "4px" : "0"}
               borderLeftColor={unreadCount > 0 ? "red.500" : "transparent"}
@@ -368,7 +367,9 @@ export function FloatingHelpRequestWidget() {
                   <Icon as={BsArrowRight} />
                 </IconButton>
                 <IconButton
+                  ref={toggleButtonRef}
                   aria-label="Expand chat"
+                  aria-expanded={isExpanded}
                   variant="ghost"
                   size="sm"
                   onClick={(e) => {
@@ -424,7 +425,14 @@ export function FloatingHelpRequestWidget() {
                   >
                     <Icon as={BsArrowRight} />
                   </IconButton>
-                  <IconButton aria-label="Minimize" variant="ghost" size="sm" onClick={handleToggleExpand}>
+                  <IconButton
+                    ref={toggleButtonRef}
+                    aria-label="Minimize"
+                    aria-expanded={isExpanded}
+                    variant="ghost"
+                    size="sm"
+                    onClick={handleToggleExpand}
+                  >
                     <Icon as={BsChevronDown} />
                   </IconButton>
                 </HStack>

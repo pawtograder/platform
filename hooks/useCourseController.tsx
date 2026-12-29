@@ -3,7 +3,8 @@
 import { toaster } from "@/components/ui/toaster";
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import { isDiscussionTeaserVisibleToStudent } from "@/lib/viewAsStudentDataMask";
-import { calculateLabBasedDueDate } from "@/lib/labDueDate";
+import { calculateSectionLabDueDate } from "@/lib/labDueDate";
+import { sameStudentRoster } from "@/lib/studentRoster";
 import { useViewAsStudentDataMask } from "@/hooks/useViewAsStudentDataMask";
 import TableController, {
   useFindTableControllerValue,
@@ -40,13 +41,23 @@ import { TZDate } from "@date-fns/tz";
 import { LiveEvent, useList } from "@refinedev/core";
 import { SupabaseClient } from "@supabase/supabase-js";
 import { addHours, addMinutes } from "date-fns";
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore
+} from "react";
 import { useRouter } from "next/navigation";
 import useAuthState from "./useAuthState";
 import { useClassProfiles, useIsReadOnly } from "./useClassProfiles";
 import { useCourseNotificationsQuery } from "./useCourseNotificationsQuery";
 
-const CourseContext = createContext<Course | null>(null);
+// Exported so unit tests can supply a course and controller without the realtime stack.
+export const CourseContext = createContext<Course | null>(null);
 import { DiscussionThreadReadWithAllDescendants } from "./useDiscussionThreadRootController";
 
 export function useAssignmentGroupWithMembers({
@@ -170,14 +181,7 @@ export function useAllStudentRoles() {
   useEffect(() => {
     const { data, unsubscribe } = controller.list((data) => {
       const students = data.filter((r) => r.role === "student" && !r.disabled);
-      setRoles((old) => {
-        if (old && old.length == students.length) {
-          if (old.every((r) => students.some((s) => s.id === r.id))) {
-            return old;
-          }
-        }
-        return students;
-      });
+      setRoles((old) => (old && sameStudentRoster(old, students) ? old : students));
     });
     setRoles(data.filter((r) => r.role === "student" && !r.disabled));
     // Consumers of this hook (e.g., the bulk/create-group modals) need an
@@ -1118,7 +1122,20 @@ export class CourseController {
         selectForSingleRow:
           "*, assignment_groups_members(*), mentor:profiles!assignment_groups_mentor_profile_id_fkey(name)",
         classRealTimeController: this.classRealTimeController,
-        initialData: this._initialData?.assignmentGroupsWithMembers
+        initialData: this._initialData?.assignmentGroupsWithMembers,
+        // Staff receive group and membership broadcasts. assignment_groups has no updated_at, so
+        // without this a staff channel reconnect would not refetch and changes broadcast while
+        // disconnected would be lost. With no updated_at to fetch since, each catch-up reloads
+        // every group in the class with its members: on every staff channel reconnect (a dropped
+        // connection, or a tab shown again after ClassRealTimeController's inactive-tab
+        // disconnect), and once after an SSR-hydrated load, because the staff channel is relevant
+        // to assignment_groups and the post-SSR catch-up runs whatever this is set to.
+        //
+        // Students get no assignment_groups broadcasts and none of their channels is relevant, so
+        // nothing refreshes a student's copy when someone else changes a group. The student
+        // assignment page finds the student's own group in it, so an instructor's move or publish
+        // shows there only after the page loads again.
+        enableAutoRefetch: this.isStaff
       });
     }
     return this._assignmentGroupsWithMembers;
@@ -1698,10 +1715,10 @@ export class CourseController {
     // comparison this used to do dropped a meeting that ended before a late-in-the-day deadline.
     const assignmentDueDate = new Date(assignment.due_date);
     const labMeetingResult = this.labSectionMeetings.list();
-    const effectiveDueDate = calculateLabBasedDueDate({
+    const effectiveDueDate = calculateSectionLabDueDate({
       meetings: labMeetingResult.data.filter((meeting) => meeting.lab_section_id === labSectionId),
-      endTime: labSection.end_time,
-      timeZone: this.course.time_zone ?? "America/New_York",
+      labSection,
+      courseTimeZone: this.course.time_zone ?? "America/New_York",
       assignmentDueDate,
       minutesDueAfterLab: assignment.minutes_due_after_lab
     });
@@ -1901,7 +1918,7 @@ function CourseControllerProviderImpl({ controller }: { controller: CourseContro
 
   return <></>;
 }
-const CourseControllerContext = createContext<CourseController | null>(null);
+export const CourseControllerContext = createContext<CourseController | null>(null);
 
 export function CourseControllerProvider({
   course_id,
@@ -2008,6 +2025,171 @@ export function formatWithTimeZone(date: string, timeZone: string) {
   return `${dateObj.toLocaleString("en-US", { timeZone })} ${offsetStr}`;
 }
 
+type DueDateExceptionOrderFields = Pick<
+  AssignmentDueDateException,
+  "id" | "hours" | "minutes" | "created_at" | "is_early_finalization" | "creator_id"
+>;
+
+/** Whether `a` comes after `b` in (created_at, id) order. Timestamps are compared as instants, not strings. */
+function isExceptionAfter(a: DueDateExceptionOrderFields, b: DueDateExceptionOrderFields) {
+  const aAt = Date.parse(a.created_at);
+  const bAt = Date.parse(b.created_at);
+  return aAt !== bAt ? aAt > bAt : a.id > b.id;
+}
+
+/**
+ * When the early finalization in force happened, matching _active_early_finalization_at: the latest
+ * exception finalize_submission_early wrote (is_early_finalization) in (created_at, id) order,
+ * unless staff reopened it with a positive exception after it. A reopen is one a student cannot
+ * write: its creator is not one of `submitterIds` (the student, or the group's members). A
+ * student's own late token never reopens. A staff-entered negative exception only shortens the
+ * deadline. Null when nothing is finalized.
+ */
+export function activeEarlyFinalizationAt(
+  exceptions: DueDateExceptionOrderFields[],
+  submitterIds: readonly string[]
+): Date | null {
+  let latestFinalization: DueDateExceptionOrderFields | null = null;
+  for (const e of exceptions) {
+    if (e.is_early_finalization && (!latestFinalization || isExceptionAfter(e, latestFinalization))) {
+      latestFinalization = e;
+    }
+  }
+  const finalization = latestFinalization;
+  if (!finalization) return null;
+  const reopened = exceptions.some(
+    (e) => e.hours * 60 + e.minutes > 0 && isExceptionAfter(e, finalization) && !submitterIds.includes(e.creator_id)
+  );
+  return reopened ? null : new Date(finalization.created_at);
+}
+
+type GroupDueDateSnapshot = {
+  dueDateIso: string | null;
+  dueDateLoaded: boolean;
+  tokensUsed: number | null;
+  tokensLoaded: boolean;
+  hasSettled: boolean;
+};
+
+const EMPTY_GROUP_DUE_DATE: GroupDueDateSnapshot = {
+  dueDateIso: null,
+  dueDateLoaded: false,
+  tokensUsed: null,
+  tokensLoaded: false,
+  hasSettled: false
+};
+
+type GroupDueDateEntry = {
+  assignmentId: number;
+  assignmentGroupId: number;
+  snapshot: GroupDueDateSnapshot;
+  inFlight: boolean;
+  listeners: Set<() => void>;
+  cleanup: () => void;
+};
+
+/**
+ * Authoritative group deadlines and token counts, one entry per (assignment, group, local-input
+ * signature), shared by every mounted useAssignmentDueDate consumer so focus, visibility and polling
+ * refreshes don't multiply. The key leaves out the viewer's profile: a group has one deadline.
+ */
+const groupDueDateEntries = new Map<string, GroupDueDateEntry>();
+
+function publishGroupDueDate(entry: GroupDueDateEntry, snapshot: GroupDueDateSnapshot) {
+  entry.snapshot = snapshot;
+  entry.listeners.forEach((listener) => listener());
+}
+
+function fetchGroupDueDate(entry: GroupDueDateEntry) {
+  if (entry.inFlight) return;
+  entry.inFlight = true;
+  if (entry.snapshot.hasSettled && (!entry.snapshot.dueDateLoaded || !entry.snapshot.tokensLoaded)) {
+    // Retrying after a failure reads as loading again, not as the old error.
+    publishGroupDueDate(entry, { ...entry.snapshot, hasSettled: false });
+  }
+  const client = createClient();
+  void Promise.all([
+    client.rpc("calculate_final_due_date", {
+      assignment_id_param: entry.assignmentId,
+      student_profile_id_param: null as unknown as string,
+      assignment_group_id_param: entry.assignmentGroupId
+    }),
+    client.rpc("get_group_assignment_late_tokens_used", {
+      p_assignment_id: entry.assignmentId,
+      p_assignment_group_id: entry.assignmentGroupId
+    })
+  ])
+    .then(([dueRes, tokensRes]) => {
+      const dueDateIso = !dueRes.error && typeof dueRes.data === "string" ? dueRes.data : null;
+      const tokensUsed = !tokensRes.error && typeof tokensRes.data === "number" ? tokensRes.data : null;
+      publishGroupDueDate(entry, {
+        dueDateIso: dueDateIso ?? entry.snapshot.dueDateIso,
+        dueDateLoaded: dueDateIso !== null,
+        tokensUsed: tokensUsed ?? entry.snapshot.tokensUsed,
+        tokensLoaded: tokensUsed !== null,
+        hasSettled: true
+      });
+    })
+    .catch(() => {
+      publishGroupDueDate(entry, { ...entry.snapshot, dueDateLoaded: false, tokensLoaded: false, hasSettled: true });
+    })
+    .finally(() => {
+      entry.inFlight = false;
+    });
+}
+
+function subscribeGroupDueDate(key: string, assignmentId: number, assignmentGroupId: number, listener: () => void) {
+  let entry = groupDueDateEntries.get(key);
+  if (!entry) {
+    const created: GroupDueDateEntry = {
+      assignmentId,
+      assignmentGroupId,
+      snapshot: EMPTY_GROUP_DUE_DATE,
+      inFlight: false,
+      listeners: new Set(),
+      cleanup: () => {}
+    };
+    const refresh = () => {
+      if (document.visibilityState === "visible") fetchGroupDueDate(created);
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    const intervalId = window.setInterval(refresh, 60_000);
+    created.cleanup = () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+      window.clearInterval(intervalId);
+    };
+    groupDueDateEntries.set(key, created);
+    entry = created;
+  }
+  const subscribed = entry;
+  subscribed.listeners.add(listener);
+  if (!subscribed.snapshot.dueDateLoaded || !subscribed.snapshot.tokensLoaded) {
+    fetchGroupDueDate(subscribed);
+  }
+  return () => {
+    subscribed.listeners.delete(listener);
+    if (subscribed.listeners.size === 0) {
+      subscribed.cleanup();
+      groupDueDateEntries.delete(key);
+    }
+  };
+}
+
+const sumMinutes = (rows: AssignmentDueDateException[]) => rows.reduce((acc, e) => acc + e.hours * 60 + e.minutes, 0);
+const sumTokens = (rows: AssignmentDueDateException[]) => rows.reduce((acc, e) => acc + e.tokens_consumed, 0);
+
+/**
+ * The deadline for a student or, with `assignmentGroupId`, a group.
+ *
+ * A student's deadline is their lab-based due date plus their exceptions. A group's is the latest of
+ * its active members' deadlines (each member's lab-based due date plus their own exceptions, floored
+ * at zero), plus the group's exceptions. While an early finalization is in force (for a group, only
+ * the group's), the deadline is the moment of that finalization. Students cannot see their teammates' roles or exceptions, so for groups
+ * calculate_final_due_date and get_group_assignment_late_tokens_used are authoritative and the local
+ * computation only stands in while they load.
+ */
 export function useAssignmentDueDate(
   assignment: { id: number; due_date: string; minutes_due_after_lab: number | null },
   options?: { studentPrivateProfileId?: string; labSectionId?: number; assignmentGroupId?: number }
@@ -2015,6 +2197,8 @@ export function useAssignmentDueDate(
   const controller = useCourseController();
   const course = useCourse();
   const time_zone = course.time_zone;
+  const studentPrivateProfileId = options?.studentPrivateProfileId;
+  const assignmentGroupId = options?.assignmentGroupId;
 
   const labSections = useTableControllerTableValues(controller.labSections) as LabSection[];
   const labSectionMeetings = useTableControllerTableValues(controller.labSectionMeetings) as LabSectionMeeting[];
@@ -2025,26 +2209,106 @@ export function useAssignmentDueDate(
   // otherwise the lab-based due date stays stuck on the un-adjusted original due date.
   const userRoles = useTableControllerTableValues(controller.userRolesWithProfiles);
   const userRolesReady = useIsTableControllerReady(controller.userRolesWithProfiles);
+  const assignmentGroups = useTableControllerTableValues(controller.assignmentGroupsWithMembers);
+
+  const groupMemberIds = useMemo(() => {
+    if (!assignmentGroupId) return [] as string[];
+    const group = assignmentGroups.find((g) => g.id === assignmentGroupId);
+    return (group?.assignment_groups_members ?? []).map((m) => m.profile_id);
+  }, [assignmentGroups, assignmentGroupId]);
 
   const dueDateExceptionsFilter = useCallback(
     (e: AssignmentDueDateException) => {
+      if (e.assignment_id !== assignment.id) return false;
+      if (assignmentGroupId) {
+        // The group's exceptions plus each member's own (and the viewer's, should the group have no active members).
+        return (
+          e.assignment_group_id === assignmentGroupId ||
+          (!!e.student_id && (e.student_id === studentPrivateProfileId || groupMemberIds.includes(e.student_id)))
+        );
+      }
       return Boolean(
-        (e.assignment_id === assignment.id &&
-          ((!options?.studentPrivateProfileId && !e.student_id) ||
-            (options?.studentPrivateProfileId && e.student_id === options.studentPrivateProfileId)) &&
-          !options?.assignmentGroupId &&
-          !e.assignment_group_id) ||
-          (options?.assignmentGroupId && e.assignment_group_id === options.assignmentGroupId)
+        ((!studentPrivateProfileId && !e.student_id) ||
+          (studentPrivateProfileId && e.student_id === studentPrivateProfileId)) &&
+          !e.assignment_group_id
       );
     },
-    [assignment.id, options?.studentPrivateProfileId, options?.assignmentGroupId]
+    [assignment.id, studentPrivateProfileId, assignmentGroupId, groupMemberIds]
   );
   const dueDateExceptions = useListTableControllerValues(
     controller.assignmentDueDateExceptions,
     dueDateExceptionsFilter
   );
 
+  // Everything local the group deadline depends on, so a change refetches the authoritative value
+  // and a stale server value is never shown against newer local data.
+  const groupDueDateKey = useMemo(() => {
+    if (!assignmentGroupId || !assignment.due_date) return null;
+    const signature = (parts: string[]) => parts.sort().join(",");
+    const members = signature(
+      groupMemberIds.map((id) => {
+        const role = userRoles.find((r) => r.private_profile_id === id);
+        return role ? `${id}:${role.disabled ? 1 : 0}:${role.lab_section_id ?? ""}` : id;
+      })
+    );
+    const exceptions = signature(
+      (dueDateExceptions ?? []).map((e) => `${e.id}:${e.hours}:${e.minutes}:${e.tokens_consumed}`)
+    );
+    const labSchedule =
+      assignment.minutes_due_after_lab === null
+        ? ""
+        : signature(labSections.map((s) => `${s.id}:${s.end_time}:${s.time_zone ?? ""}`)) +
+          "|" +
+          signature(
+            labSectionMeetings.map((m) => `${m.id}:${m.lab_section_id}:${m.meeting_date}:${m.cancelled ? 1 : 0}`)
+          );
+    return [
+      assignment.id,
+      assignmentGroupId,
+      assignment.due_date,
+      assignment.minutes_due_after_lab ?? "",
+      time_zone,
+      members,
+      exceptions,
+      labSchedule
+    ].join("|");
+  }, [
+    assignment.id,
+    assignment.due_date,
+    assignment.minutes_due_after_lab,
+    assignmentGroupId,
+    time_zone,
+    groupMemberIds,
+    userRoles,
+    dueDateExceptions,
+    labSections,
+    labSectionMeetings
+  ]);
+  const subscribeToGroupDueDate = useCallback(
+    (onChange: () => void) =>
+      groupDueDateKey && assignmentGroupId
+        ? subscribeGroupDueDate(groupDueDateKey, assignment.id, assignmentGroupId, onChange)
+        : () => {},
+    [groupDueDateKey, assignment.id, assignmentGroupId]
+  );
+  const groupDueDateSnapshot = useSyncExternalStore(
+    subscribeToGroupDueDate,
+    () => (groupDueDateKey && groupDueDateEntries.get(groupDueDateKey)?.snapshot) || EMPTY_GROUP_DUE_DATE,
+    () => EMPTY_GROUP_DUE_DATE
+  );
+  const retryGroupDueDate = useCallback(() => {
+    const entry = groupDueDateKey ? groupDueDateEntries.get(groupDueDateKey) : undefined;
+    if (entry) fetchGroupDueDate(entry);
+  }, [groupDueDateKey]);
+
   const ret = useMemo(() => {
+    const notAGroup = {
+      isGroupDueDateLoading: false,
+      isGroupDueDateError: false,
+      isGroupTokensLoading: false,
+      isGroupDeadlineError: false,
+      retryGroupDueDate
+    };
     if (!assignment.due_date) {
       return {
         originalDueDate: undefined,
@@ -2052,6 +2316,9 @@ export function useAssignmentDueDate(
         dueDate: undefined,
         hoursExtended: undefined,
         lateTokensConsumed: undefined,
+        isFinalizedEarly: false,
+        hasReopenedFinalization: false,
+        ...notAGroup,
         hasLabScheduling: false,
         labSectionId: undefined,
         time_zone
@@ -2060,49 +2327,113 @@ export function useAssignmentDueDate(
 
     const originalDueDate = new TZDate(assignment.due_date, time_zone);
     const hasLabScheduling = assignment.minutes_due_after_lab !== null;
+    const exceptions = dueDateExceptions ?? [];
 
-    let effectiveDueDate = originalDueDate;
+    const labBasedDueDate = (labSectionId: number | null): TZDate => {
+      if (!hasLabScheduling || !labSectionsReady || !labSectionMeetingsReady || !labSectionId) return originalDueDate;
+      const labSection = labSections.find((section) => section.id === labSectionId);
+      if (!labSection || assignment.minutes_due_after_lab === null) return originalDueDate;
+      // Find the most recent lab section meeting that has ENDED by the assignment's original
+      // due date. Delegated to lib/labDueDate so this agrees with
+      // calculate_effective_due_date: filtering on the meeting's calendar date instead of its
+      // end timestamp used to select a lab that had not finished yet, showing a deadline a
+      // whole meeting cycle later than the one submission enforcement applies.
+      const labDueDate = calculateSectionLabDueDate({
+        meetings: labSectionMeetings.filter((meeting) => meeting.lab_section_id === labSectionId),
+        labSection,
+        courseTimeZone: time_zone,
+        assignmentDueDate: new Date(assignment.due_date),
+        minutesDueAfterLab: assignment.minutes_due_after_lab
+      });
+      return labDueDate ? new TZDate(labDueDate, time_zone) : originalDueDate;
+    };
+
+    if (assignmentGroupId) {
+      const groupRows = exceptions.filter((e) => e.assignment_group_id === assignmentGroupId);
+      const groupMinutes = sumMinutes(groupRows);
+      const groupFinalizedAt = activeEarlyFinalizationAt(groupRows, groupMemberIds);
+      const ownRows = (profileId: string | null) =>
+        exceptions.filter(
+          (e) => !!profileId && e.student_id === profileId && e.assignment_group_id !== assignmentGroupId
+        );
+      const roleOf = (profileId: string | null) =>
+        userRolesReady && profileId ? userRoles.find((r) => r.private_profile_id === profileId) : undefined;
+
+      // Drop disabled members, and (for lab scheduling) teammates whose role student RLS hides: an
+      // unknown lab section must not stand in as the unadjusted deadline.
+      const activeMembers = groupMemberIds.filter((id) => {
+        const role = roleOf(id);
+        return !role?.disabled && !(hasLabScheduling && userRolesReady && !role);
+      });
+      const candidates = activeMembers.length > 0 ? activeMembers : [studentPrivateProfileId ?? null];
+      let latest: { dueDate: Date; labSectionId: number | null; minutesExtended: number } | null = null;
+      let maxMemberTokens = 0;
+      for (const profileId of candidates) {
+        const labSectionId = hasLabScheduling ? (roleOf(profileId)?.lab_section_id ?? null) : null;
+        const minutesExtended = Math.max(0, sumMinutes(ownRows(profileId))) + groupMinutes;
+        const dueDate = addMinutes(labBasedDueDate(labSectionId), minutesExtended);
+        if (!latest || dueDate.getTime() > latest.dueDate.getTime())
+          latest = { dueDate, labSectionId, minutesExtended };
+        maxMemberTokens = Math.max(maxMemberTokens, sumTokens(ownRows(profileId)));
+      }
+      const localUncapped = latest!.dueDate;
+      // While finalized, the deadline is the finalization's moment, as _final_due_date returns.
+      const localDueDate = groupFinalizedAt ?? localUncapped;
+
+      const snapshot = groupDueDateSnapshot;
+      const serverDueDate = snapshot.dueDateIso ? new TZDate(snapshot.dueDateIso, time_zone) : null;
+      // While finalized the server returns the cap, so reopening math falls back to the local uncapped deadline.
+      const uncappedDueDate = serverDueDate && !groupFinalizedAt ? serverDueDate : localUncapped;
+      const ownTokens = sumTokens(ownRows(studentPrivateProfileId ?? null));
+      const localTokens =
+        sumTokens(groupRows) + (ownTokens < 0 ? ownTokens + maxMemberTokens : Math.max(ownTokens, maxMemberTokens));
+
+      return {
+        originalDueDate,
+        // The uncapped deadline less the group's exceptions, so callers that add the group's
+        // exceptions back (the Adjust Due Date dialog) land on the deadline the group will have.
+        effectiveDueDate: new TZDate(addMinutes(uncappedDueDate, -groupMinutes), time_zone),
+        dueDate: serverDueDate ?? new TZDate(localDueDate, time_zone),
+        // A server deadline the local data cannot explain (RLS hid a teammate's lab or extension)
+        // must not be labelled with a local extension that does not add up to it.
+        hoursExtended:
+          serverDueDate && serverDueDate.getTime() !== localDueDate.getTime()
+            ? 0
+            : Math.trunc(latest!.minutesExtended / 60),
+        lateTokensConsumed: snapshot.tokensUsed ?? localTokens,
+        isFinalizedEarly: groupFinalizedAt !== null,
+        hasReopenedFinalization: !groupFinalizedAt && groupRows.some((e) => e.is_early_finalization),
+        isGroupDueDateLoading: !snapshot.dueDateLoaded && !snapshot.hasSettled,
+        isGroupDueDateError: snapshot.hasSettled && !snapshot.dueDateLoaded,
+        isGroupTokensLoading: !snapshot.dueDateLoaded || !snapshot.tokensLoaded,
+        isGroupDeadlineError: snapshot.hasSettled && (!snapshot.dueDateLoaded || !snapshot.tokensLoaded),
+        retryGroupDueDate,
+        hasLabScheduling,
+        labSectionId: latest!.labSectionId,
+        time_zone
+      };
+    }
+
     let labSectionId: number | null = null;
-
-    // Only compute lab-based due date if data is ready and we have lab scheduling
     if (hasLabScheduling && labSectionsReady && labSectionMeetingsReady) {
-      // Get student's lab section
-      if (options?.studentPrivateProfileId) {
-        labSectionId = userRolesReady ? controller.getStudentLabSectionId(options.studentPrivateProfileId) : null;
+      if (studentPrivateProfileId) {
+        labSectionId = userRolesReady ? controller.getStudentLabSectionId(studentPrivateProfileId) : null;
       } else if (options?.labSectionId) {
         labSectionId = options.labSectionId;
       }
-
-      if (labSectionId) {
-        const labSection = labSections.find((section) => section.id === labSectionId);
-        if (labSection && assignment.minutes_due_after_lab !== null) {
-          // Find the most recent lab section meeting that has ENDED by the assignment's original
-          // due date. Delegated to lib/labDueDate so this agrees with
-          // calculate_effective_due_date: filtering on the meeting's calendar date instead of its
-          // end timestamp used to select a lab that had not finished yet, showing a deadline a
-          // whole meeting cycle later than the one submission enforcement applies.
-          const assignmentDueDate = new Date(assignment.due_date);
-          const labBasedDueDate = calculateLabBasedDueDate({
-            meetings: labSectionMeetings.filter((meeting) => meeting.lab_section_id === labSectionId),
-            endTime: labSection.end_time,
-            timeZone: time_zone,
-            assignmentDueDate,
-            minutesDueAfterLab: assignment.minutes_due_after_lab
-          });
-          if (labBasedDueDate) {
-            effectiveDueDate = new TZDate(labBasedDueDate, time_zone);
-          }
-        }
-      }
     }
+    const effectiveDueDate = labBasedDueDate(labSectionId);
 
     // Calculate extensions
-    const hoursExtended = dueDateExceptions?.reduce((acc, curr) => acc + curr.hours, 0) || 0;
-    const minutesExtended = dueDateExceptions?.reduce((acc, curr) => acc + curr.minutes, 0) || 0;
-    const lateTokensConsumed = dueDateExceptions?.reduce((acc, curr) => acc + curr.tokens_consumed, 0) || 0;
+    const hoursExtended = exceptions.reduce((acc, curr) => acc + curr.hours, 0);
+    const minutesExtended = exceptions.reduce((acc, curr) => acc + curr.minutes, 0);
+    const lateTokensConsumed = sumTokens(exceptions);
+    const finalizedAt = activeEarlyFinalizationAt(exceptions, studentPrivateProfileId ? [studentPrivateProfileId] : []);
 
-    // Apply extensions on top of the effective due date
-    const finalDueDate = addMinutes(addHours(effectiveDueDate, hoursExtended), minutesExtended);
+    // Apply extensions on top of the effective due date. While an early finalization is in force
+    // the deadline is the finalization's moment, as calculate_final_due_date returns.
+    const uncappedDueDate = addMinutes(addHours(effectiveDueDate, hoursExtended), minutesExtended);
+    const finalDueDate = finalizedAt ? new TZDate(finalizedAt, time_zone) : uncappedDueDate;
 
     return {
       originalDueDate,
@@ -2110,6 +2441,9 @@ export function useAssignmentDueDate(
       dueDate: finalDueDate,
       hoursExtended,
       lateTokensConsumed,
+      isFinalizedEarly: finalizedAt !== null,
+      hasReopenedFinalization: !finalizedAt && exceptions.some((e) => e.is_early_finalization),
+      ...notAGroup,
       hasLabScheduling,
       labSectionId,
       time_zone
@@ -2122,9 +2456,14 @@ export function useAssignmentDueDate(
     labSectionMeetingsReady,
     userRoles,
     userRolesReady,
+    groupMemberIds,
+    groupDueDateSnapshot,
+    retryGroupDueDate,
     assignment,
+    assignmentGroupId,
+    studentPrivateProfileId,
     controller,
-    options,
+    options?.labSectionId,
     time_zone
   ]);
 

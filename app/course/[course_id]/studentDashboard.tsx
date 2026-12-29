@@ -39,6 +39,7 @@ import SurveyDashboardCta from "./SurveyDashboardCta";
 import SurveysToComplete, { type SurveyToComplete } from "./SurveysToComplete";
 import { COURSE_FEATURES, courseFeatureEnabled } from "@/lib/courseFeatures";
 import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
+import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
 
 export default async function StudentDashboard({
   course_id,
@@ -202,6 +203,8 @@ export default async function StudentDashboard({
                   {classSection.meeting_times && (
                     <Text fontSize="xs" color="fg.muted">
                       {classSection.meeting_times}
+                      {sectionTimeZoneLabel(classSection.time_zone, course?.time_zone) &&
+                        ` ${sectionTimeZoneLabel(classSection.time_zone, course?.time_zone)}`}
                     </Text>
                   )}
                   {classSection.meeting_location && (
@@ -230,6 +233,9 @@ export default async function StudentDashboard({
                       {getDayDisplayName(labSection.day_of_week)}
                       {labSection.start_time && ` • ${formatTime(labSection.start_time)}`}
                       {labSection.end_time && ` - ${formatTime(labSection.end_time)}`}
+                      {labSection.start_time &&
+                        sectionTimeZoneLabel(labSection.time_zone, course?.time_zone) &&
+                        ` ${sectionTimeZoneLabel(labSection.time_zone, course?.time_zone)}`}
                     </Text>
                   )}
                   {labSection.meeting_location && (

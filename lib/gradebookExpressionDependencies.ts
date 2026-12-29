@@ -1,80 +1,76 @@
-import type { ConstantNode, FunctionAssignmentNode, FunctionNode, MathNode, SymbolNode } from "mathjs";
-import { minimatch } from "minimatch";
+import type { FunctionAssignmentNode, FunctionNode, MathNode, SymbolNode } from "mathjs";
 
-export type ExpressionDependencyCandidate = {
-  id: number;
-  slug: string | null;
-  dependencies?: unknown;
-};
+// The extraction lives with the recalculation code so the CLI and the gradebook-column-inserted
+// Edge Function share it with the web editor.
+export {
+  collectExpressionDependencies,
+  dependencyCycleToSelf,
+  extractAndValidateExpressionDependencies,
+  isReleasedArgumentWarnings,
+  type CollectedExpressionDependencies,
+  type ExpressionDependencyCandidate,
+  type ExpressionDependencyProblem,
+  type ExpressionDependencyTopic
+} from "@/supabase/functions/gradebook-column-recalculate/expression/dependencies";
 
-/**
- * Parse a column's score expression (together with any reachable helper definitions
- * or eager statements from the gradebook's `expression_prefix`), resolve all
- * `gradebook_columns(...)` and `assignments(...)` dependencies, and detect cycles.
- *
- * Only prefix helper functions actually invoked (directly or transitively) by the
- * column's expression or eager prefix statements contribute dependencies, so a
- * prefix helper referencing `gradebook_columns("hw-*")` does not create false
- * dependencies or self-cycles on unrelated columns like `hw-1`.
- */
-export function extractAndValidateExpressionDependencies(params: {
-  parse: (expr: string) => MathNode;
-  expr: string;
-  columnId: number;
-  columns: readonly ExpressionDependencyCandidate[];
-  assignments: readonly ExpressionDependencyCandidate[];
-  expressionPrefix?: string | null;
-}): Record<string, number[]> | null {
-  const { parse, expr, columnId, columns, assignments, expressionPrefix } = params;
-  const trimmedExpr = expr.trim();
-  if (!trimmedExpr) {
-    return null;
-  }
-
-  const exprNode = parse(trimmedExpr);
+function parsePrefixHelpers(
+  parse: (expr: string) => MathNode,
+  expressionPrefix?: string | null
+): { helperDefs: Map<string, MathNode[]>; eagerNodes: MathNode[] } {
   const helperDefs = new Map<string, MathNode[]>();
   const eagerNodes: MathNode[] = [];
 
   const trimmedPrefix = (expressionPrefix ?? "").trim();
-  if (trimmedPrefix) {
-    let prefixNode: MathNode;
-    try {
-      prefixNode = parse(trimmedPrefix);
-    } catch (err) {
-      throw new Error(`Gradebook expression prefix error: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    const prefixAny = prefixNode as unknown as {
-      type?: string;
-      blocks?: Array<{ node: MathNode }>;
-    };
-    const topLevelNodes =
-      prefixAny.type === "BlockNode" && Array.isArray(prefixAny.blocks)
-        ? prefixAny.blocks.map((b) => b.node)
-        : [prefixNode];
-    for (const stmt of topLevelNodes) {
-      if (stmt.type === "FunctionAssignmentNode") {
-        const fnDef = stmt as FunctionAssignmentNode;
-        const list = helperDefs.get(fnDef.name) ?? [];
-        // Keep the full FunctionAssignmentNode so its parameter names shadow
-        // outer prefix helper names while traversing its body.
-        list.push(fnDef);
-        helperDefs.set(fnDef.name, list);
-      } else {
-        eagerNodes.push(stmt);
-      }
-    }
+  if (!trimmedPrefix) {
+    return { helperDefs, eagerNodes };
   }
 
-  const dependencies: Record<string, Set<number>> = {};
-  const errors: string[] = [];
-  const availableDependencies = {
-    assignments,
-    gradebook_columns: columns
+  let prefixNode: MathNode;
+  try {
+    prefixNode = parse(trimmedPrefix);
+  } catch (err) {
+    throw new Error(`Gradebook expression prefix error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const prefixAny = prefixNode as unknown as {
+    type?: string;
+    blocks?: Array<{ node: MathNode }>;
   };
+  const topLevelNodes =
+    prefixAny.type === "BlockNode" && Array.isArray(prefixAny.blocks)
+      ? prefixAny.blocks.map((b) => b.node)
+      : [prefixNode];
+  for (const stmt of topLevelNodes) {
+    if (stmt.type === "FunctionAssignmentNode") {
+      const fnDef = stmt as FunctionAssignmentNode;
+      const list = helperDefs.get(fnDef.name) ?? [];
+      // Keep the full FunctionAssignmentNode so its parameter names shadow
+      // outer prefix helper names while traversing its body.
+      list.push(fnDef);
+      helperDefs.set(fnDef.name, list);
+    } else {
+      eagerNodes.push(stmt);
+    }
+  }
+  return { helperDefs, eagerNodes };
+}
 
+function walkReachableExpressionNodes(params: {
+  exprNode: MathNode;
+  helperDefs: Map<string, MathNode[]>;
+  eagerNodes: MathNode[];
+  onFunctionCall: (
+    fnNode: FunctionNode,
+    shadowed: ReadonlySet<string>,
+    walkChild: (child: MathNode, childShadowed: ReadonlySet<string>) => void
+  ) => boolean | "stop";
+}): void {
+  const { exprNode, helperDefs, eagerNodes, onFunctionCall } = params;
   const visitedHelpers = new Set<string>();
   const queue: MathNode[] = [exprNode, ...eagerNodes];
+  let stopped = false;
+
   const walkNode = (node: MathNode, shadowed: ReadonlySet<string>): void => {
+    if (stopped) return;
     if (node.type === "FunctionAssignmentNode") {
       const fnDef = node as FunctionAssignmentNode;
       const nextShadowed = new Set(shadowed);
@@ -90,6 +86,7 @@ export function extractAndValidateExpressionDependencies(params: {
       const blocks = (node as unknown as { blocks?: Array<{ node: MathNode }> }).blocks ?? [];
       const blockShadowed = new Set(shadowed);
       for (const block of blocks) {
+        if (stopped) return;
         const stmt = block.node;
         walkNode(stmt, blockShadowed);
         if (stmt.type === "AssignmentNode") {
@@ -111,36 +108,15 @@ export function extractAndValidateExpressionDependencies(params: {
     }
     if (node.type === "FunctionNode") {
       const fnNode = node as FunctionNode;
-      const functionName = fnNode.fn.name;
-      if (functionName in availableDependencies) {
-        const firstArg = fnNode.args[0];
-        const literal: unknown = firstArg?.type === "ConstantNode" ? (firstArg as ConstantNode).value : undefined;
-        if (typeof literal !== "string") {
-          const shown = firstArg ? firstArg.toString() : "";
-          errors.push(
-            `${functionName}(${shown}) must name its dependency with a string literal slug or glob, e.g. ${functionName}("hw-*")`
-          );
-          return;
-        }
-        const isGlob = literal.includes("*");
-        const matching = availableDependencies[functionName as keyof typeof availableDependencies].filter(
-          (d) => d.slug !== null && (isGlob ? minimatch(d.slug, literal) : d.slug === literal)
-        );
-        if (matching.length > 0) {
-          if (!(functionName in dependencies)) {
-            dependencies[functionName] = new Set();
-          }
-          matching.forEach((d) => dependencies[functionName].add(d.id));
-        } else {
-          errors.push(`Invalid dependency: ${literal} for function ${functionName}`);
-        }
-        // Walk any remaining arguments (e.g. an optional review-round expression) so nested
-        // dependencies or helper references inside them are not missed.
-        for (const extraArg of fnNode.args.slice(1)) {
-          walkNode(extraArg, shadowed);
-        }
+      const handled = onFunctionCall(fnNode, shadowed, walkNode);
+      if (handled === "stop") {
+        stopped = true;
         return;
       }
+      if (handled) {
+        return;
+      }
+      const functionName = fnNode.fn.name;
       if (!shadowed.has(functionName) && helperDefs.has(functionName) && !visitedHelpers.has(functionName)) {
         visitedHelpers.add(functionName);
         queue.push(...helperDefs.get(functionName)!);
@@ -164,47 +140,53 @@ export function extractAndValidateExpressionDependencies(params: {
       walkNode(child, shadowed);
     });
   };
-  while (queue.length > 0) {
+
+  while (queue.length > 0 && !stopped) {
     walkNode(queue.shift()!, new Set());
   }
+}
 
-  const flattenedDependencies: Record<string, number[]> = {};
-  for (const [functionName, ids] of Object.entries(dependencies)) {
-    flattenedDependencies[functionName] = Array.from(ids);
+/**
+ * Returns true when `expr` calls `grading_policy(...)` directly, via an eager
+ * `expressionPrefix` statement, or transitively through any reachable prefix
+ * helper function (respecting local parameter and assignment shadowing).
+ *
+ * Every eager prefix statement counts, read or not: the whole prefix runs with every column, so
+ * such a column evaluates grading_policy(). collectExpressionDependencies records the same calls.
+ */
+export function expressionUsesGradingPolicy(params: {
+  parse: (expr: string) => MathNode;
+  expr: string;
+  expressionPrefix?: string | null;
+}): boolean {
+  const { parse, expr, expressionPrefix } = params;
+  const trimmedExpr = expr.trim();
+  if (!trimmedExpr) {
+    return false;
   }
 
-  if (flattenedDependencies.gradebook_columns && columnId !== -1) {
-    const columnById = new Map<number, ExpressionDependencyCandidate>();
-    for (const c of columns) {
-      columnById.set(c.id, c);
-    }
-    const visitedColumns = new Set<number>();
-    const checkForCycles = (visitedColumnId: number) => {
-      if (errors.length > 0) return;
-      if (columnId === visitedColumnId) {
-        errors.push("Cycle detected in score expression");
-        return;
+  let exprNode: MathNode;
+  let helperDefs: Map<string, MathNode[]>;
+  let eagerNodes: MathNode[];
+  try {
+    exprNode = parse(trimmedExpr);
+    ({ helperDefs, eagerNodes } = parsePrefixHelpers(parse, expressionPrefix));
+  } catch {
+    return /\bgrading_policy\s*\(/.test(trimmedExpr);
+  }
+
+  let usesGradingPolicy = false;
+  walkReachableExpressionNodes({
+    exprNode,
+    helperDefs,
+    eagerNodes,
+    onFunctionCall: (fnNode, shadowed) => {
+      if (fnNode.fn.name === "grading_policy" && !shadowed.has("grading_policy")) {
+        usesGradingPolicy = true;
+        return "stop";
       }
-      if (visitedColumns.has(visitedColumnId)) return;
-      visitedColumns.add(visitedColumnId);
-      const column = columnById.get(visitedColumnId);
-      const deps = column?.dependencies as { gradebook_columns?: number[] } | null | undefined;
-      if (deps?.gradebook_columns) {
-        for (const dependency of deps.gradebook_columns) {
-          checkForCycles(dependency);
-        }
-      }
-    };
-    for (const dependentColumn of flattenedDependencies.gradebook_columns) {
-      checkForCycles(dependentColumn);
+      return false;
     }
-  }
-
-  if (errors.length > 0) {
-    throw new Error(errors.join("\n"));
-  }
-  if (Object.keys(flattenedDependencies).length === 0) {
-    return null;
-  }
-  return flattenedDependencies;
+  });
+  return usesGradingPolicy;
 }

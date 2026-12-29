@@ -18,8 +18,20 @@ import {
   COMMON_CONTEXT_FUNCTIONS,
   extractFinalScore
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
+import type { AssignmentPublicScoresBySlug } from "@/lib/gradebookReleaseStatus";
 import {
+  evaluateGradingPolicy,
+  isColumnClosed,
+  policyGradeToNumericRank,
+  policyNumericRankToGrade,
+  type GradebookGradingPolicyV1,
+  type GradingPolicyStudentValue
+} from "@/lib/gradebookGradingPolicy";
+import {
+  assignmentRoundReleased,
+  cellReleasedToStudent,
   dedupeIncompleteValues,
+  isOptionalForCompleteness,
   pushMissingDependenciesToContext,
   type IncompleteValuesAdvice
 } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
@@ -31,7 +43,7 @@ import type { GradebookController } from "@/hooks/useGradebook";
 // these are never permission errors.
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 
-const CONTEXT_FUNCTIONS = [...COMMON_CONTEXT_FUNCTIONS, "gradebook_columns", "assignments"];
+const CONTEXT_FUNCTIONS = [...COMMON_CONTEXT_FUNCTIONS, "gradebook_columns", "assignments", "assignment_released"];
 
 export type IntermediateValue = {
   /** Original substring of the expression (e.g. `mean(gradebook_columns("hw-*"))`) */
@@ -374,7 +386,12 @@ type ColumnWithEntries = GradebookColumnWithEntries;
  * All functions receive a leading `context` argument that the AST transform
  * injects before evaluation.
  */
-function buildImports(math: MathJSInstance, gradebookController: GradebookController, studentId: string) {
+function buildImports(
+  math: MathJSInstance,
+  gradebookController: GradebookController,
+  studentId: string,
+  assignmentRelease: AssignmentPublicScoresBySlug | undefined
+) {
   type ImportFunction = (...args: never[]) => unknown;
   const imports: Record<string, ImportFunction> = {};
   const allColumns = gradebookController.columns as ColumnWithEntries[];
@@ -398,30 +415,48 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
 
         let score: number | null = null;
         let released = columnStudent?.released ?? false;
-        let is_missing = columnStudent?.is_missing ?? true;
+        const isExcused = columnStudent?.is_excused ?? false;
+        const isClosed = isColumnClosed(thisColumn);
+        let is_missing = columnStudent?.is_missing ?? false;
         if (columnStudent?.score_override !== null && columnStudent?.score_override !== undefined) {
           score = columnStudent.score_override;
           is_missing = false;
           released = true;
         } else if (columnStudent?.score !== null && columnStudent?.score !== undefined) {
           score = columnStudent.score;
+        } else if (isClosed && !isExcused) {
+          is_missing = true;
         }
 
         const ret = {
           score: score,
           score_override: columnStudent?.score_override ?? null,
           is_missing,
+          is_closed: isClosed,
           is_droppable: columnStudent?.is_droppable ?? true,
-          is_excused: columnStudent?.is_excused ?? false,
+          is_excused: isExcused,
           max_score: thisColumn.max_score ?? 0,
           column_slug: thisColumn.slug ?? "",
           is_private: columnStudent?.is_private ?? false,
           incomplete_values: columnStudent?.incomplete_values ?? null,
-          released
+          released,
+          optional_for_completeness: thisColumn.optional_for_completeness ?? false,
+          // is_released reflects the *actual* per-student release flag, not the override-inflated
+          // `released` above (which is forced true for any score_override), and is false for
+          // staff-only and calculated columns. This keeps the static preview's is_released(...) in
+          // agreement with the live what-if and the server recalc (cellReleasedToStudent).
+          is_released: cellReleasedToStudent(columnStudent?.released ?? false, thisColumn)
         };
         // Propagate not_released / missing for report_only policy so the
-        // caller can see which slugs caused undefined intermediates.
-        if (!ret.released && ret.score === null && !ret.is_private) {
+        // caller can see which slugs caused undefined intermediates. A column marked
+        // optional_for_completeness never does (pushMissingDependenciesToContext skips it too).
+        if (
+          !isOptionalForCompleteness(ret) &&
+          !ret.is_excused &&
+          !ret.released &&
+          ret.score === null &&
+          !ret.is_private
+        ) {
           if (!context.incomplete_values) context.incomplete_values = {};
           if (!context.incomplete_values.not_released) context.incomplete_values.not_released = {};
           if (!context.incomplete_values.not_released.gradebook_columns) {
@@ -504,6 +539,16 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
     return findOne(slugInput);
   }) as ImportFunction;
 
+  // assignment_released(slug, round?): true when the previewed student can see that round's score,
+  // read from their per-round public scores like the recalculation and the what-if do. Until those
+  // are loaded (or for a placeholder student) nothing reads as released.
+  imports["assignment_released"] = ((_context: unknown, slugInput: string | string[], reviewRound?: unknown) => {
+    const round = typeof reviewRound === "string" ? reviewRound : "grading-review";
+    const releasedFor = (slug: string) => assignmentRoundReleased(assignmentRelease?.get(slug), round);
+    if (Array.isArray(slugInput)) return slugInput.map(releasedFor);
+    return releasedFor(slugInput);
+  }) as ImportFunction;
+
   addCommonExpressionFunctions(imports, {
     includeSecurityGuards: false,
     enforcePrivateCalculationMatch: false
@@ -561,7 +606,8 @@ export function evaluateRenderExpression(
   prefix: string,
   renderExpression: string | null | undefined,
   score: number | undefined,
-  maxScore: number | undefined
+  maxScore: number | undefined,
+  gradingPolicy?: GradebookGradingPolicyV1 | null
 ): RenderExpressionResult {
   const raw = (renderExpression ?? "").trim();
   if (!raw) return { kind: "empty" };
@@ -574,6 +620,10 @@ export function evaluateRenderExpression(
       const normalized = 100 * (s / (m ?? 100));
       const hit = LETTER_BREAKPOINTS.find((b) => normalized >= b.score);
       return hit ? hit.letter : "F";
+    }) as ImportFunction;
+    imports["grading_policy_label"] = ((s: number | undefined) => {
+      if (s === undefined) return "(N/A)";
+      return policyNumericRankToGrade(gradingPolicy, s);
     }) as ImportFunction;
     imports["check"] = ((s: number | undefined, m: number | undefined) => {
       if (s === undefined) return "(N/A)";
@@ -647,6 +697,8 @@ export function evaluateForStudent(params: {
   editingColumnId: number | null;
   captureIntermediates?: boolean;
   expressionPrefix?: string;
+  /** The previewed student's per-round public assignment scores, for assignment_released(...). */
+  assignmentRelease?: AssignmentPublicScoresBySlug;
 }): ValidationResult {
   const { math, gradebookController, expression, studentId, editingColumnId, expressionPrefix } = params;
   const trimmed = expression.trim();
@@ -687,7 +739,7 @@ export function evaluateForStudent(params: {
   // Build a fresh math instance to avoid polluting the shared one used by
   // render expressions.
   const localMath: MathJSInstance = math.create(math.all, {});
-  buildImports(localMath, gradebookController, studentId);
+  buildImports(localMath, gradebookController, studentId, params.assignmentRelease);
 
   const parsed = localMath.parse(trimmed);
   // For every context-aware function call, prepend the `context` symbol to
@@ -718,12 +770,43 @@ export function evaluateForStudent(params: {
   };
   const transformed = injectContextArg(parsed);
 
+  const evaluateGradingPolicyForPreview = (mode: string): number | undefined => {
+    const policy = gradebookController.gradingPolicy;
+    if (!policy) return undefined;
+    const cols = gradebookController.columns as ColumnWithEntries[];
+    const topics = gradebookController.gradebook_topics?.rows ?? [];
+    const studentValues: Record<string, GradingPolicyStudentValue> = {};
+    for (const c of cols) {
+      const entry = gradebookController.getGradebookColumnStudent(c.id, studentId);
+      if (entry) {
+        studentValues[c.slug] = {
+          score: entry.score_override ?? entry.score ?? null,
+          score_override: entry.score_override ?? null,
+          is_missing: Boolean(entry.is_missing),
+          is_excused: Boolean(entry.is_excused)
+        };
+      }
+    }
+    const ev = evaluateGradingPolicy(policy, cols, studentValues, { topics });
+    const grade =
+      mode === "highest_reachable"
+        ? ev.headlineGrade
+        : mode === "without_bonuses" || mode === "base_highest_reachable"
+          ? ev.baseHeadlineGrade
+          : mode === "earned_pre_cap"
+            ? ev.earnedPreCapGrade
+            : ev.earnedGrade;
+    const rank = policyGradeToNumericRank(policy, grade);
+    return rank === null ? undefined : rank;
+  };
+
   const context = {
     student_id: studentId,
     is_private_calculation: false,
     incomplete_values: {} as IncompleteValuesAdvice,
     incomplete_values_policy: "report_only" as const,
     class_id: gradebookController.class_id,
+    evaluateGradingPolicy: evaluateGradingPolicyForPreview,
     scope: {
       setTag: () => {},
       addBreadcrumb: () => {}

@@ -31,7 +31,13 @@ jest.mock("@/components/ui/toaster", () => ({
 const mockRedirect = jest.fn();
 jest.mock("next/navigation", () => ({
   redirect: (...args: unknown[]) => mockRedirect(...args),
-  useParams: () => ({ course_id: "159", assignment_id: "105" })
+  useParams: () => ({ course_id: "159", assignment_id: "105" }),
+  useRouter: () => ({ push: jest.fn() })
+}));
+// The assignment editor reads the instructor flag for its late-commit re-grade prompt.
+jest.mock("@/hooks/useClassProfiles", () => ({
+  ...jest.requireActual("@/hooks/useClassProfiles"),
+  useIsInstructor: () => true
 }));
 
 const mockUserHasClassCapability = jest.fn();
@@ -48,7 +54,9 @@ jest.mock("@/utils/supabase/server", () => ({
 
 jest.mock("@/utils/supabase/client", () => ({
   createClient: jest.fn(() => ({
-    from: jest.fn()
+    // The edit page reads the handout again before it saves an assignment that had none.
+    from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: null, error: null }) }) }) }),
+    rpc: jest.fn(async () => ({ data: null, error: null }))
   }))
 }));
 
@@ -77,12 +85,15 @@ let mockQueryData: Record<string, unknown> = {
   has_autograder: false,
   git_provider: "github",
   assignment_type: "code",
-  repo_mode: "repo"
+  repo_mode: "template_only_staff"
 };
 jest.mock("@refinedev/react-hook-form", () => ({
   useForm: () => ({
     reset: jest.fn(),
     setValue: jest.fn(),
+    watch: jest.fn(() => ({})),
+    getValues: jest.fn(),
+    formState: { dirtyFields: {} },
     refineCore: {
       query: { data: { data: mockQueryData }, error: null },
       queryResult: { data: { data: mockQueryData } },
@@ -102,6 +113,10 @@ jest.mock("@refinedev/core", () => ({
   })
 }));
 
+jest.mock("@/app/course/[course_id]/manage/assignments/[assignment_id]/RepoSetupStatus", () => ({
+  RetrySetupButton: () => null,
+  useAssignmentRepoSetup: () => ({ rows: {}, rowsLoaded: true, checks: null, checksError: null })
+}));
 jest.mock("@/app/course/[course_id]/manage/assignments/new/form", () => {
   return function MockAssignmentForm({ onSubmit }: { onSubmit: (values: Record<string, unknown>) => void }) {
     return (
@@ -115,7 +130,7 @@ jest.mock("@/app/course/[course_id]/manage/assignments/new/form", () => {
             allow_early: true,
             self_review_release_at: null,
             assignment_type: "code",
-            repo_mode: "repo",
+            repo_mode: "template_only_staff",
             template_repo: mockQueryData.template_repo ?? null,
             has_autograder: false
           })
@@ -147,6 +162,7 @@ jest.mock("@/app/course/[course_id]/manage/gradebook/GradebookLayoutClient", () 
 let mockFindTableValue: unknown = undefined;
 let mockUserProfile: { name: string; real_name?: string } | undefined = undefined;
 jest.mock("@/hooks/useCourseController", () => ({
+  useCourse: () => ({ id: 159, time_zone: "America/New_York" }),
   useCourseController: () => ({
     userRolesWithProfiles: {}
   }),
@@ -249,6 +265,7 @@ describe("I-5: EditAssignment error toasts", () => {
         type: "error"
       })
     );
+    expect(mockFormOnFinish).toHaveBeenCalledTimes(1);
     expect(mockToasterError).not.toHaveBeenCalled();
     expect(mockUpdateAsync).not.toHaveBeenCalled();
   });

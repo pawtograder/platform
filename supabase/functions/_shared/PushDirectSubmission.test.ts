@@ -12,7 +12,7 @@ import { fakeSupabase, repositoryRow } from "./RepoPushFakeClient.ts";
 
 // PushDirectSubmission imports GitHubWrapper, which builds a GitHub App at import time and needs a non-empty key.
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
-const { resolvePusherStanding } = await import("./PushDirectSubmission.ts");
+const { createPushDirectSubmission, resolvePusherStanding } = await import("./PushDirectSubmission.ts");
 
 const FORGEJO_URL = "https://git.example.edu";
 
@@ -89,3 +89,78 @@ Deno.test("resolvePusherStanding: staff pushing to their own repository are its 
     isOwnerStaff: true
   });
 });
+
+Deno.test(
+  "createPushDirectSubmission: skips individual student repo push on group_config='groups' before any DB work",
+  async () => {
+    const { client, queries, inserts } = fakeSupabase(tables());
+    const scope = new Sentry.Scope();
+    await createPushDirectSubmission(
+      client,
+      {
+        provider: "github",
+        repoName: "cs101/hw1-student",
+        sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        headCommitMessage: "Attempt solo push on groups-only assignment",
+        pushedAt: new Date("2026-12-24T12:00:00Z"),
+        getHeadSha: () => Promise.resolve("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+      },
+      repositoryRow({ profile_id: "student-profile", assignment_group_id: null }),
+      {
+        allowNotGradedSubmissions: false,
+        permitEmptySubmissions: false,
+        lateTokenPolicy: { maxLateTokens: 2, requireTokensBeforeDueDate: false, classLateTokensPerStudent: 5 },
+        groupConfig: "groups",
+        actorIsStaffOwner: false,
+        scope
+      }
+    );
+    assertEquals(queries, []);
+    assertEquals(inserts, []);
+    assertEquals(scope.getScopeData().tags.skipped_reason, "groups_only_individual_repo");
+    assertEquals(scope.getScopeData().tags.push_direct_submission_skipped, "groups_only_individual_repo");
+  }
+);
+
+Deno.test(
+  "createPushDirectSubmission: skips a group member's individual repo push before the due date and any late token",
+  async () => {
+    // The fake client has no rpc: reaching calculate_final_due_date or apply_late_token_extension throws.
+    const { client, queries, inserts } = fakeSupabase({
+      ...tables(),
+      assignment_groups_members: [{ assignment_id: 100, profile_id: "student-profile", assignment_group_id: 7 }]
+    });
+    const scope = new Sentry.Scope();
+    await createPushDirectSubmission(
+      client,
+      {
+        provider: "github",
+        repoName: "cs101/hw1-student",
+        sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        headCommitMessage: "Late push to my old individual repo",
+        pushedAt: new Date("2026-12-24T12:00:00Z"),
+        getHeadSha: () => Promise.resolve("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+      },
+      repositoryRow({ profile_id: "student-profile", assignment_group_id: null }),
+      {
+        allowNotGradedSubmissions: false,
+        permitEmptySubmissions: false,
+        lateTokenPolicy: { maxLateTokens: 2, requireTokensBeforeDueDate: false, classLateTokensPerStudent: 5 },
+        groupConfig: "both",
+        actorIsStaffOwner: false,
+        scope
+      }
+    );
+    assertEquals(queries, [
+      {
+        table: "assignment_groups_members",
+        filters: [
+          ["assignment_id", 100],
+          ["profile_id", "student-profile"]
+        ]
+      }
+    ]);
+    assertEquals(inserts, []);
+    assertEquals(scope.getScopeData().tags.push_direct_submission_skipped, "group_transition");
+  }
+);

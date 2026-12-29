@@ -15,9 +15,21 @@ export type GradebookColumnDependencyValue = {
   score: number | null;
   score_override: number | null;
   is_missing?: boolean | null;
+  is_excused?: boolean | null;
   column_slug: string;
   incomplete_values?: unknown | null;
+  /**
+   * gradebook_columns.optional_for_completeness. When true, a blank, missing or unreleased score
+   * in this column never makes the dependent column incomplete, and neither does anything this
+   * column was itself waiting on.
+   */
+  optional_for_completeness?: boolean | null;
 };
+
+/** True when a dependency's own completeness must not propagate to the column that reads it. */
+export function isOptionalForCompleteness(value: { optional_for_completeness?: boolean | null } | null | undefined) {
+  return value?.optional_for_completeness === true;
+}
 
 function ensureMissingColumns(context: ExpressionContextWithIncompleteValues): string[] {
   if (!context.incomplete_values) {
@@ -56,7 +68,7 @@ export function pushMissingDependenciesToContext(
 ): void {
   const values = Array.isArray(valueOrValues) ? valueOrValues : [valueOrValues];
   for (const value of values) {
-    if (!value) continue;
+    if (!value || value.is_excused || isOptionalForCompleteness(value)) continue;
 
     if (value.is_missing || (value.score === null && value.score_override === null)) {
       ensureMissingColumns(context).push(value.column_slug);
@@ -107,4 +119,31 @@ export function dedupeIncompleteValues(
         }
       : incompleteValues.not_released
   };
+}
+
+/**
+ * What `is_released(...)` reports for one stored cell: true only for a released cell of a normal
+ * (manual or imported) column. A staff-only column is hidden from students whatever its flag says,
+ * and a calculated column's `released` flag is bookkeeping (an assignment column sets it from
+ * `!is_missing`), not something the student sees, so both read as not released. Staff and student
+ * calculations therefore take the same branch.
+ */
+export function cellReleasedToStudent(
+  released: boolean | null | undefined,
+  column: { score_expression?: string | null; instructor_only?: boolean | null } | null | undefined
+): boolean {
+  if (!column || column.instructor_only || column.score_expression) return false;
+  return released === true;
+}
+
+/**
+ * Pure release check for an assignment round: a round is "released" to the student exactly when
+ * the public (student-visible) score for that round is present. Unreleased rounds are omitted from
+ * `scores_by_round_public`, so an undefined/missing public value means not-yet-released.
+ */
+export function assignmentRoundReleased(
+  publicByRound: Record<string, number | undefined> | undefined,
+  round: string
+): boolean {
+  return !!publicByRound && publicByRound[round] !== undefined;
 }

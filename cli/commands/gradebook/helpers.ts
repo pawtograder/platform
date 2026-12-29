@@ -15,6 +15,7 @@ import * as fs from "fs";
 import * as path from "path";
 import type { Argv } from "yargs";
 import { parse as parseCsv } from "csv-parse/sync";
+import * as YAML from "yaml";
 import { apiCall } from "@/cli/utils/api";
 import { CLIError, logger } from "@/cli/utils/logger";
 import { withTransientRetry } from "@/cli/utils/transientRetry";
@@ -1119,4 +1120,131 @@ async function pollRecalcStatus(
     const delay = Math.min(baseIntervalMs * Math.min(attempt, 5), 5000);
     await new Promise((resolve) => setTimeout(resolve, delay));
   }
+}
+
+/**
+ * Parse a YAML or JSON file from disk with a clear CLIError on missing file or syntax error.
+ */
+export function parseYamlOrJsonFile(filePath: string, label: string): unknown {
+  if (!fs.existsSync(filePath)) {
+    throw new CLIError(`${label} file not found: ${filePath}`);
+  }
+  const content = fs.readFileSync(filePath, "utf-8");
+  if (filePath.toLowerCase().endsWith(".json")) {
+    try {
+      return JSON.parse(content);
+    } catch (e) {
+      throw new CLIError(`Invalid JSON in ${filePath}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  try {
+    return YAML.parse(content);
+  } catch (e) {
+    throw new CLIError(`Invalid YAML in ${filePath}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+/**
+ * Parse repeatable `--override slug=value` flags (and optional `--inputs-file`) into a map
+ * suitable for the CLI Edge Function simulation/validation endpoints.
+ */
+export function parseCliOverrides(rawOverrides: unknown, inputsFilePath?: string): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  if (inputsFilePath) {
+    const parsed = parseYamlOrJsonFile(inputsFilePath, "Inputs");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new CLIError(
+        `Inputs file ${inputsFilePath} must contain a YAML/JSON object mapping column slugs to values`
+      );
+    }
+    const obj = parsed as Record<string, unknown>;
+    const cellsMap =
+      obj.cells && typeof obj.cells === "object" && !Array.isArray(obj.cells)
+        ? (obj.cells as Record<string, unknown>)
+        : obj;
+    for (const [k, v] of Object.entries(cellsMap)) {
+      result[k] = v;
+    }
+  }
+
+  const items = Array.isArray(rawOverrides) ? rawOverrides : rawOverrides !== undefined ? [rawOverrides] : [];
+  for (const item of items) {
+    const str = String(item);
+    const eqIdx = str.indexOf("=");
+    if (eqIdx <= 0) {
+      throw new CLIError(
+        `Invalid --override "${str}": expected <column-slug>=<value> (e.g. hw-1=85, hw-2=missing, hw-3=excused, hw-4=override:90)`
+      );
+    }
+    const slug = str.slice(0, eqIdx).trim();
+    const val = str.slice(eqIdx + 1).trim();
+    if (!slug) {
+      throw new CLIError(`Invalid --override "${str}": column slug cannot be empty`);
+    }
+    const num = Number(val);
+    if (val !== "" && Number.isFinite(num) && !/^0x/i.test(val)) {
+      result[slug] = num;
+    } else {
+      result[slug] = val;
+    }
+  }
+  return result;
+}
+
+/**
+ * Accept either a top-level array or `{ samples: [...] }` / `{ students: [...] }` / `{ cases: [...] }`.
+ */
+export function extractScenarioList(raw: unknown, filePath: string, keys: string[]): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    for (const key of keys) {
+      if (Array.isArray(obj[key])) return obj[key] as unknown[];
+    }
+  }
+  throw new CLIError(`File ${filePath} must contain a YAML/JSON array or an object with one of: ${keys.join(", ")}`);
+}
+
+export type CliLineTraceEntry =
+  | { line: number; source: string; kind: "value"; display: string }
+  | { line: number; source: string; kind: "continuation" }
+  | { line: number; source: string; kind: "blank" }
+  | { line: number; source: string; kind: "error"; error: string };
+
+/**
+ * Format line-by-line expression trace entries for terminal readability.
+ */
+export function printLineTrace(header: string, lineResults: CliLineTraceEntry[]): void {
+  logger.step(header);
+  const width = Math.max(1, ...lineResults.map((l) => String(l.line).length));
+  const maxTextLen = Math.min(64, Math.max(10, ...lineResults.map((l) => l.source.length)));
+  for (const entry of lineResults) {
+    const numStr = String(entry.line).padStart(width, " ");
+    const padded = entry.source.length <= maxTextLen ? entry.source.padEnd(maxTextLen, " ") : entry.source;
+    if (entry.kind === "error") {
+      logger.error(`  ${numStr} | ${padded}   !! ${entry.error}`);
+    } else if (entry.kind === "value") {
+      logger.info(`  ${numStr} | ${padded}   => ${entry.display}`);
+    } else {
+      logger.info(`  ${numStr} | ${entry.source}`);
+    }
+  }
+}
+
+/**
+ * Format active triage flags from a simulated policy result as a compact string.
+ */
+export function formatPolicyFlags(flags: Record<string, unknown> | undefined | null): string {
+  if (!flags) return "";
+  const active: string[] = [];
+  if (flags.capped) active.push("capped");
+  if (flags.topUnreachable) active.push("top-unreachable");
+  if (flags.bonusDependent) active.push("bonus-dependent");
+  if (flags.bonusMissed) active.push("bonus-missed");
+  if (flags.rescueEligible) active.push("rescue-eligible");
+  if (flags.hasUnmet) active.push("has-unmet");
+  if (flags.needsFollowup) active.push("needs-followup");
+  if (flags.hasMissingClosed) active.push("missing-work");
+  if (flags.hasIndeterminate) active.push("indeterminate");
+  return active.join(", ");
 }

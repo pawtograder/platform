@@ -1,11 +1,21 @@
 "use client";
 
+import {
+  EMPTY_SUBMISSION_READINESS,
+  findUnreadyActiveSubmissionIds,
+  isSubmissionKnownUnready,
+  isSubmissionReadinessVerified,
+  submissionReadinessCandidatesFromKey,
+  submissionReadinessKey,
+  watchSubmissionReadiness,
+  type SubmissionReadiness
+} from "@/lib/gradingAutomation";
 import { createClient } from "@/utils/supabase/client";
 import { Input, Text, VStack } from "@chakra-ui/react";
 import { HttpError, useCreate, useList, useOne, useUpdate } from "@refinedev/core";
 import { Select as ChakraReactSelect } from "chakra-react-select";
 import { format } from "date-fns";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Controller, useForm } from "react-hook-form";
 import { FaPlus } from "react-icons/fa";
 import { Button } from "@/components/ui/button";
@@ -24,7 +34,12 @@ import { Database } from "@/utils/supabase/SupabaseTypes";
 import { TZDate } from "@date-fns/tz";
 import { PopulatedReviewAssignment } from "./ReviewsTable";
 import { useCourseController } from "@/hooks/useCourseController";
-import TableController from "@/lib/TableController";
+import TableController, {
+  useIsTableControllerReady,
+  useTableControllerLoadFailed,
+  useTableControllerTableValues
+} from "@/lib/TableController";
+import { gradingRoleIdsFrom, reviewAssigneeOptions } from "@/lib/gradingAutomation";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -85,7 +100,8 @@ export default function AssignReviewModal({
     control,
     handleSubmit,
     formState: { errors, isSubmitting },
-    watch
+    watch,
+    setValue
   } = useForm<ReviewAssignmentFormData>({
     defaultValues:
       isEditing && initialData
@@ -119,7 +135,7 @@ export default function AssignReviewModal({
     Database["public"]["Tables"]["review_assignment_rubric_parts"]["Insert"]
   >();
 
-  const supabaseClient = createClient();
+  const supabaseClient = useMemo(() => createClient(), []);
   const selectedRubricId = watch("rubric_id");
   const selectedRubricPartIds = watch("rubric_part_ids");
   const selectedSubmissionId = watch("submission_id");
@@ -139,17 +155,32 @@ export default function AssignReviewModal({
       // Add student when self-reviews are implemented
       { field: "role", operator: "in", value: ["grader", "instructor"] }
     ],
-    meta: { select: "private_profile_id, profiles!user_roles_private_profile_id_fkey!inner(id, name)" },
+    meta: {
+      select:
+        "private_profile_id, role, disabled, class_role_id, profiles!user_roles_private_profile_id_fkey!inner(id, name)"
+    },
+    // refine's default page holds 10 rows, which left out staff and conflicts in larger courses.
+    pagination: { pageSize: 1000 },
     queryOptions: { enabled: isOpen }
   });
 
   const { data: gradingConflictsData, isLoading: isLoadingGradingConflicts } = useList<GradingConflictRow>({
     resource: "grading_conflicts",
     filters: [{ field: "class_id", operator: "eq", value: courseId }],
+    pagination: { pageSize: 1000 },
     queryOptions: { enabled: isOpen }
   });
 
-  const { classRealTimeController, client: supabase } = useCourseController();
+  const courseController = useCourseController();
+  const { classRealTimeController, client: supabase } = courseController;
+
+  // The database refuses an assignee who can't be given reviews (an active grader or instructor
+  // whose class role holds grade_submissions) or who has a grading conflict with the submission, so
+  // only those who pass are offered. Until the role capabilities load, nobody passes.
+  const roleCapabilities = useTableControllerTableValues(courseController.roleCapabilities);
+  const gradingRoleIds = useMemo(() => gradingRoleIdsFrom(roleCapabilities), [roleCapabilities]);
+  const roleCapabilitiesReady = useIsTableControllerReady(courseController.roleCapabilities);
+  const roleCapabilitiesFailed = useTableControllerLoadFailed(courseController.roleCapabilities);
 
   // Create a TableController for populated submissions using AssignmentController pattern
   const populatedSubmissionsSelect =
@@ -215,44 +246,76 @@ export default function AssignReviewModal({
     return unsubscribe;
   }, [submissionsTableController]);
 
+  // Readiness of the active submissions (see findUnreadyActiveSubmissionIds). The database refuses
+  // a review assignment on a submission that is not ready (review_assignments_require_ready_submission),
+  // so submissions known not to be ready are hidden, and the chosen one is checked again on save.
+  // The watch restarts when a field the check reads changes, not on every realtime update.
+  const [readiness, setReadiness] = useState<SubmissionReadiness>(EMPTY_SUBMISSION_READINESS);
+  const [readinessRecheckCount, setReadinessRecheckCount] = useState(0);
+  const readinessKey = useMemo(() => submissionReadinessKey(submissionsDataArray), [submissionsDataArray]);
+  const readinessCandidates = useMemo(() => submissionReadinessCandidatesFromKey(readinessKey), [readinessKey]);
+  const readinessVerified = isSubmissionReadinessVerified(readinessCandidates, readiness);
+  // readinessRecheckCount restarts the watch when the user asks for a re-check.
+  useEffect(() => {
+    if (!isOpen || !assignmentId) return;
+    return watchSubmissionReadiness({
+      supabase: supabaseClient,
+      assignmentId,
+      candidates: readinessCandidates,
+      onChange: setReadiness
+    });
+  }, [isOpen, assignmentId, supabaseClient, readinessCandidates, readinessRecheckCount]);
+  const recheckReadiness = useCallback(() => {
+    void submissionsTableController?.refetchAll().catch(() => undefined);
+    setReadinessRecheckCount((count) => count + 1);
+  }, [submissionsTableController]);
+
   const assigneeOptions = useMemo(() => {
     if (!courseUsersData?.data) return [];
 
-    let availableAssignees = courseUsersData.data;
-
-    if (selectedSubmissionId && submissionsDataArray && gradingConflictsData?.data) {
-      const selectedSubmission = submissionsDataArray.find((sub) => sub.id === selectedSubmissionId);
-      if (selectedSubmission) {
-        const studentIdsForSubmission: string[] = [];
-        if (selectedSubmission.profiles?.id) {
-          studentIdsForSubmission.push(selectedSubmission.profiles.id);
-        }
-        selectedSubmission.assignment_groups?.assignment_groups_members?.forEach((member) => {
-          if (member.profiles?.id) {
-            studentIdsForSubmission.push(member.profiles.id);
-          }
-        });
-
-        if (studentIdsForSubmission.length > 0) {
-          availableAssignees = courseUsersData.data.filter((userRole) => {
-            const isConflicted = gradingConflictsData.data.some(
-              (conflict) =>
-                conflict.grader_profile_id === userRole.private_profile_id &&
-                studentIdsForSubmission.includes(conflict.student_profile_id)
-            );
-            return !isConflicted;
-          });
-        }
-      }
+    const selectedSubmission = selectedSubmissionId
+      ? submissionsDataArray.find((sub) => sub.id === selectedSubmissionId)
+      : undefined;
+    const studentIdsForSubmission: string[] = [];
+    if (selectedSubmission?.profiles?.id) {
+      studentIdsForSubmission.push(selectedSubmission.profiles.id);
     }
+    selectedSubmission?.assignment_groups?.assignment_groups_members?.forEach((member) => {
+      if (member.profiles?.id) {
+        studentIdsForSubmission.push(member.profiles.id);
+      }
+    });
 
-    return availableAssignees.map((userRole) => ({
-      value: userRole.private_profile_id,
-      label: userRole.profiles?.name
-        ? `${userRole.profiles.name}`
-        : `Name Missing (User ID: ${userRole.private_profile_id})`
-    }));
-  }, [courseUsersData, selectedSubmissionId, submissionsDataArray, gradingConflictsData]);
+    return reviewAssigneeOptions({
+      candidates: courseUsersData.data.map((userRole) => ({
+        private_profile_id: userRole.private_profile_id,
+        role: userRole.role,
+        disabled: userRole.disabled,
+        class_role_id: userRole.class_role_id,
+        name: userRole.profiles?.name
+      })),
+      gradingRoleIds,
+      conflicts: gradingConflictsData?.data ?? [],
+      submissionStudentIds: studentIdsForSubmission
+    });
+  }, [courseUsersData, selectedSubmissionId, submissionsDataArray, gradingConflictsData, gradingRoleIds]);
+
+  // Picking another submission can rule out the assignee already picked, for example one with a
+  // grading conflict with its student. Once the options for the new submission have loaded, a pick
+  // they no longer offer is cleared, so the form asks again instead of sending it.
+  const selectedAssigneeId = watch("assignee_profile_id");
+  const assigneeOptionsLoaded =
+    !!selectedSubmissionId &&
+    !isLoadingSubmissions &&
+    !!courseUsersData?.data &&
+    !!gradingConflictsData?.data &&
+    roleCapabilitiesReady;
+  useEffect(() => {
+    if (!assigneeOptionsLoaded || !selectedAssigneeId) return;
+    if (!assigneeOptions.some((option) => option.value === selectedAssigneeId)) {
+      setValue("assignee_profile_id", "");
+    }
+  }, [assigneeOptionsLoaded, assigneeOptions, selectedAssigneeId, setValue]);
 
   // Review assignments to detect which submissions are already assigned (respecting selected rubric/parts)
   const reviewAssignmentsSelect = "id, submission_id, rubric_id, review_assignment_rubric_parts(rubric_part_id)";
@@ -323,8 +386,14 @@ export default function AssignReviewModal({
       return Array.from(partsToCheck).every((pid) => covered.has(pid));
     };
 
+    // An existing assignment keeps its submission listed even if it is not ready.
+    const editingSubmissionId = isEditing ? initialData?.submission_id : undefined;
+    const readySubmissions = submissionsDataArray.filter(
+      (sub) => sub.id === editingSubmissionId || !isSubmissionKnownUnready(sub, readiness)
+    );
+
     const baseOptions =
-      submissionsDataArray.map((sub) => {
+      readySubmissions.map((sub) => {
         let label = `Submission ID: ${sub.id}`;
         if (sub.assignment_groups?.name) {
           label = `Group: ${sub.assignment_groups.name} (Submission ID: ${sub.id})`;
@@ -345,7 +414,22 @@ export default function AssignReviewModal({
       groups.push({ label: "Already assigned", options: assigned });
     }
     return groups;
-  }, [submissionsDataArray, reviewAssignments, selectedRubricId, selectedRubricPartIds]);
+  }, [
+    submissionsDataArray,
+    reviewAssignments,
+    selectedRubricId,
+    selectedRubricPartIds,
+    readiness,
+    isEditing,
+    initialData?.submission_id
+  ]);
+
+  const hiddenUnreadyCount = useMemo(() => {
+    const editingSubmissionId = isEditing ? initialData?.submission_id : undefined;
+    return submissionsDataArray.filter(
+      (sub) => sub.id !== editingSubmissionId && isSubmissionKnownUnready(sub, readiness)
+    ).length;
+  }, [submissionsDataArray, readiness, isEditing, initialData?.submission_id]);
 
   const rubricsFilters = useMemo(() => {
     if (isLoadingAssignment) return undefined;
@@ -389,6 +473,7 @@ export default function AssignReviewModal({
   >({
     resource: "rubric_parts",
     filters: [{ field: "rubric_id", operator: "eq", value: selectedRubricId }],
+    pagination: { pageSize: 1000 },
     queryOptions: { enabled: !!selectedRubricId && isOpen }
   });
 
@@ -410,6 +495,35 @@ export default function AssignReviewModal({
         description: "Submission and rubric must be selected."
       });
       return;
+    }
+
+    // The list may be out of date, so check the chosen submission now (unless an existing
+    // assignment keeps its submission). The database refuses an unready one too; checking here
+    // explains the refusal before anything is sent.
+    const submissionId = Number(restOfData.submission_id);
+    if (!(isEditing && submissionId === initialData?.submission_id)) {
+      const chosen = submissionsDataArray.find((sub) => sub.id === submissionId) ?? { id: submissionId };
+      let unready: Set<number>;
+      try {
+        unready = await findUnreadyActiveSubmissionIds(supabaseClient, [chosen], assignmentId, {
+          recheckActiveStatus: true
+        });
+      } catch {
+        toaster.error({
+          title: "Could not verify submission readiness",
+          description: "Nothing was saved. Try again in a moment."
+        });
+        return;
+      }
+      if (unready.size > 0) {
+        recheckReadiness();
+        toaster.error({
+          title: "Submission not ready for grading",
+          description:
+            "Its files are still syncing, missing or rejected, its exam scan is not finalized, or a newer submission is syncing. Nothing was saved."
+        });
+        return;
+      }
     }
 
     // Resolve submission_review_id for this submission + rubric (required by DB)
@@ -487,6 +601,8 @@ export default function AssignReviewModal({
           : Number(restOfData.max_allowable_late_tokens)
     };
 
+    // refine's success/errorNotification options do nothing here (no notificationProvider), so the
+    // outcome is reported with the toaster directly.
     try {
       if (isEditing && initialData?.id) {
         reviewAssignmentId = initialData.id;
@@ -494,28 +610,16 @@ export default function AssignReviewModal({
           resource: "review_assignments",
           id: reviewAssignmentId,
           values: valuesToSubmit,
-          successNotification: {
-            message: "Review assignment updated successfully.",
-            type: "success"
-          },
-          errorNotification: {
-            message: "Error updating review assignment.",
-            type: "error"
-          }
+          successNotification: false,
+          errorNotification: false
         });
         mainOperationSuccessful = true; // If it doesn't throw, it's successful
       } else {
         const createdReviewAssignment = await createReviewAssignment({
           resource: "review_assignments",
           values: valuesToSubmit,
-          successNotification: {
-            message: "Review assignment created successfully.",
-            type: "success"
-          },
-          errorNotification: {
-            message: "Error creating review assignment.",
-            type: "error"
-          }
+          successNotification: false,
+          errorNotification: false
         });
         if (!createdReviewAssignment.data?.id) {
           toaster.error({ title: "Error", description: "Failed to get ID of the created review assignment." });
@@ -559,13 +663,7 @@ export default function AssignReviewModal({
                     resource: "review_assignment_rubric_parts",
                     values: partToCreate,
                     successNotification: false,
-                    errorNotification: (error) => {
-                      creationErrorsInLoop = true;
-                      return {
-                        message: `Failed to associate rubric part (ID: ${partToCreate.rubric_part_id}): ${error?.message || "Unknown error"}`,
-                        type: "error"
-                      };
-                    }
+                    errorNotification: false
                   });
                 } catch (partCreateError) {
                   creationErrorsInLoop = true;
@@ -600,12 +698,15 @@ export default function AssignReviewModal({
       }
     } catch (error) {
       mainOperationSuccessful = false;
+      // refine rejects with a plain object, not an Error, so read the database's message from it. A
+      // refused assignee arrives as 42501 with the reason.
       toaster.error({
         title: "Error in review assignment submission process",
-        description: error instanceof Error ? error.message : "An unknown error occurred during the main operation."
+        description: getUserFacingErrorMessage(error, { role: errorRole })
       });
     } finally {
       if (mainOperationSuccessful && rubricPartsOperationSuccessful) {
+        toaster.success({ title: isEditing ? "Review assignment updated" : "Review assignment created" });
         onSuccess();
       }
       onClose(); // Always close the modal
@@ -683,6 +784,23 @@ export default function AssignReviewModal({
                     />
                   )}
                 />
+                {readiness.checkFailed ? (
+                  <Text color="red.500" fontSize="xs" mt={1}>
+                    Could not verify which submissions are ready for grading. Submissions not verified are hidden.{" "}
+                    <Button size="2xs" variant="ghost" onClick={recheckReadiness}>
+                      Retry
+                    </Button>
+                  </Text>
+                ) : readinessVerified && hiddenUnreadyCount > 0 ? (
+                  <Text color="fg.muted" fontSize="xs" mt={1}>
+                    {hiddenUnreadyCount} submission{hiddenUnreadyCount === 1 ? " is" : "s are"} hidden because{" "}
+                    {hiddenUnreadyCount === 1 ? "it is" : "they are"} not ready for grading (files still syncing,
+                    missing or rejected, exam scan not finalized, or a newer submission syncing).{" "}
+                    <Button size="2xs" variant="ghost" onClick={recheckReadiness}>
+                      Re-check
+                    </Button>
+                  </Text>
+                ) : null}
                 {errors.submission_id && (
                   <Text color="red.500" fontSize="sm">
                     {errors.submission_id.message}
@@ -703,12 +821,13 @@ export default function AssignReviewModal({
                       isLoading={
                         isLoadingCourseUsers ||
                         isLoadingGradingConflicts ||
+                        (!roleCapabilitiesReady && !roleCapabilitiesFailed) ||
                         (!!selectedSubmissionId && isLoadingSubmissions)
                       }
                       placeholder={
                         selectedSubmissionId ? "Select Assignee..." : "Select Submission first to see Assignees"
                       }
-                      isDisabled={!selectedSubmissionId || isLoadingCourseUsers || isLoadingGradingConflicts}
+                      isDisabled={!assigneeOptionsLoaded}
                       onChange={(option) => field.onChange(option?.value)}
                       value={assigneeOptions.find((opt) => opt.value === field.value)}
                       chakraStyles={{ menu: (provided) => ({ ...provided, zIndex: 9999 }) }}
@@ -718,6 +837,12 @@ export default function AssignReviewModal({
                 {errors.assignee_profile_id && (
                   <Text color="red.500" fontSize="sm">
                     {errors.assignee_profile_id.message}
+                  </Text>
+                )}
+                {roleCapabilitiesFailed && (
+                  <Text color="fg.error" fontSize="sm">
+                    Staff grading permissions could not be loaded, so no one can be given a review. Refresh the page to
+                    retry.
                   </Text>
                 )}
               </Field>
@@ -740,7 +865,11 @@ export default function AssignReviewModal({
                             ? "No rubric specified for this assignment"
                             : "Select Rubric..."
                       }
-                      onChange={(option) => field.onChange(option?.value)}
+                      onChange={(option) => {
+                        // Parts belong to one rubric; the database refuses another rubric's parts.
+                        if (option?.value !== field.value) setValue("rubric_part_ids", []);
+                        field.onChange(option?.value);
+                      }}
                       value={rubricOptions.find((opt) => opt.value === field.value)}
                       chakraStyles={{ menu: (provided) => ({ ...provided, zIndex: 9999 }) }}
                     />

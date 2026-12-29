@@ -3,9 +3,12 @@
  */
 
 import {
+  planColumnRelease,
+  staffOnlySwitchProblem,
   buildGradebookSchemaRpcPlan,
   computeGradebookSchemaDiff,
   GRADEBOOK_SCHEMA_VERSION,
+  parseStrictIsoTimestamp,
   preflightGradebookSchemaPlan,
   validateGradebookSchema,
   type CurrentGradebookState,
@@ -506,17 +509,15 @@ describe("gradebookSchema", () => {
       ]
     });
 
-    it("warns when the prefix reads a column a rule-managed standing column cannot load", () => {
+    it("does not warn when the prefix reads a column: the recalculation loads it for every column", () => {
+      // Review of ace3cbf4: prefix values are dependencies only of the columns that read them, and
+      // prefixReadDependencies loads what the prefix reads for rule-managed standings as well.
       const current = makeCurrentState();
       const desired = docWithPrefix(current, 'x = gradebook_columns("assignment-hw1")');
       const diff = computeGradebookSchemaDiff(current, desired, { prune: false });
       const preflight = preflightGradebookSchemaPlan(current, desired, diff, tools);
       expect(preflight.errors).toEqual([]);
-      expect(preflight.warnings).toContainEqual(
-        expect.stringContaining(
-          'expression_prefix reads "assignment-hw1", but rule-managed standing column(s) "topic-coupling"'
-        )
-      );
+      expect(preflight.warnings.filter((w) => w.includes("expression_prefix"))).toEqual([]);
     });
 
     it("does not warn for a prefix that reads no columns", () => {
@@ -1098,5 +1099,239 @@ describe("gradebookSchema", () => {
         { id: 1, slug: "assignment-hw1", set: {}, visibility: { released: false, instructor_only: true } }
       ]);
     });
+
+    it("validates, diffs, and plans closes_at on columns", () => {
+      const invalid = validateGradebookSchema({
+        schema_version: 1,
+        columns: [{ slug: "c-1", name: "C1", max_score: 100, closes_at: "not-a-date" }]
+      });
+      expect(invalid.valid).toBe(false);
+      expect(invalid.errors.join(" ")).toMatch(/closes_at/);
+
+      const current = makeCurrentState();
+      const timedState = {
+        ...current,
+        columns: current.columns.map((c, idx) => (idx === 0 ? { ...c, closes_at: "2027-02-18T23:59:59.000Z" } : c))
+      };
+      // Same instant with different timezone offset produces no diff
+      const sameInstantDoc: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: timedState.columns.map((c, idx) => ({
+          slug: c.slug,
+          name: c.name,
+          closes_at: idx === 0 ? "2027-02-18T18:59:59-05:00" : (c.closes_at ?? null)
+        }))
+      };
+      expect(computeGradebookSchemaDiff(timedState, sameInstantDoc).columns_to_update).toHaveLength(0);
+
+      // Updating closes_at and adding a new timed column flows through preflight and RPC plan
+      const updatedDoc: GradebookSchemaDocument = {
+        schema_version: 1,
+        columns: [
+          ...timedState.columns.map((c, idx) => ({
+            slug: c.slug,
+            name: c.name,
+            closes_at: idx === 0 ? "2027-03-01T00:00:00Z" : (c.closes_at ?? null)
+          })),
+          { slug: "new-timed", name: "New Timed", max_score: 10, closes_at: "2027-04-01T00:00:00Z" }
+        ]
+      };
+      const diff = computeGradebookSchemaDiff(timedState, updatedDoc);
+      expect(diff.columns_to_update).toHaveLength(1);
+      expect(diff.columns_to_update[0].changed_fields).toContain("closes_at");
+      const preflight = preflightGradebookSchemaPlan(timedState, updatedDoc, diff, tools);
+      expect(preflight.errors).toEqual([]);
+      const rpc = buildGradebookSchemaRpcPlan(timedState, updatedDoc, diff, preflight, 77);
+      expect(rpc.columns_update[0].set.closes_at).toBe("2027-03-01T00:00:00Z");
+      expect(rpc.columns_create.find((c) => c.slug === "new-timed")?.closes_at).toBe("2027-04-01T00:00:00Z");
+    });
+
+    it("Codex #10: rejects removing grading_policy when a retained column calls grading_policy()", () => {
+      const base = makeCurrentState();
+      const withPolicy = {
+        ...base,
+        gradebook: {
+          ...base.gradebook,
+          grading_policy: {
+            version: 1,
+            bonus_projection_mode: "assume_available",
+            modifiers: [],
+            tiers: [
+              {
+                grade: "A",
+                requirements: [
+                  {
+                    kind: "count_at_least",
+                    targets: ["assignment-hw1"],
+                    threshold: { op: ">=", value: 90 },
+                    min_count: 1
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        columns: [
+          ...base.columns,
+          {
+            id: 99,
+            slug: "policy-grade",
+            name: "Policy Grade",
+            description: null,
+            max_score: 11,
+            score_expression: 'grading_policy("earned")',
+            render_expression: "grading_policy_label(score)",
+            released: false,
+            instructor_only: false,
+            show_max_score: false,
+            show_calculated_ranges: false,
+            sort_order: 99,
+            group_id: null,
+            topic_id: null,
+            attempt_number: null,
+            assignment_backed: false,
+            dependencies: { gradebook_columns: [1] }
+          }
+        ]
+      };
+      const removingPolicy: GradebookSchemaDocument = {
+        schema_version: 1,
+        gradebook: {
+          name: withPolicy.gradebook.name,
+          grading_policy: null
+        },
+        columns: withPolicy.columns.map((c) => ({ slug: c.slug, name: c.name }))
+      };
+      const diff = computeGradebookSchemaDiff(withPolicy, removingPolicy);
+      const preflight = preflightGradebookSchemaPlan(withPolicy, removingPolicy, diff, tools);
+      expect(preflight.errors.join("\n")).toMatch(/policy-grade.*grading_policy/i);
+    });
+
+    it("#35: parseStrictIsoTimestamp and closes_at validation reject impossible calendar dates while preserving valid offsets and null", () => {
+      // Valid timestamps with Z and explicit offsets (including leap day 2028-02-29)
+      for (const validTs of [
+        "2027-03-19T12:00:00Z",
+        "2027-03-19T12:00:00.123Z",
+        "2027-03-19T12:00:00+05:00",
+        "2027-03-19T12:00:00-04:00",
+        "2027-03-19T12:00:00.123456+00:00",
+        "2028-02-29T23:59:59Z"
+      ]) {
+        expect(parseStrictIsoTimestamp(validTs)).not.toBeNull();
+        const res = validateGradebookSchema({
+          schema_version: 1,
+          columns: [{ slug: "c-1", name: "C1", max_score: 100, closes_at: validTs }]
+        });
+        expect(res.valid).toBe(true);
+        expect(res.schema?.columns[0]?.closes_at).toBe(validTs);
+      }
+
+      // Explicit null clears closes_at
+      const cleared = validateGradebookSchema({
+        schema_version: 1,
+        columns: [{ slug: "c-1", name: "C1", max_score: 100, closes_at: null }]
+      });
+      expect(cleared.valid).toBe(true);
+      expect(cleared.schema?.columns[0]?.closes_at).toBeNull();
+
+      // Impossible calendar dates (would roll over in JS Date.parse), invalid times/offsets, missing timezone
+      for (const badTs of [
+        "2027-02-30T12:00:00Z",
+        "2027-02-29T12:00:00Z",
+        "2027-04-31T00:00:00+00:00",
+        "2027-13-01T00:00:00Z",
+        "2027-03-19T25:00:00Z",
+        "2027-03-19T12:00:00+25:00",
+        "2027-03-19T12:00:00",
+        "2027-03-19",
+        "not-a-date",
+        ""
+      ]) {
+        expect(parseStrictIsoTimestamp(badTs)).toBeNull();
+        const res = validateGradebookSchema({
+          schema_version: 1,
+          columns: [{ slug: "c-1", name: "C1", max_score: 100, closes_at: badTs }]
+        });
+        expect(res.valid).toBe(false);
+        expect(res.errors.join(" ")).toMatch(/closes_at/);
+      }
+    });
+  });
+});
+
+// Review on #809, item 2: `gradebook columns release` decides by the private cells for normal columns.
+describe("planColumnRelease", () => {
+  const col = (
+    id: number,
+    extra: { released?: boolean; instructor_only?: boolean; score_expression?: string } = {}
+  ) => ({
+    id,
+    released: extra.released ?? false,
+    instructor_only: extra.instructor_only ?? false,
+    score_expression: extra.score_expression ?? null
+  });
+  const ids = (cols: { id: number }[]) => cols.map((c) => c.id);
+
+  it("unreleases a partly released normal column whose flag is already false", () => {
+    // Section A was released per student; the column flag stayed false.
+    const plan = planColumnRelease([col(1)], false, new Set([1]));
+    expect(ids(plan.toChange)).toEqual([1]);
+  });
+
+  it("releases a partly unreleased normal column whose flag is already true", () => {
+    const plan = planColumnRelease([col(1, { released: true })], true, new Set([1]));
+    expect(ids(plan.toChange)).toEqual([1]);
+  });
+
+  it("leaves a normal column whose cells all match", () => {
+    const plan = planColumnRelease([col(1, { released: true })], true, new Set());
+    expect(ids(plan.unchanged)).toEqual([1]);
+  });
+
+  it("goes by the column flag for calculated columns and always releases staff-only ones", () => {
+    const plan = planColumnRelease(
+      [
+        col(2, { score_expression: "1" }),
+        col(3, { score_expression: "1", released: true }),
+        col(4, { instructor_only: true })
+      ],
+      true,
+      new Set([2, 3, 4])
+    );
+    expect(ids(plan.toChange)).toEqual([2, 4]);
+    expect(ids(plan.unchanged)).toEqual([3]);
+  });
+});
+
+// Review of #809: `columns update --instructor-only` on a column released per student (column flag
+// still false) left those students' public cells holding the score.
+describe("staffOnlySwitchProblem", () => {
+  it("refuses a column released to some students while the column flag is false", () => {
+    expect(staffOnlySwitchProblem({ slug: "quiz", released: false, score_expression: null }, 3)).toBe(
+      'Column "quiz" is released to 3 students and cannot be marked instructor-only. Unrelease it first ("gradebook columns unrelease").'
+    );
+    expect(staffOnlySwitchProblem({ slug: "quiz", released: false, score_expression: null }, 1)).toContain(
+      "released to 1 student and"
+    );
+  });
+
+  it("refuses a column released as a whole, as before", () => {
+    expect(staffOnlySwitchProblem({ slug: "quiz", released: true, score_expression: null }, 0)).toContain(
+      "is currently released"
+    );
+  });
+
+  it("ignores a calculated column's cell flags, which only record whether a score exists", () => {
+    // CodeRabbit on #809: `gradebook columns unrelease` can't clear them, so refusing would block for good.
+    expect(
+      staffOnlySwitchProblem({ slug: "total", released: false, score_expression: 'assignments("hw")' }, 12)
+    ).toBeNull();
+    expect(
+      staffOnlySwitchProblem({ slug: "total", released: true, score_expression: 'assignments("hw")' }, 12)
+    ).toContain("is currently released");
+  });
+
+  it("allows a column released to nobody", () => {
+    expect(staffOnlySwitchProblem({ slug: "quiz", released: false, score_expression: null }, 0)).toBeNull();
   });
 });

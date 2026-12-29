@@ -3,7 +3,14 @@
 import { Label } from "@/components/ui/label";
 import { useColorMode } from "@/components/ui/color-mode";
 import { useAllStudentRoles } from "@/hooks/useCourseController";
-import { useGradebookColumns, useGradebookController, useGradebookExpressionPrefix } from "@/hooks/useGradebook";
+import {
+  useAssignmentReleaseSummary,
+  useGradebookColumns,
+  useGradebookController,
+  useGradebookExpressionPrefix,
+  useGradebookGradingPolicy
+} from "@/hooks/useGradebook";
+import type { GradebookGradingPolicyV1 } from "@/lib/gradebookGradingPolicy";
 import {
   evaluateForStudent,
   evaluateRenderExpression,
@@ -24,11 +31,27 @@ import { accessibleMonacoTheme, registerAccessibleMonacoThemes } from "@/compone
 import dynamic from "next/dynamic";
 import type * as MathJSType from "mathjs";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { LuArrowLeftRight, LuCheck, LuCircleAlert, LuMaximize2, LuMinimize2, LuUser } from "react-icons/lu";
+import {
+  LuArrowLeftRight,
+  LuCheck,
+  LuCircleAlert,
+  LuMaximize2,
+  LuMinimize2,
+  LuTriangleAlert,
+  LuUser
+} from "react-icons/lu";
+import { isReleasedArgumentWarnings } from "@/lib/gradebookExpressionDependencies";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import {
+  assignmentPublicScoresBySlug,
+  expressionsCallFunction,
+  type AssignmentPublicScoresBySlug
+} from "@/lib/gradebookReleaseStatus";
+import { createClient } from "@/utils/supabase/client";
+import * as Sentry from "@sentry/nextjs";
 
 const ExpressionMonacoEditor = dynamic(() => import("@monaco-editor/react").then((mod) => mod.default), {
   ssr: false,
@@ -89,6 +112,12 @@ function useLoadedMathJS(): { math: MathJSNS | null; loadError: string | null } 
   return { math, loadError };
 }
 
+// Allow partial hook mocks in unit tests that omit `useGradebookGradingPolicy`.
+const useOptionalGradingPolicy =
+  typeof useGradebookGradingPolicy === "function"
+    ? useGradebookGradingPolicy
+    : () => ({ policy: undefined as GradebookGradingPolicyV1 | null | undefined, raw: null, error: null });
+
 /**
  * Expression builder panel. Provides:
  *  - Live parse / dependency validation of the entered score expression.
@@ -147,8 +176,12 @@ export function ExpressionBuilder(props: Props) {
   );
 
   // Subscribe to `gradebooks.expression_prefix` (prepended to score & render
-  // expressions) so validation and preview re-run if another instructor edits it.
+  // expressions) and `gradebooks.grading_policy` so validation and preview
+  // re-run if another instructor edits either in the background.
   const expressionPrefix = useGradebookExpressionPrefix();
+  const { policy: subscribedGradingPolicy } = useOptionalGradingPolicy();
+  const gradingPolicy =
+    subscribedGradingPolicy !== undefined ? subscribedGradingPolicy : gradebookController.gradingPolicy;
 
   // In collapsed mode (or before any student exists in the class), still run a
   // lightweight runtime check so type/return-shape errors (e.g. sum(5) or a bare
@@ -158,6 +191,54 @@ export function ExpressionBuilder(props: Props) {
       ? selectedStudentId
       : selectedStudentId || sortedStudents[0]?.private_profile_id || "__validation_preview__";
   const hasRealSelectedStudent = isExpanded && Boolean(selectedStudentId);
+
+  // assignment_released(...) previews against the student's per-round public scores, loaded only
+  // when the expression or the prefix calls it. Keyed by student so a stale response never applies
+  // to another student.
+  // is_released(...) on a calculated or staff-only column is always false: warn, but allow saving.
+  const releaseCheckWarnings = useMemo(
+    () =>
+      math
+        ? isReleasedArgumentWarnings({
+            parse: (source) => math.parse(source),
+            expr: expression,
+            expressionPrefix,
+            columns: gradebookColumns
+          })
+        : [],
+    [math, expression, expressionPrefix, gradebookColumns]
+  );
+
+  const usesAssignmentReleased = expressionsCallFunction("assignment_released", [expression, expressionPrefix]);
+  const [assignmentRelease, setAssignmentRelease] = useState<{
+    studentId: string;
+    bySlug: AssignmentPublicScoresBySlug;
+  } | null>(null);
+  // The class release summary is refetched after reviews change (a few seconds after a release in
+  // another tab); each new summary refetches this student's release map too.
+  const releaseSummary = useAssignmentReleaseSummary();
+  useEffect(() => {
+    if (!usesAssignmentReleased || !selectedStudentId) return;
+    let cancelled = false;
+    createClient()
+      .from("submissions_with_reviews_by_round_for_assignment")
+      .select("assignment_slug, scores_by_round_public")
+      .eq("class_id", gradebookController.class_id)
+      .eq("student_private_profile_id", selectedStudentId)
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error) {
+          Sentry.captureException(error, { tags: { operation: "expression_builder_assignment_release" } });
+          return;
+        }
+        setAssignmentRelease({ studentId: selectedStudentId, bySlug: assignmentPublicScoresBySlug(data ?? []) });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [usesAssignmentReleased, selectedStudentId, gradebookController, releaseSummary]);
+  const assignmentReleaseForPreview =
+    assignmentRelease && assignmentRelease.studentId === validationStudentId ? assignmentRelease.bySlug : undefined;
 
   /**
    * When expanded, intermediates + hover spans are recomputed only after this
@@ -234,7 +315,8 @@ export function ExpressionBuilder(props: Props) {
         studentId: validationStudentId,
         editingColumnId,
         captureIntermediates: hasRealSelectedStudent && intermediatesCatchUp,
-        expressionPrefix
+        expressionPrefix,
+        assignmentRelease: assignmentReleaseForPreview
       });
     } catch (e) {
       return {
@@ -258,7 +340,9 @@ export function ExpressionBuilder(props: Props) {
     hasRealSelectedStudent,
     editingColumnId,
     expressionPrefix,
-    gradebookColumnsKey
+    gradebookColumnsKey,
+    gradingPolicy,
+    assignmentReleaseForPreview
   ]);
 
   useEffect(() => {
@@ -278,8 +362,15 @@ export function ExpressionBuilder(props: Props) {
       : undefined;
   const renderExpressionResult: RenderExpressionResult | null = useMemo(() => {
     if (!math) return null;
-    return evaluateRenderExpression(math, expressionPrefix, renderExpression, rawScore, maxScore ?? undefined);
-  }, [math, expressionPrefix, renderExpression, rawScore, maxScore]);
+    return evaluateRenderExpression(
+      math,
+      expressionPrefix,
+      renderExpression,
+      rawScore,
+      maxScore ?? undefined,
+      gradingPolicy
+    );
+  }, [math, expressionPrefix, renderExpression, rawScore, maxScore, gradingPolicy]);
 
   if (!isExpanded) {
     return (
@@ -317,6 +408,7 @@ export function ExpressionBuilder(props: Props) {
           expression={expression}
           showEvaluationResult={hasRealSelectedStudent}
         />
+        <ReleaseCheckWarnings warnings={releaseCheckWarnings} />
       </VStack>
     );
   }
@@ -422,6 +514,7 @@ export function ExpressionBuilder(props: Props) {
             expression={expression}
             showEvaluationResult={hasRealSelectedStudent}
           />
+          <ReleaseCheckWarnings warnings={releaseCheckWarnings} />
 
           {validation.evaluation?.incompleteValues && (
             <Box borderWidth="1px" borderColor="orange.300" rounded="sm" p={2} bg="orange.50">
@@ -728,6 +821,20 @@ function InlineLineAnnotatedEditor({
         </Box>
       )}
     </Box>
+  );
+}
+
+function ReleaseCheckWarnings({ warnings }: { warnings: readonly string[] }) {
+  if (warnings.length === 0) return null;
+  return (
+    <VStack align="stretch" gap={1} data-testid="expression-is-released-warning">
+      {warnings.map((w) => (
+        <HStack key={w} gap={1} color="orange.600" align="flex-start">
+          <Icon as={LuTriangleAlert} mt="2px" />
+          <Text fontSize="xs">{w}</Text>
+        </HStack>
+      ))}
+    </VStack>
   );
 }
 

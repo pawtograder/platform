@@ -45,10 +45,17 @@ brew install node@22 openbao jq git
 ## 3. VoiceOver AppleScript control + TCC grants
 
 ```sh
-npx @guidepup/setup
+# From a repo checkout, after `npm ci`:
+npx @guidepup/setup setup
+npx @guidepup/setup install
 ```
 
-This enables VoiceOver's AppleScript control (and the keyboard Commander the
+Both subcommands are required: `npx @guidepup/setup` alone only prints help.
+`install` reads the Guidepup version from the checkout's `node_modules` and
+downloads the matching VoiceOver settings. Without them the doctor reports
+"Failed to mount Guidepup preferences".
+
+`setup` enables VoiceOver's AppleScript control (and the keyboard Commander the
 landmark commands need). Then, in System Settings ▸ Privacy & Security, grant:
 
 - **Accessibility**: Terminal (for manual runs) AND the runner's
@@ -169,7 +176,7 @@ single read task before running the full suite. Promotion bar for enforcing
 
 ## 8. Maintenance
 
-- **After every macOS update**: re-run `npx @guidepup/setup`, re-grant the §3
+- **After every macOS update**: re-run both §3 setup commands, re-grant the §3
   TCC entries, re-check §4's Safari settings, run the doctor.
 - **secret_id rotation** (quarterly, or on suspicion): admin mints a new
   secret-id (§6), replace `~/.config/pawtograder/bao/secret_id`.

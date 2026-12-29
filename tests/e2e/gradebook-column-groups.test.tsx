@@ -13,6 +13,7 @@ import {
   GRADEBOOK_VIEWPORT,
   gradebookScreenshot,
   headerUnits,
+  headerUnitTitles,
   openColumnMenu,
   openInstructorGradebook,
   scrollTableHome,
@@ -45,14 +46,15 @@ test.describe("Gradebook column groups (existing course)", () => {
 
     // Today's heuristic, quirks included: the quiz-3 hole splits Quiz in two, and the first slug
     // token labels the AI usage logs "Ais".
-    expect(await headerUnits(page)).toEqual([
-      "4 Labs...",
-      "3 Assignments...",
-      "2 Exams...",
-      "2 Quizzes...",
-      "2 Quizzes...",
-      "2 Ais...",
-      "2 Averages..."
+    expect(await headerUnits(page)).toEqual(["Labs", "Assignments", "Exams", "Quizzes", "Quizzes", "Ais", "Averages"]);
+    expect(await headerUnitTitles(page)).toEqual([
+      "Labs · 4 columns",
+      "Assignments · 3 columns",
+      "Exams · 2 columns",
+      "Quizzes · 2 columns",
+      "Quizzes · 2 columns",
+      "Ais · 2 columns",
+      "Averages · 2 columns"
     ]);
     await gradebookScreenshot(page, "gradebook-groups-legacy-collapsed");
   });
@@ -96,13 +98,13 @@ test.describe("Gradebook column groups (existing course)", () => {
     ]);
 
     await openInstructorGradebook(page, fixture.course.id);
-    expect(await headerUnits(page)).toEqual([
-      "4 Labs...",
-      "3 Assignments...",
-      "2 Exams...",
-      "4 Quizzes...",
-      "2 AI Usage Logs...",
-      "2 Averages..."
+    expect(await headerUnitTitles(page)).toEqual([
+      "Labs · 4 columns",
+      "Assignments · 3 columns",
+      "Exams · 2 columns",
+      "Quizzes · 4 columns",
+      "AI Usage Logs · 2 columns",
+      "Averages · 2 columns"
     ]);
     await gradebookScreenshot(page, "gradebook-groups-stored-collapsed");
 
@@ -123,7 +125,7 @@ test.describe("Gradebook column groups (existing course)", () => {
     await groupDialog.getByLabel("New group name").fill("Participation");
     await groupDialog.getByRole("button", { name: "Save" }).click();
     await expect(groupDialog).toBeHidden();
-    await expect.poll(() => headerUnits(page)).toContain("1 Participation...");
+    await expect.poll(() => headerUnits(page)).toContain("Participation");
 
     // Rename from the group header menu.
     await tableRegion(page).getByRole("button", { name: "Group options for Exams" }).click();
@@ -131,7 +133,7 @@ test.describe("Gradebook column groups (existing course)", () => {
     const renameDialog = page.getByRole("dialog", { name: "Rename group" });
     await renameDialog.getByLabel("Group name").fill("Midterms");
     await renameDialog.getByRole("button", { name: "Rename" }).click();
-    await expect.poll(() => headerUnits(page)).toContain("2 Midterms...");
+    await expect.poll(() => headerUnits(page)).toContain("Midterms");
 
     // Names are unique per gradebook, ignoring case.
     await tableRegion(page).getByRole("button", { name: "Group options for Midterms" }).click();
@@ -149,7 +151,7 @@ test.describe("Gradebook column groups (existing course)", () => {
       .getByRole("dialog", { name: /Delete group/ })
       .getByRole("button", { name: "Delete group" })
       .click();
-    await expect.poll(() => headerUnits(page)).not.toContain("1 Participation...");
+    await expect.poll(() => headerUnits(page)).not.toContain("Participation");
     await expect(tableRegion(page).getByText("Attendance", { exact: true })).toBeVisible();
 
     await waitForToastsGone(page);
@@ -251,8 +253,9 @@ test.describe("Gradebook column groups (existing course)", () => {
     await page.goto(`/course/${fixture.course.id}/gradebook`);
     const region = page.getByRole("region", { name: "Student Gradebook" });
     await expect(region).toBeVisible({ timeout: 60_000 });
-    await expect(region.getByRole("button", { name: "4 Quizzes..." })).toBeVisible();
-    await expect(region.getByRole("button", { name: "2 AI Usage Logs..." })).toBeVisible();
+    // The name and the count are separate: no "4 Quizzes..." prefix or trailing dots.
+    await expect(region.getByRole("button", { name: /^Quizzes\s*4 items$/ })).toBeVisible();
+    await expect(region.getByRole("button", { name: /^AI Usage Logs\s*2 items$/ })).toBeVisible();
     await expect(region.getByText("Curve (staff only)")).toHaveCount(0);
     await expect(region.getByText("Curve Adjustment")).toHaveCount(0);
     await visualScreenshot(page, "gradebook-groups-student-whatif");

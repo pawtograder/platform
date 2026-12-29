@@ -2,8 +2,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
-import { all, create } from "npm:mathjs";
-import { minimatch } from "npm:minimatch";
+import { extractDependenciesFromExpression } from "./dependencies.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 
 type ColumnRow = {
@@ -15,48 +14,6 @@ type ColumnRow = {
 };
 
 type AssignmentRow = { id: number; slug: string | null };
-
-function extractDependenciesFromExpression(
-  expr: string,
-  availableAssignments: Array<{ id: number; slug: string }>,
-  availableColumns: Array<{ id: number; slug: string }>
-): { assignments?: number[]; gradebook_columns?: number[] } | null {
-  if (!expr) return null;
-
-  const math = create(all);
-  const exprNode = math.parse(expr);
-  const dependencies: Record<string, Set<number>> = {};
-
-  exprNode.traverse(
-    (node: { type: string; fn?: { name: string }; args?: Array<{ type: string; value?: unknown }> }) => {
-      if (node.type === "FunctionNode" && node.fn) {
-        const functionName = node.fn.name;
-        if (functionName === "assignments" || functionName === "gradebook_columns") {
-          const args = node.args ?? [];
-          if (args[0]?.type === "ConstantNode") {
-            const argVal = args[0].value;
-            if (typeof argVal === "string") {
-              const pool = functionName === "assignments" ? availableAssignments : availableColumns;
-              const matching = pool.filter((d) => minimatch(d.slug, argVal));
-              if (matching.length > 0) {
-                if (!dependencies[functionName]) dependencies[functionName] = new Set<number>();
-                matching.forEach((d) => dependencies[functionName].add(d.id));
-              }
-            }
-          }
-        }
-      }
-    }
-  );
-
-  const flattened: Record<string, number[]> = {};
-  for (const [fn, ids] of Object.entries(dependencies)) {
-    flattened[fn] = Array.from(ids);
-  }
-  return Object.keys(flattened).length === 0
-    ? null
-    : (flattened as { assignments?: number[]; gradebook_columns?: number[] });
-}
 
 function normalized(dep: { assignments?: number[]; gradebook_columns?: number[] } | null) {
   if (!dep) return null;
@@ -122,6 +79,19 @@ Deno.serve(async (req) => {
     .filter((a: AssignmentRow) => a.slug !== null)
     .map((a: AssignmentRow) => ({ id: a.id, slug: a.slug as string }));
 
+  const { data: gradebook, error: gradebookError } = await admin
+    .from("gradebooks")
+    .select("expression_prefix")
+    .eq("id", gradebookId)
+    .maybeSingle();
+  if (gradebookError) {
+    return new Response(JSON.stringify({ error: "Failed to load gradebook" }), {
+      headers: { "Content-Type": "application/json" },
+      status: 500
+    });
+  }
+  const expressionPrefix = gradebook?.expression_prefix ?? null;
+
   const { data: allColumns, error: columnsError } = await admin
     .from("gradebook_columns")
     .select("id, slug, score_expression, dependencies, max_score")
@@ -154,62 +124,40 @@ Deno.serve(async (req) => {
     (c) => c.score_expression !== null && c.id !== excludeColumnId
   );
 
-  let updated = 0;
+  // Work out every changed column first, then store them all and queue their student rows in one
+  // transaction (gradebook_columns_set_dependencies_and_recalculate). Queueing after the stored
+  // dependencies, in a separate call, could lose the recalculation: if it failed, a retry would see
+  // the dependencies unchanged and skip the column, leaving its grades stale. The recalculation
+  // covers scores set on a new dependency column before its dependents' dependencies listed it.
+  const changes: Array<{ id: number; dependencies: { assignments?: number[]; gradebook_columns?: number[] } | null }> =
+    [];
   for (const col of targetColumns) {
     const expr = col.score_expression as string;
-    const deps = extractDependenciesFromExpression(expr, validAssignments, validColumns);
+    const deps = extractDependenciesFromExpression(expr, expressionPrefix, validAssignments, validColumns);
+    if (deps === undefined) continue;
     const current = normalized(col.dependencies);
     const next = normalized(deps);
-    const changed = JSON.stringify(current) !== JSON.stringify(next);
-    if (changed) {
+    if (JSON.stringify(current) !== JSON.stringify(next)) {
       console.log(
         `Updating dependencies for column ${col.id} (${col.slug}): ${JSON.stringify(current)} -> ${JSON.stringify(next)}`
       );
-      const { error: updateError } = await admin
-        .from("gradebook_columns")
-        .update({ dependencies: next })
-        .eq("id", col.id);
-      if (updateError) {
-        return new Response(JSON.stringify({ error: `Failed to update dependencies for column ${col.id}` }), {
-          headers: { "Content-Type": "application/json" },
-          status: 500
-        });
-      }
-      updated++;
-
-      // After updating dependencies, enqueue recalculation for all student rows
-      // of this column. This handles the race where scores were set on the new
-      // dependent column BEFORE the dependencies were updated — those scores
-      // would have been excluded from the calculation.
-      const { data: studentRows, error: studentRowsError } = await admin
-        .from("gradebook_column_students")
-        .select("class_id, gradebook_id, student_id, is_private")
-        .eq("gradebook_column_id", col.id);
-      if (studentRowsError) {
-        return new Response(JSON.stringify({ error: `Failed to load rows for column ${col.id}` }), {
-          headers: { "Content-Type": "application/json" },
-          status: 500
-        });
-      }
-
-      const { error: enqueueError } = await admin.rpc("enqueue_gradebook_row_recalculation_batch", {
-        p_rows:
-          studentRows?.map((r) => ({
-            class_id: r.class_id,
-            gradebook_id: r.gradebook_id,
-            student_id: r.student_id,
-            is_private: r.is_private,
-            source: "deps_update",
-            source_column_id: null
-          })) ?? []
-      });
-      if (enqueueError) {
-        return new Response(JSON.stringify({ error: `Failed to enqueue recalculation for column ${col.id}` }), {
-          headers: { "Content-Type": "application/json" },
-          status: 500
-        });
-      }
+      changes.push({ id: col.id, dependencies: next });
     }
+  }
+
+  let updated = 0;
+  if (changes.length > 0) {
+    const { data, error } = await admin.rpc("gradebook_columns_set_dependencies_and_recalculate", {
+      p_gradebook_id: gradebookId,
+      p_columns: changes
+    });
+    if (error) {
+      return new Response(JSON.stringify({ error: "Failed to update dependencies for the changed columns" }), {
+        headers: { "Content-Type": "application/json" },
+        status: 500
+      });
+    }
+    updated = data ?? 0;
   }
 
   return new Response(JSON.stringify({ updated }), {

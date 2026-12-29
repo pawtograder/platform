@@ -166,10 +166,10 @@ test.describe("Writes refused by RLS surface an error", () => {
     // Wait for the loaded row to reach the form, so Save sends a real UPDATE for this id.
     await expect(page.getByLabel("Title", { exact: false }).first()).toHaveValue(assignment.title);
     // The self-evaluation settings load in a second query (edit/page.tsx). Until they arrive,
-    // eval_config is empty, its `required` check fails, and Save never submits: the form only
-    // marks "Require self-evaluation" invalid. That was the chromium flake on 7dd3dde6. insertAssignment
-    // creates the settings with enabled: true, so "use_eval" means they reached the form.
-    await expect(page.locator('select[name="eval_config"]:visible').first()).toHaveValue("use_eval");
+    // the save skips them. insertAssignment turns self-evaluation on, so wait for the form to show it.
+    await expect(
+      page.getByRole("group", { name: "Self-evaluation", exact: true }).filter({ visible: true })
+    ).not.toContainText(/Loading|Off\./);
 
     // The page is open; now take manage_assignments away, as an instructor editing the role would.
     await revokeCapability("manage_assignments");
@@ -177,7 +177,7 @@ test.describe("Writes refused by RLS surface an error", () => {
     // The visual-test fixture hides the toaster (display:none); turn it off so the toast is visible.
     await page.evaluate(() => document.documentElement.removeAttribute("data-visual-tests"));
     await page
-      .locator("button:visible", { hasText: /^Save$/ })
+      .locator("button:visible", { hasText: /^Save changes$/ })
       .first()
       .click();
 

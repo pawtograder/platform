@@ -79,7 +79,7 @@ test.describe("extension controls gated by grant_extensions", () => {
 
   async function expectSettingsLink(page: Page, visible: boolean) {
     await page.getByRole("button", { name: "Course Settings" }).first().click();
-    await expect(page.getByRole("menuitem", { name: "Discord" })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "Integrations" })).toBeVisible();
     await expect(page.getByRole("menuitem", { name: "Due Date Extensions" })).toHaveCount(visible ? 1 : 0);
     await page.keyboard.press("Escape");
   }

@@ -170,7 +170,9 @@ async function runStatsUpdate(
 
   // A private thread whose Discord message is still up (its delete failed, or a worker from before
   // delete_message dead-lettered it during a rollout) gets its delete queued again (#1010). The
-  // tracking row stays until the worker has deleted the message, so this stops once it has.
+  // tracking row stays until the worker has deleted the message, so this stops once it has. A delete
+  // that failed terminally (the bot lost access to the channel) is marked on the row and queued here
+  // again only after a staggered week, in case access has come back.
   const { data: deletesQueued, error: deletesError } = await supabase.rpc("queue_discussion_discord_deletes", {});
   if (deletesError) {
     console.error(

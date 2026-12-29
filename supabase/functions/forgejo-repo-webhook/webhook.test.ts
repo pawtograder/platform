@@ -1050,3 +1050,12 @@ Deno.test("handleForgejoPush rejects a former group member who is still enrolled
   assertEquals(scope.getScopeData().tags.skipped_reason, "dropped_student_push");
   assertEquals(scope.getScopeData().tags.enrollment_check_reason, "pusher_not_in_group");
 });
+
+Deno.test("handleForgejoPush forwards assignment group_config to createPushDirectSubmission", async () => {
+  const t = pushDirectTables({ profile_id: "student-profile", assignment_group_id: null }, { group_config: "groups" });
+  const { client } = fakeSupabase(t);
+  const { deps, submissions } = pushDirectDeps();
+  await handleForgejoPush(client, fromForgejoPush(forgejoPayload()), new Sentry.Scope(), deps);
+  assertEquals(submissions.length, 1);
+  assertEquals(submissions[0].opts.groupConfig, "groups");
+});
