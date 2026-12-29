@@ -1,5 +1,6 @@
 /**
- * reviews.* CLI commands — reviews.list (cli:read), reviews.assign (cli:write).
+ * reviews.* CLI commands — reviews.list (cli:read), reviews.assign and
+ * reviews.assign_csv (cli:write).
  */
 
 import { createAuthenticatedSupabaseClient, type MCPAuthContext } from "../../_shared/MCPAuth.ts";
@@ -26,13 +27,14 @@ import {
   allocateRoundRobin,
   buildActiveSubmissionIndex,
   findCoverageConflicts,
-  flattenExistingCoverage,
+  flattenExistingCoverageWithStaleness,
   planStaleRetargets,
   reconcileRetargetOutcome,
   summarizeLoad,
   type BlockedStaleRow,
   type DraftAssignment,
-  type ExistingAssignmentRow
+  type ExistingAssignmentRow,
+  type StaleAwareCoverage
 } from "../utils/reviewAllocation.ts";
 import { resolveDueDate } from "../utils/zonedDate.ts";
 import {
@@ -42,6 +44,11 @@ import {
   type CsvResolutionContext,
   type CsvRosterEntry
 } from "../../_shared/csvReviewAssignment.ts";
+import {
+  findUnreadyActiveSubmissionIds,
+  SubmissionReadinessCheckError,
+  type ReadinessClient
+} from "../../_shared/submissionReadiness.ts";
 import { pageAll, UUID_IN_BATCH_SIZE } from "../utils/paging.ts";
 import { CLICommandError } from "../errors.ts";
 import type { AssignmentRow, CLIResponse } from "../types.ts";
@@ -78,7 +85,8 @@ interface ReviewsAssignParams {
   drafts?: unknown;
   /**
    * CSV text with `student_email,grader_email[,rubric_part]` rows, resolved by the resolver the
-   * Bulk Assign Grading page uses (`_shared/csvReviewAssignment.ts`).
+   * Bulk Assign Grading page uses (`_shared/csvReviewAssignment.ts`). Accepted only by
+   * `reviews.assign_csv`; `reviews.assign` refuses it (see {@link handleReviewsAssignCsv}).
    */
   csv?: unknown;
   dry_run?: boolean;
@@ -414,6 +422,20 @@ async function loadExistingCoverage(
   assignmentId: number,
   rubricId: number
 ): Promise<DraftAssignment[]> {
+  return (await loadStaleAwareCoverage(supabase, assignmentId, rubricId)).map(
+    ({ assignee_profile_id, submission_id, rubric_part_id }) => ({ assignee_profile_id, submission_id, rubric_part_id })
+  );
+}
+
+/**
+ * {@link loadExistingCoverage}, keeping the superseded submission each stale entry still points at,
+ * so the CSV resolver reports it as `stale_assignment` instead of as the grader's active work.
+ */
+async function loadStaleAwareCoverage(
+  supabase: ReturnType<typeof getAdminClient>,
+  assignmentId: number,
+  rubricId: number
+): Promise<StaleAwareCoverage[]> {
   const rows = await fetchReviewAssignments(supabase, assignmentId, FETCH_ALL, { rubricId });
 
   // Only pay for the index when something is actually stale. `fetchReviewAssignments`
@@ -443,7 +465,7 @@ async function loadExistingCoverage(
     activeByOwner = buildActiveSubmissionIndex(active);
   }
 
-  return flattenExistingCoverage(
+  return flattenExistingCoverageWithStaleness(
     rows.map((row) => ({
       assignee: row.assignee_profile_id as string,
       rawSubmissionId: row.submission_id as number,
@@ -503,6 +525,40 @@ function describeDeadlineRestore(deadlines: ReadonlyMap<number, string>): string
 }
 
 async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
+  // A CSV goes to reviews.assign_csv. Ignoring it here would fall through to round-robin
+  // allocation across the whole class, which is what an older deployment of this function did
+  // with a `csv` it did not know; refusing it keeps a mismatched CLI from doing the same.
+  if (params.csv !== undefined && params.csv !== null) {
+    throw new CLICommandError(
+      "reviews.assign does not take csv; send the CSV to reviews.assign_csv (pawtograder reviews assign --csv)",
+      400
+    );
+  }
+  return runReviewsAssign(ctx, params, false);
+}
+
+/**
+ * reviews.assign_csv — `pawtograder reviews assign --csv`: assigns graders from a
+ * `student_email,grader_email[,rubric_part]` CSV through `bulk_assign_reviews`.
+ *
+ * A separate command rather than a `csv` parameter on reviews.assign: the CLI is published
+ * independently of this function, and a deployment that predates CSV support ignored the unknown
+ * parameter and ran round-robin allocation over the whole class. Such a deployment rejects this
+ * command name as unknown before anything is written.
+ */
+async function handleReviewsAssignCsv(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
+  if (typeof params.csv !== "string" || params.csv.trim() === "") {
+    throw new CLICommandError("csv is required: the text of a student_email,grader_email[,rubric_part] file", 400);
+  }
+  return runReviewsAssign(ctx, params, true);
+}
+
+async function runReviewsAssign(
+  ctx: MCPAuthContext,
+  params: Record<string, unknown>,
+  /** Resolve `params.csv` (reviews.assign_csv) instead of `drafts` or round-robin allocation. */
+  fromCsv: boolean
+): Promise<CLIResponse> {
   const p = params as unknown as ReviewsAssignParams;
   if (!p.class) throw new CLICommandError("class is required");
   if (!p.assignment) throw new CLICommandError("assignment is required");
@@ -581,7 +637,7 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   /** Per-row resolution of a `csv` request, returned so the operator sees every row's outcome. */
   let csvReport: (CsvResolution & { ignored_columns: string[] }) | null = null;
 
-  if (p.csv !== undefined && p.csv !== null) {
+  if (fromCsv) {
     if (p.drafts !== undefined && p.drafts !== null) {
       throw new CLICommandError("csv and drafts cannot be combined; pass one or the other", 400);
     }
@@ -983,7 +1039,7 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
           dry_run: false,
           result: null,
           message:
-            csvReport.summary.error > 0
+            csvReport.summary.error > 0 || csvReport.summary.stale_assignment > 0
               ? "Nothing to assign: no CSV row resolved to new work. See the row errors."
               : "Nothing to assign: every CSV row is already assigned to its grader."
         }
@@ -1277,16 +1333,38 @@ async function loadCsvResolutionContext(
     profile_id: string | null;
     assignment_group_id: number | null;
     ingestion_pending: boolean | null;
+    submitted_via: string | null;
+    run_number: number | null;
   }>(
     () =>
       supabase
         .from("submissions")
-        .select("id, profile_id, assignment_group_id, ingestion_pending")
+        .select("id, profile_id, assignment_group_id, ingestion_pending, submitted_via, run_number")
         .eq("assignment_id", assignmentId)
         .eq("is_active", true)
         .order("id", { ascending: true }),
     "Failed to load submissions"
   );
+
+  // The readiness rules the page applies and bulk_assign_reviews enforces, not just
+  // ingestion_pending: an upload with no files or an unfinalized exam scan is skipped by the RPC
+  // too, and a preview that called it ready would disagree with the write.
+  let unready: Set<number>;
+  try {
+    unready = await findUnreadyActiveSubmissionIds(
+      supabase as unknown as ReadinessClient,
+      activeSubmissions,
+      assignmentId
+    );
+  } catch (err) {
+    if (err instanceof SubmissionReadinessCheckError) {
+      throw new CLICommandError(
+        `Could not check whether the submissions are ready to grade (${err.message}); try again`,
+        503
+      );
+    }
+    throw err;
+  }
 
   const groupMembers = await pageAll<{ assignment_group_id: number; profile_id: string }>(
     () =>
@@ -1322,12 +1400,12 @@ async function loadCsvResolutionContext(
       id: s.id,
       profile_id: s.profile_id,
       assignment_group_id: s.assignment_group_id,
-      not_ready: s.ingestion_pending === true
+      not_ready: s.ingestion_pending === true || unready.has(s.id)
     })),
     groupMembers,
     gradingConflicts,
     rubricParts: parts ?? [],
-    existing: await loadExistingCoverage(supabase, assignmentId, rubricId)
+    existing: await loadStaleAwareCoverage(supabase, assignmentId, rubricId)
   };
 }
 
@@ -1471,4 +1549,10 @@ registerCommand({
   name: "reviews.assign",
   requiredScope: "cli:write",
   handler: handleReviewsAssign
+});
+
+registerCommand({
+  name: "reviews.assign_csv",
+  requiredScope: "cli:write",
+  handler: handleReviewsAssignCsv
 });

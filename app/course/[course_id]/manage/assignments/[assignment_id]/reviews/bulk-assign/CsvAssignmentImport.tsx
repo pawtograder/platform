@@ -25,6 +25,7 @@ const STATUS_LABEL: Record<CsvRowStatus, { label: string; palette: string }> = {
   ready: { label: "Will assign", palette: "green" },
   duplicate: { label: "Duplicate", palette: "gray" },
   already_assigned: { label: "Already assigned", palette: "blue" },
+  stale_assignment: { label: "On superseded submission", palette: "orange" },
   error: { label: "Error", palette: "red" }
 };
 
@@ -275,7 +276,8 @@ export default function CsvAssignmentImport({
               <Text fontSize="sm" role="status">
                 {resolution.summary.rows} row(s): {resolution.summary.ready} to assign,{" "}
                 {resolution.summary.already_assigned} already assigned, {resolution.summary.duplicate} duplicate,{" "}
-                {resolution.summary.error} with errors.
+                {resolution.summary.stale_assignment} on a superseded submission, {resolution.summary.error} with
+                errors.
               </Text>
               <Box overflowX="auto" maxH="480px" overflowY="auto">
                 <Table.Root size="sm" stickyHeader>
@@ -343,10 +345,10 @@ export default function CsvAssignmentImport({
                 >
                   Assign {resolution.drafts.length} review(s)
                 </Button>
-                {resolution.summary.error > 0 && (
+                {(resolution.summary.error > 0 || resolution.summary.stale_assignment > 0) && (
                   <Text fontSize="sm" color="fg.muted">
-                    Rows with errors are not assigned. Fix them and import the file again; rows already assigned are
-                    left alone.
+                    Rows with errors, and rows whose work is still assigned on a superseded submission, are not
+                    assigned. Fix them and import the file again; rows already assigned are left alone.
                   </Text>
                 )}
               </HStack>

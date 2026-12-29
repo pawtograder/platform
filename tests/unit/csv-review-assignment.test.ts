@@ -11,6 +11,13 @@
  * against its row instead of the row quietly disappearing.
  */
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { findUnreadyActiveSubmissionIds, type ReadinessClient } from "@/supabase/functions/_shared/submissionReadiness";
+import {
+  flattenExistingCoverage,
+  flattenExistingCoverageWithStaleness
+} from "@/supabase/functions/cli/utils/reviewAllocation";
 import {
   MAX_CSV_ROWS,
   normalizeCsvHeader,
@@ -429,5 +436,322 @@ describe("resolveCsvAssignments: existing assignments and re-runs", () => {
     );
     expect(result.rows.map((r) => r.status)).toEqual(["error", "error"]);
     expect(result.rows[1]!.errors[0]).toMatch(/already assigned to prof@school.edu/);
+  });
+});
+
+describe("resolveCsvAssignments: contradictory group mappings with an invalid grader (Codex P2)", () => {
+  it("fails both rows when a groupmate's grader also has a grading conflict, so the other is not assigned", () => {
+    // g2 has a grading conflict with carol. Leaving carol's row out of the contradiction check let
+    // bob's row through, assigning the group to g1 although the file also named g2.
+    const result = resolveCsvAssignments(
+      [row("bob@school.edu", "grader1@school.edu"), row("carol@school.edu", "grader2@school.edu")],
+      baseContext()
+    );
+    expect(result.drafts).toEqual([]);
+    expect(result.rows.map((r) => r.status)).toEqual(["error", "error"]);
+    expect(result.rows[0]!.errors.join(" ")).toMatch(/Members of the same group are mapped to different graders/);
+    expect(result.rows[1]!.errors.join(" ")).toMatch(/grading conflict/);
+    expect(result.rows[1]!.errors.join(" ")).toMatch(/Members of the same group are mapped to different graders/);
+  });
+
+  it("fails both rows when the other grader would be grading their own group's submission", () => {
+    // carol's row names bob, a member of the same group, who is also on staff.
+    const context = baseContext();
+    context.roster.push(entry("g-bob", "u-bob", "bob@school.edu", "grader"));
+    const result = resolveCsvAssignments(
+      [row("bob@school.edu", "grader1@school.edu"), row("carol@school.edu", "bob@school.edu")],
+      context
+    );
+    expect(result.drafts).toEqual([]);
+    expect(result.summary).toMatchObject({ ready: 0, error: 2 });
+    expect(result.rows[0]!.errors.join(" ")).toMatch(/different graders/);
+  });
+
+  it("fails both rows when the contradicting row's submission is not ready", () => {
+    const context = baseContext({
+      activeSubmissions: baseContext().activeSubmissions.map((sub) =>
+        sub.id === 102 ? { ...sub, not_ready: true } : sub
+      )
+    });
+    const result = resolveCsvAssignments(
+      [row("bob@school.edu", "grader1@school.edu"), row("carol@school.edu", "prof@school.edu")],
+      context
+    );
+    expect(result.drafts).toEqual([]);
+    expect(result.rows.every((r) => r.errors.some((m) => /different graders/.test(m)))).toBe(true);
+  });
+
+  it("fails a whole-rubric row alongside an invalid part row for the same submission", () => {
+    const result = resolveCsvAssignments(
+      [row("bob@school.edu", "grader1@school.edu"), row("carol@school.edu", "grader2@school.edu", "Design")],
+      baseContext()
+    );
+    expect(result.drafts).toEqual([]);
+    expect(result.rows[0]!.errors.join(" ")).toMatch(/both a whole-rubric row/);
+  });
+
+  it("does not count a row whose grader never resolved as a contradiction", () => {
+    const result = resolveCsvAssignments(
+      [row("bob@school.edu", "grader1@school.edu"), row("carol@school.edu", "nobody@school.edu")],
+      baseContext()
+    );
+    expect(result.rows.map((r) => r.status)).toEqual(["ready", "error"]);
+    expect(result.drafts).toEqual([{ assignee_profile_id: "g1", submission_id: 102, rubric_part_id: null }]);
+  });
+});
+
+describe("resolveCsvAssignments: assignments on superseded submissions (Codex P2)", () => {
+  it("reports the grader's stale assignment instead of calling the active submission already assigned", () => {
+    // alice resubmitted: g1's review still points at 99, which 101 superseded.
+    const result = resolveCsvAssignments(
+      [row("alice@school.edu", "grader1@school.edu")],
+      baseContext({
+        existing: [{ assignee_profile_id: "g1", submission_id: 101, rubric_part_id: null, stale_submission_id: 99 }]
+      })
+    );
+    expect(result.rows[0]!.status).toBe("stale_assignment");
+    expect(result.rows[0]!.errors.join(" ")).toMatch(/superseded submission 99, not on the current submission 101/);
+    expect(result.drafts).toEqual([]);
+    expect(result.summary).toMatchObject({ already_assigned: 0, stale_assignment: 1, error: 0 });
+  });
+
+  it("still reports active coverage as already assigned", () => {
+    const result = resolveCsvAssignments(
+      [row("alice@school.edu", "grader1@school.edu")],
+      baseContext({
+        existing: [{ assignee_profile_id: "g1", submission_id: 101, rubric_part_id: null, stale_submission_id: null }]
+      })
+    );
+    expect(result.rows[0]!.status).toBe("already_assigned");
+    expect(result.summary).toMatchObject({ already_assigned: 1, stale_assignment: 0 });
+  });
+
+  it("does not draft the active submission for another grader while a stale assignment holds the work", () => {
+    const result = resolveCsvAssignments(
+      [row("alice@school.edu", "grader1@school.edu"), row("bob@school.edu", "grader1@school.edu")],
+      baseContext({
+        existing: [{ assignee_profile_id: "g2", submission_id: 101, rubric_part_id: null, stale_submission_id: 99 }]
+      })
+    );
+    expect(result.rows[0]!.status).toBe("stale_assignment");
+    expect(result.rows[0]!.errors.join(" ")).toMatch(
+      /still assigned to grader2@school.edu on superseded submission 99/
+    );
+    expect(result.rows[1]!.status).toBe("ready");
+    expect(result.drafts).toEqual([{ assignee_profile_id: "g1", submission_id: 102, rubric_part_id: null }]);
+  });
+
+  it("applies rubric-part overlap: a stale part blocks only its own part, a stale whole rubric blocks every part", () => {
+    const partOnly = resolveCsvAssignments(
+      [
+        row("alice@school.edu", "grader1@school.edu", "Design"),
+        row("alice@school.edu", "grader1@school.edu", "Testing")
+      ],
+      baseContext({
+        existing: [{ assignee_profile_id: "g2", submission_id: 101, rubric_part_id: 1, stale_submission_id: 99 }]
+      })
+    );
+    expect(partOnly.rows.map((r) => r.status)).toEqual(["stale_assignment", "ready"]);
+    expect(partOnly.drafts).toEqual([{ assignee_profile_id: "g1", submission_id: 101, rubric_part_id: 2 }]);
+
+    const whole = resolveCsvAssignments(
+      [row("alice@school.edu", "grader1@school.edu", "Testing")],
+      baseContext({
+        existing: [{ assignee_profile_id: "g2", submission_id: 101, rubric_part_id: null, stale_submission_id: 99 }]
+      })
+    );
+    expect(whole.rows[0]!.status).toBe("stale_assignment");
+  });
+
+  it("gives a group duplicate the status of its stale first row", () => {
+    const result = resolveCsvAssignments(
+      [row("bob@school.edu", "grader1@school.edu"), row("carol@school.edu", "grader1@school.edu")],
+      baseContext({
+        existing: [{ assignee_profile_id: "g1", submission_id: 102, rubric_part_id: null, stale_submission_id: 98 }]
+      })
+    );
+    expect(result.rows.map((r) => r.status)).toEqual(["stale_assignment", "stale_assignment"]);
+    expect(result.drafts).toEqual([]);
+  });
+
+  it("keeps the superseded submission id when flattening existing coverage for the CSV resolver", () => {
+    const rows = [
+      // On the active submission.
+      {
+        assignee: "g1",
+        rawSubmissionId: 101,
+        submission: { is_active: true, profile_id: "s-alice", assignment_group_id: null },
+        rubricPartIds: []
+      },
+      // On superseded submission 98 of group 10, whose active submission is 102.
+      {
+        assignee: "g2",
+        rawSubmissionId: 98,
+        submission: { is_active: false, profile_id: "s-bob", assignment_group_id: 10 },
+        rubricPartIds: [1, 2]
+      }
+    ];
+    const index = new Map([
+      ["p:s-alice", 101],
+      ["g:10", 102],
+      ["p:s-bob", 102]
+    ]);
+    expect(flattenExistingCoverageWithStaleness(rows, index)).toEqual([
+      { assignee_profile_id: "g1", submission_id: 101, rubric_part_id: null, stale_submission_id: null },
+      { assignee_profile_id: "g2", submission_id: 102, rubric_part_id: 1, stale_submission_id: 98 },
+      { assignee_profile_id: "g2", submission_id: 102, rubric_part_id: 2, stale_submission_id: 98 }
+    ]);
+    // The --file path's coverage keeps its old shape.
+    expect(flattenExistingCoverage(rows, index)).toEqual([
+      { assignee_profile_id: "g1", submission_id: 101, rubric_part_id: null },
+      { assignee_profile_id: "g2", submission_id: 102, rubric_part_id: 1 },
+      { assignee_profile_id: "g2", submission_id: 102, rubric_part_id: 2 }
+    ]);
+  });
+
+  it("is what both context loaders feed the resolver", () => {
+    const root = join(__dirname, "../..");
+    const page = readFileSync(join(root, "lib/csvReviewAssignmentContext.ts"), "utf8");
+    expect(page).toMatch(/const existing = flattenExistingCoverageWithStaleness\(/);
+    const edge = readFileSync(join(root, "supabase/functions/cli/commands/reviews.ts"), "utf8");
+    const loader = edge.slice(edge.indexOf("async function loadCsvResolutionContext("));
+    expect(loader).toMatch(/existing: await loadStaleAwareCoverage\(supabase, assignmentId, rubricId\)/);
+  });
+});
+
+describe("CSV readiness: the full rules on both paths (Codex P2)", () => {
+  /** A client whose lookups report: 201 and 202 have no files; 204's exam scan is not finalized. */
+  function readinessClient(): ReadinessClient {
+    const answers: Record<string, unknown[]> = {
+      submission_files: [{ submission_id: 203 }],
+      exam_scanned_submissions: [{ submission_id: 204 }],
+      workflow_run_error: [],
+      deferred: []
+    };
+    const chain = (source: string) => {
+      const builder = {
+        select: () => builder,
+        in: () => builder,
+        is: () => builder,
+        order: () => builder,
+        range: () => builder,
+        limit: () => builder,
+        then: (onFulfilled: (value: { data: unknown[]; error: null }) => unknown) =>
+          Promise.resolve({ data: answers[source] ?? [], error: null }).then(onFulfilled)
+      };
+      return builder;
+    };
+    return {
+      from: (table: string) => chain(table),
+      rpc: () => chain("deferred")
+    } as unknown as ReadinessClient;
+  }
+
+  it("flags an empty upload and an unfinalized exam scan, which ingestion_pending alone misses", async () => {
+    const submissions = [
+      {
+        id: 201,
+        profile_id: "s-alice",
+        assignment_group_id: null,
+        ingestion_pending: false,
+        submitted_via: "upload",
+        run_number: 1
+      },
+      {
+        id: 202,
+        profile_id: "s-bob",
+        assignment_group_id: 10,
+        ingestion_pending: false,
+        submitted_via: "pr",
+        run_number: 1
+      },
+      {
+        id: 203,
+        profile_id: "s-ta",
+        assignment_group_id: null,
+        ingestion_pending: false,
+        submitted_via: "upload",
+        run_number: 1
+      },
+      {
+        id: 204,
+        profile_id: "s-frank",
+        assignment_group_id: null,
+        ingestion_pending: false,
+        submitted_via: "manual",
+        run_number: 0
+      }
+    ];
+    const unready = await findUnreadyActiveSubmissionIds(readinessClient(), submissions, 7);
+    expect([...unready].sort()).toEqual([201, 202, 204]);
+
+    const result = resolveCsvAssignments(
+      [
+        row("alice@school.edu", "grader1@school.edu"),
+        row("bob@school.edu", "grader1@school.edu"),
+        row("ta@school.edu", "grader1@school.edu"),
+        row("frank@school.edu", "grader1@school.edu")
+      ],
+      baseContext({
+        activeSubmissions: submissions.map((sub) => ({
+          id: sub.id,
+          profile_id: sub.profile_id,
+          assignment_group_id: sub.assignment_group_id,
+          not_ready: unready.has(sub.id)
+        }))
+      })
+    );
+    expect(result.rows.map((r) => r.status)).toEqual(["error", "error", "ready", "error"]);
+    expect(result.rows[0]!.errors.join(" ")).toMatch(/not ready for grading/);
+    expect(result.drafts).toEqual([{ assignee_profile_id: "g1", submission_id: 203, rubric_part_id: null }]);
+  });
+
+  it("is the function the web page re-exports", async () => {
+    const lib = await import("@/lib/gradingAutomation");
+    const unready = await lib.findUnreadyActiveSubmissionIds(
+      readinessClient() as never,
+      [{ id: 201, submitted_via: "upload", ingestion_pending: false, run_number: 1 }],
+      7
+    );
+    expect([...unready]).toEqual([201]);
+  });
+
+  it("is applied by the CLI Edge Function's CSV loader, with the columns it classifies by", () => {
+    const edge = readFileSync(join(__dirname, "../../supabase/functions/cli/commands/reviews.ts"), "utf8");
+    const start = edge.indexOf("async function loadCsvResolutionContext(");
+    const loader = edge.slice(start, edge.indexOf("\n}\n", start));
+    expect(loader).toContain(
+      '.select("id, profile_id, assignment_group_id, ingestion_pending, submitted_via, run_number")'
+    );
+    expect(loader).toMatch(
+      /await findUnreadyActiveSubmissionIds\(\s*supabase as unknown as ReadinessClient,\s*activeSubmissions,\s*assignmentId\s*\)/
+    );
+    expect(loader).toContain("not_ready: s.ingestion_pending === true || unready.has(s.id)");
+  });
+});
+
+describe("reviews.assign_csv registration (Codex P1)", () => {
+  const edge = readFileSync(join(__dirname, "../../supabase/functions/cli/commands/reviews.ts"), "utf8");
+
+  it("registers a separate command for CSV assignment", () => {
+    expect(edge).toMatch(
+      /registerCommand\(\{\s*name: "reviews\.assign_csv",\s*requiredScope: "cli:write",\s*handler: handleReviewsAssignCsv\s*\}\)/
+    );
+  });
+
+  it("makes reviews.assign refuse a csv parameter rather than fall through to round-robin", () => {
+    const start = edge.indexOf("async function handleReviewsAssign(");
+    const body = edge.slice(start, edge.indexOf("\n}\n", start));
+    expect(body).toMatch(/if \(params\.csv !== undefined && params\.csv !== null\) \{\s*throw new CLICommandError/);
+    expect(body).toContain("return runReviewsAssign(ctx, params, false);");
+  });
+
+  it("makes reviews.assign_csv require CSV text before anything runs", () => {
+    const start = edge.indexOf("async function handleReviewsAssignCsv(");
+    const body = edge.slice(start, edge.indexOf("\n}\n", start));
+    expect(body).toMatch(
+      /if \(typeof params\.csv !== "string" \|\| params\.csv\.trim\(\) === ""\) \{\s*throw new CLICommandError/
+    );
+    expect(body).toContain("return runReviewsAssign(ctx, params, true);");
   });
 });

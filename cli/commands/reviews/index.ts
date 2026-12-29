@@ -54,12 +54,37 @@ function readCsvFile(filePath: string): string {
   }
 }
 
+/**
+ * Sends `reviews assign` to the server: a CSV to `reviews.assign_csv`, anything else to
+ * `reviews.assign`.
+ *
+ * The CSV has its own command because this CLI is published independently of the Edge Function.
+ * A deployment from before CSV support ignored an unknown `csv` parameter on reviews.assign and ran
+ * round-robin allocation over the whole class; it rejects reviews.assign_csv as an unknown command
+ * before writing anything.
+ */
+export async function assignReviews(params: Record<string, unknown>) {
+  if (params.csv === undefined) return apiCall("reviews.assign", params);
+  try {
+    return await apiCall("reviews.assign_csv", params);
+  } catch (err) {
+    if (err instanceof CLIError && err.message.includes("Unknown command: reviews.assign_csv")) {
+      throw new CLIError(
+        "This Pawtograder server does not support --csv yet (it has no reviews.assign_csv command). " +
+          "Nothing was assigned. Use the CSV import on the Bulk Assign Grading page, or ask an admin " +
+          "to update the server."
+      );
+    }
+    throw err;
+  }
+}
+
 interface CsvRowReport {
   line: number;
   student_email: string;
   grader_email: string;
   rubric_part: string | null;
-  status: "ready" | "duplicate" | "already_assigned" | "error";
+  status: "ready" | "duplicate" | "already_assigned" | "stale_assignment" | "error";
   errors: string[];
   warnings: string[];
   submission_id: number | null;
@@ -69,7 +94,14 @@ interface CsvRowReport {
 /** Prints the per-row outcome of a `--csv` run. Returns whether any row had an error. */
 function printCsvReport(csv: {
   rows: CsvRowReport[];
-  summary: { rows: number; ready: number; duplicate: number; already_assigned: number; error: number };
+  summary: {
+    rows: number;
+    ready: number;
+    duplicate: number;
+    already_assigned: number;
+    stale_assignment?: number;
+    error: number;
+  };
   ignored_columns: string[];
 }): boolean {
   if (csv.ignored_columns.length > 0) {
@@ -79,6 +111,7 @@ function printCsvReport(csv: {
     ready: "assign",
     duplicate: "duplicate",
     already_assigned: "already assigned",
+    stale_assignment: "STALE",
     error: "ERROR"
   };
   printTable(
@@ -97,9 +130,10 @@ function printCsvReport(csv: {
   const { summary } = csv;
   logger.info(
     `CSV rows: ${summary.rows} — to assign: ${summary.ready}, already assigned: ${summary.already_assigned}, ` +
-      `duplicates: ${summary.duplicate}, errors: ${summary.error}`
+      `duplicates: ${summary.duplicate}, on a superseded submission: ${summary.stale_assignment ?? 0}, ` +
+      `errors: ${summary.error}`
   );
-  const failed = csv.rows.filter((row) => row.status === "error");
+  const failed = csv.rows.filter((row) => row.status === "error" || row.status === "stale_assignment");
   if (failed.length > 0) {
     logger.warning(`${failed.length} row(s) were not assigned:`);
     for (const row of failed) {
@@ -278,6 +312,16 @@ export const builder = (yargs: Argv) => {
               default: false
             })
             .check((argv) => {
+              // A bare `--csv` or `--file` parses as "", which is falsy: without this it fell
+              // through to round-robin allocation across the whole class.
+              for (const [flag, value] of [
+                ["--csv", argv.csv],
+                ["--file", argv.file]
+              ] as const) {
+                if (value !== undefined && (typeof value !== "string" || value.trim() === "")) {
+                  throw new Error(`${flag} needs a file path`);
+                }
+              }
               if (argv.file && argv.csv) {
                 throw new Error("--file and --csv cannot be combined; pass one or the other");
               }
@@ -309,9 +353,9 @@ export const builder = (yargs: Argv) => {
             dry_run: args.dryRun as boolean
           };
 
-          if (args.file) {
+          if (args.file !== undefined) {
             params.drafts = readDraftManifest(args.file as string);
-          } else if (args.csv) {
+          } else if (args.csv !== undefined) {
             params.csv = readCsvFile(args.csv as string);
           } else {
             if (args.grader) params.graders = args.grader as string[];
@@ -319,11 +363,16 @@ export const builder = (yargs: Argv) => {
             params.include_non_submitters = args.includeNonSubmitters as boolean;
           }
 
-          const data = await apiCall("reviews.assign", params);
+          // A CSV goes to its own command. A deployment from before CSV support ignored an unknown
+          // `csv` parameter on reviews.assign and ran round-robin allocation over the whole class;
+          // it rejects reviews.assign_csv as an unknown command instead.
+          const data = await assignReviews(params);
 
           // A CSV row that could not be assigned fails the command (exit code 1) even though the
           // valid rows are still assigned, so a script notices.
-          const csvHadErrors = Boolean(data.csv && data.csv.summary.error > 0);
+          const csvHadErrors = Boolean(
+            data.csv && (data.csv.summary.error > 0 || (data.csv.summary.stale_assignment ?? 0) > 0)
+          );
           if (csvHadErrors) process.exitCode = 1;
 
           if (emitJson(args, data)) return;

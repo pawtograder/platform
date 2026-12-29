@@ -8,7 +8,9 @@
  * the staff member's own client) and hands it here. The resulting drafts are written through
  * `bulk_assign_reviews` on both paths.
  *
- * The module has no imports, so it runs under Deno, Next.js and Jest alike.
+ * The module has no imports, so it runs under Deno, Next.js and Jest alike. Readiness of the
+ * active submissions is decided by both callers with `findUnreadyActiveSubmissionIds`
+ * (`./submissionReadiness.ts`), the rules `bulk_assign_reviews` applies.
  *
  * File format: a header row naming `student_email` and `grader_email`, optionally `rubric_part`
  * (a rubric part name or id). Header names ignore case, surrounding whitespace, and the
@@ -201,9 +203,10 @@ export interface CsvActiveSubmission {
   profile_id: string | null;
   assignment_group_id: number | null;
   /**
-   * The submission cannot be graded yet. The Edge Function sets this from `ingestion_pending`; the
-   * page uses `findUnreadyActiveSubmissionIds`, which also applies the other readiness rules.
-   * `bulk_assign_reviews` applies all of them regardless and reports what it skipped.
+   * The submission cannot be graded yet. Both callers set this from `findUnreadyActiveSubmissionIds`
+   * (`ingestion_pending`, an upload or pull request with no files, a push-direct run with a workflow
+   * error, an unfinalized exam scan, a newer submission still syncing), the rules
+   * `bulk_assign_reviews` applies when it skips a draft.
    */
   not_ready?: boolean;
 }
@@ -211,8 +214,15 @@ export interface CsvActiveSubmission {
 /** An existing assignment, in active submission ids, one entry per rubric part (null = whole rubric). */
 export interface CsvExistingAssignment {
   assignee_profile_id: string;
+  /** The owner's active submission. */
   submission_id: number;
   rubric_part_id: number | null;
+  /**
+   * Set when the review assignment still points at a superseded submission: that submission's id.
+   * `submission_id` is then the owner's active submission it was mapped onto. Absent or null when
+   * the assignment is on the active submission.
+   */
+  stale_submission_id?: number | null;
 }
 
 export interface CsvResolutionContext {
@@ -226,17 +236,24 @@ export interface CsvResolutionContext {
   gradingConflicts: Array<{ grader_profile_id: string; student_profile_id: string }>;
   /** Parts of the rubric being assigned. */
   rubricParts: Array<{ id: number; name: string }>;
-  /** Existing assignments for the rubric, remapped onto active submissions. */
+  /**
+   * Existing assignments for the rubric, remapped onto active submissions, with the superseded
+   * submission kept in `stale_submission_id` for those that still point at one.
+   */
   existing: CsvExistingAssignment[];
 }
 
 /**
  * `ready`: drafted. `duplicate`: the same work as an earlier row (another member of the same group
  * mapped to the same grader, or a repeated line), so nothing more is drafted. `already_assigned`:
- * the grader already holds this work, so re-running a file changes nothing. `error`: not drafted;
- * see `errors`.
+ * the grader already holds this work on the active submission, so re-running a file changes
+ * nothing. `stale_assignment`: not drafted, because a review assignment for this work still points
+ * at a superseded submission (see `errors`). `bulk_assign_reviews` moves such an assignment only
+ * when a draft names the superseded submission, so a draft for the active one would leave it in
+ * place: the same grader would hold the work twice, or two graders would. It needs repair first.
+ * `error`: not drafted; see `errors`.
  */
-export type CsvRowStatus = "ready" | "duplicate" | "already_assigned" | "error";
+export type CsvRowStatus = "ready" | "duplicate" | "already_assigned" | "stale_assignment" | "error";
 
 export interface CsvRowResult {
   line: number;
@@ -266,7 +283,14 @@ export interface CsvResolution {
   rows: CsvRowResult[];
   /** What to send to `bulk_assign_reviews`: one per distinct (submission, rubric part). */
   drafts: CsvDraft[];
-  summary: { rows: number; ready: number; duplicate: number; already_assigned: number; error: number };
+  summary: {
+    rows: number;
+    ready: number;
+    duplicate: number;
+    already_assigned: number;
+    stale_assignment: number;
+    error: number;
+  };
 }
 
 const STAFF_ROLES = new Set(["grader", "instructor"]);
@@ -483,8 +507,17 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
   });
 
   // ── Rows against each other ────────────────────────────────────────────────
+  // Every row that resolved a submission, a grader, and its rubric part takes part, including rows
+  // that already failed for another reason (a grading conflict, self-review, an unready
+  // submission). Leaving those out let one member of a group get a grader while the file named a
+  // different one for a groupmate: the file contradicts itself, so neither row is assigned.
   const slotKey = (submissionId: number, partId: number | null) => `${submissionId}:${partId ?? "whole"}`;
-  const candidates = results.filter((r) => r.status === "ready");
+  const candidates = results.filter(
+    (r) =>
+      r.submission_id !== null &&
+      r.assignee_profile_id !== null &&
+      (r.rubric_part === null || r.rubric_part_id !== null)
+  );
 
   const bySlot = new Map<string, CsvRowResult[]>();
   const wholeRowsBySubmission = new Map<number, CsvRowResult[]>();
@@ -526,7 +559,13 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
   // ── Rows against existing work ─────────────────────────────────────────────
   const existingWhole = new Map<number, Set<string>>();
   const existingParts = new Map<number, Map<number, Set<string>>>();
+  /** Assignments still on a superseded submission, by the active submission they belong to. */
+  const staleBySubmission = new Map<number, CsvExistingAssignment[]>();
   for (const e of context.existing) {
+    if (e.stale_submission_id != null && e.stale_submission_id !== e.submission_id) {
+      push(staleBySubmission, e.submission_id, e);
+      continue;
+    }
     if (e.rubric_part_id === null) {
       const set = existingWhole.get(e.submission_id) ?? new Set<string>();
       set.add(e.assignee_profile_id);
@@ -602,7 +641,31 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
       row.status = "error";
       continue;
     }
+
+    // Work the active submission does not hold but a superseded one still does. Comparing in active
+    // ids alone called this `already_assigned` (same grader), leaving the grader on the obsolete
+    // submission, or `use Reassign` (another grader). Drafting the active submission is no better:
+    // bulk_assign_reviews retargets only assignments its drafts name, so the stale one would stay.
     if (row.status === "ready") {
+      const overlapping = (staleBySubmission.get(submissionId) ?? []).filter(
+        (e) => row.rubric_part_id === null || e.rubric_part_id === null || e.rubric_part_id === row.rubric_part_id
+      );
+      if (overlapping.length > 0) {
+        const staleIds = [...new Set(overlapping.map((e) => e.stale_submission_id!))].join(", ");
+        const holders = new Set(overlapping.map((e) => e.assignee_profile_id));
+        const repair =
+          "Delete or reassign that assignment on the assignment's Manage Review Assignments page " +
+          "(All Assignments tab), then import the CSV again";
+        row.status = "stale_assignment";
+        row.errors.push(
+          holders.size === 1 && holders.has(assignee)
+            ? `${row.grader_email} holds this work on superseded submission ${staleIds}, not on the current ` +
+                `submission ${submissionId}. ${repair}`
+            : `This work is still assigned to ${names(holders)} on superseded submission ${staleIds}, not on the ` +
+                `current submission ${submissionId}. ${repair}`
+        );
+        continue;
+      }
       drafts.push({ assignee_profile_id: assignee, submission_id: submissionId, rubric_part_id: row.rubric_part_id });
     }
   }
@@ -612,13 +675,13 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
   for (const row of results) {
     if (row.status !== "duplicate") continue;
     const primary = primaryBySlot.get(slotKey(row.submission_id!, row.rubric_part_id));
-    if (primary && primary.status === "error") {
-      row.status = "error";
+    if (primary && (primary.status === "error" || primary.status === "stale_assignment")) {
+      row.status = primary.status;
       row.errors.push(...primary.errors.filter((message) => !row.errors.includes(message)));
     }
   }
 
-  const summary = { rows: results.length, ready: 0, duplicate: 0, already_assigned: 0, error: 0 };
+  const summary = { rows: results.length, ready: 0, duplicate: 0, already_assigned: 0, stale_assignment: 0, error: 0 };
   for (const row of results) summary[row.status]++;
   return { rows: results, drafts, summary };
 }

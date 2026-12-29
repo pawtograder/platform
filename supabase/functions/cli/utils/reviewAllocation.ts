@@ -217,7 +217,33 @@ export function flattenExistingCoverage(
   rows: ExistingCoverageRow[],
   activeByOwner: Map<string, number>
 ): DraftAssignment[] {
-  const out: DraftAssignment[] = [];
+  return flattenExistingCoverageWithStaleness(rows, activeByOwner).map(
+    ({ assignee_profile_id, submission_id, rubric_part_id }) => ({ assignee_profile_id, submission_id, rubric_part_id })
+  );
+}
+
+/** Coverage in active submission ids that still says which entries point at a superseded submission. */
+export interface StaleAwareCoverage extends DraftAssignment {
+  /**
+   * The superseded submission the review assignment still points at, when `submission_id` was
+   * remapped from it; null when the assignment is on `submission_id` itself.
+   */
+  stale_submission_id: number | null;
+}
+
+/**
+ * {@link flattenExistingCoverage}, keeping the submission each assignment really points at.
+ *
+ * The CSV resolver needs the difference. A stale assignment counts as coverage for overlap checks,
+ * but it is not the grader holding the active submission: reporting it as `already_assigned` left
+ * the grader on the obsolete submission, and `bulk_assign_reviews` only repairs it when a draft
+ * names the superseded submission.
+ */
+export function flattenExistingCoverageWithStaleness(
+  rows: ExistingCoverageRow[],
+  activeByOwner: Map<string, number>
+): StaleAwareCoverage[] {
+  const out: StaleAwareCoverage[] = [];
   for (const row of rows) {
     const submissionId =
       row.submission && row.submission.is_active === false
@@ -227,12 +253,15 @@ export function flattenExistingCoverage(
             activeByOwner
           )
         : row.rawSubmissionId;
-    if (row.rubricPartIds.length === 0) {
-      out.push({ assignee_profile_id: row.assignee, submission_id: submissionId, rubric_part_id: null });
-    } else {
-      for (const partId of row.rubricPartIds) {
-        out.push({ assignee_profile_id: row.assignee, submission_id: submissionId, rubric_part_id: partId });
-      }
+    const staleSubmissionId = submissionId !== row.rawSubmissionId ? row.rawSubmissionId : null;
+    const partIds: Array<number | null> = row.rubricPartIds.length === 0 ? [null] : row.rubricPartIds;
+    for (const partId of partIds) {
+      out.push({
+        assignee_profile_id: row.assignee,
+        submission_id: submissionId,
+        rubric_part_id: partId,
+        stale_submission_id: staleSubmissionId
+      });
     }
   }
   return out;

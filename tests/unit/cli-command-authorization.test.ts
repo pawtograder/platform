@@ -220,12 +220,25 @@ describe("CLI command authorization audit", () => {
     // The RPC requires manage_review_assignments (#1010), so a command gated on the instructor
     // role would refuse a Head TA the database lets through. The check comes before the
     // service-role reads, so a caller without it learns nothing about the assignment.
-    const callers = allCommands.filter(({ mod, handler }) =>
-      mod.functions.get(handler)!.includes('.rpc("bulk_assign_reviews"')
-    );
-    expect(callers.map((c) => c.name)).toEqual(["reviews.assign"]);
+    // reviews.assign and reviews.assign_csv share one implementation (runReviewsAssign), so the
+    // body checked is whichever function reachable from the handler makes the call.
+    const rpcBody = (mod: ParsedModule, fnName: string, seen = new Set<string>()): string | null => {
+      if (seen.has(fnName)) return null;
+      seen.add(fnName);
+      const body = mod.functions.get(fnName);
+      if (!body) return null;
+      if (body.includes('.rpc("bulk_assign_reviews"')) return body;
+      for (const candidate of mod.functions.keys()) {
+        if (candidate === fnName || !new RegExp(`\\b${candidate}\\s*\\(`).test(body)) continue;
+        const found = rpcBody(mod, candidate, seen);
+        if (found) return found;
+      }
+      return null;
+    };
+    const callers = allCommands.filter(({ mod, handler }) => rpcBody(mod, handler) !== null);
+    expect(callers.map((c) => c.name).sort()).toEqual(["reviews.assign", "reviews.assign_csv"]);
     for (const { mod, handler } of callers) {
-      const body = mod.functions.get(handler)!;
+      const body = rpcBody(mod, handler)!;
       const check = body.indexOf(
         'await assertUserHasClassCapability(ctx.userId, classData.id, "manage_review_assignments")'
       );

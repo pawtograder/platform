@@ -1,11 +1,14 @@
 /**
  * Loads the {@link CsvResolutionContext} for the CSV import on the Bulk Assign Grading page, with
- * the staff member's own client. The CLI's `reviews.assign --csv` loads the same shape in the Edge
+ * the staff member's own client. The CLI's `reviews.assign_csv` loads the same shape in the Edge
  * Function (`supabase/functions/cli/commands/reviews.ts`), and both resolve it with
  * `resolveCsvAssignments`, so a file gives the same result on either path.
  */
 import type { CsvResolutionContext, CsvRosterEntry } from "@/supabase/functions/_shared/csvReviewAssignment";
-import { buildActiveSubmissionIndex, flattenExistingCoverage } from "@/supabase/functions/cli/utils/reviewAllocation";
+import {
+  buildActiveSubmissionIndex,
+  flattenExistingCoverageWithStaleness
+} from "@/supabase/functions/cli/utils/reviewAllocation";
 import { findUnreadyActiveSubmissionIds } from "@/lib/gradingAutomation";
 import type { Database } from "@/utils/supabase/SupabaseTypes";
 import type { SupabaseClient } from "@supabase/supabase-js";
@@ -132,8 +135,9 @@ export async function loadCsvResolutionContext(
     name: r.users?.name ?? null
   }));
 
-  // Existing rows can point at a superseded submission; coverage is compared in active ids.
-  const existing = flattenExistingCoverage(
+  // Existing rows can point at a superseded submission; coverage is compared in active ids, and
+  // each entry keeps the superseded id so the resolver can tell stale work from active work.
+  const existing = flattenExistingCoverageWithStaleness(
     reviewAssignments.map((row) => ({
       assignee: row.assignee_profile_id,
       rawSubmissionId: row.submission_id,
