@@ -8,7 +8,10 @@
 -- kept showing the public copy until a reload.
 --
 -- On a false -> true transition of is_private, this version also sends an ID-only queue_change
--- ({ "id": <row id> }) to help_queue:<id> and help_queues:<class_id>. The payload carries no row
+-- ({ "id": <row id> }) to help_queue:<OLD.help_queue> and help_queues:<class_id>. The queue topic is
+-- the old queue because that is where students subscribed while the request was public; when the
+-- same update also moves the request to another queue, the new queue's subscribers never had the
+-- public copy, and the old queue's subscribers would otherwise keep it. The payload carries no row
 -- data, so nothing private reaches the student topics, and TableController treats an ID-only
 -- update for a cached row as "refetch this id": the refetch returns nothing under RLS for a
 -- student who is not on the request, and the row is evicted. The full row still goes only to
@@ -31,6 +34,7 @@ DECLARE
     row_id BIGINT;
     is_private_request BOOLEAN;
     became_private BOOLEAN := false;
+    public_queue_id BIGINT;
     queue_payload JSONB;
     id_only_payload JSONB;
 BEGIN
@@ -66,6 +70,8 @@ BEGIN
             row_id := NEW.id;
             is_private_request := COALESCE(NEW.is_private, OLD.is_private);
             became_private := OLD.is_private IS NOT TRUE AND NEW.is_private IS TRUE;
+            -- The queue students were watching while the request was public.
+            public_queue_id := COALESCE(OLD.help_queue, NEW.help_queue);
         ELSIF TG_OP = 'DELETE' THEN
             help_queue_id := OLD.help_queue;
             class_id := OLD.class_id;
@@ -106,12 +112,14 @@ BEGIN
 
         IF became_private THEN
             -- Students may hold the public copy; send only the id so they refetch and drop it.
+            -- help_queue:<OLD.help_queue>, not NEW: if this update also moved the request, the old
+            -- queue's subscribers are the ones holding the public row.
             id_only_payload := jsonb_build_object(
                 'type', 'queue_change',
                 'operation', TG_OP,
                 'table', TG_TABLE_NAME,
                 'row_id', row_id,
-                'help_queue_id', help_queue_id,
+                'help_queue_id', public_queue_id,
                 'class_id', class_id,
                 'data', jsonb_build_object('id', row_id),
                 'timestamp', NOW()
@@ -120,7 +128,7 @@ BEGIN
             PERFORM public.safe_broadcast(
                 id_only_payload,
                 'broadcast',
-                'help_queue:' || help_queue_id,
+                'help_queue:' || public_queue_id,
                 true
             );
 
