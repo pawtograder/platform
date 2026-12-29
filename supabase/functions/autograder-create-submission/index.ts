@@ -6,7 +6,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
-import { startCheckRun } from "./startCheckRun.ts";
+import { consumeStaffTrigger, startCheckRun } from "./startCheckRun.ts";
 import { autograderSetupProblem, shouldDeleteUnfinishedSubmission } from "./submissionGuards.ts";
 import { createHash } from "node:crypto";
 import { TZDate } from "npm:@date-fns/tz";
@@ -2026,6 +2026,19 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             });
             if (setupProblem) {
               scope?.setTag("skipped_reason", "autograder_not_configured");
+              // This rejection happens before startCheckRun, which is where the staff trigger
+              // marker is normally consumed. Consume it here, with the same exclusions, so a
+              // student run of this commit after the instructor fixes the config cannot inherit
+              // the staff bypasses.
+              if (checkRun?.id && !isE2ERun && !isRegressionRerun && staffTriggeredBy !== null && !isStagedSubmission) {
+                try {
+                  await consumeStaffTrigger(adminSupabase, checkRun.id, staffTriggeredBy);
+                } catch (error) {
+                  scope?.setTag("staff_trigger_consume_failed", "true");
+                  Sentry.captureException(error, scope);
+                  throw error;
+                }
+              }
               throw new UserVisibleError(setupProblem, 400);
             }
           }

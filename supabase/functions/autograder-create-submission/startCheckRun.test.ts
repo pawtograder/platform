@@ -1,7 +1,7 @@
 import { assertEquals, assertRejects } from "jsr:@std/assert";
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
-import { startCheckRun } from "./startCheckRun.ts";
+import { consumeStaffTrigger, startCheckRun } from "./startCheckRun.ts";
 
 function fixture(alwaysConflict = false) {
   let status: Record<string, unknown> = { queued: true };
@@ -67,4 +67,38 @@ Deno.test("start retains trigger unless consumed and bounds conflicting retries"
   await assertRejects(() => startCheckRun(conflict.client, 1, true), Error, "kept changing");
   assertEquals(conflict.state().reads, 5);
   assertEquals(conflict.state().triggered, "staff");
+});
+
+function triggerFixture(initial: string | null) {
+  let triggered = initial;
+  const client = {
+    from() {
+      let update: { triggered_by: null } | undefined;
+      const filters: Record<string, unknown> = {};
+      const query = {
+        update(value: typeof update) {
+          update = value;
+          return query;
+        },
+        eq(key: string, value: unknown) {
+          filters[key] = value;
+          if (key === "triggered_by") {
+            if (update && triggered === value) triggered = null;
+            return Promise.resolve({ error: null });
+          }
+          return query;
+        }
+      };
+      return query;
+    }
+  } as unknown as SupabaseClient<Database>;
+  return { client, triggered: () => triggered };
+}
+Deno.test("consumeStaffTrigger clears only the marker this run read", async () => {
+  const same = triggerFixture("staff");
+  await consumeStaffTrigger(same.client, 1, "staff");
+  assertEquals(same.triggered(), null);
+  const retriggered = triggerFixture("other-staff");
+  await consumeStaffTrigger(retriggered.client, 1, "staff");
+  assertEquals(retriggered.triggered(), "other-staff");
 });

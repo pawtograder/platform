@@ -17,9 +17,11 @@
 --      it changes it renames that row. Either write now raises 23505 if that repository is already a
 --      regression test (added by hand earlier, or inserted by a concurrent save), which would fail
 --      the assignment update. The insert now does nothing on a conflict. The rename catches
---      unique_violation and merges the old handout row into the existing one, the same way step 1
---      merges a duplicate. A NOT EXISTS check before the UPDATE would not be enough: a concurrent
---      insert of the new repository can commit between the check and the write.
+--      unique_violation and leaves the old handout row in place as its own regression test. It does
+--      not merge it into the new repository's row: the two repositories hold different code, so
+--      moving the old one's grader results would overwrite the new handout's score. A NOT EXISTS
+--      check before the UPDATE would not be enough: a concurrent insert of the new repository can
+--      commit between the check and the write.
 --
 --   4. adds submission_patterns_count to get_assignment_repo_setup_checks (#1288): the number of
 --      non-empty strings in the parsed config's submissionFiles.files and submissionFiles.testFiles.
@@ -28,7 +30,8 @@
 --      (lib/assignmentRepoReadiness.ts) reports the autograder as not set up instead of "Ready for
 --      students". The other keys are unchanged.
 --
--- Steps 1 and 3 share public.merge_autograder_regression_test(from_id, into_id).
+-- Step 1 uses public.merge_autograder_regression_test(from_id, into_id), which only merges rows of
+-- the same repository.
 --
 -- The Autograder page treats a 23505 on insert as "already added"
 -- (components/ui/autograder-configuration.tsx).
@@ -126,9 +129,6 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $function$
-DECLARE
-  v_old_id bigint;
-  v_new_id bigint;
 BEGIN
   CASE TG_OP
   WHEN 'UPDATE' THEN
@@ -140,15 +140,10 @@ BEGIN
            AND art.autograder_id = NEW.id;
       EXCEPTION WHEN unique_violation THEN
         -- The new handout is already a regression test (added earlier, or by a save that committed
-        -- while this UPDATE waited on the unique index). Merge the old handout row into it, as the
-        -- dedupe above does. Under READ COMMITTED this statement's snapshot sees the committed row.
-        SELECT art.id INTO v_old_id
-          FROM public.autograder_regression_test art
-         WHERE art.autograder_id = NEW.id AND art.repository = OLD.template_repo;
-        SELECT art.id INTO v_new_id
-          FROM public.autograder_regression_test art
-         WHERE art.autograder_id = NEW.id AND art.repository = NEW.template_repo;
-        PERFORM public.merge_autograder_regression_test(v_old_id, v_new_id);
+        -- while this UPDATE waited on the unique index). Leave the old handout as its own test: the
+        -- two repositories hold different code, so merging the old one's grader results into the
+        -- new one would overwrite the new handout's score.
+        NULL;
       END;
     ELSIF OLD.template_repo IS NULL AND NEW.template_repo IS NOT NULL THEN
       INSERT INTO public.autograder_regression_test (repository, autograder_id)

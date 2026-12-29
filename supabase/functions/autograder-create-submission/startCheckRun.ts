@@ -25,3 +25,17 @@ export async function startCheckRun(client: SupabaseClient<Database>, id: number
   }
   throw new Error(`check run ${id} status kept changing; started_at not written`);
 }
+
+/**
+ * Clear a staff trigger marker on a run that is rejected before startCheckRun, so a later student
+ * run of the same commit cannot inherit the staff bypasses. Matches on the marker this run read,
+ * so a re-trigger by a different staff member in the meantime is left in place.
+ */
+export async function consumeStaffTrigger(client: SupabaseClient<Database>, id: number, triggeredBy: string) {
+  const { error } = await client
+    .from("repository_check_runs")
+    .update({ triggered_by: null })
+    .eq("id", id)
+    .eq("triggered_by", triggeredBy);
+  if (error) throw error;
+}
