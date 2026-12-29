@@ -747,44 +747,60 @@ PrometheusRule must not fail a render over numbers that have no effect.
      1.048576e+08. PromQL accepts that literal, and the rule casts with int64
      anyway -- but a large value on any threshold that is NOT cast would reach
      the expression in that form, so the check has to allow what PromQL allows
-     rather than what looks tidy in values.yaml. */ -}}
+     rather than what looks tidy in values.yaml.
+
+     EMPTY IS REFUSED for every key, not skipped (#1025). None of these is a
+     documented off switch, and an empty value reaches the rule in one of three
+     ways, none of them "off":
+
+       uncast, no fallback  (postgrestSchemaCacheLoadsPerHour)
+         ->  `... ) > ` with no operand; Prometheus rejects the whole group.
+       cast                 (connectionUsagePercent*, sharedMemoryPercent* via
+                             divf; replicationLagBytesWarning via int64)
+         ->  sprig casts "" to 0, the rule renders `> 0`, and the alert fires
+             permanently -- the quiet one, because it looks real.
+       `| default N` in the rule (most of the rest)
+         ->  the shipped number comes back, so blanking a key looks like it
+             disabled the alert and changed nothing.
+
+     ABSENT (the key deleted, e.g. `--set key=null`) is still allowed for keys
+     whose rule carries a `| default`, since that renders the shipped number.
+     The keys in $prNoFallback have no fallback in prometheus-rules.yaml, so for
+     them absent is the same broken render as empty and is refused too.
+
+     To switch an alert off, turn the rules off
+     (monitoring.prometheusRules.enabled=false) or route it to a null receiver
+     in Alertmanager -- never blank a threshold. */ -}}
+{{- $prNoFallback := list "connectionUsagePercentWarning" "connectionUsagePercentCritical" "sharedMemoryPercentWarning" "sharedMemoryPercentCritical" "postgrestSchemaCacheLoadsPerHour" "replicationLagBytesWarning" -}}
 {{- range $k := (list "backupMaxAgeHours" "certExpiryWarningDays" "notificationEmailBacklog" "queueOldestSeconds" "queueDrainMessagesPerMinute" "handoutSyncOldestSeconds" "handoutSyncOldestCriticalSeconds" "handoutSyncDrainMessagesPerMinute" "handoutSyncDlqGrowthPerHour" "handoutSyncWorkUsageRatio" "discordDlqGrowthPerHour" "gradebookRecalcDlqGrowthPerHour" "edgeFunctionRestarts30m" "edgeFunctionMemoryRatio" "nodeMemoryRatio" "connectionUsagePercentWarning" "connectionUsagePercentCritical" "sharedMemoryPercentWarning" "sharedMemoryPercentCritical" "postgrestSchemaCacheLoadsPerHour" "replicationLagBytesWarning" "queueMsgIdWarning" "queueMsgIdCritical") -}}
-{{- $raw := "" -}}
-{{- if hasKey $pr $k -}}{{- $raw = (index $pr $k) | toString -}}{{- end -}}
-{{- if and (ne $raw "") (not (regexMatch "^[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$" $raw)) -}}
+{{- $v := index $pr $k -}}
+{{- if kindIs "invalid" $v -}}
+{{- if has $k $prNoFallback -}}
+{{- fail (printf "monitoring.prometheusRules.%s must be set to a number when monitoring.prometheusRules.enabled=true. Its rule in templates/prometheus-rules.yaml has no fallback, so an unset value renders as an empty or zero operand: Prometheus either rejects the whole rule group (every alert in it goes off duty silently) or the alert fires permanently. To switch the alert off, set monitoring.prometheusRules.enabled=false or silence it in Alertmanager rather than deleting the threshold." $k) -}}
+{{- end -}}
+{{- else -}}
+{{- $raw := $v | toString -}}
+{{- if eq ($raw | trim) "" -}}
+{{- fail (printf "monitoring.prometheusRules.%s is empty. It is interpolated straight into a PromQL comparison in templates/prometheus-rules.yaml, and empty is not an off switch for any threshold: depending on the rule it renders `> ` with no operand (Prometheus rejects the whole RULE GROUP, silently taking every alert in it off duty), is cast to 0 (the alert fires permanently), or quietly falls back to the shipped default (nothing changes). Set a number in the unit the values.yaml comment names, or delete the key to use the default. To switch alerts off, set monitoring.prometheusRules.enabled=false or silence the alert in Alertmanager." $k) -}}
+{{- end -}}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$" $raw) -}}
 {{- fail (printf "monitoring.prometheusRules.%s must be a plain non-negative number (got %q). It is interpolated straight into a PromQL expression in templates/prometheus-rules.yaml, so a word or a leading sign produces an expression Prometheus cannot parse -- and Prometheus rejects the whole RULE GROUP, silently taking every other alert in it off duty. A suffixed unit (100MiB, 30s) is worse still: sprig casts it to 0 rather than failing, the chart renders, and the alert fires permanently instead of never. Write the bare number in the unit the values.yaml comment names." $k $raw) -}}
 {{- end -}}
-{{- end -}}
-{{- /* Non-EMPTY, for the thresholds this chart added in #1021.
-     The loop above deliberately skips an empty value -- see the ne $raw ""
-     guard, which the queueMsgId* checks below rely on -- but empty is not
-     survivable for these three, in two different ways, both verified by
-     rendering:
-
-       postgrestSchemaCacheLoadsPerHour: ""  ->  `... ) > ` with no right-hand
-         operand. Prometheus rejects the whole pawtograder.rest group, taking
-         BOTH PostgREST alerts off duty silently.
-       sharedMemoryPercentWarning: ""        ->  divf casts "" to 0, so the rule
-         renders `> 0` and the alert fires permanently the moment any DSM
-         segment exists -- worse than not firing, because it looks real.
-
-     Scoped to the keys this change introduced rather than widened to all 18:
-     the existing `ne $raw ""` guard is load-bearing for the queueMsgId* checks
-     further down, so tightening it globally is a separate decision.
-     (Raised in review on #1021.) */ -}}
-{{- range $k := (list "sharedMemoryPercentWarning" "sharedMemoryPercentCritical" "postgrestSchemaCacheLoadsPerHour") -}}
-{{- if or (not (hasKey $pr $k)) (eq ((index $pr $k) | toString | trim) "") -}}
-{{- fail (printf "monitoring.prometheusRules.%s must be set to a number when monitoring.prometheusRules.enabled=true; it is interpolated directly into a PromQL comparison. Empty does not disable the alert, it breaks it: postgrestSchemaCacheLoadsPerHour renders `> ` with no operand and Prometheus then rejects the ENTIRE pawtograder.rest group (both PostgREST alerts, silently), while an empty sharedMemoryPercent* is cast to 0 and the alert fires permanently instead of never. To switch these alerts off, set monitoring.prometheusRules.enabled=false or remove the shm volume (postgres.shm.enabled=false) rather than blanking the threshold." $k) -}}
 {{- end -}}
 {{- end -}}
 {{- /* Prometheus durations. Same failure, different grammar: these land in
      `for:`, which the operator's admission webhook parses with model.ParseDuration
-     -- a bare integer is NOT a valid duration there. */ -}}
+     -- a bare integer is NOT a valid duration there. Empty is refused for the
+     same reason as above: every rule reading these has `| default`, so a blank
+     value quietly restores the shipped duration instead of doing anything an
+     operator could have meant by it. Absent still falls back to that default. */ -}}
 {{- range $k := (list "discordCircuitOpenFor" "postgresUnavailableFor" "workflowMetricsAbsentFor") -}}
-{{- $raw := "" -}}
-{{- if hasKey $pr $k -}}{{- $raw = (index $pr $k) | toString -}}{{- end -}}
-{{- if and (ne $raw "") (not (regexMatch "^([0-9]+(ms|[smhdwy]))+$" $raw)) -}}
-{{- fail (printf "monitoring.prometheusRules.%s must be a Prometheus duration such as 30s, 10m or 1h30m (got %q). It is interpolated into a rule's `for:` field; a bare number or an unknown unit is not a valid duration and the rule group is refused, which takes every alert in that group with it. Note YAML: an unquoted 10m is the string you want, but an unquoted 10 is an integer and will NOT parse as a duration." $k $raw) -}}
+{{- $v := index $pr $k -}}
+{{- if not (kindIs "invalid" $v) -}}
+{{- $raw := $v | toString -}}
+{{- if not (regexMatch "^([0-9]+(ms|[smhdwy]))+$" $raw) -}}
+{{- fail (printf "monitoring.prometheusRules.%s must be a Prometheus duration such as 30s, 10m or 1h30m (got %q). It is interpolated into a rule's `for:` field; a bare number or an unknown unit is not a valid duration and the rule group is refused, which takes every alert in that group with it, and an empty value is not an off switch -- the rule falls back to its shipped duration. Note YAML: an unquoted 10m is the string you want, but an unquoted 10 is an integer and will NOT parse as a duration." $k $raw) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- /*
@@ -796,24 +812,24 @@ PawtograderAsyncQueueStuck and paging on every assignment release. Both bounds
 are failures of the same kind -- the guard stops discriminating -- in opposite
 directions, and neither is visible from the rendered rule.
 */ -}}
-{{- $drainRaw := "" -}}
-{{- if hasKey $pr "queueDrainMessagesPerMinute" -}}{{- $drainRaw = $pr.queueDrainMessagesPerMinute | toString -}}{{- end -}}
-{{- if ne $drainRaw "" -}}
+{{- /* Effective value: the rule's own `| default 2` when the key is absent.
+     Empty was refused above, so there is no third state to skip. */ -}}
+{{- $drainRaw := "2" -}}
+{{- if not (kindIs "invalid" (index $pr "queueDrainMessagesPerMinute")) -}}{{- $drainRaw = $pr.queueDrainMessagesPerMinute | toString -}}{{- end -}}
 {{- $drain := $drainRaw | float64 -}}
 {{- if or (lt $drain 1.0) (gt $drain 7.0) -}}
 {{- fail (printf "monitoring.prometheusRules.queueDrainMessagesPerMinute=%v is outside 1-7 messages/minute. BELOW 1 the floor closes on the 0.66 msg/min of the 2026-09-07 stall (CS 4530, 58 messages over 88 minutes, a confirmed true positive) and the guard starts suppressing genuine stalls; at 0 it suppresses every queue that is moving at all, which is every queue. ABOVE 7 it is above every drain a real release produces -- the slowest rolling 15m window of the healthy 2026-09-13 release was 7.27 msg/min -- so the guard matches nothing, suppresses nothing, and silently restores the release pages it was added to stop. There is a hard ceiling behind that measurement: one class is one GitHub org, and that org's Bottleneck content limiter refreshes 40 per 60s, so no release can drain faster than 40 msg/min however much worker capacity is added. If throughput has genuinely risen, re-measure the drain and move this bound WITH the number -- charts/pawtograder/tests/promrules-unit.sh has a scenario at the ceiling that will go red if you move it without doing so." $drainRaw) -}}
 {{- end -}}
-{{- end -}}
 {{- /* The handout_sync floor has no measured band yet (the worker has not
      drained a real release), so only values that break the rules outright are
-     refused. hasKey, not `with`: `with` treats 0 as empty, which skipped exactly
+     refused. A presence check, not `with`: `with` treats 0 as empty, which skipped exactly
      the zero these checks exist to refuse. At 0 the drain guard suppresses
      every queue that moves at all. A usage ratio outside (0, 1] either fires
      permanently or can never fire, and one at or below workEvictPercent fires
      on a template cache doing its job. */ -}}
-{{- if hasKey $pr "handoutSyncDrainMessagesPerMinute" -}}
+{{- if not (kindIs "invalid" (index $pr "handoutSyncDrainMessagesPerMinute")) -}}
 {{- $v := $pr.handoutSyncDrainMessagesPerMinute | toString -}}
-{{- if and (ne $v "") (le ($v | float64) 0.0) -}}
+{{- if le ($v | float64) 0.0 -}}
 {{- fail (printf "monitoring.prometheusRules.handoutSyncDrainMessagesPerMinute=%s must be above 0. At 0 the drain guard suppresses PawtograderHandoutSyncQueueAging for any queue that is moving at all, which hides a worker that is crawling rather than stopped." $v) -}}
 {{- end -}}
 {{- end -}}
@@ -846,9 +862,12 @@ Both bounds are the alert losing its meaning, in opposite directions, and
 neither is visible from the rendered rule.
 */ -}}
 {{- $msgIdCliff := 9007199254740992.0 -}}
-{{- $msgWarnRaw := "" -}}
-{{- if hasKey $pr "queueMsgIdWarning" -}}{{- $msgWarnRaw = $pr.queueMsgIdWarning | toString -}}{{- end -}}
-{{- if ne $msgWarnRaw "" -}}
+{{- /* Effective values: the rules' own `| default` when a key is absent, so
+     the tier-order check below compares what actually renders even when only
+     one of the two is overridden. Empty was refused up front, which is what
+     made the old empty-string skips here redundant (#1025). */ -}}
+{{- $msgWarnRaw := "1000000000000" -}}
+{{- if not (kindIs "invalid" (index $pr "queueMsgIdWarning")) -}}{{- $msgWarnRaw = $pr.queueMsgIdWarning | toString -}}{{- end -}}
 {{- $msgWarn := $msgWarnRaw | float64 -}}
 {{- if lt $msgWarn 1000000000.0 -}}
 {{- fail (printf "monitoring.prometheusRules.queueMsgIdWarning=%v is below 1e9, which turns a corruption alarm into a capacity threshold. The busiest pgmq sequence on prod was at 137,603 on 2026-09-13 and advances ~7 messages/hour, so 1e9 is already ~7,000x the largest value the platform has ever held and thousands of years of the measured rate. Set it lower and normal enqueueing eventually crosses it, at which point the alert reports growth -- which is harmless, since 2^53 is ~9,000x further on -- and gets silenced or raised, leaving nothing watching for the thing it was built for: a sequence SET past the cliff by a restore, a migration, a backfill or a manual ALTER SEQUENCE ... RESTART WITH. The threshold must be unreachable by traffic and reachable only by accident." $msgWarnRaw) -}}
@@ -856,17 +875,14 @@ neither is visible from the rendered rule.
 {{- if ge $msgWarn $msgIdCliff -}}
 {{- fail (printf "monitoring.prometheusRules.queueMsgIdWarning=%v is at or above 2^53 (9007199254740992), so it can only fire AFTER msg_ids have stopped round-tripping. PostgREST emits msg_id exactly, but JSON.parse in the workers rounds anything above 2^53 -- 9007199254740993 becomes ...992 -- and they then archive or delete a different message than the one they processed. A warning with no lead time on the damage it describes is not a warning. Keep it well below the cliff; the shipped 1e12 sits ~9,000x under it." $msgWarnRaw) -}}
 {{- end -}}
-{{- end -}}
-{{- $msgCritRaw := "" -}}
-{{- if hasKey $pr "queueMsgIdCritical" -}}{{- $msgCritRaw = $pr.queueMsgIdCritical | toString -}}{{- end -}}
-{{- if ne $msgCritRaw "" -}}
+{{- $msgCritRaw := "4503599627370496" -}}
+{{- if not (kindIs "invalid" (index $pr "queueMsgIdCritical")) -}}{{- $msgCritRaw = $pr.queueMsgIdCritical | toString -}}{{- end -}}
 {{- $msgCrit := $msgCritRaw | float64 -}}
 {{- if gt $msgCrit $msgIdCliff -}}
 {{- fail (printf "monitoring.prometheusRules.queueMsgIdCritical=%v is above 2^53 (9007199254740992). Past that value the workers are already archiving and deleting msg_ids they never read, so a critical placed there pages about a loss that has happened rather than one that is about to. The shipped 2^52 (4503599627370496) is the last doubling before the cliff." $msgCritRaw) -}}
 {{- end -}}
-{{- if and (ne $msgWarnRaw "") (le $msgCrit ($msgWarnRaw | float64)) -}}
+{{- if le $msgCrit $msgWarn -}}
 {{- fail (printf "monitoring.prometheusRules.queueMsgIdCritical=%v is not above queueMsgIdWarning=%v, so the warning tier cannot exist on its own: every value that trips the warning also pages. The two tiers are severity ROUTING -- a ticket at a value only an accident can produce, a page at a value one more accident puts past the 2^53 cliff -- and collapsing them discards the ticket." $msgCritRaw $msgWarnRaw) -}}
-{{- end -}}
 {{- end -}}
 {{- end -}}
 
