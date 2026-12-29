@@ -20,7 +20,7 @@ jest.mock("@/cli/utils/api", () => ({ apiCall: jest.fn() }));
 
 import { apiCall } from "@/cli/utils/api";
 import { CLIError } from "@/cli/utils/logger";
-import { builder as reviewsBuilder } from "../../cli/commands/reviews/index";
+import { builder as reviewsBuilder, countSkippedDrafts } from "../../cli/commands/reviews/index";
 
 const apiCallMock = apiCall as jest.MockedFunction<typeof apiCall>;
 
@@ -183,5 +183,80 @@ describe("reviews assign --csv / --file", () => {
     const text = output.join("\n");
     expect(text).toMatch(/on a superseded submission: 1/);
     expect(text).toMatch(/line 2: ta@school.edu holds this work on superseded submission 99/);
+  });
+  describe("drafts bulk_assign_reviews skipped at write time (Codex P2)", () => {
+    const cleanCsv = {
+      rows: [],
+      summary: { rows: 1, ready: 1, duplicate: 0, already_assigned: 0, stale_assignment: 0, error: 0 },
+      ignored_columns: []
+    };
+
+    function writtenResponse(skipped: Record<string, unknown>) {
+      return {
+        ...dryRunResponse(cleanCsv),
+        dry_run: false,
+        drafts: [{ assignee_profile_id: "g1", submission_id: 101, rubric_part_id: null }],
+        load: [{ assignee_profile_id: "g1", count: 1 }],
+        retarget_unverified: [],
+        skipped_conflicts: 0,
+        skipped_auto_assigned: 0,
+        skipped_auto_assigned_submission_ids: [],
+        skipped_retargets: 0,
+        skipped_unready: 0,
+        skipped_unready_submission_ids: [],
+        result: {
+          assignments_created: 0,
+          assignments_updated: 0,
+          parts_created: 0,
+          submission_reviews_created: 0
+        },
+        ...skipped
+      };
+    }
+
+    it("counts every skipped-draft field the server reports", () => {
+      expect(countSkippedDrafts({})).toBe(0);
+      expect(
+        countSkippedDrafts({ skipped_conflicts: 1, skipped_auto_assigned: 2, skipped_unready: 3, skipped_retargets: 4 })
+      ).toBe(10);
+    });
+
+    it.each([
+      ["skipped_conflicts", { skipped_conflicts: 1 }],
+      ["skipped_auto_assigned", { skipped_auto_assigned: 1, skipped_auto_assigned_submission_ids: [101] }],
+      ["skipped_unready", { skipped_unready: 1, skipped_unready_submission_ids: [101] }],
+      ["skipped_retargets", { skipped_retargets: 1 }]
+    ])("fails the exit status on %s with human output", async (_label, skipped) => {
+      const file = path.join(dir, "graders.csv");
+      fs.writeFileSync(file, "student_email,grader_email\nalice@school.edu,grader1@school.edu\n");
+      apiCallMock.mockResolvedValue(writtenResponse(skipped));
+
+      expect(await run([...BASE, "--csv", file])).toBeNull();
+
+      expect(process.exitCode).toBe(1);
+      expect(output.join("\n")).toMatch(/1 planned CSV assignment\(s\) were skipped when written/);
+    });
+
+    it("fails the exit status on a skipped draft with --json output", async () => {
+      const file = path.join(dir, "graders.csv");
+      fs.writeFileSync(file, "student_email,grader_email\nalice@school.edu,grader1@school.edu\n");
+      apiCallMock.mockResolvedValue(writtenResponse({ skipped_unready: 2, skipped_unready_submission_ids: [101] }));
+
+      expect(await run([...BASE, "--csv", file, "--json"])).toBeNull();
+
+      expect(process.exitCode).toBe(1);
+      expect(JSON.parse(output.join("\n")).skipped_unready).toBe(2);
+    });
+
+    it("leaves the exit status alone when the CSV was written in full", async () => {
+      const file = path.join(dir, "graders.csv");
+      fs.writeFileSync(file, "student_email,grader_email\nalice@school.edu,grader1@school.edu\n");
+      apiCallMock.mockResolvedValue(writtenResponse({}));
+
+      expect(await run([...BASE, "--csv", file])).toBeNull();
+
+      expect(process.exitCode).toBeUndefined();
+      expect(exitCode).toBeUndefined();
+    });
   });
 });

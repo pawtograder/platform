@@ -55,6 +55,24 @@ function readCsvFile(filePath: string): string {
 }
 
 /**
+ * Planned drafts `bulk_assign_reviews` skipped when it wrote them: a grading conflict, grading
+ * automation, an unready submission, or a submission superseded while the command ran.
+ */
+export function countSkippedDrafts(data: {
+  skipped_conflicts?: number;
+  skipped_auto_assigned?: number;
+  skipped_unready?: number;
+  skipped_retargets?: number;
+}): number {
+  return (
+    (data.skipped_conflicts ?? 0) +
+    (data.skipped_auto_assigned ?? 0) +
+    (data.skipped_unready ?? 0) +
+    (data.skipped_retargets ?? 0)
+  );
+}
+
+/**
  * Sends `reviews assign` to the server: a CSV to `reviews.assign_csv`, anything else to
  * `reviews.assign`.
  *
@@ -369,11 +387,14 @@ export const builder = (yargs: Argv) => {
           const data = await assignReviews(params);
 
           // A CSV row that could not be assigned fails the command (exit code 1) even though the
-          // valid rows are still assigned, so a script notices.
+          // valid rows are still assigned, so a script notices. So does a planned draft that
+          // bulk_assign_reviews skipped at write time (a conflict, automation or an unready
+          // submission that appeared after the plan was built): the file was only partly written.
           const csvHadErrors = Boolean(
             data.csv && (data.csv.summary.error > 0 || (data.csv.summary.stale_assignment ?? 0) > 0)
           );
-          if (csvHadErrors) process.exitCode = 1;
+          const csvSkippedAtWrite = data.csv && !data.dry_run ? countSkippedDrafts(data) : 0;
+          if (csvHadErrors || csvSkippedAtWrite > 0) process.exitCode = 1;
 
           if (emitJson(args, data)) return;
 
@@ -573,6 +594,12 @@ export const builder = (yargs: Argv) => {
                   "already had a review of the same work, likely from grading automation while the command ran. " +
                   "Repairs among them are listed above; new assignments drafted for a submission superseded " +
                   "during the run were not created. Run again to assign any work still unassigned."
+              );
+            }
+            if (csvSkippedAtWrite > 0) {
+              logger.error(
+                `${csvSkippedAtWrite} planned CSV assignment(s) were skipped when written (see above); ` +
+                  "the file was not fully applied"
               );
             }
             const unverified = (data.retarget_unverified ?? []) as number[];

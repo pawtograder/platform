@@ -117,6 +117,15 @@ export function normalizeEmail(email: string | null | undefined): string {
   return (email ?? "").trim().toLowerCase();
 }
 
+/** Examples listed in one message before the rest are counted, so a large file cannot blow up a message. */
+export const MAX_LISTED_EXAMPLES = 3;
+
+/** `a, b, c and 4 more`: at most {@link MAX_LISTED_EXAMPLES} items, then a count of the rest. */
+export function sampleList(items: string[], limit: number = MAX_LISTED_EXAMPLES): string {
+  if (items.length <= limit) return items.join(", ");
+  return `${items.slice(0, limit).join(", ")} and ${items.length - limit} more`;
+}
+
 /**
  * Parses `student_email,grader_email[,rubric_part]`. Blank lines are skipped. Row values are
  * trimmed; empty values are kept so the resolver can report them against their line.
@@ -168,6 +177,22 @@ export function parseAssignmentCsv(text: string): ParsedAssignmentCsv {
     .map((raw, i) => ({ raw: raw.trim(), name: columns[i]! }))
     .filter((column) => column.name !== "" && !known.has(column.name))
     .map((column) => column.raw);
+
+  // A row with more values than the header has columns is misaligned (an unquoted comma in a value,
+  // or a column the header does not name). Dropping the surplus could turn a rubric-part row into a
+  // whole-rubric assignment, so the file is rejected. Trailing empty values, as some spreadsheet
+  // exports write, change nothing and are allowed.
+  const overlong = body.filter((record) =>
+    record.fields.slice(header!.fields.length).some((value) => value.trim() !== "")
+  );
+  if (overlong.length > 0) {
+    errors.push(
+      `${overlong.length === 1 ? "A row has" : `${overlong.length} rows have`} more values than the header's ` +
+        `${header!.fields.length} columns (${sampleList(
+          overlong.map((record) => `line ${record.line}: ${record.fields.length} values`)
+        )}). Quote values that contain commas, or name every column in the header`
+    );
+  }
 
   if (errors.length > 0) return { rows: [], errors, ignored_columns };
 
@@ -400,7 +425,9 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
     } else {
       const entries = rosterByEmail.get(studentEmail) ?? [];
       const students = entries.filter((entry) => entry.role === "student");
-      const activeStudent = students.find((entry) => !entry.disabled);
+      const activeStudents = students.filter((entry) => !entry.disabled);
+      const activeStudent = activeStudents[0];
+      const activeStudentProfiles = new Set(activeStudents.map((entry) => entry.private_profile_id));
       if (entries.length === 0) {
         result.errors.push(`No one in this class has the email ${row.student_email}`);
       } else if (students.length === 0) {
@@ -409,6 +436,14 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
         );
       } else if (!activeStudent) {
         result.errors.push(`${row.student_email}'s student enrollment is disabled (dropped)`);
+      } else if (activeStudentProfiles.size > 1) {
+        // users.email is not unique: picking one of the matches would assign a grader to the wrong
+        // student's submission.
+        result.errors.push(
+          `ambiguous_student_email: ${activeStudentProfiles.size} active students in this class have the email ` +
+            `${row.student_email}; assign this student with an explicit profile-ID manifest ` +
+            "(pawtograder reviews assign --file) instead"
+        );
       } else {
         result.student_profile_id = activeStudent.private_profile_id;
         result.student_name = activeStudent.name ?? null;
@@ -445,7 +480,11 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
       const entries = rosterByEmail.get(graderEmail) ?? [];
       const staff = entries.filter((entry) => STAFF_ROLES.has(entry.role));
       const active = staff.filter((entry) => !entry.disabled);
-      const eligible = active.find((entry) => entry.class_role_id != null && gradingRoleIds.has(entry.class_role_id));
+      const eligibleEntries = active.filter(
+        (entry) => entry.class_role_id != null && gradingRoleIds.has(entry.class_role_id)
+      );
+      const eligible = eligibleEntries[0];
+      const eligibleProfiles = new Set(eligibleEntries.map((entry) => entry.private_profile_id));
       if (entries.length === 0) {
         result.errors.push(`No one in this class has the email ${row.grader_email}`);
       } else if (staff.length === 0) {
@@ -454,6 +493,12 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
         result.errors.push(`${row.grader_email}'s grader/instructor enrollment is disabled`);
       } else if (!eligible) {
         result.errors.push(`${row.grader_email}'s class role cannot grade submissions (grade_submissions)`);
+      } else if (eligibleProfiles.size > 1) {
+        result.errors.push(
+          `ambiguous_grader_email: ${eligibleProfiles.size} staff members who can grade in this class have the ` +
+            `email ${row.grader_email}; assign their work with an explicit profile-ID manifest ` +
+            "(pawtograder reviews assign --file) instead"
+        );
       } else {
         result.assignee_profile_id = eligible.private_profile_id;
         result.grader_name = eligible.name ?? null;
@@ -532,7 +577,7 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
     const assignees = new Set(slotRows.map((r) => r.assignee_profile_id));
     if (assignees.size <= 1) continue;
     const isGroup = slotRows[0]!.assignment_group_id != null;
-    const listing = slotRows.map((r) => `line ${r.line} (${r.student_email} → ${r.grader_email})`).join(", ");
+    const listing = sampleList(slotRows.map((r) => `line ${r.line} (${r.student_email} → ${r.grader_email})`));
     for (const row of slotRows) {
       row.errors.push(
         `${isGroup ? "Members of the same group" : "Rows for the same submission"} are mapped to different graders` +
@@ -548,8 +593,8 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
     const partRows = partRowsBySubmission.get(submissionId) ?? [];
     if (partRows.length === 0) continue;
     const message =
-      `Submission ${submissionId} has both a whole-rubric row (line ${wholeRows.map((r) => r.line).join(", ")}) ` +
-      `and rubric-part rows (line ${partRows.map((r) => r.line).join(", ")}); assign either the whole rubric or parts`;
+      `Submission ${submissionId} has both a whole-rubric row (line ${sampleList(wholeRows.map((r) => String(r.line)))}) ` +
+      `and rubric-part rows (line ${sampleList(partRows.map((r) => String(r.line)))}); assign either the whole rubric or parts`;
     for (const row of [...wholeRows, ...partRows]) {
       row.errors.push(message);
       row.status = "error";

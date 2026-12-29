@@ -2104,6 +2104,16 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
   const invalidate = useInvalidate();
 
   /**
+   * After a CSV import writes assignments, drop any draft built before it, as confirming a draft
+   * does: the draft was planned without the CSV's assignments, and confirming it would create
+   * overlapping reviews.
+   */
+  const handleCsvAssigned = useCallback(() => {
+    setDraftReviews([]);
+    handleReviewAssignmentChange();
+  }, [handleReviewAssignmentChange]);
+
+  /**
    * Clear state data
    */
   const clearStateData = useCallback(() => {
@@ -2229,7 +2239,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         rolesReady={roleCapabilitiesReady && !roleCapabilitiesFailed}
         timeZone={course.time_zone ?? "America/New_York"}
         defaultDueDate={addDays(assignment.due_date, 7).toISOString()}
-        onAssigned={handleReviewAssignmentChange}
+        onAssigned={handleCsvAssigned}
       />
 
       {/* Submission Selection Section */}

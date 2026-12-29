@@ -20,7 +20,9 @@ import {
 } from "@/supabase/functions/cli/utils/reviewAllocation";
 import {
   MAX_CSV_ROWS,
+  MAX_LISTED_EXAMPLES,
   normalizeCsvHeader,
+  sampleList,
   parseAssignmentCsv,
   resolveCsvAssignments,
   type CsvAssignmentRow,
@@ -753,5 +755,128 @@ describe("reviews.assign_csv registration (Codex P1)", () => {
       /if \(typeof params\.csv !== "string" \|\| params\.csv\.trim\(\) === ""\) \{\s*throw new CLICommandError/
     );
     expect(body).toContain("return runReviewsAssign(ctx, params, true);");
+  });
+});
+
+describe("resolveCsvAssignments: ambiguous emails (Codex P1)", () => {
+  it("rejects a student email shared by two active students instead of picking the first", () => {
+    const context = baseContext();
+    context.roster.push(entry("s-alice2", "u-alice2", " ALICE@school.edu ", "student"));
+    context.activeSubmissions.push({ id: 107, profile_id: "s-alice2", assignment_group_id: null });
+    const result = resolveCsvAssignments([row("alice@school.edu", "grader1@school.edu")], context);
+    expect(result.drafts).toEqual([]);
+    expect(result.rows[0]!.status).toBe("error");
+    expect(result.rows[0]!.student_profile_id).toBeNull();
+    expect(result.rows[0]!.submission_id).toBeNull();
+    expect(result.rows[0]!.errors.join("\n")).toMatch(
+      /^ambiguous_student_email: 2 active students .* alice@school\.edu; .*explicit profile-ID manifest/
+    );
+  });
+
+  it("still resolves a student whose shared email belongs to a dropped enrollment", () => {
+    const context = baseContext();
+    context.roster.push(entry("s-alice-old", "u-alice-old", "alice@school.edu", "student", { disabled: true }));
+    const result = resolveCsvAssignments([row("alice@school.edu", "grader1@school.edu")], context);
+    expect(result.rows[0]!.status).toBe("ready");
+    expect(result.rows[0]!.student_profile_id).toBe("s-alice");
+  });
+
+  it("rejects a grader email shared by two eligible staff members instead of picking the first", () => {
+    const context = baseContext();
+    context.roster.push(entry("g1-dup", "u-g1-dup", "Grader1@School.edu", "instructor"));
+    const result = resolveCsvAssignments([row("alice@school.edu", "grader1@school.edu")], context);
+    expect(result.drafts).toEqual([]);
+    expect(result.rows[0]!.status).toBe("error");
+    expect(result.rows[0]!.assignee_profile_id).toBeNull();
+    expect(result.rows[0]!.errors.join("\n")).toMatch(
+      /^ambiguous_grader_email: 2 staff members .* grader1@school\.edu; .*explicit profile-ID manifest/
+    );
+  });
+
+  it("still resolves a grader whose shared email belongs to a disabled or non-grading staff row", () => {
+    const context = baseContext();
+    context.roster.push(
+      entry("g1-off", "u-g1-off", "grader1@school.edu", "grader", { disabled: true }),
+      entry("g1-ro", "u-g1-ro", "grader1@school.edu", "grader", { class_role_id: NO_GRADING_ROLE })
+    );
+    const result = resolveCsvAssignments([row("alice@school.edu", "grader1@school.edu")], context);
+    expect(result.rows[0]!.status).toBe("ready");
+    expect(result.rows[0]!.assignee_profile_id).toBe("g1");
+  });
+});
+
+describe("parseAssignmentCsv: rows wider than the header (Codex P2)", () => {
+  it("rejects a row with more values than the header instead of dropping the surplus", () => {
+    const parsed = parseAssignmentCsv(
+      "student_email,grader_email\nalice@school.edu,grader1@school.edu\nbob@school.edu,grader1@school.edu,Design\n"
+    );
+    expect(parsed.rows).toEqual([]);
+    expect(parsed.errors).toHaveLength(1);
+    expect(parsed.errors[0]).toMatch(/A row has more values than the header's 2 columns \(line 3: 3 values\)/);
+  });
+
+  it("counts every overlong row but lists only the first few", () => {
+    const parsed = parseAssignmentCsv("student_email,grader_email\n" + "a@x.edu,g@x.edu,extra\n".repeat(10));
+    expect(parsed.rows).toEqual([]);
+    expect(parsed.errors[0]).toMatch(/^10 rows have more values/);
+    expect(parsed.errors[0]).toContain("line 2: 3 values, line 3: 3 values, line 4: 3 values and 7 more");
+  });
+
+  it("allows trailing empty values, which change nothing", () => {
+    const parsed = parseAssignmentCsv("student_email,grader_email\na@x.edu,g@x.edu,\nb@x.edu,g@x.edu, ,\n");
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.rows).toHaveLength(2);
+  });
+});
+
+describe("contradictory-row diagnostics stay bounded (Codex P2)", () => {
+  it("sampleList lists at most MAX_LISTED_EXAMPLES items and counts the rest", () => {
+    expect(MAX_LISTED_EXAMPLES).toBe(3);
+    expect(sampleList(["a", "b"])).toBe("a, b");
+    expect(sampleList(["a", "b", "c"])).toBe("a, b, c");
+    expect(sampleList(["a", "b", "c", "d", "e"])).toBe("a, b, c and 2 more");
+  });
+
+  it("caps the listing when many rows map one group submission to different graders", () => {
+    const rows: CsvAssignmentRow[] = [];
+    for (let i = 0; i < 2000; i++) {
+      rows.push(
+        row(i % 2 === 0 ? "bob@school.edu" : "carol@school.edu", i % 2 === 0 ? "grader1@school.edu" : "prof@school.edu")
+      );
+    }
+    const result = resolveCsvAssignments(rows, baseContext());
+    expect(result.drafts).toEqual([]);
+    const message = result.rows[0]!.errors.find((e) => e.includes("mapped to different graders"))!;
+    expect(message).toMatch(/line 2 .*, line 3 .*, line 4 .* and 1997 more$/);
+    expect((message.match(/line \d+/g) ?? []).length).toBe(3);
+    // Linear, not quadratic: every row carries one short message.
+    const total = result.rows.reduce((sum, r) => sum + r.errors.join("").length, 0);
+    expect(total).toBeLessThan(rows.length * 400);
+  });
+
+  it("caps the line lists in a whole-rubric vs rubric-part conflict", () => {
+    const rows: CsvAssignmentRow[] = [];
+    for (let i = 0; i < 6; i++) rows.push(row("alice@school.edu", "grader1@school.edu"));
+    for (let i = 0; i < 6; i++) rows.push(row("alice@school.edu", "grader1@school.edu", "Design"));
+    const result = resolveCsvAssignments(rows, baseContext());
+    const message = result.rows[0]!.errors.find((e) => e.includes("both a whole-rubric row"))!;
+    expect(message).toContain("whole-rubric row (line 2, 3, 4 and 3 more)");
+    expect(message).toContain("rubric-part rows (line 8, 9, 10 and 3 more)");
+  });
+});
+
+describe("Bulk Assign page: CSV import clears the pending draft (Codex P1)", () => {
+  const page = readFileSync(
+    join(__dirname, "../../app/course/[course_id]/manage/assignments/[assignment_id]/reviews/bulk-assign/page.tsx"),
+    "utf8"
+  );
+
+  it("hands the CSV import a callback that clears draftReviews and invalidates queries", () => {
+    expect(page).toMatch(/<CsvAssignmentImport[\s\S]*?onAssigned=\{handleCsvAssigned\}/);
+    const start = page.indexOf("const handleCsvAssigned = useCallback(");
+    expect(start).toBeGreaterThan(-1);
+    const body = page.slice(start, page.indexOf("}, [", start));
+    expect(body).toContain("setDraftReviews([]);");
+    expect(body).toContain("handleReviewAssignmentChange();");
   });
 });
