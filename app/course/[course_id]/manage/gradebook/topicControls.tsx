@@ -14,6 +14,7 @@ import {
   HStack,
   IconButton,
   Input,
+  Link,
   NativeSelect,
   Portal,
   Spinner,
@@ -412,14 +413,32 @@ export function SuggestTopicsDialog({ open, onClose }: { open: boolean; onClose:
               {suggestion && suggestion.topics.length === 0 && (
                 <Text>
                   No topics found. A topic is proposed when a computed column reads only manual columns that nothing
-                  else reads, such as a &ldquo;Topic Max Score&rdquo; column over its attempts.
+                  else reads, such as a &ldquo;Topic Max Score&rdquo; column over its attempts.{" "}
+                  <Link
+                    href="https://docs.pawtograder.com/staff/gradebook#topics"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    color="fg.info"
+                    textDecoration="underline"
+                  >
+                    Gradebook topics documentation
+                  </Link>
                 </Text>
               )}
               {suggestion && suggestion.topics.length > 0 && (
                 <VStack align="stretch" gap={4}>
                   <Text fontSize="sm" color="fg.muted">
                     Each topic keeps its standing column&apos;s current expression, so no grade changes. You can switch
-                    a topic to a generated &ldquo;best&rdquo; or &ldquo;latest&rdquo; standing afterwards.
+                    a topic to a generated &ldquo;best&rdquo; or &ldquo;latest&rdquo; standing afterwards.{" "}
+                    <Link
+                      href="https://docs.pawtograder.com/staff/gradebook#topics"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      color="fg.info"
+                      textDecoration="underline"
+                    >
+                      Gradebook topics documentation
+                    </Link>
                   </Text>
                   {suggestion.topics.map((t, i) => (
                     <Box key={`${t.name}-${i}`} borderWidth="1px" borderRadius="md" p={3}>

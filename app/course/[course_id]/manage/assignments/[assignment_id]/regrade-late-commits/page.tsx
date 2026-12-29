@@ -523,7 +523,17 @@ export default function RegradeLateCommitsPage() {
           {candidates.length} student
           {candidates.length === 1 ? "" : "s"}/group(s) pushed a commit after their old deadline and before their
           extended one. Grading a commit creates a preview score; nothing changes a real grade until you press{" "}
-          <b>Promote</b>. Scores are grade totals, hand grading included.
+          <b>Promote</b>. Scores are grade totals, hand grading included.{" "}
+          <Link
+            href="https://docs.pawtograder.com/staff/assignments/extensions#re-grading-late-commits"
+            target="_blank"
+            rel="noopener noreferrer"
+            variant="underline"
+            color="fg.info"
+          >
+            Late commit re-grading guide
+          </Link>
+          .
         </Text>
       </Box>
 

@@ -2,7 +2,7 @@
 
 import { useCapability } from "@/hooks/useClassProfiles";
 import HelpQueueManagement from "../../helpQueueManagement";
-import { Box, Button, Field, Heading, HStack, Input, Stack, Text, Textarea } from "@chakra-ui/react";
+import { Box, Button, Field, Heading, HStack, Input, Link, Stack, Text, Textarea } from "@chakra-ui/react";
 import { getErrorMessage } from "@/lib/errorMessage";
 import { useCourseController } from "@/hooks/useCourseController";
 import { useCourseFeature } from "@/hooks/useCourseFeatures";
@@ -79,7 +79,16 @@ function QueueHealthColorsSection({ classId }: { classId: number | undefined }) 
         Queue Health Colors
       </Heading>
       <Text fontSize="sm" color="fg.muted" mb={4}>
-        On the staff queue cards, a number turns red when it reaches these limits.
+        On the staff queue cards, a number turns red when it reaches these limits.{" "}
+        <Link
+          href="https://docs.pawtograder.com/staff/office-hours/queue-configuration#queue-health-colors"
+          target="_blank"
+          rel="noopener noreferrer"
+          color="fg.info"
+          textDecoration="underline"
+        >
+          Queue configuration documentation
+        </Link>
       </Text>
       <form noValidate onSubmit={handleSubmit(onSubmit)}>
         <Stack spaceY={3}>

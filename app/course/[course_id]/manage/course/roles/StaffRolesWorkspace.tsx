@@ -496,7 +496,16 @@ export default function StaffRolesWorkspace() {
         </HStack>
         <Text color="fg.muted" mb={6}>
           Define what each staff role is allowed to do. Changes are saved automatically and take effect the next time a
-          staff member loads a page. Instructors always have full access.
+          staff member loads a page. Instructors always have full access.{" "}
+          <Link
+            href="https://docs.pawtograder.com/staff/staff-roles"
+            target="_blank"
+            rel="noopener noreferrer"
+            color="fg.info"
+            textDecoration="underline"
+          >
+            Staff &amp; Roles documentation
+          </Link>
         </Text>
         {view === "edit" && (
           <VStack align="stretch" gap={5}>

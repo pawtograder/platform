@@ -4,7 +4,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { columnScaleOrNull, type GradebookColumnScaleV1 } from "@/lib/gradebookGradingPolicy";
 import type { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
-import { Box, Button, HStack, Input, Text, VStack } from "@chakra-ui/react";
+import { Box, Button, HStack, Input, Link, Text, VStack } from "@chakra-ui/react";
 import { useId, useState } from "react";
 import { LuChevronDown, LuChevronRight } from "react-icons/lu";
 import { draftToScale, ScaleEditor, scaleToDraft, type ScaleDraftEntry } from "./ScaleEditor";
@@ -154,7 +154,16 @@ export function ColumnPolicyFields({
           </Text>
           <Text fontSize="xs" color="fg.muted" mb={1.5}>
             What each score means. Students see the label as a colored pill, and with What-If they pick a label instead
-            of typing a number.
+            of typing a number.{" "}
+            <Link
+              href="https://docs.pawtograder.com/staff/gradebook-policies#categorical-scales"
+              target="_blank"
+              rel="noopener noreferrer"
+              color="fg.info"
+              textDecoration="underline"
+            >
+              Scales and closing guide
+            </Link>
           </Text>
           <ScaleEditor
             value={value.scale}

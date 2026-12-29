@@ -5,7 +5,7 @@ import { ExamFeatureGate } from "../ExamFeatureGate";
 import { toaster } from "@/components/ui/toaster";
 import { uploadExamTemplate } from "@/lib/exam/examClient";
 import { createClient } from "@/utils/supabase/client";
-import { Box, Button, Heading, HStack, Input, Spinner, Text, VStack } from "@chakra-ui/react";
+import { Box, Button, Heading, HStack, Input, Link, Spinner, Text, VStack } from "@chakra-ui/react";
 import NextLink from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -75,7 +75,17 @@ function ExamTemplatePageContent() {
       <Heading size="md">Exam Template &amp; Regions</Heading>
       <Box borderWidth="1px" borderRadius="md" p={3}>
         <Text fontSize="sm" mb={2}>
-          Upload the blank exam as a PDF. Each page is rasterized so you can label question regions.
+          Upload the blank exam as a PDF. Each page is rasterized so you can label question regions.{" "}
+          <Link
+            href="https://docs.pawtograder.com/staff/assignments/paper-exams#template-and-regions"
+            target="_blank"
+            rel="noopener noreferrer"
+            variant="underline"
+            color="fg.info"
+          >
+            Template and regions guide
+          </Link>
+          .
         </Text>
         <HStack>
           <Input ref={fileRef} type="file" accept="application/pdf" size="sm" maxW="360px" />

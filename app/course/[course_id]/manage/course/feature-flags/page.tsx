@@ -15,7 +15,7 @@ import {
 import { GIT_PROVIDER_LABELS, type GitProviderName } from "@/lib/gitProviderOptions";
 import { createClient } from "@/utils/supabase/client";
 import { CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
-import { Box, Card, Heading, NativeSelect, Text, VStack } from "@chakra-ui/react";
+import { Box, Card, Heading, Link, NativeSelect, Text, VStack } from "@chakra-ui/react";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
@@ -174,7 +174,16 @@ export default function CourseFeatureFlagsPage() {
           <Heading size="lg">Feature flags</Heading>
           <Text fontSize="sm" color="fg.muted" mt={1}>
             Turn course features on or off. Navigation, dashboards, and student tools update automatically when these
-            flags change; staff may need direct URLs when a menu entry is hidden.
+            flags change; staff may need direct URLs when a menu entry is hidden.{" "}
+            <Link
+              href="https://docs.pawtograder.com/staff/feature-flags"
+              target="_blank"
+              rel="noopener noreferrer"
+              color="fg.info"
+              textDecoration="underline"
+            >
+              Feature flags documentation
+            </Link>
           </Text>
         </Box>
 
@@ -211,9 +220,20 @@ export default function CourseFeatureFlagsPage() {
                   <Field
                     label="Default repository host for new assignments"
                     helperText={
-                      flags[COURSE_FEATURES.CLOUD_WORKSPACES]
-                        ? "Pre-selected when creating a new code assignment. Existing assignments and manual choices on the form are unchanged."
-                        : "Applies only while Cloud workspaces is enabled. While it is off, new assignments default to GitHub."
+                      <>
+                        {flags[COURSE_FEATURES.CLOUD_WORKSPACES]
+                          ? "Pre-selected when creating a new code assignment. Existing assignments and manual choices on the form are unchanged."
+                          : "Applies only while Cloud workspaces is enabled. While it is off, new assignments default to GitHub."}{" "}
+                        <Link
+                          href="https://docs.pawtograder.com/staff/cloud-workspaces"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          color="fg.info"
+                          textDecoration="underline"
+                        >
+                          Cloud Workspaces &amp; Forgejo guide
+                        </Link>
+                      </>
                     }
                   >
                     <NativeSelect.Root maxW="xs" disabled={savingDefaultProvider}>

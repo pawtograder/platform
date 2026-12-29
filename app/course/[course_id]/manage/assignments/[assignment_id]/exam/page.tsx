@@ -3,7 +3,7 @@
 import { ExamFeatureGate } from "./ExamFeatureGate";
 
 import { createClient } from "@/utils/supabase/client";
-import { Box, Button, Heading, HStack, Text, VStack } from "@chakra-ui/react";
+import { Box, Button, Heading, HStack, Link, Text, VStack } from "@chakra-ui/react";
 import NextLink from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -51,7 +51,17 @@ function ExamOverviewPageContent() {
       <Heading size="md">Exam Grading</Heading>
       <Text color="fg.muted">
         Upload an exam template, label question regions, then upload scanned student exams to OCR, match to students,
-        and create submissions for grading.
+        and create submissions for grading.{" "}
+        <Link
+          href="https://docs.pawtograder.com/staff/assignments/paper-exams"
+          target="_blank"
+          rel="noopener noreferrer"
+          variant="underline"
+          color="fg.info"
+        >
+          Paper exams documentation
+        </Link>
+        .
       </Text>
       <Box borderWidth="1px" borderRadius="md" p={3}>
         <Text fontSize="sm">{loading ? "Loading…" : status}</Text>

@@ -13,7 +13,19 @@ import {
 } from "@/lib/gradebookColumnGroups";
 import { createClient } from "@/utils/supabase/client";
 import type { GradebookColumnGroup } from "@/utils/supabase/DatabaseTypes";
-import { Box, Button, chakra, Dialog, IconButton, Input, NativeSelect, Portal, Text, VStack } from "@chakra-ui/react";
+import {
+  Box,
+  Button,
+  chakra,
+  Dialog,
+  IconButton,
+  Input,
+  Link,
+  NativeSelect,
+  Portal,
+  Text,
+  VStack
+} from "@chakra-ui/react";
 import { createContext, useCallback, useContext, useMemo, useState } from "react";
 import { LuArrowLeft, LuArrowRight, LuEllipsisVertical, LuPencil, LuSigma, LuTrash } from "react-icons/lu";
 
@@ -463,7 +475,16 @@ export function GroupSummaryDialog({ groupId, name, onClose }: { groupId: number
                   </chakra.label>
                   <Text fontSize="xs" color="fg.muted" mb={1}>
                     Shown on the collapsed group header for students and in the collapsed group column of the instructor
-                    table, even if the summary column lives outside this group or is pinned.
+                    table, even if the summary column lives outside this group or is pinned.{" "}
+                    <Link
+                      href="https://docs.pawtograder.com/staff/gradebook#column-groups"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      color="fg.info"
+                      textDecoration="underline"
+                    >
+                      Column groups documentation
+                    </Link>
                   </Text>
                   <NativeSelect.Root size="sm">
                     <NativeSelect.Field

@@ -11,7 +11,7 @@ import {
   scanBatchStatus
 } from "@/lib/exam/scanBatchStatus";
 import { createClient } from "@/utils/supabase/client";
-import { Badge, Box, Button, Heading, HStack, Input, Spinner, Text, VStack } from "@chakra-ui/react";
+import { Badge, Box, Button, Heading, HStack, Input, Link, Spinner, Text, VStack } from "@chakra-ui/react";
 import NextLink from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -287,7 +287,17 @@ function ExamScansPageContent() {
       <Box borderWidth="1px" borderRadius="md" p={3}>
         <Text fontSize="sm" mb={2}>
           Upload a single PDF containing all scanned student exams. Pages are split into exams of N pages (template has{" "}
-          {numPages} page(s)).
+          {numPages} page(s)).{" "}
+          <Link
+            href="https://docs.pawtograder.com/staff/assignments/paper-exams#scanning-and-matching"
+            target="_blank"
+            rel="noopener noreferrer"
+            variant="underline"
+            color="fg.info"
+          >
+            Scanning and matching guide
+          </Link>
+          .
         </Text>
         <HStack>
           <Input ref={fileRef} type="file" accept="application/pdf" size="sm" maxW="320px" />

@@ -15,7 +15,7 @@ import { useCallback } from "react";
 import type { FieldValues } from "react-hook-form";
 import CreateAssignment from "./form";
 import { useSyncCourseDefaultGitProvider } from "./repositoryHostPicker";
-import { Box, Heading, Text } from "@chakra-ui/react";
+import { Box, Heading, Link, Text } from "@chakra-ui/react";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -274,7 +274,17 @@ export default function NewAssignmentPage() {
     <Box p={4}>
       <Heading size="lg">New Assignment</Heading>
       <Text fontSize="sm" color="fg.muted" mb={5}>
-        Only the settings that apply to your choice are shown.
+        Only the settings that apply to your choice are shown.{" "}
+        <Link
+          href="https://docs.pawtograder.com/staff/assignments/configuration"
+          target="_blank"
+          rel="noopener noreferrer"
+          variant="underline"
+          color="fg.info"
+        >
+          Assignment configuration guide
+        </Link>
+        .
       </Text>
       <CreateAssignment form={form} onSubmit={onSubmit} />
     </Box>

@@ -884,11 +884,24 @@ export function AssignmentReposAndReadinessBar() {
             </VStack>
           </DrawerBody>
           <DrawerFooter borderTopWidth="1px" borderColor="border.muted">
-            <HStack justify="space-between" w="100%">
-              <Button size="sm" variant="ghost" onClick={handleRefresh} loading={refreshing}>
-                <Icon as={RefreshCw} aria-hidden="true" />
-                Refresh status
-              </Button>
+            <HStack justify="space-between" w="100%" wrap="wrap" gap={2}>
+              <HStack gap={3} wrap="wrap">
+                <Button size="sm" variant="ghost" onClick={handleRefresh} loading={refreshing}>
+                  <Icon as={RefreshCw} aria-hidden="true" />
+                  Refresh status
+                </Button>
+                <Link
+                  href="https://docs.pawtograder.com/staff/assignments/assignment-dashboard#repository-setup-and-readiness"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  fontSize="xs"
+                  color="fg.info"
+                  variant="underline"
+                >
+                  Repository setup documentation
+                  <Icon as={ExternalLink} boxSize={3} aria-hidden="true" />
+                </Link>
+              </HStack>
               <Button size="sm" variant="outline" onClick={() => setDrawerOpen(false)}>
                 Close
               </Button>

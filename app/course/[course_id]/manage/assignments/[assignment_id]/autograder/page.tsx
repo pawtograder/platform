@@ -525,7 +525,16 @@ export default function AutograderPage() {
       <Heading size="md">Autograder Configuration</Heading>
       {currentAssignment?.git_provider === "forgejo" && (
         <Alert status="info" title="Forgejo assignment" my={2}>
-          {FORGEJO_GRADER_SETUP_REASON}
+          {FORGEJO_GRADER_SETUP_REASON}{" "}
+          <Link
+            href="https://docs.pawtograder.com/staff/cloud-workspaces#grader-repository-and-autograding"
+            target="_blank"
+            rel="noopener noreferrer"
+            variant="underline"
+          >
+            Forgejo autograder setup guide
+          </Link>
+          .
         </Alert>
       )}
       <form

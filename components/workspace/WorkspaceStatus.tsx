@@ -11,7 +11,7 @@ import {
   WorkspaceState,
   workspaceStepLabel
 } from "@/lib/workspaceStatus";
-import { Alert, Box, Button, Heading, HStack, Icon, Skeleton, Spinner, Text, VStack } from "@chakra-ui/react";
+import { Alert, Box, Button, Heading, HStack, Icon, Link, Skeleton, Spinner, Text, VStack } from "@chakra-ui/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { LuCheck, LuCircle, LuCodeXml, LuExternalLink, LuLink, LuRotateCcw, LuX } from "react-icons/lu";
 
@@ -175,7 +175,22 @@ export function WorkspaceStatus({
   return (
     <Box ref={cardRef} borderWidth={1} borderColor="bg.emphasized" borderRadius={4} p={4} bg="bg.subtle" maxW="4xl">
       <VStack align="stretch" gap={3}>
-        <Heading size="md">Your workspace</Heading>
+        <HStack justify="space-between" align="center" wrap="wrap" gap={2}>
+          <Heading size="md">Your workspace</Heading>
+          {state?.status !== "account_conflict" && (
+            <Link
+              href="https://docs.pawtograder.com/students/assignments/cloud-workspaces"
+              target="_blank"
+              rel="noopener noreferrer"
+              fontSize="xs"
+              color="fg.muted"
+              variant="underline"
+            >
+              Cloud workspaces guide
+              <Icon as={LuExternalLink} boxSize={3} aria-hidden />
+            </Link>
+          )}
+        </HStack>
         {!state ? (
           error ? (
             <HStack>
