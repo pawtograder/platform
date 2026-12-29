@@ -1,15 +1,18 @@
 import {
-  ANNOTATION_ONLY_REQUIRED_FIX,
   addNoSubmissionPenaltyPart,
-  annotationOnlyRequiredMessage,
   appendNoSubmissionPenaltyPartToYaml,
   buildNoSubmissionPenaltyPart,
-  findAnnotationOnlyRequiredCriteria,
+  findCriteriaWithTooFewPlainChecks,
   findMissingNoSubmissionPenalty,
-  isAnnotationOnlyRequiredCriterion,
+  hasTooFewPlainChecks,
   isDeductFromTotalCriterion,
   maxPointsForCheck,
-  NO_SUBMISSION_PART_NAME
+  NO_SUBMISSION_PART_NAME,
+  plainCheckCount,
+  TOO_FEW_PLAIN_CHECKS_REASON,
+  tooFewPlainChecksFix,
+  tooFewPlainChecksMessage,
+  tooFewPlainChecksProblem
 } from "@/lib/rubric/authoringWarnings";
 import { YamlRubricToHydratedRubric } from "@/lib/rubric/parse";
 import type {
@@ -75,55 +78,90 @@ const penaltyOnly = (total: number, checks: HydratedRubricCheck[]) =>
     rubric_checks: checks
   });
 
-describe("isAnnotationOnlyRequiredCriterion (#1289)", () => {
+describe("hasTooFewPlainChecks (#1289)", () => {
   it("flags a required criterion whose checks are all annotations", () => {
     expect(
-      isAnnotationOnlyRequiredCriterion(
+      hasTooFewPlainChecks(
         criterion({ min_checks_per_submission: 1, rubric_checks: [annotation(), annotation({ id: 2 })] })
       )
     ).toBe(true);
   });
 
   it("flags a required criterion with no checks at all (zero plain checks)", () => {
-    expect(isAnnotationOnlyRequiredCriterion(criterion({ min_checks_per_submission: 2, rubric_checks: [] }))).toBe(
-      true
-    );
+    expect(hasTooFewPlainChecks(criterion({ min_checks_per_submission: 2, rubric_checks: [] }))).toBe(true);
   });
 
-  it("does not flag once any check is a plain checkbox", () => {
+  it("does not flag when the plain checks meet the minimum", () => {
     expect(
-      isAnnotationOnlyRequiredCriterion(
-        criterion({ min_checks_per_submission: 1, rubric_checks: [annotation(), check({ id: 2 })] })
+      hasTooFewPlainChecks(criterion({ min_checks_per_submission: 1, rubric_checks: [annotation(), check({ id: 2 })] }))
+    ).toBe(false);
+    expect(
+      hasTooFewPlainChecks(
+        criterion({
+          min_checks_per_submission: 2,
+          rubric_checks: [check({ id: 1 }), annotation({ id: 2 }), check({ id: 3 })]
+        })
       )
     ).toBe(false);
+  });
+
+  // Codex P2: one plain check can be applied only once, so it can't make up a minimum of 2.
+  it("flags min 2 with one plain check and one annotation", () => {
+    const c = criterion({ min_checks_per_submission: 2, rubric_checks: [check({ id: 1 }), annotation({ id: 2 })] });
+    expect(plainCheckCount(c)).toBe(1);
+    expect(hasTooFewPlainChecks(c)).toBe(true);
   });
 
   it.each([null, undefined, 0])("does not flag when min_checks_per_submission is %p", (min) => {
     expect(
-      isAnnotationOnlyRequiredCriterion(
+      hasTooFewPlainChecks(
         criterion({ min_checks_per_submission: min as number | null, rubric_checks: [annotation()] })
       )
     ).toBe(false);
   });
+});
 
-  it("names the fix in its message, with correct pluralization", () => {
-    const one = annotationOnlyRequiredMessage(criterion({ min_checks_per_submission: 1 }));
-    expect(one).toContain("at least 1 check per submission");
-    expect(one).toContain(ANNOTATION_ONLY_REQUIRED_FIX);
-    expect(one).toMatch(/plain checkbox/);
-    expect(annotationOnlyRequiredMessage(criterion({ min_checks_per_submission: 2 }))).toContain(
-      "at least 2 checks per submission"
+describe("tooFewPlainChecks wording", () => {
+  it("says all checks are annotations when none are plain", () => {
+    expect(tooFewPlainChecksProblem(1, 0, 2)).toBe(
+      "requires at least 1 check per submission, but all of its checks are annotations."
     );
+  });
+
+  it("says the criterion has no checks when it has none", () => {
+    expect(tooFewPlainChecksProblem(2, 0, 0)).toBe("requires at least 2 checks per submission, but it has no checks.");
+  });
+
+  it("says how many are plain when some are, but too few", () => {
+    expect(tooFewPlainChecksProblem(2, 1, 2)).toBe(
+      "requires at least 2 checks per submission, but only 1 of its checks is a plain checkbox (the rest are annotations)."
+    );
+    expect(tooFewPlainChecksProblem(3, 2, 5)).toBe(
+      "requires at least 3 checks per submission, but only 2 of its checks are plain checkboxes (the rest are annotations)."
+    );
+  });
+
+  it("asks for as many plain checks as the minimum", () => {
+    expect(tooFewPlainChecksFix(1)).toMatch(/^Make one check a plain checkbox \(not annotations\)/);
+    expect(tooFewPlainChecksFix(3)).toMatch(/^Make at least 3 checks plain checkboxes \(not annotations\)/);
+  });
+
+  it("assembles problem, reason and fix into the criterion card message", () => {
+    const c = criterion({ min_checks_per_submission: 2, rubric_checks: [check({ id: 1 }), annotation({ id: 2 })] });
+    expect(tooFewPlainChecksMessage(c)).toBe(
+      `This criterion ${tooFewPlainChecksProblem(2, 1, 2)} ${TOO_FEW_PLAIN_CHECKS_REASON} ${tooFewPlainChecksFix(2)}`
+    );
+    expect(TOO_FEW_PLAIN_CHECKS_REASON).toMatch(/only once/);
   });
 });
 
-describe("findAnnotationOnlyRequiredCriteria", () => {
+describe("findCriteriaWithTooFewPlainChecks", () => {
   it("returns [] for a missing rubric", () => {
-    expect(findAnnotationOnlyRequiredCriteria(undefined)).toEqual([]);
-    expect(findAnnotationOnlyRequiredCriteria(null)).toEqual([]);
+    expect(findCriteriaWithTooFewPlainChecks(undefined)).toEqual([]);
+    expect(findCriteriaWithTooFewPlainChecks(null)).toEqual([]);
   });
 
-  it("locates each flagged criterion across parts, in rubric order", () => {
+  it("locates each flagged criterion across parts, in rubric order, with its counts", () => {
     const r = rubric([
       part(
         [
@@ -134,16 +172,27 @@ describe("findAnnotationOnlyRequiredCriteria", () => {
           name: "P1"
         }
       ),
-      part([criterion({ name: "B", min_checks_per_submission: 3, rubric_checks: [annotation()] })], { name: "P2" })
+      part(
+        [
+          criterion({
+            name: "B",
+            min_checks_per_submission: 3,
+            rubric_checks: [annotation(), check({ id: 2 }), check({ id: 3 })]
+          })
+        ],
+        { name: "P2" }
+      )
     ]);
-    expect(findAnnotationOnlyRequiredCriteria(r)).toEqual([
+    expect(findCriteriaWithTooFewPlainChecks(r)).toEqual([
       {
         partIndex: 0,
         criterionIndex: 1,
         partName: "P1",
         criterionName: "A",
         path: "parts[0].criteria[1]",
-        minChecks: 1
+        minChecks: 1,
+        plainChecks: 0,
+        totalChecks: 1
       },
       {
         partIndex: 1,
@@ -151,7 +200,9 @@ describe("findAnnotationOnlyRequiredCriteria", () => {
         partName: "P2",
         criterionName: "B",
         path: "parts[1].criteria[0]",
-        minChecks: 3
+        minChecks: 3,
+        plainChecks: 2,
+        totalChecks: 3
       }
     ]);
   });
@@ -196,6 +247,7 @@ describe("findMissingNoSubmissionPenalty (#1290)", () => {
     const r = rubric([part([deductFromTotal(10)]), part([deductFromTotal(5), criterion()])]);
     const result = findMissingNoSubmissionPenalty(r);
     expect(result?.uncoveredPoints).toBe(15);
+    expect(result?.penaltyPoints).toBe(15);
     expect(result?.criteria.map((c) => [c.criterionName, c.totalPoints, c.path])).toEqual([
       ["DFT 10", 10, "parts[0].criteria[0]"],
       ["DFT 5", 5, "parts[1].criteria[0]"]
@@ -246,6 +298,36 @@ describe("findMissingNoSubmissionPenalty (#1290)", () => {
     expect(result?.criteria).toHaveLength(1);
   });
 
+  // Codex P2: graders are told "No submission" zeroes the submission, so it must cover the
+  // self-zeroing criteria too rather than rely on graders also applying their own checks.
+  it("sizes the penalty to every Deduct from total criterion, self-zeroing ones included", () => {
+    const selfZeroing5 = deductFromTotal(5, [check({ id: 9, points: 5 })]);
+    const annotationOnly10 = deductFromTotal(10);
+    const result = findMissingNoSubmissionPenalty(
+      rubric([part([selfZeroing5]), part([annotationOnly10, criterion()])])
+    );
+    expect(result?.uncoveredPoints).toBe(10);
+    expect(result?.criteria.map((c) => c.criterionName)).toEqual(["DFT 10"]);
+    expect(result?.penaltyPoints).toBe(15);
+  });
+
+  it("leaves additive and penalty-only criteria out of the penalty size", () => {
+    const r = rubric([
+      part([deductFromTotal(10), criterion({ total_points: 20 }), penaltyOnly(3, [check({ points: 3 })])])
+    ]);
+    expect(findMissingNoSubmissionPenalty(r)?.penaltyPoints).toBe(10);
+  });
+
+  it("zeroes every Deduct from total criterion with the generated part alone", () => {
+    const r = rubric([part([deductFromTotal(5, [check({ id: 9, points: 5 })]), deductFromTotal(10)])]);
+    const missing = findMissingNoSubmissionPenalty(r)!;
+    const withPenalty = addNoSubmissionPenaltyPart(r, missing.penaltyPoints);
+    const added = withPenalty.rubric_parts.at(-1)!.rubric_criteria[0];
+    expect(added.total_points).toBe(15);
+    expect(added.rubric_checks[0].points).toBe(15);
+    expect(findMissingNoSubmissionPenalty(withPenalty)).toBeNull();
+  });
+
   it("does not treat an annotation worth the total as self-zeroing", () => {
     const r = rubric([part([deductFromTotal(10, [annotation({ points: 10 })])])]);
     expect(findMissingNoSubmissionPenalty(r)?.uncoveredPoints).toBe(10);
@@ -254,7 +336,7 @@ describe("findMissingNoSubmissionPenalty (#1290)", () => {
   it("is cleared by the part addNoSubmissionPenaltyPart adds", () => {
     const r = rubric([part([deductFromTotal(10), deductFromTotal(5)])]);
     const missing = findMissingNoSubmissionPenalty(r)!;
-    expect(findMissingNoSubmissionPenalty(addNoSubmissionPenaltyPart(r, missing.uncoveredPoints))).toBeNull();
+    expect(findMissingNoSubmissionPenalty(addNoSubmissionPenaltyPart(r, missing.penaltyPoints))).toBeNull();
   });
 });
 
@@ -339,8 +421,32 @@ parts:
     expect(YAML.parse(out).parts).toHaveLength(1);
   });
 
+  it.each(["name: Empty\nparts:\n", "name: Empty\nparts: ~\n", "name: Empty\nparts: null\n"])(
+    "creates the parts list when parts is null (%j)",
+    (src) => {
+      const out = appendNoSubmissionPenaltyPartToYaml(src, 3);
+      expect(YAML.parse(out).parts.map((p: { name: string }) => p.name)).toEqual([NO_SUBMISSION_PART_NAME]);
+      expect(YAML.parse(out).name).toBe("Empty");
+    }
+  );
+
+  it("appends to an empty parts list in block style", () => {
+    const out = appendNoSubmissionPenaltyPartToYaml("name: Empty\nparts: []\n", 3);
+    expect(YAML.parse(out).parts).toHaveLength(1);
+    expect(out).toContain("  - name: No submission");
+  });
+
   it("throws on YAML that does not parse or is not a mapping", () => {
-    expect(() => appendNoSubmissionPenaltyPartToYaml("name: [unclosed", 3)).toThrow();
+    expect(() => appendNoSubmissionPenaltyPartToYaml("name: [unclosed", 3)).toThrow(/does not parse/);
     expect(() => appendNoSubmissionPenaltyPartToYaml("- a\n- b\n", 3)).toThrow(/mapping/);
+  });
+
+  // Codex P2: a malformed `parts` used to be replaced by a list holding only the penalty.
+  it.each([
+    ["a mapping", "name: R\nparts:\n  name: Code\n  criteria: []\n"],
+    ["a string", "name: R\nparts: Code\n"],
+    ["a number", "name: R\nparts: 3\n"]
+  ])("rejects parts that is %s instead of replacing it", (_label, src) => {
+    expect(() => appendNoSubmissionPenaltyPartToYaml(src, 3)).toThrow(/`parts` must be a list/);
   });
 });

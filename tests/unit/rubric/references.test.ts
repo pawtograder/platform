@@ -1,4 +1,5 @@
-import { resolveReferences, serializeReferences } from "@/lib/rubric/references";
+import { resolveReferences, resolveYamlReferencesForGui, serializeReferences } from "@/lib/rubric/references";
+import { HydratedRubricToYamlRubric } from "@/lib/rubric/serialize";
 import { HydratedRubric, HydratedRubricCheck } from "@/utils/supabase/DatabaseTypes";
 
 function makeCheck(id: number, name: string): HydratedRubricCheck {
@@ -181,5 +182,69 @@ describe("serializeReferences", () => {
     });
     const yaml = serializeReferences(resolved, [selfReview]);
     expect(yaml).toEqual([{ review_round: "self-review", part: "Alpha", criterion: "Beta", check: "Foo" }]);
+  });
+});
+
+// Codex P1: a rubric hydrated from YAML carries its references as yaml_references, which the GUI
+// and HydratedRubricToYamlRubric ignore. resolveYamlReferencesForGui moves them onto references.
+describe("resolveYamlReferencesForGui", () => {
+  const selfReview = makeRubric(1, "self-review", "Self", "Reflection", [makeCheck(11, "Explained design")]);
+
+  function gradingWithYamlRefs(yamlRefs: HydratedRubricCheck["yaml_references"]): HydratedRubric {
+    const r = makeRubric(2, "grading-review", "Code", "Design", [makeCheck(21, "Matches self-review")]);
+    r.rubric_parts[0].rubric_criteria[0].rubric_checks[0].yaml_references = yamlRefs;
+    return r;
+  }
+
+  it("resolves name-keyed references to check ids and keeps them through serialization", () => {
+    const input = gradingWithYamlRefs([
+      { review_round: "self-review", part: "Self", criterion: "Reflection", check: "Explained design" }
+    ]);
+    const { rubric, errors } = resolveYamlReferencesForGui(input, {
+      otherRubrics: [selfReview],
+      currentReviewRound: "grading-review"
+    });
+    expect(errors).toEqual([]);
+    const resolvedCheck = rubric.rubric_parts[0].rubric_criteria[0].rubric_checks[0];
+    expect(resolvedCheck.references).toEqual([{ referenced_rubric_check_id: 11 }]);
+    expect(resolvedCheck.yaml_references).toBeUndefined();
+    // Without the resolution step the serialized check would have no references at all.
+    const yamlCheck = HydratedRubricToYamlRubric(rubric, { allRubrics: [selfReview, rubric] }).parts[0].criteria[0]
+      .checks[0];
+    expect(yamlCheck.references).toEqual([
+      { review_round: "self-review", part: "Self", criterion: "Reflection", check: "Explained design" }
+    ]);
+    expect(
+      HydratedRubricToYamlRubric(input, { allRubrics: [selfReview, input] }).parts[0].criteria[0].checks[0].references
+    ).toBeUndefined();
+  });
+
+  it("does not mutate the input", () => {
+    const input = gradingWithYamlRefs([{ id: 11 }]);
+    const before = JSON.parse(JSON.stringify(input));
+    resolveYamlReferencesForGui(input, { otherRubrics: [selfReview], currentReviewRound: "grading-review" });
+    expect(input).toEqual(before);
+  });
+
+  it("reports references that don't resolve, prefixed with the check name", () => {
+    const input = gradingWithYamlRefs([{ review_round: "self-review", check: "Nope" }]);
+    const { errors } = resolveYamlReferencesForGui(input, {
+      otherRubrics: [selfReview],
+      currentReviewRound: "grading-review"
+    });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(/^Matches self-review: Reference .* did not resolve/);
+  });
+
+  it("leaves checks without yaml_references untouched", () => {
+    const input = makeRubric(2, "grading-review", "Code", "Design", [makeCheck(21, "Plain")]);
+    const { rubric, errors } = resolveYamlReferencesForGui(input, {
+      otherRubrics: [selfReview],
+      currentReviewRound: "grading-review"
+    });
+    expect(errors).toEqual([]);
+    expect(rubric.rubric_parts[0].rubric_criteria[0].rubric_checks[0]).toBe(
+      input.rubric_parts[0].rubric_criteria[0].rubric_checks[0]
+    );
   });
 });

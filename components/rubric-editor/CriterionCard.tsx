@@ -12,7 +12,7 @@ import { CheckRow } from "@/components/rubric-editor/CheckRow";
 import { SortableList } from "@/components/rubric-editor/SortableList";
 import { ValidationError, ValidationWarning, warningFor } from "@/components/rubric-editor/validation";
 import { normalizePointValue } from "@/lib/rubric/pointsSanitize";
-import { annotationOnlyRequiredMessage, isAnnotationOnlyRequiredCriterion } from "@/lib/rubric/authoringWarnings";
+import { hasTooFewPlainChecks, tooFewPlainChecksMessage } from "@/lib/rubric/authoringWarnings";
 import { Alert } from "@/components/ui/alert";
 
 type ScoringMode = "additive" | "non-additive" | "deduction-only";
@@ -113,9 +113,7 @@ export const CriterionCard = memo(function CriterionCard({
   const minError = errorFor(validationErrors, `${pathPrefix}.min_checks_per_submission`);
   const totalPointsWarning = warningFor(validationWarnings, `${pathPrefix}.total_points`);
   // Non-blocking (#1289): the rubric still saves.
-  const annotationOnlyRequiredWarning = isAnnotationOnlyRequiredCriterion(criteria)
-    ? annotationOnlyRequiredMessage(criteria)
-    : undefined;
+  const tooFewPlainChecksWarning = hasTooFewPlainChecks(criteria) ? tooFewPlainChecksMessage(criteria) : undefined;
 
   const handleChecksReorder = useCallback(
     (next: HydratedRubricCheck[]) => {
@@ -317,7 +315,7 @@ export const CriterionCard = memo(function CriterionCard({
                 {checksError}
               </Text>
             )}
-            {annotationOnlyRequiredWarning && (
+            {tooFewPlainChecksWarning && (
               <Alert
                 status="warning"
                 variant="surface"
@@ -326,7 +324,7 @@ export const CriterionCard = memo(function CriterionCard({
                 title="An empty submission can't satisfy this criterion"
                 data-testid="criterion-annotation-only-required-warning"
               >
-                {annotationOnlyRequiredWarning}
+                {tooFewPlainChecksWarning}
               </Alert>
             )}
             <Stack gap={2}>

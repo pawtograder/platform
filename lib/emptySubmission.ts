@@ -25,10 +25,15 @@ export function emptySubmissionKind(
   return null;
 }
 
-/** Banner text for graders (#1290). Deduct-from-total criteria give an empty submission full credit. */
+/**
+ * Banner text for graders (#1290). Deduct-from-total criteria give an empty submission full credit.
+ * The rubric editor sizes the "No submission" check it adds to all Deduct from total credit, so that
+ * check alone zeroes those criteria; a hand-written one may be smaller, so the text also says to
+ * clear whatever remains.
+ */
 export function emptySubmissionGraderNotice(kind: EmptySubmissionKind): { title: string; body: string } {
   return {
     title: kind === "no_files" ? "This submission has no files." : "This submission matches the starter code.",
-    body: "There is no student work to grade. Deduct from total criteria start at full credit, so apply the rubric's “No submission” check (or the deductions that zero those criteria) before completing the review."
+    body: "There is no student work to grade, but every Deduct from total criterion starts at full credit, so this submission keeps those points until you remove them. Apply the rubric's “No submission” check if it has one; one added by the rubric editor removes all Deduct from total credit at once. If the rubric has no such check, or points remain after it, apply deductions until each Deduct from total criterion is at 0, then complete the review."
   };
 }

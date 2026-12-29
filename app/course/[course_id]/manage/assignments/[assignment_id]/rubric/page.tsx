@@ -77,12 +77,19 @@ import { configureMonacoWorkers } from "@/lib/monacoWorkers";
 import { findIneffectivePartModes, isGroupAssignment, rubricPartModeLabel } from "@/lib/rubric/partModeWarnings";
 import {
   addNoSubmissionPenaltyPart,
-  ANNOTATION_ONLY_REQUIRED_FIX,
   appendNoSubmissionPenaltyPartToYaml,
-  findAnnotationOnlyRequiredCriteria,
-  findMissingNoSubmissionPenalty
+  findCriteriaWithTooFewPlainChecks,
+  findMissingNoSubmissionPenalty,
+  TOO_FEW_PLAIN_CHECKS_REASON,
+  tooFewPlainChecksProblem
 } from "@/lib/rubric/authoringWarnings";
-import { planServerRubricSync } from "@/lib/rubric/roundDrafts";
+import {
+  hydrateSourceDraftForStash,
+  planServerRubricSync,
+  sourceOnlyRestoreMessage,
+  type SourceOnlyReason
+} from "@/lib/rubric/roundDrafts";
+import { resolveYamlReferencesForGui } from "@/lib/rubric/references";
 import {
   getUserFacingErrorMessage,
   isExpectedUserError,
@@ -509,8 +516,8 @@ function InnerRubricPage() {
     [rubricForSidebar, assignmentDetails?.group_config]
   );
   // Non-blocking authoring warnings, from the live rubric like the part-mode one above.
-  const annotationOnlyRequiredCriteria = useMemo(
-    () => findAnnotationOnlyRequiredCriteria(rubricForSidebar),
+  const tooFewPlainChecksCriteria = useMemo(
+    () => findCriteriaWithTooFewPlainChecks(rubricForSidebar),
     [rubricForSidebar]
   );
   // Only the grading rubric decides a submission's score, so only it needs the empty-submission nudge.
@@ -605,6 +612,15 @@ function InnerRubricPage() {
         activeRubricForSidebar: HydratedRubric | undefined;
         /** The draft the GUI editor renders. Without it the GUI would reopen on the saved rubric. */
         activeRubric: HydratedRubric | undefined;
+        /** The source-mode negative-points banner for `value`. */
+        pointsWarnings: PointsValidationWarning[];
+        /**
+         * Set when the GUI can't show `value` faithfully (see hydrateSourceDraftForStash). The
+         * round then reopens in source mode, because a GUI edit or save there would replace the
+         * text with `activeRubric`.
+         */
+        sourceOnly: SourceOnlyReason | null;
+        sourceOnlyDetail: string[];
       }
     >
   >({});
@@ -796,6 +812,9 @@ function InnerRubricPage() {
         let draftRubric = activeRubric;
         let draftValue = value;
         let draftSidebar = rubricForSidebar;
+        let draftPointsWarnings = pointsWarnings;
+        let sourceOnly: SourceOnlyReason | null = null;
+        let sourceOnlyDetail: string[] = [];
         if (viewMode === "gui") {
           // The GUI holds its latest edits locally and commits them on a debounce. Take them now:
           // the editor unmounts with the round switch, which would drop a pending commit.
@@ -806,24 +825,26 @@ function InnerRubricPage() {
             draftSidebar = sanitized;
             draftValue = YAML.stringify(HydratedRubricToYamlRubric(sanitized, { allRubrics: allHydratedRubrics }));
           }
-        } else if (value.trim() !== "") {
+        } else {
           // Source mode edits only the text; activeRubric is still the rubric the draft started
-          // from. Hydrate the text too, so the draft shows if the user comes back in GUI mode.
-          // Unparseable or negative-points text keeps the old rubric: the text is what's restored.
-          try {
-            const { rubric: parsed, warnings } = YamlRubricToHydratedRubric(YAML.parse(value) as YmlRubricType, {
-              assignment_id: Number(assignment_id),
-              is_private: false,
-              review_round: activeReviewRound
-            });
-            if (warnings.length === 0) {
-              parsed.id = activeRubric && activeRubric.id > 0 ? activeRubric.id : 0;
-              parsed.class_id = assignmentDetails.class_id;
-              draftRubric = parsed;
-            }
-          } catch {
-            // Keep activeRubric.
-          }
+          // from, and the sidebar lags the text by the YAML debounce cancelled below. Hydrate the
+          // text so the draft and its preview come back with it, and flag text the GUI can't show
+          // faithfully so the round reopens in source mode.
+          const stashed = hydrateSourceDraftForStash({
+            value,
+            baseRubric: activeRubric,
+            currentSidebar: rubricForSidebar,
+            currentPointsWarnings: pointsWarnings,
+            assignmentId: Number(assignment_id),
+            classId: assignmentDetails.class_id,
+            reviewRound: activeReviewRound,
+            otherRubrics: allHydratedRubrics.filter((r) => r.review_round !== activeReviewRound)
+          });
+          draftRubric = stashed.activeRubric;
+          draftSidebar = stashed.sidebar;
+          draftPointsWarnings = stashed.pointsWarnings;
+          sourceOnly = stashed.sourceOnly;
+          sourceOnlyDetail = stashed.sourceOnlyDetail;
         }
         setStashedEditorStates((prev) => ({
           ...prev,
@@ -831,7 +852,10 @@ function InnerRubricPage() {
             value: draftValue,
             initialSnapshot: initialActiveRubricSnapshot,
             activeRubricForSidebar: draftSidebar,
-            activeRubric: draftRubric
+            activeRubric: draftRubric,
+            pointsWarnings: draftPointsWarnings,
+            sourceOnly,
+            sourceOnlyDetail
           }
         }));
         wasRestoredFromStashRef.current = false;
@@ -848,6 +872,7 @@ function InnerRubricPage() {
       // setInitialActiveRubricSnapshot(undefined); // This will be set by fetch or stash
       setValue("");
       setRubricForSidebar(undefined);
+      setPointsWarnings([]);
       // hasUnsavedChanges will be updated by useEffect or stash restoration
 
       if (stashedEditorStates[newReviewRound!]) {
@@ -857,7 +882,19 @@ function InnerRubricPage() {
         setGuiEditorEpoch((e) => e + 1);
         setInitialActiveRubricSnapshot(stashed.initialSnapshot);
         setRubricForSidebar(stashed.activeRubricForSidebar);
+        setPointsWarnings(stashed.pointsWarnings);
         setHasUnsavedChanges(true); // It was stashed because it had unsaved changes
+        if (stashed.sourceOnly && viewMode === "gui") {
+          // The GUI would render stashed.activeRubric, the rubric this draft started from, and its
+          // next edit or save would write that over the draft text.
+          persistViewMode("source");
+          toaster.warning({
+            title: "Opened in source mode",
+            description: sourceOnlyRestoreMessage(newReviewRound, stashed.sourceOnly, stashed.sourceOnlyDetail),
+            duration: 15000,
+            meta: { closable: true }
+          });
+        }
 
         wasRestoredFromStashRef.current = true;
 
@@ -887,8 +924,10 @@ function InnerRubricPage() {
       activeRubric,
       value,
       viewMode,
+      persistViewMode,
       initialActiveRubricSnapshot,
       rubricForSidebar,
+      pointsWarnings,
       allHydratedRubrics,
       stashedEditorStates,
       refetchCurrentRubric
@@ -1090,9 +1129,10 @@ function InnerRubricPage() {
         try {
           nextValue = appendNoSubmissionPenaltyPartToYaml(liveValue, points);
         } catch (e) {
+          // The YAML is left as the author wrote it.
           toaster.error({
             title: "Could not add the penalty",
-            description: `Fix the YAML first: ${e instanceof Error ? e.message : getUserFacingErrorMessage(e, { role: errorRole })}`
+            description: e instanceof Error ? e.message : getUserFacingErrorMessage(e, { role: errorRole })
           });
           return;
         }
@@ -1103,7 +1143,7 @@ function InnerRubricPage() {
       }
       toaster.success({
         title: "Added a “No submission” penalty",
-        description: `Graders can apply it to empty submissions to remove ${points} points. Save to keep it.`
+        description: `Graders can apply it to an empty submission to remove all ${points} points of Deduct from total credit. Save to keep it.`
       });
     },
     [activeRubric, bumpEditorRevision, debouncedParseYaml, errorRole, syncGuiRubricToYamlAndPreview, value, viewMode]
@@ -1137,7 +1177,7 @@ function InnerRubricPage() {
         }
         try {
           const parsed = YAML.parse(liveValue) as YmlRubricType;
-          const { rubric: hydrated, warnings: switchWarnings } = YamlRubricToHydratedRubric(parsed, {
+          const { rubric: parsedHydrated, warnings: switchWarnings } = YamlRubricToHydratedRubric(parsed, {
             assignment_id: Number(assignment_id),
             is_private: false,
             review_round: activeReviewRound
@@ -1154,6 +1194,22 @@ function InnerRubricPage() {
             });
             return;
           }
+          // The GUI edits check.references; the YAML's references arrive as yaml_references and
+          // would be dropped by the next GUI -> YAML sync unless resolved here.
+          const { rubric: withReferences, errors: referenceErrors } = resolveYamlReferencesForGui(parsedHydrated, {
+            otherRubrics: allHydratedRubrics.filter((r) => r.review_round !== activeReviewRound),
+            currentReviewRound: activeReviewRound
+          });
+          if (referenceErrors.length > 0) {
+            toaster.error({
+              title: "Cannot switch to GUI",
+              description: `Fix these references first, or the GUI would drop them: ${referenceErrors.join(" ")}`,
+              duration: 15000,
+              meta: { closable: true }
+            });
+            return;
+          }
+          const hydrated = withReferences;
           if (assignmentDetails) {
             hydrated.assignment_id = Number(assignment_id);
             hydrated.class_id = assignmentDetails.class_id;
@@ -2446,7 +2502,7 @@ function InnerRubricPage() {
                 </Alert>
               )}
 
-              {annotationOnlyRequiredCriteria.length > 0 && (
+              {tooFewPlainChecksCriteria.length > 0 && (
                 <Alert
                   status="warning"
                   variant="surface"
@@ -2455,17 +2511,17 @@ function InnerRubricPage() {
                   data-testid="rubric-annotation-only-required-warning"
                 >
                   <VStack gap={1} align="stretch">
-                    {annotationOnlyRequiredCriteria.map((c) => (
+                    {tooFewPlainChecksCriteria.map((c) => (
                       <Text key={c.path} fontSize="sm">
                         &ldquo;{c.criterionName || `Criterion ${c.criterionIndex + 1}`}&rdquo; (in &ldquo;
-                        {c.partName || `Part ${c.partIndex + 1}`}&rdquo;) requires at least {c.minChecks} check
-                        {c.minChecks === 1 ? "" : "s"} per submission, but all of its checks are annotations.
+                        {c.partName || `Part ${c.partIndex + 1}`}&rdquo;){" "}
+                        {tooFewPlainChecksProblem(c.minChecks, c.plainChecks, c.totalChecks)}
                       </Text>
                     ))}
                     <Text fontSize="sm" color="fg.muted">
-                      Annotations need a file to attach to, so an empty submission, or one missing that file, can never
-                      meet the minimum and its review can&apos;t be completed. {ANNOTATION_ONLY_REQUIRED_FIX} You can
-                      still save this rubric.
+                      {TOO_FEW_PLAIN_CHECKS_REASON} Give each criterion at least as many plain checkboxes (not
+                      annotations), such as &ldquo;Not attempted&rdquo; or &ldquo;Missing&rdquo;, as it requires. You
+                      can still save this rubric.
                     </Text>
                   </VStack>
                 </Alert>
@@ -2489,17 +2545,19 @@ function InnerRubricPage() {
                       rubric can remove them all.
                     </Text>
                     <Text fontSize="sm" color="fg.muted">
-                      Add a &ldquo;No submission&rdquo; penalty that graders apply to empty submissions. It is a plain
-                      check (not an annotation), so it works when there is no file to annotate.
+                      Add a &ldquo;No submission&rdquo; penalty that graders apply to empty submissions. It is worth all{" "}
+                      {missingNoSubmissionPenalty.penaltyPoints} points of Deduct from total credit in this rubric, so
+                      applying it alone zeroes those criteria. It is a plain check (not an annotation), so it works when
+                      there is no file to annotate.
                     </Text>
                     <Box>
                       <Button
                         size="xs"
                         variant="outline"
                         disabled={isSaving || pendingDeleteConfirmation !== null}
-                        onClick={() => handleAddNoSubmissionPenalty(missingNoSubmissionPenalty.uncoveredPoints)}
+                        onClick={() => handleAddNoSubmissionPenalty(missingNoSubmissionPenalty.penaltyPoints)}
                       >
-                        Add &ldquo;No submission&rdquo; penalty ({missingNoSubmissionPenalty.uncoveredPoints} pts)
+                        Add &ldquo;No submission&rdquo; penalty ({missingNoSubmissionPenalty.penaltyPoints} pts)
                       </Button>
                     </Box>
                   </VStack>

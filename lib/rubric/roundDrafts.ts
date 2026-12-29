@@ -1,3 +1,9 @@
+import { YamlRubricToHydratedRubric } from "@/lib/rubric/parse";
+import type { PointsValidationWarning } from "@/lib/rubric/pointsSanitize";
+import { resolveYamlReferencesForGui } from "@/lib/rubric/references";
+import type { HydratedRubric, YmlRubricType } from "@/utils/supabase/DatabaseTypes";
+import * as YAML from "yaml";
+
 /**
  * Per-review-round draft bookkeeping for the rubric editor (#1424).
  *
@@ -31,4 +37,113 @@ export function planServerRubricSync(args: {
 }): ServerRubricSyncPlan {
   if (!args.hasUnsavedDraft) return { replaceEditor: true, replaceBaseline: true };
   return { replaceEditor: false, replaceBaseline: args.hasServerRubric };
+}
+
+/** Why a stashed source draft can't be reopened in the GUI editor without losing part of it. */
+export type SourceOnlyReason = "unparseable" | "negative_points" | "unresolved_references";
+
+export type StashedSourceDraft = {
+  /**
+   * The rubric the GUI editor renders if the round is reopened in GUI mode: the draft text
+   * hydrated, with its cross-round references resolved. When `sourceOnly` is set this is the
+   * rubric the draft started from, and the round must reopen in source mode instead.
+   */
+  activeRubric: HydratedRubric | undefined;
+  /** The sidebar preview for the draft text, as the (cancelled) debounced parse would have set it. */
+  sidebar: HydratedRubric | undefined;
+  /** The source-mode negative-points banner for the draft text. */
+  pointsWarnings: PointsValidationWarning[];
+  /**
+   * Set when the GUI can't represent the draft text, so reopening the round in GUI mode would let
+   * the next GUI edit or save overwrite the text with `activeRubric`.
+   */
+  sourceOnly: SourceOnlyReason | null;
+  /** Human-readable detail for `sourceOnly` (the parse error or the unresolved references). */
+  sourceOnlyDetail: string[];
+};
+
+/**
+ * Hydrates a source-mode draft as the round is left, so the stash holds what the user typed in
+ * every form the page needs on return (#1424). Source mode edits only the text: `activeRubric` and
+ * the sidebar are still whatever they were before the last edit (the sidebar parse runs on a 1s
+ * debounce that the round switch cancels).
+ *
+ * The text is parsed the way switching from source to GUI mode parses it. When the GUI could not
+ * show the text faithfully (it does not parse, has negative points the GUI would absolutize, or
+ * references a check that does not resolve), `sourceOnly` says so and the caller reopens the round
+ * in source mode.
+ */
+export function hydrateSourceDraftForStash(args: {
+  value: string;
+  /** The rubric the draft started from (the page's `activeRubric`). */
+  baseRubric: HydratedRubric | undefined;
+  /** The sidebar as it stood, kept when the text doesn't parse. */
+  currentSidebar: HydratedRubric | undefined;
+  /** The points warnings as they stood, kept when the text doesn't parse. */
+  currentPointsWarnings: PointsValidationWarning[];
+  assignmentId: number;
+  classId: number;
+  reviewRound: NonNullable<HydratedRubric["review_round"]>;
+  /** The other rounds' rubrics, which cross-round references resolve against. */
+  otherRubrics: HydratedRubric[];
+}): StashedSourceDraft {
+  if (args.value.trim() === "") {
+    // Same as switching an emptied buffer to GUI mode: the rubric was wiped.
+    return { activeRubric: undefined, sidebar: undefined, pointsWarnings: [], sourceOnly: null, sourceOnlyDetail: [] };
+  }
+  let parsed: HydratedRubric;
+  let warnings: PointsValidationWarning[];
+  try {
+    ({ rubric: parsed, warnings } = YamlRubricToHydratedRubric(YAML.parse(args.value) as YmlRubricType, {
+      assignment_id: args.assignmentId,
+      is_private: false,
+      review_round: args.reviewRound
+    }));
+  } catch (e) {
+    return {
+      activeRubric: args.baseRubric,
+      sidebar: args.currentSidebar,
+      pointsWarnings: args.currentPointsWarnings,
+      sourceOnly: "unparseable",
+      sourceOnlyDetail: [e instanceof Error ? e.message : String(e)]
+    };
+  }
+  parsed.id = args.baseRubric && args.baseRubric.id > 0 ? args.baseRubric.id : 0;
+  parsed.assignment_id = args.assignmentId;
+  parsed.class_id = args.classId;
+  parsed.review_round = args.reviewRound;
+  if (warnings.length > 0) {
+    return {
+      activeRubric: args.baseRubric,
+      sidebar: parsed,
+      pointsWarnings: warnings,
+      sourceOnly: "negative_points",
+      sourceOnlyDetail: []
+    };
+  }
+  const { rubric: resolved, errors } = resolveYamlReferencesForGui(parsed, {
+    otherRubrics: args.otherRubrics,
+    currentReviewRound: args.reviewRound
+  });
+  if (errors.length > 0) {
+    return {
+      activeRubric: args.baseRubric,
+      sidebar: parsed,
+      pointsWarnings: [],
+      sourceOnly: "unresolved_references",
+      sourceOnlyDetail: errors
+    };
+  }
+  return { activeRubric: resolved, sidebar: resolved, pointsWarnings: [], sourceOnly: null, sourceOnlyDetail: [] };
+}
+
+/** Toast text for a round reopened in source mode because its draft is `sourceOnly`. */
+export function sourceOnlyRestoreMessage(round: string, reason: SourceOnlyReason, detail: string[]): string {
+  const why =
+    reason === "unparseable"
+      ? `its unsaved YAML does not parse${detail[0] ? ` (${detail[0]})` : ""}`
+      : reason === "negative_points"
+        ? "its unsaved YAML has negative points, which the visual editor would change"
+        : `its unsaved YAML has references that don't resolve${detail.length > 0 ? ` (${detail.join(" ")})` : ""}`;
+  return `The '${round}' rubric reopened in source mode because ${why}. Fix it there to keep editing visually; your text is unchanged.`;
 }

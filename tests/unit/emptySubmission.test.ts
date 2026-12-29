@@ -41,4 +41,12 @@ describe("emptySubmissionGraderNotice", () => {
       expect(body).toMatch(/No submission/);
     }
   });
+
+  // Codex P2: the editor's generated check covers all Deduct from total credit, but a hand-written
+  // one may not, so the banner must not promise that applying it always zeroes the submission.
+  it("says the editor's check removes all the credit and to clear anything that remains", () => {
+    const { body } = emptySubmissionGraderNotice("no_files");
+    expect(body).toMatch(/added by the rubric editor removes all Deduct from total credit/);
+    expect(body).toMatch(/or points remain after it, apply deductions until each Deduct from total criterion is at 0/);
+  });
 });

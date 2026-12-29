@@ -173,3 +173,39 @@ export function serializeReferences(
   }
   return out;
 }
+
+/**
+ * Moves the `references` a rubric was parsed with (`check.yaml_references`, the name-keyed YAML
+ * form) onto `check.references` (target check ids), which is the field the GUI editor reads and
+ * `HydratedRubricToYamlRubric` writes back out. A rubric hydrated from YAML carries only
+ * `yaml_references`, so handing it to the GUI without this step drops every cross-round reference
+ * on the next GUI edit or save.
+ *
+ * Returns a copy; the input is not mutated. `errors` lists every reference that did not resolve.
+ * The copy keeps those checks' resolvable references only, so a caller that must not lose
+ * anything should treat a non-empty `errors` as "keep editing the source".
+ */
+export function resolveYamlReferencesForGui(
+  rubric: HydratedRubric,
+  context: Omit<ResolveContext, "existingReferences">
+): { rubric: HydratedRubric; errors: string[] } {
+  const errors: string[] = [];
+  const rubric_parts = rubric.rubric_parts.map((part) => ({
+    ...part,
+    rubric_criteria: part.rubric_criteria.map((criterion) => ({
+      ...criterion,
+      rubric_checks: criterion.rubric_checks.map((check) => {
+        if (!check.yaml_references || check.yaml_references.length === 0) return check;
+        const { resolved, errors: checkErrors } = resolveReferences(check.yaml_references, context);
+        for (const e of checkErrors) errors.push(`${check.name}: ${e}`);
+        const next: HydratedRubricCheck = {
+          ...check,
+          references: resolved.map((r) => ({ referenced_rubric_check_id: r.referenced_rubric_check_id }))
+        };
+        delete next.yaml_references;
+        return next;
+      })
+    }))
+  }));
+  return { rubric: { ...rubric, rubric_parts }, errors };
+}

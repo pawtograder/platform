@@ -27,25 +27,53 @@ function isPlainCheck(check: Pick<HydratedRubricCheck, "is_annotation">): boolea
   return !check.is_annotation;
 }
 
-/**
- * True when a criterion requires at least one check per submission but every check on it is an
- * annotation (or it has no checks at all). Annotations attach to a line of a file or to an
- * artifact, so a submission without that file can never satisfy the minimum and its review can
- * never be completed (#1289).
- */
-export function isAnnotationOnlyRequiredCriterion(criterion: CriterionShape): boolean {
-  const minChecks = criterion.min_checks_per_submission ?? 0;
-  if (minChecks < 1) return false;
-  return !(criterion.rubric_checks ?? []).some(isPlainCheck);
+/** How many checks on the criterion a grader can apply to a submission with no files. */
+export function plainCheckCount(criterion: Pick<CriterionShape, "rubric_checks">): number {
+  return (criterion.rubric_checks ?? []).filter(isPlainCheck).length;
 }
 
-/** Wording shared by the GUI criterion card and the page-level summary. */
-export const ANNOTATION_ONLY_REQUIRED_FIX =
-  'Make one check a plain checkbox (not an annotation), such as "Not attempted" or "Missing", so a grader can still complete the review of an empty submission or one missing the file.';
-
-export function annotationOnlyRequiredMessage(criterion: CriterionShape): string {
+/**
+ * True when a criterion requires N >= 1 checks per submission but has fewer than N plain
+ * (non-annotation) checks (#1289). Annotations attach to a line of a file or to an artifact, so a
+ * submission without that file can't take them, and the grading sidebar disables a plain check
+ * once it is applied, so each plain check counts toward the minimum at most once. Such a
+ * submission can never satisfy the minimum and its review can never be completed.
+ */
+export function hasTooFewPlainChecks(criterion: CriterionShape): boolean {
   const minChecks = criterion.min_checks_per_submission ?? 0;
-  return `This criterion requires at least ${minChecks} check${minChecks === 1 ? "" : "s"} per submission, but all of its checks are annotations. Annotations need a file to attach to, so an empty submission can never satisfy it and its review can't be completed. ${ANNOTATION_ONLY_REQUIRED_FIX}`;
+  if (minChecks < 1) return false;
+  return plainCheckCount(criterion) < minChecks;
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** What is wrong, in one sentence: "requires at least N checks per submission, but ...". */
+export function tooFewPlainChecksProblem(minChecks: number, plainChecks: number, totalChecks: number): string {
+  const requirement = `requires at least ${plural(minChecks, "check")} per submission, but`;
+  if (totalChecks === 0) return `${requirement} it has no checks.`;
+  if (plainChecks === 0) return `${requirement} all of its checks are annotations.`;
+  return `${requirement} only ${plainChecks} of its checks ${plainChecks === 1 ? "is a plain checkbox" : "are plain checkboxes"} (the rest are annotations).`;
+}
+
+/** Why it matters, shared by the GUI criterion card and the page-level summary. */
+export const TOO_FEW_PLAIN_CHECKS_REASON =
+  "Annotations need a file to attach to, and a grader can apply each plain checkbox only once, so an empty submission, or one missing the file, can never meet the minimum and its review can't be completed.";
+
+/** How to fix it for a criterion that requires `minChecks`. */
+export function tooFewPlainChecksFix(minChecks: number): string {
+  const target =
+    minChecks === 1 ? "Make one check a plain checkbox" : `Make at least ${minChecks} checks plain checkboxes`;
+  return `${target} (not annotations), such as "Not attempted" or "Missing", so a grader can still complete the review of an empty submission or one missing the file.`;
+}
+
+export function tooFewPlainChecksMessage(criterion: CriterionShape): string {
+  const minChecks = criterion.min_checks_per_submission ?? 0;
+  const problem = tooFewPlainChecksProblem(
+    minChecks,
+    plainCheckCount(criterion),
+    (criterion.rubric_checks ?? []).length
+  );
+  return `This criterion ${problem} ${TOO_FEW_PLAIN_CHECKS_REASON} ${tooFewPlainChecksFix(minChecks)}`;
 }
 
 export type CriterionLocation = {
@@ -57,7 +85,11 @@ export type CriterionLocation = {
   path: string;
 };
 
-export type AnnotationOnlyRequiredCriterion = CriterionLocation & { minChecks: number };
+export type TooFewPlainChecksCriterion = CriterionLocation & {
+  minChecks: number;
+  plainChecks: number;
+  totalChecks: number;
+};
 
 function locate(rubric: RubricShape, visit: (criterion: CriterionShape, loc: CriterionLocation) => void): void {
   (rubric.rubric_parts ?? []).forEach((part, partIndex) => {
@@ -73,15 +105,20 @@ function locate(rubric: RubricShape, visit: (criterion: CriterionShape, loc: Cri
   });
 }
 
-/** Every criterion in the rubric that `isAnnotationOnlyRequiredCriterion` flags, in rubric order. */
-export function findAnnotationOnlyRequiredCriteria(
+/** Every criterion in the rubric that `hasTooFewPlainChecks` flags, in rubric order. */
+export function findCriteriaWithTooFewPlainChecks(
   rubric: RubricShape | undefined | null
-): AnnotationOnlyRequiredCriterion[] {
+): TooFewPlainChecksCriterion[] {
   if (!rubric) return [];
-  const found: AnnotationOnlyRequiredCriterion[] = [];
+  const found: TooFewPlainChecksCriterion[] = [];
   locate(rubric, (criterion, loc) => {
-    if (isAnnotationOnlyRequiredCriterion(criterion)) {
-      found.push({ ...loc, minChecks: criterion.min_checks_per_submission ?? 0 });
+    if (hasTooFewPlainChecks(criterion)) {
+      found.push({
+        ...loc,
+        minChecks: criterion.min_checks_per_submission ?? 0,
+        plainChecks: plainCheckCount(criterion),
+        totalChecks: (criterion.rubric_checks ?? []).length
+      });
     }
   });
   return found;
@@ -106,10 +143,17 @@ export function maxPointsForCheck(check: Pick<HydratedRubricCheck, "points" | "d
 }
 
 export type MissingNoSubmissionPenalty = {
-  /** The deduct-from-total criteria an empty submission would get full credit on. */
+  /** The deduct-from-total criteria no plain check can zero, so an empty submission keeps them. */
   criteria: Array<CriterionLocation & { totalPoints: number }>;
-  /** Their combined `total_points`: the size a "No submission" penalty needs to zero them out. */
+  /** Their combined `total_points`. */
   uncoveredPoints: number;
+  /**
+   * The size of the "No submission" check to add: the combined `total_points` of EVERY Deduct
+   * from total criterion, including ones a plain check on the criterion could zero. Graders are
+   * told that applying "No submission" zeroes an empty submission, so it must not rely on them
+   * also finding and applying each criterion's own zeroing check.
+   */
+  penaltyPoints: number;
 };
 
 /**
@@ -124,7 +168,9 @@ export type MissingNoSubmissionPenalty = {
  * - a "Penalty only" check worth at least the combined total of the criteria not covered above,
  *   on a criterion whose `total_points` (the penalty floor) is at least as large too.
  *
- * Returns null when there is nothing to cover or the rubric already covers it. The submission
+ * Returns null when there is nothing to cover or the rubric already covers it. When it doesn't,
+ * `penaltyPoints` sizes the check to add to all Deduct from total credit, so that one check alone
+ * zeroes an empty submission (CS 3100 A4 uses a single 66-point "No submission" check). The submission
  * review score is floored at 0 server-side, so a penalty larger than needed is harmless. Part modes
  * (individual / assign-to-student) are not distinguished: summing every part sizes the penalty
  * for the worst case.
@@ -135,10 +181,12 @@ export function findMissingNoSubmissionPenalty(
   if (!rubric) return null;
   const uncovered: MissingNoSubmissionPenalty["criteria"] = [];
   const penaltyCapacities: number[] = [];
+  let deductFromTotalPoints = 0;
   locate(rubric, (criterion, loc) => {
     const plainChecks = (criterion.rubric_checks ?? []).filter(isPlainCheck);
     const totalPoints = criterion.total_points ?? 0;
     if (isDeductFromTotalCriterion(criterion)) {
+      deductFromTotalPoints += totalPoints;
       const selfZeroing = plainChecks.some((check) => maxPointsForCheck(check) >= totalPoints);
       if (!selfZeroing) uncovered.push({ ...loc, totalPoints });
     } else if (criterion.is_deduction_only) {
@@ -150,15 +198,15 @@ export function findMissingNoSubmissionPenalty(
   if (uncovered.length === 0) return null;
   const uncoveredPoints = uncovered.reduce((sum, c) => sum + c.totalPoints, 0);
   if (penaltyCapacities.some((capacity) => capacity >= uncoveredPoints)) return null;
-  return { criteria: uncovered, uncoveredPoints };
+  return { criteria: uncovered, uncoveredPoints, penaltyPoints: deductFromTotalPoints };
 }
 
 export const NO_SUBMISSION_PART_NAME = "No submission";
 
 /**
  * A new standard part holding one "Penalty only" criterion with a single plain "No submission"
- * check worth `points`, sized by `findMissingNoSubmissionPenalty` to zero out the rubric's
- * "Deduct from total" credit. Ids are placeholders (<= 0), which the save RPC treats as new rows.
+ * check worth `points`, sized by `findMissingNoSubmissionPenalty` (`penaltyPoints`) to zero out all
+ * of the rubric's "Deduct from total" credit. Ids are placeholders (<= 0), which the save RPC treats as new rows.
  */
 export function buildNoSubmissionPenaltyPart(points: number, ordinal: number): HydratedRubricPart {
   const check: HydratedRubricCheck = {
@@ -263,20 +311,25 @@ function stripIdsAndNulls(value: unknown): unknown {
 /**
  * Source-mode counterpart of `addNoSubmissionPenaltyPart`: appends the part to the YAML's `parts`
  * list through the document API, so the author's existing text, comments and ordering survive.
- * Throws if the YAML does not parse or is not a mapping.
+ * Throws, leaving the author's text untouched, if the YAML does not parse, is not a mapping, or has
+ * a `parts` key that is something other than a list (it creates `parts` only when it is absent or
+ * null, so a malformed one is never replaced by a list holding just the penalty).
  */
 export function appendNoSubmissionPenaltyPartToYaml(yamlSource: string, points: number): string {
   const doc = YAML.parseDocument(yamlSource);
-  if (doc.errors.length > 0) throw doc.errors[0];
+  if (doc.errors.length > 0) throw new Error(`The rubric YAML does not parse. Fix it first: ${doc.errors[0].message}`);
   if (!YAML.isMap(doc.contents)) throw new Error("The rubric YAML must be a mapping with a `parts` list.");
   const [partYaml] = hydratedRubricPartToYamlRubric([buildNoSubmissionPenaltyPart(points, 0)]);
   const node = doc.createNode(stripIdsAndNulls(partYaml));
   const parts = doc.get("parts");
   if (YAML.isSeq(parts)) {
+    // An empty `parts: []` is a flow sequence, which would print the whole new part in flow style.
+    if (parts.items.length === 0) parts.flow = false;
     parts.add(node);
+  } else if (parts === undefined || parts === null) {
+    doc.set("parts", doc.createNode([node]));
   } else {
-    doc.set("parts", doc.createNode([]));
-    (doc.get("parts") as YAML.YAMLSeq).add(node);
+    throw new Error("`parts` must be a list of parts. Fix it, then add the penalty.");
   }
   return doc.toString();
 }
