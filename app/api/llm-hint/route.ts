@@ -226,23 +226,44 @@ async function checkRateLimits(
   const classId = testResult.class_id;
   const assignmentId = testResult.grader_results.submissions.assignment_id;
 
-  // Check cooldown (minutes since last inference on this assignment, excluding current submission)
+  // Check cooldown (minutes since this student's or group's last inference on this
+  // assignment, excluding current submission)
   if (rateLimit.cooldown) {
-    const { data: lastUsage } = await serviceSupabase
+    let cooldownQuery = serviceSupabase
       .from("llm_inference_usage")
       .select(
         `
         created_at,
         submissions!inner (
-          assignment_id
+          assignment_id,
+          profile_id,
+          assignment_group_id
         )
       `
       )
       .eq("submissions.assignment_id", assignmentId)
-      .neq("submission_id", submissionId)
+      .neq("submission_id", submissionId);
+
+    if (testResult.grader_results.submissions.profile_id) {
+      cooldownQuery = cooldownQuery.eq("submissions.profile_id", testResult.grader_results.submissions.profile_id);
+    }
+    if (testResult.grader_results.submissions.assignment_group_id) {
+      cooldownQuery = cooldownQuery.eq(
+        "submissions.assignment_group_id",
+        testResult.grader_results.submissions.assignment_group_id
+      );
+    }
+
+    const { data: lastUsage, error: cooldownError } = await cooldownQuery
       .order("created_at", { ascending: false })
       .limit(1)
       .single();
+
+    // PGRST116 means no prior usage row, which is not an error here. Any other error
+    // fails closed so a failed lookup cannot bypass the cooldown.
+    if (cooldownError && cooldownError.code !== "PGRST116") {
+      throw new UserVisibleError("Unable to check the Feedbot rate limit. Please try again later.", 500);
+    }
 
     if (lastUsage) {
       const minutesSinceLastUsage = Math.floor((Date.now() - new Date(lastUsage.created_at).getTime()) / (1000 * 60));

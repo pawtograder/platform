@@ -126,6 +126,8 @@ describe("LLM Hint API Route", () => {
         id: number;
         class_id: number;
         assignment_id: number;
+        profile_id?: string | null;
+        assignment_group_id?: number | null;
       };
     };
   };
@@ -463,6 +465,155 @@ describe("LLM Hint API Route", () => {
 
         expect(response.status).toBe(200);
         expect(data.success).toBe(true);
+      });
+    });
+
+    describe("Cooldown scoping (#1498)", () => {
+      type UsageRow = {
+        created_at: string;
+        submission_id: number;
+        submissions: { assignment_id: number; profile_id: string | null; assignment_group_id: number | null };
+      };
+
+      // Read a dotted path like "submissions.profile_id" off a usage row.
+      const field = (row: UsageRow, column: string): unknown =>
+        column
+          .split(".")
+          .reduce<unknown>((obj, key) => (obj as Record<string, unknown> | undefined)?.[key], row as unknown);
+
+      // Make the cooldown query's `.single()` apply the eq/neq filters the route recorded on
+      // the shared builder to `rows`, so the tests check which rows the filters admit
+      // rather than just which methods were called. The cooldown query is the only service
+      // query that runs before `.single()` in these tests.
+      const serveUsageRows = (rows: UsageRow[]) => {
+        serviceQueryBuilder.single.mockImplementation(async () => {
+          const eqs = serviceQueryBuilder.eq.mock.calls as [string, unknown][];
+          const neqs = serviceQueryBuilder.neq.mock.calls as [string, unknown][];
+          const match = rows
+            .filter((row) => eqs.every(([col, val]) => field(row, col) === val))
+            .filter((row) => neqs.every(([col, val]) => field(row, col) !== val))
+            .sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
+          return match
+            ? { data: match, error: null }
+            : {
+                data: null,
+                error: { code: "PGRST116", message: "JSON object requested, multiple (or no) rows returned" }
+              };
+        });
+      };
+
+      const minutesAgo = (n: number) => new Date(Date.now() - n * 60 * 1000).toISOString();
+
+      const postHint = async () => {
+        const response = await POST(
+          new NextRequest("http://localhost:3000/api/llm-hint", {
+            method: "POST",
+            body: JSON.stringify({ testId: 1 })
+          })
+        );
+        return { response, data: await response.json() };
+      };
+
+      beforeEach(() => {
+        mockTestResult.extra_data.llm!.rate_limit = { cooldown: 5 };
+      });
+
+      it("filters an individual submission's cooldown by submissions.profile_id", async () => {
+        mockTestResult.grader_results.submissions.profile_id = "student-a";
+        mockTestResult.grader_results.submissions.assignment_group_id = null;
+        serveUsageRows([
+          {
+            created_at: minutesAgo(1),
+            submission_id: 900,
+            submissions: { assignment_id: 789, profile_id: "student-b", assignment_group_id: null }
+          }
+        ]);
+
+        const { response, data } = await postHint();
+
+        expect(serviceQueryBuilder.eq).toHaveBeenCalledWith("submissions.profile_id", "student-a");
+        expect(serviceQueryBuilder.eq).not.toHaveBeenCalledWith("submissions.assignment_group_id", expect.anything());
+        expect(serviceQueryBuilder.select).toHaveBeenCalledWith(expect.stringMatching(/profile_id/));
+        expect(response.status).toBe(200);
+        expect(data.success).toBe(true);
+      });
+
+      it("still applies the cooldown to the same student's earlier hint", async () => {
+        mockTestResult.grader_results.submissions.profile_id = "student-a";
+        mockTestResult.grader_results.submissions.assignment_group_id = null;
+        serveUsageRows([
+          {
+            created_at: minutesAgo(1),
+            submission_id: 900,
+            submissions: { assignment_id: 789, profile_id: "student-b", assignment_group_id: null }
+          },
+          {
+            created_at: minutesAgo(2),
+            submission_id: 901,
+            submissions: { assignment_id: 789, profile_id: "student-a", assignment_group_id: null }
+          }
+        ]);
+
+        const { response, data } = await postHint();
+
+        expect(response.status).toBe(429);
+        expect(data.error).toContain("Rate limit: Please wait 3 more minute(s)");
+      });
+
+      it("filters a group submission's cooldown by submissions.assignment_group_id", async () => {
+        mockTestResult.grader_results.submissions.profile_id = null;
+        mockTestResult.grader_results.submissions.assignment_group_id = 42;
+        serveUsageRows([
+          {
+            created_at: minutesAgo(1),
+            submission_id: 900,
+            submissions: { assignment_id: 789, profile_id: null, assignment_group_id: 43 }
+          }
+        ]);
+
+        const { response, data } = await postHint();
+
+        expect(serviceQueryBuilder.eq).toHaveBeenCalledWith("submissions.assignment_group_id", 42);
+        expect(serviceQueryBuilder.eq).not.toHaveBeenCalledWith("submissions.profile_id", expect.anything());
+        expect(serviceQueryBuilder.select).toHaveBeenCalledWith(expect.stringMatching(/assignment_group_id/));
+        expect(response.status).toBe(200);
+        expect(data.success).toBe(true);
+      });
+
+      it("still applies the cooldown to the same group's earlier hint", async () => {
+        mockTestResult.grader_results.submissions.profile_id = null;
+        mockTestResult.grader_results.submissions.assignment_group_id = 42;
+        serveUsageRows([
+          {
+            created_at: minutesAgo(1),
+            submission_id: 900,
+            submissions: { assignment_id: 789, profile_id: null, assignment_group_id: 43 }
+          },
+          {
+            created_at: minutesAgo(2),
+            submission_id: 901,
+            submissions: { assignment_id: 789, profile_id: null, assignment_group_id: 42 }
+          }
+        ]);
+
+        const { response, data } = await postHint();
+
+        expect(response.status).toBe(429);
+        expect(data.error).toContain("Rate limit: Please wait 3 more minute(s)");
+      });
+
+      it("fails closed with 500 when the cooldown lookup errors", async () => {
+        mockTestResult.grader_results.submissions.profile_id = "student-a";
+        serviceQueryBuilder.single.mockResolvedValue({
+          data: null,
+          error: { code: "57014", message: "canceling statement due to statement timeout" }
+        });
+
+        const { response, data } = await postHint();
+
+        expect(response.status).toBe(500);
+        expect(data.error).toBe("Unable to check the Feedbot rate limit. Please try again later.");
+        expect(mockChain.invoke).not.toHaveBeenCalled();
       });
     });
 
