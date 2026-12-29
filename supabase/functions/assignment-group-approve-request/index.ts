@@ -2,10 +2,17 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { TZDate } from "npm:@date-fns/tz";
 import { enqueueSyncRepoPermissions } from "../_shared/GitHubWrapper.ts";
-import { SecurityError, assertUserIsInCourse, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
+import {
+  IllegalArgumentError,
+  SecurityError,
+  UserVisibleError,
+  assertUserIsInCourse,
+  wrapRequestHandler
+} from "../_shared/HandlerUtils.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import { groupFullMessage, parseApproveJoinRequestResult } from "../assignment-group-join/groupCapacity.ts";
 
 async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.Scope): Promise<{ message: string }> {
   const { join_request_id, course_id } = (await req.json()) as { join_request_id: number; course_id: number };
@@ -21,9 +28,7 @@ async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.S
   );
   const { data, error } = await adminSupabase
     .from("assignment_group_join_request")
-    .select(
-      "*, assignment_groups(*, assignments(*), assignment_groups_members(*), classes(github_org, slug), repositories(*))"
-    )
+    .select("*, assignment_groups(*, assignments(*), classes(github_org, slug), repositories(*))")
     .eq("id", join_request_id)
     .eq("assignment_groups.class_id", course_id)
     .single();
@@ -36,47 +41,39 @@ async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.S
     //TODO timezones
     throw new SecurityError("Group formation deadline has passed");
   }
-  // Make sure user is in the group
-  const { data: group_members, error: group_members_error } = await adminSupabase
-    .from("assignment_groups_members")
-    .select("*")
-    .eq("assignment_group_id", data.assignment_groups.id)
-    .eq("profile_id", enrollment.private_profile_id)
-    .single();
-  if (group_members_error) {
-    throw new Error("Failed to get group members");
-  }
-  if (!group_members) {
-    throw new Error("You are not a member of this group");
-  }
-  // Make sure that there is a spot in the group
-  const max_group_size = data.assignment_groups.assignments.max_group_size;
-  const curCount = data.assignment_groups.assignment_groups_members.length;
-  if (!max_group_size || curCount >= max_group_size) {
-    throw new Error("Group is full");
-  }
-  // Add user to group
-  const { error: add_member_error } = await adminSupabase.from("assignment_groups_members").insert({
-    assignment_group_id: data.assignment_groups.id,
-    profile_id: data.profile_id,
-    added_by: enrollment.private_profile_id,
-    assignment_id: data.assignment_groups.assignments.id,
-    class_id: course_id
-  });
-  if (add_member_error) {
-    console.log(add_member_error);
+  // The RPC locks the group row (the same lock invitation accepts take), then the join request, then checks that
+  // the approver is a member, that the request is still pending and that the group has room under
+  // max_group_size, and inserts the member and marks the request approved in one transaction. A concurrent
+  // approval or invitation accept for the last seat therefore cannot push the group past max_group_size.
+  const { data: approveResult, error: approveError } = await adminSupabase.rpc(
+    "approve_assignment_group_join_request",
+    {
+      p_join_request_id: join_request_id,
+      p_class_id: course_id,
+      p_decision_maker: enrollment.private_profile_id
+    }
+  );
+  if (approveError) {
+    console.log(approveError);
     throw new Error("Failed to add user to group");
   }
-  //Update join request status
-  const { error: update_error } = await adminSupabase
-    .from("assignment_group_join_request")
-    .update({
-      status: "approved",
-      decision_maker: enrollment.private_profile_id
-    })
-    .eq("id", join_request_id);
-  if (update_error) {
-    throw new Error("Failed to update join request status");
+  const outcome = parseApproveJoinRequestResult(approveResult);
+  if (!outcome.ok) {
+    switch (outcome.error) {
+      case "group_full":
+        throw new UserVisibleError(
+          groupFullMessage(data.assignment_groups.name, outcome.member_count, outcome.max_group_size),
+          409
+        );
+      case "not_group_member":
+        throw new SecurityError("You are not a member of this group");
+      case "already_member":
+        throw new IllegalArgumentError("This student is already in the group");
+      case "join_request_not_pending":
+        throw new IllegalArgumentError(`This join request was already ${outcome.status}`);
+      case "join_request_not_found":
+        throw new IllegalArgumentError("Join request not found");
+    }
   }
 
   //Deactivate any submissions for this assignment for this student

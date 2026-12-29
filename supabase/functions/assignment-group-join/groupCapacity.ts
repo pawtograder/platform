@@ -1,5 +1,6 @@
-// Pure helpers for accepting an assignment group invitation. Kept free of Deno and Supabase imports so both the Deno
-// handler and the Jest suite can load it.
+// Pure helpers for joining an assignment group, by invitation accept or by join request approval. Kept free of Deno
+// and Supabase imports so the Deno handlers and the Jest suite can all load it. assignment-group-approve-request
+// imports it from here as well.
 
 /**
  * The message a student sees when the group they try to join already has max_group_size members or more.
@@ -38,4 +39,38 @@ export function parseAcceptInvitationResult(result: unknown): AcceptInvitationOu
     }
   }
   throw new Error(`Unexpected accept_assignment_group_invitation result: ${JSON.stringify(result)}`);
+}
+
+/** What public.approve_assignment_group_join_request returned, narrowed from its jsonb result. */
+export type ApproveJoinRequestOutcome =
+  | { ok: true; member_id: number }
+  | { ok: false; error: "group_full"; member_count: number; max_group_size: number }
+  | { ok: false; error: "join_request_not_pending"; status: string }
+  | { ok: false; error: "join_request_not_found" | "not_group_member" | "already_member" };
+
+/**
+ * Narrows the jsonb that public.approve_assignment_group_join_request returns. That RPC takes the same group row
+ * lock as accept_assignment_group_invitation, so approvals and invitation accepts share one capacity check. Throws
+ * on a shape the function never returns, so a changed migration fails loudly instead of letting a student in.
+ */
+export function parseApproveJoinRequestResult(result: unknown): ApproveJoinRequestOutcome {
+  if (typeof result !== "object" || result === null || Array.isArray(result)) {
+    throw new Error(`Unexpected approve_assignment_group_join_request result: ${JSON.stringify(result)}`);
+  }
+  const r = result as Record<string, unknown>;
+  if (r.ok === true && typeof r.member_id === "number") {
+    return { ok: true, member_id: r.member_id };
+  }
+  if (r.ok === false) {
+    if (r.error === "group_full" && typeof r.member_count === "number" && typeof r.max_group_size === "number") {
+      return { ok: false, error: "group_full", member_count: r.member_count, max_group_size: r.max_group_size };
+    }
+    if (r.error === "join_request_not_pending" && typeof r.status === "string") {
+      return { ok: false, error: "join_request_not_pending", status: r.status };
+    }
+    if (r.error === "join_request_not_found" || r.error === "not_group_member" || r.error === "already_member") {
+      return { ok: false, error: r.error };
+    }
+  }
+  throw new Error(`Unexpected approve_assignment_group_join_request result: ${JSON.stringify(result)}`);
 }

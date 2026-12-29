@@ -15420,6 +15420,14 @@ export type Database = {
         };
         Returns: Json;
       };
+      approve_assignment_group_join_request: {
+        Args: {
+          p_class_id: number;
+          p_decision_maker: string;
+          p_join_request_id: number;
+        };
+        Returns: Json;
+      };
       assignment_due_date_exception_lock_key: {
         Args: {
           _assignment_group_id: number;
