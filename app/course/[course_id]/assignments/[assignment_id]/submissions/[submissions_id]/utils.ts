@@ -21,6 +21,20 @@ export function linkToSubPage(pathname: string, page: string, searchParams?: URL
   return `${newPath}${searchParams ? `?${searchParams.toString()}` : ""}`;
 }
 
+/**
+ * Where the no-submission canonicalizing redirect sends a submission URL. Keeps the fragment:
+ * notifications and the regrade tables deep-link to `/files#regrade-request-<id>`, and the landing
+ * page renders the same rubric anchor.
+ */
+export function noSubmissionLandingHref(
+  pathname: string,
+  page: string,
+  searchParams: URLSearchParams | undefined,
+  hash: string
+) {
+  return `${linkToSubPage(pathname, page, searchParams)}${hash}`;
+}
+
 /** Every sub-page a submission can be viewed on; the one in the URL is carried to the next submission. */
 const SUBMISSION_SUB_PAGE_NAME_RE =
   /\/submissions\/[^/]+\/(grade|files|results|repo-analytics|checks|deployments|survey)(?:\/|$|\?|#)/;

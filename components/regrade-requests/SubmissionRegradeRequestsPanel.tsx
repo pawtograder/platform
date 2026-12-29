@@ -2,14 +2,14 @@
 
 import { Alert } from "@/components/ui/alert";
 import RegradeRequestWrapper from "@/components/ui/regrade-request-wrapper";
-import { useRegradeRequestsBySubmission, useRubricCheck } from "@/hooks/useAssignment";
+import { useAssignmentController, useRegradeRequestsBySubmission, useRubricCheck } from "@/hooks/useAssignment";
 import { useIsOrphanedRegradeRequest, useRegradeRequestCheckName } from "@/hooks/useOrphanedRegradeRequest";
 import type { RegradeRequest, RegradeStatus } from "@/utils/supabase/DatabaseTypes";
 import { Badge, Box, Heading, HStack, Icon, Link as ChakraLink, Text, VStack } from "@chakra-ui/react";
 import { formatRelative } from "date-fns";
 import { AlertCircle, ArrowUp, CheckCircle, Clock, XCircle } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import NextLink from "next/link";
 import { useMemo, useRef } from "react";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
@@ -114,14 +114,21 @@ function AnchoredRegradeRequestRow({ request }: { request: RegradeRequest }) {
 
   // Final points: prefer instructor's closed_points, fall back to grader's resolved_points.
   const finalPoints = request.closed_points ?? request.resolved_points;
-  // The anchor lives in the rubric sidebar on the Files tab, not on the Grade tab this panel also renders on.
+  // The anchor lives in the rubric sidebar on the Files tab, not on the Grade tab this panel also renders
+  // on. No-submission assignments render that rubric on /grade instead and have no Files tab.
   const pathname = usePathname();
-  const viewHref = regradeRequestHrefFromSubmissionView(pathname, {
-    courseId: request.class_id,
-    assignmentId: request.assignment_id,
-    submissionId: request.submission_id,
-    regradeRequestId: request.id
-  });
+  const searchParams = useSearchParams();
+  const { assignment } = useAssignmentController();
+  const viewHref = regradeRequestHrefFromSubmissionView(
+    pathname,
+    {
+      courseId: request.class_id,
+      assignmentId: request.assignment_id,
+      submissionId: request.submission_id,
+      regradeRequestId: request.id
+    },
+    { searchParams, isNoSubmissionAssignment: assignment?.repo_mode === "no_submission" }
+  );
 
   return (
     <Box borderWidth="1px" borderColor="border.subtle" borderRadius="md" p={2} w="100%">

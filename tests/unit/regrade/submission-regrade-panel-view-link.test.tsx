@@ -9,12 +9,16 @@ import type { RegradeRequest } from "@/utils/supabase/DatabaseTypes";
 import { regradeRequestFilesHref, regradeRequestHrefFromSubmissionView } from "@/lib/regradeRequestLinks";
 
 let mockPathname = "/course/7/assignments/42/submissions/99/grade";
+let mockSearch = "";
 jest.mock("next/navigation", () => ({
-  usePathname: () => mockPathname
+  usePathname: () => mockPathname,
+  useSearchParams: () => new URLSearchParams(mockSearch)
 }));
 
+let mockRepoMode = "repo";
 let mockRequests: RegradeRequest[] = [];
 jest.mock("@/hooks/useAssignment", () => ({
+  useAssignmentController: () => ({ assignment: { repo_mode: mockRepoMode } }),
   useRegradeRequestsBySubmission: () => mockRequests,
   useRubricCheck: () => undefined
 }));
@@ -66,6 +70,8 @@ function renderPanel() {
 describe("SubmissionRegradeRequestsPanel View link", () => {
   beforeEach(() => {
     mockPathname = "/course/7/assignments/42/submissions/99/grade";
+    mockSearch = "";
+    mockRepoMode = "repo";
     mockRequests = [makeRequest()];
     mockOrphaned = false;
     mockUseScrollToHashTarget.mockClear();
@@ -85,6 +91,25 @@ describe("SubmissionRegradeRequestsPanel View link", () => {
     expect(screen.getByRole("link", { name: "View" })).toHaveAttribute(
       "href",
       "/course/7/grade/assignments/42/submissions/99/files#regrade-request-555"
+    );
+  });
+
+  it("keeps the current query string so the active review and file survive the jump", () => {
+    mockSearch = "review_assignment_id=12&file_id=34";
+    renderPanel();
+    expect(screen.getByRole("link", { name: "View" })).toHaveAttribute(
+      "href",
+      "/course/7/assignments/42/submissions/99/files?review_assignment_id=12&file_id=34#regrade-request-555"
+    );
+  });
+
+  it("stays on /grade for a no-submission assignment, whose rubric renders there", () => {
+    mockRepoMode = "no_submission";
+    mockSearch = "review_assignment_id=12";
+    renderPanel();
+    expect(screen.getByRole("link", { name: "View" })).toHaveAttribute(
+      "href",
+      "/course/7/assignments/42/submissions/99/grade?review_assignment_id=12#regrade-request-555"
     );
   });
 
@@ -121,5 +146,64 @@ describe("regrade request link helpers", () => {
     expect(regradeRequestHrefFromSubmissionView("/course/7/assignments/42/submissions/99", target)).toBe(
       regradeRequestFilesHref(target)
     );
+  });
+
+  it("preserves query parameters only on the same submission", () => {
+    const searchParams = new URLSearchParams("review_assignment_id=12&file_id=34");
+    expect(
+      regradeRequestHrefFromSubmissionView("/course/7/grade/assignments/42/submissions/99/results", target, {
+        searchParams
+      })
+    ).toBe(
+      "/course/7/grade/assignments/42/submissions/99/files?review_assignment_id=12&file_id=34#regrade-request-555"
+    );
+    // Another page's query string means nothing on the submission.
+    expect(regradeRequestHrefFromSubmissionView("/course/7/regrade-requests", target, { searchParams })).toBe(
+      regradeRequestFilesHref(target)
+    );
+    // An empty query string adds no stray "?".
+    expect(
+      regradeRequestHrefFromSubmissionView("/course/7/assignments/42/submissions/99/grade", target, {
+        searchParams: new URLSearchParams()
+      })
+    ).toBe("/course/7/assignments/42/submissions/99/files#regrade-request-555");
+  });
+
+  describe("no-submission assignments", () => {
+    const opts = { isNoSubmissionAssignment: true };
+
+    it("links in-page on the page that already renders the standalone rubric", () => {
+      expect(
+        regradeRequestHrefFromSubmissionView("/course/7/assignments/42/submissions/99/grade", target, {
+          ...opts,
+          searchParams: new URLSearchParams("review_assignment_id=12")
+        })
+      ).toBe("/course/7/assignments/42/submissions/99/grade?review_assignment_id=12#regrade-request-555");
+      // Staff grading route: no /grade page exists, but every sub-route renders the rubric.
+      expect(
+        regradeRequestHrefFromSubmissionView("/course/7/grade/assignments/42/submissions/99/results", target, opts)
+      ).toBe("/course/7/grade/assignments/42/submissions/99/results#regrade-request-555");
+    });
+
+    it("goes to /grade from the submission root or the Survey tab", () => {
+      expect(regradeRequestHrefFromSubmissionView("/course/7/assignments/42/submissions/99", target, opts)).toBe(
+        "/course/7/assignments/42/submissions/99/grade#regrade-request-555"
+      );
+      expect(regradeRequestHrefFromSubmissionView("/course/7/assignments/42/submissions/99/survey", target, opts)).toBe(
+        "/course/7/assignments/42/submissions/99/grade#regrade-request-555"
+      );
+    });
+
+    it("uses /files on the staff grading route root, which has no /grade page", () => {
+      expect(regradeRequestHrefFromSubmissionView("/course/7/grade/assignments/42/submissions/99", target, opts)).toBe(
+        "/course/7/grade/assignments/42/submissions/99/files#regrade-request-555"
+      );
+    });
+
+    it("falls back to the canonical Files link outside the submission, which the redirect now forwards", () => {
+      expect(regradeRequestHrefFromSubmissionView("/course/7/regrade-requests", target, opts)).toBe(
+        regradeRequestFilesHref(target)
+      );
+    });
   });
 });

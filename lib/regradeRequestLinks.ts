@@ -28,17 +28,39 @@ export function regradeRequestFilesHref({
 /**
  * Link from inside a submission view to one of its regrade requests. Stays in the route tree the
  * viewer is already in, so staff on `/course/.../grade/assignments/.../submissions/<id>` keep the
- * grading layout; from anywhere else it falls back to {@link regradeRequestFilesHref}.
+ * grading layout, and keeps the current query string (`review_assignment_id`, `file_id`, ...) so
+ * `useSubmissionReview` does not switch reviews and `router.replace` the URL without the hash.
+ * From anywhere else it falls back to {@link regradeRequestFilesHref}.
+ *
+ * No-submission assignments have no Files tab: the layout renders the rubric (which holds the
+ * anchor) on every sub-route except Survey, and the student route redirects everything else to
+ * `/grade`. There the link stays on the current page, or goes to `/grade` from Survey.
  */
 export function regradeRequestHrefFromSubmissionView(
   currentPathname: string | null | undefined,
-  target: Parameters<typeof regradeRequestFilesHref>[0]
+  target: Parameters<typeof regradeRequestFilesHref>[0],
+  {
+    searchParams,
+    isNoSubmissionAssignment = false
+  }: {
+    searchParams?: URLSearchParams | { toString(): string } | null;
+    isNoSubmissionAssignment?: boolean;
+  } = {}
 ): string {
   const submissionRoot = currentPathname?.match(
-    new RegExp(`^(/course/[^/]+/.*?/submissions/${target.submissionId})(?:/|$)`)
+    new RegExp(`^(/course/[^/]+/.*?/submissions/${target.submissionId})(?:/([^/?#]+))?(?:[/?#]|$)`)
   );
-  if (submissionRoot) {
-    return `${submissionRoot[1]}/files#${regradeRequestAnchorId(target.regradeRequestId)}`;
+  if (!submissionRoot) {
+    return regradeRequestFilesHref(target);
   }
-  return regradeRequestFilesHref(target);
+  const [, root, currentSubPage] = submissionRoot;
+  let subPage = "files";
+  if (isNoSubmissionAssignment) {
+    // The staff grading route has no /grade page; every one of its sub-routes renders the rubric.
+    const isStaffGradeRoute = /^\/course\/[^/]+\/grade\//.test(root);
+    if (currentSubPage && currentSubPage !== "survey") subPage = currentSubPage;
+    else subPage = isStaffGradeRoute ? "files" : "grade";
+  }
+  const query = searchParams?.toString() ?? "";
+  return `${root}/${subPage}${query ? `?${query}` : ""}#${regradeRequestAnchorId(target.regradeRequestId)}`;
 }

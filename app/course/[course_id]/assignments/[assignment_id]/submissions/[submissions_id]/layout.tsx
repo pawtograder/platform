@@ -134,7 +134,8 @@ import { RxQuestionMarkCircled } from "react-icons/rx";
 import { TbMathFunction } from "react-icons/tb";
 import {
   getSubmissionFilesOrResultsTab,
-  linkToSubPage
+  linkToSubPage,
+  noSubmissionLandingHref
 } from "@/app/course/[course_id]/assignments/[assignment_id]/submissions/[submissions_id]/utils";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
@@ -2227,7 +2228,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   useEffect(() => {
     if (isStaffGradeRoute || !isNoSubmissionAssignment || explicitSubPage === "grade" || isSurveySubPage) return;
     if (linkedSurveysLoading) return;
-    router.replace(linkToSubPage(pathname, noSubmissionLandingPage, searchParams));
+    router.replace(noSubmissionLandingHref(pathname, noSubmissionLandingPage, searchParams, window.location.hash));
   }, [
     isStaffGradeRoute,
     isNoSubmissionAssignment,
