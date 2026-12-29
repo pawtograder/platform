@@ -3485,9 +3485,18 @@ export default class TableController<
         `TableController for table '${this._table}' is closed. Cannot call create(). This indicates a stale reference is being used.`
       );
     }
+    // The tentative row stands in for the inserted row until the insert returns or its realtime
+    // broadcast arrives, so its timestamps must have the Row shape: ISO strings, as PostgREST sends
+    // them. The database fills `created_at` and `updated_at` from column defaults, so they are
+    // usually absent from `row`. Before #1081 the tentative row had `created_at` as a Date object
+    // and no `updated_at`, and a view that rendered `updated_at` threw "RangeError: Invalid time
+    // value" on the first render after create().
+    const nowIso = new Date().toISOString();
+    const insertedTimestamps = row as { created_at?: string | null; updated_at?: string | null };
     const newRow = {
       ...(row as ResultOne),
-      created_at: new Date(),
+      created_at: insertedTimestamps.created_at ?? nowIso,
+      ...(TABLES_WITH_UPDATED_AT.has(this._table) ? { updated_at: insertedTimestamps.updated_at ?? nowIso } : {}),
       id: this._temporaryIdCounter--
     };
     const tentativeRow = {
