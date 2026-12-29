@@ -4,7 +4,8 @@
  * - autograderSetupProblem: run before create_submission_with_ingestion_lease, so a push to an
  *   assignment whose autograder is not set up is rejected without inserting a submissions row.
  * - shouldDeleteUnfinishedSubmission: decides, in the handler's catch, whether the submission
- *   this run inserted is deleted rather than left inactive and ingestion_pending.
+ *   this run inserted is deleted (terminal errors) or kept, inactive and leased, for a retry
+ *   of the same run attempt to reuse (retryable errors).
  *
  * Both live here, free of Deno.serve and Supabase, so they can be unit tested
  * (submissionGuards.test.ts).
@@ -56,39 +57,59 @@ export function autograderSetupProblem(
 }
 
 /**
+ * Statuses outside 5xx that a retry of the same run can get past: a timeout, a conflict with a
+ * concurrent attempt for the same row (the 409s in index.ts), and rate limiting.
+ */
+const RETRYABLE_CLIENT_STATUSES = new Set([408, 409, 425, 429]);
+
+/**
+ * Whether a retry of the same run attempt could succeed after this error. Unexpected errors
+ * (undefined status: a thrown Error from a clone, a storage call or a timeout) and 5xx errors are
+ * transient. Other 4xx errors are deterministic for this commit: an invalid config, an empty
+ * submission, disallowed files, a closed deadline.
+ */
+export function isRetryableSubmissionError(errorStatus: number | undefined): boolean {
+  if (errorStatus === undefined) return true;
+  if (errorStatus >= 500) return true;
+  return RETRYABLE_CLIENT_STATUSES.has(errorStatus);
+}
+
+/**
  * Whether the catch block deletes the submission this run inserted.
  *
- * Deleted when all of these hold:
+ * The row is inserted inactive (is_active = false) and leased, so keeping it does not show a
+ * graded submission to the student. A retry of the same (repository, sha, run_number, run_attempt)
+ * reuses it, and that reuse is what keeps three things a new row would lose:
+ *  - its ordinal, so a retried push A never lands after a newer push B;
+ *  - its created_at, which the deadline check falls back to when there is no check run;
+ *  - the submission_id on the workflow_run_error, which a successful retry clears.
+ *
+ * So the row is deleted only when a retry cannot succeed, and only when all of these hold:
  *  - this run inserted it (a reused row from an earlier attempt is never deleted here);
  *  - this run still holds its ingestion lease and the catch confirmed ownership
  *    (`submissionId` is still the leased id). The lease ends on completion and on the
  *    missing-required-files rejection, so an activated or deliberately recorded row is kept;
- *  - the row does not carry a staff authorization a retry needs. startCheckRun consumes the check
- *    run's triggered_by marker once the row exists, and the row's staff_triggered flag is then the
- *    only record of it. A retry of the same run attempt reuses the row and keeps the bypass. So a
- *    row authorized only by that marker is kept when the error is retryable (not a 4xx), as
- *    before #1288. A terminal 4xx error deletes it: a retry would fail the same way.
+ *  - the error is terminal (see isRetryableSubmissionError).
+ *
+ * Keeping the row on retryable errors also keeps the staff_triggered flag a retry needs when
+ * startCheckRun has already consumed the check run's triggered_by marker.
  */
 export function shouldDeleteUnfinishedSubmission({
   createdSubmissionId,
   submissionId,
   leaseClaimed,
   leaseSubmissionId,
-  authorizedOnlyByConsumedTrigger,
   errorStatus
 }: {
   createdSubmissionId: number | undefined;
   submissionId: number | undefined;
   leaseClaimed: boolean;
   leaseSubmissionId: number | undefined;
-  authorizedOnlyByConsumedTrigger: boolean;
   /** HTTP status of the thrown error, or undefined for an unexpected (non-HTTP) error. */
   errorStatus: number | undefined;
 }): boolean {
   if (createdSubmissionId === undefined) return false;
   if (!leaseClaimed || leaseSubmissionId !== createdSubmissionId) return false;
   if (submissionId !== createdSubmissionId) return false;
-  const terminal = errorStatus !== undefined && errorStatus >= 400 && errorStatus < 500;
-  if (authorizedOnlyByConsumedTrigger && !terminal) return false;
-  return true;
+  return !isRetryableSubmissionError(errorStatus);
 }

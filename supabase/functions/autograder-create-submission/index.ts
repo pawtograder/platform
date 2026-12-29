@@ -681,12 +681,10 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
   // Begin code where we might report an error to the user.
   let submission_id: number | undefined;
   // The submission this run inserted (create_submission_with_ingestion_lease), as opposed to one it
-  // reused. If the run fails before ingestion completes, the catch below deletes it rather than
-  // leaving an inactive ingestion_pending row behind (#1288); see shouldDeleteUnfinishedSubmission.
+  // reused. If the run fails with a terminal error before ingestion completes, the catch below
+  // deletes it rather than leaving an inactive ingestion_pending row behind (#1288); a retryable
+  // error keeps it for the retry to reuse. See shouldDeleteUnfinishedSubmission.
   let createdSubmissionIdThisRun: number | undefined;
-  // True when that row's staff bypass came only from the check run's triggered_by marker, which
-  // startCheckRun consumes: its staff_triggered flag is then the retry's only record of it.
-  let createdRowAuthorizedOnlyByConsumedTrigger = false;
   // Ingestion lease on the submission this run writes (submission_ingestion_leases). It lives
   // 120 s after its last renewal; the heartbeat renews it every 30 s while it is held, so a
   // retry can take over from a worker the runtime killed within about two minutes.
@@ -2114,8 +2112,6 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           } else {
             submission_id = createdSubmissionId;
             createdSubmissionIdThisRun = createdSubmissionId;
-            createdRowAuthorizedOnlyByConsumedTrigger =
-              staffTriggeredBy !== null && !actorIsStaff && !isStagedSubmission;
             beginIngestionLease(createdSubmissionId);
           }
         }
@@ -2771,12 +2767,15 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           submission_id = undefined;
         }
       }
-      // A run that inserted a submission and failed before completing its ingestion deletes it
-      // (files, review, lease, row) while it still holds the lease, so a failure after the insert
-      // leaves no unfinished row in the student's submission list (#1288). cleanUpRejectedSubmission
-      // clears submission_id once the row is gone, so the workflow_run_error below is still
-      // recorded, against the repository and run instead of the deleted row. If the delete fails,
-      // the row stays inactive and pending, as before, and the lease is released in `finally`.
+      // A run that inserted a submission and failed with a terminal (non-retryable 4xx) error
+      // before completing its ingestion deletes it (files, review, lease, row) while it still holds
+      // the lease, so a deterministic failure leaves no unfinished row in the student's submission
+      // list (#1288). cleanUpRejectedSubmission clears submission_id once the row is gone, so the
+      // workflow_run_error below is recorded against the repository and run instead. A retryable
+      // error (5xx, or an unexpected Error such as a clone or storage failure) keeps the row,
+      // inactive and with its lease released in `finally`: a retry of this run attempt reuses it,
+      // which keeps its ordinal and created_at, and the workflow_run_error below stays attached to
+      // it so the retry's success clears it. If the delete fails, the row stays as well.
       const errorStatus = err instanceof UserVisibleError || err instanceof SecurityError ? err.status : undefined;
       if (
         createdSubmissionIdThisRun !== undefined &&
@@ -2785,7 +2784,6 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           submissionId: submission_id,
           leaseClaimed: ingestionLeaseClaimed,
           leaseSubmissionId: ingestionLeaseSubmissionId,
-          authorizedOnlyByConsumedTrigger: createdRowAuthorizedOnlyByConsumedTrigger,
           errorStatus
         })
       ) {

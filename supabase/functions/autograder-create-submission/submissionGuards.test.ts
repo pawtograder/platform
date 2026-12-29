@@ -1,6 +1,8 @@
 /**
  * #1288: a push to an assignment whose autograder is not set up must not leave a submission row,
- * and a failure after the insert must delete the row this run inserted.
+ * and a terminal failure after the insert must delete the row this run inserted. A retryable
+ * failure keeps the row (inactive, leased) so a retry of the same run attempt reuses it and keeps
+ * its ordinal, created_at and workflow_run_error linkage (#1544).
  *
  * The decision logic is tested directly (submissionGuards.ts). Driving handleRequest to each exit
  * needs OIDC, GitHub and dozens of database stubs (see preservedRepairExits.test.ts), so the
@@ -13,6 +15,7 @@ import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert@^1";
 import {
   autograderSetupProblem,
   expectedSubmissionPatterns,
+  isRetryableSubmissionError,
   shouldDeleteUnfinishedSubmission
 } from "./submissionGuards.ts";
 
@@ -79,15 +82,36 @@ const base = {
   submissionId: 42,
   leaseClaimed: true,
   leaseSubmissionId: 42,
-  authorizedOnlyByConsumedTrigger: false,
   errorStatus: 400 as number | undefined
 };
 
-Deno.test("shouldDeleteUnfinishedSubmission: a failure after this run's insert deletes the row", () => {
+Deno.test("isRetryableSubmissionError: transient errors are retryable, deterministic 4xx are not", () => {
+  // Unexpected errors (clone failure, storage timeout, a thrown Error) and 5xx.
+  for (const status of [undefined, 500, 502, 503, 504]) {
+    assertEquals(isRetryableSubmissionError(status), true, `status ${status}`);
+  }
+  // Timeouts, conflicts with a concurrent attempt, rate limits.
+  for (const status of [408, 409, 425, 429]) {
+    assertEquals(isRetryableSubmissionError(status), true, `status ${status}`);
+  }
+  // Invalid config, empty submission, disallowed files, forbidden, not found.
+  for (const status of [400, 403, 404, 422]) {
+    assertEquals(isRetryableSubmissionError(status), false, `status ${status}`);
+  }
+});
+
+Deno.test("shouldDeleteUnfinishedSubmission: a terminal failure after this run's insert deletes the row", () => {
   assertEquals(shouldDeleteUnfinishedSubmission(base), true);
-  // 500s and unexpected errors (a GitHub clone failure, a thrown Error) delete it too.
-  assertEquals(shouldDeleteUnfinishedSubmission({ ...base, errorStatus: 500 }), true);
-  assertEquals(shouldDeleteUnfinishedSubmission({ ...base, errorStatus: undefined }), true);
+  assertEquals(shouldDeleteUnfinishedSubmission({ ...base, errorStatus: 403 }), true);
+  assertEquals(shouldDeleteUnfinishedSubmission({ ...base, errorStatus: 404 }), true);
+});
+
+Deno.test("shouldDeleteUnfinishedSubmission: a retryable failure keeps the row for the retry to reuse", () => {
+  // Keeping the row keeps its ordinal, its created_at (the deadline fallback without a check run)
+  // and the submission_id on the workflow_run_error that the retry's success clears.
+  for (const errorStatus of [undefined, 500, 502, 503, 409, 429]) {
+    assertEquals(shouldDeleteUnfinishedSubmission({ ...base, errorStatus }), false, `status ${errorStatus}`);
+  }
 });
 
 Deno.test("shouldDeleteUnfinishedSubmission: rows this run did not insert are kept", () => {
@@ -101,15 +125,6 @@ Deno.test("shouldDeleteUnfinishedSubmission: completed, recorded or lost-lease r
   assertEquals(shouldDeleteUnfinishedSubmission({ ...base, leaseSubmissionId: 7 }), false);
   // The catch could not confirm ownership (or a rejection path already deleted the row).
   assertEquals(shouldDeleteUnfinishedSubmission({ ...base, submissionId: undefined }), false);
-});
-
-Deno.test("shouldDeleteUnfinishedSubmission: a row whose staff bypass a retry needs survives retryable errors", () => {
-  const staff = { ...base, authorizedOnlyByConsumedTrigger: true };
-  assertEquals(shouldDeleteUnfinishedSubmission({ ...staff, errorStatus: 500 }), false);
-  assertEquals(shouldDeleteUnfinishedSubmission({ ...staff, errorStatus: 503 }), false);
-  assertEquals(shouldDeleteUnfinishedSubmission({ ...staff, errorStatus: undefined }), false);
-  // A terminal error would fail the retry the same way, so the row goes.
-  assertEquals(shouldDeleteUnfinishedSubmission({ ...staff, errorStatus: 400 }), true);
 });
 
 // ---- Wiring in index.ts -------------------------------------------------------------------------
