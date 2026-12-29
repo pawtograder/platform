@@ -5,8 +5,8 @@
  * rejected as "identical to the starter code".
  *
  * An operator runs it by hand, for one assignment, while that assignment is quiet. It takes no
- * locks and does not coordinate with the webhook or with staff: the quiet-assignment rule below is
- * the only guard. Read "Before you run it" first.
+ * locks and does not coordinate with the webhook or with staff; the quiet-assignment rule below is
+ * what keeps it safe. Read "Before you run it" first.
  *
  * Why this exists: the push-direct path (PushDirectSubmission.ts, repo-only assignments) decides
  * emptiness by hashing only the files matched by the autograder's `submissionFiles` globs and
@@ -61,8 +61,8 @@
  *      submission when it rejects one) are not coordinated with the script's, so a delivery during
  *      the run can replace the submission the script just activated or make its promotion skip.
  *   4. The script does not block manual activation of a row whose files it is rewriting; only
- *      staging's submission_set_active, which refuses a push-direct row that carries a workflow
- *      error, keeps staff off that row until its marker is removed.
+ *      submission_set_active itself, which refuses a push-direct row that carries a workflow error,
+ *      keeps staff off that row until its marker is removed.
  *   5. A config save or handout push during the run can publish new handout hashes that the
  *      script's rehash then overwrites with hashes computed from the older globs.
  *
