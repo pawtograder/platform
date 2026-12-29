@@ -80,15 +80,6 @@ export async function liveMeetingEnd(params: FunctionTypes.LiveMeetingEndRequest
   return await invokeEdgeFunction<{ message: string }>(supabase, "live-meeting-end", { body: params });
 }
 
-export async function examExtractTemplate(
-  params: FunctionTypes.ExamExtractTemplateRequest,
-  supabase: SupabaseClient<Database>
-): Promise<FunctionTypes.ExamExtractTemplateResponse> {
-  return await invokeEdgeFunction<FunctionTypes.ExamExtractTemplateResponse>(supabase, "exam-extract-template", {
-    body: params
-  });
-}
-
 export async function repositoriesForClass(
   params: FunctionTypes.ListReposRequest,
   supabase: SupabaseClient<Database>
@@ -647,9 +638,11 @@ export type PrLinkConfirmResponse = { submission_id: number | null };
  * Confirms which candidate pull request is the submission PR for a pr-mode
  * assignment and ingests its current state as a submission. Used by the student
  * "which PR is your submission?" picker and by staff linking a PR manually.
+ * With `submission_id`, it instead retries the file sync of that existing PR
+ * submission of the link ("Retry file sync" in the PR panel).
  */
 export async function confirmPrLink(
-  params: { link_id: number },
+  params: { link_id: number; submission_id?: number },
   supabase: SupabaseClient<Database>
 ): Promise<PrLinkConfirmResponse> {
   return await invokeEdgeFunction<PrLinkConfirmResponse>(supabase, "pr-link-confirm", {
@@ -812,6 +805,50 @@ export async function invitationCreate(
 export async function userFetchAzureProfile(params: { accessToken: string }, supabase: SupabaseClient<Database>) {
   await invokeEdgeFunction(supabase, "user-fetch-azure-profile", { body: params });
 }
+// ─── CBTF check-in desk (docs/cbtf-proctoring) ───────────────────────────────
+// Responses carry the student's photo, NUID, email and accommodations. Keep them in component
+// state only: never in React Query's persisted cache, storage, logs, or telemetry.
+
+/**
+ * Look up the student who tapped a card (or was typed in) and their PrairieTest reservations at the
+ * center. Send the card serial only here, and drop it once this resolves.
+ */
+export async function proctorLookupStudent(
+  params: FunctionTypes.ProctorLookupStudentRequest,
+  supabase: SupabaseClient<Database>
+) {
+  return await invokeEdgeFunction<FunctionTypes.ProctorLookupStudentResponse>(supabase, "proctor-lookup-student", {
+    body: params
+  });
+}
+
+/** Check a verified student in to PrairieTest. Reuse `client_request_id` when retrying the same confirm. */
+export async function proctorCheckIn(params: FunctionTypes.ProctorCheckInRequest, supabase: SupabaseClient<Database>) {
+  return await invokeEdgeFunction<FunctionTypes.ProctorCheckInResponse>(supabase, "proctor-check-in", {
+    body: params
+  });
+}
+
+/** Undo a check-in before the student starts the exam. */
+export async function proctorUndoCheckIn(
+  params: FunctionTypes.ProctorUndoCheckInRequest,
+  supabase: SupabaseClient<Database>
+) {
+  return await invokeEdgeFunction<FunctionTypes.ProctorUndoCheckInResponse>(supabase, "proctor-undo-check-in", {
+    body: params
+  });
+}
+
+/** Find a Pawtograder user by exact email or NUID to add as testing center staff (center admin+). */
+export async function proctorStaffLookup(
+  params: FunctionTypes.ProctorStaffLookupRequest,
+  supabase: SupabaseClient<Database>
+) {
+  return await invokeEdgeFunction<FunctionTypes.ProctorStaffLookupResponse>(supabase, "proctor-staff-lookup", {
+    body: params
+  });
+}
+
 /**
  * Reconcile the signed-in user's GitHub org/team membership and repositories.
  *

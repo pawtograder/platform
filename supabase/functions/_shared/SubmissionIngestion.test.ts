@@ -11,7 +11,9 @@
  *   - the fileFilter restricts ingestion,
  *   - empty detection flips isEmpty when the handout-hash table matches,
  *   - a file whose name carries no extension is classified by its bytes: a
- *     compiled executable goes to storage, a Makefile stays inline.
+ *     compiled executable goes to storage, a Makefile stays inline,
+ *   - with a lease token, writes go through the lease RPCs under a lease-scoped
+ *     key, and a lost lease removes only objects no surviving row references.
  *
  * Run from supabase/functions:  deno test _shared/SubmissionIngestion.test.ts
  * (it pulls npm:jszip + npm:unzipper from the global deno cache; no DB needed).
@@ -41,13 +43,11 @@ Deno.env.set("GITHUB_PRIVATE_KEY_STRING", await generateDummyPkcs8Pem());
 Deno.env.set("GITHUB_APP_ID", "1");
 
 const {
-  computeEmptyCheckHashFromZip,
   ingestSubmissionFilesFromZip,
   ingestSubmissionFilesFromRepo,
   collectTextFilesFromZipBuffer,
   ForgejoIngestionNotConfiguredError,
   MAX_SUBMISSION_ZIP_MB,
-  SubmissionFileTooLargeError,
   SubmissionTooLargeError
 } = await import("./SubmissionIngestion.ts");
 
@@ -68,7 +68,6 @@ function combinedHash(fileHashes: Record<string, string>): string {
 }
 
 type InsertedFileRow = {
-  id?: number;
   submission_id: number;
   name: string;
   profile_id: string | null;
@@ -81,25 +80,17 @@ type InsertedFileRow = {
   storage_key?: string;
 };
 
-type StorageUpload = { key: string; size: number; contentType?: string; upsert?: boolean };
+type StorageUpload = { key: string; size: number; contentType?: string };
 
 /**
  * Minimal fake of the admin Supabase client covering exactly the surface
- * SubmissionIngestion uses: submission_files insert/delete, assignment_handout_file_hashes
+ * SubmissionIngestion uses: submission_files insert, assignment_handout_file_hashes
  * select chain, and storage upload/remove.
  */
-function makeFakeSupabase(
-  opts: {
-    handoutHashesByAssignment?: Map<number, Set<string>>;
-    onInsertFile?: (row: InsertedFileRow, insertIndex: number) => { error: { message: string } | null } | void;
-  } = {}
-) {
+function makeFakeSupabase(opts: { handoutHashesByAssignment?: Map<number, Set<string>> } = {}) {
   const insertedFiles: InsertedFileRow[] = [];
   const storageUploads: StorageUpload[] = [];
-  const removedStorageKeys: string[] = [];
   const handoutHashesByAssignment = opts.handoutHashesByAssignment ?? new Map<number, Set<string>>();
-  let nextFileId = 1;
-  let insertCount = 0;
 
   const handoutQuery = {
     _assignmentId: undefined as number | undefined,
@@ -130,48 +121,10 @@ function makeFakeSupabase(
     from(table: string) {
       if (table === "submission_files") {
         return {
-          insert(row: InsertedFileRow) {
-            insertCount++;
-            const override = opts.onInsertFile?.(row, insertCount);
-            if (override?.error) {
-              return {
-                select: () => Promise.resolve({ data: null, error: override.error }),
-                then: (resolve: (v: { data: null; error: { message: string } }) => void) =>
-                  Promise.resolve({ data: null, error: override.error! }).then(resolve)
-              };
-            }
-            const id = nextFileId++;
-            insertedFiles.push({ ...row, id });
-            return {
-              select: () => Promise.resolve({ data: [{ id }], error: null }),
-              then: (resolve: (v: { data: { id: number }[]; error: null }) => void) =>
-                Promise.resolve({ data: [{ id }], error: null }).then(resolve)
-            };
-          },
-          delete() {
-            const filters: { submission_id?: number; ids?: number[]; names?: string[] } = {};
-            const dq = {
-              eq(col: string, val: unknown) {
-                if (col === "submission_id") filters.submission_id = val as number;
-                return dq;
-              },
-              in(col: string, vals: unknown[]) {
-                if (col === "id") filters.ids = vals as number[];
-                if (col === "name") filters.names = vals as string[];
-                return dq;
-              },
-              then(resolve: (v: { error: null }) => void) {
-                for (let i = insertedFiles.length - 1; i >= 0; i--) {
-                  const f = insertedFiles[i];
-                  if (filters.submission_id !== undefined && f.submission_id !== filters.submission_id) continue;
-                  if (filters.ids && (f.id === undefined || !filters.ids.includes(f.id))) continue;
-                  if (filters.names && !filters.names.includes(f.name)) continue;
-                  insertedFiles.splice(i, 1);
-                }
-                return Promise.resolve({ error: null }).then(resolve);
-              }
-            };
-            return dq;
+          // deno-lint-ignore require-await
+          async insert(row: InsertedFileRow) {
+            insertedFiles.push(row);
+            return { error: null };
           }
         };
       }
@@ -189,18 +142,12 @@ function makeFakeSupabase(
         assertEquals(bucket, "submission-files");
         return {
           // deno-lint-ignore require-await
-          async upload(key: string, contents: Buffer, options?: { contentType?: string; upsert?: boolean }) {
-            storageUploads.push({
-              key,
-              size: contents.length,
-              contentType: options?.contentType,
-              upsert: options?.upsert
-            });
+          async upload(key: string, contents: Buffer, options?: { contentType?: string }) {
+            storageUploads.push({ key, size: contents.length, contentType: options?.contentType });
             return { error: null };
           },
           // deno-lint-ignore require-await
-          async remove(keys: string[]) {
-            removedStorageKeys.push(...keys);
+          async remove(_keys: string[]) {
             return { error: null };
           }
         };
@@ -208,7 +155,7 @@ function makeFakeSupabase(
     }
   };
 
-  return { client, insertedFiles, storageUploads, removedStorageKeys };
+  return { client, insertedFiles, storageUploads };
 }
 
 async function buildZip(entries: Record<string, Uint8Array | string>, topDir = "repo-main"): Promise<Buffer> {
@@ -784,124 +731,159 @@ Deno.test("ingestSubmissionFilesFromRepo: an archive error status fails the inge
   );
 });
 
-Deno.test("computeEmptyCheckHashFromZip: computes narrowed hash matching ingestSubmissionFilesFromZip", async () => {
-  const zip = new JSZip();
-  zip.file("repo-main/src/index.ts", "export const x = 1;\n");
-  zip.file("repo-main/README.md", "# starter\n");
-  const zipBuf = Buffer.from(await zip.generateAsync({ type: "uint8array" }));
+// ---- lease-fenced writes --------------------------------------------------
 
-  const hash = await computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".ts"));
-  assertEquals(
-    hash,
-    combinedHash({
-      "src/index.ts": sha256Hex(Buffer.from("export const x = 1;\n", "utf-8"))
-    })
-  );
+type LeaseRpcCall = { fn: string; args: Record<string, unknown> };
 
-  const unmatched = await computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".java"));
-  assertEquals(unmatched, null);
-});
+/**
+ * Fake for the lease-fenced path: every submission_files write goes through
+ * insert_submission_file_with_lease, and the rollback through
+ * delete_submission_files_with_lease. `insertResults` answers the inserts in
+ * order (true = written, false = the lease was lost); `deleteResult` answers the
+ * rollback (false = the database refused it because the lease is gone).
+ */
+function makeLeasedFakeSupabase(opts: { insertResults: boolean[]; deleteResult: boolean }) {
+  const rpcCalls: LeaseRpcCall[] = [];
+  const storageUploads: { key: string; upsert?: boolean }[] = [];
+  const storageRemoves: string[][] = [];
+  const insertResults = [...opts.insertResults];
+  const client = {
+    // deno-lint-ignore require-await
+    async rpc(fn: string, args: Record<string, unknown>) {
+      rpcCalls.push({ fn, args });
+      if (fn === "renew_submission_ingestion_lease") return { data: true, error: null };
+      if (fn === "insert_submission_file_with_lease") return { data: insertResults.shift() ?? true, error: null };
+      if (fn === "delete_submission_files_with_lease") return { data: opts.deleteResult, error: null };
+      throw new Error(`unexpected rpc ${fn}`);
+    },
+    from(table: string) {
+      throw new Error(`the leased path must not touch ${table} directly`);
+    },
+    storage: {
+      from(bucket: string) {
+        assertEquals(bucket, "submission-files");
+        return {
+          // deno-lint-ignore require-await
+          async upload(key: string, _contents: Buffer, options?: { upsert?: boolean }) {
+            storageUploads.push({ key, upsert: options?.upsert });
+            return { error: null };
+          },
+          // deno-lint-ignore require-await
+          async remove(keys: string[]) {
+            storageRemoves.push([...keys]);
+            return { error: null };
+          }
+        };
+      }
+    }
+  };
+  return { client, rpcCalls, storageUploads, storageRemoves };
+}
 
-Deno.test("computeEmptyCheckHashFromZip: enforces zip, uncompressed, and per-file size limits", async () => {
-  const zip = new JSZip();
-  zip.file("repo-main/src/index.ts", "const a = 1;\n");
-  // Unmatched file that exceeds per-file limit (must still fail because full-tree ingest rejects it).
-  zip.file("repo-main/big.bin", new Uint8Array(200));
-  const zipBuf = Buffer.from(await zip.generateAsync({ type: "uint8array" }));
+const LEASE_TOKEN = "11111111-2222-3333-4444-555555555555";
 
-  await assertRejects(
-    () => computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".ts"), { maxZipBytes: zipBuf.length - 1 }),
-    SubmissionTooLargeError
-  );
-
-  await assertRejects(
-    () => computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".ts"), { maxUnzippedBytes: 150 }),
-    SubmissionTooLargeError
-  );
-
-  await assertRejects(
-    () => computeEmptyCheckHashFromZip(zipBuf, (p) => p.endsWith(".ts"), { maxFileBytes: 100 }),
-    SubmissionFileTooLargeError
-  );
+Deno.test("leased ingestion: writes go through the lease RPCs under a lease-scoped key", async () => {
+  const zipBuffer = await buildZip({ "assets/logo.png": PNG_BYTES, "src/Main.java": TEXT_CONTENTS });
+  const { client, rpcCalls, storageUploads, storageRemoves } = makeLeasedFakeSupabase({
+    insertResults: [true, true],
+    deleteResult: true
+  });
+  await ingestSubmissionFilesFromZip({
+    // deno-lint-ignore no-explicit-any
+    adminSupabase: client as any,
+    zipBuffer,
+    submissionId: 42,
+    classId: 7,
+    profileId: "profile-abc",
+    groupId: null,
+    leaseToken: LEASE_TOKEN
+  });
+  assertEquals(rpcCalls[0].fn, "renew_submission_ingestion_lease");
+  assertEquals(rpcCalls.filter((c) => c.fn === "insert_submission_file_with_lease").length, 2);
+  assert(rpcCalls.every((c) => c.args.p_lease_token === LEASE_TOKEN));
+  assertEquals(storageUploads.length, 1);
+  assert(storageUploads[0].key.includes(`/submissions/42/files/${LEASE_TOKEN}/`), storageUploads[0].key);
+  assertEquals(storageUploads[0].upsert, false, "a leased upload never overwrites another worker's object");
+  assertEquals(storageRemoves, []);
 });
 
 Deno.test(
-  "ingestSubmissionFilesFromZip: storageAttemptId isolates binary storage keys with upsert=false and scopes rollback by inserted row ID",
+  "leased ingestion: losing the lease mid-write keeps objects the refused rollback still references",
   async () => {
-    const zipBuffer = await buildZip({
-      "assets/logo.png": PNG_BYTES,
-      "src/Main.java": TEXT_CONTENTS
-    });
-
-    // 1. Happy path: attempt-isolated storage path and upsert=false.
-    const happy = makeFakeSupabase();
-    const res = await ingestSubmissionFilesFromZip({
-      // deno-lint-ignore no-explicit-any
-      adminSupabase: happy.client as any,
-      zipBuffer,
-      submissionId: 42,
-      classId: 7,
-      profileId: "profile-abc",
-      groupId: null,
-      storageAttemptId: "run-uuid-123"
-    });
-    assertEquals(happy.storageUploads.length, 1);
-    assertEquals(
-      happy.storageUploads[0].key,
-      "classes/7/profiles/profile-abc/submissions/42/files/attempts/run-uuid-123/assets/logo.png"
-    );
-    assertEquals(happy.storageUploads[0].upsert, false);
-    assertEquals(res.createdStorageKeys, [
-      "classes/7/profiles/profile-abc/submissions/42/files/attempts/run-uuid-123/assets/logo.png"
-    ]);
-    assertEquals(res.createdFileIds.length, 2);
-
-    // 2. Rollback path: if a successor inserts rows with the SAME filename before rollback executes,
-    //    row-ID-scoped rollback removes ONLY this attempt's row ID and attempt storage key, leaving
-    //    the successor's row untouched.
-    const rollbackFake = makeFakeSupabase({
-      onInsertFile(_row, idx) {
-        if (idx === 2) {
-          // Simulate a successor inserting the same binary filename under a new row ID before error/rollback.
-          rollbackFake.insertedFiles.push({
-            id: 9999,
-            submission_id: 42,
-            name: "assets/logo.png",
-            profile_id: "profile-abc",
-            assignment_group_id: null,
-            contents: null,
-            class_id: 7,
-            is_binary: true,
-            file_size: PNG_BYTES.length,
-            mime_type: "image/png",
-            storage_key: "classes/7/profiles/profile-abc/submissions/42/files/attempts/successor-run/assets/logo.png"
-          });
-          return { error: { message: "transient text insert error" } };
-        }
-      }
+    // The binary file is written first (its row commits), then the lease is lost on the text file.
+    // The database refuses the fenced rollback, so the binary row may still exist: its object stays.
+    const zipBuffer = await buildZip({ "assets/logo.png": PNG_BYTES, "src/Main.java": TEXT_CONTENTS });
+    const { client, rpcCalls, storageRemoves } = makeLeasedFakeSupabase({
+      insertResults: [true, false],
+      deleteResult: false
     });
     await assertRejects(
       () =>
         ingestSubmissionFilesFromZip({
           // deno-lint-ignore no-explicit-any
-          adminSupabase: rollbackFake.client as any,
+          adminSupabase: client as any,
           zipBuffer,
           submissionId: 42,
           classId: 7,
           profileId: "profile-abc",
           groupId: null,
-          storageAttemptId: "stale-run"
+          leaseToken: LEASE_TOKEN
         }),
       Error,
-      "transient text insert error"
+      "Lost ingestion lease"
     );
-    // Stale attempt's row ID (1) and storage key were rolled back, while successor's row (9999) remains!
-    assertEquals(rollbackFake.removedStorageKeys, [
-      "classes/7/profiles/profile-abc/submissions/42/files/attempts/stale-run/assets/logo.png"
-    ]);
-    assertEquals(
-      rollbackFake.insertedFiles.map((f) => f.id),
-      [9999]
-    );
+    assertEquals(rpcCalls.filter((c) => c.fn === "delete_submission_files_with_lease").length, 1);
+    assertEquals(storageRemoves, [], "no object is removed while a row may still reference it");
   }
 );
+
+Deno.test("leased ingestion: an accepted rollback removes the objects it wrote", async () => {
+  const zipBuffer = await buildZip({ "assets/logo.png": PNG_BYTES, "src/Main.java": TEXT_CONTENTS });
+  const { client, storageUploads, storageRemoves } = makeLeasedFakeSupabase({
+    insertResults: [true, false],
+    deleteResult: true
+  });
+  await assertRejects(
+    () =>
+      ingestSubmissionFilesFromZip({
+        // deno-lint-ignore no-explicit-any
+        adminSupabase: client as any,
+        zipBuffer,
+        submissionId: 42,
+        classId: 7,
+        profileId: "profile-abc",
+        groupId: null,
+        leaseToken: LEASE_TOKEN
+      }),
+    Error,
+    "Lost ingestion lease"
+  );
+  assertEquals(storageRemoves, [[storageUploads[0].key]]);
+});
+
+Deno.test("leased ingestion: an object whose row the lease refused is removed without a rollback", async () => {
+  // The binary insert itself is refused: its object was never referenced, so it is removed
+  // directly, and with no row written there is nothing to roll back in the database.
+  const zipBuffer = await buildZip({ "assets/logo.png": PNG_BYTES });
+  const { client, rpcCalls, storageUploads, storageRemoves } = makeLeasedFakeSupabase({
+    insertResults: [false],
+    deleteResult: false
+  });
+  await assertRejects(
+    () =>
+      ingestSubmissionFilesFromZip({
+        // deno-lint-ignore no-explicit-any
+        adminSupabase: client as any,
+        zipBuffer,
+        submissionId: 42,
+        classId: 7,
+        profileId: "profile-abc",
+        groupId: null,
+        leaseToken: LEASE_TOKEN
+      }),
+    Error,
+    "Lost ingestion lease"
+  );
+  assertEquals(rpcCalls.filter((c) => c.fn === "delete_submission_files_with_lease").length, 0);
+  assertEquals(storageRemoves, [[storageUploads[0].key]]);
+});

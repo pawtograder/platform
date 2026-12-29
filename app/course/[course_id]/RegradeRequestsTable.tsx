@@ -53,11 +53,13 @@ function RequestRow({ request, courseId }: { request: RegradeRequestWithDetails;
   // Rubric check name from the first available comment. (We deliberately avoid useRubricCheck here:
   // this table renders on the student dashboard, which is not inside an AssignmentController, so
   // calling that hook would crash. Bare-check requests with no comment yet show "-".)
-  const rubricCheckName =
+  const resolvedCheckName =
     request.submission_file_comments?.[0]?.rubric_checks?.name ||
     request.submission_artifact_comments?.[0]?.rubric_checks?.name ||
     request.submission_comments?.[0]?.rubric_checks?.name ||
-    (request.resolution_reason === "rubric_check_deleted" ? "Removed rubric check" : "-");
+    null;
+
+  const isRemovedCheck = !resolvedCheckName && request.resolution_reason === "rubric_check_deleted";
 
   const isDangling =
     request.resolution_reason === "comment_deleted" || request.resolution_reason === "rubric_check_deleted";
@@ -93,7 +95,17 @@ function RequestRow({ request, courseId }: { request: RegradeRequestWithDetails;
         </Link>
       </Table.Cell>
       <Table.Cell>#{request.submissions?.ordinal || "?"}</Table.Cell>
-      <Table.Cell>{rubricCheckName}</Table.Cell>
+      <Table.Cell>
+        {resolvedCheckName ? (
+          resolvedCheckName
+        ) : isRemovedCheck ? (
+          <Badge colorPalette="orange" size="sm" variant="surface">
+            Removed rubric check
+          </Badge>
+        ) : (
+          "-"
+        )}
+      </Table.Cell>
       <ReportBlock>
         <Table.Cell>{request.initial_points ?? "-"}</Table.Cell>
       </ReportBlock>

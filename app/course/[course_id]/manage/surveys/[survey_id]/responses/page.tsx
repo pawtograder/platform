@@ -22,9 +22,12 @@ export default async function SurveyResponsesPage({ params }: SurveyResponsesPag
   // Fetch survey data to get title, status, version, JSON, due_date, and assignment mode (latest version)
   const { data: survey, error: surveyError } = await supabase
     .from("surveys")
-    .select("id, title, status, json, due_date, assigned_to_all, analytics_config, series_id")
+    .select("id, title, status, version, json, due_date, assigned_to_all, analytics_config, series_id")
     .eq("survey_id", survey_id)
     .eq("class_id", Number(course_id))
+    .is("deleted_at", null)
+    .order("version", { ascending: false })
+    .order("created_at", { ascending: false })
     .limit(1)
     .single();
 
@@ -56,8 +59,8 @@ export default async function SurveyResponsesPage({ params }: SurveyResponsesPag
     );
   }
 
-  // Fetch all responses for this survey_id (across all versions)
-  // Join with profiles to get student names and emails
+  // Fetch responses for this survey row, matching useSurveyResponses(survey.id) and SurveyAnalytics.
+  // Join with profiles to get student names.
   // profile_id is a foreign key to profiles(id), so we use the foreign key constraint name
   const { data: responses, error: responsesError } = await supabase
     .from("survey_responses")
@@ -128,7 +131,7 @@ export default async function SurveyResponsesPage({ params }: SurveyResponsesPag
         surveyId={survey_id}
         surveyDbId={survey.id}
         surveyTitle={survey.title}
-        surveyVersion={1}
+        surveyVersion={survey.version ?? 1}
         surveyStatus={survey.status}
         surveyJson={survey.json}
         surveyDueDate={survey.due_date}

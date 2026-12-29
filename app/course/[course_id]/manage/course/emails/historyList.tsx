@@ -4,7 +4,7 @@ import { Course, EmailBatches, Emails } from "@/utils/supabase/DatabaseTypes";
 import { Box, Button, Card, Collapsible, Flex, Heading, Separator } from "@chakra-ui/react";
 import { useList } from "@refinedev/core";
 import { memo, useState } from "react";
-import { UserRoleWithUserDetails } from "./page";
+import type { UserRoleWithUserDetails } from "@/lib/emailAudience";
 
 export default function HistoryPage({ course, userRoles }: { course?: Course; userRoles?: UserRoleWithUserDetails[] }) {
   const [displayNumber, setDisplayNumber] = useState<number>(25);

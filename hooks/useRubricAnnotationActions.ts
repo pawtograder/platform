@@ -4,7 +4,7 @@ import { isRubricCheckDataWithOptions, RubricCheckSubOption } from "@/components
 import { useRubricChecksByRubric, useRubricCriteriaByRubric, useRubricWithParts } from "@/hooks/useAssignment";
 import { useGradingPermissions } from "@/hooks/useGradingPermissions";
 import { useSubmissionFileComments } from "@/hooks/useSubmission";
-import { useDefaultWritableSubmissionReview } from "@/hooks/useSubmissionReview";
+import { useDefaultWritableSubmissionReview, useStaffSelfReviewEditLock } from "@/hooks/useSubmissionReview";
 import { RubricCheck, RubricCriteria, SubmissionFile } from "@/utils/supabase/DatabaseTypes";
 import { useMemo } from "react";
 
@@ -41,9 +41,10 @@ export function useRubricAnnotationActions(file: SubmissionFile | null) {
   const existingComments = useSubmissionFileComments({ file_id: file?.id ?? 0 });
   const { isLockedByRelease } = useGradingPermissions();
   const lockedByRelease = isLockedByRelease(review?.released);
+  const { isLocked: lockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(review?.rubric_id);
 
   const menuActions = useMemo<RubricContextMenuAction[]>(() => {
-    if (!rubricCriteria || !rubricChecks || !file || lockedByRelease) {
+    if (!rubricCriteria || !rubricChecks || !file || lockedByRelease || lockedByStaffSelfReviewGuard) {
       return [];
     }
 
@@ -103,7 +104,15 @@ export function useRubricAnnotationActions(file: SubmissionFile | null) {
     });
 
     return actions;
-  }, [rubricCriteria, rubricChecks, file, existingComments, rubric?.rubric_parts, lockedByRelease]);
+  }, [
+    rubricCriteria,
+    rubricChecks,
+    file,
+    existingComments,
+    rubric?.rubric_parts,
+    lockedByRelease,
+    lockedByStaffSelfReviewGuard
+  ]);
 
   const actionsByCriteria = useMemo(() => {
     const map = new Map<number, RubricContextMenuAction[]>();

@@ -3,6 +3,49 @@
 import { Box, Button, Text } from "@chakra-ui/react";
 import { useEffect, useRef, useState } from "react";
 import { getNotificationManager } from "@/lib/notifications/NotificationManager";
+import {
+  claimCrossTabAlert,
+  isHelpRequestFocusedInOtherTab,
+  runWithCrossTabAlertClaim
+} from "@/lib/notifications/officeHoursAlertSync";
+
+// Shared title-marker state so overlapping alerts from the detail page and course-wide hooks
+// capture the clean document title once and restore it cleanly without leaving `(!)` behind.
+let markedOriginalTitle: string | null = null;
+let activeTitleListeners = 0;
+
+function restoreMarkedTitle() {
+  if (markedOriginalTitle !== null && !document.hidden && document.hasFocus()) {
+    document.title = markedOriginalTitle;
+    markedOriginalTitle = null;
+  }
+}
+
+function markDocumentTitle() {
+  if (markedOriginalTitle === null) {
+    markedOriginalTitle = document.title;
+  }
+  document.title = `(!) ${markedOriginalTitle}`;
+}
+
+function useTurnTitleRestore(enabled: boolean) {
+  useEffect(() => {
+    if (!enabled || typeof document === "undefined") return;
+    if (activeTitleListeners === 0) {
+      document.addEventListener("visibilitychange", restoreMarkedTitle);
+      window.addEventListener("focus", restoreMarkedTitle);
+    }
+    activeTitleListeners += 1;
+    return () => {
+      activeTitleListeners = Math.max(0, activeTitleListeners - 1);
+      if (activeTitleListeners === 0) {
+        document.removeEventListener("visibilitychange", restoreMarkedTitle);
+        window.removeEventListener("focus", restoreMarkedTitle);
+        markedOriginalTitle = null;
+      }
+    };
+  }, [enabled]);
+}
 
 type TurnAlertInput = {
   /**
@@ -33,24 +76,9 @@ export function useTurnAlert({ subject, status, assignee, position, enabled }: T
   const previous = useRef<{ subject: string; status?: string; assignee?: string | null; position: number } | null>(
     null
   );
-  const originalTitle = useRef<string | null>(null);
   const [inPageMessage, setInPageMessage] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!enabled || typeof document === "undefined") return;
-    const restoreTitle = () => {
-      if (originalTitle.current !== null && !document.hidden && document.hasFocus()) {
-        document.title = originalTitle.current;
-        originalTitle.current = null;
-      }
-    };
-    document.addEventListener("visibilitychange", restoreTitle);
-    window.addEventListener("focus", restoreTitle);
-    return () => {
-      document.removeEventListener("visibilitychange", restoreTitle);
-      window.removeEventListener("focus", restoreTitle);
-    };
-  }, [enabled]);
+  useTurnTitleRestore(enabled);
 
   useEffect(() => {
     if (!inPageMessage) return;
@@ -77,20 +105,30 @@ export function useTurnAlert({ subject, status, assignee, position, enabled }: T
     if (!pickedUp && !nextInLine) return;
 
     const message = pickedUp ? "A TA picked up your request." : "You're next in line.";
+    const requestKey = subject.split(":").pop() ?? subject;
+    const requestId = Number(requestKey);
+    const eventKey = pickedUp ? `turn-pickup:${requestKey}:${assignee ?? ""}` : `turn-next:${requestKey}`;
     const away = document.hidden || !document.hasFocus();
     if (away) {
-      if (originalTitle.current === null) originalTitle.current = document.title;
-      // Notify before adding the marker, so the shared manager saves the clean title and restores it.
-      // Goes through the shared notification manager, so it gets the same sound, title flash, favicon badge,
-      // and preferences as the other office hours alerts.
-      getNotificationManager().notify({
-        title: "Office hours",
-        body: message,
-        tag: "office-hours-turn",
-        persistent: true
+      if (Number.isSafeInteger(requestId) && isHelpRequestFocusedInOtherTab(requestId)) return;
+      runWithCrossTabAlertClaim(eventKey, () => {
+        if (!document.hidden && document.hasFocus()) {
+          setInPageMessage(message);
+          return;
+        }
+        // Notify before adding the marker, so the shared manager saves the clean title and restores it.
+        // Goes through the shared notification manager, so it gets the same sound, title flash, favicon badge,
+        // and preferences as the other office hours alerts.
+        getNotificationManager().notify({
+          title: "Office hours",
+          body: message,
+          tag: "office-hours-turn",
+          persistent: true
+        });
+        markDocumentTitle();
       });
-      document.title = `(!) ${originalTitle.current}`;
     } else {
+      claimCrossTabAlert(eventKey);
       setInPageMessage(message);
     }
   }, [enabled, subject, status, assignee, position]);
@@ -99,6 +137,125 @@ export function useTurnAlert({ subject, status, assignee, position, enabled }: T
   useEffect(() => setInPageMessage(null), [subject]);
 
   return inPageMessage;
+}
+
+/** One student request as far as the course-wide turn alert is concerned. */
+export type TurnAlertWatchItem = {
+  id: number;
+  status: string;
+  assignee: string | null;
+  position: number;
+  /** Whether the viewer is confirmed as a member of this request (defaults to true). */
+  isMember?: boolean;
+};
+
+type CourseTurnAlertsInput = {
+  /** Requests visible to the student; non-member rows seed baseline without alerting. */
+  requests: readonly TurnAlertWatchItem[];
+  /** Whether the course has turned the turn alert on. */
+  enabled: boolean;
+  /** True while the initial membership table fetch is still in flight. */
+  membershipPending?: boolean;
+  /** Request id currently open on the request detail page (which mounts its own turn alert). */
+  suppressedRequestId?: number | null;
+  /** Called when an alert fires while the student is actively looking at another course page. */
+  onInPageAlert?: (message: string) => void;
+};
+
+/**
+ * Course-wide version of `useTurnAlert`: watches visible requests from the course layout so
+ * background notifications and tab-title markers still fire while browsing other pages.
+ * Holds the initial baseline while the feature flag or membership lookup for a request is still
+ * loading so transitions during that window still alert once confirmed, while advancing the
+ * baseline for confirmed non-members so joining an existing request later never replays historical
+ * pickups. Skips alerts for `suppressedRequestId` (while still updating its baseline) to avoid
+ * duplicates when the student is already viewing that request's dedicated page.
+ */
+export function useCourseTurnAlerts({
+  requests,
+  enabled,
+  membershipPending = false,
+  suppressedRequestId = null,
+  onInPageAlert
+}: CourseTurnAlertsInput): void {
+  const seen = useRef<Map<number, { status: string; assignee: string | null; position: number }>>(new Map());
+  const onInPageAlertRef = useRef(onInPageAlert);
+  onInPageAlertRef.current = onInPageAlert;
+
+  useTurnTitleRestore(enabled);
+
+  useEffect(() => {
+    const previous = seen.current;
+    const triggered: { id: number; priority: number; message: string; eventKey: string }[] = [];
+    for (const request of requests) {
+      const isSuppressed = request.id === suppressedRequestId;
+      const isMember = request.isMember ?? true;
+      const active = enabled && isMember;
+      const holdBaseline = !enabled || (membershipPending && !isMember);
+      const before = previous.get(request.id);
+      if (!holdBaseline || isSuppressed || before === undefined) {
+        previous.set(request.id, {
+          status: request.status,
+          assignee: request.assignee,
+          position: request.position
+        });
+      }
+      if (!active || isSuppressed || before === undefined) continue;
+
+      const pickedUp = before.status === "open" && request.status === "in_progress" && Boolean(request.assignee);
+      const nextInLine = request.status === "open" && request.position === 1 && before.position > 1;
+      if (pickedUp) {
+        triggered.push({
+          id: request.id,
+          priority: 2,
+          message: "A TA picked up your request.",
+          eventKey: `turn-pickup:${request.id}:${request.assignee ?? ""}`
+        });
+      } else if (nextInLine) {
+        triggered.push({
+          id: request.id,
+          priority: 1,
+          message: "You're next in line.",
+          eventKey: `turn-next:${request.id}`
+        });
+      }
+    }
+    if (previous.size > requests.length) {
+      const live = new Set(requests.map((r) => r.id));
+      for (const id of previous.keys()) if (!live.has(id)) previous.delete(id);
+    }
+    if (!enabled || triggered.length === 0) return;
+
+    triggered.sort((a, b) => b.priority - a.priority);
+    const away = document.hidden || !document.hasFocus();
+    if (away) {
+      const eligible = triggered.filter((item) => !isHelpRequestFocusedInOtherTab(item.id));
+      for (const item of eligible) {
+        runWithCrossTabAlertClaim(item.eventKey, () => {
+          if (!document.hidden && document.hasFocus()) {
+            onInPageAlertRef.current?.(item.message);
+            return;
+          }
+          getNotificationManager().notify({
+            title: "Office hours",
+            body: item.message,
+            tag: `office-hours-turn-${item.id}`,
+            persistent: true
+          });
+          markDocumentTitle();
+        });
+      }
+    } else {
+      const shownMessages = new Set<string>();
+      for (const item of triggered) {
+        claimCrossTabAlert(item.eventKey);
+        if (!shownMessages.has(item.message)) {
+          shownMessages.add(item.message);
+          onInPageAlertRef.current?.(item.message);
+        }
+      }
+    }
+  }, [requests, enabled, membershipPending, suppressedRequestId]);
 }
 
 /** Shows the turn alert on the page itself, for a student who is already looking at it. */

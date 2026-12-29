@@ -26,6 +26,8 @@ import {
   repoHasFileAtRef
 } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
+import { isGroupsOnlyIndividualSubmissionRejected } from "../_shared/groupSubmissionPolicy.ts";
+import { previewRunFailure } from "../_shared/GradingTag.ts";
 import { recordMissingGraderResult } from "../_shared/missingGraderResult.ts";
 import { isHandoutSyncPush } from "../_shared/handoutSyncPush.ts";
 import {
@@ -36,7 +38,12 @@ import {
   type HandoutHashCaches
 } from "../_shared/handoutFileHashes.ts";
 import { GradedUnit, MutationTestUnit, PawtograderConfig, RegularTestUnit } from "../_shared/PawtograderYml.d.ts";
-import { ingestPrSubmissionFiles } from "../_shared/PrSubmissionFiles.ts";
+import { IngestionSchemaNotReadyError } from "../_shared/ingestionSchema.ts";
+import {
+  ingestPrSubmissionFiles,
+  PrSubmissionMissingError,
+  PrSubmissionNoFilesError
+} from "../_shared/PrSubmissionFiles.ts";
 import { prStateFromPullRequest } from "../_shared/PrState.ts";
 import {
   createPushDirectSubmission,
@@ -642,6 +649,7 @@ async function handlePushToStudentRepo(
         requireTokensBeforeDueDate: pushAssignment.require_tokens_before_due_date ?? false,
         classLateTokensPerStudent: pushAssignment.classes?.late_tokens_per_student ?? 0
       },
+      groupConfig: pushAssignment.group_config,
       // Staff pushing to their OWN repository — the Instructor Test Assignment flow — keeps the
       // bypasses the Actions path gives them. Losing that meant a no-autograder test assignment
       // could reject an instructor's post-deadline or empty test push, and could even spend their
@@ -734,6 +742,7 @@ async function handlePushToStudentRepo(
             requireTokensBeforeDueDate: pushAssignment?.require_tokens_before_due_date ?? false,
             classLateTokensPerStudent: pushAssignment?.classes?.late_tokens_per_student ?? 0
           },
+          groupConfig: pushAssignment?.group_config,
           actorIsStaffOwner: fallbackStanding.isOwnerStaff,
           scope
         });
@@ -846,6 +855,15 @@ async function handlePushToGraderSolution(
     // commit of a multi-commit push, or the >20-commit truncation hid it), an
     // instructor can force a re-sync by pushing any commit (e.g. touching README).
     let configReconcileOk = true;
+    // Track the config_revision each autograder row moved to when config + autograder_points were
+    // committed atomically, so latest_autograder_sha only advances when no newer revision landed
+    // in between.
+    const appliedRevisions = new Map<number, number>();
+    // `payload.commits` is ordered oldest -> newest, so commits[0] is the FIRST
+    // (oldest) commit in the push, not the head. Use payload.after / head_commit
+    // so multi-commit pushes don't leave latest_autograder_sha stuck on an old SHA.
+    const newAutograderSha =
+      payload.after || payload.head_commit?.id || payload.commits.at(-1)?.id || payload.commits[0]?.id;
     try {
       console.log("Reconciling pawtograder.yml on push to main", { ymlTouched });
       const file = await getFileFromRepo(repoName, PAWTOGRADER_YML_PATH);
@@ -869,37 +887,33 @@ async function handlePushToGraderSolution(
         0
       );
       scope?.setTag("total_autograder_points", totalAutograderPoints.toString());
-      for (const autograder of autograders) {
-        const { error: updateError } = await adminSupabase
-          .from("assignments")
-          .update({
-            autograder_points: totalAutograderPoints
-          })
-          .eq("id", autograder.id);
-        if (updateError) {
-          // Clears the flag too. The pointer guard below is only as good as the set of failures
-          // that reach it, and a write that returns a PostgREST error (statement timeout, pool
-          // exhaustion, an RLS hiccup) leaves the config exactly as un-applied as a parse failure
-          // does. Logging it and letting the SHA advance is the precise thing the guard exists to
-          // prevent -- "this config is live" over a config that never landed.
-          configReconcileOk = false;
-          Sentry.captureException(updateError, scope);
-          console.error(updateError);
-        }
-      }
+      // Commit autograder.config and assignments.autograder_points TOGETHER in one atomic RPC that
+      // increments autograder.config_revision, shared with setupSolutionRepo's revision guard so a
+      // late setup write can never overwrite points or config from a newer push.
       await Promise.all(
         autograders.map(async (autograder) => {
-          const { error } = await adminSupabase
-            .from("autograder")
-            .update({
-              config: parsedYml as unknown as Json
-            })
-            .eq("id", autograder.id)
-            .single();
+          const { data: applyData, error } = await adminSupabase.rpc("apply_autograder_solution_config", {
+            p_assignment_id: autograder.id,
+            p_grader_repo: repoName,
+            p_config: parsedYml as unknown as Json,
+            p_autograder_points: totalAutograderPoints,
+            p_latest_autograder_sha: newAutograderSha || undefined,
+            p_advance_sha: false
+          });
           if (error) {
+            // Clears the flag too. The pointer guard below is only as good as the set of failures
+            // that reach it, and a write that returns a PostgREST error (statement timeout, pool
+            // exhaustion, an RLS hiccup) leaves the config exactly as un-applied as a parse failure
+            // does. Logging it and letting the SHA advance is the precise thing the guard exists to
+            // prevent -- "this config is live" over a config that never landed.
             configReconcileOk = false;
             Sentry.captureException(error, scope);
             console.error(error);
+            return;
+          }
+          const applyRes = (applyData ?? {}) as { status?: string; config_revision?: number };
+          if (applyRes.status === "applied" && typeof applyRes.config_revision === "number") {
+            appliedRevisions.set(autograder.id, applyRes.config_revision);
           }
         })
       );
@@ -992,19 +1006,19 @@ async function handlePushToGraderSolution(
         Sentry.captureMessage(`Held latest_autograder_sha for ${repoName}: pawtograder.yml reconcile failed`, s);
       });
     } else {
-      // `payload.commits` is ordered oldest -> newest, so commits[0] is the FIRST
-      // (oldest) commit in the push, not the head. Use payload.after / head_commit
-      // so multi-commit pushes don't leave latest_autograder_sha stuck on an old SHA.
-      const newAutograderSha =
-        payload.after || payload.head_commit?.id || payload.commits.at(-1)?.id || payload.commits[0]?.id;
       for (const autograder of autograders) {
+        const appliedRev = appliedRevisions.get(autograder.id);
+        if (appliedRev === undefined) continue;
         const { error } = await adminSupabase
           .from("autograder")
           .update({
             latest_autograder_sha: newAutograderSha
           })
           .eq("id", autograder.id)
-          .single();
+          .eq("grader_repo", repoName)
+          .eq("config_revision", appliedRev)
+          .select("id")
+          .maybeSingle();
         if (error) {
           Sentry.captureException(error, scope);
           console.error(error);
@@ -2202,6 +2216,23 @@ eventHandler.on("workflow_run", async ({ payload }: { payload: WorkflowRunEvent 
     scope?.setTag("workflow_event_logged", "true");
     console.log(`[WORKFLOW_RUN] Logged ${eventType} for run=${workflowRun.id} attempt=${workflowRun.run_attempt}`);
 
+    // A deadline-regrade preview whose run failed before it reached autograder-create-submission
+    // (checkout failed, runner cancelled, workflow disabled) would otherwise hold its reservation
+    // until it expires, with no reason shown. End it now with the run's conclusion and link.
+    const previewFailure = eventType === "completed" && repositoryId ? previewRunFailure(workflowRun) : null;
+    if (previewFailure && repositoryId) {
+      const { error: previewFailError } = await adminSupabase.rpc("regrade_fail_preview_run", {
+        p_repository_id: repositoryId,
+        p_sha: previewFailure.sha,
+        p_generation: previewFailure.generation,
+        p_reason: previewFailure.reason,
+        p_run_url: previewFailure.runUrl ?? undefined
+      });
+      if (previewFailError) {
+        Sentry.captureException(previewFailError, scope);
+      }
+    }
+
     // Add error detection for completed workflows
     if (eventType === "completed" && repositoryId && classId) {
       maybeCrash("workflow_run.before_handle_completion_errors");
@@ -2390,7 +2421,7 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
   const upstreamRepoPattern = upstreamRepo.replace(/[\\%_]/g, "\\$&");
   const { data: assignments, error: assignmentsError } = await adminSupabase
     .from("assignments")
-    .select("id, class_id, upstream_base_branch, pr_identification, pr_branch_convention")
+    .select("id, class_id, upstream_base_branch, pr_identification, pr_branch_convention, group_config")
     .eq("git_provider", "github")
     .eq("submission_mode", "pr")
     .ilike("upstream_repo", upstreamRepoPattern);
@@ -2546,6 +2577,32 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
     return;
   }
 
+  // Groups-only assignments reject PRs opened from an individual student fork (#1195).
+  // Staff profiles (Instructor Test Assignment) remain allowed, matching ingest_pr_submission.
+  if (isGroupsOnlyIndividualSubmissionRejected({ groupConfig: a.group_config, assignmentGroupId: groupId })) {
+    const { data: staffRole, error: staffRoleError } = await adminSupabase
+      .from("user_roles")
+      .select("id")
+      .eq("class_id", a.class_id)
+      .eq("private_profile_id", profileId!)
+      .in("role", ["instructor", "grader", "admin"])
+      .eq("disabled", false)
+      .limit(1)
+      .maybeSingle();
+    if (staffRoleError) {
+      console.log(`[PR_INGEST] error assignment=${a.id}: staff role lookup failed: ${staffRoleError.message} ${ctx}`);
+      Sentry.captureException(staffRoleError, scope);
+      throw staffRoleError;
+    }
+    if (!staffRole) {
+      scope.setTag("skipped_reason", "groups_only_individual_repo");
+      console.log(
+        `[PR_INGEST] skip assignment=${a.id}: groups-only assignment requires a group fork, not individual repo '${headRepo}' ${ctx}`
+      );
+      return;
+    }
+  }
+
   // Resolve the diff base to the MERGE-BASE (where the student branched off the
   // upstream), not pr.base.sha (the base-branch tip, which keeps advancing as the
   // upstream gets new commits). get-pr-base-files clones the upstream at base_sha
@@ -2596,6 +2653,14 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
     p_pr_state: prState,
     p_auto_confirm: a.pr_identification !== "manual"
   });
+  if (ingestError?.details === "finalized_early") {
+    // The submitter finalized early, so no new version is recorded until an instructor reopens
+    // them (ingest_pr_submission refuses under the submitter's counter lock). Not transient:
+    // let the delivery complete instead of having GitHub redeliver it.
+    console.log(`[PR_INGEST] skip assignment=${a.id}: the submitter finalized early ${ctx}`);
+    scope?.setTag("pr_ingest_skipped", "finalized_early");
+    return;
+  }
   if (ingestError) {
     console.log(`[PR_INGEST] error assignment=${a.id}: ingest_pr_submission failed: ${ingestError.message} ${ctx}`);
     Sentry.captureException(ingestError, scope);
@@ -2632,12 +2697,35 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
         `[PR_INGEST] files ingested assignment=${a.id} submission_id=${submissionId} headRepo=${headRepo} ${ctx}`
       );
     } catch (filesError) {
-      // Don't fail the webhook delivery over a file-ingest hiccup; the row
-      // exists and a re-delivery (or confirm) will retry idempotently.
-      console.log(
-        `[PR_INGEST] warn assignment=${a.id}: file ingest failed (row still created): ${filesError instanceof Error ? filesError.message : String(filesError)} ${ctx}`
-      );
-      Sentry.captureException(filesError, scope);
+      if (filesError instanceof PrSubmissionMissingError) {
+        console.log(
+          `[PR_INGEST] assignment=${a.id}: submission_id=${submissionId} was removed before file ingestion; nothing to retry ${ctx}`
+        );
+      } else if (filesError instanceof PrSubmissionNoFilesError) {
+        // Permanent for this head commit: a redelivery would clone the same empty tree. A new
+        // version stays ingestion_pending, so grading skips it and the PR panel offers a retry.
+        console.log(
+          `[PR_INGEST] assignment=${a.id}: submission_id=${submissionId} has no files at ${headSha}; not retrying ${ctx}`
+        );
+      } else if (filesError instanceof IngestionSchemaNotReadyError) {
+        // Deploy window of 20261226110000: leave the delivery incomplete so it is redelivered once
+        // the migration has run. PrSubmissionFiles already sent a throttled Sentry warning, so it is
+        // not reported again here.
+        console.error(`[PR_INGEST] assignment=${a.id}: ${filesError.message}; will be redelivered ${ctx}`);
+        throw filesError;
+      } else {
+        // THROW, like the ingest_pr_submission failure above. The row stays
+        // ingestion_pending (so grading automation skips it), and leaving the delivery
+        // incomplete lets GitHub redeliver it: ingest_pr_submission returns the same
+        // row, and ingestPrSubmissionFiles retries under a fresh lease. This includes
+        // PrIngestionInProgressError, raised while another delivery holds the lease.
+        // The student can also retry from the PR panel (pr-link-confirm).
+        console.error(
+          `[PR_INGEST] error assignment=${a.id}: file ingest failed (row stays ingestion_pending): ${filesError instanceof Error ? filesError.message : String(filesError)} ${ctx}`
+        );
+        Sentry.captureException(filesError, scope);
+        throw filesError;
+      }
     }
   } else {
     console.log(`[PR_INGEST] assignment=${a.id}: skipped file ingest (submission_id=null — unconfirmed link) ${ctx}`);

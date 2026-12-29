@@ -11,12 +11,15 @@
  * because enqueue_exam_process_batch refuses such a batch.
  */
 
+import { readFileSync } from "fs";
+import { join } from "path";
 import {
   questionCheckRows,
   summarizeBatch,
   type ExamQuestionRow,
   type ExamRubricCheckRow
 } from "@/supabase/functions/cli/utils/examScans";
+import { EXAMS_LIST_COLUMNS, formatExamListRows } from "@/cli/commands/exams";
 
 const GRADING = 10;
 const SELF_REVIEW = 11;
@@ -64,5 +67,38 @@ describe("summarizeBatch", () => {
     [0, false]
   ])("with %i of 4 pages stored, upload_complete is %s", (stored, complete) => {
     expect(summarizeBatch(batch, stored, []).upload_complete).toBe(complete);
+  });
+});
+
+describe("exams list output omits meaningless exams.status (#1269 / QA F-5)", () => {
+  it("does not include a Status column or render status='draft' even if returned by an older server", () => {
+    expect(EXAMS_LIST_COLUMNS).not.toContain("Status");
+    expect(EXAMS_LIST_COLUMNS).toEqual(["Exam", "Assignment", "Slug", "Pages", "Mode", "Batches"]);
+
+    const rows = formatExamListRows([
+      {
+        id: 16,
+        assignment_title: "Midterm 1",
+        assignment_slug: "midterm-1",
+        num_pages: 4,
+        status: "draft",
+        delivery_mode: "paper",
+        batches: 2
+      }
+    ]);
+    expect(rows).toEqual([[16, "Midterm 1", "midterm-1", 4, "paper", 2]]);
+    expect(rows.flat()).not.toContain("draft");
+  });
+
+  it("edge function handleExamsList does not select or return the unused exams.status column", () => {
+    const src = readFileSync(
+      join(__dirname, "..", "..", "supabase", "functions", "cli", "commands", "exams.ts"),
+      "utf8"
+    );
+    const fnStart = src.indexOf("async function handleExamsList");
+    const fnEnd = src.indexOf("async function handleExamsQuestions");
+    const body = src.slice(fnStart, fnEnd);
+    expect(body).not.toContain("status: e.status");
+    expect(body).not.toMatch(/\.select\([^)]*\bstatus\b/);
   });
 });

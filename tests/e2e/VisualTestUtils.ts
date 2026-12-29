@@ -73,19 +73,29 @@ export async function waitForVisualIdle(page: Page) {
   // intrinsic size lands it nudges the surrounding layout by ~1px, shifting e.g. the regrade
   // comment box between runs. Skip hidden/display:none nodes (e.g. Chakra Avatar.Image fallback
   // elements) and offscreen loading="lazy" images, which stay `complete === false` and used to
-  // burn the full 5s timeout on every capture. Bounded (5s) and non-fatal.
+  // burn the full 5s timeout on every capture. Avatar images are the exception: zag's Avatar.Image
+  // is `hidden` exactly until its load event fires, so skipping hidden nodes skipped the avatars
+  // this wait exists for. Wait on those whenever they have a src. Also wait out the header user
+  // menu's "?" fallback, which shows until the viewer's profile loads and then turns into the
+  // avatar image. Bounded (5s) and non-fatal.
   await page
     .waitForFunction(
-      () =>
-        Array.from(document.images)
+      () => {
+        const userMenuAvatar = document.querySelector('[aria-label="Open user menu"] [data-part="fallback"]');
+        if (userMenuAvatar && !userMenuAvatar.hasAttribute("hidden") && userMenuAvatar.textContent?.trim() === "?") {
+          return false;
+        }
+        return Array.from(document.images)
           .filter((img) => {
             const src = img.getAttribute("src");
             if (!src) return false;
+            if (img.matches('[data-scope="avatar"][data-part="image"]')) return true;
             if (img.loading === "lazy") return false;
             const style = window.getComputedStyle(img);
             return style.display !== "none" && style.visibility !== "hidden";
           })
-          .every((img) => img.complete),
+          .every((img) => img.complete);
+      },
       undefined,
       { timeout: 5_000 }
     )
@@ -170,6 +180,28 @@ export async function waitForVisualIdle(page: Page) {
       )
       .catch(() => {
         // Empty/untokenizable file or Monaco failed to load — proceed rather than block.
+      });
+
+    // In WebKit the overview ruler (the 14px canvas right of the minimap) is left blank on about
+    // half of page loads: the canvas has its size but no pixels, and Monaco does not repaint it on
+    // its own (still blank after 6s). One forced full render paints it, matching the baseline.
+    // `window.monaco` is the AMD global the code viewer's loader sets. Editors that bundle Monaco
+    // (RepoFileEditor) don't expose it and are skipped.
+    await page
+      .evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            const monaco = (
+              window as unknown as {
+                monaco?: { editor?: { getEditors?: () => { render: (forceRedraw?: boolean) => void }[] } };
+              }
+            ).monaco;
+            monaco?.editor?.getEditors?.().forEach((editor) => editor.render(true));
+            requestAnimationFrame(() => resolve());
+          })
+      )
+      .catch(() => {
+        /* navigation/context race: nothing to render */
       });
   }
 
@@ -396,6 +428,23 @@ async function restoreStickyPositions(page: Page) {
     });
 }
 
+/**
+ * Drop ResizeObserver callbacks and window `resize` events until {@link setCaptureLayoutFreeze} is
+ * called with false. See CAPTURE_LAYOUT_FREEZE_INIT in tests/global-setup.ts: Chromium's
+ * full-page capture can shrink the window to 1x1 mid-screenshot, and observer-driven components
+ * (Monaco, the gradebook column virtualizer, Recharts) otherwise paint their 0px-wide layout into
+ * the image. A no-op on pages created without the init script.
+ */
+async function setCaptureLayoutFreeze(page: Page, frozen: boolean) {
+  await page
+    .evaluate((value) => {
+      (window as unknown as { __vtCaptureFreeze?: boolean }).__vtCaptureFreeze = value;
+    }, frozen)
+    .catch(() => {
+      /* navigation/context race or page closed: nothing to (un)freeze */
+    });
+}
+
 export async function visualScreenshot(page: Page, name: string, options: VisualScreenshotOptions = {}) {
   const {
     stabilizeRubric,
@@ -425,9 +474,12 @@ export async function visualScreenshot(page: Page, name: string, options: Visual
         // finally below so it can't affect later interactions/assertions in the same test.
         await freezeStickyPositions(page);
         await beforeScreenshot?.(api);
+        // Last, so every settle wait above still sees live resize notifications.
+        await setCaptureLayoutFreeze(page, true);
       }
     });
   } finally {
+    await setCaptureLayoutFreeze(page, false);
     await restoreStickyPositions(page);
   }
 }

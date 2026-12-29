@@ -51,6 +51,15 @@ export interface SystemSettingsTypes {
     enable_peer_reviews: boolean;
     enable_analytics: boolean;
   };
+
+  // Claim row of the daily repo analytics refresh (_enqueue_daily_repo_analytics_refresh). Seeded
+  // as {}; written by the cron, never by the app. Remove last_run_on to run it again the same UTC day.
+  repo_analytics_daily_refresh: {
+    last_run_on?: string; // UTC date, YYYY-MM-DD
+    ran_at?: string;
+    assignments_enqueued?: number;
+    assignments_failed?: number;
+  };
 }
 
 // System setting keys - ensures only valid keys can be used

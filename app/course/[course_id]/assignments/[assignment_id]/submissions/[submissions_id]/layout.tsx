@@ -71,6 +71,13 @@ import { useTableControllerTableValues } from "@/lib/TableController";
 import { StaffCommitHistory } from "@/components/submissions/staff-commit-history";
 import { formatGradingReviewScoreLines } from "@/lib/formatGradingReviewForMarkdown";
 import { isPerStudentLineCapped } from "@/lib/rubric/perStudentGradingView";
+import {
+  assignmentSupportsStudentResubmission,
+  getNoAutograderOutputGuidance,
+  submissionExpectsAutograder,
+  submissionHasGitCommit,
+  submissionHidesAutograderChrome
+} from "@/lib/assignmentAutograder";
 import { graderResultsHasAutograderTestsOrOutput, submissionHasGraderOutput } from "@/lib/submissionHasGraderOutput";
 import { createClient } from "@/utils/supabase/client";
 import { GraderResultTestExtraData } from "@/utils/supabase/DatabaseTypes";
@@ -97,6 +104,9 @@ import { SubmissionLandingContext } from "@/components/submissions/submission-la
 import { useStudentSubmissionFeedback } from "@/hooks/useStudentSubmissionFeedback";
 import { clickReplacesLanding, isSubmissionIndexPath, submissionLandingTab } from "@/lib/submissionLanding";
 import { submissionHref } from "@/lib/studentSubmissionFeedback";
+import { isGradingTotalProvisional } from "@/lib/studentGradeLabels";
+import { useAssignmentHasHandGrading } from "@/hooks/useAssignmentIdsWithHandGrading";
+import ProvisionalTotalBadge from "@/components/grade/ProvisionalTotalBadge";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import { ElementType as ReactElementType, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BsFileEarmarkCodeFill, BsThreeDots } from "react-icons/bs";
@@ -748,7 +758,8 @@ function generateSubmissionMarkdown(
   assignmentTitle: string,
   studentName: string,
   groupName?: string,
-  repoHost?: string
+  repoHost?: string,
+  assignmentType?: string | null
 ): string {
   const lines: string[] = [];
 
@@ -789,15 +800,26 @@ function generateSubmissionMarkdown(
     lines.push(
       `- **Submitted:** ${sub.created_at ? format(new Date(sub.created_at), "MMMM d, yyyy 'at' h:mm:ss a") : "Unknown"}`
     );
-    // No-repo (upload / manual) submissions have null sha/repository — emit the
-    // submission origin instead of bogus `null` commit/link fields.
-    if (sub.sha && sub.repository) {
+    // Non-git (upload / manual / exam / quiz / survey) submissions either have null
+    // sha/repository or synthetic placeholders (e.g. sha='exam', repository='exam-scan/<id>') —
+    // emit the submission origin instead of bogus commit/link fields (#1272).
+    if (sub.sha && sub.repository && submissionHasGitCommit(sub, { assignment_type: assignmentType })) {
       lines.push(`- **Commit:** \`${sub.sha}\``);
       lines.push(`- **Commit Message:** ${sub.repository_check_runs?.commit_message || "No message"}`);
       const commitUrl = repoWebUrl(repoHost, sub.repository, `/commit/${sub.sha}`);
       if (commitUrl) lines.push(`- **Repository Link:** [View Commit](${commitUrl})`);
     } else {
-      lines.push(`- **Submitted via:** ${sub.submitted_via === "manual" ? "Manual (instructor)" : "File upload"}`);
+      const originLabel =
+        assignmentType === "exam"
+          ? "Scanned paper exam"
+          : assignmentType === "quiz"
+            ? "Quiz"
+            : assignmentType === "survey"
+              ? "Survey"
+              : sub.submitted_via === "manual"
+                ? "Manual (instructor)"
+                : "File upload";
+      lines.push(`- **Submitted via:** ${originLabel}`);
     }
     lines.push(
       `- **Status:** ${sub.is_active ? "Active (will be graded)" : sub.is_not_graded ? "Not for grading" : "Historical"}`
@@ -1085,7 +1107,8 @@ function ExportSubmissionMetadataButton({ submission }: { submission: Submission
         assignment.title || "Untitled Assignment",
         studentName,
         groupName,
-        repoHost
+        repoHost,
+        assignment.assignment_type
       );
 
       // Create and download the file
@@ -1145,7 +1168,10 @@ function SubmissionHistory({ submission }: { submission: SubmissionWithGraderRes
   const { assignment } = useAssignmentController();
   const { course_id } = useParams();
   const courseId = Number(course_id);
-  const noRepo = assignment?.repo_mode === "none" || assignment?.repo_mode === "no_submission";
+  const noRepo =
+    assignment?.repo_mode === "none" ||
+    assignment?.repo_mode === "no_submission" ||
+    (assignment?.assignment_type ?? "code") !== "code";
   if (!isStaff || noRepo) return null;
   return (
     <Dialog.Root
@@ -1204,8 +1230,15 @@ function SubmissionHistory({ submission }: { submission: SubmissionWithGraderRes
   );
 }
 
-function TestResults() {
+function TestResults({
+  standalone = false,
+  gradeTabHref = null
+}: {
+  standalone?: boolean;
+  gradeTabHref?: string | null;
+}) {
   const submission = useSubmission();
+  const { assignment } = useAssignmentController();
   const pathname = usePathname();
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const rawTestResults = submission.grader_results?.grader_result_tests;
@@ -1229,14 +1262,30 @@ function TestResults() {
   const hasRealAutograderOutput = graderResultsHasAutograderTestsOrOutput(submission.grader_results);
 
   if (!hasRealAutograderOutput) {
+    if (submissionHidesAutograderChrome(assignment, hasRealAutograderOutput)) {
+      return null;
+    }
+    const expectsAutograder = submissionExpectsAutograder(submission, assignment);
+    const isOnResultsTab = getSubmissionFilesOrResultsTab(pathname) === "results";
+    const guidance = getNoAutograderOutputGuidance({
+      expectsAutograder,
+      isOnResultsTab,
+      isStandaloneGradeView: standalone
+    });
     return (
       <Box>
         <Heading as="h2" size="md" mt={2}>
           Automated Check Results
         </Heading>
         <Text fontSize="sm" color="text.muted" mt={2}>
-          No automated test results for this submission. Open the Results tab to see submission status or any reported
-          errors.
+          {guidance.testResultsText}
+          {guidance.directToGradeTab && (
+            <>
+              {" "}
+              See the {gradeTabHref ? <Link href={gradeTabHref}>Grade tab</Link> : "Grade tab"} for rubric scores and
+              comments.
+            </>
+          )}
         </Text>
       </Box>
     );
@@ -1626,11 +1675,25 @@ function ReviewActions() {
     </VStack>
   );
 }
-function UnGradedGradingSummary() {
+function UnGradedGradingSummary({
+  standalone = false,
+  gradeTabHref = null
+}: {
+  standalone?: boolean;
+  gradeTabHref?: string | null;
+}) {
   const submission = useSubmission();
+  const pathname = usePathname();
   const { assignment } = useAssignmentController();
   const gradingRubric = useRubric("grading-review");
   const hasRealAutograderOutput = graderResultsHasAutograderTestsOrOutput(submission.grader_results);
+  const expectsAutograder = submissionExpectsAutograder(submission, assignment);
+  const isOnResultsTab = getSubmissionFilesOrResultsTab(pathname) === "results";
+  const guidance = getNoAutograderOutputGuidance({
+    expectsAutograder,
+    isOnResultsTab,
+    isStandaloneGradeView: standalone
+  });
   const graderResultsMaxScore = submission.grader_results?.max_score;
   const totalMaxScore = assignment.total_points;
   const isCapped = gradingRubric?.cap_score_to_assignment_points ?? false;
@@ -1644,27 +1707,36 @@ function UnGradedGradingSummary() {
         This assignment is worth a total of {totalMaxScore} points, broken down as follows:
       </Text>
       <List.Root as="ul" fontSize="sm" color="text.muted">
-        {assignment.autograder_points !== null && assignment.total_points !== null && (
+        {assignment.total_points !== null &&
+          (assignment.autograder_points !== null || (!expectsAutograder && !hasRealAutograderOutput)) && (
+            <List.Item>
+              <Text as="span" fontWeight="bold">
+                Hand Grading:
+              </Text>{" "}
+              {assignment.total_points - (assignment.autograder_points ?? 0)} points. This has not been graded yet.
+            </List.Item>
+          )}
+        {!submissionHidesAutograderChrome(assignment, hasRealAutograderOutput) && (
           <List.Item>
             <Text as="span" fontWeight="bold">
-              Hand Grading:
+              Automated Checks:
             </Text>{" "}
-            {assignment.total_points - assignment.autograder_points} points. This has not been graded yet.
+            {hasRealAutograderOutput ? (
+              <>{graderResultsMaxScore} points, results shown below.</>
+            ) : (
+              <>
+                {guidance.gradingSummaryText}
+                {guidance.directToGradeTab && (
+                  <>
+                    {" "}
+                    See the {gradeTabHref ? <Link href={gradeTabHref}>Grade tab</Link> : "Grade tab"} for rubric scores
+                    and comments.
+                  </>
+                )}
+              </>
+            )}
           </List.Item>
         )}
-        <List.Item>
-          <Text as="span" fontWeight="bold">
-            Automated Checks:
-          </Text>{" "}
-          {hasRealAutograderOutput ? (
-            <>{graderResultsMaxScore} points, results shown below.</>
-          ) : (
-            <>
-              No automated score recorded for this submission yet (the autograder may not have finished or produced
-              tests). See the Results tab for status.
-            </>
-          )}
-        </List.Item>
         {hasRealAutograderOutput &&
           !isCapped &&
           graderResultsMaxScore !== undefined &&
@@ -1683,7 +1755,9 @@ function UnGradedGradingSummary() {
             <Text as="span" fontWeight="bold">
               Score Capping:
             </Text>{" "}
-            The final score (manual + autograder) will be capped to {totalMaxScore} points maximum.
+            {expectsAutograder || hasRealAutograderOutput
+              ? `The final score (manual + autograder) will be capped to ${totalMaxScore} points maximum.`
+              : `The final score will be capped to ${totalMaxScore} points maximum.`}
           </List.Item>
         )}
       </List.Root>
@@ -1892,12 +1966,14 @@ function IndividualScoresDisplay({ individualScores }: { individualScores: Indiv
 
 function RubricView({
   inGradingShell = false,
-  standalone = false
+  standalone = false,
+  gradeTabHref = null
 }: {
   inGradingShell?: boolean;
   /** Rendered as the only pane (no sibling content column) — drop the sidebar chrome (left
    *  border, sticky positioning, internal scroll) that only makes sense next to something. */
   standalone?: boolean;
+  gradeTabHref?: string | null;
 }) {
   const submission = useSubmission();
   const isGraderOrInstructor = useIsGraderOrInstructor();
@@ -1927,6 +2003,9 @@ function RubricView({
   // instead of after the tweak, release and automated check blocks, where it started below the
   // fold and a grader scrolled for every answer (#1268). Other assignments keep the order they had.
   const rubricFirst = assignment.assignment_type === "exam";
+  // Staff see the live total before release; mark it so it isn't read as the student's grade (#1201).
+  const hasHandGrading = useAssignmentHasHandGrading(submission.class_id, submission.assignment_id);
+  const showProvisional = isGraderOrInstructor && isGradingTotalProvisional(gradingReview, hasHandGrading, submission);
 
   return (
     <Box
@@ -1990,14 +2069,18 @@ function RubricView({
           gradingReview &&
           gradingReview.total_score !== null &&
           gradingReview.total_score !== undefined && (
-            <Heading as="h2" size="xl">
-              Overall Score (
-              <ReportBlock>
-                {gradingReview.total_score}/{assignment.total_points}
-              </ReportBlock>
-              )
-            </Heading>
+            <HStack gap={2} align="center">
+              <Heading as="h2" size="xl">
+                Overall Score (
+                <ReportBlock>
+                  {gradingReview.total_score}/{assignment.total_points}
+                </ReportBlock>
+                )
+              </Heading>
+              {showProvisional && <ProvisionalTotalBadge />}
+            </HStack>
           )}
+        {showPerStudentGradingTotals && showProvisional && <ProvisionalTotalBadge />}
         {showPerStudentGradingTotals && (
           <PerStudentGradingTotalsDisplay
             totals={gradingReview.per_student_grading_totals as IndividualScores}
@@ -2019,9 +2102,11 @@ function RubricView({
           )}
         {rubricFirst && <ListOfRubricsInSidebar scrollRootRef={scrollRootRef} />}
         <SubmissionReviewScoreTweak showSplitStudentTotals={Boolean(showPerStudentGradingTotals)} />
-        {!activeReviewAssignmentId && !gradingReview && <UnGradedGradingSummary />}
+        {!activeReviewAssignmentId && !gradingReview && (
+          <UnGradedGradingSummary standalone={standalone} gradeTabHref={gradeTabHref} />
+        )}
         {isGraderOrInstructor && <ReviewActions />}
-        <TestResults />
+        <TestResults standalone={standalone} gradeTabHref={gradeTabHref} />
         <SubmissionRegradeRequestsPanel submissionId={submission.id} />
         {!rubricFirst && <ListOfRubricsInSidebar scrollRootRef={scrollRootRef} />}
         <Comments />
@@ -2174,13 +2259,20 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   // Staff and students both get the Survey tab. RLS decides which surveys come back, and
   // the RPC behind the panel decides whose responses are in it, so there is no role gate
   // here — only "is there a survey linked to this assignment that you can see".
-  const { dueDate, hoursExtended, time_zone } = useAssignmentDueDate(assignment, {
-    studentPrivateProfileId: submission.profile_id || undefined,
-    assignmentGroupId: submission.assignment_group_id || undefined
-  });
+  const { dueDate, hoursExtended, time_zone, isGroupDueDateLoading, isGroupDueDateError, retryGroupDueDate } =
+    useAssignmentDueDate(assignment, {
+      studentPrivateProfileId: submission.assignment_group_id ? undefined : submission.profile_id || undefined,
+      assignmentGroupId: submission.assignment_group_id || undefined
+    });
   const safeTimeZone = time_zone || "UTC";
-  const hasExtension = hoursExtended && hoursExtended > 0;
-  const canStillSubmit = dueDate && isAfter(dueDate, new TZDate(new Date(), safeTimeZone));
+  const isGroupDueDatePending = Boolean(submission.assignment_group_id && isGroupDueDateLoading);
+  const isGroupDueDateUnverified = Boolean(submission.assignment_group_id && isGroupDueDateError);
+  const isGroupDueDateResolved = !isGroupDueDatePending && !isGroupDueDateUnverified;
+  const hasExtension = isGroupDueDateResolved && Boolean(hoursExtended && hoursExtended > 0);
+  const canStillSubmit =
+    isGroupDueDateResolved &&
+    assignmentSupportsStudentResubmission(assignment) &&
+    Boolean(dueDate && isAfter(dueDate, new TZDate(new Date(), safeTimeZone)));
   const isDroppedStudent = useIsDroppedStudent(submission.profile_id);
   useEffect(() => {
     if (isGraderOrInstructor) {
@@ -2320,6 +2412,14 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
       title: "The student can still make a new submission.",
       body: "Grading checks will not transfer. Only begin grading this submission if you are certain that the student will not make new submissions."
     });
+  } else if (isGraderOrInstructor && isGroupDueDateUnverified && assignmentSupportsStudentResubmission(assignment)) {
+    headerNotices.push({
+      id: "group-due-date-unverified",
+      tone: "warning",
+      chipLabel: "Due date unverified",
+      title: "Could not verify this group's due date.",
+      body: "A teammate may have an extension or later lab schedule that still allows resubmission. Retry before grading."
+    });
   }
   // Every other submission with released feedback stays one click away. The feedback lookup
   // covers both the student's individual and group submissions, while the switcher lists only one
@@ -2433,12 +2533,19 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
               graderInterface={isStaffGradeRoute}
             />
             <SubmissionHistory submission={submission} />
-            <HStack gap={1} flexWrap="wrap" data-testid="submission-status-chips">
+            {/* Busy until the history query settles: until then only "Active" can show (see
+                currentChips), and the graded chip appears after. */}
+            <HStack
+              gap={1}
+              flexWrap="wrap"
+              data-testid="submission-status-chips"
+              aria-busy={submissionHistory.isLoading || undefined}
+            >
               <StatusChips chips={currentChips} />
             </HStack>
             <SubmissionNoticeChips notices={headerNotices.filter((notice) => !notice.prominent)} />
             <HStack gap={2} fontSize="sm" color="fg.muted" flexWrap="wrap">
-              {submission.sha && submission.repository && (
+              {submission.sha && submission.repository && submissionHasGitCommit(submission, assignment) && (
                 <HStack gap={1}>
                   <Link href={repoWebUrl(repoHost, submission.repository, `/commit/${submission.sha}`)} target="_blank">
                     {isGraderOrInstructor ? submission.sha.substring(0, 7) : `Commit ${submission.sha.substring(0, 7)}`}
@@ -2470,22 +2577,39 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
               )}
             </HStack>
             <Box flex="1" />
-            {isGraderOrInstructor && dueDate && (
+            {isGraderOrInstructor && (isGroupDueDatePending || isGroupDueDateUnverified || dueDate) && (
               <HStack
                 gap={1}
                 fontSize="sm"
-                borderWidth={hasExtension ? "1px" : 0}
+                borderWidth={hasExtension || isGroupDueDateUnverified ? "1px" : 0}
                 borderColor="border.warning"
                 borderRadius="md"
-                px={hasExtension ? 2 : 0}
+                px={hasExtension || isGroupDueDateUnverified ? 2 : 0}
                 data-testid="staff-student-due-date"
               >
-                <Tooltip content="The student's own due date, including any extension">
-                  <Text whiteSpace="nowrap">
-                    Due <TimeZoneAwareDate date={dueDate} format="MMM d, h:mm a" />
-                    {Boolean(hasExtension) && ` (+${hoursExtended}h)`}
+                {isGroupDueDatePending ? (
+                  <Text whiteSpace="nowrap" color="fg.muted">
+                    Verifying group due date…
                   </Text>
-                </Tooltip>
+                ) : isGroupDueDateUnverified ? (
+                  <>
+                    <Text whiteSpace="nowrap" color="fg.warning">
+                      Due date unverified
+                    </Text>
+                    <Button size="2xs" variant="ghost" onClick={retryGroupDueDate}>
+                      Retry
+                    </Button>
+                  </>
+                ) : (
+                  dueDate && (
+                    <Tooltip content="The student's own due date, including any extension">
+                      <Text whiteSpace="nowrap">
+                        Due <TimeZoneAwareDate date={dueDate} format="MMM d, h:mm a" />
+                        {Boolean(hasExtension) && ` (+${hoursExtended}h)`}
+                      </Text>
+                    </Tooltip>
+                  )
+                )}
                 <AdjustDueDateDialog
                   student_id={submission.profile_id || ""}
                   group={assignmentGroupWithMembers || undefined}
@@ -2564,15 +2688,17 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
             full screen (see #944). */}
           {!isNoSubmissionAssignment && (
             <>
-              <Button asChild variant={activeSubPage === "results" ? "solid" : "ghost"}>
-                <NextLink
-                  href={linkToSubPage(pathname, "results", searchParams)}
-                  aria-current={activeSubPage === "results" ? "page" : undefined}
-                >
-                  <Icon as={FaRobot} />
-                  Autograder Detail
-                </NextLink>
-              </Button>
+              {!submissionHidesAutograderChrome(assignment, hasGraderOutput) && (
+                <Button asChild variant={activeSubPage === "results" ? "solid" : "ghost"}>
+                  <NextLink
+                    href={linkToSubPage(pathname, "results", searchParams)}
+                    aria-current={activeSubPage === "results" ? "page" : undefined}
+                  >
+                    <Icon as={FaRobot} />
+                    Autograder Detail
+                  </NextLink>
+                </Button>
+              )}
               <Button asChild variant={activeSubPage === "files" ? "solid" : "ghost"}>
                 <NextLink
                   href={linkToSubPage(pathname, "files", searchParams)}
@@ -2663,13 +2789,18 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
                   also scroll — nesting two overflow:auto boxes made auto-focus/scrollIntoView fight
                   the rubric's own scroll machinery, leaving inline controls perpetually unstable. */}
                 <Box h="100%" minW={0} overflow="hidden" pl={2}>
-                  <RubricView inGradingShell />
+                  <RubricView
+                    inGradingShell
+                    gradeTabHref={isStaffGradeRoute ? null : linkToSubPage(pathname, "grade", searchParams)}
+                  />
                 </Box>
               </Panel>
             </Group>
           </Box>
         ) : (
-          <Flex flexDirection={{ base: "column", lg: "row" }} wrap="wrap">
+          // nowrap while stacked: a wrapping column sizes its line to the widest child, which
+          // pushed the page past 320px (WCAG 1.4.10).
+          <Flex flexDirection={{ base: "column", lg: "row" }} wrap={{ base: "nowrap", lg: "wrap" }}>
             <Box flex={{ base: "1 1 100%", lg: "1 1 0" }} minWidth={0} pr={{ base: 0, lg: 4 }} key={pathname}>
               {children}
             </Box>
@@ -2678,7 +2809,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
               so we must NOT collapse it to applied-only here. */}
             {activeSubPage !== "grade" && (
               <Box flex={{ base: "1 1 100%", lg: "0 0 28rem" }} minWidth={0}>
-                <RubricView />
+                <RubricView gradeTabHref={isStaffGradeRoute ? null : linkToSubPage(pathname, "grade", searchParams)} />
               </Box>
             )}
           </Flex>

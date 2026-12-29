@@ -33,8 +33,9 @@ export const config = {
      * - images - .svg, .png, .jpg, .jpeg, .gif, .webp
      * - /paws (PostHog)
      * - /tunnel (Sentry)
+     * - /pawtograder-signout (Coder-host SSO sign-out Ingress route)
      * Feel free to modify this pattern to include more paths.
      */
-    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)|paws|tunnel$).*)"
+    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)|paws|tunnel$|pawtograder-signout$).*)"
   ]
 };

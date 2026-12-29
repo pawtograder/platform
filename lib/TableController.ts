@@ -129,7 +129,9 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
   // Static tables with no realtime broadcasts - future work might add that!
   submissions: [],
   assignments: [],
-  assignment_groups: [],
+  // Membership changes are broadcast as assignment_groups updates (staff only), so controllers
+  // that embed members refetch the affected groups. See 20261224100000_assignment_groups_realtime.
+  assignment_groups: ["staff"],
   assignment_groups_members: [],
   classes: [],
   notifications: [], // Only triggers email queue, no realtime broadcasts
@@ -176,10 +178,10 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
 
   // Help request related tables
   help_request_feedback: ["help_request"],
-  help_request_file_references: ["help_request"],
+  help_request_file_references: ["help_request", "class_staff"],
   help_request_message_read_receipts: ["help_request"],
   help_request_messages: ["help_request"],
-  help_request_students: ["help_request"],
+  help_request_students: ["help_request", "class_staff", "user"],
   student_help_activity: ["help_request"],
 
   // Discord integration tables (staff-only, broadcast on staff channel)
@@ -198,8 +200,7 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
 
   // Leaderboard table - broadcasts to all class members
   assignment_leaderboard: ["staff", "students"],
-  // No unified realtime broadcast today; load via TableController like other static course metadata.
-  gradebooks: []
+  gradebooks: ["staff", "students"] // Policy changes carry only the row id and refetch through RLS
 };
 
 /**
@@ -554,6 +555,27 @@ export function useIsTableControllerReady<
   return ready;
 }
 
+/**
+ * Whether the controller's initial load failed. Its readyPromise then rejects and never resolves,
+ * so useIsTableControllerReady stays false and useFindTableControllerValue stays undefined; a page
+ * that waits on either can show an error instead of loading forever.
+ */
+export function useTableControllerLoadFailed(controller?: { readonly readyPromise: Promise<void> }): boolean {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+    if (!controller) return;
+    let cleanedUp = false;
+    controller.readyPromise.catch(() => {
+      if (!cleanedUp) setFailed(true);
+    });
+    return () => {
+      cleanedUp = true;
+    };
+  }, [controller]);
+  return failed;
+}
+
 export function useTableControllerTableValues<
   T extends TablesThatHaveAnIDField,
   Query extends string = "*",
@@ -805,8 +827,11 @@ export default class TableController<
    */
   private _postSsrCatchUpDone: boolean = false;
   private _closed: boolean = false;
+  /** Post-write reloads in progress; {@link close} aborts them. */
+  private _postWriteReloads: Set<AbortController> = new Set();
   private _realtimeFilter: RealtimeFilter<RelationName> | null = null;
   private _shouldRefetchUncachedIdOnly: ((id: IDType) => boolean) | null = null;
+  private _fullRefetchOnReconnect: boolean = false;
   /**
    * Optional select clause to use when fetching a single row (e.g., after realtime events).
    * This enables preserving joined columns for controllers initialized with joined selects.
@@ -1340,7 +1365,7 @@ export default class TableController<
   /**
    * Fetch initial data with pagination
    */
-  private async _fetchInitialData(loadEntireTable: boolean): Promise<ResultOne[]> {
+  private async _fetchInitialData(loadEntireTable: boolean, signal?: AbortSignal): Promise<ResultOne[]> {
     const rows: ResultOne[] = [];
     let page = 0;
     const pageSize = POSTGREST_PAGE_SIZE_DEFAULT;
@@ -1365,7 +1390,9 @@ export default class TableController<
           if (rangeStart >= nRows) break;
           rangeEnd = Math.min(rangeEnd, nRows - 1);
         }
-        const { data, error } = await orderedQuery.range(rangeStart, rangeEnd);
+        const pageQuery = orderedQuery.range(rangeStart, rangeEnd);
+        const { data, error } = await (signal ? pageQuery.abortSignal(signal) : pageQuery);
+        if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
         if (this._closed) {
           return [];
         }
@@ -1399,14 +1426,19 @@ export default class TableController<
   /**
    * Refetch all data and notify subscribers of changes (full refresh)
    */
-  private async _refetchAllDataFull(): Promise<void> {
+  private async _refetchAllDataFull({
+    throwOnError = false,
+    signal
+  }: { throwOnError?: boolean; signal?: AbortSignal } = {}): Promise<void> {
     // Set refetch state to true and notify listeners
     this._isRefetching = true;
     this._refetchListeners.forEach((listener) => listener(true));
 
     try {
       const oldRows = [...this._rows];
-      const newData = await this._fetchInitialData(true);
+      const newData = await this._fetchInitialData(true, signal);
+      // An aborted reload applies nothing, however far it got.
+      if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
 
       // Convert new data to our internal format
       const newRows = newData.map((row) => ({
@@ -1490,8 +1522,13 @@ export default class TableController<
         }
       }
     } catch (error) {
-      Sentry.captureException(error);
-      this._onError?.(error);
+      // A caller that asked for the error reports it itself, so it reaches Sentry once.
+      if (throwOnError) throw error;
+      // An abort is the caller giving up (timeout or close), not a failure to report.
+      if (!signal?.aborted) {
+        Sentry.captureException(error);
+        this._onError?.(error);
+      }
     } finally {
       // Set refetch state to false and notify listeners
       this._isRefetching = false;
@@ -1507,7 +1544,7 @@ export default class TableController<
       return;
     }
     this._lastFetchTimestamp = Date.now();
-    if (this._maxUpdatedAtMs != null) {
+    if (this._maxUpdatedAtMs != null && !this._fullRefetchOnReconnect) {
       await this._refetchSinceMaxUpdatedAt();
       return;
     }
@@ -1544,6 +1581,52 @@ export default class TableController<
     this._lastRefetchAllTime = Date.now();
 
     await this._refetchAllData();
+  }
+
+  /**
+   * Full refetch for a caller that has just committed a write and needs the cache to show it,
+   * such as Manage Groups after Publish Changes or Copy Groups.
+   *
+   * Unlike {@link refetchAll}, it is not rate-limited, and it never settles for a refetch already
+   * in flight, which may have read before the write committed: it waits for that one (and for the
+   * initial load) and then fetches every row, never only rows newer than the `updated_at`
+   * watermark. It rejects if the fetch fails or if waiting and fetching take longer than
+   * `timeoutMs`, so the caller can warn that the page may be out of date. The caller reports the
+   * failure; this controller does not. It resolves if the controller closes first. A timeout or
+   * close aborts the requests, and an aborted reload applies nothing.
+   */
+  async refetchAllAfterWrite(timeoutMs = 30_000): Promise<void> {
+    if (this._closed) {
+      throw new Error(
+        `TableController for table '${this._table}' is closed. Cannot call refetchAllAfterWrite(). This indicates a stale reference is being used.`
+      );
+    }
+    const abort = new AbortController();
+    this._postWriteReloads.add(abort);
+    const aborted = new Promise<"aborted">((resolve) =>
+      abort.signal.addEventListener("abort", () => resolve("aborted"), { once: true })
+    );
+    const timer = setTimeout(
+      () => abort.abort(new Error(`Reloading '${this._table}' after a write took longer than ${timeoutMs} ms`)),
+      timeoutMs
+    );
+    const run = (async () => {
+      await this.readyPromise;
+      while (this._isRefetching && !abort.signal.aborted) {
+        await Promise.race([this.waitForRefetchToComplete(), aborted]);
+      }
+      if (abort.signal.aborted) return;
+      await this._refetchAllDataFull({ throwOnError: true, signal: abort.signal });
+    })();
+    // After an abort nobody awaits `run`; keep its failure from going unhandled.
+    run.catch(() => {});
+    try {
+      const outcome = await Promise.race([run.then(() => "done" as const), aborted]);
+      if (outcome === "aborted" && !this._closed) throw abort.signal.reason;
+    } finally {
+      clearTimeout(timer);
+      this._postWriteReloads.delete(abort);
+    }
   }
 
   /**
@@ -1818,7 +1901,8 @@ export default class TableController<
     enableAutoRefetch,
     autoFetchMissingRows,
     debounceJitter,
-    shouldRefetchUncachedIdOnly
+    shouldRefetchUncachedIdOnly,
+    fullRefetchOnReconnect
   }: {
     query: PostgrestFilterBuilder<
       Database["public"],
@@ -1873,6 +1957,8 @@ export default class TableController<
      * always refetched, so updates and RLS evictions still apply. Inserts are unaffected.
      */
     shouldRefetchUncachedIdOnly?: (id: IDType) => boolean;
+    /** When true, reconnect refetches replace the full row set instead of using updated_at watermark so hard deletes while offline are reconciled. */
+    fullRefetchOnReconnect?: boolean;
   }) {
     this._onError = onError;
     this._keyColumns = keyColumns;
@@ -1886,6 +1972,7 @@ export default class TableController<
     this._selectForSingleRow = selectForSingleRow;
     this._realtimeFilter = realtimeFilter || null;
     this._shouldRefetchUncachedIdOnly = shouldRefetchUncachedIdOnly ?? null;
+    this._fullRefetchOnReconnect = fullRefetchOnReconnect ?? false;
     this._debounceInterval = debounceInterval || 500;
     // Default jitter reduced from 5000ms to 500ms to improve perceived responsiveness
     // while still providing some thundering herd protection
@@ -2053,6 +2140,14 @@ export default class TableController<
           }
           // Don't call listener(undefined) - let the hook keep its initial value if we don't have data yet
         });
+        // Mark any relevant channel that was already joined before initial load finished so a
+        // subsequent disconnect + reconnect is classified as a reconnection rather than a first-time
+        // join (regardless of whether this controller hydrated from SSR initialData or a DB query).
+        for (const [name, state] of this._lastChannelStates) {
+          if (state === "joined") {
+            this._channelsCompletedInitialConnection.add(name);
+          }
+        }
         // If we hydrated from initialData AND every relevant channel is
         // already joined at construction time (subscribeToStatus only fires
         // on *changes*, so the listener won't be invoked when the channel was
@@ -2073,14 +2168,6 @@ export default class TableController<
         ) {
           this._needsCatchUpAfterInitialDataHydration = false;
           this._postSsrCatchUpDone = true;
-          // Mark each already-joined relevant channel so subsequent state
-          // changes are correctly classified as reconnections rather than
-          // first-time joins.
-          for (const [name, state] of this._lastChannelStates) {
-            if (state === "joined") {
-              this._channelsCompletedInitialConnection.add(name);
-            }
-          }
           void this._refetchAllData();
         }
         resolve();
@@ -2100,6 +2187,8 @@ export default class TableController<
       return;
     }
     this._closed = true;
+    for (const reload of this._postWriteReloads) reload.abort(new Error("TableController closed"));
+    this._postWriteReloads.clear();
     unregisterRowSource(this._bugReportRef);
     this._bugReportRef = undefined;
 

@@ -85,6 +85,21 @@ function makeTriggerFilledColumnsOptional(content: string) {
 // Columns of a set-returning function that can be NULL. The generator marks every column a
 // function returns as non-null, whatever the SQL does.
 const NULLABLE_FUNCTION_RETURN_COLUMNS: Record<string, string[]> = {
+  // LEFT JOIN LATERAL on the active submission (a candidate may have none), and no preview yet
+  deadline_regrade_comparisons: [
+    "current_submission_id",
+    "current_score",
+    "current_autograder_score",
+    "current_released",
+    "current_completed",
+    "current_hand_points",
+    "current_comment_count",
+    "current_pushed_at",
+    "current_student_tweak_count",
+    "current_state",
+    "staged_submission_id",
+    "staged_score"
+  ],
   forgejo_group_repo_revocations_needed: ["repository_id"], // returns the nullable table column
   // NULL for an unreleased grading review (CASE ... END), and LEFT JOINed assignment / group columns
   get_student_submission_feedback: [
@@ -93,7 +108,8 @@ const NULLABLE_FUNCTION_RETURN_COLUMNS: Record<string, string[]> = {
     "grading_released_at",
     "grading_total_score"
   ],
-  office_hours_queue_health: ["unstaffed_seconds"] // NULL while a shift is running (CASE ... ELSE NULL)
+  office_hours_queue_health: ["unstaffed_seconds"], // NULL while a shift is running (CASE ... ELSE NULL)
+  gradebook_config_audit_history: ["user_id", "actor_name", "old", "new"] // NULL on system actions, LEFT JOINs, or INSERT/DELETE audit rows
 };
 
 const RETURNS_KEY_PATTERN = /^\s{8}Returns:\s\{$/;

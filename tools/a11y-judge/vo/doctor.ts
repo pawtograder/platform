@@ -12,7 +12,10 @@
  *
  *   Usage: tsx tools/a11y-judge/vo/doctor.ts
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { SafariHost } from "./safari";
 
 interface Check {
@@ -39,6 +42,72 @@ function selfHeal(): void {
     execFileSync("caffeinate", ["-u", "-t", "2"], { stdio: "pipe" });
   } catch {
     /* best-effort */
+  }
+}
+
+/** Run a command and return its output, or the reason it failed. Never throws. */
+function probe(command: string, args: string[]): string {
+  const result = spawnSync(command, args, { encoding: "utf8", timeout: 30_000 });
+  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
+  if (result.error) return `error: ${result.error.message}`;
+  return `exit ${result.status}${output ? `: ${output.slice(0, 600)}` : ""}`;
+}
+
+/**
+ * Guidepup reports a missing plist, a missing disk image, a failed mount and a
+ * refused write with one message, "Failed to mount Guidepup preferences". Walk
+ * the same steps it takes and say which one fails for THIS process: macOS grants
+ * file access per program, so Terminal and the runner can differ.
+ */
+function explainGuidepupMount(): void {
+  const say = (line: string) => console.error(`   · ${line}`);
+  try {
+    const home = os.homedir();
+    const darwin = os.release().split(".", 1)[0];
+    say(
+      `macOS kernel ${os.release()}, user ${os.userInfo().username}, parent ${probe("ps", ["-o", "comm=", "-p", String(process.ppid)])}`
+    );
+
+    const group = path.join(home, "Library/Group Containers/group.com.apple.VoiceOver/Library/Preferences");
+    const prefs = fs.existsSync(group) ? group : path.join(home, "Library/Preferences");
+    const plist = path.join(prefs, "com.apple.VoiceOver4.local.plist");
+    say(`preferences folder: ${prefs}`);
+    say(`local plist visible: ${fs.existsSync(plist)}`);
+    say(`list folder: ${probe("ls", ["-la", prefs])}`);
+    say(
+      `read plist: ${probe("/usr/libexec/PlistBuddy", ["-c", "Print :SCRCUserDefaultsAlwaysUsePortableIDs", plist])}`
+    );
+    try {
+      fs.accessSync(prefs, fs.constants.W_OK);
+      say("folder writable: true");
+    } catch (e) {
+      say(`folder writable: false (${e instanceof Error ? e.message : e})`);
+    }
+
+    const cache = process.env.GUIDEPUP_SCREEN_READERS_PATH ?? path.join(home, "Library/Caches/guidepup");
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(process.cwd(), "node_modules/@guidepup/guidepup/manifest.json"), "utf8")
+    ) as { screenReaders: { id: string; assets: { platformVersion: string; version: string; asset: string }[] }[] };
+    const asset = manifest.screenReaders
+      .find((r) => r.id === "voiceover")
+      ?.assets.find((a) => a.platformVersion === darwin);
+    if (!asset) {
+      say(`the pinned Guidepup has no VoiceOver settings for kernel ${darwin}`);
+      return;
+    }
+    const dmg = path.join(cache, "voiceover", asset.platformVersion, asset.version, asset.asset);
+    say(`disk image expected at: ${dmg}`);
+    say(`disk image present: ${fs.existsSync(dmg)}`);
+    say(`cached images: ${probe("find", [cache, "-name", "*.dmg*"])}`);
+    if (!fs.existsSync(dmg)) return;
+
+    const mount = "/Volumes/GuidepupVoiceOverPreferences";
+    say(`mount point before: ${probe("ls", ["-la", mount])}`);
+    say(`detach: ${probe("/usr/bin/hdiutil", ["detach", mount])}`);
+    say(`attach: ${probe("/usr/bin/hdiutil", ["attach", dmg, "-mountpoint", mount, "-shadow"])}`);
+    say(`detach again: ${probe("/usr/bin/hdiutil", ["detach", mount])}`);
+  } catch (e) {
+    say(`diagnosis stopped: ${e instanceof Error ? e.message : e}`);
   }
 }
 
@@ -84,7 +153,7 @@ const checks: Check[] = [
   },
   {
     name: "VoiceOver AppleScript control",
-    hint: "run `npx @guidepup/setup`, then re-grant Accessibility + Automation in System Settings ▸ Privacy & Security (runbook §3)",
+    hint: "run `npx @guidepup/setup setup` and `npx @guidepup/setup install` from this checkout, then re-grant Accessibility + Automation in System Settings ▸ Privacy & Security (runbook §3)",
     run: async () => {
       // Lazy: @guidepup/guidepup throws at import time off-macOS.
       const { voiceOver } = await import("@guidepup/guidepup");
@@ -144,10 +213,10 @@ async function main(): Promise<void> {
       console.error(`❌ ${check.name}: ${e instanceof Error ? e.message.split("\n")[0] : e}`);
       // Surface the underlying cause — guidepup wraps the real failure (e.g. an
       // AppleScript permission error or waitForRunning timeout) as `cause`.
-      if (e instanceof Error && e.cause) {
-        const c = e.cause;
+      for (let c = e instanceof Error ? e.cause : undefined; c; c = c instanceof Error ? c.cause : undefined) {
         console.error(`   cause: ${c instanceof Error ? c.message : String(c)}`);
       }
+      if (check.name === "VoiceOver AppleScript control") explainGuidepupMount();
       console.error(`   → ${check.hint}`);
     }
   }

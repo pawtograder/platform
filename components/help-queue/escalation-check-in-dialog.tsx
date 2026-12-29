@@ -39,6 +39,10 @@ function CheckInForStudent({ profileId, classId }: { profileId: string; classId:
   const helpRequestStudents = useHelpRequestStudents();
   const [now, setNow] = useState(() => Date.now());
   const [feedbackRequestId, setFeedbackRequestId] = useState<number | null>(null);
+  // Server-confirmed stale/expired check-in windows (requestId -> check_in_expires_at). Dismisses
+  // the dialog immediately even when the client clock lags behind the server or before the next
+  // 15s tick, while still allowing a future check-in on the same ticket with a new expiration.
+  const [dismissedWindows, setDismissedWindows] = useState<Record<number, string>>({});
 
   // The window expires on the clock, not on a data change, so re-evaluate periodically.
   useEffect(() => {
@@ -51,21 +55,32 @@ function CheckInForStudent({ profileId, classId }: { profileId: string; classId:
     // Soonest-expiring first, so one check-in can't hold the dialog while another lapses unseen.
     return (
       helpRequests
-        .filter((r) => mine.has(r.id) && isCheckInPending(r, now))
+        .filter(
+          (r) =>
+            mine.has(r.id) &&
+            isCheckInPending(r, now) &&
+            r.check_in_expires_at !== null &&
+            dismissedWindows[r.id] !== r.check_in_expires_at
+        )
         .sort((a, b) => new Date(a.check_in_expires_at!).getTime() - new Date(b.check_in_expires_at!).getTime())[0] ??
       null
     );
-  }, [helpRequests, helpRequestStudents, profileId, now]);
+  }, [helpRequests, helpRequestStudents, profileId, now, dismissedWindows]);
 
   return (
     <>
       {/* One dialog at a time: the next check-in waits until the feedback prompt closes. */}
       {pending && feedbackRequestId === null && (
         <CheckInDialog
-          key={pending.id}
+          key={`${pending.id}:${pending.check_in_expires_at}`}
           requestId={pending.id}
           helperId={pending.assignee ?? pending.resolved_by}
           onFixed={() => setFeedbackRequestId(pending.id)}
+          onAlreadyHandled={() => {
+            if (pending.check_in_expires_at) {
+              setDismissedWindows((prev) => ({ ...prev, [pending.id]: pending.check_in_expires_at! }));
+            }
+          }}
         />
       )}
       {feedbackRequestId !== null && (
@@ -85,11 +100,13 @@ function CheckInForStudent({ profileId, classId }: { profileId: string; classId:
 function CheckInDialog({
   requestId,
   helperId,
-  onFixed
+  onFixed,
+  onAlreadyHandled
 }: {
   requestId: number;
   helperId: string | null;
   onFixed: () => void;
+  onAlreadyHandled: () => void;
 }) {
   const helper = useUserProfile(helperId);
   const helperName = helper?.name ?? "Your TA";
@@ -105,7 +122,9 @@ function CheckInDialog({
       if (!isValidEscalationNote(note)) return;
     }
     setSubmitting(true);
-    const ok = await answerCheckIn(requestId, answer === "fixed", answer === "fixed" ? undefined : note);
+    const ok = await answerCheckIn(requestId, answer === "fixed", answer === "fixed" ? undefined : note, {
+      onAlreadyHandled
+    });
     setSubmitting(false);
     if (!ok) return;
     if (answer === "fixed") {

@@ -73,7 +73,53 @@ describe("toWorkspaceState", () => {
     ],
     [
       { status: "needs_linking", authenticate_url: "https://coder.example/external-auth/forgejo", message: "Link it." },
-      { status: "needs_linking", url: "https://coder.example/external-auth/forgejo", message: "Link it." }
+      {
+        status: "needs_linking",
+        url: "https://coder.example/external-auth/forgejo",
+        message: "Link it.",
+        linkTarget: "git_provider"
+      }
+    ],
+    [
+      {
+        status: "needs_linking",
+        link_target: "coder",
+        authenticate_url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2F",
+        message: "Sign in to Coder, then open the workspace again."
+      },
+      {
+        status: "needs_linking",
+        url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2F",
+        message: "Sign in to Coder, then open the workspace again.",
+        linkTarget: "coder"
+      }
+    ],
+    [
+      {
+        status: "needs_linking",
+        authenticate_url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2F",
+        message: "Sign in to Coder, then open the workspace again."
+      },
+      {
+        status: "needs_linking",
+        url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2F",
+        message: "Sign in to Coder, then open the workspace again.",
+        linkTarget: "coder"
+      }
+    ],
+    [
+      {
+        status: "needs_linking",
+        authenticate_url:
+          "https://coder.example/api/v2/users/oidc/callback?redirect=%2Fexternal-auth%2Fgithub%2Fcallback",
+        message: "Link your GitHub account in Coder, then open the workspace again."
+      },
+      {
+        status: "needs_linking",
+        url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2Fexternal-auth%2Fgithub%2Fcallback",
+        message: "Link your GitHub account in Coder, then open the workspace again.",
+        linkTarget: "git_provider"
+      }
     ],
     [
       { status: "account_conflict", message: "Ask staff." },
@@ -621,6 +667,68 @@ describe("WorkspaceStatus", () => {
     const link = screen.getByRole("link", { name: "Link GitHub account (opens in a new tab)" });
     expect(link).toHaveAttribute("href", "https://coder.example/external-auth/github/callback");
     expect(screen.queryByText(/Forgejo/)).not.toBeInTheDocument();
+  });
+
+  it("names Coder sign-in (not Forgejo) when the missing step is signing in to Coder", async () => {
+    const client = stubClient({
+      initial: {
+        status: "needs_linking",
+        url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2F",
+        message: "Sign in to Coder, then open the workspace again.",
+        linkTarget: "coder"
+      },
+      opened: { status: "starting", step: "build" }
+    });
+    renderCard(client, "forgejo");
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Sign in to Coder with Pawtograder to open your workspace. Sign in to Coder, then open the workspace again."
+    );
+    const link = screen.getByRole("link", { name: "Sign in to Coder (opens in a new tab)" });
+    expect(link).toHaveAttribute("href", "https://coder.example/api/v2/users/oidc/callback?redirect=%2F");
+    expect(screen.queryByText(/Forgejo/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "I've signed in" }));
+    expect(client.open).toHaveBeenCalledWith(7);
+    expect(await screen.findByRole("button", { name: "Starting…" })).toBeDisabled();
+  });
+
+  it("gives clear feedback when clicking I've signed in without having signed in to Coder", async () => {
+    const stillNeedsSignIn: WorkspaceState = {
+      status: "needs_linking",
+      url: "https://coder.example/api/v2/users/oidc/callback?redirect=%2F",
+      message: "Sign in to Coder, then open the workspace again.",
+      linkTarget: "coder"
+    };
+    const open = jest
+      .fn()
+      .mockResolvedValueOnce(stillNeedsSignIn)
+      .mockResolvedValueOnce({ status: "starting", step: "build" } as WorkspaceState);
+    renderCard({ getStatus: jest.fn(async () => stillNeedsSignIn), open }, "forgejo");
+
+    fireEvent.click(await screen.findByRole("button", { name: "I've signed in" }));
+    const notice = await screen.findByTestId("workspace-link-recheck-notice");
+    expect(notice).toHaveTextContent("Sign-in not completed yet");
+    expect(notice).toHaveTextContent(/haven't finished signing in to Coder yet/);
+    expect(screen.getByRole("status")).toHaveTextContent(/haven't finished signing in to Coder yet/);
+
+    fireEvent.click(screen.getByRole("button", { name: "I've signed in" }));
+    expect(await screen.findByRole("button", { name: "Starting…" })).toBeDisabled();
+    expect(screen.queryByTestId("workspace-link-recheck-notice")).not.toBeInTheDocument();
+  });
+
+  it("gives clear feedback when clicking I've linked my account while external auth is still missing", async () => {
+    const stillNeedsLink: WorkspaceState = {
+      status: "needs_linking",
+      url: "https://coder.example/external-auth/github/callback",
+      message: "Link your GitHub account in Coder, then open the workspace again.",
+      linkTarget: "git_provider"
+    };
+    const open = jest.fn().mockResolvedValueOnce(stillNeedsLink);
+    renderCard({ getStatus: jest.fn(async () => stillNeedsLink), open }, "github");
+
+    fireEvent.click(await screen.findByRole("button", { name: "I've linked my account" }));
+    const notice = await screen.findByTestId("workspace-link-recheck-notice");
+    expect(notice).toHaveTextContent("Account not linked yet");
+    expect(notice).toHaveTextContent(/GitHub account still isn't linked in Coder/);
   });
 
   it("checks again when the student comes back from linking Forgejo", async () => {

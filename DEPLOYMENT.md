@@ -687,7 +687,8 @@ the Discord application's OAuth2 redirect.
 
 1. **Link Discord account** (staff): on the course page, click "Connect Discord"
    to link via OAuth (lets the system @-mention you).
-2. **Connect the server**: at `/course/[course_id]/manage/discord`, press "Add
+2. **Connect the server**: on Course Settings → Integrations
+   (`/course/[course_id]/manage/discord`), press "Add
    Pawtograder to your Discord server" and pick the server on Discord's consent
    screen. There is no server-ID field: adding the bot requires Manage Server on
    the guild you choose, which is what authorizes the course to use it, and the

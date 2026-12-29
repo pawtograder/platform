@@ -158,6 +158,18 @@ export default async function AdminLayout({ children }: AdminLayoutProps) {
                   LTI Contexts
                 </Link>
                 <Link
+                  href="/admin/testing-centers"
+                  color="blue.600"
+                  _hover={{ color: "blue.800" }}
+                  px={3}
+                  py={2}
+                  rounded="md"
+                  fontSize="sm"
+                  fontWeight="medium"
+                >
+                  Testing Centers
+                </Link>
+                <Link
                   href="/admin/notifications"
                   color="blue.600"
                   _hover={{ color: "blue.800" }}

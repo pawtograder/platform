@@ -15,7 +15,11 @@ jest.mock("@/components/ui/toaster", () => ({
 
 import * as Sentry from "@sentry/nextjs";
 import { toaster } from "@/components/ui/toaster";
-import { saveEditedSurvey, type SurveyUpdateFields } from "@/components/survey/editSurveySave";
+import {
+  saveEditedSurvey,
+  shouldRejectPastDueDateOnEdit,
+  type SurveyUpdateFields
+} from "@/components/survey/editSurveySave";
 
 const baseFields: Omit<SurveyUpdateFields, "status" | "validation_errors"> = {
   title: "Midterm Feedback",
@@ -242,5 +246,98 @@ describe("saveEditedSurvey", () => {
         description: duplicateError.message
       })
     );
+  });
+
+  it("omits version from the client update payload so the database trigger increments it atomically", async () => {
+    const executeUpdate = jest.fn().mockResolvedValue({
+      data: { id: "survey-row-1", survey_id: "s-1" },
+      error: null
+    });
+
+    const result = await saveEditedSurvey({
+      surveyId: "survey-row-1",
+      courseId: 42,
+      currentStatus: "published",
+      fields: baseFields,
+      rawJson: baseFields.json,
+      requestedStatus: "published",
+      validationErrors: null,
+      errorRole: "instructor",
+      executeUpdate
+    });
+
+    expect(executeUpdate).toHaveBeenCalledTimes(1);
+    expect(executeUpdate.mock.calls[0][0]).not.toHaveProperty("version");
+    expect(result).toEqual({
+      kind: "updated",
+      data: { id: "survey-row-1", survey_id: "s-1" },
+      savedAsDraftDueToValidation: false
+    });
+  });
+});
+
+describe("shouldRejectPastDueDateOnEdit (QA J-5)", () => {
+  const now = new Date("2026-12-16T01:00:00Z");
+  const pastDue = "2026-12-16T00:50:00Z";
+  const futureDue = "2026-12-17T00:50:00Z";
+
+  it("allows editing an already-published survey past its soft due date", () => {
+    expect(
+      shouldRejectPastDueDateOnEdit({
+        currentStatus: "published",
+        requestedStatus: "published",
+        dueDateISO: pastDue,
+        now
+      })
+    ).toBe(false);
+  });
+
+  it("rejects reopening a closed survey whose due date is in the past", () => {
+    expect(
+      shouldRejectPastDueDateOnEdit({
+        currentStatus: "closed",
+        requestedStatus: "published",
+        dueDateISO: pastDue,
+        now
+      })
+    ).toBe(true);
+  });
+
+  it("rejects publishing a draft whose due date is in the past", () => {
+    expect(
+      shouldRejectPastDueDateOnEdit({
+        currentStatus: "draft",
+        requestedStatus: "published",
+        dueDateISO: pastDue,
+        now
+      })
+    ).toBe(true);
+  });
+
+  it("allows saving a draft as draft or publishing with a future or empty due date", () => {
+    expect(
+      shouldRejectPastDueDateOnEdit({
+        currentStatus: "draft",
+        requestedStatus: "draft",
+        dueDateISO: pastDue,
+        now
+      })
+    ).toBe(false);
+    expect(
+      shouldRejectPastDueDateOnEdit({
+        currentStatus: "draft",
+        requestedStatus: "published",
+        dueDateISO: futureDue,
+        now
+      })
+    ).toBe(false);
+    expect(
+      shouldRejectPastDueDateOnEdit({
+        currentStatus: "draft",
+        requestedStatus: "published",
+        dueDateISO: null,
+        now
+      })
+    ).toBe(false);
   });
 });

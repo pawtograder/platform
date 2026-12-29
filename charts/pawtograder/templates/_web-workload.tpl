@@ -232,6 +232,29 @@ spec:
             - name: OAUTH_FIRST_PARTY_REDIRECT_URIS
               value: {{ . | quote }}
             {{- end }}
+            {{- $hasForgejoSso := include "pawtograder.forgejo.hasPawtograderSource" $ctx }}
+            {{- $coderSsoUrl := "" }}
+            {{- if and $ctx.Values.coder.enabled $ctx.Values.coder.oidc.enabled }}
+            {{- $coderSsoUrl = include "pawtograder.coder.url" $ctx }}
+            {{- end }}
+            {{- if $hasForgejoSso }}
+            - name: SSO_FORGEJO_URL
+              value: {{ include "pawtograder.forgejo.url" $ctx | quote }}
+            {{- end }}
+            {{- if $coderSsoUrl }}
+            - name: SSO_CODER_URL
+              value: {{ $coderSsoUrl | quote }}
+            {{- if include "pawtograder.coder.signOutIngressEnabled" $ctx }}
+            - name: SSO_CODER_SIGNOUT_URL
+              value: {{ printf "%s/pawtograder-signout" $coderSsoUrl | quote }}
+            - name: SSO_CODER_INTERNAL_URL
+              value: {{ printf "http://coder.%s.svc.cluster.local" $ctx.Release.Namespace | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if or $hasForgejoSso $coderSsoUrl }}
+            - name: SSO_ALLOWED_RETURN_ORIGINS
+              value: {{ include "pawtograder.sso.allowedReturnOrigins" $ctx | quote }}
+            {{- end }}
             {{- if and $ctx.Values.web.sentry $ctx.Values.web.sentry.environment }}
             {{- $hasSentryEnvInExtra := false }}
             {{- range $cfg.extraEnv }}

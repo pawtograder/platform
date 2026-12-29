@@ -16,7 +16,7 @@ const mockToastSuccess = jest.fn();
 function mockChain(table: string) {
   let isUpdate = false;
   const chain: Record<string, unknown> = {};
-  for (const method of ["select", "eq", "in", "is", "order", "not", "maybeSingle", "limit"]) {
+  for (const method of ["select", "eq", "in", "is", "order", "not", "maybeSingle", "limit", "range"]) {
     chain[method] = () => chain;
   }
   chain.update = () => {
@@ -97,6 +97,7 @@ beforeEach(() => {
   mockResults.exam_scan_batches = () => ({ data: [batch("uploaded")], error: null });
   mockResults.exam_scan_pages = () => ({ count: 0, error: null });
   mockResults.exam_scanned_submissions = () => ({ data: [scannedRow()], error: null });
+  mockResults.submissions = () => ({ data: [], error: null });
   mockResults.user_roles = () => ({
     data: [{ private_profile_id: "p-ada", profiles: { name: "Ada Lovelace", sortable_name: "Lovelace, Ada" } }],
     error: null

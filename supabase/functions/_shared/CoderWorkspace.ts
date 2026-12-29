@@ -105,6 +105,28 @@ export function githubCommitEmail(caller: Caller): string {
     : caller.email;
 }
 
+/**
+ * The git author name for `/home/coder/.git-name`, preferring the student's course profile name
+ * over `users.name`. Rejects empty strings, `"default"`, and email-like values containing `"@"`
+ * (matching `main.tf`'s guard), and collapses control characters/newlines to a single line so
+ * `head -n 1` always reads the full name.
+ */
+export function gitCommitName(
+  profileName: string | null | undefined,
+  callerName: string | null | undefined
+): string | null {
+  for (const candidate of [profileName, callerName]) {
+    if (typeof candidate !== "string") continue;
+    const cleaned = candidate
+      .replace(/[\r\n\0]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (cleaned === "" || cleaned.toLowerCase() === "default" || cleaned.includes("@")) continue;
+    return cleaned;
+  }
+  return null;
+}
+
 export type RepositoryRow = {
   id: number;
   assignment_id: number;
@@ -132,7 +154,12 @@ export interface WorkspaceDb {
   getEnrollment(
     userId: string,
     classId: number
-  ): Promise<{ private_profile_id: string; disabled: boolean; github_org_confirmed: boolean | null } | null>;
+  ): Promise<{
+    private_profile_id: string;
+    disabled: boolean;
+    github_org_confirmed: boolean | null;
+    profile_name?: string | null;
+  } | null>;
   /** The class's `features` column, as stored. */
   getCourseFeatures(classId: number): Promise<unknown>;
   getGroupId(assignmentId: number, profileId: string): Promise<number | null>;
@@ -409,6 +436,8 @@ export function gitCredentialsLine(forgejoUrl: string, token: string): string {
 /** Must match main.tf's startup script. */
 export const GIT_EMAIL_FILE = "/home/coder/.git-email";
 const GIT_EMAIL_SECRET = "git_email";
+export const GIT_NAME_FILE = "/home/coder/.git-name";
+const GIT_NAME_SECRET = "git_name";
 
 export const SECRET_KEY_PREFIX = "pawtograder-secret-write-";
 export const SECRET_KEY_LIFETIME_MS = 60_000;
@@ -468,7 +497,8 @@ async function deliverGitCredentials(
   caller: Caller,
   coderUserId: string,
   repo: RepositoryRow,
-  deadline: number
+  deadline: number,
+  commitName?: string | null
 ): Promise<WorkspaceOpenResponse | null> {
   const { db, coder } = deps;
   const cleanupMs = deadline - CLEANUP_RESERVE_MS - clock(deps)();
@@ -476,13 +506,13 @@ async function deliverGitCredentials(
   const cleanupCoder = cutOff(coder, cleanupSignal);
   if (repo.git_provider === "github") {
     try {
-      await deliverCommitEmail(deps, cleanupSignal, caller, coderUserId);
+      await deliverCommitEmail(deps, cleanupSignal, caller, coderUserId, commitName);
       return null;
     } catch (e) {
       if (outOfTime(deps)) throw e;
       deps.report?.(e);
       return credentialsUnavailable(
-        "Pawtograder couldn't give the workspace your commit email. Try again in a minute."
+        "Pawtograder couldn't give the workspace your commit identity. Try again in a minute."
       );
     }
   }
@@ -521,6 +551,14 @@ async function deliverGitCredentials(
         { ...coder, token: key },
         { name: GIT_EMAIL_SECRET, value: `${caller.email}\n`, file_path: GIT_EMAIL_FILE }
       );
+      if (commitName) {
+        await writeOwnSecret(
+          { ...coder, token: key },
+          { name: GIT_NAME_SECRET, value: `${commitName}\n`, file_path: GIT_NAME_FILE }
+        );
+      } else {
+        await deleteOwnSecret({ ...coder, token: key }, GIT_NAME_SECRET);
+      }
       await cleanUp("Idle credentials cleanup", cleanupSignal, () =>
         removeIdleCredentials(
           { ...deps, forgejo: cutOff(forgejo, cleanupSignal) },
@@ -557,7 +595,8 @@ async function deliverCommitEmail(
   deps: Deps,
   cleanupSignal: AbortSignal,
   caller: Caller,
-  coderUserId: string
+  coderUserId: string,
+  commitName?: string | null
 ): Promise<void> {
   const { coder } = deps;
   const cleanupCoder = cutOff(coder, cleanupSignal);
@@ -571,6 +610,14 @@ async function deliverCommitEmail(
       { ...coder, token: key },
       { name: GIT_EMAIL_SECRET, value: `${githubCommitEmail(caller)}\n`, file_path: GIT_EMAIL_FILE }
     );
+    if (commitName) {
+      await writeOwnSecret(
+        { ...coder, token: key },
+        { name: GIT_NAME_SECRET, value: `${commitName}\n`, file_path: GIT_NAME_FILE }
+      );
+    } else {
+      await deleteOwnSecret({ ...coder, token: key }, GIT_NAME_SECRET);
+    }
   } finally {
     await cleanUp("Coder API key delete", cleanupSignal, () => deleteUserKey(cleanupCoder, coderUserId, keyId));
   }
@@ -618,7 +665,13 @@ export async function resolveRepository(
   db: WorkspaceDb,
   caller: Caller,
   request: WorkspaceOpenRequest
-): Promise<{ repo: RepositoryRow; profileId: string; classId: number; githubOrgConfirmed: boolean }> {
+): Promise<{
+  repo: RepositoryRow;
+  profileId: string;
+  profileName: string | null;
+  classId: number;
+  githubOrgConfirmed: boolean;
+}> {
   if (!Number.isInteger(request.assignment_id) || request.assignment_id <= 0) {
     throw new IllegalArgumentError("assignment_id must be a positive integer");
   }
@@ -657,6 +710,7 @@ export async function resolveRepository(
   return {
     repo: repo!,
     profileId,
+    profileName: enrollment.profile_name ?? null,
     classId: assignment.class_id,
     githubOrgConfirmed: enrollment.github_org_confirmed === true
   };
@@ -684,7 +738,7 @@ function accountConflict(user: { id?: string; username: string }): WorkspaceOpen
  * the caller's subject, or is unbound with the caller's Coder email. Any other user in the way is a
  * CoderAccountConflict.
  */
-export async function ensureCoderUser(deps: Deps, caller: Caller): Promise<CoderUser> {
+export async function ensureCoderUser(deps: Deps, caller: Caller, profileName?: string | null): Promise<CoderUser> {
   const { db, coder } = deps;
   const stored = await db.getCoderAccount(caller.userId, coder.url);
   if (stored) {
@@ -699,7 +753,7 @@ export async function ensureCoderUser(deps: Deps, caller: Caller): Promise<Coder
   const created = await createOidcUser(coder, {
     username,
     email: coderEmail(caller.userId),
-    name: caller.name ?? "",
+    name: gitCommitName(profileName, caller.name) ?? "",
     organizationId
   });
   let user = created.user;
@@ -1108,7 +1162,8 @@ export async function openWorkspace(
 ): Promise<WorkspaceOpenResponse> {
   const { db, coder } = deps;
   const deadline = deps.budget?.deadline ?? clock(deps)() + OPEN_BUDGET_MS;
-  const { repo, profileId, classId, githubOrgConfirmed } = await resolveRepository(db, caller, request);
+  const { repo, profileId, profileName, classId, githubOrgConfirmed } = await resolveRepository(db, caller, request);
+  const commitName = gitCommitName(profileName, caller.name);
   // Before the prerequisite check: a deployment without the provider can't open the repository at all.
   const repoUrl = cloneUrl(providerUrl(deps, repo.git_provider), repo.repository, repo.git_provider);
   if (repo.git_provider === "github") {
@@ -1117,7 +1172,7 @@ export async function openWorkspace(
   }
   let user: CoderUser;
   try {
-    user = await ensureCoderUser(deps, caller);
+    user = await ensureCoderUser(deps, caller, profileName);
   } catch (e) {
     if (e instanceof CoderAccountConflict) return accountConflict(e.user);
     throw e;
@@ -1153,6 +1208,7 @@ export async function openWorkspace(
     const authenticate_url = linkUrl(coder.url, missing?.id);
     return {
       status: "needs_linking",
+      link_target: missing ? "git_provider" : "coder",
       message: missing
         ? `Link your ${missing.display_name} account in Coder, then open the workspace again.`
         : "Sign in to Coder, then open the workspace again.",
@@ -1194,7 +1250,7 @@ export async function openWorkspace(
     row = await settleRestart(deps, row, ws);
   }
   // Coder writes secrets into a workspace only as it starts, so they go in right before each start.
-  const beforeStart: BeforeStart = () => deliverGitCredentials(deps, caller, user.id, repo, deadline);
+  const beforeStart: BeforeStart = () => deliverGitCredentials(deps, caller, user.id, repo, deadline, commitName);
   let refused: WorkspaceOpenResponse | null | undefined;
   if (!ws) {
     refused = await beforeStart();
@@ -1210,7 +1266,13 @@ export async function openWorkspace(
       // The link went away between the check and the create.
       const ext = (await getExternalAuth(coder, template.active_version_id, user.id)).find((e) => !e.authenticated);
       const authenticate_url = linkUrl(coder.url, ext?.id);
-      return { status: "needs_linking", authenticate_url, redirect_url: authenticate_url, coder_user_id: user.id };
+      return {
+        status: "needs_linking",
+        link_target: ext ? "git_provider" : "coder",
+        authenticate_url,
+        redirect_url: authenticate_url,
+        coder_user_id: user.id
+      };
     } else if (created.error) {
       // A concurrent call created it first. Coder answers 409 when its name check sees that
       // workspace, and 500 when both requests pass the check and its unique index refuses the
@@ -1263,7 +1325,8 @@ export async function workspaceStatus(
 ): Promise<WorkspaceOpenResponse> {
   const { db, coder } = deps;
   const deadline = deps.budget?.deadline ?? clock(deps)() + STATUS_BUDGET_MS;
-  const { repo, githubOrgConfirmed } = await resolveRepository(db, caller, request);
+  const { repo, profileName, githubOrgConfirmed } = await resolveRepository(db, caller, request);
+  const commitName = gitCommitName(profileName, caller.name);
   if (repo.git_provider === "github" && !deps.github) {
     return { status: "unavailable", message: "GitHub cloud workspaces are not enabled on this deployment." };
   }
@@ -1285,7 +1348,7 @@ export async function workspaceStatus(
     // before the stop finished, or the call that held the claim is gone. Nothing else would start
     // it, so this is the one build a status read posts. A stale claim on a workspace that isn't
     // stopped is left to the next open.
-    const beforeStart = () => deliverGitCredentials(deps, caller, row!.coder_user_id, repo, deadline);
+    const beforeStart = () => deliverGitCredentials(deps, caller, row!.coder_user_id, repo, deadline, commitName);
     let refused: WorkspaceOpenResponse | undefined;
     ({ ws, restarting, refused } = await finishRestart(deps, row, ws, deadline, beforeStart));
     if (refused) return refused;

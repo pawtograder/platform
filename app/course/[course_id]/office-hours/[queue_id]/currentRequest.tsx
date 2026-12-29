@@ -1,6 +1,6 @@
 "use client";
 
-import { DataList, Flex, HStack, Badge, Icon, Text } from "@chakra-ui/react";
+import { DataList, Flex, HStack, Badge, Icon, Stack, Text } from "@chakra-ui/react";
 import { Box } from "@chakra-ui/react";
 import { HelpRequest } from "@/utils/supabase/DatabaseTypes";
 import { useUserProfile } from "@/hooks/useUserProfiles";
@@ -18,8 +18,9 @@ export default function CurrentRequest({ request, position }: { request: HelpReq
 
   // Memoize position display to prevent unnecessary recalculations
   const positionDisplay = useMemo(() => {
+    if (request.status === "in_progress") return "Being helped";
     return position > 0 ? position : "-";
-  }, [position]);
+  }, [request.status, position]);
 
   // Memoize assignment status to prevent unnecessary recalculations
   const assignmentStatus = useMemo(() => {
@@ -54,10 +55,22 @@ export default function CurrentRequest({ request, position }: { request: HelpReq
           <DataList.Item>
             <DataList.ItemLabel>Your position in the queue</DataList.ItemLabel>
             <DataList.ItemValue>
-              <HStack gap={2}>
-                <Text>{positionDisplay}</Text>
-                <EscalationBadge escalationCount={request.escalation_count} />
-              </HStack>
+              <Stack gap={1}>
+                <HStack gap={2} flexWrap="wrap">
+                  <Text>{positionDisplay}</Text>
+                  {request.status === "open" && position === 1 && (
+                    <Badge colorPalette="green" variant="subtle" fontSize="xs">
+                      Next in line
+                    </Badge>
+                  )}
+                  <EscalationBadge escalationCount={request.escalation_count} />
+                </HStack>
+                {request.status === "open" && position > 0 && (
+                  <Text fontSize="xs" color="fg.muted">
+                    Counts visible waiting requests only; private requests ahead of you aren&apos;t shown.
+                  </Text>
+                )}
+              </Stack>
             </DataList.ItemValue>
           </DataList.Item>
           <DataList.Item>

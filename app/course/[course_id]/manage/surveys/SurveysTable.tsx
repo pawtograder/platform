@@ -471,7 +471,7 @@ export default function SurveysTable({ surveys, courseId }: SurveysTableProps) {
                           {canManageSurveys && (
                             <>
                               <MenuItem value="edit" asChild>
-                                <Link href={getEditLink(survey)}>Edit (New Version)</Link>
+                                <Link href={getEditLink(survey)}>Edit</Link>
                               </MenuItem>
                               <MenuItem value="close" onClick={() => handleClose(survey)}>
                                 Close

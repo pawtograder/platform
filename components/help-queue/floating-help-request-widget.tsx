@@ -11,7 +11,7 @@ import { COURSE_FEATURES } from "@/lib/courseFeatures";
 import { useHelpDrawer } from "@/hooks/useHelpDrawer";
 import { Badge, Box, Button, Card, Flex, HStack, Icon, IconButton, Stack, Text } from "@chakra-ui/react";
 import { useParams, usePathname, useRouter } from "next/navigation";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { BsArrowRight, BsChatDots, BsCheckCircle, BsChevronDown, BsChevronUp, BsQuestionCircle } from "react-icons/bs";
 import { useHelpQueues, useHelpQueueAssignments, useStudentVisibleHelpRequests } from "@/hooks/useOfficeHoursRealtime";
@@ -51,32 +51,43 @@ export function FloatingHelpRequestWidget() {
     return pathname.includes("/office-hours");
   }, [pathname]);
 
-  // Get queue with ordinal 0 (default queue)
-  const defaultQueue = useMemo(() => {
-    return allHelpQueues.find((queue) => queue.ordinal === 0);
-  }, [allHelpQueues]);
+  // Check if any available active queue is currently staffed
+  const staffedQueueIds = useMemo(() => {
+    const availableActiveIds = new Set(
+      allHelpQueues.filter((queue) => queue.available && queue.is_active).map((queue) => queue.id)
+    );
+    return new Set(
+      allHelpQueueAssignments
+        .filter(
+          (assignment) =>
+            assignment.is_active && !assignment.ended_at && availableActiveIds.has(assignment.help_queue_id)
+        )
+        .map((assignment) => assignment.help_queue_id)
+    );
+  }, [allHelpQueues, allHelpQueueAssignments]);
 
-  // Check if default queue is staffed
-  const isDefaultQueueStaffed = useMemo(() => {
-    if (!defaultQueue) return false;
-    const activeAssignments = allHelpQueueAssignments.filter((assignment) => assignment.is_active);
-    return activeAssignments.some((assignment) => assignment.help_queue_id === defaultQueue.id);
-  }, [defaultQueue, allHelpQueueAssignments]);
+  const isAnyQueueStaffed = staffedQueueIds.size > 0;
 
-  // Count open help requests
+  // Count active help requests in staffed queues
   const openRequestCount = useMemo(() => {
-    return allHelpRequests.filter((request) => request.status === "open" || request.status === "in_progress").length;
-  }, [allHelpRequests]);
+    return allHelpRequests.filter(
+      (request) =>
+        staffedQueueIds.has(request.help_queue) && (request.status === "open" || request.status === "in_progress")
+    ).length;
+  }, [allHelpRequests, staffedQueueIds]);
 
   // Determine status subtitle for the Get Help button
   const statusSubtitle = useMemo(() => {
-    if (isDefaultQueueStaffed && openRequestCount === 0) {
+    if (!isAnyQueueStaffed) {
+      return null;
+    }
+    if (openRequestCount === 0) {
       return "Staff ready now!";
     } else if (openRequestCount > 0 && openRequestCount < 5) {
       return "Queue is short";
     }
     return null;
-  }, [isDefaultQueueStaffed, openRequestCount]);
+  }, [isAnyQueueStaffed, openRequestCount]);
 
   const tooltipText = "Text chat or video chat with a TA right now!";
 
@@ -155,21 +166,21 @@ export function FloatingHelpRequestWidget() {
     [activeRequest, private_profile_id, helpRequests, studentHelpActivity, allHelpRequestStudents, errorRole]
   );
 
+  // Expanding or minimizing unmounts the button that was pressed, which would drop keyboard
+  // focus to <body>. Move it to the button that replaces it (WCAG 2.4.3).
+  const toggleButtonRef = useRef<HTMLButtonElement>(null);
+  const focusToggleAfterRender = useRef(false);
+
   const handleToggleExpand = useCallback(() => {
+    focusToggleAfterRender.current = true;
     setIsExpanded((prev) => !prev);
   }, []);
 
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === "Enter" || e.key === " ") {
-        if (e.key === " ") {
-          e.preventDefault();
-        }
-        handleToggleExpand();
-      }
-    },
-    [handleToggleExpand]
-  );
+  useEffect(() => {
+    if (!focusToggleAfterRender.current) return;
+    focusToggleAfterRender.current = false;
+    toggleButtonRef.current?.focus();
+  }, [isExpanded]);
 
   // Only show for students when feature is enabled
   if (role.role !== "student" || !featureEnabled || isReadOnly) {
@@ -236,16 +247,15 @@ export function FloatingHelpRequestWidget() {
       <Card.Root>
         <Card.Body p={0}>
           {!isExpanded ? (
-            // Minimized state
+            // Minimized state. Clicking anywhere on the card expands it, but only as a mouse
+            // convenience: the card holds buttons, so it cannot be a button itself (WCAG 4.1.2).
+            // "Expand chat" is the keyboard and screen-reader control.
             <Flex
               align="center"
               gap={3}
               p={4}
               cursor="pointer"
-              role="button"
-              tabIndex={0}
               onClick={handleToggleExpand}
-              onKeyDown={handleKeyDown}
               _hover={{ bg: "bg.subtle" }}
               borderLeftWidth={unreadCount > 0 ? "4px" : "0"}
               borderLeftColor={unreadCount > 0 ? "red.500" : "transparent"}
@@ -313,12 +323,20 @@ export function FloatingHelpRequestWidget() {
                   _dark={{ color: unreadCount > 0 ? "red.400" : undefined }}
                 >
                   {unreadCount > 0 ? (
-                    <>
-                      {unreadCount} unread message{unreadCount !== 1 ? "s" : ""} • Position #
-                      {activeRequest.queuePosition}
-                    </>
-                  ) : (
+                    activeRequest.queuePosition > 0 ? (
+                      <>
+                        {unreadCount} unread message{unreadCount !== 1 ? "s" : ""} • Position #
+                        {activeRequest.queuePosition}
+                      </>
+                    ) : (
+                      <>
+                        {unreadCount} unread message{unreadCount !== 1 ? "s" : ""} • In progress
+                      </>
+                    )
+                  ) : activeRequest.queuePosition > 0 ? (
                     `Position #${activeRequest.queuePosition} in ${activeRequest.queueName}`
+                  ) : (
+                    `In progress in ${activeRequest.queueName}`
                   )}
                 </Text>
               </Stack>
@@ -349,7 +367,9 @@ export function FloatingHelpRequestWidget() {
                   <Icon as={BsArrowRight} />
                 </IconButton>
                 <IconButton
+                  ref={toggleButtonRef}
                   aria-label="Expand chat"
+                  aria-expanded={isExpanded}
                   variant="ghost"
                   size="sm"
                   onClick={(e) => {
@@ -373,9 +393,11 @@ export function FloatingHelpRequestWidget() {
                 bg="bg.subtle"
               >
                 <HStack gap={2} flex="1" minW={0}>
-                  <Badge colorPalette={statusColor} variant="solid" size="sm">
-                    #{activeRequest.queuePosition}
-                  </Badge>
+                  {activeRequest.queuePosition > 0 && (
+                    <Badge colorPalette={statusColor} variant="solid" size="sm">
+                      #{activeRequest.queuePosition}
+                    </Badge>
+                  )}
                   <Text fontWeight="semibold" fontSize="sm" truncate>
                     {activeRequest.queueName}
                   </Text>
@@ -403,7 +425,14 @@ export function FloatingHelpRequestWidget() {
                   >
                     <Icon as={BsArrowRight} />
                   </IconButton>
-                  <IconButton aria-label="Minimize" variant="ghost" size="sm" onClick={handleToggleExpand}>
+                  <IconButton
+                    ref={toggleButtonRef}
+                    aria-label="Minimize"
+                    aria-expanded={isExpanded}
+                    variant="ghost"
+                    size="sm"
+                    onClick={handleToggleExpand}
+                  >
                     <Icon as={BsChevronDown} />
                   </IconButton>
                 </HStack>

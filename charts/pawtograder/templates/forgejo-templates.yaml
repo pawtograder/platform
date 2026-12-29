@@ -1,7 +1,7 @@
 {{- if .Values.forgejo.enabled }}
 {{- $cmName := printf "%s-forgejo-templates" .Release.Name }}
-{{- $redirect := and .Values.forgejo.signInRedirect (include "pawtograder.forgejo.hasPawtograderSource" .) }}
-{{- /* Checked even with the redirect off: without the rm branch a header copied earlier stays on the volume. */}}
+{{- $hasSource := include "pawtograder.forgejo.hasPawtograderSource" . }}
+{{- /* Checked even without the login source: without the rm branch a header copied earlier stays on the volume. */}}
 {{- $volume := false }}
 {{- range .Values.forgejo.extraVolumes }}{{ if eq (dig "configMap" "name" "" .) $cmName }}{{ $volume = .name }}{{ end }}{{ end }}
 {{- $mount := false }}
@@ -18,9 +18,13 @@ metadata:
   labels:
     {{- include "pawtograder.labels" . | nindent 4 }}
     app.kubernetes.io/component: forgejo
-{{- if $redirect }}
+{{- if $hasSource }}
 data:
   header.tmpl: |
+    <script>
+      window.__pawtograderSignOutOrigins = {{ include "pawtograder.sso.allowedReturnOriginsList" . }};
+      window.__pawtograderSignInRedirect = {{ ternary "true" "false" .Values.forgejo.signInRedirect }};
+    </script>
     {{- .Files.Get "files/forgejo/header.tmpl" | trim | nindent 4 }}
 {{- end }}
 {{- end }}

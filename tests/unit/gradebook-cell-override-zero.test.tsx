@@ -188,13 +188,25 @@ describe("GradebookCell — score_override === 0 and score === 0 handling (H-2)"
   });
 
   it("does not show the override indicator or override tooltip when score_override is null and not excused", () => {
-    mockStudentCell = makeCell({ score: 0, score_override: null, is_excused: false });
+    mockStudentCell = makeCell({ score: 0, score_override: null, is_excused: false, released: true });
 
     renderCell();
 
     expect(screen.queryByText("*")).not.toBeInTheDocument();
     fireEvent.mouseEnter(screen.getByRole("gridcell"));
     expect(screen.queryByTestId("gradebook-cell-tooltip")).not.toBeInTheDocument();
+  });
+
+  it("shows unreleased visibility advice without override indicator or override text when score is 0 and unreleased", () => {
+    mockStudentCell = makeCell({ score: 0, score_override: null, is_excused: false, released: false });
+
+    renderCell();
+
+    expect(screen.queryByText("*")).not.toBeInTheDocument();
+    fireEvent.mouseEnter(screen.getByRole("gridcell"));
+    const tooltip = screen.getByTestId("gradebook-cell-tooltip");
+    expect(tooltip).toHaveTextContent("Students currently see: In Progress (not yet released).");
+    expect(tooltip).not.toHaveTextContent(/overridden/i);
   });
 
   it("keeps the override indicator visible alongside the incomplete-values indicator on calculated cells", () => {

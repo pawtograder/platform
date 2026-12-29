@@ -15,6 +15,7 @@ import {
   buildSubmissionHref,
   computeDeletionTotals,
   formatCommentLocation,
+  formatRegradeDecisionSummary,
   type RubricCheckDeletionImpact,
   type RubricCheckDeletionPreview
 } from "@/lib/rubric/deletionReport";
@@ -196,9 +197,9 @@ export function ConfirmRubricCheckDeleteDialog({
             <Alert status="warning" title="Confirming will remove existing grading comments and recompute scores">
               <VStack align="start" gap={1.5} fontSize="sm">
                 <Text>
-                  Deleting these rubric check{totals.checkCount === 1 ? "" : "s"} will soft-delete all active grading
-                  comments listed below, detach them from the deleted check{totals.checkCount === 1 ? "" : "s"}, and
-                  recompute affected submission scores.
+                  Deleting {totals.checkCount === 1 ? "this" : "these"} rubric check{totals.checkCount === 1 ? "" : "s"}{" "}
+                  will soft-delete all active grading comments listed below, detach them from the deleted check
+                  {totals.checkCount === 1 ? "" : "s"}, and recompute affected submission scores.
                 </Text>
                 {totals.releasedSubmissionCount > 0 && (
                   <Text fontWeight="semibold" color="fg.error">
@@ -207,11 +208,34 @@ export function ConfirmRubricCheckDeleteDialog({
                     will change immediately when you confirm.
                   </Text>
                 )}
-                {(totals.activeRegradeCount > 0 || totals.bareRegradeCount > 0) && (
+                {totals.openRegradeCount > 0 && (
                   <Text>
-                    {totals.activeRegradeCount + totals.bareRegradeCount} active regrade request
-                    {totals.activeRegradeCount + totals.bareRegradeCount === 1 ? "" : "s"} linked to these check
-                    {totals.checkCount === 1 ? "" : "s"} will be automatically resolved.
+                    {totals.openRegradeCount} open regrade request
+                    {totals.openRegradeCount === 1 ? "" : "s"} linked to {totals.checkCount === 1 ? "this" : "these"}{" "}
+                    check{totals.checkCount === 1 ? "" : "s"} will be automatically resolved.
+                  </Text>
+                )}
+                {totals.escalatedRegradeCount > 0 && (
+                  <Text fontWeight="semibold" color="fg.error">
+                    {totals.escalatedRegradeCount} escalated regrade request
+                    {totals.escalatedRegradeCount === 1 ? "" : "s"} linked to{" "}
+                    {totals.checkCount === 1 ? "this" : "these"} check{totals.checkCount === 1 ? "" : "s"} will remain
+                    escalated and be flagged as targeting a removed rubric check.
+                  </Text>
+                )}
+                {totals.resolvedRegradeCount > 0 && (
+                  <Text fontWeight="semibold" color="fg.error">
+                    {totals.resolvedRegradeCount} resolved regrade decision
+                    {totals.resolvedRegradeCount === 1 ? "" : "s"} linked to{" "}
+                    {totals.checkCount === 1 ? "this" : "these"} check{totals.checkCount === 1 ? "" : "s"} will be
+                    undone and flagged for follow-up.
+                  </Text>
+                )}
+                {totals.closedRegradeCount > 0 && (
+                  <Text fontWeight="semibold" color="fg.error">
+                    {totals.closedRegradeCount} closed regrade decision
+                    {totals.closedRegradeCount === 1 ? "" : "s"} linked to {totals.checkCount === 1 ? "this" : "these"}{" "}
+                    check{totals.checkCount === 1 ? "" : "s"} will be undone.
                   </Text>
                 )}
                 <Text color="fg.muted">
@@ -333,12 +357,38 @@ export function ConfirmRubricCheckDeleteDialog({
                                 {check.released_submission_count} released
                               </Badge>
                             )}
-                            {check.active_regrade_request_count > 0 && (
-                              <Badge size="sm" colorPalette="orange" variant="subtle">
-                                {check.active_regrade_request_count} open regrade
-                                {check.active_regrade_request_count === 1 ? "" : "s"}
-                              </Badge>
-                            )}
+                            {(() => {
+                              const checkEscalated = check.escalated_regrade_request_count ?? 0;
+                              const checkResolved = check.resolved_regrade_request_count ?? 0;
+                              const checkClosed = check.closed_regrade_request_count ?? 0;
+                              const checkOpen =
+                                check.open_regrade_request_count ??
+                                Math.max(0, check.active_regrade_request_count - checkEscalated);
+                              return (
+                                <>
+                                  {checkOpen > 0 && (
+                                    <Badge size="sm" colorPalette="orange" variant="subtle">
+                                      {checkOpen} open regrade{checkOpen === 1 ? "" : "s"}
+                                    </Badge>
+                                  )}
+                                  {checkEscalated > 0 && (
+                                    <Badge size="sm" colorPalette="red" variant="subtle">
+                                      {checkEscalated} escalated regrade{checkEscalated === 1 ? "" : "s"}
+                                    </Badge>
+                                  )}
+                                  {checkResolved > 0 && (
+                                    <Badge size="sm" colorPalette="purple" variant="subtle">
+                                      {checkResolved} resolved regrade{checkResolved === 1 ? "" : "s"}
+                                    </Badge>
+                                  )}
+                                  {checkClosed > 0 && (
+                                    <Badge size="sm" colorPalette="gray" variant="subtle">
+                                      {checkClosed} closed regrade{checkClosed === 1 ? "" : "s"}
+                                    </Badge>
+                                  )}
+                                </>
+                              );
+                            })()}
                           </HStack>
                         </Collapsible.Trigger>
                         <Collapsible.Content>
@@ -377,7 +427,7 @@ export function ConfirmRubricCheckDeleteDialog({
                                             )}
                                             <Icon as={LuExternalLink} boxSize={3} />
                                           </Link>
-                                          <HStack gap={1}>
+                                          <HStack gap={1} flexWrap="wrap">
                                             {app.review_released && (
                                               <Badge size="xs" colorPalette="red" variant="subtle">
                                                 Released
@@ -386,6 +436,24 @@ export function ConfirmRubricCheckDeleteDialog({
                                             {!app.is_active && (
                                               <Badge size="xs" colorPalette="gray" variant="outline">
                                                 Older submission
+                                              </Badge>
+                                            )}
+                                            {app.regrade_request && (
+                                              <Badge
+                                                size="xs"
+                                                colorPalette={
+                                                  app.regrade_request.status === "escalated"
+                                                    ? "red"
+                                                    : app.regrade_request.status === "resolved" ||
+                                                        app.regrade_request.status === "closed"
+                                                      ? "purple"
+                                                      : "orange"
+                                                }
+                                                variant="subtle"
+                                              >
+                                                <ReportBlock>
+                                                  {formatRegradeDecisionSummary(app.regrade_request)}
+                                                </ReportBlock>
                                               </Badge>
                                             )}
                                           </HStack>

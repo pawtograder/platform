@@ -3,6 +3,14 @@ import Papa from "papaparse";
 
 export type RubricCheckCommentType = "submission" | "file" | "artifact";
 
+export type RubricCheckCommentRegrade = {
+  regrade_request_id: number;
+  status: string;
+  initial_points: number | null;
+  resolved_points: number | null;
+  closed_points: number | null;
+};
+
 export type RubricCheckCommentApplication = {
   submission_id: number;
   submission_ordinal: number | null;
@@ -22,6 +30,7 @@ export type RubricCheckCommentApplication = {
   points: number | null;
   comment_text: string;
   created_at: string;
+  regrade_request?: RubricCheckCommentRegrade | null;
 };
 
 export type RubricCheckBareRegradeRequest = {
@@ -47,6 +56,10 @@ export type RubricCheckDeletionImpact = {
   comment_count: number;
   released_submission_count: number;
   active_regrade_request_count: number;
+  open_regrade_request_count?: number;
+  escalated_regrade_request_count?: number;
+  resolved_regrade_request_count?: number;
+  closed_regrade_request_count?: number;
   bare_regrade_request_count: number;
   applications: RubricCheckCommentApplication[];
   bare_regrade_requests: RubricCheckBareRegradeRequest[];
@@ -76,6 +89,11 @@ export type DeletionImpactTotals = {
   commentCount: number;
   releasedSubmissionCount: number;
   activeRegradeCount: number;
+  openRegradeCount: number;
+  escalatedRegradeCount: number;
+  resolvedRegradeCount: number;
+  closedRegradeCount: number;
+  totalAffectedRegradeCount: number;
   bareRegradeCount: number;
   distinctGraderCount: number;
 };
@@ -98,6 +116,7 @@ export type GraderFollowUpItem = {
   artifact_name: string | null;
   points: number | null;
   comment_text: string;
+  regrade_request?: RubricCheckCommentRegrade | null;
 };
 
 export type GraderFollowUpGroup = {
@@ -160,6 +179,9 @@ export function extractActiveItemKeys(preview: RubricCheckDeletionPreview): stri
   for (const check of preview.checks) {
     for (const app of check.applications) {
       keys.add(`${app.comment_type}:${app.comment_id}`);
+      if (app.regrade_request) {
+        keys.add(`comment_regrade:${app.regrade_request.regrade_request_id}:${app.regrade_request.status}`);
+      }
     }
     for (const req of check.bare_regrade_requests) {
       keys.add(`bare_regrade:${req.regrade_request_id}`);
@@ -174,12 +196,31 @@ export function computeDeletionTotals(checks: RubricCheckDeletionImpact[]): Dele
   const graderKeys = new Set<string>();
   let commentCount = 0;
   let activeRegradeCount = 0;
+  let openRegradeCount = 0;
+  let escalatedRegradeCount = 0;
+  let resolvedRegradeCount = 0;
+  let closedRegradeCount = 0;
   let bareRegradeCount = 0;
 
   for (const check of checks) {
     commentCount += check.comment_count;
     activeRegradeCount += check.active_regrade_request_count;
     bareRegradeCount += check.bare_regrade_request_count;
+    const bareEscalated = check.bare_regrade_requests.filter((r) => r.status === "escalated").length;
+    const escalated = check.escalated_regrade_request_count ?? bareEscalated;
+    const resolved = check.resolved_regrade_request_count ?? 0;
+    const closed = check.closed_regrade_request_count ?? 0;
+    // Newer RPC payloads provide split counts already deduplicated across comment-backed and bare
+    // requests. Legacy RPC payloads already include bare requests inside active_regrade_request_count,
+    // so take max(active, bare) rather than summing to avoid double-counting bare requests.
+    const open =
+      check.open_regrade_request_count !== undefined
+        ? check.open_regrade_request_count
+        : Math.max(0, Math.max(check.active_regrade_request_count, check.bare_regrade_request_count) - escalated);
+    openRegradeCount += open;
+    escalatedRegradeCount += escalated;
+    resolvedRegradeCount += resolved;
+    closedRegradeCount += closed;
     for (const app of check.applications) {
       submissionIds.add(app.submission_id);
       if (app.review_released) releasedSubmissionIds.add(app.submission_id);
@@ -196,9 +237,38 @@ export function computeDeletionTotals(checks: RubricCheckDeletionImpact[]): Dele
     commentCount,
     releasedSubmissionCount: releasedSubmissionIds.size,
     activeRegradeCount,
+    openRegradeCount,
+    escalatedRegradeCount,
+    resolvedRegradeCount,
+    closedRegradeCount,
+    totalAffectedRegradeCount: openRegradeCount + escalatedRegradeCount + resolvedRegradeCount + closedRegradeCount,
     bareRegradeCount,
     distinctGraderCount: graderKeys.size
   };
+}
+
+export function formatRegradeDecisionSummary(regrade: RubricCheckCommentRegrade): string {
+  const statusLabel =
+    regrade.status === "resolved"
+      ? "Regrade resolved"
+      : regrade.status === "escalated"
+        ? "Regrade escalated"
+        : regrade.status === "closed"
+          ? "Regrade closed"
+          : regrade.status === "opened"
+            ? "Open regrade"
+            : "Draft regrade";
+
+  const finalPoints =
+    regrade.status === "closed" && regrade.closed_points != null ? regrade.closed_points : regrade.resolved_points;
+  if (regrade.initial_points != null && finalPoints != null) {
+    const delta = Math.round((finalPoints - regrade.initial_points) * 1e6) / 1e6;
+    if (delta !== 0) {
+      const signed = delta > 0 ? `+${delta}` : `${delta}`;
+      return `${statusLabel} (${signed} pts, ${regrade.initial_points} \u2192 ${finalPoints})`;
+    }
+  }
+  return statusLabel;
 }
 
 export function groupDeletionsByGrader(checks: RubricCheckDeletionImpact[]): GraderFollowUpGroup[] {
@@ -251,7 +321,8 @@ export function groupDeletionsByGrader(checks: RubricCheckDeletionImpact[]): Gra
         line: app.line,
         artifact_name: app.artifact_name,
         points: app.points,
-        comment_text: app.comment_text
+        comment_text: app.comment_text,
+        ...(app.regrade_request ? { regrade_request: app.regrade_request } : {})
       });
     }
   }
@@ -331,7 +402,8 @@ export function formatGraderFollowUpMessage(
     const checkSummary = items
       .map((item) => {
         const pts = item.points != null ? ` (${item.points} pts)` : "";
-        return `${item.check_name}${pts}`;
+        const regradeNote = item.regrade_request ? ` [${formatRegradeDecisionSummary(item.regrade_request)}]` : "";
+        return `${item.check_name}${pts}${regradeNote}`;
       })
       .join(", ");
     lines.push(`- ${first.student_or_group_name}${ordinal}${releasedTag} \u2014 ${checkSummary}`);
@@ -369,6 +441,26 @@ export function formatFullDeletionReportMarkdown(
     lines.push(`> Note: ${totals.releasedSubmissionCount} affected submission(s) had already-released grades.`);
     lines.push(``);
   }
+  if (totals.resolvedRegradeCount > 0 || totals.escalatedRegradeCount > 0 || totals.closedRegradeCount > 0) {
+    const parts: string[] = [];
+    if (totals.resolvedRegradeCount > 0) {
+      parts.push(
+        `${totals.resolvedRegradeCount} resolved regrade decision${totals.resolvedRegradeCount === 1 ? "" : "s"} undone`
+      );
+    }
+    if (totals.closedRegradeCount > 0) {
+      parts.push(
+        `${totals.closedRegradeCount} closed regrade decision${totals.closedRegradeCount === 1 ? "" : "s"} undone`
+      );
+    }
+    if (totals.escalatedRegradeCount > 0) {
+      parts.push(
+        `${totals.escalatedRegradeCount} escalated regrade request${totals.escalatedRegradeCount === 1 ? "" : "s"} affected`
+      );
+    }
+    lines.push(`> Regrade impact: ${parts.join(", ")}.`);
+    lines.push(``);
+  }
 
   lines.push(`## Follow-Up by Grader`, ``);
   for (const group of byGrader) {
@@ -382,9 +474,10 @@ export function formatFullDeletionReportMarkdown(
       const ordinal = item.submission_ordinal != null ? ` #${item.submission_ordinal}` : "";
       const releasedTag = item.review_released ? " **[Released]**" : "";
       const pts = item.points != null ? ` (${item.points} pts)` : "";
+      const regradeNote = item.regrade_request ? ` [${formatRegradeDecisionSummary(item.regrade_request)}]` : "";
       const location = formatCommentLocation(item);
       lines.push(
-        `- [${item.student_or_group_name}${ordinal}](${url})${releasedTag} \u2014 **${item.check_name}**${pts} \u00b7 ${location}`
+        `- [${item.student_or_group_name}${ordinal}](${url})${releasedTag} \u2014 **${item.check_name}**${pts}${regradeNote} \u00b7 ${location}`
       );
     }
     lines.push(``);
@@ -442,8 +535,8 @@ export function formatDeletedChecksCsv(
         location: formatCommentLocation(app),
         comment_points: app.points ?? "",
         comment_text: app.comment_text,
-        regrade_request_id: "",
-        regrade_status: "",
+        regrade_request_id: app.regrade_request?.regrade_request_id ?? "",
+        regrade_status: app.regrade_request?.status ?? "",
         regrade_assignee_name: "",
         regrade_assignee_email: "",
         submission_url: buildSubmissionHref(context.courseId, context.assignmentId, app.submission_id, context.origin)

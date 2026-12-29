@@ -198,8 +198,12 @@ runs:
           # holds only this download cannot.
           bao_bin="$RUNNER_TEMP/bao-bin"
           mkdir -p "$bao_bin"
-          curl -fsSL "https://github.com/openbao/openbao/releases/download/v${BAO_VERSION}/bao_${BAO_VERSION}_Linux_x86_64.tar.gz" \
-            | tar -xz -C "$bao_bin" bao
+          bao_tgz="$RUNNER_TEMP/bao_${BAO_VERSION}.tar.gz"
+          curl -fsSL --retry 4 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 120 \
+            -o "$bao_tgz" \
+            "https://github.com/openbao/openbao/releases/download/v${BAO_VERSION}/bao_${BAO_VERSION}_Linux_x86_64.tar.gz"
+          tar -xzf "$bao_tgz" -C "$bao_bin" bao
+          rm -f "$bao_tgz"
           chmod +x "$bao_bin/bao"
           # Both are needed: `export` covers the rest of THIS step, and
           # $GITHUB_PATH covers later steps in the calling job. Without the

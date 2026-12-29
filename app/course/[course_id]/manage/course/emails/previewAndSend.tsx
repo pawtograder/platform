@@ -5,7 +5,7 @@ import { IoMdClose } from "react-icons/io";
 import { useParams } from "next/navigation";
 import { SetStateAction, useMemo, useState } from "react";
 import { CreatableSelect, Select } from "chakra-react-select";
-import { UserRoleWithUserDetails } from "./page";
+import type { UserRoleWithUserDetails } from "@/lib/emailAudience";
 import { ToggleTip } from "@/components/ui/toggle-tip";
 import { LuInfo } from "react-icons/lu";
 import { toaster } from "@/components/ui/toaster";

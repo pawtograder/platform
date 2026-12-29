@@ -307,14 +307,20 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
       );
     }
 
-    const { error } = await supabase
-      .from("autograder")
-      .update({
-        config: asObj
-      })
-      .eq("id", autograder.id)
-      .single();
-    if (error) {
+    // Route manual config writes through the same revision-incrementing RPC as push webhooks and
+    // background setup (p_require_grader_repo_match: false because AutograderPage validates the
+    // newly chosen repo before persisting grader_repo). This ensures a concurrent push webhook
+    // cannot stamp an older push SHA onto a manually saved config.
+    const { data: applyData, error } = await adminSupabase.rpc("apply_autograder_solution_config", {
+      p_assignment_id: autograder.id,
+      p_grader_repo: new_repo,
+      p_config: asObj,
+      p_autograder_points: null,
+      p_advance_sha: false,
+      p_require_grader_repo_match: false
+    });
+    const applyStatus = (applyData as { status?: string } | null)?.status;
+    if (error || applyStatus !== "applied") {
       return {
         message: "Error updating autograder config"
       };

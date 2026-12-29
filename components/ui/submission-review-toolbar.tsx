@@ -29,7 +29,7 @@ import {
 
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Tooltip } from "@/components/ui/tooltip";
-import { useClassProfiles, useIsGraderOrInstructor, useIsStudent } from "@/hooks/useClassProfiles";
+import { useClassProfiles, useIsGraderOrInstructor, useIsReadOnly, useIsStudent } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembersLoadState } from "@/hooks/useCourseController";
 import {
   useAllCommentsForReview,
@@ -47,7 +47,8 @@ import {
   useMissingRubricChecksForActiveReview,
   useSetActiveReviewAssignmentId,
   useSetActiveSubmissionReviewId,
-  useSetIgnoreAssignedReview
+  useSetIgnoreAssignedReview,
+  useStaffSelfReviewEditLock
 } from "@/hooks/useSubmissionReview";
 import { useSubmissionNavigation } from "@/hooks/useNextIncompleteReview";
 import {
@@ -531,6 +532,8 @@ export function CompleteReviewAssignmentButton({ size = "md" }: { size?: "sm" | 
   const assignmentSubmissionReview = useSubmissionReview(reviewAssignment?.submission_review_id);
   const [isLoading, setIsLoading] = useState(false);
   const { canGoToNext, afterCompletion } = useAfterCompletion();
+  // Viewing the course as a student: the database lets only the assignee complete their own review.
+  const isReadOnly = useIsReadOnly();
 
   // gradeTargetsBlocked added for the same reason as CompleteReviewButton: the missing_* checks
   // below are always arrays and so never gated anything.
@@ -542,6 +545,16 @@ export function CompleteReviewAssignmentButton({ size = "md" }: { size?: "sm" | 
       <Button size={size} variant="surface" loading={!reviewAssignment?.completed_at}>
         {reviewAssignment?.completed_at ? "Review Assignment Completed" : "Complete Review Assignment"}
       </Button>
+    );
+  }
+
+  if (isReadOnly) {
+    return (
+      <Tooltip content="You are viewing the course as a student. Only the student can complete their own review.">
+        <Button size={size} variant="surface" disabled>
+          Complete Review Assignment
+        </Button>
+      </Tooltip>
     );
   }
 
@@ -612,6 +625,7 @@ export function CompleteReviewButton() {
     unassigned_assign_to_student_parts
   } = useMissingRubricChecksForActiveReview();
   const activeSubmissionReview = useActiveSubmissionReview();
+  const { isLocked: isLockedByStaffSelfReviewGuard } = useStaffSelfReviewEditLock(activeSubmissionReview?.rubric_id);
   const [isLoading, setIsLoading] = useState(false);
   const { canGoToNext, afterCompletion } = useAfterCompletion(activeSubmissionReview?.id);
 
@@ -673,6 +687,16 @@ export function CompleteReviewButton() {
       <Button variant="surface" loading disabled>
         Complete Review
       </Button>
+    );
+  }
+
+  if (isLockedByStaffSelfReviewGuard) {
+    return (
+      <Tooltip content="Unlock the student self-review in the rubric sidebar before completing it.">
+        <Button variant="surface" disabled>
+          Complete Review
+        </Button>
+      </Tooltip>
     );
   }
 

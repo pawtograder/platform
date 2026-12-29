@@ -19,6 +19,8 @@ import micromatch from "npm:micromatch";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { resolveEmptySubmissionVerdict } from "./emptySubmissionVerdict.ts";
 import { END_TO_END_REPO_PREFIX } from "./GitHubWrapper.ts";
+import { isGroupsOnlyIndividualSubmissionRejected } from "./groupSubmissionPolicy.ts";
+import { deleteRejectedSubmissionReviewAssignments } from "./rejectedSubmissionCleanup.ts";
 import type { PawtograderConfig } from "./PawtograderYml.d.ts";
 import { type GitProviderName, ilikeLiteral } from "./RepoPush.ts";
 import {
@@ -95,6 +97,12 @@ export async function createPushDirectSubmission(
      */
     lateTokenPolicy: { maxLateTokens: number; requireTokensBeforeDueDate: boolean; classLateTokensPerStudent: number };
     /**
+     * The assignment's `group_config` (`'individual' | 'groups' | 'both'`). When `'groups'`,
+     * pushes to a non-group (individual) student repository are rejected before due-date /
+     * late-token evaluation so ungrouped students cannot submit via stray solo repos (#1195).
+     */
+    groupConfig?: string | null;
+    /**
      * The pusher is course staff pushing to a repository that is their own — the Instructor Test
      * Assignment case. The Actions path exempts staff-triggered submissions from the deadline,
      * token and empty-submission gates, and this path must do the same or a repo-only test
@@ -104,8 +112,62 @@ export async function createPushDirectSubmission(
     scope: Sentry.Scope;
   }
 ): Promise<void> {
-  const { allowNotGradedSubmissions, permitEmptySubmissions, lateTokenPolicy, actorIsStaffOwner, scope } = opts;
+  const { allowNotGradedSubmissions, permitEmptySubmissions, lateTokenPolicy, groupConfig, actorIsStaffOwner, scope } =
+    opts;
   const { repoName, sha } = push;
+
+  // Groups-only assignments reject pushes to individual student repositories before
+  // calculating due dates, spending automatic late tokens, or inserting a submission (#1195).
+  // Staff pushing to their own test repo (actorIsStaffOwner) remains allowed.
+  if (
+    isGroupsOnlyIndividualSubmissionRejected({
+      groupConfig,
+      assignmentGroupId: studentRepo.assignment_group_id,
+      isStaffBypass: actorIsStaffOwner
+    })
+  ) {
+    scope.setTag("skipped_reason", "groups_only_individual_repo");
+    scope.setTag("push_direct_submission_skipped", "groups_only_individual_repo");
+    console.log(
+      `Skipping push-direct submission for ${repoName}@${sha}: assignment ${studentRepo.assignment_id} ` +
+        `requires group submissions (group_config='groups'), but repository ${studentRepo.id} is an individual repo`
+    );
+    return;
+  }
+
+  // Once the owner of an individual repository has joined a group for the assignment, its pushes
+  // create no submission: the submissions insert trigger refuses an individual row then (the
+  // "group_transition" 23514 skip below), and the Actions path refuses the run. Checked here, before
+  // the due date and any late-token spend, so the skip never costs a token (an individual token is
+  // not theirs to spend either: apply_late_token_extension refuses it, reason "in_group"). Staff
+  // pushing to their own repository are exempt, as above.
+  if (
+    !actorIsStaffOwner &&
+    groupConfig !== "individual" &&
+    studentRepo.profile_id &&
+    !studentRepo.assignment_group_id
+  ) {
+    const { data: teamMembership, error: teamMembershipError } = await adminSupabase
+      .from("assignment_groups_members")
+      .select("assignment_group_id")
+      .eq("assignment_id", studentRepo.assignment_id)
+      .eq("profile_id", studentRepo.profile_id)
+      .limit(1)
+      .maybeSingle();
+    if (teamMembershipError) {
+      Sentry.captureException(teamMembershipError, scope);
+      throw teamMembershipError;
+    }
+    if (teamMembership) {
+      scope.setTag("push_direct_submission_skipped", "group_transition");
+      console.log(
+        `Skipping push-direct submission for ${repoName}@${sha}: the owner of individual repository ` +
+          `${studentRepo.id} is in group ${teamMembership.assignment_group_id} for assignment ${studentRepo.assignment_id}`
+      );
+      return;
+    }
+  }
+
   const isNotGraded = push.headCommitMessage.toUpperCase().includes("#NOT-GRADED");
 
   // Resolve a profile id for the due-date calculation. For group repos use any
@@ -171,7 +233,7 @@ export async function createPushDirectSubmission(
   // submissions_repository_id_sha_run_unique carries the same key, so the insert below agrees.
   const { data: existing, error: existingErr } = await adminSupabase
     .from("submissions")
-    .select("id, is_active, is_not_graded, ingestion_pending, created_at")
+    .select("id, is_active, is_not_graded, is_staged, ingestion_pending, created_at")
     .eq("repository_id", studentRepo.id)
     .eq("repository", repoName)
     .eq("sha", sha)
@@ -221,15 +283,6 @@ export async function createPushDirectSubmission(
   // the branches further down, and it costs one query either way.
   const existingRejectionType =
     existing && !existingIsIncomplete ? await getRejectionErrorType(adminSupabase, existing.id) : null;
-  if (existing && existingRejectionType === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE) {
-    // RecoverEmptyRejections.ts is actively rewriting this submission's files. Do not strip them
-    // or promote a half-written row; ask the host to redeliver once recovery finishes.
-    scope.setTag("push_direct_submission_skipped", "recovery_in_progress");
-    throw new Error(
-      `Push-direct submission ${existing.id} for ${repoName}@${sha} is currently being recovered; ` +
-        `rejecting this delivery so it is retried once recovery completes`
-    );
-  }
 
   // The automatic late-token spend, AFTER the idempotency lookup rather than before it.
   //
@@ -254,7 +307,12 @@ export async function createPushDirectSubmission(
   // apply_late_token_extension would happily add a positive extension that offsets it and report
   // success. Spending their tokens to undo their own finalization — and to activate a submission
   // after the one their self-review is tied to — is not something the token policy is for.
-  const mayRecordSubmission = !existing || existingIsIncomplete || existingRejectionType === "after_due_date";
+  //
+  // A retained `finalized_early` rejection is about timing too: once an instructor reopens the
+  // submission, the same commit may be recorded.
+  const isRetryableTimingRejection =
+    existingRejectionType === "after_due_date" || existingRejectionType === "finalized_early";
+  const mayRecordSubmission = !existing || existingIsIncomplete || isRetryableTimingRejection;
   // Why the push ended up uncovered, for the student-facing rejection below. "You have no late
   // tokens left" is only true when the balance was actually consulted and came up short. The
   // assignment may offer no tokens, the policy may decline to spend them automatically
@@ -272,26 +330,35 @@ export async function createPushDirectSubmission(
           ? "not_automatic"
           : "exhausted";
   let stillLate = isLate;
-  if (isLate && mayRecordSubmission) {
-    if (await hasFinalizedEarly(adminSupabase, studentRepo, scope)) {
+  // Early finalization is checked whether or not the push is late (for students' gradable pushes):
+  // a delayed delivery of a push made just before finalizing is on time, yet must not displace the
+  // finalized submission. It stays separate from `stillLate` so such a push is reported as
+  // finalized, not late. The deadline is the finalization's moment, so a later push is both.
+  const finalizedEarly =
+    !actorIsStaffOwner && !isNotGraded ? await hasFinalizedEarly(adminSupabase, studentRepo, scope) : false;
+  if (finalizedEarly) {
+    scope.setTag("push_direct_finalized_early", "true");
+    lateTokenOutcome = "finalized_early";
+  } else if (isLate && mayRecordSubmission) {
+    const tokenResult = await applyAutomaticLateTokens({
+      adminSupabase,
+      studentRepo,
+      profileId,
+      pushTime,
+      finalDueDate,
+      lateTokenPolicy,
+      scope
+    });
+    if (tokenResult === "applied") {
+      stillLate = false;
+      scope.setTag("push_direct_late_token_applied", "true");
+    } else if (tokenResult === "finalized_early") {
+      // Finalized between hasFinalizedEarly and the RPC, which checks under the exception lock.
       scope.setTag("push_direct_finalized_early", "true");
       lateTokenOutcome = "finalized_early";
-    } else {
-      const extended = await applyAutomaticLateTokens({
-        adminSupabase,
-        studentRepo,
-        profileId,
-        pushTime,
-        finalDueDate,
-        lateTokenPolicy,
-        scope
-      });
-      if (extended) {
-        stillLate = false;
-        scope.setTag("push_direct_late_token_applied", "true");
-      }
     }
   }
+  const blockedByDeadlineOrFinalization = stillLate || finalizedEarly;
 
   if (existing && existingIsIncomplete) {
     scope.setTag("push_direct_incomplete_row_resumed", String(existing.id));
@@ -320,7 +387,7 @@ export async function createPushDirectSubmission(
     // commit to be graded at all. Checked before the is_active branch, because such a row is
     // normally inactive and would otherwise be handed to the promotion path, which refuses every
     // rejection type and returns.
-    if (existingRejectionType === "after_due_date" && !stillLate) {
+    if (isRetryableTimingRejection && !blockedByDeadlineOrFinalization) {
       scope.setTag("push_direct_deadline_rejection_retried", String(existing.id));
       console.log(
         `Reprocessing ${repoName}@${sha}: its earlier rejection was for the deadline, which the current deadline ` +
@@ -350,16 +417,7 @@ export async function createPushDirectSubmission(
       // duplicate would not.
       if (existingRejectionType) {
         try {
-          if (existingRejectionType === "empty_submission") {
-            await withEmptySubmissionCleanupLease(
-              adminSupabase,
-              existing.id,
-              () => removeRejectedSubmissionFiles(adminSupabase, existing.id),
-              { skipIfNoFiles: true }
-            );
-          } else {
-            await removeRejectedSubmissionFiles(adminSupabase, existing.id);
-          }
+          await removeRejectedSubmissionFiles(adminSupabase, existing.id);
         } catch (e) {
           scope.setTag("rejected_submission_file_cleanup_failed", String(existing.id));
           Sentry.captureException(e, scope);
@@ -379,10 +437,13 @@ export async function createPushDirectSubmission(
       // correct here rather than a guess. Subject to the SAME deadline as a new submission:
       // promoting an earlier commit changes which submission is graded, so a force-push after the
       // cutoff must not do it when a post-deadline push cannot create one.
-      if (stillLate) {
-        scope.setTag("force_push_promote_skipped", "after_due_date");
+      if (blockedByDeadlineOrFinalization) {
+        const blockedByFinalization = finalizedEarly && !stillLate;
+        scope.setTag("force_push_promote_skipped", blockedByFinalization ? "finalized_early" : "after_due_date");
         console.log(
-          `Not promoting submission ${existing.id} for ${repoName}@${sha}: the force-push arrived after the due date`
+          blockedByFinalization
+            ? `Not promoting submission ${existing.id} for ${repoName}@${sha}: the submitter finalized early`
+            : `Not promoting submission ${existing.id} for ${repoName}@${sha}: the force-push arrived after the due date`
         );
         // Refusing to promote is not the same as having nothing to do, and this branch used to
         // return straight out. That made it a dead end for the redelivery a rejection asks for:
@@ -400,7 +461,14 @@ export async function createPushDirectSubmission(
         });
         return;
       }
-      await promoteSubmissionForCurrentHead(adminSupabase, studentRepo, existing, push, scope);
+      await promoteSubmissionForCurrentHead(
+        adminSupabase,
+        studentRepo,
+        existing,
+        push,
+        Boolean(actorIsStaffOwner),
+        scope
+      );
       // Promotion is allowed to REFUSE — a retained rejection or an is_not_graded row is not
       // something to make active — and a refusal leaves the same hole the late branch above
       // repairs. A retained oversized or empty rejection is deactivated but keeps its grading
@@ -429,14 +497,7 @@ export async function createPushDirectSubmission(
       // row is the durable marker that makes this recognisable.
       scope.setTag("push_direct_retry_failed_deactivation", String(existing.id));
       console.log(`Retrying the deactivation of rejected submission ${existing.id} for ${repoName}@${sha}`);
-      const deactivated =
-        existingRejectionType === "empty_submission"
-          ? ((
-              await withEmptySubmissionCleanupLease(adminSupabase, existing.id, () =>
-                restorePreviousThenRetire(adminSupabase, studentRepo, existing.id, scope, "deactivate")
-              )
-            ).value ?? true)
-          : await restorePreviousThenRetire(adminSupabase, studentRepo, existing.id, scope, "deactivate");
+      const deactivated = await restorePreviousThenRetire(adminSupabase, studentRepo, existing.id, scope, "deactivate");
       if (!deactivated) {
         throw new Error(
           `Rejected submission ${existing.id} for ${repoName}@${sha} is still active and could not be deactivated; ` +
@@ -505,10 +566,19 @@ export async function createPushDirectSubmission(
     );
   }
 
-  // The deadline decision, using the values computed above. Gated on the webhook *receive*
-  // time, NOT head_commit.timestamp: the commit timestamp is student-controllable
+  // The early-finalization and deadline decisions, using the values computed above. Gated on the
+  // webhook *receive* time, NOT head_commit.timestamp: the commit timestamp is student-controllable
   // (`git commit --date=...`), so a backdated commit pushed after the deadline must not slip
   // through. This matches the autograder path, which gates on the check-run created_at.
+  if (blockedByDeadlineOrFinalization && !stillLate) {
+    scope.setTag("push_direct_submission_rejected", "finalized_early");
+    scope.setTag("push_direct_late_token_outcome", "finalized_early");
+    console.log(
+      `Push-direct submission for ${repoName}@${sha} is blocked by early finalization; recording a rejection`
+    );
+    await recordFinalizedEarlyRejection({ adminSupabase, studentRepo, repoName, sha, isNotGraded, scope });
+    return;
+  }
   if (stillLate) {
     // The token policy was already applied (or found insufficient, or refused because the student
     // finalized early) when `stillLate` was resolved above.
@@ -586,28 +656,26 @@ export async function createPushDirectSubmission(
   // put back, and it is recorded with the rejection so a retry restores the same one.
   const displacedSubmissionId = await findActiveSubmissionId(adminSupabase, studentRepo);
 
-  // Create the submission row. Column set mirrors the autograder insert so the
-  // BEFORE-INSERT trigger (ordinal/is_active) and AFTER-INSERT hook (grading
-  // review) run identically. Do NOT set ordinal/is_active/grading_review_id.
+  // Create the submission row through create_push_direct_submission_row, which inserts the column
+  // set the autograder insert uses (the BEFORE-INSERT trigger sets ordinal/is_active, the
+  // AFTER-INSERT hook the grading review) under the promote lock, the ordinal counter and the
+  // due-date-exception lock, the same order finalize_submission_early takes them. It returns null,
+  // inserting nothing, if the submitter finalized early after the check above.
   // `ingestion_pending` stays true until the files and the verdict are written.
-  const { data: inserted, error: insertError } = await adminSupabase
-    .from("submissions")
-    .insert({
-      profile_id: studentRepo.profile_id,
-      assignment_group_id: studentRepo.assignment_group_id,
-      assignment_id: studentRepo.assignment_id,
-      repository: repoName,
-      repository_id: studentRepo.id,
-      sha,
-      run_number: 0,
-      run_attempt: 0,
-      class_id: studentRepo.class_id,
-      submitted_via: "git",
-      is_not_graded: isNotGraded,
-      ingestion_pending: true
-    })
-    .select("id")
-    .single();
+  const { data: insertedSubmissionId, error: insertError } = await adminSupabase.rpc(
+    "create_push_direct_submission_row",
+    {
+      p_assignment_id: studentRepo.assignment_id,
+      p_class_id: studentRepo.class_id,
+      p_repository: repoName,
+      p_repository_id: studentRepo.id,
+      p_sha: sha,
+      p_profile_id: studentRepo.profile_id ?? undefined,
+      p_assignment_group_id: studentRepo.assignment_group_id ?? undefined,
+      p_is_not_graded: isNotGraded,
+      p_bypass_early_finalization: Boolean(actorIsStaffOwner)
+    }
+  );
   if (insertError) {
     // 23505 = unique_violation: concurrent re-delivery won the race. Treat as
     // a no-op so we don't force GitHub to retry the whole delivery.
@@ -627,7 +695,17 @@ export async function createPushDirectSubmission(
     Sentry.captureException(insertError, scope);
     throw insertError;
   }
-  const submissionId = inserted.id;
+  if (insertedSubmissionId == null) {
+    scope.setTag("push_direct_submission_rejected", "finalized_early");
+    scope.setTag("push_direct_late_token_outcome", "finalized_early");
+    console.log(
+      `Push-direct submission for ${repoName}@${sha} is blocked by an early finalization that landed during this ` +
+        `delivery; recording a rejection`
+    );
+    await recordFinalizedEarlyRejection({ adminSupabase, studentRepo, repoName, sha, isNotGraded, scope });
+    return;
+  }
+  const submissionId = insertedSubmissionId;
   scope.setTag("submission_id", submissionId.toString());
   console.log(`Created push-direct submission ${submissionId} for ${repoName}@${sha}`);
 
@@ -1147,7 +1225,7 @@ async function getRejectionErrorType(
   if (error) throw error;
   for (const e of rejectionErrors ?? []) {
     const errorType = (e.data as { error_type?: string } | null)?.error_type;
-    if (errorType && NON_PROMOTABLE_ERROR_TYPES.has(errorType)) return errorType;
+    if (errorType && REJECTION_ERROR_TYPES.has(errorType)) return errorType;
   }
   return null;
 }
@@ -1228,6 +1306,30 @@ async function recordRejectedPush(params: {
 }
 
 /**
+ * Record a push refused because the submitter finalized early, the same way as a deadline
+ * rejection: an inactive submission carrying a workflow_run_error the student can read. Retried
+ * like a deadline rejection once an instructor reopens the submission.
+ */
+async function recordFinalizedEarlyRejection(params: {
+  adminSupabase: SupabaseClient<Database>;
+  studentRepo: Database["public"]["Tables"]["repositories"]["Row"];
+  repoName: string;
+  sha: string;
+  isNotGraded: boolean;
+  scope: Sentry.Scope;
+}): Promise<void> {
+  const { sha } = params;
+  await recordRejectedPush({
+    ...params,
+    errorType: "finalized_early",
+    errorName:
+      `Your submission at commit ${sha.slice(0, 7)} was not recorded: you have already finalized your work for ` +
+      `this assignment, so new pushes cannot replace your finalized submission. Contact your instructor if you ` +
+      `need your submission reopened.`
+  });
+}
+
+/**
  * Has this student (or group) finalized their submission early?
  *
  * Early finalization is recorded as a NEGATIVE due-date exception, which is itself what makes a
@@ -1241,31 +1343,33 @@ async function hasFinalizedEarly(
   studentRepo: Database["public"]["Tables"]["repositories"]["Row"],
   scope: Sentry.Scope
 ): Promise<boolean> {
-  let query = adminSupabase
-    .from("assignment_due_date_exceptions")
-    .select("hours, minutes")
-    .eq("assignment_id", studentRepo.assignment_id);
-  if (studentRepo.assignment_group_id) {
-    query = query.eq("assignment_group_id", studentRepo.assignment_group_id);
-  } else if (studentRepo.profile_id) {
-    query = query.eq("student_id", studentRepo.profile_id);
-  } else {
+  if (!studentRepo.assignment_group_id && !studentRepo.profile_id) {
     // Neither owner resolvable: no exception can be attributed, so nothing to find.
     return false;
   }
-  const { data: exceptions, error } = await query.limit(1000);
+  // _active_early_finalization_at is the database's definition: the latest exception that
+  // finalize_submission_early flagged is_early_finalization, unless staff reopened with a later
+  // positive one (a student's own late token never reopens). A staff-entered negative exception
+  // only shortens the deadline. A group is finalized only by a group-scoped exception.
+  const { data: activeFinalizedAt, error } = await adminSupabase.rpc("_active_early_finalization_at", {
+    p_assignment_id: studentRepo.assignment_id,
+    // Exactly one is set; the SQL parameters are nullable but the generated types mark them required.
+    p_profile_id: (studentRepo.assignment_group_id ? null : studentRepo.profile_id) as string,
+    p_assignment_group_id: (studentRepo.assignment_group_id ?? null) as number
+  });
   if (error) {
     // Throw rather than assume "not finalized": guessing wrong spends the student's tokens and
     // overrides a finalization they chose. GitHub redelivers.
     Sentry.captureException(error, scope);
     throw error;
   }
-  return (exceptions ?? []).some((e) => (e.hours ?? 0) < 0 || (e.minutes ?? 0) < 0);
+  return activeFinalizedAt != null;
 }
 
 /**
  * Spend late tokens automatically for a push that arrived after the deadline, mirroring the
- * Actions path. Returns true when the deadline has been extended and the push may proceed.
+ * Actions path. Returns "applied" when the deadline has been extended and the push may proceed,
+ * "finalized_early" when apply_late_token_extension refused because the submitter finalized early.
  *
  * The policy belongs to the ASSIGNMENT (require_tokens_before_due_date = false plus a non-zero
  * token allowance), not to the autograder, so a repo-only assignment has to honour it too.
@@ -1281,13 +1385,13 @@ async function applyAutomaticLateTokens(params: {
   finalDueDate: Date;
   lateTokenPolicy: { maxLateTokens: number; requireTokensBeforeDueDate: boolean };
   scope: Sentry.Scope;
-}): Promise<boolean> {
+}): Promise<"applied" | "finalized_early" | "not_applied"> {
   const { adminSupabase, studentRepo, profileId, pushTime, finalDueDate, lateTokenPolicy, scope } = params;
-  if (lateTokenPolicy.requireTokensBeforeDueDate || lateTokenPolicy.maxLateTokens <= 0) return false;
+  if (lateTokenPolicy.requireTokensBeforeDueDate || lateTokenPolicy.maxLateTokens <= 0) return "not_applied";
   // No resolvable profile means no token balance to spend against.
   if (!profileId) {
     scope.setTag("late_token_skipped", "no_profile");
-    return false;
+    return "not_applied";
   }
   // Same arithmetic as the Actions path: whole days of extension, at least one.
   const minutesLate = Math.ceil((pushTime.getTime() - finalDueDate.getTime()) / 60000);
@@ -1312,21 +1416,37 @@ async function applyAutomaticLateTokens(params: {
     Sentry.captureException(rpcError, scope);
     throw rpcError;
   }
-  const applied = (result as { success?: boolean } | null)?.success === true;
-  if (!applied) scope.setTag("late_token_insufficient", "true");
-  return applied;
+  const parsed = result as { success?: boolean; reason?: string } | null;
+  if (parsed?.success === true) return "applied";
+  if (parsed?.reason === "finalized_early") {
+    scope.setTag("late_token_finalized_early", "true");
+    return "finalized_early";
+  }
+  // Joined a group since the membership check above: no individual token. The insert trigger then
+  // skips the submission as a group transition.
+  if (parsed?.reason === "in_group") {
+    scope.setTag("late_token_in_group", "true");
+    return "not_applied";
+  }
+  scope.setTag("late_token_insufficient", "true");
+  return "not_applied";
 }
 
 async function promoteSubmissionForCurrentHead(
   adminSupabase: SupabaseClient<Database>,
   studentRepo: Database["public"]["Tables"]["repositories"]["Row"],
-  existing: { id: number; is_not_graded: boolean | null },
+  existing: { id: number; is_not_graded: boolean | null; is_staged?: boolean | null },
   push: PushDirectPush,
+  bypassEarlyFinalization: boolean,
   scope: Sentry.Scope
 ): Promise<void> {
   const { repoName, sha } = push;
   if (existing.is_not_graded) {
     scope.setTag("force_push_promote_skipped", "is_not_graded");
+    return;
+  }
+  if (existing.is_staged) {
+    scope.setTag("force_push_promote_skipped", "is_staged");
     return;
   }
   if (await getRejectionErrorType(adminSupabase, existing.id)) {
@@ -1375,7 +1495,9 @@ async function promoteSubmissionForCurrentHead(
   const { data: outcome, error: promoteErr } = await adminSupabase.rpc("promote_push_direct_submission", {
     p_submission_id: existing.id,
     p_newer_than_submission_id: fence ?? 0,
-    p_expected_promotion_version: promotionVersion ?? 0
+    p_expected_promotion_version: promotionVersion ?? 0,
+    // Staff pushing to their own repository are not held to a student's finalization.
+    p_bypass_early_finalization: bypassEarlyFinalization
   });
   if (promoteErr) {
     // Including a 23505 from a push accepted during the call: the retry finds that newer row and
@@ -1420,13 +1542,21 @@ async function findActiveSubmissionId(
   return data?.id ?? null;
 }
 
-/** The submitter's most recently inserted submission for this assignment, if any. */
+/**
+ * The submitter's most recently inserted submission for this assignment, if any. A staged
+ * deadline-regrade preview is not counted: it never becomes active on its own, so it is not a newer
+ * delivery that should stop a promotion (promote_push_direct_submission skips it too).
+ */
 async function findNewestSubmissionId(
   adminSupabase: SupabaseClient<Database>,
   studentRepo: RepositoryRow
 ): Promise<number | null> {
   const { data, error } = await forSubmitter(
-    adminSupabase.from("submissions").select("id").eq("assignment_id", studentRepo.assignment_id),
+    adminSupabase
+      .from("submissions")
+      .select("id")
+      .eq("assignment_id", studentRepo.assignment_id)
+      .eq("is_staged", false),
     studentRepo
   )
     .order("id", { ascending: false })
@@ -1461,21 +1591,6 @@ async function findDisplacedSubmissionId(
 const INGESTION_STALE_MS = 10 * 60 * 1000;
 
 /**
- * Private `workflow_run_error.data.error_type` written by `RecoverEmptyRejections.ts` while it is
- * actively re-ingesting a previously rejected `empty_submission` row. The webhook neither strips
- * its files nor promotes it while recovery ingestion is in progress.
- */
-export const EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE = "empty_submission_recovering";
-
-/**
- * Private `workflow_run_error.data.error_type` written by `RecoverEmptyRejections.ts` once
- * re-ingestion is complete and `is_empty_submission` has been cleared, while activation
- * reconciliation and final marker cleanup are pending. Deliberately outside
- * `NON_PROMOTABLE_ERROR_TYPES` so webhook redeliveries neither strip its files nor deactivate it.
- */
-export const EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE = "empty_submission_recovery_pending";
-
-/**
  * `data.error_type` values that mark a submission as REJECTED and retained for visibility only.
  *
  * Such a row is deliberately inactive and fileless, so it must never be promoted — not by the
@@ -1483,10 +1598,13 @@ export const EMPTY_SUBMISSION_RECOVERY_PENDING_ERROR_TYPE = "empty_submission_re
  * it and the empty-submission type was added after the first two, which is exactly how they would
  * have drifted.
  */
-const REJECTION_ERROR_TYPES = new Set(["file_too_large", "submission_too_large", "empty_submission", "after_due_date"]);
-
-/** Rejection markers plus in-progress recovery markers that must never be promoted. */
-const NON_PROMOTABLE_ERROR_TYPES = new Set([...REJECTION_ERROR_TYPES, EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE]);
+const REJECTION_ERROR_TYPES = new Set([
+  "file_too_large",
+  "submission_too_large",
+  "empty_submission",
+  "after_due_date",
+  "finalized_early"
+]);
 
 /** Page size for the paginated candidate scan in reactivatePreviousSubmission. */
 const PAGE_SIZE = 50;
@@ -1567,7 +1685,7 @@ async function reactivatePreviousSubmission(
       const { data: preferred, error: preferredErr } = await forSubmitter(
         adminSupabase
           .from("submissions")
-          .select("id, is_not_graded, ingestion_pending")
+          .select("id, is_not_graded, is_staged, ingestion_pending")
           .eq("id", preferredId)
           .eq("assignment_id", studentRepo.assignment_id),
         studentRepo
@@ -1576,6 +1694,7 @@ async function reactivatePreviousSubmission(
       if (
         preferred &&
         !preferred.is_not_graded &&
+        !preferred.is_staged &&
         !preferred.ingestion_pending &&
         !(await getRejectionErrorType(adminSupabase, preferred.id))
       ) {
@@ -1616,6 +1735,8 @@ async function reactivatePreviousSubmission(
         // promoting one would activate a submission the student asked not to be
         // graded. Only ever restore a gradeable submission.
         .eq("is_not_graded", false)
+        // Staged deadline-regrade previews are staff-only until explicitly promoted.
+        .eq("is_staged", false)
         // Nor a row whose ingestion is unfinished, or whose cleanup started and stopped partway:
         // its files may be missing. A completed submission with no files keeps the flag false.
         // submission_promote_to_active refuses the same rows, so the scan skips them.
@@ -1668,7 +1789,7 @@ async function reactivatePreviousSubmission(
       if (rejectionErr) throw rejectionErr;
       const rejectedIds = new Set(
         (rejectionErrors ?? [])
-          .filter((e) => NON_PROMOTABLE_ERROR_TYPES.has((e.data as { error_type?: string } | null)?.error_type ?? ""))
+          .filter((e) => REJECTION_ERROR_TYPES.has((e.data as { error_type?: string } | null)?.error_type ?? ""))
           .map((e) => e.submission_id)
       );
       newest = candidates.find((c) => !rejectedIds.has(c.id));
@@ -1845,160 +1966,6 @@ async function markPushDirectSubmissionIncomplete(
 }
 
 /**
- * Serialize destructive `empty_submission` webhook cleanup with `RecoverEmptyRejections.ts` via a
- * conditional CAS lease on the submission's `workflow_run_error` row.
- *
- * Both the webhook and the recovery script conditionally update the same `workflow_run_error` row
- * (Postgres row-level lock), so cleanup and recovery cannot interleave:
- * - if recovery claimed the row (`empty_submission_recovering`), the CAS matches 0 rows and this
- *   throws a retryable error without touching `submission_files`;
- * - if recovery already finished (`empty_submission_recovery_pending` or marker removed), this
- *   returns `{ ran: false }` without deleting recovered files or deactivating the submission;
- * - if this lease wins, recovery's CAS sees `cleanup_lease_id` set and refuses to start until the
- *   lease is released (or expires after `INGESTION_STALE_MS`).
- */
-export async function withEmptySubmissionCleanupLease<T>(
-  adminSupabase: SupabaseClient<Database>,
-  submissionId: number,
-  fn: () => Promise<T>,
-  opts?: { skipIfNoFiles?: boolean }
-): Promise<{ ran: boolean; value?: T }> {
-  if (opts?.skipIfNoFiles) {
-    const { data: existingFiles, error: fileCheckErr } = await adminSupabase
-      .from("submission_files")
-      .select("id")
-      .eq("submission_id", submissionId)
-      .limit(1);
-    if (fileCheckErr) throw fileCheckErr;
-    if (!existingFiles || existingFiles.length === 0) {
-      return { ran: false };
-    }
-  }
-
-  const { data: errRows, error: errLookup } = await adminSupabase
-    .from("workflow_run_error")
-    .select("id, data")
-    .eq("submission_id", submissionId);
-  if (errLookup) throw errLookup;
-
-  const emptyRow = (errRows ?? []).find(
-    (r) => (r.data as { error_type?: string } | null)?.error_type === "empty_submission"
-  );
-  if (!emptyRow) {
-    const recovering = (errRows ?? []).some(
-      (r) => (r.data as { error_type?: string } | null)?.error_type === EMPTY_SUBMISSION_RECOVERING_ERROR_TYPE
-    );
-    if (recovering) {
-      throw new Error(`Submission ${submissionId} is currently being recovered; retry delivery later`);
-    }
-    return { ran: false };
-  }
-
-  const existingData =
-    emptyRow.data && typeof emptyRow.data === "object" && !Array.isArray(emptyRow.data)
-      ? ({ ...(emptyRow.data as Record<string, unknown>) } as Record<string, unknown>)
-      : {};
-  const prevLeaseId = typeof existingData.cleanup_lease_id === "string" ? existingData.cleanup_lease_id : null;
-  const prevLeasedAtStr = typeof existingData.cleanup_leased_at === "string" ? existingData.cleanup_leased_at : null;
-  const prevLeasedAt = prevLeasedAtStr ? Date.parse(prevLeasedAtStr) : NaN;
-  if (prevLeaseId && Number.isFinite(prevLeasedAt) && Date.now() - prevLeasedAt < INGESTION_STALE_MS) {
-    throw new Error(`Submission ${submissionId} empty_submission cleanup already in progress; retry delivery later`);
-  }
-
-  const prevBaselineId =
-    typeof existingData.recovery_baseline_active_id === "number" ? existingData.recovery_baseline_active_id : null;
-  const prevBaselineAuditId =
-    typeof existingData.recovery_baseline_audit_id === "number" ? existingData.recovery_baseline_audit_id : null;
-
-  const leaseId = crypto.randomUUID();
-  const leasedData = {
-    ...existingData,
-    cleanup_lease_id: leaseId,
-    cleanup_leased_at: new Date().toISOString()
-  };
-  let claimQuery = adminSupabase
-    .from("workflow_run_error")
-    .update({ data: leasedData as Database["public"]["Tables"]["workflow_run_error"]["Update"]["data"] })
-    .eq("id", emptyRow.id)
-    .eq("data->>error_type", "empty_submission");
-  claimQuery = prevLeaseId
-    ? claimQuery.eq("data->>cleanup_lease_id", prevLeaseId)
-    : claimQuery.is("data->>cleanup_lease_id", null);
-  claimQuery = prevLeasedAtStr
-    ? claimQuery.eq("data->>cleanup_leased_at", prevLeasedAtStr)
-    : claimQuery.is("data->>cleanup_leased_at", null);
-  // Fence against a concurrent recovery run advancing recovery_baseline_* between our read and CAS
-  // write so acquiring/releasing this lease can never clobber newly persisted activation provenance.
-  claimQuery =
-    prevBaselineId !== null
-      ? claimQuery.eq("data->>recovery_baseline_active_id", String(prevBaselineId))
-      : claimQuery.is("data->>recovery_baseline_active_id", null);
-  claimQuery =
-    prevBaselineAuditId !== null
-      ? claimQuery.eq("data->>recovery_baseline_audit_id", String(prevBaselineAuditId))
-      : claimQuery.is("data->>recovery_baseline_audit_id", null);
-  const { data: claimed, error: claimErr } = await claimQuery.select("id");
-  if (claimErr) throw claimErr;
-  if (!claimed || claimed.length !== 1) {
-    throw new Error(`Submission ${submissionId} marker changed concurrently before cleanup; retry delivery later`);
-  }
-
-  const releasedData = { ...existingData };
-  delete releasedData.cleanup_lease_id;
-  delete releasedData.cleanup_leased_at;
-
-  const releaseLease = async (): Promise<void> => {
-    const maxAttempts = 3;
-    let lastError: unknown = null;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const { error: releaseErr } = await adminSupabase
-        .from("workflow_run_error")
-        .update({ data: releasedData as Database["public"]["Tables"]["workflow_run_error"]["Update"]["data"] })
-        .eq("id", emptyRow.id)
-        .eq("data->>error_type", "empty_submission")
-        .eq("data->>cleanup_lease_id", leaseId)
-        .select("id");
-      if (!releaseErr) {
-        // 1 row updated = released; 0 rows updated = ownership already changed (no-op, never clear new owner's lease).
-        return;
-      }
-      lastError = releaseErr;
-    }
-    throw lastError instanceof Error
-      ? lastError
-      : new Error(
-          `Failed to release empty_submission cleanup lease for submission ${submissionId}: ${
-            (lastError as { message?: string } | null)?.message ?? String(lastError)
-          }`
-        );
-  };
-
-  let value: T | undefined;
-  let callbackError: unknown;
-  let hasCallbackError = false;
-  try {
-    value = await fn();
-  } catch (err) {
-    callbackError = err;
-    hasCallbackError = true;
-  }
-
-  try {
-    await releaseLease();
-  } catch (releaseErr) {
-    if (!hasCallbackError) {
-      throw releaseErr;
-    }
-    Sentry.captureException(releaseErr);
-  }
-
-  if (hasCallbackError) {
-    throw callbackError;
-  }
-  return { ran: true, value };
-}
-
-/**
  * Delete a rejected submission's files (storage blobs first, then the rows), leaving the
  * submission row itself alone. Throws on any failure so the caller can ask for a redelivery.
  * Never touches `grading_review_id` or `ingestion_pending`, so an already retired rejection keeps
@@ -2108,6 +2075,11 @@ async function cleanupPushDirectSubmission(
       .eq("id", submissionId);
     if (unlinkErr) throw unlinkErr;
 
+    // Grading automation may have assigned the submission before this rollback: its review
+    // assignments, then the tombstones their delete records, go before the reviews. Mirrors
+    // safeCleanupRejectedSubmission. (#1530 review L9, #1543 review L1)
+    await deleteRejectedSubmissionReviewAssignments(adminSupabase, submissionId);
+
     const { error: reviewsErr } = await adminSupabase
       .from("submission_reviews")
       .delete()
@@ -2124,7 +2096,7 @@ async function cleanupPushDirectSubmission(
     if (keys.length > 0) {
       // Abort on a storage failure rather than deleting the rows anyway: the rows are the
       // only record of these object keys, so dropping them would orphan the blobs
-      // permanently. Mirrors safeCleanupRejectedSubmission.
+      // permanently. (autograder-create-submission records them in pending_storage_deletions.)
       const { error: storageErr } = await adminSupabase.storage.from("submission-files").remove(keys);
       if (storageErr) throw storageErr;
     }

@@ -8,7 +8,12 @@
  */
 import { render, renderHook, screen } from "@testing-library/react";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
-import { CheckInAlertBanner, useCheckInAlert, useStaffEscalationAlert } from "@/hooks/useEscalationAlert";
+import {
+  CheckInAlertBanner,
+  useCheckInAlert,
+  useCourseCheckInAlerts,
+  useStaffEscalationAlert
+} from "@/hooks/useEscalationAlert";
 import { getNotificationManager } from "@/lib/notifications/NotificationManager";
 
 type Notes = { title: string; body?: string }[];
@@ -264,6 +269,99 @@ describe("office hours escalation alerts", () => {
       rerender({ status: "resolved", checkInExpiresAt: OPEN_WINDOW, enabled: false });
       expect(notes).toEqual([]);
       rerender({ status: "resolved", checkInExpiresAt: OPEN_WINDOW, enabled: true });
+      expect(notes).toEqual([{ title: "Office hours", body: "Your ticket was resolved. Did your problem get fixed?" }]);
+    });
+  });
+
+  describe("course-wide check-in alerts (G-3)", () => {
+    it("stays quiet on initial render when a check-in is already pending", () => {
+      renderHook(() =>
+        useCourseCheckInAlerts({
+          requests: [{ id: 44, status: "resolved", check_in_expires_at: OPEN_WINDOW }],
+          enabled: true
+        })
+      );
+      expect(notes).toEqual([]);
+    });
+
+    it("alerts in background on non-request course pages when a check-in opens", () => {
+      const { rerender } = renderHook(
+        (p: { requests: { id: number; status: string; check_in_expires_at: string | null }[] }) =>
+          useCourseCheckInAlerts({ ...p, enabled: true }),
+        { initialProps: { requests: [{ id: 44, status: "in_progress", check_in_expires_at: null as string | null }] } }
+      );
+      rerender({ requests: [{ id: 44, status: "resolved", check_in_expires_at: OPEN_WINDOW }] });
+      expect(notes).toEqual([{ title: "Office hours", body: "Your ticket was resolved. Did your problem get fixed?" }]);
+    });
+
+    it("suppresses the request open on the detail page without suppressing other requests", () => {
+      const { rerender } = renderHook(
+        (p: {
+          requests: { id: number; status: string; check_in_expires_at: string | null }[];
+          suppressedRequestId: number | null;
+        }) => useCourseCheckInAlerts({ ...p, enabled: true }),
+        {
+          initialProps: {
+            requests: [
+              { id: 44, status: "in_progress", check_in_expires_at: null as string | null },
+              { id: 50, status: "in_progress", check_in_expires_at: null as string | null }
+            ],
+            suppressedRequestId: 44 as number | null
+          }
+        }
+      );
+
+      // #44 is open on the request detail page, so course-wide suppresses it to avoid duplicate alerts.
+      rerender({
+        requests: [
+          { id: 44, status: "resolved", check_in_expires_at: OPEN_WINDOW },
+          { id: 50, status: "in_progress", check_in_expires_at: null }
+        ],
+        suppressedRequestId: 44
+      });
+      expect(notes).toEqual([]);
+
+      // Leaving #44 does not replay the suppressed alert.
+      rerender({
+        requests: [
+          { id: 44, status: "resolved", check_in_expires_at: OPEN_WINDOW },
+          { id: 50, status: "in_progress", check_in_expires_at: null }
+        ],
+        suppressedRequestId: null
+      });
+      expect(notes).toEqual([]);
+
+      // Another request (#50) still alerts even while viewing #44.
+      rerender({
+        requests: [
+          { id: 44, status: "resolved", check_in_expires_at: OPEN_WINDOW },
+          { id: 50, status: "resolved", check_in_expires_at: OPEN_WINDOW }
+        ],
+        suppressedRequestId: 44
+      });
+      expect(notes).toEqual([{ title: "Office hours", body: "Your ticket was resolved. Did your problem get fixed?" }]);
+    });
+
+    it("alerts for a check-in that opened while the course feature flag was loading", () => {
+      const { rerender } = renderHook(
+        (p: { requests: { id: number; status: string; check_in_expires_at: string | null }[]; enabled: boolean }) =>
+          useCourseCheckInAlerts(p),
+        {
+          initialProps: {
+            requests: [{ id: 44, status: "in_progress", check_in_expires_at: null as string | null }],
+            enabled: false
+          }
+        }
+      );
+      rerender({
+        requests: [{ id: 44, status: "resolved", check_in_expires_at: OPEN_WINDOW }],
+        enabled: false
+      });
+      expect(notes).toEqual([]);
+      rerender({
+        requests: [{ id: 44, status: "resolved", check_in_expires_at: OPEN_WINDOW }],
+        enabled: true
+      });
       expect(notes).toEqual([{ title: "Office hours", body: "Your ticket was resolved. Did your problem get fixed?" }]);
     });
   });

@@ -1,5 +1,5 @@
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import React, { createContext, useContext, useEffect, useMemo, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import {
   useAssignmentController,
   useMyReviewAssignments,
@@ -7,16 +7,18 @@ import {
   useRubricChecksByRubric,
   useRubricCriteriaByRubric,
   useRubricById,
-  useRubricParts
+  useRubricParts,
+  useRubrics
 } from "./useAssignment";
 import {
   useAllCommentsForReview,
   useSubmission,
   useSubmissionReviewOrGradingReview,
+  useSubmissionReviews,
   useWritableSubmissionReviews
 } from "./useSubmission";
 import { useNavigationProgress } from "@/components/ui/navigation-progress";
-import { useCapabilityOnceLoaded } from "@/hooks/useClassProfiles";
+import { useCapabilityOnceLoaded, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembersLoadState } from "@/hooks/useCourseController";
 import {
   computeRubricGradingCompletion,
@@ -40,7 +42,18 @@ export type SubmissionReviewContextType = {
   setScrollToExamQuestionId: (id: number | undefined) => void;
   ignoreAssignedReview: boolean;
   setIgnoreAssignedReview: (ignore: boolean) => void;
+  /** Whether staff have clicked through the warning to edit a student's self-review on this submission (#1029). */
+  staffSelfReviewEditUnlocked: boolean;
+  setStaffSelfReviewEditUnlocked: (unlocked: boolean) => void;
+  /** The assignment's self-review rubric ID, exposed via context so guard consumers stay lightweight. */
+  selfReviewRubricId: number | null;
+  /** Rubric IDs of the current viewer's review assignments on this submission. */
+  myAssignedRubricIds: ReadonlySet<number>;
+  /** Submission review IDs currently locked by the staff self-review edit guard (#1029). */
+  lockedStaffSelfReviewIds: ReadonlySet<number>;
 };
+
+const EMPTY_LOCKED_REVIEW_IDS: ReadonlySet<number> = new Set();
 
 const SubmissionReviewContext = createContext<SubmissionReviewContextType | undefined>(undefined);
 
@@ -82,7 +95,14 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
   const [scrollToRubricId, setScrollToRubricId] = useState<number | undefined>(undefined);
   const [scrollToExamQuestionId, setScrollToExamQuestionId] = useState<number | undefined>(undefined);
   const [clientActiveRubricId, setClientActiveRubricId] = useState<number | undefined>(undefined);
+  const [staffSelfReviewEditUnlocked, setStaffSelfReviewEditUnlocked] = useState<boolean>(false);
   const { startNavigation } = useNavigationProgress();
+
+  // Reset the self-review edit unlock whenever navigating to a different submission so an override
+  // on one student's self-review never carries over to another student's submission (#1029).
+  useEffect(() => {
+    setStaffSelfReviewEditUnlocked(false);
+  }, [submission.id]);
 
   const reviewAssignmentIdParam = searchParams.get("review_assignment_id");
   const selectedReviewIdParam = searchParams.get("selected_review_id");
@@ -324,6 +344,35 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     setClientActiveRubricId(id);
   };
 
+  const myAssignedRubricIds = useMemo(() => new Set(myAssignedReviews.map((ra) => ra.rubric_id)), [myAssignedReviews]);
+  const isGraderOrInstructor = useIsGraderOrInstructor();
+  const submissionReviews = useSubmissionReviews();
+  const rubrics = useRubrics();
+  const selfReviewRubricId = assignmentController.assignment.self_review_rubric_id ?? null;
+
+  const lockedStaffSelfReviewIds = useMemo<ReadonlySet<number>>(() => {
+    if (!isGraderOrInstructor || staffSelfReviewEditUnlocked) {
+      return EMPTY_LOCKED_REVIEW_IDS;
+    }
+    const rubricsById = new Map(rubrics.map((r) => [r.id, r]));
+    const locked = new Set<number>();
+    for (const sr of submissionReviews ?? []) {
+      const rubric = rubricsById.get(sr.rubric_id);
+      const isSelfReviewRubric = sr.rubric_id === selfReviewRubricId || rubric?.review_round === "self-review";
+      if (isSelfReviewRubric && !myAssignedRubricIds.has(sr.rubric_id)) {
+        locked.add(sr.id);
+      }
+    }
+    return locked.size === 0 ? EMPTY_LOCKED_REVIEW_IDS : locked;
+  }, [
+    isGraderOrInstructor,
+    staffSelfReviewEditUnlocked,
+    rubrics,
+    submissionReviews,
+    selfReviewRubricId,
+    myAssignedRubricIds
+  ]);
+
   const value = {
     activeReviewAssignmentId,
     setActiveReviewAssignmentId,
@@ -336,7 +385,12 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     scrollToExamQuestionId,
     setScrollToExamQuestionId,
     ignoreAssignedReview: ignoreReviewParam,
-    setIgnoreAssignedReview
+    setIgnoreAssignedReview,
+    staffSelfReviewEditUnlocked,
+    setStaffSelfReviewEditUnlocked,
+    selfReviewRubricId,
+    myAssignedRubricIds,
+    lockedStaffSelfReviewIds
   };
 
   return <SubmissionReviewContext.Provider value={value}>{children}</SubmissionReviewContext.Provider>;
@@ -518,18 +572,84 @@ export function useActiveSubmissionReview() {
 }
 
 /**
- * The review a grader should apply rubric checks to: the active review when it is itself writable,
- * otherwise the first writable review (the workspace default). Single source of truth so the rubric
- * menu's check list and the review a comment is saved to never diverge — applying a check from a
- * rubric the active (read-only) review doesn't belong to would otherwise mis-attribute the comment.
+ * The review a grader should apply rubric checks to: the active review when it is itself writable
+ * and not locked by the staff self-review guard; otherwise the submission's grading review if it is
+ * writable and unlocked, or the first remaining unlocked writable review. Returns `undefined` only
+ * when no unlocked writable review exists. Single source of truth so the rubric menu's check list
+ * and the review a comment is saved to never diverge — applying a check from a rubric the active
+ * (read-only) review doesn't belong to would otherwise mis-attribute the comment.
  */
 export function useDefaultWritableSubmissionReview() {
+  const submission = useSubmission();
   const activeReview = useActiveSubmissionReview();
   const writableReviews = useWritableSubmissionReviews();
+  const lockedStaffSelfReviewIds = useLockedStaffSelfReviewIds();
   return useMemo(() => {
-    if (activeReview && writableReviews?.some((r) => r.id === activeReview.id)) return activeReview;
-    return writableReviews?.[0];
-  }, [activeReview, writableReviews]);
+    const unlockedWritable = (writableReviews ?? []).filter((r) => !lockedStaffSelfReviewIds.has(r.id));
+    if (activeReview && unlockedWritable.some((r) => r.id === activeReview.id)) {
+      return activeReview;
+    }
+    if (submission.grading_review_id != null) {
+      const gradingReview = unlockedWritable.find((r) => r.id === submission.grading_review_id);
+      if (gradingReview) {
+        return gradingReview;
+      }
+    }
+    return unlockedWritable[0];
+  }, [submission.grading_review_id, activeReview, writableReviews, lockedStaffSelfReviewIds]);
+}
+
+/**
+ * The submission review a line-thread reply form should target.
+ *
+ * Preserves `useActiveSubmissionReview()` for students (including students replying on a released
+ * grading review where `useWritableSubmissionReviews()` is empty or only contains an unrelated
+ * incomplete self-review) and for staff whose active review is unlocked. Only when staff have a
+ * locked self-review active does this fall back to an unlocked writable review (e.g. the grading
+ * review) so grading-review threads remain replyable while self-review threads stay locked.
+ */
+export function useReplySubmissionReview() {
+  const activeReview = useActiveSubmissionReview();
+  const defaultWritableReview = useDefaultWritableSubmissionReview();
+  const lockedStaffSelfReviewIds = useLockedStaffSelfReviewIds();
+  return useMemo(() => {
+    if (activeReview && lockedStaffSelfReviewIds.has(activeReview.id)) {
+      return defaultWritableReview ?? activeReview;
+    }
+    return activeReview;
+  }, [activeReview, defaultWritableReview, lockedStaffSelfReviewIds]);
+}
+
+/**
+ * Submission review IDs currently locked by the staff self-review edit guard (#1029).
+ * Safe outside `SubmissionReviewProvider` (returns an empty set).
+ */
+export function useLockedStaffSelfReviewIds(): ReadonlySet<number> {
+  const ctx = useContext(SubmissionReviewContext);
+  return ctx?.lockedStaffSelfReviewIds ?? EMPTY_LOCKED_REVIEW_IDS;
+}
+
+/**
+ * Whether replying on an inline comment thread should be locked by the staff self-review guard.
+ *
+ * Scoped to the thread itself and the reply's target review so selecting a locked self-review in
+ * the toolbar does NOT hide replies on grading-review threads.
+ */
+export function isLineThreadLockedForSelfReview(
+  comments: readonly { submission_review_id?: number | null }[],
+  submissionReviewId: number | undefined,
+  lockedStaffSelfReviewIds: ReadonlySet<number>
+): boolean {
+  if (lockedStaffSelfReviewIds.size === 0) {
+    return false;
+  }
+  if (submissionReviewId != null && lockedStaffSelfReviewIds.has(submissionReviewId)) {
+    return true;
+  }
+  return (
+    comments.length > 0 &&
+    comments.every((c) => c.submission_review_id != null && lockedStaffSelfReviewIds.has(c.submission_review_id))
+  );
 }
 
 export function useActiveReviewAssignmentId() {
@@ -571,4 +691,42 @@ export function useSetIgnoreAssignedReview() {
   const ctx = useContext(SubmissionReviewContext);
   if (!ctx) throw new Error("useSetIgnoreAssignedReview must be used within a SubmissionReviewProvider");
   return ctx.setIgnoreAssignedReview;
+}
+
+/**
+ * Click-through edit guard for staff viewing a student's self-review rubric (#1029).
+ *
+ * On assignments with both a grading rubric and a self-review rubric, staff see both rubrics in
+ * the sidebar. Self-reviews are normally filled out by students, so editing is locked by default
+ * for staff until they explicitly confirm a warning dialog — while still allowing instructors or
+ * TAs to input values on a student's behalf when needed.
+ */
+export function useStaffSelfReviewEditLock(rubricId?: number | null) {
+  const ctx = useContext(SubmissionReviewContext);
+  const isGraderOrInstructor = useIsGraderOrInstructor();
+  const rubric = useRubricById(rubricId);
+
+  const isSelfReviewRubric = Boolean(
+    ctx && rubricId != null && (rubricId === ctx.selfReviewRubricId || rubric?.review_round === "self-review")
+  );
+  const isAssignedToThisRubric = Boolean(ctx && rubricId != null && ctx.myAssignedRubricIds.has(rubricId));
+  const isStaffOnSelfReview = Boolean(ctx && isGraderOrInstructor && isSelfReviewRubric && !isAssignedToThisRubric);
+  const isUnlocked = isStaffOnSelfReview && Boolean(ctx?.staffSelfReviewEditUnlocked);
+  const isLocked = isStaffOnSelfReview && !isUnlocked;
+
+  const unlock = useCallback(() => {
+    ctx?.setStaffSelfReviewEditUnlocked(true);
+  }, [ctx]);
+
+  const lock = useCallback(() => {
+    ctx?.setStaffSelfReviewEditUnlocked(false);
+  }, [ctx]);
+
+  return {
+    isStaffOnSelfReview,
+    isLocked,
+    isUnlocked,
+    unlock,
+    lock
+  };
 }

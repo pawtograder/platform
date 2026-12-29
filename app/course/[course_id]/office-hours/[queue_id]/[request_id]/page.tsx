@@ -12,6 +12,8 @@ import { useCourseFeature } from "@/hooks/useCourseFeatures";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { createClient } from "@/utils/supabase/client";
 import { COURSE_FEATURES } from "@/lib/courseFeatures";
+import { getWaitingQueuePosition } from "@/lib/helpRequestEscalation";
+import { markFocusedHelpRequest } from "@/lib/notifications/officeHoursAlertSync";
 import { TurnAlertBanner, TurnAlertPrompt, useTurnAlert } from "@/hooks/useTurnAlert";
 import { CheckInAlertBanner, useCheckInAlert } from "@/hooks/useEscalationAlert";
 
@@ -126,20 +128,12 @@ export default function RequestDetailPage() {
     }
   }, [correctQueueId, course_id, requestIdNum, router]);
 
-  // Calculate position in queue for active requests
-  const position = useMemo(() => {
-    if (!shownRequest || (shownRequest.status !== "open" && shownRequest.status !== "in_progress")) {
-      return 0;
-    }
-    return queueRequests.findIndex((r) => r.id === shownRequest.id) + 1;
-  }, [shownRequest, queueRequests]);
-
-  // The turn alert counts only waiting requests, so a request becomes position 1 as soon as it is first in line.
-  const turnPosition = useMemo(() => {
-    if (!shownRequest || shownRequest.status !== "open") return 0;
-    const waiting = queueRequests.filter((r) => r.status === "open");
-    return waiting.findIndex((r) => r.id === shownRequest.id) + 1;
-  }, [shownRequest, queueRequests]);
+  // Count only waiting (`open`) requests so the displayed queue position and the turn alert
+  // always agree (requests already being helped are no longer waiting in line).
+  const waitingPosition = useMemo(
+    () => getWaitingQueuePosition(shownRequest, queueRequests),
+    [shownRequest, queueRequests]
+  );
 
   const { private_profile_id } = useClassProfiles();
   // Ask the database whether this student is on the request. The realtime membership list can lag behind
@@ -194,7 +188,7 @@ export default function RequestDetailPage() {
     subject: `${private_profile_id ?? "unknown"}:${requestIdNum}`,
     status: shownRequest?.status,
     assignee: shownRequest?.assignee,
-    position: turnPosition,
+    position: waitingPosition,
     enabled: turnAlertsOn && isRequestMember
   });
 
@@ -206,6 +200,27 @@ export default function RequestDetailPage() {
     checkInExpiresAt: shownRequest?.check_in_expires_at,
     enabled: escalationAlertsOn && isRequestMember
   });
+
+  // Advertise when this detail tab is actively focused so other background course tabs suppress
+  // redundant browser notifications and audio for the request the student is already viewing.
+  useEffect(() => {
+    if (!isRequestMember || !Number.isFinite(requestIdNum) || (!turnAlertsOn && !escalationAlertsOn)) return;
+    const syncFocus = () => {
+      markFocusedHelpRequest(!document.hidden && document.hasFocus() ? requestIdNum : null);
+    };
+    syncFocus();
+    const heartbeat = setInterval(syncFocus, 30_000);
+    document.addEventListener("visibilitychange", syncFocus);
+    window.addEventListener("focus", syncFocus);
+    window.addEventListener("blur", syncFocus);
+    return () => {
+      clearInterval(heartbeat);
+      document.removeEventListener("visibilitychange", syncFocus);
+      window.removeEventListener("focus", syncFocus);
+      window.removeEventListener("blur", syncFocus);
+      markFocusedHelpRequest(null);
+    };
+  }, [isRequestMember, requestIdNum, turnAlertsOn, escalationAlertsOn]);
 
   if (!shownRequest || correctQueueId != null) {
     if (inOtherCourse) {
@@ -255,7 +270,7 @@ export default function RequestDetailPage() {
         <TurnAlertPrompt enabled={turnAlertsOn} />
         <TurnAlertBanner message={turnMessage} />
         <CheckInAlertBanner message={checkInMessage} />
-        <CurrentRequest request={shownRequest} position={position} />
+        <CurrentRequest request={shownRequest} position={waitingPosition} />
       </Box>
     </Flex>
   );

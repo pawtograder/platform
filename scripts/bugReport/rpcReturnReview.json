@@ -40,7 +40,7 @@
     },
     "uncertain": "$.error is SQLERRM from a WHEN OTHERS handler. The raised messages only interpolate ids, but other SQL errors pass through, so it is marked free_text to be safe.",
     "calledFromBrowser": true,
-    "note": "{success, assignments_created, assignments_updated, assignments_retargeted, assignments_reopened, parts_created, submission_reviews_created, total_processed} or {success:false, error, error_code}."
+    "note": "{success, assignments_created, assignments_updated, assignments_retargeted, assignments_reopened, assignments_replaced, parts_created, submission_reviews_created, skipped_auto_assigned, skipped_auto_assigned_submission_ids (bigint ids), skipped_conflicts, skipped_conflict_submission_ids (bigint ids), total_processed} or {success:false, error, error_code}."
   },
   "bulk_csv_import_enrollment": {
     "kind": {
@@ -96,6 +96,37 @@
     "uncertain": "$.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe. Its raised messages contain only ids.",
     "calledFromBrowser": true,
     "note": "{success, assignments_deleted, parts_deleted, message (counts)} or {success:false, error, error_code}."
+  },
+  "cli_bulk_update_gradebook_cells": {
+    "kind": {
+      "$": "none",
+      "$.conflict_rows[*].current": "grade",
+      "$.conflict_rows[*].current.score_override_note": "free_text",
+      "$.current[*].values": "grade",
+      "$.current[*].values.score_override_note": "free_text"
+    },
+    "calledFromBrowser": false,
+    "note": "jsonb {total_input, matched, changed, unchanged, not_found, conflicts, skipped_not_missing, enqueued, preview[] {gradebook_column_id, student_id (uuid), changed_fields[]}, conflict_rows[] {gradebook_column_id, student_id, current {score, score_override, score_override_note, is_missing, is_excused, is_droppable, released}}, current[] {gradebook_column_id, student_id, values {same fields}} (dry run with p_include_current only), request_id, replayed}. A replay returns the stored result from cli_gradebook_bulk_requests. service_role only"
+  },
+  "cli_gradebook_column_stats": {
+    "kind": "none",
+    "calledFromBrowser": false,
+    "note": "jsonb[] of aggregate per-column counts and min/max/avg scores (no per-student data); service_role only"
+  },
+  "cli_gradebook_recalc_status": {
+    "kind": "none",
+    "calledFromBrowser": false,
+    "note": "jsonb {total_rows, dirty_count, recalculating_count, pending_count, private_pending_count, public_pending_count, oldest_pending_updated_at}; service_role only"
+  },
+  "cli_gradebook_schema_apply": {
+    "kind": "none",
+    "calledFromBrowser": false,
+    "note": "jsonb summary {dry_run, applied, fingerprint_before, fingerprint_after (md5 hex), columns_created [{slug, id}], columns_updated, columns_deleted, columns_released, groups_created, groups_deleted, group_memberships_changed, topics_created, topics_deleted, topic_attempts_changed, reordered, gradebook_settings_changed}; column slugs and counts only, no grades or student data; service_role only"
+  },
+  "cli_gradebook_schema_fingerprint": {
+    "kind": "none",
+    "calledFromBrowser": false,
+    "note": "text: md5 hex digest of the gradebook's structural state; service_role only"
   },
   "cli_import_submission_comments_batch": {
     "kind": "none",

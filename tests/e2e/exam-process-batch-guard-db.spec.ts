@@ -34,6 +34,12 @@ type BatchStatus = "uploaded" | "ocr" | "matching" | "review" | "finalizing" | "
 /** A grader and a batch with every page stored, in `status`. */
 async function seedBatch(status: BatchStatus) {
   const course = await createClass({ name: "Process guard" });
+  const { error: flagErr } = await supabase.rpc("merge_class_feature_as_service_role", {
+    p_class_id: course.id,
+    p_name: "exams",
+    p_enabled: true
+  });
+  expect(flagErr).toBeNull();
   const grader = await createUserInClass({ role: "grader", class_id: course.id });
   const assignment = await insertAssignment({
     class_id: course.id,

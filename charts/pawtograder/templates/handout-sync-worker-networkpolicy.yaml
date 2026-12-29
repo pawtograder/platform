@@ -1,0 +1,415 @@
+{{- /*
+Ingress and egress policy for the handout sync worker (docs/operations/handout-sync-worker.md).
+
+The worker runs git against student-controlled repositories while holding the
+GitHub App private key and the service-role key. If a git parsing bug is ever
+exploited, this policy is what decides where that process can send them. It may
+reach exactly:
+
+  DNS     kube-dns, port 53
+  Kong    this release's Kong pods, for PostgREST (SUPABASE_URL)
+  Redis   the Redis behind REDIS_URL (in-release or the shared one)
+  GitHub  HTTPS, port 443
+
+and on 443 only to PUBLIC addresses. "Outside the cluster" is not enough: the
+clusterCIDRs are the pod and service ranges, and a self-hosted cluster's
+surrounding network (object storage, load balancers, admin UIs) usually sits on
+private addresses outside them. So every RFC 1918, CGNAT, link-local and loopback range is
+excepted from the 443 rule by the template itself, not by values, and a values
+file cannot remove one. Anything private the worker genuinely needs (an
+in-cluster Sentry) goes in extraEgress, where review sees it.
+
+Ingress is handled HERE too, not by networkpolicy.yaml. That file's policies
+exist only with networkPolicy.enabled (off on staging), and its same-release
+rule would open every worker port to web, edge functions and Studio; it
+excludes this component instead. The only ingress the worker accepts is its
+metrics port from the monitoring namespace (when monitoring.enabled). Kubelet
+probes come from the node, which neither CNI subjects to these rules.
+
+Two forms, never both:
+
+  plain NetworkPolicy (default)
+      Cannot match hostnames, so "GitHub" is "443 to anything in externalCIDRs
+      outside clusterCIDRs". That stops lateral movement inside the cluster
+      but not exfiltration to an arbitrary internet host on 443.
+  CiliumNetworkPolicy (cilium.enabled)
+      Same rules, with HTTPS narrowed by toFQDNs to the GitHub hosts, plus an
+      egressDeny on TCP 443 for the same private, CGNAT, link-local, loopback
+      and IPv6 ULA ranges so off-cluster DNS answers for allowed hostnames
+      cannot admit private addresses. Allow rules from different policies are a
+      union, so the plain policy is NOT rendered alongside it: its wide 443
+      rule would cancel the narrowing.
+
+Kong and Redis are matched on pod labels and the POD port, not the Service
+port: both Cilium and Calico evaluate egress after the ClusterIP is translated
+to a pod address.
+*/ -}}
+{{- if and .Values.handoutSyncWorker.enabled .Values.handoutSyncWorker.networkPolicy.enabled }}
+{{- $np := .Values.handoutSyncWorker.networkPolicy -}}
+{{- $ns := .Release.Namespace -}}
+{{- $provider := .Values.redis.provider | default "external" -}}
+{{- if and (not $np.cilium.enabled) (empty $np.clusterCIDRs) }}
+{{- fail "handoutSyncWorker.networkPolicy.clusterCIDRs is empty. The HTTPS rule is \"443 to externalCIDRs EXCEPT the cluster's own ranges\", so with no exceptions the worker could reach every in-cluster HTTPS endpoint (the Kubernetes API, Studio, other tenants). List the pod and service CIDRs (and the node range if in-cluster services answer there), or use the CiliumNetworkPolicy form (handoutSyncWorker.networkPolicy.cilium.enabled), which needs no CIDRs, or set handoutSyncWorker.networkPolicy.enabled=false to run without egress restrictions." }}
+{{- end }}
+{{- /* Kubernetes rejects a NetworkPolicy whose ipBlock.except entry is not
+       strictly inside its cidr, and every 443 ipBlock carries the private and
+       cluster ranges as exceptions. Only the catch-all of each family contains
+       all of them, so that is all the plain form accepts. (An empty list is
+       worse: a rule with no `to` peers allows 443 to EVERY destination.) */ -}}
+{{- if not $np.cilium.enabled }}
+{{- if empty $np.externalCIDRs }}
+{{- fail "handoutSyncWorker.networkPolicy.externalCIDRs is empty. The HTTPS rule would render with no `to` peers, which NetworkPolicy reads as \"443 to every destination\", cluster and private ranges included. Use [\"0.0.0.0/0\"] (add \"::/0\" for IPv6)." }}
+{{- end }}
+{{- range $ext := $np.externalCIDRs }}
+{{- if not (has $ext (list "0.0.0.0/0" "::/0")) }}
+{{- fail (printf "handoutSyncWorker.networkPolicy.externalCIDRs entry %q is not 0.0.0.0/0 or ::/0. The plain NetworkPolicy excepts the private and cluster ranges from each entry, and Kubernetes rejects the whole policy when an exception is not inside its parent CIDR, so a narrow range (e.g. GitHub's 140.82.112.0/20) cannot be expressed here. To narrow HTTPS to GitHub use handoutSyncWorker.networkPolicy.cilium.enabled (toFQDNs); to allow an extra destination, add a rule to handoutSyncWorker.networkPolicy.extraEgress." $ext) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $kongLabels := include "pawtograder.componentSelectorLabels" (dict "ctx" . "component" "kong") | fromYaml -}}
+{{- $workerLabels := include "pawtograder.componentSelectorLabels" (dict "ctx" . "component" "handout-sync-worker") | fromYaml -}}
+{{- /* Not values: see the header. IPv4 and IPv6 private, CGNAT, link-local,
+       loopback and (v6) unique-local ranges. */ -}}
+{{- $privateV4 := list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "100.64.0.0/10" "169.254.0.0/16" "127.0.0.0/8" -}}
+{{- $privateV6 := list "fc00::/7" "fe80::/10" "::1/128" -}}
+{{- $monSel := .Values.networkPolicy.monitoringNamespaceSelector -}}
+{{- if and .Values.monitoring.enabled (empty $monSel) }}
+{{- fail "networkPolicy.monitoringNamespaceSelector must be non-empty when handoutSyncWorker.networkPolicy.enabled=true and monitoring.enabled=true. The worker's ingress rule admits its metrics port from that selector, and an empty namespaceSelector matches EVERY namespace." }}
+{{- end }}
+{{- $redisPort := int $np.redis.port -}}
+{{- $redisNs := $np.redis.namespace -}}
+{{- $redisLabels := $np.redis.podLabels -}}
+{{- if eq $provider "internal" }}
+{{- $redisNs = $ns -}}
+{{- $redisLabels = include "pawtograder.componentSelectorLabels" (dict "ctx" . "component" "redis") | fromYaml -}}
+{{- $redisPort = int (.Values.redis.internal.service.port | default 6379) -}}
+{{- end }}
+{{- if not $np.cilium.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "pawtograder.componentName" (dict "ctx" . "component" "handout-sync-worker") }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "pawtograder.componentLabels" (dict "ctx" . "component" "handout-sync-worker") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- toYaml $workerLabels | nindent 6 }}
+  policyTypes: ["Ingress", "Egress"]
+  # Empty when monitoring is off: then nothing may connect in at all.
+  ingress:
+    {{- if .Values.monitoring.enabled }}
+    - from:
+        - namespaceSelector:
+            {{- toYaml $monSel | nindent 12 }}
+      ports:
+        - { port: metrics, protocol: TCP }
+    {{- else }} []
+    {{- end }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $np.dns.namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $np.dns.podLabels | nindent 14 }}
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- toYaml $kongLabels | nindent 14 }}
+      ports:
+        - { port: {{ .Values.kong.service.port }}, protocol: TCP }
+    {{- if ne $provider "external" }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $redisNs }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $redisLabels | nindent 14 }}
+      ports:
+        - { port: {{ $redisPort }}, protocol: TCP }
+    {{- end }}
+    # GitHub (and Upstash or an external Sentry when used), by elimination:
+    # public addresses only. An ipBlock's `except` must lie inside its `cidr`,
+    # so each external range (a catch-all, enforced above) carries only the
+    # ranges of its own address family.
+    - to:
+        {{- range $ext := $np.externalCIDRs }}
+        {{- $v6 := contains ":" $ext }}
+        - ipBlock:
+            cidr: {{ $ext }}
+            {{- $except := ternary $privateV6 $privateV4 $v6 }}
+            {{- range $c := $np.clusterCIDRs }}
+            {{- if eq (contains ":" $c) $v6 }}{{- $except = append $except $c }}{{- end }}
+            {{- end }}
+            {{- with $except }}
+            except:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+        {{- end }}
+      ports:
+        - { port: 443, protocol: TCP }
+    {{- with $np.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- else }}
+{{- /* Combined FQDN allowlist must be non-empty and contain no blank entries:
+       an empty toFQDNs list renders `toFQDNs: null`, which Kubernetes strips
+       and Cilium interprets as destination-unrestricted TCP 443 egress. */ -}}
+{{- $ciliumFQDNs := list -}}
+{{- range $raw := ($np.cilium.fqdns | default (list)) -}}
+{{- $fqdn := toString $raw | trim -}}
+{{- if eq $fqdn "" -}}
+{{- fail "handoutSyncWorker.networkPolicy.cilium.fqdns contains an empty or whitespace-only entry. Remove it or provide a valid hostname." -}}
+{{- end -}}
+{{- $ciliumFQDNs = append $ciliumFQDNs $fqdn -}}
+{{- end -}}
+{{- range $raw := ($np.cilium.extraFQDNs | default (list)) -}}
+{{- $fqdn := toString $raw | trim -}}
+{{- if eq $fqdn "" -}}
+{{- fail "handoutSyncWorker.networkPolicy.cilium.extraFQDNs contains an empty or whitespace-only entry. Remove it or provide a valid hostname." -}}
+{{- end -}}
+{{- $ciliumFQDNs = append $ciliumFQDNs $fqdn -}}
+{{- end -}}
+{{- if empty $ciliumFQDNs -}}
+{{- fail "handoutSyncWorker.networkPolicy.cilium.fqdns and cilium.extraFQDNs are both empty. An empty toFQDNs list renders `toFQDNs: null`, which Kubernetes strips and Cilium interprets as unrestricted TCP 443 egress to every destination. List at least one allowed hostname (default: github.com, api.github.com, codeload.github.com)." -}}
+{{- end -}}
+{{- /* Collect any off-cluster private CIDRs explicitly allowed on TCP 443 by
+       cilium.extraEgress so they can be carved out of egressDeny below.
+       Cilium egressDeny always overrides egress allow rules, so without this
+       carve-out an explicit private off-cluster HTTPS rule in cilium.extraEgress
+       would be silently dropped. */ -}}
+{{- $denyExcept := dict -}}
+{{- $denySkipped := dict -}}
+{{- range $rule := ($np.cilium.extraEgress | default (list)) -}}
+  {{- $allows443 := false -}}
+  {{- if or (not (hasKey $rule "toPorts")) (empty $rule.toPorts) -}}
+    {{- $allows443 = true -}}
+  {{- else -}}
+    {{- range $tp := $rule.toPorts -}}
+      {{- if or (not (hasKey $tp "ports")) (empty $tp.ports) -}}
+        {{- $allows443 = true -}}
+      {{- else -}}
+        {{- range $p := $tp.ports -}}
+          {{- $proto := upper (toString ($p.protocol | default "ANY")) -}}
+          {{- if has $proto (list "" "ANY" "TCP") -}}
+            {{- $portStr := toString ($p.port | default "") | trim -}}
+            {{- if or (eq $portStr "") (eq $portStr "0") -}}
+              {{- $allows443 = true -}}
+            {{- else if regexMatch "^[0-9]+$" $portStr -}}
+              {{- $start := atoi $portStr -}}
+              {{- $end := $start -}}
+              {{- if and (hasKey $p "endPort") (ne (toString $p.endPort) "") (regexMatch "^[0-9]+$" (toString $p.endPort)) (gt (atoi (toString $p.endPort)) 0) -}}
+                {{- $end = atoi (toString $p.endPort) -}}
+              {{- end -}}
+              {{- if and (le $start 443) (ge $end 443) -}}
+                {{- $allows443 = true -}}
+              {{- end -}}
+            {{- end -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if $allows443 -}}
+    {{- $candidates := list -}}
+    {{- range $entry := ($rule.toCIDR | default (list)) -}}
+      {{- $candidates = append $candidates (dict "cidr" (toString $entry | trim) "hasExcept" false) -}}
+    {{- end -}}
+    {{- range $entry := ($rule.toCIDRSet | default (list)) -}}
+      {{- if hasKey $entry "cidr" -}}
+        {{- $candidates = append $candidates (dict "cidr" (toString $entry.cidr | trim) "hasExcept" (not (empty $entry.except))) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- range $cand := $candidates -}}
+      {{- $cidr := $cand.cidr -}}
+      {{- $hasExcept := $cand.hasExcept -}}
+      {{- $cParts := splitList "/" $cidr -}}
+      {{- if and (eq (len $cParts) 2) (regexMatch "^(0|[1-9][0-9]{0,2})$" (last $cParts)) -}}
+        {{- $cAddr := first $cParts -}}
+        {{- $cMask := atoi (last $cParts) -}}
+        {{- if and (le $cMask 32) (regexMatch "^((0|[1-9][0-9]{0,2})[.]){3}(0|[1-9][0-9]{0,2})$" $cAddr) -}}
+          {{- $cNum := 0 -}}
+          {{- $validV4 := true -}}
+          {{- range (splitList "." $cAddr) -}}
+            {{- $oct := atoi . -}}
+            {{- if gt $oct 255 -}}{{- $validV4 = false -}}{{- end -}}
+            {{- $cNum = add (mul $cNum 256) $oct -}}
+          {{- end -}}
+          {{- if $validV4 -}}
+            {{- range $priv := $privateV4 -}}
+              {{- $pParts := splitList "/" $priv -}}
+              {{- $pMask := atoi (last $pParts) -}}
+              {{- $pNum := 0 -}}
+              {{- range (splitList "." (first $pParts)) -}}
+                {{- $pNum = add (mul $pNum 256) (atoi .) -}}
+              {{- end -}}
+              {{- $blockSize := 1 -}}
+              {{- range until (int (sub 32 (min $cMask $pMask))) -}}
+                {{- $blockSize = mul $blockSize 2 -}}
+              {{- end -}}
+              {{- if eq (div $cNum $blockSize) (div $pNum $blockSize) -}}
+                {{- if lt $cMask $pMask -}}
+                  {{- fail (printf "handoutSyncWorker.networkPolicy.cilium.extraEgress CIDR %q is broader than private range %s and cannot be safely excepted from the TCP 443 private-address egressDeny. Specify narrow subnets inside %s instead." $cidr $priv $priv) -}}
+                {{- end -}}
+                {{- if $hasExcept -}}
+                  {{- fail (printf "handoutSyncWorker.networkPolicy.cilium.extraEgress toCIDRSet entry %q inside private range %s must not combine `except` with TCP 443 access; list the explicit allowed subnets instead so egressDeny stays exact." $cidr $priv) -}}
+                {{- end -}}
+                {{- if eq $cMask $pMask -}}
+                  {{- $_ := set $denySkipped $priv true -}}
+                {{- else -}}
+                  {{- $cur := index $denyExcept $priv | default (list) -}}
+                  {{- $_ := set $denyExcept $priv (append $cur $cidr) -}}
+                {{- end -}}
+              {{- end -}}
+            {{- end -}}
+          {{- end -}}
+        {{- else if and (contains ":" $cAddr) (le $cMask 128) -}}
+          {{- $lowerAddr := lower $cAddr -}}
+          {{- if and (regexMatch "^f[cd][0-9a-f]{2}:" $lowerAddr) (ge $cMask 7) -}}
+            {{- if $hasExcept -}}
+              {{- fail (printf "handoutSyncWorker.networkPolicy.cilium.extraEgress toCIDRSet entry %q inside private range fc00::/7 must not combine `except` with TCP 443 access; list the explicit allowed subnets instead so egressDeny stays exact." $cidr) -}}
+            {{- end -}}
+            {{- if eq $cMask 7 -}}
+              {{- $_ := set $denySkipped "fc00::/7" true -}}
+            {{- else -}}
+              {{- $cur := index $denyExcept "fc00::/7" | default (list) -}}
+              {{- $_ := set $denyExcept "fc00::/7" (append $cur $cidr) -}}
+            {{- end -}}
+          {{- else if and (regexMatch "^fe[89ab][0-9a-f]:" $lowerAddr) (ge $cMask 10) -}}
+            {{- if $hasExcept -}}
+              {{- fail (printf "handoutSyncWorker.networkPolicy.cilium.extraEgress toCIDRSet entry %q inside private range fe80::/10 must not combine `except` with TCP 443 access; list the explicit allowed subnets instead so egressDeny stays exact." $cidr) -}}
+            {{- end -}}
+            {{- if eq $cMask 10 -}}
+              {{- $_ := set $denySkipped "fe80::/10" true -}}
+            {{- else -}}
+              {{- $cur := index $denyExcept "fe80::/10" | default (list) -}}
+              {{- $_ := set $denyExcept "fe80::/10" (append $cur $cidr) -}}
+            {{- end -}}
+          {{- else if and (or (eq $lowerAddr "::1") (regexMatch "^(0{1,4}:){7}0{0,3}1$" $lowerAddr)) (eq $cMask 128) -}}
+            {{- if $hasExcept -}}
+              {{- fail (printf "handoutSyncWorker.networkPolicy.cilium.extraEgress toCIDRSet entry %q inside private range ::1/128 must not combine `except` with TCP 443 access." $cidr) -}}
+            {{- end -}}
+            {{- $_ := set $denySkipped "::1/128" true -}}
+          {{- else if or (eq $cMask 0) (and (lt $cMask 128) (or (regexMatch "^(:|0)+$" $lowerAddr) (eq $lowerAddr "::1") (regexMatch "^(0{1,4}:){7}0{0,3}1$" $lowerAddr))) (and (lt $cMask 7) (regexMatch "^[89a-f][0-9a-f]{3}:" $lowerAddr)) (and (ge $cMask 7) (lt $cMask 10) (regexMatch "^fe[0-9a-f]{2}:" $lowerAddr)) -}}
+            {{- fail (printf "handoutSyncWorker.networkPolicy.cilium.extraEgress CIDR %q is broader than an IPv6 private range (fc00::/7, fe80::/10, or ::1/128) and cannot be safely excepted from the TCP 443 private-address egressDeny. Specify narrow subnets inside the private range instead." $cidr) -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $denyCIDRSet := list -}}
+{{- range $priv := (concat $privateV4 $privateV6) -}}
+  {{- if not (index $denySkipped $priv) -}}
+    {{- $ex := index $denyExcept $priv | default (list) | uniq -}}
+    {{- if empty $ex -}}
+      {{- $denyCIDRSet = append $denyCIDRSet (dict "cidr" $priv) -}}
+    {{- else -}}
+      {{- $denyCIDRSet = append $denyCIDRSet (dict "cidr" $priv "except" $ex) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "pawtograder.componentName" (dict "ctx" . "component" "handout-sync-worker") }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "pawtograder.componentLabels" (dict "ctx" . "component" "handout-sync-worker") | nindent 4 }}
+spec:
+  endpointSelector:
+    matchLabels:
+      {{- toYaml $workerLabels | nindent 6 }}
+  # Any ingress section switches the endpoint to default-deny for ingress, so
+  # an empty one (monitoring off) admits nothing. The probe port is opened to
+  # the `host` entity explicitly; Cilium usually allows it anyway, but that
+  # depends on the agent's allow-localhost setting.
+  ingress:
+    - fromEntities: ["host"]
+      toPorts:
+        - ports:
+            - { port: {{ .Values.handoutSyncWorker.metricsPort | quote }}, protocol: TCP }
+    {{- if .Values.monitoring.enabled }}
+    {{- if or $monSel.matchExpressions (empty $monSel.matchLabels) }}
+    {{- fail "networkPolicy.monitoringNamespaceSelector must use matchLabels only for the Cilium form of the handout-sync-worker policy: each label becomes a k8s:io.cilium.k8s.namespace.labels.<key> endpoint selector, and matchExpressions have no such translation here." }}
+    {{- end }}
+    - fromEndpoints:
+        - matchLabels:
+            {{- range $k, $v := $monSel.matchLabels }}
+            k8s:io.cilium.k8s.namespace.labels.{{ $k }}: {{ $v | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - { port: {{ .Values.handoutSyncWorker.metricsPort | quote }}, protocol: TCP }
+    {{- end }}
+  egress:
+    # The DNS rule does double duty: it allows lookups, and the `dns` L7 rule
+    # routes them through Cilium's DNS proxy, which is how toFQDNs learns the
+    # IPs github.com resolved to. Without it toFQDNs matches nothing.
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $np.dns.namespace }}
+            {{- range $k, $v := $np.dns.podLabels }}
+            {{ $k }}: {{ $v | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - { port: "53", protocol: ANY }
+          rules:
+            dns:
+              {{- range $np.cilium.dnsMatchPatterns }}
+              - matchPattern: {{ . | quote }}
+              {{- end }}
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $ns }}
+            {{- range $k, $v := $kongLabels }}
+            {{ $k }}: {{ $v | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - { port: {{ .Values.kong.service.port | quote }}, protocol: TCP }
+    {{- if ne $provider "external" }}
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: {{ $redisNs }}
+            {{- range $k, $v := $redisLabels }}
+            {{ $k }}: {{ $v | quote }}
+            {{- end }}
+      toPorts:
+        - ports:
+            - { port: {{ $redisPort | quote }}, protocol: TCP }
+    {{- end }}
+    - toFQDNs:
+        {{- range $ciliumFQDNs }}
+        - matchName: {{ . | quote }}
+        {{- end }}
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+    {{- with $np.cilium.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- if not (empty $denyCIDRSet) }}
+  # Cilium's toFQDNs admits any off-cluster IP an allowed hostname resolves to,
+  # including private/LAN/metadata ranges. Deny those ranges on TCP 443 (the
+  # only port opened by toFQDNs) to match the plain policy's private-address
+  # boundary while preserving explicit DNS (53), Kong, Redis and in-cluster
+  # toEndpoints access. Off-cluster private CIDRs explicitly authorized on TCP
+  # 443 in cilium.extraEgress are carved out via `except` above.
+  egressDeny:
+    - toCIDRSet:
+        {{- toYaml $denyCIDRSet | nindent 8 }}
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+  {{- end }}
+{{- end }}
+{{- end }}

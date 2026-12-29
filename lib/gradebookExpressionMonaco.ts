@@ -34,6 +34,20 @@ export const GRADEBOOK_BUILTIN_FUNCTIONS: GradebookBuiltinFunction[] = [
     insertText: 'assignments("${1:slug}")'
   },
   {
+    name: "is_released",
+    signature: "is_released(value)",
+    description:
+      'True when a normal (manual or imported) column\'s cell is released to the student, e.g. case_when([is_released(gradebook_columns("quiz-1")), gradebook_columns("quiz-1"); true, 10]). Always false for calculated columns (assignment-backed ones included) and staff-only columns; for an assignment\'s grade use assignment_released("assignment-slug"). For several columns it is true only if every cell is released.',
+    insertText: 'is_released(${1:gradebook_columns("slug")})'
+  },
+  {
+    name: "assignment_released",
+    signature: 'assignment_released("assignment-slug", round?)',
+    description:
+      'True when the student can see the assignment\'s grade for the given round (defaults to "grading-review"). Companion to assignments(); use literal slugs (no glob). False for a student with no submission (there is no review to release), so case_when([assignment_released("hw-1"), assignments("hw-1"); true, 100]) keeps a non-submitter at 100. To give non-submitters 0 once grades are out, add a normal column (e.g. "hw-1-graded") that you release when the reviews are released: case_when([assignment_released("hw-1"), assignments("hw-1"); is_released(gradebook_columns("hw-1-graded")), 0; true, 100]).',
+    insertText: 'assignment_released("${1:slug}")'
+  },
+  {
     name: "add",
     signature: "add(a, b)",
     description: "Add; unwraps gradebook value operands to their numeric score.",
@@ -137,6 +151,43 @@ export const GRADEBOOK_BUILTIN_FUNCTIONS: GradebookBuiltinFunction[] = [
     description:
       "First row whose condition is truthy wins; each row is [condition, result]. Example: case_when([largerEq(T, 90), 10; true, 0])",
     insertText: "case_when([\n  ${1:largerEq(T, 90)}, ${2:10};\n  true, ${3:0}\n])"
+  },
+  {
+    name: "grading_policy",
+    signature: "grading_policy(mode?)",
+    description:
+      'Evaluates the gradebook\'s grading policy ladder and returns a numeric grade rank. Modes: "earned" (default), "highest_reachable", "without_bonuses", "earned_pre_cap". Pair with render expression grading_policy_label(score).',
+    insertText: 'grading_policy("${1:earned}")'
+  },
+  {
+    name: "is_scored",
+    signature: "is_scored(value)",
+    description: "True when a gradebook cell has a non-missing numeric score (distinguishes real 0 from open blank).",
+    insertText: "is_scored(${1:x})"
+  },
+  {
+    name: "is_missing",
+    signature: "is_missing(value)",
+    description: "True when a gradebook cell is missing (marked missing, or blank after is_locked / closes_at).",
+    insertText: "is_missing(${1:x})"
+  },
+  {
+    name: "is_closed",
+    signature: "is_closed(value)",
+    description: "True when the column is closed (is_locked is true or closes_at has passed).",
+    insertText: "is_closed(${1:x})"
+  },
+  {
+    name: "is_open",
+    signature: "is_open(value)",
+    description: "True when a gradebook cell is still open and blank (upcoming, not closed, missing, or excused).",
+    insertText: "is_open(${1:x})"
+  },
+  {
+    name: "is_excused",
+    signature: "is_excused(value)",
+    description: "True when a gradebook cell is marked excused.",
+    insertText: "is_excused(${1:x})"
   }
 ];
 

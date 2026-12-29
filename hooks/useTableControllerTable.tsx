@@ -8,10 +8,9 @@ import {
   TableOptions,
   Row,
   RowSelectionState,
-  OnChangeFn,
   Updater
 } from "@tanstack/react-table";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Sentry from "@sentry/react";
 import TableController, { PossiblyTentativeResult } from "@/lib/TableController";
 import { Database } from "@/supabase/functions/_shared/SupabaseTypes";
@@ -35,6 +34,8 @@ export interface UseTableControllerTableProps<
   getRowId?: (originalRow: TData, index: number) => string;
   rowSelection?: RowSelectionState;
   onRowSelectionChange?: (updater: Updater<RowSelectionState>) => void;
+  /** Optional revision token; changing it refreshes TanStack Table's memoized row models without resetting table state. */
+  dataRevision?: unknown;
 }
 
 /**
@@ -88,7 +89,8 @@ export function useTableControllerTable<
   enableRowSelection = false,
   getRowId,
   rowSelection: controlledRowSelection,
-  onRowSelectionChange
+  onRowSelectionChange,
+  dataRevision
 }: UseTableControllerTableProps<RelationName, Query, IDType, TData>) {
   const [data, setData] = useState<PossiblyTentativeResult<TData>[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -217,10 +219,26 @@ export function useTableControllerTable<
     }
   }, [tableController]);
 
+  // When external derived-column metadata changes (such as async grader_results lookups),
+  // a new dataRevision produces a fresh array reference so TanStack Table invalidates its
+  // memoized core, filtered, and sorted row models while keeping filters, sorting, selection,
+  // and the current page index intact.
+  const prevDataRef = useRef(data);
+  const prevRevisionRef = useRef(dataRevision);
+  const isMetadataOnlyRefresh =
+    dataRevision !== undefined && prevDataRef.current === data && prevRevisionRef.current !== dataRevision;
+  useEffect(() => {
+    prevDataRef.current = data;
+    prevRevisionRef.current = dataRevision;
+  }, [data, dataRevision]);
+
+  const tableData = useMemo(() => (dataRevision === undefined ? data : [...data]), [data, dataRevision]);
+
   const table = useReactTable({
-    data,
+    data: tableData,
     columns,
     ...(getRowId ? { getRowId } : {}),
+    autoResetPageIndex: !isMetadataOnlyRefresh,
     getCoreRowModel: getCoreRowModel(),
     getFilteredRowModel: getFilteredRowModel(),
     getSortedRowModel: getSortedRowModel(),

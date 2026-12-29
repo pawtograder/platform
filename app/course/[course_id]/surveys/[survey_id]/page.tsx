@@ -5,7 +5,7 @@ import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState, useCallback, useRef } from "react";
 import { Alert } from "@/components/ui/alert";
 import { toaster } from "@/components/ui/toaster";
-import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { getStudentFacingErrorMessage, SURVEY_CLOSED_MESSAGE } from "@/lib/studentFacingErrorMessages";
 import dynamic from "next/dynamic";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { SurveyResponse, ResponseData } from "@/types/survey";
@@ -123,6 +123,8 @@ function holdsSubmission(row: SurveyResponse | null | undefined, sentData: Respo
 
 const NOT_SUBMITTED_TITLE = "Your survey wasn't submitted";
 const MAYBE_SUBMITTED_TITLE = "Your survey may not have been submitted";
+const SURVEY_CLOSED_TITLE = "This survey is closed";
+const SURVEY_CLOSED_UNSAVED_MESSAGE = `${SURVEY_CLOSED_MESSAGE} Your latest edits were not saved.`;
 const PRESS_COMPLETE_AGAIN = "Your answers are still here. Press Complete to try again.";
 // The response was submitted earlier with answers other than the ones on screen (a Complete whose
 // reply was lost, or another tab), and the survey doesn't allow changes.
@@ -135,19 +137,29 @@ type SubmitAlert = {
   message: string;
   /** Move focus to the alert. Set when Complete fails, not when a later check only updates the text. */
   focus: boolean;
+  /** True when the failure is because the survey is closed (no retry prompt, replaces the top closed banner). */
+  isClosed?: boolean;
 };
 
 /**
  * What the alert says after a failed Complete. `failed`: the submit did not land. `unknown`: it may
  * have, and the row couldn't be read to find out. `unknown-until-online`: it may have, and the row
- * is read once the browser is back online.
+ * is read once the browser is back online. `closed`: the survey was closed before submit landed.
  */
-type SubmitOutcome = "failed" | "unknown" | "unknown-until-online";
+type SubmitOutcome = "failed" | "unknown" | "unknown-until-online" | "closed";
 
 const COULD_NOT_CHECK = `The page couldn't reach the server to check. ${PRESS_COMPLETE_AGAIN}`;
 
 /** The alert a failed Complete shows, with the focus moved to it. */
 function submitFailureAlert(error: unknown, outcome: SubmitOutcome): SubmitAlert {
+  if (outcome === "closed") {
+    return {
+      title: SURVEY_CLOSED_TITLE,
+      message: `${getStudentFacingErrorMessage(error, { surveyClosed: true })} Your latest edits were not saved.`,
+      focus: true,
+      isClosed: true
+    };
+  }
   if (outcome === "unknown-until-online") {
     return {
       title: MAYBE_SUBMITTED_TITLE,
@@ -215,6 +227,15 @@ export default function SurveyTakingPage() {
   const [submittedSinceLoad, setSubmittedSinceLoad] = useState(false);
   // An edit arrived that can't be saved because the student's saved response didn't load.
   const [saveBlocked, setSaveBlocked] = useState(false);
+  // Fresh survey status fetched from the server (students get no realtime for surveys).
+  // Reconciles both published -> closed and closed -> published without replacing survey.json.
+  const [freshSurveyStatus, setFreshSurveyStatus] = useState<string | null>(null);
+  const [closedWithUnsavedEdits, setClosedWithUnsavedEdits] = useState(false);
+  const [surveyRefreshFailed, setSurveyRefreshFailed] = useState(false);
+  const freshSurveyStatusRef = useRef<string | null>(null);
+  const cachedSurveyStatusRef = useRef<string | undefined>(undefined);
+  const cachedSurveyVersionRef = useRef<number | undefined>(undefined);
+  const cachedSurveyUpdatedAtRef = useRef<string | undefined>(undefined);
 
   // Autosave/submit coordination. SurveyJS fires a final onValueChanged on blur
   // that can race the Complete upsert: an autosave carrying is_submitted:false
@@ -275,7 +296,9 @@ export default function SurveyTakingPage() {
       isOnline: () => navigator.onLine,
       onStatusChange: setAutosaveStatus,
       onError: (error) => {
-        console.error("Error auto-saving response:", error);
+        if (!(error instanceof SaveRefusedError)) {
+          console.error("Error auto-saving response:", error);
+        }
       }
     });
     autosaveQueueRef.current = queue;
@@ -397,9 +420,33 @@ export default function SurveyTakingPage() {
       cancelled = true;
     };
   }, [notInController, controller, survey_id, lookupAttempt]);
-  const surveyMissing = notInController && missingSurveyId === survey_id;
+  const surveyMissing = missingSurveyId === survey_id;
   const surveyLookupFailed = notInController && failedLookupId === survey_id;
   const allowResponseEditing = survey?.allow_response_editing ?? false;
+  const surveyStatus = survey?.status;
+  cachedSurveyStatusRef.current = surveyStatus;
+  cachedSurveyVersionRef.current = survey?.version;
+  cachedSurveyUpdatedAtRef.current = survey?.updated_at;
+
+  // Reset server-fetched status when navigating to a different survey. If this page observed a
+  // status different from the cached controller row (closed or reopened), invalidate the cache
+  // only on leave so the active SurveyJS model is never replaced mid-session.
+  useEffect(() => {
+    freshSurveyStatusRef.current = null;
+    setFreshSurveyStatus(null);
+    setClosedWithUnsavedEdits(false);
+    setSurveyRefreshFailed(false);
+    return () => {
+      if (
+        freshSurveyStatusRef.current &&
+        freshSurveyStatusRef.current !== cachedSurveyStatusRef.current &&
+        surveyId &&
+        typeof controller.surveys.invalidate === "function"
+      ) {
+        void controller.surveys.invalidate(surveyId).catch(() => {});
+      }
+    };
+  }, [controller, surveyId]);
 
   // Load existing response for this user
   useEffect(() => {
@@ -428,18 +475,87 @@ export default function SurveyTakingPage() {
 
     let cancelled = false;
     setIsLoading(true);
+    setSurveyRefreshFailed(false);
 
     const loadExistingResponse = async () => {
       try {
-        // Fetch existing response for this student
-        const { data, error } = await controller.client
-          .from("survey_responses")
-          .select("*")
-          .eq("survey_id", surveyId)
-          .eq("profile_id", private_profile_id)
-          .single();
+        // Fetch existing response and fresh survey status/version before rendering the form.
+        // Students get no realtime updates for surveys, so the cached row in controller.surveys
+        // can have a stale status or older revision; if either changed, refresh the cached row
+        // before mounting the form so the student always sees the current status and questions.
+        const [responseResult, statusResult] = await Promise.all([
+          controller.client
+            .from("survey_responses")
+            .select("*")
+            .eq("survey_id", surveyId)
+            .eq("profile_id", private_profile_id)
+            .single(),
+          controller.client
+            .from("surveys")
+            .select("status, version, updated_at")
+            .eq("id", surveyId)
+            .eq("class_id", controller.courseId)
+            .single()
+        ]);
 
         if (cancelled) return;
+
+        if (statusResult.error) {
+          if (statusResult.error.code === "PGRST116") {
+            setMissingSurveyId(surveyId);
+            if (typeof controller.surveys.invalidate === "function") {
+              void controller.surveys.invalidate(surveyId).catch(() => {});
+            }
+          } else {
+            setSurveyRefreshFailed(true);
+          }
+          return;
+        }
+
+        if (typeof statusResult.data?.status === "string") {
+          const serverStatus = statusResult.data.status;
+          const serverVersion = typeof statusResult.data.version === "number" ? statusResult.data.version : undefined;
+          const serverUpdatedAt =
+            typeof statusResult.data.updated_at === "string" ? statusResult.data.updated_at : undefined;
+          const statusChanged = serverStatus !== cachedSurveyStatusRef.current;
+          const versionChanged =
+            serverVersion !== undefined &&
+            cachedSurveyVersionRef.current !== undefined &&
+            serverVersion !== cachedSurveyVersionRef.current;
+          const updatedAtChanged =
+            serverUpdatedAt !== undefined &&
+            cachedSurveyUpdatedAtRef.current !== undefined &&
+            serverUpdatedAt !== cachedSurveyUpdatedAtRef.current;
+
+          if (statusChanged || versionChanged || updatedAtChanged) {
+            if (typeof controller.surveys.invalidate === "function") {
+              try {
+                await controller.surveys.invalidate(surveyId);
+                if (cancelled) return;
+                // After a successful invalidation, the controller holds the newest row (which may
+                // be fresher than `statusResult`), so clear any override and trust `survey.status`.
+                freshSurveyStatusRef.current = null;
+                setFreshSurveyStatus(null);
+              } catch {
+                if (cancelled) return;
+                // Closing a survey is always safe to enforce even if the full row refresh failed;
+                // unlocking a reopened survey or loading a new revision requires the fresh definition.
+                if (serverStatus === "closed") {
+                  freshSurveyStatusRef.current = "closed";
+                  setFreshSurveyStatus("closed");
+                } else {
+                  setSurveyRefreshFailed(true);
+                  return;
+                }
+              }
+            } else {
+              freshSurveyStatusRef.current = serverStatus;
+              setFreshSurveyStatus(serverStatus);
+            }
+          }
+        }
+
+        const { data, error } = responseResult;
 
         if (error && error.code !== "PGRST116") {
           // PGRST116 = no rows found, which is fine
@@ -471,7 +587,7 @@ export default function SurveyTakingPage() {
     return () => {
       cancelled = true;
     };
-  }, [surveyId, surveyMissing, private_profile_id, controller.client]);
+  }, [surveyId, surveyMissing, private_profile_id, controller, lookupAttempt]);
 
   // Handle survey not found or not published
   useEffect(() => {
@@ -541,6 +657,57 @@ export default function SurveyTakingPage() {
     },
     [buildResponseRow, controller.client]
   );
+
+  // The survey's current status as stored on the server, checked after a 42501 RLS refusal so a
+  // survey closed while the student had it open is reported as closed instead of "no permission".
+  const readSurveyStatus = useCallback(
+    async (attemptSignal?: AbortSignal): Promise<string | null | undefined> => {
+      if (!surveyId || attemptSignal?.aborted) return undefined;
+      try {
+        const read = async (signal: AbortSignal) =>
+          controller.client
+            .from("surveys")
+            .select("status")
+            .eq("id", surveyId)
+            .eq("class_id", controller.courseId)
+            .abortSignal(signal)
+            .maybeSingle();
+        const { data, error } = await (attemptSignal ? read(attemptSignal) : runWithTimeout(read, SAVE_TIMEOUT_MS));
+        return error || attemptSignal?.aborted ? undefined : (data?.status ?? null);
+      } catch {
+        return undefined;
+      }
+    },
+    [surveyId, controller.client, controller.courseId]
+  );
+
+  const markSurveyClosed = useCallback((options?: { unsavedEdits?: boolean }) => {
+    freshSurveyStatusRef.current = "closed";
+    setFreshSurveyStatus("closed");
+    if (options?.unsavedEdits) {
+      setClosedWithUnsavedEdits(true);
+    }
+    const closedMessage = options?.unsavedEdits ? SURVEY_CLOSED_UNSAVED_MESSAGE : SURVEY_CLOSED_MESSAGE;
+    // Replace any earlier retry alert (e.g. from an offline Complete before staff closed the
+    // survey) so the page does not keep telling the student to press Complete again.
+    setSubmitError((prev) => {
+      if (!prev || prev.isClosed || prev.title === EARLIER_SUBMISSION_TITLE) return prev;
+      if (prev.title === MAYBE_SUBMITTED_TITLE) {
+        return {
+          title: SURVEY_CLOSED_TITLE,
+          message: `${closedMessage} We couldn't confirm whether your earlier submission went through — reload the page to check.`,
+          focus: false,
+          isClosed: true
+        };
+      }
+      return {
+        title: SURVEY_CLOSED_TITLE,
+        message: closedMessage,
+        focus: false,
+        isClosed: true
+      };
+    });
+  }, []);
 
   // The student's response row as stored now: null when there is none, undefined when it can't be
   // read. Read when a save's reply (or the lack of one) doesn't say where the row stands.
@@ -615,6 +782,20 @@ export default function SurveyTakingPage() {
         return;
       }
 
+      if ((freshSurveyStatusRef.current ?? surveyStatus) === "closed") {
+        options?.clearSaveMessages();
+        surveyModel.notifier.active = false;
+        surveyModel.clear(false, false);
+        autosaveQueueRef.current?.discardPending();
+        setSubmitError({
+          title: SURVEY_CLOSED_TITLE,
+          message: SURVEY_CLOSED_MESSAGE,
+          focus: true,
+          isClosed: true
+        });
+        return;
+      }
+
       // Extract only the survey data from the model, not the entire model object
       const surveyData = surveyModel.data;
 
@@ -659,6 +840,14 @@ export default function SurveyTakingPage() {
           // clock, not this browser's. The answers can.
           const row = await readStoredResponse();
           if (!holdsSubmission(row, surveyData)) {
+            if (errorCode(error) === "42501") {
+              const latestStatus = freshSurveyStatusRef.current === "closed" ? "closed" : await readSurveyStatus();
+              if (latestStatus === "closed") {
+                outcome = "closed";
+                markSurveyClosed({ unsavedEdits: true });
+                throw error;
+              }
+            }
             if (row === undefined) outcome = "unknown";
             throw error;
           }
@@ -681,7 +870,9 @@ export default function SurveyTakingPage() {
         // Redirect back to surveys list
         router.push(`/course/${course_id}/surveys`);
       } catch (error) {
-        console.error("Error submitting survey:", error);
+        if (outcome !== "closed") {
+          console.error("Error submitting survey:", error);
+        }
         // Back to the form, on the same page and with the answers, so the student can see them
         // and press Complete again. clear(false, false) keeps the data and the current page.
         options?.clearSaveMessages();
@@ -693,26 +884,41 @@ export default function SurveyTakingPage() {
       } finally {
         setIsSubmitting(false);
         isSubmittingRef.current = false;
-        // The answers were not submitted, so they go back to being saved as a draft. Use the
-        // snapshot captured when Complete was pressed: the live model may have been locked
-        // read-only during the request and must not be the source of this recovery write.
-        // Offline, the queue holds them until the browser reconnects.
-        if (!submitted) autosaveQueue?.schedule(surveyData);
-        if (outcome === "unknown-until-online") {
-          // The queue stays paused until checkSubmitOnReconnect has read the row.
-          // A Complete pressed offline sent nothing, so an earlier sent one stays the one to check.
-          if (sentOnline || !submitCheckPendingRef.current) {
-            submitCheckPendingRef.current = surveyData;
-            submitCheckGenerationRef.current = submitGenerationRef.current;
-          }
-          if (navigator.onLine) void checkSubmitOnReconnectRef.current();
-        } else {
+        if (outcome === "closed") {
+          autosaveQueue?.discardPending();
           autosaveQueue?.resume();
-          if (!submitted) autosaveQueue?.flush();
+        } else {
+          // The answers were not submitted, so they go back to being saved as a draft. Use the
+          // snapshot captured when Complete was pressed: the live model may have been locked
+          // read-only during the request and must not be the source of this recovery write.
+          // Offline, the queue holds them until the browser reconnects.
+          if (!submitted) autosaveQueue?.schedule(surveyData);
+          if (outcome === "unknown-until-online") {
+            // The queue stays paused until checkSubmitOnReconnect has read the row.
+            // A Complete pressed offline sent nothing, so an earlier sent one stays the one to check.
+            if (sentOnline || !submitCheckPendingRef.current) {
+              submitCheckPendingRef.current = surveyData;
+              submitCheckGenerationRef.current = submitGenerationRef.current;
+            }
+            if (navigator.onLine) void checkSubmitOnReconnectRef.current();
+          } else {
+            autosaveQueue?.resume();
+            if (!submitted) autosaveQueue?.flush();
+          }
         }
       }
     },
-    [private_profile_id, surveyId, course_id, router, saveResponseToDb, readStoredResponse]
+    [
+      private_profile_id,
+      surveyId,
+      surveyStatus,
+      course_id,
+      router,
+      saveResponseToDb,
+      readStoredResponse,
+      readSurveyStatus,
+      markSurveyClosed
+    ]
   );
 
   // Back online after a Complete that may have landed while offline: read the row before any draft
@@ -768,10 +974,14 @@ export default function SurveyTakingPage() {
       // Rechecked when a save's turn comes: Complete may have started, or the response may have
       // been submitted, while it waited behind a slow save.
       !isSubmittingRef.current &&
-      shouldAutosaveResponse({ loadedState: responseStateRef.current, allowResponseEditing }) &&
+      shouldAutosaveResponse({
+        loadedState: responseStateRef.current,
+        allowResponseEditing,
+        surveyIsClosed: (freshSurveyStatusRef.current ?? surveyStatus) === "closed"
+      }) &&
       // A row that could not be read gets no draft upsert at all (see resolveResponseWriteFlags).
       !resolveResponseWriteFlags({ isSubmitted: false, loadedState: responseStateRef.current }).skip,
-    [allowResponseEditing]
+    [allowResponseEditing, surveyStatus]
   );
   canAutosaveRef.current = canAutosave;
   const sendDraft = async (
@@ -814,12 +1024,34 @@ export default function SurveyTakingPage() {
       // The page knew the response was submitted, so the survey itself refused the change: it was
       // closed, unpublished or unassigned, or editing was turned off, since the page loaded.
       // Sending it again would only be refused again.
-      if (!sentAsDraft) throw new SaveRefusedError(error);
+      if (!sentAsDraft) {
+        if (code === "42501") {
+          const latestStatus =
+            (freshSurveyStatusRef.current ?? surveyStatus) === "closed"
+              ? "closed"
+              : await readSurveyStatus(attempt.signal);
+          if (latestStatus === "closed") markSurveyClosed({ unsavedEdits: true });
+        }
+        throw new SaveRefusedError(error);
+      }
       // The database refuses a draft over a submitted response. If the row is submitted, it was
       // submitted where this page couldn't see it, so show that instead of retrying a request that
       // can only be refused again.
       const row = await readStoredResponse(attempt.signal);
-      if (attempt.signal.aborted || !row?.is_submitted) throw error;
+      if (attempt.signal.aborted) throw error;
+      if (!row?.is_submitted) {
+        if (code === "42501") {
+          const latestStatus =
+            (freshSurveyStatusRef.current ?? surveyStatus) === "closed"
+              ? "closed"
+              : await readSurveyStatus(attempt.signal);
+          if (latestStatus === "closed") {
+            markSurveyClosed({ unsavedEdits: true });
+            throw new SaveRefusedError(error);
+          }
+        }
+        throw error;
+      }
       showSubmittedResponse(row);
       // A survey that allows editing still takes the edit, now as a change to the submitted
       // response. responseStateRef now says submitted, so a refusal of that ends above.
@@ -869,7 +1101,7 @@ export default function SurveyTakingPage() {
     router.push(`/course/${course_id}/surveys`);
   }, [router, course_id]);
 
-  if (surveyLookupFailed) {
+  if (surveyLookupFailed || surveyRefreshFailed) {
     return (
       <Box py={8} maxW="1200px" my={2} mx="auto">
         <VStack align="center" gap={4} p={8}>
@@ -882,7 +1114,9 @@ export default function SurveyTakingPage() {
           <Button
             colorPalette="blue"
             onClick={() => {
+              setIsLoading(true);
               setFailedLookupId(null);
+              setSurveyRefreshFailed(false);
               setLookupAttempt((attempt) => attempt + 1);
             }}
           >
@@ -904,7 +1138,7 @@ export default function SurveyTakingPage() {
     );
   }
 
-  if (!survey) {
+  if (!survey || surveyMissing) {
     return (
       <Box py={8} maxW="1200px" my={2} mx="auto">
         <VStack align="center" gap={6} w="100%" minH="100vh" p={8}>
@@ -933,14 +1167,16 @@ export default function SurveyTakingPage() {
     );
   }
 
-  // Check if survey is read-only (submitted and editing not allowed). An instructor
+  // Check if survey is read-only (closed, or submitted and editing not allowed). An instructor
   // viewing as a student is also read-only and must not submit/overwrite the student's response.
+  const surveyIsClosed = (freshSurveyStatus ?? survey.status) === "closed";
   const responseIsSubmitted = Boolean(existingResponse?.is_submitted) || submittedSinceLoad;
   const surveyAlreadySubmitted = responseIsSubmitted && !survey.allow_response_editing;
   const isReadOnly = isSurveyResponseReadOnly({
     responseIsSubmitted,
     allowResponseEditing: survey.allow_response_editing,
-    isViewingAsStudent
+    isViewingAsStudent,
+    surveyIsClosed
   });
 
   return (
@@ -995,6 +1231,12 @@ export default function SurveyTakingPage() {
             )}
           </HStack>
 
+          {surveyIsClosed && !submitError?.isClosed && (
+            <Alert role="status" status="warning" title={SURVEY_CLOSED_TITLE}>
+              {closedWithUnsavedEdits ? SURVEY_CLOSED_UNSAVED_MESSAGE : SURVEY_CLOSED_MESSAGE}
+            </Alert>
+          )}
+
           {surveyAlreadySubmitted && (
             <Box
               colorPalette="yellow"
@@ -1010,7 +1252,7 @@ export default function SurveyTakingPage() {
             </Box>
           )}
 
-          {responseIsSubmitted && survey.allow_response_editing && (
+          {responseIsSubmitted && survey.allow_response_editing && !surveyIsClosed && (
             <Box
               colorPalette="green"
               bg="green.subtle"
@@ -1042,7 +1284,13 @@ export default function SurveyTakingPage() {
         )}
 
         {submitError && (
-          <Alert ref={submitErrorRef} tabIndex={-1} role="alert" status="error" title={submitError.title}>
+          <Alert
+            ref={submitErrorRef}
+            tabIndex={-1}
+            role="alert"
+            status={submitError.isClosed ? "warning" : "error"}
+            title={submitError.title}
+          >
             {submitError.message}
           </Alert>
         )}

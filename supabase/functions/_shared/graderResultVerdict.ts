@@ -93,8 +93,16 @@ export function resolveGraderResultConflictVerdict(inputs: GraderResultConflictI
 
   if (!allowStaleOverwrite && existingAgeMs > resetWindowMs) return "reject_stale";
 
-  const reportedFailure = typeof retCode === "number" && retCode !== 0;
-  if (reportedFailure && !gradeable) return "preserve";
+  if (isFailedEmptyRun(retCode, gradeable)) return "preserve";
 
   return "overwrite";
+}
+
+/**
+ * The runner reported a failure (a numeric, nonzero `ret_code`) and sent nothing gradeable: the
+ * fallback payload a crashed grading action posts. A missing `ret_code` is not a failure, and a
+ * nonzero exit with tests, a positive score, artifacts or annotations is a real result.
+ */
+export function isFailedEmptyRun(retCode: number | null | undefined, gradeable: boolean): boolean {
+  return typeof retCode === "number" && retCode !== 0 && !gradeable;
 }

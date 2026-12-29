@@ -5,7 +5,7 @@ import { useTrackEvent } from "@/hooks/useTrackEvent";
 import { createClient } from "@/utils/supabase/client";
 import { useForm } from "@refinedev/react-hook-form";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
-import { saveEditedSurvey } from "@/components/survey/editSurveySave";
+import { saveEditedSurvey, shouldRejectPastDueDateOnEdit } from "@/components/survey/editSurveySave";
 import { useParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useState, useRef } from "react";
 import SurveyForm from "../../new/form";
@@ -326,28 +326,30 @@ export default function EditSurveyPage() {
   const onSubmit = useCallback(
     async (values: FieldValues) => {
       async function update() {
-        // Validate due date if trying to publish
-        if (values.status === "published" && values.due_date) {
-          const dueDateISO = convertDueDateToISO(values.due_date as string);
-          if (dueDateISO) {
-            const dueDate = new Date(dueDateISO);
-            const now = new Date();
-
-            if (dueDate < now) {
-              toaster.create({
-                title: "Cannot Publish Survey",
-                description: "The due date must be in the future. Please update the due date or save as a draft.",
-                type: "error"
-              });
-              return;
-            }
-          }
+        // Validate due date only when publishing a draft (not when editing an already-published
+        // survey, whose due date is a soft deadline that may already be in the past).
+        const dueDateISO = convertDueDateToISO(values.due_date as string);
+        if (
+          shouldRejectPastDueDateOnEdit({
+            currentStatus: surveyData?.status,
+            requestedStatus: values.status as SurveyFormData["status"],
+            dueDateISO
+          })
+        ) {
+          toaster.create({
+            title: "Cannot Publish Survey",
+            description:
+              surveyData?.status === "closed"
+                ? "The due date must be in the future to reopen this survey. Please update or clear the due date."
+                : "The due date must be in the future. Please update the due date or save as a draft.",
+            type: "error"
+          });
+          return;
         }
 
         // Validate available_at is before due_date
         if (values.available_at && values.due_date) {
           const availableAtISO = convertDueDateToISO(values.available_at as string);
-          const dueDateISO = convertDueDateToISO(values.due_date as string);
           if (availableAtISO && dueDateISO && new Date(availableAtISO) >= new Date(dueDateISO)) {
             toaster.create({
               title: "Invalid Dates",
@@ -410,12 +412,29 @@ export default function EditSurveyPage() {
             validationErrors,
             errorRole,
             executeUpdate: async (updateFields) => {
-              const { data: updatedData, error: updateError } = await supabase
-                .from("surveys")
-                .update(updateFields)
-                .eq("id", rawSurveyId)
-                .select("id, survey_id")
-                .single();
+              // When editing an already-published survey, condition the update on the row still
+              // being published so an overdue edit cannot silently reopen a survey another staff
+              // member closed while this editor was open.
+              let query = supabase.from("surveys").update(updateFields).eq("id", rawSurveyId);
+              if (surveyData?.status === "published") {
+                query = query.eq("status", "published");
+              }
+              const { data: updatedData, error: updateError } = await query.select("id, survey_id").single();
+              if (surveyData?.status === "published" && updateError?.code === "PGRST116") {
+                const { data: currentRow } = await supabase
+                  .from("surveys")
+                  .select("status")
+                  .eq("id", rawSurveyId)
+                  .maybeSingle();
+                if (currentRow && currentRow.status !== "published") {
+                  const statusConflictError = refusedWriteError("update");
+                  statusConflictError.message = `This survey's status changed to "${currentRow.status}" while you were editing it, so your changes were not saved. Reload the page to view the latest status.`;
+                  return {
+                    data: null,
+                    error: statusConflictError
+                  };
+                }
+              }
               return { data: updatedData, error: updateError };
             }
           });
@@ -503,6 +522,12 @@ export default function EditSurveyPage() {
             toaster.create({
               title: "Draft Saved",
               description: "Your survey has been saved as a draft.",
+              type: "success"
+            });
+          } else if (surveyData?.status === "published") {
+            toaster.create({
+              title: "Survey Updated",
+              description: "Your published survey has been updated.",
               type: "success"
             });
           } else {

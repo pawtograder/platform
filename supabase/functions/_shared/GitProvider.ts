@@ -7,6 +7,7 @@ import {
   writeRepoFile
 } from "./ForgejoWrapper.ts";
 import type { FileListing } from "./FunctionTypes.d.ts";
+import type { GradingTagRef } from "./GradingTag.ts";
 import * as github from "./GitHubWrapper.ts";
 
 /**
@@ -21,14 +22,14 @@ export interface GitProvider {
   createRepo: typeof github.createRepo;
   syncRepoPermissions: typeof github.syncRepoPermissions;
   /** Runs the repository's grade.yml at `sha`. */
-  startGrading(repository: string, sha: string, scope?: Sentry.Scope): Promise<unknown>;
+  startGrading(repository: string, sha: string, scope?: Sentry.Scope, tagRef?: GradingTagRef): Promise<unknown>;
   cloneRepository: typeof github.cloneRepository;
 }
 
 const gitHubProvider: GitProvider = {
   createRepo: github.createRepo,
   syncRepoPermissions: github.syncRepoPermissions,
-  startGrading: (repository, sha, scope) => github.triggerWorkflow(repository, sha, "grade.yml", scope),
+  startGrading: (repository, sha, scope, tagRef) => github.triggerWorkflow(repository, sha, "grade.yml", scope, tagRef),
   cloneRepository: github.cloneRepository
 };
 
@@ -45,15 +46,16 @@ export async function startGradingOn(
   gitProvider: string | null | undefined,
   repository: string,
   sha: string,
-  scope?: Sentry.Scope
+  scope?: Sentry.Scope,
+  tagRef?: GradingTagRef
 ): Promise<void> {
   if (gitProvider !== "forgejo") {
-    await getGitProvider().startGrading(repository, sha, scope);
+    await getGitProvider().startGrading(repository, sha, scope, tagRef);
     return;
   }
   const config = forgejoConfig();
   if (!config) throw new Error("Forgejo grading isn't configured on this deployment");
-  await startForgejoGrading(config, repository, sha);
+  await startForgejoGrading(config, repository, sha, tagRef);
 }
 
 /**

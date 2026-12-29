@@ -15,7 +15,7 @@ import {
 } from "@/lib/gitProviderOptions";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, CourseWithFeatures } from "@/utils/supabase/DatabaseTypes";
-import { Fieldset, NativeSelectField, NativeSelectRoot, Text } from "@chakra-ui/react";
+import { Box, NativeSelect, Text } from "@chakra-ui/react";
 import { UseFormReturnType } from "@refinedev/react-hook-form";
 import { useEffect, useRef, useState } from "react";
 import { Controller } from "react-hook-form";
@@ -135,8 +135,10 @@ export default function RepositoryHostPicker({ form }: { form: UseFormReturnType
   const visible = showRepositoryHostPicker({ flagEnabled, assignmentType, savedProvider: saved?.git_provider });
   const lockReason = hostLockReason(lockState);
   const forgejoReason = forgejoChoiceUnavailableReason({ flagEnabled, savedProvider: saved?.git_provider });
+  const effectiveSubmissionMode =
+    repoMode === "template_with_student_forks" || repoMode === "fork_from_prior_assignment" ? submissionMode : "push";
   const conflicts = visible
-    ? forgejoConflicts(provider, { repo_mode: repoMode, submission_mode: submissionMode }, savedHost)
+    ? forgejoConflicts(provider, { repo_mode: repoMode, submission_mode: effectiveSubmissionMode }, savedHost)
     : [];
 
   // The validate rule is registered once, so it reads the current conflicts through a ref.
@@ -146,7 +148,7 @@ export default function RepositoryHostPicker({ form }: { form: UseFormReturnType
   if (!visible) return null;
 
   return (
-    <Fieldset.Content>
+    <Box>
       <Controller
         name="git_provider"
         control={form.control}
@@ -160,11 +162,11 @@ export default function RepositoryHostPicker({ form }: { form: UseFormReturnType
             }
             errorText={fieldState.error?.message}
             invalid={!!fieldState.error}
-            // Field.Root passes disabled down to the select element; NativeSelectRoot alone doesn't.
+            // Field.Root passes disabled down to the select element; NativeSelect.Root alone doesn't.
             disabled={!!lockReason}
           >
-            <NativeSelectRoot>
-              <NativeSelectField
+            <NativeSelect.Root>
+              <NativeSelect.Field
                 name={field.name}
                 ref={field.ref}
                 value={field.value ?? "github"}
@@ -177,17 +179,15 @@ export default function RepositoryHostPicker({ form }: { form: UseFormReturnType
                   {GIT_PROVIDER_LABELS.forgejo}
                   {forgejoReason ? ` (${forgejoReason})` : ""}
                 </option>
-              </NativeSelectField>
-            </NativeSelectRoot>
+              </NativeSelect.Field>
+              <NativeSelect.Indicator />
+            </NativeSelect.Root>
           </Field>
         )}
       />
       {provider === "forgejo" && (
         <Alert status="info" title="Forgejo assignments" mt={2}>
-          <Text>
-            Options Forgejo doesn&apos;t support yet are disabled below, with the reason. Forgejo assignments can&apos;t
-            be deleted yet; while no repositories exist, switch the host back to GitHub first.
-          </Text>
+          <Text>Options Forgejo doesn&apos;t support yet are disabled below, with the reason.</Text>
         </Alert>
       )}
       {conflicts.length > 0 && (
@@ -195,6 +195,6 @@ export default function RepositoryHostPicker({ form }: { form: UseFormReturnType
           {conflicts.join(" ")}
         </Text>
       )}
-    </Fieldset.Content>
+    </Box>
   );
 }

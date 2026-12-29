@@ -3,7 +3,10 @@
 import {
   AppealGrantedCell,
   AssignmentTitleCell,
+  isRubricCheckDeletedForRegrade,
   RegradeRequestContextLink,
+  REMOVED_RUBRIC_CHECK_LABEL,
+  RubricCheckRemovedBadge,
   StatusCell,
   StudentOrGroupLabel,
   statusConfig
@@ -29,15 +32,28 @@ type CourseRegradeRequestRow = GetResult<
   Database["public"]["Tables"]["submission_regrade_requests"]["Row"],
   "submission_regrade_requests",
   Database["public"]["Tables"]["submission_regrade_requests"]["Relationships"],
-  "*, submission_file_comments!submission_file_comments_regrade_request_id_fkey(rubric_check_id, rubric_checks!submission_file_comments_rubric_check_id_fkey(name)), submission_artifact_comments!submission_artifact_comments_regrade_request_id_fkey(rubric_check_id, rubric_checks!submission_artifact_comments_rubric_check_id_fkey(name)), submission_comments!submission_comments_regrade_request_id_fkey(rubric_check_id, rubric_checks!submission_comments_rubric_check_id_fkey(name)), submissions!inner(id, profiles(name), assignment_groups(assignment_groups_members(profiles!assignment_groups_members_profile_id_fkey(name)))), assignments!inner(id, title)"
+  "*, rubric_checks!submission_regrade_requests_rubric_check_id_fkey(name), submission_file_comments!submission_file_comments_regrade_request_id_fkey(rubric_check_id, deleted_at, rubric_checks!submission_file_comments_rubric_check_id_fkey(name)), submission_artifact_comments!submission_artifact_comments_regrade_request_id_fkey(rubric_check_id, deleted_at, rubric_checks!submission_artifact_comments_rubric_check_id_fkey(name)), submission_comments!submission_comments_regrade_request_id_fkey(rubric_check_id, deleted_at, rubric_checks!submission_comments_rubric_check_id_fkey(name)), submissions!inner(id, profiles(name), assignment_groups(assignment_groups_members(profiles!assignment_groups_members_profile_id_fkey(name)))), assignments!inner(id, title)"
 >;
 
-function RubricCheckNameCell({ row }: { row: CourseRegradeRequestRow }) {
-  const name =
+function getCourseRegradeCheckName(row: CourseRegradeRequestRow): string | null {
+  return (
     row.submission_file_comments?.[0]?.rubric_checks?.name ||
     row.submission_artifact_comments?.[0]?.rubric_checks?.name ||
-    row.submission_comments?.[0]?.rubric_checks?.name;
-  return <Text>{name ?? "—"}</Text>;
+    row.submission_comments?.[0]?.rubric_checks?.name ||
+    row.rubric_checks?.name ||
+    null
+  );
+}
+
+function RubricCheckNameCell({ row }: { row: CourseRegradeRequestRow }) {
+  const name = getCourseRegradeCheckName(row);
+  if (name) {
+    return <Text>{name}</Text>;
+  }
+  if (isRubricCheckDeletedForRegrade(row)) {
+    return <RubricCheckRemovedBadge />;
+  }
+  return <Text color="fg.muted">—</Text>;
 }
 
 const DEFAULT_STATUS_FILTER: RegradeStatus[] = ["opened", "escalated"];
@@ -86,7 +102,13 @@ export default function CourseRegradeRequestsTable() {
         id: "status",
         accessorKey: "status",
         header: "Status",
-        cell: ({ getValue }) => <StatusCell status={getValue() as RegradeStatus} />,
+        cell: ({ row }) => (
+          <StatusCell
+            status={row.original.status as RegradeStatus}
+            resolutionReason={row.original.resolution_reason}
+            isRubricCheckDeleted={isRubricCheckDeletedForRegrade(row.original)}
+          />
+        ),
         enableColumnFilter: false
       },
       {
@@ -111,20 +133,15 @@ export default function CourseRegradeRequestsTable() {
         id: "rubric_check",
         header: "Rubric Check",
         accessorFn: (row) =>
-          row.submission_file_comments?.[0]?.rubric_checks?.name ||
-          row.submission_artifact_comments?.[0]?.rubric_checks?.name ||
-          row.submission_comments?.[0]?.rubric_checks?.name ||
-          "",
+          getCourseRegradeCheckName(row) ?? (isRubricCheckDeletedForRegrade(row) ? REMOVED_RUBRIC_CHECK_LABEL : ""),
         cell: ({ row }) => <RubricCheckNameCell row={row.original} />,
         enableColumnFilter: true,
         filterFn: (row, _id, filterValue) => {
           if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
           const filterValues = Array.isArray(filterValue) ? filterValue : [filterValue];
           const name =
-            row.original.submission_file_comments?.[0]?.rubric_checks?.name ||
-            row.original.submission_artifact_comments?.[0]?.rubric_checks?.name ||
-            row.original.submission_comments?.[0]?.rubric_checks?.name ||
-            "";
+            getCourseRegradeCheckName(row.original) ??
+            (isRubricCheckDeletedForRegrade(row.original) ? REMOVED_RUBRIC_CHECK_LABEL : "");
           return filterValues.includes(name);
         }
       },
@@ -274,9 +291,10 @@ export default function CourseRegradeRequestsTable() {
 
   const selectClause = `
       *,
-      submission_file_comments!submission_file_comments_regrade_request_id_fkey(rubric_check_id, rubric_checks!submission_file_comments_rubric_check_id_fkey(name)),
-      submission_artifact_comments!submission_artifact_comments_regrade_request_id_fkey(rubric_check_id, rubric_checks!submission_artifact_comments_rubric_check_id_fkey(name)),
-      submission_comments!submission_comments_regrade_request_id_fkey(rubric_check_id, rubric_checks!submission_comments_rubric_check_id_fkey(name)),
+      rubric_checks!submission_regrade_requests_rubric_check_id_fkey(name),
+      submission_file_comments!submission_file_comments_regrade_request_id_fkey(rubric_check_id, deleted_at, rubric_checks!submission_file_comments_rubric_check_id_fkey(name)),
+      submission_artifact_comments!submission_artifact_comments_regrade_request_id_fkey(rubric_check_id, deleted_at, rubric_checks!submission_artifact_comments_rubric_check_id_fkey(name)),
+      submission_comments!submission_comments_regrade_request_id_fkey(rubric_check_id, deleted_at, rubric_checks!submission_comments_rubric_check_id_fkey(name)),
       submissions!inner(
           id,
           profiles(name),
@@ -365,9 +383,7 @@ export default function CourseRegradeRequestsTable() {
     const names = new Set<string>();
     data.forEach((row) => {
       const n =
-        row.submission_file_comments?.[0]?.rubric_checks?.name ||
-        row.submission_artifact_comments?.[0]?.rubric_checks?.name ||
-        row.submission_comments?.[0]?.rubric_checks?.name;
+        getCourseRegradeCheckName(row) ?? (isRubricCheckDeletedForRegrade(row) ? REMOVED_RUBRIC_CHECK_LABEL : null);
       if (n) names.add(n);
     });
     return Array.from(names)

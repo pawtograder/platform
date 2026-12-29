@@ -327,7 +327,9 @@ function HelpDrawer({ isOpen, onClose }: HelpDrawerProps) {
                   </Badge>
                 </HStack>
                 <Text fontSize="sm" color="fg.muted" mb={3}>
-                  Position #{activeRequest.queuePosition} in {activeRequest.queueName}
+                  {activeRequest.queuePosition > 0
+                    ? `Position #${activeRequest.queuePosition} in ${activeRequest.queueName}`
+                    : `In progress in ${activeRequest.queueName}`}
                 </Text>
                 <Button
                   size="sm"

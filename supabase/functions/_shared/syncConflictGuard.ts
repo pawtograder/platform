@@ -426,7 +426,8 @@ export function ancestorPaths(path: string): string[] {
 export function findBlockingAncestor(
   path: string,
   student: Map<string, TreeEntry>,
-  handout?: Map<string, TreeEntry>
+  handout?: Map<string, TreeEntry>,
+  removedPaths?: ReadonlySet<string>
 ): string | undefined {
   // Anything that is not a directory blocks, not just a file. A submodule at `vendor`
   // is a `commit` entry, and writing vendor/config.ts through it replaces the gitlink,
@@ -443,12 +444,27 @@ export function findBlockingAncestor(
   // directory in its place. `handout` is optional because two callers ask this question and
   // only one of them has a handout tree to compare against; without one, every non-tree
   // ancestor blocks, as it did before.
+  //
+  // "The handout put it there" is the same question `classifyStudentFile` answers for the path
+  // itself, so it is asked through that function: the mode counts. A student who only made
+  // `config` executable has the handout's blob sha under a different mode, which classifies as
+  // theirs and is skipped rather than removed; exempting it here as well wrote
+  // `config/settings.ts` with `--replace`, which deleted the very file the skip was protecting.
+  //
+  // And, when the caller knows what the handout deletes, the exemption holds only for an
+  // ancestor in that set. The exemption is sound because the sync removes that entry and writes
+  // the directory in its place; an ancestor the handout is NOT removing would be overwritten by
+  // nothing but the write of the path beneath it.
   return ancestorPaths(path).find((ancestor) => {
     const entry = student.get(ancestor);
     if (!entry || entry.type === "tree") return false;
     const handoutEntry = handout?.get(ancestor);
     const handoutPutItThere =
-      !!handoutEntry && handoutEntry.type === entry.type && !!entry.sha && entry.sha === handoutEntry.sha;
+      !!handoutEntry &&
+      handoutEntry.type === entry.type &&
+      !!entry.sha &&
+      classifyStudentFile(entry, handoutEntry) === "unmodified" &&
+      (removedPaths === undefined || removedPaths.has(ancestor));
     return !handoutPutItThere;
   });
 }

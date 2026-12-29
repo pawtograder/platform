@@ -15,9 +15,15 @@ import { useAssignmentController } from "@/hooks/useAssignment";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { isOwnRepositoryForAssignment } from "@/lib/ownRepositoryForAssignment";
 import { useCourse, useCourseController } from "@/hooks/useCourseController";
+import { assignmentHasNoAutograder, submissionExpectsAutograder } from "@/lib/assignmentAutograder";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
-import { formatPointsMaximum, shouldShowGradingTotal } from "@/lib/studentGradeLabels";
-import { useFindTableControllerValue, useListTableControllerValues } from "@/lib/TableController";
+import { formatSubmissionTotalCell } from "@/lib/studentGradeLabels";
+import { useAssignmentHasHandGrading } from "@/hooks/useAssignmentIdsWithHandGrading";
+import {
+  useFindTableControllerValue,
+  useListTableControllerValues,
+  useTableControllerLoadFailed
+} from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
 import {
   CourseWithFeatures,
@@ -36,7 +42,7 @@ import { useParams } from "next/navigation";
 import { useEffect, useMemo, useRef } from "react";
 import UploadSubmission from "@/components/submissions/upload-submission";
 import { CommitHistoryDialog } from "./commitHistory";
-import ManageGroupWidget from "./manageGroupWidget";
+import ManageGroupWidget, { getGroupsOnlySubmissionGuidance } from "./manageGroupWidget";
 import PrSubmissionPanel from "./prSubmissionPanel";
 import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
 import { WorkspaceStatus } from "@/components/workspace/WorkspaceStatus";
@@ -67,7 +73,7 @@ function autograderScoreLabel(
     run_number?: number | null;
     workflow_run_error?: unknown;
   },
-  assignmentHasNoAutograder: boolean
+  noAutograder: boolean
 ): string {
   const results = submission.grader_results;
   if (results) {
@@ -82,25 +88,8 @@ function autograderScoreLabel(
   if (Array.isArray(runErrors) ? runErrors.length > 0 : !!runErrors) {
     return "Error";
   }
-  // Channels that never produce grader results: an upload, a manual entry, a PR
-  // submission, or a push-direct submission (run_number 0 — no Actions run backs
-  // it). These are "N/A" no matter what the assignment flag currently says.
-  const via = submission.submitted_via;
-  if (via === "upload" || via === "manual" || via === "pr") {
-    return "N/A";
-  }
-  if (via === "git" && (submission.run_number ?? 0) === 0) {
-    return "N/A";
-  }
-  // An Actions-backed submission (run_number > 0) with no results yet is STILL RUNNING,
-  // whatever the assignment's current flag says. The backend deliberately lets a workflow
-  // dispatched before a disable finish, so this combination is legitimate — and labelling
-  // it N/A hid a live run and its results link until they arrived. The flag is only
-  // consulted for rows whose channel cannot be determined.
-  if ((submission.run_number ?? 0) > 0) {
-    return "In Progress";
-  }
-  return assignmentHasNoAutograder ? "N/A" : "In Progress";
+  // Channels that never run the autograder vs. in-flight Actions runs vs. assignment config.
+  return submissionExpectsAutograder(submission, { has_autograder: !noAutograder }) ? "In Progress" : "N/A";
 }
 
 export default function AssignmentPage() {
@@ -108,6 +97,7 @@ export default function AssignmentPage() {
   const { private_profile_id, isReadOnly } = useClassProfiles();
   const { role: enrollment } = useClassProfiles();
   const { assignment } = useAssignmentController();
+  const hasHandGrading = useAssignmentHasHandGrading(Number(course_id), Number(assignment_id));
   const repoHost = useRepoWebHost(assignment.git_provider);
   const { repositories: repositoriesController, assignmentGroupsWithMembers, course } = useCourseController();
   const autograderData = useRef<Database["public"]["Functions"]["get_submissions_limits"]["Returns"] | null>(null);
@@ -118,7 +108,11 @@ export default function AssignmentPage() {
         (member) => member.profile_id === private_profile_id && member.assignment_id === Number(assignment_id)
       );
   }, [private_profile_id, assignment_id]);
+  // Students get no assignment_groups broadcasts (TableController's TABLE_TO_CHANNEL_MAP), so an
+  // instructor's move or publish shows here only after the page loads again.
   const assignmentGroup = useFindTableControllerValue(assignmentGroupsWithMembers, ourAssignmentGroupPredicate);
+  // If the groups fail to load, assignmentGroup stays undefined: say so instead of waiting forever.
+  const groupLoadFailed = useTableControllerLoadFailed(assignmentGroupsWithMembers);
   // Scope to *this* viewer's repository, the same way submissionsFilters below picks the group repo
   // or the individual one — see isOwnRepositoryForAssignment for why assignment_id alone was not
   // enough.
@@ -223,11 +217,7 @@ export default function AssignmentPage() {
   // an unrelated file upload, and an accidental upload would create an active grading submission
   // alongside the real quiz/exam/survey flow.
   const isCodeAssignment = (assignment.assignment_type ?? "code") === "code";
-  const noAutograder =
-    assignment.has_autograder === false ||
-    assignment.repo_mode === "none" ||
-    assignment.repo_mode === "no_submission" ||
-    isPrMode;
+  const noAutograder = assignmentHasNoAutograder(assignment);
   return (
     <Box p={4}>
       <LinkAccount assignmentGitProvider={assignment.git_provider} />
@@ -260,6 +250,8 @@ export default function AssignmentPage() {
             <PrSubmissionPanel
               assignment={assignment}
               assignmentGroupId={assignmentGroup?.id}
+              groupLoaded={assignmentGroup !== undefined}
+              groupLoadFailed={groupLoadFailed}
               profileId={enrollment?.private_profile_id}
               onConfirmed={() => refetchSubmissions()}
             />
@@ -270,7 +262,29 @@ export default function AssignmentPage() {
           ) : isPrMode ? (
             <></>
           ) : assignment.repo_mode === "none" ? (
-            <UploadSubmission assignmentId={Number(assignment_id)} onUploaded={() => refetchSubmissions()} />
+            // assignmentGroup is undefined while groups load and null once they have loaded without
+            // one. Block only on null, and on a groups-only assignment show nothing until then, so a
+            // grouped student never sees the block and an ungrouped one never sees the upload form.
+            assignment.group_config === "groups" && assignmentGroup === null ? (
+              <Alert.Root status="info" flexDirection="column" m={4} maxW="4xl">
+                <Alert.Title>Group membership required to submit</Alert.Title>
+                <Alert.Description>{getGroupsOnlySubmissionGuidance(assignment, "upload", timeZone)}</Alert.Description>
+              </Alert.Root>
+            ) : assignment.group_config === "groups" && assignmentGroup === undefined ? (
+              groupLoadFailed ? (
+                <Alert.Root status="error" flexDirection="column" m={4} maxW="4xl">
+                  <Alert.Title>Could not load your group</Alert.Title>
+                  <Alert.Description>
+                    This assignment is submitted by groups, and your group for it could not be loaded. Refresh the page
+                    to try again.
+                  </Alert.Description>
+                </Alert.Root>
+              ) : (
+                <Skeleton height="10" m={4} maxW="4xl" />
+              )
+            ) : (
+              <UploadSubmission assignmentId={Number(assignment_id)} onUploaded={() => refetchSubmissions()} />
+            )
           ) : assignment.repo_mode === "no_submission" ? (
             <Alert.Root status="info" flexDirection="column" m={4} maxW="4xl">
               <Alert.Title>No submission required</Alert.Title>
@@ -454,13 +468,20 @@ export default function AssignmentPage() {
                           isReadOnly && submission.submission_reviews && !submission.submission_reviews.released
                             ? null
                             : submission.submission_reviews;
-                        const gradeLabel = shouldShowGradingTotal(review)
-                          ? `${getDisplayedGradingTotalForStudent(review, private_profile_id) ?? review.total_score ?? "—"}/${formatPointsMaximum(assignment.total_points)}`
-                          : submission.is_active
-                            ? "Pending"
-                            : submission.is_not_graded
-                              ? "Not for grading"
-                              : "—";
+                        // Students see a hand-grading total only once it is released; before that the
+                        // cell says manual grading is pending (#1201).
+                        const gradeLabel = formatSubmissionTotalCell({
+                          review,
+                          displayedTotal: review
+                            ? (getDisplayedGradingTotalForStudent(review, private_profile_id) ?? review.total_score)
+                            : null,
+                          totalPoints: assignment.total_points,
+                          viewerIsStaff:
+                            !isReadOnly && (enrollment?.role === "instructor" || enrollment?.role === "grader"),
+                          isActive: Boolean(submission.is_active),
+                          isNotGraded: Boolean(submission.is_not_graded),
+                          hasHandGrading
+                        });
                         return (
                           <Link
                             href={`/course/${course_id}/assignments/${assignment_id}/submissions/${submission.id}`}

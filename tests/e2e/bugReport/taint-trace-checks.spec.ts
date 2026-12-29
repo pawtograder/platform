@@ -38,9 +38,12 @@ function without(c: Classification, column: string): Classification {
 }
 
 test("I2: an unclassified rendered column fails, naming the column and page", async ({ page, context }) => {
+  // Log in without visiting `/course/[course_id]` before attaching the tracer: the course
+  // landing page also fetches `help_requests`, which would win `normalizeObserved`'s lowest-route
+  // tie-breaker over `manage/office-hours/request/[request_id]`.
+  await loginAsUser(page, seed.instructor);
   const tracer = new TaintTracer({ registry: seed.registry });
   await tracer.attachContext(context);
-  await loginAsUser(page, seed.instructor, seed.course);
   await page.goto(seed.routes.manageHelpRequest);
   const request = [...seed.registry].find(([, e]) => e.column === "help_requests.request")![0];
   // Rendered (possibly in a collapsed notification), which is what a recording would capture.

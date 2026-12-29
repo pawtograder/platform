@@ -1,6 +1,8 @@
 "use client";
 
 import { AIHelpIconButton } from "@/components/ai-help/AIHelpButton";
+import { useBranding } from "@/components/branding/branding-provider";
+import { useDiscussionThreadDocumentTitle } from "@/lib/discussionTitle";
 import DiscordDiscussionMessageLink from "@/components/discord/discord-discussion-message-link";
 import { ErrorPinManageModal } from "@/components/discussion/ErrorPinManageModal";
 import { KarmaBadge } from "@/components/discussion/KarmaBadge";
@@ -34,6 +36,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { FaExclamationCircle, FaPencilAlt, FaRegStar, FaReply, FaStar, FaThumbtack } from "react-icons/fa";
 import { DiscussionThread, DiscussionThreadReply } from "../discussion_thread";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { parseUtcTimestamp } from "@/lib/parseUtcTimestamp";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 
@@ -114,7 +117,7 @@ function ThreadHeader({ thread, topic }: { thread: DiscussionThreadType; topic: 
                 data-visual-test="transparent"
                 data-visual-placeholder="relative-time"
               >
-                Edited {formatRelative(new Date(thread.edited_at), new Date())}
+                Edited {formatRelative(parseUtcTimestamp(thread.edited_at), new Date())}
               </Text>
             )}
           </VStack>
@@ -561,9 +564,26 @@ function DiscussionPostWithChildren({ root_id }: { root_id: number }) {
   const rawRootThread = useTableControllerValueById(courseController.discussionThreadTeasers, root_id);
   const { filterDiscussionTeaser } = useViewAsStudentDataMask();
   const maskedOut = rawRootThread != null && !filterDiscussionTeaser(rawRootThread);
-  useEffect(() => {
-    document.title = `${courseController.course.name} - Discussion - ${thread?.subject}`;
-  }, [courseController.course.name, thread?.subject]);
+  // The subject is only known client-side, so the title is written here rather
+  // than by generateMetadata — but it has to produce what the course layout's
+  // template would (`%s · course · brand`, app/course/[course_id]/layout.tsx).
+  // It used to end at the subject, which made this the one student route whose
+  // <title> dropped the product name (WCAG 2.4.2), and rendered "- undefined"
+  // until the thread loaded.
+  const branding = useBranding();
+  const courseName = (() => {
+    try {
+      const c = courseController.course; // may throw until loaded
+      return c.course_title || c.name || undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  useDiscussionThreadDocumentTitle({
+    subject: thread?.subject,
+    courseName,
+    brandName: branding.name
+  });
 
   return (
     <>

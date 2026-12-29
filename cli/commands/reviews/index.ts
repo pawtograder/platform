@@ -256,7 +256,7 @@ export const builder = (yargs: Argv) => {
           // reported separately below, because a grader keeping work they already had
           // is not new load on them.
           const load = (data.load ?? []) as Array<{ assignee_profile_id: string; count: number }>;
-          const newCount = drafts.length - (data.retargeted_stale ?? 0);
+          const newCount = load.reduce((sum, entry) => sum + entry.count, 0);
 
           if (drafts.length === 0) {
             logger.info(data.message ?? "Nothing to assign.");
@@ -272,7 +272,10 @@ export const builder = (yargs: Argv) => {
           }
 
           const excluded = data.submissions_excluded;
-          if (excluded && (excluded.stubs > 0 || excluded.dropped_students > 0)) {
+          if (
+            excluded &&
+            (excluded.stubs > 0 || excluded.dropped_students > 0 || (excluded.ingestion_pending ?? 0) > 0)
+          ) {
             if (excluded.stubs > 0) {
               logger.info(
                 `Skipped ${excluded.stubs} placeholder stub(s) with no submission ` +
@@ -281,6 +284,12 @@ export const builder = (yargs: Argv) => {
             }
             if (excluded.dropped_students > 0) {
               logger.info(`Skipped ${excluded.dropped_students} submission(s) whose students are no longer enrolled`);
+            }
+            if ((excluded.ingestion_pending ?? 0) > 0) {
+              logger.info(
+                `Skipped ${excluded.ingestion_pending} submission(s) whose files are still being ingested ` +
+                  "(or ingestion failed); run again once ingestion finishes"
+              );
             }
           }
 
@@ -292,7 +301,8 @@ export const builder = (yargs: Argv) => {
             logger.warning(
               `${data.stale_collisions} assignment(s) still point at a superseded submission whose ` +
                 "replacement is already assigned. Retargeting them would collide or duplicate the work — " +
-                "clear the stale ones instead."
+                "delete the stale ones on the assignment's Manage Review Assignments page (All Assignments tab) " +
+                "instead; the CLI has no command for it."
             );
           }
 
@@ -301,6 +311,61 @@ export const builder = (yargs: Argv) => {
               `Repointed to current submissions: ${data.retargeted_stale} ` +
                 "(existing assignments that referenced a superseded submission)"
             );
+          }
+
+          const staleSkipped = (data.stale_skipped ?? []) as Array<{
+            review_assignment_id: number;
+            assignee_profile_id: string;
+            stale_submission_id: number;
+            submission_id: number;
+            reason:
+              | "grading_conflict"
+              | "assignee_ineligible"
+              | "auto_assigned"
+              | "current_submission_assigned"
+              | "submission_not_ready";
+          }>;
+          // A row whose current submission is not ready to grade is repaired by a later run, so it is
+          // not listed for deletion.
+          const staleNotReady = staleSkipped.filter((entry) => entry.reason === "submission_not_ready");
+          if (staleNotReady.length > 0) {
+            logger.warning(
+              `${staleNotReady.length} assignment(s) still point at a superseded submission because the current ` +
+                "submission is not ready to grade (its files are still syncing, missing or rejected, its exam scan " +
+                "is not finalized, or a newer submission is syncing). Run again once it is ready " +
+                `(review assignment ${staleNotReady
+                  .slice(0, 10)
+                  .map((entry) => entry.review_assignment_id)
+                  .join(", ")}${staleNotReady.length > 10 ? ", …" : ""}).`
+            );
+          }
+          const staleToClear = staleSkipped.filter((entry) => entry.reason !== "submission_not_ready");
+          if (staleToClear.length > 0) {
+            logger.warning(
+              `${staleToClear.length} assignment(s) still point at a superseded submission and were not repointed, ` +
+                "because their grader must not have the current one or another grader already has it. " +
+                "Delete these stale assignments on the assignment's Manage Review Assignments page " +
+                "(All Assignments tab); the current submissions go to other graders (run again if any is still " +
+                "unassigned)."
+            );
+            for (const entry of staleToClear.slice(0, 10)) {
+              const why =
+                entry.reason === "grading_conflict"
+                  ? "grading conflict or self-review"
+                  : entry.reason === "auto_assigned"
+                    ? "grading automation assigned the submission to another grader while the command ran"
+                    : entry.reason === "current_submission_assigned"
+                      ? "the current submission already has a review of this work, likely from grading automation " +
+                        "while the command ran"
+                      : "grader can no longer be given reviews (disabled, or role lacks grade_submissions)";
+              logger.info(
+                `  review assignment ${entry.review_assignment_id}: ${entry.assignee_profile_id} on submission ` +
+                  `${entry.stale_submission_id} (current ${entry.submission_id}): ${why}`
+              );
+            }
+            if (staleToClear.length > 10) {
+              logger.info(`  … and ${staleToClear.length - 10} more`);
+            }
           }
 
           const unassignable = data.unassignable ?? [];
@@ -338,6 +403,46 @@ export const builder = (yargs: Argv) => {
             }
             logger.info(`Rubric parts linked: ${data.result.parts_created}`);
             logger.info(`Submission reviews created: ${data.result.submission_reviews_created}`);
+            if (data.skipped_conflicts > 0) {
+              logger.warning(
+                `${data.skipped_conflicts} draft(s) were skipped because a grading conflict was recorded while ` +
+                  "the command ran. Run it again to assign that work to someone else."
+              );
+            }
+            if (data.skipped_auto_assigned > 0) {
+              const ids = (data.skipped_auto_assigned_submission_ids ?? []) as number[];
+              logger.warning(
+                `${data.skipped_auto_assigned} draft(s) were skipped because grading automation assigned their ` +
+                  `submission to another grader while the command ran (submission ${ids.slice(0, 10).join(", ")}` +
+                  `${ids.length > 10 ? ", …" : ""}). Another grader has that work; assignments that could not be ` +
+                  "repointed for this reason are listed above."
+              );
+            }
+            if (data.skipped_unready > 0) {
+              const ids = (data.skipped_unready_submission_ids ?? []) as number[];
+              logger.warning(
+                `${data.skipped_unready} draft(s) were skipped because their submission is not ready to grade ` +
+                  "(its files are still syncing, missing or rejected, its exam scan is not finalized, or a newer " +
+                  `submission is syncing) (submission ${ids.slice(0, 10).join(", ")}${ids.length > 10 ? ", …" : ""}). ` +
+                  "Run again once they are ready."
+              );
+            }
+            if (data.skipped_retargets > 0) {
+              logger.warning(
+                `${data.skipped_retargets} assignment(s) were not moved to the student's current submission, which ` +
+                  "already had a review of the same work, likely from grading automation while the command ran. " +
+                  "Repairs among them are listed above; new assignments drafted for a submission superseded " +
+                  "during the run were not created. Run again to assign any work still unassigned."
+              );
+            }
+            const unverified = (data.retarget_unverified ?? []) as number[];
+            if (unverified.length > 0) {
+              logger.warning(
+                `Could not confirm whether ${unverified.length} assignment(s) on a superseded submission were ` +
+                  `repointed (review assignment ${unverified.slice(0, 10).join(", ")}` +
+                  `${unverified.length > 10 ? ", …" : ""}). Run the command again to check them.`
+              );
+            }
           }
         } catch (error) {
           handleError(error);

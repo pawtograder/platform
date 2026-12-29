@@ -95,6 +95,12 @@ type CourseB = { classId: number; examId: number; batchId: number; objectPath: s
 /** Course A: an exam, a second exam, a grader who belongs only to A, and a student. */
 async function arrangeCourseA(): Promise<CourseA> {
   const course = await createClass({ name: "Scan auth A" });
+  const { error: flagErr } = await supabase.rpc("merge_class_feature_as_service_role", {
+    p_class_id: course.id,
+    p_name: "exams",
+    p_enabled: true
+  });
+  expect(flagErr).toBeNull();
   const examId = await createExam(course.id, "Midterm");
   const otherExamId = await createExam(course.id, "Final");
   const graderUser = await createUserInClass({ role: "grader", class_id: course.id });

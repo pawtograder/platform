@@ -1,11 +1,151 @@
 <script>
-  if (location.pathname === "{{AppSubUrl}}/user/login" && !new URLSearchParams(location.search).has("password_login")) {
-    document.addEventListener("DOMContentLoaded", function () {
-      // Forgejo lands here with a flash after a denied consent, a failed token exchange or a wrong password.
-      var flash = document.getElementById("flash-message");
-      if (flash && flash.textContent.trim()) return;
-      var links = document.querySelectorAll('a[href*="/user/oauth2/"]');
-      if (links.length === 1) location.replace(links[0].href);
-    });
-  }
+  (function () {
+    var subUrl = "{{AppSubUrl}}";
+    var params = new URLSearchParams(location.search);
+
+    function allowedReturnUrl(raw) {
+      if (!raw) return null;
+      try {
+        var u = new URL(raw);
+        if (u.pathname !== "/sign-in") return null;
+        var allowed = window.__pawtograderSignOutOrigins;
+        var originOk = false;
+        if (Array.isArray(allowed) && allowed.length > 0) {
+          originOk = allowed.indexOf(u.origin) !== -1;
+        } else if (u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost")) {
+          originOk = true;
+        }
+        if (!originOk) return null;
+        var clean = new URL("/sign-in", u.origin);
+        if (u.searchParams.get("sso_coder_signout") === "1") {
+          clean.searchParams.set("sso_coder_signout", "1");
+        }
+        if (u.searchParams.get("sso_coder_revoke_failed") === "1") {
+          clean.searchParams.set("sso_coder_revoke_failed", "1");
+        }
+        if (u.searchParams.get("sso_forgejo_signout") === "1") {
+          clean.searchParams.set("sso_forgejo_signout", "1");
+        }
+        return clean.toString();
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function withForgejoManualHint(target) {
+      try {
+        var u = new URL(target, location.origin);
+        if (u.pathname === "/sign-in") {
+          u.searchParams.set("sso_forgejo_signout", "1");
+          return u.toString();
+        }
+      } catch (e) {
+        // fall through
+      }
+      return target;
+    }
+
+    function defaultReturnUrl() {
+      var allowed = window.__pawtograderSignOutOrigins;
+      if (Array.isArray(allowed) && allowed.length > 0) {
+        return allowed[0] + "/sign-in";
+      }
+      return subUrl + "/user/login";
+    }
+
+    function getCookie(name) {
+      var prefix = name + "=";
+      var parts = document.cookie ? document.cookie.split("; ") : [];
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i].indexOf(prefix) === 0) {
+          try {
+            return decodeURIComponent(parts[i].slice(prefix.length));
+          } catch (e) {
+            return parts[i].slice(prefix.length);
+          }
+        }
+      }
+      return "";
+    }
+
+    // Coordinated sign-out from Pawtograder (`/?pawtograder_signout=1&return_to=...`).
+    if (params.get("pawtograder_signout") === "1") {
+      if (window.top !== window.self) return;
+      var target = allowedReturnUrl(params.get("return_to")) || defaultReturnUrl();
+      document.addEventListener("DOMContentLoaded", function () {
+        var metaCsrf = document.querySelector('meta[name="_csrf"]');
+        var csrf =
+          (window.config && window.config.csrfToken) ||
+          (metaCsrf && metaCsrf.getAttribute("content")) ||
+          getCookie("_csrf");
+        if (!csrf) {
+          location.replace(withForgejoManualHint(target));
+          return;
+        }
+        var done = false;
+        var finish = function (confirmed) {
+          if (done) return;
+          done = true;
+          location.replace(confirmed ? target : withForgejoManualHint(target));
+        };
+        var timer = setTimeout(function () {
+          finish(false);
+        }, 4000);
+        fetch(subUrl + "/user/logout", {
+          method: "POST",
+          credentials: "same-origin",
+          redirect: "manual",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Csrf-Token": csrf
+          },
+          body: "_csrf=" + encodeURIComponent(csrf)
+        })
+          .then(function (res) {
+            clearTimeout(timer);
+            // Forgejo answers 303 (opaqueredirect under redirect:"manual") or 2xx on success;
+            // 4xx/5xx (e.g. rejected CSRF) leaves the session intact and must be surfaced.
+            var confirmed = Boolean(res && (res.type === "opaqueredirect" || res.ok));
+            finish(confirmed);
+          })
+          .catch(function () {
+            clearTimeout(timer);
+            finish(false);
+          });
+      });
+      return;
+    }
+
+    // If REQUIRE_SIGNIN_VIEW redirected an already-signed-out browser to /user/login,
+    // return to Pawtograder instead of starting a new OAuth sign-in loop.
+    if (location.pathname === subUrl + "/user/login") {
+      var savedRedirect = getCookie("redirect_to");
+      if (savedRedirect && savedRedirect.indexOf("pawtograder_signout=1") !== -1) {
+        try {
+          var savedUrl = new URL(savedRedirect, location.origin);
+          if (savedUrl.searchParams.get("pawtograder_signout") === "1") {
+            document.cookie = "redirect_to=; Path=" + (subUrl || "/") + "; Max-Age=0";
+            location.replace(allowedReturnUrl(savedUrl.searchParams.get("return_to")) || defaultReturnUrl());
+            return;
+          }
+        } catch (e) {
+          // ignore malformed cookie
+        }
+      }
+    }
+
+    if (
+      window.__pawtograderSignInRedirect !== false &&
+      location.pathname === subUrl + "/user/login" &&
+      !params.has("password_login")
+    ) {
+      document.addEventListener("DOMContentLoaded", function () {
+        // Forgejo lands here with a flash after a denied consent, a failed token exchange or a wrong password.
+        var flash = document.getElementById("flash-message");
+        if (flash && flash.textContent.trim()) return;
+        var links = document.querySelectorAll('a[href*="/user/oauth2/"]');
+        if (links.length === 1) location.replace(links[0].href);
+      });
+    }
+  })();
 </script>

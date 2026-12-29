@@ -52,6 +52,18 @@ metadata:
     {{- include "pawtograder.labels" . | nindent 4 }}
 spec:
   podSelector:
+    {{- if and .Values.handoutSyncWorker.enabled .Values.handoutSyncWorker.networkPolicy.enabled }}
+    # The handout sync worker carries its own ingress policy
+    # (handout-sync-worker-networkpolicy.yaml). Policies are a union, so
+    # selecting it here would reopen every one of its ports to the release.
+    # Only while that policy is rendered: with handoutSyncWorker.networkPolicy
+    # disabled the worker falls back to these release-wide rules, or the
+    # default-deny above would leave it unreachable even to Prometheus.
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: NotIn
+        values: [handout-sync-worker]
+    {{- end }}
     matchLabels:
       {{- include "pawtograder.selectorLabels" . | nindent 6 }}
   policyTypes: ["Ingress"]
@@ -100,6 +112,14 @@ metadata:
     {{- include "pawtograder.labels" . | nindent 4 }}
 spec:
   podSelector:
+    {{- if and .Values.handoutSyncWorker.enabled .Values.handoutSyncWorker.networkPolicy.enabled }}
+    # Same exclusion as allow-same-release: the worker's own policy admits the
+    # monitoring namespace on its metrics port only.
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: NotIn
+        values: [handout-sync-worker]
+    {{- end }}
     matchLabels:
       {{- include "pawtograder.selectorLabels" . | nindent 6 }}
   policyTypes: ["Ingress"]
