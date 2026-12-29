@@ -32,6 +32,7 @@ export const NON_BROWSER_TEST_PATTERNS = [
   "**/exam-scan-authorization.spec.ts",
   "**/fork-from-prior-assignment.test.tsx",
   "**/github-check-app-installation.test.tsx",
+  "**/llm-hint-rate-limit.spec.ts",
   "**/llm-hint.test.tsx",
   "**/no-repo-submission-flow.test.tsx",
   "**/no-submission-manual-grading.test.tsx",

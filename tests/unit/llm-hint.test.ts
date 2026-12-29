@@ -533,6 +533,11 @@ describe("LLM Hint API Route", () => {
         expect(data.error).toContain(
           "Rate limit: Maximum number of Feedbot responses (10) for this assignment has been reached"
         );
+        // #1193: without the embed, PostgREST rejects the submissions.* filters and the count comes back null.
+        expect(serviceQueryBuilder.select).toHaveBeenCalledWith(
+          expect.stringMatching(/submissions!inner\(assignment_id, profile_id, assignment_group_id\)/),
+          { count: "exact", head: true }
+        );
       });
 
       it("should allow request when assignment total limit is not reached", async () => {
