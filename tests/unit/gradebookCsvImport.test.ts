@@ -3,12 +3,15 @@
  */
 
 import {
+  buildPreviewRows,
   buildScoreUpdates,
   ColumnImportError,
   importColumnsWithRollback,
+  numberCsvRows,
   resolveStudentRows,
   type ImportPreviewStudent
 } from "@/lib/gradebookCsvImport";
+import { parse } from "csv-parse/sync";
 
 const roster: Record<string, string> = {
   "alice@example.com": "profile-alice",
@@ -242,21 +245,34 @@ describe("buildScoreUpdates", () => {
   });
 });
 
-/** An in-memory gradebook_columns table, standing in for Supabase. */
+/**
+ * In-memory gradebook_columns and gradebook_column_students tables, standing in for Supabase.
+ * `scores` holds the non-null imported scores per column.
+ */
 function fakeGradebook(existing: string[]) {
   let nextId = 100;
   const columns = new Map<number, string>(existing.map((name, i) => [i + 1, name]));
+  const scores = new Map<number, number[]>();
   const deleted: number[] = [];
   return {
     columns,
+    scores,
     deleted,
     createColumn: jest.fn(async (name: string) => {
       const id = nextId++;
       columns.set(id, name);
       return id;
     }),
+    /** Commits scores for a column, as import_gradebook_scores would. */
+    commitScores(columnId: number, values: number[]) {
+      scores.set(columnId, [...(scores.get(columnId) ?? []), ...values]);
+    },
+    countCommittedScores: jest.fn(async (ids: readonly number[]) =>
+      ids.reduce((n, id) => n + (scores.get(id)?.length ?? 0), 0)
+    ),
     deleteColumn: jest.fn(async (id: number) => {
       deleted.push(id);
+      scores.delete(id);
       columns.delete(id);
     })
   };
@@ -270,6 +286,7 @@ describe("importColumnsWithRollback (#1393)", () => {
     const attempt = importColumnsWithRollback({
       newColumns: ["Quiz 1", "Quiz 2"],
       createColumn: db.createColumn,
+      countCommittedScores: db.countCommittedScores,
       deleteColumn: db.deleteColumn,
       importScores: async () => {
         throw rpcError;
@@ -280,10 +297,12 @@ describe("importColumnsWithRollback (#1393)", () => {
     await attempt.catch((error: ColumnImportError) => {
       expect(error.cause).toBe(rpcError);
       expect(error.createdColumnIds).toEqual([100, 101]);
-      expect(error.rollbackFailures).toEqual([]);
+      expect(error.rollback).toEqual({ status: "rolled-back" });
+      expect(error.outcomeUnknown).toBe(false);
       expect(error.message).toContain("import_gradebook_scores failed");
       expect(error.message).toContain("were removed");
     });
+    expect(db.countCommittedScores).toHaveBeenCalledWith([100, 101]);
     expect(db.deleted.sort()).toEqual([100, 101]);
     // The pre-existing columns are untouched and never passed to deleteColumn.
     expect([...db.columns.entries()]).toEqual([
@@ -306,12 +325,19 @@ describe("importColumnsWithRollback (#1393)", () => {
       importColumnsWithRollback({
         newColumns: ["Quiz 1", "Quiz 2", "Quiz 3"],
         createColumn,
+        countCommittedScores: db.countCommittedScores,
         deleteColumn: db.deleteColumn,
         importScores
       })
-    ).rejects.toMatchObject({ createdColumnIds: [100], message: expect.stringContaining("insert failed") });
+    ).rejects.toMatchObject({
+      createdColumnIds: [100],
+      rollback: { status: "rolled-back" },
+      message: expect.stringContaining("insert failed")
+    });
 
     expect(importScores).not.toHaveBeenCalled();
+    // The RPC never ran, so there is nothing to reconcile.
+    expect(db.countCommittedScores).not.toHaveBeenCalled();
     expect(createColumn).toHaveBeenCalledTimes(2);
     expect(db.deleted).toEqual([100]);
     expect([...db.columns.values()]).toEqual(["HW1"]);
@@ -329,6 +355,7 @@ describe("importColumnsWithRollback (#1393)", () => {
       importColumnsWithRollback({
         newColumns: ["Quiz 1"],
         createColumn: db.createColumn,
+        countCommittedScores: db.countCommittedScores,
         deleteColumn: db.deleteColumn,
         importScores
       });
@@ -346,11 +373,13 @@ describe("importColumnsWithRollback (#1393)", () => {
     const result = await importColumnsWithRollback({
       newColumns: ["A", "B"],
       createColumn: db.createColumn,
+      countCommittedScores: db.countCommittedScores,
       deleteColumn: db.deleteColumn,
       importScores: async (ids) => [ids.get("A"), ids.get("B")]
     });
     expect(result).toEqual([100, 101]);
     expect(db.deleteColumn).not.toHaveBeenCalled();
+    expect(db.countCommittedScores).not.toHaveBeenCalled();
   });
 
   it("does not delete anything when the import fails before creating a column", async () => {
@@ -358,13 +387,19 @@ describe("importColumnsWithRollback (#1393)", () => {
     const attempt = importColumnsWithRollback({
       newColumns: [] as string[],
       createColumn: db.createColumn,
+      countCommittedScores: db.countCommittedScores,
       deleteColumn: db.deleteColumn,
       importScores: async () => {
         throw new Error("rpc failed");
       }
     });
-    await expect(attempt).rejects.toMatchObject({ createdColumnIds: [], message: "rpc failed" });
+    await expect(attempt).rejects.toMatchObject({
+      createdColumnIds: [],
+      rollback: { status: "nothing-created" },
+      message: "rpc failed"
+    });
     expect(db.deleteColumn).not.toHaveBeenCalled();
+    expect(db.countCommittedScores).not.toHaveBeenCalled();
     expect([...db.columns.values()]).toEqual(["HW1"]);
   });
 
@@ -378,6 +413,7 @@ describe("importColumnsWithRollback (#1393)", () => {
     const error: ColumnImportError = await importColumnsWithRollback({
       newColumns: ["Quiz 1", "Quiz 2"],
       createColumn: db.createColumn,
+      countCommittedScores: db.countCommittedScores,
       deleteColumn,
       importScores: async () => {
         throw new Error("rpc failed");
@@ -386,10 +422,239 @@ describe("importColumnsWithRollback (#1393)", () => {
 
     expect(error).toBeInstanceOf(ColumnImportError);
     expect(deleteColumn).toHaveBeenCalledTimes(2);
-    expect(error.rollbackFailures).toEqual([{ columnId: 100, error: { message: "permission denied" } }]);
+    expect(error.rollback).toEqual({
+      status: "partially-rolled-back",
+      failures: [{ columnId: 100, error: { message: "permission denied" } }]
+    });
     expect(error.message).toContain("rpc failed");
     expect(error.message).toContain("could not be removed");
     expect(error.message).toContain("#100 (permission denied)");
     expect([...db.columns.keys()]).toEqual([100]);
+  });
+});
+
+describe("importColumnsWithRollback when the RPC outcome is unknown (#1393)", () => {
+  /** The RPC commits, then the response is lost: the client sees a gateway timeout. */
+  const commitThenTimeOut = (db: ReturnType<typeof fakeGradebook>) => async (ids: ReadonlyMap<string, number>) => {
+    db.commitScores(ids.get("Quiz 1")!, [90, 85]);
+    throw new Error("504 Gateway Timeout");
+  };
+
+  it("keeps the new columns when reconciliation finds committed scores", async () => {
+    const db = fakeGradebook(["HW1"]);
+    const error: ColumnImportError = await importColumnsWithRollback({
+      newColumns: ["Quiz 1", "Quiz 2"],
+      createColumn: db.createColumn,
+      countCommittedScores: db.countCommittedScores,
+      deleteColumn: db.deleteColumn,
+      importScores: commitThenTimeOut(db)
+    }).catch((e) => e);
+
+    expect(error).toBeInstanceOf(ColumnImportError);
+    expect(error.rollback).toEqual({ status: "kept-scores-committed", committedScores: 2 });
+    expect(error.outcomeUnknown).toBe(true);
+    expect(error.message).toContain("504 Gateway Timeout");
+    expect(error.message).toContain("Refresh the page");
+    expect(error.message).toContain("#100, #101");
+    expect(db.deleteColumn).not.toHaveBeenCalled();
+    expect([...db.columns.values()]).toEqual(["HW1", "Quiz 1", "Quiz 2"]);
+    expect(db.scores.get(100)).toEqual([90, 85]);
+  });
+
+  it("keeps the new columns when reconciliation itself fails", async () => {
+    const db = fakeGradebook([]);
+    const error: ColumnImportError = await importColumnsWithRollback({
+      newColumns: ["Quiz 1"],
+      createColumn: db.createColumn,
+      countCommittedScores: async () => {
+        throw new Error("Failed to fetch");
+      },
+      deleteColumn: db.deleteColumn,
+      importScores: commitThenTimeOut(db)
+    }).catch((e) => e);
+
+    expect(error.rollback).toMatchObject({ status: "kept-unverified" });
+    expect(error.outcomeUnknown).toBe(true);
+    expect(error.message).toContain("Could not check whether the scores were saved (Failed to fetch)");
+    expect(error.message).toContain("Refresh the page");
+    expect(db.deleteColumn).not.toHaveBeenCalled();
+    expect([...db.columns.values()]).toEqual(["Quiz 1"]);
+  });
+
+  it("rolls back cleanly after an ambiguous error when no scores were committed", async () => {
+    const db = fakeGradebook(["HW1"]);
+    const error: ColumnImportError = await importColumnsWithRollback({
+      newColumns: ["Quiz 1"],
+      createColumn: db.createColumn,
+      countCommittedScores: db.countCommittedScores,
+      deleteColumn: db.deleteColumn,
+      importScores: async () => {
+        throw new Error("504 Gateway Timeout");
+      }
+    }).catch((e) => e);
+
+    expect(db.countCommittedScores).toHaveBeenCalledWith([100]);
+    expect(error.rollback).toEqual({ status: "rolled-back" });
+    expect(error.outcomeUnknown).toBe(false);
+    expect([...db.columns.values()]).toEqual(["HW1"]);
+  });
+
+  it("rolls back after a confirmed Postgres error, which commits nothing", async () => {
+    const db = fakeGradebook([]);
+    const error: ColumnImportError = await importColumnsWithRollback({
+      newColumns: ["Quiz 1", "Quiz 2"],
+      createColumn: db.createColumn,
+      countCommittedScores: db.countCommittedScores,
+      deleteColumn: db.deleteColumn,
+      importScores: async () => {
+        throw Object.assign(new Error("new row violates check constraint"), { code: "23514" });
+      }
+    }).catch((e) => e);
+
+    expect(error.rollback).toEqual({ status: "rolled-back" });
+    expect(db.deleted.sort()).toEqual([100, 101]);
+    expect(db.columns.size).toBe(0);
+  });
+});
+
+describe("buildPreviewRows matches by profile id", () => {
+  type Info = { name: string };
+  const sidRoster = [
+    { privateProfileId: "profile-123", identifier: "123", entry: { name: "Alice" } },
+    { privateProfileId: "profile-456", identifier: "456", entry: { name: "Bob" } }
+  ];
+  const resolveSid = (id: string) => {
+    const sid = parseInt(id, 10);
+    return sid === 123 ? "profile-123" : sid === 456 ? "profile-456" : null;
+  };
+
+  it("shows a leading-zero SID row against the enrolled student, with the value the import sends", () => {
+    // "00123" is the last row for SID 123, so it wins (#979).
+    const { rows } = resolveStudentRows(
+      [
+        ["123", "50"],
+        ["00123", "60"],
+        ["999", "70"]
+      ],
+      0,
+      "sid",
+      resolveSid
+    );
+    expect(rows.map((r) => r.identifier)).toEqual(["00123", "999"]);
+    const column = { isNew: false, students: previewStudents(rows, 1, { "profile-123": 40 }) };
+    const preview = buildPreviewRows<ImportPreviewStudent, Info>(sidRoster, [column]);
+
+    const alice = preview.find((r) => r.roster?.name === "Alice")!;
+    expect(alice).toMatchObject({ identifier: "123", inImport: true, hasChange: true });
+    expect(alice.cells[0]).toMatchObject({ identifier: "00123", newValue: "60", oldValue: 40 });
+
+    // Bob isn't in the file; 999 matches no one. Nothing else is reported as unmatched.
+    expect(preview.find((r) => r.roster?.name === "Bob")).toMatchObject({ inImport: false, cells: [null] });
+    expect(preview.filter((r) => r.roster === null).map((r) => r.identifier)).toEqual(["999"]);
+
+    // The import writes the same value to the same student.
+    const { updates } = buildScoreUpdates([{ columnId: 1, students: column.students }]);
+    expect(updates).toEqual([{ gradebook_column_id: 1, entries: [{ student_id: "profile-123", score: 60 }] }]);
+  });
+
+  it("matches a differently cased email to the roster student", () => {
+    const { rows } = resolveStudentRows([["ALICE@Example.com", "95"]], 0, "email", resolveByEmail);
+    const preview = buildPreviewRows(
+      [
+        { privateProfileId: "profile-alice", identifier: "alice@example.com", entry: "alice" },
+        { privateProfileId: "profile-bob", identifier: "bob@example.com", entry: "bob" }
+      ],
+      [{ isNew: true, students: previewStudents(rows, 1) }]
+    );
+    expect(preview).toEqual([
+      expect.objectContaining({ identifier: "alice@example.com", roster: "alice", inImport: true, hasChange: true }),
+      expect.objectContaining({ identifier: "bob@example.com", roster: "bob", inImport: false, hasChange: false })
+    ]);
+    expect(preview[0].cells[0]?.newValue).toBe("95");
+  });
+
+  it("lists a resolved profile that isn't on the roster as unmatched, and uses the CSV identifier when the roster has none", () => {
+    const { rows } = resolveStudentRows(
+      [
+        ["123", "1"],
+        ["456", "2"]
+      ],
+      0,
+      "sid",
+      resolveSid
+    );
+    const preview = buildPreviewRows(
+      [{ privateProfileId: "profile-123", identifier: null, entry: "alice" }],
+      [{ isNew: false, students: previewStudents(rows, 1) }]
+    );
+    expect(preview.map((r) => [r.identifier, r.roster, r.inImport])).toEqual([
+      ["123", "alice", true],
+      ["456", null, true]
+    ]);
+  });
+
+  it("reads each column's cell for the same student, and flags changes per column", () => {
+    const { rows } = resolveStudentRows([["00123", "10", ""]], 0, "sid", resolveSid);
+    const old = { "profile-123": 10 };
+    const preview = buildPreviewRows<ImportPreviewStudent, Info>(sidRoster, [
+      { isNew: false, students: previewStudents(rows, 1, old) },
+      { isNew: false, students: previewStudents(rows, 2, old) }
+    ]);
+    const alice = preview[0];
+    expect(alice.cells.map((c) => c?.newValue)).toEqual(["10", ""]);
+    // Same value in one column, blank (preserved) in the other: no change.
+    expect(alice).toMatchObject({ inImport: true, hasChange: false });
+  });
+
+  it("rejects columns built from different CSV rows", () => {
+    const { rows } = resolveStudentRows([["123", "1"]], 0, "sid", resolveSid);
+    expect(() =>
+      buildPreviewRows(sidRoster, [
+        { isNew: false, students: previewStudents(rows, 1) },
+        { isNew: false, students: [] }
+      ])
+    ).toThrow("same CSV rows");
+  });
+});
+
+describe("CSV row numbers (#979 duplicate warning)", () => {
+  const parseCsv = (text: string) => numberCsvRows(parse(text, { relax_column_count: true, skip_empty_lines: false }));
+
+  it("reports the file's row numbers for duplicates when the CSV has blank lines", () => {
+    // Row 1 header, row 2 blank, row 3 alice, row 4 whitespace only, row 5 bob, row 6 blank, row 7 alice.
+    const csv = "email,hw\n\nalice@example.com,80\n , \nbob@example.com,70\n\nalice@example.com,95\n";
+    const { rows, rowNumbers } = parseCsv(csv);
+    expect(rows).toEqual([
+      ["email", "hw"],
+      ["alice@example.com", "80"],
+      ["bob@example.com", "70"],
+      ["alice@example.com", "95"]
+    ]);
+    expect(rowNumbers).toEqual([1, 3, 5, 7]);
+
+    const { rows: resolved, duplicates } = resolveStudentRows(
+      rows.slice(1),
+      0,
+      "email",
+      resolveByEmail,
+      rowNumbers.slice(1)
+    );
+    expect(duplicates).toEqual([{ identifier: "alice@example.com", rowNumbers: [3, 7], usedRowNumber: 7 }]);
+    expect(resolved.map((r) => r.rowNumber)).toEqual([7, 5]);
+  });
+
+  it("counts leading blank lines and a quoted multi-line cell as one row each", () => {
+    const csv = '\n\nemail,note\nalice@example.com,"line one\nline two"\nalice@example.com,ok\n';
+    const { rows, rowNumbers } = parseCsv(csv);
+    expect(rows[0]).toEqual(["email", "note"]);
+    expect(rowNumbers).toEqual([3, 4, 5]);
+    const { duplicates } = resolveStudentRows(rows.slice(1), 0, "email", resolveByEmail, rowNumbers.slice(1));
+    expect(duplicates).toEqual([{ identifier: "alice@example.com", rowNumbers: [4, 5], usedRowNumber: 5 }]);
+  });
+
+  it("rejects row numbers that don't line up with the rows", () => {
+    expect(() => resolveStudentRows([["alice@example.com"]], 0, "email", resolveByEmail, [2, 3])).toThrow(
+      "Expected 1 row numbers"
+    );
   });
 });

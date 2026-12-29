@@ -7,11 +7,16 @@ import { useCourseController, useStudentRoster } from "@/hooks/useCourseControll
 import { getScore, useGradebookColumns, useGradebookController } from "@/hooks/useGradebook";
 import { createClient } from "@/utils/supabase/client";
 import {
+  buildPreviewRows,
   buildScoreUpdates,
+  ColumnImportError,
   importColumnsWithRollback,
+  numberCsvRows,
   resolveStudentRows,
   type DuplicateStudentRows,
-  type ImportPreviewStudent
+  type ImportPreviewStudent,
+  type PreviewRosterStudent,
+  type PreviewRow
 } from "@/lib/gradebookCsvImport";
 import { GradebookColumn, UserProfile } from "@/utils/supabase/DatabaseTypes";
 import { Box, Button, Dialog, HStack, Icon, List, NativeSelect, Portal, Table, Text, VStack } from "@chakra-ui/react";
@@ -22,7 +27,8 @@ import { FiUpload } from "react-icons/fi";
 import { LuChevronDown, LuChevronRight } from "react-icons/lu";
 
 type ImportJob = {
-  rows: string[][];
+  rows: string[][]; // Non-blank CSV rows; the first is the header
+  rowNumbers: number[]; // 1-based row in the file for each entry of `rows`
   student_identifier_column: number;
   student_identifier_type: "email" | "sid";
   gradebook_columns: {
@@ -123,6 +129,16 @@ export default function ImportGradebookColumns() {
             throw new Error(error.message);
           }
           return data.id;
+        },
+        countCommittedScores: async (columnIds) => {
+          const { error, count } = await supabase
+            .from("gradebook_column_students")
+            .select("id", { count: "exact", head: true })
+            .in("gradebook_column_id", [...columnIds])
+            .or("score.not.is.null,score_override.not.is.null");
+          if (error) throw new Error(error.message);
+          if (count === null) throw new Error("the server returned no count");
+          return count;
         },
         deleteColumn: async (columnId) => {
           // gradebook_column_students has no ON DELETE CASCADE, so remove the cells first, as the
@@ -230,8 +246,9 @@ export default function ImportGradebookColumns() {
     } catch (err: unknown) {
       const error = err as Error;
       Sentry.captureException(error);
+      const outcomeUnknown = error instanceof ColumnImportError && error.outcomeUnknown;
       toaster.error({
-        title: "Import failed",
+        title: outcomeUnknown ? "Import may have finished: refresh and check" : "Import failed",
         description: error.message || "An error occurred during import."
       });
     } finally {
@@ -249,23 +266,18 @@ export default function ImportGradebookColumns() {
     const reader = new FileReader();
     reader.onload = (e) => {
       const csvText = e.target?.result as string;
+      // Keep blank lines while parsing so each record's index is its row in the file; the
+      // duplicate warning quotes these row numbers.
       const parsedRows: string[][] = parse(csvText, {
-        skip_empty_lines: true,
+        skip_empty_lines: false,
         relax_column_count: true
       });
-
-      // Trim all values in all cells and filter out empty rows (rows where all values are blank or just whitespace)
-      const rows = parsedRows
-        .filter((row) => row && row.length > 0) // Skip null/undefined rows and empty arrays
-        .map((row) => row.map((cell) => (cell ?? "").trim()))
-        .filter((row) => {
-          // Skip rows where all cells are empty or whitespace
-          return row.some((cell) => cell.length > 0);
-        });
+      const { rows, rowNumbers } = numberCsvRows(parsedRows);
 
       setImportJob((prev) => ({
         ...prev,
         rows,
+        rowNumbers,
         filename: file.name,
         // The following are placeholders; you may want to set them based on UI/logic
         student_identifier_column: 0,
@@ -622,6 +634,7 @@ export default function ImportGradebookColumns() {
                           if (!importJob || !importJob.rows || importJob.rows.length < 2) return;
                           const header = importJob.rows[0];
                           const dataRows = importJob.rows.slice(1);
+                          const dataRowNumbers = importJob.rowNumbers.slice(1);
                           // Build a map of identifier -> row
                           const idCol = studentIdentifierCol ?? 0;
                           const idType = studentIdentifierType;
@@ -646,7 +659,8 @@ export default function ImportGradebookColumns() {
                             dataRows,
                             idCol,
                             idType,
-                            resolveStudent
+                            resolveStudent,
+                            dataRowNumbers
                           );
                           // Build a list of columns to import (excluding ignored and identifier)
                           const importCols = header
@@ -715,122 +729,45 @@ export default function ImportGradebookColumns() {
                         rosterData.map((rosterEntry) => [rosterEntry.private_profile_id, rosterEntry])
                       );
 
-                      // Helper function to check if a row has changes across all columns
-                      const hasChanges = (identifier: string, cols: PreviewCol[], idType: "email" | "sid"): boolean => {
-                        return cols.some((col) => {
-                          // Normalize identifiers for comparison (emails should be lowercase)
-                          const normalizedIdentifier = idType === "email" ? identifier.toLowerCase() : identifier;
-                          const student = col.students.find((s) => {
-                            const stIdentifier = idType === "email" ? s.identifier.toLowerCase() : s.identifier;
-                            return stIdentifier === normalizedIdentifier;
-                          });
-                          if (!student) return false;
-                          if (col.isNew) return true; // New columns always count as changes
-                          const normalizedOld = String(student.oldValue ?? "").trim();
-                          const normalizedNew = String(student.newValue ?? "").trim();
-                          return normalizedOld !== normalizedNew && normalizedNew !== "" && normalizedNew !== null;
-                        });
-                      };
-
-                      // Build list of all rows with their change status
-                      type RowData = {
-                        identifier: string;
-                        student: PreviewStudent | null;
-                        rosterEntry: (typeof rosterData)[0] | null;
-                        profile: UserProfile | null;
-                        hasChange: boolean;
-                        inImport: boolean;
-                      };
-
-                      const allRows: RowData[] = [];
-
-                      // Add rows from roster (students in Ptg)
-                      studentRoster?.forEach((s) => {
-                        const rosterEntry = rosterMap.get(s.id);
+                      // Match CSV rows to roster students by the profile id the import writes to, not by
+                      // identifier text, so the preview agrees with the import for leading-zero SIDs
+                      // and differently cased emails.
+                      type RosterInfo = { rosterEntry: (typeof rosterData)[0]; profile: UserProfile };
+                      const previewRoster: PreviewRosterStudent<RosterInfo>[] = [];
+                      studentRoster?.forEach((profile) => {
+                        const rosterEntry = rosterMap.get(profile.id);
                         if (!rosterEntry) return;
-
                         let identifier: string | null = null;
                         if (previewData.idType === "email") {
                           identifier = rosterEntry.users.email
                             ? String(rosterEntry.users.email).trim().toLowerCase()
                             : null;
-                        } else if (previewData.idType === "sid") {
+                        } else {
                           identifier =
                             rosterEntry.users.sis_user_id != null ? String(rosterEntry.users.sis_user_id).trim() : null;
                         }
-
-                        if (!identifier) return;
-
-                        // Check if student appears in ANY column (not just the first one)
-                        // Normalize identifiers for comparison (emails should be lowercase)
-                        const inImport = filteredPreviewCols.some((col) =>
-                          col.students.some((st) => {
-                            const stIdentifier =
-                              previewData.idType === "email" ? st.identifier.toLowerCase() : st.identifier;
-                            return stIdentifier === identifier;
-                          })
-                        );
-                        const hasChange = hasChanges(identifier, filteredPreviewCols, previewData.idType);
-
-                        allRows.push({
+                        previewRoster.push({
+                          privateProfileId: profile.id,
                           identifier,
-                          student: null, // Will look up per column instead
-                          rosterEntry,
-                          profile: s,
-                          hasChange,
-                          inImport
+                          entry: { rosterEntry, profile }
                         });
                       });
-
-                      // Add rows from import that aren't in roster
-                      const rosterIdentifiers = new Set(
-                        studentRoster
-                          ?.map((s) => {
-                            const rosterEntry = rosterMap.get(s.id);
-                            if (!rosterEntry) return null;
-                            if (previewData.idType === "email") {
-                              return rosterEntry.users.email
-                                ? String(rosterEntry.users.email).trim().toLowerCase()
-                                : null;
-                            } else if (previewData.idType === "sid") {
-                              return rosterEntry.users.sis_user_id != null
-                                ? String(rosterEntry.users.sis_user_id).trim()
-                                : null;
-                            }
-                            return null;
-                          })
-                          .filter((id): id is string => !!id) || []
-                      );
-
-                      filteredPreviewCols[0]?.students.forEach((student) => {
-                        // Normalize identifier for comparison (emails should be lowercase)
-                        const normalizedStudentId =
-                          previewData.idType === "email" ? student.identifier.toLowerCase() : student.identifier;
-                        if (!rosterIdentifiers.has(normalizedStudentId)) {
-                          allRows.push({
-                            identifier: student.identifier,
-                            student,
-                            rosterEntry: null,
-                            profile: null,
-                            hasChange: hasChanges(student.identifier, filteredPreviewCols, previewData.idType),
-                            inImport: true
-                          });
-                        }
-                      });
+                      type RowData = PreviewRow<PreviewStudent, RosterInfo>;
+                      const allRows: RowData[] = buildPreviewRows(previewRoster, filteredPreviewCols);
 
                       // Segment rows into categories
-                      const rowsWithChanges = allRows.filter((r) => r.hasChange && r.rosterEntry !== null);
+                      const rowsWithChanges = allRows.filter((r) => r.hasChange && r.roster !== null);
                       const rowsNoChangesInFile = allRows.filter(
-                        (r) => !r.hasChange && r.inImport && r.rosterEntry !== null
+                        (r) => !r.hasChange && r.inImport && r.roster !== null
                       );
                       const rowsNotInFile = allRows.filter(
                         (r) =>
                           !r.inImport &&
-                          r.rosterEntry !== null &&
-                          !r.rosterEntry.disabled &&
-                          r.rosterEntry.role === "student"
+                          r.roster !== null &&
+                          !r.roster.rosterEntry.disabled &&
+                          r.roster.rosterEntry.role === "student"
                       );
-                      const rowsNoRosterMatch = allRows.filter((r) => r.rosterEntry === null);
+                      const rowsNoRosterMatch = allRows.filter((r) => r.roster === null);
 
                       // Sort each category by identifier
                       const sortByIdentifier = (a: RowData, b: RowData) => a.identifier.localeCompare(b.identifier);
@@ -842,8 +779,8 @@ export default function ImportGradebookColumns() {
                       // Helper to render table rows with consistent column widths
                       const renderTableRows = (rows: RowData[], sectionStartIdx: number) => {
                         return rows.map((rowData, idx) => {
-                          const rosterEntry = rowData.rosterEntry;
-                          const profile = rowData.profile;
+                          const rosterEntry = rowData.roster?.rosterEntry ?? null;
+                          const profile = rowData.roster?.profile ?? null;
                           const globalIdx = sectionStartIdx + idx;
 
                           return (
@@ -890,17 +827,7 @@ export default function ImportGradebookColumns() {
                                 </Table.Cell>
                               )}
                               {filteredPreviewCols.map((col, colIdx) => {
-                                // Look up student data for this specific column
-                                // Normalize identifiers for comparison (emails should be lowercase)
-                                const normalizedRowId =
-                                  previewData.idType === "email"
-                                    ? rowData.identifier.toLowerCase()
-                                    : rowData.identifier;
-                                const s = col.students.find((st) => {
-                                  const stIdentifier =
-                                    previewData.idType === "email" ? st.identifier.toLowerCase() : st.identifier;
-                                  return stIdentifier === normalizedRowId;
-                                });
+                                const s = rowData.cells[colIdx];
                                 if (!s)
                                   return (
                                     <Table.Cell key={colIdx} style={{ width: gradeColWidth, minWidth: gradeColWidth }}>
