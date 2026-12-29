@@ -193,7 +193,9 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
 
     if (changed) {
       const qs = params.toString();
-      router.replace(qs ? `${pathname}?${qs}` : pathname);
+      // Keep the fragment: a `/files#regrade-request-<id>` deep link must survive the auto-selection
+      // of an incomplete review assignment, or the rubric never scrolls to the request (#985).
+      router.replace(`${qs ? `${pathname}?${qs}` : pathname}${window.location.hash}`);
     }
   }, [
     activeReviewAssignmentId,
