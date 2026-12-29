@@ -11,8 +11,11 @@ const DEFAULT_EXCLUDES = [
   // and axe scans it like first-party UI. If a scan surfaces a violation inside
   // Monaco internals we cannot configure away, re-add the *narrowest* selector
   // here with the axe rule id and reason.
-  // SurveyJS emits its own tree with unlabeled buttons and low-contrast palette.
-  // Cover both legacy (sv-) and modern (sd-) class prefixes plus its action surfaces.
+  // SurveyJS emits its own third-party tree (e.g. unlabeled buttons and matrix /
+  // read-only heading markup in multi-page survey and poll specs). Primary button
+  // and validation error contrast is fixed via `components/survey/surveyThemes.ts`
+  // (#905); keep the subtree exclude here until non-contrast SurveyJS rules are
+  // resolved or scoped per-rule across `survey-assignment-grading` / `polls`.
   "[data-surveyjs]",
   ".sv-root",
   ".sv_main",
@@ -23,21 +26,10 @@ const DEFAULT_EXCLUDES = [
   // CodeMirror-backed Pyret REPL — the editor surfaces its own unlabeled textarea
   // and focusable scroll region that axe flags.
   '[id^="pyret-repl-region-"]',
-  // `@uiw/react-md-editor` (used by the discussion compose form, help-request
-  // forms, etc.). The toolbar renders unlabeled `<button>` + `<svg role="img">`
-  // icons and the underlying contenteditable surfaces an unlabeled
-  // `<textarea>`. Treat the editor as a third-party widget like Monaco —
-  // exclude the whole subtree from axe scans.
-  ".w-md-editor",
-  // `chakra-react-select` multi-value chips render `<span aria-label="Remove
-  // …"><span role="button"><svg/></span></span>`, which axe flags as
-  // aria-prohibited-attr (aria-label on a plain span) AND aria-command-name
-  // (role=button with no name). The library renders emotion class hashes only
-  // — no stable class to exclude — so match the structural pattern instead.
-  // Scoped narrowly so it can't mask first-party Remove buttons that already
-  // have proper roles. Requires `:has()`, supported by every browser axe runs
-  // under in our suite.
-  'span[aria-label^="Remove "]:has(> span[role="button"])',
+  // `.w-md-editor` is scanned, not excluded: excluding it hid #908.
+  // `chakra-react-select` multi-value chips are also scanned, not excluded:
+  // student multi-selects use `accessibleSelectComponents()` (#909) so remove
+  // controls render as named `<button>` elements rather than roleless spans.
   // `Finalize Submission Early` is a PopConfirm trigger that renders `loading`/
   // `disabled` states via Chakra's built-in opacity overlay. The faded colors
   // (fg #86b296 on bg #ebfbf1, 2.22:1) trip color-contrast even though WCAG
@@ -303,25 +295,35 @@ export async function assertStudentPageAccessible(
 }
 
 /**
- * Asserts the page exposes the standard landmark structure the app ships:
- * one `<main>` (or role="main"), at least one `<nav>` (or role="navigation")
- * with an accessible name, and a non-empty `<title>`. These are WCAG 1.3.1
- * / 2.4.1 / 2.4.2 smoke checks that complement the full axe scan.
+ * WCAG 2.4.2 — the page is titled, and the title carries the product name.
+ *
+ * Split out of `assertPageHasLandmarks` so the coverage sweep can baseline it
+ * under its own key: these parts span three success criteria, and a single
+ * shared key would let one recorded defect mask the other two forever.
  */
-export async function assertPageHasLandmarks(page: Page, contextLabel?: string): Promise<void> {
+export async function assertPageTitle(page: Page, contextLabel?: string): Promise<void> {
   const prefix = contextLabel ? `[${contextLabel}] ` : "";
 
   const title = await page.title();
   expect(title.trim(), `${prefix}page has a non-empty <title>`).not.toBe("");
 
-  // WCAG 2.4.2: the title template appends the product name on every route
-  // (app/layout.tsx + course layout). Mirrors lib/branding.ts name resolution
-  // so re-branded deployments can still run the suite.
+  // The title template appends the product name on every route (app/layout.tsx
+  // + course layout). Mirrors lib/branding.ts name resolution so re-branded
+  // deployments can still run the suite.
   const brandName = process.env.BRAND_NAME?.trim() || "Pawtograder";
   expect(title, `${prefix}<title> includes the product name ("${brandName}")`).toContain(brandName);
+}
 
+/** WCAG 3.1.1 — the document declares its language. */
+export async function assertHtmlLang(page: Page, contextLabel?: string): Promise<void> {
+  const prefix = contextLabel ? `[${contextLabel}] ` : "";
   const lang = await page.locator("html").getAttribute("lang");
   expect(lang, `${prefix}html element has a lang attribute`).toBeTruthy();
+}
+
+/** WCAG 1.3.1 — exactly one main landmark, exposed to the a11y tree. */
+export async function assertMainLandmark(page: Page, contextLabel?: string): Promise<void> {
+  const prefix = contextLabel ? `[${contextLabel}] ` : "";
 
   // Use getByRole so we count what's *exposed to the accessibility tree* —
   // i.e. screen readers see — not raw DOM nodes. This skips siblings hidden
@@ -331,6 +333,11 @@ export async function assertPageHasLandmarks(page: Page, contextLabel?: string):
   await expect(page.getByRole("main").first(), `${prefix}main landmark renders`).toBeVisible({ timeout: 15000 });
   const mainCount = await page.getByRole("main").count();
   expect(mainCount, `${prefix}page has exactly one main landmark`).toBe(1);
+}
+
+/** WCAG 1.3.1 — navigation landmarks exist and are individually named. */
+export async function assertNavLandmarks(page: Page, contextLabel?: string): Promise<void> {
+  const prefix = contextLabel ? `[${contextLabel}] ` : "";
 
   const navs = page.getByRole("navigation");
   const navCount = await navs.count();
@@ -343,6 +350,21 @@ export async function assertPageHasLandmarks(page: Page, contextLabel?: string):
     const nav = navs.nth(i);
     await expect(nav, `${prefix}nav landmark #${i} has an accessible name`).toHaveAccessibleName(/\S/);
   }
+}
+
+/**
+ * Asserts the page exposes the standard landmark structure the app ships: one
+ * `<main>` (or role="main"), at least one `<nav>` (or role="navigation") with an
+ * accessible name, and a non-empty `<title>` (WCAG 1.3.1 / 2.4.1 / 2.4.2).
+ *
+ * Composite kept for the existing per-feature call sites, whose behavior is
+ * unchanged: same assertions, same order, same messages.
+ */
+export async function assertPageHasLandmarks(page: Page, contextLabel?: string): Promise<void> {
+  await assertPageTitle(page, contextLabel);
+  await assertHtmlLang(page, contextLabel);
+  await assertMainLandmark(page, contextLabel);
+  await assertNavLandmarks(page, contextLabel);
 }
 
 /**
@@ -522,7 +544,13 @@ export async function assertReflowAt320(
   // The test fixture's visual-test CSS pins placeholder text (dates etc.) to a
   // fixed 18ch nowrap box, which cannot reflow and falsely trips the 320px
   // check. Disable it for the measurement — real users never load that CSS.
-  await page.evaluate(() => document.documentElement.removeAttribute("data-visual-tests")).catch(() => {});
+  const maskingWasOn = await page
+    .evaluate(() => {
+      const was = document.documentElement.hasAttribute("data-visual-tests");
+      document.documentElement.removeAttribute("data-visual-tests");
+      return was;
+    })
+    .catch(() => false);
 
   try {
     if (needsResize) {
@@ -630,7 +658,9 @@ export async function assertReflowAt320(
       ).toBe(true);
     }
   } finally {
-    await page.evaluate(() => document.documentElement.setAttribute("data-visual-tests", "")).catch(() => {});
+    if (maskingWasOn) {
+      await page.evaluate(() => document.documentElement.setAttribute("data-visual-tests", "")).catch(() => {});
+    }
     if (needsResize) {
       await page.setViewportSize(original);
     }

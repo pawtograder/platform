@@ -2,29 +2,42 @@
 
 import { Box, Flex, HStack, Stack, Text, Heading, Icon, Badge } from "@chakra-ui/react";
 import { Button } from "@/components/ui/button";
+import { useCapability } from "@/hooks/useClassProfiles";
 import { useDelete, useUpdate } from "@refinedev/core";
 import { useParams } from "next/navigation";
 import { BsPlus, BsPencil, BsTrash, BsEye, BsEyeSlash, BsFileText } from "react-icons/bs";
 import { formatDistanceToNow } from "date-fns";
 import useModalManager from "@/hooks/useModalManager";
 import { PopConfirm } from "@/components/ui/popconfirm";
+import { toaster } from "@/components/ui/toaster";
+import { getErrorMessage } from "@/lib/errorMessage";
 import CreateHelpRequestTemplateModal from "./modals/createHelpRequestTemplateModal";
 import EditHelpRequestTemplateModal from "./modals/editHelpRequestTemplateModal";
 import { useHelpRequestTemplates } from "@/hooks/useOfficeHoursRealtime";
 import type { HelpRequestTemplate } from "@/utils/supabase/DatabaseTypes";
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 /**
  * Component for managing help request templates.
- * Allows instructors and graders to create, edit, and manage templates
- * that students can use when creating help requests.
+ * Create / edit / delete follow manage_office_hours (instructor-only before #1010).
  */
 export default function HelpRequestTemplateManagement() {
+  const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
+  const canManageOfficeHours = useCapability("manage_office_hours");
 
   // Modal management
   const createModal = useModalManager();
   const editModal = useModalManager<HelpRequestTemplate>();
+  // Losing the capability closes an open dialog, so it can't submit a write the database refuses.
+  const { closeModal: closeCreateModal } = createModal;
+  const { closeModal: closeEditModal } = editModal;
+  useEffect(() => {
+    if (canManageOfficeHours) return;
+    closeCreateModal();
+    closeEditModal();
+  }, [canManageOfficeHours, closeCreateModal, closeEditModal]);
 
   // Get all templates from realtime data and filter by class_id
   const allTemplates = useHelpRequestTemplates();
@@ -32,40 +45,41 @@ export default function HelpRequestTemplateManagement() {
     return allTemplates.filter((template) => template.class_id === parseInt(course_id as string));
   }, [allTemplates, course_id]);
 
-  const { mutate: updateTemplate } = useUpdate();
+  const { mutateAsync: updateTemplate } = useUpdate();
   const { mutateAsync: deleteTemplate } = useDelete();
 
-  const handleToggleActive = (templateId: number, currentState: boolean) => {
-    updateTemplate({
-      resource: "help_request_templates",
-      id: templateId,
-      values: {
-        is_active: !currentState
-      },
-      successNotification: {
-        message: `Template ${!currentState ? "activated" : "deactivated"} successfully`,
-        type: "success"
-      },
-      errorNotification: {
-        message: "Failed to update template status",
-        type: "error"
-      }
-    });
+  // refine's success/errorNotification options do nothing here (no notificationProvider), so report
+  // the outcome with the toaster directly.
+  const handleToggleActive = async (templateId: number, currentState: boolean) => {
+    // mutateAsync rather than mutate: with mutate, a second toggle before the first settles replaces
+    // the first call's callbacks, so a refusal of the first update would show no toast.
+    try {
+      await updateTemplate({
+        resource: "help_request_templates",
+        id: templateId,
+        values: {
+          is_active: !currentState
+        }
+      });
+      toaster.success({ title: `Template ${!currentState ? "activated" : "deactivated"} successfully` });
+    } catch (error) {
+      toaster.error({
+        title: "Failed to update template status",
+        description: getErrorMessage(error, { role: errorRole })
+      });
+    }
   };
 
   const handleDeleteTemplate = async (templateId: number) => {
-    await deleteTemplate({
-      resource: "help_request_templates",
-      id: templateId,
-      successNotification: {
-        message: "Template deleted successfully",
-        type: "success"
-      },
-      errorNotification: {
-        message: "Failed to delete template",
-        type: "error"
-      }
-    });
+    try {
+      await deleteTemplate({ resource: "help_request_templates", id: templateId });
+      toaster.success({ title: "Template deleted successfully" });
+    } catch (error) {
+      toaster.error({
+        title: "Failed to delete template",
+        description: getErrorMessage(error, { role: errorRole })
+      });
+    }
   };
 
   const handleCreateSuccess = () => {
@@ -163,33 +177,35 @@ export default function HelpRequestTemplateManagement() {
           </HStack>
         </Box>
 
-        <HStack spaceX={2}>
-          <Button size="sm" onClick={() => editModal.openModal(template)}>
-            <Icon as={BsPencil} />
-            Edit
-          </Button>
-          <Button
-            size="sm"
-            colorPalette={template.is_active ? "orange" : "green"}
-            onClick={() => handleToggleActive(template.id, template.is_active)}
-            title={template.is_active ? "Deactivate template" : "Activate template"}
-          >
-            <Icon as={template.is_active ? BsEyeSlash : BsEye} />
-            {template.is_active ? "Deactivate" : "Activate"}
-          </Button>
-          <PopConfirm
-            triggerLabel="Delete template"
-            trigger={
-              <Button size="sm" colorPalette="red">
-                <Icon as={BsTrash} />
-                Delete
-              </Button>
-            }
-            confirmHeader="Delete Template"
-            confirmText={`Are you sure you want to delete the template "${template.name}"? This action cannot be undone.`}
-            onConfirm={async () => await handleDeleteTemplate(template.id)}
-          />
-        </HStack>
+        {canManageOfficeHours && (
+          <HStack spaceX={2}>
+            <Button size="sm" onClick={() => editModal.openModal(template)}>
+              <Icon as={BsPencil} />
+              Edit
+            </Button>
+            <Button
+              size="sm"
+              colorPalette={template.is_active ? "orange" : "green"}
+              onClick={() => handleToggleActive(template.id, template.is_active)}
+              title={template.is_active ? "Deactivate template" : "Activate template"}
+            >
+              <Icon as={template.is_active ? BsEyeSlash : BsEye} />
+              {template.is_active ? "Deactivate" : "Activate"}
+            </Button>
+            <PopConfirm
+              triggerLabel="Delete template"
+              trigger={
+                <Button size="sm" colorPalette="red">
+                  <Icon as={BsTrash} />
+                  Delete
+                </Button>
+              }
+              confirmHeader="Delete Template"
+              confirmText={`Are you sure you want to delete the template "${template.name}"? This action cannot be undone.`}
+              onConfirm={async () => await handleDeleteTemplate(template.id)}
+            />
+          </HStack>
+        )}
       </Flex>
     </Box>
   );
@@ -198,20 +214,24 @@ export default function HelpRequestTemplateManagement() {
     <Box>
       <Flex justify="space-between" align="center" mb={6}>
         <Heading size="lg">Help Request Templates</Heading>
-        <Button onClick={() => createModal.openModal()}>
-          <Icon as={BsPlus} />
-          Create New Template
-        </Button>
+        {canManageOfficeHours && (
+          <Button onClick={() => createModal.openModal()}>
+            <Icon as={BsPlus} />
+            Create New Template
+          </Button>
+        )}
       </Flex>
 
       {templates.length === 0 ? (
         <Box textAlign="center" py={8}>
           <Icon as={BsFileText} boxSize={12} mb={4} />
           <Text mb={4}>No help request templates have been created yet.</Text>
-          <Button onClick={() => createModal.openModal()}>
-            <Icon as={BsPlus} />
-            Create Your First Template
-          </Button>
+          {canManageOfficeHours && (
+            <Button onClick={() => createModal.openModal()}>
+              <Icon as={BsPlus} />
+              Create Your First Template
+            </Button>
+          )}
         </Box>
       ) : (
         <Stack spaceY={6}>
@@ -264,13 +284,13 @@ export default function HelpRequestTemplateManagement() {
 
       {/* Modals */}
       <CreateHelpRequestTemplateModal
-        isOpen={createModal.isOpen}
+        isOpen={createModal.isOpen && canManageOfficeHours}
         onClose={createModal.closeModal}
         onSuccess={handleCreateSuccess}
       />
 
       <EditHelpRequestTemplateModal
-        isOpen={editModal.isOpen}
+        isOpen={editModal.isOpen && canManageOfficeHours}
         onClose={editModal.closeModal}
         onSuccess={handleEditSuccess}
         template={editModal.modalData}

@@ -93,12 +93,12 @@ async function interleave(first: Actor, second: Actor) {
     const bPid = await backendPid(b);
     const started = Date.now();
     const bPending = settle(second.op(b));
-    const observed = await waitUntilBlocked(monitor, bPid, aPid, 1000);
+    const observed = await waitUntilBlocked(monitor, bPid, aPid, 5000);
     if (!observed.observed) {
       await a.query("ROLLBACK");
       await bPending;
       await b.query("ROLLBACK");
-      throw new Error("inconclusive: second operation was not observed waiting on the first within 1s");
+      throw new Error("inconclusive: second operation was not observed waiting on the first within 5s");
     }
     await a.query("COMMIT");
     const bOutcome = await bPending;

@@ -78,12 +78,27 @@ test.afterEach(async ({ logMagicLinksOnFailure }) => {
 
 /** Set the active Monaco model's value (fires the editor onChange -> React state). */
 async function setEditorValue(page: import("@playwright/test").Page, text: string, pathHint: string) {
+  // Wait until the Monaco editor instance has mounted and bound to the target model;
+  // @monaco-editor/react creates the model before attaching its onDidChangeModelContent
+  // listener, so mutating the model too early skips React's onChange -> setDirty(true).
+  await expect(page.locator(".monaco-editor .view-lines").first()).toBeVisible({ timeout: 20_000 });
+  await expect
+    .poll(
+      async () =>
+        page.evaluate((hint) => {
+          const monaco = (window as unknown as { monaco?: typeof import("monaco-editor") }).monaco;
+          if (!monaco) return false;
+          return monaco.editor.getEditors().some((e) => e.getModel()?.uri.toString().includes(hint));
+        }, pathHint),
+      { timeout: 20_000 }
+    )
+    .toBe(true);
   await page.evaluate(
     ({ text, pathHint }) => {
       const monaco = (window as unknown as { monaco?: typeof import("monaco-editor") }).monaco;
       if (!monaco) throw new Error("monaco not available on window");
-      const models = monaco.editor.getModels();
-      const model = models.find((m) => m.uri.toString().includes(pathHint));
+      const editor = monaco.editor.getEditors().find((e) => e.getModel()?.uri.toString().includes(pathHint));
+      const model = editor?.getModel() ?? monaco.editor.getModels().find((m) => m.uri.toString().includes(pathHint));
       if (!model) throw new Error(`No Monaco model found for path hint: ${pathHint}`);
       model.setValue(text);
     },

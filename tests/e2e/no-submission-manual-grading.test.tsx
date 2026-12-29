@@ -664,14 +664,20 @@ test.describe("Auto-create stub submissions for no_submission (PR #781 follow-up
   });
 
   test("group no_submission: one active stub per group; members' individual stubs deactivated", async () => {
+    // 'both', not 'groups': since #1195 a groups-only assignment gives ungrouped students no
+    // individual stub at release, so there would be nothing here to deactivate.
     const groupAssignment = await insertAssignment({
       class_id: acClassId,
       due_date: addDays(new Date(), 7).toUTCString(),
       release_date: addDays(new Date(), -1).toUTCString(),
       name: `AC Group ${APREFIX}`,
       repo_mode: "no_submission",
-      group_config: "groups"
+      group_config: "both"
     });
+    // The release trigger creates the stubs in the insert's own transaction.
+    for (const s of [s1, s2]) {
+      expect(await activeSubmissionsFor(groupAssignment.id, s.private_profile_id)).toHaveLength(1);
+    }
 
     const { data: grp, error: grpErr } = await supabase
       .from("assignment_groups")
@@ -703,7 +709,7 @@ test.describe("Auto-create stub submissions for no_submission (PR #781 follow-up
     expect(activeGroup[0].submitted_via).toBe("manual");
     expect(activeGroup[0].profile_id).toBeNull();
 
-    // The members' individual stubs (auto-created at insert) are now inactive.
+    // The members' individual stubs, created at release above, are now inactive.
     for (const s of [s1, s2]) {
       const active = await activeSubmissionsFor(groupAssignment.id, s.private_profile_id);
       expect(active).toHaveLength(0);

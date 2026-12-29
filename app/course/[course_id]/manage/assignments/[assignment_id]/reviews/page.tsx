@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/dialog";
 import Link from "@/components/ui/link";
 import { toaster } from "@/components/ui/toaster";
-import { useCapability } from "@/hooks/useClassProfiles";
+import { useCapability, useIsInstructor } from "@/hooks/useClassProfiles";
 import useModalManager from "@/hooks/useModalManager";
 import { createClient } from "@/utils/supabase/client";
 import * as Sentry from "@sentry/nextjs";
@@ -34,12 +34,13 @@ import { Select } from "chakra-react-select";
 import { useParams } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { MdClear } from "react-icons/md";
-import { GradingConflictWithPopulatedProfiles } from "../../../course/grading-conflicts/gradingConflictsTable";
+import type { GradingConflictPair } from "@/lib/gradingAutomation";
 import AssignReviewModal from "./assignReviewModal";
 import BulkEditReviewDueDatesDialog from "./BulkEditReviewDueDatesDialog";
 import EditReviewAssignmentModal from "./EditReviewAssignmentModal";
 import ReviewsTable, { PopulatedReviewAssignment } from "./ReviewsTable";
 import GradingProgressDashboard from "./GradingProgressDashboard";
+import AutoAssignmentTab from "./AutoAssignmentTab";
 
 type ReviewAssignmentRow = Database["public"]["Tables"]["review_assignments"]["Row"];
 
@@ -59,7 +60,7 @@ export type SubmissionWithGrading = Submission & {
 
 export type UserRoleWithConflictsAndName = UserRole & {
   profiles: {
-    grading_conflicts: GradingConflictWithPopulatedProfiles[];
+    grading_conflicts: GradingConflictPair[];
     name: string;
   };
 };
@@ -334,6 +335,8 @@ export default function ReviewAssignmentsPage() {
 
   // Every action in Assignment Management needs manage_review_assignments (#1010).
   const canManageReviews = useCapability("manage_review_assignments");
+  // The grading progress RPC is instructor-only, so others open on a tab they can use (QA A-1).
+  const isInstructor = useIsInstructor();
 
   const handleReviewAssignmentChange = () => {
     invalidate({ resource: "review_assignments", invalidates: ["list"] });
@@ -379,14 +382,23 @@ export default function ReviewAssignmentsPage() {
         </VStack>
       )}
 
-      <Tabs.Root defaultValue="grading-progress" variant="enclosed" lazyMount unmountOnExit>
+      <Tabs.Root
+        key={isInstructor ? "instructor" : "grader"}
+        defaultValue={isInstructor ? "grading-progress" : "all-assignments"}
+        variant="enclosed"
+        lazyMount
+        unmountOnExit
+      >
         <Tabs.List>
-          <Tabs.Trigger value="grading-progress">Grading Progress Dashboard</Tabs.Trigger>
+          {isInstructor && <Tabs.Trigger value="grading-progress">Grading Progress Dashboard</Tabs.Trigger>}
           <Tabs.Trigger value="all-assignments">All Assignments</Tabs.Trigger>
+          {canManageReviews && <Tabs.Trigger value="auto-assignment">Auto-Assignment</Tabs.Trigger>}
         </Tabs.List>
-        <Tabs.Content value="grading-progress">
-          <GradingProgressDashboard />
-        </Tabs.Content>
+        {isInstructor && (
+          <Tabs.Content value="grading-progress">
+            <GradingProgressDashboard />
+          </Tabs.Content>
+        )}
         <Tabs.Content value="all-assignments">
           <VStack align="stretch" gap={4}>
             <Heading size="md">Current assignments</Heading>
@@ -415,6 +427,15 @@ export default function ReviewAssignmentsPage() {
             </Tabs.Root>
           </VStack>
         </Tabs.Content>
+        {canManageReviews && (
+          <Tabs.Content value="auto-assignment">
+            <AutoAssignmentTab
+              courseId={Number(course_id)}
+              assignmentId={Number(assignment_id)}
+              onAssignmentsUpdated={handleReviewAssignmentChange}
+            />
+          </Tabs.Content>
+        )}
       </Tabs.Root>
       {isAssignModalOpen &&
         (assignModalData ? (

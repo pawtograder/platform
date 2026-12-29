@@ -9,7 +9,7 @@ import {
   AssignmentGroupWithMembersAndMentor,
   UserRoleWithPrivateProfileGroupMembershipsAndUser
 } from "@/utils/supabase/DatabaseTypes";
-import { useCapability } from "@/hooks/useClassProfiles";
+import { useCapability, useIsAdmin, useIsInstructor } from "@/hooks/useClassProfiles";
 import { useCourseController, useGradersAndInstructors } from "@/hooks/useCourseController";
 import {
   useIsTableControllerReady,
@@ -36,16 +36,19 @@ import {
 } from "@chakra-ui/react";
 import { useShow } from "@refinedev/core";
 import { useParams } from "next/navigation";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaArrowRight, FaCopy, FaEdit, FaRegTimesCircle, FaDownload } from "react-icons/fa";
 import BulkAssignGroup from "./bulkCreateGroupModal";
 import BulkModifyGroup from "./bulkModifyGroup";
 import CreateNewGroup from "./createNewGroupModal";
 import { findGroupForProfileOnAssignment } from "./groupMembershipUtils";
+import { refreshGroupsAfterWrite } from "./refreshGroupsAfterWrite";
 import { GroupCreateData, GroupManagementProvider, useGroupManagement } from "./GroupManagementContext";
 import useTags from "@/hooks/useTags";
 import TagDisplay from "@/components/ui/tag";
 import * as Sentry from "@sentry/nextjs";
+import { getUserFacingErrorMessage, reportUnexpectedError } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 const UTF8_BOM = "\uFEFF";
 
@@ -104,15 +107,31 @@ type CopyGroupsResult = {
   groups_preserved?: number;
 };
 
+/** A function that says whether the calling component is still mounted. */
+function useIsMounted(): () => boolean {
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  return useCallback(() => mounted.current, []);
+}
+
 function CopyGroupsFromAssignmentDialog({
   assignment,
   course_id,
-  sourceAssignments
+  sourceAssignments,
+  pageIsOpen
 }: {
   assignment: Assignment;
   course_id: number;
   sourceAssignments: Assignment[];
+  /** Whether Manage Groups is still on screen; see refreshGroupsAfterWrite. */
+  pageIsOpen: () => boolean;
 }) {
+  const errorRole = useStaffErrorRole();
   const courseController = useCourseController();
   const supabase = createClient();
   const [open, setOpen] = useState(false);
@@ -141,11 +160,6 @@ function CopyGroupsFromAssignmentDialog({
         supabase
       )) as CopyGroupsResult;
 
-      await Promise.all([
-        courseController.assignmentGroupsWithMembers.refetchAll(),
-        courseController.userRolesWithProfiles.refetchAll()
-      ]);
-
       const parts = [
         `${result.groups_processed ?? 0} group(s) copied`,
         `${result.members_copied ?? 0} member(s) assigned`
@@ -167,11 +181,12 @@ function CopyGroupsFromAssignmentDialog({
       });
       setOpen(false);
       setSourceAssignmentId("");
+      await refreshGroupsAfterWrite(courseController, true, pageIsOpen);
     } catch (error) {
       Sentry.captureException(error);
       toaster.create({
         title: "Error copying groups",
-        description: error instanceof Error ? error.message : "Unknown error",
+        description: getUserFacingErrorMessage(error, { role: errorRole }),
         type: "error"
       });
     } finally {
@@ -247,9 +262,20 @@ function CopyGroupsFromAssignmentDialog({
 }
 
 function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignment; course_id: number }) {
+  const errorRole = useStaffErrorRole();
   const courseController = useCourseController();
-  // Every change here needs publish_groups (#1010); without it the page is read-only.
+  // Publish and Copy can outlast the page; their reload warning is for this page only.
+  const pageIsOpen = useIsMounted();
+  // Staging group changes and publishing them need publish_groups (#1010).
   const canEditGroups = useCapability("publish_groups");
+  // Copy Groups writes the groups at once, without staging, so it needs manage_groups.
+  const canManageGroups = useCapability("manage_groups");
+  // publish_assignment_group_changes still accepts only instructors and admins, so only they get
+  // Publish Changes until #1010 moves it to publish_groups. Others with publish_groups can stage
+  // changes but not publish them.
+  const isInstructor = useIsInstructor();
+  const isAdmin = useIsAdmin();
+  const canPublishGroups = canEditGroups && (isInstructor || isAdmin);
   // The (Edit) link opens the assignment form, which needs manage_assignments.
   const canManageAssignments = useCapability("manage_assignments");
   const { assignmentGroupsWithMembers, assignments, userRolesWithProfiles } = courseController;
@@ -315,6 +341,8 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
    */
   const publishChanges = async () => {
     setLoading(true);
+    // True once every staged change was published without errors.
+    let saved = false;
     try {
       const { data, error } = await (supabase.rpc as CallableFunction)("publish_assignment_group_changes", {
         p_class_id: course_id,
@@ -336,6 +364,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
         groups_dissolved: number;
         syncs_enqueued: number;
         repos_deferred: number;
+        repos_skipped: number;
         errors: { error: string; profile_id?: string; group_name?: string }[];
       };
 
@@ -373,6 +402,15 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
         if (result.groups_dissolved > 0) parts.push(`${result.groups_dissolved} group(s) dissolved`);
         if (result.syncs_enqueued > 0) parts.push(`${result.syncs_enqueued} permission sync(s) queued`);
         if (result.repos_deferred > 0) parts.push(`${result.repos_deferred} repo(s) will be created at release`);
+        if (result.repos_skipped > 0) {
+          parts.push(
+            assignment.repo_mode === "fork_from_prior_assignment"
+              ? `${result.repos_skipped} group(s) have no repo because the group has none on the earlier assignment. ` +
+                  `Once it does, open Diagnose GitHub errors for one member of each group on the Enrollments page and click Sync permissions`
+              : `${result.repos_skipped} group(s) have no repo because the assignment has no handout. ` +
+                  `They are created when the handout is set and the assignment is released`
+          );
+        }
 
         toaster.create({
           title: "Changes published",
@@ -382,24 +420,25 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
 
         clearGroupsToCreate();
         clearMovesToFulfill();
+        saved = true;
       }
     } catch (e) {
       console.error(e);
-      Sentry.captureException(e);
+      // A refusal from the publish function (42501) is expected, not a bug: keep it out of Sentry.
+      reportUnexpectedError(
+        e,
+        { operation: "publish_assignment_group_changes", assignment_id: assignment.id },
+        { expected: ["42501"] }
+      );
       toaster.create({
         title: "Error publishing changes",
-        description: e instanceof Error ? e.message : "Unknown error",
+        description: getUserFacingErrorMessage(e, { role: errorRole }),
         type: "error"
       });
     } finally {
-      try {
-        await Promise.all([
-          courseController.assignmentGroupsWithMembers.refetchAll(),
-          courseController.userRolesWithProfiles.refetchAll()
-        ]);
-      } catch (refetchErr) {
-        Sentry.captureException(refetchErr);
-      }
+      // Reload even after an error: a publish that reported errors, or whose response was lost,
+      // may still have changed groups.
+      await refreshGroupsAfterWrite(courseController, saved, pageIsOpen);
       setLoading(false);
     }
   };
@@ -435,11 +474,12 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
             </>
           )}
         </Text>
-        {canEditGroups && (
+        {canManageGroups && (
           <CopyGroupsFromAssignmentDialog
             assignment={assignment}
             course_id={course_id}
             sourceAssignments={orderedSourceAssignments}
+            pageIsOpen={pageIsOpen}
           />
         )}
       </Flex>
@@ -457,7 +497,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
         >
           <Box textAlign="center">
             <Text fontSize="sm" color="text.muted">
-              Moving students and updating GitHub permissions...
+              Moving students and updating {assignment.git_provider === "forgejo" ? "Forgejo" : "GitHub"} permissions...
             </Text>
             <Spinner />
           </Box>
@@ -610,14 +650,16 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
                       Clear Groups To Create
                     </Button>
                   )}
-                  <Button
-                    colorPalette={"green"}
-                    onClick={() => {
-                      publishChanges();
-                    }}
-                  >
-                    Publish Changes
-                  </Button>
+                  {canPublishGroups && (
+                    <Button
+                      colorPalette={"green"}
+                      onClick={() => {
+                        publishChanges();
+                      }}
+                    >
+                      Publish Changes
+                    </Button>
+                  )}
                 </Flex>
               )}
             </Box>
@@ -689,10 +731,13 @@ function TableByGroups({
   profiles: RolesWithProfilesAndGroupMemberships[] | undefined;
   groupsData: AssignmentGroupWithMembersAndMentor[];
 }) {
+  const errorRole = useStaffErrorRole();
   const { modProfiles, movesToFulfill } = useGroupManagement();
   const graders = useGradersAndInstructors();
-  // Without publish_groups the mentor is shown as text and Edit Group is hidden (#1010).
+  // Edit Group stages a change, so it needs publish_groups (#1010). The mentor drop-down saves
+  // the group at once and needs manage_groups; without it the mentor is shown as text.
   const canEditGroups = useCapability("publish_groups");
+  const canManageGroups = useCapability("manage_groups");
   const { assignmentGroupsWithMembers } = useCourseController();
   const [updatingMentorGroupId, setUpdatingMentorGroupId] = useState<number | null>(null);
 
@@ -702,10 +747,14 @@ function TableByGroups({
       await assignmentGroupsWithMembers.update(groupId, { mentor_profile_id: mentorProfileId });
       toaster.create({ title: "Mentor updated", type: "success" });
     } catch (e) {
-      Sentry.captureException(e);
+      reportUnexpectedError(
+        e,
+        { operation: "update_group_mentor", group_id: groupId, assignment_id: assignment.id },
+        { expected: ["42501"] }
+      );
       toaster.create({
         title: "Error updating mentor",
-        description: e instanceof Error ? e.message : "An unexpected error occurred",
+        description: getUserFacingErrorMessage(e, { role: errorRole }),
         type: "error"
       });
     } finally {
@@ -861,7 +910,7 @@ function TableByGroups({
                   {newProfilesForGroup(group.id)}
                 </Table.Cell>
                 <Table.Cell>
-                  {canEditGroups ? (
+                  {canManageGroups ? (
                     <NativeSelect.Root size="sm" disabled={updatingMentorGroupId === group.id}>
                       <NativeSelect.Field
                         value={group.mentor_profile_id ?? ""}

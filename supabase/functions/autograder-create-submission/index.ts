@@ -6,6 +6,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
+import { startCheckRun } from "./startCheckRun.ts";
 import { createHash } from "node:crypto";
 import { TZDate } from "npm:@date-fns/tz";
 import { addSeconds, format, isAfter } from "npm:date-fns@4";
@@ -14,6 +15,7 @@ import { Open as openZip } from "npm:unzipper";
 import { CheckRunStatus } from "../_shared/FunctionTypes.d.ts";
 import {
   assertJobTokenMatchesRepository,
+  findActorUserId,
   getRepoTarballURL,
   getRepoToCloneConsideringE2E,
   validateOIDCTokenOrAllowE2E,
@@ -22,8 +24,16 @@ import {
   SecondaryRateLimitError
 } from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
+import {
+  GROUPS_ONLY_SUBMISSION_ERROR_MESSAGE,
+  isActiveStaffProfileInClass,
+  isGroupsOnlyRepositoryRunRejected
+} from "../_shared/groupSubmissionPolicy.ts";
+import { parsePreviewTagRef, previewFailureReason } from "../_shared/GradingTag.ts";
+import { hasActiveRepositoryEnrollment } from "../_shared/RepoPush.ts";
+import { ArchiveTooLargeError, downloadArchive, forgejoConfig } from "../_shared/ForgejoWrapper.ts";
 import { SecurityError, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
-import { attachWorkflowRunLink } from "../_shared/workflowRunUrl.ts";
+import { attachWorkflowRunLink, workflowRunUrl } from "../_shared/workflowRunUrl.ts";
 import {
   ingestSubmissionFilesFromZip,
   SubmissionFileTooLargeError,
@@ -36,9 +46,25 @@ import { Buffer } from "node:buffer";
 import { Json } from "https://esm.sh/@supabase/postgrest-js@1.19.2/dist/cjs/select-query-parser/types.js";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import {
+  drainPendingStorageDeletions,
+  supabasePendingStorageDeletionsStore
+} from "../_shared/pendingStorageDeletions.ts";
+import {
+  INGESTION_SCHEMA_UPDATING_MESSAGE,
+  isIngestionSchemaNotReadyError,
+  reportIngestionSchemaNotReady
+} from "../_shared/ingestionSchema.ts";
 
 const GRADE_WORKFLOW_PATH = ".github/workflows/grade.yml";
+// Submission ingestion lease: considered abandoned 120 s after its last renewal (the SQL
+// default), renewed every 30 s while a worker holds it.
+const INGESTION_LEASE_STALE_SECONDS = 120;
+const INGESTION_LEASE_HEARTBEAT_MS = 30_000;
 const STAFF_ROLES = new Set(["admin", "instructor", "grader"]);
+/** Shown when a push arrives after the submitter finalized early and no instructor has reopened it. */
+const FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE =
+  "You have already finalized your submission for this assignment. You cannot submit additional code after finalization.";
 
 // Safety guards for the in-memory repo unzip further below. create-submission
 // downloads the student repo as a zipball and unzips it inside the edge isolate,
@@ -106,70 +132,51 @@ function combinedHashFromPerFileHexHashes(file_hashes: Record<string, string>): 
 // push-direct). `sha256Hex` / `combinedHashFromPerFileHexHashes` are kept above
 // because the E2E_MOCK_GITHUB fast path still computes the empty hash inline.
 
-// Rolls back a submission this path just created. It clears only the child rows the
-// create-submission path writes. When that path starts writing to a new table that
-// references submissions, add the table here too. The foreign keys are NO ACTION, so a
-// missed table makes the final delete fail instead of leaving orphans; see "Deleting
-// repositories and submissions" in AGENTS.md and scripts/CheckDeletePaths.ts.
+// Deletes a submission this path just created and then rejected (empty, too large, no matching
+// files). delete_rejected_submission_with_lease does the database part in one transaction while
+// this worker still holds the ingestion lease: it clears only the child rows the create path
+// writes (the grading review, any review assignments grading automation made meanwhile and their
+// tombstones, submission_files, the lease) and queues the binary Storage keys in
+// pending_storage_deletions. Any other child row is a NO ACTION foreign key, so the delete fails
+// instead of discarding it; see "Deleting repositories and submissions" in AGENTS.md and
+// scripts/CheckDeletePaths.ts.
+//
+// Throws only when the database delete did not happen. Once it has (onDbDeleted fired), a Storage
+// failure is reported to Sentry and the keys stay queued: the student still gets the real
+// rejection reason, not a "please retry".
 async function safeCleanupRejectedSubmission(params: {
   adminSupabase: SupabaseClient<Database>;
   submissionId: number;
+  leaseToken: string;
+  onDbDeleted?: () => void;
+  scope?: Sentry.Scope;
 }) {
-  const { adminSupabase, submissionId } = params;
-  // Break circular-ish references: submissions.grading_review_id -> submission_reviews
-  const { error: updateErr } = await adminSupabase
-    .from("submissions")
-    .update({ grading_review_id: null, is_active: false })
-    .eq("id", submissionId);
-  if (updateErr) {
-    throw new Error(`Cleanup failed (update submissions): submission_id=${submissionId}: ${updateErr.message}`);
-  }
+  const { adminSupabase, submissionId, leaseToken, onDbDeleted, scope } = params;
 
-  // Delete any auto-created review row(s) for this submission.
-  const { error: reviewsErr } = await adminSupabase
-    .from("submission_reviews")
-    .delete()
-    .eq("submission_id", submissionId);
-  if (reviewsErr) {
-    throw new Error(`Cleanup failed (delete submission_reviews): submission_id=${submissionId}: ${reviewsErr.message}`);
-  }
-
-  // Delete binary blobs from storage before removing submission_files rows (same order as duplicate-submission cleanup).
-  const { data: binaryFileRows, error: binarySelectErr } = await adminSupabase
-    .from("submission_files")
-    .select("storage_key")
-    .eq("submission_id", submissionId)
-    .eq("is_binary", true);
-  if (binarySelectErr) {
+  const { error: deleteErr } = await adminSupabase.rpc("delete_rejected_submission_with_lease", {
+    p_submission_id: submissionId,
+    p_lease_token: leaseToken
+  });
+  if (deleteErr) {
     throw new Error(
-      `Cleanup failed (select binary submission_files): submission_id=${submissionId}: ${binarySelectErr.message}`
+      `Cleanup failed (delete_rejected_submission_with_lease): submission_id=${submissionId}: ${deleteErr.message}`
     );
   }
-  const storageKeysToRemove = (binaryFileRows ?? [])
-    .map((row) => row.storage_key)
-    .filter((k): k is string => k != null && k.length > 0);
-  if (storageKeysToRemove.length > 0) {
-    const { error: storageRemoveErr } = await adminSupabase.storage
-      .from("submission-files")
-      .remove(storageKeysToRemove);
-    if (storageRemoveErr) {
-      Sentry.captureException(storageRemoveErr);
+  onDbDeleted?.();
+
+  // Whatever this leaves queued, the pending-storage-deletions-drain cron removes later.
+  try {
+    const drained = await drainPendingStorageDeletions(supabasePendingStorageDeletionsStore(adminSupabase), {
+      submissionIdRef: submissionId
+    });
+    if (drained.errors.length > 0) {
       throw new Error(
-        `Cleanup failed (remove submission-files storage): submission_id=${submissionId}: ${storageRemoveErr.message}`
+        `Cleanup failed (storage): submission_id=${submissionId}: ${drained.failed} object(s) left queued: ${drained.errors.join("; ")}`
       );
     }
-  }
-
-  // Remove files (these are the only child rows we definitely created in this path).
-  const { error: filesErr } = await adminSupabase.from("submission_files").delete().eq("submission_id", submissionId);
-  if (filesErr) {
-    throw new Error(`Cleanup failed (delete submission_files): submission_id=${submissionId}: ${filesErr.message}`);
-  }
-
-  // Finally, remove the submission row itself.
-  const { error: deleteErr } = await adminSupabase.from("submissions").delete().eq("id", submissionId);
-  if (deleteErr) {
-    throw new Error(`Cleanup failed (delete submission): submission_id=${submissionId}: ${deleteErr.message}`);
+  } catch (drainErr) {
+    console.error(drainErr);
+    Sentry.captureException(drainErr, scope);
   }
 }
 
@@ -470,8 +477,10 @@ async function handleGitHubApiCall<T>(
         if (tripCount) {
           Sentry.addBreadcrumb({ message: `Circuit trip #${tripCount} for ${org} (${type})`, level: "warning" });
           scope.setTag("circuit_trip_count", String(tripCount));
-          if (tripCount >= 5) {
-            Sentry.captureMessage(`Elevated circuit to 24h for ${org} after ${tripCount} trips`, {
+          // A third trip within the 24h decay window usually means a 24h window, but not always: an
+          // error_threshold trip counts too and keeps its 8h window. The RPC returns only the count.
+          if (tripCount >= 3) {
+            Sentry.captureMessage(`Repeated circuit trips for ${org} (trip count ${tripCount})`, {
               level: "error"
             });
           }
@@ -534,14 +543,15 @@ async function handleGitHubApiCall<T>(
   }
 }
 
-async function handleRequest(req: Request, scope: Sentry.Scope) {
+export async function handleRequest(req: Request, scope: Sentry.Scope) {
   scope?.setTag("function", "autograder-create-submission");
   const token = req.headers.get("Authorization");
   if (!token) {
     throw new UserVisibleError("No token provided", 400);
   }
   // Check if this is part of an
-  const decoded = await validateOIDCTokenOrAllowE2E(token);
+  // Either host. assertJobTokenMatchesRepository below ties the token to a repository on its own host.
+  const decoded = await validateOIDCTokenOrAllowE2E(token, ["github", "forgejo"]);
   const { repository, sha, workflow_ref, run_id, run_attempt } = decoded;
   const isE2ERun = repository.startsWith(END_TO_END_REPO_PREFIX); //Don't write back to GitHub for E2E runs, just pull
   const isPawtograderTriggered = decoded.actor === "pawtograder[bot]" || decoded.actor === "pawtograder-next[bot]";
@@ -553,7 +563,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   scope?.setTag("run_attempt", run_attempt);
   scope?.setTag("is_e2e_run", isE2ERun.toString());
   // One click from any event this request reports to the run that caused it.
-  attachWorkflowRunLink(scope, { repository, run_id, run_attempt });
+  // The link is GitHub's Actions URL; a Forgejo run gets none rather than a link to the wrong host.
+  if (decoded.provider === "github") attachWorkflowRunLink(scope, { repository, run_id, run_attempt });
 
   // Circuit breaker: check if org-level circuit is open for GitHub API calls
   const adminSupabase = createClient<Database>(
@@ -572,9 +583,10 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   const { data: repoData, error: repoError } = await adminSupabase
     .from("repositories")
     .select(
-      "*, assignments(class_id, due_date, has_autograder, submission_mode, allow_not_graded_submissions, permit_empty_submissions, max_late_tokens, require_tokens_before_due_date, autograder(*), classes(time_zone, late_tokens_per_student))"
+      "*, assignments(class_id, due_date, has_autograder, submission_mode, group_config, allow_not_graded_submissions, permit_empty_submissions, max_late_tokens, require_tokens_before_due_date, autograder(*), classes(time_zone, late_tokens_per_student))"
     )
     .eq("repository", repository)
+    .eq("git_provider", decoded.provider)
     .maybeSingle();
   if (repoError) {
     Sentry.captureException(repoError, scope);
@@ -593,14 +605,17 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
   if (isPrModeLeftoverRun) {
     scope?.setTag("circuit_exempt", "pr_mode_leftover_workflow");
   }
+  // A Forgejo submission's only GitHub call is fetching the grader (D6), so it waits on the grader org's circuit.
+  const circuitOrg =
+    repoData?.git_provider === "forgejo" ? (repoData.assignments?.autograder?.grader_repo?.split("/")[0] ?? org) : org;
   try {
-    const circ = await adminSupabase.schema("public").rpc("get_github_circuit", { p_scope: "org", p_key: org });
+    const circ = await adminSupabase.schema("public").rpc("get_github_circuit", { p_scope: "org", p_key: circuitOrg });
     if (!circ.error && Array.isArray(circ.data) && circ.data.length > 0) {
       const row = circ.data[0] as { state?: string; open_until?: string; reason?: string };
       if (!isPrModeLeftoverRun && row?.state === "open" && (!row.open_until || new Date(row.open_until) > new Date())) {
         scope.setTag("circuit_state", "open");
         scope.setContext("circuit_breaker_active", {
-          org,
+          org: circuitOrg,
           reason: row.reason || "Circuit breaker active",
           open_until: row.open_until
         });
@@ -664,6 +679,102 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
 
   // Begin code where we might report an error to the user.
   let submission_id: number | undefined;
+  // Ingestion lease on the submission this run writes (submission_ingestion_leases). It lives
+  // 120 s after its last renewal; the heartbeat renews it every 30 s while it is held, so a
+  // retry can take over from a worker the runtime killed within about two minutes.
+  const ingestionLeaseToken = crypto.randomUUID();
+  let ingestionLeaseClaimed = false;
+  let ingestionLeaseSubmissionId: number | undefined;
+  let ingestionLeaseHeartbeat: ReturnType<typeof setInterval> | undefined;
+  const endIngestionLease = () => {
+    ingestionLeaseClaimed = false;
+    if (ingestionLeaseHeartbeat !== undefined) {
+      clearInterval(ingestionLeaseHeartbeat);
+      ingestionLeaseHeartbeat = undefined;
+    }
+  };
+  const beginIngestionLease = (leasedSubmissionId: number) => {
+    ingestionLeaseClaimed = true;
+    ingestionLeaseSubmissionId = leasedSubmissionId;
+    if (ingestionLeaseHeartbeat !== undefined) {
+      clearInterval(ingestionLeaseHeartbeat);
+    }
+    ingestionLeaseHeartbeat = setInterval(() => {
+      void (async () => {
+        try {
+          const { data: renewed, error: renewError } = await adminSupabase.rpc("renew_submission_ingestion_lease", {
+            p_submission_id: leasedSubmissionId,
+            p_lease_token: ingestionLeaseToken
+          });
+          if (renewError) {
+            Sentry.captureException(renewError, scope);
+          } else if (renewed === false && ingestionLeaseHeartbeat !== undefined) {
+            // Lost or completed: later lease-fenced writes fail on their own.
+            clearInterval(ingestionLeaseHeartbeat);
+            ingestionLeaseHeartbeat = undefined;
+          }
+        } catch (renewErr) {
+          Sentry.captureException(renewErr, scope);
+        }
+      })();
+    }, INGESTION_LEASE_HEARTBEAT_MS);
+  };
+  let skipWorkflowRunError = false;
+  // Deploy window of 20261226110000 (_shared/ingestionSchema.ts): the lease RPCs or the new
+  // submissions columns are not there yet. 503, which the action retries, and no workflow error.
+  const throwIfIngestionSchemaNotReady = (error: { code?: string | null } | null | undefined) => {
+    if (!isIngestionSchemaNotReadyError(error)) return;
+    skipWorkflowRunError = true;
+    scope?.setTag("ingestion_schema_not_ready", "true");
+    console.error(`Ingestion schema not ready (${error?.code}); answering 503`);
+    // A Sentry warning, throttled: expected for a few minutes in a deploy, a bug if it persists.
+    reportIngestionSchemaNotReady(error, "autograder-create-submission", scope);
+    throw new UserVisibleError(INGESTION_SCHEMA_UPDATING_MESSAGE, 503);
+  };
+  // Deletes a rejected submission (see safeCleanupRejectedSubmission). A failed cleanup is
+  // reported to Sentry and the caller still throws the student's rejection reason; the row then
+  // stays inactive and ingestion_pending, so it is never graded.
+  const cleanUpRejectedSubmission = async (rejectedSubmissionId: number) => {
+    try {
+      await safeCleanupRejectedSubmission({
+        adminSupabase,
+        submissionId: rejectedSubmissionId,
+        leaseToken: ingestionLeaseToken,
+        onDbDeleted: () => {
+          submission_id = undefined;
+          endIngestionLease();
+        },
+        scope
+      });
+    } catch (cleanupErr) {
+      console.error(cleanupErr);
+      Sentry.captureException(cleanupErr, scope);
+    }
+  };
+  // A run attempt whose submission failed required-files validation (ret_code 101) is final.
+  const assertNotMissingFilesRejection = async (candidateSubmissionId: number) => {
+    const { data: rejection, error: rejectionError } = await adminSupabase
+      .from("grader_results")
+      .select("id")
+      .eq("submission_id", candidateSubmissionId)
+      .eq("ret_code", 101)
+      .limit(1)
+      .maybeSingle();
+    if (rejectionError) {
+      Sentry.captureException(rejectionError, scope);
+      throw new UserVisibleError(`Failed to verify existing submission status: ${rejectionError.message}`, 500);
+    }
+    if (rejection) {
+      scope?.setTag("db_error", "duplicate_submission_terminal_rejection");
+      throw new UserVisibleError(
+        "This workflow run attempt already failed required-files validation. Re-trigger the workflow to create a new submission attempt.",
+        409
+      );
+    }
+  };
+  // Set once this run is confirmed as an in-flight regrade preview; a failure
+  // after that ends the reservation (see the catch below).
+  let claimedPreview: { repositoryId: number; sha: string; generation: number } | null = null;
   async function recordWorkflowRunError({ name, data, is_private }: { name: string; data: Json; is_private: boolean }) {
     if (!repoData) {
       throw new SecurityError(
@@ -787,7 +898,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         // rerun would need the disable time persisted, which nothing currently records.
         const { data: priorActionsSubmission, error: priorActionsError } = await adminSupabase
           .from("submissions")
-          .select("id, run_number, run_attempt")
+          .select("id, run_number, run_attempt, ingestion_pending")
           .eq("repository_id", repoData.id)
           .eq("sha", sha)
           .eq("run_number", Number.parseInt(decoded.run_id))
@@ -801,7 +912,10 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
               `${priorActionsError.message}`
           );
         }
-        if (priorActionsSubmission) {
+        // Only reject completed submissions as duplicates; if this exact in-flight run/attempt
+        // previously created an inactive pending submission and failed mid-ingestion, allow its
+        // retry through the dispatch-identity check below so the lease-recovery path can finish it.
+        if (priorActionsSubmission && !priorActionsSubmission.ingestion_pending) {
           scope?.setTag("rejected_reason", "duplicate_run_attempt_after_disable");
           throw new UserVisibleError(
             "This assignment no longer uses an autograder, and this grading run has already been recorded, so it " +
@@ -925,32 +1039,32 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
           );
         }
       }
-      // Helper to fetch user roles by GitHub username and class ID (works with or without check run)
+      // Helper to fetch active user roles by the actor's username and class ID (works with or without check run)
       const fetchUserRolesForActor = async (
         classId: number | null
-      ): Promise<Database["public"]["Tables"]["user_roles"]["Row"] | undefined> => {
-        if (classId == null || isPawtograderTriggered) return undefined;
-        const { data: user, error: userError } = await adminSupabase
-          .from("users")
-          .select("user_id")
-          .ilike("github_username", decoded.actor)
-          .maybeSingle();
-        if (userError) {
+      ): Promise<{ userId: string | null; role: Database["public"]["Tables"]["user_roles"]["Row"] | undefined }> => {
+        if (classId == null || isPawtograderTriggered) return { userId: null, role: undefined };
+        let userId: string | null;
+        try {
+          userId = await findActorUserId(adminSupabase, decoded, forgejoConfig()?.url);
+        } catch (userError) {
           Sentry.captureException(userError, scope);
-          throw new UserVisibleError(`Failed to lookup user: ${userError.message}`);
+          throw new UserVisibleError(`Failed to lookup user: ${(userError as { message?: string }).message}`);
         }
-        if (!user) return undefined;
+        if (!userId) return { userId: null, role: undefined };
         const { data: userRolesData, error: userRolesError } = await adminSupabase
           .from("user_roles")
           .select("*")
-          .eq("user_id", user.user_id)
+          .eq("user_id", userId)
           .eq("class_id", Number(classId))
+          .eq("disabled", false)
+          .limit(1)
           .maybeSingle();
         if (userRolesError) {
           Sentry.captureException(userRolesError, scope);
           throw new UserVisibleError(`Failed to lookup user role: ${userRolesError.message}`);
         }
-        return userRolesData ?? undefined;
+        return { userId, role: userRolesData ?? undefined };
       };
 
       // Fetch check run with retry logic for race conditions
@@ -975,8 +1089,13 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         }
 
         const classId = initialCheckRun.class_id ?? repoData.assignments.class_id;
-        const userRoles = await fetchUserRolesForActor(classId as number);
-        return { ...initialCheckRun, user_roles: userRoles, hasRealCheckRun: true };
+        const actorRole = await fetchUserRolesForActor(classId as number);
+        return {
+          ...initialCheckRun,
+          user_roles: actorRole.role,
+          actor_user_id: actorRole.userId,
+          hasRealCheckRun: true
+        };
       };
 
       const CHECK_RUN_NOT_FOUND_MSG = "CHECK_RUN_NOT_FOUND_YET";
@@ -1003,7 +1122,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
           data: { repository, sha }
         });
         const classId = repoData.assignments.class_id as number;
-        const userRoles = await fetchUserRolesForActor(classId);
+        const actorRole = await fetchUserRolesForActor(classId);
         const timeZoneFromClass = (repoData.assignments as { classes?: { time_zone?: string } | null })?.classes
           ?.time_zone;
         checkRun = {
@@ -1017,7 +1136,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
           auto_promote_result: null,
           triggered_by: null,
           classes: { time_zone: timeZoneFromClass ?? "America/New_York" },
-          user_roles: userRoles,
+          user_roles: actorRole.role,
+          actor_user_id: actorRole.userId,
           hasRealCheckRun: false
         } as unknown as NonNullable<Awaited<ReturnType<typeof fetchCheckRun>>> & { hasRealCheckRun: boolean };
       }
@@ -1029,12 +1149,95 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
       const rerunTargetSubmissionId = hasRealCheckRun ? (checkRun.target_submission_id ?? null) : null;
       const actorIsStaff = checkRun.user_roles?.role ? STAFF_ROLES.has(checkRun.user_roles.role) : false;
       const staffTriggeredBy = hasRealCheckRun ? (checkRun.triggered_by ?? null) : null;
-      const isStaffTriggeredSubmission = actorIsStaff || staffTriggeredBy !== null;
+      // Look up any existing submission for this exact (repository, sha, run_number, run_attempt)
+      // BEFORE enrollment/deadline/late-token validation so a retry of an instructor-triggered
+      // pending submission retains its persisted `staff_triggered` authorization even after
+      // `startCheckRun` has already consumed `repository_check_runs.triggered_by` (without
+      // granting staff authorization to subsequent distinct workflow runs for the same SHA).
+      let existingSubmission: {
+        id: number;
+        created_at: string;
+        is_active: boolean;
+        ingestion_pending: boolean;
+        class_id: number;
+        profile_id: string | null;
+        assignment_group_id: number | null;
+        staff_triggered: boolean;
+      } | null = null;
+      if (!isRegressionRerun) {
+        const { data: existingSubRow, error: existingSubError } = await adminSupabase
+          .from("submissions")
+          .select(
+            "id, created_at, is_active, ingestion_pending, class_id, profile_id, assignment_group_id, staff_triggered"
+          )
+          // The same owner/name can exist on GitHub and on Forgejo; only this provider's repository counts.
+          .eq("repository_id", repoData.id)
+          .eq("repository", repository)
+          .eq("sha", sha)
+          .eq("run_number", Number.parseInt(decoded.run_id))
+          .eq("run_attempt", Number.parseInt(decoded.run_attempt))
+          .maybeSingle();
+        if (existingSubError) {
+          throwIfIngestionSchemaNotReady(existingSubError);
+          Sentry.captureException(existingSubError, scope);
+          throw new UserVisibleError(`Failed to look up existing submission: ${existingSubError.message}`, 500);
+        }
+        existingSubmission = existingSubRow;
+      }
 
       // Check if this is a NOT-GRADED submission (only when we have a real check run with commit message)
       const isNotGradedSubmission =
         (hasRealCheckRun && checkRun.commit_message && checkRun.commit_message.toUpperCase().includes("#NOT-GRADED")) ||
         false;
+
+      // A deadline-regrade preview is graded but never auto-activated. It is
+      // dispatched on its own tag (refs/tags/pawtograder-preview/<generation>/<sha>)
+      // by autograder-trigger-grading-workflow after an instructor reserved the
+      // pending candidate, and the run's OIDC token carries that ref. The tag is
+      // only a claim: a repository writer could create one. The run is a
+      // preview, and exempt from the student checks below, only if the
+      // reservation it names is still in flight for this commit. That binds the
+      // exemption to this run and to staging, instead of to a marker on the
+      // commit's shared check run that any other run of the commit would read.
+      const previewRef =
+        decoded.event_name === "workflow_dispatch"
+          ? parsePreviewTagRef(decoded.ref)
+          : { isPreview: false, generation: null };
+      if (previewRef.isPreview) {
+        const claimedCandidate =
+          previewRef.generation === null
+            ? null
+            : await adminSupabase.rpc("regrade_claim_preview_run", {
+                p_repository_id: repoData.id,
+                p_sha: sha,
+                p_generation: previewRef.generation
+              });
+        if (claimedCandidate?.error) {
+          Sentry.captureException(claimedCandidate.error, scope);
+          throw new UserVisibleError(`Failed to look up the regrade preview: ${claimedCandidate.error.message}`);
+        }
+        if (!claimedCandidate?.data) {
+          scope?.setTag("skipped_reason", "unreserved_preview_run");
+          // 400: terminal, so the action does not retry.
+          throw new UserVisibleError(
+            "This preview run does not match a regrade preview an instructor started, or that preview has ended. " +
+              "Start it again from the regrade review.",
+            400
+          );
+        }
+        claimedPreview = { repositoryId: repoData.id, sha, generation: previewRef.generation! };
+      }
+      const isStagedSubmission = claimedPreview !== null;
+      const stagedGeneration = claimedPreview?.generation ?? null;
+      // A retry of the same run attempt keeps the staff bypasses: startCheckRun consumed the check
+      // run's triggered_by marker on the first attempt, so the persisted staff_triggered flag
+      // carries it. Must stay before #1537's groups-only check below, which reads it.
+      const isStaffTriggeredSubmission =
+        actorIsStaff || staffTriggeredBy !== null || Boolean(existingSubmission?.staff_triggered) || isStagedSubmission;
+      scope?.setTag("is_staged", isStagedSubmission.toString());
+      if (stagedGeneration !== null) {
+        scope?.setTag("staged_generation", stagedGeneration.toString());
+      }
 
       scope?.setTag("time_zone", timeZone);
       scope?.setTag("is_not_graded", isNotGradedSubmission.toString());
@@ -1046,8 +1249,151 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         scope?.setTag("rerun_target_submission_id", rerunTargetSubmissionId.toString());
       }
 
+      // Group assignment: once a student is on a team, personal-repo pushes must not create submissions.
+      // For a student's run this is checked before the deadline and the automatic late-token spend,
+      // so a run it rejects never spends a token (apply_late_token_extension also refuses an
+      // individual token to a group member, reason "in_group"); a staff-triggered run is checked
+      // where it always was, after the existing-submission lookup.
+      const rejectPersonalRepoRunOfTeamMember = async () => {
+        if (
+          !repoData.profile_id ||
+          (repoData.assignment_group_id !== null && repoData.assignment_group_id !== undefined)
+        ) {
+          return;
+        }
+        const { data: teamMembership, error: teamMembershipError } = await adminSupabase
+          .from("assignment_groups_members")
+          .select("assignment_group_id, assignment_groups(name)")
+          .eq("assignment_id", assignment_id)
+          .eq("profile_id", repoData.profile_id)
+          .maybeSingle();
+        if (teamMembershipError) {
+          Sentry.captureException(teamMembershipError, scope);
+          throw new UserVisibleError(`Internal error: ${teamMembershipError.message}`);
+        }
+        if (teamMembership) {
+          const groupName = teamMembership.assignment_groups?.name ?? `group ${teamMembership.assignment_group_id}`;
+          throw new UserVisibleError(
+            `Your assignment is now being submitted as a group. Please push to your group repository instead of your personal repository. (assignment: ${assignment_id}, group: ${groupName}) If the group repository is not ready yet, wait for it to be provisioned or ask your instructor or TA.`
+          );
+        }
+      };
+
       // Validate that the submission can be created
       if (!isRegressionRerun && !isStaffTriggeredSubmission) {
+        const enrollmentCheck = await hasActiveRepositoryEnrollment(adminSupabase, repoData, scope);
+        if (!enrollmentCheck.active) {
+          scope?.setTag("skipped_reason", "dropped_student_submission");
+          scope?.setTag("enrollment_check_reason", enrollmentCheck.reason);
+          console.log(
+            `[autograder-create-submission] Rejecting submission for ${repository}@${sha}: no active course enrollment ` +
+              `for repository ${repoData.id} (${enrollmentCheck.reason})`
+          );
+          throw new UserVisibleError(
+            "Cannot create submission: your enrollment in this course is no longer active.",
+            403
+          );
+        }
+        if (checkRun.actor_user_id && !checkRun.user_roles) {
+          scope?.setTag("skipped_reason", "dropped_student_submission");
+          scope?.setTag("enrollment_check_reason", "actor_inactive");
+          console.log(
+            `[autograder-create-submission] Rejecting submission for ${repository}@${sha}: actor has no active ` +
+              `enrollment in class ${repoData.class_id}`
+          );
+          throw new UserVisibleError(
+            "Cannot create submission: your enrollment in this course is no longer active.",
+            403
+          );
+        }
+        if (checkRun.user_roles?.role === "student") {
+          if (repoData.assignment_group_id) {
+            const { data: membership, error: membershipError } = await adminSupabase
+              .from("assignment_groups_members")
+              .select("id")
+              .eq("assignment_group_id", repoData.assignment_group_id)
+              .eq("profile_id", checkRun.user_roles.private_profile_id)
+              .limit(1)
+              .maybeSingle();
+            if (membershipError) {
+              Sentry.captureException(membershipError, scope);
+              throw new UserVisibleError(`Failed to verify group membership: ${membershipError.message}`);
+            }
+            if (!membership) {
+              scope?.setTag("skipped_reason", "dropped_student_submission");
+              scope?.setTag("enrollment_check_reason", "actor_not_in_group");
+              console.log(
+                `[autograder-create-submission] Rejecting submission for ${repository}@${sha}: student actor ` +
+                  `is not a member of group ${repoData.assignment_group_id}`
+              );
+              throw new UserVisibleError(
+                "Cannot create submission: you are no longer a member of this assignment group.",
+                403
+              );
+            }
+          } else if (repoData.profile_id && checkRun.user_roles.private_profile_id !== repoData.profile_id) {
+            scope?.setTag("skipped_reason", "dropped_student_submission");
+            scope?.setTag("enrollment_check_reason", "actor_not_repo_owner");
+            console.log(
+              `[autograder-create-submission] Rejecting submission for ${repository}@${sha}: student actor ` +
+                `does not own repository ${repoData.id}`
+            );
+            throw new UserVisibleError("Cannot create submission: you do not have access to this repository.", 403);
+          }
+        }
+        // Groups-only assignments reject submissions from individual student repositories
+        // before due-date / late-token checks so ungrouped students cannot submit via a stray
+        // individual repo or burn late tokens on a push that cannot be graded (#1195).
+        // Staff-triggered runs skip this whole block (the enclosing `!isStaffTriggeredSubmission`
+        // guard). A repository owned by course staff is exempt too, whoever ran the workflow: an
+        // Instructor Test Assignment `#submit` push dispatched as pawtograder[bot] has no staff
+        // actor, but it is still the instructor's own test repository.
+        if (
+          await isGroupsOnlyRepositoryRunRejected(
+            {
+              groupConfig: repoData.assignments.group_config,
+              repository: repoData,
+              isStaffTriggered: isStaffTriggeredSubmission
+            },
+            async (classId, profileId) => {
+              try {
+                return await isActiveStaffProfileInClass(adminSupabase, classId, profileId);
+              } catch (ownerStaffRoleError) {
+                Sentry.captureException(ownerStaffRoleError, scope);
+                throw new UserVisibleError(
+                  `Failed to look up the repository owner's role: ${(ownerStaffRoleError as { message?: string })?.message}`
+                );
+              }
+            }
+          )
+        ) {
+          scope?.setTag("skipped_reason", "groups_only_individual_repo");
+          if (repoData.profile_id) {
+            const { data: teamMembership, error: teamMembershipError } = await adminSupabase
+              .from("assignment_groups_members")
+              .select("assignment_group_id, assignment_groups(name)")
+              .eq("assignment_id", assignment_id)
+              .eq("profile_id", repoData.profile_id)
+              .maybeSingle();
+            if (teamMembershipError) {
+              Sentry.captureException(teamMembershipError, scope);
+              throw new UserVisibleError(`Internal error: ${teamMembershipError.message}`);
+            }
+            if (teamMembership) {
+              const groupName = teamMembership.assignment_groups?.name ?? `group ${teamMembership.assignment_group_id}`;
+              throw new UserVisibleError(
+                `Your assignment is now being submitted as a group. Please push to your group repository instead of your personal repository. (assignment: ${assignment_id}, group: ${groupName}) If the group repository is not ready yet, wait for it to be provisioned or ask your instructor or TA.`,
+                403
+              );
+            }
+          }
+          console.log(
+            `[autograder-create-submission] Rejecting submission for ${repository}@${sha}: assignment ` +
+              `${assignment_id} has group_config='groups', but repository ${repoData.id} is an individual repo`
+          );
+          throw new UserVisibleError(GROUPS_ONLY_SUBMISSION_ERROR_MESSAGE, 403);
+        }
+        await rejectPersonalRepoRunOfTeamMember();
         // Check if it's too late to submit using the lab-aware due date calculation
         console.log(`Timezone: ${timeZone}`);
         console.log(`Assignment ID: ${repoData.assignment_id}`);
@@ -1072,10 +1418,48 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             profileId = assignmentGroupmembers.profile_id;
           }
         }
-        // Use the database function to calculate the final due date (includes lab scheduling + extensions)
+        // A submitter who finalized early keeps the submission they finalized: a graded run that
+        // reaches here afterwards is refused even when its push was made before they finalized
+        // (a delayed delivery is on time, yet must not displace the finalized submission), as
+        // push-direct refuses. Checked before the deadline so it is reported as finalized, not
+        // late. NOT-GRADED practice runs are still recorded, and never become active.
+        // _active_early_finalization_at is the database's definition: the latest exception
+        // finalize_submission_early flagged, unless staff reopened it with a later positive
+        // exception (a student's own late token never reopens); a group is finalized only by a
+        // group-scoped exception.
+        // create_submission_with_ingestion_lease checks again under the submitter's counter lock.
+        if (!isNotGradedSubmission) {
+          if (!repoData.assignment_group_id && !repoData.profile_id) {
+            throw new UserVisibleError("No assignment group or profile ID found for submission.");
+          }
+          const { data: activeFinalizedAt, error: activeFinalizationError } = await adminSupabase.rpc(
+            "_active_early_finalization_at",
+            {
+              p_assignment_id: repoData.assignment_id,
+              // Exactly one is set; the SQL parameters are nullable but the generated types mark them required.
+              p_profile_id: (repoData.assignment_group_id ? null : repoData.profile_id) as string,
+              p_assignment_group_id: (repoData.assignment_group_id ?? null) as number
+            }
+          );
+          if (activeFinalizationError) {
+            Sentry.captureException(activeFinalizationError, scope);
+            throw new UserVisibleError(
+              `Internal error: Failed to check early finalization status: ${activeFinalizationError.message}`
+            );
+          }
+          if (activeFinalizedAt != null) {
+            scope?.setTag("skipped_reason", "finalized_early");
+            throw new UserVisibleError(FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE, 400);
+          }
+        }
+
+        // Use the database function to calculate the final due date (includes lab scheduling + extensions).
+        // For a group it is the latest of the members' deadlines; the profile only stands in when no
+        // member is active. With no profile at all, pass null (as PushDirectSubmission does): a
+        // non-UUID string makes Postgres reject the call.
         const { data: finalDueDateResult, error: dueDateError } = await adminSupabase.rpc("calculate_final_due_date", {
           assignment_id_param: repoData.assignment_id,
-          student_profile_id_param: profileId || "0xd34db34f",
+          student_profile_id_param: (profileId || null) as string,
           assignment_group_id_param: repoData.assignment_group_id || undefined
         });
 
@@ -1087,9 +1471,16 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         //Convert to course time zone for display purposes
         const finalDueDateInCourseTimeZone = new TZDate(finalDueDateResult, timeZone);
         console.log(`Final due date in course time zone: ${finalDueDateInCourseTimeZone.toLocaleString()}`);
-        // Use push timestamp (when webhook received the push) for late detection when available; otherwise use current time
+        // Use push timestamp (when webhook received the push) for late detection when available;
+        // when retrying an existing submission for this exact attempt without a check run (whether
+        // pending recovery or a completed retry within the idempotency window), preserve that
+        // submission's original persisted creation time instead of penalizing it with now().
         const pushTime =
-          hasRealCheckRun && checkRun.created_at ? new TZDate(checkRun.created_at, timeZone) : TZDate.tz(timeZone);
+          hasRealCheckRun && checkRun.created_at
+            ? new TZDate(checkRun.created_at, timeZone)
+            : existingSubmission?.created_at
+              ? new TZDate(existingSubmission.created_at, timeZone)
+              : TZDate.tz(timeZone);
 
         if (isAfter(pushTime, finalDueDate)) {
           // Check if this is a NOT-GRADED submission and if the assignment allows it
@@ -1102,37 +1493,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             );
           } else {
             //Fail the check run
-
-            //For usability, we should check to see if the user finalized their submission early, and if so, show THAT message
-            let query = adminSupabase
-              .from("assignment_due_date_exceptions")
-              .select("*")
-              .eq("assignment_id", repoData.assignment_id);
-            if (repoData.assignment_group_id) {
-              query = query.eq("assignment_group_id", repoData.assignment_group_id);
-            } else if (repoData.profile_id) {
-              query = query.eq("student_id", repoData.profile_id!);
-            } else {
-              throw new UserVisibleError("No assignment group or profile ID found for submission.");
-            }
-            const { data: negativeDueDateExceptions, error: negativeDueDateExceptionsError } = await query.limit(1000);
-            if (negativeDueDateExceptionsError) {
-              Sentry.captureException(negativeDueDateExceptionsError, scope);
-              throw new UserVisibleError(
-                `Internal error: Failed to find negative due date exceptions: ${negativeDueDateExceptionsError.message}`
-              );
-            }
-            let errorMessage = `You cannot submit after the due date. Your due date: ${finalDueDateInCourseTimeZone.toLocaleString()}, push time: ${pushTime.toLocaleString()}`;
-            if (negativeDueDateExceptions && negativeDueDateExceptions.length > 0) {
-              const hasNegativeException = negativeDueDateExceptions.some(
-                (exception) => exception.hours < 0 || exception.minutes < 0
-              );
-              if (hasNegativeException) {
-                errorMessage =
-                  "You have already finalized your submission for this assignment. You cannot submit additional code after finalization.";
-                throw new UserVisibleError(errorMessage, 400);
-              }
-            }
+            // (An early finalization in force was refused above, before the deadline check.)
+            const errorMessage = `You cannot submit after the due date. Your due date: ${finalDueDateInCourseTimeZone.toLocaleString()}, push time: ${pushTime.toLocaleString()}`;
 
             // Auto-apply a late token if the assignment allows it
             if (
@@ -1160,7 +1522,22 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
                 throw new UserVisibleError(`Failed to auto-apply late token: ${rpcError.message}`);
               }
 
-              if (!result.success) {
+              const lateTokenResult = result as {
+                success?: boolean;
+                reason?: string;
+                tokens_needed?: number;
+                tokens_remaining?: number;
+              } | null;
+              if (!lateTokenResult?.success) {
+                // Finalized after the check above: apply_late_token_extension checks under the lock.
+                if (lateTokenResult?.reason === "finalized_early") {
+                  throw new UserVisibleError(FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE, 400);
+                }
+                // Joined a group after the check above: no individual token, and the run is refused
+                // as rejectPersonalRepoRunOfTeamMember refuses it.
+                if (lateTokenResult?.reason === "in_group") {
+                  await rejectPersonalRepoRunOfTeamMember();
+                }
                 // A course with no allotment makes every assignment-level allowance moot; saying
                 // "only 0 remaining" reads as though the student spent tokens they never had.
                 if ((repoData.assignments.classes?.late_tokens_per_student ?? 0) <= 0) {
@@ -1170,7 +1547,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
                   );
                 }
                 throw new UserVisibleError(
-                  `You don't have enough late tokens to submit. You need ${result.tokens_needed} token(s) but only have ${result.tokens_remaining} remaining.`,
+                  `You don't have enough late tokens to submit. You need ${lateTokenResult?.tokens_needed} token(s) but only have ${lateTokenResult?.tokens_remaining} remaining.`,
                   400
                 );
               }
@@ -1188,16 +1565,20 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
           const ownershipFilter = repoData.assignment_group_id
             ? `assignment_group_id.eq.${repoData.assignment_group_id}`
             : `profile_id.eq.${repoData.profile_id}`;
-          // Only created_at + grader_results.score are needed below; selecting
-          // full rows + full grader_results here loads every prior in-window
-          // submission into the isolate, so per-request memory grows with
-          // submission volume and can push the worker past its memory limit
-          // under load. Keep this projection minimal.
+          // Keep this projection minimal: only the fields needed for rate-limiting and
+          // excluding retries of this exact workflow attempt (either still pending or within
+          // the 3-minute idempotent reuse window after a transient grader-download failure).
+          const currentRunNumber = Number.parseInt(decoded.run_id);
+          const currentRunAttempt = Number.parseInt(decoded.run_attempt);
           const { data: submissions, error: submissionsError } = await adminSupabase
             .from("submissions")
-            .select("created_at, grader_results!grader_results_submission_id_fkey(score)")
+            .select(
+              "created_at, repository_id, sha, run_number, run_attempt, ingestion_pending, grader_results!grader_results_submission_id_fkey(score)"
+            )
             .or(ownershipFilter)
             .eq("assignment_id", repoData.assignment_id)
+            // An instructor's staged regrade preview is not a student attempt.
+            .eq("is_staged", false)
             .gte(
               "created_at",
               addSeconds(new Date(), 0 - repoData.assignments.autograder.max_submissions_period_secs).toISOString()
@@ -1208,9 +1589,21 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
               `Internal error: Failed to find submissions for rate limiting: ${submissionsError.message}`
             );
           }
-          const submissionsInPeriod = submissions.filter(
-            (s) => !s.grader_results || (s.grader_results && s.grader_results.score > 0)
-          );
+          const threeMinutesAgoMs = Date.now() - 3 * 60 * 1000;
+          const submissionsInPeriod = submissions.filter((s) => {
+            const isSameWorkflowAttempt =
+              s.repository_id === repoData.id &&
+              s.sha === sha &&
+              s.run_number === currentRunNumber &&
+              s.run_attempt === currentRunAttempt;
+            if (
+              isSameWorkflowAttempt &&
+              (s.ingestion_pending || new Date(s.created_at).getTime() >= threeMinutesAgoMs)
+            ) {
+              return false;
+            }
+            return !s.grader_results || (s.grader_results && s.grader_results.score > 0);
+          });
           if (submissionsInPeriod.length >= repoData.assignments.autograder.max_submissions_count) {
             //Calculate when the next submission is allowed
             const numSubmissionsOverLimit =
@@ -1229,45 +1622,52 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         }
       }
 
-      if (!isRegressionRerun) {
-        // Group assignment: once a student is on a team, personal-repo pushes must not create submissions.
+      let reusedCompletedSubmission = false;
+      let preserveExistingGradingData = false;
+      // A file repair of a submission that is active or already has grading data
+      // (preserveExistingGradingData) never deletes, rejects or deactivates it. When a rejection check
+      // stops the repair, it still ends the lease the way a finished repair does, so the row is not
+      // left ingestion_pending with no way to finish. claim_submission_ingestion_lease does not mark
+      // such a row pending, but one that was pending before this run (backfilled, or left by an older
+      // run) still is. Best effort: on failure the lease is released in `finally` instead.
+      // Edge case: if an earlier crashed run left partial files and this run's cleanup removed them
+      // before the rejection, the row completes with no files. It keeps the grading data it already
+      // had (that is why it was preserved), the grading view shows no files, and the student's next
+      // push replaces it. That is preferred to leaving a graded row pending with no way to finish.
+      const finishPreservedRepair = async (repairedSubmissionId: number | undefined) => {
         if (
-          repoData.profile_id &&
-          (repoData.assignment_group_id === null || repoData.assignment_group_id === undefined)
+          repairedSubmissionId === undefined ||
+          !ingestionLeaseClaimed ||
+          ingestionLeaseSubmissionId !== repairedSubmissionId
         ) {
-          const { data: teamMembership, error: teamMembershipError } = await adminSupabase
-            .from("assignment_groups_members")
-            .select("assignment_group_id, assignment_groups(name)")
-            .eq("assignment_id", assignment_id)
-            .eq("profile_id", repoData.profile_id)
-            .maybeSingle();
-          if (teamMembershipError) {
-            Sentry.captureException(teamMembershipError, scope);
-            throw new UserVisibleError(`Internal error: ${teamMembershipError.message}`);
-          }
-          if (teamMembership) {
-            const groupName = teamMembership.assignment_groups?.name ?? `group ${teamMembership.assignment_group_id}`;
-            throw new UserVisibleError(
-              `Your assignment is now being submitted as a group. Please push to your group repository instead of your personal repository. (assignment: ${assignment_id}, group: ${groupName}) If the group repository is not ready yet, wait for it to be provisioned or ask your instructor or TA.`
-            );
-          }
+          return;
         }
-        // First check if there's an existing submission with this unique key
-        const { data: existingSubmission } = await adminSupabase
-          .from("submissions")
-          .select("id, created_at")
-          .eq("repository", repository)
-          .eq("sha", sha)
-          .eq("run_number", Number.parseInt(decoded.run_id))
-          .eq("run_attempt", Number.parseInt(decoded.run_attempt))
-          .maybeSingle();
-
+        const { data: completed, error: completeError } = await adminSupabase.rpc(
+          "complete_submission_ingestion_lease",
+          {
+            p_submission_id: repairedSubmissionId,
+            p_lease_token: ingestionLeaseToken,
+            p_activate_if_latest: false
+          }
+        );
+        if (completeError) {
+          Sentry.captureException(completeError, scope);
+          return;
+        }
+        if (completed) endIngestionLease();
+      };
+      if (!isRegressionRerun) {
+        // Students' runs were checked before the deadline and the late-token spend.
+        if (isStaffTriggeredSubmission) {
+          await rejectPersonalRepoRunOfTeamMember();
+        }
         if (existingSubmission) {
-          // Check if the existing submission was created less than 3 minutes ago
+          // Completed submissions can only be reused idempotently within 3 minutes; crashed pending
+          // submissions remain recoverable once their ingestion lease expires.
           const createdAt = new Date(existingSubmission.created_at);
           const threeMinutesAgo = new Date(Date.now() - 3 * 60 * 1000);
 
-          if (createdAt < threeMinutesAgo) {
+          if (!existingSubmission.ingestion_pending && createdAt < threeMinutesAgo) {
             scope?.setTag("db_error", "duplicate_submission_too_old");
             throw new UserVisibleError(
               `A submission with the same run number and attempt already exists and was created more than 3 minutes ago. Cannot recreate this submission. Re-trigger the action to make a new submission.`,
@@ -1275,44 +1675,313 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             );
           }
 
-          // Clean up existing data for this submission
-          console.log(`Reusing existing submission ${existingSubmission.id}, cleaning up old data`);
-          scope?.addBreadcrumb({
-            category: "duplicate_submission",
-            level: "info",
-            message: `Reusing existing submission ${existingSubmission.id}, cleaning up old data`,
-            data: { submission_id: existingSubmission.id }
-          });
+          // A run attempt that already failed required-files validation stays rejected: retrying
+          // it must neither re-ingest nor hand the action a grader for it.
+          await assertNotMissingFilesRejection(existingSubmission.id);
 
-          // Delete related data - first clean up any binary files from storage
-          const { data: existingFiles, error: existingFilesError } = await adminSupabase
-            .from("submission_files")
-            .select("storage_key")
-            .eq("submission_id", existingSubmission.id)
-            .eq("is_binary", true);
-          if (existingFilesError) {
-            console.error("Failed to fetch existing binary files for storage cleanup:", existingFilesError);
-            scope?.setTag("db_error", "existing_files_select_failed");
-            scope?.setContext("existing_files_select_failed", {
-              submission_id: existingSubmission.id,
-              error: existingFilesError.message
-            });
-            Sentry.captureException(existingFilesError, scope);
-            throw new UserVisibleError(`Failed to prepare cleanup of previous submission files. Please retry.`, 500);
+          // Atomically check completion or claim the ingestion lease, so a completed submission
+          // is never wiped or marked pending again by a duplicate workflow request.
+          const { data: reuseLeaseStatus, error: reuseLeaseError } = await adminSupabase.rpc(
+            "claim_submission_ingestion_lease",
+            {
+              p_submission_id: existingSubmission.id,
+              p_lease_token: ingestionLeaseToken,
+              p_stale_after_seconds: INGESTION_LEASE_STALE_SECONDS
+            }
+          );
+          if (reuseLeaseError) {
+            throwIfIngestionSchemaNotReady(reuseLeaseError);
+            console.error("Failed to claim ingestion lease for reused submission:", reuseLeaseError);
+            Sentry.captureException(reuseLeaseError, scope);
+            throw new UserVisibleError(
+              `Failed to prepare submission for re-ingestion: ${reuseLeaseError.message}`,
+              500
+            );
           }
-          if (existingFiles && existingFiles.length > 0) {
-            const storageKeys = existingFiles
-              .map((f: { storage_key: string | null }) => f.storage_key)
-              .filter((k: string | null): k is string => k !== null);
+          if (reuseLeaseStatus === "in_progress") {
+            // Lease contention is a retryable concurrent delivery; return 409 without recording a
+            // persistent workflow_run_error (which would have submission_id=NULL and survive even
+            // after the winning worker succeeds).
+            skipWorkflowRunError = true;
+            throw new UserVisibleError(
+              "This submission is currently being ingested by another attempt. Please retry shortly.",
+              409
+            );
+          }
+          if (reuseLeaseStatus === "missing") {
+            throw new UserVisibleError("Existing submission no longer exists. Please retry.", 404);
+          }
+
+          if (reuseLeaseStatus === "already_complete") {
+            if (createdAt < threeMinutesAgo) {
+              scope?.setTag("db_error", "duplicate_submission_too_old");
+              throw new UserVisibleError(
+                `A submission with the same run number and attempt already exists and was created more than 3 minutes ago. Cannot recreate this submission. Re-trigger the action to make a new submission.`,
+                409
+              );
+            }
+            console.log(`Reusing already-completed submission ${existingSubmission.id} idempotently`);
+            scope?.addBreadcrumb({
+              category: "duplicate_submission",
+              level: "info",
+              message: `Reusing already-completed submission ${existingSubmission.id} idempotently`,
+              data: { submission_id: existingSubmission.id }
+            });
+            reusedCompletedSubmission = true;
+            submission_id = existingSubmission.id;
+          } else {
+            // Only incomplete/crashed pending attempts (or legacy pre-migration fileless rows) reach
+            // cleanup; completed snapshots with files are preserved above.
+            console.log(`Reusing incomplete submission ${existingSubmission.id}, cleaning up partial data`);
+            scope?.addBreadcrumb({
+              category: "duplicate_submission",
+              level: "info",
+              message: `Reusing incomplete submission ${existingSubmission.id}, cleaning up partial data`,
+              data: { submission_id: existingSubmission.id }
+            });
+
+            beginIngestionLease(existingSubmission.id);
+            submission_id = existingSubmission.id;
+
+            // Inspect existing grading data while holding the lease, before changing any rows.
+            // claim_submission_ingestion_lease also claims a fileless submission that is not
+            // pending (written before PR rows were marked pending, or a failed clone), and such a
+            // row may already carry autograder results, artifacts, review assignments or hand
+            // grading, or be active. Then repair its files only: never wipe its grading data,
+            // never delete it, and never change which submission is active.
+            {
+              const [
+                existingGraderRes,
+                existingArtifactRes,
+                existingReviewAssignmentRes,
+                existingSubmissionReviewsRes
+              ] = await Promise.all([
+                adminSupabase
+                  .from("grader_results")
+                  .select("id, ret_code")
+                  .eq("submission_id", existingSubmission.id)
+                  .limit(50),
+                adminSupabase
+                  .from("submission_artifacts")
+                  .select("id")
+                  .eq("submission_id", existingSubmission.id)
+                  .limit(1)
+                  .maybeSingle(),
+                adminSupabase
+                  .from("review_assignments")
+                  .select("id")
+                  .eq("submission_id", existingSubmission.id)
+                  .limit(1)
+                  .maybeSingle(),
+                adminSupabase
+                  .from("submission_reviews")
+                  .select(
+                    "id, completed_at, completed_by, checked_at, checked_by, released, grader, meta_grader, tweak, tweak_note, total_score, total_autograde_score, per_student_tweaks, per_student_tweak_notes, individual_scores, per_student_grading_totals, per_student_grading_shared_base, rubric_part_student_assignments"
+                  )
+                  .eq("submission_id", existingSubmission.id)
+                  .limit(50)
+              ]);
+              if (existingGraderRes.error) {
+                Sentry.captureException(existingGraderRes.error, scope);
+                throw new UserVisibleError(
+                  `Failed to verify existing submission status: ${existingGraderRes.error.message}`,
+                  500
+                );
+              }
+              if (existingArtifactRes.error) {
+                Sentry.captureException(existingArtifactRes.error, scope);
+                throw new UserVisibleError(
+                  `Failed to verify existing submission artifacts: ${existingArtifactRes.error.message}`,
+                  500
+                );
+              }
+              if (existingReviewAssignmentRes.error) {
+                Sentry.captureException(existingReviewAssignmentRes.error, scope);
+                throw new UserVisibleError(
+                  `Failed to verify existing submission review assignments: ${existingReviewAssignmentRes.error.message}`,
+                  500
+                );
+              }
+              if (existingSubmissionReviewsRes.error) {
+                Sentry.captureException(existingSubmissionReviewsRes.error, scope);
+                throw new UserVisibleError(
+                  `Failed to verify existing submission reviews: ${existingSubmissionReviewsRes.error.message}`,
+                  500
+                );
+              }
+              const existingGraderRows = existingGraderRes.data ?? [];
+              const hasNonEmptyJson = (val: unknown): boolean => {
+                if (val === null || val === undefined) return false;
+                if (typeof val === "object") {
+                  return Array.isArray(val) ? val.length > 0 : Object.keys(val as Record<string, unknown>).length > 0;
+                }
+                if (typeof val === "string") return val.trim().length > 0;
+                return true;
+              };
+              const hasHandGradingData = (existingSubmissionReviewsRes.data ?? []).some(
+                (sr) =>
+                  sr.completed_at !== null ||
+                  sr.completed_by !== null ||
+                  sr.checked_at !== null ||
+                  sr.checked_by !== null ||
+                  sr.released === true ||
+                  sr.grader !== null ||
+                  sr.meta_grader !== null ||
+                  (sr.tweak ?? 0) !== 0 ||
+                  (typeof sr.tweak_note === "string" && sr.tweak_note.trim().length > 0) ||
+                  (sr.total_score ?? 0) !== 0 ||
+                  (sr.total_autograde_score ?? 0) !== 0 ||
+                  sr.per_student_grading_shared_base !== null ||
+                  hasNonEmptyJson(sr.per_student_tweaks) ||
+                  hasNonEmptyJson(sr.per_student_tweak_notes) ||
+                  hasNonEmptyJson(sr.individual_scores) ||
+                  hasNonEmptyJson(sr.per_student_grading_totals) ||
+                  hasNonEmptyJson(sr.rubric_part_student_assignments)
+              );
+              if (
+                existingGraderRows.length > 0 ||
+                existingArtifactRes.data !== null ||
+                existingReviewAssignmentRes.data !== null ||
+                hasHandGradingData ||
+                existingSubmission.is_active === true
+              ) {
+                preserveExistingGradingData = true;
+                scope?.setTag("historical_file_repair", "true");
+              }
+            }
+
+            const { data: existingFiles, error: existingFilesError } = await adminSupabase
+              .from("submission_files")
+              .select("storage_key")
+              .eq("submission_id", existingSubmission.id)
+              .eq("is_binary", true);
+            if (existingFilesError) {
+              console.error("Failed to fetch existing binary files for storage cleanup:", existingFilesError);
+              scope?.setTag("db_error", "existing_files_select_failed");
+              scope?.setContext("existing_files_select_failed", {
+                submission_id: existingSubmission.id,
+                error: existingFilesError.message
+              });
+              Sentry.captureException(existingFilesError, scope);
+              throw new UserVisibleError(`Failed to prepare cleanup of previous submission files. Please retry.`, 500);
+            }
+
+            const storageKeysSet = new Set<string>(
+              (existingFiles ?? [])
+                .map((f: { storage_key: string | null }) => f.storage_key)
+                .filter((k: string | null): k is string => k !== null)
+            );
+
+            // Walk the submission-scoped Storage prefix BEFORE mutating PostgreSQL so retries
+            // following a prior failed storage removal discover and clean up any remaining binary
+            // objects left by the crashed incomplete attempt.
+            const storageProfileKey = existingSubmission.profile_id || existingSubmission.assignment_group_id;
+            if (storageProfileKey) {
+              const rootPrefix = `classes/${existingSubmission.class_id}/profiles/${storageProfileKey}/submissions/${existingSubmission.id}/files`;
+              const pendingDirs: string[] = [rootPrefix];
+              try {
+                while (pendingDirs.length > 0) {
+                  const dir = pendingDirs.pop()!;
+                  let offset = 0;
+                  const pageSize = 1000;
+                  while (true) {
+                    const { data: listed, error: listErr } = await adminSupabase.storage
+                      .from("submission-files")
+                      .list(dir, { limit: pageSize, offset });
+                    if (listErr) {
+                      throw listErr;
+                    }
+                    if (!listed || listed.length === 0) {
+                      break;
+                    }
+                    for (const item of listed) {
+                      const fullPath = `${dir}/${item.name}`;
+                      if (item.id === null) {
+                        pendingDirs.push(fullPath);
+                      } else {
+                        storageKeysSet.add(fullPath);
+                      }
+                    }
+                    if (listed.length < pageSize) {
+                      break;
+                    }
+                    offset += listed.length;
+                  }
+                }
+              } catch (listPrefixErr) {
+                console.error("Failed to list submission-scoped binary files for storage cleanup:", listPrefixErr);
+                scope?.setTag("storage_cleanup_error", "list_failed");
+                scope?.setContext("storage_list_failed", {
+                  submission_id: existingSubmission.id,
+                  prefix: rootPrefix,
+                  error: listPrefixErr instanceof Error ? listPrefixErr.message : String(listPrefixErr)
+                });
+                Sentry.captureException(
+                  listPrefixErr instanceof Error ? listPrefixErr : new Error(String(listPrefixErr)),
+                  scope
+                );
+                throw new UserVisibleError(
+                  `Failed to list previous submission files in storage for cleanup. Please retry.`,
+                  500
+                );
+              }
+            }
+
+            // Delete the partial submission_files (and, only when there is no grading data, the
+            // stale workflow_run_error rows) under the lease token, so a stalled worker whose
+            // lease was reclaimed can never erase a replacement's files. The SQL rechecks the
+            // grading data under lock.
+            const { data: deletedFilesWithLease, error: deleteSubmissionFilesError } = await adminSupabase.rpc(
+              "delete_submission_files_with_lease",
+              {
+                p_submission_id: existingSubmission.id,
+                p_lease_token: ingestionLeaseToken,
+                p_clear_workflow_run_errors: !preserveExistingGradingData
+              }
+            );
+            if (deleteSubmissionFilesError) {
+              console.error(deleteSubmissionFilesError);
+              Sentry.captureException(deleteSubmissionFilesError, scope);
+              throw new UserVisibleError(`Failed to delete submission files: ${deleteSubmissionFilesError.message}`);
+            }
+            if (!deletedFilesWithLease) {
+              skipWorkflowRunError = true;
+              throw new UserVisibleError(
+                "This submission is currently being ingested by another attempt. Please retry shortly.",
+                409
+              );
+            }
+            const storageKeys = Array.from(storageKeysSet);
             if (storageKeys.length > 0) {
               try {
-                const { error: storageRemoveError } = await adminSupabase.storage
-                  .from("submission-files")
-                  .remove(storageKeys);
-                if (storageRemoveError) {
-                  throw storageRemoveError;
+                const batchSize = 1000;
+                for (let i = 0; i < storageKeys.length; i += batchSize) {
+                  const { data: stillOwned, error: renewErr } = await adminSupabase.rpc(
+                    "renew_submission_ingestion_lease",
+                    {
+                      p_submission_id: existingSubmission.id,
+                      p_lease_token: ingestionLeaseToken
+                    }
+                  );
+                  if (renewErr || !stillOwned) {
+                    skipWorkflowRunError = true;
+                    throw new UserVisibleError(
+                      "This submission is currently being ingested by another attempt. Please retry shortly.",
+                      409
+                    );
+                  }
+                  const batch = storageKeys.slice(i, i + batchSize);
+                  const { error: storageRemoveError } = await adminSupabase.storage
+                    .from("submission-files")
+                    .remove(batch);
+                  if (storageRemoveError) {
+                    throw storageRemoveError;
+                  }
                 }
               } catch (storageErr) {
+                if (storageErr instanceof UserVisibleError) {
+                  throw storageErr;
+                }
                 console.error("Failed to remove binary files from storage:", storageErr);
                 scope?.setTag("storage_cleanup_error", "remove_failed");
                 scope?.setContext("storage_remove_failed", {
@@ -1331,48 +2000,6 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
               }
             }
           }
-
-          const { error: deleteSubmissionFilesError } = await adminSupabase
-            .from("submission_files")
-            .delete()
-            .eq("submission_id", existingSubmission.id);
-          if (deleteSubmissionFilesError) {
-            console.error(deleteSubmissionFilesError);
-            Sentry.captureException(deleteSubmissionFilesError, scope);
-            throw new UserVisibleError(`Failed to delete submission files: ${deleteSubmissionFilesError.message}`);
-          }
-
-          const { error: deleteSubmissionArtifactsError } = await adminSupabase
-            .from("submission_artifacts")
-            .delete()
-            .eq("submission_id", existingSubmission.id);
-          if (deleteSubmissionArtifactsError) {
-            console.error(deleteSubmissionArtifactsError);
-            Sentry.captureException(deleteSubmissionArtifactsError, scope);
-            throw new UserVisibleError(
-              `Failed to delete submission artifacts: ${deleteSubmissionArtifactsError.message}`
-            );
-          }
-
-          const { error: deleteGraderResultsError } = await adminSupabase
-            .from("grader_results")
-            .delete()
-            .eq("submission_id", existingSubmission.id);
-          if (deleteGraderResultsError) {
-            console.error(deleteGraderResultsError);
-            Sentry.captureException(deleteGraderResultsError, scope);
-            throw new UserVisibleError(`Failed to delete grader results: ${deleteGraderResultsError.message}`);
-          }
-
-          const { error: deleteWorkflowRunErrorsError } = await adminSupabase
-            .from("workflow_run_error")
-            .delete()
-            .eq("submission_id", existingSubmission.id);
-          if (deleteWorkflowRunErrorsError) {
-            console.error(deleteWorkflowRunErrorsError);
-            Sentry.captureException(deleteWorkflowRunErrorsError, scope);
-            throw new UserVisibleError(`Failed to delete workflow run errors: ${deleteWorkflowRunErrorsError.message}`);
-          }
         }
 
         // Create or reuse submission
@@ -1380,33 +2007,90 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
           // Reuse the existing submission ID
           submission_id = existingSubmission.id;
         } else {
-          // Insert a new submission
-          const { error, data: subID } = await adminSupabase
-            .from("submissions")
-            .insert({
-              profile_id: repoData?.profile_id,
-              assignment_group_id: repoData?.assignment_group_id,
-              assignment_id: repoData.assignment_id,
-              repository,
-              repository_id: repoData.id,
-              sha,
-              run_number: Number.parseInt(decoded.run_id),
-              run_attempt: Number.parseInt(decoded.run_attempt),
-              class_id: repoData.assignments.class_id!,
-              repository_check_run_id: checkRun?.id,
-              is_not_graded: isNotGradedSubmission
-            })
-            .select("id")
-            .single();
+          // Atomically insert the new pending submission (with is_active=false until all
+          // ingestion and rejection checks succeed) and create its initial ingestion lease in one
+          // DB transaction so rejected or crashed attempts never displace the prior active
+          // submission or disturb completed/released grades.
+          const { error, data: createdSubmissionId } = await adminSupabase.rpc(
+            "create_submission_with_ingestion_lease",
+            {
+              p_assignment_id: repoData.assignment_id,
+              p_class_id: repoData.assignments.class_id!,
+              p_repository: repository,
+              p_repository_id: repoData.id,
+              p_sha: sha,
+              p_run_number: Number.parseInt(decoded.run_id),
+              p_run_attempt: Number.parseInt(decoded.run_attempt),
+              p_lease_token: ingestionLeaseToken,
+              p_profile_id: repoData?.profile_id ?? undefined,
+              p_assignment_group_id: repoData?.assignment_group_id ?? undefined,
+              p_repository_check_run_id: checkRun?.id ?? undefined,
+              p_is_not_graded: isNotGradedSubmission,
+              p_staff_triggered: isStaffTriggeredSubmission,
+              p_is_staged: isStagedSubmission,
+              p_staged_generation: stagedGeneration ?? undefined
+            }
+          );
 
-          if (error) {
-            scope?.setTag("db_error", "submission_creation_failed");
-            scope?.setTag("db_error_message", error.message);
-            Sentry.captureException(error, scope);
-            console.error(error);
-            throw new UserVisibleError(`Failed to create submission for repository ${repository}: ${error.message}`);
+          if (error || !createdSubmissionId) {
+            if (error?.code === "23505") {
+              // Concurrent delivery of the same workflow attempt won the INSERT race. Resolve
+              // the existing submission and either reuse it idempotently (if already completed)
+              // or return 409 lease contention without recording a spurious workflow_run_error.
+              const { data: racedExisting, error: racedLookupError } = await adminSupabase
+                .from("submissions")
+                .select("id, created_at, ingestion_pending, is_not_graded")
+                // The same owner/name can exist on GitHub and on Forgejo; only this provider's repository counts.
+                .eq("repository_id", repoData.id)
+                .eq("repository", repository)
+                .eq("sha", sha)
+                .eq("run_number", Number.parseInt(decoded.run_id))
+                .eq("run_attempt", Number.parseInt(decoded.run_attempt))
+                .maybeSingle();
+
+              if (!racedLookupError && racedExisting) {
+                if (!racedExisting.ingestion_pending && !isRegressionRerun) {
+                  await assertNotMissingFilesRejection(racedExisting.id);
+                  submission_id = racedExisting.id;
+                  reusedCompletedSubmission = true;
+                  scope?.setTag("submission_create_race", "reused_completed");
+                } else {
+                  skipWorkflowRunError = true;
+                  scope?.setTag("submission_create_race", "in_progress_contention");
+                  throw new UserVisibleError(
+                    "This submission is currently being ingested by another attempt. Please retry shortly.",
+                    409
+                  );
+                }
+              } else {
+                skipWorkflowRunError = true;
+                scope?.setTag("submission_create_race", "unresolved_conflict");
+                throw new UserVisibleError(
+                  "This submission is currently being ingested by another attempt. Please retry shortly.",
+                  409
+                );
+              }
+            } else if (error?.details === "finalized_early") {
+              // create_submission_with_ingestion_lease refused under the counter lock: the submitter
+              // finalized early after the check above.
+              scope?.setTag("skipped_reason", "finalized_early");
+              throw new UserVisibleError(FINALIZED_EARLY_SUBMISSION_ERROR_MESSAGE, 400);
+            } else {
+              throwIfIngestionSchemaNotReady(error);
+              scope?.setTag("db_error", "submission_creation_failed");
+              if (error) {
+                scope?.setTag("db_error_message", error.message);
+                Sentry.captureException(error, scope);
+                console.error(error);
+              }
+              throw new UserVisibleError(
+                `Failed to create submission for repository ${repository}: ${error?.message ?? "no submission row returned"}`
+              );
+            }
+          } else {
+            submission_id = createdSubmissionId;
+            beginIngestionLease(createdSubmissionId);
           }
-          submission_id = subID?.id;
         }
       }
 
@@ -1422,19 +2106,15 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         // instructor triggered it — would inherit the deadline bypass via
         // `staffTriggeredBy !== null`. An instructor re-trigger re-sets
         // `triggered_by` via the manual trigger function, so retry still works.
-        const checkRunUpdate: {
-          status: CheckRunStatus;
-          triggered_by?: null;
-        } = {
-          status: {
-            ...(checkRun.status as CheckRunStatus),
-            started_at: new Date().toISOString()
-          }
-        };
-        if (staffTriggeredBy !== null) {
-          checkRunUpdate.triggered_by = null;
+        try {
+          // A preview did not set triggered_by, so it must not consume one that
+          // an ordinary staff trigger of the same commit set for its own run.
+          await startCheckRun(adminSupabase, checkRun.id, staffTriggeredBy !== null && !isStagedSubmission);
+        } catch (error) {
+          scope?.setTag("check_run_start_failed", "true");
+          Sentry.captureException(error, scope);
+          throw error;
         }
-        await adminSupabase.from("repository_check_runs").update(checkRunUpdate).eq("id", checkRun.id);
       }
 
       try {
@@ -1443,6 +2123,94 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         // and insert one canned submission_files row so submit-feedback can still
         // resolve file_name lookups for synthetic line comments.
         const e2eMockGithub = isE2ERun && Deno.env.get("E2E_MOCK_GITHUB") === "true";
+
+        // Idempotent reuse of an already-completed submission within the 3-minute window:
+        // keep all validated files, storage objects, and active state completely intact, clear
+        // any stale workflow_run_error recorded by a prior transient post-ingestion failure (e.g.
+        // grader tarball download) once the retry succeeds, and return the grader download URL.
+        if (reusedCompletedSubmission && !isRegressionRerun) {
+          const clearResolvedWorkflowErrors = async () => {
+            if (submission_id === undefined) {
+              return;
+            }
+            // Only remove transient creation errors tagged by this function (e.g. failed grader
+            // tarball download), preserving intentional non-blocking workflow validation warnings
+            // (grade.yml SHA mismatch) as well as any errors recorded by autograder-submit-feedback.
+            const { data: existingErrors, error: selectErrorsError } = await adminSupabase
+              .from("workflow_run_error")
+              .select("id, data")
+              .eq("submission_id", submission_id);
+            if (selectErrorsError) {
+              console.error(selectErrorsError);
+              Sentry.captureException(selectErrorsError, scope);
+              throw new UserVisibleError(`Failed to inspect workflow run errors: ${selectErrorsError.message}`);
+            }
+            const resolvedErrorIds = (existingErrors ?? [])
+              .filter((row) => {
+                const payload = row.data as { source?: string; warning_kind?: string } | null;
+                return (
+                  payload?.source === "autograder_create_submission" &&
+                  payload?.warning_kind !== "workflow_sha_mismatch"
+                );
+              })
+              .map((row) => row.id);
+            if (resolvedErrorIds.length === 0) {
+              return;
+            }
+            const { error: deleteWorkflowRunErrorsError } = await adminSupabase
+              .from("workflow_run_error")
+              .delete()
+              .in("id", resolvedErrorIds);
+            if (deleteWorkflowRunErrorsError) {
+              console.error(deleteWorkflowRunErrorsError);
+              Sentry.captureException(deleteWorkflowRunErrorsError, scope);
+              throw new UserVisibleError(
+                `Failed to clear resolved workflow run errors: ${deleteWorkflowRunErrorsError.message}`
+              );
+            }
+          };
+
+          if (e2eMockGithub) {
+            await clearResolvedWorkflowErrors();
+            return {
+              grader_url: "e2e-mock-grader-url",
+              grader_sha: "e2e-mock-grader-sha",
+              submission_id
+            };
+          }
+          if (isE2ERun && submission_id !== undefined) {
+            await clearResolvedWorkflowErrors();
+            return {
+              grader_url: "not-a-real-url",
+              grader_sha: "not-a-real-sha",
+              submission_id
+            };
+          }
+          const { data: config } = await adminSupabase.from("autograder").select("*").eq("id", assignment_id).single();
+          if (!config) {
+            throw new UserVisibleError("Grader config not found");
+          }
+          if (!config.grader_repo) {
+            throw new UserVisibleError(
+              "This assignment is not configured to use an autograder. Please let your instructor know that there is no grader repo configured for this assignment.",
+              400
+            );
+          }
+          const { download_link: grader_url, sha: grader_sha } = await handleGitHubApiCall(
+            () => getRepoTarballURL(config.grader_repo!, undefined),
+            repoData.git_provider === "forgejo" ? config.grader_repo!.split("/")[0] : org,
+            "getRepoTarballURL",
+            adminSupabase,
+            scope
+          );
+          await clearResolvedWorkflowErrors();
+          const patchedURL = grader_url.replace("http://kong:8000", "https://khoury-classroom-dev.ngrok.pizza");
+          return {
+            grader_url: patchedURL,
+            grader_sha
+          };
+        }
+
         if (e2eMockGithub && !isRegressionRerun) {
           if (submission_id === undefined) {
             throw new UserVisibleError("Internal error: submission id missing while saving E2E mock files", 500);
@@ -1513,11 +2281,10 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             !isGraderOrInstructor &&
             (isEmpty === null || isEmpty)
           ) {
-            try {
-              await safeCleanupRejectedSubmission({ adminSupabase, submissionId: submission_id });
-              submission_id = undefined;
-            } catch (cleanupErr) {
-              Sentry.captureException(cleanupErr, scope);
+            if (!preserveExistingGradingData) {
+              await cleanUpRejectedSubmission(submission_id);
+            } else {
+              await finishPreservedRepair(submission_id);
             }
             throw new UserVisibleError(
               isEmpty === null
@@ -1527,6 +2294,25 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             );
           }
 
+          const { data: completedLease, error: finalizePendingError } = await adminSupabase.rpc(
+            "complete_submission_ingestion_lease",
+            {
+              p_submission_id: submission_id,
+              p_lease_token: ingestionLeaseToken,
+              p_activate_if_latest: true
+            }
+          );
+          if (finalizePendingError || !completedLease) {
+            const errToReport =
+              finalizePendingError ??
+              new Error(`Lost ingestion lease before completion for submission ${submission_id}`);
+            Sentry.captureException(errToReport, scope);
+            throw new UserVisibleError(
+              `Internal error: Failed to finalize submission ingestion: ${errToReport.message}`
+            );
+          }
+          endIngestionLease();
+
           return {
             grader_url: "e2e-mock-grader-url",
             grader_sha: "e2e-mock-grader-sha",
@@ -1534,15 +2320,42 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
           };
         }
 
-        // Clone the repository
-        const repoToClone = getRepoToCloneConsideringE2E(repository);
-        const repo = await handleGitHubApiCall(
-          () => getGitProvider().cloneRepository(repoToClone, isE2ERun ? "HEAD" : sha),
-          org,
-          "cloneRepository",
-          adminSupabase,
-          scope
-        );
+        // Clone the repository. A Forgejo clone stays outside handleGitHubApiCall, so its failures never
+        // open the GitHub circuit for an org that happens to share the Forgejo org's name.
+        let repo: Buffer;
+        // Set when a Forgejo archive passed the limit: its size, for the rejection below.
+        let oversizedZipBytes: number | undefined;
+        if (repoData.git_provider === "forgejo") {
+          const forgejo = forgejoConfig();
+          if (!forgejo) {
+            throw new UserVisibleError("Forgejo grading isn't configured on this deployment.", 503);
+          }
+          try {
+            const archive = await downloadArchive(forgejo, repository, sha, MAX_SUBMISSION_ZIP_BYTES);
+            repo = Buffer.from(archive.buffer, archive.byteOffset, archive.byteLength);
+          } catch (e) {
+            if (!(e instanceof ArchiveTooLargeError)) {
+              // The student only sees the message; the status and reason go to Sentry.
+              Sentry.captureException(e, scope);
+              const timedOut = e instanceof DOMException && e.name === "TimeoutError";
+              throw new UserVisibleError(
+                `${timedOut ? "Forgejo took too long to return the submission" : "Forgejo didn't return the submission"}. Try again. If it keeps failing, tell staff.`,
+                502
+              );
+            }
+            oversizedZipBytes = e.bytesRead;
+            repo = Buffer.alloc(0);
+          }
+        } else {
+          const repoToClone = getRepoToCloneConsideringE2E(repository);
+          repo = await handleGitHubApiCall(
+            () => getGitProvider().cloneRepository(repoToClone, isE2ERun ? "HEAD" : sha),
+            org,
+            "cloneRepository",
+            adminSupabase,
+            scope
+          );
+        }
 
         // Reject + clean up a submission that's too large to safely unzip in the
         // isolate (see MAX_SUBMISSION_* above). Mirrors the no-matching-files
@@ -1556,23 +2369,21 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         ): Promise<never> => {
           scope.setTag("submission_rejected", tag);
           scope.setTag("submission_size_mb", String(observedMb));
-          if (submission_id !== undefined) {
-            try {
-              await safeCleanupRejectedSubmission({ adminSupabase, submissionId: submission_id });
-              submission_id = undefined;
-            } catch (cleanupErr) {
-              Sentry.captureException(cleanupErr, scope);
-            }
+          if (submission_id !== undefined && !preserveExistingGradingData) {
+            await cleanUpRejectedSubmission(submission_id);
+          } else {
+            await finishPreservedRepair(submission_id);
           }
           throw new UserVisibleError(formatSubmissionTooLargeMessage(observedMb, limitMb, kind), 400);
         };
 
         // First guard: reject an oversized zipball BEFORE unzipping it into the
         // heap (openZip.buffer holds the whole compressed buffer + parsed graph).
-        if (repo.length > MAX_SUBMISSION_ZIP_BYTES) {
+        const zipBytes = oversizedZipBytes ?? repo.length;
+        if (zipBytes > MAX_SUBMISSION_ZIP_BYTES) {
           await rejectOversizedSubmission(
             "zip_too_large",
-            Math.ceil(repo.length / (1024 * 1024)),
+            Math.ceil(zipBytes / (1024 * 1024)),
             MAX_SUBMISSION_ZIP_MB,
             "download"
           );
@@ -1645,7 +2456,9 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             await recordWorkflowRunError({
               name: mismatchMessage,
               data: {
-                type: "user_visible_error"
+                type: "user_visible_error",
+                source: "autograder_create_submission",
+                warning_kind: "workflow_sha_mismatch"
               },
               is_private: false
             });
@@ -1684,13 +2497,10 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
               expectedFiles.some((pattern) => micromatch.isMatch(stripTopDir(file.path), pattern))
           );
           if (submittedFiles.length === 0) {
-            if (submission_id !== undefined) {
-              try {
-                await safeCleanupRejectedSubmission({ adminSupabase, submissionId: submission_id });
-                submission_id = undefined;
-              } catch (cleanupErr) {
-                Sentry.captureException(cleanupErr, scope);
-              }
+            if (submission_id !== undefined && !preserveExistingGradingData) {
+              await cleanUpRejectedSubmission(submission_id);
+            } else {
+              await finishPreservedRepair(submission_id);
             }
             throw new UserVisibleError(
               `No files in the repository matched the assignment's submissionFiles patterns (${expectedFiles.join(", ")}). ` +
@@ -1698,34 +2508,41 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
               400
             );
           }
+          if (submission_id === undefined) {
+            throw new UserVisibleError("Internal error: submission id missing while saving files", 500);
+          }
           // Make sure that all files that are NOT glob patterns are present
           const nonGlobFiles = expectedFiles.filter((pattern) => !pattern.includes("*"));
           const allNonGlobFilesPresent = nonGlobFiles.every((file) =>
             submittedFiles.some((submittedFile: { path: string }) => stripTopDir(submittedFile.path) === file)
           );
           if (!allNonGlobFilesPresent) {
-            //Add a placeholder grader result so that this is not marked as a catastrophic failure
-            const { error: graderResultError } = await adminSupabase.from("grader_results").insert({
-              submission_id: submission_id,
-              errors: {
-                error: `Missing required files: ${nonGlobFiles.filter((file) => !submittedFiles.some((submittedFile: { path: string }) => stripTopDir(submittedFile.path) === file)).join(", ")}`
-              },
-              score: 0,
-              ret_code: 101,
-              lint_output: "",
-              lint_output_format: "text",
-              lint_passed: false,
-              class_id: repoData.assignments.class_id!,
-              profile_id: repoData.profile_id,
-              assignment_group_id: repoData.assignment_group_id
-            });
-            if (graderResultError) {
-              Sentry.captureException(graderResultError, scope);
+            const missingFilesMessage = `Missing required files: ${nonGlobFiles.filter((file) => !submittedFiles.some((submittedFile: { path: string }) => stripTopDir(submittedFile.path) === file)).join(", ")}`;
+            // Do not overwrite an already-graded historical submission with a ret_code=101
+            // rejection row during file repair; preserve its existing grading data instead.
+            if (!preserveExistingGradingData) {
+              // In one transaction, under the lease: finish ingestion as a successful run would
+              // (the submission becomes active unless a newer one already is) and record the
+              // placeholder grader result (ret_code 101), so staff can still grade it by hand, as
+              // before ingestion leases. If it fails, abort with a retryable 500.
+              const { error: recordRejectError } = await adminSupabase.rpc("record_missing_required_files_rejection", {
+                p_submission_id: submission_id,
+                p_lease_token: ingestionLeaseToken,
+                p_error_message: missingFilesMessage
+              });
+              if (recordRejectError) {
+                Sentry.captureException(recordRejectError, scope);
+                throw new UserVisibleError(
+                  `Internal error: Failed to record missing-required-files validation result. Please retry: ${recordRejectError.message}`,
+                  500
+                );
+              }
+              // The RPC ended the lease; the rejection below is still recorded against this submission.
+              endIngestionLease();
+            } else {
+              await finishPreservedRepair(submission_id);
             }
-            throw new UserVisibleError(
-              `Missing required files: ${nonGlobFiles.filter((file) => !submittedFiles.some((submittedFile: { path: string }) => stripTopDir(submittedFile.path) === file)).join(", ")}`,
-              400
-            );
+            throw new UserVisibleError(missingFilesMessage, 400);
           }
 
           // Write the matched files via the unified ingestion core (the single
@@ -1736,9 +2553,6 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
           // is byte-for-byte identical to the previous inline loop. The two
           // pre-unzip size guards already ran above on the same buffer, so the
           // core's redundant guards never fire differently.
-          if (submission_id === undefined) {
-            throw new UserVisibleError("Internal error: submission id missing while saving files", 500);
-          }
           let isEmpty: boolean | null;
           try {
             const ingestResult = await ingestSubmissionFilesFromZip({
@@ -1750,6 +2564,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
               groupId: repoData.assignment_group_id,
               fileFilter: (rel) => expectedFiles.some((pattern) => micromatch.isMatch(rel, pattern)),
               detectEmptyForAssignmentId: repoData.assignment_id,
+              leaseToken: ingestionLeaseClaimed ? ingestionLeaseToken : undefined,
               scope
             });
             // isEmpty is null when the handout-hash lookup failed (unknown); the rejection gate
@@ -1801,14 +2616,10 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             if (submission_id === undefined) {
               throw new Error("submission_id is undefined during empty submission rejection");
             }
-            try {
-              await safeCleanupRejectedSubmission({ adminSupabase, submissionId: submission_id });
-              // The submission row is gone; clear the id so the workflow_run_error recorded for
-              // this rejection doesn't reference it (a dangling FK loses the instructor-visible
-              // error entirely). Matches the oversized/no-matching-files rejection paths.
-              submission_id = undefined;
-            } catch (cleanupErr) {
-              Sentry.captureException(cleanupErr, scope);
+            if (!preserveExistingGradingData) {
+              await cleanUpRejectedSubmission(submission_id);
+            } else {
+              await finishPreservedRepair(submission_id);
             }
             throw new UserVisibleError(
               isEmpty === null
@@ -1817,6 +2628,29 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
               isEmpty === null ? 503 : 400
             );
           }
+          // Mark ingestion complete once files are saved and all rejection checks have passed,
+          // verifying we still own the ingestion lease and promoting the deferred submission to active.
+          if (submission_id !== undefined) {
+            const { data: completedLease, error: finalizePendingError } = await adminSupabase.rpc(
+              "complete_submission_ingestion_lease",
+              {
+                p_submission_id: submission_id,
+                p_lease_token: ingestionLeaseToken,
+                p_activate_if_latest: !preserveExistingGradingData
+              }
+            );
+            if (finalizePendingError || !completedLease) {
+              const errToReport =
+                finalizePendingError ??
+                new Error(`Lost ingestion lease before completion for submission ${submission_id}`);
+              Sentry.captureException(errToReport, scope);
+              throw new UserVisibleError(
+                `Internal error: Failed to finalize submission ingestion: ${errToReport.message}`
+              );
+            }
+            endIngestionLease();
+          }
+
           // Best-effort: build the code-symbol index that powers go-to-definition in the grading
           // viewer. Indexing failures must never fail the submission — the reindex backfill closes
           // any gaps.
@@ -1846,7 +2680,8 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         const requestedGraderSha = isRegressionRerun ? (checkRun.requested_grader_sha ?? undefined) : undefined;
         const { download_link: grader_url, sha: grader_sha } = await handleGitHubApiCall(
           () => getRepoTarballURL(config.grader_repo!, requestedGraderSha),
-          org,
+          // The grader stays on GitHub for Forgejo assignments (D6), so its own org is the circuit key.
+          repoData.git_provider === "forgejo" ? config.grader_repo!.split("/")[0] : org,
           "getRepoTarballURL",
           adminSupabase,
           scope
@@ -1865,42 +2700,111 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
       throw new SecurityError(`Repository not found: ${repository}`);
     }
   } catch (err) {
-    if (err instanceof UserVisibleError) {
-      await recordWorkflowRunError({
-        name: err.details,
-        data: { type: "user_visible_error" },
-        is_private: false
+    if (claimedPreview) {
+      // The preview failed (no matching files, an oversized archive, ...).
+      // End its reservation now so the instructor can retry or finish the
+      // review, instead of waiting out the 30-minute expiry. A later result
+      // for the same generation still attaches.
+      const { error: failError } = await adminSupabase.rpc("regrade_fail_preview_run", {
+        p_repository_id: claimedPreview.repositoryId,
+        p_sha: claimedPreview.sha,
+        p_generation: claimedPreview.generation,
+        p_reason: previewFailureReason(err),
+        p_run_url: decoded.provider === "github" ? workflowRunUrl({ repository, run_id, run_attempt }) : undefined
       });
-    } else {
-      if (err instanceof SecurityError) {
-        await recordWorkflowRunError({
-          name: err.details,
-          data: { type: "security_error" },
-          is_private: true
-        });
-      } else {
-        if (err instanceof Error) {
+      if (failError) {
+        Sentry.captureException(failError, scope);
+      }
+    }
+    // Record workflow_run_error WHILE still holding the ingestion lease (verifying lease ownership
+    // first so a timed-out worker cannot attach a stale error to a newer retry's submission), and
+    // release the lease in `finally` afterwards so a retry cannot claim the lease, wipe old errors,
+    // and finish before this error insert lands.
+    try {
+      if (
+        ingestionLeaseClaimed &&
+        ingestionLeaseSubmissionId !== undefined &&
+        submission_id === ingestionLeaseSubmissionId
+      ) {
+        try {
+          const { data: stillOwned, error: renewErr } = await adminSupabase.rpc("renew_submission_ingestion_lease", {
+            p_submission_id: ingestionLeaseSubmissionId,
+            p_lease_token: ingestionLeaseToken
+          });
+          if (!renewErr && !stillOwned) {
+            // Ownership was definitively lost to a replacement worker (or completed); suppress
+            // recording a stale unattached workflow_run_error that the winning worker cannot clear.
+            submission_id = undefined;
+            endIngestionLease();
+            skipWorkflowRunError = true;
+          } else if (renewErr) {
+            submission_id = undefined;
+          }
+        } catch {
+          submission_id = undefined;
+        }
+      }
+      if (!skipWorkflowRunError) {
+        if (err instanceof UserVisibleError) {
+          await recordWorkflowRunError({
+            name: err.details,
+            data: { type: "user_visible_error", source: "autograder_create_submission" },
+            is_private: false
+          });
+        } else if (err instanceof SecurityError) {
+          await recordWorkflowRunError({
+            name: err.details,
+            data: { type: "security_error", source: "autograder_create_submission" },
+            is_private: true
+          });
+        } else if (err instanceof Error) {
           await recordWorkflowRunError({
             name: err.message,
-            data: { error: JSON.parse(JSON.stringify(err)) },
+            data: { error: JSON.parse(JSON.stringify(err)), source: "autograder_create_submission" },
             is_private: true
           });
         } else {
           await recordWorkflowRunError({
             name: "Internal error",
-            data: { error: JSON.parse(JSON.stringify(err)) },
+            data: { error: JSON.parse(JSON.stringify(err)), source: "autograder_create_submission" },
             is_private: true
           });
         }
-        throw err;
+      }
+    } finally {
+      if (ingestionLeaseClaimed && ingestionLeaseSubmissionId !== undefined) {
+        try {
+          const { error: releaseError } = await adminSupabase.rpc("release_submission_ingestion_lease", {
+            p_submission_id: ingestionLeaseSubmissionId,
+            p_lease_token: ingestionLeaseToken
+          });
+          if (releaseError) {
+            console.error(
+              `Failed to release autograder ingestion lease for submission ${ingestionLeaseSubmissionId}:`,
+              releaseError
+            );
+            Sentry.captureException(releaseError, scope);
+          }
+        } catch (releaseErr) {
+          console.error(
+            `Exception releasing autograder ingestion lease for submission ${ingestionLeaseSubmissionId}:`,
+            releaseErr
+          );
+          Sentry.captureException(releaseErr, scope);
+        } finally {
+          endIngestionLease();
+        }
       }
     }
     throw err;
   }
 }
-Deno.serve(async (req) => {
-  return await wrapRequestHandler(req, handleRequest, {
-    recordUserVisibleErrors: false,
-    recordSecurityErrors: false
+// Imported by tests, which call handleRequest directly.
+if (import.meta.main) {
+  Deno.serve(async (req) => {
+    return await wrapRequestHandler(req, handleRequest, {
+      recordUserVisibleErrors: false,
+      recordSecurityErrors: false
+    });
   });
-});
+}

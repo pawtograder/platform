@@ -383,8 +383,14 @@ BEGIN
       -- grant here would silently WIDEN those — handing `anon` write access to the
       -- OIDC replay-nonce table, where any later RLS gap becomes directly
       -- exploitable. Skip them so their explicit migration grants remain the ceiling.
+      -- The submission-ingestion lease table, the storage-deletion outbox
+      -- (20261226110000) and the pending backfill's record (20261226110100) are
+      -- service-role-only the same way: their migrations revoke anon/authenticated,
+      -- and only SECURITY DEFINER functions and the drain touch them.
       AND c.relname <> ALL (ARRAY[
-        'lti_nonces', 'lti_users', 'lti_grade_sync_state', 'lti_grade_sync_queue'
+        'lti_nonces', 'lti_users', 'lti_grade_sync_state', 'lti_grade_sync_queue',
+        'submission_ingestion_leases', 'pending_storage_deletions',
+        'submission_ingestion_pending_backfill'
       ])
   LOOP
     SELECT EXISTS (
@@ -399,6 +405,22 @@ BEGIN
   END LOOP;
 END
 $grant_api$;
+
+-- The ingestion service tables hold no anon/authenticated grant on any run, also
+-- after an older image's Phase 3.5 (a helm rollback) granted it. Revoke only;
+-- the LTI tables keep their migration-defined grants.
+DO $revoke_service$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['submission_ingestion_leases', 'pending_storage_deletions',
+                           'submission_ingestion_pending_backfill']
+  LOOP
+    IF to_regclass('public.' || t) IS NOT NULL THEN
+      EXECUTE format('REVOKE ALL ON public.%I FROM anon, authenticated', t);
+    END IF;
+  END LOOP;
+END
+$revoke_service$;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated;
 SQL
 

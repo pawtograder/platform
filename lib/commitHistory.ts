@@ -10,6 +10,7 @@ export type CommitStatusForHistory = {
   requested_at?: string | null;
   workflow_triggered_at?: string | null;
   check_run_marked_in_progress_at?: string | null;
+  workflow_run_url?: string | null;
 };
 
 export type RepositoryCheckRunForHistory = {
@@ -43,6 +44,11 @@ export type SubmissionForCommitHistory = {
   created_at: string;
   is_active?: boolean | null;
   is_not_graded?: boolean | null;
+  ingestion_pending?: boolean | null;
+  ingestion_leased_at?: string | null;
+  submitted_via?: string | null;
+  run_number?: number | null;
+  workflow_run_error?: Array<{ id: string; data?: unknown }> | null;
   ordinal?: number | null;
   repository_check_run_id?: number | null;
   grader_results?:
@@ -94,8 +100,20 @@ export function normalizeCommitStatus(status: unknown): CommitStatusForHistory {
     requested_at: typeof status.requested_at === "string" ? status.requested_at : null,
     workflow_triggered_at: typeof status.workflow_triggered_at === "string" ? status.workflow_triggered_at : null,
     check_run_marked_in_progress_at:
-      typeof status.check_run_marked_in_progress_at === "string" ? status.check_run_marked_in_progress_at : null
+      typeof status.check_run_marked_in_progress_at === "string" ? status.check_run_marked_in_progress_at : null,
+    workflow_run_url: httpUrlOrNull(status.workflow_run_url)
   };
+}
+
+/** The value when it is an http(s) URL, else null: a stored link is only rendered as one when it is. */
+export function httpUrlOrNull(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:" ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseTime(value: string | null | undefined): number {
@@ -201,6 +219,21 @@ export function getCommitHistorySourceLabel(source: CommitHistoryEntry["source"]
     return "Recorded by webhook + GitHub";
   }
   return "Recorded by webhook";
+}
+
+/**
+ * A push-direct submission (submitted_via 'git', run_number 0) that the webhook rejected and
+ * recorded a workflow_run_error for, e.g. a push after the deadline. It never becomes active.
+ */
+export function isRejectedPushDirectSubmission(
+  submission: Pick<SubmissionForCommitHistory, "submitted_via" | "run_number" | "workflow_run_error">
+): boolean {
+  return (
+    submission.submitted_via === "git" &&
+    (submission.run_number ?? 0) === 0 &&
+    Array.isArray(submission.workflow_run_error) &&
+    submission.workflow_run_error.length > 0
+  );
 }
 
 export function getSubmissionAutograderLabel(submission: SubmissionForCommitHistory, fallbackMaxScore?: number | null) {

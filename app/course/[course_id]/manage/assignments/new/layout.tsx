@@ -1,22 +1,28 @@
-import { userHasClassCapability } from "@/lib/ssrUtils";
-import { redirect } from "next/navigation";
+import { RequireClassCapability } from "@/components/course/require-class-capability";
+import type { ReactNode } from "react";
 
 export const metadata = {
   title: "New Assignment"
 };
 
-// Creating an assignment needs manage_assignments (#1010); without it, back to the assignment list.
-// manage/layout.tsx has already turned away non-staff and view-as.
+// Creating an assignment needs manage_assignments (#1010). Without it, the page says so instead of
+// redirecting. manage/layout.tsx has already turned away non-staff and view-as.
 export default async function NewAssignmentLayout({
   children,
   params
 }: {
-  children: React.ReactNode;
+  children: ReactNode;
   params: Promise<{ course_id: string }>;
 }) {
   const { course_id } = await params;
-  if (!(await userHasClassCapability(Number.parseInt(course_id, 10), "manage_assignments"))) {
-    redirect(`/course/${course_id}/manage/assignments`);
-  }
-  return <>{children}</>;
+  return (
+    <RequireClassCapability
+      courseId={Number.parseInt(course_id, 10)}
+      capability="manage_assignments"
+      fallbackHref={`/course/${course_id}/manage/assignments`}
+      fallbackLabel="Go to Manage Assignments"
+    >
+      {children}
+    </RequireClassCapability>
+  );
 }

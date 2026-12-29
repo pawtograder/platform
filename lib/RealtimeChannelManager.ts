@@ -36,7 +36,11 @@ type ManagedChannel = {
   isReconnecting: boolean;
   leaseTimer: ReturnType<typeof setInterval> | null;
   leaseRegistered: boolean;
+  leaseExpiresAt: number;
 };
+
+// Conservatively under the 150s server lease TTL so expired/missed refreshes are treated as unleased.
+const CHANNEL_LEASE_TTL_MS = 140_000;
 
 type ClassesRow = Database["public"]["Tables"]["classes"]["Row"];
 
@@ -54,6 +58,10 @@ export class RealtimeChannelManager {
   private _client: SupabaseClient<Database> | null = null;
   // Prevent duplicate channel creation for the same topic when multiple callers subscribe concurrently
   private _pendingChannelCreates: Map<string, Promise<void>> = new Map();
+  // Waiters resolving when a topic's realtime lease becomes active (or fails/tears down)
+  private _leaseReadyListeners: Map<string, Set<(ready: boolean) => void>> = new Map();
+  // Persistent listeners notified whenever a topic's realtime lease is registered or refreshed
+  private _leaseActivatedSubscribers: Map<string, Set<() => void>> = new Map();
   // Unique id for this browser/client instance to distinguish multiple tabs
   private _clientInstanceId: string =
     typeof crypto !== "undefined" && (crypto as Crypto).randomUUID
@@ -101,7 +109,8 @@ export class RealtimeChannelManager {
    * Register a lease for an active channel in the DB so server can avoid sending to empty channels.
    * Uses RPC helper functions added via migrations. Failures are logged and ignored.
    */
-  private async _registerLease(managed: ManagedChannel) {
+  private async _registerLease(managed: ManagedChannel, expectedChannel?: RealtimeChannel) {
+    const channelRef = expectedChannel ?? managed.channel;
     try {
       // Refresh auth user and ensure logged in
       const { data, error } = await managed.client.auth.getUser();
@@ -109,15 +118,121 @@ export class RealtimeChannelManager {
         this._breadcrumb("lease", "register_skipped_no_user", { topic: managed.topic }, "warning");
         return;
       }
-      await managed.client.rpc("register_realtime_subscription", {
+      const rpcResult = await managed.client.rpc("register_realtime_subscription", {
         p_channel: managed.topic,
         p_client_id: this._clientInstanceId
       });
+      if (rpcResult?.error) {
+        this._breadcrumb(
+          "lease",
+          "register_error",
+          { topic: managed.topic, message: rpcResult.error.message },
+          "warning"
+        );
+        return;
+      }
+      // Only mark lease active if this exact channel is still the live, joined channel for the topic.
+      if (
+        this._channels.get(managed.topic) !== managed ||
+        managed.channel !== channelRef ||
+        channelRef.state !== "joined"
+      ) {
+        return;
+      }
       managed.leaseRegistered = true;
+      managed.leaseExpiresAt = Date.now() + CHANNEL_LEASE_TTL_MS;
+      this._notifyLeaseWaiters(managed.topic, true);
       this._breadcrumb("lease", "registered", { topic: managed.topic });
     } catch (err) {
       this._breadcrumb("lease", "register_error", { topic: managed.topic, message: String(err) }, "warning");
     }
+  }
+
+  private _notifyLeaseWaiters(topic: string, ready: boolean) {
+    const waiters = this._leaseReadyListeners.get(topic);
+    if (waiters) {
+      this._leaseReadyListeners.delete(topic);
+      for (const resolve of waiters) {
+        resolve(ready);
+      }
+    }
+    if (ready) {
+      const subscribers = this._leaseActivatedSubscribers.get(topic);
+      if (subscribers) {
+        for (const callback of subscribers) {
+          callback();
+        }
+      }
+    }
+  }
+
+  /**
+   * Subscribe to lease activations (registration or successful renewal) for `topic`.
+   * Returns an unsubscribe function.
+   */
+  subscribeToChannelLease(topic: string, callback: () => void): () => void {
+    let set = this._leaseActivatedSubscribers.get(topic);
+    if (!set) {
+      set = new Set();
+      this._leaseActivatedSubscribers.set(topic, set);
+    }
+    set.add(callback);
+    return () => {
+      const current = this._leaseActivatedSubscribers.get(topic);
+      current?.delete(callback);
+      if (current && current.size === 0) {
+        this._leaseActivatedSubscribers.delete(topic);
+      }
+    };
+  }
+
+  isChannelLeased(topic: string): boolean {
+    const managed = this._channels.get(topic);
+    return Boolean(
+      managed?.leaseRegistered && managed.channel.state === "joined" && Date.now() < managed.leaseExpiresAt
+    );
+  }
+
+  /**
+   * Resolves `true` once the channel for `topic` is subscribed and its server lease is registered
+   * (and unexpired), or `false` if the channel closes/errors or the timeout elapses first.
+   */
+  waitForChannelLease(topic: string, timeoutMs = 10_000): Promise<boolean> {
+    if (this.isChannelLeased(topic)) {
+      return Promise.resolve(true);
+    }
+    const managed = this._channels.get(topic);
+    if (!managed) {
+      return Promise.resolve(false);
+    }
+    // If the channel is already joined but its lease has expired (e.g. a refresh RPC failed or a
+    // background tab delayed the interval), proactively renew the lease now.
+    const shouldRenewNow = managed.channel.state === "joined" && Date.now() >= managed.leaseExpiresAt;
+    const promise = new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (ready: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const set = this._leaseReadyListeners.get(topic);
+        set?.delete(done);
+        if (set && set.size === 0) {
+          this._leaseReadyListeners.delete(topic);
+        }
+        resolve(ready);
+      };
+      const timer = setTimeout(() => done(false), timeoutMs);
+      let set = this._leaseReadyListeners.get(topic);
+      if (!set) {
+        set = new Set();
+        this._leaseReadyListeners.set(topic, set);
+      }
+      set.add(done);
+    });
+    if (shouldRenewNow) {
+      void this._registerLease(managed, managed.channel);
+    }
+    return promise;
   }
 
   /** Refresh the lease periodically while subscribed */
@@ -127,6 +242,9 @@ export class RealtimeChannelManager {
       clearInterval(managed.leaseTimer);
       managed.leaseTimer = null;
     }
+    managed.leaseRegistered = false;
+    managed.leaseExpiresAt = 0;
+    this._notifyLeaseWaiters(managed.topic, false);
   }
 
   private _startLeaseRefresh(managed: ManagedChannel) {
@@ -134,12 +252,31 @@ export class RealtimeChannelManager {
       clearInterval(managed.leaseTimer);
       managed.leaseTimer = null;
     }
+    const channelRef = managed.channel;
     managed.leaseTimer = setInterval(async () => {
       try {
-        await managed.client.rpc("refresh_realtime_subscription", {
+        const rpcResult = await managed.client.rpc("refresh_realtime_subscription", {
           p_channel: managed.topic,
           p_client_id: this._clientInstanceId
         });
+        if (rpcResult?.error) {
+          this._breadcrumb(
+            "lease",
+            "refresh_error",
+            { topic: managed.topic, message: rpcResult.error.message },
+            "warning"
+          );
+          return;
+        }
+        if (
+          this._channels.get(managed.topic) === managed &&
+          managed.channel === channelRef &&
+          channelRef.state === "joined"
+        ) {
+          managed.leaseRegistered = true;
+          managed.leaseExpiresAt = Date.now() + CHANNEL_LEASE_TTL_MS;
+          this._notifyLeaseWaiters(managed.topic, true);
+        }
         this._breadcrumb("lease", "refreshed", { topic: managed.topic }, "debug");
       } catch (err) {
         this._breadcrumb("lease", "refresh_error", { topic: managed.topic, message: String(err) }, "warning");
@@ -149,7 +286,7 @@ export class RealtimeChannelManager {
 
   /** Registers the lease for a channel that just joined, then restarts its refresh if it is still the live channel. */
   private _restoreLease(managed: ManagedChannel, channel: ManagedChannel["channel"], isJoined: () => boolean) {
-    void this._registerLease(managed).then(() => {
+    void this._registerLease(managed, channel).then(() => {
       // The channel may have been torn down, replaced, or timed out while the lease was being registered.
       if (this._channels.get(managed.topic) === managed && managed.channel === channel && isJoined()) {
         this._startLeaseRefresh(managed);
@@ -170,6 +307,7 @@ export class RealtimeChannelManager {
         p_client_id: this._clientInstanceId
       });
       managed.leaseRegistered = false;
+      managed.leaseExpiresAt = 0;
       this._breadcrumb("lease", "unregistered", { topic: managed.topic });
     } catch (err) {
       this._breadcrumb("lease", "unregister_error", { topic: managed.topic, message: String(err) }, "warning");
@@ -425,7 +563,8 @@ export class RealtimeChannelManager {
             lastReconnectTime: 0,
             isReconnecting: false,
             leaseTimer: null,
-            leaseRegistered: false
+            leaseRegistered: false,
+            leaseExpiresAt: 0
           };
 
           // Set up broadcast message handler
@@ -444,20 +583,22 @@ export class RealtimeChannelManager {
           // Subscribe to the channel (this should only happen once per topic)
           channel.subscribe(async (status, err) => {
             this._handleSubscriptionStateEvent(topic, status, err, channel);
+            if (this._channels.get(topic) !== newManaged || newManaged.channel !== channel) {
+              return;
+            }
             if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
               // Register and start refreshing lease
-              await this._registerLease(newManaged);
-              this._startLeaseRefresh(newManaged);
+              await this._registerLease(newManaged, channel);
+              if (this._channels.get(topic) === newManaged && newManaged.channel === channel) {
+                this._startLeaseRefresh(newManaged);
+              }
             } else if (
               status === REALTIME_SUBSCRIBE_STATES.CLOSED ||
               status === REALTIME_SUBSCRIBE_STATES.CHANNEL_ERROR ||
               status === REALTIME_SUBSCRIBE_STATES.TIMED_OUT
             ) {
-              // Stop refreshing during error/closed states
-              if (newManaged.leaseTimer) {
-                clearInterval(newManaged.leaseTimer);
-                newManaged.leaseTimer = null;
-              }
+              // Stop refreshing and invalidate lease readiness during error/closed states
+              this._stopLeaseRefresh(newManaged);
             }
           });
 
@@ -509,6 +650,7 @@ export class RealtimeChannelManager {
       if (managedChannel.subscriptions.length === 0) {
         this._breadcrumb("channel", "teardown", { topic });
         // Stop and unregister lease before tearing down
+        this._notifyLeaseWaiters(topic, false);
         this._stopAndUnregisterLease(managedChannel);
         managedChannel.channel.unsubscribe();
         managedChannel.client.removeChannel(managedChannel.channel);
@@ -781,8 +923,10 @@ export class RealtimeChannelManager {
         this._routeMessage(topic, message.payload as BroadcastMessage);
       });
 
-      // Update the managed channel reference before subscribing
+      // Update the managed channel reference before subscribing and invalidate any prior lease state
       managedChannel.channel = newChannel;
+      managedChannel.leaseRegistered = false;
+      managedChannel.leaseExpiresAt = 0;
 
       // Subscribe and wait for a definitive outcome
       await new Promise<void>((resolve, reject) => {
@@ -967,5 +1111,9 @@ export class RealtimeChannelManager {
       managedChannel.client.removeChannel(managedChannel.channel);
     }
     this._channels.clear();
+    for (const topic of Array.from(this._leaseReadyListeners.keys())) {
+      this._notifyLeaseWaiters(topic, false);
+    }
+    this._leaseActivatedSubscribers.clear();
   }
 }

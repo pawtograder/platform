@@ -7,13 +7,17 @@ import { ClassRealTimeController } from "./ClassRealTimeController";
 import { PawtograderRealTimeController, ConnectionStatus, ChannelStatus } from "./PawtograderRealTimeController";
 import * as Sentry from "@sentry/nextjs";
 import { bugReportIngest, registerRowSource, unregisterRowSource } from "@/lib/bugReport/ingestGate";
+import { refusedWriteError } from "@/lib/refusedWriteError";
 
 type DatabaseTableTypes = Database["public"]["Tables"];
-export type TablesThatHaveAnIDField = {
-  [K in keyof DatabaseTableTypes]: DatabaseTableTypes[K]["Row"] extends { id: number | string } ? K : never;
-}[keyof DatabaseTableTypes];
+export type TablesThatHaveAnIDField =
+  | {
+      [K in keyof DatabaseTableTypes]: DatabaseTableTypes[K]["Row"] extends { id: number | string } ? K : never;
+    }[keyof DatabaseTableTypes]
+  | "role_capabilities"
+  | "capabilities";
 
-type ExtractIdType<T extends TablesThatHaveAnIDField> = DatabaseTableTypes[T]["Row"]["id"];
+type ExtractIdType<T extends TablesThatHaveAnIDField> = (DatabaseTableTypes[T]["Row"] & { id: string | number })["id"];
 
 /**
  * Channel types that broadcast table changes.
@@ -39,6 +43,19 @@ type ChannelType =
   | "help_queues"
   | "class_staff"
   | "discussion_thread_root";
+
+/**
+ * Privacy-aware broadcasts send only `{ id }` as `data` (e.g. private help_requests on the class
+ * students channel). Matching that against a realtime filter fails on every missing column and
+ * drops the row, so such messages are treated as ID-only and the row is refetched under RLS.
+ */
+function idOnlyRowId(data: unknown): unknown {
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    const keys = Object.keys(data);
+    if (keys.length === 1 && keys[0] === "id") return (data as { id: unknown }).id;
+  }
+  return undefined;
+}
 
 /**
  * Tables that have an updated_at column and support incremental refetching.
@@ -112,7 +129,9 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
   // Static tables with no realtime broadcasts - future work might add that!
   submissions: [],
   assignments: [],
-  assignment_groups: [],
+  // Membership changes are broadcast as assignment_groups updates (staff only), so controllers
+  // that embed members refetch the affected groups. See 20261224100000_assignment_groups_realtime.
+  assignment_groups: ["staff"],
   assignment_groups_members: [],
   classes: [],
   notifications: [], // Only triggers email queue, no realtime broadcasts
@@ -124,6 +143,9 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
   student_deadline_extensions: ["staff"],
   tags: ["staff"],
   user_roles: ["staff"],
+  class_roles: ["staff"],
+  role_capabilities: ["staff"],
+  capabilities: [],
   discussion_threads: ["staff", "students", "discussion_thread_root"],
   discussion_topics: ["staff", "students"],
   gradebook_columns: ["staff", "students"],
@@ -156,10 +178,10 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
 
   // Help request related tables
   help_request_feedback: ["help_request"],
-  help_request_file_references: ["help_request"],
+  help_request_file_references: ["help_request", "class_staff"],
   help_request_message_read_receipts: ["help_request"],
   help_request_messages: ["help_request"],
-  help_request_students: ["help_request"],
+  help_request_students: ["help_request", "class_staff", "user"],
   student_help_activity: ["help_request"],
 
   // Discord integration tables (staff-only, broadcast on staff channel)
@@ -178,8 +200,7 @@ const TABLE_TO_CHANNEL_MAP: Partial<Record<TablesThatHaveAnIDField, ChannelType[
 
   // Leaderboard table - broadcasts to all class members
   assignment_leaderboard: ["staff", "students"],
-  // No unified realtime broadcast today; load via TableController like other static course metadata.
-  gradebooks: []
+  gradebooks: ["staff", "students"] // Policy changes carry only the row id and refetch through RLS
 };
 
 /**
@@ -534,6 +555,27 @@ export function useIsTableControllerReady<
   return ready;
 }
 
+/**
+ * Whether the controller's initial load failed. Its readyPromise then rejects and never resolves,
+ * so useIsTableControllerReady stays false and useFindTableControllerValue stays undefined; a page
+ * that waits on either can show an error instead of loading forever.
+ */
+export function useTableControllerLoadFailed(controller?: { readonly readyPromise: Promise<void> }): boolean {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+    if (!controller) return;
+    let cleanedUp = false;
+    controller.readyPromise.catch(() => {
+      if (!cleanedUp) setFailed(true);
+    });
+    return () => {
+      cleanedUp = true;
+    };
+  }, [controller]);
+  return failed;
+}
+
 export function useTableControllerTableValues<
   T extends TablesThatHaveAnIDField,
   Query extends string = "*",
@@ -785,7 +827,11 @@ export default class TableController<
    */
   private _postSsrCatchUpDone: boolean = false;
   private _closed: boolean = false;
+  /** Post-write reloads in progress; {@link close} aborts them. */
+  private _postWriteReloads: Set<AbortController> = new Set();
   private _realtimeFilter: RealtimeFilter<RelationName> | null = null;
+  private _shouldRefetchUncachedIdOnly: ((id: IDType) => boolean) | null = null;
+  private _fullRefetchOnReconnect: boolean = false;
   /**
    * Optional select clause to use when fetching a single row (e.g., after realtime events).
    * This enables preserving joined columns for controllers initialized with joined selects.
@@ -956,13 +1002,34 @@ export default class TableController<
     };
   }
 
+  private _onError?: (error: unknown) => void;
+  private _keyColumns?: string[];
+
+  private _keyedRow<Row>(row: Row): Row {
+    if (!this._keyColumns || !row) return row;
+    const values = row as Record<string, unknown>;
+    return { ...row, id: JSON.stringify(this._keyColumns.map((column) => values[column])) };
+  }
+
+  // Keep SQL predicates on real columns; synthetic ids exist only in the cache.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private _filterKey(query: any, id: unknown) {
+    if (!this._keyColumns) return query.eq("id", id);
+    const values = JSON.parse(String(id));
+    for (const [index, column] of this._keyColumns.entries()) query = query.eq(column, values[index]);
+    return query;
+  }
+
   async _fetchRow(id: IDType): Promise<ResultOne | undefined> {
     const selectClause = (this._selectForSingleRow as string | undefined) ?? "*";
-    const { data, error } = await this._client.from(this._table).select(selectClause).eq("id", id).maybeSingle();
+    const { data, error } = await this._filterKey(
+      this._client.from(this._table).select(selectClause),
+      id
+    ).maybeSingle();
     if (error) {
       throw error;
     }
-    return data as unknown as ResultOne | undefined;
+    return this._keyedRow(data) as unknown as ResultOne | undefined;
   }
 
   /**
@@ -970,6 +1037,9 @@ export default class TableController<
    * Performs basic validation and table-name matching before queueing.
    */
   protected enqueueBroadcast(message: BroadcastMessage): void {
+    if (this._keyColumns && message.type !== "gradebook_row_recalc_state" && message.data) {
+      message = { ...message, data: this._keyedRow(message.data) };
+    }
     if (this._closed) return;
     // Filter by table name if provided
     if (message.table && message.table !== this._table) {
@@ -1111,8 +1181,20 @@ export default class TableController<
   /**
    * Refetch multiple rows by their IDs using IN queries with batching
    */
-  private async _refetchRowsByIds(ids: IDType[]): Promise<Map<IDType, ResultOne>> {
+  /**
+   * @param queriedIds when given, receives every id whose batch query succeeded, so a caller can
+   * tell "no longer visible" (queried, absent) apart from "query failed" (not queried).
+   */
+  private async _refetchRowsByIds(ids: IDType[], queriedIds?: Set<IDType>): Promise<Map<IDType, ResultOne>> {
     const results = new Map<IDType, ResultOne>();
+    if (this._keyColumns) {
+      for (const id of ids) {
+        const row = await this._fetchRow(id);
+        queriedIds?.add(id);
+        if (row) results.set(id, row);
+      }
+      return results;
+    }
     const batchSize = 100;
     const selectClause = (this._selectForSingleRow as string | undefined) ?? "*";
 
@@ -1128,6 +1210,7 @@ export default class TableController<
           continue;
         }
 
+        for (const id of batch) queriedIds?.add(id);
         if (data) {
           for (const row of data) {
             const typedRow = row as unknown as ResultOne;
@@ -1282,19 +1365,20 @@ export default class TableController<
   /**
    * Fetch initial data with pagination
    */
-  private async _fetchInitialData(loadEntireTable: boolean): Promise<ResultOne[]> {
+  private async _fetchInitialData(loadEntireTable: boolean, signal?: AbortSignal): Promise<ResultOne[]> {
     const rows: ResultOne[] = [];
     let page = 0;
     const pageSize = POSTGREST_PAGE_SIZE_DEFAULT;
     let nRows: number | undefined;
 
-    // Always add ORDER BY id to ensure deterministic pagination
+    // Order by the primary key to ensure deterministic pagination
     // This prevents rows from being skipped or duplicated across page boundaries
     // when PostgreSQL returns results in non-deterministic order.
     // NOTE: PostgREST builders are mutable and `.order()` appends to the shared
     // URL, so we derive from a cloned query (`_freshQuery`) to avoid leaking
     // `order=id.asc` into `this._query` on every refetch.
-    const orderedQuery = this._freshQuery().order("id", { ascending: true });
+    let orderedQuery = this._freshQuery();
+    for (const column of this._keyColumns ?? ["id"]) orderedQuery = orderedQuery.order(column, { ascending: true });
 
     if (loadEntireTable) {
       // Load initial data, do all of the pages.
@@ -1306,7 +1390,9 @@ export default class TableController<
           if (rangeStart >= nRows) break;
           rangeEnd = Math.min(rangeEnd, nRows - 1);
         }
-        const { data, error } = await orderedQuery.range(rangeStart, rangeEnd);
+        const pageQuery = orderedQuery.range(rangeStart, rangeEnd);
+        const { data, error } = await (signal ? pageQuery.abortSignal(signal) : pageQuery);
+        if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
         if (this._closed) {
           return [];
         }
@@ -1316,7 +1402,7 @@ export default class TableController<
         if (!data || data.length === 0) {
           break;
         }
-        rows.push(...(data as unknown as ResultOne[]));
+        rows.push(...(data as unknown as ResultOne[]).map((row) => this._keyedRow(row)));
         if (data.length < pageSize) {
           break;
         }
@@ -1330,7 +1416,7 @@ export default class TableController<
       if (!data || data.length === 0) {
         return [];
       }
-      rows.push(...(data as unknown as ResultOne[]));
+      rows.push(...(data as unknown as ResultOne[]).map((row) => this._keyedRow(row)));
     }
 
     this._lastFetchTimestamp = Date.now();
@@ -1340,14 +1426,19 @@ export default class TableController<
   /**
    * Refetch all data and notify subscribers of changes (full refresh)
    */
-  private async _refetchAllDataFull(): Promise<void> {
+  private async _refetchAllDataFull({
+    throwOnError = false,
+    signal
+  }: { throwOnError?: boolean; signal?: AbortSignal } = {}): Promise<void> {
     // Set refetch state to true and notify listeners
     this._isRefetching = true;
     this._refetchListeners.forEach((listener) => listener(true));
 
     try {
       const oldRows = [...this._rows];
-      const newData = await this._fetchInitialData(true);
+      const newData = await this._fetchInitialData(true, signal);
+      // An aborted reload applies nothing, however far it got.
+      if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
 
       // Convert new data to our internal format
       const newRows = newData.map((row) => ({
@@ -1431,7 +1522,13 @@ export default class TableController<
         }
       }
     } catch (error) {
-      Sentry.captureException(error);
+      // A caller that asked for the error reports it itself, so it reaches Sentry once.
+      if (throwOnError) throw error;
+      // An abort is the caller giving up (timeout or close), not a failure to report.
+      if (!signal?.aborted) {
+        Sentry.captureException(error);
+        this._onError?.(error);
+      }
     } finally {
       // Set refetch state to false and notify listeners
       this._isRefetching = false;
@@ -1447,7 +1544,7 @@ export default class TableController<
       return;
     }
     this._lastFetchTimestamp = Date.now();
-    if (this._maxUpdatedAtMs != null) {
+    if (this._maxUpdatedAtMs != null && !this._fullRefetchOnReconnect) {
       await this._refetchSinceMaxUpdatedAt();
       return;
     }
@@ -1484,6 +1581,52 @@ export default class TableController<
     this._lastRefetchAllTime = Date.now();
 
     await this._refetchAllData();
+  }
+
+  /**
+   * Full refetch for a caller that has just committed a write and needs the cache to show it,
+   * such as Manage Groups after Publish Changes or Copy Groups.
+   *
+   * Unlike {@link refetchAll}, it is not rate-limited, and it never settles for a refetch already
+   * in flight, which may have read before the write committed: it waits for that one (and for the
+   * initial load) and then fetches every row, never only rows newer than the `updated_at`
+   * watermark. It rejects if the fetch fails or if waiting and fetching take longer than
+   * `timeoutMs`, so the caller can warn that the page may be out of date. The caller reports the
+   * failure; this controller does not. It resolves if the controller closes first. A timeout or
+   * close aborts the requests, and an aborted reload applies nothing.
+   */
+  async refetchAllAfterWrite(timeoutMs = 30_000): Promise<void> {
+    if (this._closed) {
+      throw new Error(
+        `TableController for table '${this._table}' is closed. Cannot call refetchAllAfterWrite(). This indicates a stale reference is being used.`
+      );
+    }
+    const abort = new AbortController();
+    this._postWriteReloads.add(abort);
+    const aborted = new Promise<"aborted">((resolve) =>
+      abort.signal.addEventListener("abort", () => resolve("aborted"), { once: true })
+    );
+    const timer = setTimeout(
+      () => abort.abort(new Error(`Reloading '${this._table}' after a write took longer than ${timeoutMs} ms`)),
+      timeoutMs
+    );
+    const run = (async () => {
+      await this.readyPromise;
+      while (this._isRefetching && !abort.signal.aborted) {
+        await Promise.race([this.waitForRefetchToComplete(), aborted]);
+      }
+      if (abort.signal.aborted) return;
+      await this._refetchAllDataFull({ throwOnError: true, signal: abort.signal });
+    })();
+    // After an abort nobody awaits `run`; keep its failure from going unhandled.
+    run.catch(() => {});
+    try {
+      const outcome = await Promise.race([run.then(() => "done" as const), aborted]);
+      if (outcome === "aborted" && !this._closed) throw abort.signal.reason;
+    } finally {
+      clearTimeout(timer);
+      this._postWriteReloads.delete(abort);
+    }
   }
 
   /**
@@ -1533,7 +1676,11 @@ export default class TableController<
       return;
     }
 
-    const refetchedRows = await this._refetchRowsByIds(ids);
+    const queriedIds = new Set<IDType>();
+    const refetchedRows = await this._refetchRowsByIds(ids, queriedIds);
+    for (const id of queriedIds) {
+      if (!refetchedRows.has(id)) this._removeRow(id);
+    }
 
     // Mirror the matchesFilter handling in _handleUpdate so that a row whose
     // refetched state no longer matches the realtime filter is evicted from
@@ -1739,6 +1886,8 @@ export default class TableController<
 
   constructor({
     query,
+    onError,
+    keyColumns,
     client,
     table,
     classRealTimeController,
@@ -1751,7 +1900,9 @@ export default class TableController<
     initialData,
     enableAutoRefetch,
     autoFetchMissingRows,
-    debounceJitter
+    debounceJitter,
+    shouldRefetchUncachedIdOnly,
+    fullRefetchOnReconnect
   }: {
     query: PostgrestFilterBuilder<
       Database["public"],
@@ -1760,6 +1911,10 @@ export default class TableController<
       RelationName,
       Database["public"]["Tables"][RelationName]["Relationships"]
     >;
+    /** Reports background full-refresh failures to the caller without changing existing error handling. */
+    onError?: (error: unknown) => void;
+    /** Natural key columns for read-only caches without id. Cached rows receive a JSON-encoded synthetic id. */
+    keyColumns?: (keyof DatabaseTableTypes[RelationName]["Row"] & string)[];
     client: SupabaseClient<Database>;
     table: RelationName;
     classRealTimeController?: ClassRealTimeController;
@@ -1794,7 +1949,19 @@ export default class TableController<
      * Default: 500ms
      */
     debounceJitter?: number;
+    /**
+     * For an ID-only UPDATE (`{ id }` as data) about a row this controller doesn't hold, decides
+     * whether to fetch it. Without it, every such row is fetched. Privacy-aware broadcasts send
+     * every private row to every subscriber as an id, so most of those fetches return nothing:
+     * help_requests uses this to fetch only tickets the user is on (#1310). Rows already held are
+     * always refetched, so updates and RLS evictions still apply. Inserts are unaffected.
+     */
+    shouldRefetchUncachedIdOnly?: (id: IDType) => boolean;
+    /** When true, reconnect refetches replace the full row set instead of using updated_at watermark so hard deletes while offline are reconciled. */
+    fullRefetchOnReconnect?: boolean;
   }) {
+    this._onError = onError;
+    this._keyColumns = keyColumns;
     this._rows = [];
     this._client = client;
     this._query = query;
@@ -1804,6 +1971,8 @@ export default class TableController<
     this._submissionId = submissionId || null;
     this._selectForSingleRow = selectForSingleRow;
     this._realtimeFilter = realtimeFilter || null;
+    this._shouldRefetchUncachedIdOnly = shouldRefetchUncachedIdOnly ?? null;
+    this._fullRefetchOnReconnect = fullRefetchOnReconnect ?? false;
     this._debounceInterval = debounceInterval || 500;
     // Default jitter reduced from 5000ms to 500ms to improve perceived responsiveness
     // while still providing some thundering herd protection
@@ -1856,7 +2025,7 @@ export default class TableController<
         let dataToLoad: ResultOne[];
         if (initialData) {
           // Use pre-loaded data from server (skip initial fetch)
-          dataToLoad = initialData;
+          dataToLoad = initialData.map((row) => this._keyedRow(row));
           // Server-hydrated rows never pass the fetch hook; hand them to the taint ingest.
           const ingest = bugReportIngest.sink;
           if (ingest) ingest.rows(table, initialData, this._bugReportSelect());
@@ -1971,6 +2140,14 @@ export default class TableController<
           }
           // Don't call listener(undefined) - let the hook keep its initial value if we don't have data yet
         });
+        // Mark any relevant channel that was already joined before initial load finished so a
+        // subsequent disconnect + reconnect is classified as a reconnection rather than a first-time
+        // join (regardless of whether this controller hydrated from SSR initialData or a DB query).
+        for (const [name, state] of this._lastChannelStates) {
+          if (state === "joined") {
+            this._channelsCompletedInitialConnection.add(name);
+          }
+        }
         // If we hydrated from initialData AND every relevant channel is
         // already joined at construction time (subscribeToStatus only fires
         // on *changes*, so the listener won't be invoked when the channel was
@@ -1991,14 +2168,6 @@ export default class TableController<
         ) {
           this._needsCatchUpAfterInitialDataHydration = false;
           this._postSsrCatchUpDone = true;
-          // Mark each already-joined relevant channel so subsequent state
-          // changes are correctly classified as reconnections rather than
-          // first-time joins.
-          for (const [name, state] of this._lastChannelStates) {
-            if (state === "joined") {
-              this._channelsCompletedInitialConnection.add(name);
-            }
-          }
           void this._refetchAllData();
         }
         resolve();
@@ -2018,6 +2187,8 @@ export default class TableController<
       return;
     }
     this._closed = true;
+    for (const reload of this._postWriteReloads) reload.abort(new Error("TableController closed"));
+    this._postWriteReloads.clear();
     unregisterRowSource(this._bugReportRef);
     this._bugReportRef = undefined;
 
@@ -2077,10 +2248,11 @@ export default class TableController<
     // Separate messages with data from those requiring refetch
     for (const message of messages) {
       if (message.type !== "gradebook_row_recalc_state") {
-        if (message.data) {
+        const idOnly = idOnlyRowId(message.data);
+        if (message.data && idOnly === undefined) {
           messagesWithData.push(message);
-        } else if (message.row_id) {
-          idsToRefetch.push(message.row_id as IDType);
+        } else if (message.row_id ?? idOnly) {
+          idsToRefetch.push((message.row_id ?? idOnly) as IDType);
         } else if ("row_ids" in message && message.row_ids && message.row_ids.length > 0) {
           // Statement-level triggers send a `row_ids` array (e.g. submission_reviews,
           // gradebook_column_students). Small (< BULK_THRESHOLD) operations arrive here with
@@ -2143,10 +2315,15 @@ export default class TableController<
     // Separate messages with data from those requiring refetch
     for (const message of messages) {
       if (message.type !== "gradebook_row_recalc_state") {
-        if (message.data) {
+        const idOnly = idOnlyRowId(message.data);
+        if (message.data && idOnly === undefined) {
           messagesWithData.push(message);
-        } else if (message.row_id) {
-          idsToRefetch.push(message.row_id as IDType);
+        } else if (message.row_id ?? idOnly) {
+          const id = (message.row_id ?? idOnly) as IDType;
+          const held = this._rows.some((r) => (r as ResultOne & { id: IDType }).id === id);
+          if (held || !this._shouldRefetchUncachedIdOnly || this._shouldRefetchUncachedIdOnly(id)) {
+            idsToRefetch.push(id);
+          }
         } else if ("row_ids" in message && message.row_ids && message.row_ids.length > 0) {
           // Statement-level triggers send a `row_ids` array (e.g. submission_reviews,
           // gradebook_column_students). Small (< BULK_THRESHOLD) operations arrive here with
@@ -2167,7 +2344,16 @@ export default class TableController<
     // Batch refetch for messages without data and await completion
     if (idsToRefetch.length > 0) {
       try {
-        const refetchedRows = await this._refetchRowsByIds(idsToRefetch);
+        const queriedIds = new Set<IDType>();
+        const refetchedRows = await this._refetchRowsByIds(idsToRefetch, queriedIds);
+        // A successful refetch that returns nothing means the row is no longer visible to this
+        // user (e.g. a public help request made private, which non-participants receive as an
+        // ID-only payload). Failed batches are not in queriedIds, so errors never evict.
+        for (const id of queriedIds) {
+          if (!refetchedRows.has(id) && this._rows.some((r) => (r as ResultOne & { id: IDType }).id === id)) {
+            this._removeRow(id);
+          }
+        }
         for (const [id, row] of refetchedRows) {
           const existingRow = this._rows.find((r) => (r as ResultOne & { id: IDType }).id === id);
           const matchesFilter = this._matchesRealtimeFilter(row as unknown as Record<string, unknown>);
@@ -2748,7 +2934,7 @@ export default class TableController<
     //Check to see if we already have this row in our cache
     const matcher = (r: ResultOne & { id: ExtractIdType<RelationName> }) => {
       for (const filter of filters) {
-        if (r[filter.column as keyof ResultOne & { id: ExtractIdType<RelationName> }] !== filter.value) {
+        if (r[filter.column as keyof ResultOne] !== filter.value) {
           return false;
         }
       }
@@ -3180,27 +3366,18 @@ export default class TableController<
         `TableController for table '${this._table}' is closed. Cannot call invalidate(${id}). This indicates a stale reference is being used.`
       );
     }
-    const selectClause = (this._selectForSingleRow as string | undefined) ?? "*";
-    const { data, error } = await this._client.from(this._table).select(selectClause).eq("id", id).single();
-    if (error) {
-      throw error;
-    }
-    if (!data) {
-      return;
-    }
-    const typedData = data as unknown as ResultOne;
-    const existingRow = this._rows.find((r) => (r as ResultOne & { id: IDType }).id === id);
-    if (existingRow) {
-      this._updateRow(id as IDType, typedData as ResultOne & { id: IDType }, false);
+    const row = await this._fetchRow(id);
+    if (!row || !this._matchesRealtimeFilter(row as unknown as Record<string, unknown>)) {
+      this._removeRow(id);
+    } else if (this._rowsById.has(id)) {
+      this._updateRow(id, row as ResultOne & { id: IDType }, false);
     } else {
-      this._addRow({
-        ...(typedData as ResultOne),
-        __db_pending: false
-      } as PossiblyTentativeResult<ResultOne>);
+      this._addRow({ ...row, __db_pending: false });
     }
   }
 
   private _addRow(row: PossiblyTentativeResult<ResultOne>) {
+    row = this._keyedRow(row);
     // Enforce uniqueness by ID. If a row with the same ID already exists, treat this as an update.
     if ("id" in row) {
       const id = (row as { id: IDType }).id;
@@ -3301,6 +3478,8 @@ export default class TableController<
   }
 
   async create(row: Database["public"]["Tables"][RelationName]["Insert"]): Promise<ResultOne> {
+    if (this._keyColumns)
+      throw new Error("Natural-key controllers require explicit writes followed by invalidate(key).");
     if (this._closed) {
       throw new Error(
         `TableController for table '${this._table}' is closed. Cannot call create(). This indicates a stale reference is being used.`
@@ -3345,6 +3524,8 @@ export default class TableController<
   }
 
   async hardDelete(id: ExtractIdType<RelationName>): Promise<void> {
+    if (this._keyColumns)
+      throw new Error("Natural-key controllers require explicit writes followed by invalidate(key).");
     if (this._closed) {
       throw new Error(
         `TableController for table '${this._table}' is closed. Cannot call delete(${id}). This indicates a stale reference is being used.`
@@ -3358,12 +3539,66 @@ export default class TableController<
       throw new Error("Row is pending");
     }
     this._removeRow(id as IDType);
-    const { error } = await this._client.from(this._table).delete().eq("id", id);
+    const restore = () => this._restoreRemovedRow(id as IDType, existingRow);
+    const { error, count } = await this._client.from(this._table).delete({ count: "exact" }).eq("id", id);
     if (error) {
-      this._addRow({ ...existingRow, __db_pending: false } as PossiblyTentativeResult<ResultOne>);
+      restore();
       throw error;
     }
-    return;
+    await this._throwIfDeleteRefused(id, count, restore);
+  }
+
+  /**
+   * Puts back a row that `delete` or `hardDelete` removed from the cache before a write that
+   * failed or was refused.
+   *
+   * A realtime broadcast can put the row back first, while the write or the follow-up select in
+   * {@link _throwIfDeleteRefused} is in flight. That copy is newer than `snapshot`, so when the id
+   * is already in the cache, keep it. Passing the snapshot to `_addRow` would overwrite it, because
+   * `_addRow` turns a known id into an update.
+   */
+  private _restoreRemovedRow(id: IDType, snapshot: PossiblyTentativeResult<ResultOne>): void {
+    if (this._rowsById.has(id)) return;
+    this._addRow({ ...snapshot, __db_pending: false } as PossiblyTentativeResult<ResultOne>);
+  }
+
+  /**
+   * After a delete (hard or soft) that RLS may have refused: throws a {@link refusedWriteError}
+   * and puts the row back when nothing was changed and the row is still there.
+   *
+   * RLS doesn't fail a write it refuses. The statement matches 0 rows and PostgREST answers with
+   * no error, so before this check a refused delete looked like a success. The delete asks only
+   * for the changed-row count (`count: "exact"`), not the rows, so the response stays empty.
+   *
+   * Asking for the count doesn't change which soft deletes work. On a table whose SELECT policy
+   * hides soft-deleted rows, Postgres rejects any `UPDATE ... WHERE id = ...` that hides the row
+   * ("new row violates row-level security policy"), with or without RETURNING. That was already
+   * true before this change.
+   *
+   * With 0 rows changed, the row was either refused or already gone (another tab, a realtime
+   * race). A follow-up select tells them apart, as `withBlockedDeleteErrors` does for refine:
+   * - **still visible:** refused. Restore the row and throw.
+   * - **not visible:** this session can't read the row now. Leave it removed and resolve, which is
+   *   what a delete did before. Usually the row is gone, but a refused delete also lands here when
+   *   the session lost the right to read the row after loading it (a capability removed while the
+   *   page was open). That case still reports success; see `withBlockedDeleteErrors`.
+   */
+  private async _throwIfDeleteRefused(
+    id: ExtractIdType<RelationName>,
+    count: number | null,
+    restore: () => void
+  ): Promise<void> {
+    // `count` is null only if PostgREST sent no count; keep the old behaviour then.
+    if (count !== 0) return;
+    const { data, error } = await this._client.from(this._table).select("id").eq("id", id).limit(1);
+    if (error) {
+      restore();
+      throw error;
+    }
+    if (data && data.length > 0) {
+      restore();
+      throw refusedWriteError("delete");
+    }
   }
 
   /**
@@ -3374,6 +3609,8 @@ export default class TableController<
    * @returns
    */
   async delete(id: ExtractIdType<RelationName>): Promise<void> {
+    if (this._keyColumns)
+      throw new Error("Natural-key controllers require explicit writes followed by invalidate(key).");
     if (this._closed) {
       throw new Error(
         `TableController for table '${this._table}' is closed. Cannot call delete(${id}). This indicates a stale reference is being used.`
@@ -3387,17 +3624,20 @@ export default class TableController<
       throw new Error("Row is pending");
     }
     this._removeRow(id as IDType);
-    const { error } = await this._client
+    const restore = () => this._restoreRemovedRow(id as IDType, existingRow);
+    const { error, count } = await this._client
       .from(this._table)
-      .update({ deleted_at: new Date().toISOString() })
+      .update({ deleted_at: new Date().toISOString() }, { count: "exact" })
       .eq("id", id);
     if (error) {
-      this._addRow({ ...existingRow, __db_pending: false } as PossiblyTentativeResult<ResultOne>);
+      restore();
       throw error;
     }
-    return;
+    await this._throwIfDeleteRefused(id, count, restore);
   }
   async update(id: IDType, row: Partial<ResultOne>): Promise<ResultOne> {
+    if (this._keyColumns)
+      throw new Error("Natural-key controllers require explicit writes followed by invalidate(key).");
     if (this._closed) {
       throw new Error(
         `TableController for table '${this._table}' is closed. Cannot call update(${id}). This indicates a stale reference is being used.`
@@ -3417,6 +3657,11 @@ export default class TableController<
     const { data, error } = await this._client.from(this._table).update(row).eq("id", id).select("*").single();
     if (error) {
       this._updateRow(id, oldRow as ResultOne & { id: IDType }, false);
+      // `.single()` on an update that changed 0 rows: RLS refused it (it doesn't raise an error,
+      // the UPDATE just matches nothing), or the row is gone. Same error as the refine provider.
+      if (error.code === "PGRST116") {
+        throw refusedWriteError("update");
+      }
       throw error;
     }
     this._updateRow(id, data, false);

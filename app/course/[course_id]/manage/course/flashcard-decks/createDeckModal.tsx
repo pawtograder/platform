@@ -17,6 +17,7 @@ import useAuthState from "@/hooks/useAuthState";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 import { Box, HStack, Text, Textarea, VStack } from "@chakra-ui/react";
 import Editor, { Monaco } from "@monaco-editor/react";
+import { accessibleMonacoTheme, registerAccessibleMonacoThemes } from "@/components/ui/monaco-a11y-theme";
 import { useCreate } from "@refinedev/core";
 import { configureMonacoYaml } from "monaco-yaml";
 import { useParams } from "next/navigation";
@@ -25,6 +26,8 @@ import { Controller, useForm } from "react-hook-form";
 import { FaPlus } from "react-icons/fa";
 import * as YAML from "yaml";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 // Supabase types
 type FlashcardDeckInsert = Database["public"]["Tables"]["flashcard_decks"]["Insert"];
@@ -106,6 +109,7 @@ function validateYamlCards(cards: YamlCard[]): void {
  * @param onSuccess - The function to call when the deck is created successfully
  */
 export default function CreateDeckModal({ isOpen, onClose, onSuccess }: CreateDeckModalProps) {
+  const errorRole = useStaffErrorRole();
   const params = useParams();
   const course_id = params.course_id as string;
   const { colorMode } = useColorMode();
@@ -132,6 +136,7 @@ export default function CreateDeckModal({ isOpen, onClose, onSuccess }: CreateDe
 
   // Handle Monaco Editor setup
   const handleEditorWillMount = useCallback((monaco: Monaco) => {
+    registerAccessibleMonacoThemes(monaco);
     configureMonacoWorkers();
 
     configureMonacoYaml(monaco, {
@@ -232,7 +237,7 @@ export default function CreateDeckModal({ isOpen, onClose, onSuccess }: CreateDe
     } catch (error) {
       toaster.create({
         title: "Error",
-        description: `Failed to create flashcard deck: ${error instanceof Error ? error.message : "Unknown error"}`,
+        description: `Failed to create flashcard deck: ${getUserFacingErrorMessage(error, { role: errorRole })}`,
         type: "error"
       });
     }
@@ -368,7 +373,7 @@ cards:
                           width="100%"
                           defaultLanguage="yaml"
                           value={yamlValue}
-                          theme={colorMode === "dark" ? "vs-dark" : "vs"}
+                          theme={accessibleMonacoTheme(colorMode)}
                           beforeMount={handleEditorWillMount}
                           onChange={handleYamlChange}
                           options={{

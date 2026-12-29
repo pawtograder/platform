@@ -61,7 +61,8 @@ export type AssignToStudentPartSummary = {
 export type RubricPointsBreakdown = {
   /**
    * Per-student best-case max:
-   *   standard parts + is_individual_grading parts + max(is_assign_to_student parts).
+   *   standard parts + is_individual_grading parts + max(is_assign_to_student parts)
+   *   (sum of is_assign_to_student parts on an individual assignment).
    *
    * `is_assign_to_student` parts collapse to the largest part total because we
    * assume each student is assigned at most one of them. `is_individual_grading`
@@ -72,7 +73,10 @@ export type RubricPointsBreakdown = {
   standard: number;
   /** Sum of `is_individual_grading` parts. Each student earns this independently. */
   individual: number;
-  /** Per-student contribution from `is_assign_to_student` parts: the max of all such parts. */
+  /**
+   * Per-student contribution from `is_assign_to_student` parts: the max of all such parts, or
+   * their sum on an individual assignment (the one submitter receives every part).
+   */
   assignToStudentPerStudent: number;
   /** Sum across every `is_assign_to_student` part — the pool of points distributed across the group. */
   assignToStudentTotal: number;
@@ -86,8 +90,19 @@ export type RubricPointsBreakdown = {
   assignToStudentUnbalanced: boolean;
 };
 
-/** Detailed breakdown so the UI can call out split-grading pools, unbalanced parts, etc. */
-export function computeRubricPointsBreakdown(rubric: Pick<HydratedRubric, "rubric_parts">): RubricPointsBreakdown {
+/**
+ * Detailed breakdown so the UI can call out split-grading pools, unbalanced parts, etc.
+ *
+ * `isGroupAssignment: false` (an assignment whose group_config is "individual") applies the
+ * individual-assignment scoring of `_submission_review_recompute_scores`: the sole submitter owns
+ * every assign-to-student part, so the per-student total sums them all rather than taking the
+ * largest, and they cannot be unbalanced. Defaults to true (the group-assignment assumption).
+ */
+export function computeRubricPointsBreakdown(
+  rubric: Pick<HydratedRubric, "rubric_parts">,
+  options: { isGroupAssignment?: boolean } = {}
+): RubricPointsBreakdown {
+  const isGroupAssignment = options.isGroupAssignment ?? true;
   let standard = 0;
   let individual = 0;
   const assignParts: AssignToStudentPartSummary[] = [];
@@ -106,9 +121,14 @@ export function computeRubricPointsBreakdown(rubric: Pick<HydratedRubric, "rubri
     }
   }
 
-  const assignToStudentPerStudent = assignParts.length === 0 ? 0 : Math.max(...assignParts.map((p) => p.max));
   const assignToStudentTotal = assignParts.reduce((acc, p) => acc + p.max, 0);
-  const assignToStudentUnbalanced = assignParts.length > 1 && new Set(assignParts.map((p) => p.max)).size > 1;
+  const assignToStudentPerStudent = !isGroupAssignment
+    ? assignToStudentTotal
+    : assignParts.length === 0
+      ? 0
+      : Math.max(...assignParts.map((p) => p.max));
+  const assignToStudentUnbalanced =
+    isGroupAssignment && assignParts.length > 1 && new Set(assignParts.map((p) => p.max)).size > 1;
 
   return {
     total: standard + individual + assignToStudentPerStudent,

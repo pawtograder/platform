@@ -156,6 +156,7 @@ export function useSubmissionNavigation({
   const reviewOptions = useMyReviewSubmissionOptions();
   const groups = useGroupedSubmissionOptions();
   const subPage = getSubmissionSubPage(pathname);
+  const isStaffGradeRoute = /^\/course\/[^/]+\/grade\/assignments\//.test(pathname);
 
   return useMemo(() => {
     const currentSubmissionId = submissions_id ? parseInt(submissions_id as string) : undefined;
@@ -165,7 +166,8 @@ export function useSubmissionNavigation({
         assignmentId: assignment_id as string,
         submissionId,
         subPage,
-        reviewAssignmentId
+        reviewAssignmentId,
+        graderInterface: isStaffGradeRoute
       });
 
     if (reviewOptions.length > 0) {
@@ -206,6 +208,7 @@ export function useSubmissionNavigation({
     assignment_id,
     submissions_id,
     subPage,
+    isStaffGradeRoute,
     activeReviewAssignmentParam,
     completingSubmissionReviewId,
     reviewOptions,

@@ -47,16 +47,26 @@ jest.mock("@/hooks/useOfficeHoursRealtime", () => ({
   useHelpQueueAssignments: () => [],
   useStudentVisibleHelpRequests: () => [],
   useHelpRequestStudents: () => [],
+  useOfficeHoursController: () => {
+    const loaded = { ready: true, readyPromise: Promise.resolve() };
+    return { helpQueues: loaded, helpQueueAssignments: loaded, helpRequests: loaded, helpRequestStudents: loaded };
+  },
   useConnectionStatus: () => ({
     connectionStatus: { overall: "connected" },
     connectionError: null,
+    connectionFailed: false,
     isLoading: false
   })
 }));
 
 jest.mock("@/hooks/useClassProfiles", () => ({
-  useClassProfiles: () => ({ private_profile_id: "priv-1", public_profile_id: "pub-1" })
+  useClassProfiles: () => ({ private_profile_id: "priv-1", public_profile_id: "pub-1" }),
+  useIsStudent: () => false
 }));
+
+// The page reads the onboarding course feature through useCourse(), which needs a provider. These
+// tests are about navigation, so the onboarding hints stay off.
+jest.mock("@/hooks/useCourseFeatures", () => ({ useFeatureEnabled: () => false }));
 
 jest.mock("@/hooks/useCalendarEvents", () => ({ useOfficeHoursSchedule: () => [] }));
 

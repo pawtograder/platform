@@ -7,11 +7,11 @@ import { PopoverArrow, PopoverBody, PopoverContent, PopoverRoot, PopoverTrigger 
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useMentions } from "@/hooks/useMentions";
 import { useUserProfile } from "@/hooks/useUserProfiles";
-import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { getStudentFacingErrorMessage, getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { getLanguageFromFile, isTextFile } from "@/lib/utils";
 import { getCurrentCursorPosition } from "@/utils/cursorPosition";
 import { createClient } from "@/utils/supabase/client";
-import { Box, Button, Field, HStack, Text, Textarea, VStack } from "@chakra-ui/react";
+import { Box, Button, HStack, Text, Textarea, VStack } from "@chakra-ui/react";
 import data from "@emoji-mart/data";
 import Picker from "@emoji-mart/react";
 import { IGif } from "@giphy/js-types";
@@ -21,6 +21,7 @@ import { useCallback, useRef, useState } from "react";
 import { FaPaperclip, FaSmile, FaUserSecret } from "react-icons/fa";
 import { TbMathFunction } from "react-icons/tb";
 import { Checkbox } from "./checkbox";
+import { hideToolbarIcon } from "./md-editor-a11y";
 import GiphyPicker from "./giphy-picker";
 import { MentionDropdown } from "./mention-dropdown";
 import { toaster } from "./toaster";
@@ -303,7 +304,7 @@ export default function MessageInput(props: MessageInputProps) {
         } catch (error) {
           toaster.error({
             title: "Error reading file",
-            description: `Failed to read file content: ${error instanceof Error ? error.message : "Unknown error"}`
+            description: `Failed to read file content: ${getUserFacingErrorMessage(error)}`
           });
           return null;
         }
@@ -604,10 +605,23 @@ export default function MessageInput(props: MessageInputProps) {
             )}
           </HStack>
           <Box>
-            <Field.Root orientation="horizontal">
-              <Field.Label fontSize="xs">{sendButtonText ? `Enter to ${sendButtonText}` : "Enter to send"}</Field.Label>
-              <Checkbox checked={enterToSend} onChange={() => setEnterToSend(!enterToSend)} disabled={disabledProp} />
-            </Field.Root>
+            {/*
+              The checkbox carries its own label rather than a Field.Label: a
+              Field.Label points `for` at the same input the Checkbox root
+              (itself a <label>) already labels, which left this control with two
+              labels and no name of its own. row-reverse keeps the text to the
+              left of the box, where the field's horizontal orientation put it.
+            */}
+            <Checkbox
+              checked={enterToSend}
+              onChange={() => setEnterToSend(!enterToSend)}
+              disabled={disabledProp}
+              flexDirection="row-reverse"
+            >
+              <Text as="span" fontSize="xs">
+                {sendButtonText ? `Enter to ${sendButtonText}` : "Enter to send"}
+              </Text>
+            </Checkbox>
           </Box>
           {onClose && (
             <Button aria-label="Close" onClick={onClose} variant="ghost" size="xs" ml={2} disabled={disabledProp}>
@@ -712,7 +726,9 @@ export default function MessageInput(props: MessageInputProps) {
             await onFileTransfer(event.clipboardData);
           }
         }}
+        commandsFilter={hideToolbarIcon}
         textareaProps={{
+          "aria-label": ariaLabel ?? placeholder ?? "Reply...",
           disabled: isSending || disabledProp,
           onKeyDown: handleKeyDown,
           onInput: (e) => {

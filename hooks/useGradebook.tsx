@@ -2,6 +2,7 @@
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import TableController, {
   fetchPostgrestAllPages,
+  useTableControllerTableValues,
   type BroadcastMessage,
   type PossiblyTentativeResult
 } from "@/lib/TableController";
@@ -25,13 +26,32 @@ import type { Json } from "@/utils/supabase/SupabaseTypes";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 // Dynamic import of mathjs to reduce build memory usage
 // Types are imported statically for type checking, but actual library is loaded dynamically
-import type { ConstantNode, FunctionNode, MathNode, Matrix } from "mathjs";
-import { minimatch } from "minimatch";
+import type { Matrix } from "mathjs";
+import {
+  expressionUsesGradingPolicy,
+  extractAndValidateExpressionDependencies
+} from "@/lib/gradebookExpressionDependencies";
+import {
+  compileGradingPolicy,
+  parseGradingPolicy,
+  policyNumericRankToGrade,
+  type GradebookGradingPolicyV1
+} from "@/lib/gradebookGradingPolicy";
+import { debounceWithMaxWait } from "@/lib/debounceWithMaxWait";
+import {
+  ASSIGNMENT_RELEASE_SUMMARY_REFRESH_TABLES,
+  assignmentDependencyReleaseFor,
+  assignmentRoundsReadByColumns,
+  leafDependencyColumnsReleased,
+  type AssignmentRoundReleaseSummary
+} from "@/lib/gradebookReleaseStatus";
+import type { ExpressionDependencyCandidate } from "@/supabase/functions/gradebook-column-recalculate/expression/dependencies";
 import {
   filterGradebookColumnsForStudentView,
   filterGradebookEntriesForCaller,
   pickGradebookEntryForCaller
 } from "@/lib/viewAsStudentDataMask";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { useClassProfiles } from "./useClassProfiles";
 
 // Lazy-loaded MathJS instance cache
@@ -43,7 +63,7 @@ let mathjsCache: {
   Matrix: typeof import("mathjs").Matrix;
 } | null = null;
 
-async function loadMathJS() {
+export async function loadMathJS() {
   if (mathjsCache) {
     return mathjsCache;
   }
@@ -193,6 +213,43 @@ export function useGradebookExpressionPrefix() {
   return prefix;
 }
 
+export type GradebookGradingPolicyState = {
+  /** The parsed ladder, or null when the gradebook has none or it does not validate. */
+  policy: GradebookGradingPolicyV1 | null;
+  /** `gradebooks.grading_policy` as stored. */
+  raw: Json | null;
+  /** Why the stored policy did not validate (shown to instructors; students just get no ladder). */
+  error: string | null;
+};
+
+const NO_GRADING_POLICY: GradebookGradingPolicyState = { policy: null, raw: null, error: null };
+
+function gradingPolicyState(raw: Json | null | undefined): GradebookGradingPolicyState {
+  if (raw === null || raw === undefined) return NO_GRADING_POLICY;
+  const parsed = parseGradingPolicy(raw);
+  return parsed.ok ? { policy: parsed.value, raw, error: null } : { policy: null, raw, error: parsed.error };
+}
+
+/**
+ * `gradebooks.grading_policy`, parsed, and kept current as the row changes. Every class member can
+ * read the gradebook row, so students get the same ladder their What-If page evaluates.
+ */
+export function useGradebookGradingPolicy(): GradebookGradingPolicyState {
+  const gradebookController = useGradebookController();
+  const [raw, setRaw] = useState<Json | null>(() => gradebookController.gradingPolicyRaw);
+  useEffect(() => {
+    const pick = (rows: { id: number; grading_policy: Json | null }[]) =>
+      (rows.find((r) => r.id === gradebookController.gradebook_id) ?? rows[0])?.grading_policy ?? null;
+    const { unsubscribe, data } = gradebookController.gradebook_row.list((rows) => setRaw(pick(rows)));
+    setRaw(pick(data));
+    return unsubscribe;
+  }, [gradebookController]);
+  // Rows are replaced on every realtime tick; parse only when the stored JSON actually changes.
+  const key = raw === null ? null : JSON.stringify(raw);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  return useMemo(() => gradingPolicyState(raw), [key]);
+}
+
 export function useGradebookColumn(column_id: number) {
   const gradebookController = useGradebookController();
   const [column, setColumn] = useState<GradebookColumn | undefined>(
@@ -254,6 +311,24 @@ export function useSubmissionIDForColumn(column_id: number, student_id: string) 
     return { status: "found", submission_id: submission.submission_id };
   }, [gradebookController.assignments_table.rows, gradebookController.studentSubmissions, column_id, student_id]);
   return submissionID;
+}
+/**
+ * Assignments a column reports on: its declared assignment dependencies, or else the assignment
+ * whose own gradebook column it is. Same resolution order as {@link useLinkToAssignment}.
+ */
+export function useAssignmentIdsForColumn(column_id: number): number[] {
+  const gradebookController = useGradebookController();
+  const column = useGradebookColumn(column_id);
+  const dependencies = column?.dependencies as { assignments?: number[] } | null | undefined;
+  const rows = gradebookController.assignments_table.rows;
+  return useMemo(() => {
+    const ids = [...(dependencies?.assignments ?? [])];
+    if (ids.length === 0) {
+      const row = rows.find((r) => r.gradebook_column_id === column_id);
+      if (row?.id != null) ids.push(row.id);
+    }
+    return ids;
+  }, [dependencies, rows, column_id]);
 }
 export function useLinkToAssignment(column_id: number, student_id: string) {
   const gradebookController = useGradebookController();
@@ -351,38 +426,103 @@ export function useReferencedContent(
 }
 
 /**
- * Hook to check if all dependencies of a column have been released
- * Sets up subscriptions to watch for changes in grades and release status
+ * The gradebook columns a column depends on (transitively), and every assignment it or those
+ * columns read through assignments(...) or assignment_released(...).
+ */
+function collectColumnDependencyGraph(
+  columnId: number,
+  gradebookController: GradebookController
+): { columnIds: number[]; assignmentIds: number[] } {
+  const visited = new Set<number>();
+  const dependencies: number[] = [];
+  const assignmentIds = new Set<number>();
+
+  const collectDependencies = (colId: number) => {
+    if (visited.has(colId)) return;
+    visited.add(colId);
+
+    const col = gradebookController.getGradebookColumn(colId);
+    if (!col?.dependencies) return;
+
+    const deps = col.dependencies as GradebookColumnDependencies;
+    for (const assignmentId of deps.assignments ?? []) {
+      assignmentIds.add(assignmentId);
+    }
+    if (deps.gradebook_columns) {
+      for (const depId of deps.gradebook_columns) {
+        dependencies.push(depId);
+        collectDependencies(depId);
+      }
+    }
+  };
+
+  collectDependencies(columnId);
+  return { columnIds: [...new Set(dependencies)], assignmentIds: [...assignmentIds] };
+}
+
+/** For one assignment and review round: students with a review on their active submission, and how
+ * many of those reviews are released. */
+export type AssignmentReleaseCounts = { graded: number; released: number };
+
+/**
+ * Whether students can see the assignment grades a calculated column reads (#524), summed over
+ * every assignment it depends on, directly or through other columns. Assignments with no graded
+ * submission don't count. `unknown` means the summary hasn't loaded (or failed to).
+ */
+export type AssignmentDependencyRelease =
+  | { state: "none" }
+  | { state: "unknown" }
+  | { state: "released" | "not_released" | "mixed"; released: number; graded: number };
+
+/** Per-assignment, per-round release counts for the class, refreshed as reviews are released (staff only). */
+export function useAssignmentReleaseSummary(): AssignmentRoundReleaseSummary | null {
+  const gradebookController = useGradebookController();
+  const [summary, setSummary] = useState(gradebookController.assignmentReleaseSummary);
+  useEffect(() => {
+    const unsubscribe = gradebookController.subscribeToAssignmentReleaseSummary(() =>
+      setSummary(gradebookController.assignmentReleaseSummary)
+    );
+    setSummary(gradebookController.assignmentReleaseSummary);
+    return unsubscribe;
+  }, [gradebookController]);
+  return summary;
+}
+
+export function useAssignmentDependencyRelease(columnId: number): AssignmentDependencyRelease {
+  const gradebookController = useGradebookController();
+  const columns = gradebookController.gradebook_columns.rows;
+  const summary = useAssignmentReleaseSummary();
+  const expressionPrefix = useGradebookExpressionPrefix();
+  // The header can render before the assignments load; recompute when they arrive or change.
+  const assignments = useTableControllerTableValues(gradebookController.assignments_table);
+  // The (assignment, review round) pairs read by this column and every column it depends on.
+  const rounds = useMemo(
+    () =>
+      gradebookController.assignmentRoundsReadBy(
+        [columnId, ...collectColumnDependencyGraph(columnId, gradebookController).columnIds],
+        assignments
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [columnId, gradebookController, columns, expressionPrefix, assignments]
+  );
+  return useMemo(() => assignmentDependencyReleaseFor(rounds, summary), [rounds, summary]);
+}
+
+/**
+ * Whether every gradebook column a column depends on (transitively) is released to every student.
+ * Assignment dependencies are reported separately by useAssignmentDependencyRelease.
  */
 export function useAreAllDependenciesReleased(columnId: number): boolean {
   const gradebookController = useGradebookController();
   const column = gradebookController.gradebook_columns.rows.find((col) => col.id === columnId);
   const [dependenciesReleased, setDependenciesReleased] = useState(false);
 
-  // Get all dependency column IDs recursively
-  const allDependencyColumnIds = useMemo(() => {
-    const visited = new Set<number>();
-    const dependencies: number[] = [];
-
-    const collectDependencies = (colId: number) => {
-      if (visited.has(colId)) return;
-      visited.add(colId);
-
-      const col = gradebookController.getGradebookColumn(colId);
-      if (!col?.dependencies) return;
-
-      const deps = col.dependencies as GradebookColumnDependencies;
-      if (deps.gradebook_columns) {
-        for (const depId of deps.gradebook_columns) {
-          dependencies.push(depId);
-          collectDependencies(depId);
-        }
-      }
-    };
-
-    collectDependencies(columnId);
-    return [...new Set(dependencies)];
-  }, [columnId, gradebookController]);
+  // Get all dependency column IDs recursively.
+  const { columnIds: allDependencyColumnIds } = useMemo(
+    () => collectColumnDependencyGraph(columnId, gradebookController),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [columnId, gradebookController, column?.dependencies]
+  );
 
   // Function to check all dependencies
   const checkDependencies = useCallback(() => {
@@ -391,11 +531,13 @@ export function useAreAllDependenciesReleased(columnId: number): boolean {
       return;
     }
 
-    const allReleased = allDependencyColumnIds.every((depId) => {
-      const depColumn = gradebookController.getGradebookColumn(depId);
-      if (!depColumn) return false;
-      return depColumn.released;
-    });
+    // Only normal and staff-only leaves count (see leafDependencyColumnsReleased). Their per-student
+    // rows decide, so per-section release (column.released=false, all rows true) and per-section
+    // unrelease (column.released=true, some rows false) are both reflected.
+    const allReleased = leafDependencyColumnsReleased(
+      allDependencyColumnIds.map((depId) => gradebookController.getGradebookColumn(depId)),
+      (depId) => gradebookController.getStudentsForColumn(depId)
+    );
 
     setDependenciesReleased(allReleased);
   }, [column, allDependencyColumnIds, gradebookController]);
@@ -433,7 +575,7 @@ export function useAreAllDependenciesReleased(columnId: number): boolean {
 
   return dependenciesReleased;
 }
-class StudentGradebookController {
+export class StudentGradebookController {
   private _columnsForStudent: GradebookColumnStudent[] = [];
   private _profile_id: string;
   private _columnStudentSubscribers: Map<number, ((item: GradebookColumnStudent | undefined) => void)[]> = new Map();
@@ -469,6 +611,12 @@ class StudentGradebookController {
     this._unsubscribes.push(unsubscribe);
   }
 
+  private _incompleteValuesEqual(a: Json, b: Json): boolean {
+    if (a === b) return true;
+    if (a == null || b == null) return false;
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
+
   private _columnStudentSnapshotEqual(a: GradebookColumnStudent, b: GradebookColumnStudent): boolean {
     return (
       a.id === b.id &&
@@ -477,7 +625,11 @@ class StudentGradebookController {
       a.gradebook_column_id === b.gradebook_column_id &&
       a.is_recalculating === b.is_recalculating &&
       a.is_missing === b.is_missing &&
-      a.is_excused === b.is_excused
+      a.is_excused === b.is_excused &&
+      a.released === b.released &&
+      a.is_droppable === b.is_droppable &&
+      a.score_override_note === b.score_override_note &&
+      this._incompleteValuesEqual(a.incomplete_values, b.incomplete_values)
     );
   }
 
@@ -526,16 +678,8 @@ class StudentGradebookController {
   private _arraysEqual(a: GradebookColumnStudent[], b: GradebookColumnStudent[]): boolean {
     if (a.length !== b.length) return false;
 
-    // Simple check - compare by id and basic score fields
     for (let i = 0; i < a.length; i++) {
-      const aItem = a[i];
-      const bItem = b[i];
-      if (
-        aItem.id !== bItem.id ||
-        aItem.score !== bItem.score ||
-        aItem.score_override !== bItem.score_override ||
-        aItem.gradebook_column_id !== bItem.gradebook_column_id
-      ) {
+      if (!this._columnStudentSnapshotEqual(a[i], b[i])) {
         return false;
       }
     }
@@ -1424,6 +1568,19 @@ export class GradebookController {
 
   // Refetch tracking
   private _isAnyTableRefetching: boolean = false;
+  /** Per-assignment release counts (#524); null until the first fetch succeeds. */
+  private _assignmentReleaseSummary: AssignmentRoundReleaseSummary | null = null;
+  private _assignmentReleaseListeners = new Set<() => void>();
+  private _assignmentReleaseUnsubscribes: (() => void)[] = [];
+  // Refetches the summary 3 s after the last review, recalc-state or enrollment change, and at
+  // least every 15 s while they keep coming (a bulk recalculation would otherwise hold a plain
+  // debounce off).
+  private _assignmentReleaseRefresh = debounceWithMaxWait(
+    () => void this._fetchAssignmentReleaseSummary(),
+    3000,
+    15000
+  );
+  private _assignmentReleaseFetchSeq = 0;
   private _refetchStatusListeners: ((isRefetching: boolean) => void)[] = [];
   private _tableRefetchUnsubscribes: (() => void)[] = [];
 
@@ -1443,10 +1600,14 @@ export class GradebookController {
   public studentSubmissions: Map<string, Database["public"]["Views"]["active_submissions_for_class"]["Row"][]> =
     new Map();
 
+  private _client: SupabaseClient<Database>;
   private _assignments?: Assignment[];
   private _isInstructorOrGrader: boolean;
   /** Full prefix string prepended to every column render expression (from gradebooks.expression_prefix). */
   private _expression_prefix: string = "";
+  private _cachedGradingPolicyRaw: Json | null | undefined = undefined;
+  private _cachedGradingPolicy: GradebookGradingPolicyV1 | null = null;
+  private _cachedGradingPolicyLabelKey: string = "";
   readonly gradebook_id: number;
   readonly class_id: number;
 
@@ -1464,6 +1625,7 @@ export class GradebookController {
     initialGradebookRecords?: GradebookRecordsForStudent[] | null
   ) {
     const client = createClient();
+    this._client = client;
     this._isInstructorOrGrader = isInstructorOrGrader;
     this.gradebook_id = gradebook_id;
     this.class_id = class_id;
@@ -1472,7 +1634,8 @@ export class GradebookController {
       client,
       table: "gradebooks",
       query: client.from("gradebooks").select("*").eq("id", gradebook_id),
-      classRealTimeController
+      classRealTimeController,
+      enableAutoRefetch: true
     });
     this.gradebook_columns = new TableController({
       client,
@@ -1579,8 +1742,42 @@ export class GradebookController {
     this._expression_prefix = row?.expression_prefix ?? "";
   }
 
+  private _ensureGradingPolicyCache(): {
+    policy: GradebookGradingPolicyV1 | null;
+    labelKey: string;
+  } {
+    const raw = this.gradingPolicyRaw;
+    if (raw !== this._cachedGradingPolicyRaw) {
+      this._cachedGradingPolicyRaw = raw;
+      if (raw === null || raw === undefined) {
+        this._cachedGradingPolicy = null;
+        this._cachedGradingPolicyLabelKey = "";
+      } else {
+        const parsed = parseGradingPolicy(raw);
+        this._cachedGradingPolicy = parsed.ok ? parsed.value : null;
+        this._cachedGradingPolicyLabelKey =
+          parsed.ok && parsed.value
+            ? JSON.stringify({
+                tiers: parsed.value.tiers.map((t) => t.grade),
+                fallback_grade: parsed.value.fallback_grade ?? null
+              })
+            : "";
+      }
+    }
+    return {
+      policy: this._cachedGradingPolicy,
+      labelKey: this._cachedGradingPolicyLabelKey
+    };
+  }
+
+  private _gradingPolicyLabelKey(): string {
+    return this._ensureGradingPolicyCache().labelKey;
+  }
+
   private syncCellRenderersFromColumns(columns: GradebookColumn[]) {
     this._hydrateExpressionPrefixFromGradebookRows(this.gradebook_row.rows);
+    this._cachedGradingPolicyRaw = undefined;
+    const policyLabelKey = this._gradingPolicyLabelKey();
     const idSet = new Set(columns.map((c) => c.id));
     for (const id of this.cellRenderersByColumnId.keys()) {
       if (!idSet.has(id)) {
@@ -1589,7 +1786,7 @@ export class GradebookController {
       }
     }
     for (const col of columns) {
-      const sourceKey = this.fullRenderExpressionForColumn(col);
+      const sourceKey = `${this.fullRenderExpressionForColumn(col)}\0${policyLabelKey}`;
       if (this.cellRendererSourceKeysByColumnId.get(col.id) !== sourceKey) {
         this.cellRendererSourceKeysByColumnId.set(col.id, sourceKey);
         this.cellRenderersByColumnId.set(col.id, this.createRendererForColumn(col));
@@ -1620,7 +1817,69 @@ export class GradebookController {
     }
   }
 
+  public get assignmentReleaseSummary(): AssignmentRoundReleaseSummary | null {
+    return this._assignmentReleaseSummary;
+  }
+
+  /**
+   * Listen for changes to the per-assignment release counts. The first listener starts loading
+   * them (staff only), and they are refetched a few seconds after reviews change or gradebook rows
+   * are recalculated, which is what releasing a grading review does. The last listener stops it.
+   */
+  public subscribeToAssignmentReleaseSummary(listener: () => void): () => void {
+    this._assignmentReleaseListeners.add(listener);
+    if (this._assignmentReleaseListeners.size === 1) {
+      this._startAssignmentReleaseSummary();
+    }
+    return () => {
+      this._assignmentReleaseListeners.delete(listener);
+      if (this._assignmentReleaseListeners.size === 0) {
+        this._stopAssignmentReleaseSummary();
+      }
+    };
+  }
+
+  private _startAssignmentReleaseSummary() {
+    if (!this._isInstructorOrGrader) return;
+    void this._fetchAssignmentReleaseSummary();
+    const schedule = () => this._assignmentReleaseRefresh.schedule();
+    this._assignmentReleaseUnsubscribes = ASSIGNMENT_RELEASE_SUMMARY_REFRESH_TABLES.map((table) =>
+      this._classRealTimeController.subscribeToTable(table, schedule)
+    );
+  }
+
+  private _stopAssignmentReleaseSummary() {
+    this._assignmentReleaseUnsubscribes.forEach((unsubscribe) => unsubscribe());
+    this._assignmentReleaseUnsubscribes = [];
+    this._assignmentReleaseRefresh.cancel();
+    // A response still in flight is dropped.
+    this._assignmentReleaseFetchSeq++;
+  }
+
+  private async _fetchAssignmentReleaseSummary() {
+    const seq = ++this._assignmentReleaseFetchSeq;
+    const { data, error } = await createClient().rpc("gradebook_assignment_release_summary", {
+      p_class_id: this.class_id
+    });
+    if (seq !== this._assignmentReleaseFetchSeq) return;
+    if (error) {
+      // Keep the last good summary; the header falls back to its generic note while it is null.
+      Sentry.captureException(error);
+      return;
+    }
+    const summary = new Map<number, Map<string, AssignmentReleaseCounts>>();
+    for (const row of data ?? []) {
+      const byRound = summary.get(row.assignment_id) ?? new Map<string, AssignmentReleaseCounts>();
+      byRound.set(row.review_round, { graded: row.graded_count, released: row.released_count });
+      summary.set(row.assignment_id, byRound);
+    }
+    this._assignmentReleaseSummary = summary;
+    this._assignmentReleaseListeners.forEach((listener) => listener());
+  }
+
   close() {
+    this._stopAssignmentReleaseSummary();
+    this._assignmentReleaseListeners.clear();
     this.gradebook_row.close();
     this.gradebook_columns.close();
     this.gradebook_column_groups.close();
@@ -1654,6 +1913,74 @@ export class GradebookController {
   /** Expression prefix from `gradebooks.expression_prefix`, prepended to every column's render expression. */
   public get expressionPrefix() {
     return this._expression_prefix;
+  }
+
+  /** `gradebooks.grading_policy` as stored (unparsed); see `useGradebookGradingPolicy`. */
+  public get gradingPolicyRaw(): Json | null {
+    const rows = this.gradebook_row.rows;
+    return (rows.find((r) => r.id === this.gradebook_id) ?? rows[0])?.grading_policy ?? null;
+  }
+
+  /** Parsed `gradebooks.grading_policy`, or null when unset or invalid. */
+  public get gradingPolicy(): GradebookGradingPolicyV1 | null {
+    return this._ensureGradingPolicyCache().policy;
+  }
+
+  /**
+   * Replace `gradebooks.grading_policy` (null clears it). The policy is validated first, so an
+   * invalid ladder never reaches the database. Writing needs manage_gradebook: RLS refuses
+   * everyone else, and the refusal comes back as an error.
+   */
+  public async updateGradingPolicy(policy: GradebookGradingPolicyV1 | null): Promise<void> {
+    const parsed = parseGradingPolicy(policy);
+    if (!parsed.ok) throw new Error(`Invalid grading policy: ${parsed.error}`);
+    const nextPolicy = parsed.value;
+    // Validate and refresh stored dependencies for any column calling `grading_policy(...)`
+    // directly or through a reachable expression_prefix helper so changing or clearing the
+    // policy cannot introduce a cycle or leave stale DB deps.
+    const math = this._getSharedMath();
+    const policyExprCols = this.gradebook_columns.rows.filter(
+      (c) =>
+        c.score_expression &&
+        expressionUsesGradingPolicy({
+          parse: (source) => math.parse(source),
+          expr: c.score_expression,
+          expressionPrefix: this._expression_prefix
+        })
+    );
+    const depUpdates: Array<{ id: number; dependencies: Json }> = [];
+    for (const col of policyExprCols) {
+      let extracted: Record<string, number[]> | null;
+      try {
+        extracted = this.extractAndValidateDependencies(col.score_expression!, col.id, undefined, nextPolicy);
+      } catch (err) {
+        const msg = getUserFacingErrorMessage(err);
+        throw new Error(`Grading policy conflicts with column "${col.slug}": ${msg}`);
+      }
+      const nextDeps = (extracted ?? {}) as Json;
+      if (JSON.stringify(nextDeps) !== JSON.stringify(col.dependencies ?? {})) {
+        depUpdates.push({ id: col.id, dependencies: nextDeps });
+      }
+    }
+    const { error } = await this._client.rpc("gradebook_update_policy_with_dependencies", {
+      p_gradebook_id: this.gradebook_id,
+      p_grading_policy: (nextPolicy ?? null) as Json,
+      p_column_dependencies: depUpdates.map((u) => ({ id: u.id, dependencies: u.dependencies })) as unknown as Json
+    });
+    if (error) {
+      throw new Error(getUserFacingErrorMessage(error));
+    }
+    // The database transaction has already committed; keep post-commit refresh failures separate
+    // from save failures (e.g. if the controller closes while the RPC is in flight).
+    try {
+      await Promise.all([
+        this.gradebook_row.refetchByIds([this.gradebook_id]),
+        depUpdates.length > 0 ? this.gradebook_columns.refetchByIds(depUpdates.map((u) => u.id)) : Promise.resolve()
+      ]);
+      this.syncCellRenderersFromColumns(this.gradebook_columns.rows);
+    } catch {
+      // Server save succeeded; realtime or next load will resync local cache.
+    }
   }
 
   // Removed old subscription methods - use TableController directly
@@ -1874,6 +2201,10 @@ export class GradebookController {
         }
         return "Error";
       };
+      imports["grading_policy_label"] = (score: number | undefined) => {
+        if (score === undefined) return "(N/A)";
+        return policyNumericRankToGrade(this.gradingPolicy, score);
+      };
       const checkBreakpoints = [
         { score: 90, mark: "✔️+" },
         { score: 80, mark: "✔️" },
@@ -1902,74 +2233,42 @@ export class GradebookController {
     return this._sharedMath;
   }
 
-  public extractAndValidateDependencies(expr: string, column_id: number) {
+  /**
+   * The (assignment, review round) pairs the score expressions of `columnIds` read; see
+   * assignmentRoundsReadByColumns. Pass `assignments` from a subscription to assignments_table so
+   * the result follows the assignments as they load and change.
+   */
+  public assignmentRoundsReadBy(
+    columnIds: readonly number[],
+    assignments: readonly ExpressionDependencyCandidate[] = this.assignments_table.rows
+  ): { assignment_id: number; round: string | null }[] {
     const math = this._getSharedMath();
-    const exprNode = math.parse(expr);
-    const dependencies: Record<string, Set<number>> = {};
-    const errors: string[] = [];
-    const availableDependencies = {
-      assignments: this._assignments || [],
-      gradebook_columns: this.gradebook_columns.rows
-    };
-    exprNode.traverse((node: MathNode) => {
-      if (node.type === "FunctionNode") {
-        const functionName = (node as FunctionNode).fn.name;
-        if (functionName in availableDependencies) {
-          const args = (node as FunctionNode).args;
-          const argType = args[0].type;
-          if (argType === "ConstantNode") {
-            const argName = (args[0] as ConstantNode).value;
-            if (typeof argName === "string") {
-              const matching = availableDependencies[functionName as keyof typeof availableDependencies].filter((d) =>
-                minimatch(d.slug!, argName)
-              );
-              if (matching.length > 0) {
-                if (!(functionName in dependencies)) {
-                  dependencies[functionName] = new Set();
-                }
-                matching.forEach((d) => dependencies[functionName].add(d.id));
-              } else {
-                errors.push(`Invalid dependency: ${argName} for function ${functionName}`);
-              }
-            }
-          }
-        }
-      }
+    return assignmentRoundsReadByColumns({
+      parse: (source) => math.parse(source),
+      columnIds,
+      columns: this.gradebook_columns.rows,
+      assignments,
+      expressionPrefix: this._expression_prefix
     });
-    //Flatten the dependencies
-    const flattenedDependencies: Record<string, number[]> = {};
-    for (const [functionName, ids] of Object.entries(dependencies)) {
-      flattenedDependencies[functionName] = Array.from(ids);
-    }
-    if (flattenedDependencies.gradebook_columns) {
-      //Check for cycles between the columns
-      const checkForCycles = (visited_column_id: number) => {
-        if (errors.length > 0) return;
-        if (column_id === visited_column_id) {
-          errors.push(`Cycle detected in score expression`);
-          return;
-        }
-        const column = this.getGradebookColumn(visited_column_id);
-        if (column) {
-          const deps = column.dependencies as { gradebook_columns?: number[] };
-          if (deps && deps.gradebook_columns) {
-            for (const dependency of deps.gradebook_columns) {
-              checkForCycles(dependency);
-            }
-          }
-        }
-      };
-      for (const dependentColumn of flattenedDependencies.gradebook_columns) {
-        checkForCycles(dependentColumn);
-      }
-    }
-    if (errors.length > 0) {
-      throw new Error(errors.join("\n"));
-    }
-    if (Object.keys(flattenedDependencies).length === 0) {
-      return null;
-    }
-    return flattenedDependencies;
+  }
+
+  public extractAndValidateDependencies(
+    expr: string,
+    column_id: number,
+    expressionPrefix?: string,
+    policyOverride?: GradebookGradingPolicyV1 | null
+  ) {
+    const math = this._getSharedMath();
+    return extractAndValidateExpressionDependencies({
+      parse: (source) => math.parse(source),
+      expr,
+      columnId: column_id,
+      columns: this.gradebook_columns.rows,
+      assignments: this._assignments || [],
+      expressionPrefix: expressionPrefix ?? this._expression_prefix,
+      policy: policyOverride !== undefined ? policyOverride : this.gradingPolicy,
+      topics: this.gradebook_topics.rows
+    });
   }
 
   createRendererForColumn(column: GradebookColumn): (cell: RendererParams) => React.ReactNode {
@@ -1979,6 +2278,7 @@ export class GradebookController {
       const expr = math.parse(theRenderExpression);
       const compiled = expr.compile();
       const cache = new Map<string, string>();
+      let cachedPolicyKey = this._gradingPolicyLabelKey();
       const Renderer = (cell: RendererParams) => {
         try {
           if (cell.is_missing) {
@@ -1986,6 +2286,11 @@ export class GradebookController {
           }
           if ((cell.score_override ?? cell.score) === null || (cell.score_override ?? cell.score) === undefined) {
             return "-";
+          }
+          const policyKey = this._gradingPolicyLabelKey();
+          if (policyKey !== cachedPolicyKey) {
+            cache.clear();
+            cachedPolicyKey = policyKey;
           }
           const key = JSON.stringify(cell);
           if (cache.has(key)) {
@@ -2067,32 +2372,78 @@ export class GradebookController {
   ): Promise<void> {
     return this.table.updateGradebookEntry(gcs_id, updates);
   }
-  exportGradebook(courseController: CourseController, options?: { useRenderExpressions?: boolean }) {
+  async exportGradebook(
+    courseController: CourseController,
+    options?: { useRenderExpressions?: boolean; includePolicySummary?: boolean }
+  ) {
     const useRenderExpressions = options?.useRenderExpressions ?? false;
+    const includePolicySummary = Boolean(options?.includePolicySummary);
+    // Staff pages get no SSR prefetch, and the gradebook table loads class sections through its own
+    // query, so these controllers can be created by this very call. Reading list() before they are
+    // ready returns no rows, which exported an empty section for every student (#1465).
+    await Promise.all([
+      courseController.userRolesWithProfiles.readyPromise,
+      courseController.profiles.readyPromise,
+      courseController.classSections.readyPromise,
+      courseController.labSections.readyPromise,
+      courseController.tags.readyPromise
+    ]);
     const roster = courseController.getRosterWithUserInfo().data;
     const columns = [...this.gradebook_columns.rows];
     columns.sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0));
 
-    // Get class sections and lab sections for lookups
-    const classSections = courseController.classSections.list().data;
-    const labSections = courseController.listLabSections().data;
+    const classSectionNames = new Map(courseController.classSections.list().data.map((s) => [s.id, s.name]));
+    const labSectionNames = new Map(courseController.labSections.list().data.map((s) => [s.id, s.name]));
+    const tagNamesByProfile = new Map<string, string[]>();
+    for (const tag of courseController.tags.list().data) {
+      const names = tagNamesByProfile.get(tag.profile_id) ?? [];
+      names.push(tag.name);
+      tagNamesByProfile.set(tag.profile_id, names);
+    }
+
+    const activePolicy = includePolicySummary ? this.gradingPolicy : null;
+    const topics = activePolicy ? this.gradebook_topics.rows : [];
+    const compiledPolicy = activePolicy
+      ? compileGradingPolicy(
+          activePolicy,
+          columns.map((c) => ({
+            id: c.id,
+            slug: c.slug,
+            name: c.name,
+            max_score: c.max_score,
+            is_locked: c.is_locked,
+            closes_at: c.closes_at,
+            optional_for_completeness: c.optional_for_completeness,
+            topic_id: c.topic_id,
+            attempt_number: c.attempt_number,
+            scale: c.scale
+          })),
+          undefined,
+          topics
+        )
+      : null;
+    const exportNow = new Date();
 
     const result = [];
-    result.push(["Name", "Email", "SID", "Course Section", "Lab Section", "Tags", ...columns.map((col) => col.name)]);
+    result.push([
+      "Name",
+      "Email",
+      "SID",
+      "Class Section",
+      "Lab Section",
+      "Tags",
+      ...columns.map((col) => col.name),
+      ...(compiledPolicy ? ["Policy Earned", "Policy Highest Reachable", "Policy Without Bonuses", "Policy Flags"] : [])
+    ]);
     roster.forEach((student) => {
       if (student.disabled) return; //Skip dropped students
       const studentGradebookController = this.getStudentGradebookController(student.private_profile_id);
       const userProfile = courseController.profiles.getById(student.private_profile_id);
 
-      // Get section names
-      const classSection = classSections.find((s) => s.id === student.class_section_id);
-      const labSection = labSections.find((s) => s.id === student.lab_section_id);
-      const courseSectionName = classSection?.name ?? "";
-      const labSectionName = labSection?.name ?? "";
-
-      // Get tags for this student
-      const tags = courseController.getTagsForProfile(student.private_profile_id).data || [];
-      const tagNames = tags.map((tag) => tag.name).join(" ");
+      const classSectionName =
+        student.class_section_id != null ? (classSectionNames.get(student.class_section_id) ?? "") : "";
+      const labSectionName = student.lab_section_id != null ? (labSectionNames.get(student.lab_section_id) ?? "") : "";
+      const tagNames = (tagNamesByProfile.get(student.private_profile_id) ?? []).join(" ");
 
       const gradesForStudent = columns.map((col) => {
         const gradebookEntry = studentGradebookController.getGradesForStudent(col.id);
@@ -2111,14 +2462,47 @@ export class GradebookController {
         }
         return String(rendered);
       });
+
+      const policyCols: string[] = [];
+      if (compiledPolicy) {
+        const studentVals: Record<
+          string,
+          { score: number | null; score_override?: number | null; is_missing?: boolean; is_excused?: boolean }
+        > = {};
+        for (const col of columns) {
+          const entry = studentGradebookController.getGradesForStudent(col.id);
+          if (entry) {
+            studentVals[col.slug] = {
+              score: entry.score_override ?? entry.score ?? null,
+              score_override: entry.score_override ?? null,
+              is_missing: Boolean(entry.is_missing),
+              is_excused: Boolean(entry.is_excused)
+            };
+          }
+        }
+        const ev = compiledPolicy(studentVals, { now: exportNow, topics });
+        const flags: string[] = [];
+        if (ev.triageFlags.topUnreachable) flags.push("top_unreachable");
+        if (ev.triageFlags.bonusDependent) flags.push("bonus_dependent");
+        if (ev.triageFlags.capped) flags.push("capped");
+        if (ev.triageFlags.bonusMissed) flags.push("bonus_missed");
+        if (ev.triageFlags.hasMissingClosed) flags.push("missing_work");
+        if (ev.triageFlags.rescueEligible) flags.push("rescue_eligible");
+        if (ev.triageFlags.hasUnmet) flags.push("has_unmet");
+        if (ev.triageFlags.needsFollowup) flags.push("needs_followup");
+        if (ev.triageFlags.hasIndeterminate) flags.push("indeterminate");
+        policyCols.push(ev.earnedGrade, ev.headlineGrade, ev.baseHeadlineGrade, flags.join("; "));
+      }
+
       const row = [
         userProfile.data.name ?? "Unknown",
         student.users.email ?? "Unknown",
         student.users.sis_user_id,
-        courseSectionName,
+        classSectionName,
         labSectionName,
         tagNames,
-        ...gradesForStudent
+        ...gradesForStudent,
+        ...policyCols
       ];
       result.push(row);
     });

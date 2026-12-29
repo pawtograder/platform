@@ -9,7 +9,8 @@ import {
   insertPreBakedSubmission,
   loginAsUser,
   supabase,
-  TestingUser
+  TestingUser,
+  updateSubmissionReviewWithTargetScore
 } from "./TestingUtils";
 import { assertStudentPageAccessible } from "./axeStudentA11y";
 
@@ -80,17 +81,12 @@ test.beforeAll(async () => {
   });
   expect(commentError).toBeNull();
 
-  // Complete + release the review, pinning the displayed total (after the comment's recompute).
-  const { error } = await supabase
-    .from("submission_reviews")
-    .update({
-      released: true,
-      total_score: 85,
-      completed_at: new Date().toISOString(),
-      completed_by: instructor!.private_profile_id
-    })
-    .eq("id", sub.grading_review_id);
-  expect(error).toBeNull();
+  // Complete + release the review, pinning the displayed total via tweak so the recompute lands on 85.
+  await updateSubmissionReviewWithTargetScore(sub.grading_review_id, 85, {
+    released: true,
+    completed_at: new Date().toISOString(),
+    completed_by: instructor!.private_profile_id
+  });
 });
 
 test.afterEach(async ({ logMagicLinksOnFailure }) => {
@@ -269,7 +265,6 @@ test.describe("Student grade view", () => {
       .from("submission_reviews")
       .update({
         released: true,
-        total_score: 0,
         completed_at: new Date().toISOString(),
         completed_by: instructor!.private_profile_id
       })

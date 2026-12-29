@@ -65,12 +65,15 @@ test.describe("bug report recorder gating", () => {
     });
     await loginAsUser(page, offStudent, offCourse);
     // Five pages, listed and unlisted, by full load and by client navigation.
+    // Wait for each route's redirect/heading to commit before triggering the next transition
+    // so /office-hours' sole-queue router.replace and in-flight RSC fetches never collide.
     await page.goto(`/course/${offCourse.id}/discussion`);
     await clickNavLink(page, `/course/${offCourse.id}/office-hours`);
+    await page.waitForURL(new RegExp(`/course/${offCourse.id}/office-hours/\\d+$`));
     await clickNavLink(page, `/course/${offCourse.id}/gradebook`);
+    await expect(page.getByRole("heading", { level: 1, name: "Gradebook" })).toBeVisible();
     await clickNavLink(page, `/course/${offCourse.id}/assignments`);
-    // WebKit: the assignments page can still be finishing its own navigation, which would
-    // interrupt the goto below.
+    await expect(page.getByRole("heading", { level: 1, name: "Assignments" })).toBeVisible();
     await page.waitForLoadState("networkidle");
     await page.goto(`/course/${offCourse.id}/polls`);
     await page.evaluate(() => {
@@ -118,7 +121,7 @@ test.describe("bug report recorder gating", () => {
   test("A2: not recording on an unlisted route; the buffer has no events from one", async ({ page }) => {
     const scripts = collectScripts(page);
     await loginAsUser(page, onInstructor, onCourse);
-    const unlisted = `/course/${onCourse.id}/manage/course/lti`;
+    const unlisted = `/course/${onCourse.id}/manage/discussion-engagement`;
     await page.goto(unlisted);
     await page.waitForLoadState("networkidle");
     expect(await recorderDefined(page)).toBe(false);
@@ -131,7 +134,7 @@ test.describe("bug report recorder gating", () => {
     const replayId = await page.evaluate(() => window.__bugReportRecorder!.getReplayId());
 
     // Back to an unlisted route by client navigation: recording pauses.
-    await clickNavLink(page, `/course/${onCourse.id}/manage/assignments`);
+    await clickNavLink(page, `/course/${onCourse.id}/manage/gradebook`);
     await waitForRecorderState(page, "paused");
     const pausedFrom = await page.evaluate(() => Date.now());
     // Activity on the unlisted page that would otherwise be recorded.

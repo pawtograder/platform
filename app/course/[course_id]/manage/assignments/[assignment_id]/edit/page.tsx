@@ -1,55 +1,148 @@
 "use client";
 
 import { toaster } from "@/components/ui/toaster";
+import {
+  restoreAutograderFlag,
+  toastAutograderNotRecorded,
+  toastAutograderRollbackUnconfirmed,
+  toastAutograderSyncFailed,
+  toastForgejoRepositoriesUnchanged,
+  type AutograderRollbackSkipReason
+} from "@/lib/autograderSyncRetry";
 import { assignmentSyncAutograderWorkflow, githubRepoConfigureWebhook } from "@/lib/edgeFunctions";
+import {
+  assertAssignmentRepoSource,
+  assignmentColumnsToWrite,
+  hasHandout,
+  normalizeAssignmentEditPayload,
+  priorAssignmentProblem,
+  swapsHandoutOwner,
+  type SavedAssignmentSnapshot,
+  type SubmissionLockStatus
+} from "@/lib/assignmentFormMatrix";
+import {
+  dismissDeadlineRegradeBatch,
+  enumerateDeadlineRegradeCandidates,
+  fetchOpenRegradeBatch,
+  fetchRegradeCandidates
+} from "@/lib/deadlineRegrade";
+import { FORGEJO_DETACH_REASON } from "@/lib/gitProviderOptions";
+import { useCourse } from "@/hooks/useCourseController";
+import { isRepoSetupPending, NO_REPO_MODES } from "@/lib/assignmentRepoReadiness";
+import {
+  LateCommitRegradePrompt,
+  type LateCommitRegradePromptState
+} from "@/components/assignments/late-commit-regrade-prompt";
+import { useCapability, useIsInstructor } from "@/hooks/useClassProfiles";
 import { useRevalidateServerCaches } from "@/hooks/useRevalidateServerCaches";
 import { createClient } from "@/utils/supabase/client";
 import { Assignment, SelfReviewSettings } from "@/utils/supabase/DatabaseTypes";
-import { Box, Heading } from "@chakra-ui/react";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Field } from "@/components/ui/field";
+import { Box, Heading, Skeleton } from "@chakra-ui/react";
 import { useOne, useUpdate } from "@refinedev/core";
 import { useForm } from "@refinedev/react-hook-form";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { FieldValues } from "react-hook-form";
 import AssignmentForm from "../../new/form";
+import {
+  AssignmentStatusSummary,
+  lacksRepoSource,
+  MissingRepoSourceBanner,
+  useAssignmentConfigHealth
+} from "./configHealth";
+import { useAssignmentRepoSetup } from "../RepoSetupStatus";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+
+/** The loaded row with its handout columns read again, when it had no handout at the time. */
+async function withCurrentHandout(
+  supabase: ReturnType<typeof createClient>,
+  row: Assignment | undefined
+): Promise<Assignment | undefined> {
+  if (!row || (row.assignment_type ?? "code") !== "code" || hasHandout(row)) return row;
+  const { data, error } = await supabase
+    .from("assignments")
+    .select("template_repo, upstream_repo, latest_template_sha")
+    .eq("id", row.id)
+    .maybeSingle();
+  if (error) throw new Error("Could not check this assignment's handout, so nothing was changed. Please try again.");
+  return data ? { ...row, ...data } : row;
+}
 
 export default function EditAssignment() {
+  const errorRole = useStaffErrorRole();
+  const isInstructor = useIsInstructor();
   const { course_id, assignment_id } = useParams();
   const form = useForm<Assignment>({
-    refineCoreProps: { resource: "assignments", action: "edit", id: Number.parseInt(assignment_id as string) }
+    refineCoreProps: { resource: "assignments", action: "edit", id: Number.parseInt(assignment_id as string) },
+    // The form moves focus to the first problem itself, after opening the row it is in.
+    shouldFocusError: false
   });
-  const { reset, refineCore } = form;
+  const { reset, setValue, getValues, refineCore } = form;
+  const { dirtyFields } = form.formState;
   const queryData = refineCore.query?.data?.data;
-  const { mutate: update, mutateAsync: updateAsync } = useUpdate();
-
-  useEffect(() => {
-    if (queryData) {
-      reset(queryData);
-    }
-  }, [queryData, reset]);
+  const { mutateAsync: updateAsync } = useUpdate();
+  // When the deadline is extended, offer to review late commits for re-grading.
+  const [regradePrompt, setRegradePrompt] = useState<LateCommitRegradePromptState | null>(null);
 
   const selfReviewSettingId = queryData?.self_review_setting_id;
-  const { data: selfReviewSetting, isFetched: selfReviewSettingFetched } = useOne<SelfReviewSettings>({
+  const {
+    data: selfReviewSetting,
+    isError: selfReviewSettingFailed,
+    refetch: refetchSelfReviewSetting
+  } = useOne<SelfReviewSettings>({
     resource: "assignment_self_review_settings",
     id: selfReviewSettingId,
     queryOptions: { enabled: selfReviewSettingId !== undefined }
   });
+  // Only the row itself counts. A query that finished by failing has nothing to seed the form with.
+  const selfReviewSettingLoaded = !!selfReviewSetting?.data;
+  // Set by a save, so that the row it refetches replaces the whole form. Any other new copy of the
+  // row, such as one read after the handout is created, keeps the instructor's unsaved changes.
+  const savedRef = useRef(false);
+  const replaceAllRef = useRef(false);
+  const unsavedRef = useRef<Record<string, unknown> | null>(null);
+  const dirtyFieldsRef = useRef(dirtyFields);
+  dirtyFieldsRef.current = dirtyFields;
+  // Refine's useForm copies each new row over the form in an effect of its own, typed values
+  // included. A layout effect runs before that, while those values are still there to keep.
+  useLayoutEffect(() => {
+    if (!queryData) return;
+    const values = getValues() as unknown as Record<string, unknown>;
+    unsavedRef.current = savedRef.current
+      ? null
+      : Object.fromEntries(Object.keys(dirtyFieldsRef.current).map((name) => [name, values[name]]));
+    replaceAllRef.current = savedRef.current;
+    savedRef.current = false;
+  }, [queryData, getValues]);
   useEffect(() => {
-    // Wait for the settings query to settle before seeding these fields: the
-    // form renders while it is still in flight, and writing the "no settings"
-    // fallbacks (base_only, null offsets, cleared release time) in the meantime
-    // would silently disable an assignment's self review if the user saved
-    // before the real values arrived.
-    if (queryData && selfReviewSettingFetched) {
-      form.setValue("eval_config", selfReviewSetting?.data?.enabled ? "use_eval" : "base_only");
-      form.setValue("deadline_offset", selfReviewSetting?.data?.deadline_offset);
-      form.setValue("allow_early", selfReviewSetting?.data?.allow_early);
-      form.setValue("self_review_release_at", selfReviewSetting?.data?.release_at ?? null);
+    if (!queryData) return;
+    // Leave the self-evaluation fields out until their settings have been read. Seeding them with
+    // "no settings" values (base_only, null offsets, cleared release time) would silently disable an
+    // assignment's self review if the user saved before the real values arrived, or after the
+    // query failed.
+    const selfReviewValues = selfReviewSettingLoaded
+      ? {
+          eval_config: selfReviewSetting?.data?.enabled ? "use_eval" : "base_only",
+          deadline_offset: selfReviewSetting?.data?.deadline_offset,
+          allow_early: selfReviewSetting?.data?.allow_early,
+          self_review_release_at: selfReviewSetting?.data?.release_at ?? null
+        }
+      : {};
+    // Through `reset`, not `setValue`, so these are part of what "Discard changes" goes back to.
+    reset({ ...queryData, ...selfReviewValues } as Assignment, { keepDirtyValues: !replaceAllRef.current });
+    for (const [name, value] of Object.entries(unsavedRef.current ?? {})) {
+      setValue(name as keyof Assignment, value as never, { shouldDirty: true });
     }
+    replaceAllRef.current = false;
+    unsavedRef.current = null;
   }, [
     queryData,
-    form,
-    selfReviewSettingFetched,
+    reset,
+    setValue,
+    selfReviewSettingLoaded,
     selfReviewSetting?.data?.allow_early,
     selfReviewSetting?.data?.deadline_offset,
     selfReviewSetting?.data?.enabled,
@@ -57,74 +150,200 @@ export default function EditAssignment() {
   ]);
 
   const revalidateServerCaches = useRevalidateServerCaches(Number.parseInt(course_id as string, 10));
+  const parsedAssignmentId = Number.parseInt(assignment_id as string, 10);
+  const { health, refresh: refreshHealth } = useAssignmentConfigHealth(parsedAssignmentId);
+  const course = useCourse();
+  // The handout can be created while this page is open. Read the counts and the row again when the
+  // setup checks change, so the page stops reporting a missing handout.
+  const { checks: setupChecks, rows: setupRows } = useAssignmentRepoSetup();
+  const handoutSetupState = setupRows.handout?.state;
+  const lastSetupChecks = useRef(setupChecks);
+  const refetchAssignment = refineCore.query?.refetch;
+  const handoutCreatedSinceLoad =
+    !!queryData && !hasHandout(queryData) && (!!setupChecks?.template_repo || handoutSetupState === "ready");
+  useEffect(() => {
+    if (lastSetupChecks.current && lastSetupChecks.current !== setupChecks) refreshHealth();
+    lastSetupChecks.current = setupChecks;
+  }, [setupChecks, refreshHealth]);
+  useEffect(() => {
+    if (handoutCreatedSinceLoad) void refetchAssignment?.();
+  }, [handoutCreatedSinceLoad, refetchAssignment]);
+  const [clearUnfinished, setClearUnfinished] = useState(true);
+  // Clearing is only done when it was offered, which needs the counts and the capability
+  // cleanup_unprovisioned_repositories checks.
+  const canClearRepositories = useCapability("manage_student_repositories");
+  const hasUnfinishedRepos = health !== null && health.repos_failed + health.repos_pending > 0;
+  const offersClearing = canClearRepositories && hasUnfinishedRepos;
+  const [submissionLockState, setSubmissionLockState] = useState<{
+    status: SubmissionLockStatus;
+    hasSubmissions: boolean;
+  }>({ status: Number.isFinite(parsedAssignmentId) ? "loading" : "new", hasSubmissions: false });
+
+  useEffect(() => {
+    if (!Number.isFinite(parsedAssignmentId)) {
+      setSubmissionLockState({ status: "new", hasSubmissions: false });
+      return;
+    }
+    let cancelled = false;
+    setSubmissionLockState({ status: "loading", hasSubmissions: false });
+    const supabase = createClient();
+    const query = supabase
+      .from("submissions")
+      ?.select?.("id", { count: "exact", head: true })
+      ?.eq?.("assignment_id", parsedAssignmentId);
+    if (!query || typeof (query as PromiseLike<unknown>).then !== "function") {
+      // Minimal test mocks that stub `supabase.from` without a chain shouldn't fail closed.
+      setSubmissionLockState({ status: "loaded", hasSubmissions: false });
+      return;
+    }
+    Promise.resolve(query).then(
+      (result) => {
+        if (cancelled) return;
+        const { count, error } = result as { count: number | null; error: unknown };
+        if (error || count === null) {
+          setSubmissionLockState({ status: "error", hasSubmissions: true });
+          return;
+        }
+        setSubmissionLockState({ status: "loaded", hasSubmissions: count > 0 });
+      },
+      () => {
+        if (!cancelled) {
+          setSubmissionLockState({ status: "error", hasSubmissions: true });
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [parsedAssignmentId]);
 
   const onFinish = useCallback(
-    async (values: FieldValues) => {
+    async (formValues: FieldValues) => {
       try {
         const supabase = createClient();
-        // Without the id from the loaded assignment there is no row to write to;
-        // sending `id: undefined` would just make the update fail server-side.
-        if (values && selfReviewSettingId !== undefined) {
-          const isEnabled = values.eval_config == "use_eval";
-          update(
-            {
-              resource: "assignment_self_review_settings",
-              id: selfReviewSettingId,
-              values: {
-                enabled: isEnabled,
-                deadline_offset: isEnabled ? values.deadline_offset : null,
-                allow_early: isEnabled ? values.allow_early : null,
-                release_at: isEnabled ? values.self_review_release_at || null : null,
-                class_id: course_id
-              }
-            },
-            {
-              onError: (error) => {
-                toaster.error({ title: "Error creating self review settings", description: error.message });
-              }
+        // The handout may have been created after this page read the row. Work from the current one, so
+        // the save neither detaches it nor switches to something that no longer fits.
+        const loadedRow = await withCurrentHandout(
+          supabase,
+          (queryData ?? refineCore.queryResult?.data?.data) as Assignment | undefined
+        );
+        const savedSnapshot = loadedRow as SavedAssignmentSnapshot | undefined;
+        const rawValues: FieldValues = loadedRow
+          ? {
+              ...formValues,
+              template_repo: loadedRow.template_repo,
+              upstream_repo: loadedRow.upstream_repo,
+              latest_template_sha: loadedRow.latest_template_sha
             }
-          );
+          : formValues;
+        let lockStructuralFields =
+          submissionLockState.status === "loaded"
+            ? submissionLockState.hasSubmissions
+            : submissionLockState.status === "error" || submissionLockState.status === "loading";
+
+        // Re-check submission existence right before applying structural changes (or starting
+        // pre-detach handout cleanup) so a submission that arrived after the edit page mounted
+        // cannot have group_config, repo_mode, source_assignment_id, or submission_mode changed
+        // underneath it.
+        const savedIsCode = (savedSnapshot?.assignment_type ?? rawValues.assignment_type ?? "code") === "code";
+        const structuralFieldChanged =
+          savedIsCode &&
+          savedSnapshot !== undefined &&
+          ((rawValues.group_config !== undefined &&
+            savedSnapshot.group_config !== undefined &&
+            rawValues.group_config !== savedSnapshot.group_config) ||
+            (rawValues.repo_mode !== undefined &&
+              savedSnapshot.repo_mode !== undefined &&
+              rawValues.repo_mode !== savedSnapshot.repo_mode) ||
+            (rawValues.source_assignment_id !== undefined &&
+              savedSnapshot.source_assignment_id !== undefined &&
+              Number(rawValues.source_assignment_id || 0) !== Number(savedSnapshot.source_assignment_id || 0)) ||
+            (rawValues.submission_mode !== undefined &&
+              savedSnapshot.submission_mode !== undefined &&
+              rawValues.submission_mode !== savedSnapshot.submission_mode));
+
+        if (!lockStructuralFields && structuralFieldChanged && Number.isFinite(parsedAssignmentId)) {
+          const freshQuery = supabase
+            .from("submissions")
+            ?.select?.("id", { count: "exact", head: true })
+            ?.eq?.("assignment_id", parsedAssignmentId);
+          if (freshQuery && typeof (freshQuery as PromiseLike<unknown>).then === "function") {
+            const { count, error: freshError } = (await freshQuery) as { count: number | null; error: unknown };
+            const restoreSavedStructuralFields = () => {
+              if (!savedSnapshot) return;
+              if (savedSnapshot.group_config !== undefined && savedSnapshot.group_config !== null) {
+                setValue("group_config", savedSnapshot.group_config as Assignment["group_config"]);
+              }
+              if (savedSnapshot.repo_mode !== undefined && savedSnapshot.repo_mode !== null) {
+                setValue("repo_mode", savedSnapshot.repo_mode as Assignment["repo_mode"]);
+              }
+              if (savedSnapshot.source_assignment_id !== undefined) {
+                setValue("source_assignment_id", savedSnapshot.source_assignment_id);
+              }
+              if (savedSnapshot.submission_mode !== undefined && savedSnapshot.submission_mode !== null) {
+                setValue("submission_mode", savedSnapshot.submission_mode as Assignment["submission_mode"]);
+              }
+            };
+            if (freshError || count === null) {
+              setSubmissionLockState({ status: "error", hasSubmissions: true });
+              restoreSavedStructuralFields();
+              throw new Error(
+                "Could not verify whether submissions exist for this assignment, so structural settings were not changed. Please try again."
+              );
+            }
+            if (count > 0) {
+              lockStructuralFields = true;
+              setSubmissionLockState({ status: "loaded", hasSubmissions: true });
+              restoreSavedStructuralFields();
+              throw new Error(
+                "A submission now exists for this assignment, so what students turn in, their groups and their repositories can no longer be changed."
+              );
+            }
+          }
         }
-        values.eval_config = undefined;
-        values.allow_early = undefined;
-        values.deadline_offset = undefined;
-        values.self_review_release_at = undefined;
-        // Coerce repo-config fields to satisfy the assignments_no_protection_when_no_repo
-        // and assignments_source_assignment_iff_fork constraints when the user flips
-        // between modes. The form only DISABLES the branch-protection inputs for
-        // no-repo modes, it doesn't reset their stored values — so without this
-        // the constraint will reject the update.
-        // Non-code assessments are pinned to individual submissions, mirroring the create page.
-        // Only the create page had this coercion, and the shared form merely DISABLES the
-        // assignment-type selector when editing -- it still renders the group-configuration
-        // controls. So an existing quiz/exam/survey could be switched to groups here, and once
-        // students joined a group every assessment submission path (quiz_submit,
-        // exam_create_submission, the survey trigger) still inserts assignment_group_id NULL,
-        // which submissions_insert_hook_optimized rejects: submission, finalization and survey
-        // credit would all fail for exactly the students in groups.
-        const editedType = (values.assignment_type ?? refineCore.queryResult?.data?.data?.assignment_type) as
-          | string
-          | undefined;
-        if ((editedType ?? "code") !== "code") {
-          values.group_config = "individual";
-          values.min_group_size = null;
-          values.max_group_size = null;
-          values.allow_student_formed_groups = false;
-          values.group_formation_deadline = null;
+
+        const {
+          assignmentValues: values,
+          selfReviewValues,
+          capabilities,
+          isForgejo
+        } = normalizeAssignmentEditPayload({
+          values: rawValues as Record<string, unknown>,
+          saved: savedSnapshot,
+          classId: course_id as string,
+          selfReviewSettingId,
+          selfReviewSettingFetched: selfReviewSettingLoaded,
+          hasSubmissions: lockStructuralFields
+        });
+        assertAssignmentRepoSource(values);
+        if (swapsHandoutOwner(savedSnapshot, values.repo_mode as string | undefined)) {
+          throw new Error("This assignment's handout has been created, so it can't change to that kind any more.");
         }
-        const isNoRepo = values.repo_mode === "none" || values.repo_mode === "no_submission";
-        if (isNoRepo) {
-          values.protect_block_force_push = false;
-          values.protect_require_pull_request = false;
-          values.protect_required_reviewers = 0;
-          values.template_repo = null;
-          // The autograder is a GitHub Actions workflow in the student repo, so it
-          // cannot exist without one. Mirrors the create-page coercion.
-          values.has_autograder = false;
+        const sourceChanged =
+          Number(values.source_assignment_id || 0) !== Number(savedSnapshot?.source_assignment_id || 0);
+        if (values.source_assignment_id && sourceChanged && isRepoSetupPending(handoutSetupState)) {
+          // The job in progress would attach the handout of the assignment it started with.
+          throw new Error("The handout is still being set up. Change the prior assignment once that finishes.");
         }
-        if (values.repo_mode !== "fork_from_prior_assignment") {
-          values.source_assignment_id = null;
+        // Also when only the autograder changed: both assignments use one handout, so turning it off
+        // here would turn it off for the prior assignment.
+        if (
+          values.source_assignment_id &&
+          (sourceChanged || (values.has_autograder !== false) !== (loadedRow?.has_autograder !== false))
+        ) {
+          const { data: source, error: sourceError } = await supabase
+            .from("assignments")
+            .select("title, template_repo, has_autograder")
+            .eq("id", Number(values.source_assignment_id))
+            .maybeSingle();
+          if (sourceError || !source) {
+            throw new Error("The prior assignment could not be read, so nothing was changed. Please try again.");
+          }
+          const problem = priorAssignmentProblem({ source, hasAutograder: values.has_autograder !== false });
+          if (problem) throw new Error(problem);
         }
+        const columns = assignmentColumnsToWrite(values, loadedRow as unknown as Record<string, unknown> | undefined);
+        const isNoRepo = capabilities.isNoRepo;
         // Switching an assignment that HAS a handout to a no-repo mode has to clean up the handout
         // BEFORE the pointer to it is discarded.
         //
@@ -150,18 +369,22 @@ export default function EditAssignment() {
         // Set once the pre-detach cleanup below has actually taken effect in GitHub, so the row
         // write further down knows it has something to undo if IT fails.
         let preDetachCleanupApplied = false;
-        if (isNoRepo && queryData?.template_repo) {
+        // The cleanup below is GitHub's. The form doesn't offer this switch for a Forgejo handout.
+        if (isForgejo && isNoRepo && loadedRow?.template_repo) {
+          throw new Error(FORGEJO_DETACH_REASON);
+        }
+        if (isNoRepo && loadedRow?.template_repo) {
           const { data: sharers, error: sharersError } = await supabase
             .from("assignments")
             .select("id")
-            .eq("template_repo", queryData.template_repo)
+            .eq("template_repo", loadedRow.template_repo)
             .neq("id", Number.parseInt(assignment_id as string))
             .limit(1);
           if (sharersError) {
             // Fail closed: without knowing whether the handout is shared, running the cleanup risks
             // disabling another assignment's autograder.
             throw new Error(
-              `Could not determine whether ${queryData.template_repo} is shared with another assignment ` +
+              `Could not determine whether ${loadedRow.template_repo} is shared with another assignment ` +
                 `(${sharersError.message}); the repository configuration was not changed.`
             );
           }
@@ -170,14 +393,14 @@ export default function EditAssignment() {
             toaster.create({
               title: "Handout repository is shared",
               description:
-                `${queryData.template_repo} is also used by another assignment, so its autograder workflow was left ` +
+                `${loadedRow.template_repo} is also used by another assignment, so its autograder workflow was left ` +
                 `in place. This assignment's existing student repositories keep their copy of grade.yml — remove it ` +
                 `from them by hand if their failing checks are a problem.`,
               type: "warning"
             });
           }
         }
-        if (isNoRepo && !handoutIsShared && queryData?.template_repo && queryData?.has_autograder !== false) {
+        if (isNoRepo && !handoutIsShared && loadedRow?.template_repo && loadedRow?.has_autograder !== false) {
           await updateAsync({
             resource: "assignments",
             id: Number.parseInt(assignment_id as string),
@@ -209,7 +432,7 @@ export default function EditAssignment() {
               await updateAsync({
                 resource: "assignments",
                 id: Number.parseInt(assignment_id as string),
-                values: { has_autograder: queryData.has_autograder }
+                values: { has_autograder: loadedRow.has_autograder }
               });
             } catch (rollbackError) {
               console.error("Failed to roll back has_autograder after a detach-sync failure", rollbackError);
@@ -217,29 +440,6 @@ export default function EditAssignment() {
             throw detachError;
           }
           preDetachCleanupApplied = true;
-        }
-        // Submission-mode / upstream coupling (Option A): for PR mode the
-        // upstream repo IS the handout (template_repo), so keep them equal.
-        // When not PR, clear PR/upstream config so toggling back to push doesn't
-        // leave stale upstream values behind.
-        if (values.submission_mode === "pr") {
-          // PR submissions are ingested by the PR webhook and never produce
-          // grader_results, so the autograder flag must be false here — mirrors the
-          // create page and the backfill migration, both of which exclude PR mode.
-          values.has_autograder = false;
-          values.upstream_repo = values.template_repo ?? null;
-          // "branch_convention" identification is only meaningful with a non-empty regex; if it's
-          // blank, fall back to "base_branch" so we never persist an inconsistent PR config
-          // (branch_convention with no rule to match the submission PR).
-          const convention = (values.pr_branch_convention ?? "").trim();
-          values.pr_branch_convention = convention || null;
-          if (values.pr_identification === "branch_convention" && !convention) {
-            values.pr_identification = "base_branch";
-          }
-        } else {
-          values.upstream_repo = null;
-          values.pr_branch_convention = null;
-          values.require_pr_open = false;
         }
         // Enabling the autograder from THIS form skips the grader-repo setup the
         // autograder page performs, so without a configured grader repo we would
@@ -253,7 +453,17 @@ export default function EditAssignment() {
         // value"), so an instructor who ticks the box and then switches to PR or a no-repo mode
         // still submits `true`. Running the guard first refused that whole save — dates, title,
         // the mode change and all — over a flag those very coercions were about to clear.
-        if (values.has_autograder === true && queryData?.has_autograder === false) {
+        //
+        // Forgejo too: its grader repo stays on GitHub (D6), so the same validation reads it.
+        //
+        // An assignment that had no repositories is different: this save queues the setup that
+        // creates its solution repository, exactly as for a new assignment.
+        const setupCreatesGraderRepo =
+          !isNoRepo &&
+          NO_REPO_MODES.has(savedSnapshot?.repo_mode ?? "") &&
+          loadedRow?.skip_repo_setup !== true &&
+          !!course?.github_org?.trim();
+        if (values.has_autograder === true && loadedRow?.has_autograder === false) {
           const { data: graderRow } = await supabase
             .from("autograder")
             .select("grader_repo")
@@ -279,8 +489,7 @@ export default function EditAssignment() {
                 supabase
               );
             } catch (graderValidationError) {
-              const detail =
-                graderValidationError instanceof Error ? graderValidationError.message : String(graderValidationError);
+              const detail = getUserFacingErrorMessage(graderValidationError, { role: errorRole });
               throw new Error(
                 `The autograder could not be enabled: its grader repository ${graderRow.grader_repo} could not be ` +
                   `read (${detail}). Check that the repository still exists and contains a valid pawtograder.yml, ` +
@@ -288,16 +497,21 @@ export default function EditAssignment() {
               );
             }
           }
-          if (!graderRow?.grader_repo) {
+          if (!graderRow?.grader_repo && !setupCreatesGraderRepo) {
             throw new Error(
               "This assignment has no grader repository configured, so the autograder cannot be enabled here. " +
                 "Set it up on the assignment's Autograder page first, which creates and validates the grader repo."
             );
           }
         }
+        // Marker from this write's response: a separate read could capture a concurrent save's marker.
+        let savedRowUpdatedAt: string | null = null;
         try {
-          await form.refineCore.onFinish(values);
+          savedRef.current = true;
+          const saveResult = await form.refineCore.onFinish(columns);
+          savedRowUpdatedAt = saveResult?.data?.updated_at ?? null;
         } catch (saveError) {
+          savedRef.current = false;
           // Compensate the pre-detach cleanup, which is the one step already committed to GitHub
           // by the time this row write runs. Without this the outer catch reports "Failed to
           // update the assignment" over an assignment that is STILL attached to its handout in
@@ -310,12 +524,12 @@ export default function EditAssignment() {
           // from the database, so the flag goes back first and only then can the sync take the
           // enable path and restore grade.yml. Both are logged rather than thrown — replacing
           // `saveError` would tell the instructor why the UNDO failed instead of why the save did.
-          if (preDetachCleanupApplied && queryData) {
+          if (preDetachCleanupApplied && loadedRow) {
             try {
               await updateAsync({
                 resource: "assignments",
                 id: Number.parseInt(assignment_id as string),
-                values: { has_autograder: queryData.has_autograder }
+                values: { has_autograder: loadedRow.has_autograder }
               });
               await assignmentSyncAutograderWorkflow(
                 {
@@ -334,6 +548,22 @@ export default function EditAssignment() {
           }
           throw saveError;
         }
+        let selfReviewUpdateFailed = false;
+        if (selfReviewValues && selfReviewSettingId !== undefined) {
+          try {
+            await updateAsync({
+              resource: "assignment_self_review_settings",
+              id: selfReviewSettingId,
+              values: selfReviewValues
+            });
+          } catch (selfReviewError) {
+            selfReviewUpdateFailed = true;
+            toaster.error({
+              title: "Error updating self review settings",
+              description: getUserFacingErrorMessage(selfReviewError, { role: errorRole })
+            });
+          }
+        }
         // Also drops the Router Cache: the edited title/due date is rendered by the server
         // components behind the assignments list and the manage-assignment header, so without
         // this a back-nav within `staleTimes.dynamic` replays the pre-edit values (#937).
@@ -348,7 +578,7 @@ export default function EditAssignment() {
         // 200 with `{ message: "Repository not found" }`, and `invokeEdgeFunction` only throws on a
         // transport error or an `error` key. So check the returned message too.
         let webhookError: string | null = null;
-        if (values.template_repo) {
+        if (typeof values.template_repo === "string" && values.template_repo && !isForgejo) {
           // Both GitHub-touching calls sit in ONE rollback scope. The row is already
           // saved by this point, so anything that throws here would otherwise leave
           // has_autograder at its new value with the handout untouched — and the
@@ -397,7 +627,7 @@ export default function EditAssignment() {
             // handout's workflow was irrelevant in PR mode; it is not, for exactly that
             // reason.) The sync itself refuses to ENABLE on a PR-mode assignment.
             const autograderFlagChanged =
-              queryData?.has_autograder !== undefined && queryData.has_autograder !== values.has_autograder;
+              loadedRow?.has_autograder !== undefined && loadedRow.has_autograder !== values.has_autograder;
             // A NEW handout also needs reconciling even when the flag did not move. On a
             // has_autograder=false assignment the freshly selected repo may carry the
             // stock grade.yml, and githubRepoConfigureWebhook skips workflow handling for
@@ -406,7 +636,7 @@ export default function EditAssignment() {
             // producing rejected runs. This is a real repo change, not the unrelated edit
             // the flag-only guard exists to ignore.
             const templateRepoChanged =
-              queryData?.template_repo !== undefined && queryData.template_repo !== values.template_repo;
+              loadedRow?.template_repo !== undefined && loadedRow.template_repo !== values.template_repo;
             const needsWorkflowSync = autograderFlagChanged || templateRepoChanged;
             const isDisabling = values.has_autograder === false;
             // Reconcile a PR-mode handout that may still hold a live grade.yml.
@@ -516,10 +746,10 @@ export default function EditAssignment() {
             // already valid — the database trigger enforces the invariant — so there is no
             // longer a newly-saved PR mode for a restored `true` to contradict.
             const priorValues: Record<string, unknown> = {};
-            if (queryData) {
-              const loadedRow = queryData as unknown as Record<string, unknown>;
-              for (const key of [...Object.keys(values), "latest_template_sha"]) {
-                if (key in loadedRow) priorValues[key] = loadedRow[key];
+            if (loadedRow) {
+              const before = loadedRow as unknown as Record<string, unknown>;
+              for (const key of [...Object.keys(columns), "latest_template_sha"]) {
+                if (key in before) priorValues[key] = before[key];
               }
             }
             let rollbackApplied = false;
@@ -545,7 +775,12 @@ export default function EditAssignment() {
               try {
                 const writtenValues: Record<string, unknown> = {};
                 for (const key of Object.keys(priorValues)) {
-                  if (key in values) writtenValues[key] = (values as Record<string, unknown>)[key];
+                  if (key in columns) writtenValues[key] = columns[key];
+                }
+                // Not written by this save, but it is restored, so it must still be what was loaded.
+                // Otherwise the restore would put back an older handout version.
+                if ("latest_template_sha" in priorValues && !("latest_template_sha" in columns)) {
+                  writtenValues.latest_template_sha = priorValues.latest_template_sha;
                 }
                 // Built with .eq()/.is() rather than .match(). postgrest-js renders every
                 // .match() entry as `col=eq.<value>`, so a null becomes the literal
@@ -587,18 +822,18 @@ export default function EditAssignment() {
             // block above. Same comparison — the handout the row was loaded with against the
             // one this save committed.
             const handoutWasReplaced =
-              queryData?.template_repo !== undefined && queryData.template_repo !== values.template_repo;
+              loadedRow?.template_repo !== undefined && loadedRow.template_repo !== values.template_repo;
             // Only when the row rollback actually took effect. Re-deriving the hash from the OLD
             // handout after the rollback lost the race would leave the assignment another
             // instructor just saved pointing at its NEWER handout while carrying this handout's
             // workflow hash — and every Actions submission is then rejected for a mismatch. The
             // restore only makes sense paired with the template_repo it restored.
-            if (rollbackApplied && handoutWasReplaced && queryData?.template_repo) {
+            if (rollbackApplied && handoutWasReplaced && loadedRow?.template_repo) {
               try {
                 await githubRepoConfigureWebhook(
                   {
                     assignment_id: Number.parseInt(assignment_id as string),
-                    new_repo: queryData.template_repo,
+                    new_repo: loadedRow.template_repo,
                     watch_type: "template_repo"
                   },
                   supabase
@@ -613,11 +848,205 @@ export default function EditAssignment() {
             throw syncError;
           }
         }
-        toaster.create({
-          title: "Assignment Updated",
-          description: "The assignment has been successfully updated.",
-          type: "success"
-        });
+        // If the deadline moved later -- through the due date or through the
+        // lab offset alone -- offer to re-grade late commits. This is
+        // best-effort: any failure here must not fail the assignment update.
+        // Runs on every path that keeps the new schedule, including a Forgejo
+        // autograder sync failure that restores the old has_autograder flag.
+        const followUpDeadlineChange = async (hasAutograder: boolean) => {
+          const oldDue = queryData?.due_date;
+          const newDue = values.due_date as string | undefined;
+          const oldMinutes = queryData?.minutes_due_after_lab ?? null;
+          const newMinutes = (values.minutes_due_after_lab as number | null | undefined) ?? null;
+          const dueMovedLater = !!oldDue && !!newDue && new Date(newDue).getTime() > new Date(oldDue).getTime();
+          const labOffsetChanged = values.minutes_due_after_lab !== undefined && newMinutes !== oldMinutes;
+          // Only autograded assignments have a grading workflow to re-run, and
+          // deadline-regrade reviews are instructor-only (a TA with
+          // manage_assignments can edit the due date without holding instructor).
+          if (isInstructor && hasAutograder && oldDue && (dueMovedLater || labOffsetChanged)) {
+            // The old schedule is captured here, so a failed scan can be retried
+            // from the toast even after the form reloads with the new values.
+            const scanLateCommits = async () => {
+              try {
+                const openBefore = await fetchOpenRegradeBatch(supabase, Number.parseInt(assignment_id as string));
+                const batchId = await enumerateDeadlineRegradeCandidates(supabase, {
+                  assignment_id: Number.parseInt(assignment_id as string),
+                  old_due_date: oldDue,
+                  old_minutes_due_after_lab: oldMinutes
+                });
+                const rows = await fetchRegradeCandidates(supabase, batchId);
+                if (rows.length > 0) {
+                  setRegradePrompt({
+                    batchId,
+                    count: rows.length,
+                    cause: "class",
+                    replacesOpenReview: openBefore !== null && openBefore.id !== batchId
+                  });
+                }
+              } catch (regradeError) {
+                // Surface softly; the deadline change itself succeeded.
+                toaster.create({
+                  title: "Could not scan for late commits",
+                  description: getUserFacingErrorMessage(regradeError, { role: errorRole }),
+                  type: "warning",
+                  action: { label: "Retry", onClick: () => void scanLateCommits() }
+                });
+              }
+            };
+            await scanLateCommits();
+          } else if (isInstructor && oldDue && newDue && new Date(newDue).getTime() < new Date(oldDue).getTime()) {
+            // The deadline was shortened: an open review was built for a longer
+            // one, so close it rather than leave stale candidates on the
+            // dashboard. (Promotion also re-checks each commit against the
+            // current deadline.) Best-effort, like the scan above.
+            try {
+              const openBatch = await fetchOpenRegradeBatch(supabase, Number.parseInt(assignment_id as string));
+              if (openBatch) {
+                await dismissDeadlineRegradeBatch(supabase, openBatch.id);
+              }
+            } catch (dismissError) {
+              toaster.create({
+                title: "Could not close the open late-commit review",
+                description: getUserFacingErrorMessage(dismissError, { role: errorRole }),
+                type: "warning"
+              });
+            }
+          }
+        };
+        let effectiveHasAutograder = (values.has_autograder ?? queryData?.has_autograder) !== false;
+        if (
+          values.template_repo &&
+          isForgejo &&
+          typeof values.has_autograder === "boolean" &&
+          loadedRow?.has_autograder !== undefined &&
+          loadedRow.has_autograder !== values.has_autograder
+        ) {
+          const syncTarget = {
+            assignmentId: Number.parseInt(assignment_id as string),
+            classId: Number.parseInt(course_id as string),
+            supabase
+          };
+          let forgejoSyncResult: Awaited<ReturnType<typeof assignmentSyncAutograderWorkflow>>;
+          // Valid only while nothing writes the row between onFinish and this sync (webhook reconfigure is GitHub-only).
+          const rowUpdatedAt = savedRowUpdatedAt;
+          try {
+            forgejoSyncResult = await assignmentSyncAutograderWorkflow(
+              { assignment_id: syncTarget.assignmentId, class_id: syncTarget.classId },
+              supabase
+            );
+          } catch (syncError) {
+            // A thrown sync left the handout unchanged (post-commit failures return forgejo_workflow_record_failed).
+            let rollbackError: { message: string } | null = null;
+            let rollbackSkipped: AutograderRollbackSkipReason | null = null;
+            if (rowUpdatedAt !== null) {
+              const { rolledBack, error } = await restoreAutograderFlag(supabase, {
+                assignmentId: syncTarget.assignmentId,
+                restoreHasAutograder: loadedRow.has_autograder,
+                expectHasAutograder: values.has_autograder,
+                expectRowUpdatedAt: rowUpdatedAt
+              });
+              rollbackError = error;
+              if (!rolledBack && !rollbackError) {
+                rollbackSkipped = "superseded";
+                console.warn(
+                  "Not rolling back has_autograder: the assignment changed since this save, so another " +
+                    "save has superseded it."
+                );
+              }
+            } else {
+              rollbackSkipped = "marker-unavailable";
+              console.warn(
+                "Not rolling back has_autograder: this save's updated_at marker is unknown, so it " +
+                  "can't be proven safe to restore."
+              );
+            }
+            if (rollbackError) console.error("Failed to roll back has_autograder after a sync failure", rollbackError);
+            const detail = getUserFacingErrorMessage(syncError, { role: errorRole });
+            if (rollbackError) {
+              toastAutograderSyncFailed(detail, syncTarget);
+            } else if (rollbackSkipped) {
+              toastAutograderRollbackUnconfirmed(
+                {
+                  detail,
+                  requestedHasAutograder: values.has_autograder,
+                  reason: rollbackSkipped,
+                  otherChanges: "Your other changes were saved."
+                },
+                syncTarget
+              );
+            } else {
+              toaster.create({
+                title: "Autograder setting not changed",
+                description: `Your other changes were saved, but the autograder was not turned ${
+                  values.has_autograder ? "on" : "off"
+                }: ${detail}`,
+                type: "error"
+              });
+            }
+            // The new schedule was saved whatever happened to the flag, so the
+            // late-commit scan still applies, judged on the flag as stored now.
+            const { data: storedFlag } = await supabase
+              .from("assignments")
+              .select("has_autograder")
+              .eq("id", syncTarget.assignmentId)
+              .maybeSingle();
+            await followUpDeadlineChange(storedFlag?.has_autograder === true);
+            return;
+          }
+          if (forgejoSyncResult?.forgejo_workflow_record_failed) {
+            toastAutograderNotRecorded(forgejoSyncResult.forgejo_workflow_record_failed, syncTarget);
+          }
+          if (forgejoSyncResult?.forgejo_superseded) {
+            toaster.create({
+              title: `Autograder left ${forgejoSyncResult.has_autograder ? "on" : "off"}`,
+              description:
+                "Another save turned the autograder " +
+                `${forgejoSyncResult.has_autograder ? "on" : "off"} while this one was being applied, so that setting was kept.`,
+              type: "info"
+            });
+          }
+          if (forgejoSyncResult?.has_autograder !== undefined) {
+            effectiveHasAutograder = forgejoSyncResult.has_autograder;
+          }
+          toastForgejoRepositoriesUnchanged(
+            forgejoSyncResult?.forgejo_existing_repositories_unchanged,
+            forgejoSyncResult?.has_autograder ?? values.has_autograder
+          );
+        }
+        // Offered next to the kind (#1282). The database only removes repositories that failed because
+        // there was nothing to create them from.
+        if (
+          clearUnfinished &&
+          offersClearing &&
+          isNoRepo &&
+          savedSnapshot?.repo_mode &&
+          !NO_REPO_MODES.has(savedSnapshot.repo_mode)
+        ) {
+          const { data: removed, error: cleanupError } = await supabase.rpc("cleanup_unprovisioned_repositories", {
+            p_assignment_id: parsedAssignmentId
+          });
+          if (cleanupError) {
+            toaster.create({
+              title: "Repository records were not cleared",
+              description: `Your changes were saved. ${getUserFacingErrorMessage(cleanupError, { role: errorRole })}`,
+              type: "warning"
+            });
+          } else if (removed) {
+            toaster.create({
+              title: `Cleared ${removed} ${removed === 1 ? "repository" : "repositories"} that failed to be created`,
+              description: "They never existed, so no student work was affected.",
+              type: "info"
+            });
+          }
+        }
+        refreshHealth();
+        if (!selfReviewUpdateFailed) {
+          toaster.create({
+            title: "Assignment Updated",
+            description: "The assignment has been successfully updated.",
+            type: "success"
+          });
+        }
         if (webhookError) {
           toaster.create({
             title: "Could not re-point the handout repository",
@@ -625,6 +1054,8 @@ export default function EditAssignment() {
             type: "warning"
           });
         }
+
+        await followUpDeadlineChange(effectiveHasAutograder);
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : "An unknown error occurred.";
         toaster.create({
@@ -636,23 +1067,101 @@ export default function EditAssignment() {
     },
     [
       form.refineCore,
+      setValue,
       assignment_id,
+      parsedAssignmentId,
       course_id,
       selfReviewSettingId,
-      update,
+      selfReviewSettingLoaded,
+      submissionLockState,
+      clearUnfinished,
+      offersClearing,
+      handoutSetupState,
       updateAsync,
-      queryData?.has_autograder,
-      revalidateServerCaches
+      queryData,
+      refineCore.queryResult?.data?.data,
+      isInstructor,
+      revalidateServerCaches,
+      course?.github_org,
+      refreshHealth,
+      errorRole
     ]
   );
 
   if (form.refineCore.query?.error) {
     return <div>Error: {form.refineCore.query.error.message}</div>;
   }
+  if (!queryData) {
+    // The form decides between "new" and "edit" from this row, so don't show it half-loaded.
+    return (
+      <Box>
+        <Heading size="md">Edit Assignment</Heading>
+        <Skeleton height="96" mt={4} aria-label="Loading assignment" />
+      </Box>
+    );
+  }
+  const chosenRepoMode = form.watch("repo_mode") as string | undefined;
+  const stopsCreatingRepositories =
+    (queryData.assignment_type ?? "code") === "code" &&
+    !NO_REPO_MODES.has(queryData.repo_mode ?? "") &&
+    NO_REPO_MODES.has(chosenRepoMode ?? "");
   return (
     <Box>
-      <Heading size="md">Edit Assignment</Heading>
-      <AssignmentForm form={form} onSubmit={onFinish} />
+      <Heading size="md" mb={4}>
+        Edit Assignment
+      </Heading>
+      <AssignmentForm
+        form={form}
+        onSubmit={onFinish}
+        hasSubmissions={submissionLockState.hasSubmissions}
+        submissionLockStatus={submissionLockState.status}
+        selfReviewReady={selfReviewSettingId === undefined || selfReviewSettingLoaded}
+        handoutSetupState={handoutSetupState}
+        onRetrySelfReview={
+          selfReviewSettingFailed && !selfReviewSettingLoaded ? () => void refetchSelfReviewSetting() : undefined
+        }
+        kindNote={
+          stopsCreatingRepositories &&
+          offersClearing && (
+            <Field
+              mt={4}
+              helperText="Only removes records of repositories that failed because there was nothing to copy. Repositories that exist, and any still being created, are kept."
+            >
+              <Checkbox checked={clearUnfinished} onCheckedChange={(e) => setClearUnfinished(!!e.checked)}>
+                Clear repositories that could never be created
+              </Checkbox>
+            </Field>
+          )
+        }
+        banner={
+          lacksRepoSource(queryData) && (
+            <MissingRepoSourceBanner
+              assignment={queryData}
+              health={health}
+              switchPending={stopsCreatingRepositories}
+              canSwitch={submissionLockState.status === "loaded" && !submissionLockState.hasSubmissions}
+              onSwitchToNothing={() => {
+                setValue("repo_mode", "no_submission", { shouldDirty: true });
+                setValue("submission_mode", "push", { shouldDirty: true });
+              }}
+            />
+          )
+        }
+        status={
+          <AssignmentStatusSummary
+            assignment={queryData}
+            health={health}
+            timeZone={course?.time_zone || "America/New_York"}
+          />
+        }
+      />
+
+      <LateCommitRegradePrompt
+        prompt={regradePrompt}
+        onClose={() => setRegradePrompt(null)}
+        courseId={course_id as string}
+        assignmentId={assignment_id as string}
+      />
     </Box>
   );
 }

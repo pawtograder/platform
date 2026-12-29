@@ -4,6 +4,7 @@ import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import DiscordMembershipStatusAlerts from "@/components/discord/membership-status-alerts";
 import { toaster } from "@/components/ui/toaster";
 import { useCourse } from "@/hooks/useCourseController";
+import { sectionTimeZoneLabel } from "@/lib/timezoneUtils";
 import { createClient } from "@/utils/supabase/client";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 import { Accordion, Badge, Box, Collapsible, Container, Flex, Heading, Icon, List, Text } from "@chakra-ui/react";
@@ -12,6 +13,8 @@ import { AlertCircle, CheckCircle, ChevronDown, ChevronRight, ChevronUp, XCircle
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 import EnrollmentsTable from "./enrollmentsTable";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 type ClassWithSyncStatus = GetResult<
   Database["public"],
@@ -161,6 +164,7 @@ function SyncStatusIndicator({ syncStatus }: { syncStatus: SisSyncStatus }) {
 }
 
 function LinkedSectionsTab() {
+  const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
   const [classWithSyncStatus, setClassWithSyncStatus] = useState<ClassWithSyncStatus>();
   const [isAccordionOpen, setIsAccordionOpen] = useState(false);
@@ -197,7 +201,7 @@ function LinkedSectionsTab() {
         }
       } catch (exception) {
         // Handle any thrown exceptions
-        const errorMessage = exception instanceof Error ? exception.message : String(exception);
+        const errorMessage = getUserFacingErrorMessage(exception, { role: errorRole });
         toaster.create({
           title: "Error fetching section sync status",
           description: `Unexpected error: ${errorMessage}`,
@@ -206,7 +210,7 @@ function LinkedSectionsTab() {
       }
     };
     fetchSections();
-  }, [course_id]);
+  }, [course_id, errorRole]);
 
   const syncStatusForClassSection = useCallback(
     (section: { id: number }) => {
@@ -502,7 +506,11 @@ function LinkedSectionsTab() {
                           {section.name} - CRN: {section.sis_crn}
                         </Text>
                         <Text fontSize="xs" color="fg.muted">
-                          {section.meeting_times}, {section.meeting_location}
+                          {section.meeting_times}
+                          {section.meeting_times &&
+                            sectionTimeZoneLabel(section.time_zone, classWithSyncStatus?.time_zone) &&
+                            ` ${sectionTimeZoneLabel(section.time_zone, classWithSyncStatus?.time_zone)}`}
+                          , {section.meeting_location}
                         </Text>
                       </Box>
                       {syncStatus ? (
@@ -533,7 +541,18 @@ function LinkedSectionsTab() {
                         </Text>
                         {(section.meeting_times || section.meeting_location) && (
                           <Text fontSize="xs" color="fg.muted">
-                            {[section.meeting_times, section.meeting_location].filter(Boolean).join(", ")}
+                            {[
+                              section.meeting_times &&
+                                [
+                                  section.meeting_times,
+                                  sectionTimeZoneLabel(section.time_zone, classWithSyncStatus?.time_zone)
+                                ]
+                                  .filter(Boolean)
+                                  .join(" "),
+                              section.meeting_location
+                            ]
+                              .filter(Boolean)
+                              .join(", ")}
                           </Text>
                         )}
                       </Box>

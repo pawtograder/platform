@@ -15,7 +15,11 @@ Sentry.init({
     process.env.VERCEL_GIT_COMMIT_SHA ??
     process.env.NEXT_PUBLIC_GIT_COMMIT_SHA ??
     process.env.npm_package_version,
-  // environment: process.env.SENTRY_ENVIRONMENT ?? process.env.VERCEL_ENV ?? process.env.NODE_ENV, This should probably be Deno or something
+  environment:
+    process.env.SENTRY_ENVIRONMENT ||
+    process.env.NEXT_PUBLIC_SENTRY_ENVIRONMENT ||
+    process.env.VERCEL_ENV ||
+    process.env.NODE_ENV,
   // An array ADDS to the SDK's default integrations; it doesn't replace them. The edge defaults
   // (fetch and console breadcrumbs among them) leave RequestData out unless sendDefaultPii is on,
   // while the auto-wrapped middleware puts the whole request, session cookie included, where

@@ -1,4 +1,6 @@
 "use client";
+import { useAssignmentController } from "@/hooks/useAssignment";
+import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { Alert } from "@/components/ui/alert";
 import Link from "@/components/ui/link";
 import { SpokenValue } from "@/components/ui/spoken-value";
@@ -31,6 +33,7 @@ import { GraderResultTestExtraData, PyretReplConfig } from "@/utils/supabase/Dat
 import { useErrorPinMatches } from "@/hooks/useErrorPinMatches";
 import { ErrorPinCallout } from "@/components/discussion/ErrorPinCallout";
 import { AIHelpSubmissionErrorButton } from "@/components/ai-help/AIHelpSubmissionErrorButton";
+import { submissionExpectsAutograder } from "@/lib/assignmentAutograder";
 import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { TestResultOutput, format_basic_output } from "@/components/submission-results/TestResultOutput";
 import { GenericBuildError } from "@/components/submission-results/GenericBuildError";
@@ -212,6 +215,7 @@ function PyretRepl({
 }
 
 export default function GraderResults() {
+  const repoHost = useRepoWebHost(useAssignmentController().assignment.git_provider);
   const { submissions_id } = useParams();
   const { query } = useShow<SubmissionWithGraderResultsAndErrors>({
     resource: "submissions",
@@ -271,8 +275,8 @@ export default function GraderResults() {
           {hasUserVisibleErrors ? (
             <Alert title="Submission Error" status="error" role="alert" p={4} mb={4}>
               An error occurred while processing your submission. Your code has been submitted to{" "}
-              <Link href={`https://github.com/${query.data.data.repository}`}>your GitHub repository</Link>, but the
-              autograder encountered issues.
+              <Link href={repoWebUrl(repoHost, query.data.data.repository)}>your repository</Link>, but the autograder
+              encountered issues.
               {userVisibleErrors.map((error) => {
                 const errorMessage = error.name;
                 let errorDetails = null;
@@ -330,7 +334,7 @@ export default function GraderResults() {
             <Alert title="Submission Processing Error" status="warning" role="alert" p={4} mb={4}>
               {hasActionsRun ? "The autograder reported a problem" : "There was a problem recording this submission"},
               but the detailed message is only visible to course staff. Your code was still pushed to{" "}
-              <Link href={`https://github.com/${query.data.data.repository}`}>your GitHub repository</Link>.
+              <Link href={repoWebUrl(repoHost, query.data.data.repository)}>your repository</Link>.
               <Box mt={4}>
                 <Text fontSize="sm">
                   {hasActionsRun ? (
@@ -395,31 +399,12 @@ export default function GraderResults() {
     );
   }
   if (!query.data.data.grader_results) {
-    // No autograder result for this submission. Decide per SUBMISSION first, not from the
-    // assignment's current has_autograder: that flag is mutable while submissions are
-    // historical, so keying only off it leaves a push-direct submission stuck on
-    // "Autograder has not finished running" forever once the autograder is re-enabled.
-    // Channels that never produce grader results: upload, manual entry, a PR submission,
-    // or a push-direct submission (run_number 0 — no Actions run backs it). The
-    // assignment flag is only the fallback for an Actions-backed submission with no result
-    // yet. This picks the empty-state copy only; a submission that DOES have
-    // grader_results always renders them below, regardless of the flag.
-    const via = query.data.data.submitted_via;
-    const submissionCannotHaveResults =
-      via === "upload" ||
-      via === "manual" ||
-      via === "pr" ||
-      (via === "git" && (query.data.data.run_number ?? 0) === 0);
-    // An Actions-backed submission still in flight (run_number > 0, no grader_results)
-    // must NOT be shown as manual grading just because the assignment's flag has since
-    // been turned off: the backend deliberately lets a workflow dispatched before the
-    // disable finish, so results are still coming. Only the channel check, which is
-    // per-submission, can rule results out.
-    const dispatchedActionsRunPending = hasActionsRun;
-    if (
-      submissionCannotHaveResults ||
-      (query.data.data.assignments?.has_autograder === false && !dispatchedActionsRunPending)
-    ) {
+    // No autograder result for this submission. Uses the shared submissionExpectsAutograder
+    // helper (which checks per-submission channel metadata first, preserves in-flight Actions
+    // runs even if has_autograder was toggled off, and falls back to assignment config).
+    // This picks the empty-state copy only; a submission that DOES have grader_results always
+    // renders them below, regardless of the flag.
+    if (!submissionExpectsAutograder(query.data.data, query.data.data.assignments)) {
       return (
         <Container>
           <Box p={4} margin={{ base: "2", lg: "4" }}>

@@ -44,24 +44,41 @@ type StudentGrade = {
 let column: GradebookColumn;
 let columns: GradebookColumn[];
 const noGroups: never[] = [];
+const noPolicy = { policy: null, raw: null, error: null };
 let studentGrade: StudentGrade | undefined;
 let submissionStatus: { status: string };
-let controller: { columns: GradebookColumn[]; getRendererForColumn: () => (...args: unknown[]) => string };
+let controller: {
+  columns: GradebookColumn[];
+  getRendererForColumn: () => (...args: unknown[]) => string;
+  subscribeColumnsForStudent: () => () => void;
+  getGradebookColumnStudent: () => unknown;
+};
 let whatIfController: {
   setWhatIfGrade: () => void;
   clearGrade: () => void;
   getIncompleteValues: () => undefined;
+  subscribe: () => () => void;
+  getGrade: () => undefined;
 };
 
 jest.mock("@/hooks/useGradebook", () => ({
   useGradebookColumns: () => columns,
   useGradebookColumnGroups: () => noGroups,
   useGradebookTopics: () => noGroups,
+  // No ladder: these tests cover a traditional gradebook.
+  useGradebookGradingPolicy: () => noPolicy,
   useGradebookColumn: () => column,
   useGradebookColumnStudent: () => studentGrade,
   useGradebookController: () => controller,
+  useAssignmentIdsForColumn: () => [],
   useLinkToAssignment: () => null,
   useSubmissionIDForColumn: () => submissionStatus
+}));
+
+// The feedback provider fetches over Supabase and listens on realtime; these tests cover rendering only.
+jest.mock("@/hooks/useStudentSubmissionFeedback", () => ({
+  StudentSubmissionFeedbackProvider: ({ children }: { children?: unknown }) => children,
+  useAssignmentFeedbackSummary: () => undefined
 }));
 
 // These tests exercise the slug-prefix grouping, i.e. a course with stored column groups off.
@@ -121,7 +138,12 @@ function renderGradebook() {
 function useColumn(next: GradebookColumn) {
   column = next;
   columns = [next];
-  controller = { columns, getRendererForColumn: () => () => "A-" };
+  controller = {
+    columns,
+    subscribeColumnsForStudent: () => () => {},
+    getGradebookColumnStudent: () => studentGrade,
+    getRendererForColumn: () => () => "A-"
+  };
 }
 
 beforeEach(() => {
@@ -131,7 +153,9 @@ beforeEach(() => {
   whatIfController = {
     setWhatIfGrade: () => {},
     clearGrade: () => {},
-    getIncompleteValues: () => undefined
+    getIncompleteValues: () => undefined,
+    subscribe: () => () => {},
+    getGrade: () => undefined
   };
 });
 

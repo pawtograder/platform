@@ -98,6 +98,12 @@ async function openExamSubmission(page: Page, options?: { label: string; points:
  * option's visible item (the label wrapping the indicator and text). A forced `.check()` on the
  * visually hidden input does not toggle it on WebKit.
  */
+async function tickCheck(page: Page, label: RegExp) {
+  // Same reason as pickOption: click the check's visible root (its label), not the hidden input.
+  await page.locator('[data-scope="checkbox"][data-part="root"]').filter({ hasText: label }).first().click();
+  await expect(page.getByRole("checkbox", { name: label })).toBeChecked();
+}
+
 async function pickOption(page: Page, label: RegExp) {
   await page.locator('[data-scope="radio-group"][data-part="item"]').filter({ hasText: label }).click();
   await expect(page.getByRole("radio", { name: label })).toBeChecked();
@@ -107,7 +113,7 @@ test.describe("Exam check points", () => {
   test("a grader can give part of an exam question's points", async ({ page }) => {
     const { gradingReviewId } = await openExamSubmission(page);
 
-    await page.getByRole("checkbox", { name: /Item 1/ }).check({ force: true });
+    await tickCheck(page, /Item 1/);
     await page.getByLabel("Points for Item 1").fill("6");
     await page.getByRole("button", { name: "Add Check" }).click();
 
@@ -168,7 +174,7 @@ test.describe("Exam check points", () => {
   test("a check the instructor added has no points box", async ({ page }) => {
     await openExamSubmission(page);
 
-    await page.getByRole("checkbox", { name: /Showed work/ }).check({ force: true });
+    await tickCheck(page, /Showed work/);
     await expect(page.getByRole("button", { name: "Add Check" })).toBeVisible();
     await expect(page.getByLabel(/Points for/)).toHaveCount(0);
   });

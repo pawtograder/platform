@@ -65,6 +65,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   // UNCERTAIN: extension or late-token use can reveal an accommodation; grade blocks it rather than matching it
   "assignment_due_date_exceptions.hours": "grade",
   "assignment_due_date_exceptions.id": "none",
+  // Whether finalize_submission_early wrote the row; the hours and minutes beside it stay grade.
+  "assignment_due_date_exceptions.is_early_finalization": "none",
   // UNCERTAIN: extension or late-token use can reveal an accommodation; grade blocks it rather than matching it
   "assignment_due_date_exceptions.minutes": "grade",
   "assignment_due_date_exceptions.note": "free_text",
@@ -87,6 +89,23 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "assignment_group_join_request.id": "none",
   "assignment_group_join_request.profile_id": "none",
   "assignment_group_join_request.status": "none",
+  // Staff-only per-assignment grading automation policy (manage_review_assignments RLS)
+  "assignment_grading_policies.assignee_pool": "none",
+  "assignment_grading_policies.assignment_id": "none",
+  "assignment_grading_policies.class_id": "none",
+  "assignment_grading_policies.created_at": "none",
+  "assignment_grading_policies.enabled": "none",
+  "assignment_grading_policies.exclude_from_reminders": "none",
+  "assignment_grading_policies.grader_subset_profile_ids": "none",
+  "assignment_grading_policies.last_assigned_count": "none",
+  // May embed deleted grading profile name (staff-authored free text)
+  "assignment_grading_policies.last_error": "free_text",
+  "assignment_grading_policies.last_run_at": "none",
+  "assignment_grading_policies.last_unassigned_count": "none",
+  "assignment_grading_policies.next_check_at": "none",
+  "assignment_grading_policies.profile_id": "none",
+  "assignment_grading_policies.review_due_hours": "none",
+  "assignment_grading_policies.updated_at": "none",
   "assignment_groups.assignment_id": "none",
   "assignment_groups.class_id": "none",
   "assignment_groups.created_at": "none",
@@ -132,6 +151,28 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "assignment_overview.release_date": "none",
   "assignment_overview.suggested_due_date": "none",
   "assignment_overview.title": "none",
+  "assignment_repo_setup.assignment_id": "none",
+  "assignment_repo_setup.attempts": "none",
+  "assignment_repo_setup.claim_token": "none",
+  "assignment_repo_setup.claimed_by": "none",
+  "assignment_repo_setup.claimed_until": "none",
+  "assignment_repo_setup.class_id": "none",
+  "assignment_repo_setup.completed_at": "none",
+  "assignment_repo_setup.created_at": "none",
+  "assignment_repo_setup.failures": "none",
+  "assignment_repo_setup.generation": "none",
+  "assignment_repo_setup.id": "none",
+  "assignment_repo_setup.kind": "none",
+  "assignment_repo_setup.last_attempt_at": "none",
+  // Upstream GitHub/Forgejo errors can echo usernames or emails, matching repositories.creation_error.
+  "assignment_repo_setup.last_error": "free_text",
+  "assignment_repo_setup.last_error_at": "none",
+  "assignment_repo_setup.log_id": "none",
+  "assignment_repo_setup.managed_repo_full_name": "none",
+  "assignment_repo_setup.repo_full_name": "none",
+  "assignment_repo_setup.started_at": "none",
+  "assignment_repo_setup.state": "none",
+  "assignment_repo_setup.updated_at": "none",
   "assignment_self_review_settings.allow_early": "none",
   "assignment_self_review_settings.class_id": "none",
   "assignment_self_review_settings.deadline_offset": "none",
@@ -180,6 +221,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "assignments.self_review_rubric_id": "none",
   "assignments.self_review_setting_id": "none",
   "assignments.show_leaderboard": "none",
+  "assignments.skip_repo_setup": "none",
   "assignments.slug": "none",
   "assignments.source_assignment_id": "none",
   "assignments.student_repo_prefix": "none",
@@ -262,8 +304,19 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "audit_legacy.old": "free_text",
   "audit_legacy.table": "none",
   "audit_legacy.user_id": "none",
+  // service_role only tombstones for manually unassigned / cleared review assignments
+  "auto_assign_review_tombstones.assignment_id": "none",
+  "auto_assign_review_tombstones.class_id": "none",
+  "auto_assign_review_tombstones.rubric_id": "none",
+  "auto_assign_review_tombstones.submission_id": "none",
+  "auto_assign_review_tombstones.suppressed_at": "none",
+  // service_role only tracking of review assignments created by automation
+  "auto_assigned_review_assignments.class_id": "none",
+  "auto_assigned_review_assignments.created_at": "none",
+  "auto_assigned_review_assignments.review_assignment_id": "none",
   "autograder.class_id": "none",
   "autograder.config": "none",
+  "autograder.config_revision": "none",
   "autograder.created_at": "none",
   "autograder.grader_commit_sha": "none",
   "autograder.grader_repo": "none",
@@ -390,6 +443,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   // UNCERTAIN: section names from SIS are codes, but hand-made ones can name the leader
   "class_sections.name": "none",
   "class_sections.sis_crn": "none",
+  "class_sections.time_zone": "none",
   "class_sections.updated_at": "none",
   "class_staff_settings.class_id": "none",
   "class_staff_settings.created_at": "none",
@@ -401,6 +455,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "classes.archived": "none",
   "classes.course_title": "none",
   "classes.created_at": "none",
+  // Course-level default repository host ("github", "forgejo", or null); no user text is stored.
+  "classes.default_git_provider": "none",
   "classes.deployment_channel": "none",
   "classes.description": "none",
   "classes.discord_channel_group_id": "none",
@@ -420,12 +476,92 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "classes.late_tokens_per_student": "none",
   "classes.name": "none",
   "classes.office_hours_description": "none",
+  // Two integers the instructor sets (waiting limit and minutes); no user text is stored.
+  "classes.office_hours_health_thresholds": "none",
   "classes.office_hours_ics_url": "none",
   "classes.slug": "none",
   "classes.solution_template_repo": "none",
   "classes.start_date": "none",
   "classes.term": "none",
   "classes.time_zone": "none",
+  "cli_gradebook_bulk_requests.class_id": "none",
+  "cli_gradebook_bulk_requests.created_at": "none",
+  "cli_gradebook_bulk_requests.request_id": "none",
+  // Stored cli_bulk_update_gradebook_cells result: conflict_rows[*].current carries scores, flags and score_override_note
+  "cli_gradebook_bulk_requests.result": "free_text",
+  "coder_accounts.coder_user_id": "none",
+  // Coder username, built from the email's local part, like a Forgejo login
+  "coder_accounts.coder_username": "handle",
+  "coder_accounts.created_at": "none",
+  "coder_accounts.id": "none",
+  "coder_accounts.instance_url": "none",
+  "coder_accounts.user_id": "none",
+  "coder_workspaces.assignment_archived_seen_at": "none",
+  "coder_workspaces.assignment_deleted_seen_at": "none",
+  "coder_workspaces.assignment_id": "none",
+  "coder_workspaces.class_archived_seen_at": "none",
+  "coder_workspaces.class_id": "none",
+  "coder_workspaces.cleanup_attempts": "none",
+  // Coder API error text from the cleanup job; can echo usernames
+  "coder_workspaces.cleanup_last_error": "free_text",
+  "coder_workspaces.cleanup_status": "none",
+  "coder_workspaces.coder_user_id": "none",
+  "coder_workspaces.coder_workspace_id": "none",
+  "coder_workspaces.coder_workspace_name": "none",
+  "coder_workspaces.created_at": "none",
+  "coder_workspaces.id": "none",
+  "coder_workspaces.instance_url": "none",
+  "coder_workspaces.profile_id": "none",
+  // Forgejo clone URL; the repository name carries the student's username
+  "coder_workspaces.repo_url": "handle",
+  "coder_workspaces.repository_id": "none",
+  "coder_workspaces.restart_phase": "none",
+  "coder_workspaces.restart_started_at": "none",
+  "coder_workspaces.restart_token": "none",
+  "coder_workspaces.student_inactive_seen_at": "none",
+  "coder_workspaces.superseded_at": "none",
+  "coder_workspaces.updated_at": "none",
+  "coder_workspaces.user_id": "none",
+  "deadline_regrade_batches.assignment_id": "none",
+  "deadline_regrade_batches.class_id": "none",
+  "deadline_regrade_batches.created_at": "none",
+  "deadline_regrade_batches.created_by": "none",
+  "deadline_regrade_batches.id": "none",
+  "deadline_regrade_batches.new_due_date": "none",
+  "deadline_regrade_batches.old_due_date": "none",
+  "deadline_regrade_batches.old_minutes_due_after_lab": "none",
+  "deadline_regrade_batches.status": "none",
+  "deadline_regrade_batches.updated_at": "none",
+  "deadline_regrade_candidates.assignment_group_id": "none",
+  "deadline_regrade_candidates.assignment_id": "none",
+  "deadline_regrade_candidates.batch_id": "none",
+  "deadline_regrade_candidates.class_id": "none",
+  "deadline_regrade_candidates.commit_date": "none",
+  "deadline_regrade_candidates.commit_message": "free_text",
+  "deadline_regrade_candidates.created_at": "none",
+  "deadline_regrade_candidates.current_score": "grade",
+  "deadline_regrade_candidates.current_submission_id": "none",
+  "deadline_regrade_candidates.decision": "none",
+  "deadline_regrade_candidates.id": "none",
+  "deadline_regrade_candidates.preview_in_flight": "none",
+  "deadline_regrade_candidates.profile_id": "none",
+  "deadline_regrade_candidates.pushed_at": "none",
+  "deadline_regrade_candidates.repository": "handle",
+  "deadline_regrade_candidates.repository_id": "none",
+  "deadline_regrade_candidates.reservation_generation": "none",
+  "deadline_regrade_candidates.sha": "none",
+  // The reason a preview failed: an error message, which can quote file names or output.
+  "deadline_regrade_candidates.staged_error": "free_text",
+  // A GitHub Actions run URL, which names the student's repository.
+  "deadline_regrade_candidates.staged_run_url": "handle",
+  "deadline_regrade_candidates.staged_score": "grade",
+  "deadline_regrade_candidates.staged_started_at": "none",
+  "deadline_regrade_candidates.staged_status": "none",
+  "deadline_regrade_candidates.staged_submission_id": "none",
+  "deadline_regrade_candidates.staged_triggered_at": "none",
+  "deadline_regrade_candidates.updated_at": "none",
+  // The student's deadline before the extension, so it reveals an accommodation, like exception hours.
+  "deadline_regrade_candidates.window_start": "grade",
   "discord_async_errors.created_at": "none",
   // UNCERTAIN: error or sync message; free_text assumes upstream errors can echo usernames or emails
   "discord_async_errors.error_data": "free_text",
@@ -447,6 +583,39 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "discord_async_worker_dlq_messages.method": "none",
   "discord_async_worker_dlq_messages.original_msg_id": "none",
   "discord_async_worker_dlq_messages.retry_count": "none",
+  // Staff-only named grading profiles and course-level reminder settings (manage_review_assignments RLS)
+  "course_grading_profiles.assignee_pool": "none",
+  "course_grading_profiles.class_id": "none",
+  "course_grading_profiles.created_at": "none",
+  // Arbitrary staff-authored profile note; treat as free_text
+  "course_grading_profiles.description": "free_text",
+  "course_grading_profiles.grader_subset_profile_ids": "none",
+  "course_grading_profiles.id": "none",
+  "course_grading_profiles.is_default": "none",
+  // Arbitrary staff-authored profile label; treat as free_text
+  "course_grading_profiles.name": "free_text",
+  "course_grading_profiles.review_due_hours": "none",
+  "course_grading_profiles.updated_at": "none",
+  "course_grading_reminder_settings.cc_staff_profile_ids": "none",
+  "course_grading_reminder_settings.class_id": "none",
+  "course_grading_reminder_settings.created_at": "none",
+  "course_grading_reminder_settings.last_checked_at": "none",
+  "course_grading_reminder_settings.last_overdue_sent_at": "none",
+  "course_grading_reminder_settings.last_upcoming_sent_at": "none",
+  "course_grading_reminder_settings.overdue_cc_mode": "none",
+  "course_grading_reminder_settings.overdue_enabled": "none",
+  "course_grading_reminder_settings.overdue_grace_hours": "none",
+  "course_grading_reminder_settings.overdue_interval_hours": "none",
+  "course_grading_reminder_settings.reply_to_profile_id": "none",
+  "course_grading_reminder_settings.upcoming_cc_mode": "none",
+  "course_grading_reminder_settings.upcoming_enabled": "none",
+  "course_grading_reminder_settings.upcoming_hours_before": "none",
+  "course_grading_reminder_settings.updated_at": "none",
+  // service_role only reminder dispatch tracking
+  "course_grading_reminder_throttle.class_id": "none",
+  "course_grading_reminder_throttle.last_overdue_reminded_at": "none",
+  "course_grading_reminder_throttle.last_upcoming_reminded_at": "none",
+  "course_grading_reminder_throttle.recipient_profile_id": "none",
   "discord_channels.channel_type": "none",
   "discord_channels.class_id": "none",
   "discord_channels.created_at": "none",
@@ -488,6 +657,9 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "discord_membership_status.user_id": "none",
   "discord_messages.class_id": "none",
   "discord_messages.created_at": "none",
+  "discord_messages.delete_failed_at": "none",
+  // Discord HTTP status, error code and classifier reason; no personal data.
+  "discord_messages.delete_failed_reason": "none",
   "discord_messages.discord_channel_id": "none",
   "discord_messages.discord_message_id": "none",
   "discord_messages.id": "none",
@@ -503,6 +675,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "discussion_digest_items.author_name": "name",
   "discussion_digest_items.body": "free_text",
   "discussion_digest_items.class_id": "none",
+  "discussion_digest_items.comment_id": "none",
   "discussion_digest_items.created_at": "none",
   "discussion_digest_items.id": "none",
   "discussion_digest_items.msg_id": "none",
@@ -522,9 +695,6 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "discussion_thread_likes.emoji": "none",
   "discussion_thread_likes.id": "none",
   "discussion_thread_likes.updated_at": "none",
-  "discussion_thread_ordinal_counters.class_id": "none",
-  "discussion_thread_ordinal_counters.next_ordinal": "none",
-  "discussion_thread_ordinal_counters.updated_at": "none",
   "discussion_thread_read_status.created_at": "none",
   "discussion_thread_read_status.discussion_thread_id": "none",
   "discussion_thread_read_status.discussion_thread_root_id": "none",
@@ -532,10 +702,6 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "discussion_thread_read_status.read_at": "none",
   "discussion_thread_read_status.updated_at": "none",
   "discussion_thread_read_status.user_id": "none",
-  "discussion_thread_watcher_cache.discussion_thread_root_id": "none",
-  "discussion_thread_watcher_cache.exists": "none",
-  "discussion_thread_watcher_cache.updated_at": "none",
-  "discussion_thread_watcher_cache.user_id": "none",
   "discussion_thread_watchers.class_id": "none",
   "discussion_thread_watchers.created_at": "none",
   "discussion_thread_watchers.discussion_thread_root_id": "none",
@@ -555,6 +721,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "discussion_threads.duplicate_marked_by_user_id": "none",
   "discussion_threads.duplicate_original_subject": "free_text",
   "discussion_threads.edited_at": "none",
+  "discussion_threads.hidden_with_thread": "none",
   "discussion_threads.id": "none",
   "discussion_threads.instructors_only": "none",
   "discussion_threads.is_question": "none",
@@ -724,6 +891,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "exam_scan_batches.pages_per_exam": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_scan_batches.status": "none",
+  // Stage-entry timestamp (#1423); metadata only, no PII.
+  "exam_scan_batches.status_changed_at": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_scan_batches.total_pages": "none",
   // DRAFT: new entry, review and remove this comment
@@ -782,6 +951,30 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "exam_scanned_submissions.matched_profile_id": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_scanned_submissions.submission_id": "none",
+  // Reviewed (#1445). Ids, counters and timestamps about one Auto-extract run; no student data.
+  "exam_template_extraction_jobs.class_id": "none",
+  "exam_template_extraction_jobs.created_at": "none",
+  // The staff member who pressed Auto-extract, as a profile uuid. Matches every other created_by.
+  "exam_template_extraction_jobs.created_by": "none",
+  // TemplateExtractError's message. It is built from page ranges and never carries Gemini response
+  // or transport text (see examVision.ts), so today it holds nothing personal. free_text anyway:
+  // this is the column a future failure path would widen, and the brand is what would catch it.
+  "exam_template_extraction_jobs.error": "free_text",
+  "exam_template_extraction_jobs.exam_id": "none",
+  "exam_template_extraction_jobs.finished_at": "none",
+  // Page groups settled / page groups in the run.
+  "exam_template_extraction_jobs.groups_done": "none",
+  "exam_template_extraction_jobs.groups_total": "none",
+  "exam_template_extraction_jobs.id": "none",
+  // The proposed question tree Gemini read off the blank template: prompts, labels and choices,
+  // the same text as exam_questions.prompt and .choices, which are both free_text. A blank template
+  // has no student work on it, so this is exam content rather than anyone's answers.
+  "exam_template_extraction_jobs.result": "free_text",
+  "exam_template_extraction_jobs.started_at": "none",
+  // queued | running | succeeded | failed.
+  "exam_template_extraction_jobs.status": "none",
+  // Ordered exam_template_pages.id values the job was drawn from (#1474); opaque numeric IDs.
+  "exam_template_extraction_jobs.template_page_ids": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_template_pages.class_id": "none",
   // DRAFT: new entry, review and remove this comment
@@ -794,6 +987,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "exam_template_pages.id": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_template_pages.image_path": "none",
+  "exam_template_pages.ocr_data": "none",
   // DRAFT: new entry, review and remove this comment
   "exam_template_pages.page_number": "none",
   // DRAFT: new entry, review and remove this comment
@@ -885,6 +1079,40 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "flashcards.prompt": "none",
   "flashcards.title": "none",
   "flashcards.updated_at": "none",
+  "forgejo_class_staff_teams.class_id": "none",
+  "forgejo_class_staff_teams.created_at": "none",
+  "forgejo_class_staff_teams.instance_url": "none",
+  "forgejo_class_staff_teams.org": "none",
+  "forgejo_class_staff_teams.team": "none",
+  "forgejo_class_staff_teams.team_id": "none",
+  "forgejo_group_repo_revocations.assignment_group_id": "none",
+  "forgejo_group_repo_revocations.claim_id": "none",
+  "forgejo_group_repo_revocations.claimed_at": "none",
+  "forgejo_group_repo_revocations.created_at": "none",
+  "forgejo_group_repo_revocations.first_revoked_at": "none",
+  "forgejo_group_repo_revocations.id": "none",
+  "forgejo_group_repo_revocations.instance_url": "none",
+  "forgejo_group_repo_revocations.login": "handle",
+  "forgejo_group_repo_revocations.profile_id": "none",
+  // A group repo's owner/name, as repositories.repository.
+  "forgejo_group_repo_revocations.repository": "handle",
+  "forgejo_group_repo_revocations.repository_id": "none",
+  "forgejo_repo_archives.archived_as": "free_text",
+  "forgejo_repo_archives.archived_at": "none",
+  "forgejo_repo_archives.claimed_at": "none",
+  "forgejo_repo_archives.class_id": "none",
+  "forgejo_repo_archives.id": "none",
+  "forgejo_repo_archives.queued_at": "none",
+  // Student repo names end in a Forgejo login, and group repo names in a name students choose.
+  "forgejo_repo_archives.repository": "free_text",
+  "forgejo_repo_tokens.first_revoked_at": "none",
+  "forgejo_repo_tokens.id": "none",
+  "forgejo_repo_tokens.instance_url": "none",
+  "forgejo_repo_tokens.recorded_at": "none",
+  "forgejo_repo_tokens.repository_id": "none",
+  "forgejo_repo_tokens.revoke_claim_id": "none",
+  "forgejo_repo_tokens.revoke_claimed_at": "none",
+  "forgejo_repo_tokens.user_id": "none",
   "git_accounts.claimed_at": "none",
   "git_accounts.created_at": "none",
   "git_accounts.id": "none",
@@ -934,12 +1162,19 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "github_orgs.permission_sync_exempt_users": "handle",
   "github_orgs.updated_at": "none",
   "github_orgs.updated_by": "none",
+  // Internal cron queue for columns with a pending closes_at timestamp; IDs and schedule timestamps only.
+  "gradebook_column_close_queue.class_id": "none",
+  "gradebook_column_close_queue.closes_at": "none",
+  "gradebook_column_close_queue.gradebook_column_id": "none",
+  "gradebook_column_close_queue.gradebook_id": "none",
   "gradebook_column_groups.class_id": "none",
+  "gradebook_column_groups.collapsed_mode": "none",
   "gradebook_column_groups.created_at": "none",
   "gradebook_column_groups.gradebook_id": "none",
   "gradebook_column_groups.id": "none",
   // Staff-written course structure, like gradebook_columns.name.
   "gradebook_column_groups.name": "none",
+  "gradebook_column_groups.summary_column_id": "none",
   "gradebook_column_groups.updated_at": "none",
   "gradebook_column_students.class_id": "none",
   "gradebook_column_students.created_at": "none",
@@ -960,6 +1195,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "gradebook_column_students.updated_at": "none",
   "gradebook_columns.attempt_number": "none",
   "gradebook_columns.class_id": "none",
+  "gradebook_columns.closes_at": "none",
   "gradebook_columns.created_at": "none",
   "gradebook_columns.dependencies": "none",
   "gradebook_columns.description": "none",
@@ -969,10 +1205,16 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "gradebook_columns.group_id": "none",
   "gradebook_columns.id": "none",
   "gradebook_columns.instructor_only": "none",
+  "gradebook_columns.is_locked": "none",
   "gradebook_columns.max_score": "none",
   "gradebook_columns.name": "none",
+  "gradebook_columns.optional_for_completeness": "none",
+  "gradebook_columns.pin_order": "none",
   "gradebook_columns.released": "none",
   "gradebook_columns.render_expression": "none",
+  // Staff-written course structure with a known shape ({version, entries: [{value, label, tone}]}),
+  // validated by parseColumnScale in lib/gradebookGradingPolicy.ts. Labels are like column names.
+  "gradebook_columns.scale": "none",
   "gradebook_columns.score_expression": "none",
   "gradebook_columns.show_calculated_ranges": "none",
   "gradebook_columns.show_max_score": "none",
@@ -980,6 +1222,11 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "gradebook_columns.sort_order": "none",
   "gradebook_columns.topic_id": "none",
   "gradebook_columns.updated_at": "none",
+  // Internal cron queue for future grading_policy retake budget binding_from dates; staff config IDs and timestamps only.
+  "gradebook_policy_binding_queue.binding_from": "none",
+  "gradebook_policy_binding_queue.budget_id": "none",
+  "gradebook_policy_binding_queue.class_id": "none",
+  "gradebook_policy_binding_queue.gradebook_id": "none",
   "gradebook_row_recalc_state.class_id": "none",
   "gradebook_row_recalc_state.dirty": "none",
   "gradebook_row_recalc_state.gradebook_id": "none",
@@ -1002,6 +1249,9 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "gradebooks.description": "none",
   "gradebooks.expression_prefix": "none",
   "gradebooks.final_grade_column": "none",
+  // Staff-written letter ladder with a known shape, validated by parseGradingPolicy in
+  // lib/gradebookGradingPolicy.ts. Holds column slugs and labels, never a student's data.
+  "gradebooks.grading_policy": "none",
   "gradebooks.id": "none",
   "gradebooks.name": "none",
   "grader_keys.class_id": "none",
@@ -1084,6 +1334,20 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "grading_conflicts.id": "none",
   "grading_conflicts.reason": "free_text",
   "grading_conflicts.student_profile_id": "none",
+  // service_role only (RLS on, no policies), so the browser should never receive these; classified
+  // for completeness. unresolved lists paths in the student's repository, which students name.
+  "handout_sync_shadow_results.created_at": "none",
+  // Git and GitHub errors can quote repository names, which embed usernames.
+  "handout_sync_shadow_results.error": "free_text",
+  "handout_sync_shadow_results.from_sha": "none",
+  "handout_sync_shadow_results.id": "none",
+  "handout_sync_shadow_results.msg_id": "none",
+  "handout_sync_shadow_results.predicted_commit_parent": "none",
+  "handout_sync_shadow_results.predicted_tree": "none",
+  "handout_sync_shadow_results.repository_id": "none",
+  "handout_sync_shadow_results.synced_repo_sha": "none",
+  "handout_sync_shadow_results.to_sha": "none",
+  "handout_sync_shadow_results.unresolved": "free_text",
   "help_queue_assignments.class_id": "none",
   "help_queue_assignments.ended_at": "none",
   "help_queue_assignments.help_queue_id": "none",
@@ -1093,6 +1357,13 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "help_queue_assignments.started_at": "none",
   "help_queue_assignments.ta_profile_id": "none",
   "help_queue_assignments.updated_at": "none",
+  "help_queue_notification_overrides.class_id": "none",
+  "help_queue_notification_overrides.created_at": "none",
+  "help_queue_notification_overrides.help_queue_id": "none",
+  "help_queue_notification_overrides.id": "none",
+  "help_queue_notification_overrides.setting": "none",
+  "help_queue_notification_overrides.updated_at": "none",
+  "help_queue_notification_overrides.user_id": "none",
   "help_queues.available": "none",
   "help_queues.class_id": "none",
   "help_queues.closing_at": "none",
@@ -1108,6 +1379,14 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "help_queues.ordinal": "none",
   "help_queues.queue_type": "none",
   "help_queues.updated_at": "none",
+  "help_request_escalations.class_id": "none",
+  "help_request_escalations.created_at": "none",
+  "help_request_escalations.escalated_by": "none",
+  "help_request_escalations.help_request_id": "none",
+  "help_request_escalations.id": "none",
+  "help_request_escalations.note": "free_text",
+  "help_request_escalations.previous_assignee": "none",
+  "help_request_escalations.source": "none",
   "help_request_feedback.class_id": "none",
   "help_request_feedback.comment": "free_text",
   "help_request_feedback.created_at": "none",
@@ -1189,14 +1468,17 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "help_request_work_sessions.started_at": "none",
   "help_request_work_sessions.ta_profile_id": "none",
   "help_requests.assignee": "none",
+  "help_requests.check_in_expires_at": "none",
   "help_requests.class_id": "none",
   "help_requests.created_at": "none",
   "help_requests.created_by": "none",
+  "help_requests.escalation_count": "none",
   "help_requests.followup_to": "none",
   "help_requests.help_queue": "none",
   "help_requests.id": "none",
   "help_requests.is_private": "none",
   "help_requests.is_video_live": "none",
+  "help_requests.last_escalated_at": "none",
   "help_requests.location_type": "none",
   "help_requests.referenced_submission_id": "none",
   "help_requests.request": "free_text",
@@ -1250,6 +1532,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "lab_sections.name": "none",
   "lab_sections.sis_crn": "none",
   "lab_sections.start_time": "none",
+  "lab_sections.time_zone": "none",
   "lab_sections.updated_at": "none",
   "live_poll_responses.created_at": "none",
   "live_poll_responses.id": "none",
@@ -1393,6 +1676,12 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "notifications.updated_at": "none",
   "notifications.user_id": "none",
   "notifications.viewed_at": "none",
+  // service_role only outbox of Storage keys to delete after a rejected submission is removed
+  "pending_storage_deletions.bucket": "none",
+  "pending_storage_deletions.created_at": "none",
+  "pending_storage_deletions.id": "none",
+  "pending_storage_deletions.storage_key": "none",
+  "pending_storage_deletions.submission_id_ref": "none",
   "permissions.created_at": "none",
   "permissions.id": "none",
   "permissions.permission": "none",
@@ -1411,6 +1700,43 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   // UNCERTAIN: upstream base files are the instructor's handout code
   "pr_base_tree_cache.files": "none",
   "pr_base_tree_cache.upstream_repo": "none",
+  "proctor_check_in_events.action": "none",
+  "proctor_check_in_events.actor_email_snapshot": "email",
+  "proctor_check_in_events.actor_name_snapshot": "name",
+  "proctor_check_in_events.actor_user_id": "none",
+  "proctor_check_in_events.assigned_seat": "none",
+  "proctor_check_in_events.card_fingerprint": "handle",
+  "proctor_check_in_events.course_short_name": "none",
+  "proctor_check_in_events.created_at": "none",
+  "proctor_check_in_events.exam_name": "none",
+  "proctor_check_in_events.id": "none",
+  "proctor_check_in_events.is_paper_exam": "none",
+  "proctor_check_in_events.location_name": "none",
+  "proctor_check_in_events.manual_verification_reason": "free_text",
+  "proctor_check_in_events.method": "none",
+  "proctor_check_in_events.outcome": "none",
+  "proctor_check_in_events.outcome_code": "none",
+  "proctor_check_in_events.prairietest_exam_uuid": "none",
+  "proctor_check_in_events.prairietest_reservation_id": "none",
+  "proctor_check_in_events.prairietest_session_id": "none",
+  "proctor_check_in_events.proctor_note": "free_text",
+  "proctor_check_in_events.student_display_name": "name",
+  "proctor_check_in_events.student_sis_user_id": "handle",
+  "proctor_check_in_events.student_uid": "handle",
+  "proctor_check_in_events.testing_center_id": "none",
+  "proctor_rate_limits.actor_user_id": "none",
+  "proctor_rate_limits.endpoint": "none",
+  "proctor_rate_limits.request_count": "none",
+  "proctor_rate_limits.window_start": "none",
+  "proctor_staff_lookup_events.actor_email_snapshot": "email",
+  "proctor_staff_lookup_events.actor_name_snapshot": "name",
+  "proctor_staff_lookup_events.actor_user_id": "none",
+  "proctor_staff_lookup_events.created_at": "none",
+  "proctor_staff_lookup_events.id": "none",
+  "proctor_staff_lookup_events.matched_user_id": "none",
+  "proctor_staff_lookup_events.outcome": "none",
+  "proctor_staff_lookup_events.query_kind": "none",
+  "proctor_staff_lookup_events.testing_center_id": "none",
   "profiles.avatar_url": "handle",
   "profiles.class_id": "none",
   "profiles.created_at": "none",
@@ -1424,6 +1750,10 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "profiles.sortable_name": "name",
   "profiles.time_zone": "none",
   "profiles.updated_at": "none",
+  // Per-submitter promotion counter for push-direct force-pushes; the submitter key is an id.
+  "push_direct_promotion_versions.assignment_id": "none",
+  "push_direct_promotion_versions.submitter": "none",
+  "push_direct_promotion_versions.version": "none",
   "realtime_channel_subscriptions.channel": "none",
   "realtime_channel_subscriptions.class_id": "none",
   "realtime_channel_subscriptions.client_id": "none",
@@ -1516,6 +1846,12 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "review_assignment_rubric_parts.review_assignment_id": "none",
   "review_assignment_rubric_parts.rubric_part_id": "none",
   "review_assignment_rubric_parts.updated_at": "none",
+  // service_role only reminder dispatch tracking
+  "review_assignment_upcoming_reminders.class_id": "none",
+  "review_assignment_upcoming_reminders.reminded_assignee_profile_id": "none",
+  "review_assignment_upcoming_reminders.reminded_due_date": "none",
+  "review_assignment_upcoming_reminders.review_assignment_id": "none",
+  "review_assignment_upcoming_reminders.sent_at": "none",
   "review_assignments.assignee_profile_id": "none",
   "review_assignments.assignment_id": "none",
   "review_assignments.class_id": "none",
@@ -1747,6 +2083,14 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submission_files.profile_id": "none",
   "submission_files.storage_key": "none",
   "submission_files.submission_id": "none",
+  // service_role only leases fencing a worker's submission file writes
+  "submission_ingestion_leases.lease_token": "none",
+  "submission_ingestion_leases.leased_at": "none",
+  "submission_ingestion_leases.submission_id": "none",
+  // service_role only audit of submissions the fileless backfill marked ingestion_pending
+  "submission_ingestion_pending_backfill.marked_at": "none",
+  "submission_ingestion_pending_backfill.migration": "none",
+  "submission_ingestion_pending_backfill.submission_id": "none",
   "submission_ordinal_counters.assignment_group_id": "none",
   "submission_ordinal_counters.assignment_id": "none",
   "submission_ordinal_counters.next_ordinal": "none",
@@ -1823,6 +2167,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submission_reviews.tweak": "grade",
   "submission_reviews.tweak_note": "free_text",
   "submission_reviews.updated_at": "none",
+  "submissions.activate_on_ingestion_complete": "none",
   "submissions.assignment_group_id": "none",
   "submissions.assignment_id": "none",
   "submissions.base_sha": "none",
@@ -1831,9 +2176,14 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submissions.grading_review_id": "none",
   "submissions.head_sha": "none",
   "submissions.id": "none",
+  "submissions.ingestion_claimed_at": "none",
+  "submissions.ingestion_leased_at": "none",
+  // A flag set while a push-direct submission is still being written.
+  "submissions.ingestion_pending": "none",
   "submissions.is_active": "none",
   "submissions.is_empty_submission": "none",
   "submissions.is_not_graded": "none",
+  "submissions.is_staged": "none",
   "submissions.ordinal": "none",
   "submissions.pr_number": "none",
   "submissions.pr_state": "none",
@@ -1845,6 +2195,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submissions.run_attempt": "none",
   "submissions.run_number": "none",
   "submissions.sha": "none",
+  "submissions.staff_triggered": "none",
+  "submissions.staged_generation": "none",
   "submissions.submitted_via": "none",
   "submissions_agg.assignment_id": "none",
   "submissions_agg.avatar_url": "handle",
@@ -1960,6 +2312,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "survey_assignments.survey_id": "none",
   "survey_responses.created_at": "none",
   "survey_responses.deleted_at": "none",
+  "survey_responses.draft_seq": "none",
+  "survey_responses.draft_session": "none",
   "survey_responses.id": "none",
   "survey_responses.is_submitted": "none",
   "survey_responses.profile_id": "none",
@@ -2022,6 +2376,52 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "tags.profile_id": "none",
   "tags.updated_at": "none",
   "tags.visible": "none",
+  "testing_center_api_lookup_events.card_fingerprint": "handle",
+  "testing_center_api_lookup_events.created_at": "none",
+  "testing_center_api_lookup_events.id": "none",
+  "testing_center_api_lookup_events.outcome": "none",
+  "testing_center_api_lookup_events.outcome_code": "none",
+  "testing_center_api_lookup_events.photo_returned": "none",
+  "testing_center_api_lookup_events.request_ip": "handle",
+  "testing_center_api_lookup_events.student_sis_user_id": "handle",
+  "testing_center_api_lookup_events.student_uid": "handle",
+  "testing_center_api_lookup_events.testing_center_id": "none",
+  "testing_center_api_lookup_events.token_id": "none",
+  "testing_center_api_tokens.allow_photo": "none",
+  "testing_center_api_tokens.allowed_cidrs": "none",
+  "testing_center_api_tokens.created_at": "none",
+  "testing_center_api_tokens.created_by": "none",
+  "testing_center_api_tokens.id": "none",
+  "testing_center_api_tokens.label": "free_text",
+  "testing_center_api_tokens.last_used_at": "none",
+  "testing_center_api_tokens.revoked_at": "none",
+  "testing_center_api_tokens.revoked_by": "none",
+  "testing_center_api_tokens.testing_center_id": "none",
+  "testing_center_api_tokens.token_hash": "none",
+  "testing_center_api_tokens.token_prefix": "none",
+  "testing_center_staff.assigned_by": "none",
+  "testing_center_staff.created_at": "none",
+  "testing_center_staff.disabled": "none",
+  "testing_center_staff.id": "none",
+  "testing_center_staff.role": "none",
+  "testing_center_staff.testing_center_id": "none",
+  "testing_center_staff.updated_at": "none",
+  "testing_center_staff.user_id": "none",
+  "testing_centers.allow_late_check_in": "none",
+  "testing_centers.check_in_lead_minutes": "none",
+  "testing_centers.created_at": "none",
+  "testing_centers.enabled": "none",
+  "testing_centers.hid_config": "none",
+  "testing_centers.id": "none",
+  "testing_centers.locations_config": "none",
+  "testing_centers.name": "none",
+  "testing_centers.photo_idle_clear_seconds": "none",
+  "testing_centers.prairietest_base_url": "none",
+  "testing_centers.prairietest_center_id": "none",
+  "testing_centers.prairietest_token_key": "none",
+  "testing_centers.slug": "none",
+  "testing_centers.time_zone": "none",
+  "testing_centers.updated_at": "none",
   "user_privileges.class_id": "none",
   // DRAFT: new entry, review and remove this comment
   "user_privileges.class_role_id": "none",
@@ -2036,6 +2436,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "user_roles.class_section_id": "none",
   "user_roles.disabled": "none",
   "user_roles.github_org_confirmed": "none",
+  "user_roles.github_org_left_at": "none",
   "user_roles.id": "none",
   "user_roles.invitation_date": "none",
   "user_roles.invitation_id": "none",
@@ -2046,6 +2447,10 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "user_roles.sis_sync_opt_out": "none",
   "user_roles.updated_at": "none",
   "user_roles.user_id": "none",
+  // user_whats_new_seen holds walkthrough names (e.g. "oh-escalation:v1") and a timestamp; nothing a user typed.
+  "user_whats_new_seen.item": "none",
+  "user_whats_new_seen.seen_at": "none",
+  "user_whats_new_seen.user_id": "none",
   "users.avatar_url": "handle",
   "users.created_at": "none",
   "users.discord_id": "handle",
@@ -2150,20 +2555,88 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
 };
 
 export const RPCS: Readonly<Record<string, RpcClassification>> = {
+  // timestamp of an early finalization in force, or null
+  _active_early_finalization_at: "none",
+  // service_role internal auto-assign summary (counts + status + fixed config error text)
+  _auto_assign_reviews_for_assignment: "none",
+  _backfill_pending_fileless_submissions: "none",
   // UNCERTAIN: returns string; shape not reviewed, free_text taints every string in it
   // DRAFT: new entry, review and remove this comment
   _calculate_effective_due_date: "free_text",
+  // internal: refuses a direct review_assignments write that breaks the assignee rule; returns nothing
+  _check_direct_review_assignment_write: "none",
+  // internal: profile ids of the staff who can be given review work in a class
+  _class_review_assignee_profile_ids: "none",
   _cli_resolve_submission_file_id: "none",
+  _collect_rubric_check_usage: {
+    $: "none",
+    "$[*].applications[*].student_or_group_name": "free_text",
+    "$[*].applications[*].file_name": "free_text",
+    "$[*].applications[*].grader_name": "name",
+    "$[*].applications[*].grader_email": "email",
+    "$[*].applications[*].comment_text": "free_text",
+    "$[*].applications[*].points": "grade",
+    "$[*].bare_regrade_requests[*].student_or_group_name": "free_text",
+    "$[*].bare_regrade_requests[*].assignee_name": "name",
+    "$[*].bare_regrade_requests[*].assignee_email": "email"
+  },
+  _deadline_regrade_active_state: {
+    $: "none",
+    "$[*].score": "grade",
+    "$[*].autograder_score": "grade",
+    "$[*].hand_points": "grade",
+    "$[*].per_student_totals": "grade"
+  },
+  _deadline_regrade_enumerate: "none",
+  _deadline_regrade_group_member: "none",
+  _deadline_regrade_preview_busy: "none",
+  _deadline_regrade_settle_lock: "none",
+  _deadline_regrade_submission_pushed_at: "none",
+  _deadline_regrade_submission_score: "grade",
   // DRAFT: new entry, review and remove this comment
+  // boolean: whether this transaction already ran a deferred recompute for the key
+  _deferred_recompute_claim: "none",
   _due_date_lookup_allowed: "none",
+  // service_role internal: the cron's daily repo analytics refresh (a count of assignments)
+  _enqueue_daily_repo_analytics_refresh: "none",
   _eval_rubric_report_filter: "none",
+  // a deadline timestamp
+  _final_due_date: "none",
   _grade_targets_for_submission: "none",
+  // Whether a grader_results.errors payload is a failure; returns a boolean only.
+  _grader_result_errors_indicate_failure: "none",
+  // a token count
+  _group_assignment_late_tokens_used: "none",
   _help_request_public_payload: { $: "none", "$.data": { $table: "help_requests" } },
   _materialize_bare_check_regrade_comment: "none",
+  // internal: refuses a direct review assignment on a submission that is not ready to grade; returns nothing
+  _require_review_assignment_submission_ready: "none",
+  // service_role internal helper returning { emails: string[] } of course staff emails
+  _resolve_course_staff_cc_emails: { $: "none", "$.emails[*]": "email" },
   _rubric_check_application_stats: "none",
   _rubric_report_cohort_member_ids: "none",
+  // service_role cron units: return 'ok', 'busy' or 'error'
+  _run_grading_automation_cron_assignment: "none",
+  _run_grading_automation_cron_reminders: "none",
+  // service_role internal cron assignment candidate selector (returns assignment IDs)
+  _select_grading_automation_cron_assignments: "none",
+  // service_role internal cron reminder class selector (returns class IDs)
+  _select_grading_reminder_cron_classes: "none",
+  // service_role internal: a self-review's start time (a timestamp)
+  _self_review_readiness_baseline: "none",
+  // internal: profile ids of graders with a grading conflict with a submission's students
+  _submission_conflicted_grader_profile_ids: "none",
   _submission_review_is_completable: "none",
   _submission_review_recompute_scores: "none",
+  // internal: a fixed readiness code (e.g. 'no_files') or NULL
+  _submission_review_unready_reason: "none",
+  // service_role internal self-review due date resyncs (void)
+  _sync_group_self_review_due_dates: "none",
+  _sync_individual_self_review_due_dates: "none",
+  // rubric part names (course content) in a fixed error message
+  _unassigned_assign_to_student_message: "none",
+  // rubric part names (course content)
+  _unassigned_assign_to_student_parts: "none",
   _validate_rubric_report_filter: "none",
   acquire_assignment_due_date_exception_lock: "none",
   admin_bind_lti_context: { $table: "lti_context_links" },
@@ -2280,10 +2753,31 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   admin_update_lab_section: "none",
   admin_upsert_github_org: "none",
   admin_upsert_lti_platform: { $table: "lti_platforms" },
+  answer_help_request_check_in: "none",
+  // Service-role atomic commit for autograder config/points; returns status and revision integer.
+  apply_autograder_solution_config: "none",
+  apply_deadline_regrade: {
+    $: "none",
+    "$.old_score": "grade",
+    "$.new_score": "grade",
+    "$.old_hand_points": "grade"
+  },
   apply_late_token_extension: { $: "none", "$.tokens_needed": "grade", "$.tokens_remaining": "grade" },
   assignment_due_date_exception_lock_key: "none",
+  assignment_has_repo_source: "none",
+  assignment_repo_setup_jobs_dead_lettered: {
+    "$[*].assignment_id": "none",
+    "$[*].dead_lettered_at": "none",
+    "$[*].kind": "none"
+  },
+  assignment_repo_setup_jobs_in_flight: {
+    "$[*].assignment_id": "none",
+    "$[*].generation": "none",
+    "$[*].kind": "none"
+  },
   attach_no_repo_submission_files: "none",
   audit_maintain_partitions: "none",
+  authenticate_testing_center_api_token: { $: "none" },
   authorize_for_admin: "none",
   authorize_for_private_discussion_thread: "none",
   authorize_for_submission: "none",
@@ -2316,6 +2810,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   calculate_effective_due_date: "none",
   calculate_final_due_date: "none",
   calculate_queue_metrics_at_start: { "$[*].longest_wait_seconds": "none", "$[*].queue_depth": "none" },
+  calculate_uncapped_final_due_date: "none",
   call_cache_invalidate: "none",
   call_edge_function_internal: "none",
   call_edge_function_internal_post_payload: "none",
@@ -2326,7 +2821,12 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   can_add_profile_to_help_request: "none",
   // DRAFT: new entry, review and remove this comment
   can_follow_up_help_request: "none",
+  can_manage_survey_in_class: "none",
   can_respond_to_survey: "none",
+  cancel_deadline_regrade_preview: "none",
+  cbtf_hid_config_is_valid: "none",
+  cbtf_json_is_int_between: "none",
+  cbtf_locations_config_is_valid: "none",
   channel_has_subscribers: "none",
   check_assignment_deadlines_passed: "none",
   check_assignment_release_dates: "none",
@@ -2342,7 +2842,11 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   check_no_submission_release_dates: "none",
   check_required_check_satisfied_for_uncovered: "none",
+  // Self Review filter check (#1052): { submission_ids: [...], mismatches: [{ submission_id,
+  // student_profile_id, status }] }. Ids and status labels only.
+  check_self_review_filter_for_submissions: "none",
   check_unified_realtime_authorization: "none",
+  claim_assignment_repo_setup: "none",
   claim_discord_guild: {
     "$[*].claimed_at": "none",
     "$[*].claimed_by": "none",
@@ -2351,9 +2855,12 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].previous_guild_id": "none"
   },
   claim_discord_invite: { "$[*].claimed": "none", "$[*].winning_invite_url": "none" },
+  claim_forgejo_group_repo_revocation: "none",
+  claim_forgejo_repo_archive: "none",
+  claim_forgejo_repo_token_revocation: "none",
   claim_git_account: "none",
+  claim_submission_ingestion_lease: "none",
   class_team_member_usernames: "handle",
-  cloud_workspaces_enabled: "none",
   cleanup_discord_async_errors: "none",
   cleanup_expired_realtime_subscriptions: "none",
   cleanup_github_async_errors: "none",
@@ -2361,16 +2868,43 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     $: "none",
     "$.summary.skipped_org_mismatch_details[*].repository": "handle"
   },
+  cleanup_unprovisioned_repositories: "none",
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe. Its raised messages contain only ids.
   clear_all_incomplete_review_assignments: { $: "none", "$.error": "free_text" },
+  clear_auto_assign_review_tombstones: "none",
   clear_discord_tracking_for_class: "none",
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe.
   clear_incomplete_assignments_for_user: { $: "none", "$.error": "free_text" },
   clear_org_membership_and_repair: "none",
+  clear_org_self_departure_and_repair: "none",
+  clear_stale_ingestion_pending: "none",
   // UNCERTAIN: $.error is SQLERRM from a WHEN OTHERS handler and is marked free_text to be safe. Its raised messages contain only ids.
   clear_unfinished_review_assignments: { $: "none", "$.error": "free_text" },
+  cli_bulk_update_gradebook_cells: {
+    $: "none",
+    "$.conflict_rows[*].current": "grade",
+    "$.conflict_rows[*].current.score_override_note": "free_text",
+    "$.current[*].values": "grade",
+    "$.current[*].values.score_override_note": "free_text"
+  },
+  cli_gradebook_column_stats: "none",
+  cli_gradebook_recalc_status: "none",
+  cli_gradebook_schema_apply: "none",
+  cli_gradebook_schema_fingerprint: "none",
+  cli_gradebook_schema_fingerprint_internal: "none",
+  cli_gradebook_schema_resolve_dependencies: { $: "none" },
   cli_import_submission_comments_batch: "none",
+  // The same result as cli_import_submission_comments_batch, which it calls. Service role only.
+  cli_import_submission_comments_batch_unreleased: "none",
+  cloud_workspaces_enabled: "none",
+  coder_workspace_deletion_date: "none",
+  // Service-role atomic staff-repo pointer commits; returns status/org/revision metadata only.
+  commit_assignment_handout_repo: "none",
+  commit_assignment_solution_repo: "none",
   complete_eligible_grading_reviews: "none",
+  complete_submission_ingestion_lease: "none",
+  consume_proctor_rate_limit: "none",
+  convert_gradebook_column_missing_to_zero: "none",
   copy_groups_from_assignment: "none",
   create_all_manual_submissions_for_assignment: "none",
   create_all_repos_for_assignment: "none",
@@ -2384,12 +2918,16 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   create_manual_submissions_for_non_submitters: "none",
   create_no_repo_submission: "none",
   create_no_repo_submission_internal: "none",
+  // the new submission id, or null
+  create_push_direct_submission_row: "none",
   create_regrade_request: "none",
   create_regrade_request_for_check: "none",
   create_repos_for_student: "none",
   create_submission_for_student: "none",
+  create_submission_with_ingestion_lease: "none",
   create_survey_assignments: "none",
   create_system_notification: "none",
+  create_testing_center_api_token: { $: "none" },
   create_user_role_for_existing_user: "none",
   criteria_max_satisfied_for_uncovered: "none",
   criteria_min_satisfied_for_uncovered: "none",
@@ -2409,12 +2947,27 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   delete_assignment_with_all_data: { $: "none", "$.message": "free_text" },
   delete_queued_messages_for_class: { "$[*].deleted_count": "none", "$[*].deleted_message_ids": "none" },
   delete_queued_messages_for_class_simple: "none",
+  delete_rejected_submission_with_lease: "none",
   // DRAFT: new entry, review and remove this comment
   delete_repository_rows: "none",
+  delete_submission_files_with_lease: "none",
   delete_system_notifications_by_campaign: "none",
   disconnect_discord_guild: { "$[*].class_id": "none", "$[*].previous_guild_id": "none" },
   discord_student_join_enabled: "none",
+  // User ids and thread ids.
+  discussion_private_post_readers: "none",
+  discussion_reply_can_answer: "none",
+  discussion_threads_readable_by: "none",
+  deadline_regrade_comparisons: {
+    $: "none",
+    "$[*].current_score": "grade",
+    "$[*].current_autograder_score": "grade",
+    "$[*].current_hand_points": "grade",
+    "$[*].staged_score": "grade"
+  },
+  dismiss_deadline_regrade_batch: "none",
   dual_active_invariants_version: "none",
+  enqueue_assignment_repo_setup: "none",
   enqueue_autograder_reruns: {
     $: "none",
     "$.skipped_submissions[*].repository": "handle",
@@ -2432,10 +2985,14 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   enqueue_discord_role_creation: "none",
   enqueue_discord_role_sync: "none",
   enqueue_discord_roles_creation: "none",
+  // Cron helper returning count of gradebooks enqueued for recalculation after closes_at / binding_from deadlines.
+  enqueue_due_closed_gradebook_columns: "none",
   // DRAFT: new entry, review and remove this comment
   enqueue_exam_finalize: "none",
   // DRAFT: new entry, review and remove this comment
   enqueue_exam_process_batch: "none",
+  // Returns the extraction job's id (#1445). A bigint, nothing more.
+  enqueue_exam_template_extraction: "none",
   enqueue_github_archive_repo: "none",
   enqueue_github_create_repo: "none",
   enqueue_github_org_reinvite: "none",
@@ -2446,16 +3003,38 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   enqueue_gradebook_row_recalculation_batch: "none",
   enqueue_repo_analytics_fetch: "none",
   enqueue_sync_repo_permissions_for_repo: "none",
+  enumerate_deadline_regrade_candidates: "none",
+  enumerate_exception_regrade_candidates: "none",
+  escalate_help_request: "none",
   evaluate_error_pin_rule: "none",
   // DRAFT: new entry, review and remove this comment
   exam_create: "none",
   // DRAFT: new entry, review and remove this comment
   exam_create_submission: "none",
+  // Reviewed: service-role only (the exam worker); returns [{exam_index, scanned_submission_id, match_status}].
+  exam_link_scan_groups: "none",
+  // Returns how many dead jobs were marked failed (#1445). A count.
+  exam_reclaim_stale_extraction_jobs: "none",
   // DRAFT: new entry, review and remove this comment
   exam_sync_rubric_from_questions: "none",
   // DRAFT: new entry, review and remove this comment
   exam_upsert_questions_and_regions: "none",
+  // #1158: exam-async-worker's claim-checked writes (service role only). give_up, set_batch_status and
+  // set_match_suggestion return an outcome word (given_up, applied, state_changed, not_owner);
+  // link_scan_groups returns exam_link_scan_groups' own rows (exam index, scanned-exam id, match
+  // status), as exam_link_scan_groups above.
+  exam_worker_give_up: "none",
+  exam_worker_link_scan_groups: "none",
+  exam_worker_set_batch_status: "none",
+  exam_worker_set_match_suggestion: "none",
+  // Boolean course feature flag lookup (#1422); service_role only.
+  exams_feature_enabled: "none",
   finalize_submission_early: "none",
+  // void: removes the queued row, or marks the repo for re-granting when the student rejoined.
+  finish_forgejo_group_repo_revocation: "none",
+  // void: removes the tracking row past the 10-minute mint grace, or records first_revoked_at for a second sweep.
+  finish_forgejo_repo_token_revocation: "none",
+  finish_help_request: "none",
   fix_assignment_repo_permissions: {
     $: "none",
     "$.results[*].repository": "handle",
@@ -2463,11 +3042,64 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$.results[*].error_message": "free_text"
   },
   forgejo_accounts_needed: { "$[*].email": "email", "$[*].name": "name", "$[*].user_id": "none" },
+  forgejo_group_member_logins: { "$[*].login": "handle" },
+  // void: queue and cancel collaborator removals for students who left or rejoined a group.
+  forgejo_group_members_left: "none",
+  forgejo_group_members_rejoined: "none",
+  forgejo_group_repo_revocations_needed: {
+    "$[*].assignment_group_id": "none",
+    "$[*].id": "none",
+    "$[*].login": "handle",
+    "$[*].profile_id": "none",
+    "$[*].repository": "handle"
+  },
+  forgejo_group_repos_needed: {
+    "$[*].all_members_have_logins": "none",
+    "$[*].assignment_group_id": "none",
+    "$[*].assignment_id": "none",
+    "$[*].class_id": "none",
+    "$[*].logins": "handle",
+    "$[*].owner": "none",
+    "$[*].name": "free_text",
+    "$[*].template_repo": "none"
+  },
+  // void: clears is_github_ready on the groups' Forgejo repos so the reconciler re-grants them.
+  forgejo_groups_need_grants: "none",
+  forgejo_repo_archives_due: { "$[*].id": "none", "$[*].class_id": "none", "$[*].repository": "free_text" },
+  forgejo_repo_token_revocable: "none",
+  forgejo_repo_tokens_to_revoke: {
+    "$[*].id": "none",
+    "$[*].login": "handle",
+    "$[*].repository_id": "none",
+    "$[*].user_id": "none"
+  },
+  forgejo_repos_needed: {
+    "$[*].assignment_id": "none",
+    "$[*].class_id": "none",
+    "$[*].profile_id": "none",
+    "$[*].login": "handle",
+    "$[*].owner": "none",
+    "$[*].name": "handle",
+    "$[*].template_repo": "none"
+  },
+  forgejo_staff_teams: {
+    "$[*].class_id": "none",
+    "$[*].org": "none",
+    "$[*].team": "none",
+    "$[*].logins": "handle",
+    "$[*].repositories": "free_text"
+  },
   generate_anon_name: "name",
   get_all_class_metrics: "none",
   // UNCERTAIN: Returns a vault secret (hashing pepper), not personal data; no 'secret' kind exists, so marked free_text so it is always redacted
   get_assessment_export_pepper: "free_text",
+  // Staff-only: booleans and counts.
+  get_assignment_config_health: "none",
+  // Ids of assignments whose grading rubric has checks; no personal data.
+  get_assignment_ids_with_hand_grading: "none",
   get_assignment_llm_metrics: "none",
+  // Staff-only readiness metadata (staff repo names, SHAs, booleans, graded-parts count); no personal data.
+  get_assignment_repo_setup_checks: "none",
   // UNCERTAIN: grader_result_score: score-like name; grade or configuration?; grading_total_score: score-like name; grade or configuration?
   get_assignments_for_student_dashboard: {
     "$[*].allow_not_graded_submissions": "none",
@@ -2490,6 +3122,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].grader_result_id": "none",
     "$[*].grader_result_max_score": "none",
     "$[*].grader_result_score": "grade",
+    "$[*].grader_run_failed": "none",
     "$[*].grading_rubric_id": "none",
     "$[*].grading_submission_review_completed_at": "none",
     "$[*].grading_submission_review_id": "none",
@@ -2509,6 +3142,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].release_date": "none",
     "$[*].repository": "handle",
     "$[*].repository_id": "none",
+    "$[*].review_assignment_completed_at": "none",
+    "$[*].review_assignment_due_date": "none",
     "$[*].review_assignment_id": "none",
     "$[*].review_submission_id": "none",
     "$[*].self_review_deadline_offset": "none",
@@ -2571,7 +3206,11 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$.common_errors[*].sample_outputs": "free_text",
     "$.common_errors[*].error_signature": "free_text"
   },
+  // staff-authorized integer counts of eligible/assigned/tombstoned/disabled-grader reviews
+  get_assignment_auto_assign_coverage: "none",
   get_course_gemini_key_status: "none",
+  // integer counts of upcoming and overdue grading reviews/graders/assignments
+  get_course_grading_reminder_summary: "none",
   get_discord_circuit: { "$[*].open_until": "none", "$[*].state": "none" },
   get_discord_circuit_breaker_statuses: {
     "$[*].is_open": "none",
@@ -2646,6 +3285,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].profile_id": "none",
     "$[*].submissions_with_comments": "none"
   },
+  // a token count
+  get_group_assignment_late_tokens_used: "none",
   get_instructor_dashboard_overview_metrics: {
     "$[*].assignment_id": "none",
     "$[*].class_student_count": "none",
@@ -2671,8 +3312,15 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   // UNCERTAIN: tags (jsonb) and account come from llm_inference_usage; assumed to be system tags and API account labels, not personal data
   get_llm_tags_breakdown: "none",
+  // The caller's own class-wide setting: an enum value.
+  get_my_help_request_creation_notification_setting: "none",
+  // The caller's own regrade request setting: an enum value.
+  get_my_regrade_request_notification_setting: "none",
   get_rubric_check_application_stats: "none",
   get_rubric_report_cohort_members: "none",
+  // Self-review status per student on one assignment (#1052): one object,
+  // { "<student private profile id>": "<self-review progress status>" }. Ids and statuses only; no dates.
+  get_self_review_status_for_assignment: "none",
   // UNCERTAIN: detail: error or sync message; free_text assumes upstream errors can echo usernames or emails
   get_stuck_discord_membership_alerts: {
     "$[*].affected_users": "none",
@@ -2694,6 +3342,21 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].term_end": "none",
     "$[*].term_start": "none",
     "$[*].window_open": "none"
+  },
+  get_student_submission_feedback: {
+    "$[*].assignment_group_id": "none",
+    "$[*].assignment_id": "none",
+    "$[*].assignment_total_points": "none",
+    "$[*].created_at": "none",
+    "$[*].grading_individual_scores": "grade",
+    "$[*].grading_per_student_grading_totals": "grade",
+    "$[*].grading_released_at": "none",
+    "$[*].grading_review_released": "none",
+    "$[*].grading_total_score": "grade",
+    "$[*].has_released_feedback": "none",
+    "$[*].is_active": "none",
+    "$[*].ordinal": "none",
+    "$[*].submission_id": "none"
   },
   get_student_summary: {
     $: "none",
@@ -2781,8 +3444,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   github_org_invite_window_open: "none",
   // UNCERTAIN: Pure slug helper; output is only PII when the input is built from usernames (team names), marked handle to be safe
   github_team_slugify: "handle",
+  gradebook_assignment_release_summary: "none",
   gradebook_auto_layout: "none",
   gradebook_auto_layout_inner: "none",
+  gradebook_column_clear_public_cells: "none",
   gradebook_column_family_display_name: "none",
   gradebook_column_group_create: "none",
   gradebook_column_move_left: { $table: "gradebook_columns" },
@@ -2794,12 +3459,24 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_columns_compact_groups: "none",
   gradebook_columns_reorder: "none",
   gradebook_columns_reorder_inner: "none",
+  gradebook_columns_set_dependencies_and_recalculate: "none",
   gradebook_columns_set_group: "none",
   gradebook_columns_set_topic: "none",
   gradebook_common_name_prefix: "none",
   gradebook_common_prefix_length: "none",
+  gradebook_config_audit_history: {
+    "$[*].id": "none",
+    "$[*].created_at": "none",
+    "$[*].table_name": "none",
+    "$[*].user_id": "none",
+    "$[*].actor_name": "name",
+    "$[*].old": "free_text",
+    "$[*].new": "free_text"
+  },
   gradebook_enable_column_groups: "none",
   gradebook_pluralize: "none",
+  // Course-level grading policy glob patterns matching staff-only/unreleased columns; no personal data.
+  gradebook_policy_hidden_patterns: "none",
   gradebook_require_instructor: "none",
   gradebook_topic_create: "none",
   gradebook_topic_regenerate_standing: "none",
@@ -2807,11 +3484,20 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   gradebook_topic_standing_expression: "none",
   gradebook_topics_apply_suggestion: "none",
   gradebook_topics_suggest: "none",
+  // void: atomically updates gradebooks.grading_policy and dependent gradebook_columns.dependencies.
+  gradebook_update_policy_with_dependencies: "none",
+  grader_result_is_staged_preview: "none",
+  help_request_caller_profile: "none",
+  // Service-role only. An enum value: "all", "only_active_queue" or "none".
+  help_request_creation_notification_setting: "none",
   help_request_is_private: "none",
   help_request_notification: "none",
   import_gradebook_scores: "none",
   ingest_pr_submission: "none",
+  // the inserted exception ids
+  insert_assignment_due_date_exceptions_batch: "none",
   insert_discord_message: "none",
+  insert_submission_file_with_lease: "none",
   invoke_bug_report_retention_purge_background_task: "none",
   invoke_calendar_sync_background_task: "none",
   invoke_discord_async_worker_background_task: "none",
@@ -2825,14 +3511,19 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   invoke_github_membership_reconciler_background_task: "none",
   invoke_github_repo_reconciler_background_task: "none",
   invoke_gradebook_recalculation_background_task: "none",
+  invoke_pending_storage_deletions_drain_background_task: "none",
   is_allowed_grader_key: "none",
   is_class_active: "none",
   is_in_class: "none",
   is_instructor_for_class: "none",
   is_instructor_for_student: "none",
   kick_forgejo_reconciler: "none",
+  leave_forgejo_assignment_group: "none",
+  list_live_deferred_replacement_submissions: "none",
+  lock_submission_review_for_comment: "none",
   log_api_gateway_call: "none",
   log_flashcard_interaction: "none",
+  log_help_request_activity: "none",
   lti_consume_nonce: "none",
   lti_grade_drain_safety_net: "none",
   lti_kick_grade_drain: "none",
@@ -2842,6 +3533,24 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   merge_class_feature: "none",
   merge_class_feature_as_service_role: "none",
   merge_duplicate_class_enrollments: "none",
+  // Per-class setup counts and wait times; no rows identify a person.
+  metrics_assignment_repo_setup: {
+    "$[*].at_risk": "none",
+    "$[*].class_id": "none",
+    "$[*].count": "none",
+    "$[*].kind": "none",
+    "$[*].oldest_seconds": "none",
+    "$[*].state": "none"
+  },
+  // Per-class counts and a wait in minutes; no rows identify a person.
+  metrics_office_hours_queue_health: {
+    "$[*].class_id": "none",
+    "$[*].oldest_wait_minutes": "none",
+    "$[*].queues_active": "none",
+    "$[*].queues_red": "none",
+    "$[*].queues_unstaffed": "none",
+    "$[*].requests_waiting": "none"
+  },
   metrics_workflow_errors_by_category: { "$[*].category": "none", "$[*].class_id": "none", "$[*].count": "none" },
   // UNCERTAIN: name: workflow error names may interpolate usernames
   metrics_workflow_errors_by_name: { "$[*].class_id": "none", "$[*].count": "none", "$[*].name": "free_text" },
@@ -2853,6 +3562,20 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   },
   metrics_workflow_run_percentiles: { "$[*].class_id": "none", "$[*].p50": "none", "$[*].p95": "none" },
   metrics_workflow_runs_by_conclusion: { "$[*].class_id": "none", "$[*].conclusion": "none", "$[*].count": "none" },
+  // Service-role only. An enum value: "all" or "none".
+  notification_setting_default: "none",
+  // Queue names are course content (see the decision in PRIVACY_REVIEW.md); the rest are counts and times.
+  office_hours_queue_health: {
+    "$[*].helping": "none",
+    "$[*].median_wait_seconds_today": "none",
+    "$[*].oldest_wait_seconds": "none",
+    "$[*].queue_id": "none",
+    "$[*].queue_name": "none",
+    "$[*].resolved_today": "none",
+    "$[*].staffed_tas": "none",
+    "$[*].unstaffed_seconds": "none",
+    "$[*].waiting": "none"
+  },
   only_calendar_or_discord_ids_changed: "none",
   only_discord_ids_changed: "none",
   open_discord_circuit: "none",
@@ -2861,15 +3584,37 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   pg_buffercache_pages: "none",
   pg_buffercache_summary: "none",
   pg_buffercache_usage_counts: "none",
+  prepare_forgejo_repo_archive: "none",
   preview_error_pin_matches: { $: "none", "$.recent_submissions[*].student_name": "name" },
+  preview_rubric_check_deletions: {
+    $: "none",
+    "$.checks[*].applications[*].student_or_group_name": "free_text",
+    "$.checks[*].applications[*].file_name": "free_text",
+    "$.checks[*].applications[*].grader_name": "name",
+    "$.checks[*].applications[*].grader_email": "email",
+    "$.checks[*].applications[*].comment_text": "free_text",
+    "$.checks[*].applications[*].points": "grade",
+    "$.checks[*].bare_regrade_requests[*].student_or_group_name": "free_text",
+    "$.checks[*].bare_regrade_requests[*].assignee_name": "name",
+    "$.checks[*].bare_regrade_requests[*].assignee_email": "email"
+  },
   process_calendar_announcements: "none",
+  // service_role cron summary counts ({ upcoming_sent, overdue_sent })
+  process_course_grading_reminders: "none",
+  // Returns a status word: "promoted", "superseded" or "missing".
+  promote_push_direct_submission: "none",
   promote_whatif_grader_result: "none",
+  prune_discussion_thread_read_status: "none",
   // UNCERTAIN: errors[].group_name is a user-chosen group name (classified free_text); errors[].error is SQLERRM, which can echo the group name or other values
   publish_assignment_group_changes: {
     $: "none",
     "$.errors[*].error": "free_text",
     "$.errors[*].group_name": "free_text"
   },
+  // Returns the submitter's force-push promotion counter.
+  push_direct_promotion_version: "none",
+  queue_discussion_discord_deletes: "none",
+  queue_forgejo_repo_archives: "none",
   queue_repository_syncs: { $: "none", "$.errors[*].repository": "handle", "$.errors[*].error": "free_text" },
   // DRAFT: new entry, review and remove this comment
   quiz_autograde: "none",
@@ -2878,27 +3623,48 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   quiz_get_for_student: "free_text",
   // DRAFT: new entry, review and remove this comment
   quiz_submit: "none",
-  recalculate_discussion_thread_children_counts: "none",
   recalculate_gradebook_columns_in_range: "none",
+  reconcile_assignment_repo_setup: "none",
   reconcile_stale_org_invitations: "none",
   reconcile_stuck_discord_memberships: "none",
   reconcile_stuck_repo_creations: "none",
+  record_assignment_repo_setup_event: "none",
   record_bug_report_retention_purge: "none",
   record_discord_async_error: "none",
   record_discord_membership_status: "none",
+  record_forgejo_repo_token: "none",
+  record_forgejo_staff_team: "none",
   record_github_async_error: "none",
+  record_missing_required_files_rejection: "none",
+  // Service-role only. Returns { status, code, submission_id } (status word, SQLSTATE, bigint id).
+  record_rejected_push_submission: "none",
+  recount_discussion_thread_children: "none",
   refresh_realtime_subscription: "none",
+  // Service-role only. An enum value: "all", "only_active_queue" or "none".
+  regrade_request_notification_setting: "none",
   register_realtime_subscription: "none",
+  regrade_claim_preview_run: "none",
+  regrade_fail_preview_run: "none",
+  regrade_finalize_preview_result: "none",
+  regrade_release_preview_run: "none",
+  regrade_reserve_preview_run: "none",
   release_all_grading_reviews_for_assignment: "none",
   // DRAFT: new entry, review and remove this comment
   release_code_walk_reviews_for_assignment: "none",
   release_grading_reviews_for_submissions: "none",
+  // { affected: <row count>, mismatches: [{ submission_id, student_profile_id, status }] } (#1052).
+  // A count, ids and status labels only.
+  release_grading_reviews_if_self_review_matches: "none",
   release_instructor_only_gradebook_column: "none",
+  release_submission_ingestion_lease: "none",
   remove_course_gemini_key: "none",
+  renew_submission_ingestion_lease: "none",
   reorder_surveys_in_series: "none",
   repo_ids_with_dead_lettered_create: { "$[*].dead_lettered_at": "none", "$[*].repo_id": "none" },
   repo_ids_with_queued_create: "none",
+  repo_source_name: "handle",
   request_discord_reinvite: { "$[*].channels_repaired": "none", "$[*].queued": "none", "$[*].roles_repaired": "none" },
+  requeue_uncreated_repositories: "none",
   // DRAFT: new entry, review and remove this comment
   reserve_github_staff_repo: "none",
   reset_all_flashcard_progress: "none",
@@ -2907,25 +3673,47 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   resolve_class_template_repos: { "$[*].handout_template_repo": "none", "$[*].solution_template_repo": "none" },
   // UNCERTAIN: returns a template repo 'owner/repo' (course/org template, normally not student-specific); classified handle because it is a GitHub repo full name
   resolve_effective_template_repo: "handle",
+  retry_assignment_repo_setup: "none",
   retry_repository_creation: "none",
+  revoke_testing_center_api_token: "none",
   rubric_check_options_non_negative: "none",
+  // staff-authorized auto-assign run summary (counts + status)
+  run_auto_assign_reviews_for_assignment: "none",
   safe_broadcast: "none",
   safe_regex_match: "none",
   // UNCERTAIN: pure helper; output is a sanitized fragment of a repo name (group name, slug, or possibly username)
   sanitize_repo_name_component: "handle",
   save_error_pin: "none",
+  save_forgejo_group_repo: "none",
   // DRAFT: new entry, review and remove this comment
   seed_default_class_roles: "none",
+  // Internal: not executable by clients (#1052). Profile ids and status labels only.
+  self_review_statuses: { "$[*].status": "none", "$[*].student_profile_id": "none" },
   send_signup_welcome_message: "none",
   set_class_template_overrides: "none",
   set_course_gemini_key: "none",
   set_discussion_thread_topic: "none",
   set_discussion_thread_visibility: "none",
+  set_gradebook_column_students_released: "none",
+  set_help_queue_notification_override: "none",
   set_pr_state: "none",
+  // Service-role only, like the batch form below: booleans and ids.
+  should_notify_help_request_creation: "none",
+  should_notify_help_request_creation_batch: {
+    "$[*].user_id": "none",
+    "$[*].class_id": "none",
+    "$[*].help_queue_id": "none",
+    "$[*].notify": "none"
+  },
   sis_sync_enrollment: "none",
+  skip_deadline_regrade: "none",
   soft_delete_survey: "none",
   store_discord_channel_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
   store_discord_role_if_current: { "$[*].stored": "none", "$[*].superseded": "none" },
+  submission_is_staged_preview: "none",
+  // Service-role only. Returns a status word: "promoted", "already_active", "superseded", or "not_promotable".
+  submission_promote_to_active: "none",
+  submission_review_rubric_id_for_released_comment: "none",
   submission_set_active: "none",
   submit_ai_help_feedback: "none",
   survey_allows_response_editing: "none",
@@ -2964,10 +3752,13 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // DRAFT: new entry, review and remove this comment
   unrelease_code_walk_reviews_for_assignment: "none",
   unrelease_grading_reviews_for_submissions: "none",
+  // Same shape as release_grading_reviews_if_self_review_matches.
+  unrelease_grading_reviews_if_self_review_matches: "none",
   update_api_gateway_call: "none",
   update_card_progress: "none",
   update_class_late_tokens_per_student: "none",
   update_class_section_name: "none",
+  update_class_section_time_zone: "none",
   update_gradebook_column_student_with_recalc: "none",
   update_gradebook_column_students_batch_with_recalc: "none",
   update_gradebook_row: "none",
@@ -2975,14 +3766,32 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   update_regrade_request_points: "none",
   update_regrade_request_status: "none",
   update_rubric_full: "none",
+  update_rubric_full_with_report: {
+    $: "none",
+    "$.deleted_checks_report.checks[*].applications[*].student_or_group_name": "free_text",
+    "$.deleted_checks_report.checks[*].applications[*].file_name": "free_text",
+    "$.deleted_checks_report.checks[*].applications[*].grader_name": "name",
+    "$.deleted_checks_report.checks[*].applications[*].grader_email": "email",
+    "$.deleted_checks_report.checks[*].applications[*].comment_text": "free_text",
+    "$.deleted_checks_report.checks[*].applications[*].points": "grade",
+    "$.deleted_checks_report.checks[*].bare_regrade_requests[*].student_or_group_name": "free_text",
+    "$.deleted_checks_report.checks[*].bare_regrade_requests[*].assignee_name": "name",
+    "$.deleted_checks_report.checks[*].bare_regrade_requests[*].assignee_email": "email"
+  },
   update_sis_sync_status: "none",
+  update_testing_center_desk_settings: { $table: "testing_centers" },
   upsert_assignment_leaderboard_entry: "none",
   upsert_github_deployment: "none",
+  // Service-role only: a boolean.
+  user_can_see_help_request: "none",
+  // Service-role only: a boolean.
+  user_can_see_regrade_request: "none",
   // DRAFT: new entry, review and remove this comment
   user_class_capabilities: { "$[*].capability": "none", "$[*].class_id": "none" },
   // DRAFT: new entry, review and remove this comment
   user_class_ids_with_capability: "none",
   user_is_in_help_request: "none",
+  user_testing_center_ids: "none",
   // UNCERTAIN: detail: error or sync message; free_text assumes upstream errors can echo usernames or emails
   vacuum_health_check: {
     "$[*].check_name": "none",
@@ -3049,9 +3858,6 @@ export const EDGE_FUNCTIONS: Readonly<Record<string, JsonPathMap>> = {
   },
   enrollmentAdd: { $: "none", "$.error": "free_text" },
   enrollmentSyncCanvas: { $: "none", "$.message": "free_text", "$.error": "free_text" },
-  // UNCERTAIN: new wrapper for exam-extract-template; classify its response shape
-  // DRAFT: new entry, review and remove this comment
-  examExtractTemplate: { $: "free_text" },
   // UNCERTAIN: upstream base files are the instructor's handout code, not the student's; none assumes that
   getPrBaseFiles: { $: "none", "$.files": "none", "$.error": "free_text" },
   githubRepoConfigureWebhook: { $: "none", "$.message": "free_text", "$.error": "free_text" },
@@ -3078,6 +3884,44 @@ export const EDGE_FUNCTIONS: Readonly<Record<string, JsonPathMap>> = {
   },
   mcpTokensList: { $: "none", "$.tokens[*].name": "free_text", "$.error": "free_text" },
   mcpTokensRevoke: { $: "none", "$.message": "free_text", "$.error": "free_text" },
+  proctorCheckIn: {
+    $: "none",
+    "$.reservation.accommodations": "grade",
+    "$.reservation.time_extension_perc": "grade",
+    "$.reservation.proctor_instructions": "free_text",
+    "$.warnings": "free_text",
+    "$.message": "free_text",
+    "$.error": "free_text"
+  },
+  proctorLookupStudent: {
+    $: "none",
+    "$.card_fingerprint": "handle",
+    "$.student.nuid": "handle",
+    "$.student.email": "email",
+    "$.student.first_name": "name",
+    "$.student.last_name": "name",
+    "$.student.preferred_name": "name",
+    "$.student.display_name": "name",
+    "$.student.photo_data_url": "handle",
+    "$.candidates[*].reservation.user_uin": "handle",
+    "$.candidates[*].reservation.user_uid": "handle",
+    "$.candidates[*].reservation.user_name": "name",
+    "$.candidates[*].reservation.allowed_duration_minutes": "grade",
+    "$.candidates[*].reservation.accommodations": "grade",
+    "$.candidates[*].reservation.time_extension_perc": "grade",
+    "$.candidates[*].reservation.proctor_instructions": "free_text",
+    "$.candidates[*].verification_token": "free_text",
+    "$.warnings": "free_text",
+    "$.error": "free_text"
+  },
+  proctorStaffLookup: {
+    $: "none",
+    "$.user.name": "name",
+    "$.user.email": "email",
+    "$.user.sis_user_id": "handle",
+    "$.error": "free_text"
+  },
+  proctorUndoCheckIn: { $: "none", "$.warnings": "free_text", "$.message": "free_text", "$.error": "free_text" },
   // UNCERTAIN: Octokit repo objects; URL fields embed name/full_name and are caught by substring matching
   repositoriesForClass: {
     $: "none",
@@ -3133,5 +3977,27 @@ export const EDGE_FUNCTIONS: Readonly<Record<string, JsonPathMap>> = {
   },
   // calls RPCs only (attach_no_repo_submission_files, create_no_repo_submission, create_submission_for_student); RPCS classifies the results
   uploadNoRepoSubmission: { $: "none" },
-  userFetchAzureProfile: { $: "none", "$.message": "free_text", "$.sis_user_id": "handle", "$.error": "free_text" }
+  userFetchAzureProfile: { $: "none", "$.message": "free_text", "$.sis_user_id": "handle", "$.error": "free_text" },
+  // Coder URLs carry the student's Coder username; log lines are git and startup-script output,
+  // build.error is Coder's job error, and failure.script is the template's name for the script
+  workspaceOpen: {
+    $: "none",
+    "$.message": "free_text",
+    "$.redirect_url": "handle",
+    "$.authenticate_url": "handle",
+    "$.build.error": "free_text",
+    "$.failure.script": "free_text",
+    "$.failure.log_lines[*]": "free_text",
+    "$.error": "free_text"
+  },
+  workspaceStatus: {
+    $: "none",
+    "$.message": "free_text",
+    "$.redirect_url": "handle",
+    "$.authenticate_url": "handle",
+    "$.build.error": "free_text",
+    "$.failure.script": "free_text",
+    "$.failure.log_lines[*]": "free_text",
+    "$.error": "free_text"
+  }
 };

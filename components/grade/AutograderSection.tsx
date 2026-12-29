@@ -13,6 +13,7 @@ import { GenericBuildError } from "@/components/submission-results/GenericBuildE
 import type { ErrorPinMatch } from "@/hooks/useErrorPinMatches";
 import type { GraderResultTestExtraData, SubmissionWithGraderResultsAndErrors } from "@/utils/supabase/DatabaseTypes";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
 
 export type AutograderSectionProps = {
   graderResults: SubmissionWithGraderResultsAndErrors["grader_results"] | null;
@@ -177,6 +178,7 @@ export default function AutograderSection({
 
   if (!graderResults) return null;
 
+  const runFailed = graderResultIndicatesFailure(graderResults.errors);
   const hasBuildError = graderResults.lint_output === "Gradle build failed";
   const buildOutput = graderResults.grader_result_output?.[0]?.output || graderResults.lint_output || "";
   const submissionLevelPins = errorPinMatches.get(null) ?? [];
@@ -195,9 +197,18 @@ export default function AutograderSection({
               </Switch>
             )}
             <ReportBlock>
-              <Text fontWeight="semibold" fontSize="sm">
-                {graderResults.score ?? 0} / {graderResults.max_score ?? 0}
-              </Text>
+              {/* A failed run's score is a placeholder (often 0 / 100), not a result. Same rule as the
+                  assignment list and the ledger above; a preserved result marked is_warning still
+                  shows its score. */}
+              {runFailed ? (
+                <Text fontWeight="semibold" fontSize="sm" color="fg.error" data-testid="autograder-section-error">
+                  Error
+                </Text>
+              ) : (
+                <Text fontWeight="semibold" fontSize="sm" data-testid="autograder-section-score">
+                  {graderResults.score ?? 0} / {graderResults.max_score ?? 0}
+                </Text>
+              )}
             </ReportBlock>
           </HStack>
         </HStack>

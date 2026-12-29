@@ -39,14 +39,21 @@ export function OfficeHoursStatusCard() {
   const allHelpRequests = useStudentVisibleHelpRequests();
 
   // Filter to available and active queues
-  const helpQueues = allHelpQueues.filter((queue) => queue.available && queue.is_active);
+  const helpQueues = useMemo(
+    () => allHelpQueues.filter((queue) => queue.available && queue.is_active),
+    [allHelpQueues]
+  );
 
   // Filter to active assignments
-  const activeAssignments = allHelpQueueAssignments.filter((assignment) => assignment.is_active);
+  const activeAssignments = useMemo(
+    () => allHelpQueueAssignments.filter((assignment) => assignment.is_active && !assignment.ended_at),
+    [allHelpQueueAssignments]
+  );
 
   // Get active help requests
-  const activeHelpRequests = allHelpRequests.filter(
-    (request) => request.status === "open" || request.status === "in_progress"
+  const activeHelpRequests = useMemo(
+    () => allHelpRequests.filter((request) => request.status === "open" || request.status === "in_progress"),
+    [allHelpRequests]
   );
 
   // Group active assignments by queue
@@ -93,23 +100,18 @@ export function OfficeHoursStatusCard() {
     );
   }, [activeHelpRequests]);
 
-  // Get queue with ordinal 0 (default queue)
-  const defaultQueue = useMemo(() => {
-    return helpQueues.find((queue) => queue.ordinal === 0);
-  }, [helpQueues]);
+  // Office hours are open whenever staff are on duty on ANY available active queue.
+  const hasActiveStaff = queuesWithActiveStaff.length > 0;
 
-  // Check if default queue is staffed
-  const isDefaultQueueStaffed = useMemo(() => {
-    if (!defaultQueue) return false;
-    return (activeAssignmentsByQueue[defaultQueue.id]?.length ?? 0) > 0;
-  }, [defaultQueue, activeAssignmentsByQueue]);
-
-  // Count open help requests
-  const openRequestCount = activeHelpRequests.length;
+  // Count active help requests across staffed queues
+  const openRequestCount = useMemo(() => {
+    const staffedQueueIds = new Set(queuesWithActiveStaff.map((queue) => queue.id));
+    return activeHelpRequests.filter((request) => staffedQueueIds.has(request.help_queue)).length;
+  }, [activeHelpRequests, queuesWithActiveStaff]);
 
   // Determine button text and tooltip
   const buttonText = useMemo(() => {
-    if (!isDefaultQueueStaffed) {
+    if (!hasActiveStaff) {
       return "Office hours are currently closed";
     }
     if (openRequestCount === 0) {
@@ -118,14 +120,14 @@ export function OfficeHoursStatusCard() {
       return "Queue is short, join it";
     }
     return "Get Help";
-  }, [isDefaultQueueStaffed, openRequestCount]);
+  }, [hasActiveStaff, openRequestCount]);
 
   const tooltipText = useMemo(() => {
-    if (!isDefaultQueueStaffed) {
+    if (!hasActiveStaff) {
       return "Office hours are currently closed. No staff are working on any queues right now.";
     }
     return "Text chat or video chat with a TA right now!";
-  }, [isDefaultQueueStaffed]);
+  }, [hasActiveStaff]);
 
   // Only show for students when feature is enabled
   if (role.role !== "student" || !featureEnabled) {

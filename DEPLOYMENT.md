@@ -67,15 +67,15 @@ courses is recommended; you can make it public later if multiple orgs install it
 
 Key fields:
 
-| Field                                                      | Value                                                                                                                                                                                         |
-| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **GitHub App name**                                        | e.g. `Pawtograder` (the slug becomes part of install URLs — see `GITHUB_APP_SLUG` below).                                                                                                     |
-| **Homepage URL**                                           | Your deployment URL, e.g. `https://pawtograder.example.edu`.                                                                                                                                  |
-| **Callback URL**                                           | `https://<api-host>/auth/v1/callback` (the GoTrue callback — see note below). Add a second callback for the App's own OAuth if you use it.                                                    |
-| **Request user authorization (OAuth) during installation** | Optional; leave unchecked unless you want install-time auth.                                                                                                                                  |
-| **Webhook → Active**                                       | **On** (see [Subscribe to events](#3-subscribe-to-webhook-events) and [AWS EventBridge](#aws-eventbridge-webhook-ingress-optional-strongly-recommended) for the URL).                         |
-| **Webhook → URL**                                          | Your webhook ingress — see [AWS EventBridge](#aws-eventbridge-webhook-ingress-optional-strongly-recommended) (the Edge Function only accepts the EventBridge envelope, not raw GitHub POSTs). |
-| **Webhook → Secret**                                       | A random string. This becomes `GITHUB_WEBHOOK_SECRET`.                                                                                                                                        |
+| Field                                                      | Value                                                                                                                                                                                                                                                                             |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **GitHub App name**                                        | e.g. `Pawtograder` (the slug becomes part of install URLs — see `GITHUB_APP_SLUG` below).                                                                                                                                                                                         |
+| **Homepage URL**                                           | Your deployment URL, e.g. `https://pawtograder.example.edu`.                                                                                                                                                                                                                      |
+| **Callback URL**                                           | `https://<api-host>/auth/v1/callback` (the GoTrue callback — see note below). With Coder workspaces on GitHub repositories, add `https://<coder-host>/external-auth/github/callback` as a second callback; the chart README covers the rest under "Cloning private repositories". |
+| **Request user authorization (OAuth) during installation** | Optional; leave unchecked unless you want install-time auth.                                                                                                                                                                                                                      |
+| **Webhook → Active**                                       | **On** (see [Subscribe to events](#3-subscribe-to-webhook-events) and [AWS EventBridge](#aws-eventbridge-webhook-ingress-optional-strongly-recommended) for the URL).                                                                                                             |
+| **Webhook → URL**                                          | Your webhook ingress — see [AWS EventBridge](#aws-eventbridge-webhook-ingress-optional-strongly-recommended) (the Edge Function only accepts the EventBridge envelope, not raw GitHub POSTs).                                                                                     |
+| **Webhook → Secret**                                       | A random string. This becomes `GITHUB_WEBHOOK_SECRET`.                                                                                                                                                                                                                            |
 
 > **Callback URL for sign-in:** the GoTrue `github` provider's redirect URI
 > depends on your chart's `global.apiOnSeparateHost`. With the default
@@ -687,7 +687,8 @@ the Discord application's OAuth2 redirect.
 
 1. **Link Discord account** (staff): on the course page, click "Connect Discord"
    to link via OAuth (lets the system @-mention you).
-2. **Connect the server**: at `/course/[course_id]/manage/discord`, press "Add
+2. **Connect the server**: on Course Settings → Integrations
+   (`/course/[course_id]/manage/discord`), press "Add
    Pawtograder to your Discord server" and pick the server on Discord's consent
    screen. There is no server-ID field: adding the bot requires Manage Server on
    the guild you choose, which is what authorizes the course to use it, and the

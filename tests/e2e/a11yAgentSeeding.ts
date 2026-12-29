@@ -16,7 +16,8 @@ import {
   insertHelpRequest,
   insertPreBakedSubmission,
   supabase,
-  TestingUser
+  TestingUser,
+  updateSubmissionReviewWithTargetScore
 } from "./TestingUtils";
 import type { TaskContext } from "../../tools/a11y-judge/agent/tasks";
 
@@ -66,16 +67,11 @@ async function releaseGradebookScore({
   grader_profile_id: string;
   score: number;
 }) {
-  const { error: reviewErr } = await supabase
-    .from("submission_reviews")
-    .update({
-      total_score: score,
-      released: true,
-      completed_by: grader_profile_id,
-      completed_at: new Date().toISOString()
-    })
-    .eq("id", grading_review_id);
-  if (reviewErr) throw new Error(`release review failed: ${reviewErr.message}`);
+  await updateSubmissionReviewWithTargetScore(grading_review_id, score, {
+    released: true,
+    completed_by: grader_profile_id,
+    completed_at: new Date().toISOString()
+  });
 
   const { data: column, error: columnErr } = await supabase
     .from("gradebook_columns")

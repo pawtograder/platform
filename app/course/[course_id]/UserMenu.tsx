@@ -5,6 +5,7 @@ import NotificationPreferences from "@/components/notifications/notification-pre
 import NotificationsBox from "@/components/notifications/notifications-box";
 import { TimeZoneSelector } from "@/components/TimeZoneSelector";
 import { Button } from "@/components/ui/button";
+import { SubmitButton } from "@/components/ui/submit-button";
 import { ColorModeButton } from "@/components/ui/color-mode";
 import { GlobalSearchTrigger } from "@/components/ui/global-search-trigger";
 import { Input } from "@/components/ui/input";
@@ -789,17 +790,19 @@ function UserSettingsMenu() {
                 <SafeTimeZonePreferencesMenu />
                 {!isViewingAsStudent && <MCPTokensMenu />}
                 {!isViewingAsStudent && (
-                  <Button
-                    variant="ghost"
-                    onClick={signOutAction}
-                    width="100%"
-                    textAlign="left"
-                    size="sm"
-                    justifyContent="flex-start"
-                  >
-                    <PiSignOut />
-                    Sign out
-                  </Button>
+                  <form action={signOutAction} style={{ width: "100%" }}>
+                    <SubmitButton
+                      variant="ghost"
+                      width="100%"
+                      textAlign="left"
+                      size="sm"
+                      justifyContent="flex-start"
+                      pendingText="Signing out…"
+                    >
+                      <PiSignOut />
+                      Sign out
+                    </SubmitButton>
+                  </form>
                 )}
                 {isViewingAsStudent && (
                   <Text fontSize="xs" color="fg.muted" px={2} pt={2}>

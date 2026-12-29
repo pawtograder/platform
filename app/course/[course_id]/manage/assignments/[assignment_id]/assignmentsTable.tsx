@@ -1,5 +1,7 @@
 "use client";
+import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import ProvisionalTotalBadge from "@/components/grade/ProvisionalTotalBadge";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { Checkbox } from "@/components/ui/checkbox";
 import Link from "@/components/ui/link";
@@ -14,8 +16,8 @@ import {
   DialogTitle
 } from "@/components/ui/dialog";
 import { toaster } from "@/components/ui/toaster";
-import { useAssignmentController, useAssignmentGroups, useRubric } from "@/hooks/useAssignment";
-import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useAssignmentController, useAssignmentGroups, useRubric, useSelfReviewSettings } from "@/hooks/useAssignment";
+import { useCapability } from "@/hooks/useClassProfiles";
 import {
   useCanShowGradeFor,
   useClassSections,
@@ -23,9 +25,29 @@ import {
   useObfuscatedGradesMode,
   useSetOnlyShowGradesFor
 } from "@/hooks/useCourseController";
+import {
+  SELF_REVIEW_STATUS_OPTIONS,
+  selfReviewStatusColor,
+  SelfReviewStatusStore,
+  useSelfReviewMeta,
+  useSelfReviewStatus,
+  useSelfReviewStatuses,
+  useSelfReviewVersion
+} from "@/hooks/useSelfReviewStatuses";
 import { useTableControllerTable } from "@/hooks/useTableControllerTable";
+import { assignmentHasNoAutograder } from "@/lib/assignmentAutograder";
+import { effectiveAutograderScore } from "@/lib/assignmentDashboardStats";
 import { createManualSubmission } from "@/lib/edgeFunctions";
+import {
+  codeWalkColumnPrefix,
+  CodeWalkExportCell,
+  codeWalkExportCell,
+  fetchCodeWalkReviewStates
+} from "@/lib/codeWalkExportStatus";
 import { getDisplayedGradingTotalForStudent } from "@/lib/getDisplayedGradingTotalForStudent";
+import { showsProvisionalTotalBadge } from "@/lib/studentGradeLabels";
+import { useAssignmentHasHandGrading } from "@/hooks/useAssignmentIdsWithHandGrading";
+import { useClearHiddenColumnState } from "@/hooks/useClearHiddenColumnState";
 import TableController from "@/lib/TableController";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { useTimeZone } from "@/lib/TimeZoneProvider";
@@ -61,11 +83,15 @@ import { Select } from "chakra-react-select";
 import { formatInTimeZone } from "date-fns-tz";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
 import Papa from "papaparse";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaCheck, FaSort, FaSortDown, FaSortUp, FaTimes } from "react-icons/fa";
 import { TbEye, TbEyeOff } from "react-icons/tb";
 import { describeBulkReleaseResult } from "@/lib/bulkReleaseMessage";
+import { runBulkReleaseCall } from "@/lib/bulkReleaseCall";
+import { describeSelfReviewMismatches, type SelectedBulkRow } from "@/lib/selfReviewFilteredRelease";
 import { groupBySubmissionId } from "@/lib/groupBySubmissionId";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 /**
  * "Grade anyway" action for a student/group with no active submission. Creates
@@ -286,9 +312,20 @@ function TotalScoreCellUnknownStudent({
   assignment_id: string;
 }) {
   const isObfuscated = useObfuscatedGradesMode();
+  const { assignment } = useAssignmentController();
+  const hasHandGrading = useAssignmentHasHandGrading(assignment.class_id, assignment.id);
   const individualScores = row.original.individual_scores as IndividualScores | null | undefined;
   const hasIndividual = individualScores && Object.keys(individualScores).length > 0;
   const displayScore = getDisplayedTotalScore(row.original);
+  // No student to reveal, so obfuscated mode hides it (the whole cell is a skeleton then).
+  const provisional = showsProvisionalTotalBadge({
+    displayedTotal: displayScore,
+    review: row.original,
+    hasHandGrading,
+    isActive: row.original.activesubmissionid != null,
+    isObfuscated,
+    canShowGradeFor: false
+  });
   if (isObfuscated) {
     return <Skeleton w="50px" h="1em" />;
   }
@@ -307,6 +344,7 @@ function TotalScoreCellUnknownStudent({
         course_id={course_id}
         assignment_id={assignment_id}
       />
+      {provisional && <ProvisionalTotalBadge size="xs" />}
       {hasIndividual && tooltipContent !== "" && (
         <Tooltip content={<ReportBlock>{`Individual portion(s): ${tooltipContent}`}</ReportBlock>}>
           <Text fontSize="xs" color="fg.info" cursor="help">
@@ -337,6 +375,16 @@ function TotalScoreCellWithStudent({
   const showTooltip = (perStudentCombined != null || hasIndividual) && (!isObfuscated || canShowGradeFor);
 
   const displayScore = getDisplayedTotalScore(row.original);
+  const { assignment } = useAssignmentController();
+  const hasHandGrading = useAssignmentHasHandGrading(assignment.class_id, assignment.id);
+  const provisional = showsProvisionalTotalBadge({
+    displayedTotal: displayScore,
+    review: row.original,
+    hasHandGrading,
+    isActive: row.original.activesubmissionid != null,
+    isObfuscated,
+    canShowGradeFor
+  });
 
   const tooltipContent =
     individualScores && individualScores[studentId] !== undefined
@@ -359,6 +407,7 @@ function TotalScoreCellWithStudent({
         course_id={course_id}
         assignment_id={assignment_id}
       />
+      {provisional && <ProvisionalTotalBadge size="xs" />}
       {showTooltip && (
         <Tooltip content={<ReportBlock>{tooltipContent}</ReportBlock>}>
           <Text fontSize="xs" color="fg.info" cursor="help">
@@ -367,6 +416,36 @@ function TotalScoreCellWithStudent({
         </Tooltip>
       )}
     </HStack>
+  );
+}
+
+/**
+ * One student's Self Review cell. It reads the store itself, so a reload re-renders only the cells
+ * whose status changed.
+ */
+function SelfReviewStatusCell({ store, studentId }: { store: SelfReviewStatusStore; studentId: string | null }) {
+  const { loaded, error } = useSelfReviewMeta(store);
+  const status = useSelfReviewStatus(store, studentId);
+  if (!loaded) {
+    return error ? (
+      <Text color="fg.muted" title={`Could not load self-review status: ${error}`}>
+        Unavailable
+      </Text>
+    ) : (
+      <Skeleton w="60px" h="1em" data-testid="self-review-status-loading" />
+    );
+  }
+  if (!status) {
+    return (
+      <Text color="fg.muted" title="No self-review assigned to this student">
+        —
+      </Text>
+    );
+  }
+  return (
+    <Badge colorPalette={selfReviewStatusColor(status)} data-testid="self-review-status">
+      {status}
+    </Badge>
   );
 }
 
@@ -389,25 +468,35 @@ function TotalScoreCell({
 }
 export default function AssignmentsTable({
   tableController: providedTableController,
-  restrictRowIds
+  restrictRowIds,
+  graderMaxScoreBySubmissionId
 }: {
   tableController?: TableController<"submissions"> | null;
   /** When set, restrict the table to these view row ids (used by the rubric-report cohort filter). */
   restrictRowIds?: number[] | null;
+  /** Optional per-submission `grader_results.max_score` lookup for in-app quizzes. */
+  graderMaxScoreBySubmissionId?: ReadonlyMap<number, number | null>;
 } = {}) {
+  const errorRole = useStaffErrorRole();
   const { assignment_id, course_id } = useParams();
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
-  const { role: classRole } = useClassProfiles();
+  // #1010: releasing and unreleasing selected submissions follows release_grades.
+  const canReleaseGrades = useCapability("release_grades");
   const { assignment } = useAssignmentController();
+  const noAutograder = assignmentHasNoAutograder(assignment);
+  const assignmentType = assignment?.assignment_type;
   const assignmentGroups = useAssignmentGroups();
 
   const { classRealTimeController } = useCourseController();
   const { timeZone } = useTimeZone();
   const supabase = useMemo(() => createClient(), []);
-  const [isReleasingAll, setIsReleasingAll] = useState(false);
-  const [isUnreleasingAll, setIsUnreleasingAll] = useState(false);
+  // The bulk action running now, if any. The ref is the lock (set before the first await, so a
+  // second click cannot start another); the state drives the disabled controls.
+  const [bulkAction, setBulkAction] = useState<"released" | "unreleased" | null>(null);
+  const bulkActionLock = useRef(false);
+  const bulkActionRunning = bulkAction !== null;
   const [isReleaseIncompleteWarningOpen, setIsReleaseIncompleteWarningOpen] = useState(false);
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
 
@@ -436,9 +525,23 @@ export default function AssignmentsTable({
       gradername: true,
       checkername: false,
       grading_complete: false,
+      self_review: true,
       placeholder: false
     };
   });
+
+  // Self-review status per student (#1052). The column exists only while the assignment's
+  // self-review setting is enabled, and the statuses load only while the column is shown. They
+  // live in a store outside React: each cell subscribes to its own student, so a reload re-renders
+  // only the cells whose status changed, and the table itself re-renders only while a Self Review
+  // filter or sort needs re-running (see selfReviewVersion below).
+  const selfReviewSettings = useSelfReviewSettings();
+  const hasSelfReview = assignment?.self_review_rubric_id != null && selfReviewSettings?.enabled === true;
+  const { store: selfReviewStore, retry: retrySelfReview } = useSelfReviewStatuses(
+    Number(assignment_id),
+    hasSelfReview && columnVisibility.self_review
+  );
+  const { loaded: selfReviewLoaded, error: selfReviewError } = useSelfReviewMeta(selfReviewStore);
 
   // Update column visibility when data loads
   useEffect(() => {
@@ -483,7 +586,7 @@ export default function AssignmentsTable({
               <Checkbox
                 aria-label="Select all rows matching current filters"
                 checked={someSelected ? "indeterminate" : allSelected}
-                disabled={selectableRows.length === 0}
+                disabled={selectableRows.length === 0 || bulkActionRunning}
                 onCheckedChange={(details) => {
                   const checked = details.checked === true;
                   for (const r of selectableRows) {
@@ -495,7 +598,7 @@ export default function AssignmentsTable({
                 <Button
                   size="2xs"
                   variant="plain"
-                  disabled={selectableRows.length === 0}
+                  disabled={selectableRows.length === 0 || bulkActionRunning}
                   onClick={() => {
                     for (const r of selectableRows) {
                       r.toggleSelected(true);
@@ -504,7 +607,12 @@ export default function AssignmentsTable({
                 >
                   All in view
                 </Button>
-                <Button size="2xs" variant="plain" onClick={() => table.resetRowSelection()}>
+                <Button
+                  size="2xs"
+                  variant="plain"
+                  disabled={bulkActionRunning}
+                  onClick={() => table.resetRowSelection()}
+                >
                   None
                 </Button>
               </HStack>
@@ -518,7 +626,7 @@ export default function AssignmentsTable({
               <Checkbox
                 aria-label={canSelect ? "Select row for bulk actions" : "No submission to select"}
                 checked={row.getIsSelected()}
-                disabled={!canSelect}
+                disabled={!canSelect || bulkActionRunning}
                 onCheckedChange={(details) => row.toggleSelected(details.checked === true)}
               />
             </Box>
@@ -663,17 +771,42 @@ export default function AssignmentsTable({
 
       {
         id: "autograder_score",
-        accessorKey: "autograder_score",
+        accessorFn: (row) =>
+          effectiveAutograderScore(row, { noAutograder, assignmentType, graderMaxScoreBySubmissionId }),
         header: "Autograder Score",
         enableColumnFilter: true,
+        // Read directly from row.original rather than TanStack Table's cached getValue() so
+        // async quiz max_score updates immediately refresh display, sorting, and filtering.
+        sortingFn: (rowA, rowB) => {
+          const a = effectiveAutograderScore(rowA.original, {
+            noAutograder,
+            assignmentType,
+            graderMaxScoreBySubmissionId
+          });
+          const b = effectiveAutograderScore(rowB.original, {
+            noAutograder,
+            assignmentType,
+            graderMaxScoreBySubmissionId
+          });
+          if (a === b) return 0;
+          if (a === null) return 1;
+          if (b === null) return -1;
+          return a - b;
+        },
         cell: (props) => {
-          // No-repo / no-submission assignments have no autograder by convention.
-          if (assignment?.repo_mode === "none" || assignment?.repo_mode === "no_submission") {
+          const score = effectiveAutograderScore(props.row.original, {
+            noAutograder,
+            assignmentType,
+            graderMaxScoreBySubmissionId
+          });
+          // No-autograder assignments (without a historical Actions run or objective quiz autograde)
+          // and "Grade anyway" manual placeholders have no autograder result (#1057).
+          if (score === null && (noAutograder || props.row.original.is_placeholder)) {
             return <Text color="fg.muted">N/A</Text>;
           }
           return (
             <ScoreLink
-              score={props.getValue() as number | null | undefined}
+              score={score}
               private_profile_id={props.row.original.student_private_profile_id}
               submission_id={props.row.original.activesubmissionid}
               course_id={course_id as string}
@@ -684,7 +817,11 @@ export default function AssignmentsTable({
         filterFn: (row, id, filterValue) => {
           if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
           const values = Array.isArray(filterValue) ? filterValue : [filterValue];
-          const score = row.original.autograder_score;
+          const score = effectiveAutograderScore(row.original, {
+            noAutograder,
+            assignmentType,
+            graderMaxScoreBySubmissionId
+          });
           if (score === null || score === undefined) return values.includes("No score");
           return values.includes(score.toString());
         }
@@ -783,6 +920,38 @@ export default function AssignmentsTable({
           return values.includes(status);
         }
       },
+      ...(hasSelfReview
+        ? ([
+            {
+              // One row per student, and every student has their own self-review assignment, so a
+              // group member shows their own status (completing the group's shared self-review
+              // completes every member's).
+              // Sorting and filtering read the store directly rather than TanStack's cached
+              // getValue(), which would keep the value from before the last reload. The column
+              // definition itself never changes when statuses do.
+              id: "self_review",
+              accessorFn: (row) => selfReviewStore.labelFor(row.student_private_profile_id),
+              header: "Self Review",
+              enableColumnFilter: true,
+              sortingFn: (rowA, rowB) =>
+                selfReviewStore
+                  .labelFor(rowA.original.student_private_profile_id)
+                  .localeCompare(selfReviewStore.labelFor(rowB.original.student_private_profile_id)),
+              cell: (props) => (
+                <SelfReviewStatusCell
+                  store={selfReviewStore}
+                  studentId={props.row.original.student_private_profile_id}
+                />
+              ),
+              filterFn: (row, id, filterValue) => {
+                if (!selfReviewStore.getMeta().loaded) return true;
+                if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
+                const values = Array.isArray(filterValue) ? filterValue : [filterValue];
+                return values.includes(selfReviewStore.labelFor(row.original.student_private_profile_id));
+              }
+            }
+          ] satisfies ColumnDef<ActiveSubmissionsWithGradesForAssignment>[])
+        : []),
       {
         id: "released",
         accessorKey: "released",
@@ -859,7 +1028,22 @@ export default function AssignmentsTable({
         }
       }
     ],
-    [timeZone, course_id, assignment_id, assignment, showGroupMentorColumn, hasCodeWalk]
+    [
+      timeZone,
+      course_id,
+      assignment_id,
+      assignment,
+      noAutograder,
+      assignmentType,
+      graderMaxScoreBySubmissionId,
+      showGroupMentorColumn,
+      hasCodeWalk,
+      hasSelfReview,
+      selfReviewStore,
+      // Selection controls are disabled while a bulk action runs; this rebuilds the columns
+      // once when it starts and once when it ends.
+      bulkActionRunning
+    ]
   );
 
   const [internalTableController, setInternalTableController] = useState<TableController<"submissions"> | null>(null);
@@ -899,6 +1083,17 @@ export default function AssignmentsTable({
     };
   }, [supabase, assignment_id, classRealTimeController, providedTableController]);
 
+  // The table rows come from the table controller, but the autograder max scores and the
+  // self-review statuses load on their own; a change in either must re-run filters and sorting.
+  // Self-review changes count only while a Self Review filter or sort is on (set from the table
+  // state below); otherwise the changed cells update themselves and the table does not re-render.
+  const [selfReviewOrdersRows, setSelfReviewOrdersRows] = useState(false);
+  const selfReviewVersion = useSelfReviewVersion(selfReviewStore, selfReviewOrdersRows);
+  const tableDataRevision = useMemo(
+    () => ({ graderMaxScoreBySubmissionId, selfReviewVersion }),
+    [graderMaxScoreBySubmissionId, selfReviewVersion]
+  );
+
   const {
     getHeaderGroups,
     getRowModel,
@@ -914,6 +1109,7 @@ export default function AssignmentsTable({
     previousPage,
     setPageSize,
     setColumnFilters,
+    setSorting,
     isLoading,
     resetRowSelection
   } = useTableControllerTable({
@@ -925,6 +1121,9 @@ export default function AssignmentsTable({
     enableRowSelection: (row) => row.original.activesubmissionid != null,
     rowSelection,
     onRowSelectionChange: setRowSelection,
+    // A new revision makes TanStack recompute filtered and sorted rows when either async source
+    // changes without the table rows changing.
+    dataRevision: tableDataRevision,
     initialState: {
       columnFilters: [{ id: "assignment_id", value: assignment_id as string }],
       pagination: {
@@ -934,7 +1133,6 @@ export default function AssignmentsTable({
       sorting: [{ id: "name", desc: false }]
     }
   });
-  const isInstructor = classRole.role === "instructor";
 
   // The dashboard view emits one row per group member, so a single group
   // submission appears as multiple selected rows that share one
@@ -957,39 +1155,148 @@ export default function AssignmentsTable({
 
   const selectedCount = selectedSubmissionIds.length;
 
-  const releaseSelectedSubmissionReviews = useCallback(async () => {
-    setIsReleasingAll(true);
+  const selfReviewFilter = getState().columnFilters.find((filter) => filter.id === "self_review");
+  const selfReviewFilterValues: string[] =
+    selfReviewFilter == null || selfReviewFilter.value == null
+      ? []
+      : Array.isArray(selfReviewFilter.value)
+        ? (selfReviewFilter.value as string[])
+        : [String(selfReviewFilter.value)];
+  const selfReviewFilterActive = selfReviewFilterValues.length > 0;
+  const selfReviewSortActive = getState().sorting.some((sort) => sort.id === "self_review");
+  useEffect(() => {
+    setSelfReviewOrdersRows(selfReviewFilterActive || selfReviewSortActive);
+  }, [selfReviewFilterActive, selfReviewSortActive]);
+
+  // What a bulk action acts on, fixed when Release or Unrelease is clicked. Later changes to the
+  // selection or the filters, or a poll that moves rows, do not change an action already started.
+  type BulkSnapshot = {
+    submissionIds: number[];
+    selectedCount: number;
+    incompleteCount: number;
+    selfReviewFilterValues: string[] | null;
+    selectedRows: SelectedBulkRow[];
+  };
+  const captureBulkSnapshot = (): BulkSnapshot => {
+    const rows = getFilteredRowModel().rows.filter(
+      (row) => row.getIsSelected() && row.original.activesubmissionid != null
+    );
+    return {
+      submissionIds: [...selectedSubmissionIds],
+      selectedCount,
+      incompleteCount: selectedIncompleteCount,
+      selfReviewFilterValues: selfReviewFilterActive ? [...selfReviewFilterValues] : null,
+      selectedRows: rows.map((row) => ({
+        submissionId: row.original.activesubmissionid as number,
+        studentProfileId: row.original.student_private_profile_id,
+        name: row.original.name
+      }))
+    };
+  };
+  const [pendingReleaseSnapshot, setPendingReleaseSnapshot] = useState<BulkSnapshot | null>(null);
+  // The dialog explains the selection it was opened for, which a poll can no longer change.
+  const dialogIncompleteCount = pendingReleaseSnapshot?.incompleteCount ?? selectedIncompleteCount;
+
+  // Release or unrelease the snapshot's submissions. With a Self Review filter on, the database
+  // checks every member of each submission (group partners included) against the filter and acts
+  // only if all match, in the same transaction as the release; otherwise nothing changes and the
+  // toast names who did not match. A refused release leaves the filter as it is: clearing it
+  // would silently widen the next click to every student. Without the filter, the existing RPCs
+  // run as before. runBulkReleaseCall keeps the RPC's outcome apart from the table refresh, so a
+  // committed release is never reported as "nothing was released".
+  const runBulkAction = async (action: "released" | "unreleased", snapshot: BulkSnapshot) => {
+    if (bulkActionLock.current) return;
+    bulkActionLock.current = true;
+    setBulkAction(action);
+    const verb = action === "released" ? "release" : "unrelease";
+    const filterValues = snapshot.selfReviewFilterValues;
     try {
-      const { data, error } = await supabase.rpc("release_grading_reviews_for_submissions", {
-        p_assignment_id: Number(assignment_id),
-        p_submission_ids: selectedSubmissionIds
+      const outcome = await runBulkReleaseCall({
+        filtered: filterValues !== null,
+        call: () =>
+          filterValues !== null
+            ? supabase.rpc(
+                action === "released"
+                  ? "release_grading_reviews_if_self_review_matches"
+                  : "unrelease_grading_reviews_if_self_review_matches",
+                {
+                  p_assignment_id: Number(assignment_id),
+                  p_submission_ids: snapshot.submissionIds,
+                  p_allowed_statuses: filterValues
+                }
+              )
+            : supabase.rpc(
+                action === "released"
+                  ? "release_grading_reviews_for_submissions"
+                  : "unrelease_grading_reviews_for_submissions",
+                { p_assignment_id: Number(assignment_id), p_submission_ids: snapshot.submissionIds }
+              ),
+        refresh: () => tableController?.refetchAll()
       });
 
-      if (error) {
-        throw new Error(`Failed to release reviews: ${error.message}`);
+      switch (outcome.kind) {
+        case "done": {
+          resetRowSelection();
+          // Report what the RPC actually changed. It touches only each submission's grading
+          // review (never the self-review or meta-grading rounds) and filters on `s.is_active` and
+          // on the review not already being in the target state, so selecting 40 can change 12.
+          const message = describeBulkReleaseResult({
+            affected: outcome.affected,
+            selectedCount: snapshot.selectedCount,
+            action
+          });
+          toaster[message.status]({ title: message.title, description: message.description });
+          if (outcome.refreshError !== undefined) {
+            // eslint-disable-next-line no-console
+            console.error(`Table refresh after bulk ${action} failed:`, outcome.refreshError);
+            toaster.warning({
+              title: "The table did not refresh",
+              description: `The ${verb} was saved. Reload the page to see the current state.`
+            });
+          }
+          break;
+        }
+        case "refused": {
+          // Show current statuses, so rows that changed since the last poll move now.
+          void selfReviewStore.load();
+          const nameById = new Map<string, string | null>();
+          for (const row of getCoreRowModel().rows) {
+            if (row.original.student_private_profile_id) {
+              nameById.set(row.original.student_private_profile_id, row.original.name);
+            }
+          }
+          const message = describeSelfReviewMismatches({
+            mismatches: outcome.mismatches,
+            selectedRows: snapshot.selectedRows,
+            nameFor: (studentProfileId) => nameById.get(studentProfileId),
+            action
+          });
+          toaster.warning({ title: message.title, description: message.description });
+          break;
+        }
+        case "rejected":
+          // eslint-disable-next-line no-console
+          console.error(`Bulk ${action} refused by the database:`, outcome.error);
+          toaster.error({
+            title: `Nothing was ${action}`,
+            description: getUserFacingErrorMessage(outcome.error, { role: errorRole })
+          });
+          break;
+        case "unknown":
+          // eslint-disable-next-line no-console
+          console.error(`Bulk ${action} gave no readable answer:`, outcome.error);
+          toaster.error({
+            title: `Could not confirm the ${verb}`,
+            description:
+              "No readable answer came back, so the grades may or may not have changed. Reload the page and check them before trying again."
+          });
+          break;
       }
-
-      await tableController?.refetchAll();
-      resetRowSelection();
-
-      // Report what the RPC actually changed. It touches only each submission's grading review
-      // (never the self-review or meta-grading rounds) and filters on `s.is_active` and on the
-      // review not already being released, so selecting 40 can legitimately release 12 — and the
-      // old toast claimed all 40 regardless.
-      const affected = typeof data === "number" ? data : 0;
-      const message = describeBulkReleaseResult({ affected, selectedCount, action: "released" });
-      toaster[message.status]({ title: message.title, description: message.description });
-    } catch (error) {
-      // eslint-disable-next-line no-console
-      console.error("Error releasing grading reviews for selection:", error);
-      toaster.error({
-        title: "Error",
-        description: error instanceof Error ? error.message : "Unknown error occurred while releasing reviews"
-      });
     } finally {
-      setIsReleasingAll(false);
+      bulkActionLock.current = false;
+      setBulkAction(null);
     }
-  }, [assignment_id, resetRowSelection, selectedCount, selectedSubmissionIds, supabase, tableController]);
+  };
 
   const columnFiltersKey = JSON.stringify(getState().columnFilters);
   useEffect(() => {
@@ -1028,7 +1335,21 @@ export default function AssignmentsTable({
     router.replace(`${pathname}${queryString ? `?${queryString}` : ""}`, { scroll: false });
   }, [searchParams, setColumnFilters, setColumnVisibility, router, pathname]);
 
+  // A hidden Self Review column stops refreshing its statuses, so a filter or sort left on it
+  // would keep choosing rows, including the rows a bulk release covers, from stale statuses with
+  // no control on screen. Drop both while the column is hidden or absent.
+  useClearHiddenColumnState(hasSelfReview && columnVisibility.self_review ? [] : ["self_review"], {
+    setColumnFilters,
+    setSorting
+  });
+
   const toggleColumnVisibility = (columnId: keyof typeof columnVisibility) => {
+    // Hiding any optional column drops its filter and sort too: a hidden column must not decide
+    // which rows the table, and its bulk actions, cover.
+    if (columnVisibility[columnId]) {
+      setColumnFilters((prev) => prev.filter((filter) => filter.id !== columnId));
+      setSorting((prev) => prev.filter((sort) => sort.id !== columnId));
+    }
     setColumnVisibility((prev) => ({
       ...prev,
       [columnId]: !prev[columnId]
@@ -1038,7 +1359,7 @@ export default function AssignmentsTable({
   return (
     <VStack w="100%">
       <VStack paddingBottom="55px" w="100%" gap={0}>
-        {isInstructor &&
+        {canReleaseGrades &&
           (selectedCount === 0 ? (
             <Box w="100%" mb={2}>
               <Text fontSize="sm" color="fg.muted">
@@ -1053,14 +1374,16 @@ export default function AssignmentsTable({
               <Button
                 colorPalette="green"
                 variant="subtle"
-                loading={isReleasingAll}
-                disabled={isReleasingAll || isUnreleasingAll || selectedCount === 0}
+                loading={bulkAction === "released"}
+                disabled={bulkActionRunning || selectedCount === 0}
                 onClick={async () => {
-                  if (selectedIncompleteCount > 0) {
+                  const snapshot = captureBulkSnapshot();
+                  if (snapshot.incompleteCount > 0) {
+                    setPendingReleaseSnapshot(snapshot);
                     setIsReleaseIncompleteWarningOpen(true);
                     return;
                   }
-                  await releaseSelectedSubmissionReviews();
+                  await runBulkAction("released", snapshot);
                 }}
               >
                 {selectedCount === 0
@@ -1070,42 +1393,10 @@ export default function AssignmentsTable({
               <Button
                 variant="ghost"
                 colorPalette="red"
-                loading={isUnreleasingAll}
-                disabled={isReleasingAll || isUnreleasingAll || selectedCount === 0}
+                loading={bulkAction === "unreleased"}
+                disabled={bulkActionRunning || selectedCount === 0}
                 onClick={async () => {
-                  setIsUnreleasingAll(true);
-                  try {
-                    const { data, error } = await supabase.rpc("unrelease_grading_reviews_for_submissions", {
-                      p_assignment_id: Number(assignment_id),
-                      p_submission_ids: selectedSubmissionIds
-                    });
-
-                    if (error) {
-                      throw new Error(`Failed to unrelease reviews: ${error.message}`);
-                    }
-
-                    await tableController?.refetchAll();
-                    resetRowSelection();
-                    // Same as the release path: grading review only, and report the RPC's
-                    // ROW_COUNT rather than the selection size.
-                    const affected = typeof data === "number" ? data : 0;
-                    const message = describeBulkReleaseResult({
-                      affected,
-                      selectedCount,
-                      action: "unreleased"
-                    });
-                    toaster[message.status]({ title: message.title, description: message.description });
-                  } catch (error) {
-                    // eslint-disable-next-line no-console
-                    console.error("Error unreleasing grading reviews for selection:", error);
-                    toaster.error({
-                      title: "Error",
-                      description:
-                        error instanceof Error ? error.message : "Unknown error occurred while unreleasing reviews"
-                    });
-                  } finally {
-                    setIsUnreleasingAll(false);
-                  }
+                  await runBulkAction("unreleased", captureBulkSnapshot());
                 }}
               >
                 {selectedCount === 0
@@ -1116,7 +1407,11 @@ export default function AssignmentsTable({
           ))}
         <DialogRoot
           open={isReleaseIncompleteWarningOpen}
-          onOpenChange={(e) => setIsReleaseIncompleteWarningOpen(e.open)}
+          onOpenChange={(e) => {
+            // Stays open while the release it started is running.
+            if (!e.open && bulkActionRunning) return;
+            setIsReleaseIncompleteWarningOpen(e.open);
+          }}
         >
           <DialogContent>
             <DialogHeader>
@@ -1124,14 +1419,13 @@ export default function AssignmentsTable({
             </DialogHeader>
             <DialogBody>
               <Text>
-                {selectedIncompleteCount} selected grading review{selectedIncompleteCount === 1 ? "" : "s"}{" "}
-                {selectedIncompleteCount === 1 ? "is" : "are"} incomplete. Releasing now will publish those grades
-                anyway.
+                {dialogIncompleteCount} selected grading review{dialogIncompleteCount === 1 ? "" : "s"}{" "}
+                {dialogIncompleteCount === 1 ? "is" : "are"} incomplete. Releasing now will publish those grades anyway.
               </Text>
             </DialogBody>
             <DialogFooter flexDirection={{ base: "column", md: "row" }} alignItems="stretch">
               <DialogActionTrigger asChild>
-                <Button variant="ghost" w={{ base: "100%", md: "auto" }}>
+                <Button variant="ghost" w={{ base: "100%", md: "auto" }} disabled={bulkActionRunning}>
                   Cancel
                 </Button>
               </DialogActionTrigger>
@@ -1140,6 +1434,7 @@ export default function AssignmentsTable({
                 w={{ base: "100%", md: "auto" }}
                 whiteSpace="normal"
                 h="auto"
+                disabled={bulkActionRunning}
                 onClick={() => {
                   setIsReleaseIncompleteWarningOpen(false);
                   router.push(`/course/${course_id}/manage/assignments/${assignment_id}?grading_complete=incomplete`, {
@@ -1152,9 +1447,14 @@ export default function AssignmentsTable({
               <Button
                 colorPalette="green"
                 w={{ base: "100%", md: "auto" }}
-                loading={isReleasingAll}
+                loading={bulkAction === "released"}
+                disabled={bulkActionRunning || pendingReleaseSnapshot === null}
                 onClick={async () => {
-                  await releaseSelectedSubmissionReviews();
+                  // The selection the dialog was opened for. The database checks the Self Review
+                  // filter now, at release time.
+                  if (pendingReleaseSnapshot === null) return;
+                  await runBulkAction("released", pendingReleaseSnapshot);
+                  setPendingReleaseSnapshot(null);
                   setIsReleaseIncompleteWarningOpen(false);
                 }}
               >
@@ -1222,6 +1522,16 @@ export default function AssignmentsTable({
             >
               Grading Complete
             </Checkbox>
+            {hasSelfReview && (
+              <Checkbox
+                checked={columnVisibility.self_review}
+                // Hiding the column clears its filter; not while an action that used it is running.
+                disabled={bulkActionRunning}
+                onCheckedChange={() => toggleColumnVisibility("self_review")}
+              >
+                Self Review
+              </Checkbox>
+            )}
             <Checkbox
               checked={columnVisibility.placeholder}
               onCheckedChange={() => toggleColumnVisibility("placeholder")}
@@ -1451,6 +1761,29 @@ export default function AssignmentsTable({
                                 placeholder="Filter by grading complete..."
                               />
                             )}
+                            {header.id === "self_review" && (
+                              <Select
+                                isMulti={true}
+                                id={header.id}
+                                onChange={(e) => {
+                                  const values = Array.isArray(e) ? e.map((item) => item.value) : [];
+                                  header.column.setFilterValue(values.length > 0 ? values : undefined);
+                                }}
+                                options={SELF_REVIEW_STATUS_OPTIONS.map((status) => ({ label: status, value: status }))}
+                                isDisabled={!selfReviewLoaded || bulkActionRunning}
+                                placeholder={selfReviewLoaded ? "Filter by self review..." : "Loading self reviews..."}
+                              />
+                            )}
+                            {header.id === "self_review" && selfReviewError && (
+                              <HStack gap={1} mt={1} data-testid="self-review-status-error">
+                                <Text fontSize="xs" color="fg.error">
+                                  {selfReviewLoaded ? "Out of date" : "Could not load"}
+                                </Text>
+                                <Button size="2xs" variant="outline" onClick={retrySelfReview}>
+                                  Retry
+                                </Button>
+                              </HStack>
+                            )}
                             {header.id === "released" && (
                               <Select
                                 isMulti={true}
@@ -1572,7 +1905,11 @@ export default function AssignmentsTable({
                                   ...Array.from(
                                     getRowModel()
                                       .rows.reduce((map, row) => {
-                                        const score = row.original.autograder_score;
+                                        const score = effectiveAutograderScore(row.original, {
+                                          noAutograder,
+                                          assignmentType,
+                                          graderMaxScoreBySubmissionId
+                                        });
                                         if (score !== null && score !== undefined) {
                                           const scoreStr = score.toString();
                                           if (!map.has(scoreStr)) {
@@ -1816,9 +2153,11 @@ type ExportRow = {
   };
   rubricCheckIdToScore?: Map<number, number>;
   autograder_test_results?: GraderResultTest[];
+  code_walks?: { rubric_name: string; column_prefix: string; cell: CodeWalkExportCell }[];
 };
 
 async function exportGrades({
+  repoHost,
   assignment_id,
   supabase,
   class_id,
@@ -1827,9 +2166,11 @@ async function exportGrades({
   include_score_breakdown,
   include_submission_metadata,
   include_autograder_test_results,
+  include_code_walks,
   mode
 }: {
   assignment_id: number;
+  repoHost?: string;
   class_id: number;
   supabase: SupabaseClient<Database>;
   include_score_breakdown: boolean;
@@ -1837,6 +2178,7 @@ async function exportGrades({
   include_repo_metadata: boolean;
   include_submission_metadata: boolean;
   include_autograder_test_results: boolean;
+  include_code_walks: boolean;
   mode: "csv" | "json";
 }) {
   const { data: latestSubmissionsWithGrades } = await supabase
@@ -1933,6 +2275,18 @@ async function exportGrades({
     ? groupBySubmissionId(autograder_test_results)
     : new Map<number, GraderResultTest[]>();
 
+  const codeWalks = include_code_walks
+    ? await fetchCodeWalkReviewStates({
+        supabase,
+        assignment_id,
+        active_submission_ids: new Set(
+          latestSubmissionsWithGrades
+            .map((s) => s.activesubmissionid)
+            .filter((id): id is number => id !== null && id !== undefined)
+        )
+      })
+    : undefined;
+
   const exportRows: ExportRow[] = [];
   for (const submission of latestSubmissionsWithGrades) {
     const rosterRow = roster.find((r) => r.private_profile_id === submission.student_private_profile_id);
@@ -1956,7 +2310,7 @@ async function exportGrades({
         grader_sha: submission.grader_sha || "",
         grader_action_sha: submission.grader_action_sha || "",
         github_link: submission.repository
-          ? `https://github.com/${submission.repository}/commit/${submission.sha}`
+          ? repoWebUrl(repoHost, submission.repository, `/commit/${submission.sha}`)
           : undefined
       },
       rubricCheckIdToScore: submission.activesubmissionid
@@ -1964,7 +2318,18 @@ async function exportGrades({
         : new Map(),
       autograder_test_results: submission.activesubmissionid
         ? autograderTestResultsBySubmissionID.get(submission.activesubmissionid)
-        : []
+        : [],
+      code_walks: codeWalks?.rubrics.map((rubric) => ({
+        rubric_name: rubric.name,
+        column_prefix: codeWalkColumnPrefix(rubric, codeWalks.rubrics.length),
+        cell: codeWalkExportCell(
+          submission.activesubmissionid,
+          submission.activesubmissionid
+            ? codeWalks.reviews.get(`${rubric.id}:${submission.activesubmissionid}`)
+            : undefined,
+          (profile_id) => codeWalks.profileNames.get(profile_id) ?? profile_id
+        )
+      }))
     };
     exportRows.push(row);
   }
@@ -2001,6 +2366,14 @@ async function exportGrades({
         for (const rubricCheck of allRubricChecks) {
           record[rubricCheck.name] = row.rubricCheckIdToScore?.get(rubricCheck.id) ?? 0;
         }
+      }
+      for (const { column_prefix, cell } of row.code_walks ?? []) {
+        record[`${column_prefix}_status`] = cell.status;
+        record[`${column_prefix}_score`] = cell.score;
+        record[`${column_prefix}_released`] = cell.released;
+        record[`${column_prefix}_completed_by`] = cell.completed_by;
+        record[`${column_prefix}_completed_at`] = cell.completed_at;
+        record[`${column_prefix}_comment_authors`] = cell.comment_authors;
       }
       return record;
     });
@@ -2053,6 +2426,9 @@ async function exportGrades({
           };
         });
       }
+      if (row.code_walks) {
+        record.code_walks = row.code_walks.map(({ rubric_name, cell }) => ({ rubric_name, ...cell }));
+      }
       return record;
     });
     const json = JSON.stringify(jsonData, null, 2);
@@ -2067,12 +2443,16 @@ async function exportGrades({
 }
 
 function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number; class_id: number }) {
+  const repoHost = useRepoWebHost(useAssignmentController().assignment.git_provider);
+  const errorRole = useStaffErrorRole();
   const supabase = useMemo(() => createClient(), []);
   const [includeScoreBreakdown, setIncludeScoreBreakdown] = useState(true);
   const [includeRubricChecks, setIncludeRubricChecks] = useState(true);
   const [includeRepoMetadata, setIncludeRepoMetadata] = useState(false);
   const [includeSubmissionMetadata, setIncludeSubmissionMetadata] = useState(false);
   const [includeAutograderTestResults, setIncludeAutograderTestResults] = useState(true);
+  const hasCodeWalk = Boolean(useRubric("code-walk"));
+  const [includeCodeWalks, setIncludeCodeWalks] = useState(true);
   const [isExporting, setIsExporting] = useState<null | "csv" | "json">(null);
 
   const handleExport = useCallback(
@@ -2081,6 +2461,7 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
       setIsExporting(mode);
       try {
         await exportGrades({
+          repoHost,
           assignment_id,
           class_id,
           supabase,
@@ -2089,6 +2470,7 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
           include_repo_metadata: includeRepoMetadata,
           include_submission_metadata: includeSubmissionMetadata,
           include_autograder_test_results: includeAutograderTestResults,
+          include_code_walks: hasCodeWalk && includeCodeWalks,
           mode
         });
       } catch (error) {
@@ -2096,16 +2478,20 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
         console.error("Error exporting grades:", error);
         toaster.error({
           title: "Error",
-          description: error instanceof Error ? error.message : "Unknown error occurred while exporting grades"
+          description: getUserFacingErrorMessage(error, { role: errorRole })
         });
       } finally {
         setIsExporting(null);
       }
     },
     [
+      errorRole,
       assignment_id,
       class_id,
+      repoHost,
+      hasCodeWalk,
       includeAutograderTestResults,
+      includeCodeWalks,
       includeRepoMetadata,
       includeRubricChecks,
       includeScoreBreakdown,
@@ -2164,6 +2550,15 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
               >
                 Include Submission Metadata
               </Checkbox>
+              {hasCodeWalk && (
+                <Checkbox
+                  checked={includeCodeWalks}
+                  disabled={isExporting !== null}
+                  onCheckedChange={(details) => setIncludeCodeWalks(details.checked === true)}
+                >
+                  Include Code Walk Status
+                </Checkbox>
+              )}
               <HStack w="100%" justifyContent="center" gap={2}>
                 <Button
                   size="sm"
@@ -2195,6 +2590,7 @@ function ExportGradesButton({ assignment_id, class_id }: { assignment_id: number
 }
 
 function DownloadAllButton() {
+  const errorRole = useStaffErrorRole();
   const { assignment_id, course_id } = useParams();
   const supabase = useMemo(() => createClient(), []);
   const [isDownloading, setIsDownloading] = useState(false);
@@ -2321,7 +2717,7 @@ function DownloadAllButton() {
       URL.revokeObjectURL(url);
       toaster.success({ title: "Download started", description: "Your ZIP is being downloaded." });
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
+      const message = getUserFacingErrorMessage(e, { role: errorRole });
       toaster.error({ title: "Unexpected error", description: message });
     } finally {
       setIsDownloading(false);

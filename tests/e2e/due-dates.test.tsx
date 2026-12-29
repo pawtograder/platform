@@ -237,7 +237,9 @@ test.describe("Assignment due dates", () => {
     const assignmentDueDateHeadingSection = (assignmentTitle: string) =>
       page.getByRole("heading", { name: assignmentTitle }).locator("..");
     const assignmentDueDateDisplay = (assignmentTitle: string) =>
-      assignmentDueDateHeadingSection(assignmentTitle).locator('span[data-visual-placeholder="date"]');
+      assignmentDueDateHeadingSection(assignmentTitle)
+        .locator('span[data-visual-placeholder="date"]')
+        .and(page.locator(':not([role="dialog"] *)'));
     const expectAssignmentDueDate = async (assignmentTitle: string, date: Date | TZDate) => {
       await expect(assignmentDueDateDisplay(assignmentTitle)).toHaveText(formatDateForTest(date));
     };

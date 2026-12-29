@@ -38,7 +38,9 @@ import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions
  *                            anyway —
  *                            a broken App installation, a login GitHub no longer recognizes, an org
  *                            that requires SSO. Automation cannot fix these; a human has to look.
- *                            This one IS reported.
+ *                            This one IS reported. A user who left the org themselves
+ *                            (user_roles.github_org_left_at) is neither re-invited nor counted:
+ *                            whether they still take the course is the instructor's question.
  *
  *     Where we do report, it is one Sentry issue per class, never one per student: the failures that
  *     cause this strand a whole roster at once, and per-student events would bury the signal (the

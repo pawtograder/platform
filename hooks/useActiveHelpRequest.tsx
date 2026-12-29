@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { useStudentVisibleHelpRequests, useHelpRequestStudents, useHelpQueues } from "@/hooks/useOfficeHoursRealtime";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import type { HelpRequest } from "@/utils/supabase/DatabaseTypes";
+import { getWaitingQueuePosition } from "@/lib/helpRequestEscalation";
 
 export interface ActiveHelpRequestInfo {
   request: HelpRequest;
@@ -52,12 +53,8 @@ export function useActiveHelpRequest() {
     // For now, return the first active request (could be enhanced to handle multiple)
     const request = activeRequests[0];
 
-    // Calculate queue position
-    const queueRequests = allHelpRequests
-      .filter((r) => r.help_queue === request.help_queue && (r.status === "open" || r.status === "in_progress"))
-      .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-
-    const position = queueRequests.findIndex((r) => r.id === request.id) + 1;
+    // Calculate waiting queue position (open requests only, matching the request page and turn alert)
+    const position = getWaitingQueuePosition(request, allHelpRequests);
 
     const queue = allHelpQueues.find((q) => q.id === request.help_queue);
 

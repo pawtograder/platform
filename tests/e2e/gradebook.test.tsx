@@ -7,6 +7,7 @@ import { promises as fs } from "node:fs";
 import Papa from "papaparse";
 import {
   createClass,
+  createClassSection,
   createUsersInClass,
   loginAsUser,
   TestingUser,
@@ -17,6 +18,7 @@ import {
 } from "./TestingUtils";
 import { assertStudentPageAccessible } from "./axeStudentA11y";
 import { visualScreenshot } from "./VisualTestUtils";
+import { waitForGradebookCellsIdle } from "./gradebookTableHelpers";
 // removed unused import
 
 dotenv.config({ path: ".env.local", quiet: true });
@@ -116,31 +118,6 @@ async function waitForVirtualizerIdle(page: Page) {
     },
     { polling: "raf", timeout: 2000 }
   );
-}
-
-// `gradebook-cell-pulse` is the className applied to the calculator icon a
-// gradebookCell.tsx renders while `studentGradebookColumn.is_recalculating`
-// is true (see app/course/[course_id]/manage/gradebook/gradebookCell.tsx).
-// Each is_recalculating flip toggles the cell's children, which combined with
-// realtime row updates causes the virtualizer to remount the cell — and
-// remounts in the middle of waitForStableLocator's two boundingBox samples
-// produce its "Timed out waiting for stable locator box" flake. Block until
-// no cell is currently recalculating before sampling cell geometry.
-async function waitForGradebookRecalculationsIdle(page: Page, timeoutMs = 30_000) {
-  // Three states are possible: (a) no pulse elements at all — nothing
-  // was recalculating; (b) some existed and all transitioned to hidden;
-  // (c) at least one stayed visible past timeoutMs — recalculation is
-  // genuinely stuck and we want that to surface as a real failure, not
-  // a silent pass. Earlier we wrapped the whole waitFor in `.catch(() =>
-  // {})`, which folded (c) into "success" and masked the diagnostic.
-  // Then we narrowed to `.first()` only, which folds "first row idle but
-  // others still pulsing" into success. Now we wait until the *full
-  // set* drains, so partial-idle never reports as fully idle.
-  const pulses = page.locator(".gradebook-cell-pulse");
-  if ((await pulses.count()) === 0) return;
-  await page.waitForFunction(() => document.querySelectorAll(".gradebook-cell-pulse").length === 0, {
-    timeout: timeoutMs
-  });
 }
 
 // The recalculation pipeline is async (DB trigger → pg_net → edge function). On slow
@@ -814,7 +791,7 @@ test.describe("Gradebook Page - Comprehensive", () => {
     // Wait for the initial recalculation burst to drain. Each is_recalculating
     // flip remounts the cell's children, defeating waitForStableLocator's
     // two-boundingBox stability check.
-    await waitForGradebookRecalculationsIdle(page);
+    await waitForGradebookCellsIdle(page);
     const getPartCell = () => getGridcellInRow(page, studentName, "Participation");
     // Even with recalculations idle, the virtualizer can briefly remount cells
     // on realtime row updates — keep the wide stability window.
@@ -919,6 +896,11 @@ test.describe("Gradebook Page - Comprehensive", () => {
     }).toPass({ timeout: 60_000 });
 
     await expectCalculatedCell(page, students[0].private_profile_name, "Final Grade", 51.95, { classId: course.id });
+
+    // The kicks in expectCalculatedCell re-enqueue rows, and the recalculating icons they bring up
+    // clear by realtime broadcast after the values land. Capture once they have drained.
+    await waitForGradebookCellsIdle(page);
+    await waitForVirtualizerIdle(page);
 
     // Take screenshot for visual regression testing
     // Keep the scroll-right above: the point is to capture the virtualized columns.
@@ -1372,6 +1354,139 @@ test.describe("Gradebook Page - Comprehensive", () => {
     await expect(unreleasedCard).toContainText(/In Progress/i);
     await assertStudentPageAccessible(page, "student gradebook unreleased participation");
   });
+
+  test("Release/unrelease visible students sets per-student release without changing the column flag", async ({
+    page
+  }) => {
+    // The per-student release path (set_gradebook_column_students_released) flips released on the
+    // selected students' private rows and the per-row sync trigger propagates to their public rows,
+    // while the column-level gradebook_columns.released flag is intentionally left untouched.
+    const { data: participationColumn, error: participationColumnError } = await supabase
+      .from("gradebook_columns")
+      .select("*")
+      .eq("class_id", course.id)
+      .eq("slug", "participation")
+      .single();
+    if (participationColumnError) {
+      throw new Error(`Failed to get participation column: ${participationColumnError.message}`);
+    }
+    const columnReleasedBefore = participationColumn.released;
+
+    const tableRegion = page.getByRole("region", { name: "Instructor Gradebook Table" });
+    await expect(tableRegion).toBeVisible();
+    await tableRegion.evaluate((el) => {
+      el.scrollLeft = el.scrollWidth;
+    });
+    const participationHeader = tableRegion.locator('[role="columnheader"]').filter({ hasText: /^Participation/ });
+    await participationHeader.getByRole("button", { name: "Column options" }).click();
+    // No row filter is applied, so "visible students" is the whole class.
+    await page.getByRole("menuitem", { name: /^Release visible students/ }).click();
+
+    // Every student's private and public rows should now be released.
+    await expect(async () => {
+      for (const student of students) {
+        const { data: rows, error } = await supabase
+          .from("gradebook_column_students")
+          .select("is_private, released")
+          .eq("class_id", course.id)
+          .eq("student_id", student.private_profile_id)
+          .eq("gradebook_column_id", participationColumn.id);
+        if (error) throw new Error(`Failed to read rows: ${error.message}`);
+        // Prove both the private and public copies exist (this test verifies private→public
+        // propagation), not just that some row count was reached.
+        const privacyVariants = new Set((rows ?? []).map((r) => r.is_private));
+        expect(privacyVariants).toEqual(new Set([true, false]));
+        for (const row of rows ?? []) {
+          expect(row.released).toBe(true);
+        }
+      }
+    }).toPass({ timeout: 60_000 });
+
+    // The column-level released flag must be unchanged by the per-student path.
+    const { data: columnAfterRelease } = await supabase
+      .from("gradebook_columns")
+      .select("released")
+      .eq("id", participationColumn.id)
+      .single();
+    expect(columnAfterRelease?.released).toBe(columnReleasedBefore);
+
+    // Unrelease the visible students and confirm both row copies flip back to false.
+    await participationHeader.getByRole("button", { name: "Column options" }).click();
+    await page.getByRole("menuitem", { name: /^Unrelease visible students/ }).click();
+    await expect(async () => {
+      for (const student of students) {
+        const { data: rows, error } = await supabase
+          .from("gradebook_column_students")
+          .select("is_private, released")
+          .eq("class_id", course.id)
+          .eq("student_id", student.private_profile_id)
+          .eq("gradebook_column_id", participationColumn.id);
+        if (error) throw new Error(`Failed to read rows: ${error.message}`);
+        const privacyVariants = new Set((rows ?? []).map((r) => r.is_private));
+        expect(privacyVariants).toEqual(new Set([true, false]));
+        for (const row of rows ?? []) {
+          expect(row.released).toBe(false);
+        }
+      }
+    }).toPass({ timeout: 60_000 });
+  });
+
+  test("Assignment column headers show whether students can see the grades (#524)", async ({ page }) => {
+    // Assignment 1's grading review is released (beforeAll). Give assignment 3 a graded but
+    // unreleased submission; its header must stop claiming students see what staff see.
+    const { data: classAssignments, error: assignmentsError } = await supabase
+      .from("assignments")
+      .select("id, slug")
+      .eq("class_id", course.id)
+      .order("id", { ascending: true });
+    if (assignmentsError) throw new Error(`Failed to read assignments: ${assignmentsError.message}`);
+    const [released, , unreleased] = classAssignments ?? [];
+    expect(unreleased, "a third assignment").toBeDefined();
+    await insertPreBakedSubmission({
+      student_profile_id: students[2].private_profile_id,
+      assignment_id: unreleased.id,
+      class_id: course.id
+    });
+
+    // The summary the header reads, as the instructor sees it.
+    const instructorClient = await createAuthenticatedClient(instructor!);
+    const { data: summary, error: summaryError } = await instructorClient.rpc("gradebook_assignment_release_summary", {
+      p_class_id: course.id
+    });
+    expect(summaryError).toBeNull();
+    const countsFor = (assignmentId: number) =>
+      summary?.find((r) => r.assignment_id === assignmentId && r.review_round === "grading-review");
+    expect(countsFor(released.id)).toMatchObject({ graded_count: 1, released_count: 1 });
+    expect(countsFor(unreleased.id)).toMatchObject({ graded_count: 1, released_count: 0 });
+
+    const columnNameFor = async (slug: string | null) => {
+      const { data, error } = await supabase
+        .from("gradebook_columns")
+        .select("name")
+        .eq("class_id", course.id)
+        .eq("score_expression", `assignments("${slug}")`)
+        .single();
+      if (error) throw new Error(`Failed to read the assignment column: ${error.message}`);
+      return data.name;
+    };
+
+    await page.reload();
+    const tableRegion = page.getByRole("region", { name: "Instructor Gradebook Table" });
+    await tableRegion.getByRole("button", { name: "Expand all groups" }).click();
+    await waitForVirtualizerIdle(page);
+    const visibilityOf = async (slug: string | null) =>
+      tableRegion
+        .locator('[role="columnheader"]')
+        .filter({ hasText: new RegExp(`^${escapeRegExp(await columnNameFor(slug))}`) })
+        .locator("[data-release-visibility]")
+        .first();
+    await expect(await visibilityOf(released.slug)).toHaveAttribute("data-release-visibility", "released", {
+      timeout: 30_000
+    });
+    await expect(await visibilityOf(unreleased.slug)).toHaveAttribute("data-release-visibility", "not_released", {
+      timeout: 30_000
+    });
+  });
 });
 
 test.describe("Gradebook Page - CSV Render Export", () => {
@@ -1572,6 +1687,98 @@ test.describe("Gradebook Page - CSV Render Export", () => {
     const renderCsvRows = parseCsv(renderCsv);
     const renderedValue = getCsvCellValue(renderCsvRows, student.email, RENDER_EXPORT_COLUMN_NAME);
     expect(renderedValue).toBe("A-");
+  });
+});
+
+/**
+ * Issue #1465: the CSV export read class sections from a CourseController table that staff pages
+ * never hydrate (staff get no SSR prefetch, and the on-screen column queries sections separately).
+ * The first export after a page load therefore wrote an empty section for every student.
+ */
+test.describe("Gradebook Page - CSV Section Export (issue #1465)", () => {
+  test.describe.configure({ mode: "serial" });
+  let sectionCourse: Course;
+  let sectionStudents: TestingUser[] = [];
+  let sectionInstructor: TestingUser;
+  const id = `${process.env.TEST_PARALLEL_INDEX || "0"}-${Math.random().toString(36).slice(2, 8)}`;
+  const classSectionNames = ["2100 - MWR 1:35p-2:40p (Monge)", "2200 - TF 9:50a-11:30a (Bell)"];
+  const labSectionName = `Lab Thursday ${id}`;
+  const tagName = `section-export-tag-${id}`;
+
+  test.beforeAll(async () => {
+    sectionCourse = await createClass({ name: `Gradebook Section Export ${id}` });
+    const [firstSection, secondSection] = [
+      await createClassSection({ class_id: sectionCourse.id, name: classSectionNames[0] }),
+      await createClassSection({ class_id: sectionCourse.id, name: classSectionNames[1] })
+    ];
+    const { data: labSection, error: labSectionError } = await supabase
+      .from("lab_sections")
+      .insert({ class_id: sectionCourse.id, name: labSectionName, day_of_week: "thursday" })
+      .select("*")
+      .single();
+    if (labSectionError) {
+      throw new Error(`Failed to create lab section: ${labSectionError.message}`);
+    }
+
+    const users = await createUsersInClass([
+      {
+        name: "Section Export Student One",
+        email: `section-export-student-one-${id}@pawtograder.net`,
+        role: "student",
+        class_id: sectionCourse.id,
+        section_id: firstSection.id,
+        lab_section_id: labSection.id
+      },
+      {
+        name: "Section Export Student Two",
+        email: `section-export-student-two-${id}@pawtograder.net`,
+        role: "student",
+        class_id: sectionCourse.id,
+        section_id: secondSection.id
+      },
+      {
+        name: "Section Export Instructor",
+        email: `section-export-instructor-${id}@pawtograder.net`,
+        role: "instructor",
+        class_id: sectionCourse.id
+      }
+    ]);
+    sectionStudents = users.slice(0, 2);
+    sectionInstructor = users[2];
+
+    const { error: tagError } = await supabase.from("tags").insert({
+      class_id: sectionCourse.id,
+      profile_id: sectionStudents[0].private_profile_id,
+      name: tagName,
+      color: "blue",
+      visible: true,
+      creator_id: sectionInstructor.user_id
+    });
+    if (tagError) {
+      throw new Error(`Failed to create tag: ${tagError.message}`);
+    }
+  });
+
+  test("First CSV export after page load includes each student's class section, lab section and tags", async ({
+    page
+  }) => {
+    await loginAsUser(page, sectionInstructor, sectionCourse);
+    await page.goto(`/course/${sectionCourse.id}/manage/gradebook`);
+    const tableRegion = page.getByRole("region", { name: "Instructor Gradebook Table" });
+    await expect(tableRegion).toBeVisible();
+    // The on-screen column already had the section; the export is what lost it.
+    await expect(tableRegion.getByText(classSectionNames[0], { exact: true })).toBeVisible();
+
+    await page.getByRole("button", { name: "Download Gradebook" }).click();
+    const csvRows = parseCsv(await downloadCsvFromGradebookPopover(page));
+
+    expect(csvRows[0]).toContain("Class Section");
+    expect(csvRows[0]).not.toContain("Course Section");
+    expect(getCsvCellValue(csvRows, sectionStudents[0].email, "Class Section")).toBe(classSectionNames[0]);
+    expect(getCsvCellValue(csvRows, sectionStudents[1].email, "Class Section")).toBe(classSectionNames[1]);
+    expect(getCsvCellValue(csvRows, sectionStudents[0].email, "Lab Section")).toBe(labSectionName);
+    expect(getCsvCellValue(csvRows, sectionStudents[1].email, "Lab Section")).toBe("");
+    expect(getCsvCellValue(csvRows, sectionStudents[0].email, "Tags").split(" ")).toContain(tagName);
   });
 });
 

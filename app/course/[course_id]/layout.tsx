@@ -3,7 +3,9 @@ import { Box } from "@chakra-ui/react";
 import React from "react";
 
 import { BugReportIngestArm } from "@/components/bugReport/BugReportIngestArm";
+import { EscalationCheckInDialog } from "@/components/help-queue/escalation-check-in-dialog";
 import { FloatingHelpRequestWidget } from "@/components/help-queue/floating-help-request-widget";
+import { StudentOfficeHoursAlerts } from "@/components/help-queue/student-office-hours-alerts";
 import { COURSE_FEATURES, courseFeatureEnabled } from "@/lib/courseFeatures";
 import { GlobalSearchProvider } from "@/components/ui/global-search";
 import { NavigationProgressProvider } from "@/components/ui/navigation-progress";
@@ -104,6 +106,8 @@ const ProtectedLayout = async ({
                         {children}
                       </Box>
                       <FloatingHelpRequestWidget />
+                      <EscalationCheckInDialog />
+                      <StudentOfficeHoursAlerts />
                     </KeyboardShortcutsProvider>
                   </GlobalSearchProvider>
                 </HelpDrawerProvider>

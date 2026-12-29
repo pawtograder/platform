@@ -944,6 +944,296 @@ assert_rendered_contains "smtp-relay does not automount the SA token" \
   --set auth.smtp.enabled=true --set auth.smtp.relay.enabled=true \
   --set auth.smtp.relay.downstream=lxc.example.edu:2525
 
+# ---------------------------------------------------------------------------
+# Handout sync worker (templates/handout-sync-worker*.yaml). This pod holds the
+# GitHub App private key and the service-role key while running git against
+# student-controlled repositories, so its spec §8.5 hardening is pinned here
+# rather than trusted to survive edits. Each property below is one line in the
+# manifest that a refactor could drop without anything else failing.
+# ---------------------------------------------------------------------------
+echo "== handout sync worker: hardening, env allowlist, egress =="
+HSW=(--set handoutSyncWorker.enabled=true
+     --set 'handoutSyncWorker.networkPolicy.clusterCIDRs={10.244.0.0/16,10.96.0.0/12}')
+HSW_T=templates/handout-sync-worker.yaml
+HSW_NP=templates/handout-sync-worker-networkpolicy.yaml
+
+# Off by default: the template renders nothing at all, which --show-only
+# reports as an error, so check the full render instead.
+if helm template t "$CHART" "${BASE[@]}" 2>"$ERRFILE" | grep -q 'component: handout-sync-worker'; then
+  echo "FAIL [worker is off by default]: a default render contains handout-sync-worker objects"
+  FAILED=1
+else
+  echo "ok   [worker is off by default]"
+fi
+for want in "automountServiceAccountToken: false" "readOnlyRootFilesystem: true" \
+            "allowPrivilegeEscalation: false" "runAsNonRoot: true" "runAsUser: 10001" \
+            "type: RuntimeDefault" 'drop: ["ALL"]' "sizeLimit: 20Gi" "enableServiceLinks: false" \
+            "terminationGracePeriodSeconds: 300" "path: /healthz"; do
+  assert_rendered_contains "worker renders: $want" "$HSW_T" "$want" "${HSW[@]}"
+done
+# The allowlist is the point: envFrom would hand the pod every credential in
+# the edge functions Secret (Discord, Canvas, LLM, SMTP, ...).
+assert_rendered_lacks "worker never envFroms a Secret" "$HSW_T" "envFrom:" "${HSW[@]}"
+for gone in GITHUB_OAUTH_CLIENT_SECRET GITHUB_WEBHOOK_SECRET END_TO_END_SECRET \
+            SUPABASE_DB_URL POSTGRES_PASSWORD SUPABASE_ANON_KEY; do
+  assert_rendered_lacks "worker env omits $gone" "$HSW_T" "name: $gone" "${HSW[@]}"
+done
+assert_rendered_contains "worker image tag follows the edge functions tag" "$HSW_T" \
+  "handout-sync-worker:v1.0.0" "${HSW[@]}"
+assert_rendered_contains "worker is a maintenance writer (replicas 0 under the posture)" "$HSW_T" \
+  "replicas: 0" "${HSW[@]}" --set maintenance.enabled=true --set maintenance.active=true
+
+assert_rendered_contains "worker passes the shutdown grace to the process" "$HSW_T" \
+  "HANDOUT_SYNC_SHUTDOWN_GRACE_SECONDS" "${HSW[@]}"
+assert_refused "worker refuses a grace period that cannot cover the shutdown wait" \
+  "terminationGracePeriodSeconds=250 is below shutdownGraceSeconds (240) + 30" \
+  "${HSW[@]}" --set handoutSyncWorker.terminationGracePeriodSeconds=250
+assert_refused "worker refuses a shutdown wait as long as a job" \
+  "shutdownGraceSeconds=900 is not below jobDeadlineSeconds" \
+  "${HSW[@]}" --set handoutSyncWorker.shutdownGraceSeconds=900 \
+  --set handoutSyncWorker.terminationGracePeriodSeconds=1000
+assert_refused "worker refuses a heartbeat that cannot miss a beat" \
+  "must be at least 5 and at most half of visibilityTimeoutSeconds" \
+  "${HSW[@]}" --set handoutSyncWorker.heartbeatSeconds=90
+assert_refused "worker refuses a size ceiling /work cannot hold twice" \
+  "does not fit in the 40% of workSizeLimit=10Gi" \
+  "${HSW[@]}" --set handoutSyncWorker.workSizeLimit=10Gi
+# Codex R1 (PR #1181). The budget is per in-flight job: concurrency x (student
+# repo + template) x maxRepoKib. The pre-fix check counted one job, so 8 jobs
+# passed against the 6 GiB a 20Gi /work leaves above a 70% eviction mark.
+assert_refused "worker disk budget scales with concurrency" \
+  "handoutSyncWorker.concurrency=8 x 2 x maxRepoKib=2097152 (32768 MiB) does not fit" \
+  "${HSW[@]}" --set handoutSyncWorker.concurrency=8
+assert_refused "worker disk budget refuses the old 70% mark at the shipped concurrency" \
+  "(8192 MiB) does not fit in the 30% of workSizeLimit=20Gi (6144 MiB)" \
+  "${HSW[@]}" --set handoutSyncWorker.workEvictPercent=70
+assert_renders "worker disk budget: 8 jobs fit once /work is sized for them" \
+  "${HSW[@]}" --set handoutSyncWorker.concurrency=8 --set handoutSyncWorker.workSizeLimit=80Gi
+# (The shipped examples are checked against it after MAINT_PROD_PINS, below.)
+assert_refused "worker refuses a floating image tag in production" \
+  "handoutSyncWorker.image.tag=\"main-latest\" is a floating tag" \
+  "${HSW[@]}" --set handoutSyncWorker.image.tag=main-latest
+
+# Egress (D2). Plain form: 443 only to addresses outside the cluster ranges.
+assert_refused "plain egress policy refuses an empty clusterCIDRs" \
+  "handoutSyncWorker.networkPolicy.clusterCIDRs is empty" \
+  --set handoutSyncWorker.enabled=true
+assert_rendered_contains "plain egress policy excepts the cluster ranges from 443" "$HSW_NP" \
+  "10.96.0.0/12" "${HSW[@]}"
+# Cilium form replaces, never joins, the plain one: allow rules union, so the
+# plain policy's wide 443 rule would make the FQDN list meaningless.
+assert_rendered_contains "cilium egress policy narrows 443 to GitHub by FQDN" "$HSW_NP" \
+  'matchName: "codeload.github.com"' --set handoutSyncWorker.enabled=true \
+  --set handoutSyncWorker.networkPolicy.cilium.enabled=true
+assert_rendered_lacks "cilium mode renders no plain NetworkPolicy beside it" "$HSW_NP" \
+  "kind: NetworkPolicy" --set handoutSyncWorker.enabled=true \
+  --set handoutSyncWorker.networkPolicy.cilium.enabled=true
+# Codex R1 (PR #1181). Every 443 ipBlock carries the private and cluster ranges
+# as `except`, and the API server rejects an exception outside its parent CIDR,
+# so the plain form accepts only the per-family catch-alls.
+assert_refused "plain egress refuses a narrow externalCIDRs entry" \
+  'externalCIDRs entry "140.82.112.0/20" is not 0.0.0.0/0 or ::/0' \
+  "${HSW[@]}" --set 'handoutSyncWorker.networkPolicy.externalCIDRs={140.82.112.0/20}'
+assert_refused "plain egress refuses an empty externalCIDRs (no peers = every destination)" \
+  "handoutSyncWorker.networkPolicy.externalCIDRs is empty" \
+  "${HSW[@]}" --set 'handoutSyncWorker.networkPolicy.externalCIDRs=null'
+assert_rendered_contains "plain egress accepts both catch-alls" "$HSW_NP" \
+  "cidr: ::/0" "${HSW[@]}" --set 'handoutSyncWorker.networkPolicy.externalCIDRs={0.0.0.0/0,::/0}'
+assert_renders "cilium form ignores externalCIDRs" \
+  --set handoutSyncWorker.enabled=true --set handoutSyncWorker.networkPolicy.cilium.enabled=true \
+  --set 'handoutSyncWorker.networkPolicy.externalCIDRs={140.82.112.0/20}'
+
+# --allow-net: the chart, not the image, grants the worker's
+# JavaScript its network access, host by host. In a cluster whose CNI does not
+# enforce NetworkPolicy this list is the only limit on that side.
+assert_rendered_contains "worker args grant --allow-net host by host" "$HSW_T" \
+  '"--allow-net=t-pawtograder-kong:8000,api.github.com:443,0.0.0.0:9464"' "${HSW[@]}"
+assert_rendered_lacks "worker args never grant a bare --allow-net" "$HSW_T" '"--allow-net"' "${HSW[@]}"
+assert_rendered_contains "worker --allow-net derives the internal Redis host" "$HSW_T" \
+  ',pawtograder-redis:6379' "${HSW[@]}" --set redis.provider=internal
+assert_rendered_contains "worker --allow-net carries the Sentry and extra hosts" "$HSW_T" \
+  ',o1.ingest.sentry.io:443,example.org:8443"' "${HSW[@]}" \
+  --set handoutSyncWorker.allowNet.sentry=o1.ingest.sentry.io:443 \
+  --set 'handoutSyncWorker.allowNet.extraHosts={example.org:8443}'
+assert_refused "worker refuses an --allow-net entry that is not host:port" \
+  'handoutSyncWorker.allowNet: "*" is not host:port' \
+  "${HSW[@]}" --set 'handoutSyncWorker.allowNet.extraHosts={*}'
+HSW_DOCKERFILE="$CHART/images/handout-sync-worker/Dockerfile"
+if awk '/^ENTRYPOINT/,/\]$/' "$HSW_DOCKERFILE" | grep -q -- '--allow-net'; then
+  echo "FAIL [worker image grants no --allow-net of its own]: the ENTRYPOINT in $HSW_DOCKERFILE has one"
+  FAILED=1
+elif ! grep -qx 'CMD \[\]' "$HSW_DOCKERFILE"; then
+  echo "FAIL [worker image grants no --allow-net of its own]: CMD is not empty, so the image starts without the chart's args"
+  FAILED=1
+else
+  echo "ok   [worker image grants no --allow-net of its own]"
+fi
+
+# CodeRabbit PR #1181: Cilium FQDN allowlist must never render `toFQDNs: null`
+# with an unrestricted TCP 443 rule, and Cilium mode must preserve the
+# private-address restriction on TCP 443 via egressDeny.
+HSW_CILIUM=(--set handoutSyncWorker.enabled=true
+            --set handoutSyncWorker.networkPolicy.cilium.enabled=true)
+assert_refused "cilium egress refuses an empty combined FQDN list (empty arrays)" \
+  "cilium.fqdns and cilium.extraFQDNs are both empty" \
+  "${HSW_CILIUM[@]}" --set-json 'handoutSyncWorker.networkPolicy.cilium.fqdns=[]' \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraFQDNs=[]'
+assert_refused "cilium egress refuses an empty combined FQDN list (null)" \
+  "cilium.fqdns and cilium.extraFQDNs are both empty" \
+  "${HSW_CILIUM[@]}" --set handoutSyncWorker.networkPolicy.cilium.fqdns=null \
+  --set handoutSyncWorker.networkPolicy.cilium.extraFQDNs=null
+assert_refused "cilium egress refuses whitespace-only FQDN entries" \
+  "cilium.fqdns contains an empty or whitespace-only entry" \
+  "${HSW_CILIUM[@]}" --set-json 'handoutSyncWorker.networkPolicy.cilium.fqdns=["   "]'
+assert_refused "cilium egress refuses empty extraFQDNs entries" \
+  "cilium.extraFQDNs contains an empty or whitespace-only entry" \
+  "${HSW_CILIUM[@]}" --set-json 'handoutSyncWorker.networkPolicy.cilium.extraFQDNs=[""]'
+assert_rendered_contains "cilium egress accepts FQDNs supplied via extraFQDNs alone" "$HSW_NP" \
+  'matchName: "github.com"' "${HSW_CILIUM[@]}" \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.fqdns=[]' \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraFQDNs=["github.com"]'
+assert_rendered_contains "cilium egress emits egressDeny for private off-cluster addresses" "$HSW_NP" \
+  "egressDeny:" "${HSW_CILIUM[@]}"
+for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 127.0.0.0/8 fc00::/7 fe80::/10 ::1/128; do
+  assert_rendered_contains "cilium egressDeny always denies $cidr on TCP 443" "$HSW_NP" \
+    "cidr: $cidr" "${HSW_CILIUM[@]}"
+done
+assert_rendered_contains "cilium egress preserves DNS, Kong, and shared Redis alongside egressDeny" "$HSW_NP" \
+  'port: "6379"' "${HSW_CILIUM[@]}" --set redis.provider=shared
+assert_rendered_contains "cilium extraEgress private TCP 443 CIDR is carved out of egressDeny" "$HSW_NP" \
+  "except:" "${HSW_CILIUM[@]}" \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraEgress=[{"toCIDR":["192.168.50.20/32"],"toPorts":[{"ports":[{"port":"443","protocol":"TCP"}]}]}]'
+assert_rendered_lacks "cilium extraEgress private non-443 CIDR is NOT carved out of TCP 443 egressDeny" "$HSW_NP" \
+  "except:" "${HSW_CILIUM[@]}" \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraEgress=[{"toCIDR":["192.168.50.20/32"],"toPorts":[{"ports":[{"port":"8443","protocol":"TCP"}]}]}]'
+assert_refused "cilium extraEgress refuses a catch-all IPv4 supernet on TCP 443" \
+  "is broader than private range" "${HSW_CILIUM[@]}" \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraEgress=[{"toCIDR":["0.0.0.0/0"]}]'
+assert_refused "cilium extraEgress refuses a catch-all IPv6 supernet on TCP 443" \
+  "is broader than an IPv6 private range" "${HSW_CILIUM[@]}" \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraEgress=[{"toCIDR":["::/0"]}]'
+assert_refused "cilium extraEgress refuses toCIDRSet with except inside a private range on TCP 443" \
+  "must not combine \`except\` with TCP 443 access" "${HSW_CILIUM[@]}" \
+  --set-json 'handoutSyncWorker.networkPolicy.cilium.extraEgress=[{"toCIDRSet":[{"cidr":"192.168.50.0/24","except":["192.168.50.1/32"]}]}]'
+
+# The generic aging rule must exclude handout_sync, or one stuck sync pages twice.
+assert_rendered_contains "handout_sync has its own aging rule" templates/prometheus-rules.yaml \
+  'queue="handout_sync"}[15m])) * 60 < -0.5' \
+  --set monitoring.enabled=true --set monitoring.prometheusRules.labels.release=kps
+
+# Review round 2 (2026-11-01). Each case below failed on the round-1 chart.
+MON=(--set monitoring.enabled=true --set monitoring.prometheusRules.labels.release=kps)
+
+# (1) "443 outside the cluster" must not mean "443 to the LAN". The clusterCIDRs
+# are only the pod/service ranges; the network around a self-hosted cluster
+# usually sits on private addresses outside them. These are hardcoded in the
+# template, so no values file can drop one.
+for cidr in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 127.0.0.0/8; do
+  assert_rendered_contains "plain egress 443 rule always excepts $cidr" "$HSW_NP" \
+    "$cidr" "${HSW[@]}" --set 'handoutSyncWorker.networkPolicy.clusterCIDRs={172.31.0.0/16}'
+done
+
+# (2) Worker ingress is the worker policy's job, not the release-wide one's:
+# without networkPolicy.enabled (staging) nothing else restricts it, and with it
+# the same-release rule would open every worker port to web, edge and Studio.
+assert_rendered_contains "worker policy restricts ingress as well as egress" "$HSW_NP" \
+  'policyTypes: ["Ingress", "Egress"]' "${HSW[@]}"
+assert_rendered_contains "worker ingress admits only the metrics port" "$HSW_NP" \
+  "port: metrics" "${HSW[@]}" "${MON[@]}"
+assert_rendered_contains "worker admits no ingress at all when monitoring is off" "$HSW_NP" \
+  "ingress: []" "${HSW[@]}"
+# Both release-wide allow rules must leave the worker out (two matches).
+if [ "$(helm template t "$CHART" "${BASE[@]}" --set networkPolicy.enabled=true "${HSW[@]}" "${MON[@]}" \
+        --show-only templates/networkpolicy.yaml 2>"$ERRFILE" | grep -c 'values: \[handout-sync-worker\]')" = 2 ]; then
+  echo "ok   [release-wide same-release and monitoring rules leave the worker out]"
+else
+  echo "FAIL [release-wide same-release and monitoring rules leave the worker out]: expected the NotIn exclusion on both"
+  FAILED=1
+fi
+# Codex R1 (PR #1181). With the worker's own policy off, nothing else admits
+# Prometheus, so the release-wide rules must select the worker again.
+if helm template t "$CHART" "${BASE[@]}" --set networkPolicy.enabled=true "${HSW[@]}" "${MON[@]}" \
+     --set handoutSyncWorker.networkPolicy.enabled=false \
+     --show-only templates/networkpolicy.yaml >"$OUTFILE" 2>"$ERRFILE" \
+   && ! grep -q 'handout-sync-worker' "$OUTFILE" && grep -q 'allow-monitoring' "$OUTFILE"; then
+  echo "ok   [worker policy off: release-wide rules no longer exclude the worker]"
+else
+  echo "FAIL [worker policy off: release-wide rules no longer exclude the worker]: exclusion still rendered, or render failed"
+  FAILED=1
+fi
+assert_rendered_contains "cilium worker policy restricts ingress to the monitoring namespace" "$HSW_NP" \
+  "k8s:io.cilium.k8s.namespace.labels.kubernetes.io/metadata.name" \
+  --set handoutSyncWorker.enabled=true --set handoutSyncWorker.networkPolicy.cilium.enabled=true "${MON[@]}"
+assert_refused "worker ingress refuses an empty monitoring namespace selector" \
+  "networkPolicy.monitoringNamespaceSelector must be non-empty" \
+  "${HSW[@]}" "${MON[@]}" --set networkPolicy.monitoringNamespaceSelector=null
+
+# (5) Threshold validation that a zero slipped through, plus the cross-checks.
+assert_refused "a zero handout_sync drain floor is refused" \
+  "handoutSyncDrainMessagesPerMinute=0 must be above 0" \
+  "${MON[@]}" --set monitoring.prometheusRules.handoutSyncDrainMessagesPerMinute=0
+# Codex R1 (PR #1181): `default 3` read a deliberate 0 as unset.
+assert_rendered_contains "a zero handout_sync DLQ growth threshold is kept" templates/prometheus-rules.yaml \
+  'queue="handout_sync_dlq"})[1h:5m]) > 0' \
+  "${MON[@]}" --set monitoring.prometheusRules.handoutSyncDlqGrowthPerHour=0
+assert_rendered_contains "handout_sync DLQ growth threshold defaults to 3 when unset" templates/prometheus-rules.yaml \
+  'queue="handout_sync_dlq"})[1h:5m]) > 3' \
+  "${MON[@]}" --set monitoring.prometheusRules.handoutSyncDlqGrowthPerHour=null
+assert_refused "a zero /work usage ratio is refused" \
+  "handoutSyncWorkUsageRatio=0 must be in (0, 1]" \
+  "${MON[@]}" --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=0
+assert_refused "a /work usage ratio at or below the cache eviction mark is refused" \
+  "is not above handoutSyncWorker.workEvictPercent" \
+  "${HSW[@]}" "${MON[@]}" --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=0.6
+assert_refused "empty /work usage ratio applies 0.85 default before eviction-mark check" \
+  "handoutSyncWorkUsageRatio=0.85 is not above handoutSyncWorker.workEvictPercent (90%)" \
+  "${HSW[@]}" "${MON[@]}" --set handoutSyncWorker.workSizeLimit=80Gi \
+  --set handoutSyncWorker.workEvictPercent=90 \
+  --set-string 'monitoring.prometheusRules.handoutSyncWorkUsageRatio='
+assert_refused "null /work usage ratio applies 0.85 default before eviction-mark check" \
+  "handoutSyncWorkUsageRatio=0.85 is not above handoutSyncWorker.workEvictPercent (90%)" \
+  "${HSW[@]}" "${MON[@]}" --set handoutSyncWorker.workSizeLimit=80Gi \
+  --set handoutSyncWorker.workEvictPercent=90 \
+  --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=null
+assert_rendered_contains "empty /work usage ratio defaults to 0.85 with default eviction mark" \
+  templates/prometheus-rules.yaml '}) > 0.85' \
+  "${HSW[@]}" "${MON[@]}" --set-string 'monitoring.prometheusRules.handoutSyncWorkUsageRatio='
+assert_rendered_contains "worker ephemeral-storage request is derived from /work + /tmp" "$HSW_T" \
+  "ephemeral-storage: 20736Mi" "${HSW[@]}"
+assert_refused "a hand-set ephemeral-storage request is refused" \
+  "resources.requests.ephemeral-storage is computed by the chart" \
+  "${HSW[@]}" --set 'handoutSyncWorker.resources.requests.ephemeral-storage=5Gi'
+
+# (6) processEnvelope injects DLQ failures when NODE_ENV != production and
+# INJECT_DLQ_FAILURE=1. The worker pins the first and refuses the second.
+assert_rendered_contains "worker pins NODE_ENV=production" "$HSW_T" \
+  "name: NODE_ENV" "${HSW[@]}"
+assert_refused "worker refuses INJECT_DLQ_FAILURE in extraEnv" \
+  "handoutSyncWorker.extraEnv must not set INJECT_DLQ_FAILURE" \
+  "${HSW[@]}" --set 'handoutSyncWorker.extraEnv[0].name=INJECT_DLQ_FAILURE' \
+  --set-string 'handoutSyncWorker.extraEnv[0].value=1'
+# Codex R2 (PR #1181): extraEnv cannot override chart-managed vars validated by
+# coherence checks, storage sizes must be positive whole Gi/Mi, and maxRepoKib
+# must be a positive integer.
+assert_refused "worker refuses chart-managed HANDOUT_SYNC_CONCURRENCY in extraEnv" \
+  "handoutSyncWorker.extraEnv must not set chart-managed HANDOUT_SYNC_CONCURRENCY" \
+  "${HSW[@]}" --set 'handoutSyncWorker.extraEnv[0].name=HANDOUT_SYNC_CONCURRENCY' \
+  --set-string 'handoutSyncWorker.extraEnv[0].value=8'
+assert_refused "worker refuses fractional tmpSizeLimit (0.5Gi)" \
+  "handoutSyncWorker.tmpSizeLimit=\"0.5Gi\" must be a positive whole number of Gi or Mi" \
+  "${HSW[@]}" --set handoutSyncWorker.tmpSizeLimit=0.5Gi
+assert_refused "worker refuses fractional workSizeLimit (20.5Gi)" \
+  "handoutSyncWorker.workSizeLimit=\"20.5Gi\" must be a positive whole number of Gi or Mi" \
+  "${HSW[@]}" --set handoutSyncWorker.workSizeLimit=20.5Gi
+assert_refused "worker refuses zero maxRepoKib" \
+  "handoutSyncWorker.maxRepoKib=0 must be a positive integer" \
+  "${HSW[@]}" --set handoutSyncWorker.maxRepoKib=0
+assert_refused "worker refuses negative maxRepoKib" \
+  "handoutSyncWorker.maxRepoKib=-1 must be a positive integer" \
+  "${HSW[@]}" --set handoutSyncWorker.maxRepoKib=-1
+assert_refused "worker refuses non-numeric maxRepoKib" \
+  "handoutSyncWorker.maxRepoKib=abc must be a positive integer" \
+  "${HSW[@]}" --set-string handoutSyncWorker.maxRepoKib=abc
 echo "== edge-function envFrom Secrets are never mandatory =="
 assert_edge_envfrom_optional "edge-functions deployment envFrom is optional" \
   templates/edge-functions.yaml
@@ -1741,6 +2031,8 @@ echo "== Kong must bound the CLIENT REQUEST headers, not just upstream responses
 # the api host on every navigation and wss handshake, and @supabase/ssr's 3180 B
 # chunking puts a three-chunk session at 6.4-9.5 KB -- past the default.
 # Khoury prod, 2026-09-11: 8100 B passed, 8200 B 400'd with x-kong-request-id.
+# (That was HTTP/2. Over HTTP/1.1, which wss uses, the ingress's own 8k default
+# bites first and must be raised in the deployment's ingress.annotations; #1065.)
 #
 # Pin the VALUE, not just the name: the regression this guards against is someone
 # restoring the "4 8k" default, and an env var set to the broken value is present
@@ -1887,6 +2179,8 @@ assert_alert_uses_unless "aging alert subtracts the draining case with unless" \
   PawtograderQueueOldestMessageAging
 assert_alert_uses_unless "stuck alert subtracts the draining case with unless" \
   PawtograderAsyncQueueStuck
+assert_alert_uses_unless "handout_sync aging alert subtracts the draining case with unless" \
+  PawtograderHandoutSyncQueueAging
 
 # The guard is only a guard if it reads the labelled depth gauge. The per-queue
 # depth gauges (pawtograder_async_queue_size and friends) are separate metric
@@ -1895,7 +2189,7 @@ assert_alert_uses_unless "stuck alert subtracts the draining case with unless" \
 # match anything.
 assert_rendered_contains "aging guard reads the labelled depth gauge" \
   templates/prometheus-rules.yaml \
-  'deriv(pawtograder_queue_depth{namespace="default", queue!~".*_dlq|async_calls_low_priority"}[15m])' \
+  'deriv(pawtograder_queue_depth{namespace="default", queue!~".*_dlq|async_calls_low_priority|handout_sync"}[15m])' \
   --namespace default --set monitoring.enabled=true --set monitoring.prometheusRules.labels.release=kps
 assert_rendered_contains "stuck guard reads the labelled depth gauge" \
   templates/prometheus-rules.yaml \
@@ -1927,7 +2221,7 @@ assert_rendered_contains "drain floor is configurable" \
 # nothing if they diverge.
 assert_rendered_contains "aging alert still excludes DLQs and low-priority on both sides" \
   templates/prometheus-rules.yaml \
-  'pawtograder_queue_depth{namespace="default", queue!~".*_dlq|async_calls_low_priority"}' \
+  'pawtograder_queue_depth{namespace="default", queue!~".*_dlq|async_calls_low_priority|handout_sync"}' \
   --namespace default --set monitoring.enabled=true --set monitoring.prometheusRules.labels.release=kps
 
 # The `queue` label values in metrics/index.ts must be IDENTICAL between the two
@@ -2679,6 +2973,34 @@ if [ -f "$MAINT_PROD_OVERLAY" ]; then
     -f "$MAINT_PROD_OVERLAY" "${MAINT_PROD_PINS[@]}"
 fi
 
+# Codex R1 (PR #1181): the shipped overlays, with the worker on, must pass the
+# worker's concurrency-scaled disk budget (templates/handout-sync-worker.yaml).
+for vf in values-staging.yaml values-prod.yaml; do
+  pins=(); [ "$vf" = values-prod.yaml ] && pins=("${MAINT_PROD_PINS[@]}")
+  if helm template pawtograder "$CHART" -n pawtograder-prod -f "$CHART/examples/$vf" "${pins[@]}" \
+      --set handoutSyncWorker.enabled=true --show-only "$HSW_T" >"$OUTFILE" 2>"$ERRFILE" \
+     && grep -q 'name: HANDOUT_SYNC_CONCURRENCY' "$OUTFILE"; then
+    echo "ok   [shipped examples/$vf passes the worker disk budget]"
+  else
+    echo "FAIL [shipped examples/$vf passes the worker disk budget]: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"
+    FAILED=1
+  fi
+done
+# Codex R1 (PR #1181). validations.yaml refuses an in-window upgrade that would
+# CREATE a writer `down` never recorded (it would come up at 0 and `up` would not
+# restore it). That guard uses lookup, which `helm template` cannot exercise, so
+# pin its writer list to the script's instead: a tier in STABLE_WRITERS but not
+# in $stable (handout-sync-worker was) can be first enabled inside the window.
+VALIDATIONS_STABLE="$(awk '/\$stable := list/{p=1} p{print} p&&/-}}/{exit}' "$CHART/templates/validations.yaml" \
+  | grep -oE '"component" "[^"]+"' | awk -F'"' '{print $4}' | sort | tr '\n' ' ')"
+MAINT_STABLE="$(printf '%s\n' "${MAINT_WRITERS[@]}" | sort | tr '\n' ' ')"
+if [ -n "$MAINT_STABLE" ] && [ "$VALIDATIONS_STABLE" = "$MAINT_STABLE" ]; then
+  echo "ok   [validations.yaml \$stable writers match maintenance.sh STABLE_WRITERS]"
+else
+  echo "FAIL [validations.yaml \$stable writers match maintenance.sh STABLE_WRITERS]: chart=[$VALIDATIONS_STABLE] script=[$MAINT_STABLE]"
+  FAILED=1
+fi
+
 # Off is off: no marker, the HPA back, nothing suspended. (Byte-identity of the
 # whole default render is proved against the previous chart, not here.)
 assert_rendered_lacks "posture off: no maintenance-active marker on the Ingress" \
@@ -2760,6 +3082,11 @@ WS_NS=(--set coderBootstrap.workspaceNamespace=pawtograder-ws
   --set 'coder.coder.serviceAccount.workspaceNamespaces[0].workspacePerms=true')
 
 apps_has "apps: the shipped overlay renders" yes "kind: Deployment"
+apps_refused "apps: Coder token rotation needs its Secret in envFromSecrets" \
+  "pawtograder-coder-api in edgeFunctions.envFromSecrets" --set coderTokenRotation.enabled=true
+apps_has "apps: Coder token rotation may restart only the functions Deployments" yes \
+  'resourceNames: ["pawtograder-functions"]' --set coderTokenRotation.enabled=true \
+  --set 'edgeFunctions.envFromSecrets={pawtograder-coder-api}'
 apps_refused "apps: postgres-meta reachable from jobs is refused" \
   "stops their pods reaching postgres-meta" --set meta.enabled=true
 apps_refused "apps: Studio reachable from jobs is refused" \
@@ -2854,6 +3181,9 @@ forgejo:
       - name: FORGEJO__DATABASE__PASSWD
         valueFrom:
           secretKeyRef: { name: pawtograder-forgejo-db, key: PGPASSWORD }
+      - name: FORGEJO__WEBHOOK__ALLOWED_HOST_LIST
+        valueFrom:
+          configMapKeyRef: { name: pawtograder-forgejo-webhook, key: ALLOWED_HOST_LIST }
 YAML
 apps_refused "mirrors: an overlay that drops the DEFAULT_ACTIONS_URL env entry is refused" \
   "must keep the chart's FORGEJO__ACTIONS__DEFAULT_ACTIONS_URL entry" -f "$NO_ACTIONS_ENV"
@@ -2902,6 +3232,325 @@ if ! helm template t "$CHART" "${BASE[@]}" >"$OUTFILE" 2>"$ERRFILE"; then echo "
 elif grep -qF "forgejo-actions" "$OUTFILE"; then echo "FAIL [$label]: rendered forgejo-actions objects"; FAILED=1
 else echo "ok   [$label]"; fi
 
+echo
+
+echo "== backups of Forgejo and Coder (#1192) =="
+# backup-apps.yaml renders one CronJob per enabled app; verify and the restore drill
+# check each app's newest set. The overlay runs both apps on this chart's Postgres.
+BK=(--set backup.enabled=true --set backup.s3.endpoint=https://s3.example.com)
+BK_OWN_FORGEJO=(--set forgejo.database=own --set forgejo-db.enabled=true
+  --set forgejo.gitea.config.database.HOST=pawtograder-forgejo-db:5432)
+BK_OWN_CODER=(--set coder.database=own --set coder-db.enabled=true
+  --set 'coder.coder.env[0].name=CODER_PG_CONNECTION_URL'
+  --set 'coder.coder.env[0].value=postgres://coder@pawtograder-coder-db:5432/coder?sslmode=disable')
+BK_NO_FORGEJO=(--set forgejo.enabled=false --set forgejoRunner.enabled=false)
+BK_NO_CODER=(--set coder.enabled=false)
+BK_ONLY=(--show-only templates/backup-apps.yaml)
+
+apps_has "backups: Forgejo gets a backup CronJob" yes "name: pawtograder-backup-forgejo" "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: Coder gets a backup CronJob" yes "name: pawtograder-backup-coder" "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: the app backups run on backup.schedule" yes 'schedule: "17 3 * * *"' "${BK[@]}" \
+  --set 'backup.schedule=17 3 * * *' "${BK_ONLY[@]}"
+apps_has "backups: the app sets land under daily/, which the retention tiers cover" yes \
+  's3/${S3_BUCKET}/$1/forgejo-${TS}.${f#*:}' "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: the monthly tier copies app sets too" yes "monthly/coder-\${TS:0:6}" "${BK[@]}" \
+  --set backup.retention.monthlyDays=90 "${BK_ONLY[@]}"
+apps_has "backups: off with backup.enabled=false" no "pawtograder-backup-forgejo" --set backup.enabled=false
+apps_has "backups: Forgejo off renders no Forgejo backup" no "pawtograder-backup-forgejo" "${BK[@]}" "${BK_NO_FORGEJO[@]}"
+apps_has "backups: Coder off renders no Coder backup" no "pawtograder-backup-coder" "${BK[@]}" "${BK_NO_CODER[@]}"
+apps_has "backups: both off render no app backup" no "backup-forgejo" "${BK[@]}" "${BK_NO_FORGEJO[@]}" "${BK_NO_CODER[@]}"
+apps_has "backups: both off still back up Pawtograder" yes "name: pawtograder-backup" "${BK[@]}" \
+  "${BK_NO_FORGEJO[@]}" "${BK_NO_CODER[@]}" --show-only templates/backup.yaml
+apps_has "backups: Forgejo on pawtograder dumps from this chart's Postgres" yes "value: pawtograder-postgres" \
+  "${BK[@]}" "${BK_NO_CODER[@]}" "${BK_ONLY[@]}"
+apps_has "backups: Forgejo on pawtograder dumps as supabase_admin" yes "value: supabase_admin" \
+  "${BK[@]}" "${BK_NO_CODER[@]}" "${BK_ONLY[@]}"
+apps_has "backups: Forgejo on own dumps from forgejo-db" yes "value: pawtograder-forgejo-db" \
+  "${BK[@]}" "${BK_NO_CODER[@]}" "${BK_OWN_FORGEJO[@]}" "${BK_ONLY[@]}"
+apps_has "backups: Forgejo on own dumps with forgejo-db's superuser" yes "name: pawtograder-forgejo-db-superuser" \
+  "${BK[@]}" "${BK_NO_CODER[@]}" "${BK_OWN_FORGEJO[@]}" "${BK_ONLY[@]}"
+apps_has "backups: Forgejo on own no longer dumps from this chart's Postgres" no "value: pawtograder-postgres" \
+  "${BK[@]}" "${BK_NO_CODER[@]}" "${BK_OWN_FORGEJO[@]}" "${BK_ONLY[@]}"
+apps_has "backups: Coder on pawtograder dumps from this chart's Postgres" yes "value: pawtograder-postgres" \
+  "${BK[@]}" "${BK_NO_FORGEJO[@]}" "${BK_ONLY[@]}"
+apps_has "backups: Coder on own dumps from coder-db" yes "value: pawtograder-coder-db" \
+  "${BK[@]}" "${BK_NO_FORGEJO[@]}" "${BK_OWN_CODER[@]}" "${BK_ONLY[@]}"
+apps_has "backups: the dump uses <app>-db.image, which is at least the server's Postgres" yes \
+  "image: ghcr.io/pawtograder/mirror/postgres:18.6" "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: Forgejo's backup mounts its repository volume read-only" yes "claimName: gitea-shared-storage" \
+  "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: Forgejo's backup runs on Forgejo's node (RWO volume)" yes "app.kubernetes.io/name: forgejo" \
+  "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: Forgejo's backup takes Forgejo's tolerations" yes "key: forgejo-only" "${BK[@]}" \
+  --set 'forgejo.tolerations[0].key=forgejo-only' --set 'forgejo.tolerations[0].operator=Exists' "${BK_ONLY[@]}"
+apps_has "backups: Forgejo's backup follows persistence.claimName" yes "claimName: repos" "${BK[@]}" \
+  --set forgejo.persistence.claimName=repos "${BK_ONLY[@]}"
+apps_has "backups: Forgejo's repositories are copied with git, not as files" yes \
+  'git clone --quiet --mirror --no-local "$1" "$2"' "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: the repository copy keeps Forgejo's config, HEAD and hooks" yes \
+  "for f in config HEAD description hooks; do" "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: the repository copy runs on Forgejo's image" yes \
+  "image: ghcr.io/pawtograder/mirror/forgejo/forgejo:15.0.9-rootless" "${BK[@]}" "${BK_NO_CODER[@]}" "${BK_ONLY[@]}"
+apps_has "backups: the archive takes the repositories from the git copies" yes \
+  '--transform "s,^scratch/repositories,./$ROOT,S"' "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: the archive follows repository.ROOT" yes "ROOT=repos" "${BK[@]}" \
+  --set forgejo.gitea.config.repository.ROOT=/data/repos "${BK_ONLY[@]}"
+apps_has "backups: the archive leaves out Forgejo's live queues by name" yes "-path /data/queues" \
+  "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: no tar exit status is accepted" no 'RC=$?' "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: the dump waits for its database server first" yes 'pg_isready -q -t 2 && break' \
+  "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: a repository git can't read is left out, and fails the run after the upload" yes \
+  'DEFERRED_FAILURE="repositories git could not read were left out of the set:' "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: a set missing a repository gets no monthly copy" yes 'incomplete set: no monthly copy from it' \
+  "${BK[@]}" "${BK_NO_CODER[@]}" --set backup.retention.monthlyDays=90 "${BK_ONLY[@]}"
+apps_has "backups: Coder's backup has no repository step" no "broken-repositories" "${BK[@]}" "${BK_NO_FORGEJO[@]}" \
+  "${BK_ONLY[@]}"
+if apps "${BK[@]}" "${BK_ONLY[@]}" >"$OUTFILE"; then
+  label="backups: Forgejo's pg_dump runs before the repository copy, and that before the archive"
+  dump_line=$(grep -n 'pg_dump -Fc > /scratch/forgejo.dump' "$OUTFILE" | head -1 | cut -d: -f1)
+  git_line=$(grep -n 'git clone --quiet --mirror' "$OUTFILE" | head -1 | cut -d: -f1)
+  tar_line=$(grep -n 'tar -C / --no-recursion' "$OUTFILE" | head -1 | cut -d: -f1)
+  if [ -n "$dump_line" ] && [ -n "$git_line" ] && [ -n "$tar_line" ] \
+    && [ "$dump_line" -lt "$git_line" ] && [ "$git_line" -lt "$tar_line" ]; then echo "ok   [$label]"
+  else echo "FAIL [$label]: pg_dump at line ${dump_line:-none}, git at ${git_line:-none}, tar at ${tar_line:-none}"; FAILED=1; fi
+  label="backups: an incomplete set's marker is uploaded before the set itself"
+  marker_line=$(grep -nF 'upload /scratch/broken-repositories "s3/${S3_BUCKET}/daily/forgejo-${TS}.incomplete"' "$OUTFILE" | head -1 | cut -d: -f1)
+  daily_line=$(grep -n '^ *upload_all daily$' "$OUTFILE" | head -1 | cut -d: -f1)
+  if [ -n "$marker_line" ] && [ -n "$daily_line" ] && [ "$marker_line" -lt "$daily_line" ]; then echo "ok   [$label]"
+  else echo "FAIL [$label]: marker upload at line ${marker_line:-none}, daily upload at ${daily_line:-none}"; FAILED=1; fi
+fi
+apps_has "backups: Coder's backup uploads no incomplete marker" no ".incomplete" "${BK[@]}" "${BK_NO_FORGEJO[@]}" \
+  "${BK_ONLY[@]}"
+if apps "${BK[@]}" --show-only templates/backup.yaml >"$OUTFILE"; then
+  label="backups: Pawtograder's own dump waits for its database server first"
+  wait_line=$(grep -n 'pg_isready -q -t 2 && break' "$OUTFILE" | head -1 | cut -d: -f1)
+  dump_line=$(grep -n 'pg_dump -Fc > "$FILE"' "$OUTFILE" | head -1 | cut -d: -f1)
+  if [ -n "$wait_line" ] && [ -n "$dump_line" ] && [ "$wait_line" -lt "$dump_line" ]; then echo "ok   [$label]"
+  else echo "FAIL [$label]: pg_isready at line ${wait_line:-none}, pg_dump at ${dump_line:-none}"; FAILED=1; fi
+fi
+apps_has "backups: Pawtograder's dump waits a bounded number of times" yes 'for i in $(seq 1 30); do pg_isready' \
+  "${BK[@]}" --show-only templates/backup.yaml
+apps_has "backups: Pawtograder's dump waits with backups on and the apps off" yes 'pg_isready -q -t 2 && break' \
+  "${BK[@]}" "${BK_NO_FORGEJO[@]}" "${BK_NO_CODER[@]}" --show-only templates/backup.yaml
+apps_has "backups: verify fails on an incomplete Forgejo set, naming its repositories" yes \
+  'forgejo-${APP_TS} is incomplete: its backup left out these repositories:' "${BK[@]}" \
+  --show-only templates/backup-verify.yaml
+apps_has "backups: verify prints the incomplete set's list" yes \
+  'mc cat "s3/${S3_BUCKET}/daily/forgejo-${APP_TS}.incomplete"' "${BK[@]}" --show-only templates/backup-verify.yaml
+apps_has "backups: verify has no incomplete check with Forgejo off" no ".incomplete" "${BK[@]}" "${BK_NO_FORGEJO[@]}" \
+  --show-only templates/backup-verify.yaml
+apps_has "backups: verify checks Forgejo's newest dump" yes 'daily/forgejo-${APP_TS}.dump' "${BK[@]}" \
+  --show-only templates/backup-verify.yaml
+apps_has "backups: verify requires Forgejo's archive beside its dump" yes 'has no forgejo-${APP_TS}.tar.gz beside it' \
+  "${BK[@]}" --show-only templates/backup-verify.yaml
+apps_has "backups: verify checks Coder's newest dump" yes 'daily/coder-${APP_TS}.dump' "${BK[@]}" \
+  --show-only templates/backup-verify.yaml
+apps_has "backups: verify skips Forgejo when it is off" no "daily/forgejo-" "${BK[@]}" "${BK_NO_FORGEJO[@]}" \
+  --show-only templates/backup-verify.yaml
+apps_has "backups: verify skips Coder when it is off" no "daily/coder-" "${BK[@]}" "${BK_NO_CODER[@]}" \
+  --show-only templates/backup-verify.yaml
+apps_has "backups: verify looks for the repositories under repository.ROOT" yes "for want in ./repos/" "${BK[@]}" \
+  --set forgejo.gitea.config.repository.ROOT=/data/repos --show-only templates/backup-verify.yaml
+apps_has "backups: verify drops trailing slashes from repository.ROOT" yes "for want in ./repos/ " "${BK[@]}" \
+  --set forgejo.gitea.config.repository.ROOT=/data/repos// --show-only templates/backup-verify.yaml
+apps_has "backups: verify collapses repeated slashes in repository.ROOT" yes "for want in ./git/repos/ " "${BK[@]}" \
+  --set forgejo.gitea.config.repository.ROOT=/data//git//repos --show-only templates/backup-verify.yaml
+apps_has "backups: the archive follows a repository.ROOT with repeated slashes" yes "ROOT=git/repos" "${BK[@]}" \
+  --set forgejo.gitea.config.repository.ROOT=/data//git/repos/ "${BK_ONLY[@]}"
+DRILL=(--set backup.restoreDrill.enabled=true --show-only templates/backup-restore-drill.yaml)
+apps_has "backups: the drill restores Forgejo's dump" yes "name: restore-drill-forgejo" "${BK[@]}" "${DRILL[@]}"
+apps_has "backups: the drill restores Coder's dump" yes "name: restore-drill-coder" "${BK[@]}" "${DRILL[@]}"
+apps_has "backups: the drill fails on any app restore error" yes "pg_restore --exit-on-error --no-owner --no-acl -d forgejo" \
+  "${BK[@]}" "${DRILL[@]}"
+apps_has "backups: the drill matches Forgejo's repositories against the archive" yes \
+  "is in the database but not in the archive" "${BK[@]}" "${DRILL[@]}"
+apps_has "backups: the drill reports repositories only in the archive" yes \
+  "is in the archive but not in the database" "${BK[@]}" "${DRILL[@]}"
+apps_has "backups: the drill runs git fsck on every repository in the archive" yes \
+  'GIT_DIR="$repo" git fsck --connectivity-only --no-dangling --no-progress' "${BK[@]}" "${DRILL[@]}"
+apps_has "backups: the drill extracts the repositories under repository.ROOT" yes \
+  'ROOT=/scratch/forgejo-data/repos' "${BK[@]}" --set forgejo.gitea.config.repository.ROOT=/data/repos "${DRILL[@]}"
+apps_has "backups: the drill has no Forgejo step with Forgejo off" no "restore-drill-forgejo" "${BK[@]}" \
+  "${BK_NO_FORGEJO[@]}" "${DRILL[@]}"
+apps_has "backups: the drill fetches no archive with Forgejo off" no "forgejo.tar.gz" "${BK[@]}" \
+  "${BK_NO_FORGEJO[@]}" "${DRILL[@]}"
+apps_has "backups: the drill fails on an incomplete Forgejo set, naming its repositories" yes \
+  'forgejo-${APP_TS} is incomplete: its backup left out these repositories:' "${BK[@]}" "${DRILL[@]}"
+apps_has "backups: the drill has no incomplete check with Forgejo off" no ".incomplete" "${BK[@]}" \
+  "${BK_NO_FORGEJO[@]}" "${DRILL[@]}"
+if apps "${BK[@]}" "${DRILL[@]}" >"$OUTFILE"; then
+  label="backups: the drill rejects an incomplete set before fetching its archive"
+  marker_line=$(grep -nF 'grep -qxF "forgejo-${APP_TS}.incomplete"' "$OUTFILE" | head -1 | cut -d: -f1)
+  fetch_line=$(grep -nF 'mc cp "s3/${S3_BUCKET}/daily/forgejo-${APP_TS}.tar.gz"' "$OUTFILE" | head -1 | cut -d: -f1)
+  if [ -n "$marker_line" ] && [ -n "$fetch_line" ] && [ "$marker_line" -lt "$fetch_line" ]; then echo "ok   [$label]"
+  else echo "FAIL [$label]: marker check at line ${marker_line:-none}, archive fetch at ${fetch_line:-none}"; FAILED=1; fi
+fi
+# An incomplete Forgejo set fails its Job once (podFailurePolicy on the upload
+# container's exit code); other failures keep exit 1 and backoffLimit's retries.
+apps_has "backups: an incomplete Forgejo set fails the Job without a retry" yes "action: FailJob" \
+  "${BK[@]}" "${BK_NO_CODER[@]}" "${BK_ONLY[@]}"
+apps_has "backups: the no-retry rule matches the upload container only" yes "containerName: upload" \
+  "${BK[@]}" "${BK_NO_CODER[@]}" "${BK_ONLY[@]}"
+apps_has "backups: other upload failures still exit 1, which is retried" yes "DEFERRED_EXIT=1" \
+  "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: the upload exits with the code it chose" yes 'exit "$DEFERRED_EXIT"' "${BK[@]}" "${BK_ONLY[@]}"
+apps_has "backups: Coder's backup has no podFailurePolicy" no "podFailurePolicy" "${BK[@]}" "${BK_NO_FORGEJO[@]}" \
+  "${BK_ONLY[@]}"
+if apps "${BK[@]}" "${BK_NO_CODER[@]}" "${BK_ONLY[@]}" >"$OUTFILE"; then
+  label="backups: the incomplete set's exit code is the one podFailurePolicy fails on, and not 1"
+  policy_code=$(grep -A6 'podFailurePolicy:' "$OUTFILE" | sed -n 's/^ *values: \[\([0-9]*\)\]$/\1/p' | head -1)
+  script_code=$(grep -A6 'if \[ -s /scratch/broken-repositories \]; then' "$OUTFILE" \
+    | sed -n 's/^ *DEFERRED_EXIT=\([0-9]*\)$/\1/p' | head -1)
+  if [ -n "$policy_code" ] && [ "$policy_code" = "$script_code" ] && [ "$policy_code" != 1 ]; then echo "ok   [$label]"
+  else echo "FAIL [$label]: podFailurePolicy ${policy_code:-none}, script ${script_code:-none}"; FAILED=1; fi
+  label="backups: the Job with podFailurePolicy keeps restartPolicy Never"
+  if grep -q '^ *restartPolicy: Never$' "$OUTFILE"; then echo "ok   [$label]"
+  else echo "FAIL [$label]: no restartPolicy: Never"; FAILED=1; fi
+fi
+label="backups: the chart's kubeVersion has podFailurePolicy on by default (1.26 and later)"
+kube_min=$(sed -n 's/^kubeVersion: ">=1\.\([0-9]*\)\..*/\1/p' "$CHART/Chart.yaml")
+if [ -n "$kube_min" ] && [ "$kube_min" -ge 26 ]; then echo "ok   [$label]"
+else echo "FAIL [$label]: kubeVersion minimum 1.${kube_min:-unknown}"; FAILED=1; fi
+# repository.ROOT is matched as a plain string. With /data/git/repos[1].v2,
+# "[1]" read as a pattern matches "1", and "." matches any character.
+ODD_ROOT=(--set 'forgejo.gitea.config.repository.ROOT=/data/git/repos[1].v2')
+apps_has "backups: the drill lists the archive's repositories without sed on the root" no 'sed -n "s,^${ROOT}' \
+  "${BK[@]}" "${DRILL[@]}"
+if apps "${BK[@]}" "${ODD_ROOT[@]}" "${DRILL[@]}" >"$OUTFILE"; then
+  label="backups: the drill matches a repository root with [ and . literally"
+  ODD_DIR=$(mktemp -d)
+  printf '%s\n' ./ ./git/ './git/repos[1].v2/' './git/repos[1].v2/alice/' './git/repos[1].v2/alice/course.git/' \
+    './git/repos[1].v2/alice/course.git/HEAD' './git/repos[1].v2/alice/course.wiki.git/' './git/repos[1].v2/bob/a.b.git/' \
+    './git/repos1xv2/eve/decoy.git/' ./gitea/conf/app.ini >"$ODD_DIR/forgejo.list"
+  # The drill's own two lines, run on that list.
+  {
+    grep -m1 '^ *ROOT="\./git/repos\[1\]\.v2"$' "$OUTFILE"
+    grep -A1 -m1 '^ *REPO_ROOT="$ROOT" ' "$OUTFILE"
+  } | sed -e "s,/work/forgejo.list,$ODD_DIR/forgejo.list," -e "s,/tmp/archive-repos,$ODD_DIR/out," >"$ODD_DIR/run.sh"
+  got=$(bash "$ODD_DIR/run.sh" && tr '\n' ' ' <"$ODD_DIR/out")
+  if [ "$got" = "alice/course bob/a.b " ]; then echo "ok   [$label]"
+  else echo "FAIL [$label]: got '${got}', want 'alice/course bob/a.b '"; FAILED=1; fi
+  rm -rf "$ODD_DIR"
+fi
+if apps "${BK[@]}" "${ODD_ROOT[@]}" "${BK_ONLY[@]}" >"$OUTFILE"; then
+  label="backups: the archive leaves out a repository root with [ and . by its own name only"
+  ODD_DIR=$(mktemp -d)
+  mkdir -p "$ODD_DIR/data/git/repos[1].v2/alice" "$ODD_DIR/data/git/repos1xv2" "$ODD_DIR/data/gitea"
+  # The backup's ROOT and ROOT_PATTERN lines, then the same -path test it runs.
+  {
+    grep -m1 '^ *ROOT=git/repos\[1\]\.v2$' "$OUTFILE"
+    grep -m1 '^ *ROOT_PATTERN=' "$OUTFILE"
+    echo "cd '$ODD_DIR' && find data -mindepth 1 -path \"data/\$ROOT_PATTERN\" -prune -o -print | sort"
+  } >"$ODD_DIR/run.sh"
+  got=$(bash "$ODD_DIR/run.sh" | tr '\n' ' ')
+  if [ "$got" = "data/git data/git/repos1xv2 data/gitea " ]; then echo "ok   [$label]"
+  else echo "FAIL [$label]: got '${got}'"; FAILED=1; fi
+  rm -rf "$ODD_DIR"
+fi
+apps_has "backups: the drill restores on own-mode's image" yes "image: ghcr.io/pawtograder/mirror/postgres:18.6" \
+  "${BK[@]}" "${BK_OWN_CODER[@]}" "${DRILL[@]}"
+apps_has "backups: a failed app backup pages like Pawtograder's" yes \
+  'job_name=~"pawtograder-backup-((forgejo|coder)-)?[0-9].*"' "${BK[@]}" --set monitoring.enabled=true \
+  --set monitoring.allowMissingWorkflowMetrics=true --set monitoring.prometheusRules.allowUnselectedRules=true \
+  --show-only templates/prometheus-rules.yaml
+apps_refused "backups: Forgejo without a volume claim is refused" \
+  "backup.enabled with forgejo on needs Forgejo's /data on a PersistentVolumeClaim" "${BK[@]}" \
+  --set forgejo.persistence.enabled=false
+apps_refused "backups: repositories outside /data are refused" \
+  "forgejo.gitea.config.repository.ROOT must be under /data" "${BK[@]}" \
+  --set forgejo.gitea.config.repository.ROOT=/repos
+# --set-json, because --set reads \ and , itself.
+apps_refused "backups: a repository root with \\ is refused" \
+  "forgejo.gitea.config.repository.ROOT=/data/git/a\\b contains '\\'" "${BK[@]}" \
+  --set-json 'forgejo.gitea.config.repository.ROOT="/data/git/a\\b"'
+apps_refused "backups: a repository root with & is refused" \
+  "forgejo.gitea.config.repository.ROOT=/data/git/a&b contains '&'" "${BK[@]}" \
+  --set-json 'forgejo.gitea.config.repository.ROOT="/data/git/a&b"'
+apps_refused "backups: a repository root with , is refused" \
+  "forgejo.gitea.config.repository.ROOT=/data/git/a,b contains ','" "${BK[@]}" \
+  --set-json 'forgejo.gitea.config.repository.ROOT="/data/git/a,b"'
+apps_refused "backups: a repository root with a space is refused" \
+  "forgejo.gitea.config.repository.ROOT=/data/git/a b contains ' '" "${BK[@]}" \
+  --set-json 'forgejo.gitea.config.repository.ROOT="/data/git/a b"'
+apps_refused "backups: a repository root with \$ is refused" \
+  "forgejo.gitea.config.repository.ROOT=/data/git/\$HOME contains '\$'" "${BK[@]}" \
+  --set-json 'forgejo.gitea.config.repository.ROOT="/data/git/$HOME"'
+apps_has "backups: a repository root with + @ - _ still renders" yes 'ROOT=git/a+b@c-d_e' "${BK[@]}" \
+  --set forgejo.gitea.config.repository.ROOT=/data/git/a+b@c-d_e "${BK_ONLY[@]}"
+apps_has "backups: a repository root with [ and . still renders" yes 'ROOT=git/repos[1].v2' "${BK[@]}" \
+  "${ODD_ROOT[@]}" "${BK_ONLY[@]}"
+apps_has "backups: Forgejo off doesn't check repository.ROOT" no "pawtograder-backup-forgejo" "${BK[@]}" \
+  "${BK_NO_FORGEJO[@]}" --set-json 'forgejo.gitea.config.repository.ROOT="/data/git/a,b"'
+apps_refused "backups: a dump image older than this chart's Postgres is refused" \
+  "pg_dump 16 can't dump postgres.image (Postgres 17)" "${BK[@]}" --set forgejo-db.image.tag=16.4
+apps_has "backups: own mode dumps with its own server's image, whatever postgres.image is" yes \
+  "image: ghcr.io/pawtograder/mirror/postgres:16.4" "${BK[@]}" "${BK_NO_CODER[@]}" "${BK_OWN_FORGEJO[@]}" \
+  --set forgejo-db.image.tag=16.4 "${BK_ONLY[@]}"
+apps_refused "backups: a dump image outside global.imageRegistry is refused" \
+  "global.imageRegistry=reg.example.com doesn't reach the forgejo backup's image" "${BK[@]}" "${BK_NO_CODER[@]}" \
+  --set forgejoRunner.enabled=false --set global.imageRegistry=reg.example.com
+
+# Production: Forgejo or Coder on without these backups is refused. The overlay keeps
+# Forgejo's files in object storage; BK_LOCAL puts them back on the volume.
+BK_PROD=("${BASE[@]}" -n pawtograder -f "$CHART/examples/values-forgejo-coder.yaml"
+  --set forgejo.persistence.storageClass=fast --set coderBootstrap.workspaces.storageClass=fast
+  --set coderBootstrap.workspaces.image=ghcr.io/pawtograder/coder-workspace:v1.0.0)
+BK_LOCAL=(--set forgejo.gitea.config.storage.STORAGE_TYPE=local)
+bk_prod() {
+  local label="$1" want="$2"; shift 2
+  if helm template pawtograder "$CHART" "${BK_PROD[@]}" "$@" >/dev/null 2>"$ERRFILE"; then
+    if [ -z "$want" ]; then echo "ok   [$label]"; else echo "FAIL [$label]: render SUCCEEDED but the guard should have refused it"; FAILED=1; fi
+  elif [ -z "$want" ]; then
+    echo "FAIL [$label]: render was REFUSED but should have succeeded"
+    echo "       got: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+  elif ! grep -qF "$want" "$ERRFILE"; then
+    echo "FAIL [$label]: refused, but message missing expected text: $want"
+    echo "       got: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+  else
+    echo "ok   [$label]"
+  fi
+}
+bk_prod "backups: production with Forgejo and Coder and no backups is refused" \
+  "forgejo and coder on with backup.enabled=false"
+bk_prod "backups: production with Forgejo alone and no backups is refused" \
+  "forgejo on with backup.enabled=false" "${BK_NO_CODER[@]}"
+bk_prod "backups: production with Coder alone and no backups is refused" \
+  "coder on with backup.enabled=false" "${BK_NO_FORGEJO[@]}"
+bk_prod "backups: production with Forgejo on own and no backups is refused" \
+  "forgejo and coder on with backup.enabled=false" "${BK_OWN_FORGEJO[@]}" --set forgejo-db.storage.className=fast
+bk_prod "backups: production with backups but no verify is refused" \
+  "backup.verify.enabled=false" "${BK[@]}" --set backup.verify.enabled=false
+bk_prod "backups: production with a floating dump image is refused" \
+  'forgejo-db.image.tag="latest": the forgejo backup dumps with this image' "${BK[@]}" "${BK_LOCAL[@]}" \
+  --set forgejo-db.image.tag=latest
+bk_prod "backups: production with backups on renders" "" "${BK[@]}" "${BK_LOCAL[@]}"
+bk_prod "backups: production with both apps on own and backups on renders" "" "${BK[@]}" "${BK_LOCAL[@]}" \
+  "${BK_OWN_FORGEJO[@]}" "${BK_OWN_CODER[@]}" --set forgejo-db.storage.className=fast --set coder-db.storage.className=fast
+# Forgejo data outside /data, which the backup doesn't copy.
+BK_OUTSIDE="keeps Forgejo data outside its /data volume"
+bk_prod "backups: production with Forgejo on object storage is refused" "$BK_OUTSIDE (storage.STORAGE_TYPE=minio)" \
+  "${BK[@]}"
+bk_prod "backups: production with Forgejo's LFS alone on object storage is refused" "$BK_OUTSIDE (lfs.STORAGE_TYPE=minio)" \
+  "${BK[@]}" "${BK_LOCAL[@]}" --set forgejo.gitea.config.lfs.STORAGE_TYPE=minio
+bk_prod "backups: production with attachments on a named storage section is refused" \
+  "$BK_OUTSIDE (storage.attachments.STORAGE_TYPE=azureblob)" "${BK[@]}" "${BK_LOCAL[@]}" \
+  --set 'forgejo.gitea.config.storage\.attachments.STORAGE_TYPE=azureblob'
+bk_prod "backups: production with avatars on object storage is refused" "$BK_OUTSIDE (picture.AVATAR_STORAGE_TYPE=minio)" \
+  "${BK[@]}" "${BK_LOCAL[@]}" --set forgejo.gitea.config.picture.AVATAR_STORAGE_TYPE=minio
+bk_prod "backups: production with packages on another local path is refused" "$BK_OUTSIDE (packages.PATH=/packages)" \
+  "${BK[@]}" "${BK_LOCAL[@]}" --set forgejo.gitea.config.packages.PATH=/packages
+bk_prod "backups: production with APP_DATA_PATH off the volume is refused" "$BK_OUTSIDE (server.APP_DATA_PATH=/var/lib/forgejo)" \
+  "${BK[@]}" "${BK_LOCAL[@]}" --set forgejo.gitea.config.server.APP_DATA_PATH=/var/lib/forgejo
+bk_prod "backups: production with object storage renders once it's confirmed backed up" "" "${BK[@]}" \
+  --set backup.forgejoExternalStorageBackedUp=true
+bk_prod "backups: production with local storage under /data renders" "" "${BK[@]}" "${BK_LOCAL[@]}" \
+  --set forgejo.gitea.config.lfs.PATH=/data/lfs --set forgejo.gitea.config.lfs.STORAGE_TYPE=local
+bk_prod "backups: production with Forgejo off ignores its storage settings" "" "${BK[@]}" "${BK_NO_FORGEJO[@]}"
+apps_has "backups: outside production, Forgejo on object storage still renders" yes "pawtograder-backup-forgejo" \
+  "${BK[@]}" "${BK_ONLY[@]}"
+assert_renders "backups: production with neither app needs no app backup" --set backup.enabled=false
+apps_has "backups: outside production, no backups is still allowed" yes "kind: Deployment" --set backup.enabled=false
 echo
 
 echo "== pg_hba keeps shared-mode Forgejo and Coder roles out of other databases =="
@@ -3023,13 +3672,13 @@ apps_refused "external auth: a client path that holds Coder's passwords is refus
 apps_refused "external auth: sharing Coder's OIDC client path is refused" \
   "coderOIDCPath and coderExternalAuthPath must differ" \
   "${SSO_ES[@]}" --set forgejoCoderSecrets.externalSecret.coderExternalAuthPath=/apps/t/coder-oidc/
-label="external auth: staging syncs Coder's Forgejo client from its own OpenBao path"
+label="external auth: staging syncs Coder's GitHub client from its own OpenBao path"
 if ! helm template pawtograder "$CHART" -n pawtograder-staging -f "$CHART/examples/values-staging.yaml" \
   >"$OUTFILE" 2>"$ERRFILE"; then
   echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
 elif ! grep -qF "key: apps/pawtograder/coder-external-auth-staging" "$OUTFILE" \
-  || ! grep -qF 'CODER_EXTERNAL_AUTH_0_AUTH_URL: "https://git.staging.pawtograder.net/login/oauth/authorize"' "$OUTFILE"; then
-  echo "FAIL [$label]: missing the ExternalSecret path or the provider's authorize URL"; FAILED=1
+  || ! grep -qF 'CODER_EXTERNAL_AUTH_0_TYPE: "github"' "$OUTFILE"; then
+  echo "FAIL [$label]: missing the ExternalSecret path or the github provider"; FAILED=1
 else echo "ok   [$label]"; fi
 label="sso: staging syncs both clients from OpenBao and turns on Coder's OIDC"
 if ! helm template pawtograder "$CHART" -n pawtograder-staging -f "$CHART/examples/values-staging.yaml" \
@@ -3122,6 +3771,51 @@ echo
 
 echo "== Coder template schedule =="
 
+apps_has "edge functions: CODER_URL is Coder's access URL" yes 'value: "https://coder.example.com"' \
+  --show-only templates/edge-functions.yaml
+apps_has "edge functions: no CODER_URL without Coder" no "name: CODER_URL" \
+  --set coder.enabled=false --set coderBootstrap.enabled=false --show-only templates/edge-functions.yaml
+apps_has "coder oidc: email comes from the coder_email claim" yes 'CODER_OIDC_EMAIL_FIELD: "coder_email"' \
+  --set coder.oidc.enabled=true --show-only templates/app-databases.yaml
+apps_has "coder oidc: that claim is read from the access token" yes 'CODER_OIDC_ACCESS_TOKEN_CLAIMS: "true"' \
+  --set coder.oidc.enabled=true --show-only templates/app-databases.yaml
+
+apps_has "schedule: workspaces stop after 1h by default" yes "--default-ttl '1h'" \
+  --show-only templates/coder-bootstrap.yaml
+apps_has "template: the GitHub provider reaches the template, and Forgejo's token still comes from a Coder secret" yes \
+  'github_external_auth_id: "github"' --show-only templates/coder-bootstrap.yaml
+apps_refused "template: the removed externalAuthId setting is refused" \
+  "coderBootstrap.workspaces.externalAuthId was removed" --set coderBootstrap.workspaces.externalAuthId=forgejo
+apps_has "template: workspaces default to the chart's coder-workspace image" yes \
+  "image: \"ghcr.io/pawtograder/coder-workspace:$(awk '/^appVersion:/ {gsub(/"/, "", $2); print $2; exit}' "$CHART/Chart.yaml")\"" \
+  --show-only templates/coder-bootstrap.yaml
+apps_has "template: a workspace image override is passed through" yes 'image: "registry.school.edu/ws:1"' \
+  --set coderBootstrap.workspaces.image=registry.school.edu/ws:1 --show-only templates/coder-bootstrap.yaml
+APPS_PROD=("${BASE[@]}" --set forgejo.persistence.storageClass=fast --set coderBootstrap.workspaces.storageClass=fast
+  --set backup.enabled=true --set backup.s3.endpoint=https://s3.example.com
+  --set forgejo.gitea.config.storage.STORAGE_TYPE=local)
+apps_has "template: production takes the default workspace image's appVersion tag" yes \
+  'image: "ghcr.io/pawtograder/coder-workspace:' "${APPS_PROD[@]}" --show-only templates/coder-bootstrap.yaml
+apps_refused "template: production refuses an untagged workspace image" \
+  "coderBootstrap.workspaces.image's tag=\"\"" "${APPS_PROD[@]}" --set coderBootstrap.workspaces.image=registry.school.edu/ws
+apps_refused "template: arm64 workspaces need their own image" \
+  "coderBootstrap.workspaces.arch=arm64 needs coderBootstrap.workspaces.image" --set coderBootstrap.workspaces.arch=arm64
+apps_refused "template: arm64 refuses our amd64 image at an explicit tag" \
+  "coderBootstrap.workspaces.arch=arm64 needs coderBootstrap.workspaces.image" --set coderBootstrap.workspaces.arch=arm64 \
+  --set coderBootstrap.workspaces.image=ghcr.io/pawtograder/coder-workspace:staging-latest
+apps_refused "template: arm64 refuses our amd64 image by digest" \
+  "coderBootstrap.workspaces.arch=arm64 needs coderBootstrap.workspaces.image" --set coderBootstrap.workspaces.arch=arm64 \
+  --set coderBootstrap.workspaces.image=ghcr.io/pawtograder/coder-workspace:1.2.3@sha256:0000000000000000000000000000000000000000000000000000000000000000
+apps_has "template: arm64 renders with its own image" yes 'arch: "arm64"' \
+  --set coderBootstrap.workspaces.arch=arm64 --set coderBootstrap.workspaces.image=registry.school.edu/ws:1 \
+  --show-only templates/coder-bootstrap.yaml
+apps_has "template: repo_url is pinned to Forgejo's public URL" yes 'forgejo_url: "https://git.example.com"' \
+  --show-only templates/coder-bootstrap.yaml
+apps_has "template: the pin follows Forgejo's ROOT_URL" yes 'forgejo_url: "https://code.school.edu/git"' \
+  --set forgejo.gitea.config.server.ROOT_URL=https://code.school.edu/git/ --show-only templates/coder-bootstrap.yaml
+apps_has "template: the clone script ships with the template" yes "path: kubernetes/clone.sh" \
+  --show-only templates/coder-bootstrap.yaml
+
 apps_has "schedule: a fractional duration renders" yes "--default-ttl '1.5h'" \
   --set coderBootstrap.schedule.defaultTTL=1.5h --show-only templates/coder-bootstrap.yaml
 apps_has "schedule: Go's largest whole-hour duration renders" yes "--default-ttl '2562047h'" \
@@ -3149,49 +3843,46 @@ else echo "ok   [$label]"; fi
 
 echo
 
-echo "== Coder external auth: Forgejo =="
-EA=(--set coder.externalAuth.forgejo.enabled=true)
+echo "== Coder external auth: GitHub =="
+EA=(--set coder.externalAuth.github.enabled=true)
 EA_ES=(--set forgejoCoderSecrets.externalSecret.enabled=true
   --set forgejoCoderSecrets.externalSecret.forgejoPath=apps/pawtograder/forgejo-test
   --set forgejoCoderSecrets.externalSecret.coderPath=apps/pawtograder/coder-test)
 apps_has "external auth: off renders no provider" no "CODER_EXTERNAL_AUTH_0" \
-  --set coder.externalAuth.forgejo.enabled=false --show-only templates/app-databases.yaml
+  --set coder.externalAuth.github.enabled=false --show-only templates/app-databases.yaml
 apps_has "external auth: off renders no ExternalSecret for it" no "pawtograder-coder-external-auth" \
-  --set coder.externalAuth.forgejo.enabled=false "${EA_ES[@]}" --show-only templates/forgejo-coder-externalsecrets.yaml
-apps_has "external auth: a gitea provider" yes 'CODER_EXTERNAL_AUTH_0_TYPE: "gitea"' "${EA[@]}" \
+  --set coder.externalAuth.github.enabled=false "${EA_ES[@]}" --show-only templates/forgejo-coder-externalsecrets.yaml
+apps_has "external auth: a github provider" yes 'CODER_EXTERNAL_AUTH_0_TYPE: "github"' "${EA[@]}" \
   --show-only templates/app-databases.yaml
-apps_has "external auth: the browser authorizes on Forgejo's public URL" yes \
-  'CODER_EXTERNAL_AUTH_0_AUTH_URL: "https://git.example.com/login/oauth/authorize"' "${EA[@]}" \
+apps_has "external auth: Coder's own defaults set the URLs" no "CODER_EXTERNAL_AUTH_0_AUTH_URL" "${EA[@]}" \
   --show-only templates/app-databases.yaml
-apps_has "external auth: coderd exchanges tokens over the Service" yes \
-  'CODER_EXTERNAL_AUTH_0_TOKEN_URL: "http://pawtograder-forgejo-http.pawtograder.svc:3000/login/oauth/access_token"' \
-  "${EA[@]}" --show-only templates/app-databases.yaml
-apps_has "external auth: the regex matches the bare origin" yes \
-  'CODER_EXTERNAL_AUTH_0_REGEX: "^https://git\\.example\\.com(/.*)?$"' "${EA[@]}" \
+apps_has "external auth: Coder's own defaults set the regex and scopes" no "CODER_EXTERNAL_AUTH_0_REGEX" "${EA[@]}" \
   --show-only templates/app-databases.yaml
-apps_has "external auth: scopes are spelled out, without Coder's stray space" yes \
-  'CODER_EXTERNAL_AUTH_0_SCOPES: "read:repository write:repository read:user"' "${EA[@]}" \
+apps_has "external auth: the id is configurable" yes 'CODER_EXTERNAL_AUTH_0_ID: "gh-school"' "${EA[@]}" \
+  --set coder.externalAuth.github.id=gh-school \
   --show-only templates/app-databases.yaml
-apps_has "external auth: the id is configurable" yes 'CODER_EXTERNAL_AUTH_0_ID: "git-school"' "${EA[@]}" \
-  --set coder.externalAuth.forgejo.id=git-school --show-only templates/app-databases.yaml
+apps_has "external auth: the template gets the provider id" yes 'github_external_auth_id: "gh-school"' "${EA[@]}" \
+  --set coder.externalAuth.github.id=gh-school --show-only templates/coder-bootstrap.yaml
+apps_has "external auth: the edge functions get the provider id" yes "value: \"gh-school\"" "${EA[@]}" \
+  --set coder.externalAuth.github.id=gh-school --show-only templates/edge-functions.yaml
+apps_has "external auth: off tells the edge functions nothing" no "CODER_GITHUB_AUTH_ID" \
+  --set coder.externalAuth.github.enabled=false --show-only templates/edge-functions.yaml
+apps_has "external auth: off declares no provider in the template" yes 'github_external_auth_id: ""' \
+  --set coder.externalAuth.github.enabled=false --show-only templates/coder-bootstrap.yaml
 apps_has "external auth: the ExternalSecret maps OpenBao's client to Coder's env" yes \
   "secretKey: CODER_EXTERNAL_AUTH_0_CLIENT_SECRET" "${EA[@]}" "${EA_ES[@]}" \
   --set forgejoCoderSecrets.externalSecret.coderExternalAuthPath=apps/pawtograder/coder-external-auth-test \
   --show-only templates/forgejo-coder-externalsecrets.yaml
 apps_refused "external auth: with the ExternalSecret, the OpenBao path is required" \
-  "coderExternalAuthPath is required with coder.externalAuth.forgejo.enabled" "${EA[@]}" "${EA_ES[@]}"
-apps_refused "external auth: without Forgejo is refused" \
-  "coder.externalAuth.forgejo.enabled needs forgejo.enabled=true" "${EA[@]}" --set forgejo.enabled=false \
-  --set forgejoRunner.enabled=false
+  "coderExternalAuthPath is required with coder.externalAuth.github.enabled" "${EA[@]}" "${EA_ES[@]}"
+apps_has "external auth: without Forgejo still renders" yes 'CODER_EXTERNAL_AUTH_0_TYPE: "github"' "${EA[@]}" \
+  --set forgejo.enabled=false --set forgejoRunner.enabled=false --show-only templates/app-databases.yaml
 apps_has "external auth: ignored with Coder off" no "CODER_EXTERNAL_AUTH_0" "${EA[@]}" --set coder.enabled=false \
   --show-only templates/app-databases.yaml
-apps_refused "external auth: with Forgejo's OAuth2 provider off is refused" \
-  "needs Forgejo's OAuth2 provider" "${EA[@]}" --set forgejo.gitea.config.oauth2.ENABLED=false
+apps_refused "external auth: the removed Forgejo provider is refused" \
+  "coder.externalAuth.forgejo was removed" --set coder.externalAuth.forgejo.enabled=true
 apps_refused "external auth: an id that isn't a path segment is refused" \
-  "coder.externalAuth.forgejo.id must be lowercase letters" "${EA[@]}" --set coder.externalAuth.forgejo.id=Forgejo/x
-apps_refused "external auth: a template asking for another provider is refused" \
-  "workspaces would ask Coder for a provider that doesn't exist" "${EA[@]}" \
-  --set coderBootstrap.workspaces.externalAuthId=gitea
+  "coder.externalAuth.github.id must be lowercase letters" "${EA[@]}" --set coder.externalAuth.github.id=GitHub/x
 apps_refused "external auth: an overlay dropping the Secret from envFrom is refused" \
   "coder.coder.envFrom is missing pawtograder-coder-external-auth" "${EA[@]}" \
   --set 'coder.coder.envFrom[0].configMapRef.name=pawtograder-coder-env' \
@@ -3199,12 +3890,218 @@ apps_refused "external auth: an overlay dropping the Secret from envFrom is refu
   --set 'coder.coder.envFrom[2].secretRef.name=pawtograder-coder-oidc'
 apps_refused "external auth: another provider 0 in coder.coder.env is refused" \
   "coder.coder.env sets CODER_EXTERNAL_AUTH_0_ID" "${EA[@]}" \
-  --set 'coder.coder.env[3].name=CODER_EXTERNAL_AUTH_0_ID' --set 'coder.coder.env[3].value=github'
+  --set 'coder.coder.env[3].name=CODER_EXTERNAL_AUTH_0_ID' --set 'coder.coder.env[3].value=gitlab'
 # first-owner runs its own coderd from pawtograder-coder-env, so it needs the provider's client id too
 # (staging crash-looped on "client_id must be provided" when only coderd's envFrom had it).
 apps_refused "external auth: a first-owner without the Secret is refused" \
   "first-owner envFrom is missing pawtograder-coder-external-auth" "${EA[@]}" \
   --set-json 'coder.coder.initContainers=[{"name":"first-owner","image":"ghcr.io/pawtograder/mirror/coder/coder:v2.37.3","command":["true"],"envFrom":[{"configMapRef":{"name":"pawtograder-coder-env"}},{"secretRef":{"name":"pawtograder-coder-db"}},{"secretRef":{"name":"pawtograder-coder-oidc","optional":true}}]}]'
+
+echo
+
+echo "== Forgejo admin API settings for the edge functions =="
+EF=(--show-only templates/edge-functions.yaml)
+for pair in FORGEJO_ADMIN_USERNAME:username FORGEJO_ADMIN_PASSWORD:password; do
+  var="${pair%%:*}" key="${pair#*:}"
+  label="forgejo env: $var comes from pawtograder-forgejo-admin key $key, optional"
+  if ! apps "${EF[@]}" >"$OUTFILE"; then
+    echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+  elif ! grep -A5 -e "- name: $var\$" "$OUTFILE" | tr -d ' ' | tr '\n' '|' \
+    | grep -qF "secretKeyRef:|name:pawtograder-forgejo-admin|key:$key|optional:true"; then
+    echo "FAIL [$label]: want valueFrom.secretKeyRef {pawtograder-forgejo-admin, $key, optional: true}"; FAILED=1
+  else echo "ok   [$label]"; fi
+done
+apps_has "forgejo env: the admin Secret follows gitea.admin.existingSecret" yes "name: fj-admin" \
+  --set forgejo.gitea.admin.existingSecret=fj-admin "${EF[@]}"
+for flag in --set --set-string; do
+  label="forgejo env: FORGEJO_AUTH_SOURCE_ID comes from forgejo.authSourceId ($flag)"
+  if ! apps "$flag" forgejo.authSourceId=7 "${EF[@]}" >"$OUTFILE"; then
+    echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+  elif ! grep -A1 -e "- name: FORGEJO_AUTH_SOURCE_ID\$" "$OUTFILE" | grep -qF 'value: "7"'; then
+    echo "FAIL [$label]: want FORGEJO_AUTH_SOURCE_ID=\"7\""; FAILED=1
+  else echo "ok   [$label]"; fi
+done
+apps_has "forgejo env: FORGEJO_URL is still there" yes 'value: "https://git.example.com"' "${EF[@]}"
+assert_rendered_lacks "forgejo env: no admin credentials with Forgejo off" \
+  templates/edge-functions.yaml "FORGEJO_ADMIN_USERNAME"
+assert_rendered_lacks "forgejo env: no auth source id with Forgejo off, even when set" \
+  templates/edge-functions.yaml "FORGEJO_AUTH_SOURCE_ID" --set forgejo.authSourceId=1
+apps_refused "forgejo env: no auth source id with Coder on is refused" \
+  "forgejo.authSourceId is required with forgejo.enabled and coder.enabled" --set forgejo.authSourceId=
+apps_refused "forgejo env: auth source id 0 is refused" \
+  'forgejo.authSourceId="0" must be a positive integer' --set forgejo.authSourceId=0
+apps_refused "forgejo env: a negative auth source id is refused" \
+  'forgejo.authSourceId="-1" must be a positive integer' --set forgejo.authSourceId=-1
+apps_refused "forgejo env: a non-numeric auth source id is refused" \
+  'forgejo.authSourceId="pawtograder" must be a positive integer' --set-string forgejo.authSourceId=pawtograder
+apps_refused "forgejo env: a bad auth source id is refused with Coder off too" \
+  'forgejo.authSourceId="1.5" must be a positive integer' --set-string forgejo.authSourceId=1.5 \
+  --set coder.enabled=false
+apps_has "forgejo env: Coder off renders without an auth source id" no "FORGEJO_AUTH_SOURCE_ID" \
+  --set coder.enabled=false --set forgejo.authSourceId= "${EF[@]}"
+for var in FORGEJO_URL FORGEJO_ADMIN_USERNAME FORGEJO_ADMIN_PASSWORD FORGEJO_AUTH_SOURCE_ID; do
+  apps_refused "forgejo env: edgeFunctions.extraEnv setting $var is refused" \
+    "edgeFunctions.extraEnv sets $var, which the chart sets itself" \
+    --set "edgeFunctions.extraEnv[0].name=$var" --set 'edgeFunctions.extraEnv[0].value=x'
+done
+apps_has "forgejo env: other extraEnv names still render" yes "name: MALLOC_ARENA_MAX" \
+  --set 'edgeFunctions.extraEnv[0].name=MALLOC_ARENA_MAX' --set 'edgeFunctions.extraEnv[0].value=2' "${EF[@]}"
+assert_renders "forgejo env: extraEnv may set them with Forgejo off" \
+  --set 'edgeFunctions.extraEnv[0].name=FORGEJO_URL' --set 'edgeFunctions.extraEnv[0].value=x'
+
+echo
+
+echo "== Forgejo webhook ALLOWED_HOST_LIST =="
+WH=(--show-only templates/forgejo-webhook.yaml)
+apps_has "webhook: external plus the API host by name" yes \
+  'ALLOWED_HOST_LIST: "external,api.pawtograder.example.com"' "${WH[@]}"
+apps_has "webhook: [] allows the API host alone" yes 'ALLOWED_HOST_LIST: "api.pawtograder.example.com"' \
+  --set-json 'forgejo.webhookAllowedHosts=[]' "${WH[@]}"
+apps_has "webhook: the API host follows global.apiOnSeparateHost" yes \
+  'ALLOWED_HOST_LIST: "external,pawtograder.example.com"' --set global.apiOnSeparateHost=false \
+  --set-json 'forgejo.gitea.oauth=[{"name":"pawtograder","provider":"openidConnect","existingSecret":"pawtograder-forgejo-oauth","autoDiscoverUrl":"https://pawtograder.example.com/auth/v1/.well-known/openid-configuration"}]' \
+  "${WH[@]}"
+apps_has "webhook: an extra exact host and a CIDR are kept" yes \
+  'ALLOWED_HOST_LIST: "external,hooks.example.org,203.0.113.0/24,2001:db8::/32,api.pawtograder.example.com"' \
+  --set-json 'forgejo.webhookAllowedHosts=["external","hooks.example.org","203.0.113.0/24","2001:db8::/32"]' "${WH[@]}"
+apps_has "webhook: Forgejo reads it from the ConfigMap" yes "name: FORGEJO__WEBHOOK__ALLOWED_HOST_LIST" \
+  --show-only charts/forgejo/templates/gitea/deployment.yaml
+apps_has "webhook: a bare public address is kept" yes \
+  'ALLOWED_HOST_LIST: "external,203.0.113.5,2001:db8::1,api.pawtograder.example.com"' \
+  --set-json 'forgejo.webhookAllowedHosts=["external","203.0.113.5","2001:db8::1"]' "${WH[@]}"
+apps_has "webhook: a host name of hex letters is not read as an address" yes \
+  'ALLOWED_HOST_LIST: "external,cafe.feed,dead,api.pawtograder.example.com"' \
+  --set-json 'forgejo.webhookAllowedHosts=["external","cafe.feed","dead"]' "${WH[@]}"
+for host in '0.0.0.0/0' '11.0.0.1/7' '127.0.0.0/8' '169.254.0.0/16' '::/0' 'fc00::/7' 'fe80::/10' '::ffff:127.0.0.1/128' '10.0.0.5' '127.0.0.1' '169.254.169.254' '0.0.0.0' '::1' 'fd00::1' 'fe80::1' '::ffff:127.0.0.1' '::ffff:10.0.0.5' private Private loopback ' LOOPBACK ' '*' '*.example.com' 'hook?.example.org' 'hook[ab].example.org' 'external,private' ' private '; do
+  apps_refused "webhook: $host in webhookAllowedHosts is refused" \
+    "forgejo.webhookAllowedHosts can't contain \"$host\"" --set-json "forgejo.webhookAllowedHosts=[\"external\",\"$host\"]"
+done
+apps_refused "webhook: setting ALLOWED_HOST_LIST in the subchart config is refused" \
+  'forgejo.gitea.config.webhook.ALLOWED_HOST_LIST="*" would be overridden' \
+  --set-string 'forgejo.gitea.config.webhook.ALLOWED_HOST_LIST=*'
+apps_refused "webhook: an overlay dropping the env entry is refused" \
+  "must keep the chart's FORGEJO__WEBHOOK__ALLOWED_HOST_LIST entry" \
+  --set-json 'forgejo.gitea.additionalConfigFromEnvs=[{"name":"FORGEJO__DATABASE__PASSWD","valueFrom":{"secretKeyRef":{"name":"pawtograder-forgejo-db","key":"PGPASSWORD"}}},{"name":"FORGEJO__ACTIONS__DEFAULT_ACTIONS_URL","valueFrom":{"configMapKeyRef":{"name":"pawtograder-forgejo-actions","key":"DEFAULT_ACTIONS_URL"}}}]'
+label="webhook: no ALLOWED_HOST_LIST with Forgejo off"
+if ! helm template t "$CHART" "${BASE[@]}" >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif grep -qF "ALLOWED_HOST_LIST" "$OUTFILE"; then
+  echo "FAIL [$label]: rendered, but contains ALLOWED_HOST_LIST"; FAILED=1
+else echo "ok   [$label]"; fi
+label="webhook: staging allows its API host and sets its auth source id"
+if ! helm template pawtograder "$CHART" -n pawtograder-staging -f "$CHART/examples/values-staging.yaml" \
+  >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif ! grep -qF 'ALLOWED_HOST_LIST: "external,api.staging.pawtograder.net"' "$OUTFILE" \
+  || ! grep -qF -- "- name: FORGEJO_AUTH_SOURCE_ID" "$OUTFILE"; then
+  echo "FAIL [$label]: missing the API host in ALLOWED_HOST_LIST or FORGEJO_AUTH_SOURCE_ID"; FAILED=1
+else echo "ok   [$label]"; fi
+
+echo
+
+echo "== Sentry overrides (edgeFunctions.sentry / web.sentry) =="
+assert_rendered_lacks "sentry: edgeFunctions omits SENTRY_DSN by default" \
+  templates/edge-functions.yaml "name: SENTRY_DSN"
+assert_rendered_lacks "sentry: web omits SENTRY_ENVIRONMENT by default" \
+  templates/web.yaml "name: SENTRY_ENVIRONMENT"
+assert_rendered_contains "sentry: edgeFunctions.sentry.dsn renders SENTRY_DSN" \
+  templates/edge-functions.yaml 'value: "https://key@sentry.example.com/1"' \
+  --set-string 'edgeFunctions.sentry.dsn=https://key@sentry.example.com/1'
+assert_rendered_contains "sentry: edgeFunctions.sentry preserves extraEnv entries" \
+  templates/edge-functions.yaml "name: CUSTOM_EDGE_VAR" \
+  --set-string 'edgeFunctions.sentry.dsn=https://key@sentry.example.com/1' \
+  --set-string 'edgeFunctions.extraEnv[0].name=CUSTOM_EDGE_VAR' \
+  --set-string 'edgeFunctions.extraEnv[0].value=kept'
+label="sentry: edgeFunctions.extraEnv SENTRY_DSN wins without duplicate key"
+if ! helm template t "$CHART" "${BASE[@]}" \
+  --set-string 'edgeFunctions.sentry.dsn=https://key@sentry.example.com/1' \
+  --set-string 'edgeFunctions.extraEnv[0].name=SENTRY_DSN' \
+  --set-string 'edgeFunctions.extraEnv[0].value=https://override@sentry.example.com/2' \
+  --show-only templates/edge-functions.yaml >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif [ "$(grep -cF "name: SENTRY_DSN" "$OUTFILE")" -ne 1 ] \
+  || ! grep -qF "https://override@sentry.example.com/2" "$OUTFILE"; then
+  echo "FAIL [$label]: expected a single SENTRY_DSN entry from extraEnv"; FAILED=1
+else echo "ok   [$label]"; fi
+assert_rendered_contains "sentry: web.sentry.environment renders SENTRY_ENVIRONMENT" \
+  templates/web.yaml 'value: "preview"' \
+  --set-string 'web.sentry.environment=preview'
+assert_rendered_contains "sentry: web.sentry preserves extraEnv entries" \
+  templates/web.yaml "name: CUSTOM_WEB_VAR" \
+  --set-string 'web.sentry.environment=preview' \
+  --set-string 'web.extraEnv[0].name=CUSTOM_WEB_VAR' \
+  --set-string 'web.extraEnv[0].value=kept'
+label="sentry: web.extraEnv SENTRY_ENVIRONMENT wins without duplicate key"
+if ! helm template t "$CHART" "${BASE[@]}" \
+  --set-string 'web.sentry.environment=preview' \
+  --set-string 'web.extraEnv[0].name=SENTRY_ENVIRONMENT' \
+  --set-string 'web.extraEnv[0].value=custom-env' \
+  --show-only templates/web.yaml >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif [ "$(grep -cF "name: SENTRY_ENVIRONMENT" "$OUTFILE")" -ne 1 ] \
+  || ! grep -qF "custom-env" "$OUTFILE"; then
+  echo "FAIL [$label]: expected a single SENTRY_ENVIRONMENT entry from extraEnv"; FAILED=1
+else echo "ok   [$label]"; fi
+label="sentry: values-staging sets web SENTRY_ENVIRONMENT=staging"
+if ! helm template pawtograder "$CHART" -n pawtograder-staging -f "$CHART/examples/values-staging.yaml" \
+  --show-only templates/web.yaml >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif ! grep -qF "name: SENTRY_ENVIRONMENT" "$OUTFILE" \
+  || ! grep -qF 'value: "staging"' "$OUTFILE"; then
+  echo "FAIL [$label]: expected SENTRY_ENVIRONMENT=staging in staging web Deployment"; FAILED=1
+else echo "ok   [$label]"; fi
+
+echo
+
+echo "== Coordinated SSO sign-out (Forgejo + Coder) =="
+assert_rendered_lacks "sso sign-out: non-SSO prod baseline emits no SSO_ env vars on web" \
+  templates/web.yaml "name: SSO_"
+label="sso sign-out: non-SSO prod baseline renders no coder-signout Ingress"
+if ! helm template t "$CHART" "${BASE[@]}" >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif grep -qF "coder-signout" "$OUTFILE"; then
+  echo "FAIL [$label]: rendered, but contains coder-signout"; FAILED=1
+else echo "ok   [$label]"; fi
+apps_has "sso sign-out: web gets SSO_FORGEJO_URL" yes 'value: "https://git.example.com"' \
+  --show-only templates/web.yaml
+apps_has "sso sign-out: web gets SSO_CODER_URL" yes 'value: "https://coder.example.com"' \
+  --set coder.oidc.enabled=true --show-only templates/web.yaml
+apps_has "sso sign-out: web gets SSO_CODER_SIGNOUT_URL" yes 'value: "https://coder.example.com/pawtograder-signout"' \
+  --set coder.oidc.enabled=true --show-only templates/web.yaml
+apps_has "sso sign-out: web gets SSO_CODER_INTERNAL_URL" yes 'name: SSO_CODER_INTERNAL_URL' \
+  --set coder.oidc.enabled=true --show-only templates/web.yaml
+apps_has "sso sign-out: coder-signout Ingress routes exact /pawtograder-signout to web" yes 'path: /pawtograder-signout' \
+  --set coder.oidc.enabled=true --show-only templates/coder-signout-ingress.yaml
+apps_has "sso sign-out: coder-signout Ingress strips cert-manager issuer annotations" no 'cert-manager.io/' \
+  --set coder.oidc.enabled=true \
+  --set 'coder.coder.ingress.annotations.cert-manager\.io/cluster-issuer=letsencrypt-prod' \
+  --show-only templates/coder-signout-ingress.yaml
+label="sso sign-out: coder-signout Ingress merges proxy-buffer overrides without duplicate YAML keys"
+if ! apps --set coder.oidc.enabled=true \
+  --set 'coder.coder.ingress.annotations.nginx\.ingress\.kubernetes\.io/proxy-buffer-size=32k' \
+  --show-only templates/coder-signout-ingress.yaml >"$OUTFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif [ "$(grep -cF 'nginx.ingress.kubernetes.io/proxy-buffer-size:' "$OUTFILE")" -ne 1 ] \
+  || ! grep -qF 'nginx.ingress.kubernetes.io/proxy-buffer-size: 32k' "$OUTFILE" \
+  || ! grep -qF 'nginx.ingress.kubernetes.io/proxy-buffers-number: "8"' "$OUTFILE"; then
+  echo "FAIL [$label]: expected single merged proxy-buffer-size=32k and default proxy-buffers-number=8"; FAILED=1
+else echo "ok   [$label]"; fi
+apps_has "sso sign-out: no coder-signout Ingress when coder.oidc.enabled=false" no 'name: pawtograder-coder-signout' \
+  --set coder.oidc.enabled=false
+apps_has "sso sign-out: Forgejo header.tmpl carries sign-out handler even when signInRedirect=false" yes 'window.__pawtograderSignInRedirect = false;' \
+  --set forgejo.signInRedirect=false --show-only templates/forgejo-templates.yaml
+apps_has "sso sign-out: Forgejo pod template carries header-template-revision annotation to roll on upgrade" yes 'pawtograder.net/forgejo-header-template-revision: "2"' \
+  --show-only charts/forgejo/templates/gitea/deployment.yaml
+label="sso sign-out: staging wires Coder Ingress, Forgejo template origins (incl. canary), and web SSO envs"
+if ! helm template pawtograder "$CHART" -n pawtograder-staging -f "$CHART/examples/values-staging.yaml" \
+  >"$OUTFILE" 2>"$ERRFILE"; then
+  echo "FAIL [$label]: render was REFUSED: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1
+elif ! grep -qF 'name: pawtograder-coder-signout' "$OUTFILE" \
+  || ! grep -qF 'value: "https://coder.staging.pawtograder.net/pawtograder-signout"' "$OUTFILE" \
+  || ! grep -qF 'value: "https://staging.pawtograder.net,https://canary.staging.pawtograder.net"' "$OUTFILE" \
+  || ! grep -qF 'window.__pawtograderSignOutOrigins = ["https://staging.pawtograder.net","https://canary.staging.pawtograder.net"];' "$OUTFILE"; then
+  echo "FAIL [$label]: missing Coder signout Ingress, web SSO envs, or Forgejo allowed return origins"; FAILED=1
+else echo "ok   [$label]"; fi
 
 echo
 

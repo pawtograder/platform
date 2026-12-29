@@ -9,8 +9,12 @@ import { expect, test } from "../global-setup";
 import { createCs2100StyleGradebook, waitForGradebookRecalculation } from "./gradebookColumnGroupsFixtures";
 import {
   clickMenuItem,
+  expandAllGroups,
+  expectInstructorColumnMatchesDb,
   GRADEBOOK_VIEWPORT,
+  gradebookScreenshot,
   headerUnits,
+  headerUnitTitles,
   openColumnMenu,
   openInstructorGradebook,
   tableRegion,
@@ -41,8 +45,8 @@ test.describe("Gradebook topics (CS 2100-style course)", () => {
     await loginAsUser(page, fixture.instructor, fixture.course);
     await openInstructorGradebook(page, fixture.course.id);
     // Quiz sessions are the groups before any topic exists.
-    expect(await headerUnits(page)).toEqual(["4 Quiz 9/22...", "6 Quiz 10/15..."]);
-    await visualScreenshot(page, "gradebook-topics-sessions-before");
+    expect(await headerUnitTitles(page)).toEqual(["Quiz 9/22 · 4 columns", "Quiz 10/15 · 6 columns"]);
+    await gradebookScreenshot(page, "gradebook-topics-sessions-before");
 
     await page.getByRole("button", { name: "Suggest Topics" }).click();
     const dialog = page.getByRole("dialog", { name: "Suggest topics" });
@@ -89,13 +93,13 @@ test.describe("Gradebook topics (CS 2100-style course)", () => {
     await openInstructorGradebook(page, fixture.course.id);
     // Each topic sits where its standing column is; the session group keeps only the stray 2svm.
     expect(await headerUnits(page)).toEqual([
-      "1 Quiz 10/15...",
+      "Quiz 10/15",
       "Git",
       "Functions and Documentation",
       "Coupling, Cohesion, and Encapsulation",
       "Stakeholder-value Matrices"
     ]);
-    await visualScreenshot(page, "gradebook-topics-view-collapsed");
+    await gradebookScreenshot(page, "gradebook-topics-view-collapsed");
 
     // Switch CCE to a generated best-of standing: the third attempt the glob missed now counts.
     // A second of slack for client/DB clock skew; earlier recalculations finished long before.
@@ -117,17 +121,19 @@ test.describe("Gradebook topics (CS 2100-style course)", () => {
       .toContain('gradebook_columns("3cce")');
     await waitForGradebookRecalculation(fixture.course.id, beforeStanding);
     await expect.poll(() => headerUnits(page)).toContain("Coupling, Cohesion, and Encapsulation (best attempt)");
+    // The database is done, but this page was open throughout: the new standing scores reach it by
+    // realtime, so wait until the cells show them before capturing.
+    await expectInstructorColumnMatchesDb(page, fixture.columns.get("topic_cce")!);
 
-    await tableRegion(page).getByRole("button", { name: "Expand all groups" }).click();
+    await expandAllGroups(page);
     await waitForToastsGone(page);
-    await waitForVirtualizerIdle(page);
-    await visualScreenshot(page, "gradebook-topics-view-expanded");
+    await gradebookScreenshot(page, "gradebook-topics-view-expanded");
 
     // The group view is one toggle away.
     await tableRegion(page).getByRole("button", { name: "Show groups" }).click();
     await waitForVirtualizerIdle(page);
     // Topics never change group membership.
-    expect(await headerUnits(page)).toEqual(["4 Quiz 9/22...", "6 Quiz 10/15..."]);
+    expect(await headerUnitTitles(page)).toEqual(["Quiz 9/22 · 4 columns", "Quiz 10/15 · 6 columns"]);
   });
 
   test("every instructor surface for topics", async ({ page }) => {
@@ -138,13 +144,14 @@ test.describe("Gradebook topics (CS 2100-style course)", () => {
     });
 
     await openInstructorGradebook(page, fixture.course.id);
-    await tableRegion(page).getByRole("button", { name: "Expand all groups" }).click();
-    await waitForVirtualizerIdle(page);
+    await expandAllGroups(page);
 
     // The column menu carries Topic… next to Group….
     await openColumnMenu(page, "HW1");
     await expect(page.getByRole("menuitem", { name: "Topic…" })).toBeVisible();
-    await visualScreenshot(page, "gradebook-topics-column-menu");
+    await gradebookScreenshot(page, "gradebook-topics-column-menu", {
+      keepMenuOpen: { menuItem: "Topic…", open: () => openColumnMenu(page, "HW1") }
+    });
 
     // Topic… for a column: an existing topic and an attempt number (blank = the next one).
     await clickMenuItem(page, "Topic…", () => openColumnMenu(page, "HW1"));
@@ -161,7 +168,12 @@ test.describe("Gradebook topics (CS 2100-style course)", () => {
     // The topic header menu: standing rule, rename, delete.
     await tableRegion(page).getByRole("button", { name: "Topic options for Git" }).click();
     await expect(page.getByRole("menuitem", { name: "Standing: keep the column's own expression" })).toBeDisabled();
-    await visualScreenshot(page, "gradebook-topics-topic-menu");
+    await gradebookScreenshot(page, "gradebook-topics-topic-menu", {
+      keepMenuOpen: {
+        menuItem: "Rename topic",
+        open: () => tableRegion(page).getByRole("button", { name: "Topic options for Git" }).click()
+      }
+    });
     await clickMenuItem(page, "Rename topic", () =>
       tableRegion(page).getByRole("button", { name: "Topic options for Git" }).click()
     );
@@ -176,7 +188,7 @@ test.describe("Gradebook topics (CS 2100-style course)", () => {
     await page.goto(`/course/${fixture.course.id}/gradebook`);
     const region = page.getByRole("region", { name: "Student Gradebook" });
     await expect(region).toBeVisible({ timeout: 60_000 });
-    const cce = region.getByRole("button", { name: /Coupling, Cohesion, and Encapsulation\.\.\./ });
+    const cce = region.getByRole("button", { name: /^Coupling, Cohesion, and Encapsulation\s*\d+ attempts$/ });
     await expect(cce).toBeVisible();
     await expect(
       region.getByRole("article", { name: "Grade for Coupling, Cohesion, and Encapsulation Topic Max Score" })

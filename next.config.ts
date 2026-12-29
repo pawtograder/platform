@@ -41,15 +41,20 @@ const disableSentryReleaseDeploy = process.env.SENTRY_DISABLE_RELEASE_DEPLOY ===
 // handing the plugin a value it reads as "set, but falsy". The published type
 // admits an options object and nothing else, hence the cast.
 const suppressedSentryDeploy = null as unknown as undefined;
-const disableSentrySourcemaps = process.env.SENTRY_DISABLE_SOURCEMAPS === "1";
+const disableSentrySourcemaps =
+  process.env.SENTRY_DISABLE_SOURCEMAPS === "1" || (useFastSentryBuildProfile && !process.env.SENTRY_AUTH_TOKEN);
 const useSentryRunAfterProductionCompileHook = process.env.SENTRY_USE_RUN_AFTER_PRODUCTION_COMPILE === "1";
 
 const optimizePackageImports = [
   "@chakra-ui/react",
+  "@ark-ui/react",
   "@monaco-editor/react",
   "recharts",
   "@tabler/icons-react",
   "react-icons",
+  "lucide-react",
+  "date-fns",
+  "lodash-es",
   "@uiw/react-md-editor",
   "react-markdown"
 ];
@@ -69,6 +74,14 @@ const nextConfig: NextConfig = {
   cacheMaxMemorySize: 0,
   outputFileTracingIncludes: {
     "/**": ["./cache-handler.cjs"]
+  },
+  images: {
+    // Keep optimized local assets (header logos) cached for 24h instead of Next.js's 60s
+    // default. In Next.js 15.3.6, `fetchInternalImage` passes the caller's TCP socket to
+    // `MockedResponse` inside `ResponseCache.batcher`: if an uncached/revalidating browser
+    // request aborts mid-navigation, `hasStreamed` never settles and that `(url, w, q, mime)`
+    // cache key deadlocks for the lifetime of the server process.
+    minimumCacheTTL: 86400
   },
   env: {
     // Build-time constant for the bug reporter's E2E-only hooks (the localStorage route
@@ -301,7 +314,8 @@ const sentryConfig = {
         }
       }
     : {}),
-  disableLogger: true
+  disableLogger: true,
+  telemetry: false
 };
 
 const sentryPluginEnabled = hasSentryDsn && !disableSentryBundlingPlugin;

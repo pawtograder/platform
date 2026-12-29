@@ -15,18 +15,35 @@
 import type { GradebookColumnWithEntries } from "@/utils/supabase/DatabaseTypes";
 import {
   addCommonExpressionFunctions,
-  COMMON_CONTEXT_FUNCTIONS
+  COMMON_CONTEXT_FUNCTIONS,
+  extractFinalScore
 } from "@/supabase/functions/gradebook-column-recalculate/expression/commonMathFunctions";
+import type { AssignmentPublicScoresBySlug } from "@/lib/gradebookReleaseStatus";
 import {
+  evaluateGradingPolicy,
+  isColumnClosed,
+  policyGradeToNumericRank,
+  policyNumericRankToGrade,
+  type GradebookGradingPolicyV1,
+  type GradingPolicyStudentValue
+} from "@/lib/gradebookGradingPolicy";
+import {
+  assignmentRoundReleased,
+  cellReleasedToStudent,
   dedupeIncompleteValues,
+  isOptionalForCompleteness,
   pushMissingDependenciesToContext,
   type IncompleteValuesAdvice
 } from "@/supabase/functions/gradebook-column-recalculate/expression/shared";
 import type { AssignmentNode, FunctionNode, MathNode } from "mathjs";
 import { minimatch } from "minimatch";
 import type { GradebookController } from "@/hooks/useGradebook";
+// mathjs parse/evaluation errors are shown in the expression builder. getUserFacingErrorMessage
+// returns an Error's message unchanged and keeps a non-Error from showing "[object Object]". No role:
+// these are never permission errors.
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 
-const CONTEXT_FUNCTIONS = [...COMMON_CONTEXT_FUNCTIONS, "gradebook_columns", "assignments"];
+const CONTEXT_FUNCTIONS = [...COMMON_CONTEXT_FUNCTIONS, "gradebook_columns", "assignments", "assignment_released"];
 
 export type IntermediateValue = {
   /** Original substring of the expression (e.g. `mean(gradebook_columns("hw-*"))`) */
@@ -322,7 +339,8 @@ export function validateExpressionString(
   math: MathJSNS,
   gradebookController: GradebookController,
   expression: string,
-  editingColumnId: number | null
+  editingColumnId: number | null,
+  expressionPrefix?: string
 ): { parseError: string | null; dependencyError: string | null; deps: DepsMap | null } {
   const trimmed = expression.trim();
   if (!trimmed) {
@@ -336,19 +354,23 @@ export function validateExpressionString(
     math.parse(trimmed);
   } catch (e) {
     return {
-      parseError: e instanceof Error ? e.message : String(e),
+      parseError: getUserFacingErrorMessage(e),
       dependencyError: null,
       deps: null
     };
   }
 
   try {
-    const deps = gradebookController.extractAndValidateDependencies(trimmed, editingColumnId ?? -1) as DepsMap | null;
+    const deps = gradebookController.extractAndValidateDependencies(
+      trimmed,
+      editingColumnId ?? -1,
+      expressionPrefix
+    ) as DepsMap | null;
     return { parseError: null, dependencyError: null, deps };
   } catch (e) {
     return {
       parseError: null,
-      dependencyError: e instanceof Error ? e.message : String(e),
+      dependencyError: getUserFacingErrorMessage(e),
       deps: null
     };
   }
@@ -364,7 +386,12 @@ type ColumnWithEntries = GradebookColumnWithEntries;
  * All functions receive a leading `context` argument that the AST transform
  * injects before evaluation.
  */
-function buildImports(math: MathJSInstance, gradebookController: GradebookController, studentId: string) {
+function buildImports(
+  math: MathJSInstance,
+  gradebookController: GradebookController,
+  studentId: string,
+  assignmentRelease: AssignmentPublicScoresBySlug | undefined
+) {
   type ImportFunction = (...args: never[]) => unknown;
   const imports: Record<string, ImportFunction> = {};
   const allColumns = gradebookController.columns as ColumnWithEntries[];
@@ -377,8 +404,9 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
     slugInput: string | string[]
   ) => {
     const findOne = (slug: string) => {
-      const matchingColumns = allColumns.filter((c) => c.slug && minimatch(c.slug, slug));
-      if (!matchingColumns.length) return null;
+      const isGlob = slug.includes("*");
+      const matchingColumns = allColumns.filter((c) => c.slug && (isGlob ? minimatch(c.slug, slug) : c.slug === slug));
+      if (!matchingColumns.length) return isGlob ? [] : null;
 
       const scoreForColumn = (colId: number) => {
         const thisColumn = allColumns.find((c) => c.id === colId);
@@ -387,30 +415,48 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
 
         let score: number | null = null;
         let released = columnStudent?.released ?? false;
-        let is_missing = columnStudent?.is_missing ?? true;
+        const isExcused = columnStudent?.is_excused ?? false;
+        const isClosed = isColumnClosed(thisColumn);
+        let is_missing = columnStudent?.is_missing ?? false;
         if (columnStudent?.score_override !== null && columnStudent?.score_override !== undefined) {
           score = columnStudent.score_override;
           is_missing = false;
           released = true;
         } else if (columnStudent?.score !== null && columnStudent?.score !== undefined) {
           score = columnStudent.score;
+        } else if (isClosed && !isExcused) {
+          is_missing = true;
         }
 
         const ret = {
           score: score,
           score_override: columnStudent?.score_override ?? null,
           is_missing,
+          is_closed: isClosed,
           is_droppable: columnStudent?.is_droppable ?? true,
-          is_excused: columnStudent?.is_excused ?? false,
+          is_excused: isExcused,
           max_score: thisColumn.max_score ?? 0,
           column_slug: thisColumn.slug ?? "",
           is_private: columnStudent?.is_private ?? false,
           incomplete_values: columnStudent?.incomplete_values ?? null,
-          released
+          released,
+          optional_for_completeness: thisColumn.optional_for_completeness ?? false,
+          // is_released reflects the *actual* per-student release flag, not the override-inflated
+          // `released` above (which is forced true for any score_override), and is false for
+          // staff-only and calculated columns. This keeps the static preview's is_released(...) in
+          // agreement with the live what-if and the server recalc (cellReleasedToStudent).
+          is_released: cellReleasedToStudent(columnStudent?.released ?? false, thisColumn)
         };
         // Propagate not_released / missing for report_only policy so the
-        // caller can see which slugs caused undefined intermediates.
-        if (!ret.released && ret.score === null && !ret.is_private) {
+        // caller can see which slugs caused undefined intermediates. A column marked
+        // optional_for_completeness never does (pushMissingDependenciesToContext skips it too).
+        if (
+          !isOptionalForCompleteness(ret) &&
+          !ret.is_excused &&
+          !ret.released &&
+          ret.score === null &&
+          !ret.is_private
+        ) {
           if (!context.incomplete_values) context.incomplete_values = {};
           if (!context.incomplete_values.not_released) context.incomplete_values.not_released = {};
           if (!context.incomplete_values.not_released.gradebook_columns) {
@@ -432,12 +478,12 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
       return slugInput.map(findOne);
     }
     const ret = findOne(slugInput);
-    if (ret && !slugInput.includes("*")) return ret;
+    if (!slugInput.includes("*")) return ret;
     if (Array.isArray(ret)) return ret;
     return [ret];
   }) as ImportFunction;
 
-  imports["assignments"] = ((_context: unknown, slugInput: string | string[]) => {
+  imports["assignments"] = ((_context: unknown, slugInput: string | string[], reviewRound?: unknown) => {
     const assignments = (() => {
       try {
         return gradebookController.assignments ?? [];
@@ -445,13 +491,62 @@ function buildImports(math: MathJSInstance, gradebookController: GradebookContro
         return [];
       }
     })();
+    const requestedRound =
+      typeof reviewRound === "string" && reviewRound.trim().length > 0 ? reviewRound.trim() : "grading-review";
+    const matchesDirectAssignmentExpr = (expr: string | null | undefined, slug: string, round: string): boolean => {
+      const trimmedExpr = expr?.trim();
+      if (!trimmedExpr) return false;
+      const m = /^assignments\(\s*(['"])([^'"]+)\1(?:\s*,\s*(['"])([^'"]+)\3)?\s*\)$/.exec(trimmedExpr);
+      if (!m) return false;
+      const exprSlug = m[2];
+      const exprRound = m[4] ?? "grading-review";
+      return exprSlug === slug && exprRound === round;
+    };
+    const resolveAssignmentEntry = (assignment: { id: number; slug?: string | null; total_points?: number | null }) => {
+      const slug = assignment.slug;
+      const directCol = slug
+        ? allColumns.find((c) => matchesDirectAssignmentExpr(c.score_expression, slug, requestedRound))
+        : undefined;
+      if (directCol) {
+        const entry = gradebookController.getGradebookColumnStudent(directCol.id, studentId);
+        if (entry) {
+          return { hasEntry: true, score: entry.score ?? null };
+        }
+      }
+      return { hasEntry: false, score: null };
+    };
+    const fallbackTotalPoints = (assignment: { total_points?: number | null }) =>
+      // Only fall back to total_points for the default grading-review round; other
+      // review rounds (e.g. "self-review") have their own rubric totals and must not
+      // preview grading-review scores or max points when no matching column exists.
+      requestedRound === "grading-review" ? (assignment.total_points ?? null) : null;
     const findOne = (slug: string) => {
-      const match = assignments.filter((a) => a.slug && minimatch(a.slug, slug));
+      const isGlob = slug.includes("*");
+      const match = assignments.filter((a) => a.slug && (isGlob ? minimatch(a.slug, slug) : a.slug === slug));
+      if (isGlob) {
+        const resolved = match.map((a) => ({ assignment: a, ...resolveAssignmentEntry(a) }));
+        // Never mix real student earned scores with total_points for assignments that lack a
+        // direct column or entry: if any matched assignment has a student entry, leave the
+        // unavailable ones as null rather than fabricating a mixed earned + max-points total.
+        const hasAnyEntry = resolved.some((r) => r.hasEntry);
+        return resolved.map((r) => (r.hasEntry ? r.score : hasAnyEntry ? null : fallbackTotalPoints(r.assignment)));
+      }
       if (!match.length) return null;
-      return match[0].total_points ?? null;
+      const single = resolveAssignmentEntry(match[0]);
+      return single.hasEntry ? single.score : fallbackTotalPoints(match[0]);
     };
     if (Array.isArray(slugInput)) return slugInput.map(findOne);
     return findOne(slugInput);
+  }) as ImportFunction;
+
+  // assignment_released(slug, round?): true when the previewed student can see that round's score,
+  // read from their per-round public scores like the recalculation and the what-if do. Until those
+  // are loaded (or for a placeholder student) nothing reads as released.
+  imports["assignment_released"] = ((_context: unknown, slugInput: string | string[], reviewRound?: unknown) => {
+    const round = typeof reviewRound === "string" ? reviewRound : "grading-review";
+    const releasedFor = (slug: string) => assignmentRoundReleased(assignmentRelease?.get(slug), round);
+    if (Array.isArray(slugInput)) return slugInput.map(releasedFor);
+    return releasedFor(slugInput);
   }) as ImportFunction;
 
   addCommonExpressionFunctions(imports, {
@@ -511,7 +606,8 @@ export function evaluateRenderExpression(
   prefix: string,
   renderExpression: string | null | undefined,
   score: number | undefined,
-  maxScore: number | undefined
+  maxScore: number | undefined,
+  gradingPolicy?: GradebookGradingPolicyV1 | null
 ): RenderExpressionResult {
   const raw = (renderExpression ?? "").trim();
   if (!raw) return { kind: "empty" };
@@ -524,6 +620,10 @@ export function evaluateRenderExpression(
       const normalized = 100 * (s / (m ?? 100));
       const hit = LETTER_BREAKPOINTS.find((b) => normalized >= b.score);
       return hit ? hit.letter : "F";
+    }) as ImportFunction;
+    imports["grading_policy_label"] = ((s: number | undefined) => {
+      if (s === undefined) return "(N/A)";
+      return policyNumericRankToGrade(gradingPolicy, s);
     }) as ImportFunction;
     imports["check"] = ((s: number | undefined, m: number | undefined) => {
       if (s === undefined) return "(N/A)";
@@ -580,7 +680,7 @@ export function evaluateRenderExpression(
     }
     return { kind: "ok", rendered: String(unwrapped) };
   } catch (e) {
-    return { kind: "error", message: e instanceof Error ? e.message : String(e) };
+    return { kind: "error", message: getUserFacingErrorMessage(e) };
   }
 }
 
@@ -596,8 +696,11 @@ export function evaluateForStudent(params: {
   studentId: string;
   editingColumnId: number | null;
   captureIntermediates?: boolean;
+  expressionPrefix?: string;
+  /** The previewed student's per-round public assignment scores, for assignment_released(...). */
+  assignmentRelease?: AssignmentPublicScoresBySlug;
 }): ValidationResult {
-  const { math, gradebookController, expression, studentId, editingColumnId } = params;
+  const { math, gradebookController, expression, studentId, editingColumnId, expressionPrefix } = params;
   const trimmed = expression.trim();
   if (!trimmed) {
     return {
@@ -609,7 +712,13 @@ export function evaluateForStudent(params: {
     };
   }
 
-  const { parseError, dependencyError } = validateExpressionString(math, gradebookController, trimmed, editingColumnId);
+  const { parseError, dependencyError } = validateExpressionString(
+    math,
+    gradebookController,
+    trimmed,
+    editingColumnId,
+    expressionPrefix
+  );
   if (parseError) {
     return { isValid: false, isEmpty: false, parseError, dependencyError: null, evaluation: null };
   }
@@ -630,7 +739,7 @@ export function evaluateForStudent(params: {
   // Build a fresh math instance to avoid polluting the shared one used by
   // render expressions.
   const localMath: MathJSInstance = math.create(math.all, {});
-  buildImports(localMath, gradebookController, studentId);
+  buildImports(localMath, gradebookController, studentId, params.assignmentRelease);
 
   const parsed = localMath.parse(trimmed);
   // For every context-aware function call, prepend the `context` symbol to
@@ -661,12 +770,43 @@ export function evaluateForStudent(params: {
   };
   const transformed = injectContextArg(parsed);
 
+  const evaluateGradingPolicyForPreview = (mode: string): number | undefined => {
+    const policy = gradebookController.gradingPolicy;
+    if (!policy) return undefined;
+    const cols = gradebookController.columns as ColumnWithEntries[];
+    const topics = gradebookController.gradebook_topics?.rows ?? [];
+    const studentValues: Record<string, GradingPolicyStudentValue> = {};
+    for (const c of cols) {
+      const entry = gradebookController.getGradebookColumnStudent(c.id, studentId);
+      if (entry) {
+        studentValues[c.slug] = {
+          score: entry.score_override ?? entry.score ?? null,
+          score_override: entry.score_override ?? null,
+          is_missing: Boolean(entry.is_missing),
+          is_excused: Boolean(entry.is_excused)
+        };
+      }
+    }
+    const ev = evaluateGradingPolicy(policy, cols, studentValues, { topics });
+    const grade =
+      mode === "highest_reachable"
+        ? ev.headlineGrade
+        : mode === "without_bonuses" || mode === "base_highest_reachable"
+          ? ev.baseHeadlineGrade
+          : mode === "earned_pre_cap"
+            ? ev.earnedPreCapGrade
+            : ev.earnedGrade;
+    const rank = policyGradeToNumericRank(policy, grade);
+    return rank === null ? undefined : rank;
+  };
+
   const context = {
     student_id: studentId,
     is_private_calculation: false,
     incomplete_values: {} as IncompleteValuesAdvice,
     incomplete_values_policy: "report_only" as const,
     class_id: gradebookController.class_id,
+    evaluateGradingPolicy: evaluateGradingPolicyForPreview,
     scope: {
       setTag: () => {},
       addBreadcrumb: () => {}
@@ -702,45 +842,85 @@ export function evaluateForStudent(params: {
    *  normally omits from `ResultSet.entries` — still produce a value for
    *  the overlay. */
   let blockEntries: unknown[] = [];
+  let errorBlockIndex: number | null = null;
   /** Final evaluation scope after running top-level blocks (bindings + context).
    *  Used to evaluate hover intermediates so `largerEq(T, 900)` sees `T` from a
-   *  prior line. Single-expression input uses `{ context }` only. */
-  let intermediateEvalScope: Record<string, unknown> = { context };
-  try {
-    const topLevelAny = transformed as unknown as {
-      type?: string;
-      blocks?: Array<{ node: MathNode }>;
-    };
-    if (topLevelAny.type === "BlockNode" && Array.isArray(topLevelAny.blocks)) {
-      // Evaluate each top-level statement in a shared `scope` so that
-      // assignments from earlier statements (e.g. `T = 930`) are visible to
-      // later ones (e.g. `T * 2`). `context` is still read from the same
-      // synthetic object we passed to the AST transform.
-      const scope: Record<string, unknown> = { context };
-      for (const block of topLevelAny.blocks) {
-        try {
-          const v = unwrapResultSet(block.node.evaluate(scope));
-          blockEntries.push(v);
-        } catch (blockErr) {
-          // An error in any block stops evaluation — record the message on
-          // `evalError` so the UI surfaces it once, and push a sentinel for
-          // this block so the block-index alignment stays correct.
-          evalError = blockErr instanceof Error ? blockErr.message : String(blockErr);
-          blockEntries.push(undefined);
-          break;
+   *  prior line. Also pre-populated with any helper definitions from `expressionPrefix`. */
+  const baseScope: Record<string, unknown> = { context };
+  let prefixLastVisibleValue: unknown = undefined;
+  const trimmedPrefix = (expressionPrefix ?? "").trim();
+  if (trimmedPrefix) {
+    try {
+      const parsedPrefix = localMath.parse(trimmedPrefix);
+      const transformedPrefix = injectContextArg(parsedPrefix);
+      const prefixResult = unwrapResultSet(transformedPrefix.evaluate(baseScope));
+      if (prefixResult !== undefined) {
+        prefixLastVisibleValue = prefixResult;
+      }
+    } catch (prefixErr) {
+      evalError = `Gradebook expression prefix error: ${getUserFacingErrorMessage(prefixErr)}`;
+    }
+  }
+  let intermediateEvalScope: Record<string, unknown> = baseScope;
+  if (evalError === null) {
+    try {
+      const topLevelAny = transformed as unknown as {
+        type?: string;
+        blocks?: Array<{ node: MathNode; visible?: boolean }>;
+      };
+      let lastVisibleBlockIndex: number | null = null;
+      if (topLevelAny.type === "BlockNode" && Array.isArray(topLevelAny.blocks)) {
+        // Evaluate each top-level statement in a shared `scope` so that
+        // assignments from earlier statements (e.g. `T = 930`) are visible to
+        // later ones (e.g. `T * 2`). `context` is still read from the same
+        // synthetic object we passed to the AST transform.
+        // Track visible blocks separately so final-score extraction matches
+        // mathjs's `ResultSet` semantics (semicolon-suppressed statements are
+        // omitted from the server's `ResultSet.entries`).
+        const scope: Record<string, unknown> = baseScope;
+        let lastVisibleValue: unknown = prefixLastVisibleValue;
+        for (let idx = 0; idx < topLevelAny.blocks.length; idx++) {
+          const block = topLevelAny.blocks[idx];
+          try {
+            const v = unwrapResultSet(block.node.evaluate(scope));
+            blockEntries.push(v);
+            if (block.visible !== false) {
+              lastVisibleValue = v;
+              lastVisibleBlockIndex = idx;
+            }
+          } catch (blockErr) {
+            // An error in any block stops evaluation — record the message on
+            // `evalError` so the UI surfaces it once, and push a sentinel for
+            // this block so the block-index alignment stays correct.
+            evalError = getUserFacingErrorMessage(blockErr);
+            errorBlockIndex = idx;
+            blockEntries.push(undefined);
+            break;
+          }
+        }
+        intermediateEvalScope = scope;
+        rawResult = lastVisibleValue;
+      } else {
+        // Single-expression (non-block) input.
+        rawResult = unwrapResultSet(transformed.evaluate(baseScope));
+        blockEntries = [rawResult];
+        lastVisibleBlockIndex = 0;
+        intermediateEvalScope = baseScope;
+      }
+      if (evalError === null) {
+        const extracted = extractFinalScore(rawResult);
+        if (extracted.error) {
+          evalError = extracted.error;
+          errorBlockIndex = lastVisibleBlockIndex ?? blockEntries.length - 1;
+        } else {
+          rawResult = extracted.score;
+          resultStr = formatValueForOverlay(rawResult);
         }
       }
-      intermediateEvalScope = scope;
-      rawResult = blockEntries.length > 0 ? blockEntries[blockEntries.length - 1] : undefined;
-    } else {
-      // Single-expression (non-block) input.
-      rawResult = unwrapResultSet(transformed.evaluate({ context }));
-      blockEntries = [rawResult];
-      intermediateEvalScope = { context };
+    } catch (e) {
+      evalError = getUserFacingErrorMessage(e);
+      errorBlockIndex = blockEntries.length > 0 ? blockEntries.length - 1 : 0;
     }
-    resultStr = formatValueForOverlay(rawResult);
-  } catch (e) {
-    evalError = e instanceof Error ? e.message : String(e);
   }
 
   const intermediates: IntermediateValue[] = [];
@@ -836,7 +1016,7 @@ export function evaluateForStudent(params: {
       try {
         value = unwrapResultSet(node.evaluate(intermediateEvalScope));
       } catch (e) {
-        nodeError = e instanceof Error ? e.message : String(e);
+        nodeError = getUserFacingErrorMessage(e);
       }
       intermediates.push({
         source: pretty,
@@ -885,11 +1065,13 @@ export function evaluateForStudent(params: {
     //   - blockIndex >= blockEntries.length → block never ran (earlier
     //     statement threw and stopped evaluation); stay as a continuation.
     if (evalError) {
-      const throwingBlockIndex = blockEntries.length - 1;
-      if (entry.blockIndex === throwingBlockIndex) {
+      if (errorBlockIndex === null) {
+        return { kind: "continuation", lineIndex, blockIndex: entry.blockIndex } as const;
+      }
+      if (entry.blockIndex === errorBlockIndex) {
         return { kind: "error", lineIndex, blockIndex: entry.blockIndex, display: evalError } as const;
       }
-      if (entry.blockIndex > throwingBlockIndex) {
+      if (entry.blockIndex > errorBlockIndex) {
         return { kind: "continuation", lineIndex, blockIndex: entry.blockIndex } as const;
       }
       // Earlier block that completed successfully before the throw — still

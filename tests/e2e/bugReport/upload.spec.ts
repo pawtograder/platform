@@ -42,7 +42,7 @@ test.describe("bug report replay upload", () => {
   async function startOnGradebook(page: Page, respond?: TunnelResponder): Promise<TunnelCapture> {
     await page.clock.install();
     await enableRecording(page, course.id);
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     const capture = await captureTunnel(page, { respond });
     await page.goto(`/course/${course.id}/gradebook`);
     await waitForRecorderState(page, "recording");
@@ -54,6 +54,9 @@ test.describe("bug report replay upload", () => {
     await recordMinutes(page, 3, async (m) => {
       if (m === 1) {
         await clickNavLink(page, `/course/${course.id}/office-hours`);
+        // Wait for the client-side redirect from /office-hours to the default queue so
+        // tags.route is deterministic before the error and submission happen.
+        await page.waitForURL(new RegExp(`/course/${course.id}/office-hours/\\d+$`));
         await waitForRecorderState(page, "recording");
         await page.evaluate(() => {
           setTimeout(() => {
@@ -134,7 +137,7 @@ test.describe("bug report replay upload", () => {
   test("F2: a recording over 8 MiB compressed splits into segments under the cap", async ({ page }) => {
     test.setTimeout(300_000);
     await enableRecording(page, course.id, [{ pattern: HARNESS, level: "full" }]);
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     const capture = await captureTunnel(page);
     await page.goto(`/course/${course.id}/e2e-harness/bug-report?fixture=entropy`);
     await waitForRecorderState(page, "recording");

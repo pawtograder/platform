@@ -205,6 +205,30 @@ Deno.test("an ancestor of the student's own making blocks when the handout never
   assertEquals(findBlockingAncestor("config/settings.ts", student), "config");
 });
 
+// The exemption asks the question `classifyStudentFile` asks, mode included. A student who only
+// chmodded `config` has the handout's blob sha under another mode; the path check skips that
+// file as theirs, so it is not removed, and writing `config/settings.ts` would replace it.
+Deno.test("an ancestor whose mode the student changed still blocks", () => {
+  const handout = new Map<string, TreeEntry>([["config", { sha: BLOB_A, type: "blob", mode: "100644" }]]);
+  const chmodded = new Map<string, TreeEntry>([["config", { sha: BLOB_A, type: "blob", mode: "100755" }]]);
+  assertEquals(classifyStudentFile(chmodded.get("config"), handout.get("config")), "content_differs");
+  assertEquals(findBlockingAncestor("config/settings.ts", chmodded, handout), "config");
+  // Same sha and mode is the handout's own file.
+  const untouched = new Map<string, TreeEntry>([["config", { sha: BLOB_A, type: "blob", mode: "100644" }]]);
+  assertEquals(findBlockingAncestor("config/settings.ts", untouched, handout), undefined);
+  // An unknown mode (the Contents API reports none) leaves the sha to decide, as the path check does.
+  assertEquals(findBlockingAncestor("config/settings.ts", new Map([["config", blob(BLOB_A)]]), handout), undefined);
+});
+
+// The exemption is sound only because the sync removes the entry in the way. Given the paths the
+// handout deletes, an ancestor outside that set blocks even when it matches the handout.
+Deno.test("an ancestor the handout put there exempts only when the handout is removing it", () => {
+  const student = new Map<string, TreeEntry>([["config", blob(BLOB_A)]]);
+  const handout = new Map<string, TreeEntry>([["config", blob(BLOB_A)]]);
+  assertEquals(findBlockingAncestor("config/settings.ts", student, handout, new Set()), "config");
+  assertEquals(findBlockingAncestor("config/settings.ts", student, handout, new Set(["config"])), undefined);
+});
+
 // `pathsNeedingBlobLookup` is what decides which paths a truncated listing has to be asked
 // about one at a time. The handout side needs the ANCESTORS too, not just the changed paths,
 // because `findBlockingAncestor` now asks whether the handout itself put the blocking entry

@@ -7,6 +7,9 @@ import { useParams } from "next/navigation";
 import { BsX } from "react-icons/bs";
 import { useOfficeHoursController } from "@/hooks/useOfficeHoursRealtime";
 import { toaster } from "@/components/ui/toaster";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
+import QueueScheduleHelp from "./queueScheduleHelp";
 
 type HelpQueueFormData = {
   name: string;
@@ -32,6 +35,7 @@ type CreateHelpQueueModalProps = {
  * Allows instructors to configure all queue properties.
  */
 export default function CreateHelpQueueModal({ isOpen, onClose, onSuccess }: CreateHelpQueueModalProps) {
+  const errorRole = useStaffErrorRole();
   const { course_id } = useParams();
 
   const {
@@ -89,7 +93,7 @@ export default function CreateHelpQueueModal({ isOpen, onClose, onSuccess }: Cre
     } catch (error) {
       toaster.error({
         title: "Error",
-        description: `Failed to create help queue: ${error instanceof Error ? error.message : String(error)}`
+        description: `Failed to create help queue: ${getUserFacingErrorMessage(error, { role: errorRole })}`
       });
     }
   };
@@ -130,6 +134,8 @@ export default function CreateHelpQueueModal({ isOpen, onClose, onSuccess }: Cre
                     Optional description to help students understand when to use this queue
                   </Field.HelperText>
                 </Field.Root>
+
+                <QueueScheduleHelp courseId={Number(course_id)} />
 
                 <Field.Root invalid={!!errors.queue_type}>
                   <Field.Label>Queue Type</Field.Label>

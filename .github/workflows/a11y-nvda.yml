@@ -28,6 +28,10 @@ on:
         description: calibration mode — log VSR→NVDA phrasing drift instead of failing on milestones
         type: boolean
         default: false
+      probe:
+        description: time typing into a plain page and the app before the replays (diagnostic, never fails)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -72,6 +76,18 @@ jobs:
 
       - name: Preflight (NVDA / Chromium / clipboard / OpenBao)
         run: npm run a11y:nvda:doctor
+
+      - name: Typing probe
+        if: ${{ inputs.probe }}
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: bash
+        env:
+          A11Y_NVDA_RUN_ID: pr-${{ inputs.preview_id }}-run-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          eval "$(./scripts/export-preview-e2e-from-bao.sh "$PREVIEW_ID" --shell)"
+          npm run a11y:nvda:probe
 
       - name: Run NVDA replay suite
         shell: bash

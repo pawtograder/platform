@@ -76,6 +76,18 @@
       }
     ]
   },
+  "assignment_grading_policies": {
+    "kind": "table",
+    "fks": [
+      { "name": "assignment_grading_policies_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignments" },
+      { "name": "assignment_grading_policies_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "assignment_grading_policies_profile_fkey",
+        "columns": ["profile_id", "class_id"],
+        "ref": "course_grading_profiles"
+      }
+    ]
+  },
   "assignment_group_invitations": {
     "kind": "table",
     "fks": [
@@ -311,6 +323,28 @@
     "kind": "view",
     "fks": [{ "name": "assignments_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
   },
+  "assignment_repo_setup": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "assignment_repo_setup_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignment_overview"
+      },
+      { "name": "assignment_repo_setup_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignments" },
+      {
+        "name": "assignment_repo_setup_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "assignment_repo_setup_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      { "name": "assignment_repo_setup_class_id_fkey", "columns": ["class_id"], "ref": "classes" }
+    ]
+  },
   "assignment_self_review_settings": {
     "kind": "table",
     "fks": [{ "name": "self_review_settings_class_fkey", "columns": ["class_id"], "ref": "classes" }]
@@ -374,6 +408,30 @@
   "audit_legacy": {
     "kind": "table",
     "fks": [{ "name": "audit_user_id_fkey", "columns": ["user_id"], "ref": "users" }]
+  },
+  "auto_assign_review_tombstones": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "auto_assign_review_tombstones_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments"
+      },
+      { "name": "auto_assign_review_tombstones_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      { "name": "auto_assign_review_tombstones_rubric_id_fkey", "columns": ["rubric_id"], "ref": "rubrics" },
+      { "name": "auto_assign_review_tombstones_submission_id_fkey", "columns": ["submission_id"], "ref": "submissions" }
+    ]
+  },
+  "auto_assigned_review_assignments": {
+    "kind": "table",
+    "fks": [
+      { "name": "auto_assigned_review_assignments_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "auto_assigned_review_assignments_review_assignment_id_fkey",
+        "columns": ["review_assignment_id"],
+        "ref": "review_assignments"
+      }
+    ]
   },
   "autograder": {
     "kind": "table",
@@ -462,6 +520,172 @@
       { "name": "classes_gradebook_id_fkey", "columns": ["gradebook_id"], "ref": "gradebooks" }
     ]
   },
+  "cli_gradebook_bulk_requests": {
+    "kind": "table",
+    "fks": [{ "name": "cli_gradebook_bulk_requests_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
+  },
+  "coder_accounts": {
+    "kind": "table",
+    "fks": [{ "name": "coder_accounts_user_id_fkey", "columns": ["user_id"], "ref": "users" }]
+  },
+  "coder_workspaces": {
+    "kind": "table",
+    "fks": [
+      { "name": "coder_workspaces_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignment_overview" },
+      { "name": "coder_workspaces_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignments" },
+      {
+        "name": "coder_workspaces_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "coder_workspaces_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      { "name": "coder_workspaces_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      { "name": "coder_workspaces_profile_id_fkey", "columns": ["profile_id"], "ref": "profiles" },
+      {
+        "name": "coder_workspaces_profile_id_fkey",
+        "columns": ["profile_id"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      },
+      { "name": "coder_workspaces_user_id_fkey", "columns": ["user_id"], "ref": "users" }
+    ]
+  },
+  "course_grading_profiles": {
+    "kind": "table",
+    "fks": [{ "name": "course_grading_profiles_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
+  },
+  "course_grading_reminder_settings": {
+    "kind": "table",
+    "fks": [
+      { "name": "course_grading_reminder_settings_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "course_grading_reminder_settings_reply_to_profile_id_fkey",
+        "columns": ["reply_to_profile_id"],
+        "ref": "profiles"
+      }
+    ]
+  },
+  "course_grading_reminder_throttle": {
+    "kind": "table",
+    "fks": [
+      { "name": "course_grading_reminder_throttle_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "course_grading_reminder_throttle_recipient_profile_id_fkey",
+        "columns": ["recipient_profile_id"],
+        "ref": "profiles"
+      }
+    ]
+  },
+  "deadline_regrade_batches": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "deadline_regrade_batches_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignment_overview"
+      },
+      { "name": "deadline_regrade_batches_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignments" },
+      {
+        "name": "deadline_regrade_batches_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "deadline_regrade_batches_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      { "name": "deadline_regrade_batches_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      { "name": "deadline_regrade_batches_created_by_fkey", "columns": ["created_by"], "ref": "profiles" },
+      {
+        "name": "deadline_regrade_batches_created_by_fkey",
+        "columns": ["created_by"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      }
+    ]
+  },
+  "deadline_regrade_candidates": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "deadline_regrade_candidates_assignment_group_id_fkey",
+        "columns": ["assignment_group_id"],
+        "ref": "assignment_groups"
+      },
+      {
+        "name": "deadline_regrade_candidates_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignment_overview"
+      },
+      { "name": "deadline_regrade_candidates_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignments" },
+      {
+        "name": "deadline_regrade_candidates_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "deadline_regrade_candidates_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      {
+        "name": "deadline_regrade_candidates_batch_id_fkey",
+        "columns": ["batch_id"],
+        "ref": "deadline_regrade_batches"
+      },
+      { "name": "deadline_regrade_candidates_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "deadline_regrade_candidates_current_submission_id_fkey",
+        "columns": ["current_submission_id"],
+        "ref": "submissions"
+      },
+      {
+        "name": "deadline_regrade_candidates_current_submission_id_fkey",
+        "columns": ["current_submission_id"],
+        "ref": "submissions_agg"
+      },
+      {
+        "name": "deadline_regrade_candidates_current_submission_id_fkey",
+        "columns": ["current_submission_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      {
+        "name": "deadline_regrade_candidates_current_submission_id_fkey",
+        "columns": ["current_submission_id"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      },
+      { "name": "deadline_regrade_candidates_profile_id_fkey", "columns": ["profile_id"], "ref": "profiles" },
+      {
+        "name": "deadline_regrade_candidates_profile_id_fkey",
+        "columns": ["profile_id"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      },
+      { "name": "deadline_regrade_candidates_repository_id_fkey", "columns": ["repository_id"], "ref": "repositories" },
+      {
+        "name": "deadline_regrade_candidates_staged_submission_id_fkey",
+        "columns": ["staged_submission_id"],
+        "ref": "submissions"
+      },
+      {
+        "name": "deadline_regrade_candidates_staged_submission_id_fkey",
+        "columns": ["staged_submission_id"],
+        "ref": "submissions_agg"
+      },
+      {
+        "name": "deadline_regrade_candidates_staged_submission_id_fkey",
+        "columns": ["staged_submission_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      },
+      {
+        "name": "deadline_regrade_candidates_staged_submission_id_fkey",
+        "columns": ["staged_submission_id"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      }
+    ]
+  },
   "discord_async_errors": { "kind": "table", "fks": [] },
   "discord_async_worker_dlq_messages": {
     "kind": "table",
@@ -524,10 +748,6 @@
       }
     ]
   },
-  "discussion_thread_ordinal_counters": {
-    "kind": "table",
-    "fks": [{ "name": "discussion_thread_ordinal_counters_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
-  },
   "discussion_thread_read_status": {
     "kind": "table",
     "fks": [
@@ -542,16 +762,6 @@
         "ref": "discussion_threads"
       },
       { "name": "discussion_thread_read_status_user_id_fkey", "columns": ["user_id"], "ref": "users" }
-    ]
-  },
-  "discussion_thread_watcher_cache": {
-    "kind": "table",
-    "fks": [
-      {
-        "name": "discussion_thread_watcher_cache_root_id_fkey",
-        "columns": ["discussion_thread_root_id"],
-        "ref": "discussion_threads"
-      }
     ]
   },
   "discussion_thread_watchers": {
@@ -687,12 +897,6 @@
     "fks": [
       { "name": "exam_question_regions_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
       { "name": "exam_question_regions_exam_class_fkey", "columns": ["exam_id", "class_id"], "ref": "exams" },
-      { "name": "exam_question_regions_exam_id_fkey", "columns": ["exam_id"], "ref": "exams" },
-      {
-        "name": "exam_question_regions_exam_question_id_fkey",
-        "columns": ["exam_question_id"],
-        "ref": "exam_questions"
-      },
       {
         "name": "exam_question_regions_question_exam_fkey",
         "columns": ["exam_question_id", "exam_id"],
@@ -705,7 +909,6 @@
     "fks": [
       { "name": "exam_questions_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
       { "name": "exam_questions_exam_class_fkey", "columns": ["exam_id", "class_id"], "ref": "exams" },
-      { "name": "exam_questions_exam_id_fkey", "columns": ["exam_id"], "ref": "exams" },
       { "name": "exam_questions_parent_id_fkey", "columns": ["parent_id"], "ref": "exam_questions" }
     ]
   },
@@ -713,15 +916,13 @@
     "kind": "table",
     "fks": [
       { "name": "exam_scan_batches_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
-      { "name": "exam_scan_batches_exam_class_fkey", "columns": ["exam_id", "class_id"], "ref": "exams" },
-      { "name": "exam_scan_batches_exam_id_fkey", "columns": ["exam_id"], "ref": "exams" }
+      { "name": "exam_scan_batches_exam_class_fkey", "columns": ["exam_id", "class_id"], "ref": "exams" }
     ]
   },
   "exam_scan_pages": {
     "kind": "table",
     "fks": [
       { "name": "exam_scan_pages_batch_class_fkey", "columns": ["batch_id", "class_id"], "ref": "exam_scan_batches" },
-      { "name": "exam_scan_pages_batch_id_fkey", "columns": ["batch_id"], "ref": "exam_scan_batches" },
       { "name": "exam_scan_pages_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
       { "name": "exam_scan_pages_exam_id_fkey", "columns": ["exam_id"], "ref": "exams" },
       {
@@ -734,10 +935,13 @@
   "exam_scanned_submissions": {
     "kind": "table",
     "fks": [
-      { "name": "exam_scanned_submissions_batch_id_fkey", "columns": ["batch_id"], "ref": "exam_scan_batches" },
+      {
+        "name": "exam_scanned_submissions_batch_scope_fkey",
+        "columns": ["batch_id", "exam_id", "class_id"],
+        "ref": "exam_scan_batches"
+      },
       { "name": "exam_scanned_submissions_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
       { "name": "exam_scanned_submissions_exam_class_fkey", "columns": ["exam_id", "class_id"], "ref": "exams" },
-      { "name": "exam_scanned_submissions_exam_id_fkey", "columns": ["exam_id"], "ref": "exams" },
       {
         "name": "exam_scanned_submissions_matched_profile_id_fkey",
         "columns": ["matched_profile_id"],
@@ -762,12 +966,19 @@
       }
     ]
   },
+  "exam_template_extraction_jobs": {
+    "kind": "table",
+    "fks": [
+      { "name": "exam_template_extraction_jobs_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      { "name": "exam_template_extraction_jobs_created_by_fkey", "columns": ["created_by"], "ref": "users" },
+      { "name": "exam_template_extraction_jobs_exam_id_fkey", "columns": ["exam_id"], "ref": "exams" }
+    ]
+  },
   "exam_template_pages": {
     "kind": "table",
     "fks": [
       { "name": "exam_template_pages_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
-      { "name": "exam_template_pages_exam_class_fkey", "columns": ["exam_id", "class_id"], "ref": "exams" },
-      { "name": "exam_template_pages_exam_id_fkey", "columns": ["exam_id"], "ref": "exams" }
+      { "name": "exam_template_pages_exam_class_fkey", "columns": ["exam_id", "class_id"], "ref": "exams" }
     ]
   },
   "exams": {
@@ -779,18 +990,6 @@
         "name": "exams_assignment_class_fkey",
         "columns": ["assignment_id", "class_id"],
         "ref": "assignments_with_effective_due_dates"
-      },
-      { "name": "exams_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignment_overview" },
-      { "name": "exams_assignment_id_fkey", "columns": ["assignment_id"], "ref": "assignments" },
-      {
-        "name": "exams_assignment_id_fkey",
-        "columns": ["assignment_id"],
-        "ref": "assignments_with_effective_due_dates"
-      },
-      {
-        "name": "exams_assignment_id_fkey",
-        "columns": ["assignment_id"],
-        "ref": "submissions_with_grades_for_assignment_and_regression_test"
       },
       { "name": "exams_class_id_fkey", "columns": ["class_id"], "ref": "classes" }
     ]
@@ -844,6 +1043,16 @@
       { "name": "flashcards_deck_id_fkey", "columns": ["deck_id"], "ref": "flashcard_decks" }
     ]
   },
+  "forgejo_class_staff_teams": {
+    "kind": "table",
+    "fks": [{ "name": "forgejo_class_staff_teams_class_id_fkey", "columns": ["class_id"], "ref": "classes" }]
+  },
+  "forgejo_group_repo_revocations": { "kind": "table", "fks": [] },
+  "forgejo_repo_archives": { "kind": "table", "fks": [] },
+  "forgejo_repo_tokens": {
+    "kind": "table",
+    "fks": [{ "name": "forgejo_repo_tokens_user_id_fkey", "columns": ["user_id"], "ref": "users" }]
+  },
   "git_accounts": {
     "kind": "table",
     "fks": [{ "name": "git_accounts_user_id_fkey", "columns": ["user_id"], "ref": "users" }]
@@ -859,6 +1068,17 @@
     ]
   },
   "github_orgs": { "kind": "table", "fks": [] },
+  "gradebook_column_close_queue": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "gradebook_column_close_queue_gradebook_column_id_fkey",
+        "columns": ["gradebook_column_id"],
+        "ref": "gradebook_columns"
+      },
+      { "name": "gradebook_column_close_queue_gradebook_id_fkey", "columns": ["gradebook_id"], "ref": "gradebooks" }
+    ]
+  },
   "gradebook_column_groups": {
     "kind": "table",
     "fks": [
@@ -866,6 +1086,11 @@
         "name": "gradebook_column_groups_gradebook_class_fkey",
         "columns": ["gradebook_id", "class_id"],
         "ref": "gradebooks"
+      },
+      {
+        "name": "gradebook_column_groups_summary_column_fkey",
+        "columns": ["summary_column_id", "gradebook_id"],
+        "ref": "gradebook_columns"
       }
     ]
   },
@@ -904,6 +1129,12 @@
         "ref": "gradebook_column_groups"
       },
       { "name": "gradebook_columns_topic_fkey", "columns": ["topic_id", "gradebook_id"], "ref": "gradebook_topics" }
+    ]
+  },
+  "gradebook_policy_binding_queue": {
+    "kind": "table",
+    "fks": [
+      { "name": "gradebook_policy_binding_queue_gradebook_id_fkey", "columns": ["gradebook_id"], "ref": "gradebooks" }
     ]
   },
   "gradebook_row_recalc_state": { "kind": "table", "fks": [] },
@@ -1127,6 +1358,7 @@
       }
     ]
   },
+  "handout_sync_shadow_results": { "kind": "table", "fks": [] },
   "help_queue_assignments": {
     "kind": "table",
     "fks": [
@@ -1140,9 +1372,48 @@
       }
     ]
   },
+  "help_queue_notification_overrides": {
+    "kind": "table",
+    "fks": [
+      { "name": "help_queue_notification_overrides_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "help_queue_notification_overrides_queue_fkey",
+        "columns": ["help_queue_id", "class_id"],
+        "ref": "help_queues"
+      },
+      { "name": "help_queue_notification_overrides_user_id_fkey", "columns": ["user_id"], "ref": "users" }
+    ]
+  },
   "help_queues": {
     "kind": "table",
     "fks": [{ "name": "help_queues_class_fkey", "columns": ["class_id"], "ref": "classes" }]
+  },
+  "help_request_escalations": {
+    "kind": "table",
+    "fks": [
+      { "name": "help_request_escalations_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      { "name": "help_request_escalations_escalated_by_fkey", "columns": ["escalated_by"], "ref": "profiles" },
+      {
+        "name": "help_request_escalations_escalated_by_fkey",
+        "columns": ["escalated_by"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      },
+      {
+        "name": "help_request_escalations_help_request_id_fkey",
+        "columns": ["help_request_id"],
+        "ref": "help_requests"
+      },
+      {
+        "name": "help_request_escalations_previous_assignee_fkey",
+        "columns": ["previous_assignee"],
+        "ref": "profiles"
+      },
+      {
+        "name": "help_request_escalations_previous_assignee_fkey",
+        "columns": ["previous_assignee"],
+        "ref": "submissions_with_grades_for_assignment_nice"
+      }
+    ]
   },
   "help_request_feedback": {
     "kind": "table",
@@ -1587,10 +1858,60 @@
       { "name": "notifications_user_id_fkey", "columns": ["user_id"], "ref": "users" }
     ]
   },
+  "pending_storage_deletions": { "kind": "table", "fks": [] },
   "permissions": { "kind": "table", "fks": [] },
   "pg_buffercache": { "kind": "view", "fks": [] },
   "pr_base_tree_cache": { "kind": "table", "fks": [] },
+  "proctor_check_in_events": {
+    "kind": "table",
+    "fks": [
+      { "name": "proctor_check_in_events_actor_user_id_fkey", "columns": ["actor_user_id"], "ref": "users" },
+      {
+        "name": "proctor_check_in_events_testing_center_id_fkey",
+        "columns": ["testing_center_id"],
+        "ref": "testing_centers"
+      }
+    ]
+  },
+  "proctor_rate_limits": { "kind": "table", "fks": [] },
+  "proctor_staff_lookup_events": {
+    "kind": "table",
+    "fks": [
+      { "name": "proctor_staff_lookup_events_actor_user_id_fkey", "columns": ["actor_user_id"], "ref": "users" },
+      { "name": "proctor_staff_lookup_events_matched_user_id_fkey", "columns": ["matched_user_id"], "ref": "users" },
+      {
+        "name": "proctor_staff_lookup_events_testing_center_id_fkey",
+        "columns": ["testing_center_id"],
+        "ref": "testing_centers"
+      }
+    ]
+  },
   "profiles": { "kind": "table", "fks": [] },
+  "push_direct_promotion_versions": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "push_direct_promotion_versions_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignment_overview"
+      },
+      {
+        "name": "push_direct_promotion_versions_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments"
+      },
+      {
+        "name": "push_direct_promotion_versions_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "assignments_with_effective_due_dates"
+      },
+      {
+        "name": "push_direct_promotion_versions_assignment_id_fkey",
+        "columns": ["assignment_id"],
+        "ref": "submissions_with_grades_for_assignment_and_regression_test"
+      }
+    ]
+  },
   "realtime_channel_subscriptions": { "kind": "table", "fks": [] },
   "repositories": {
     "kind": "table",
@@ -1779,6 +2100,22 @@
         "name": "review_assignment_rubric_parts_rubric_part_id_fkey",
         "columns": ["rubric_part_id"],
         "ref": "rubric_parts"
+      }
+    ]
+  },
+  "review_assignment_upcoming_reminders": {
+    "kind": "table",
+    "fks": [
+      { "name": "review_assignment_upcoming_reminders_class_id_fkey", "columns": ["class_id"], "ref": "classes" },
+      {
+        "name": "review_assignment_upcoming_reminders_reminded_assignee_profile_id_fkey",
+        "columns": ["reminded_assignee_profile_id"],
+        "ref": "profiles"
+      },
+      {
+        "name": "review_assignment_upcoming_reminders_review_assignment_id_fkey",
+        "columns": ["review_assignment_id"],
+        "ref": "review_assignments"
       }
     ]
   },
@@ -2345,6 +2682,13 @@
       }
     ]
   },
+  "submission_ingestion_leases": {
+    "kind": "table",
+    "fks": [
+      { "name": "submission_ingestion_leases_submission_id_fkey", "columns": ["submission_id"], "ref": "submissions" }
+    ]
+  },
+  "submission_ingestion_pending_backfill": { "kind": "table", "fks": [] },
   "submission_ordinal_counters": {
     "kind": "table",
     "fks": [
@@ -2776,6 +3120,46 @@
       }
     ]
   },
+  "testing_center_api_lookup_events": {
+    "kind": "table",
+    "fks": [
+      {
+        "name": "testing_center_api_lookup_events_testing_center_id_fkey",
+        "columns": ["testing_center_id"],
+        "ref": "testing_centers"
+      },
+      {
+        "name": "testing_center_api_lookup_events_token_id_fkey",
+        "columns": ["token_id"],
+        "ref": "testing_center_api_tokens"
+      }
+    ]
+  },
+  "testing_center_api_tokens": {
+    "kind": "table",
+    "fks": [
+      { "name": "testing_center_api_tokens_created_by_fkey", "columns": ["created_by"], "ref": "users" },
+      { "name": "testing_center_api_tokens_revoked_by_fkey", "columns": ["revoked_by"], "ref": "users" },
+      {
+        "name": "testing_center_api_tokens_testing_center_id_fkey",
+        "columns": ["testing_center_id"],
+        "ref": "testing_centers"
+      }
+    ]
+  },
+  "testing_center_staff": {
+    "kind": "table",
+    "fks": [
+      { "name": "testing_center_staff_assigned_by_fkey", "columns": ["assigned_by"], "ref": "users" },
+      {
+        "name": "testing_center_staff_testing_center_id_fkey",
+        "columns": ["testing_center_id"],
+        "ref": "testing_centers"
+      },
+      { "name": "testing_center_staff_user_id_fkey", "columns": ["user_id"], "ref": "users" }
+    ]
+  },
+  "testing_centers": { "kind": "table", "fks": [] },
   "user_privileges": { "kind": "table", "fks": [] },
   "user_roles": {
     "kind": "table",
@@ -2800,6 +3184,7 @@
       { "name": "user_roles_user_id_fkey1", "columns": ["user_id"], "ref": "users" }
     ]
   },
+  "user_whats_new_seen": { "kind": "table", "fks": [] },
   "users": { "kind": "table", "fks": [] },
   "video_meeting_session_users": {
     "kind": "table",

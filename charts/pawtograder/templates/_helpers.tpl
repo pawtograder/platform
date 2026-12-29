@@ -126,6 +126,13 @@ Usage: {{ include "pawtograder.image" (dict "ctx" . "image" .Values.web.image) }
 {{- end -}}
 
 {{/*
+The Coder workspace image: coderBootstrap.workspaces.image, or ghcr.io/pawtograder/coder-workspace at the chart appVersion.
+*/}}
+{{- define "pawtograder.coderWorkspaceImage" -}}
+{{- .Values.coderBootstrap.workspaces.image | default (printf "ghcr.io/pawtograder/coder-workspace:%s" .Chart.AppVersion) -}}
+{{- end -}}
+
+{{/*
 Merge global pod placement with per-component overrides.
 Usage: {{ include "pawtograder.nodeSelector" (dict "ctx" . "component" .Values.postgres) }}
 */}}
@@ -343,6 +350,39 @@ Internal service hostnames.
 {{- end -}}
 {{- end -}}
 
+{{/* Trusted Pawtograder web origins (primary host, extraHosts, and enabled web channels) for SSO sign-out returns. */}}
+{{- define "pawtograder.sso.allowedReturnOriginsList" -}}
+{{- $origins := list (include "pawtograder.web.url" .) -}}
+{{- range (.Values.ingress.extraHosts | default list) -}}
+{{- if . -}}
+{{- $origins = append $origins (printf "https://%s" .) -}}
+{{- end -}}
+{{- end -}}
+{{- range $c := (.Values.channels | default list) -}}
+{{- if $c.web -}}
+{{- $origins = append $origins (printf "https://%s" (include "pawtograder.channel.host" (dict "ctx" $ "channel" $c))) -}}
+{{- end -}}
+{{- end -}}
+{{- uniq $origins | toJson -}}
+{{- end -}}
+
+{{- define "pawtograder.sso.allowedReturnOrigins" -}}
+{{- join "," (include "pawtograder.sso.allowedReturnOriginsList" . | fromJsonArray) -}}
+{{- end -}}
+
+{{- define "pawtograder.coder.signOutIngressEnabled" -}}
+{{- if and .Values.coder.enabled .Values.coder.oidc.enabled .Values.web.enabled .Values.coder.coder.ingress.enable .Values.coder.coder.ingress.host -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* Coder's public URL, CODER_ACCESS_URL from coder.coder.env (forgejo-coder-validations requires it). */}}
+{{- define "pawtograder.coder.url" -}}
+{{- $url := "" -}}
+{{- range .Values.coder.coder.env }}{{ if eq .name "CODER_ACCESS_URL" }}{{ $url = .value | default "" }}{{ end }}{{ end -}}
+{{- trimSuffix "/" $url -}}
+{{- end -}}
+
 {{- define "pawtograder.forgejo.servicePort" -}}
 {{- dig "service" "http" "port" 3000 .Values.forgejo -}}
 {{- end -}}
@@ -354,6 +394,22 @@ Internal service hostnames.
 
 {{- define "pawtograder.forgejo.http" -}}
 {{- printf "%s-forgejo-http" .Release.Name -}}
+{{- end -}}
+
+{{- define "pawtograder.forgejo.adminSecret" -}}
+{{- .Values.forgejo.gitea.admin.existingSecret | default (printf "%s-forgejo-admin" .Release.Name) -}}
+{{- end -}}
+
+{{/* Not `default`: it would read 0 as unset. */}}
+{{- define "pawtograder.forgejo.authSourceId" -}}
+{{- $id := .Values.forgejo.authSourceId -}}
+{{- if not (kindIs "invalid" $id) -}}{{- toString $id -}}{{- end -}}
+{{- end -}}
+
+{{- define "pawtograder.forgejo.webhookAllowedHostList" -}}
+{{- $apiHost := include "pawtograder.api.url" . | trimPrefix "https://" -}}
+{{- $hosts := concat (.Values.forgejo.webhookAllowedHosts | default list) (list $apiHost) -}}
+{{- join "," (uniq $hosts) -}}
 {{- end -}}
 
 {{- define "pawtograder.appDatabase.host" -}}
@@ -738,4 +794,50 @@ fails at render time regardless of whether monitoring is on.
 {{- fail (printf "pawtograder.quantityToBytes: %q resolves to %d bytes; a /dev/shm sizeLimit must be positive (the monitoring divides by it)" $v $bytes) -}}
 {{- end -}}
 {{- $bytes -}}
+{{- end -}}
+
+{{/* Check IPv4 overlap by comparing each pair at its shorter prefix. For IPv6,
+     accept only ranges wholly inside the global unicast block, 2000::/3. */}}
+{{- define "pawtograder.forgejo.webhookCidrAllowed" -}}
+{{- $parts := splitList "/" . -}}
+{{- if and (eq (len $parts) 2) (regexMatch "^(0|[1-9][0-9]{0,2})$" (last $parts)) -}}
+  {{- $address := first $parts -}}
+  {{- $prefix := atoi (last $parts) -}}
+  {{- if and (ge $prefix 3) (le $prefix 128) (regexMatch "(?i)^[23][0-9a-f]{3}:[0-9a-f:]*$" $address) -}}
+    true
+  {{- else if and (le $prefix 32) (regexMatch "^((0|[1-9][0-9]{0,2})[.]){3}(0|[1-9][0-9]{0,2})$" $address) -}}
+    {{- $number := 0 -}}
+    {{- $allowed := true -}}
+    {{- range (splitList "." $address) -}}
+      {{- $octet := atoi . -}}
+      {{- if gt $octet 255 -}}{{- $allowed = false -}}{{- end -}}
+      {{- $number = add (mul $number 256) $octet -}}
+    {{- end -}}
+    {{- range (list "0.0.0.0/8" "10.0.0.0/8" "100.64.0.0/10" "127.0.0.0/8"
+      "169.254.0.0/16" "172.16.0.0/12" "192.168.0.0/16" "224.0.0.0/3") -}}
+      {{- $network := splitList "/" . -}}
+      {{- $networkNumber := 0 -}}
+      {{- range (splitList "." (first $network)) -}}
+        {{- $networkNumber = add (mul $networkNumber 256) (atoi .) -}}
+      {{- end -}}
+      {{- $blockSize := 1 -}}
+      {{- range until (int (sub 32 (min $prefix (atoi (last $network))))) -}}
+        {{- $blockSize = mul $blockSize 2 -}}
+      {{- end -}}
+      {{- if eq (div $number $blockSize) (div $networkNumber $blockSize) -}}
+        {{- $allowed = false -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if $allowed -}}true{{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Effective handoutSyncWorkUsageRatio after applying the 0.85 default when unset
+or empty. Preserves an explicit "0" so validations.yaml can still reject it.
+*/}}
+{{- define "pawtograder.handoutSyncWorkUsageRatio" -}}
+{{- $v := index .Values.monitoring.prometheusRules "handoutSyncWorkUsageRatio" -}}
+{{- if or (kindIs "invalid" $v) (eq (toString $v) "") -}}0.85{{- else -}}{{ $v }}{{- end -}}
 {{- end -}}

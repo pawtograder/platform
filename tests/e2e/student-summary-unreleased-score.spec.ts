@@ -6,7 +6,7 @@ import {
   createUserInClass,
   insertAssignment,
   insertPreBakedSubmission,
-  supabase
+  updateSubmissionReviewWithTargetScore
 } from "@/tests/e2e/TestingUtils";
 import type { TestingUser } from "@/tests/e2e/TestingUtils";
 
@@ -87,18 +87,11 @@ test.describe("get_student_summary gates unreleased grading scores (issue #823 f
   });
 
   async function setGrading({ completed, released }: { completed: boolean; released: boolean }) {
-    const { error } = await supabase
-      .from("submission_reviews")
-      .update({
-        completed_at: completed ? new Date().toISOString() : null,
-        completed_by: completed ? instructor.private_profile_id : null,
-        released,
-        total_score: HAND_GRADE
-      })
-      .eq("id", gradingReviewId);
-    if (error) {
-      throw new Error(`Failed to update grading review: ${error.message}`);
-    }
+    await updateSubmissionReviewWithTargetScore(gradingReviewId, HAND_GRADE, {
+      completed_at: completed ? new Date().toISOString() : null,
+      completed_by: completed ? instructor.private_profile_id : null,
+      released
+    });
   }
 
   async function assignmentRow(client: Awaited<ReturnType<typeof createAuthenticatedClient>>) {

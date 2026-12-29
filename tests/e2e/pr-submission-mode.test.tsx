@@ -340,7 +340,8 @@ test.describe("PR submission mode (group ingest + cross-scope deactivation)", ()
       email: `e2e-pr-grp-b-${SAFE_ID}@pawtograder.net`
     });
 
-    // base_branch identification (auto-confirms a sole candidate), groups enabled.
+    // base_branch identification (auto-confirms a sole candidate), group-optional ("both")
+    // so memberA can submit individually first and then form a group to test cross-scope deactivation.
     const a = await insertAssignment({
       class_id: classId,
       due_date: addDays(new Date(), 7).toISOString(),
@@ -356,7 +357,7 @@ test.describe("PR submission mode (group ingest + cross-scope deactivation)", ()
         upstream_repo: UPSTREAM,
         upstream_base_branch: "main",
         pr_identification: "base_branch",
-        group_config: "groups"
+        group_config: "both"
       })
       .eq("id", assignmentId);
     expect(cfgErr).toBeNull();

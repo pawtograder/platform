@@ -8,7 +8,7 @@ import {
   insertAssignment,
   insertPreBakedSubmission,
   loginAsUser,
-  supabase
+  updateSubmissionReviewWithTargetScore
 } from "./TestingUtils";
 import { assertStudentPageAccessible } from "./axeStudentA11y";
 
@@ -42,25 +42,20 @@ test.describe("Student assignments dashboard score display", () => {
     await loginAsUser(page, student, course);
     await page.goto(`/course/${course.id}/assignments`, { waitUntil: "networkidle", timeout: 30000 });
 
-    await expect(page.getByRole("link", { name: "#1 (5/10)" })).toBeVisible();
+    // insertAssignment's grading rubric has checks, so until release the label says hand grading
+    // is pending (#1201; every rubric mode is covered in manual-grading-pending-rubric-modes.spec.ts).
+    await expect(page.getByRole("link", { name: "#1 (5/10 autograder, manual grading pending)" })).toBeVisible();
 
     const finalTotal = 88;
-    const { error: reviewError } = await supabase
-      .from("submission_reviews")
-      .update({
-        completed_at: new Date().toISOString(),
-        total_score: finalTotal,
-        released: true
-      })
-      .eq("id", grading_review_id);
-    if (reviewError) {
-      throw new Error(`Failed to update grading review: ${reviewError.message}`);
-    }
+    await updateSubmissionReviewWithTargetScore(grading_review_id, finalTotal, {
+      completed_at: new Date().toISOString(),
+      released: true
+    });
 
     await page.reload({ waitUntil: "networkidle", timeout: 30000 });
 
     await expect(page.getByRole("link", { name: new RegExp(`#\\d+ \\(${finalTotal}/100\\)`) })).toBeVisible();
-    await expect(page.getByRole("link", { name: "#1 (5/10)" })).not.toBeVisible();
+    await expect(page.getByRole("link", { name: "#1 (5/10 autograder, manual grading pending)" })).not.toBeVisible();
     await assertStudentPageAccessible(page, "student assignments dashboard after grading");
   });
 });

@@ -27,14 +27,28 @@ const STUDENT_ID = "student-profile-1";
 // unstable `useGradebookColumns()` return spins `WhatIf`'s grouping effect.
 let columns: GradebookColumn[];
 const noGroups: never[] = [];
+const noPolicy = { policy: null, raw: null, error: null };
 let byId: Map<number, GradebookColumn>;
-let controller: { columns: GradebookColumn[]; getRendererForColumn: () => (...args: unknown[]) => string };
-let whatIfController: { setWhatIfGrade: () => void; clearGrade: () => void; getIncompleteValues: () => undefined };
+let controller: {
+  columns: GradebookColumn[];
+  getRendererForColumn: () => (...args: unknown[]) => string;
+  subscribeColumnsForStudent: () => () => void;
+  getGradebookColumnStudent: () => unknown;
+};
+let whatIfController: {
+  setWhatIfGrade: () => void;
+  clearGrade: () => void;
+  getIncompleteValues: () => undefined;
+  subscribe: () => () => void;
+  getGrade: () => undefined;
+};
 
 jest.mock("@/hooks/useGradebook", () => ({
   useGradebookColumns: () => columns,
   useGradebookColumnGroups: () => noGroups,
   useGradebookTopics: () => noGroups,
+  // No ladder: these tests cover a traditional gradebook.
+  useGradebookGradingPolicy: () => noPolicy,
   useGradebookColumn: (id: number) => byId.get(id),
   useGradebookColumnStudent: () => ({
     score: 50,
@@ -45,8 +59,15 @@ jest.mock("@/hooks/useGradebook", () => ({
     incomplete_values: null
   }),
   useGradebookController: () => controller,
+  useAssignmentIdsForColumn: () => [],
   useLinkToAssignment: () => null,
   useSubmissionIDForColumn: () => ({ status: "found" })
+}));
+
+// The feedback provider fetches over Supabase and listens on realtime; these tests cover rendering only.
+jest.mock("@/hooks/useStudentSubmissionFeedback", () => ({
+  StudentSubmissionFeedbackProvider: ({ children }: { children?: unknown }) => children,
+  useAssignmentFeedbackSummary: () => undefined
 }));
 
 // These tests exercise the slug-prefix grouping, i.e. a course with stored column groups off.
@@ -83,7 +104,12 @@ function makeColumn(id: number, name: string, slug: string, sortOrder: number): 
 function useColumns(next: GradebookColumn[]) {
   columns = next;
   byId = new Map(next.map((c) => [c.id, c]));
-  controller = { columns, getRendererForColumn: () => () => "A-" };
+  controller = {
+    columns,
+    subscribeColumnsForStudent: () => () => {},
+    getGradebookColumnStudent: () => ({ score: 50, score_override: null, released: true }),
+    getRendererForColumn: () => () => "A-"
+  };
 }
 
 function renderGradebook() {
@@ -95,7 +121,13 @@ function renderGradebook() {
 }
 
 beforeEach(() => {
-  whatIfController = { setWhatIfGrade: () => {}, clearGrade: () => {}, getIncompleteValues: () => undefined };
+  whatIfController = {
+    setWhatIfGrade: () => {},
+    clearGrade: () => {},
+    getIncompleteValues: () => undefined,
+    subscribe: () => () => {},
+    getGrade: () => undefined
+  };
 });
 
 describe("gradebook heading structure", () => {

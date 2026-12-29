@@ -12,10 +12,13 @@ import { EdgeFunctionError, repositoryGetFile, repositoryWriteFile } from "@/lib
 import { createClient } from "@/utils/supabase/client";
 import { Box, HStack, Input, List, NativeSelect, Spinner, Text, VStack } from "@chakra-ui/react";
 import Editor, { Monaco, loader } from "@monaco-editor/react";
+import { accessibleMonacoTheme, registerAccessibleMonacoThemes } from "@/components/ui/monaco-a11y-theme";
 import { configureMonacoYaml } from "monaco-yaml";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as YAML from "yaml";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 
 type RepoFileEditorProps = {
   courseId: number;
@@ -29,10 +32,39 @@ type RepoFileEditorProps = {
    */
   paths?: { label: string; path: string }[];
   onSaved?: (newSha: string | undefined) => void;
+  /** The repository's host. Omitted means GitHub. */
+  gitProvider?: "github" | "forgejo";
 };
 
 const PAWTOGRADER_SCHEMA_URI = "https://pawtograder.com/schemas/pawtograder.yml.json";
 const GITHUB_WORKFLOW_SCHEMA_URI = "https://json.schemastore.org/github-workflow.json";
+
+type YamlSchemaEntry = { uri: string; fileMatch: string[]; schema: Record<string, unknown> };
+
+// monaco-yaml registers process-global language providers and a single "yaml" marker owner on
+// the shared monaco instance. Multiple simultaneously mounted RepoFileEditor instances (such as
+// desktop + mobile responsive layouts in ManageAssignmentNav, or side-by-side editors on the
+// GitHub org admin page) must share one configureMonacoYaml instance and merge their schemas;
+// otherwise separate instances race on the same "yaml" marker owner and overwrite each other's
+// schema diagnostics with [].
+let sharedMonacoYaml: import("monaco-yaml").MonacoYaml | null = null;
+let sharedMonacoYamlSchemaKey: string | null = null;
+const activeInstanceSchemas = new Map<symbol, YamlSchemaEntry[]>();
+
+function buildMergedYamlSchemas(): { schemas: YamlSchemaEntry[]; key: string } {
+  const seen = new Set<string>();
+  const schemas: YamlSchemaEntry[] = [];
+  for (const entries of activeInstanceSchemas.values()) {
+    for (const entry of entries) {
+      const k = `${entry.uri}|${entry.fileMatch.join(",")}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        schemas.push(entry);
+      }
+    }
+  }
+  return { schemas, key: [...seen].sort().join(";") };
+}
 
 /** `# yaml-language-server: $schema=<url>` — the inline schema directive the yaml LS honours. */
 const SCHEMA_MODELINE_RE = /^#\s*yaml-language-server:\s*.*\$schema=(\S+)/m;
@@ -104,12 +136,24 @@ function isKnownSchemaUrl(url: string, kind: "pawtograder" | "workflow"): boolea
  * - Saves via repository-write-file using the loaded sha for optimistic concurrency; on a
  *   stale-sha conflict it re-fetches and warns.
  */
-export default function RepoFileEditor({ courseId, orgName, repoName, path, paths, onSaved }: RepoFileEditorProps) {
+export default function RepoFileEditor({
+  courseId,
+  orgName,
+  repoName,
+  path,
+  paths,
+  onSaved,
+  gitProvider
+}: RepoFileEditorProps) {
+  const errorRole = useViewerErrorRole();
   const { colorMode } = useColorMode();
   const monacoRef = useRef<Monaco | null>(null);
   const editorRef = useRef<import("monaco-editor").editor.IStandaloneCodeEditor | null>(null);
   const disposablesRef = useRef<import("monaco-editor").IDisposable[]>([]);
-  const monacoYamlRef = useRef<import("monaco-yaml").MonacoYaml | null>(null);
+  const instanceIdRef = useRef<symbol | null>(null);
+  if (!instanceIdRef.current) {
+    instanceIdRef.current = Symbol("RepoFileEditor");
+  }
 
   const [currentPath, setCurrentPath] = useState(path);
   const [content, setContent] = useState<string>("");
@@ -162,7 +206,7 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
       // skipRetryOnNotFound: a not-yet-created file is a valid "create new file" starting point
       // here, so fail fast instead of letting the function sleep 15s + retry before returning 404.
       const res = await repositoryGetFile(
-        { courseId, orgName, repoName, path: currentPath, skipRetryOnNotFound: true },
+        { courseId, orgName, repoName, path: currentPath, skipRetryOnNotFound: true, gitProvider },
         supabase
       );
       setContent(res.content ?? "");
@@ -170,7 +214,8 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
       setDirty(false);
       setCommitMessage(`Update ${currentPath} via Pawtograder`);
     } catch (err) {
-      const message = err instanceof EdgeFunctionError || err instanceof Error ? err.message : String(err);
+      // The raw message and details pick the branch. The mapper only words what the user sees.
+      const message = err instanceof Error ? err.message : "";
       const details = err instanceof EdgeFunctionError ? err.details : "";
       // A genuinely-missing file is an editable starting point (create-on-save). But other
       // 404-shaped errors serialize to the same message "Not Found" with the specifics in
@@ -183,12 +228,12 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
         setDirty(false);
         setCommitMessage(`Create ${currentPath} via Pawtograder`);
       } else {
-        setLoadError(details || message);
+        setLoadError(getUserFacingErrorMessage(err, { role: errorRole }));
       }
     } finally {
       setLoading(false);
     }
-  }, [courseId, orgName, repoName, currentPath]);
+  }, [courseId, orgName, repoName, currentPath, gitProvider, errorRole]);
 
   useEffect(() => {
     loadFile();
@@ -201,14 +246,15 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
   const applySchema = useCallback((monaco: Monaco) => {
     const model = editorRef.current?.getModel();
     const modelUri = model?.uri.toString() ?? null;
+    if (!model || !modelUri) return;
     let cfg: { uri: string; schema: unknown; kind: "pawtograder" | "workflow" } | undefined;
-    if (modelUri && isPawtograderYml(modelUri)) {
+    if (isPawtograderYml(modelUri)) {
       cfg = { uri: PAWTOGRADER_SCHEMA_URI, schema: pawtograderSchema, kind: "pawtograder" };
-    } else if (modelUri && isWorkflowFile(modelUri)) {
+    } else if (isWorkflowFile(modelUri)) {
       cfg = { uri: GITHUB_WORKFLOW_SCHEMA_URI, schema: githubWorkflowSchema, kind: "workflow" };
     }
-    const schemas: { uri: string; fileMatch: string[]; schema: Record<string, unknown> }[] = [];
-    if (cfg && modelUri) {
+    const schemas: YamlSchemaEntry[] = [];
+    if (cfg) {
       schemas.push({ uri: cfg.uri, fileMatch: [modelUri], schema: cfg.schema as Record<string, unknown> });
       // `enableSchemaRequest: false` keeps the editor working in restricted/offline networks: the
       // yaml worker gets no schemaRequestService and never fetches over the network. But the yaml
@@ -220,27 +266,30 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
       // bundled schema a second time under the modeline's own URL puts it in the worker's schema
       // cache, so the modeline resolves locally with no request at all — but only for URLs the
       // bundled copy actually matches (isKnownSchemaUrl).
-      const modelineUri = model && schemaModelineUri(model.getValue());
+      const modelineUri = schemaModelineUri(model.getValue());
       if (modelineUri && modelineUri !== cfg.uri && isKnownSchemaUrl(modelineUri, cfg.kind)) {
         schemas.push({ uri: modelineUri, fileMatch: [modelUri], schema: cfg.schema as Record<string, unknown> });
       }
     }
-    // monaco-yaml supports only one configured instance at a time, and configureMonacoYaml
-    // registers a full set of language providers on every call. Configure once, then update() —
-    // which swaps the worker's createData (dropping its schema cache) and revalidates.
-    const options = { enableSchemaRequest: false, schemas };
-    const existing = monacoYamlRef.current;
-    if (existing) {
-      existing.update(options).catch(() => {
-        // A reconfigure race (unmount mid-update) is not actionable; markers refresh on the
-        // next onDidChangeMarkers regardless.
-      });
+    activeInstanceSchemas.set(instanceIdRef.current!, schemas);
+    const { schemas: mergedSchemas, key } = buildMergedYamlSchemas();
+    const options = { enableSchemaRequest: false, schemas: mergedSchemas };
+    if (sharedMonacoYaml) {
+      if (key !== sharedMonacoYamlSchemaKey) {
+        sharedMonacoYamlSchemaKey = key;
+        sharedMonacoYaml.update(options).catch(() => {
+          // A reconfigure race (unmount mid-update) is not actionable; markers refresh on the
+          // next onDidChangeMarkers regardless.
+        });
+      }
     } else {
-      monacoYamlRef.current = configureMonacoYaml(monaco, options);
+      sharedMonacoYamlSchemaKey = key;
+      sharedMonacoYaml = configureMonacoYaml(monaco, options);
     }
   }, []);
 
-  const handleBeforeMount = useCallback(() => {
+  const handleBeforeMount = useCallback((monaco: Monaco) => {
+    registerAccessibleMonacoThemes(monaco);
     configureMonacoWorkers();
   }, []);
 
@@ -294,15 +343,25 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
     [applySchema, refreshMarkers]
   );
 
-  // Dispose Monaco listeners and the monaco-yaml configuration on unmount. monaco-yaml registers
-  // its providers on the process-global monaco instance, so leaving it configured would leak a
-  // provider set (and this component's schemas) for the rest of the session.
+  // Dispose Monaco listeners and release this instance's entry from the shared monaco-yaml
+  // configuration on unmount. Dispose the shared provider set once the last editor unmounts.
   useEffect(() => {
+    const id = instanceIdRef.current!;
     return () => {
       disposablesRef.current.forEach((d) => d.dispose());
       disposablesRef.current = [];
-      monacoYamlRef.current?.dispose();
-      monacoYamlRef.current = null;
+      activeInstanceSchemas.delete(id);
+      if (activeInstanceSchemas.size === 0) {
+        sharedMonacoYaml?.dispose();
+        sharedMonacoYaml = null;
+        sharedMonacoYamlSchemaKey = null;
+      } else if (sharedMonacoYaml) {
+        const { schemas: mergedSchemas, key } = buildMergedYamlSchemas();
+        if (key !== sharedMonacoYamlSchemaKey) {
+          sharedMonacoYamlSchemaKey = key;
+          sharedMonacoYaml.update({ enableSchemaRequest: false, schemas: mergedSchemas }).catch(() => {});
+        }
+      }
     };
   }, []);
 
@@ -334,7 +393,7 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
     try {
       parsed = YAML.parse(content);
     } catch (err) {
-      return `Invalid YAML: ${err instanceof Error ? err.message : String(err)}`;
+      return `Invalid YAML: ${getUserFacingErrorMessage(err, { role: errorRole })}`;
     }
     if (isPawtograderYml(currentPath)) {
       const result = validatePawtograderConfig(parsed);
@@ -343,7 +402,7 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
       }
     }
     return undefined;
-  }, [content, currentPath, loading, loadError]);
+  }, [content, currentPath, loading, loadError, errorRole]);
 
   const blockingErrors = useMemo(() => {
     const errs = [...markerErrors];
@@ -359,7 +418,7 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
     const supabase = createClient();
     try {
       const res = await repositoryWriteFile(
-        { courseId, orgName, repoName, path: currentPath, content, message: commitMessage.trim(), sha },
+        { courseId, orgName, repoName, path: currentPath, content, message: commitMessage.trim(), sha, gitProvider },
         supabase
       );
       setSha(res.content_sha);
@@ -371,21 +430,38 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
       });
       onSaved?.(res.content_sha);
     } catch (err) {
-      const message = err instanceof EdgeFunctionError || err instanceof Error ? err.message : String(err);
+      const message = err instanceof Error ? err.message : "";
       if (message.includes("changed since you loaded")) {
         toaster.create({
-          title: "File changed on GitHub",
+          title: gitProvider === "forgejo" ? "File changed on Forgejo" : "File changed on GitHub",
           description: "Reloading the latest version. Re-apply your edits and save again.",
           type: "warning"
         });
         await loadFile();
       } else {
-        toaster.create({ title: "Failed to save file", description: message, type: "error" });
+        toaster.create({
+          title: "Failed to save file",
+          description: getUserFacingErrorMessage(err, { role: errorRole }),
+          type: "error"
+        });
       }
     } finally {
       setSaving(false);
     }
-  }, [canSave, courseId, orgName, repoName, currentPath, content, commitMessage, sha, onSaved, loadFile]);
+  }, [
+    canSave,
+    courseId,
+    orgName,
+    repoName,
+    currentPath,
+    content,
+    commitMessage,
+    sha,
+    onSaved,
+    loadFile,
+    gitProvider,
+    errorRole
+  ]);
 
   return (
     <VStack align="stretch" gap={3} data-testid="repo-file-editor">
@@ -443,7 +519,7 @@ export default function RepoFileEditor({ courseId, orgName, repoName, path, path
             defaultLanguage="yaml"
             language="yaml"
             value={content}
-            theme={colorMode === "dark" ? "vs-dark" : "vs"}
+            theme={accessibleMonacoTheme(colorMode)}
             beforeMount={handleBeforeMount}
             onMount={handleMount}
             onChange={(value) => {

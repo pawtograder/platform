@@ -42,6 +42,7 @@ import { Open as openZip } from "npm:unzipper";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { END_TO_END_REPO_PREFIX, getRepoToCloneConsideringE2E } from "./GitHubWrapper.ts";
+import { ArchiveTooLargeError, downloadArchive, type ForgejoConfig, forgejoConfig } from "./ForgejoWrapper.ts";
 import { getGitProvider } from "./GitProvider.ts";
 import type { Database } from "./SupabaseTypes.d.ts";
 
@@ -50,7 +51,7 @@ import type { Database } from "./SupabaseTypes.d.ts";
 // capped (256MB, matching supabase.com). A repo with committed build
 // artifacts/caches can blow that cap and get the worker killed mid-request.
 // These limits reject the pathological case early. Both are env-tunable.
-const MAX_SUBMISSION_ZIP_MB = Number(Deno.env.get("MAX_SUBMISSION_ZIP_MB")) || 120;
+export const MAX_SUBMISSION_ZIP_MB = Number(Deno.env.get("MAX_SUBMISSION_ZIP_MB")) || 120;
 const MAX_SUBMISSION_UNZIPPED_MB = Number(Deno.env.get("MAX_SUBMISSION_UNZIPPED_MB")) || 300;
 const MAX_SUBMISSION_ZIP_BYTES = MAX_SUBMISSION_ZIP_MB * 1024 * 1024;
 const MAX_SUBMISSION_UNZIPPED_BYTES = MAX_SUBMISSION_UNZIPPED_MB * 1024 * 1024;
@@ -316,6 +317,13 @@ export type IngestScope = {
    * file, so comparing them would falsely report a match.
    */
   emptyHashFilter?: (relativePath: string) => boolean;
+  /**
+   * Optional ingestion lease token (from `claim_submission_ingestion_lease` /
+   * `create_submission_with_ingestion_lease`). When provided, file writes and error rollback
+   * verify lease ownership and use `delete_submission_files_with_lease` so a stalled worker
+   * whose lease was reclaimed cannot overwrite or roll back a replacement worker's files.
+   */
+  leaseToken?: string;
   scope?: Sentry.Scope;
 };
 
@@ -326,7 +334,42 @@ export type IngestFromZipParams = IngestScope & {
 export type IngestFromRepoParams = IngestScope & {
   repo: string; // "owner/name"
   sha: string;
+  /** The repository's host (`repositories.git_provider`). GitHub when omitted. */
+  gitProvider?: "github" | "forgejo";
+  /** Forgejo settings, for tests. Read from the environment when omitted. */
+  forgejo?: ForgejoConfig | null;
 };
+
+/** Thrown for a Forgejo repository on a deployment without the Forgejo settings. */
+export class ForgejoIngestionNotConfiguredError extends Error {
+  constructor() {
+    super("Forgejo is not set up on this deployment, so a Forgejo repository can't be downloaded");
+    this.name = "ForgejoIngestionNotConfiguredError";
+  }
+}
+
+/**
+ * `repo` at `sha` as a zip from Forgejo's archive endpoint, the same shape as GitHub's zipball. An
+ * archive past MAX_SUBMISSION_ZIP_MB stops downloading there and surfaces as the same
+ * SubmissionTooLargeError the GitHub path raises once the zip is in hand, so callers reject both
+ * alike. E2E repositories are GitHub fixtures and never reach this.
+ */
+export async function downloadForgejoSubmissionZip(
+  config: ForgejoConfig | null,
+  repo: string,
+  sha: string
+): Promise<Buffer> {
+  if (!config) throw new ForgejoIngestionNotConfiguredError();
+  try {
+    const archive = await downloadArchive(config, repo, sha, MAX_SUBMISSION_ZIP_BYTES);
+    return Buffer.from(archive.buffer, archive.byteOffset, archive.byteLength);
+  } catch (e) {
+    if (e instanceof ArchiveTooLargeError) {
+      throw new SubmissionTooLargeError("download", Math.ceil(e.bytesRead / (1024 * 1024)), MAX_SUBMISSION_ZIP_MB);
+    }
+    throw e;
+  }
+}
 
 export type IngestResult = {
   combinedHash: string;
@@ -411,6 +454,7 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
     fileFilter,
     detectEmptyForAssignmentId,
     emptyHashFilter,
+    leaseToken,
     scope
   } = params;
 
@@ -448,11 +492,36 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
   // One in-flight file buffer at a time (zipball is already fully buffered).
   //
   // Track the storage objects and DB rows created so far so we can roll them back if any later
-  // file fails. Without this, a failure on file N leaves a partial submission_files set (and
-  // orphaned storage blobs) attached to the submission while the caller surfaces only an error.
-  const createdStorageKeys: string[] = [];
+  // file fails. Separate persistedStorageKeys (referenced by an inserted submission_files row)
+  // from unpersistedStorageKeys (uploaded to Storage before its DB row succeeded) so a failed
+  // DB rollback never deletes Storage blobs still referenced by surviving submission_files rows.
+  const persistedStorageKeys: string[] = [];
+  const unpersistedStorageKeys: string[] = [];
   const createdFileNames: string[] = [];
+  const storageKeysByFileName = new Map<string, string[]>();
+  let lastLeaseCheckAt = 0;
+  const assertLeaseOwned = async (force = false): Promise<void> => {
+    if (!leaseToken) return;
+    const now = Date.now();
+    if (!force && now - lastLeaseCheckAt < 30_000) {
+      return;
+    }
+    const { data: renewed, error: renewError } = await adminSupabase.rpc("renew_submission_ingestion_lease", {
+      p_submission_id: submissionId,
+      p_lease_token: leaseToken
+    });
+    if (renewError) {
+      Sentry.captureException(renewError, scope);
+      throw renewError;
+    }
+    if (!renewed) {
+      throw new Error(`Lost ingestion lease while writing files for submission ${submissionId}`);
+    }
+    lastLeaseCheckAt = Date.now();
+  };
+
   try {
+    await assertLeaseOwned(true);
     for (const zipEntry of files) {
       const name = stripTopDir(zipEntry.path);
       const contents: Buffer = await zipEntry.buffer();
@@ -477,69 +546,219 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
 
         const ext = getFileExtension(logicalPath);
         const mimeType = MIME_TYPES[ext] || "application/octet-stream";
-        const storageKey = `classes/${classId}/profiles/${storageProfileKey}/submissions/${submissionId}/files/${storageRelPath}`;
+        // Scope storage keys to the active lease token when provided so a stalled worker whose
+        // lease was reclaimed can never overwrite a replacement worker's storage objects.
+        const storageKey = leaseToken
+          ? `classes/${classId}/profiles/${storageProfileKey}/submissions/${submissionId}/files/${leaseToken}/${storageRelPath}`
+          : `classes/${classId}/profiles/${storageProfileKey}/submissions/${submissionId}/files/${storageRelPath}`;
 
+        await assertLeaseOwned();
         const { error: storageError } = await adminSupabase.storage
           .from("submission-files")
-          .upload(storageKey, contents, { contentType: mimeType, upsert: true });
+          .upload(storageKey, contents, { contentType: mimeType, upsert: !leaseToken });
         if (storageError) {
           Sentry.captureException(storageError, scope);
           throw new Error(`Failed to upload binary file "${logicalPath}" to storage: ${storageError.message}`);
         }
-        createdStorageKeys.push(storageKey);
-
-        const { error: dbError } = await adminSupabase.from("submission_files").insert({
-          submission_id: submissionId,
-          name: logicalPath,
-          profile_id: profileId,
-          assignment_group_id: groupId,
-          contents: null,
-          class_id: classId,
-          is_binary: true,
-          file_size: contents.length,
-          mime_type: mimeType,
-          storage_key: storageKey
-        });
-        if (dbError) {
-          Sentry.captureException(dbError, scope);
-          throw new Error(`Failed to insert binary file record for "${logicalPath}": ${dbError.message}`);
-        }
+        // Treat the uploaded key as potentially persisted BEFORE issuing the DB insert so an
+        // ambiguous network/DB error (where the row may have committed) requires confirmed DB
+        // cleanup before removing the blob. Only downgrade to unpersistedStorageKeys on a clean
+        // `inserted === false` response proving the DB definitively rejected the write.
+        persistedStorageKeys.push(storageKey);
         createdFileNames.push(logicalPath);
-      } else {
-        const { error: textFileError } = await adminSupabase.from("submission_files").insert({
-          submission_id: submissionId,
-          name,
-          profile_id: profileId,
-          assignment_group_id: groupId,
-          contents: contents.toString("utf-8"),
-          class_id: classId,
-          is_binary: false,
-          file_size: contents.length
-        });
-        if (textFileError) {
-          Sentry.captureException(textFileError, scope);
-          throw new Error(`Failed to insert text submission file "${name}": ${textFileError.message}`);
+        const existingKeysForName = storageKeysByFileName.get(logicalPath) ?? [];
+        existingKeysForName.push(storageKey);
+        storageKeysByFileName.set(logicalPath, existingKeysForName);
+
+        if (leaseToken) {
+          const { data: inserted, error: dbError } = await adminSupabase.rpc("insert_submission_file_with_lease", {
+            p_submission_id: submissionId,
+            p_lease_token: leaseToken,
+            p_name: logicalPath,
+            p_profile_id: profileId ?? undefined,
+            p_assignment_group_id: groupId ?? undefined,
+            p_contents: undefined,
+            p_class_id: classId,
+            p_is_binary: true,
+            p_file_size: contents.length,
+            p_mime_type: mimeType,
+            p_storage_key: storageKey
+          });
+          if (dbError) {
+            Sentry.captureException(dbError, scope);
+            throw new Error(`Failed to insert binary file record for "${logicalPath}": ${dbError.message}`);
+          }
+          if (!inserted) {
+            persistedStorageKeys.pop();
+            createdFileNames.pop();
+            const keysForName = storageKeysByFileName.get(logicalPath);
+            if (keysForName) {
+              keysForName.pop();
+              if (keysForName.length === 0) storageKeysByFileName.delete(logicalPath);
+            }
+            unpersistedStorageKeys.push(storageKey);
+            throw new Error(`Lost ingestion lease while writing files for submission ${submissionId}`);
+          }
+        } else {
+          const { error: dbError } = await adminSupabase.from("submission_files").insert({
+            submission_id: submissionId,
+            name: logicalPath,
+            profile_id: profileId,
+            assignment_group_id: groupId,
+            contents: null,
+            class_id: classId,
+            is_binary: true,
+            file_size: contents.length,
+            mime_type: mimeType,
+            storage_key: storageKey
+          });
+          if (dbError) {
+            Sentry.captureException(dbError, scope);
+            throw new Error(`Failed to insert binary file record for "${logicalPath}": ${dbError.message}`);
+          }
         }
+      } else {
         createdFileNames.push(name);
+        if (leaseToken) {
+          const { data: inserted, error: textFileError } = await adminSupabase.rpc(
+            "insert_submission_file_with_lease",
+            {
+              p_submission_id: submissionId,
+              p_lease_token: leaseToken,
+              p_name: name,
+              p_profile_id: profileId ?? undefined,
+              p_assignment_group_id: groupId ?? undefined,
+              p_contents: contents.toString("utf-8"),
+              p_class_id: classId,
+              p_is_binary: false,
+              p_file_size: contents.length,
+              p_mime_type: undefined,
+              p_storage_key: undefined
+            }
+          );
+          if (textFileError) {
+            Sentry.captureException(textFileError, scope);
+            throw new Error(`Failed to insert text submission file "${name}": ${textFileError.message}`);
+          }
+          if (!inserted) {
+            createdFileNames.pop();
+            throw new Error(`Lost ingestion lease while writing files for submission ${submissionId}`);
+          }
+        } else {
+          const { error: textFileError } = await adminSupabase.from("submission_files").insert({
+            submission_id: submissionId,
+            name,
+            profile_id: profileId,
+            assignment_group_id: groupId,
+            contents: contents.toString("utf-8"),
+            class_id: classId,
+            is_binary: false,
+            file_size: contents.length
+          });
+          if (textFileError) {
+            Sentry.captureException(textFileError, scope);
+            throw new Error(`Failed to insert text submission file "${name}": ${textFileError.message}`);
+          }
+        }
       }
     }
   } catch (err) {
     // Best-effort rollback of everything written so far, then re-throw the original error so the
     // caller still sees the failure — but without a half-written submission_files set left behind.
-    if (createdStorageKeys.length > 0) {
-      const { error: removeError } = await adminSupabase.storage.from("submission-files").remove(createdStorageKeys);
-      if (removeError) {
-        Sentry.captureException(removeError, scope);
+    // Remove unpersistedStorageKeys (never referenced by any DB row) directly; for persistedStorageKeys,
+    // remove Storage objects ONLY after the referencing submission_files rows are confirmed deleted
+    // (fenced by leaseToken when present) so a failed DB rollback never leaves dangling binary rows.
+    // Supabase Storage caps `.remove()` at 1,000 keys per request, so always remove in bounded
+    // 1,000-key batches and continue through remaining batches if one batch fails (any remaining
+    // blobs under the lease-scoped prefix are also swept by prefix cleanup on retry).
+    const removeStorageKeysInBatches = async (keys: string[]) => {
+      const STORAGE_REMOVE_BATCH_SIZE = 1000;
+      for (let i = 0; i < keys.length; i += STORAGE_REMOVE_BATCH_SIZE) {
+        const batch = keys.slice(i, i + STORAGE_REMOVE_BATCH_SIZE);
+        try {
+          const { error: removeError } = await adminSupabase.storage.from("submission-files").remove(batch);
+          if (removeError) {
+            Sentry.captureException(removeError, scope);
+          }
+        } catch (batchErr) {
+          Sentry.captureException(batchErr, scope);
+        }
       }
-    }
-    if (createdFileNames.length > 0) {
-      const { error: deleteError } = await adminSupabase
-        .from("submission_files")
-        .delete()
-        .eq("submission_id", submissionId)
-        .in("name", createdFileNames);
-      if (deleteError) {
-        Sentry.captureException(deleteError, scope);
+    };
+
+    if (unpersistedStorageKeys.length > 0 || persistedStorageKeys.length > 0 || createdFileNames.length > 0) {
+      if (leaseToken) {
+        try {
+          if (unpersistedStorageKeys.length > 0) {
+            await removeStorageKeysInBatches(unpersistedStorageKeys);
+          }
+          let dbCleared = createdFileNames.length === 0;
+          if (createdFileNames.length > 0) {
+            const { data: deleted, error: deleteError } = await adminSupabase.rpc(
+              "delete_submission_files_with_lease",
+              {
+                p_submission_id: submissionId,
+                p_lease_token: leaseToken
+              }
+            );
+            if (deleteError) {
+              Sentry.captureException(deleteError, scope);
+            } else {
+              dbCleared = Boolean(deleted);
+            }
+          }
+          if (dbCleared && persistedStorageKeys.length > 0) {
+            await removeStorageKeysInBatches(persistedStorageKeys);
+          }
+        } catch (rollbackErr) {
+          Sentry.captureException(rollbackErr, scope);
+        }
+      } else {
+        if (unpersistedStorageKeys.length > 0) {
+          await removeStorageKeysInBatches(unpersistedStorageKeys);
+        }
+        // Bound each PostgREST `.in("name", batch)` delete by both item count and encoded URL
+        // length so large repositories never hit gateway URI limits, and remove Storage keys
+        // for every batch whose DB delete succeeded even if another batch fails transiently.
+        const MAX_DELETE_BATCH_NAMES = 50;
+        const MAX_DELETE_BATCH_ENCODED_CHARS = 4000;
+        const removableStorageKeys: string[] = [];
+        const uniqueCreatedNames = Array.from(new Set(createdFileNames));
+        let idx = 0;
+        while (idx < uniqueCreatedNames.length) {
+          const batch: string[] = [];
+          let encodedChars = 0;
+          while (idx < uniqueCreatedNames.length && batch.length < MAX_DELETE_BATCH_NAMES) {
+            const candidate = uniqueCreatedNames[idx];
+            const cost = encodeURIComponent(candidate).length + 3;
+            if (batch.length > 0 && encodedChars + cost > MAX_DELETE_BATCH_ENCODED_CHARS) {
+              break;
+            }
+            batch.push(candidate);
+            encodedChars += cost;
+            idx += 1;
+          }
+          try {
+            const { error: deleteError } = await adminSupabase
+              .from("submission_files")
+              .delete()
+              .eq("submission_id", submissionId)
+              .in("name", batch);
+            if (deleteError) {
+              Sentry.captureException(deleteError, scope);
+            } else {
+              for (const deletedName of batch) {
+                const keys = storageKeysByFileName.get(deletedName);
+                if (keys) removableStorageKeys.push(...keys);
+              }
+            }
+          } catch (batchDeleteErr) {
+            Sentry.captureException(batchDeleteErr, scope);
+          }
+        }
+        if (removableStorageKeys.length > 0) {
+          await removeStorageKeysInBatches(removableStorageKeys);
+        }
       }
     }
     throw err;
@@ -603,12 +822,18 @@ export async function ingestSubmissionFilesFromZip(params: IngestFromZipParams):
 }
 
 /**
- * Download `repo` at `sha` via cloneRepository, then ingest its files. Mirrors
- * how PrSubmissionFiles.ts fetched the head fork. `cloneRepository` resolves the
- * ptg GitHub App installation for the repo's own org (handles cross-org forks).
+ * Download `repo` at `sha` from its own host, then ingest its files. On GitHub this
+ * is cloneRepository, mirroring how PrSubmissionFiles.ts fetched the head fork:
+ * it resolves the ptg GitHub App installation for the repo's own org (handles
+ * cross-org forks). On Forgejo it is the admin API's archive download, which
+ * autograder-create-submission also uses.
  */
 export async function ingestSubmissionFilesFromRepo(params: IngestFromRepoParams): Promise<IngestResult> {
-  const { repo, sha, scope, ...rest } = params;
+  const { repo, sha, scope, gitProvider, forgejo, ...rest } = params;
+  if (gitProvider === "forgejo") {
+    const zipBuffer = await downloadForgejoSubmissionZip(forgejo === undefined ? forgejoConfig() : forgejo, repo, sha);
+    return await ingestSubmissionFilesFromZip({ ...rest, scope, zipBuffer });
+  }
   // Resolve E2E repos (`<real>--<suffix>`) to the real fixture repo, matching the
   // autograder, so E2E webhook-direct ingestion clones the real test repo in CI
   // (the E2E_MOCK_GITHUB canned path is handled by the callers for local runs).

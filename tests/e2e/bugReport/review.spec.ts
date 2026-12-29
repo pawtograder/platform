@@ -74,9 +74,7 @@ test.afterEach(async ({ logMagicLinksOnFailure }) => {
 
 async function openHarness(page: Page, fixture: "leaks" | "inputs" = "leaks") {
   await enableRecording(page, course.id, [HARNESS]);
-  await loginAsUser(page, student, course);
-  // WebKit: the post-login redirect to the course can still be in flight and interrupt the goto.
-  await page.waitForLoadState("networkidle");
+  await loginAsUser(page, student, course, true, { navigateTo: false });
   const query = fixture === "leaks" ? `fixture=leaks&v=${encodeURIComponent(JSON.stringify(LEAK))}` : "fixture=inputs";
   await page.goto(`/course/${course.id}/e2e-harness/bug-report?${query}`);
   await waitForRecorderState(page, "recording");
@@ -201,7 +199,10 @@ test.describe("Report a bug dialog, replay review", () => {
             style.textContent =
               // Only the floating panels: the menu triggers share data-scope="menu", and hiding those
               // removed the header's buttons from the capture.
-              '[role="menu"], [data-scope="menu"][data-part="positioner"], [data-scope="popover"][data-part="positioner"] { display: none !important; }';
+              '[role="menu"], [data-scope="menu"][data-part="positioner"], [data-scope="popover"][data-part="positioner"] { display: none !important; }' +
+              // The header's realtime status dot is green or yellow depending on whether the channel
+              // had joined when the recording ended. Keep its box, drop its color.
+              ' [aria-label^="Realtime connection status"] { visibility: hidden !important; }';
             doc.head.appendChild(style);
           });
       }

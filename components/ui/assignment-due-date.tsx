@@ -1,6 +1,6 @@
 "use client";
 
-import { AssignmentsForStudentDashboard } from "@/app/course/[course_id]/assignments/studentAssignmentsList";
+import type { AssignmentsForStudentDashboard } from "@/lib/studentGradeLabels";
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import {
@@ -10,7 +10,8 @@ import {
   useLateTokens
 } from "@/hooks/useCourseController";
 import { Assignment } from "@/utils/supabase/DatabaseTypes";
-import { Dialog, Heading, HStack, Text } from "@chakra-ui/react";
+import { Box, Dialog, Heading, HStack, Icon, Text } from "@chakra-ui/react";
+import { LuInfo } from "react-icons/lu";
 import { DueDateDisplay } from "@/components/ui/due-date-display";
 import { TZDate } from "@date-fns/tz";
 import { addHours, isAfter } from "date-fns";
@@ -21,8 +22,9 @@ import { Skeleton } from "./skeleton";
 import { useSuggestedDueDateEmphasisEnabled } from "@/hooks/useCourseFeatures";
 import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { toaster } from "./toaster";
+import { Tooltip } from "./tooltip";
 
-function LateTokenButton({ assignment }: { assignment: Assignment }) {
+function LateTokenButton({ assignment, compact = false }: { assignment: Assignment; compact?: boolean }) {
   const { private_profile_id, role } = useClassProfiles();
   const lateTokens = useLateTokens();
   const [open, setOpen] = useState(false);
@@ -34,7 +36,6 @@ function LateTokenButton({ assignment }: { assignment: Assignment }) {
     studentPrivateProfileId: private_profile_id,
     assignmentGroupId: assignment_group_id
   });
-  const hoursExtended = dueDate.hoursExtended;
   const requireTokensBeforeDueDate = (assignment as Assignment & { require_tokens_before_due_date: boolean })
     .require_tokens_before_due_date;
 
@@ -47,50 +48,73 @@ function LateTokenButton({ assignment }: { assignment: Assignment }) {
   const deadlineNoun = showSuggested ? "resubmission deadline" : "due date";
   const deadlineNounTitle = showSuggested ? "Resubmission Deadline" : "Due Date";
 
-  if (!lateTokens || !dueDate) {
+  // Why the student cannot extend. In a header (`compact`) the sentence would wrap the row, so it
+  // becomes an info icon with the sentence as its tooltip and accessible name. Chakra's `<Icon>`
+  // renders `<svg aria-hidden="true">` by default, so focusability and the accessible name go on a
+  // wrapper span rather than the `<svg>` itself (WCAG `aria-hidden-focus`).
+  const note = (message: string) =>
+    compact ? (
+      <Tooltip content={message}>
+        <Box
+          as="span"
+          display="inline-flex"
+          alignItems="center"
+          color="fg.muted"
+          tabIndex={0}
+          aria-label={message}
+          role="img"
+        >
+          <Icon as={LuInfo} boxSize={3.5} aria-hidden />
+        </Box>
+      </Tooltip>
+    ) : (
+      <Text fontSize="sm" color="fg.muted">
+        ({message})
+      </Text>
+    );
+
+  if (assignment_group_id && assignment.max_late_tokens > 0 && dueDate.isGroupDeadlineError) {
+    return (
+      <HStack gap={1.5} display="inline-flex">
+        {note("Unable to verify group deadline or token usage.")}
+        <Button size="2xs" variant="outline" onClick={dueDate.retryGroupDueDate}>
+          Retry
+        </Button>
+      </HStack>
+    );
+  }
+  if (
+    !lateTokens ||
+    !dueDate ||
+    (assignment_group_id && assignment.max_late_tokens > 0 && dueDate.isGroupTokensLoading)
+  ) {
     return <Skeleton height="20px" width="80px" />;
   }
   const lateTokensUsedByStudent = lateTokens.reduce((a, b) => a + b.tokens_consumed, 0);
-  const lateTokensAppliedToAssignment = lateTokens
+  const localLateTokensAppliedToAssignment = lateTokens
     .filter((e) => e.assignment_id === assignment.id)
     .map((e) => e.tokens_consumed)
     .reduce((a, b) => a + b, 0);
+  const lateTokensAppliedToAssignment =
+    assignment_group_id && typeof dueDate.lateTokensConsumed === "number"
+      ? dueDate.lateTokensConsumed
+      : localLateTokensAppliedToAssignment;
   // Gifted tokens are recorded as negative `tokens_consumed`, so a student in a course with no
   // allotment can still have a balance; only say the course gives none when that is all they have.
   if (course.late_tokens_per_student === 0 && lateTokensUsedByStudent >= 0) {
-    return (
-      <Text fontSize="sm" color="fg.muted">
-        (This course does not give late tokens. Contact your instructor if you need an extension.)
-      </Text>
-    );
+    return note("This course does not give late tokens. Contact your instructor if you need an extension.");
   }
-  if (hoursExtended && hoursExtended < 0) {
-    return (
-      <Text fontSize="sm" color="fg.muted">
-        (You may not extend the {deadlineNoun} for this assignment as you finalized early)
-      </Text>
-    );
+  if (dueDate.isFinalizedEarly) {
+    return note(`You may not extend the ${deadlineNoun} for this assignment as you finalized early`);
   }
   if (lateTokensUsedByStudent >= course.late_tokens_per_student) {
-    return (
-      <Text fontSize="sm" color="fg.muted">
-        (You have no remaining late tokens)
-      </Text>
-    );
+    return note("You have no remaining late tokens");
   }
   if (assignment.max_late_tokens === 0) {
-    return (
-      <Text fontSize="sm" color="fg.muted">
-        (Late tokens cannot be used on this assignment)
-      </Text>
-    );
+    return note("Late tokens cannot be used on this assignment");
   }
   if (lateTokensAppliedToAssignment >= assignment.max_late_tokens) {
-    return (
-      <Text fontSize="sm" color="fg.muted">
-        (You may not extend the {deadlineNoun} for this assignment any further)
-      </Text>
-    );
+    return note(`You may not extend the ${deadlineNoun} for this assignment any further`);
   }
 
   // Use the calculated due date from the hook (which considers lab-based scheduling and extensions)
@@ -100,9 +124,17 @@ function LateTokenButton({ assignment }: { assignment: Assignment }) {
 
   if (isAfter(new TZDate(new Date()), dueDate.dueDate)) {
     if ((assignment as Assignment & { require_tokens_before_due_date: boolean }).require_tokens_before_due_date) {
-      return <Text>(Firm date: You have passed the {deadlineNoun})</Text>;
+      return compact ? (
+        note(`Firm date: You have passed the ${deadlineNoun}`)
+      ) : (
+        <Text>(Firm date: You have passed the {deadlineNoun})</Text>
+      );
     }
-    return <Text>(Deadline passed: submitting will auto-apply a late token if you have one remaining)</Text>;
+    return compact ? (
+      note("Deadline passed: submitting will auto-apply a late token if you have one remaining")
+    ) : (
+      <Text>(Deadline passed: submitting will auto-apply a late token if you have one remaining)</Text>
+    );
   }
   return (
     <Dialog.Root
@@ -111,12 +143,22 @@ function LateTokenButton({ assignment }: { assignment: Assignment }) {
         setOpen(details.open);
       }}
     >
-      <Dialog.Trigger asChild>
-        <Button size="xs" variant="surface" colorPalette="yellow">
-          Extend {deadlineNounTitle}
-        </Button>
-      </Dialog.Trigger>
-      {requireTokensBeforeDueDate && (
+      {compact && requireTokensBeforeDueDate ? (
+        <Tooltip content={`Tokens must be applied before the ${deadlineNoun}.`}>
+          <Dialog.Trigger asChild>
+            <Button size="xs" variant="surface" colorPalette="yellow">
+              Extend {deadlineNounTitle}
+            </Button>
+          </Dialog.Trigger>
+        </Tooltip>
+      ) : (
+        <Dialog.Trigger asChild>
+          <Button size="xs" variant="surface" colorPalette="yellow">
+            Extend {deadlineNounTitle}
+          </Button>
+        </Dialog.Trigger>
+      )}
+      {requireTokensBeforeDueDate && !compact && (
         <Text fontSize="sm" color="fg.muted">
           Tokens must be applied before the {deadlineNoun}.
         </Text>
@@ -219,21 +261,44 @@ function LateTokenButton({ assignment }: { assignment: Assignment }) {
 export function AssignmentDueDate({
   assignment,
   showLateTokenButton = false,
-  showDue = false
+  showDue = false,
+  compact = false
 }: {
   assignment: Assignment;
   showLateTokenButton?: boolean;
   showTimeZone?: boolean;
   showDue?: boolean;
+  /** One line for a header: the extension note and the token rule move into tooltips. */
+  compact?: boolean;
 }) {
   const { private_profile_id } = useClassProfiles();
   const ourAssignmentGroup = useAssignmentGroupForUser({ assignment_id: assignment.id });
   const showSuggestedDueDate = useSuggestedDueDateEmphasisEnabled();
-  const { dueDate, originalDueDate, hoursExtended, lateTokensConsumed } = useAssignmentDueDate(assignment, {
+  const {
+    dueDate,
+    originalDueDate,
+    hoursExtended,
+    lateTokensConsumed,
+    isGroupDueDateLoading,
+    isGroupDueDateError,
+    retryGroupDueDate
+  } = useAssignmentDueDate(assignment, {
     studentPrivateProfileId: private_profile_id,
     assignmentGroupId: ourAssignmentGroup?.id
   });
-  if (!dueDate || !originalDueDate) {
+  if (ourAssignmentGroup?.id && isGroupDueDateError) {
+    return (
+      <HStack gap={1.5} display="inline-flex">
+        <Text fontSize="sm" color="fg.muted">
+          Unable to verify group deadline
+        </Text>
+        <Button size="2xs" variant="outline" onClick={retryGroupDueDate}>
+          Retry
+        </Button>
+      </HStack>
+    );
+  }
+  if (!dueDate || !originalDueDate || (ourAssignmentGroup?.id && isGroupDueDateLoading)) {
     return <Skeleton height="20px" width="80px" />;
   }
   return (
@@ -251,16 +316,55 @@ export function AssignmentDueDate({
       }
       trailing={
         <>
-          {hoursExtended > 0 && (
-            <Text>
-              ({hoursExtended}-hour extension applied, {lateTokensConsumed} late tokens consumed)
-            </Text>
-          )}
-          {showLateTokenButton && <LateTokenButton assignment={assignment} />}
+          {hoursExtended > 0 &&
+            (compact ? (
+              <Tooltip content={`${hoursExtended}-hour extension applied, ${lateTokensConsumed} late tokens consumed`}>
+                <Text>(+{hoursExtended}h)</Text>
+              </Tooltip>
+            ) : (
+              <Text>
+                ({hoursExtended}-hour extension applied, {lateTokensConsumed} late tokens consumed)
+              </Text>
+            ))}
+          {showLateTokenButton && <LateTokenButton assignment={assignment} compact={compact} />}
         </>
       }
     />
   );
+}
+
+/**
+ * Resolves the due date for a student's self-review row on the Assignments dashboard.
+ *
+ * Uses the authoritative `review_assignments.due_date` returned by the dashboard RPC
+ * (`review_assignment_due_date`), which already accounts for `release_at`, extensions,
+ * early finalization, and instructor overrides (#1051). Falls back to `due_date + offset`
+ * only if `review_assignment_due_date` is absent — without re-running `useAssignmentDueDate`,
+ * since `assignment.due_date` from the RPC already reflects `calculate_final_due_date`.
+ */
+export function resolveSelfReviewDashboardDueDate(
+  assignment: Pick<
+    AssignmentsForStudentDashboard,
+    "review_assignment_due_date" | "due_date" | "self_review_deadline_offset"
+  >
+): Date | undefined {
+  if (assignment.review_assignment_due_date) {
+    return new Date(assignment.review_assignment_due_date);
+  }
+  if (assignment.due_date) {
+    return addHours(new Date(assignment.due_date), assignment.self_review_deadline_offset ?? 0);
+  }
+  return undefined;
+}
+
+/**
+ * Whether a student's self-review row on the Assignments dashboard should show as submitted (#527).
+ * Prefers `review_assignments.completed_at` and falls back to `submission_reviews.completed_at`.
+ */
+export function isSelfReviewDashboardSubmitted(
+  assignment: Pick<AssignmentsForStudentDashboard, "review_assignment_completed_at" | "submission_review_completed_at">
+): boolean {
+  return Boolean(assignment.review_assignment_completed_at || assignment.submission_review_completed_at);
 }
 
 export function SelfReviewDueDate({
@@ -269,25 +373,14 @@ export function SelfReviewDueDate({
   assignment: AssignmentsForStudentDashboard;
   showTimeZone?: boolean;
 }) {
-  const { private_profile_id } = useClassProfiles();
-  const ourAssignmentGroup = useAssignmentGroupForUser({ assignment_id: assignment.id });
-  const { dueDate, originalDueDate } = useAssignmentDueDate(
-    { id: assignment.id, due_date: assignment.due_date!, minutes_due_after_lab: assignment.minutes_due_after_lab },
-    {
-      studentPrivateProfileId: private_profile_id,
-      assignmentGroupId: ourAssignmentGroup?.id
-    }
-  );
-  if (!dueDate || !originalDueDate) {
+  const selfReviewDueDate = resolveSelfReviewDashboardDueDate(assignment);
+  if (!selfReviewDueDate) {
     return <Skeleton height="20px" width="80px" />;
   }
   return (
     <HStack gap={1}>
       <Text>
-        <TimeZoneAwareDate
-          date={addHours(dueDate, assignment.self_review_deadline_offset ?? 0)}
-          format="MMM d, h:mm a"
-        />
+        <TimeZoneAwareDate date={selfReviewDueDate} format="MMM d, h:mm a" />
       </Text>
     </HStack>
   );

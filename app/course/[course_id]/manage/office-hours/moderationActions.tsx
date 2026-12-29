@@ -5,9 +5,11 @@ import { Button } from "@/components/ui/button";
 import { PopConfirm } from "@/components/ui/popconfirm";
 import { useCreate } from "@refinedev/core";
 import { BsShield, BsExclamationTriangle, BsClock, BsBan, BsEye } from "react-icons/bs";
-import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useCapability, useClassProfiles } from "@/hooks/useClassProfiles";
 import { toaster } from "@/components/ui/toaster";
 import type { HelpRequestModeration } from "@/utils/supabase/DatabaseTypes";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 
 type ModerationActionsProps = {
   helpRequestId: number;
@@ -29,7 +31,12 @@ export default function ModerationActions({
   classId,
   onModerationComplete
 }: ModerationActionsProps) {
+  const errorRole = useStaffErrorRole();
   const { private_profile_id } = useClassProfiles();
+  // Moderation INSERT accepts help_students OR manage_office_hours.
+  const canHelpStudents = useCapability("help_students");
+  const canManageOfficeHours = useCapability("manage_office_hours");
+  const canModerate = canHelpStudents || canManageOfficeHours;
   const { mutateAsync: createModerationAction } = useCreate<HelpRequestModeration>();
 
   const handleModerationAction = async (
@@ -88,7 +95,7 @@ export default function ModerationActions({
     } catch (error) {
       toaster.error({
         title: "Error",
-        description: `Failed to issue moderation action: ${error instanceof Error ? error.message : String(error)}`
+        description: `Failed to issue moderation action: ${getUserFacingErrorMessage(error, { role: errorRole })}`
       });
     }
   };
@@ -125,6 +132,10 @@ export default function ModerationActions({
         return BsShield;
     }
   };
+
+  if (!canModerate) {
+    return null;
+  }
 
   return (
     <Menu.Root>

@@ -196,32 +196,15 @@ auth:
   smtp:
     enabled: true
     senderName: "Pawtograder Staging"
-    # NU blocks outbound SMTP submission ports from cluster pods, so GoTrue
-    # can't reach Postmark directly. This dedicated socat relay forwards to a
-    # campus LXC listener that tunnels out to Postmark via a residential-ISP
-    # tailscale exit-node (mirror of apps/zammad/smtp-relay.yaml, but that
-    # one's LXC port ends at Dreamhost — Postmark needs its own LXC listener).
-    #
-    # Wiring (see README "Deploying staging" → SMTP):
-    #   - LXC smtp-egress (CTID 101, 10.201.13.218): socat :1588 →
-    #     autossh ssh -L → orion (home, off-NU) → smtp.postmarkapp.com:587
-    #   - CoreDNS: rewrite smtp.postmarkapp.com → pawtograder-smtp-relay svc
-    #   - smtp Secret: SMTP_HOST=smtp.postmarkapp.com (real host, for cert)
+    # Direct to smtp.postmarkapp.com (SMTP_HOST/SMTP_PORT from the Secret).
+    # Until 2026-12-03 staging needed the socat relay (auth.smtp.relay) plus a
+    # CoreDNS rewrite and a campus LXC tunnel, because NU's DPI dropped
+    # multi-segment post-quantum STARTTLS ClientHellos. Re-tested 2026-12-03:
+    # direct PQ STARTTLS from pods to Postmark :587/:2525 succeeds, so the
+    # relay is off and the rewrite is gone. The chart template stays available
+    # (default off) in case the filter comes back.
     relay:
-      enabled: true
-      # Listen port must match the smtp Secret's SMTP_PORT — GoTrue dials
-      # SMTP_HOST:SMTP_PORT, the CoreDNS rewrite lands that on this relay,
-      # which forwards to the LXC listener (1588 → smtp.postmarkapp.com:587).
-      # Port per hop is independent; STARTTLS terminates at Postmark.
-      port: 2525
-      downstream: "10.201.13.218:1588"
-      # Root cause of the old breakage: NU's DPI on STARTTLS submission ports
-      # silently drops multi-segment (post-quantum, X25519MLKEM768) TLS
-      # ClientHellos — NOT Cilium, NOT MTU. Fixed by routing through the
-      # dedicated smtp-egress LXC which autossh-tunnels to orion (off-NU).
-      # See k8s/apps/cilium/INTERMITTENT-POD-EGRESS-LOSS.md.
-      # NOTE: 10.201.13.218 is currently a DHCP lease — set a UniFi reservation
-      # for CTID 101's MAC so this pointer doesn't break on lease renewal.
+      enabled: false
 
 rest:
   replicas: 3
@@ -331,6 +314,20 @@ edgeFunctions:
     # roll the edge-function Deployments once the Secret first exists. Not forgejo-staging, which
     # holds Forgejo's own passwords.
     - pawtograder-forgejo-webhook
+    # CODER_API_TOKEN, a Coder owner's token, for workspace-open and workspace-status, which answer
+    # 503 without it (CODER_URL comes from coder.coder.env). Needs a pawtograder-coder-api
+    # ExternalSecret syncing kv/apps/pawtograder/coder-api-staging (written by
+    # scripts/setup-openbao-edge-functions.sh --bundle coder-api); until then this entry is skipped,
+    # like any absent envFromSecrets name. envFrom is read at container start, so roll the
+    # edge-function Deployments once the Secret first exists. Not coder-staging, which holds Coder's
+    # own passwords.
+    - pawtograder-coder-api
+    # KHOURY_CARD_* for the CBTF card lookups (proctor-lookup-student, prairietest-card-lookup).
+    # Synced by the pawtograder-sis ExternalSecret from kv/apps/pawtograder/sis-staging (written by
+    # scripts/setup-openbao-edge-functions.sh --bundle sis). Staging uses the static test-card
+    # provider (KHOURY_CARD_PROVIDER=static) for PrairieTest integration testing. Skipped like any
+    # absent envFromSecrets name until the Secret exists.
+    - pawtograder-sis
   email:
     # Explicit, so missing SMTP config is a reported failure rather than a silent deferral.
     enabled: "true"
@@ -354,6 +351,11 @@ web:
     - pawtograder-canvas
     - pawtograder-llm
     - pawtograder-sentry
+  # Tag server-side Sentry events as staging so they stay separate from production
+  # and match SENTRY_PURGE_ENVIRONMENT. Browser events read the build-time
+  # NEXT_PUBLIC_SENTRY_ENVIRONMENT arg wired in release-images.yml.
+  sentry:
+    environment: staging
   # ----- Skinning demo: staging runs as "PawtograderNext" --------------------
   # Demonstrates the chart's deployment-skinning support. These plain env vars
   # are read server-side by the web app at request time (lib/branding.ts), so
@@ -396,6 +398,37 @@ migrations:
 # match values-preview.yaml.
 supavisor:
   enabled: false
+
+# ----- Handout sync worker (docs/operations/handout-sync-worker.md) ---------
+# Keep off until the first worker image is published, clusterCIDRs below are
+# confirmed (or Cilium FQDN policy is enabled), and `allowNet.sentry` is set.
+# Once `enabled: true` is flipped here, `deploy-staging` in
+# `.github/workflows/release-images.yml` automatically requires
+# `build-handout-sync-worker` to succeed for the same tag before running
+# `helm upgrade --wait`. The tag follows edgeFunctions.image.tag, which
+# deploy-staging pins per build.
+handoutSyncWorker:
+  enabled: false
+  replicas: 2
+  # Staging keeps the GitHub App and Sentry DSN in their own Secrets (see
+  # edgeFunctions.envFromSecrets above), not in pawtograder-edge-functions.
+  secretSources:
+    github: pawtograder-github-app
+    sentry: pawtograder-sentry
+  # Before enabling, set `allowNet.sentry` to the staging Sentry DSN ingest
+  # host:port (e.g. "o123.ingest.us.sentry.io:443") so Deno's --allow-net
+  # permits worker error reporting (and add the same host to
+  # `networkPolicy.cilium.extraFQDNs` if Cilium FQDN policy is enabled).
+  # allowNet:
+  #   sentry: ""
+  networkPolicy:
+    enabled: true
+    # PLACEHOLDERS: Talos' default pod and service subnets. Confirm the
+    # cluster's real ranges before enabling (see
+    # docs/operations/handout-sync-worker.md); if this cluster's Cilium permits
+    # namespace-scoped toFQDNs policies, set cilium.enabled instead and these
+    # stop mattering.
+    clusterCIDRs: ["10.244.0.0/16", "10.96.0.0/12"]
 
 # ----- Shared in-cluster Redis (same instance previews use) -----------------
 # Staging deliberately uses `shared`, NOT the chart's `internal` Redis: staging
@@ -521,7 +554,7 @@ forgejoCoderSecrets:
     coderOIDCPath: apps/pawtograder/coder-oidc-staging
     # dispatcher_token / mirror_token of the forgejo-actions-bot site admin; scripts/setup-forgejo-runner-tokens.sh.
     runnerPath: apps/pawtograder/forgejo-runner-staging
-    # Run scripts/setup-coder-forgejo-auth.sh --env staging before deploying coder.externalAuth.
+    # The Pawtograder GitHub App's client id and secret, for Coder's external auth provider.
     coderExternalAuthPath: apps/pawtograder/coder-external-auth-staging
 
 # Ripley's Cilium ignores plain NetworkPolicies; only its egressDeny is enforced.
@@ -531,6 +564,8 @@ networkPolicy:
 
 forgejo:
   enabled: true
+  # Inferred, not yet confirmed with `forgejo admin auth list` on staging.
+  authSourceId: 1
   # global.nodeSelector/tolerations don't reach subcharts.
   nodeSelector: { tier: prod-staging }
   tolerations:
@@ -585,7 +620,7 @@ coder:
   oidc:
     enabled: true
   externalAuth:
-    forgejo:
+    github:
       enabled: true
   coder:
     nodeSelector: { tier: prod-staging }
@@ -617,3 +652,10 @@ coder:
 
 coderBootstrap:
   workspaceNamespace: pawtograder-staging-workspaces
+  workspaces:
+    # The chart's default resolves to coder-workspace:<appVersion>, and a source install's appVersion
+    # (0.0.1) isn't published. release-images.yml builds images/coder-workspace on every staging push;
+    # deploy-staging pins the exact staging-<sha>, and this default is what redeploy-staging.sh uses.
+    image: ghcr.io/pawtograder/coder-workspace:staging-latest
+    # staging-latest floats, so a node's cached copy would go stale under IfNotPresent (as with backup above).
+    imagePullPolicy: Always

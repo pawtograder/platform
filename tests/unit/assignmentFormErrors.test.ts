@@ -1,35 +1,35 @@
-import { ADVANCED_FIELD_KEYS, FIELD_LABELS, summarizeInvalidFields } from "@/lib/assignmentFormErrors";
+import { FIELD_LABELS, SETTINGS_ROW_FIELDS, summarizeInvalidFields } from "@/lib/assignmentFormErrors";
 
 describe("summarizeInvalidFields", () => {
-  it("returns no names and no advanced error for an empty list", () => {
-    expect(summarizeInvalidFields([])).toEqual({ names: [], hasAdvancedError: false });
+  it("returns no names and no rows for an empty list", () => {
+    expect(summarizeInvalidFields([])).toEqual({ names: [], rows: [] });
   });
 
-  it("maps known keys to human-readable labels", () => {
-    const { names } = summarizeInvalidFields(["title", "due_date", "total_points"]);
-    expect(names).toEqual(["Title", "Due Date", "Points Possible"]);
+  it("names fields by their label on the form, and falls back to the raw key", () => {
+    expect(summarizeInvalidFields(["title", "due_date", "slug", "some_unmapped_field"]).names).toEqual([
+      "Title",
+      "Due",
+      "Short name",
+      "some_unmapped_field"
+    ]);
   });
 
-  it("falls back to the raw key for unknown fields", () => {
-    const { names } = summarizeInvalidFields(["title", "some_unmapped_field"]);
-    expect(names).toEqual(["Title", "some_unmapped_field"]);
+  it("lists every settings row that has to open to show an invalid field", () => {
+    expect(summarizeInvalidFields(["title", "protect_required_reviewers", "max_late_tokens"]).rows).toEqual([
+      "late",
+      "branch"
+    ]);
+    expect(summarizeInvalidFields(["title", "slug", "due_date"]).rows).toEqual([]);
   });
 
-  it("flags an advanced error when an advanced field is invalid", () => {
-    expect(summarizeInvalidFields(["regrade_deadline"]).hasAdvancedError).toBe(true);
-    expect(summarizeInvalidFields(["show_leaderboard", "title"]).hasAdvancedError).toBe(true);
+  it("puts each field in at most one row", () => {
+    const all = Object.values(SETTINGS_ROW_FIELDS).flat();
+    expect(new Set(all).size).toBe(all.length);
   });
 
-  it("does not flag an advanced error for only non-advanced fields", () => {
-    expect(summarizeInvalidFields(["title", "slug", "due_date"]).hasAdvancedError).toBe(false);
-  });
-
-  it("keeps the advanced field set and labels in sync (every advanced key has a label)", () => {
-    for (const key of ADVANCED_FIELD_KEYS) {
-      // Not every advanced field needs a label, but the ones with labels should round-trip.
-      if (FIELD_LABELS[key]) {
-        expect(summarizeInvalidFields([key]).names[0]).toBe(FIELD_LABELS[key]);
-      }
+  it("has a label for every field with a validation rule inside a row", () => {
+    for (const key of ["max_late_tokens", "protect_required_reviewers", "deadline_offset", "source_assignment_id"]) {
+      expect(FIELD_LABELS[key]).toBeTruthy();
     }
   });
 });

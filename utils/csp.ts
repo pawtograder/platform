@@ -44,6 +44,30 @@ function extraPosthogOrigins(): string[] {
   return out;
 }
 
+// Coordinated SSO sign-out targets (Coder /pawtograder-signout and Forgejo).
+// Native <form action={signOutAction}> submissions before React hydrates follow
+// Server Action redirects under Chromium's `form-action` CSP directive, so list
+// the configured sign-out origins explicitly (empty on non-SSO deployments).
+function extraSsoSignOutOrigins(): string[] {
+  const origins = new Set<string>();
+  for (const raw of [
+    process.env.SSO_CODER_SIGNOUT_URL,
+    process.env.SSO_FORGEJO_SIGNOUT_URL,
+    process.env.SSO_FORGEJO_URL
+  ]) {
+    if (!raw) continue;
+    try {
+      const u = new URL(raw.trim());
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        origins.add(u.origin);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return [...origins];
+}
+
 // AWS Chime SDK browser traffic. The SDK does regional discovery against
 // `*.l.chime.aws`, fetches the SDK manifest from `*.chime.aws`, and opens
 // signaling WebSockets at `wss://*.chime.aws`. Media servers live under
@@ -97,6 +121,7 @@ export function buildCsp(nonce: string, opts: CspOptions = {}): string {
   const reportOnly = !!opts.reportOnly;
   const supa = extraSupabaseOrigin();
   const posthog = extraPosthogOrigins();
+  const ssoSignOut = extraSsoSignOutOrigins();
   const directives: Array<[string, string[]]> = [
     ["default-src", ["'self'"]],
     [
@@ -133,7 +158,7 @@ export function buildCsp(nonce: string, opts: CspOptions = {}): string {
     ["worker-src", ["'self'", "blob:"]],
     ["object-src", ["'none'"]],
     ["base-uri", ["'self'"]],
-    ["form-action", ["'self'"]]
+    ["form-action", ["'self'", ...ssoSignOut]]
   ];
   // `frame-ancestors` is ignored in report-only mode per the CSP spec (by the
   // time the response header is parsed, the embedding decision is already

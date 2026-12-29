@@ -182,6 +182,8 @@ export type EnrollmentForInvite = {
   role: "admin" | "instructor" | "grader" | "student";
   disabled: boolean;
   github_org_confirmed: boolean | null;
+  /** Set when the user left this enrollment's org themselves; see the 20261213120000 migration. */
+  github_org_left_at?: string | null;
   classes:
     | (ClassInviteWindow & { id: number; slug: string | null; github_org: string | null; is_demo?: boolean | null })
     | null;
@@ -191,9 +193,11 @@ export type EnrollmentForInvite = {
  * Team slugs for the user's OTHER enrollments in `org` that a fresh org invitation should also carry.
  *
  * The same eligibility the membership sweep applies (reconcile_stale_org_invitations): the enrollment
- * is live, not yet confirmed, in a real (non-demo) class with a slug, and inside that class's
- * invitation window. A dropped enrollment is excluded, so a replacement invitation never re-invites
- * a user to a class they left.
+ * is live, not yet confirmed, not self-departed, in a real (non-demo) class with a slug, and inside
+ * that class's invitation window. A dropped enrollment is excluded, so a replacement invitation never
+ * re-invites a user to a class they left. So is one whose user left the org themselves: accepting an
+ * invitation that carried its team would confirm it through the membership webhook and clear the
+ * departure marker, undoing a choice the user made in that class.
  */
 export function siblingInviteTeamSlugs(
   enrollments: EnrollmentForInvite[],
@@ -206,9 +210,51 @@ export function siblingInviteTeamSlugs(
     const cls = e.classes;
     // Case-insensitive, like GitHub and classes_unique_github_org_slug.
     if (!cls || cls.id === excludeClassId || cls.github_org?.toLowerCase() !== org.toLowerCase() || !cls.slug) continue;
-    if (e.disabled || e.github_org_confirmed === true || cls.is_demo === true) continue;
+    if (e.disabled || e.github_org_confirmed === true || e.github_org_left_at || cls.is_demo === true) continue;
     if (!isOrgInviteWindowOpen(cls, now)) continue;
     slugs.add(`${cls.slug}-${e.role === "student" ? "students" : "staff"}`);
   }
   return [...slugs];
+}
+
+/** A GitHub account as a webhook payload carries it: the removed member, or the event's `sender`. */
+export type GitHubActor = { login?: string | null; id?: number | null } | null | undefined;
+
+/**
+ * Did the member leave the org themselves, rather than being removed by someone else?
+ *
+ * GitHub sends the acting account as `sender` on `organization.member_removed`. When a member clicks
+ * "Leave organization", that is the member. When an owner removes them, or our own App does (the
+ * instructor unlink flow), it is the owner or the bot.
+ *
+ * Compared by account id when both sides have one, because the id survives a rename. Falls back to a
+ * case-insensitive login comparison only when an id is missing. Returns false when the sender is
+ * absent: re-inviting someone who left on purpose costs one email, while treating a removal we
+ * cannot attribute as a departure would leave a student without repository access with nothing
+ * left to repair it.
+ */
+export function isSelfDeparture(member: GitHubActor, sender: GitHubActor): boolean {
+  if (!member || !sender) return false;
+  if (typeof member.id === "number" && typeof sender.id === "number") return member.id === sender.id;
+  if (!member.login || !sender.login) return false;
+  return member.login.toLowerCase() === sender.login.toLowerCase();
+}
+
+/** The fields of GitHub's `GET /orgs/{org}/memberships/{username}` response that the rejoin checks read. */
+export type OrgMembershipSnapshot = { state?: string | null; user?: { id?: number | null } | null } | null | undefined;
+
+/**
+ * Is the account an ACTIVE member of the org right now, according to GitHub?
+ *
+ * The rejoin paths (organization.member_added, and a team `membership.added` on a row marked as
+ * departed) clear a self-departure marker. Webhooks can arrive out of order, so a delayed join can
+ * land after a newer departure. Clearing the marker then would hand the user back to the sweep that
+ * re-invites them. The live membership is the tie-breaker. A pending invitation is not membership.
+ * When the webhook carried an account id, the membership must belong to that same account: a login
+ * can be released and taken by someone else.
+ */
+export function isActiveOrgMembershipOf(membership: OrgMembershipSnapshot, expectedAccountId?: number | null): boolean {
+  if (!membership || membership.state !== "active") return false;
+  if (typeof expectedAccountId === "number") return membership.user?.id === expectedAccountId;
+  return true;
 }

@@ -8,7 +8,7 @@ import {
   useReferencingRubricChecks,
   useRubrics
 } from "@/hooks/useAssignment";
-import { useClassProfiles, useIsReadOnly } from "@/hooks/useClassProfiles";
+import { useCapabilityOnceLoaded, useClassProfiles, useIsReadOnly } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import TableController, { fetchPostgrestAllPages, PossiblyTentativeResult } from "@/lib/TableController";
@@ -34,6 +34,8 @@ import { SupabaseClient } from "@supabase/supabase-js";
 import { useParams } from "next/navigation";
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { SubmissionReviewProvider } from "./useSubmissionReview";
+import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 
 class SubmissionController {
   private _submission?: SubmissionWithGraderResultsAndFiles;
@@ -138,7 +140,8 @@ type SubmissionContextType = {
   submissionController: SubmissionController;
 };
 
-const SubmissionContext = createContext<SubmissionContextType | null>(null);
+/** Exported so tests can supply a minimal controller; components use SubmissionProvider. */
+export const SubmissionContext = createContext<SubmissionContextType | null>(null);
 
 export function SubmissionProvider({
   submission_id: initial_submission_id,
@@ -548,7 +551,10 @@ function SubmissionControllerCreator({
   });
 
   const [submissionFiles, setSubmissionFiles] = useState<SubmissionWithGraderResultsAndFiles["submission_files"]>();
-  const [filesError, setFilesError] = useState<string | null>(null);
+  // The raw error, wrapped so a rejection with a falsy value (undefined, an empty string) still
+  // toasts. The message is built where it is shown, with the viewer's role.
+  const [filesError, setFilesError] = useState<{ error: unknown } | null>(null);
+  const errorRole = useViewerErrorRole();
   useEffect(() => {
     let cancelled = false;
     setSubmissionFiles(undefined);
@@ -564,7 +570,7 @@ function SubmissionControllerCreator({
       .catch((e) => {
         if (cancelled) return;
         // Don't block the whole submission view on the files: surface the error and show none.
-        setFilesError(e instanceof Error ? e.message : String(e));
+        setFilesError({ error: e });
         setSubmissionFiles([]);
       });
     return () => {
@@ -593,9 +599,12 @@ function SubmissionControllerCreator({
 
   useEffect(() => {
     if (filesError) {
-      toaster.error({ title: "Error loading submission files", description: filesError });
+      toaster.error({
+        title: "Error loading submission files",
+        description: getUserFacingErrorMessage(filesError.error, { role: errorRole })
+      });
     }
-  }, [filesError]);
+  }, [filesError, errorRole]);
 
   if (query.isLoading || !submissionFiles) {
     return (
@@ -914,24 +923,29 @@ export function useSubmissionReviewForRubric(rubricId?: number | null): Submissi
   const reviews = useSubmissionReviews();
   const isReadOnly = useIsReadOnly();
 
-  const [submissionReview, setSubmissionReview] = useState<SubmissionReview | undefined>(undefined);
-
+  // Derived during render, so the first render already has the review when the list is loaded.
+  // Setting it from an effect left one render without it, and the rubric sidebar flashed a
+  // criterion's worth ("20 pts") before the tally of a released review replaced it.
+  const desiredReview = useMemo(
+    () =>
+      rubricId && submission && controller
+        ? reviews?.find((review) => review.submission_id === submission.id && review.rubric_id === rubricId)
+        : undefined,
+    [rubricId, submission, controller, reviews]
+  );
+  // Updates to that row arrive through getById; they win over the list's copy of the same row.
+  const [live, setLive] = useState<{ id: number; review: SubmissionReview } | undefined>(undefined);
+  const desiredReviewId = desiredReview?.id;
   useEffect(() => {
-    if (!rubricId || !submission || !controller) {
-      setSubmissionReview(undefined);
+    if (desiredReviewId === undefined || !controller) {
       return;
     }
-    const desiredReview = reviews?.find(
-      (review) => review.submission_id === submission.id && review.rubric_id === rubricId
-    );
-    if (desiredReview) {
-      setSubmissionReview(desiredReview);
-      const { unsubscribe } = controller.submission_reviews.getById(desiredReview.id, (updatedReview) => {
-        setSubmissionReview(updatedReview);
-      });
-      return () => unsubscribe();
-    }
-  }, [rubricId, submission, controller, reviews]);
+    const { unsubscribe } = controller.submission_reviews.getById(desiredReviewId, (updatedReview) => {
+      if (updatedReview) setLive({ id: desiredReviewId, review: updatedReview });
+    });
+    return () => unsubscribe();
+  }, [desiredReviewId, controller]);
+  const submissionReview = live && live.id === desiredReviewId ? live.review : desiredReview;
 
   // Mirror the same release gate the singular review hooks already apply: a real student
   // wouldn't see an unreleased review row, so the rubric sidebar's per-rubric review (and
@@ -941,6 +955,30 @@ export function useSubmissionReviewForRubric(rubricId?: number | null): Submissi
     return undefined;
   }
   return submissionReview;
+}
+
+/**
+ * Whether this submission's reviews have loaded, so "no review for this rubric" can be told apart
+ * from "not loaded yet". True outside a submission (nothing to wait for).
+ */
+export function useSubmissionReviewsLoaded(): boolean {
+  const ctx = useContext(SubmissionContext);
+  const table = ctx?.submissionController?.submission_reviews;
+  const [loadedTable, setLoadedTable] = useState<unknown>(() => (table?.ready ? table : undefined));
+  useEffect(() => {
+    if (!table || table.ready) {
+      return;
+    }
+    let cancelled = false;
+    table.readyPromise.then(() => {
+      if (!cancelled) setLoadedTable(table);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [table]);
+  if (!table) return true;
+  return table.ready || loadedTable === table;
 }
 export function useWritableReferencingRubricChecks(rubric_check_id: number | null | undefined) {
   const referencingChecks = useReferencingRubricChecks(rubric_check_id);
@@ -961,20 +999,31 @@ export function useWritableSubmissionReviews(rubric_id?: number) {
   const assignments = useMyReviewAssignments(id);
 
   const { role } = useClassProfiles();
+  // #1010: staff write reviews by capability, as the comment and review policies decide. Until the
+  // capabilities load, use the old role rule (the same answer for the default roles), so a page
+  // that validates its URL against these reviews doesn't drop a review the viewer can write.
+  const isStaff = role.role === "instructor" || role.role === "grader";
+  const loadedCanRelease = useCapabilityOnceLoaded("release_grades");
+  const loadedCanGrade = useCapabilityOnceLoaded("grade_submissions");
+  const canReleaseGrades = loadedCanRelease ?? role.role === "instructor";
+  const canGradeSubmissions = loadedCanGrade ?? isStaff;
   const memoizedReviews = useMemo(() => {
     const writableRubrics: Rubric[] = [];
-    if (role.role === "instructor") {
-      writableRubrics.push(...rubrics);
-    }
-    if (role.role === "grader") {
-      writableRubrics.push(
-        ...rubrics.filter(
-          (r) =>
-            r.review_round === "grading-review" ||
-            r.review_round === "code-walk" ||
-            assignments.some((a) => a.rubric_id === r.id)
-        )
-      );
+    if (isStaff) {
+      if (canReleaseGrades) {
+        // release_grades: any review in the class.
+        writableRubrics.push(...rubrics);
+      } else {
+        // grade_submissions: the grading and code-walk reviews. Anyone on staff: reviews they are
+        // assigned to (the assignee policies don't need a capability).
+        writableRubrics.push(
+          ...rubrics.filter(
+            (r) =>
+              (canGradeSubmissions && (r.review_round === "grading-review" || r.review_round === "code-walk")) ||
+              assignments.some((a) => a.rubric_id === r.id)
+          )
+        );
+      }
     }
     if (role.role === "student") {
       writableRubrics.push(
@@ -985,13 +1034,13 @@ export function useWritableSubmissionReviews(rubric_id?: number) {
       (sr) =>
         writableRubrics.some((r) => r.id === sr.rubric_id) &&
         (rubric_id === undefined || sr.rubric_id === rubric_id) &&
-        (role.role === "instructor" || role.role == "grader" || !sr.completed_at)
+        (isStaff || !sr.completed_at)
     );
     //Make sure no duplicates by review id
     const uniqueReviews = ret?.filter((sr, index, self) => index === self.findIndex((t) => t.id === sr.id));
     // Sort by name
     uniqueReviews?.sort((a, b) => a.name.localeCompare(b.name));
     return uniqueReviews;
-  }, [role, rubrics, submissionReviews, assignments, rubric_id]);
+  }, [role, isStaff, canReleaseGrades, canGradeSubmissions, rubrics, submissionReviews, assignments, rubric_id]);
   return memoizedReviews;
 }

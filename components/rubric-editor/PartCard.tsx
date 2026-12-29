@@ -1,5 +1,6 @@
 "use client";
 
+import { Alert } from "@/components/ui/alert";
 import { Field } from "@/components/ui/field";
 import { Radio, RadioGroup } from "@/components/ui/radio";
 import { HydratedRubric, HydratedRubricCriteria, HydratedRubricPart } from "@/utils/supabase/DatabaseTypes";
@@ -12,6 +13,7 @@ import { CriterionCard } from "@/components/rubric-editor/CriterionCard";
 import { SortableList } from "@/components/rubric-editor/SortableList";
 import { CRITERIA_TEMPLATES, CriteriaTemplateKey } from "@/components/rubric-editor/templates";
 import { ValidationError, ValidationWarning } from "@/components/rubric-editor/validation";
+import { rubricPartModeLabel } from "@/lib/rubric/partModeWarnings";
 
 type PartMode = "standard" | "is_individual_grading" | "is_assign_to_student";
 
@@ -48,6 +50,9 @@ type PartCardProps = {
   pathPrefix: string;
   currentRubricReviewRound?: HydratedRubric["review_round"];
   referenceContext?: ReferenceEditorContext;
+  // False when the assignment can't have group submissions (group_config "individual"); the
+  // group grading modes then have no effect and the card says so. Defaults to true.
+  isGroupAssignment?: boolean;
 };
 
 const TEMPLATE_LABELS: Record<CriteriaTemplateKey, string> = {
@@ -69,7 +74,8 @@ export const PartCard = memo(function PartCard({
   validationWarnings = [],
   pathPrefix,
   currentRubricReviewRound,
-  referenceContext
+  referenceContext,
+  isGroupAssignment = true
 }: PartCardProps) {
   const [expanded, setExpanded] = useState(true);
   const partRef = useRef(part);
@@ -179,43 +185,62 @@ export const PartCard = memo(function PartCard({
               rows={2}
             />
           </Field>
-          <Field label="Mode" invalid={!!modeError} errorText={modeError}>
-            <RadioGroup
-              value={mode}
-              onValueChange={(d) => d.value && emitPart(applyPartMode(partRef.current, d.value as PartMode))}
+          {/* Group grading modes only differ from Standard when a submission has several students.
+              On an individual assignment the choice is hidden; it stays visible on a part already in
+              another mode (set before this check, or through the source editor) so it can be switched back. */}
+          {(isGroupAssignment || mode !== "standard") && (
+            <Field label="Mode" invalid={!!modeError} errorText={modeError}>
+              <RadioGroup
+                value={mode}
+                onValueChange={(d) => d.value && emitPart(applyPartMode(partRef.current, d.value as PartMode))}
+              >
+                <Stack gap={2} align="stretch">
+                  <Radio value="standard" alignItems="flex-start">
+                    <VStack align="start" gap={0}>
+                      <Text>Standard</Text>
+                      <Text fontSize="xs" color="fg.muted">
+                        The part is graded once for the whole submission. On a group submission, every member of the
+                        group receives the same score for it. Most parts use this mode.
+                      </Text>
+                    </VStack>
+                  </Radio>
+                  <Radio value="is_individual_grading" alignItems="flex-start">
+                    <VStack align="start" gap={0}>
+                      <Text>Individual grading</Text>
+                      <Text fontSize="xs" color="fg.muted">
+                        The part is repeated once per student in the group, and each student is scored independently.
+                        Use this when every group member has to do something (like a personal reflection) and earns
+                        their own score rather than sharing one group score.
+                      </Text>
+                    </VStack>
+                  </Radio>
+                  <Radio value="is_assign_to_student" alignItems="flex-start">
+                    <VStack align="start" gap={0}>
+                      <Text>Assign to student</Text>
+                      <Text fontSize="xs" color="fg.muted">
+                        The part is assigned to a single student in the group, and points are applied only to that
+                        student. Use this when one student owns a deliverable (e.g., a section of a group project) and
+                        only they receive the score.
+                      </Text>
+                    </VStack>
+                  </Radio>
+                </Stack>
+              </RadioGroup>
+            </Field>
+          )}
+          {mode !== "standard" && !isGroupAssignment && (
+            <Alert
+              status="warning"
+              variant="surface"
+              size="sm"
+              title={`${rubricPartModeLabel(mode)} has no effect on this assignment`}
             >
-              <Stack gap={2} align="stretch">
-                <Radio value="standard" alignItems="flex-start">
-                  <VStack align="start" gap={0}>
-                    <Text>Standard</Text>
-                    <Text fontSize="xs" color="fg.muted">
-                      Graded once per submission by one assigned grader.
-                    </Text>
-                  </VStack>
-                </Radio>
-                <Radio value="is_individual_grading" alignItems="flex-start">
-                  <VStack align="start" gap={0}>
-                    <Text>Individual grading</Text>
-                    <Text fontSize="xs" color="fg.muted">
-                      The part is repeated once per student in the group, and each student is scored independently. Use
-                      this when every group member has to do something (like a personal reflection) and earns their own
-                      score rather than sharing one group score.
-                    </Text>
-                  </VStack>
-                </Radio>
-                <Radio value="is_assign_to_student" alignItems="flex-start">
-                  <VStack align="start" gap={0}>
-                    <Text>Assign to student</Text>
-                    <Text fontSize="xs" color="fg.muted">
-                      The part is assigned to a single student in the group, and points are applied only to that
-                      student. Use this when one student owns a deliverable (e.g., a section of a group project) and
-                      only they receive the score.
-                    </Text>
-                  </VStack>
-                </Radio>
-              </Stack>
-            </RadioGroup>
-          </Field>
+              This isn&apos;t a group assignment, so each submission has one student, who gets all of this part&apos;s
+              points exactly as with Standard. Switch to Standard (the mode choice is then hidden, since individual
+              assignments only use Standard), or change the assignment&apos;s group settings if it is meant to be a
+              group assignment.
+            </Alert>
+          )}
 
           <Box>
             <HStack justify="space-between" mb={2}>

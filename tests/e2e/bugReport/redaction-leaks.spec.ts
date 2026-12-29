@@ -79,7 +79,7 @@ async function unblockedOccurrences(page: Page, needle: string): Promise<string[
 
 async function openRecorded(page: Page, user: TestingUser, url: string, policy: RoutePolicyEntry[] = []) {
   await enableRecording(page, seed.course.id, policy);
-  await loginAsUser(page, user, seed.course);
+  await loginAsUser(page, user, seed.course, true, { navigateTo: false });
   await page.goto(url);
   await waitForRecording(page);
 }

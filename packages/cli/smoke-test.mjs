@@ -57,10 +57,11 @@ check(
   "the published entry should not read .env files"
 );
 
-// Every bare require in the bundle must be a node builtin or a declared dependency.
+// Every bare require or dynamic import in the bundle must be a node builtin or a declared
+// dependency. Dynamic imports count too: pdfjs-dist is ESM-only and loaded with import().
 const declared = new Set(Object.keys(pkg.dependencies ?? {}));
 const required = new Set();
-for (const match of bundle.matchAll(/require\("([^"./][^"]*)"\)/g)) {
+for (const match of bundle.matchAll(/(?:require|import)\("([^"./][^"]*)"\)/g)) {
   required.add(match[1]);
 }
 const undeclared = [...required].filter((id) => {
@@ -96,13 +97,15 @@ for (const group of [
   "assignments",
   "surveys",
   "flashcards",
+  "gradebook",
   "rubrics",
   "submissions",
   "help-requests",
   "discussions",
   "reviews",
   "repos",
-  "assessment"
+  "assessment",
+  "exams"
 ]) {
   check(`--help lists the ${group} group`, help.stdout.includes(group));
 }
@@ -122,6 +125,24 @@ check(
 const listHelp = await runBin(["submissions", "list", "--help"]);
 check("submissions list --help exits 0", listHelp.code === 0, listHelp.stderr.trim());
 check("submissions list offers --json", listHelp.stdout.includes("--json"));
+
+const policyHelp = await runBin(["gradebook", "policy", "--help"]);
+check("gradebook policy --help exits 0", policyHelp.code === 0, policyHelp.stderr.trim());
+check("gradebook policy lists validate", policyHelp.stdout.includes("validate"));
+check("gradebook policy lists test", policyHelp.stdout.includes("test"));
+
+const schemaSimHelp = await runBin(["gradebook", "schema", "simulate", "--help"]);
+check("gradebook schema simulate --help exits 0", schemaSimHelp.code === 0, schemaSimHelp.stderr.trim());
+check("gradebook schema simulate declares --samples", schemaSimHelp.stdout.includes("--samples"));
+check("gradebook schema simulate declares --trace", schemaSimHelp.stdout.includes("--trace"));
+
+const testExprHelp = await runBin(["gradebook", "columns", "test-expression", "--help"]);
+check("gradebook columns test-expression --help exits 0", testExprHelp.code === 0, testExprHelp.stderr.trim());
+check("gradebook columns test-expression declares --override", testExprHelp.stdout.includes("--override"));
+check("gradebook columns test-expression declares --cases", testExprHelp.stdout.includes("--cases"));
+
+const colLockHelp = await runBin(["gradebook", "columns", "lock", "--help"]);
+check("gradebook columns lock --help exits 0", colLockHelp.code === 0, colLockHelp.stderr.trim());
 
 const noArgs = await runBin([]);
 check("bare invocation exits non-zero", noArgs.code !== 0);

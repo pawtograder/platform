@@ -31,6 +31,7 @@ const COMMANDS_DIR = join(__dirname, "../../supabase/functions/cli/commands");
 const AUTHZ_CALLS = [
   "assertUserCanAccessClass",
   "assertUserIsClassInstructor",
+  "assertUserHasClassCapability",
   // classes.list has no single class to assert against, so it filters instead.
   "listAccessibleClassIds"
 ];
@@ -183,15 +184,100 @@ describe("CLI command authorization audit", () => {
       const entry = allCommands.find((c) => c.name === commandName);
       expect(entry).toBeDefined();
       const body = entry!.mod.functions.get(entry!.handler)!;
-      const checks = body.match(/assertUserCanAccessClass|assertUserIsClassInstructor/g) ?? [];
-      expect(checks.length).toBeGreaterThanOrEqual(2);
-      expect(body).toMatch(/sourceClass\.id/);
-      expect(body).toMatch(/targetClass\.id/);
+      expect(body).toMatch(/assertUserCanAccessClass\(supabase, ctx\.userId, sourceClass\.id\)/);
+      if (commandName === "flashcards.copy" || commandName === "surveys.copy") {
+        const capability = commandName === "flashcards.copy" ? "manage_flashcards" : "manage_surveys";
+        expect(body).toMatch(
+          new RegExp(`assertUserHasClassCapability\\(ctx\\.userId, targetClass\\.id, "${capability}"\\)`)
+        );
+        expect(body).not.toMatch(/assertUserHasClassCapability\([^;]*sourceClass\.id/);
+      } else {
+        const targetHelper =
+          commandName === "assignments.copy" ? "assertUserIsClassInstructor" : "assertUserCanAccessClass";
+        expect(body).toContain(`${targetHelper}(supabase, ctx.userId, targetClass.id)`);
+      }
+    }
+  });
+
+  it("authorizes survey copying before reading surveys or returning a dry run", () => {
+    const entry = allCommands.find((c) => c.name === "surveys.copy")!;
+    const body = entry.mod.functions.get(entry.handler)!;
+    const sourceCheck = body.indexOf("await assertUserCanAccessClass(");
+    const targetCheck = body.indexOf("await assertUserHasClassCapability(");
+    expect(sourceCheck).toBeGreaterThanOrEqual(0);
+    expect(targetCheck).toBeGreaterThan(sourceCheck);
+    for (const operation of [
+      "await resolveSurvey(",
+      "await fetchLatestSurveysForClass(",
+      "if (dryRun)",
+      "await copySurveyToClass("
+    ]) {
+      expect(body.indexOf(operation)).toBeGreaterThan(targetCheck);
+    }
+  });
+
+  it("gates every command that calls bulk_assign_reviews on manage_review_assignments", () => {
+    // The RPC requires manage_review_assignments (#1010), so a command gated on the instructor
+    // role would refuse a Head TA the database lets through. The check comes before the
+    // service-role reads, so a caller without it learns nothing about the assignment.
+    const callers = allCommands.filter(({ mod, handler }) =>
+      mod.functions.get(handler)!.includes('.rpc("bulk_assign_reviews"')
+    );
+    expect(callers.map((c) => c.name)).toEqual(["reviews.assign"]);
+    for (const { mod, handler } of callers) {
+      const body = mod.functions.get(handler)!;
+      const check = body.indexOf(
+        'await assertUserHasClassCapability(ctx.userId, classData.id, "manage_review_assignments")'
+      );
+      expect(check).toBeGreaterThanOrEqual(0);
+      expect(body).not.toContain("assertUserIsClassInstructor(");
+      for (const operation of ["await resolveAssignment(", '.rpc("bulk_assign_reviews"']) {
+        expect(body.indexOf(operation)).toBeGreaterThan(check);
+      }
     }
   });
 
   it("scopes classes.list to the caller's classes instead of asserting", () => {
     const entry = allCommands.find((c) => c.name === "classes.list")!;
     expect(entry.mod.functions.get(entry.handler)).toContain("listAccessibleClassIds");
+  });
+
+  it("loads every exam batch through the class-scoped loader", () => {
+    // The class role check passes for the caller's own class, so a batch id from another class
+    // must be refused by the lookup itself. The enqueue RPCs do not check it under service role.
+    const examsMod = modules.find((m) => m.file === "exams.ts")!;
+    const loader = examsMod.functions.get("loadBatchContext")!;
+    expect(loader).toMatch(/\.eq\("id", batchId\)\s*\.eq\("class_id", classData\.id\)/);
+
+    // No handler parses a batch id itself, so none can look a batch up some other way.
+    const parsesBatchId = [...examsMod.functions.entries()].filter(([, body]) => body.includes("parseBatchId("));
+    expect(parsesBatchId.map(([name]) => name)).toEqual(["loadBatchContext"]);
+
+    const takesBatch = allCommands.filter(
+      ({ mod, handler }) => mod === examsMod && mod.functions.get(handler)!.includes("loadBatchContext(")
+    );
+    expect(takesBatch.map((c) => c.name).sort()).toEqual([
+      "exams.scans.finalize",
+      "exams.scans.process",
+      "exams.scans.status",
+      "exams.scans.upload_page"
+    ]);
+  });
+
+  it("gates every gradebook command on manage_gradebook (and features.set on instructor)", () => {
+    const gbMod = modules.find((m) => m.file === "gradebook.ts")!;
+    expect(gbMod).toBeDefined();
+    const loader = gbMod.functions.get("loadGradebookContext")!;
+    expect(loader).toContain('assertUserHasClassCapability(ctx.userId, classData.id, "manage_gradebook")');
+
+    const gbCommands = allCommands.filter(({ mod }) => mod === gbMod);
+    expect(gbCommands.length).toBeGreaterThanOrEqual(30);
+    for (const { name, handler } of gbCommands) {
+      const body = gbMod.functions.get(handler)!;
+      expect(body).toContain("loadGradebookContext(");
+      if (name === "gradebook.features.set") {
+        expect(body).toContain("assertUserIsClassInstructor(");
+      }
+    }
   });
 });

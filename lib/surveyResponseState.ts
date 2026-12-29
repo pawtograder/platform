@@ -96,8 +96,31 @@ export function resolveResponseWriteFlags(args: {
 export function shouldAutosaveResponse(args: {
   loadedState: LoadedResponseState;
   allowResponseEditing: boolean;
+  surveyIsClosed?: boolean;
 }): boolean {
+  if (args.surveyIsClosed) return false;
   return args.loadedState !== "submitted" || args.allowResponseEditing;
+}
+
+/**
+ * Whether a response row read back from the server holds the answers the page sent.
+ *
+ * The page uses it after a Complete that ran out of time, to learn whether the submit landed.
+ * It compares answers rather than times on purpose: on a first submit the
+ * `set_survey_submitted_at` trigger stamps `submitted_at` with the server's clock, which need
+ * not agree with the browser's. `response` is jsonb, which does not keep key order, so the
+ * comparison ignores it.
+ */
+export function isSameResponseData(stored: unknown, sent: unknown): boolean {
+  return canonicalJson(stored) === canonicalJson(sent);
+}
+
+function canonicalJson(value: unknown): string | undefined {
+  return JSON.stringify(value, (_key, nested: unknown) =>
+    nested && typeof nested === "object" && !Array.isArray(nested)
+      ? Object.fromEntries(Object.entries(nested).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : nested
+  );
 }
 
 /**
@@ -111,6 +134,9 @@ export function isSurveyResponseReadOnly(args: {
   responseIsSubmitted: boolean;
   allowResponseEditing: boolean;
   isViewingAsStudent: boolean;
+  surveyIsClosed?: boolean;
 }): boolean {
-  return (args.responseIsSubmitted && !args.allowResponseEditing) || args.isViewingAsStudent;
+  return (
+    Boolean(args.surveyIsClosed) || (args.responseIsSubmitted && !args.allowResponseEditing) || args.isViewingAsStudent
+  );
 }

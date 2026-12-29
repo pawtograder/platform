@@ -1,7 +1,6 @@
-import { SubmissionHeaderChrome } from "./submissionHeaderChrome";
+import { SubmissionsFrame } from "./submissionHeaderChrome";
 import { getEffectiveCourseIdentity } from "@/lib/ssrUtils";
 import { createClient } from "@/utils/supabase/server";
-import { Box, Heading, HStack, VStack } from "@chakra-ui/react";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 
@@ -35,34 +34,8 @@ export default async function SubmissionsLayout({
   }
 
   return (
-    <VStack w="100%" gap={0} alignItems="flex-start">
-      <HStack
-        w="100%"
-        mt={2}
-        justifyContent="space-between"
-        bg="bg.muted"
-        p={2}
-        borderTopRadius="md"
-        borderBottomRadius={0}
-      >
-        <Heading size="lg">{assignment?.title}</Heading>
-        <SubmissionHeaderChrome
-          assignment={assignment}
-          courseId={Number(course_id)}
-          assignmentId={Number(assignment_id)}
-          slot="due-date"
-        />
-      </HStack>
-      <SubmissionHeaderChrome
-        assignment={assignment}
-        courseId={Number(course_id)}
-        assignmentId={Number(assignment_id)}
-        slot="below-header"
-      />
-
-      <Box borderColor="border.muted" borderWidth="2px" w="100%" borderTopRadius={0} borderBottomRadius="md">
-        {children}
-      </Box>
-    </VStack>
+    <SubmissionsFrame assignment={assignment} courseId={Number(course_id)} assignmentId={Number(assignment_id)}>
+      {children}
+    </SubmissionsFrame>
   );
 }

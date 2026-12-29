@@ -91,7 +91,7 @@ test.describe("Polls", () => {
   });
 
   test("student sees empty state when no live polls exist", async ({ page }) => {
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/polls`);
 
     await expect(page.getByRole("heading", { name: "No Live Polls Available" })).toBeVisible();
@@ -109,7 +109,7 @@ test.describe("Polls", () => {
       }
     });
 
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/polls`);
 
     const emptyHeading = page.getByRole("heading", { name: "No Live Polls Available" });
@@ -152,7 +152,7 @@ test.describe("Polls", () => {
       question: { ...samplePollQuestion, elements: [{ ...samplePollQuestion.elements[0], title: "Active Poll" }] }
     });
 
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/polls`);
 
     const pollRow = page.getByRole("row", { name: /active poll/i });
@@ -162,7 +162,7 @@ test.describe("Polls", () => {
   });
 
   test("instructor sees empty manage polls state", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/polls`);
 
     await expect(page.getByRole("heading", { name: "Manage Polls" })).toBeVisible();
@@ -171,7 +171,7 @@ test.describe("Polls", () => {
   });
 
   test("visual builder modal updates poll question JSON", async ({ page }) => {
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/polls/new`);
 
     await page.getByRole("button", { name: /open visual builder/i }).click();
@@ -203,7 +203,7 @@ test.describe("Polls", () => {
       }
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/polls`);
 
     const liveRow = page.getByRole("row", { name: /Live Poll Question/i });
@@ -233,7 +233,7 @@ test.describe("Polls", () => {
       }
     });
 
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/polls`);
 
     await expect(page.getByRole("heading", { name: "No Live Polls Available" })).toBeVisible();
@@ -260,7 +260,7 @@ test.describe("Polls", () => {
     // Mimic behavior where starting a newer poll closes the prior live poll
     await supabase.from("live_polls").update({ is_live: false, deactivates_at: newerCreatedAt }).eq("id", older.id);
 
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/polls`);
 
     await expect(page.getByText("Newer Live Poll")).toBeVisible();
@@ -278,7 +278,7 @@ test.describe("Polls", () => {
       }
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/polls`);
 
     const pollRow = page.getByRole("row", { name: /Menu Poll Question/i });
@@ -298,7 +298,7 @@ test.describe("Polls", () => {
       }
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/polls`);
 
     const pollRow = page.getByRole("row", { name: /View Poll Question/i });
@@ -317,7 +317,7 @@ test.describe("Polls", () => {
       }
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/polls`);
 
     const pollRow = page.getByRole("row", { name: /Toggle Poll Question/i });
@@ -373,7 +373,7 @@ test.describe("Polls", () => {
       question: { ...samplePollQuestion, elements: [{ ...samplePollQuestion.elements[0], title: "Answerable Poll" }] }
     });
 
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/polls`);
 
     const answerButton = page.getByRole("button", { name: /Answer Poll/i });
@@ -393,7 +393,7 @@ test.describe("Polls", () => {
       }
     });
 
-    await loginAsUser(page, student, course);
+    await loginAsUser(page, student, course, true, { navigateTo: false });
     await page.goto(`/poll/${course.id}`);
 
     await expect(page.getByText("Submit Poll Question")).toBeVisible();
@@ -429,7 +429,7 @@ test.describe("Polls", () => {
       }
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/polls/${poll.id}/responses`);
 
     const startButton = page.getByRole("button", { name: /Start Poll/i });
@@ -470,7 +470,7 @@ test.describe("Polls", () => {
       question: { ...samplePollQuestion, elements: [{ ...samplePollQuestion.elements[0], title: "Deletable Poll" }] }
     });
 
-    await loginAsUser(page, instructor, course);
+    await loginAsUser(page, instructor, course, true, { navigateTo: false });
     await page.goto(`/course/${course.id}/manage/polls`);
 
     const pollRow = page.getByRole("row", { name: /Deletable Poll/i });

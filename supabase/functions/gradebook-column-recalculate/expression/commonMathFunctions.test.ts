@@ -1,5 +1,6 @@
-import { assertEquals, assertThrows } from "jsr:@std/assert@^1";
-import { addCommonExpressionFunctions } from "./commonMathFunctions.ts";
+import { assertEquals, assertMatch, assertThrows } from "jsr:@std/assert@^1";
+import { matrix } from "mathjs";
+import { addCommonExpressionFunctions, extractFinalScore } from "./commonMathFunctions.ts";
 import { pickPreferredGradebookValue } from "./shared.ts";
 
 // These tests exercise the real gradebook expression math (the functions the recalc edge
@@ -66,10 +67,8 @@ Deno.test("countif: counts values satisfying the predicate", () => {
 
 Deno.test("countif: empty input is undefined", () => {
   // deno-lint-ignore no-explicit-any
-  assertEquals(
-    fns()["countif"](ctx, [], (_v: any) => true),
-    undefined
-  );
+  const count = fns()["countif"](ctx, [], (_v: any) => true);
+  assertEquals(count, undefined);
 });
 
 Deno.test("sum: adds gradebook scores", () => {
@@ -104,6 +103,77 @@ Deno.test("comparisons: larger/smaller/equal coerce gradebook values", () => {
   assertEquals(f["smaller"](gv(40), 50), 1);
   assertEquals(f["equal"](gv(50), 50), 1);
   assertEquals(f["equal"](gv(51), 50), 0);
+});
+
+Deno.test("is_released: reflects the explicit is_released field", () => {
+  const f = fns();
+  assertEquals(f["is_released"](gv(80, 100, { is_released: true })), true);
+  assertEquals(f["is_released"](gv(80, 100, { is_released: false })), false);
+});
+
+Deno.test("is_released: ignores the raw `released` field", () => {
+  const f = fns();
+  // A staff-only or calculated cell can carry released=true while students cannot see it, so the
+  // raw row flag never counts; only the is_released the value builders set does.
+  assertEquals(f["is_released"](gv(80, 100, { released: true })), false);
+  assertEquals(f["is_released"](gv(80, 100, { released: true, is_released: false })), false);
+  assertEquals(f["is_released"](gv(80, 100, { released: false, is_released: true })), true);
+});
+
+Deno.test("is_released: non-gradebook operands (bare numbers) are not released", () => {
+  const f = fns();
+  assertEquals(f["is_released"](42), false);
+  assertEquals(f["is_released"](undefined), false);
+});
+
+Deno.test("is_released: array operand (e.g. gradebook_columns glob) is released iff all elements are", () => {
+  const f = fns();
+  // All released → true.
+  assertEquals(f["is_released"]([gv(80, 100, { is_released: true }), gv(90, 100, { is_released: true })]), true);
+  // Any unreleased element → false (no longer silently false for the whole array).
+  assertEquals(f["is_released"]([gv(80, 100, { is_released: true }), gv(90, 100, { is_released: false })]), false);
+  // Empty array is vacuously released.
+  assertEquals(f["is_released"]([]), true);
+});
+
+Deno.test("is_released: dense-matrix operand maps element-wise", () => {
+  const f = fns();
+  assertEquals(
+    f["is_released"](
+      matrix([gv(80, 100, { is_released: true }), gv(90, 100, { is_released: true })] as unknown as number[])
+    ),
+    true
+  );
+  assertEquals(
+    f["is_released"](
+      matrix([gv(80, 100, { is_released: true }), gv(90, 100, { is_released: false })] as unknown as number[])
+    ),
+    false
+  );
+});
+
+Deno.test("is_released: usable as a case_when condition", () => {
+  const f = fns();
+  const table = (rows: [boolean, number][]) => ({ toArray: () => rows });
+  // released → take the real score branch; otherwise fall through to 0.
+  assertEquals(
+    f["case_when"](
+      table([
+        [f["is_released"](gv(90, 100, { is_released: true })) as boolean, 90],
+        [true, 0]
+      ])
+    ),
+    90
+  );
+  assertEquals(
+    f["case_when"](
+      table([
+        [f["is_released"](gv(90, 100, { is_released: false })) as boolean, 90],
+        [true, 0]
+      ])
+    ),
+    0
+  );
 });
 
 Deno.test("case_when: returns the first matching branch's result (curving)", () => {
@@ -172,4 +242,69 @@ Deno.test("pickPreferred: with no base override, the override-row value is used"
 Deno.test("pickPreferred: falls back to base when no override row exists", () => {
   const r = pickPreferredGradebookValue(undefined, dep(80, null));
   assertEquals(r?.score, 80);
+});
+
+// --- H-5: single-column gradebook_columns("slug") and extractFinalScore ---
+
+Deno.test("extractFinalScore: unwraps single GradebookExpressionValue and ResultSet", () => {
+  assertEquals(extractFinalScore(gv(17.75, 20)), { score: 17.75 });
+  assertEquals(extractFinalScore({ entries: [gv(17.75, 20)] }), { score: 17.75 });
+  assertEquals(extractFinalScore(gv(0, 20)), { score: 0 });
+  assertEquals(extractFinalScore(gv(null, 20, { is_missing: true })), { score: null });
+  assertEquals(extractFinalScore(undefined), { score: null });
+  assertEquals(extractFinalScore(null), { score: null });
+  assertEquals(extractFinalScore(42.5), { score: 42.5 });
+  assertEquals(extractFinalScore(true), { score: 1 });
+  assertEquals(extractFinalScore(false), { score: 0 });
+  assertEquals(extractFinalScore(NaN), { score: null });
+  assertEquals(extractFinalScore(Infinity), { score: null });
+});
+
+Deno.test("extractFinalScore: flags non-scalar arrays/matrices and strings as errors", () => {
+  const arrResult = extractFinalScore([gv(10), gv(20)]);
+  assertEquals(arrResult.score, null);
+  assertMatch(arrResult.error ?? "", /list of values/i);
+
+  const strResult = extractFinalScore("A+");
+  assertEquals(strResult.score, null);
+  assertMatch(strResult.error ?? "", /numeric score/i);
+});
+
+Deno.test("sum: accepts a single GradebookExpressionValue and missing/undefined without throwing", () => {
+  const f = fns();
+  assertEquals(f["sum"](ctx, gv(17.75, 20)), 17.75);
+  assertEquals(f["sum"](ctx, gv(null, 20, { is_missing: true })), 0);
+  assertEquals(f["sum"](ctx, undefined), undefined);
+  assertEquals(f["sum"](ctx, null), undefined);
+  // Plain scalar numbers are still rejected as non-array values.
+  assertThrows(() => f["sum"](ctx, 930), Error, "Sum called with non-array value");
+});
+
+Deno.test("mean / countif / drop_lowest: accept a single GradebookExpressionValue", () => {
+  const f = fns();
+  assertEquals(f["mean"](ctx, gv(17.75, 20), true), 88.75);
+  assertEquals(f["mean"](ctx, undefined, true), undefined);
+  assertThrows(() => f["mean"](ctx, 930, true), Error, "Mean called with non-matrix value");
+
+  // deno-lint-ignore no-explicit-any
+  assertEquals(
+    f["countif"](ctx, gv(17.75, 20), (v: any) => (v.score ?? 0) > 10),
+    1
+  );
+  // deno-lint-ignore no-explicit-any
+  assertEquals(
+    f["countif"](ctx, gv(5, 20), (v: any) => (v.score ?? 0) > 10),
+    0
+  );
+  assertThrows(
+    () =>
+      // deno-lint-ignore no-explicit-any
+      f["countif"](ctx, 930, (_v: any) => true),
+    Error,
+    "Countif called with non-array value"
+  );
+
+  assertEquals((f["drop_lowest"](ctx, gv(17.75, 20), 0) as unknown[]).length, 1);
+  assertEquals((f["drop_lowest"](ctx, gv(17.75, 20), 1) as unknown[]).length, 0);
+  assertThrows(() => f["drop_lowest"](ctx, 930, 1), Error, "Drop_lowest called with non-matrix value");
 });
