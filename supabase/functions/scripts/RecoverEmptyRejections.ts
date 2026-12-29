@@ -104,7 +104,7 @@
  *     the revision is gone, --skip-handout <sha> compares against its stored hash as is; a push based
  *     on that revision that changed nothing may then be recovered.
  *   - too_large: ingestion's size limits come from this process's environment
- *     (MAX_SUBMISSION_ZIP_MB, MAX_SUBMISSION_UNZIPPED_MB), printed on the first line. The webhook
+ *     (MAX_SUBMISSION_ZIP_MB, MAX_SUBMISSION_UNZIPPED_MB), printed near the top of the output. The webhook
  *     accepted these pushes' size, so a too_large result means the limits here are lower than the
  *     edge runtime's; set them to match and rerun. Any files written are cleared and the row stays
  *     rejected. The dry run checks the zip and per-file limits but not the total unzipped size.
@@ -254,6 +254,10 @@ export function parseArgs(argv: string[]): ParsedArgs {
     }
   }
   if (opts.assignmentId === undefined) throw new Error(USAGE);
+  // Settling held submitters is a per-repository decision made with staff, never assignment-wide.
+  if (opts.keepActiveWhenGraded && opts.repo === undefined) {
+    throw new Error("--keep-active-when-graded requires --repo <owner>/<repo>");
+  }
   return opts as ParsedArgs;
 }
 

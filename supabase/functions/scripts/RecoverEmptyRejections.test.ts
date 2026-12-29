@@ -477,12 +477,26 @@ Deno.test("parseArgs: dry run by default; --apply and --repo in either form", ()
 });
 
 Deno.test("parseArgs: --keep-active-when-graded, and --skip-handout repeated in either form", () => {
-  assertEquals(parseArgs(["42", "--keep-active-when-graded", "--skip-handout", SHA_A, `--skip-handout=${SHA_B}`]), {
-    assignmentId: 42,
-    apply: false,
-    keepActiveWhenGraded: true,
-    skipHandouts: [SHA_A, SHA_B]
-  });
+  assertEquals(
+    parseArgs([
+      "42",
+      "--repo",
+      "org/repo",
+      "--keep-active-when-graded",
+      "--skip-handout",
+      SHA_A,
+      `--skip-handout=${SHA_B}`
+    ]),
+    {
+      assignmentId: 42,
+      apply: false,
+      repo: "org/repo",
+      keepActiveWhenGraded: true,
+      skipHandouts: [SHA_A, SHA_B]
+    }
+  );
+  // Settling held submitters is per repository, never assignment-wide.
+  assertThrows(() => parseArgs(["42", "--keep-active-when-graded", "--apply"]), Error, "requires --repo");
 });
 
 Deno.test("parseArgs: a bad --repo, --skip-handout or assignment id fails instead of widening the run", () => {
