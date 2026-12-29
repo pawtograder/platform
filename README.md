@@ -72,11 +72,12 @@ For development work that requires changes to the database schema or backend fun
      --override-name auth.service_role_key=SUPABASE_SERVICE_ROLE_KEY >> .env.local
    npx supabase status -o env --override-name api.url=SUPABASE_URL |
      grep '^SUPABASE_URL=' >> .env.local
+   printf '%s\n' NEXT_PUBLIC_PAWTOGRADER_WEB_URL=http://localhost:3000 ENABLE_SIGNUPS=true >> .env.local
    ```
 
-   `--override-name` renames each value once, so the API URL needs the second command to also land under the server-side name `SUPABASE_URL`.
+   `--override-name` renames each value once, so the API URL needs the second command to also land under the server-side name `SUPABASE_URL`. The last command adds the web URL and signup flag, which `supabase status` does not report.
 
-   This appends rather than replaces, so delete any earlier copies of those keys from `.env.local` afterwards.
+   This appends rather than replaces, so delete any earlier copies of these keys from `.env.local` afterwards. A `.env.local` copied from `.env.local.staging` already sets `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` and `NEXT_PUBLIC_PAWTOGRADER_WEB_URL`, pointed at staging.
 
    > Security: Never expose `SUPABASE_SERVICE_ROLE_KEY` to the browser or commit it. Keep it in server-only code and CI secrets.
 
