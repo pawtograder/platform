@@ -1,12 +1,20 @@
 "use client";
 
+import { Alert } from "@/components/ui/alert";
 import { toaster } from "@/components/ui/toaster";
 import { useClassProfiles } from "@/hooks/useClassProfiles";
 import { useCourseController, useStudentRoster } from "@/hooks/useCourseController";
 import { getScore, useGradebookColumns, useGradebookController } from "@/hooks/useGradebook";
 import { createClient } from "@/utils/supabase/client";
+import {
+  buildScoreUpdates,
+  importColumnsWithRollback,
+  resolveStudentRows,
+  type DuplicateStudentRows,
+  type ImportPreviewStudent
+} from "@/lib/gradebookCsvImport";
 import { GradebookColumn, UserProfile } from "@/utils/supabase/DatabaseTypes";
-import { Box, Button, Dialog, HStack, Icon, NativeSelect, Portal, Table, Text, VStack } from "@chakra-ui/react";
+import { Box, Button, Dialog, HStack, Icon, List, NativeSelect, Portal, Table, Text, VStack } from "@chakra-ui/react";
 import * as Sentry from "@sentry/nextjs";
 import { parse } from "csv-parse/browser/esm/sync";
 import { useCallback, useEffect, useState } from "react";
@@ -24,17 +32,13 @@ type ImportJob = {
   filename: string;
 };
 
-type PreviewStudent = {
-  identifier: string;
-  oldValue: string | number | null;
-  newValue: string | number | null;
+type PreviewStudent = ImportPreviewStudent & {
   fullRow: string[]; // Full CSV row data
 };
 
 type PreviewCol = {
   name: string;
   isNew: boolean;
-  newColId?: number;
   existingCol: GradebookColumn | null;
   students: PreviewStudent[];
   maxScore?: number;
@@ -45,6 +49,7 @@ type PreviewData = {
   idCol: number;
   previewCols: PreviewCol[];
   csvHeaders: string[]; // Full CSV headers for display
+  duplicates: DuplicateStudentRows[]; // Students on more than one CSV row; the last row is imported
 };
 
 export default function ImportGradebookColumns() {
@@ -80,145 +85,115 @@ export default function ImportGradebookColumns() {
     const existingColumnsNotFromHook = [...gradebookController.gradebook_columns.rows];
     try {
       const touchedGradebookColumnIds = new Set<number>();
-      // 1. For new columns, insert them and get their IDs
+      // 1. Create the new columns, then import the scores. If anything after the first insert
+      //    fails, importColumnsWithRollback deletes the columns this attempt created (#1393).
       const newCols = previewData.previewCols.filter((col) => col.isNew);
       let sortOrder = existingColumnsNotFromHook.length;
-      for (const col of newCols) {
-        const randomChars = Math.random().toString(36).substring(2, 10);
-        const slug =
-          col.name
-            .toLowerCase()
-            .replace(/[^a-z0-9]+/g, "-")
-            .replace(/(^-|-$)/g, "") +
-          "-" +
-          randomChars;
-        const maxScore = col.maxScore ?? 100;
+      const { preservedGradesCount, updatesPayload, createdColumnIds } = await importColumnsWithRollback({
+        newColumns: newCols,
+        createColumn: async (col) => {
+          const randomChars = Math.random().toString(36).substring(2, 10);
+          const slug =
+            col.name
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, "-")
+              .replace(/(^-|-$)/g, "") +
+            "-" +
+            randomChars;
+          const maxScore = col.maxScore ?? 100;
 
-        const insertObj = {
-          name: col.name,
-          gradebook_id: gradebookController.gradebook_id,
-          class_id: gradebookController.class_id,
-          external_data: {
-            source: "csv",
-            fileName: importJob?.filename,
-            date: new Date().toISOString(),
-            creator: private_profile_id
-          },
-          max_score: maxScore,
-          description: null,
-          dependencies: null,
-          slug,
-          sort_order: sortOrder++
-        };
-        const { data, error } = await supabase.from("gradebook_columns").insert(insertObj).select().single();
-        if (error) {
-          throw new Error(error.message);
-        }
-        col.newColId = data.id;
-        touchedGradebookColumnIds.add(data.id);
-      }
-      // 1b. For each OLD column that was created by an import, update its expression to refer to the new file
-      await Promise.all(
-        existingColumnsNotFromHook
-          .filter(
-            (c) =>
-              previewData.previewCols.some((pc) => pc.existingCol?.id === c.id) &&
-              c.external_data &&
-              typeof c.external_data === "object" &&
-              "source" in c.external_data &&
-              c.external_data["source"] === "csv"
-          )
-          .map(async (col) => {
-            const { error } = await supabase
-              .from("gradebook_columns")
-              .update({
-                external_data: {
-                  source: "csv",
-                  fileName: importJob?.filename,
-                  date: new Date().toLocaleDateString(),
-                  creator: private_profile_id
+          const insertObj = {
+            name: col.name,
+            gradebook_id: gradebookController.gradebook_id,
+            class_id: gradebookController.class_id,
+            external_data: {
+              source: "csv",
+              fileName: importJob?.filename,
+              date: new Date().toISOString(),
+              creator: private_profile_id
+            },
+            max_score: maxScore,
+            description: null,
+            dependencies: null,
+            slug,
+            sort_order: sortOrder++
+          };
+          const { data, error } = await supabase.from("gradebook_columns").insert(insertObj).select().single();
+          if (error) {
+            throw new Error(error.message);
+          }
+          return data.id;
+        },
+        deleteColumn: async (columnId) => {
+          // gradebook_column_students has no ON DELETE CASCADE, so remove the cells first, as the
+          // Delete Column dialog does.
+          const { error: cellsError } = await supabase
+            .from("gradebook_column_students")
+            .delete()
+            .eq("gradebook_column_id", columnId);
+          if (cellsError) throw new Error(cellsError.message);
+          const { error, count } = await supabase
+            .from("gradebook_columns")
+            .delete({ count: "exact" })
+            .eq("id", columnId);
+          if (error) throw new Error(error.message);
+          // RLS refuses a delete by matching no rows rather than by failing.
+          if (count === 0) throw new Error("the delete was refused");
+        },
+        importScores: async (createdIds) => {
+          // 1b. For each OLD column that was created by an import, update its expression to refer to the new file
+          await Promise.all(
+            existingColumnsNotFromHook
+              .filter(
+                (c) =>
+                  previewData.previewCols.some((pc) => pc.existingCol?.id === c.id) &&
+                  c.external_data &&
+                  typeof c.external_data === "object" &&
+                  "source" in c.external_data &&
+                  c.external_data["source"] === "csv"
+              )
+              .map(async (col) => {
+                const { error } = await supabase
+                  .from("gradebook_columns")
+                  .update({
+                    external_data: {
+                      source: "csv",
+                      fileName: importJob?.filename,
+                      date: new Date().toLocaleDateString(),
+                      creator: private_profile_id
+                    }
+                  })
+                  .eq("id", col.id);
+                if (error) {
+                  throw new Error(error.message);
                 }
+                touchedGradebookColumnIds.add(col.id);
+                return true;
               })
-              .eq("id", col.id);
-            if (error) {
-              throw new Error(error.message);
-            }
-            touchedGradebookColumnIds.add(col.id);
-            return true;
-          })
-      );
-      // 2. Build a single batched payload and call RPC to update scores server-side
-      let preservedGradesCount = 0;
-      const updatesPayload = previewData.previewCols
-        .map((col) => {
-          const colId = col.isNew ? col.newColId : col.existingCol?.id;
-          if (!colId) return null;
-          const entries = col.students
-            .map((s) => {
-              let studentPrivateProfileId: string | null = null;
-              // Trim identifier for lookup (should already be trimmed, but ensure it)
-              const trimmedIdentifier = (s.identifier ?? "").trim();
-              if (previewData.idType === "email") {
-                // Normalize email for comparison (lowercase, trimmed)
-                const normalizedEmail = trimmedIdentifier.toLowerCase();
-                studentPrivateProfileId =
-                  courseController
-                    .getRosterWithUserInfo()
-                    .data.find((r) => r.users.email?.trim().toLowerCase() === normalizedEmail)?.private_profile_id ??
-                  null;
-              } else if (previewData.idType === "sid") {
-                const sid = parseInt(trimmedIdentifier, 10);
-                if (!isNaN(sid) && isFinite(sid) && sid > 0) {
-                  studentPrivateProfileId = courseController.getProfileBySisId(sid)?.id ?? null;
-                }
-              }
-              if (!studentPrivateProfileId) return null;
-              // Determine new score - trim before converting
-              let newScore: number | null = null;
-              const trimmedNewValue = (s.newValue ?? "").toString().trim();
-              if (trimmedNewValue !== "" && !isNaN(Number(trimmedNewValue))) {
-                newScore = Number(trimmedNewValue);
-              }
-              // Determine old score (effective)
-              let oldScore: number | null = null;
-              const trimmedOldValue = (s.oldValue ?? "").toString().trim();
-              if (trimmedOldValue !== "" && !isNaN(Number(trimmedOldValue))) {
-                oldScore = Number(trimmedOldValue);
-              }
+          );
+          // 2. Build a single batched payload from the same student rows the preview showed, and
+          //    call the RPC to update scores server-side.
+          const { updates, preservedGradesCount } = buildScoreUpdates(
+            previewData.previewCols.map((col) => ({
+              columnId: col.isNew ? createdIds.get(col) : col.existingCol?.id,
+              students: col.students
+            }))
+          );
 
-              // Preserve existing grades: if student has a grade but no new value in import, skip updating
-              if (newScore === null && oldScore !== null) {
-                preservedGradesCount++;
-                return null; // Skip this update - preserve existing grade
-              }
+          if (updates.length > 0) {
+            const { error: rpcError } = await supabase.rpc("import_gradebook_scores", {
+              p_class_id: gradebookController.class_id,
+              p_updates: updates
+            });
+            if (rpcError) throw new Error(rpcError.message);
+          }
+          return { preservedGradesCount, updatesPayload: updates, createdColumnIds: Array.from(createdIds.values()) };
+        }
+      });
 
-              // Skip no-ops: both null/empty or numerically equal
-              const bothNull = newScore === null && oldScore === null;
-              const bothEqual = newScore !== null && oldScore !== null && Number(newScore) === Number(oldScore);
-              if (bothNull || bothEqual) return null;
-              return { student_id: studentPrivateProfileId, score: newScore };
-            })
-            .filter((e): e is { student_id: string; score: number | null } => e !== null);
-          if (entries.length === 0) return null;
-          return { gradebook_column_id: colId, entries };
-        })
-        .filter(
-          (
-            u
-          ): u is {
-            gradebook_column_id: number;
-            entries: { student_id: string; score: number | null }[];
-          } => u !== null
-        );
-
-      if (updatesPayload.length > 0) {
-        const { error: rpcError } = await supabase.rpc("import_gradebook_scores", {
-          p_class_id: gradebookController.class_id,
-          p_updates: updatesPayload
-        });
-        if (rpcError) throw new Error(rpcError.message);
+      for (const id of createdColumnIds) {
+        touchedGradebookColumnIds.add(id);
       }
-
       for (const u of updatesPayload) {
         touchedGradebookColumnIds.add(u.gradebook_column_id);
       }
@@ -268,7 +243,6 @@ export default function ImportGradebookColumns() {
     gradebookController.class_id,
     private_profile_id,
     importJob?.filename,
-    courseController,
     gradebookController.gradebook_columns
   ]);
   const importFile = useCallback((file: File) => {
@@ -651,6 +625,29 @@ export default function ImportGradebookColumns() {
                           // Build a map of identifier -> row
                           const idCol = studentIdentifierCol ?? 0;
                           const idType = studentIdentifierType;
+                          // One row per student, shared by every column, so the preview shows the
+                          // values the import saves (#979).
+                          const resolveStudent = (identifier: string): string | null => {
+                            if (idType === "email") {
+                              // Normalize email for comparison (lowercase, trimmed)
+                              const normalizedEmail = identifier.toLowerCase();
+                              return (
+                                courseController
+                                  .getRosterWithUserInfo()
+                                  .data.find((r) => r.users.email?.trim().toLowerCase() === normalizedEmail)
+                                  ?.private_profile_id ?? null
+                              );
+                            }
+                            const sid = parseInt(identifier, 10);
+                            if (isNaN(sid) || !isFinite(sid) || sid <= 0) return null;
+                            return courseController.getProfileBySisId(sid)?.id ?? null;
+                          };
+                          const { rows: studentRows, duplicates } = resolveStudentRows(
+                            dataRows,
+                            idCol,
+                            idType,
+                            resolveStudent
+                          );
                           // Build a list of columns to import (excluding ignored and identifier)
                           const importCols = header
                             .map((col, idx) => ({
@@ -668,37 +665,20 @@ export default function ImportGradebookColumns() {
                               col.name = col.name + ` (Imported ${new Date().toLocaleDateString()})`;
                             }
                             // For each student, get identifier and new value
-                            const students = dataRows.map((row) => {
-                              // Trim identifier and newValue from CSV
-                              const identifier = (row[idCol] ?? "").trim();
-                              const newValue = (row[col.idx] ?? "").trim();
-                              let studentPrivateProfileId: string | null = null;
-                              if (idType === "email") {
-                                // Normalize email for comparison (lowercase, trimmed)
-                                const normalizedEmail = identifier.toLowerCase();
-                                studentPrivateProfileId =
-                                  courseController
-                                    .getRosterWithUserInfo()
-                                    .data.find((r) => r.users.email?.trim().toLowerCase() === normalizedEmail)
-                                    ?.private_profile_id ?? null;
-                              } else if (idType === "sid") {
-                                const sid = parseInt(identifier, 10);
-                                if (isNaN(sid)) {
-                                  studentPrivateProfileId = null;
-                                } else {
-                                  studentPrivateProfileId = courseController.getProfileBySisId(sid)?.id ?? null;
+                            const students = studentRows.map(
+                              ({ identifier, privateProfileId, row }): PreviewStudent => {
+                                const newValue = (row[col.idx] ?? "").trim();
+                                let oldValue = null;
+                                if (existingCol && privateProfileId) {
+                                  const found = gradebookController.getGradebookColumnStudent(
+                                    existingCol.id,
+                                    privateProfileId
+                                  );
+                                  oldValue = getScore(found) ?? null;
                                 }
+                                return { identifier, privateProfileId, oldValue, newValue, fullRow: row };
                               }
-                              let oldValue = null;
-                              if (existingCol && studentPrivateProfileId) {
-                                const found = gradebookController.getGradebookColumnStudent(
-                                  existingCol.id,
-                                  studentPrivateProfileId
-                                );
-                                oldValue = getScore(found) ?? null;
-                              }
-                              return { identifier, oldValue, newValue, fullRow: row };
-                            });
+                            );
                             return {
                               name: col.name,
                               isNew: col.mapping === "new",
@@ -711,7 +691,8 @@ export default function ImportGradebookColumns() {
                             idType,
                             idCol,
                             previewCols,
-                            csvHeaders: header
+                            csvHeaders: header,
+                            duplicates
                           });
                           setStep(3);
                         }}
@@ -1000,6 +981,29 @@ export default function ImportGradebookColumns() {
 
                       return (
                         <VStack align="stretch" gap={2}>
+                          {previewData.duplicates.length > 0 && (
+                            <Alert
+                              status="warning"
+                              data-testid="gradebook-import-duplicate-warning"
+                              title={
+                                previewData.duplicates.length === 1
+                                  ? "1 student appears on more than one row"
+                                  : `${previewData.duplicates.length} students appear on more than one row`
+                              }
+                            >
+                              <Text>
+                                Only the last row for each student is imported, for every column. The other rows are
+                                ignored, and this preview shows the values from the last row. Row 1 is the header.
+                              </Text>
+                              <List.Root ps={4} mt={1}>
+                                {previewData.duplicates.map((d) => (
+                                  <List.Item key={d.usedRowNumber}>
+                                    {d.identifier}: rows {d.rowNumbers.join(", ")}; using row {d.usedRowNumber}
+                                  </List.Item>
+                                ))}
+                              </List.Root>
+                            </Alert>
+                          )}
                           <Box overflowX="auto">
                             <Table.Root width="100%" variant="outline" style={{ tableLayout: "fixed" }}>
                               <Table.Header>
