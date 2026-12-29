@@ -5,6 +5,7 @@
  *   pawtograder reviews list --assignment <identifier> --class <identifier> [--status pending] [--json]
  *   pawtograder reviews assign --assignment <identifier> --class <identifier> --due-date 2026-09-01 [--by-part]
  *   pawtograder reviews assign --assignment <identifier> --class <identifier> --due-date 2026-09-01 --file drafts.json
+ *   pawtograder reviews assign --assignment <identifier> --class <identifier> --due-date 2026-09-01 --csv graders.csv [--dry-run]
  */
 
 import * as fs from "fs";
@@ -38,6 +39,74 @@ function readDraftManifest(filePath: string): unknown {
         '   Expected an array of {"assignee_profile_id": "...", "submission_id": 1, "rubric_part_id": null}'
     );
   }
+}
+
+/** Reads a `--csv` file. Parsing and resolution happen on the server, shared with the web page. */
+function readCsvFile(filePath: string): string {
+  if (!fs.existsSync(filePath)) {
+    throw new CLIError(`CSV file not found: ${filePath}`);
+  }
+  try {
+    return fs.readFileSync(filePath, "utf-8");
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new CLIError(`Failed to read ${filePath}: ${msg}`);
+  }
+}
+
+interface CsvRowReport {
+  line: number;
+  student_email: string;
+  grader_email: string;
+  rubric_part: string | null;
+  status: "ready" | "duplicate" | "already_assigned" | "error";
+  errors: string[];
+  warnings: string[];
+  submission_id: number | null;
+  rubric_part_name: string | null;
+}
+
+/** Prints the per-row outcome of a `--csv` run. Returns whether any row had an error. */
+function printCsvReport(csv: {
+  rows: CsvRowReport[];
+  summary: { rows: number; ready: number; duplicate: number; already_assigned: number; error: number };
+  ignored_columns: string[];
+}): boolean {
+  if (csv.ignored_columns.length > 0) {
+    logger.warning(`Ignored column(s): ${csv.ignored_columns.join(", ")}`);
+  }
+  const label: Record<CsvRowReport["status"], string> = {
+    ready: "assign",
+    duplicate: "duplicate",
+    already_assigned: "already assigned",
+    error: "ERROR"
+  };
+  printTable(
+    ["Line", "Student", "Grader", "Part", "Submission", "Outcome", "Details"],
+    csv.rows.map((row) => [
+      row.line,
+      row.student_email,
+      row.grader_email,
+      row.rubric_part_name ?? row.rubric_part ?? "(whole rubric)",
+      row.submission_id,
+      label[row.status],
+      truncate([...row.errors, ...row.warnings].join("; "), 100)
+    ])
+  );
+  logger.blank();
+  const { summary } = csv;
+  logger.info(
+    `CSV rows: ${summary.rows} — to assign: ${summary.ready}, already assigned: ${summary.already_assigned}, ` +
+      `duplicates: ${summary.duplicate}, errors: ${summary.error}`
+  );
+  const failed = csv.rows.filter((row) => row.status === "error");
+  if (failed.length > 0) {
+    logger.warning(`${failed.length} row(s) were not assigned:`);
+    for (const row of failed) {
+      for (const message of row.errors) logger.info(`  line ${row.line}: ${message}`);
+    }
+  }
+  return failed.length > 0;
 }
 
 export const builder = (yargs: Argv) => {
@@ -197,15 +266,25 @@ export const builder = (yargs: Argv) => {
               describe: "JSON manifest of explicit assignments, instead of round-robin allocation",
               type: "string"
             })
+            .option("csv", {
+              describe:
+                "CSV of student_email,grader_email[,rubric_part] rows (header required; rubric_part is a part " +
+                "name or id, omitted for the whole rubric). Group submissions are assigned once.",
+              type: "string"
+            })
             .option("dry-run", {
               describe: "Show what would be assigned without writing anything",
               type: "boolean",
               default: false
             })
             .check((argv) => {
-              if (argv.file && (argv.grader || argv.byPart || argv.includeNonSubmitters)) {
+              if (argv.file && argv.csv) {
+                throw new Error("--file and --csv cannot be combined; pass one or the other");
+              }
+              const explicit = argv.file ? "--file" : argv.csv ? "--csv" : null;
+              if (explicit && (argv.grader || argv.byPart || argv.includeNonSubmitters)) {
                 throw new Error(
-                  "--file supplies explicit assignments; it cannot be combined with --grader, --by-part, " +
+                  `${explicit} supplies explicit assignments; it cannot be combined with --grader, --by-part, ` +
                     "or --include-non-submitters"
                 );
               }
@@ -232,6 +311,8 @@ export const builder = (yargs: Argv) => {
 
           if (args.file) {
             params.drafts = readDraftManifest(args.file as string);
+          } else if (args.csv) {
+            params.csv = readCsvFile(args.csv as string);
           } else {
             if (args.grader) params.graders = args.grader as string[];
             params.by_part = args.byPart as boolean;
@@ -239,6 +320,11 @@ export const builder = (yargs: Argv) => {
           }
 
           const data = await apiCall("reviews.assign", params);
+
+          // A CSV row that could not be assigned fails the command (exit code 1) even though the
+          // valid rows are still assigned, so a script notices.
+          const csvHadErrors = Boolean(data.csv && data.csv.summary.error > 0);
+          if (csvHadErrors) process.exitCode = 1;
 
           if (emitJson(args, data)) return;
 
@@ -251,6 +337,11 @@ export const builder = (yargs: Argv) => {
           logger.info(`Rubric ID: ${data.rubric_id}`);
           logger.info(`Due: ${data.due_date}`);
           logger.blank();
+
+          if (data.csv) {
+            printCsvReport(data.csv);
+            logger.blank();
+          }
 
           // `load` and this count cover new assignments only; the repointed ones are
           // reported separately below, because a grader keeping work they already had

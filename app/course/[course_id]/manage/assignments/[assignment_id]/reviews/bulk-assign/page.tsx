@@ -69,6 +69,7 @@ import ClearAssignmentsButton from "../ClearAssignmentsButton";
 import DragAndDropExample from "../dragAndDrop";
 import { DraftReviewAssignment, RubricWithParts, SubmissionWithGrading, UserRoleWithConflictsAndName } from "../page";
 import { compareAssigneeOptions, getAssigneeDisplayLabel } from "./assigneeOptions";
+import CsvAssignmentImport from "./CsvAssignmentImport";
 
 // Main Page Component
 export default function BulkAssignGradingPage() {
@@ -2218,6 +2219,18 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
           </VStack>
         </Fieldset.Content>
       </Fieldset.Root>
+
+      {/* Explicit grader-to-student assignments from a CSV, shared with `reviews assign --csv` */}
+      <CsvAssignmentImport
+        classId={Number(course_id)}
+        assignmentId={Number(assignment_id)}
+        rubric={selectedRubric}
+        gradingRoleIds={gradingRoleIds}
+        rolesReady={roleCapabilitiesReady && !roleCapabilitiesFailed}
+        timeZone={course.time_zone ?? "America/New_York"}
+        defaultDueDate={addDays(assignment.due_date, 7).toISOString()}
+        onAssigned={handleReviewAssignmentChange}
+      />
 
       {/* Submission Selection Section */}
       <Fieldset.Root borderColor="border.emphasized" borderWidth={1} borderRadius="md" p={2}>

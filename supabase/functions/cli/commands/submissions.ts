@@ -15,7 +15,7 @@ import type {
 import { getAdminClient } from "../utils/supabase.ts";
 import { classSummary, resolveAssignment, resolveClass } from "../utils/resolvers.ts";
 import { assertUserCanAccessClass, assertUserHasClassCapability, userHasClassCapability } from "../utils/auth.ts";
-import { pageAll } from "../utils/paging.ts";
+import { pageAll, UUID_IN_BATCH_SIZE } from "../utils/paging.ts";
 import { commentImportFailure } from "../utils/commentImportProgress.ts";
 import { decodeBase64Strict } from "../utils/base64.ts";
 import { gradingTotalForStudent } from "../utils/gradingTotals.ts";
@@ -1035,6 +1035,46 @@ interface SubmissionsListParams {
   include_non_submitters?: boolean;
 }
 
+/** Private profile id → the enrolled user's email and SIS id, for submissions.list. */
+async function loadStudentIdentities(
+  supabase: ReturnType<typeof getAdminClient>,
+  classId: number,
+  profileIds: Array<string | null>
+): Promise<Map<string, { email: string | null; sis_id: number | null }>> {
+  const ids = [...new Set(profileIds.filter((id): id is string => !!id))];
+  const userByProfile = new Map<string, string>();
+  for (let i = 0; i < ids.length; i += UUID_IN_BATCH_SIZE) {
+    const batch = ids.slice(i, i + UUID_IN_BATCH_SIZE);
+    const rows = await pageAll<{ private_profile_id: string; user_id: string }>(
+      () =>
+        supabase
+          .from("user_roles")
+          .select("private_profile_id, user_id")
+          .eq("class_id", classId)
+          .in("private_profile_id", batch)
+          .order("id", { ascending: true }),
+      "Failed to load student enrollments"
+    );
+    for (const row of rows) userByProfile.set(row.private_profile_id, row.user_id);
+  }
+  const userIds = [...new Set(userByProfile.values())];
+  const users = new Map<string, { email: string | null; sis_id: number | null }>();
+  for (let i = 0; i < userIds.length; i += UUID_IN_BATCH_SIZE) {
+    const batch = userIds.slice(i, i + UUID_IN_BATCH_SIZE);
+    const rows = await pageAll<{ user_id: string; email: string | null; sis_user_id: number | null }>(
+      () => supabase.from("users").select("user_id, email, sis_user_id").in("user_id", batch).order("user_id"),
+      "Failed to load student emails"
+    );
+    for (const row of rows) users.set(row.user_id, { email: row.email, sis_id: row.sis_user_id });
+  }
+  const out = new Map<string, { email: string | null; sis_id: number | null }>();
+  for (const [profileId, userId] of userByProfile) {
+    const user = users.get(userId);
+    if (user) out.set(profileId, user);
+  }
+  return out;
+}
+
 /**
  * submissions.list — the roster-plus-grades view the instructor submissions
  * page renders.
@@ -1115,6 +1155,14 @@ async function handleSubmissionsList(ctx: MCPAuthContext, params: Record<string,
   const truncated = rows.length > limit;
   if (truncated) rows.length = limit;
 
+  // Each row's student email and SIS id, for matching against an external roster (for example a
+  // `reviews assign --csv` file keyed on emails). The view carries neither.
+  const identityByProfile = await loadStudentIdentities(
+    supabase,
+    classData.id,
+    rows.map((r) => r.student_private_profile_id as string | null)
+  );
+
   // `total_score` on this view is the review's shared total. For rubrics with
   // individually graded or per-student-assigned parts, the authoritative figure
   // for a roster row is that student's entry in per_student_grading_totals (or
@@ -1123,6 +1171,8 @@ async function handleSubmissionsList(ctx: MCPAuthContext, params: Record<string,
   // students, so the resolved figure is exposed as student_total_score.
   const submissions = rows.map((r) => ({
     ...r,
+    email: identityByProfile.get(r.student_private_profile_id as string)?.email ?? null,
+    sis_id: identityByProfile.get(r.student_private_profile_id as string)?.sis_id ?? null,
     /**
      * The deadline this student is actually held to: the view's `late_due_date` is
      * `due_date` plus the `hours` of extension granted to them, not a separate grace

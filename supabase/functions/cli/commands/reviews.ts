@@ -35,6 +35,13 @@ import {
   type ExistingAssignmentRow
 } from "../utils/reviewAllocation.ts";
 import { resolveDueDate } from "../utils/zonedDate.ts";
+import {
+  parseAssignmentCsv,
+  resolveCsvAssignments,
+  type CsvResolution,
+  type CsvResolutionContext,
+  type CsvRosterEntry
+} from "../../_shared/csvReviewAssignment.ts";
 import { pageAll, UUID_IN_BATCH_SIZE } from "../utils/paging.ts";
 import { CLICommandError } from "../errors.ts";
 import type { AssignmentRow, CLIResponse } from "../types.ts";
@@ -69,6 +76,11 @@ interface ReviewsAssignParams {
   include_non_submitters?: boolean;
   /** Explicit assignment list, bypassing round-robin allocation. */
   drafts?: unknown;
+  /**
+   * CSV text with `student_email,grader_email[,rubric_part]` rows, resolved by the resolver the
+   * Bulk Assign Grading page uses (`_shared/csvReviewAssignment.ts`).
+   */
+  csv?: unknown;
   dry_run?: boolean;
 }
 
@@ -566,7 +578,33 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   /** The planned submissions, to check grading conflicts again for a retarget the RPC skipped. */
   let plannedSubmissions: Array<{ id: number; profile_id: string | null; assignment_group_id: number | null }> = [];
 
-  if (p.drafts !== undefined && p.drafts !== null) {
+  /** Per-row resolution of a `csv` request, returned so the operator sees every row's outcome. */
+  let csvReport: (CsvResolution & { ignored_columns: string[] }) | null = null;
+
+  if (p.csv !== undefined && p.csv !== null) {
+    if (p.drafts !== undefined && p.drafts !== null) {
+      throw new CLICommandError("csv and drafts cannot be combined; pass one or the other", 400);
+    }
+    if ((p.graders && p.graders.length > 0) || p.by_part === true || p.include_non_submitters === true) {
+      throw new CLICommandError(
+        "csv supplies explicit assignments; it cannot be combined with graders, by_part, or include_non_submitters",
+        400
+      );
+    }
+    if (typeof p.csv !== "string") throw new CLICommandError("csv must be the text of a CSV file", 400);
+
+    const parsed = parseAssignmentCsv(p.csv);
+    if (parsed.errors.length > 0) {
+      throw new CLICommandError(`The CSV could not be read:\n  ${parsed.errors.join("\n  ")}`, 400);
+    }
+    if (parsed.rows.length === 0) throw new CLICommandError("The CSV has a header but no rows", 400);
+
+    const context = await loadCsvResolutionContext(supabase, classData.id, assignment.id, rubricId, gradingRoleIds);
+    const resolution = resolveCsvAssignments(parsed.rows, context);
+    csvReport = { ...resolution, ignored_columns: parsed.ignored_columns };
+    drafts = resolution.drafts;
+    newDrafts = drafts;
+  } else if (p.drafts !== undefined && p.drafts !== null) {
     drafts = parseDraftManifest(p.drafts);
     newDrafts = drafts;
     if (drafts.length === 0) throw new CLICommandError("drafts is empty; nothing to assign", 400);
@@ -925,7 +963,9 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
      * overlapping review, as when automation assigned it after the plan was built.
      */
     stale_skipped: staleBlocked,
-    unassignable: allocation?.unassignable ?? []
+    unassignable: allocation?.unassignable ?? [],
+    /** Present for a `csv` request: every row's outcome, and the counts. */
+    csv: csvReport
   };
 
   if (p.dry_run === true) {
@@ -935,6 +975,20 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   if (drafts.length === 0) {
     // An empty plan has two very different causes, and reporting both as success made
     // automation treat a grading round that assigned nobody as a completed one.
+    if (csvReport) {
+      return {
+        success: true,
+        data: {
+          ...response,
+          dry_run: false,
+          result: null,
+          message:
+            csvReport.summary.error > 0
+              ? "Nothing to assign: no CSV row resolved to new work. See the row errors."
+              : "Nothing to assign: every CSV row is already assigned to its grader."
+        }
+      };
+    }
     const blocked = allocation?.unassignable ?? [];
     if (blocked.length > 0) {
       throw new CLICommandError(
@@ -1172,6 +1226,109 @@ function statusForRpcErrorCode(errorCode: string | undefined): number {
     default:
       return 500;
   }
+}
+
+/**
+ * Everything `resolveCsvAssignments` reads, loaded with the service-role client after the caller's
+ * `manage_review_assignments` capability has been checked. The Bulk Assign Grading page loads the
+ * same shape with the staff member's own client (`lib/csvReviewAssignmentContext.ts`).
+ */
+async function loadCsvResolutionContext(
+  supabase: ReturnType<typeof getAdminClient>,
+  classId: number,
+  assignmentId: number,
+  rubricId: number,
+  gradingRoleIds: Set<number>
+): Promise<CsvResolutionContext> {
+  const roles = await pageAll<{
+    private_profile_id: string;
+    user_id: string;
+    role: string;
+    disabled: boolean;
+    class_role_id: number | null;
+  }>(
+    () =>
+      supabase
+        .from("user_roles")
+        .select("private_profile_id, user_id, role, disabled, class_role_id")
+        .eq("class_id", classId)
+        .order("id", { ascending: true }),
+    "Failed to load class roster"
+  );
+
+  const userIds = [...new Set(roles.map((r) => r.user_id).filter((id): id is string => !!id))];
+  const users = new Map<string, { email: string | null; name: string | null }>();
+  for (let i = 0; i < userIds.length; i += UUID_IN_BATCH_SIZE) {
+    const batch = userIds.slice(i, i + UUID_IN_BATCH_SIZE);
+    const rows = await pageAll<{ user_id: string; email: string | null; name: string | null }>(
+      () => supabase.from("users").select("user_id, email, name").in("user_id", batch).order("user_id"),
+      "Failed to load user emails"
+    );
+    for (const row of rows) users.set(row.user_id, { email: row.email, name: row.name });
+  }
+  const roster: CsvRosterEntry[] = roles.map((r) => ({
+    ...r,
+    email: users.get(r.user_id)?.email ?? null,
+    name: users.get(r.user_id)?.name ?? null
+  }));
+
+  const activeSubmissions = await pageAll<{
+    id: number;
+    profile_id: string | null;
+    assignment_group_id: number | null;
+    ingestion_pending: boolean | null;
+  }>(
+    () =>
+      supabase
+        .from("submissions")
+        .select("id, profile_id, assignment_group_id, ingestion_pending")
+        .eq("assignment_id", assignmentId)
+        .eq("is_active", true)
+        .order("id", { ascending: true }),
+    "Failed to load submissions"
+  );
+
+  const groupMembers = await pageAll<{ assignment_group_id: number; profile_id: string }>(
+    () =>
+      supabase
+        .from("assignment_groups_members")
+        .select("assignment_group_id, profile_id")
+        .eq("assignment_id", assignmentId)
+        .order("id", { ascending: true }),
+    "Failed to load group members"
+  );
+
+  const gradingConflicts = await pageAll<{ grader_profile_id: string; student_profile_id: string }>(
+    () =>
+      supabase
+        .from("grading_conflicts")
+        .select("grader_profile_id, student_profile_id")
+        .eq("class_id", classId)
+        .order("id", { ascending: true }),
+    "Failed to load grading conflicts"
+  );
+
+  const { data: parts, error: partsError } = await supabase
+    .from("rubric_parts")
+    .select("id, name")
+    .eq("rubric_id", rubricId)
+    .order("ordinal", { ascending: true });
+  if (partsError) throw new CLICommandError(`Failed to load rubric parts: ${partsError.message}`, 500);
+
+  return {
+    roster,
+    gradingRoleIds,
+    activeSubmissions: activeSubmissions.map((s) => ({
+      id: s.id,
+      profile_id: s.profile_id,
+      assignment_group_id: s.assignment_group_id,
+      not_ready: s.ingestion_pending === true
+    })),
+    groupMembers,
+    gradingConflicts,
+    rubricParts: parts ?? [],
+    existing: await loadExistingCoverage(supabase, assignmentId, rubricId)
+  };
 }
 
 /**
