@@ -17,14 +17,21 @@ export type EmptySubmissionKind = "no_files" | "starter_code";
  * artifact, so zero files says nothing about whether the student did the work. Code assignments
  * with `repo_mode = 'no_submission'` are graded with no artifact by design, so they never count
  * either. Returns null while the files are not loaded (`submission_files` undefined).
+ *
+ * `artifactCount` is the number of `submission_artifacts` rows. A code submission with no files can
+ * still carry artifacts (for example from `submissions artifacts import`), and those are work a
+ * grader can look at, so such a submission is not `no_files`. It is still `starter_code` when
+ * ingestion set `is_empty_submission`.
  */
 export function emptySubmissionKind(
   submission: Pick<Submission, "is_empty_submission"> & { submission_files?: readonly unknown[] | null },
-  assignment: Pick<Assignment, "repo_mode"> & Partial<Pick<Assignment, "assignment_type">>
+  assignment: Pick<Assignment, "repo_mode"> & Partial<Pick<Assignment, "assignment_type">>,
+  { artifactCount = 0 }: { artifactCount?: number } = {}
 ): EmptySubmissionKind | null {
   if ((assignment.assignment_type ?? "code") !== "code") return null;
   if (assignment.repo_mode === "no_submission") return null;
-  if (Array.isArray(submission.submission_files) && submission.submission_files.length === 0) return "no_files";
+  if (Array.isArray(submission.submission_files) && submission.submission_files.length === 0 && artifactCount === 0)
+    return "no_files";
   if (submission.is_empty_submission) return "starter_code";
   return null;
 }

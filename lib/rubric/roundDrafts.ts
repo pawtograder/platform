@@ -1,6 +1,7 @@
 import { YamlRubricToHydratedRubric } from "@/lib/rubric/parse";
 import type { PointsValidationWarning } from "@/lib/rubric/pointsSanitize";
 import { resolveYamlReferencesForGui } from "@/lib/rubric/references";
+import { HydratedRubricToYamlRubric } from "@/lib/rubric/serialize";
 import type { HydratedRubric, YmlRubricType } from "@/utils/supabase/DatabaseTypes";
 import * as YAML from "yaml";
 
@@ -40,7 +41,7 @@ export function planServerRubricSync(args: {
 }
 
 /** Why a stashed source draft can't be reopened in the GUI editor without losing part of it. */
-export type SourceOnlyReason = "unparseable" | "negative_points" | "unresolved_references";
+export type SourceOnlyReason = "unparseable" | "negative_points" | "unresolved_references" | "non_string_names";
 
 export type StashedSourceDraft = {
   /**
@@ -112,6 +113,16 @@ export function hydrateSourceDraftForStash(args: {
   parsed.assignment_id = args.assignmentId;
   parsed.class_id = args.classId;
   parsed.review_round = args.reviewRound;
+  const badNames = nonStringNamePaths(parsed);
+  if (badNames.length > 0) {
+    return {
+      activeRubric: args.baseRubric,
+      sidebar: args.currentSidebar,
+      pointsWarnings: args.currentPointsWarnings,
+      sourceOnly: "non_string_names",
+      sourceOnlyDetail: badNames
+    };
+  }
   if (warnings.length > 0) {
     return {
       activeRubric: args.baseRubric,
@@ -146,6 +157,70 @@ export function hydrateSourceDraftForStash(args: {
   return { activeRubric: resolved, sidebar: resolved, pointsWarnings: [], sourceOnly: null, sourceOnlyDetail: [] };
 }
 
+/**
+ * Paths of the rubric, part, criterion and check names that are not strings. YAML hydration does
+ * not type-check them (`name: 123` or `name: [a]` arrive as a number or a list), and the GUI
+ * editor's `validateRubric` calls `.trim()` on each, so such a rubric would crash the GUI. The
+ * sidebar renders the same names, so the caller keeps the existing preview too.
+ */
+export function nonStringNamePaths(rubric: HydratedRubric): string[] {
+  const bad: string[] = [];
+  const isString = (v: unknown) => typeof v === "string";
+  if (!isString(rubric.name)) bad.push("name");
+  (rubric.rubric_parts ?? []).forEach((part, p) => {
+    if (!isString(part.name)) bad.push(`parts[${p}].name`);
+    (part.rubric_criteria ?? []).forEach((criterion, c) => {
+      if (!isString(criterion.name)) bad.push(`parts[${p}].criteria[${c}].name`);
+      (criterion.rubric_checks ?? []).forEach((check, k) => {
+        if (!isString(check.name)) bad.push(`parts[${p}].criteria[${c}].checks[${k}].name`);
+      });
+    });
+  });
+  return bad;
+}
+
+/**
+ * Whether a source-mode buffer differs from the saved rubric, for the unsaved-changes indicator.
+ * Both sides are serialized the same way and compared as text.
+ *
+ * The buffer's references hydrate into `yaml_references`, which the serializer ignores, so they are
+ * resolved onto `references` first. Without that, adding a reference to an otherwise unchanged
+ * rubric reads as clean and the round switch drops the draft. A reference that does not resolve
+ * can't be compared, so it counts as a change. Text that does not parse counts as a change too.
+ */
+export function sourceBufferDiffersFromSaved(args: {
+  value: string;
+  saved: HydratedRubric;
+  assignmentId: number;
+  /** The other rounds' rubrics, which cross-round references resolve against. */
+  otherRubrics: HydratedRubric[];
+}): boolean {
+  const { saved } = args;
+  try {
+    // Warnings ignored: this is a pure diff. YamlRubricToHydratedRubric absolutizes negatives, so
+    // a buffer holding `-5` against a saved `5` reports as unchanged; the source-mode warning
+    // banner is what tells the author their buffer needs fixing.
+    const { rubric: parsed } = YamlRubricToHydratedRubric(YAML.parse(args.value) as YmlRubricType, {
+      assignment_id: args.assignmentId,
+      is_private: false,
+      review_round: saved.review_round || "grading-review"
+    });
+    // Ensure consistent fields for comparison
+    parsed.review_round = saved.review_round;
+    parsed.assignment_id = saved.assignment_id;
+    parsed.class_id = saved.class_id;
+    parsed.id = saved.id;
+    const { rubric: current, errors } = resolveYamlReferencesForGui(parsed, {
+      otherRubrics: args.otherRubrics,
+      currentReviewRound: saved.review_round
+    });
+    if (errors.length > 0) return true;
+    return YAML.stringify(HydratedRubricToYamlRubric(saved)) !== YAML.stringify(HydratedRubricToYamlRubric(current));
+  } catch {
+    return true;
+  }
+}
+
 /** Toast text for a round reopened in source mode because its draft is `sourceOnly`. */
 export function sourceOnlyRestoreMessage(round: string, reason: SourceOnlyReason, detail: string[]): string {
   const why =
@@ -153,6 +228,8 @@ export function sourceOnlyRestoreMessage(round: string, reason: SourceOnlyReason
       ? `its unsaved YAML does not parse${detail[0] ? ` (${detail[0]})` : ""}`
       : reason === "negative_points"
         ? "its unsaved YAML has negative points, which the visual editor would change"
-        : `its unsaved YAML has references that don't resolve${detail.length > 0 ? ` (${detail.join(" ")})` : ""}`;
+        : reason === "non_string_names"
+          ? `its unsaved YAML has names that are not text${detail.length > 0 ? ` (${detail.join(", ")})` : ""}`
+          : `its unsaved YAML has references that don't resolve${detail.length > 0 ? ` (${detail.join(" ")})` : ""}`;
   return `The '${round}' rubric reopened in source mode because ${why}. Fix it there to keep editing visually; your text is unchanged.`;
 }

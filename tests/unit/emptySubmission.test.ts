@@ -70,3 +70,24 @@ describe("emptySubmissionGraderNotice", () => {
     expect(body).toMatch(/or points remain after it, apply deductions until each Deduct from total criterion is at 0/);
   });
 });
+
+// Codex P1: a code submission with no files can still have imported grading artifacts.
+describe("emptySubmissionKind with submission artifacts", () => {
+  it("does not flag a fileless submission that has artifacts", () => {
+    expect(
+      emptySubmissionKind({ is_empty_submission: false, submission_files: [] }, codeAssignment, { artifactCount: 2 })
+    ).toBeNull();
+  });
+
+  it("still flags a fileless submission with zero artifacts", () => {
+    expect(
+      emptySubmissionKind({ is_empty_submission: false, submission_files: [] }, codeAssignment, { artifactCount: 0 })
+    ).toBe("no_files");
+  });
+
+  it("still reports starter code when ingestion set is_empty_submission", () => {
+    expect(
+      emptySubmissionKind({ is_empty_submission: true, submission_files: [] }, codeAssignment, { artifactCount: 1 })
+    ).toBe("starter_code");
+  });
+});

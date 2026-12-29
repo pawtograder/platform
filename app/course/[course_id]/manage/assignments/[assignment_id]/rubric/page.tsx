@@ -88,6 +88,7 @@ import {
 import {
   hydrateSourceDraftForStash,
   planServerRubricSync,
+  sourceBufferDiffersFromSaved,
   sourceOnlyRestoreMessage,
   type SourceOnlyReason
 } from "@/lib/rubric/roundDrafts";
@@ -1397,39 +1398,18 @@ function InnerRubricPage() {
     }
 
     if (initialActiveRubricSnapshot) {
-      const snapshotAsYamlString = YAML.stringify(HydratedRubricToYamlRubric(initialActiveRubricSnapshot));
-      try {
-        const parsedValue = YAML.parse(value);
-        // Warnings ignored: this is a pure diff for the unsaved-changes indicator. Note what that
-        // means for negatives — YamlRubricToHydratedRubric absolutizes before returning, so a
-        // buffer holding `-5` against a saved `5` hydrates to `5` and reports as UNCHANGED. The
-        // Save button stays disabled, which is the right outcome (the save would be refused
-        // anyway) but is not what "changed" would suggest; the source-mode warning banner is what
-        // tells the author their buffer needs fixing.
-        const { rubric: currentEditorActiveRubric } = YamlRubricToHydratedRubric(parsedValue, {
-          assignment_id: Number(assignment_id),
-          is_private: false,
-          review_round: initialActiveRubricSnapshot.review_round || "grading-review"
-        });
-
-        // Ensure consistent fields for comparison
-        currentEditorActiveRubric.review_round = initialActiveRubricSnapshot.review_round;
-        currentEditorActiveRubric.assignment_id = initialActiveRubricSnapshot.assignment_id;
-        currentEditorActiveRubric.class_id = initialActiveRubricSnapshot.class_id;
-        currentEditorActiveRubric.id = initialActiveRubricSnapshot.id; // Important for diffing
-
-        const currentEditorAsYamlString = YAML.stringify(HydratedRubricToYamlRubric(currentEditorActiveRubric));
-        const changed = snapshotAsYamlString !== currentEditorAsYamlString;
-        setHasUnsavedChanges(changed);
-        if (activeReviewRound) setUnsavedStatusPerTab((prev) => ({ ...prev, [activeReviewRound]: changed }));
-      } catch {
-        setHasUnsavedChanges(true);
-        if (activeReviewRound) setUnsavedStatusPerTab((prev) => ({ ...prev, [activeReviewRound]: true }));
-      }
+      const changed = sourceBufferDiffersFromSaved({
+        value,
+        saved: initialActiveRubricSnapshot,
+        assignmentId: Number(assignment_id),
+        otherRubrics: allHydratedRubrics.filter((r) => r.review_round !== initialActiveRubricSnapshot.review_round)
+      });
+      setHasUnsavedChanges(changed);
+      if (activeReviewRound) setUnsavedStatusPerTab((prev) => ({ ...prev, [activeReviewRound]: changed }));
     } else {
       setHasUnsavedChanges(!!value);
     }
-  }, [value, initialActiveRubricSnapshot, activeReviewRound, assignment_id, viewMode]);
+  }, [value, initialActiveRubricSnapshot, activeReviewRound, assignment_id, viewMode, allHydratedRubrics]);
 
   useEffect(() => {
     if (!rubricPageRootElement) return;

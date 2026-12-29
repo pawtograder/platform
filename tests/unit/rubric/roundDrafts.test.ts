@@ -1,5 +1,13 @@
 import { findMissingNoSubmissionPenalty } from "@/lib/rubric/authoringWarnings";
-import { hydrateSourceDraftForStash, planServerRubricSync, sourceOnlyRestoreMessage } from "@/lib/rubric/roundDrafts";
+import {
+  hydrateSourceDraftForStash,
+  nonStringNamePaths,
+  planServerRubricSync,
+  sourceBufferDiffersFromSaved,
+  sourceOnlyRestoreMessage
+} from "@/lib/rubric/roundDrafts";
+import { YamlRubricToHydratedRubric } from "@/lib/rubric/parse";
+import * as YAML from "yaml";
 import { HydratedRubricToYamlRubric } from "@/lib/rubric/serialize";
 import type { PointsValidationWarning } from "@/lib/rubric/pointsSanitize";
 import type { HydratedRubric } from "@/utils/supabase/DatabaseTypes";
@@ -276,6 +284,25 @@ ${entry}`)
     expect(result.sidebar?.name).toBe("Draft grading");
   });
 
+  // Codex P2: YAML lets a name be a number or a list, and the GUI's validateRubric calls .trim() on it.
+  it.each([
+    ["the rubric", (y: string) => y.replace("name: Draft grading", "name: 2026"), "name"],
+    ["a part", (y: string) => y.replace("- name: Code", "- name: [Code]"), "parts[0].name"],
+    ["a criterion", (y: string) => y.replace("- name: Design", "- name: 7"), "parts[0].criteria[0].name"],
+    [
+      "a check",
+      (y: string) => y.replace("- name: Unclear naming", "- name: {a: b}"),
+      "parts[0].criteria[0].checks[0].name"
+    ]
+  ])("marks a draft whose %s name is not a string source-only", (_label, edit, path) => {
+    const result = stash(edit(draftYaml()));
+    expect(result.sourceOnly).toBe("non_string_names");
+    expect(result.sourceOnlyDetail).toEqual([path]);
+    expect(result.activeRubric).toBe(base);
+    expect(result.sidebar).toBe(staleSidebar);
+    expect(result.pointsWarnings).toBe(staleWarnings);
+  });
+
   it("treats an emptied buffer as a wiped rubric, as switching it to GUI mode does", () => {
     expect(stash("  \n")).toEqual({
       activeRubric: undefined,
@@ -301,6 +328,77 @@ ${entry}`)
   });
 });
 
+describe("nonStringNamePaths", () => {
+  it("returns nothing for a rubric whose names are all strings", () => {
+    expect(nonStringNamePaths(selfReview)).toEqual([]);
+  });
+});
+
+/**
+ * Codex P1: source mode's unsaved-changes check serialized the buffer without its references
+ * (they hydrate into yaml_references, which the serializer ignores), so a draft whose only edit
+ * added a reference read as clean and was dropped on the round switch.
+ */
+describe("sourceBufferDiffersFromSaved", () => {
+  const savedYaml = draftYaml();
+  const saved = (() => {
+    const { rubric } = YamlRubricToHydratedRubric(YAML.parse(savedYaml), {
+      assignment_id: 5,
+      is_private: false,
+      review_round: "grading-review"
+    });
+    return { ...rubric, id: 42, class_id: 3, assignment_id: 5, review_round: "grading-review" } as HydratedRubric;
+  })();
+  const differs = (value: string, otherRubrics: HydratedRubric[] = [selfReview]) =>
+    sourceBufferDiffersFromSaved({ value, saved, assignmentId: 5, otherRubrics });
+  const referencingCheck = `          - name: Unclear naming
+            is_annotation: true
+            max_annotations: 3
+            points: 2
+            references:
+              - review_round: self-review
+                part: Self
+                criterion: Reflection
+                check: Explained design
+`;
+  const withReference = savedYaml.replace(
+    /          - name: Unclear naming\n            is_annotation: true\n            max_annotations: 3\n            points: 2\n/,
+    referencingCheck
+  );
+
+  it("reports the unchanged buffer as clean", () => {
+    expect(withReference).not.toBe(savedYaml);
+    expect(differs(savedYaml)).toBe(false);
+  });
+
+  it("reports a buffer whose only edit adds a resolvable reference as changed", () => {
+    expect(differs(withReference)).toBe(true);
+  });
+
+  it("reports a buffer with a reference that does not resolve as changed", () => {
+    expect(differs(withReference, [])).toBe(true);
+  });
+
+  it("reports a buffer whose references match the saved rubric's as clean", () => {
+    const savedWithRef = structuredClone(saved);
+    savedWithRef.rubric_parts[0].rubric_criteria[0].rubric_checks[0].references = [
+      { id: 900, referenced_rubric_check_id: 11 }
+    ] as HydratedRubric["rubric_parts"][number]["rubric_criteria"][number]["rubric_checks"][number]["references"];
+    expect(
+      sourceBufferDiffersFromSaved({
+        value: withReference,
+        saved: savedWithRef,
+        assignmentId: 5,
+        otherRubrics: [selfReview]
+      })
+    ).toBe(false);
+  });
+
+  it("reports unparseable text as changed", () => {
+    expect(differs("name: [unclosed")).toBe(true);
+  });
+});
+
 describe("sourceOnlyRestoreMessage", () => {
   it("names the round and the reason, and says the text is unchanged", () => {
     expect(sourceOnlyRestoreMessage("grading-review", "unparseable", ["bad indent"])).toBe(
@@ -309,6 +407,9 @@ describe("sourceOnlyRestoreMessage", () => {
     expect(sourceOnlyRestoreMessage("self-review", "negative_points", [])).toMatch(/negative points/);
     expect(sourceOnlyRestoreMessage("meta-review", "unresolved_references", ["X: did not resolve."])).toMatch(
       /references that don't resolve \(X: did not resolve\.\)/
+    );
+    expect(sourceOnlyRestoreMessage("grading-review", "non_string_names", ["parts[0].name"])).toMatch(
+      /names that are not text \(parts\[0\]\.name\)/
     );
   });
 });

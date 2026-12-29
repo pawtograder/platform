@@ -2407,7 +2407,9 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   }
   // Graders only: a student already knows what they turned in. Prominent because on such a
   // submission "Deduct from total" criteria give full credit unless the grader deducts (#1290).
-  const emptyKind = isGraderOrInstructor ? emptySubmissionKind(submission, assignment) : null;
+  const emptyKind = isGraderOrInstructor
+    ? emptySubmissionKind(submission, assignment, { artifactCount: submission.submission_artifacts?.length ?? 0 })
+    : null;
   if (emptyKind) {
     headerNotices.push({
       id: "empty-submission",
