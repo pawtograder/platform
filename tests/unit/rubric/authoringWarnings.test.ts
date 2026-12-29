@@ -1,0 +1,346 @@
+import {
+  ANNOTATION_ONLY_REQUIRED_FIX,
+  addNoSubmissionPenaltyPart,
+  annotationOnlyRequiredMessage,
+  appendNoSubmissionPenaltyPartToYaml,
+  buildNoSubmissionPenaltyPart,
+  findAnnotationOnlyRequiredCriteria,
+  findMissingNoSubmissionPenalty,
+  isAnnotationOnlyRequiredCriterion,
+  isDeductFromTotalCriterion,
+  maxPointsForCheck,
+  NO_SUBMISSION_PART_NAME
+} from "@/lib/rubric/authoringWarnings";
+import { YamlRubricToHydratedRubric } from "@/lib/rubric/parse";
+import type {
+  HydratedRubric,
+  HydratedRubricCheck,
+  HydratedRubricCriteria,
+  HydratedRubricPart,
+  YmlRubricType
+} from "@/utils/supabase/DatabaseTypes";
+import * as YAML from "yaml";
+
+function check(overrides: Partial<HydratedRubricCheck> = {}): HydratedRubricCheck {
+  return {
+    id: 1,
+    name: "check",
+    is_annotation: false,
+    points: 1,
+    data: null,
+    ...overrides
+  } as HydratedRubricCheck;
+}
+
+function criterion(overrides: Partial<HydratedRubricCriteria> = {}): HydratedRubricCriteria {
+  return {
+    id: 1,
+    name: "criterion",
+    is_additive: true,
+    is_deduction_only: false,
+    total_points: 10,
+    min_checks_per_submission: null,
+    max_checks_per_submission: null,
+    rubric_checks: [check()],
+    ...overrides
+  } as HydratedRubricCriteria;
+}
+
+function part(criteria: HydratedRubricCriteria[], overrides: Partial<HydratedRubricPart> = {}): HydratedRubricPart {
+  return { id: 1, name: "Part", rubric_criteria: criteria, ...overrides } as HydratedRubricPart;
+}
+
+function rubric(parts: HydratedRubricPart[]): HydratedRubric {
+  return { id: 7, class_id: 3, assignment_id: 5, name: "R", rubric_parts: parts } as HydratedRubric;
+}
+
+const annotation = (overrides: Partial<HydratedRubricCheck> = {}) =>
+  check({ is_annotation: true, max_annotations: 3, ...overrides });
+
+const deductFromTotal = (total: number, checks: HydratedRubricCheck[] = [annotation({ points: 2 })]) =>
+  criterion({
+    name: `DFT ${total}`,
+    is_additive: false,
+    is_deduction_only: false,
+    total_points: total,
+    rubric_checks: checks
+  });
+
+const penaltyOnly = (total: number, checks: HydratedRubricCheck[]) =>
+  criterion({
+    name: "Penalty",
+    is_additive: false,
+    is_deduction_only: true,
+    total_points: total,
+    rubric_checks: checks
+  });
+
+describe("isAnnotationOnlyRequiredCriterion (#1289)", () => {
+  it("flags a required criterion whose checks are all annotations", () => {
+    expect(
+      isAnnotationOnlyRequiredCriterion(
+        criterion({ min_checks_per_submission: 1, rubric_checks: [annotation(), annotation({ id: 2 })] })
+      )
+    ).toBe(true);
+  });
+
+  it("flags a required criterion with no checks at all (zero plain checks)", () => {
+    expect(isAnnotationOnlyRequiredCriterion(criterion({ min_checks_per_submission: 2, rubric_checks: [] }))).toBe(
+      true
+    );
+  });
+
+  it("does not flag once any check is a plain checkbox", () => {
+    expect(
+      isAnnotationOnlyRequiredCriterion(
+        criterion({ min_checks_per_submission: 1, rubric_checks: [annotation(), check({ id: 2 })] })
+      )
+    ).toBe(false);
+  });
+
+  it.each([null, undefined, 0])("does not flag when min_checks_per_submission is %p", (min) => {
+    expect(
+      isAnnotationOnlyRequiredCriterion(
+        criterion({ min_checks_per_submission: min as number | null, rubric_checks: [annotation()] })
+      )
+    ).toBe(false);
+  });
+
+  it("names the fix in its message, with correct pluralization", () => {
+    const one = annotationOnlyRequiredMessage(criterion({ min_checks_per_submission: 1 }));
+    expect(one).toContain("at least 1 check per submission");
+    expect(one).toContain(ANNOTATION_ONLY_REQUIRED_FIX);
+    expect(one).toMatch(/plain checkbox/);
+    expect(annotationOnlyRequiredMessage(criterion({ min_checks_per_submission: 2 }))).toContain(
+      "at least 2 checks per submission"
+    );
+  });
+});
+
+describe("findAnnotationOnlyRequiredCriteria", () => {
+  it("returns [] for a missing rubric", () => {
+    expect(findAnnotationOnlyRequiredCriteria(undefined)).toEqual([]);
+    expect(findAnnotationOnlyRequiredCriteria(null)).toEqual([]);
+  });
+
+  it("locates each flagged criterion across parts, in rubric order", () => {
+    const r = rubric([
+      part(
+        [
+          criterion({ name: "ok" }),
+          criterion({ name: "A", min_checks_per_submission: 1, rubric_checks: [annotation()] })
+        ],
+        {
+          name: "P1"
+        }
+      ),
+      part([criterion({ name: "B", min_checks_per_submission: 3, rubric_checks: [annotation()] })], { name: "P2" })
+    ]);
+    expect(findAnnotationOnlyRequiredCriteria(r)).toEqual([
+      {
+        partIndex: 0,
+        criterionIndex: 1,
+        partName: "P1",
+        criterionName: "A",
+        path: "parts[0].criteria[1]",
+        minChecks: 1
+      },
+      {
+        partIndex: 1,
+        criterionIndex: 0,
+        partName: "P2",
+        criterionName: "B",
+        path: "parts[1].criteria[0]",
+        minChecks: 3
+      }
+    ]);
+  });
+});
+
+describe("isDeductFromTotalCriterion", () => {
+  it("is true only for non-additive, non-deduction-only criteria with positive total", () => {
+    expect(isDeductFromTotalCriterion(deductFromTotal(5))).toBe(true);
+    expect(isDeductFromTotalCriterion(deductFromTotal(0))).toBe(false);
+    expect(isDeductFromTotalCriterion(criterion({ is_additive: true }))).toBe(false);
+    expect(isDeductFromTotalCriterion(penaltyOnly(5, [check()]))).toBe(false);
+  });
+});
+
+describe("maxPointsForCheck", () => {
+  it("uses points without options and the largest option otherwise", () => {
+    expect(maxPointsForCheck(check({ points: 4 }))).toBe(4);
+    expect(maxPointsForCheck(check({ points: null as unknown as number }))).toBe(0);
+    expect(
+      maxPointsForCheck(
+        check({
+          points: 1,
+          data: {
+            options: [
+              { label: "a", points: 2 },
+              { label: "b", points: 9 }
+            ]
+          }
+        })
+      )
+    ).toBe(9);
+  });
+});
+
+describe("findMissingNoSubmissionPenalty (#1290)", () => {
+  it("returns null for a missing rubric or one with no Deduct from total criteria", () => {
+    expect(findMissingNoSubmissionPenalty(undefined)).toBeNull();
+    expect(findMissingNoSubmissionPenalty(rubric([part([criterion()])]))).toBeNull();
+  });
+
+  it("reports the combined total of uncovered Deduct from total criteria", () => {
+    const r = rubric([part([deductFromTotal(10)]), part([deductFromTotal(5), criterion()])]);
+    const result = findMissingNoSubmissionPenalty(r);
+    expect(result?.uncoveredPoints).toBe(15);
+    expect(result?.criteria.map((c) => [c.criterionName, c.totalPoints, c.path])).toEqual([
+      ["DFT 10", 10, "parts[0].criteria[0]"],
+      ["DFT 5", 5, "parts[1].criteria[0]"]
+    ]);
+  });
+
+  it("is satisfied by a plain penalty-only check large enough to zero the total", () => {
+    const r = rubric([part([deductFromTotal(10), deductFromTotal(5), penaltyOnly(15, [check({ points: 15 })])])]);
+    expect(findMissingNoSubmissionPenalty(r)).toBeNull();
+  });
+
+  it("is not satisfied by a penalty too small to zero the total", () => {
+    const r = rubric([part([deductFromTotal(10), deductFromTotal(5), penaltyOnly(20, [check({ points: 14 })])])]);
+    expect(findMissingNoSubmissionPenalty(r)?.uncoveredPoints).toBe(15);
+  });
+
+  it("caps a penalty check at its criterion's total_points (the penalty floor)", () => {
+    const r = rubric([part([deductFromTotal(10), penaltyOnly(5, [check({ points: 50 })])])]);
+    expect(findMissingNoSubmissionPenalty(r)?.uncoveredPoints).toBe(10);
+  });
+
+  it("ignores annotation penalties, which can't be applied without a file", () => {
+    const r = rubric([part([deductFromTotal(10), penaltyOnly(10, [annotation({ points: 10 })])])]);
+    expect(findMissingNoSubmissionPenalty(r)).not.toBeNull();
+  });
+
+  it("counts option points on a penalty check", () => {
+    const optionPenalty = check({
+      points: 1,
+      data: {
+        options: [
+          { label: "Some", points: 2 },
+          { label: "Nothing submitted", points: 10 }
+        ]
+      }
+    });
+    expect(
+      findMissingNoSubmissionPenalty(rubric([part([deductFromTotal(10), penaltyOnly(10, [optionPenalty])])]))
+    ).toBeNull();
+  });
+
+  it("treats a criterion with its own plain check worth its total as covered", () => {
+    const selfZeroing = deductFromTotal(10, [annotation({ points: 2 }), check({ id: 9, points: 10 })]);
+    expect(findMissingNoSubmissionPenalty(rubric([part([selfZeroing])]))).toBeNull();
+    // ...and sizes the needed penalty from the remaining criteria only.
+    const result = findMissingNoSubmissionPenalty(rubric([part([selfZeroing, deductFromTotal(4)])]));
+    expect(result?.uncoveredPoints).toBe(4);
+    expect(result?.criteria).toHaveLength(1);
+  });
+
+  it("does not treat an annotation worth the total as self-zeroing", () => {
+    const r = rubric([part([deductFromTotal(10, [annotation({ points: 10 })])])]);
+    expect(findMissingNoSubmissionPenalty(r)?.uncoveredPoints).toBe(10);
+  });
+
+  it("is cleared by the part addNoSubmissionPenaltyPart adds", () => {
+    const r = rubric([part([deductFromTotal(10), deductFromTotal(5)])]);
+    const missing = findMissingNoSubmissionPenalty(r)!;
+    expect(findMissingNoSubmissionPenalty(addNoSubmissionPenaltyPart(r, missing.uncoveredPoints))).toBeNull();
+  });
+});
+
+describe("buildNoSubmissionPenaltyPart / addNoSubmissionPenaltyPart", () => {
+  it("builds a standard part with one penalty-only criterion and one plain check", () => {
+    const p = buildNoSubmissionPenaltyPart(12, 3);
+    expect(p.name).toBe(NO_SUBMISSION_PART_NAME);
+    expect(p.ordinal).toBe(3);
+    expect(p.is_individual_grading).toBe(false);
+    expect(p.is_assign_to_student).toBe(false);
+    expect(p.rubric_criteria).toHaveLength(1);
+    const [c] = p.rubric_criteria;
+    expect(c).toMatchObject({ is_additive: false, is_deduction_only: true, total_points: 12 });
+    expect(c.rubric_checks).toHaveLength(1);
+    expect(c.rubric_checks[0]).toMatchObject({
+      name: "No submission",
+      is_annotation: false,
+      is_required: false,
+      points: 12,
+      student_visibility: "if_applied"
+    });
+  });
+
+  it("appends without mutating the input, with a fresh placeholder id and the rubric's ids", () => {
+    const original = rubric([part([deductFromTotal(10)], { id: -4 }), part([criterion()], { id: 22 })]);
+    const snapshot = JSON.parse(JSON.stringify(original));
+    const next = addNoSubmissionPenaltyPart(original, 10);
+    expect(original).toEqual(snapshot);
+    expect(next.rubric_parts).toHaveLength(3);
+    const added = next.rubric_parts[2];
+    expect(added.id).toBe(-5);
+    expect(added.ordinal).toBe(2);
+    expect(added).toMatchObject({ rubric_id: 7, class_id: 3, assignment_id: 5 });
+    expect(added.rubric_criteria[0]).toMatchObject({ rubric_id: 7, rubric_part_id: -5 });
+    expect(added.rubric_criteria[0].rubric_checks[0]).toMatchObject({ class_id: 3, rubric_id: 7 });
+  });
+});
+
+describe("appendNoSubmissionPenaltyPartToYaml", () => {
+  const source = `# my rubric
+name: Graded
+parts:
+  - name: Code # keep this comment
+    criteria:
+      - name: Style
+        is_additive: false
+        total_points: 8
+        checks:
+          - name: Bad name
+            is_annotation: true
+            max_annotations: 3
+            points: 2
+`;
+
+  it("appends the part, keeps the author's text, and parses back to a covered rubric", () => {
+    const out = appendNoSubmissionPenaltyPartToYaml(source, 8);
+    expect(out).toContain("# my rubric");
+    expect(out).toContain("# keep this comment");
+    expect(out).not.toMatch(/\bid:/);
+    expect(out).not.toContain("null");
+    const { rubric: parsed, warnings } = YamlRubricToHydratedRubric(YAML.parse(out) as YmlRubricType, {
+      assignment_id: 1,
+      is_private: false,
+      review_round: "grading-review"
+    });
+    expect(warnings).toEqual([]);
+    expect(parsed.rubric_parts.map((p) => p.name)).toEqual(["Code", NO_SUBMISSION_PART_NAME]);
+    expect(findMissingNoSubmissionPenalty(parsed)).toBeNull();
+    expect(
+      findMissingNoSubmissionPenalty(
+        YamlRubricToHydratedRubric(YAML.parse(source), {
+          assignment_id: 1,
+          is_private: false,
+          review_round: "grading-review"
+        }).rubric
+      )?.uncoveredPoints
+    ).toBe(8);
+  });
+
+  it("creates the parts list when it is missing", () => {
+    const out = appendNoSubmissionPenaltyPartToYaml("name: Empty\n", 3);
+    expect(YAML.parse(out).parts).toHaveLength(1);
+  });
+
+  it("throws on YAML that does not parse or is not a mapping", () => {
+    expect(() => appendNoSubmissionPenaltyPartToYaml("name: [unclosed", 3)).toThrow();
+    expect(() => appendNoSubmissionPenaltyPartToYaml("- a\n- b\n", 3)).toThrow(/mapping/);
+  });
+});

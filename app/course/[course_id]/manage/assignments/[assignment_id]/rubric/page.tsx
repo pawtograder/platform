@@ -76,6 +76,14 @@ import * as YAML from "yaml";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
 import { findIneffectivePartModes, isGroupAssignment, rubricPartModeLabel } from "@/lib/rubric/partModeWarnings";
 import {
+  addNoSubmissionPenaltyPart,
+  ANNOTATION_ONLY_REQUIRED_FIX,
+  appendNoSubmissionPenaltyPartToYaml,
+  findAnnotationOnlyRequiredCriteria,
+  findMissingNoSubmissionPenalty
+} from "@/lib/rubric/authoringWarnings";
+import { planServerRubricSync } from "@/lib/rubric/roundDrafts";
+import {
   getUserFacingErrorMessage,
   isExpectedUserError,
   reportUnexpectedError
@@ -500,6 +508,16 @@ function InnerRubricPage() {
     () => findIneffectivePartModes(rubricForSidebar, assignmentDetails?.group_config),
     [rubricForSidebar, assignmentDetails?.group_config]
   );
+  // Non-blocking authoring warnings, from the live rubric like the part-mode one above.
+  const annotationOnlyRequiredCriteria = useMemo(
+    () => findAnnotationOnlyRequiredCriteria(rubricForSidebar),
+    [rubricForSidebar]
+  );
+  // Only the grading rubric decides a submission's score, so only it needs the empty-submission nudge.
+  const missingNoSubmissionPenalty = useMemo(
+    () => (activeReviewRound === "grading-review" ? findMissingNoSubmissionPenalty(rubricForSidebar) : null),
+    [activeReviewRound, rubricForSidebar]
+  );
 
   const allHydratedRubrics = useAllHydratedRubrics();
   const [unsavedStatusPerTab, setUnsavedStatusPerTab] = useState<Record<string, boolean>>(
@@ -585,12 +603,15 @@ function InnerRubricPage() {
         value: string;
         initialSnapshot: HydratedRubric | undefined;
         activeRubricForSidebar: HydratedRubric | undefined;
+        /** The draft the GUI editor renders. Without it the GUI would reopen on the saved rubric. */
+        activeRubric: HydratedRubric | undefined;
       }
     >
   >({});
   // For each round with unsaved changes: the id of the rubric the draft started from, or 0 if it
   // started as a new rubric. activeRubric can't tell: when someone else creates this round's rubric,
-  // the effect below swaps it in while the draft text stays, so a save would overwrite theirs.
+  // the server-sync effect below advances the baseline while the draft stays, so a save would
+  // overwrite theirs.
   const draftBaseRubricIdRef = useRef<Record<string, number>>({});
   // The round on screen now. A save reads it when it finishes, since the user may have switched
   // rounds while it ran.
@@ -607,10 +628,22 @@ function InnerRubricPage() {
     }
   }, [hasUnsavedChanges, activeReviewRound, activeRubric]);
 
+  // Read by the server-sync effect below without making dirtiness one of its triggers: toggling
+  // the flag must not by itself reload the editor.
+  const hasUnsavedChangesRef = useRef(hasUnsavedChanges);
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
   const rubric = useHydratedRubricByReviewRound(activeReviewRound);
   useEffect(() => {
-    setActiveRubric(rubric);
-    setInitialActiveRubricSnapshot(rubric ? JSON.parse(JSON.stringify(rubric)) : undefined);
+    // Every rubric is refetched when any round saves, so this fires on the open round even when
+    // a different round was saved (#1424). An unsaved draft here must survive that.
+    const plan = planServerRubricSync({
+      hasServerRubric: rubric !== undefined,
+      hasUnsavedDraft: hasUnsavedChangesRef.current
+    });
+    if (plan.replaceEditor) setActiveRubric(rubric);
+    if (plan.replaceBaseline) {
+      setInitialActiveRubricSnapshot(rubric ? JSON.parse(JSON.stringify(rubric)) : undefined);
+    }
     setIsLoadingCurrentRubric(false);
   }, [rubric]);
 
@@ -760,16 +793,54 @@ function InnerRubricPage() {
 
       // Stash current tab's state if it has unsaved changes
       if (hasUnsavedChanges && activeReviewRound) {
+        let draftRubric = activeRubric;
+        let draftValue = value;
+        let draftSidebar = rubricForSidebar;
+        if (viewMode === "gui") {
+          // The GUI holds its latest edits locally and commits them on a debounce. Take them now:
+          // the editor unmounts with the round switch, which would drop a pending commit.
+          const flushed = guiEditorRef.current?.flushDraft();
+          if (flushed) {
+            const { rubric: sanitized } = sanitizeHydratedRubricPoints(flushed);
+            draftRubric = sanitized;
+            draftSidebar = sanitized;
+            draftValue = YAML.stringify(HydratedRubricToYamlRubric(sanitized, { allRubrics: allHydratedRubrics }));
+          }
+        } else if (value.trim() !== "") {
+          // Source mode edits only the text; activeRubric is still the rubric the draft started
+          // from. Hydrate the text too, so the draft shows if the user comes back in GUI mode.
+          // Unparseable or negative-points text keeps the old rubric: the text is what's restored.
+          try {
+            const { rubric: parsed, warnings } = YamlRubricToHydratedRubric(YAML.parse(value) as YmlRubricType, {
+              assignment_id: Number(assignment_id),
+              is_private: false,
+              review_round: activeReviewRound
+            });
+            if (warnings.length === 0) {
+              parsed.id = activeRubric && activeRubric.id > 0 ? activeRubric.id : 0;
+              parsed.class_id = assignmentDetails.class_id;
+              draftRubric = parsed;
+            }
+          } catch {
+            // Keep activeRubric.
+          }
+        }
         setStashedEditorStates((prev) => ({
           ...prev,
           [activeReviewRound]: {
-            value: value,
+            value: draftValue,
             initialSnapshot: initialActiveRubricSnapshot,
-            activeRubricForSidebar: rubricForSidebar
+            activeRubricForSidebar: draftSidebar,
+            activeRubric: draftRubric
           }
         }));
         wasRestoredFromStashRef.current = false;
       }
+      pendingGuiRubricRef.current = null;
+      // A pending YAML parse belongs to the round being left; run on the next round it would put
+      // this round's preview there.
+      if (debounceTimeoutRef.current) clearTimeout(debounceTimeoutRef.current);
+      setUpdatePaused(false);
 
       setIsLoadingCurrentRubric(true);
       // Clear current tab's specific states before switching
@@ -782,6 +853,8 @@ function InnerRubricPage() {
       if (stashedEditorStates[newReviewRound!]) {
         const stashed = stashedEditorStates[newReviewRound!];
         setValue(stashed.value);
+        setActiveRubric(stashed.activeRubric);
+        setGuiEditorEpoch((e) => e + 1);
         setInitialActiveRubricSnapshot(stashed.initialSnapshot);
         setRubricForSidebar(stashed.activeRubricForSidebar);
         setHasUnsavedChanges(true); // It was stashed because it had unsaved changes
@@ -795,9 +868,9 @@ function InnerRubricPage() {
           return newState;
         });
         setIsLoadingCurrentRubric(false);
-        // Fetch in background to update initialActiveRubricSnapshot against DB,
-        // but don't let it overwrite the editor value if the user starts typing.
-        // The `onSuccess` of refetch will handle setting initialActiveRubricSnapshot.
+        // Fetch in background to update initialActiveRubricSnapshot against DB. The server-sync
+        // effect advances only the baseline while this round has a draft, so the restored draft
+        // stays in the editor.
         refetchCurrentRubric();
       } else {
         // No stashed state, so this tab will load fresh via useList effect
@@ -811,9 +884,12 @@ function InnerRubricPage() {
       assignment_id,
       activeReviewRound,
       hasUnsavedChanges,
+      activeRubric,
       value,
+      viewMode,
       initialActiveRubricSnapshot,
       rubricForSidebar,
+      allHydratedRubrics,
       stashedEditorStates,
       refetchCurrentRubric
     ]
@@ -992,6 +1068,45 @@ function InnerRubricPage() {
       syncGuiRubricToYamlAndPreview(rubric);
     },
     [bumpEditorRevision, syncGuiRubricToYamlAndPreview]
+  );
+
+  const handleAddNoSubmissionPenalty = useCallback(
+    (points: number) => {
+      bumpEditorRevision(currentRoundRef.current);
+      if (viewMode === "gui") {
+        const current = guiEditorRef.current?.flushDraft() ?? pendingGuiRubricRef.current ?? activeRubric;
+        if (!current) return;
+        const next = addNoSubmissionPenaltyPart(current, points);
+        skipActiveRubricYamlSyncRef.current = true;
+        pendingGuiRubricRef.current = next;
+        setActiveRubric(next);
+        // Remount the GUI editor so its local draft picks up the new part.
+        setGuiEditorEpoch((e) => e + 1);
+        setError(undefined);
+        syncGuiRubricToYamlAndPreview(next);
+      } else {
+        const liveValue = monacoEditorRef.current?.getValue() ?? value;
+        let nextValue: string;
+        try {
+          nextValue = appendNoSubmissionPenaltyPartToYaml(liveValue, points);
+        } catch (e) {
+          toaster.error({
+            title: "Could not add the penalty",
+            description: `Fix the YAML first: ${e instanceof Error ? e.message : getUserFacingErrorMessage(e, { role: errorRole })}`
+          });
+          return;
+        }
+        setValue(nextValue);
+        if (debounceTimeoutRef.current) clearTimeout(debounceTimeoutRef.current);
+        debouncedParseYaml(nextValue, 0);
+        setUpdatePaused(false);
+      }
+      toaster.success({
+        title: "Added a “No submission” penalty",
+        description: `Graders can apply it to empty submissions to remove ${points} points. Save to keep it.`
+      });
+    },
+    [activeRubric, bumpEditorRevision, debouncedParseYaml, errorRole, syncGuiRubricToYamlAndPreview, value, viewMode]
   );
 
   const guiReferenceContext = useMemo(
@@ -2327,6 +2442,66 @@ function InnerRubricPage() {
                       Switch {ineffectivePartModes.length === 1 ? "the part" : "these parts"} to Standard, or change the
                       assignment&apos;s group settings if it is meant to be a group assignment.
                     </Text>
+                  </VStack>
+                </Alert>
+              )}
+
+              {annotationOnlyRequiredCriteria.length > 0 && (
+                <Alert
+                  status="warning"
+                  variant="surface"
+                  title="Required criteria an empty submission can't satisfy"
+                  mt={2}
+                  data-testid="rubric-annotation-only-required-warning"
+                >
+                  <VStack gap={1} align="stretch">
+                    {annotationOnlyRequiredCriteria.map((c) => (
+                      <Text key={c.path} fontSize="sm">
+                        &ldquo;{c.criterionName || `Criterion ${c.criterionIndex + 1}`}&rdquo; (in &ldquo;
+                        {c.partName || `Part ${c.partIndex + 1}`}&rdquo;) requires at least {c.minChecks} check
+                        {c.minChecks === 1 ? "" : "s"} per submission, but all of its checks are annotations.
+                      </Text>
+                    ))}
+                    <Text fontSize="sm" color="fg.muted">
+                      Annotations need a file to attach to, so an empty submission, or one missing that file, can never
+                      meet the minimum and its review can&apos;t be completed. {ANNOTATION_ONLY_REQUIRED_FIX} You can
+                      still save this rubric.
+                    </Text>
+                  </VStack>
+                </Alert>
+              )}
+
+              {missingNoSubmissionPenalty && (
+                <Alert
+                  status="warning"
+                  variant="surface"
+                  title="Empty submissions keep full credit on Deduct from total criteria"
+                  mt={2}
+                  data-testid="rubric-no-submission-penalty-nudge"
+                >
+                  <VStack gap={2} align="stretch">
+                    <Text fontSize="sm">
+                      {missingNoSubmissionPenalty.criteria.length === 1
+                        ? `"${missingNoSubmissionPenalty.criteria[0].criterionName}" uses Deduct from total, so every submission starts`
+                        : `${missingNoSubmissionPenalty.criteria.length} Deduct from total criteria start every submission`}{" "}
+                      at full credit ({missingNoSubmissionPenalty.uncoveredPoints} points), including an empty one.
+                      Unless a grader applies a deduction, an empty submission keeps those points, and no check in this
+                      rubric can remove them all.
+                    </Text>
+                    <Text fontSize="sm" color="fg.muted">
+                      Add a &ldquo;No submission&rdquo; penalty that graders apply to empty submissions. It is a plain
+                      check (not an annotation), so it works when there is no file to annotate.
+                    </Text>
+                    <Box>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={isSaving || pendingDeleteConfirmation !== null}
+                        onClick={() => handleAddNoSubmissionPenalty(missingNoSubmissionPenalty.uncoveredPoints)}
+                      >
+                        Add &ldquo;No submission&rdquo; penalty ({missingNoSubmissionPenalty.uncoveredPoints} pts)
+                      </Button>
+                    </Box>
                   </VStack>
                 </Alert>
               )}

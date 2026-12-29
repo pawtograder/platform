@@ -12,6 +12,8 @@ import { CheckRow } from "@/components/rubric-editor/CheckRow";
 import { SortableList } from "@/components/rubric-editor/SortableList";
 import { ValidationError, ValidationWarning, warningFor } from "@/components/rubric-editor/validation";
 import { normalizePointValue } from "@/lib/rubric/pointsSanitize";
+import { annotationOnlyRequiredMessage, isAnnotationOnlyRequiredCriterion } from "@/lib/rubric/authoringWarnings";
+import { Alert } from "@/components/ui/alert";
 
 type ScoringMode = "additive" | "non-additive" | "deduction-only";
 
@@ -110,6 +112,10 @@ export const CriterionCard = memo(function CriterionCard({
   const checksError = errorFor(validationErrors, `${pathPrefix}.checks`);
   const minError = errorFor(validationErrors, `${pathPrefix}.min_checks_per_submission`);
   const totalPointsWarning = warningFor(validationWarnings, `${pathPrefix}.total_points`);
+  // Non-blocking (#1289): the rubric still saves.
+  const annotationOnlyRequiredWarning = isAnnotationOnlyRequiredCriterion(criteria)
+    ? annotationOnlyRequiredMessage(criteria)
+    : undefined;
 
   const handleChecksReorder = useCallback(
     (next: HydratedRubricCheck[]) => {
@@ -310,6 +316,18 @@ export const CriterionCard = memo(function CriterionCard({
               <Text fontSize="xs" color="fg.error" mb={2}>
                 {checksError}
               </Text>
+            )}
+            {annotationOnlyRequiredWarning && (
+              <Alert
+                status="warning"
+                variant="surface"
+                size="sm"
+                mb={2}
+                title="An empty submission can't satisfy this criterion"
+                data-testid="criterion-annotation-only-required-warning"
+              >
+                {annotationOnlyRequiredWarning}
+              </Alert>
             )}
             <Stack gap={2}>
               <SortableList
