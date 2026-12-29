@@ -468,6 +468,32 @@ export function summarizeRepoReadiness({
     };
   }
 
+  // #1288: the setup jobs can finish (or never have run, for older assignments) while the
+  // autograder still has no grader repository or no parsed pawtograder.yml. Every push then fails
+  // in autograder-create-submission, so this is pinned as a banner and escalated once the
+  // assignment is released, instead of sitting in the quiet "Setup incomplete" pill below.
+  // Assignments without an autograder (has_autograder = false) never reach this.
+  if (hasAutograder && (!checks.grader_repo || !checks.config_present)) {
+    return {
+      applicable: true,
+      tone: released ? "error" : "warning",
+      label: "Autograder not set up",
+      issueTitle: released
+        ? "The autograder is not set up: student submissions cannot be graded."
+        : "The autograder is not set up: student submissions will not be graded.",
+      issueMessage: !checks.grader_repo
+        ? "No solution repository is recorded. Set one on the Autograder page, or turn off the autograder in the assignment settings if this assignment is not autograded."
+        : `pawtograder.yml has not been read from ${checks.grader_repo}. Push a pawtograder.yml with a submissionFiles section to that repository, then check the Autograder page.`,
+      showInlineBanner: true,
+      passedCount,
+      totalCount,
+      missingGradedParts,
+      checksLoadFailed: false,
+      items,
+      retryableKinds
+    };
+  }
+
   if (passedCount < totalCount) {
     const remaining = totalCount - passedCount;
     return {

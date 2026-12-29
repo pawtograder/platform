@@ -7,6 +7,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { startCheckRun } from "./startCheckRun.ts";
+import { autograderSetupProblem, shouldDeleteUnfinishedSubmission } from "./submissionGuards.ts";
 import { createHash } from "node:crypto";
 import { TZDate } from "npm:@date-fns/tz";
 import { addSeconds, format, isAfter } from "npm:date-fns@4";
@@ -679,6 +680,13 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
 
   // Begin code where we might report an error to the user.
   let submission_id: number | undefined;
+  // The submission this run inserted (create_submission_with_ingestion_lease), as opposed to one it
+  // reused. If the run fails before ingestion completes, the catch below deletes it rather than
+  // leaving an inactive ingestion_pending row behind (#1288); see shouldDeleteUnfinishedSubmission.
+  let createdSubmissionIdThisRun: number | undefined;
+  // True when that row's staff bypass came only from the check run's triggered_by marker, which
+  // startCheckRun consumes: its staff_triggered flag is then the retry's only record of it.
+  let createdRowAuthorizedOnlyByConsumedTrigger = false;
   // Ingestion lease on the submission this run writes (submission_ingestion_leases). It lives
   // 120 s after its last renewal; the heartbeat renews it every 30 s while it is held, so a
   // retry can take over from a worker the runtime killed within about two minutes.
@@ -2007,6 +2015,22 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           // Reuse the existing submission ID
           submission_id = existingSubmission.id;
         } else {
+          // Refuse before inserting when the autograder cannot grade this run (#1288): no
+          // pawtograder config, no submissionFiles patterns, or no grader repository. These used
+          // to be checked only after the insert and the clone, which left a submission row behind
+          // for every push to an assignment released before its autograder was set up. The same
+          // checks still run after the insert, in case the configuration changes meanwhile. The
+          // E2E_MOCK_GITHUB fast path never reads the config, and E2E runs return before the
+          // grader download, so they skip the config and the grader-repository check respectively.
+          if (!(isE2ERun && Deno.env.get("E2E_MOCK_GITHUB") === "true")) {
+            const setupProblem = autograderSetupProblem(repoData.assignments.autograder, {
+              requireGraderRepo: !isE2ERun
+            });
+            if (setupProblem) {
+              scope?.setTag("skipped_reason", "autograder_not_configured");
+              throw new UserVisibleError(setupProblem, 400);
+            }
+          }
           // Atomically insert the new pending submission (with is_active=false until all
           // ingestion and rejection checks succeed) and create its initial ingestion lease in one
           // DB transaction so rejected or crashed attempts never displace the prior active
@@ -2089,6 +2113,9 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             }
           } else {
             submission_id = createdSubmissionId;
+            createdSubmissionIdThisRun = createdSubmissionId;
+            createdRowAuthorizedOnlyByConsumedTrigger =
+              staffTriggeredBy !== null && !actorIsStaff && !isStagedSubmission;
             beginIngestionLease(createdSubmissionId);
           }
         }
@@ -2743,6 +2770,27 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         } catch {
           submission_id = undefined;
         }
+      }
+      // A run that inserted a submission and failed before completing its ingestion deletes it
+      // (files, review, lease, row) while it still holds the lease, so a failure after the insert
+      // leaves no unfinished row in the student's submission list (#1288). cleanUpRejectedSubmission
+      // clears submission_id once the row is gone, so the workflow_run_error below is still
+      // recorded, against the repository and run instead of the deleted row. If the delete fails,
+      // the row stays inactive and pending, as before, and the lease is released in `finally`.
+      const errorStatus = err instanceof UserVisibleError || err instanceof SecurityError ? err.status : undefined;
+      if (
+        createdSubmissionIdThisRun !== undefined &&
+        shouldDeleteUnfinishedSubmission({
+          createdSubmissionId: createdSubmissionIdThisRun,
+          submissionId: submission_id,
+          leaseClaimed: ingestionLeaseClaimed,
+          leaseSubmissionId: ingestionLeaseSubmissionId,
+          authorizedOnlyByConsumedTrigger: createdRowAuthorizedOnlyByConsumedTrigger,
+          errorStatus
+        })
+      ) {
+        scope?.setTag("unfinished_submission_cleanup", "true");
+        await cleanUpRejectedSubmission(createdSubmissionIdThisRun);
       }
       if (!skipWorkflowRunError) {
         if (err instanceof UserVisibleError) {
