@@ -190,6 +190,68 @@ describe("totalQueueWaitMs", () => {
     const escalations = [{ created_at: at(28) }];
     expect(totalQueueWaitMs({ created_at: at(0), status: "in_progress" }, sessions, escalations, T0)).toBe(12 * MINUTE);
   });
+
+  describe("a trailing wait with no pickup (#1310)", () => {
+    // Created at 0, picked up at 10 and resolved at 15, student escalated at 20.
+    const sessions = [{ started_at: at(10), ended_at: at(15) }];
+    const escalations = [{ created_at: at(20) }];
+
+    it("ends at resolved_at when the student resolves while waiting after an escalation", () => {
+      const request = { created_at: at(0), status: "resolved", resolved_at: at(30) };
+      expect(totalQueueWaitMs(request, sessions, escalations, T0 + 90 * MINUTE)).toBe(20 * MINUTE);
+    });
+
+    it("ends at resolved_at when staff close the ticket while it waits", () => {
+      const request = { created_at: at(0), status: "closed", resolved_at: at(26) };
+      expect(totalQueueWaitMs(request, sessions, escalations, T0 + 90 * MINUTE)).toBe(16 * MINUTE);
+    });
+
+    it("does not depend on now once the ticket is resolved", () => {
+      const request = { created_at: at(0), status: "resolved", resolved_at: at(30) };
+      expect(totalQueueWaitMs(request, sessions, escalations, T0 + 31 * MINUTE)).toBe(
+        totalQueueWaitMs(request, sessions, escalations, T0 + 600 * MINUTE)
+      );
+    });
+
+    it("ends a never-picked-up ticket's only wait at resolved_at", () => {
+      const request = { created_at: at(0), status: "resolved", resolved_at: at(7) };
+      expect(totalQueueWaitMs(request, [], [], T0 + 60 * MINUTE)).toBe(7 * MINUTE);
+    });
+
+    it("keeps the old total when resolved_at is missing", () => {
+      const request = { created_at: at(0), status: "resolved", resolved_at: null };
+      expect(totalQueueWaitMs(request, sessions, escalations, T0 + 60 * MINUTE)).toBe(10 * MINUTE);
+    });
+
+    it("ignores a resolved_at older than the trailing wait", () => {
+      const request = { created_at: at(0), status: "resolved", resolved_at: at(15) };
+      expect(totalQueueWaitMs(request, sessions, escalations, T0 + 60 * MINUTE)).toBe(10 * MINUTE);
+    });
+
+    it("runs to now while the ticket is open, and ignores a stale resolved_at", () => {
+      const request = { created_at: at(0), status: "open", resolved_at: at(15) };
+      expect(totalQueueWaitMs(request, sessions, escalations, T0 + 24 * MINUTE)).toBe(14 * MINUTE);
+      expect(totalQueueWaitMs(request, sessions, escalations, T0 + 25 * MINUTE)).toBe(15 * MINUTE);
+    });
+
+    it("does not count a trailing wait while the ticket is in progress", () => {
+      const request = { created_at: at(0), status: "in_progress", resolved_at: null };
+      expect(totalQueueWaitMs(request, sessions, escalations, T0 + 60 * MINUTE)).toBe(10 * MINUTE);
+    });
+  });
+
+  it("sums several sessions and escalations, ending the last wait at resolved_at", () => {
+    // Wait 0-5, help 5-9 (Stop helping), wait 9-12, help 12-20 (Resolve), escalated 22,
+    // help 25-30 (Resolve), escalated 33, student resolved at 40 with nobody picking it up.
+    const sessions = [
+      { started_at: at(5), ended_at: at(9) },
+      { started_at: at(12), ended_at: at(20) },
+      { started_at: at(25), ended_at: at(30) }
+    ];
+    const escalations = [{ created_at: at(22) }, { created_at: at(33) }];
+    const request = { created_at: at(0), status: "resolved", resolved_at: at(40) };
+    expect(totalQueueWaitMs(request, sessions, escalations, T0 + 120 * MINUTE)).toBe((5 + 3 + 3 + 7) * MINUTE);
+  });
 });
 
 describe("notes and labels", () => {

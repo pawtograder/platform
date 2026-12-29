@@ -16,8 +16,11 @@
  * routing and channel access (#1162, #1382, #1490, #1491):
  *   - a queue edit reaches staff on help_queues:<class_id>;
  *   - a public help request reaches students on help_queue:<id> and help_queues:<class_id>, while
- *     a private one (and a public request switched to private) reaches help_queues:<class_id>:staff
- *     and never those two student topics;
+ *     a private one reaches help_queues:<class_id>:staff and never those two student topics;
+ *   - a public request switched to private sends its full row to help_queues:<class_id>:staff and
+ *     only an ID-only event ({ id }) to the two student topics, so students who loaded the public
+ *     copy refetch and drop it (#1310,
+ *     supabase/migrations/20261229120100_help_request_private_transition_broadcast.sql);
  *   - a student cannot join help_queues:<class_id>:staff;
  *   - help_request:<id> for a private request admits staff and a student on the request, and
  *     blocks an unrelated student in the same class;
@@ -540,7 +543,7 @@ test.describe("help queue realtime routing contract", () => {
     expect(receivedMatching(unrelatedUserChannel, { table: "help_request_file_references" })).toHaveLength(0);
   });
 
-  test("a public request switched to private sends that update to help_queues:<class_id>:staff only", async () => {
+  test("a public request switched to private sends the row to staff and only its id to student topics", async () => {
     const switchRequest = await insertHelpRequest({
       class_id: classId,
       help_queue_id: queueId,
@@ -597,9 +600,30 @@ test.describe("help queue realtime routing contract", () => {
       )
       .toBeGreaterThan(0);
 
-    // Give any misrouted copy time to arrive before asserting neither student topic got the switch.
+    // Both student topics get exactly one new event for the switch, and it carries only the id, so
+    // clients holding the public copy refetch it (empty under RLS) and evict it.
+    await expect
+      .poll(
+        () =>
+          Math.min(
+            received(unrelatedOnQueueTopic, "help_requests", switchRequestId).length - beforeQueueCount,
+            received(unrelatedOnClassTopic, "help_requests", switchRequestId).length - beforeClassCount
+          ),
+        { timeout: 15_000 }
+      )
+      .toBeGreaterThan(0);
+
+    // Give any extra copy time to arrive before asserting on the full set.
     await new Promise((resolve) => setTimeout(resolve, 3_000));
-    expect(received(unrelatedOnQueueTopic, "help_requests", switchRequestId)).toHaveLength(beforeQueueCount);
-    expect(received(unrelatedOnClassTopic, "help_requests", switchRequestId)).toHaveLength(beforeClassCount);
+    for (const [listener, before] of [
+      [unrelatedOnQueueTopic, beforeQueueCount],
+      [unrelatedOnClassTopic, beforeClassCount]
+    ] as const) {
+      const switchMessages = received(listener, "help_requests", switchRequestId).slice(before);
+      expect(switchMessages).toHaveLength(1);
+      expect(switchMessages[0].operation).toBe("UPDATE");
+      expect(switchMessages[0].data).toEqual({ id: switchRequestId });
+      expect(JSON.stringify(switchMessages[0])).not.toContain("Switched to private secret");
+    }
   });
 });

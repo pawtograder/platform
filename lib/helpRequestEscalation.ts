@@ -107,9 +107,13 @@ export function isCheckInPending(
  * back to the queue (Stop helping, or a reassignment). Each wait ends at the next work session
  * start. A session that ends in Resolve is not a wait unless the student then escalates, and the
  * escalation, not the Resolve, starts that wait: the check-in window is not time in line.
+ *
+ * The latest wait may have no pickup. While the ticket is open it runs to `now`; once the ticket is
+ * resolved or closed (for example the student resolves it while waiting after an escalation) it
+ * ends at `resolved_at`.
  */
 export function totalQueueWaitMs(
-  request: { created_at: string; status: string },
+  request: { created_at: string; status: string; resolved_at?: string | null },
   workSessions: { started_at: string; ended_at?: string | null }[],
   escalations: { created_at: string }[],
   now: number = Date.now()
@@ -137,8 +141,14 @@ export function totalQueueWaitMs(
     const nextWaitStart = waitStarts[i + 1] ?? Infinity;
     const pickup = starts.find((s) => s >= waitStart && s <= nextWaitStart);
     if (pickup !== undefined) return total + (pickup - waitStart);
-    // Still waiting: only the latest wait can be open, and only while the ticket is in line.
-    if (i === waitStarts.length - 1 && request.status === "open") return total + Math.max(0, now - waitStart);
+    // Only the latest wait can lack a pickup. It is still running while the ticket is in line, and
+    // ended when the ticket was resolved or closed without anyone picking it up.
+    if (i !== waitStarts.length - 1) return total;
+    if (request.status === "open") return total + Math.max(0, now - waitStart);
+    if ((request.status === "resolved" || request.status === "closed") && request.resolved_at) {
+      const resolvedAt = time(request.resolved_at);
+      if (resolvedAt >= waitStart) return total + (resolvedAt - waitStart);
+    }
     return total;
   }, 0);
 }
