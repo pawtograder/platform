@@ -240,6 +240,31 @@ describe("totalQueueWaitMs", () => {
     });
   });
 
+  describe("a Stop helping followed by a resolution", () => {
+    // Created at 0, picked up at 20.
+    it("counts the wait from Stop helping to resolved_at", () => {
+      // Stop helping at 25, resolved at 35 with nobody picking it up again.
+      const sessions = [{ started_at: at(20), ended_at: at(25) }];
+      for (const status of ["resolved", "closed"]) {
+        const request = { created_at: at(0), status, resolved_at: at(35) };
+        expect(totalQueueWaitMs(request, sessions, [], T0 + 90 * MINUTE)).toBe(30 * MINUTE);
+      }
+    });
+
+    it("adds no wait when the session ended by resolving the ticket", () => {
+      // Resolved while helping at 25: the trigger ends the session at resolved_at.
+      const sessions = [{ started_at: at(20), ended_at: at(25) }];
+      const request = { created_at: at(0), status: "resolved", resolved_at: at(25) };
+      expect(totalQueueWaitMs(request, sessions, [], T0 + 90 * MINUTE)).toBe(20 * MINUTE);
+    });
+
+    it("adds no wait when the session ended after resolved_at", () => {
+      const sessions = [{ started_at: at(20), ended_at: at(26) }];
+      const request = { created_at: at(0), status: "resolved", resolved_at: at(25) };
+      expect(totalQueueWaitMs(request, sessions, [], T0 + 90 * MINUTE)).toBe(20 * MINUTE);
+    });
+  });
+
   it("sums several sessions and escalations, ending the last wait at resolved_at", () => {
     // Wait 0-5, help 5-9 (Stop helping), wait 9-12, help 12-20 (Resolve), escalated 22,
     // help 25-30 (Resolve), escalated 33, student resolved at 40 with nobody picking it up.

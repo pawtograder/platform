@@ -213,6 +213,52 @@ describe("RealtimeChat resolve transition (#1383)", () => {
     expect(liveRegion()).toHaveTextContent("This help request was resolved. The chat is now read-only.");
   });
 
+  it("announces closure when staff end a resolved ticket, without moving focus again", () => {
+    const { rerender } = render(
+      <>
+        <button type="button">Elsewhere</button>
+        <Harness readOnly={false} />
+      </>
+    );
+    act(() => screen.getByRole("textbox", { name: "Type your message" }).focus());
+
+    mockRequest = { ...mockRequest, status: "resolved" };
+    rerender(
+      <>
+        <button type="button">Elsewhere</button>
+        <Harness readOnly />
+      </>
+    );
+    expect(liveRegion()).toHaveTextContent("This help request was resolved. The chat is now read-only.");
+    expect(screen.getByTestId("chat-read-only-notice")).toHaveFocus();
+
+    // The student moves on while the check-in is pending; staff then click "End ticket".
+    const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
+    act(() => elsewhere.focus());
+    mockRequest = { ...mockRequest, status: "closed" };
+    rerender(
+      <>
+        <button type="button">Elsewhere</button>
+        <Harness readOnly />
+      </>
+    );
+
+    expect(liveRegion()).toHaveTextContent("This help request was closed. The chat is now read-only.");
+    expect(elsewhere).toHaveFocus();
+    expect(screen.getByTestId("chat-read-only-notice")).not.toHaveFocus();
+  });
+
+  it("announces closure of a resolved ticket that was already read-only when the chat opened", () => {
+    mockRequest = { ...mockRequest, status: "resolved" };
+    const { rerender } = render(<Harness readOnly />);
+    expect(liveRegion()).toHaveTextContent("");
+
+    mockRequest = { ...mockRequest, status: "closed" };
+    rerender(<Harness readOnly />);
+    expect(liveRegion()).toHaveTextContent("This help request was closed. The chat is now read-only.");
+    expect(screen.getByTestId("chat-read-only-notice")).not.toHaveFocus();
+  });
+
   it("clears the announcement when the ticket reopens, so the next resolve is announced again", () => {
     const { rerender } = render(<Harness readOnly={false} />);
     mockRequest = { ...mockRequest, status: "resolved" };

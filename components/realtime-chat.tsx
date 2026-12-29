@@ -144,6 +144,7 @@ export const RealtimeChat = ({
   const composerHasFocusRef = useRef(false);
   const readOnlyNoticeRef = useRef<HTMLDivElement>(null);
   const previousReadOnlyRef = useRef(readOnly);
+  const previousStatusRef = useRef(request?.status);
   const [readOnlyAnnouncement, setReadOnlyAnnouncement] = useState("");
 
   // Refs for intersection observer
@@ -352,8 +353,17 @@ export const RealtimeChat = ({
 
   useEffect(() => {
     const wasReadOnly = previousReadOnlyRef.current;
+    const previousStatus = previousStatusRef.current;
     previousReadOnlyRef.current = readOnly;
-    if (wasReadOnly === readOnly) return;
+    previousStatusRef.current = request?.status;
+    if (wasReadOnly === readOnly) {
+      // Staff "End ticket" during a pending check-in moves resolved -> closed while the chat is
+      // already read-only. Say so, but leave focus where it is: the composer is long gone.
+      if (readOnly && previousStatus === "resolved" && request?.status === "closed") {
+        setReadOnlyAnnouncement("This help request was closed. The chat is now read-only.");
+      }
+      return;
+    }
     if (!readOnly) {
       // Reopened (e.g. the student escalated): clear the message so the next resolve is announced.
       setReadOnlyAnnouncement("");

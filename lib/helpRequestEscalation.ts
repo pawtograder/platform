@@ -104,7 +104,8 @@ export function isCheckInPending(
 /**
  * Time spent waiting in line, summed across pickups. The ticket enters the line when it is
  * created, after each escalation, and whenever a work session ends with the ticket going straight
- * back to the queue (Stop helping, or a reassignment). Each wait ends at the next work session
+ * back to the queue (Stop helping, or a reassignment), including a Stop helping that the ticket is
+ * resolved or closed after without another pickup. Each wait ends at the next work session
  * start. A session that ends in Resolve is not a wait unless the student then escalates, and the
  * escalation, not the Resolve, starts that wait: the check-in window is not time in line.
  *
@@ -124,6 +125,11 @@ export function totalQueueWaitMs(
     .sort((a, b) => a.start - b.start);
   const escalatedAt = escalations.map((e) => time(e.created_at)).sort((a, b) => a - b);
 
+  const resolvedAt =
+    (request.status === "resolved" || request.status === "closed") && request.resolved_at
+      ? time(request.resolved_at)
+      : null;
+
   const waitStarts = [time(request.created_at), ...escalatedAt];
   sessions.forEach((session, i) => {
     if (session.end === null) return;
@@ -131,7 +137,11 @@ export function totalQueueWaitMs(
     const nextStart = sessions[i + 1]?.start ?? null;
     const escalatedBeforeNextPickup = escalatedAt.some((t) => t >= end && (nextStart === null || t <= nextStart));
     if (escalatedBeforeNextPickup) return;
-    const isLastAndBackInLine = nextStart === null && request.status === "open";
+    // The last session put the ticket back in line if it is still open, or if it ended before the
+    // ticket was resolved (Stop helping, then a later Resolve or End ticket). A session that ends at
+    // or after resolved_at is the Resolve itself and starts no wait.
+    const isLastAndBackInLine =
+      nextStart === null && (request.status === "open" || (resolvedAt !== null && resolvedAt > end));
     if (nextStart !== null || isLastAndBackInLine) waitStarts.push(end);
   });
   waitStarts.sort((a, b) => a - b);
@@ -145,10 +155,7 @@ export function totalQueueWaitMs(
     // ended when the ticket was resolved or closed without anyone picking it up.
     if (i !== waitStarts.length - 1) return total;
     if (request.status === "open") return total + Math.max(0, now - waitStart);
-    if ((request.status === "resolved" || request.status === "closed") && request.resolved_at) {
-      const resolvedAt = time(request.resolved_at);
-      if (resolvedAt >= waitStart) return total + (resolvedAt - waitStart);
-    }
+    if (resolvedAt !== null && resolvedAt >= waitStart) return total + (resolvedAt - waitStart);
     return total;
   }, 0);
 }
