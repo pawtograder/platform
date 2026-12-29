@@ -148,6 +148,55 @@ describe("What-If incomplete values after a failed simulation", () => {
     expect(shown()).toEqual(STORED);
     controller.cleanup();
   });
+
+  test("a downstream column keeps the failed dependency's stored advice", async () => {
+    // gate fails above 50 as in the previous test. It is released with a stored score and stored
+    // advice saying hw-1 is unreleased; final reads gate. Once gate fails, final reads gate's
+    // stored score, so it must also read gate's stored advice instead of treating gate as complete.
+    const GATE_STORED = { not_released: { gradebook_columns: ["hw-1"] } };
+    const columns = [
+      { id: 1, slug: "hw-1", max_score: 100, optional_for_completeness: false },
+      {
+        id: 2,
+        slug: "gate",
+        max_score: 100,
+        score_expression:
+          'mean(gradebook_columns("hw-1"), false) > 50 ? "not a score" : mean(gradebook_columns("hw-1"), false)',
+        dependencies: { gradebook_columns: [1] }
+      },
+      {
+        id: 3,
+        slug: "final",
+        max_score: 100,
+        score_expression: 'mean(gradebook_columns("gate"), false)',
+        dependencies: { gradebook_columns: [2] }
+      }
+    ] as unknown as GradebookColumn[];
+    const blank = { score: null, score_override: null, released: false, is_missing: false, is_excused: false };
+    const rows = [
+      { gradebook_column_id: 1, ...blank, incomplete_values: null },
+      { gradebook_column_id: 2, ...blank, score: 0, released: true, incomplete_values: GATE_STORED },
+      { gradebook_column_id: 3, ...blank, score: 0, released: true, incomplete_values: GATE_STORED }
+    ] as unknown as GradebookColumnStudent[];
+    const controller = buildController(columns, rows);
+    await Promise.resolve();
+    const shown = (columnId: number) =>
+      resolveDisplayedIncompleteValues(controller.getWhatIfIncompleteValues(columnId), GATE_STORED);
+
+    controller.setWhatIfGrade(1, 40, null);
+    expect(shown(2)).toBeNull();
+    expect(shown(3)).toBeNull();
+    expect(controller.getGrade(3)?.report_only).toBe(40);
+
+    controller.setWhatIfGrade(1, 90, null);
+    expect(controller.getWhatIfIncompleteValues(2)).toBeUndefined();
+    // final still evaluates (against gate's stored score), and its advice comes from gate's
+    // stored advice rather than an empty list.
+    expect(controller.getGrade(3)?.report_only).toBe(0);
+    expect(controller.getWhatIfIncompleteValues(3)).toEqual(GATE_STORED);
+    expect(shown(3)).toEqual(GATE_STORED);
+    controller.cleanup();
+  });
 });
 
 describe("resolveDisplayedIncompleteValues", () => {

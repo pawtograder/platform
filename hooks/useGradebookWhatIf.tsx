@@ -534,8 +534,15 @@ export class GradebookWhatIfController {
           }
           const scoreForColumnID = (columnId: number) => {
             const whatIfVal = this.getGrade(columnId);
-            const incompleteValues = this.getIncompleteValues(columnId);
             const columnStudent = this.gradebookController.getGradebookColumnStudent(columnId, this.private_profile_id);
+            // No entry means the simulation has no result for this dependency (its evaluation
+            // failed, or it was cleared or never simulated), so its stored score is what gets
+            // read below. Pair that score with its stored advice; reading `null` here would tell
+            // this column the dependency is complete and hide this column's own warning.
+            const incompleteValues =
+              columnId in this._incompleteValues
+                ? this.getIncompleteValues(columnId)
+                : ((columnStudent?.incomplete_values as IncompleteValuesAdvice | null | undefined) ?? null);
 
             const thisColumn = allColumns.find((c) => c.id === columnId);
             if (!thisColumn) {
