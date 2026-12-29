@@ -24,6 +24,12 @@ export type RepoSetupChecks = {
   grader_repo: string | null;
   config_present: boolean;
   graded_parts_count: number;
+  /**
+   * Non-empty submissionFiles.files and submissionFiles.testFiles entries in the parsed config.
+   * Absent from responses that predate 20261229120000_unique_autograder_regression_test.sql, in
+   * which case it is not checked.
+   */
+  submission_patterns_count?: number;
   latest_autograder_sha: string | null;
   handout_hashes_seeded: boolean;
 };
@@ -70,6 +76,14 @@ export type AssignmentLifecycleStatus = {
   label: string;
   colorPalette: "blue" | "green" | "gray";
 };
+
+/**
+ * Whether the parsed pawtograder.yml has no submissionFiles patterns. autograder-create-submission
+ * rejects every push in that state (autograderSetupProblem in submissionGuards.ts).
+ */
+export function isMissingSubmissionPatterns(checks: RepoSetupChecks): boolean {
+  return checks.config_present && checks.submission_patterns_count === 0;
+}
 
 export const NO_REPO_MODES = new Set(["none", "no_submission"]);
 const KIND_PHRASE: Record<RepoSetupKind, string> = {
@@ -200,7 +214,10 @@ export function buildRepoReadinessItems({
         label: checks.config_present
           ? `pawtograder.yml read (${checks.graded_parts_count} graded part${checks.graded_parts_count === 1 ? "" : "s"})`
           : "pawtograder.yml read from solution repository",
-        ok: checks.config_present,
+        ...(isMissingSubmissionPatterns(checks)
+          ? { detail: "submissionFiles lists no files or testFiles, so every submission is rejected." }
+          : {}),
+        ok: checks.config_present && !isMissingSubmissionPatterns(checks),
         pending: solutionPending,
         required: true
       },
@@ -471,9 +488,10 @@ export function summarizeRepoReadiness({
   // #1288: the setup jobs can finish (or never have run, for older assignments) while the
   // autograder still has no grader repository or no parsed pawtograder.yml. Every push then fails
   // in autograder-create-submission, so this is pinned as a banner and escalated once the
-  // assignment is released, instead of sitting in the quiet "Setup incomplete" pill below.
+  // assignment is released, instead of sitting in the quiet "Setup incomplete" pill below. A parsed
+  // config whose submissionFiles has no files or testFiles patterns fails the same way.
   // Assignments without an autograder (has_autograder = false) never reach this.
-  if (hasAutograder && (!checks.grader_repo || !checks.config_present)) {
+  if (hasAutograder && (!checks.grader_repo || !checks.config_present || isMissingSubmissionPatterns(checks))) {
     return {
       applicable: true,
       tone: released ? "error" : "warning",
@@ -483,7 +501,9 @@ export function summarizeRepoReadiness({
         : "The autograder is not set up: student submissions will not be graded.",
       issueMessage: !checks.grader_repo
         ? "No solution repository is recorded. Set one on the Autograder page, or turn off the autograder in the assignment settings if this assignment is not autograded."
-        : `pawtograder.yml has not been read from ${checks.grader_repo}. Push a pawtograder.yml with a submissionFiles section to that repository, then check the Autograder page.`,
+        : !checks.config_present
+          ? `pawtograder.yml has not been read from ${checks.grader_repo}. Push a pawtograder.yml with a submissionFiles section to that repository, then check the Autograder page.`
+          : `pawtograder.yml in ${checks.grader_repo} has no submissionFiles patterns, so every submission is rejected. Add at least one file or glob pattern under submissionFiles.files or submissionFiles.testFiles and push it.`,
       showInlineBanner: true,
       passedCount,
       totalCount,

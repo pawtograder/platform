@@ -462,6 +462,41 @@ describe("an autograded assignment whose autograder is not set up (#1288)", () =
     expect(summary.issueMessage).toContain("pawtograder.yml has not been read from org/cs101-hw1-solution");
   });
 
+  it("flags a parsed config with graded parts but no submissionFiles patterns", () => {
+    const summary = summarize({
+      checks: makeChecks({ graded_parts_count: 3, submission_patterns_count: 0 })
+    });
+    expect(summary).toMatchObject({
+      tone: "error",
+      label: "Autograder not set up",
+      showInlineBanner: true
+    });
+    expect(summary.issueMessage).toContain("pawtograder.yml in org/cs101-hw1-solution has no submissionFiles patterns");
+    const configItem = summary.items.find((item) => item.id === "config_present");
+    expect(configItem).toMatchObject({ ok: false, required: true });
+    expect(configItem?.detail).toContain("every submission is rejected");
+    expect(summary.passedCount).toBe(summary.totalCount - 1);
+  });
+
+  it("is ready when the config has submissionFiles patterns", () => {
+    const summary = summarize({ checks: makeChecks({ submission_patterns_count: 2 }) });
+    expect(summary.label).toBe("Ready for students");
+    expect(summary.items.find((item) => item.id === "config_present")?.ok).toBe(true);
+  });
+
+  it("does not check patterns when the RPC response predates submission_patterns_count", () => {
+    const checks = makeChecks();
+    expect(checks.submission_patterns_count).toBeUndefined();
+    expect(summarize({ checks }).label).toBe("Ready for students");
+  });
+
+  it("does not report missing patterns as the problem when pawtograder.yml was never read", () => {
+    const summary = summarize({
+      checks: makeChecks({ config_present: false, graded_parts_count: 0, submission_patterns_count: 0 })
+    });
+    expect(summary.issueMessage).toContain("pawtograder.yml has not been read from");
+  });
+
   it("does not apply to assignments without an autograder", () => {
     const summary = summarize({
       hasAutograder: false,

@@ -21,6 +21,13 @@
 --      merges a duplicate. A NOT EXISTS check before the UPDATE would not be enough: a concurrent
 --      insert of the new repository can commit between the check and the write.
 --
+--   4. adds submission_patterns_count to get_assignment_repo_setup_checks (#1288): the number of
+--      non-empty strings in the parsed config's submissionFiles.files and submissionFiles.testFiles.
+--      autograder-create-submission rejects every push when it is 0
+--      (autograderSetupProblem in submissionGuards.ts), so the readiness panel
+--      (lib/assignmentRepoReadiness.ts) reports the autograder as not set up instead of "Ready for
+--      students". The other keys are unchanged.
+--
 -- Steps 1 and 3 share public.merge_autograder_regression_test(from_id, into_id).
 --
 -- The Autograder page treats a 23505 on insert as "already added"
@@ -157,3 +164,78 @@ BEGIN
   END CASE;
 END
 $function$;
+
+-- 4. get_assignment_repo_setup_checks: the body from 20261221040100_assignment_repo_setup.sql plus
+-- submission_patterns_count. The count matches expectedSubmissionPatterns() in
+-- supabase/functions/autograder-create-submission/submissionGuards.ts: only string elements of
+-- non-zero length in submissionFiles.files and submissionFiles.testFiles, when those are arrays.
+create or replace function public.get_assignment_repo_setup_checks(p_assignment_id bigint)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = public
+as $$
+declare
+  v_a record;
+  v_ag record;
+  v_hashes_seeded boolean;
+  v_submission_patterns integer;
+begin
+  select a.id, a.class_id, a.repo_mode::text as repo_mode, a.git_provider, a.has_autograder, a.template_repo,
+         a.latest_template_sha, a.release_date
+    into v_a
+    from public.assignments a
+   where a.id = p_assignment_id;
+  if not found then
+    raise exception 'Assignment % not found', p_assignment_id;
+  end if;
+  if not public.authorizeforclassgrader(v_a.class_id) then
+    raise exception 'Not authorized to view this assignment''s setup';
+  end if;
+
+  select ag.grader_repo, ag.config, ag.latest_autograder_sha, ag.workflow_sha
+    into v_ag
+    from public.autograder ag
+   where ag.id = p_assignment_id;
+
+  select exists (
+    select 1 from public.assignment_handout_file_hashes h
+     where h.assignment_id = p_assignment_id
+       and h.sha = v_a.latest_template_sha
+  ) into v_hashes_seeded;
+
+  select count(*)::integer
+    into v_submission_patterns
+    from unnest(array['files', 'testFiles']) as k(key)
+   cross join lateral jsonb_array_elements(
+           case when jsonb_typeof(v_ag.config->'submissionFiles'->k.key) = 'array'
+                then v_ag.config->'submissionFiles'->k.key
+                else '[]'::jsonb end) as e(value)
+   where jsonb_typeof(e.value) = 'string'
+     and length(e.value #>> '{}') > 0;
+
+  return jsonb_build_object(
+    'repo_mode', v_a.repo_mode,
+    'git_provider', v_a.git_provider,
+    'has_autograder', coalesce(v_a.has_autograder, true),
+    'release_date', v_a.release_date,
+    'template_repo', v_a.template_repo,
+    'latest_template_sha', v_a.latest_template_sha,
+    'workflow_sha_set', v_ag.workflow_sha is not null,
+    'grader_repo', v_ag.grader_repo,
+    'config_present', v_ag.config is not null,
+    'graded_parts_count', coalesce(jsonb_array_length(
+        case when jsonb_typeof(v_ag.config->'gradedParts') = 'array' then v_ag.config->'gradedParts' end), 0),
+    'submission_patterns_count', coalesce(v_submission_patterns, 0),
+    'latest_autograder_sha', v_ag.latest_autograder_sha,
+    'handout_hashes_seeded', coalesce(v_hashes_seeded, false)
+  );
+end;
+$$;
+
+comment on function public.get_assignment_repo_setup_checks(bigint) is
+  'The pointers and derived state an assignment needs before students can be graded: handout repo and sha, workflow hash, grader repo, parsed config (graded parts and submission file patterns), grader sha, seeded handout hashes. Course staff only.';
+
+revoke all on function public.get_assignment_repo_setup_checks(bigint) from public, anon;
+grant execute on function public.get_assignment_repo_setup_checks(bigint) to authenticated;
