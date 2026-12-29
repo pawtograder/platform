@@ -8,6 +8,7 @@ import Link from "next/link";
 import { useMemo } from "react";
 import type { RegradeRequestWithDetails } from "@/utils/supabase/DatabaseTypes";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { regradeRequestFilesHref } from "@/lib/regradeRequestLinks";
 
 const statusConfig = {
   draft: { label: "Draft", colorPalette: "gray", icon: Clock },
@@ -86,7 +87,12 @@ function RequestRow({ request, courseId }: { request: RegradeRequestWithDetails;
       </Table.Cell>
       <Table.Cell>
         <Link
-          href={`/course/${courseId}/assignments/${request.assignment_id}/submissions/${request.submission_id}#regrade-request-${request.id}`}
+          href={regradeRequestFilesHref({
+            courseId,
+            assignmentId: request.assignment_id,
+            submissionId: request.submission_id,
+            regradeRequestId: request.id
+          })}
         >
           {/* blue.500 is about 3.7:1 on white, below WCAG AA for body text; blue.fg passes in both themes. */}
           <Text color="blue.fg" textDecoration="underline">

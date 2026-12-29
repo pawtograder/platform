@@ -9,8 +9,12 @@ import { Badge, Box, Heading, HStack, Icon, Link as ChakraLink, Text, VStack } f
 import { formatRelative } from "date-fns";
 import { AlertCircle, ArrowUp, CheckCircle, Clock, XCircle } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { useMemo } from "react";
+import { usePathname } from "next/navigation";
+import NextLink from "next/link";
+import { useMemo, useRef } from "react";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { useScrollToHashTarget } from "@/hooks/useScrollToHashTarget";
+import { regradeRequestAnchorId, regradeRequestHrefFromSubmissionView } from "@/lib/regradeRequestLinks";
 
 // Mirror of statusConfig used across the regrade request UIs (InstructorRegradeTableShared,
 // RegradeRequestsTable). Kept local so this panel renders consistent status badges.
@@ -75,9 +79,13 @@ function OrphanedRegradeRequestAlert({ request }: { request: RegradeRequest }) {
 function OrphanedRegradeRequestPanel({ request }: { request: RegradeRequest }) {
   const checkName = useRegradeRequestCheckName(request);
   const rubricCheck = useRubricCheck(request.rubric_check_id);
+  const boxRef = useRef<HTMLDivElement>(null);
+  // This panel is the only anchor for a request whose comment is gone, and it renders only after
+  // the regrade requests load, long after the browser's own anchor jump.
+  useScrollToHashTarget(regradeRequestAnchorId(request.id), boxRef);
 
   return (
-    <Box id={`regrade-request-${request.id}`} w="100%">
+    <Box ref={boxRef} id={regradeRequestAnchorId(request.id)} w="100%">
       <RegradeRequestWrapper regradeRequestId={request.id}>
         <Box borderWidth="1px" borderColor="border.warning" borderRadius="md" p={2} w="100%" fontSize="sm">
           <Text fontSize="sm" fontWeight="semibold" mb={1}>
@@ -106,6 +114,14 @@ function AnchoredRegradeRequestRow({ request }: { request: RegradeRequest }) {
 
   // Final points: prefer instructor's closed_points, fall back to grader's resolved_points.
   const finalPoints = request.closed_points ?? request.resolved_points;
+  // The anchor lives in the rubric sidebar on the Files tab, not on the Grade tab this panel also renders on.
+  const pathname = usePathname();
+  const viewHref = regradeRequestHrefFromSubmissionView(pathname, {
+    courseId: request.class_id,
+    assignmentId: request.assignment_id,
+    submissionId: request.submission_id,
+    regradeRequestId: request.id
+  });
 
   return (
     <Box borderWidth="1px" borderColor="border.subtle" borderRadius="md" p={2} w="100%">
@@ -155,8 +171,8 @@ function AnchoredRegradeRequestRow({ request }: { request: RegradeRequest }) {
             </Text>
           </HStack>
         </VStack>
-        <ChakraLink href={`#regrade-request-${request.id}`} fontSize="sm" colorPalette="blue">
-          View
+        <ChakraLink asChild fontSize="sm" colorPalette="blue">
+          <NextLink href={viewHref}>View</NextLink>
         </ChakraLink>
       </HStack>
     </Box>

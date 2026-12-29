@@ -122,6 +122,8 @@ import { CompleteReviewAssignmentButton, CompleteReviewButton } from "./submissi
 import { GroupMemberSelectOption } from "./group-member-select-option";
 import PersonName from "./person-name";
 import RegradeRequestWrapper from "./regrade-request-wrapper";
+import { useScrollToHashTarget } from "@/hooks/useScrollToHashTarget";
+import { regradeRequestAnchorId } from "@/lib/regradeRequestLinks";
 import RequestRegradeDialog from "./request-regrade-dialog";
 import RequestRegradeForCheckDialog from "@/components/ui/RequestRegradeForCheckDialog";
 import { Tooltip } from "./tooltip";
@@ -417,23 +419,12 @@ export function RubricCheckComment({
     }
   }, [isLockedByStaffSelfReviewGuard]);
 
-  // Auto-scroll to this regrade request if the URL hash matches
-  useEffect(() => {
-    if (comment?.regrade_request_id && boxRef.current) {
-      const hash = window.location.hash;
-      const targetId = `#regrade-request-${comment.regrade_request_id}`;
-
-      if (hash === targetId) {
-        // Small delay to ensure all rendering is complete
-        setTimeout(() => {
-          boxRef.current?.scrollIntoView({
-            behavior: "smooth",
-            block: "center"
-          });
-        }, 100);
-      }
-    }
-  }, [comment?.regrade_request_id]);
+  // Deep links (#regrade-request-<id>) usually arrive before this comment has loaded, so wait for it
+  // to render and keep it in view while the rest of the page loads.
+  useScrollToHashTarget(
+    comment?.regrade_request_id ? regradeRequestAnchorId(comment.regrade_request_id) : undefined,
+    boxRef
+  );
 
   const rubricForCriteria = useRubricById(criteria?.rubric_id);
   const isStudent = useIsStudent();
@@ -515,7 +506,7 @@ export function RubricCheckComment({
       ref={boxRef}
       role="region"
       aria-label={`Grading check ${check?.name}`}
-      id={comment.regrade_request_id ? `regrade-request-${comment.regrade_request_id}` : undefined}
+      id={comment.regrade_request_id ? regradeRequestAnchorId(comment.regrade_request_id) : undefined}
     >
       <RegradeRequestWrapper regradeRequestId={comment.regrade_request_id}>
         <Box
