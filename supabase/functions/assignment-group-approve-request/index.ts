@@ -12,7 +12,7 @@ import {
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
-import { groupFullMessage, parseApproveJoinRequestResult } from "../assignment-group-join/groupCapacity.ts";
+import { groupFullForApprovalMessage, parseApproveJoinRequestResult } from "../assignment-group-join/groupCapacity.ts";
 
 async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.Scope): Promise<{ message: string }> {
   const { join_request_id, course_id } = (await req.json()) as { join_request_id: number; course_id: number };
@@ -62,7 +62,7 @@ async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.S
     switch (outcome.error) {
       case "group_full":
         throw new UserVisibleError(
-          groupFullMessage(data.assignment_groups.name, outcome.member_count, outcome.max_group_size),
+          groupFullForApprovalMessage(data.assignment_groups.name, outcome.member_count, outcome.max_group_size),
           409
         );
       case "not_group_member":

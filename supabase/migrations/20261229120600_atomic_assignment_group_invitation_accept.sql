@@ -178,12 +178,15 @@ begin
     return jsonb_build_object('ok', false, 'error', 'join_request_not_pending', 'status', v_request.status);
   end if;
 
-  if not exists (
-    select 1
-    from public.assignment_groups_members
-    where assignment_group_id = v_group.id
-      and profile_id = p_decision_maker
-  ) then
+  -- Lock the approver's membership row so assignment-group-leave cannot delete it between this check and
+  -- commit. FOR KEY SHARE conflicts with DELETE; if a leave committed first, the row is gone and this
+  -- returns not_group_member.
+  perform 1
+  from public.assignment_groups_members
+  where assignment_group_id = v_group.id
+    and profile_id = p_decision_maker
+  for key share;
+  if not found then
     return jsonb_build_object('ok', false, 'error', 'not_group_member');
   end if;
 

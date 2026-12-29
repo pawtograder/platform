@@ -11,6 +11,14 @@ export function groupFullMessage(groupName: string, memberCount: number, maxGrou
   return `Group ${groupName} is already full (${memberCount} of ${maxGroupSize} members), so you cannot join it. Ask a group member to make room, or join or create a different group.`;
 }
 
+/**
+ * The message an existing group member sees when they approve a join request for a group that already has
+ * max_group_size members or more. `memberCount` can exceed the limit for the same reasons as in groupFullMessage.
+ */
+export function groupFullForApprovalMessage(groupName: string, memberCount: number, maxGroupSize: number): string {
+  return `Group "${groupName}" is already full (${memberCount} of ${maxGroupSize} members). Cannot approve this join request.`;
+}
+
 /** What public.accept_assignment_group_invitation returned, narrowed from its jsonb result. */
 export type AcceptInvitationOutcome =
   | { ok: true; member_id: number }

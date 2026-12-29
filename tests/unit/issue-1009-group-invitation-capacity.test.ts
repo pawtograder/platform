@@ -1,4 +1,5 @@
 import {
+  groupFullForApprovalMessage,
   groupFullMessage,
   parseAcceptInvitationResult,
   parseApproveJoinRequestResult
@@ -77,5 +78,13 @@ describe("groupFullMessage", () => {
 
   it("reports the actual member count when the group is over the limit", () => {
     expect(groupFullMessage("team-a", 4, 3)).toContain("Group team-a is already full (4 of 3 members)");
+  });
+});
+
+describe("groupFullForApprovalMessage", () => {
+  it("tells the approver the request cannot be approved, without the invitee's advice", () => {
+    const message = groupFullForApprovalMessage("team-a", 4, 3);
+    expect(message).toBe('Group "team-a" is already full (4 of 3 members). Cannot approve this join request.');
+    expect(message).not.toContain("you cannot join");
   });
 });

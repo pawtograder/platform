@@ -1,5 +1,10 @@
 import { assertEquals, assertStringIncludes, assertThrows } from "jsr:@std/assert@^1";
-import { groupFullMessage, parseAcceptInvitationResult, parseApproveJoinRequestResult } from "./groupCapacity.ts";
+import {
+  groupFullForApprovalMessage,
+  groupFullMessage,
+  parseAcceptInvitationResult,
+  parseApproveJoinRequestResult
+} from "./groupCapacity.ts";
 
 Deno.test("invitation accept: success result is read", () => {
   assertEquals(parseAcceptInvitationResult({ ok: true, member_id: 7 }), { ok: true, member_id: 7 });
@@ -22,6 +27,13 @@ Deno.test("invitation accept: unexpected result shape throws", () => {
 Deno.test("invitation accept: full message reports the actual member count", () => {
   assertStringIncludes(groupFullMessage("team-a", 4, 3), "(4 of 3 members)");
   assertStringIncludes(groupFullMessage("team-a", 3, 3), "(3 of 3 members)");
+});
+
+Deno.test("join request approval: full message addresses the approver", () => {
+  assertEquals(
+    groupFullForApprovalMessage("team-a", 4, 3),
+    'Group "team-a" is already full (4 of 3 members). Cannot approve this join request.'
+  );
 });
 
 Deno.test("join request approval: success and group_full results are read", () => {
