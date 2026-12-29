@@ -1561,7 +1561,8 @@ function InnerRubricPage() {
       // "Invalid YAML".
       //
       // Blocking rather than absolutizing: update_rubric_full cascades a points change into every
-      // existing grading comment, so silently saving `-5` as `+5` rewrites grades that have already
+      // existing grading comment that took the check's fallback points (#1403: not those scored
+      // from an option or by hand), so silently saving `-5` as `+5` rewrites grades that have already
       // been issued — a 10-point swing the wrong way on every student who has that check. The CLI
       // path already rejects this (supabase/functions/_shared/rubricYaml.ts); the web save path
       // bypasses that validator, so the check has to exist here too.

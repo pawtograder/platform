@@ -21,6 +21,7 @@ import {
 } from "@/hooks/useSubmissionReview";
 import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import type { RubricCommentPointsSource } from "@/lib/rubric/commentPointsSource";
 import { useUserProfile } from "@/hooks/useUserProfiles";
 import {
   Json,
@@ -378,7 +379,12 @@ function CheckSelector({
 }: {
   currentCheckId: number;
   rubricId: number;
-  onChange: (args: { rubricCheckId: number; points: number; commentRequired: boolean }) => void;
+  onChange: (args: {
+    rubricCheckId: number;
+    points: number;
+    pointsSource: RubricCommentPointsSource;
+    commentRequired: boolean;
+  }) => void;
 }) {
   const checks = useRubricChecksByRubric(rubricId);
   const criteria = useRubricCriteriaByRubric(rubricId);
@@ -413,6 +419,8 @@ function CheckSelector({
               onChange({
                 rubricCheckId: id,
                 points: defaultPointsForCheck(next),
+                // The default is the first option when the check has options, else the fallback.
+                pointsSource: isRubricCheckDataWithOptions(next.data) ? "option" : "check",
                 commentRequired: !!next.is_comment_required
               });
           }}
@@ -570,7 +578,7 @@ export function LineCheckAnnotation({ comment_id }: { comment_id: number }) {
                       <CheckSelector
                         currentCheckId={rubricCheck.id}
                         rubricId={rubricCriteria.rubric_id}
-                        onChange={({ rubricCheckId, points, commentRequired }) => {
+                        onChange={({ rubricCheckId, points, pointsSource, commentRequired }) => {
                           // Mirror the apply path's invariant: a check that requires a comment can't be
                           // assigned to an empty annotation. Block (the select reverts since it's
                           // controlled by the comment) and tell the grader to add a comment first.
@@ -582,7 +590,7 @@ export function LineCheckAnnotation({ comment_id }: { comment_id: number }) {
                             return;
                           }
                           void submissionController.submission_file_comments
-                            .update(comment.id, { rubric_check_id: rubricCheckId, points })
+                            .update(comment.id, { rubric_check_id: rubricCheckId, points, points_source: pointsSource })
                             .catch((err) => {
                               toaster.error({
                                 title: "Could not change check",
@@ -598,8 +606,9 @@ export function LineCheckAnnotation({ comment_id }: { comment_id: number }) {
                         rubricCriteria={rubricCriteria}
                         points={comment.points ?? 0}
                         onChange={({ points }) => {
+                          // Every choice in the score control is one of the check's options.
                           void submissionController.submission_file_comments
-                            .update(comment.id, { points })
+                            .update(comment.id, { points, points_source: "option" })
                             .catch((err) => {
                               toaster.error({
                                 title: "Could not update score",

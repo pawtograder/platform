@@ -126,6 +126,7 @@ import RequestRegradeDialog from "./request-regrade-dialog";
 import RequestRegradeForCheckDialog from "@/components/ui/RequestRegradeForCheckDialog";
 import { Tooltip } from "./tooltip";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { rubricCommentPointsSource } from "@/lib/rubric/commentPointsSource";
 
 // Module-stable style — see `components/ui/markdown.tsx` for why
 // `<Markdown style={{...}}>` literals defeat its `memo` wrapper.
@@ -1348,6 +1349,12 @@ function SubmissionCommentForm({
               }
             : {};
 
+          const points =
+            examPoints !== null
+              ? examPoints
+              : selectedOption?.points !== undefined
+                ? selectedOption.points
+                : check.points;
           const values = {
             comment,
             rubric_check_id: check.id,
@@ -1355,12 +1362,14 @@ function SubmissionCommentForm({
             submission_id: submission.id,
             // Use the determined author profile based on grader pseudonymous mode
             author: authorProfileId,
-            points:
-              examPoints !== null
-                ? examPoints
-                : selectedOption?.points !== undefined
-                  ? selectedOption.points
-                  : check.points,
+            points,
+            // #1403: an option worth the fallback must not follow a later fallback change.
+            points_source: rubricCommentPointsSource({
+              hasCheck: true,
+              checkPoints: check.points,
+              points,
+              optionPoints: selectedOption?.points
+            }),
             released: submissionReview?.released ?? true,
             submission_review_id: submissionReview?.id ?? null,
             eventually_visible: true,

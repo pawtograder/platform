@@ -10934,6 +10934,7 @@ export type Database = {
           eventually_visible: boolean;
           id: number;
           points: Pii<"grade", number> | null;
+          points_source: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id: number | null;
           released: boolean;
           rubric_check_id: number | null;
@@ -10954,6 +10955,7 @@ export type Database = {
           eventually_visible?: boolean;
           id?: number;
           points?: number | null;
+          points_source?: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id?: number | null;
           released?: boolean;
           rubric_check_id?: number | null;
@@ -10974,6 +10976,7 @@ export type Database = {
           eventually_visible?: boolean;
           id?: number;
           points?: number | null;
+          points_source?: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id?: number | null;
           released?: boolean;
           rubric_check_id?: number | null;
@@ -11269,6 +11272,7 @@ export type Database = {
           eventually_visible: boolean;
           id: number;
           points: Pii<"grade", number> | null;
+          points_source: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id: number | null;
           released: boolean;
           rubric_check_id: number | null;
@@ -11288,6 +11292,7 @@ export type Database = {
           eventually_visible?: boolean;
           id?: number;
           points?: number | null;
+          points_source?: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id?: number | null;
           released?: boolean;
           rubric_check_id?: number | null;
@@ -11307,6 +11312,7 @@ export type Database = {
           eventually_visible?: boolean;
           id?: number;
           points?: number | null;
+          points_source?: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id?: number | null;
           released?: boolean;
           rubric_check_id?: number | null;
@@ -11415,6 +11421,7 @@ export type Database = {
           id: number;
           line: number;
           points: Pii<"grade", number> | null;
+          points_source: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id: number | null;
           released: boolean;
           rubric_check_id: number | null;
@@ -11436,6 +11443,7 @@ export type Database = {
           id?: number;
           line: number;
           points?: number | null;
+          points_source?: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id?: number | null;
           released?: boolean;
           rubric_check_id?: number | null;
@@ -11457,6 +11465,7 @@ export type Database = {
           id?: number;
           line?: number;
           points?: number | null;
+          points_source?: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id?: number | null;
           released?: boolean;
           rubric_check_id?: number | null;
@@ -18906,6 +18915,7 @@ export type Database = {
         | "commits";
       review_round: "self-review" | "grading-review" | "meta-grading-review" | "code-walk";
       rubric_check_student_visibility: "always" | "if_released" | "if_applied" | "never";
+      rubric_comment_points_source: "check" | "option" | "custom";
       student_help_activity_type:
         | "request_created"
         | "request_updated"
@@ -19128,6 +19138,7 @@ export const Constants = {
       ],
       review_round: ["self-review", "grading-review", "meta-grading-review", "code-walk"],
       rubric_check_student_visibility: ["always", "if_released", "if_applied", "never"],
+      rubric_comment_points_source: ["check", "option", "custom"],
       student_help_activity_type: [
         "request_created",
         "request_updated",

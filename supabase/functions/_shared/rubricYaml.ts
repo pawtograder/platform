@@ -945,9 +945,12 @@ export interface RubricImportPlan {
  *
  * Mirrors the RPC's rules: a positive id that this rubric owns is an update,
  * anything else is an insert (and, if positive, a foreign id), and rows the payload
- * does not mention are removed. Kept in step with
- * `supabase/migrations/…_update_rubric_full_numeric_points_and_timeout.sql` — if that
- * function's diff rules change, this must too, or the dry run starts lying.
+ * does not mention are removed. Like this function, the RPC decides each item against
+ * the rubric as it stood before the call, once (#1402); an id repeated in the payload
+ * claims its row once there, which `validateRubricYaml` rejects before it gets this far.
+ * Kept in step with `update_rubric_full_with_report` in
+ * `supabase/migrations/20261229120200_rubric_round_uniqueness_and_comment_points_source.sql`
+ * — if that function's diff rules change, this must too, or the dry run starts lying.
  */
 export function planRubricImport(current: RubricTreeLike, payload: UpdateRubricFullPayload): RubricImportPlan {
   const plan: RubricImportPlan = {
