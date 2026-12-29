@@ -15035,6 +15035,10 @@ export type Database = {
         Args: { p_depth: number; p_node: Json };
         Returns: undefined;
       };
+      accept_assignment_group_invitation: {
+        Args: { p_invitation_id: number; p_profile_id: string };
+        Returns: Json;
+      };
       acquire_assignment_due_date_exception_lock: {
         Args: {
           _assignment_group_id: number;

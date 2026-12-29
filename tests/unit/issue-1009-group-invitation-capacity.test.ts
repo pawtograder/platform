@@ -1,33 +1,47 @@
 import {
   groupFullMessage,
-  groupHasRoomForAnotherMember
+  parseAcceptInvitationResult
 } from "@/supabase/functions/assignment-group-join/groupCapacity";
 
-// Issue #1009: accepting an invitation must respect assignments.max_group_size, the same way join-request
-// approval does.
-describe("groupHasRoomForAnotherMember (invitation accept pre-check)", () => {
-  it("allows accepting when the group is under max_group_size", () => {
-    expect(groupHasRoomForAnotherMember(3, 0)).toBe(true);
-    expect(groupHasRoomForAnotherMember(3, 2)).toBe(true);
+// Issue #1009: accepting an invitation must respect assignments.max_group_size. The capacity check runs inside
+// public.accept_assignment_group_invitation under a row lock on the group; the edge function reads its answer.
+describe("parseAcceptInvitationResult", () => {
+  it("reads a successful accept", () => {
+    expect(parseAcceptInvitationResult({ ok: true, member_id: 42 })).toEqual({ ok: true, member_id: 42 });
   });
 
-  it("refuses accepting when the group is at max_group_size", () => {
-    expect(groupHasRoomForAnotherMember(3, 3)).toBe(false);
+  it("reads a full group with its actual member count and limit", () => {
+    expect(parseAcceptInvitationResult({ ok: false, error: "group_full", member_count: 4, max_group_size: 3 })).toEqual(
+      { ok: false, error: "group_full", member_count: 4, max_group_size: 3 }
+    );
   });
 
-  it("refuses accepting when the group is already over max_group_size", () => {
-    expect(groupHasRoomForAnotherMember(3, 4)).toBe(false);
+  it("reads already_member and invitation_not_found", () => {
+    expect(parseAcceptInvitationResult({ ok: false, error: "already_member" })).toEqual({
+      ok: false,
+      error: "already_member"
+    });
+    expect(parseAcceptInvitationResult({ ok: false, error: "invitation_not_found" })).toEqual({
+      ok: false,
+      error: "invitation_not_found"
+    });
   });
 
-  it("treats a missing max_group_size as no upper bound", () => {
-    expect(groupHasRoomForAnotherMember(null, 50)).toBe(true);
-    expect(groupHasRoomForAnotherMember(undefined, 50)).toBe(true);
-    expect(groupHasRoomForAnotherMember(0, 50)).toBe(true);
+  it("throws on shapes the RPC never returns", () => {
+    expect(() => parseAcceptInvitationResult(null)).toThrow();
+    expect(() => parseAcceptInvitationResult([])).toThrow();
+    expect(() => parseAcceptInvitationResult({ ok: true })).toThrow();
+    expect(() => parseAcceptInvitationResult({ ok: false, error: "group_full", member_count: 3 })).toThrow();
+    expect(() => parseAcceptInvitationResult({ ok: false, error: "something_else" })).toThrow();
   });
 });
 
 describe("groupFullMessage", () => {
   it("names the group and its limit", () => {
-    expect(groupFullMessage("team-a", 3)).toContain("Group team-a is already full (3 of 3 members)");
+    expect(groupFullMessage("team-a", 3, 3)).toContain("Group team-a is already full (3 of 3 members)");
+  });
+
+  it("reports the actual member count when the group is over the limit", () => {
+    expect(groupFullMessage("team-a", 4, 3)).toContain("Group team-a is already full (4 of 3 members)");
   });
 });
