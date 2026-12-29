@@ -44,6 +44,7 @@ import UploadSubmission from "@/components/submissions/upload-submission";
 import { CommitHistoryDialog } from "./commitHistory";
 import ManageGroupWidget, { getGroupsOnlySubmissionGuidance } from "./manageGroupWidget";
 import PrSubmissionPanel from "./prSubmissionPanel";
+import { assignmentMissingRepoSource, showsStudentRepositories } from "@/lib/studentAssignmentRepositories";
 import { graderResultIndicatesFailure } from "@/lib/graderResultStatus";
 import { WorkspaceStatus } from "@/components/workspace/WorkspaceStatus";
 import {
@@ -294,7 +295,7 @@ export default function AssignmentPage() {
                 below once it is released.
               </Alert.Description>
             </Alert.Root>
-          ) : !assignment.template_repo || !assignment.template_repo.includes("/") ? (
+          ) : assignmentMissingRepoSource(assignment) ? (
             <Alert.Root status="error" flexDirection="column">
               <Alert.Title>No repositories configured for this assignment</Alert.Title>
               <Alert.Description>
@@ -310,12 +311,7 @@ export default function AssignmentPage() {
             <ManageGroupWidget
               assignment={assignment}
               repositories={repositories ?? []}
-              showRepositories={
-                isCodeAssignment &&
-                !isPrMode &&
-                assignment.repo_mode !== "none" &&
-                assignment.repo_mode !== "no_submission"
-              }
+              showRepositories={showsStudentRepositories(assignment)}
             />
           </Box>
           {showWorkspace && (

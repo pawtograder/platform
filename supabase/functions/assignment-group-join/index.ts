@@ -13,6 +13,7 @@ import {
 } from "../_shared/HandlerUtils.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import { groupFullMessage, groupHasRoomForAnotherMember } from "./groupCapacity.ts";
 async function handleAssignmentGroupJoin(
   req: Request,
   scope: Sentry.Scope
@@ -60,7 +61,23 @@ async function handleAssignmentGroupJoin(
     .eq("invitee", enrollment.private_profile_id)
     .eq("assignment_group_id", assignment_group_id);
   if (invitation && invitation.length > 0) {
-    //Invitation found, add directly to the group
+    //Invitation found, add directly to the group, as long as the group has room. Invitations are not capped when
+    //they are sent (like join requests), so accepting one is where max_group_size is enforced, with the same
+    //check-then-insert as assignment-group-approve-request. Two accepts racing for the last seat can both pass;
+    //deleting the extra row afterwards would not undo the insert triggers (individual submissions deactivated,
+    //manual submissions created, Forgejo membership), and the instructor groups page flags oversized groups.
+    const maxGroupSize = assignmentGroup.assignments.max_group_size;
+    const { data: currentMembers, error: currentMembersError } = await adminSupabase
+      .from("assignment_groups_members")
+      .select("id")
+      .eq("assignment_group_id", assignment_group_id);
+    if (currentMembersError) {
+      console.log(currentMembersError);
+      throw new UserVisibleError("Could not check how many members this group has. Try again in a moment.");
+    }
+    if (!groupHasRoomForAnotherMember(maxGroupSize, currentMembers.length)) {
+      throw new UserVisibleError(groupFullMessage(assignmentGroup.name, maxGroupSize!), 409);
+    }
     const { error } = await adminSupabase.from("assignment_groups_members").insert({
       assignment_group_id,
       profile_id: enrollment.private_profile_id,
