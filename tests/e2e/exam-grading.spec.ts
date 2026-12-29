@@ -1,6 +1,8 @@
-import { expect, test } from "@playwright/test";
 import { addDays } from "date-fns";
+// The global-setup fixture installs the visual-test masking the grader-view capture below relies on.
+import { expect, test } from "../global-setup";
 import { createClass, createUserInClass, insertAssignment, loginAsUser, setUserSisId, supabase } from "./TestingUtils";
+import { visualScreenshot } from "./VisualTestUtils";
 
 // A 1x1 transparent PNG — enough bytes for storage upload; the `fake` vision
 // provider derives identity/OCR from the object path, not the pixels.
@@ -306,7 +308,8 @@ test.describe("Exam grading OCR pipeline", () => {
     expect(stillUnmatched?.submission_id).toBeNull();
 
     // --- 7b) a grader gives partial credit on an exam check, and the score follows ---
-    const grader = await createUserInClass({ role: "grader", class_id: course.id });
+    // A fixed name: the default embeds a per-worker counter, which would leak into the capture below.
+    const grader = await createUserInClass({ role: "grader", class_id: course.id, name: "Exam Grader" });
     const graded = (submissions ?? [])[1]!;
     await loginAsUser(page, grader, course);
     await page.goto(`/course/${course.id}/assignments/${assignment.id}/submissions/${graded.id}/files`);
@@ -348,6 +351,44 @@ test.describe("Exam grading OCR pipeline", () => {
     await expect(page.getByText(`sis-${gradedSis}`).first()).toBeVisible();
     await expect(page.getByText(`sis-${otherSis}`)).toHaveCount(0);
     await expect(page.getByText(/Error downloading artifact/)).toHaveCount(0);
+
+    // Argos: the grader view of the finalized artifact, captured before grading changes it (#1349).
+    // Scoped to the renderer (question heading, crop, OCR panel, page thumbnails): the rest of the
+    // page names whichever student `graded` happens to be, which the query above doesn't order.
+    const examView = page
+      .locator("div")
+      .filter({ has: questionCard })
+      .filter({ has: page.getByRole("heading", { name: "All scanned pages" }) })
+      .last();
+    await expect(examView).toBeVisible();
+    // Both images come from signed URLs that load after the view renders. The thumbnails are
+    // loading="lazy", which waitForVisualIdle skips, so bring each into view and wait for it to decode.
+    const pageThumbnails = examView.getByRole("img");
+    await expect(pageThumbnails).toHaveCount(1);
+    for (const thumbnail of await pageThumbnails.all()) {
+      await thumbnail.scrollIntoViewIfNeeded();
+      await expect
+        .poll(() => thumbnail.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0))
+        .toBe(true);
+    }
+    // The crop is a CSS background, not an <img>, so it has no load state to read. Load the same
+    // URL through an Image: once it decodes, the background paints from the browser's image cache.
+    const cropUrls = await examView.evaluate((root) =>
+      Array.from(root.querySelectorAll<HTMLElement>("[style*='background-image']"))
+        .map((el) => /url\("?(.*?)"?\)/.exec(el.style.backgroundImage)?.[1])
+        .filter((url): url is string => !!url)
+    );
+    expect(cropUrls).toHaveLength(1);
+    for (const url of cropUrls) {
+      const naturalWidth = await page.evaluate(async (src) => {
+        const img = new Image();
+        img.src = src;
+        await img.decode();
+        return img.naturalWidth;
+      }, url);
+      expect(naturalWidth).toBeGreaterThan(0);
+    }
+    await visualScreenshot(page, "Exam grading - grader view of a finalized exam", { element: examView });
 
     // Click the check's visible root (its label): a forced .check() on Chakra's hidden input does
     // not toggle it on WebKit.

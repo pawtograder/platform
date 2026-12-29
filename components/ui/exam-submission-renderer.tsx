@@ -191,7 +191,13 @@ export default function ExamSubmissionRenderer({
                   OCR text
                 </Text>
                 <Box bg="bg.subtle" borderRadius="md" p={2} fontSize="sm" whiteSpace="pre-wrap">
-                  {q.ocr_text || <Text color="fg.muted">(no text detected)</Text>}
+                  {/* Visual tests paint a fixed placeholder over the OCR text: e2e scans are named
+                      after per-run storage paths and SIS ids, so the text differs on every run. */}
+                  {q.ocr_text ? (
+                    <span data-visual-test="transparent">{q.ocr_text}</span>
+                  ) : (
+                    <Text color="fg.muted">(no text detected)</Text>
+                  )}
                 </Box>
                 {q.structured_value !== undefined &&
                   q.structured_value !== null &&
