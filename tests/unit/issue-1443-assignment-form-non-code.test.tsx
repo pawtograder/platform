@@ -4,7 +4,7 @@
  * and preserve entered code values if the instructor switches code -> exam -> code.
  */
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useForm } from "react-hook-form";
 import type { UseFormReturnType } from "@refinedev/react-hook-form";
 import type { Assignment } from "@/utils/supabase/DatabaseTypes";
@@ -44,6 +44,7 @@ jest.mock("@/hooks/useCourseController", () => ({
     features: [{ name: "exams", enabled: true }],
     github_org: "test-org"
   }),
+  useAllStudentRoles: () => [],
   useCourseController: () => ({
     labSections: {},
     labSectionMeetings: {}
@@ -98,6 +99,18 @@ import NewAssignmentPage from "@/app/course/[course_id]/manage/assignments/new/p
 
 const wrap = (ui: React.ReactElement) => <ChakraProvider value={defaultSystem}>{ui}</ChakraProvider>;
 
+// Chakra's radios report a change one tick after the click.
+const chooseKind = (kind: string) =>
+  act(async () => {
+    fireEvent.click(within(screen.getByTestId(`assignment-kind-${kind}`)).getByRole("radio", { hidden: true }));
+  });
+const chooseRadio = (name: string | RegExp) =>
+  act(async () => {
+    fireEvent.click(screen.getByRole("radio", { name, hidden: true }));
+  });
+const isChosen = (name: string | RegExp) =>
+  (screen.getByRole("radio", { name, hidden: true }) as HTMLInputElement).checked;
+
 function FormHarness({
   defaultValues,
   onSubmit = jest.fn()
@@ -128,6 +141,12 @@ function FormHarness({
 }
 
 beforeAll(() => {
+  // jsdom has no ResizeObserver, which the "How students work" control measures itself with.
+  global.ResizeObserver ??= class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
   // jsdom does not implement scrollIntoView, which AssignmentForm's onInvalid handler calls.
   if (!Element.prototype.scrollIntoView) {
     Element.prototype.scrollIntoView = jest.fn();
@@ -144,73 +163,61 @@ beforeEach(() => {
 });
 
 describe("AssignmentForm non-code gating (#1443 / #1272 / F-4)", () => {
-  test.each(["exam", "quiz", "survey"] as const)(
-    "hides code-only sections for assignment_type=%s",
-    async (nonCodeType) => {
-      render(wrap(<FormHarness />));
-
-      // Code sections are visible initially.
-      expect(screen.getByText("Groups")).toBeInTheDocument();
-      expect(screen.getByText("Student Repositories")).toBeInTheDocument();
-      expect(screen.getByText("Enable autograder (GitHub Actions)")).toBeInTheDocument();
-      expect(screen.getByText("Block force-push to default branch")).toBeInTheDocument();
-      expect(screen.getByText("Push to student repository")).toBeInTheDocument();
-      expect(screen.getByText("Allow NOT-GRADED submissions after deadline")).toBeInTheDocument();
-
-      const typeSelect = screen.getByLabelText(/Assignment type/i);
-      fireEvent.change(typeSelect, { target: { value: nonCodeType } });
-
-      expect(screen.queryByText("Groups")).not.toBeInTheDocument();
-      expect(screen.queryByText("Student Repositories")).not.toBeInTheDocument();
-      expect(screen.queryByText("Enable autograder (GitHub Actions)")).not.toBeInTheDocument();
-      expect(screen.queryByText("Block force-push to default branch")).not.toBeInTheDocument();
-      expect(screen.queryByText("Push to student repository")).not.toBeInTheDocument();
-      expect(screen.queryByText("Allow NOT-GRADED submissions after deadline")).not.toBeInTheDocument();
-
-      // Open Advanced settings and verify code-only checkboxes are hidden.
-      fireEvent.click(screen.getByText("Advanced settings"));
-      expect(screen.queryByText("Show autograder leaderboard to students")).not.toBeInTheDocument();
-      expect(screen.queryByText("Enable repository analytics")).not.toBeInTheDocument();
-      expect(screen.getByText(/Anonymous grading/)).toBeInTheDocument();
-
-      if (nonCodeType === "exam") {
-        expect(screen.queryByText("Late submissions")).not.toBeInTheDocument();
-        expect(screen.queryByText(/Max late tokens/i)).not.toBeInTheDocument();
-      } else {
-        expect(screen.getByText("Late submissions")).toBeInTheDocument();
-      }
-    }
-  );
-
-  test("switching code -> exam -> code preserves entered code settings", () => {
+  test.each(["exam", "quiz", "survey"] as const)("hides code-only sections for %s", async (nonCodeKind) => {
     render(wrap(<FormHarness />));
 
-    const repoSelect = screen.getByLabelText(/Repository configuration/i) as HTMLSelectElement;
-    fireEvent.change(repoSelect, { target: { value: "template_with_student_forks" } });
-    expect(repoSelect.value).toBe("template_with_student_forks");
+    const codeOnly = [
+      "Working together",
+      "Repositories",
+      "Run the autograder",
+      "Branch rules",
+      "Block force pushes",
+      "How students get the code",
+      "Allow ungraded submissions after the deadline",
+      "Show students an autograder leaderboard",
+      "Collect repository analytics"
+    ];
+    for (const text of codeOnly) expect(screen.getAllByText(text).length).toBeGreaterThan(0);
 
-    const typeSelect = screen.getByLabelText(/Assignment type/i);
-    fireEvent.change(typeSelect, { target: { value: "exam" } });
-    expect(screen.queryByLabelText(/Repository configuration/i)).not.toBeInTheDocument();
+    await chooseKind(nonCodeKind);
 
-    fireEvent.change(typeSelect, { target: { value: "code" } });
-    expect((screen.getByLabelText(/Repository configuration/i) as HTMLSelectElement).value).toBe(
-      "template_with_student_forks"
-    );
+    for (const text of codeOnly) expect(screen.queryByText(text)).not.toBeInTheDocument();
+    expect(screen.getByText("Hide grader names from students")).toBeInTheDocument();
+    // The side panel must not promise repositories either.
+    expect(screen.getByTestId("assignment-plan")).not.toHaveTextContent(/repositor|handout/i);
+
+    if (nonCodeKind === "exam") {
+      expect(screen.queryByText("Most late tokens per student")).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText("Most late tokens per student")).toBeInTheDocument();
+    }
+  });
+
+  test("switching code -> exam -> code preserves entered code settings", async () => {
+    render(wrap(<FormHarness />));
+
+    await chooseRadio(/Fork of the handout/);
+    expect(isChosen(/Fork of the handout/)).toBe(true);
+
+    await chooseKind("exam");
+    expect(screen.queryByText("How students get the code")).not.toBeInTheDocument();
+
+    await chooseKind("handout");
+    expect(isChosen(/Fork of the handout/)).toBe(true);
   });
 
   test("paper exam allows a past release date when creating a new assignment", async () => {
     const onSubmit = jest.fn();
     render(wrap(<FormHarness onSubmit={onSubmit} />));
 
-    fireEvent.change(screen.getByLabelText(/Assignment type/i), { target: { value: "exam" } });
+    await chooseKind("exam");
     fireEvent.change(screen.getByLabelText(/^Title/i), { target: { value: "Midterm 1" } });
-    fireEvent.change(screen.getByLabelText(/^Slug/i), { target: { value: "midterm1" } });
-    fireEvent.change(screen.getByLabelText(/Points possible/i), { target: { value: "100" } });
-    fireEvent.change(screen.getByLabelText(/^Release date/i), { target: { value: "2020-01-10T09:00" } });
-    fireEvent.change(screen.getByLabelText(/^Due date/i), { target: { value: "2020-01-10T11:00" } });
+    fireEvent.change(screen.getByLabelText(/^Short name/i), { target: { value: "midterm1" } });
+    fireEvent.change(screen.getByLabelText(/^Points/i), { target: { value: "100" } });
+    fireEvent.change(screen.getByLabelText(/^Release/i), { target: { value: "2020-01-10T09:00" } });
+    fireEvent.change(screen.getByLabelText(/^Due/i), { target: { value: "2020-01-10T11:00" } });
 
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Create assignment" })));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
   });
 
@@ -219,24 +226,22 @@ describe("AssignmentForm non-code gating (#1443 / #1272 / F-4)", () => {
     render(wrap(<FormHarness onSubmit={onSubmit} />));
 
     // Trigger a code-only required validation error on min_group_size / max_group_size using valid future dates.
-    await act(async () => {
-      fireEvent.change(screen.getByLabelText(/Submission type/i), { target: { value: "groups" } });
-    });
-    expect(await screen.findByLabelText(/Minimum group size/i)).toBeInTheDocument();
+    await chooseRadio("In groups");
+    expect(await screen.findByLabelText(/Smallest group/i)).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText(/^Title/i), { target: { value: "Midterm 1" } });
-    fireEvent.change(screen.getByLabelText(/^Slug/i), { target: { value: "midterm1" } });
-    fireEvent.change(screen.getByLabelText(/Points possible/i), { target: { value: "100" } });
-    fireEvent.change(screen.getByLabelText(/^Release date/i), { target: { value: "2099-01-10T09:00" } });
-    fireEvent.change(screen.getByLabelText(/^Due date/i), { target: { value: "2099-01-10T11:00" } });
+    fireEvent.change(screen.getByLabelText(/^Short name/i), { target: { value: "midterm1" } });
+    fireEvent.change(screen.getByLabelText(/^Points/i), { target: { value: "100" } });
+    fireEvent.change(screen.getByLabelText(/^Release/i), { target: { value: "2099-01-10T09:00" } });
+    fireEvent.change(screen.getByLabelText(/^Due/i), { target: { value: "2099-01-10T11:00" } });
     // Use fireEvent.submit on the form because jsdom does not honor the Save button's formNoValidate
     // attribute when empty native-required inputs (min_group_size / max_group_size) are present.
-    const formEl = screen.getByRole("button", { name: "Save" }).closest("form")!;
+    const formEl = screen.getByRole("button", { name: "Create assignment" }).closest("form")!;
     await act(async () => fireEvent.submit(formEl));
     expect(await screen.findAllByText("This is required for group assignments")).toHaveLength(2);
     expect(onSubmit).not.toHaveBeenCalled();
 
     // Switch to Paper exam — hidden code-only errors clear and save succeeds.
-    fireEvent.change(screen.getByLabelText(/Assignment type/i), { target: { value: "exam" } });
+    await chooseKind("exam");
     await act(async () => fireEvent.submit(formEl));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
   });
@@ -257,27 +262,27 @@ describe("AssignmentForm non-code gating (#1443 / #1272 / F-4)", () => {
         />
       )
     );
-    expect(screen.queryByText("Groups")).not.toBeInTheDocument();
-    expect(screen.queryByText("Student Repositories")).not.toBeInTheDocument();
-    expect(screen.queryByText("Late submissions")).not.toBeInTheDocument();
+    expect(screen.getByTestId("assignment-kind-locked")).toHaveTextContent("Paper exam or worksheet");
+    expect(screen.queryByText("Working together")).not.toBeInTheDocument();
+    expect(screen.queryByText("Repositories")).not.toBeInTheDocument();
+    expect(screen.queryByText("Late work")).not.toBeInTheDocument();
   });
 
-  test("NewAssignmentPage updates intro copy for paper exam and coerces code-only fields on insert", async () => {
+  test("NewAssignmentPage saves nothing until a kind is chosen, and coerces code-only fields for a paper exam", async () => {
     render(wrap(<NewAssignmentPage />));
-    expect(screen.getByText(/Create a new programming assignment/i)).toBeInTheDocument();
+    // #1282: the old form started as a code assignment with repositories, which nobody had asked for.
+    expect(screen.queryByLabelText(/^Title/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create assignment" })).toBeDisabled();
 
-    fireEvent.change(screen.getByLabelText(/Assignment type/i), { target: { value: "exam" } });
-    expect(screen.queryByText(/Create a new programming assignment/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/GitHub repository/i)).not.toBeInTheDocument();
-    expect(screen.getByText(/Create a new paper exam/i)).toBeInTheDocument();
+    await chooseKind("exam");
 
     fireEvent.change(screen.getByLabelText(/^Title/i), { target: { value: "Midterm 1" } });
-    fireEvent.change(screen.getByLabelText(/^Slug/i), { target: { value: "midterm1" } });
-    fireEvent.change(screen.getByLabelText(/Points possible/i), { target: { value: "100" } });
-    fireEvent.change(screen.getByLabelText(/^Release date/i), { target: { value: "2020-01-10T09:00" } });
-    fireEvent.change(screen.getByLabelText(/^Due date/i), { target: { value: "2020-01-10T11:00" } });
+    fireEvent.change(screen.getByLabelText(/^Short name/i), { target: { value: "midterm1" } });
+    fireEvent.change(screen.getByLabelText(/^Points/i), { target: { value: "100" } });
+    fireEvent.change(screen.getByLabelText(/^Release/i), { target: { value: "2020-01-10T09:00" } });
+    fireEvent.change(screen.getByLabelText(/^Due/i), { target: { value: "2020-01-10T11:00" } });
 
-    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Create assignment" })));
 
     await waitFor(() => expect(mockInsert).toHaveBeenCalledTimes(1));
     const [table, payload] = mockInsert.mock.calls[0];
@@ -298,27 +303,22 @@ describe("AssignmentForm non-code gating (#1443 / #1272 / F-4)", () => {
     });
   });
 
-  test("switching from fork+PR to a no-repo mode resets submission_mode to push even after SubmissionModeSubform unmounts", async () => {
+  test("switching from pull requests to an upload resets submission_mode to push", async () => {
     const onSubmit = jest.fn();
     render(wrap(<FormHarness onSubmit={onSubmit} />));
 
-    fireEvent.change(screen.getByLabelText(/Repository configuration/i), {
-      target: { value: "template_with_student_forks" }
-    });
-    fireEvent.change(screen.getByLabelText(/Submission mode/i), { target: { value: "pr" } });
-    expect((screen.getByLabelText(/Submission mode/i) as HTMLSelectElement).value).toBe("pr");
-
-    // Switching to `none` unmounts SubmissionModeSubform; parent effect resets submission_mode to push.
-    fireEvent.change(screen.getByLabelText(/Repository configuration/i), { target: { value: "none" } });
-    expect(screen.queryByLabelText(/Submission mode/i)).not.toBeInTheDocument();
+    await chooseKind("pull_request");
+    expect(screen.getAllByText("Pull requests").length).toBeGreaterThan(0);
+    await chooseKind("upload");
+    expect(screen.queryByText("Pull requests")).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText(/^Title/i), { target: { value: "Upload HW" } });
-    fireEvent.change(screen.getByLabelText(/^Slug/i), { target: { value: "uploadhw" } });
-    fireEvent.change(screen.getByLabelText(/Points possible/i), { target: { value: "100" } });
-    fireEvent.change(screen.getByLabelText(/^Release date/i), { target: { value: "2099-01-10T09:00" } });
-    fireEvent.change(screen.getByLabelText(/^Due date/i), { target: { value: "2099-01-11T09:00" } });
+    fireEvent.change(screen.getByLabelText(/^Short name/i), { target: { value: "uploadhw" } });
+    fireEvent.change(screen.getByLabelText(/^Points/i), { target: { value: "100" } });
+    fireEvent.change(screen.getByLabelText(/^Release/i), { target: { value: "2099-01-10T09:00" } });
+    fireEvent.change(screen.getByLabelText(/^Due/i), { target: { value: "2099-01-11T09:00" } });
 
-    const formEl = screen.getByRole("button", { name: "Save" }).closest("form")!;
+    const formEl = screen.getByRole("button", { name: "Create assignment" }).closest("form")!;
     await act(async () => fireEvent.submit(formEl));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
     expect(onSubmit.mock.calls[0][0].submission_mode).toBe("push");

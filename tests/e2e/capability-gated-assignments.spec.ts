@@ -100,7 +100,7 @@ test.describe("assignment create and edit gated by manage_assignments", () => {
     await expect(page.getByRole("link", { name: "Edit Assignment" }).first()).toBeVisible();
     await expect(page.getByRole("link", { name: "Edit", exact: true })).toBeVisible();
 
-    await gotoCourseUrlWhenHeadingVisible(page, `${listUrl()}/new`, "Create New Assignment");
+    await gotoCourseUrlWhenHeadingVisible(page, `${listUrl()}/new`, "New Assignment");
     await gotoCourseUrlWhenHeadingVisible(page, `${assignmentUrl()}/edit`, "Edit Assignment");
   });
 });

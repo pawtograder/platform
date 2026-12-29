@@ -7,8 +7,16 @@
  */
 import type { Page } from "@playwright/test";
 import { expect, test } from "../global-setup";
-import { TZDate } from "@date-fns/tz";
 import { addDays } from "date-fns";
+import {
+  createButton,
+  fillBasics,
+  kindRadio,
+  openNewAssignment,
+  openSettingsRow,
+  saveButton,
+  waitForEditFormLoaded
+} from "./assignmentFormHelpers";
 import {
   createClass,
   createUserInClass,
@@ -64,14 +72,17 @@ test.describe("Repository host picker and GitHub prompts", () => {
       assignment_slug: `fj-${suffix}`,
       git_provider: "forgejo"
     });
-    // A code assignment with no repository of any kind, so its host can still change.
+    // Creates repositories, but has none yet and no handout, so its host can still change.
     emptyAssignment = await insertAssignment({
       class_id: flagOn.id,
       due_date: due,
+      release_date: addDays(new Date(), 7).toISOString(),
       name: `No Repo HW ${suffix}`,
-      assignment_slug: `nr-${suffix}`,
-      repo_mode: "none"
+      assignment_slug: `nr-${suffix}`
     });
+    expect(
+      (await supabase.from("assignments").update({ template_repo: null }).eq("id", emptyAssignment.id)).error
+    ).toBeNull();
     // Locked by a repositories row alone: no handout and no grader repository.
     repoRowAssignment = await insertAssignment({
       class_id: flagOn.id,
@@ -119,29 +130,9 @@ test.describe("Repository host picker and GitHub prompts", () => {
   // The assignment layout renders its page twice, once hidden for narrow screens.
   const visiblePicker = (page: Page) => page.getByLabel("Repository host").filter({ visible: true });
 
-  // The edit page renders its form before its queries return. It then resets the form to the saved
-  // row, which overwrites anything chosen before, and seeds the self-evaluation fields from a second
-  // query. Until those are seeded the form refuses to save. So wait for the row's title and for the
-  // fixture's self-evaluation setting, which insertAssignment turns on.
-  async function waitForEditFormLoaded(page: Page, assignment: { title: string }) {
-    await expect(page.locator('input[name="title"]').filter({ visible: true })).toHaveValue(assignment.title, {
-      timeout: 30_000
-    });
-    await expect(page.getByLabel("Require self-evaluation").filter({ visible: true })).toHaveValue("use_eval", {
-      timeout: 30_000
-    });
-  }
-
-  // Fill the create form's other required fields, so only the host rules can block the save.
-  async function fillRequiredFields(page: Page, title: string, slug: string) {
-    await page.getByLabel("Title", { exact: false }).fill(title);
-    await page.getByLabel("Slug", { exact: false }).fill(slug);
-    // datetime-local values in the class's time zone, as the form reads them.
-    const local = (d: Date) => new TZDate(d, "America/New_York").toISOString().slice(0, 16);
-    await page.getByLabel(/^Release date/i).fill(local(addDays(new Date(), 1)));
-    await page.getByLabel(/^Due date/i).fill(local(addDays(new Date(), 14)));
-    await page.getByLabel("Points possible", { exact: false }).fill("100");
-  }
+  // Fill the create form's required fields, so only the host rules can block the save.
+  const fillRequiredFields = (page: Page, title: string, slug: string) =>
+    fillBasics(page, { title, slug, release: addDays(new Date(), 1), due: addDays(new Date(), 14) });
 
   async function openStudentAssignment(page: Page, assignment: { id: number; title: string }) {
     await page.goto(`/course/${flagOn.id}/assignments/${assignment.id}`);
@@ -168,52 +159,49 @@ test.describe("Repository host picker and GitHub prompts", () => {
 
   test("an instructor in a flag-off class sees no host picker", async ({ page }) => {
     await loginAsUser(page, instructorOff, flagOff, true, { navigateTo: false });
-    await page.goto(`/course/${flagOff.id}/manage/assignments/new`);
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
-    await expect(page.locator('select[name="repo_mode"]')).toBeVisible();
+    await openNewAssignment(page, flagOff.id, "handout");
+    await expect(page.getByText("How students get the code")).toBeVisible();
     await expect(page.getByLabel("Repository host")).toHaveCount(0);
   });
 
   test("an instructor in a flag-on class picks Forgejo and sees the unsupported options disabled", async ({ page }) => {
     await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
-    await page.goto(`/course/${flagOn.id}/manage/assignments/new`);
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
+    await openNewAssignment(page, flagOn.id, "handout");
 
     const host = page.getByLabel("Repository host");
     await expect(host).toHaveValue("github");
     await expect(host).toBeEnabled();
     await host.selectOption("forgejo");
 
-    const repoMode = page.locator('select[name="repo_mode"]');
-    await expect(repoMode.locator('option[value="template_with_student_forks"]')).toBeDisabled();
-    await expect(repoMode.locator('option[value="fork_from_prior_assignment"]')).toBeDisabled();
-    await expect(repoMode.locator('option[value="template_only_staff"]')).toBeEnabled();
-    const autograder = page.getByRole("checkbox", { name: /Enable autograder/i });
+    await expect(page.getByRole("radio", { name: /Fork of the handout/ })).toBeDisabled();
+    await expect(page.getByRole("radio", { name: /Fresh copy/ })).toBeEnabled();
+    await expect(kindRadio(page, "prior")).toBeDisabled();
+    await expect(kindRadio(page, "pull_request")).toBeDisabled();
+    const autograder = page.getByRole("checkbox", { name: "Run the autograder" });
     await expect(autograder).toBeEnabled();
     await expect(autograder).toBeChecked();
     // WebKit ignores a forced click on Chakra's hidden input, so click the visible label.
-    const autograderLabel = page.getByText("Enable autograder", { exact: true });
+    const autograderLabel = page.getByText("Run the autograder", { exact: true });
     await autograderLabel.click();
     await expect(autograder).not.toBeChecked();
-    await expect(
-      page.getByText(/Each push to the default branch of a student repository creates a submission/)
-    ).toBeVisible();
+    await expect(page.getByText(/Each push to the default branch is a submission/)).toBeVisible();
     await autograderLabel.click();
     await expect(autograder).toBeChecked();
     await autograderLabel.click();
     await expect(autograder).not.toBeChecked();
-    await expect(page.getByRole("checkbox", { name: /Block force-push to default branch/i })).toBeDisabled();
-    await expect(page.getByRole("checkbox", { name: /Block force-push to default branch/i })).not.toBeChecked();
+    await openSettingsRow(page, "Branch rules");
+    await expect(page.getByRole("checkbox", { name: "Block force pushes" })).toBeDisabled();
+    await expect(page.getByRole("checkbox", { name: "Block force pushes" })).not.toBeChecked();
     await expect(page.getByText("Branch protection is only applied to GitHub repositories.")).toBeVisible();
     await page
-      .locator(".chakra-card__root")
+      .getByRole("region", { name: "Repositories" })
       .filter({ has: page.getByLabel("Repository host") })
       .screenshot({ path: test.info().outputPath("create-form-forgejo.png") });
 
     // Fill the rest and save: the row is Forgejo, with the autograder off and the disabled settings off.
     const slug = `fjnew${suffix}`.slice(0, 15);
     await fillRequiredFields(page, `Forgejo Created ${suffix}`, slug);
-    await page.getByRole("button", { name: "Save" }).click();
+    await createButton(page).click();
     // Saving now sets up the Forgejo handout (#1253). This lane runs no Forgejo, so that step fails after the
     // row is saved, and the form says why. The e2e fixture hides the toaster, so the toast is counted, not seen.
     await expect(notSetUpToast(page)).toHaveCount(1, { timeout: 60_000 });
@@ -236,15 +224,14 @@ test.describe("Repository host picker and GitHub prompts", () => {
 
   test("a fork mode chosen on GitHub blocks the save after switching to Forgejo", async ({ page }) => {
     await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
-    await page.goto(`/course/${flagOn.id}/manage/assignments/new`);
-    await expect(page.getByRole("heading", { name: "Create New Assignment" })).toBeVisible();
+    await openNewAssignment(page, flagOn.id, "handout");
     const slug = `fjblk${suffix}`.slice(0, 15);
     await fillRequiredFields(page, `Forgejo Blocked ${suffix}`, slug);
-    await page.locator('select[name="repo_mode"]').selectOption("template_with_student_forks");
+    await page.getByText("Fork of the handout", { exact: true }).click();
     await page.getByLabel("Repository host").selectOption("forgejo");
     await expect(page.getByTestId("repository-host-conflict")).toContainText("Forgejo can't fork the handout");
 
-    await page.getByRole("button", { name: "Save" }).click();
+    await createButton(page).click();
     await expect(page.getByLabel("Repository host")).toHaveAttribute("aria-invalid", "true");
     await expect(page).toHaveURL(new RegExp(`/course/${flagOn.id}/manage/assignments/new$`));
     const blocked = await supabase.from("assignments").select("id").eq("class_id", flagOn.id).eq("slug", slug);
@@ -252,9 +239,9 @@ test.describe("Repository host picker and GitHub prompts", () => {
     expect(blocked.data).toEqual([]);
 
     // The same form saves once the configuration is one Forgejo supports, so the conflict was the block.
-    await page.locator('select[name="repo_mode"]').selectOption("template_only_staff");
+    await page.getByText("Fresh copy", { exact: true }).click();
     await expect(page.getByTestId("repository-host-conflict")).toHaveCount(0);
-    await page.getByRole("button", { name: "Save" }).click();
+    await createButton(page).click();
     // As above, the row is saved and only the handout setup fails, since this lane runs no Forgejo.
     await expect(notSetUpToast(page)).toHaveCount(1, { timeout: 60_000 });
     const saved = await supabase
@@ -269,7 +256,8 @@ test.describe("Repository host picker and GitHub prompts", () => {
   test("the host is locked on an assignment that has repositories", async ({ page }) => {
     await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments/${githubAssignment.id}/edit`);
-    await expect(page.getByRole("heading", { name: "Edit Assignment" })).toBeVisible();
+    await waitForEditFormLoaded(page, githubAssignment.title);
+    await openSettingsRow(page, "Repositories");
     await expect(
       page.getByText("This assignment already has repositories, so its host can't change.").filter({ visible: true })
     ).toBeVisible({
@@ -280,7 +268,8 @@ test.describe("Repository host picker and GitHub prompts", () => {
 
     // An assignment with a student repository row but no handout or grader is locked too.
     await page.goto(`/course/${flagOn.id}/manage/assignments/${repoRowAssignment.id}/edit`);
-    await expect(page.getByRole("heading", { name: "Edit Assignment" })).toBeVisible();
+    await waitForEditFormLoaded(page, repoRowAssignment.title);
+    await openSettingsRow(page, "Repositories");
     await expect(
       page.getByText("This assignment already has repositories, so its host can't change.").filter({ visible: true })
     ).toBeVisible({ timeout: 30_000 });
@@ -291,14 +280,14 @@ test.describe("Repository host picker and GitHub prompts", () => {
     await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments/${emptyAssignment.id}/edit`);
     await expect(page.getByRole("heading", { name: "Edit Assignment" })).toBeVisible();
-    // The picker reads github and is enabled before the row loads too, so wait for the row first.
-    await waitForEditFormLoaded(page, emptyAssignment);
+    await waitForEditFormLoaded(page, emptyAssignment.title);
+    await openSettingsRow(page, "Repositories");
     await expect(visiblePicker(page)).toHaveValue("github", { timeout: 30_000 });
     await expect(visiblePicker(page)).toBeEnabled({ timeout: 30_000 });
 
     await visiblePicker(page).selectOption("forgejo");
     await expect(visiblePicker(page)).toHaveValue("forgejo");
-    await page.getByRole("button", { name: "Save" }).filter({ visible: true }).click();
+    await saveButton(page).click();
     // Playwright reports Chakra's toast as hidden, so check that it was rendered.
     await expect(page.getByText("Assignment Updated").first()).toBeAttached({ timeout: 30_000 });
     await expect(page.getByText("Update Error")).toHaveCount(0);
@@ -313,16 +302,15 @@ test.describe("Repository host picker and GitHub prompts", () => {
   test("editing the title of a Forgejo assignment that has a handout saves without GitHub calls", async ({ page }) => {
     await loginAsUser(page, instructorOn, flagOn, true, { navigateTo: false });
     await page.goto(`/course/${flagOn.id}/manage/assignments/${forgejoWithHandout.id}/edit`);
-    await expect(page.getByRole("heading", { name: "Edit Assignment" })).toBeVisible();
+    await waitForEditFormLoaded(page, forgejoWithHandout.title);
+    await openSettingsRow(page, "Repositories");
     await expect(visiblePicker(page)).toHaveValue("forgejo", { timeout: 30_000 });
     await expect(visiblePicker(page)).toBeDisabled({ timeout: 30_000 });
     // Detaching the handout runs GitHub's workflow cleanup, so it isn't offered on Forgejo.
-    const repoMode = page.locator('select[name="repo_mode"]').filter({ visible: true });
-    await expect(repoMode.locator('option[value="none"]')).toBeDisabled();
-    await expect(repoMode.locator('option[value="no_submission"]')).toBeDisabled();
+    await expect(kindRadio(page, "upload")).toBeDisabled();
+    await expect(kindRadio(page, "nothing")).toBeDisabled();
 
     const newTitle = `Forgejo Handout Renamed ${suffix}`;
-    await waitForEditFormLoaded(page, forgejoWithHandout);
     // The edit route mounts the form twice; type into the copy on screen. The row read below shows
     // the form state took it.
     const title = page.locator('input[name="title"]').filter({ visible: true });
@@ -334,7 +322,7 @@ test.describe("Repository host picker and GitHub prompts", () => {
         githubCalls.push(request.url());
       }
     });
-    await page.getByRole("button", { name: "Save" }).filter({ visible: true }).click();
+    await saveButton(page).click();
     // Playwright reports Chakra's toast as hidden, so check that it was rendered.
     await expect(page.getByText("Assignment Updated").first()).toBeAttached({ timeout: 30_000 });
     await expect(page.getByText("Update Error")).toHaveCount(0);

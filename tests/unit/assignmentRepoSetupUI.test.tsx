@@ -41,6 +41,7 @@ jest.mock("@/lib/TableController", () => ({
     close() {}
     async refetchAll() {}
   },
+  useIsTableControllerReady: () => true,
   useTableControllerTableValues: () => mockSetupRows
 }));
 
@@ -226,5 +227,36 @@ describe("AssignmentReposAndReadinessBar & AssignmentRepoSetupAlert", () => {
       "href",
       "/course/1/manage/assignments/10"
     );
+  });
+
+  it("leaves a missing handout to the edit form's own warning, but not on other sub-pages (#1282)", async () => {
+    mockAssignment = { ...mockAssignment, template_repo: null };
+    mockSetupRows = [
+      {
+        kind: "handout",
+        state: "failed",
+        repo_full_name: null,
+        last_error: "GitHub API 500",
+        attempts: 3,
+        failures: 3,
+        updated_at: "2026-01-01T00:05:00Z"
+      },
+      mockSetupRows[1]
+    ];
+    const alert = (
+      <ChakraProvider value={defaultSystem}>
+        <AssignmentRepoSetupProvider assignmentId={10}>
+          <AssignmentRepoSetupAlert />
+        </AssignmentRepoSetupProvider>
+      </ChakraProvider>
+    );
+    mockPathname = "/course/1/manage/assignments/10/groups";
+    const { unmount } = render(alert);
+    expect(await screen.findByText(/handout repository is not ready/i)).toBeInTheDocument();
+    unmount();
+
+    mockPathname = "/course/1/manage/assignments/10/edit";
+    render(alert);
+    await waitFor(() => expect(screen.queryByText(/not ready/i)).not.toBeInTheDocument());
   });
 });

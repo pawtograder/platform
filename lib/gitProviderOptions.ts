@@ -202,7 +202,7 @@ export function forgejoConflicts(
 ): string[] {
   const conflicts: string[] = [];
   const repoReason = values.repo_mode ? repoModeUnavailableReason(provider, values.repo_mode, saved) : null;
-  if (repoReason) conflicts.push(`${repoReason} Choose another repository configuration.`);
+  if (repoReason) conflicts.push(`${repoReason} Choose GitHub, or another kind of assignment.`);
   const submissionReason = values.submission_mode
     ? submissionModeUnavailableReason(provider, values.submission_mode, saved)
     : null;

@@ -138,7 +138,7 @@ describe("options Forgejo can't use yet", () => {
     ).toHaveLength(1);
     const githubSaved = { git_provider: "github", repo_mode: "fork_from_prior_assignment" };
     expect(forgejoConflicts("forgejo", { repo_mode: "fork_from_prior_assignment" }, githubSaved)[0]).toMatch(
-      /Choose another repository configuration/
+      /Choose GitHub, or another kind of assignment/
     );
     expect(forgejoConflicts("github", { repo_mode: "fork_from_prior_assignment" }, undefined)).toEqual([]);
     expect(
