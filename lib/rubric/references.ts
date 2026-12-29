@@ -80,7 +80,10 @@ export function resolveReferences(
   refs: YamlReference[] | undefined,
   context: ResolveContext
 ): { resolved: ResolvedReference[]; errors: string[] } {
-  if (!refs || refs.length === 0) return { resolved: [], errors: [] };
+  if (refs === undefined || refs === null) return { resolved: [], errors: [] };
+  // `references` comes from author-written YAML, so its shape is not guaranteed.
+  if (!Array.isArray(refs)) return { resolved: [], errors: ["`references` must be a list of references."] };
+  if (refs.length === 0) return { resolved: [], errors: [] };
 
   const errors: string[] = [];
   const resolved: ResolvedReference[] = [];
@@ -90,7 +93,13 @@ export function resolveReferences(
     if (ex.id !== undefined) existingByTarget.set(ex.referenced_rubric_check_id, ex.id);
   }
 
-  for (const ref of refs) {
+  for (const [index, entry] of (refs as unknown[]).entries()) {
+    if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+      errors.push(`Reference ${index + 1} is not a mapping with a check, criterion, part, review_round or id.`);
+      continue;
+    }
+    // Every field of a reference is optional, so any mapping is one.
+    const ref = entry as YamlReference;
     let target: IndexedCheck | undefined;
 
     if (ref.id !== undefined) {
@@ -195,7 +204,8 @@ export function resolveYamlReferencesForGui(
     rubric_criteria: part.rubric_criteria.map((criterion) => ({
       ...criterion,
       rubric_checks: criterion.rubric_checks.map((check) => {
-        if (!check.yaml_references || check.yaml_references.length === 0) return check;
+        if (check.yaml_references === undefined || check.yaml_references === null) return check;
+        if (Array.isArray(check.yaml_references) && check.yaml_references.length === 0) return check;
         const { resolved, errors: checkErrors } = resolveReferences(check.yaml_references, context);
         for (const e of checkErrors) errors.push(`${check.name}: ${e}`);
         const next: HydratedRubricCheck = {

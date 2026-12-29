@@ -154,6 +154,32 @@ describe("resolveReferences", () => {
   });
 });
 
+describe("resolveReferences with malformed YAML entries", () => {
+  const selfReview = makeRubric(1, "self-review", "Self", "Reflection", [makeCheck(11, "Explained design")]);
+  const context = { otherRubrics: [selfReview], currentReviewRound: "grading-review" as const };
+
+  it("reports null and non-mapping entries without throwing, and still resolves the valid ones", () => {
+    const refs = [null, 7, "x", ["self-review"], { id: 11 }] as unknown as Parameters<typeof resolveReferences>[0];
+    const { resolved, errors } = resolveReferences(refs, context);
+    expect(resolved).toEqual([{ referenced_rubric_check_id: 11 }]);
+    expect(errors).toEqual(
+      [1, 2, 3, 4].map((n) => expect.stringMatching(new RegExp(`^Reference ${n} is not a mapping`)))
+    );
+  });
+
+  it("reports a references value that is not a list", () => {
+    const refs = "self-review" as unknown as Parameters<typeof resolveReferences>[0];
+    expect(resolveReferences(refs, context)).toEqual({
+      resolved: [],
+      errors: ["`references` must be a list of references."]
+    });
+  });
+
+  it("treats null like no references", () => {
+    expect(resolveReferences(null as unknown as undefined, context)).toEqual({ resolved: [], errors: [] });
+  });
+});
+
 describe("serializeReferences", () => {
   const selfReview = makeRubric(1, "self-review", "Alpha", "Beta", [makeCheck(101, "Foo")]);
   const meta = makeRubric(3, "meta-grading-review", "Gamma", "Delta", [makeCheck(301, "Bar"), makeCheck(302, "Bar")]);

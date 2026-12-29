@@ -1,10 +1,12 @@
+import { YamlRubricToHydratedRubric } from "@/lib/rubric/parse";
 import { hydratedRubricPartToYamlRubric } from "@/lib/rubric/serialize";
 import * as YAML from "yaml";
 import type {
   HydratedRubric,
   HydratedRubricCheck,
   HydratedRubricCriteria,
-  HydratedRubricPart
+  HydratedRubricPart,
+  YmlRubricType
 } from "@/utils/supabase/DatabaseTypes";
 
 /**
@@ -19,7 +21,12 @@ type CriterionShape = Pick<
   "name" | "is_additive" | "is_deduction_only" | "total_points" | "min_checks_per_submission"
 > & { rubric_checks: CheckShape[] };
 type RubricShape = {
-  rubric_parts: Array<Pick<HydratedRubricPart, "name"> & { rubric_criteria: CriterionShape[] }>;
+  rubric_parts: Array<
+    Pick<HydratedRubricPart, "name"> &
+      Partial<Pick<HydratedRubricPart, "is_individual_grading" | "is_assign_to_student">> & {
+        rubric_criteria: CriterionShape[];
+      }
+  >;
 };
 
 /** A check a grader can apply to a submission with no files: anything that isn't an annotation. */
@@ -91,16 +98,23 @@ export type TooFewPlainChecksCriterion = CriterionLocation & {
   totalChecks: number;
 };
 
-function locate(rubric: RubricShape, visit: (criterion: CriterionShape, loc: CriterionLocation) => void): void {
+function locate(
+  rubric: RubricShape,
+  visit: (criterion: CriterionShape, loc: CriterionLocation, part: RubricShape["rubric_parts"][number]) => void
+): void {
   (rubric.rubric_parts ?? []).forEach((part, partIndex) => {
     (part.rubric_criteria ?? []).forEach((criterion, criterionIndex) => {
-      visit(criterion, {
-        partIndex,
-        criterionIndex,
-        partName: part.name,
-        criterionName: criterion.name,
-        path: `parts[${partIndex}].criteria[${criterionIndex}]`
-      });
+      visit(
+        criterion,
+        {
+          partIndex,
+          criterionIndex,
+          partName: part.name,
+          criterionName: criterion.name,
+          path: `parts[${partIndex}].criteria[${criterionIndex}]`
+        },
+        part
+      );
     });
   });
 }
@@ -166,14 +180,16 @@ export type MissingNoSubmissionPenalty = {
  *
  * - a check on the criterion itself worth at least its `total_points`; or
  * - a "Penalty only" check worth at least the combined total of the criteria not covered above,
- *   on a criterion whose `total_points` (the penalty floor) is at least as large too.
+ *   on a criterion whose `total_points` (the penalty floor) is at least as large too, in a standard
+ *   part. A check in an `is_assign_to_student` part only counts against the one student it is
+ *   assigned to, and one in an `is_individual_grading` part against the one student it is applied
+ *   for, so on a group submission neither zeroes the credit every member shares.
  *
  * Returns null when there is nothing to cover or the rubric already covers it. When it doesn't,
  * `penaltyPoints` sizes the check to add to all Deduct from total credit, so that one check alone
  * zeroes an empty submission (CS 3100 A4 uses a single 66-point "No submission" check). The submission
- * review score is floored at 0 server-side, so a penalty larger than needed is harmless. Part modes
- * (individual / assign-to-student) are not distinguished: summing every part sizes the penalty
- * for the worst case.
+ * review score is floored at 0 server-side, so a penalty larger than needed is harmless. Summing
+ * every part, whatever its grading mode, sizes the penalty for the worst case.
  */
 export function findMissingNoSubmissionPenalty(
   rubric: RubricShape | undefined | null
@@ -182,14 +198,14 @@ export function findMissingNoSubmissionPenalty(
   const uncovered: MissingNoSubmissionPenalty["criteria"] = [];
   const penaltyCapacities: number[] = [];
   let deductFromTotalPoints = 0;
-  locate(rubric, (criterion, loc) => {
+  locate(rubric, (criterion, loc, part) => {
     const plainChecks = (criterion.rubric_checks ?? []).filter(isPlainCheck);
     const totalPoints = criterion.total_points ?? 0;
     if (isDeductFromTotalCriterion(criterion)) {
       deductFromTotalPoints += totalPoints;
       const selfZeroing = plainChecks.some((check) => maxPointsForCheck(check) >= totalPoints);
       if (!selfZeroing) uncovered.push({ ...loc, totalPoints });
-    } else if (criterion.is_deduction_only) {
+    } else if (criterion.is_deduction_only && !part.is_assign_to_student && !part.is_individual_grading) {
       for (const check of plainChecks) {
         penaltyCapacities.push(Math.min(maxPointsForCheck(check), totalPoints));
       }
@@ -199,6 +215,36 @@ export function findMissingNoSubmissionPenalty(
   const uncoveredPoints = uncovered.reduce((sum, c) => sum + c.totalPoints, 0);
   if (penaltyCapacities.some((capacity) => capacity >= uncoveredPoints)) return null;
   return { criteria: uncovered, uncoveredPoints, penaltyPoints: deductFromTotalPoints };
+}
+
+/**
+ * Sizes the "No submission" penalty from rubric YAML as the source editor holds it right now, so a
+ * click that lands before the editor's debounced parse settles can't insert a stale amount.
+ * Throws when the YAML does not parse or no longer needs the penalty.
+ */
+export function noSubmissionPenaltyPointsFromYaml(yamlSource: string): number {
+  let rubric: HydratedRubric;
+  try {
+    ({ rubric } = YamlRubricToHydratedRubric(YAML.parse(yamlSource) as YmlRubricType, {
+      assignment_id: 0,
+      is_private: false,
+      review_round: "grading-review"
+    }));
+  } catch (e) {
+    throw new Error(`The rubric YAML does not parse. Fix it first: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  return noSubmissionPenaltyPointsOrThrow(rubric);
+}
+
+/** `penaltyPoints` for `rubric`, or throws when it no longer needs the penalty. */
+export function noSubmissionPenaltyPointsOrThrow(rubric: RubricShape): number {
+  const missing = findMissingNoSubmissionPenalty(rubric);
+  if (!missing) {
+    throw new Error(
+      "The rubric no longer has Deduct from total credit that an empty submission would keep, so it needs no penalty."
+    );
+  }
+  return missing.penaltyPoints;
 }
 
 export const NO_SUBMISSION_PART_NAME = "No submission";

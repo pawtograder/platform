@@ -80,6 +80,8 @@ import {
   appendNoSubmissionPenaltyPartToYaml,
   findCriteriaWithTooFewPlainChecks,
   findMissingNoSubmissionPenalty,
+  noSubmissionPenaltyPointsFromYaml,
+  noSubmissionPenaltyPointsOrThrow,
   TOO_FEW_PLAIN_CHECKS_REASON,
   tooFewPlainChecksProblem
 } from "@/lib/rubric/authoringWarnings";
@@ -1109,45 +1111,55 @@ function InnerRubricPage() {
     [bumpEditorRevision, syncGuiRubricToYamlAndPreview]
   );
 
-  const handleAddNoSubmissionPenalty = useCallback(
-    (points: number) => {
-      bumpEditorRevision(currentRoundRef.current);
-      if (viewMode === "gui") {
-        const current = guiEditorRef.current?.flushDraft() ?? pendingGuiRubricRef.current ?? activeRubric;
-        if (!current) return;
-        const next = addNoSubmissionPenaltyPart(current, points);
-        skipActiveRubricYamlSyncRef.current = true;
-        pendingGuiRubricRef.current = next;
-        setActiveRubric(next);
-        // Remount the GUI editor so its local draft picks up the new part.
-        setGuiEditorEpoch((e) => e + 1);
-        setError(undefined);
-        syncGuiRubricToYamlAndPreview(next);
-      } else {
-        const liveValue = monacoEditorRef.current?.getValue() ?? value;
-        let nextValue: string;
-        try {
-          nextValue = appendNoSubmissionPenaltyPartToYaml(liveValue, points);
-        } catch (e) {
-          // The YAML is left as the author wrote it.
-          toaster.error({
-            title: "Could not add the penalty",
-            description: e instanceof Error ? e.message : getUserFacingErrorMessage(e, { role: errorRole })
-          });
-          return;
-        }
-        setValue(nextValue);
-        if (debounceTimeoutRef.current) clearTimeout(debounceTimeoutRef.current);
-        debouncedParseYaml(nextValue, 0);
-        setUpdatePaused(false);
-      }
-      toaster.success({
-        title: "Added a “No submission” penalty",
-        description: `Graders can apply it to an empty submission to remove all ${points} points of Deduct from total credit. Save to keep it.`
+  // The banner's point amount comes from the last debounced parse, so the click handler re-sizes the
+  // penalty from the draft as it is right now (flushed GUI edits or live Monaco text) before adding it.
+  const handleAddNoSubmissionPenalty = useCallback(() => {
+    const failed = (e: unknown) =>
+      // The draft is left as the author wrote it.
+      toaster.error({
+        title: "Could not add the penalty",
+        description: e instanceof Error ? e.message : getUserFacingErrorMessage(e, { role: errorRole })
       });
-    },
-    [activeRubric, bumpEditorRevision, debouncedParseYaml, errorRole, syncGuiRubricToYamlAndPreview, value, viewMode]
-  );
+    let points: number;
+    if (viewMode === "gui") {
+      const current = guiEditorRef.current?.flushDraft() ?? pendingGuiRubricRef.current ?? activeRubric;
+      if (!current) return;
+      try {
+        points = noSubmissionPenaltyPointsOrThrow(current);
+      } catch (e) {
+        failed(e);
+        return;
+      }
+      bumpEditorRevision(currentRoundRef.current);
+      const next = addNoSubmissionPenaltyPart(current, points);
+      skipActiveRubricYamlSyncRef.current = true;
+      pendingGuiRubricRef.current = next;
+      setActiveRubric(next);
+      // Remount the GUI editor so its local draft picks up the new part.
+      setGuiEditorEpoch((e) => e + 1);
+      setError(undefined);
+      syncGuiRubricToYamlAndPreview(next);
+    } else {
+      const liveValue = monacoEditorRef.current?.getValue() ?? value;
+      let nextValue: string;
+      try {
+        points = noSubmissionPenaltyPointsFromYaml(liveValue);
+        nextValue = appendNoSubmissionPenaltyPartToYaml(liveValue, points);
+      } catch (e) {
+        failed(e);
+        return;
+      }
+      bumpEditorRevision(currentRoundRef.current);
+      setValue(nextValue);
+      if (debounceTimeoutRef.current) clearTimeout(debounceTimeoutRef.current);
+      debouncedParseYaml(nextValue, 0);
+      setUpdatePaused(false);
+    }
+    toaster.success({
+      title: "Added a “No submission” penalty",
+      description: `Graders can apply it to an empty submission to remove all ${points} points of Deduct from total credit. Save to keep it.`
+    });
+  }, [activeRubric, bumpEditorRevision, debouncedParseYaml, errorRole, syncGuiRubricToYamlAndPreview, value, viewMode]);
 
   const guiReferenceContext = useMemo(
     () => ({
@@ -2555,7 +2567,7 @@ function InnerRubricPage() {
                         size="xs"
                         variant="outline"
                         disabled={isSaving || pendingDeleteConfirmation !== null}
-                        onClick={() => handleAddNoSubmissionPenalty(missingNoSubmissionPenalty.penaltyPoints)}
+                        onClick={handleAddNoSubmissionPenalty}
                       >
                         Add &ldquo;No submission&rdquo; penalty ({missingNoSubmissionPenalty.penaltyPoints} pts)
                       </Button>

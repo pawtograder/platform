@@ -11,14 +11,18 @@ import type { Assignment, Submission } from "@/utils/supabase/DatabaseTypes";
 export type EmptySubmissionKind = "no_files" | "starter_code";
 
 /**
- * Classifies the submission being graded, or returns null when it has student work. Assignments
- * with `repo_mode = 'no_submission'` are graded with no artifact by design, so they never count.
- * Returns null while the files are not loaded (`submission_files` undefined).
+ * Classifies the submission being graded, or returns null when it has student work. Only code
+ * assignments count: quizzes and surveys keep their answers in `submission_artifacts` with no
+ * submission files, and a paper exam's scanned pages arrive by batch upload with the OCR result in an
+ * artifact, so zero files says nothing about whether the student did the work. Code assignments
+ * with `repo_mode = 'no_submission'` are graded with no artifact by design, so they never count
+ * either. Returns null while the files are not loaded (`submission_files` undefined).
  */
 export function emptySubmissionKind(
   submission: Pick<Submission, "is_empty_submission"> & { submission_files?: readonly unknown[] | null },
-  assignment: Pick<Assignment, "repo_mode">
+  assignment: Pick<Assignment, "repo_mode"> & Partial<Pick<Assignment, "assignment_type">>
 ): EmptySubmissionKind | null {
+  if ((assignment.assignment_type ?? "code") !== "code") return null;
   if (assignment.repo_mode === "no_submission") return null;
   if (Array.isArray(submission.submission_files) && submission.submission_files.length === 0) return "no_files";
   if (submission.is_empty_submission) return "starter_code";

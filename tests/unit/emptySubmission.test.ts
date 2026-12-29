@@ -31,6 +31,26 @@ describe("emptySubmissionKind (#1290)", () => {
   });
 });
 
+// Codex P1: quizzes and surveys store answers in submission_artifacts and have no submission files.
+describe("emptySubmissionKind by assignment type", () => {
+  it.each(["quiz", "survey", "exam"] as const)("never flags a %s submission", (assignment_type) => {
+    const assignment = { repo_mode: "none" as const, assignment_type };
+    expect(emptySubmissionKind({ is_empty_submission: false, submission_files: [] }, assignment)).toBeNull();
+    expect(emptySubmissionKind({ is_empty_submission: true, submission_files: [{}] }, assignment)).toBeNull();
+  });
+
+  it("flags a code assignment, and treats a missing type as code", () => {
+    const code = { repo_mode: "template_with_student_forks" as const, assignment_type: "code" as const };
+    expect(emptySubmissionKind({ is_empty_submission: false, submission_files: [] }, code)).toBe("no_files");
+    expect(emptySubmissionKind({ is_empty_submission: false, submission_files: [] }, codeAssignment)).toBe("no_files");
+  });
+
+  it("still exempts a code assignment with repo_mode no_submission", () => {
+    const assignment = { repo_mode: "no_submission" as const, assignment_type: "code" as const };
+    expect(emptySubmissionKind({ is_empty_submission: false, submission_files: [] }, assignment)).toBeNull();
+  });
+});
+
 describe("emptySubmissionGraderNotice", () => {
   it("titles each kind and tells graders to apply the No submission check", () => {
     expect(emptySubmissionGraderNotice("no_files").title).toMatch(/no files/);

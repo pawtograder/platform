@@ -8,6 +8,8 @@ import {
   isDeductFromTotalCriterion,
   maxPointsForCheck,
   NO_SUBMISSION_PART_NAME,
+  noSubmissionPenaltyPointsFromYaml,
+  noSubmissionPenaltyPointsOrThrow,
   plainCheckCount,
   TOO_FEW_PLAIN_CHECKS_REASON,
   tooFewPlainChecksFix,
@@ -337,6 +339,80 @@ describe("findMissingNoSubmissionPenalty (#1290)", () => {
     const r = rubric([part([deductFromTotal(10), deductFromTotal(5)])]);
     const missing = findMissingNoSubmissionPenalty(r)!;
     expect(findMissingNoSubmissionPenalty(addNoSubmissionPenaltyPart(r, missing.penaltyPoints))).toBeNull();
+  });
+});
+
+// Codex P2: a penalty in a per-student part reduces one student's score, not the shared credit.
+describe("findMissingNoSubmissionPenalty part grading modes", () => {
+  const coveringPenalty = () => penaltyOnly(10, [check({ id: 9, points: 10 })]);
+
+  it("counts a penalty in a standard part as covering shared Deduct from total credit", () => {
+    expect(findMissingNoSubmissionPenalty(rubric([part([deductFromTotal(10)]), part([coveringPenalty()])]))).toBeNull();
+  });
+
+  it.each([
+    ["is_assign_to_student", { is_assign_to_student: true, is_individual_grading: false }],
+    ["is_individual_grading", { is_assign_to_student: false, is_individual_grading: true }]
+  ])("does not count a penalty in an %s part", (_mode, modes) => {
+    const r = rubric([part([deductFromTotal(10)]), part([coveringPenalty()], { id: 2, ...modes })]);
+    const result = findMissingNoSubmissionPenalty(r);
+    expect(result?.uncoveredPoints).toBe(10);
+    expect(result?.penaltyPoints).toBe(10);
+  });
+
+  it("still counts self-zeroing checks inside a per-student part", () => {
+    const r = rubric([part([deductFromTotal(10, [check({ id: 9, points: 10 })])], { is_assign_to_student: true })]);
+    expect(findMissingNoSubmissionPenalty(r)).toBeNull();
+  });
+});
+
+// Codex P2: the Add button re-sizes the penalty from the live draft, not the debounced banner value.
+describe("noSubmissionPenaltyPointsFromYaml / noSubmissionPenaltyPointsOrThrow", () => {
+  const dft = (name: string, total: number) => `      - name: ${name}
+        is_additive: false
+        total_points: ${total}
+        checks:
+          - name: Bad
+            is_annotation: true
+            max_annotations: 3
+            points: 2
+`;
+  const yamlWith = (criteria: string) => `name: Graded
+parts:
+  - name: Code
+    criteria:
+${criteria}`;
+
+  it("sizes the penalty from the YAML as typed, not an earlier parse", () => {
+    // The banner was computed when only Style (8) existed; the author has since added Tests (7).
+    expect(noSubmissionPenaltyPointsFromYaml(yamlWith(dft("Style", 8)))).toBe(8);
+    expect(noSubmissionPenaltyPointsFromYaml(yamlWith(dft("Style", 8) + dft("Tests", 7)))).toBe(15);
+  });
+
+  it("throws when the YAML does not parse", () => {
+    expect(() => noSubmissionPenaltyPointsFromYaml("name: [unclosed")).toThrow(/does not parse/);
+  });
+
+  it("throws when the draft no longer has uncovered Deduct from total credit", () => {
+    const additiveOnly = `name: Graded
+parts:
+  - name: Code
+    criteria:
+      - name: Style
+        is_additive: true
+        total_points: 8
+        checks:
+          - name: Good
+            is_annotation: false
+            points: 8
+`;
+    expect(() => noSubmissionPenaltyPointsFromYaml(additiveOnly)).toThrow(/needs no penalty/);
+  });
+
+  it("sizes from a flushed GUI draft and throws once it is already covered", () => {
+    const draft = rubric([part([deductFromTotal(10), deductFromTotal(5)])]);
+    expect(noSubmissionPenaltyPointsOrThrow(draft)).toBe(15);
+    expect(() => noSubmissionPenaltyPointsOrThrow(addNoSubmissionPenaltyPart(draft, 15))).toThrow(/needs no penalty/);
   });
 });
 

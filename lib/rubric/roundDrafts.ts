@@ -121,10 +121,19 @@ export function hydrateSourceDraftForStash(args: {
       sourceOnlyDetail: []
     };
   }
-  const { rubric: resolved, errors } = resolveYamlReferencesForGui(parsed, {
-    otherRubrics: args.otherRubrics,
-    currentReviewRound: args.reviewRound
-  });
+  let resolved: HydratedRubric;
+  let errors: string[];
+  try {
+    ({ rubric: resolved, errors } = resolveYamlReferencesForGui(parsed, {
+      otherRubrics: args.otherRubrics,
+      currentReviewRound: args.reviewRound
+    }));
+  } catch (e) {
+    // A malformed reference the guards above did not anticipate: keep the draft as source rather
+    // than letting the throw block the round switch.
+    errors = [e instanceof Error ? e.message : String(e)];
+    resolved = parsed;
+  }
   if (errors.length > 0) {
     return {
       activeRubric: args.baseRubric,

@@ -3,6 +3,13 @@ import { hydrateSourceDraftForStash, planServerRubricSync, sourceOnlyRestoreMess
 import { HydratedRubricToYamlRubric } from "@/lib/rubric/serialize";
 import type { PointsValidationWarning } from "@/lib/rubric/pointsSanitize";
 import type { HydratedRubric } from "@/utils/supabase/DatabaseTypes";
+import { resolveYamlReferencesForGui } from "@/lib/rubric/references";
+
+// Pass-through, so a test can make reference resolution throw once.
+jest.mock("@/lib/rubric/references", () => {
+  const actual = jest.requireActual("@/lib/rubric/references");
+  return { ...actual, resolveYamlReferencesForGui: jest.fn(actual.resolveYamlReferencesForGui) };
+});
 
 /**
  * #1424: saving one round reloads every rubric. The open round's server-sync must not replace
@@ -223,6 +230,48 @@ describe("hydrateSourceDraftForStash", () => {
     const result = stash(draftYaml(referencingCheck), []);
     expect(result.sourceOnly).toBe("unresolved_references");
     expect(result.sourceOnlyDetail.join(" ")).toMatch(/Matches self-review: .*did not resolve/);
+    expect(result.activeRubric).toBe(base);
+    expect(result.sidebar?.name).toBe("Draft grading");
+  });
+
+  // Codex P2: a malformed reference entry must stash the draft as source, not throw and block the switch.
+  it.each([
+    ["a null entry", "              - null\n"],
+    ["a scalar entry", "              - 7\n"],
+    ["a list entry", "              - [self-review]\n"]
+  ])("marks a reference list with %s source-only", (_label, entry) => {
+    const result = stash(
+      draftYaml(`          - name: Matches self-review
+            is_annotation: false
+            points: 1
+            references:
+${entry}`)
+    );
+    expect(result.sourceOnly).toBe("unresolved_references");
+    expect(result.sourceOnlyDetail.join(" ")).toMatch(/Reference 1 is not a mapping/);
+    expect(result.activeRubric).toBe(base);
+    expect(result.sidebar?.name).toBe("Draft grading");
+  });
+
+  it("marks a references value that is not a list source-only", () => {
+    const result = stash(
+      draftYaml(`          - name: Matches self-review
+            is_annotation: false
+            points: 1
+            references: self-review
+`)
+    );
+    expect(result.sourceOnly).toBe("unresolved_references");
+    expect(result.sourceOnlyDetail.join(" ")).toMatch(/must be a list/);
+  });
+
+  it("stashes the draft source-only when reference resolution throws", () => {
+    jest.mocked(resolveYamlReferencesForGui).mockImplementationOnce(() => {
+      throw new TypeError("boom");
+    });
+    const result = stash(draftYaml());
+    expect(result.sourceOnly).toBe("unresolved_references");
+    expect(result.sourceOnlyDetail).toEqual(["boom"]);
     expect(result.activeRubric).toBe(base);
     expect(result.sidebar?.name).toBe("Draft grading");
   });
