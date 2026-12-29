@@ -8,12 +8,15 @@
 # --baseline applies the same migration, then puts back update_rubric_full_with_report as it was in
 # 20261217060000, to show the cases fail without the fix (an A-B-A control: the cases detect the bugs).
 #
+# RUBRIC_MIGRATION=<file> runs the cases against another copy of the migration, e.g. an earlier
+# revision of it from `git show <rev>:<path> > /tmp/old.sql`, to show which cases a change fixes.
+#
 # Order: stubs -> legacy duplicates (so the migration meets them) -> migration -> cases -> a
 # two-session race on creating the same round's rubric.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 DIR=tests/manual/rubric_db_integrity
-MIGRATION=supabase/migrations/20261229120200_rubric_round_uniqueness_and_comment_points_source.sql
+MIGRATION=${RUBRIC_MIGRATION:-supabase/migrations/20261229120200_rubric_round_uniqueness_and_comment_points_source.sql}
 OLD=supabase/migrations/20261217060000_rubric_check_delete_regrade_visibility.sql
 DB=rubric_db_integrity_$$
 

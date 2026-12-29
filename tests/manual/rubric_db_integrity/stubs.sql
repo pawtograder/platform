@@ -133,6 +133,6 @@ CREATE TABLE public._recomputed (review_id bigint);
 CREATE FUNCTION public._submission_review_recompute_scores(p_review_id bigint)
 RETURNS void LANGUAGE sql AS $$ INSERT INTO public._recomputed VALUES (p_review_id) $$;
 
--- Fixtures shared by every case: class 1, assignments 1..9.
+-- Fixtures shared by every case: class 1, assignments 1..12.
 INSERT INTO public.assignments (id, class_id)
-SELECT g, 1 FROM generate_series(1, 9) g;
+SELECT g, 1 FROM generate_series(1, 12) g;

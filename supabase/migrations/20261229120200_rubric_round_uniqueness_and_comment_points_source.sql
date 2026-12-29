@@ -21,8 +21,10 @@ SET LOCAL lock_timeout = '5s';
 -- NULL means "not recorded": a comment with no rubric check, or one written before this
 -- migration. Legacy rows are not backfilled here: that would rewrite every graded comment in
 -- one deploy transaction and fire their audit and realtime triggers. The rubric save
--- classifies a check's legacy comments the first time that check's fallback changes, which is
--- the only time the source matters.
+-- classifies a check's legacy comments the first time that check's fallback or options change,
+-- while the check still holds the values those comments were scored against. The source
+-- matters only when the fallback changes, but by then an earlier option edit would have
+-- removed what a legacy option comment is recognised by.
 CREATE TYPE public.rubric_comment_points_source AS ENUM ('check', 'option', 'custom');
 
 COMMENT ON TYPE public.rubric_comment_points_source IS
@@ -43,9 +45,16 @@ COMMENT ON TYPE public.rubric_comment_points_source IS
 --         (every grading path that applies an option writes its label first) -> 'option';
 --       points = an option's points        -> 'option';
 --       otherwise                          -> 'custom'.
--- Moving a comment to another check without restating the source drops the old one, since
--- it described the old check. Changing only the points keeps a source that still holds, so
--- the fallback cascade (which keeps 'check' rows at the new fallback) leaves them 'check'.
+-- Moving a comment to another check is judged the same way: the source in NEW is checked
+-- against the new check and kept if it holds there. A trigger cannot tell a source the writer
+-- restated from one carried over from OLD, so it treats both as stated. That is what the one
+-- writer that moves comments needs (the grading UI's check selector sends 'option' when the new
+-- check has options; clearing it would turn an option worth the new fallback into 'check', and
+-- the next fallback change would overwrite the grader's choice). A carried-over source that
+-- does not hold on the new check is inferred again, and 'custom' stays 'custom': those points
+-- were set by a person, and the move did not change them. Changing only the points keeps a
+-- source that still holds, so the fallback cascade (which keeps 'check' rows at the new
+-- fallback) leaves them 'check'.
 --
 -- The tie between an option and the fallback, with no label to go by, resolves to 'check':
 -- that is how every such comment was treated before, so writers that do not state a source
@@ -77,10 +86,6 @@ BEGIN
        AND NEW.points IS NOT DISTINCT FROM OLD.points
        AND NEW.rubric_check_id IS NOT DISTINCT FROM OLD.rubric_check_id THEN
       RETURN NEW;
-    END IF;
-    IF NEW.rubric_check_id IS DISTINCT FROM OLD.rubric_check_id
-       AND NEW.points_source IS NOT DISTINCT FROM OLD.points_source THEN
-      NEW.points_source := NULL;
     END IF;
   END IF;
 
@@ -150,9 +155,9 @@ REVOKE ALL ON FUNCTION public.set_rubric_comment_points_source() FROM PUBLIC, an
 --     assignment already has one for the review round, whatever the round and whether or not
 --     it is linked from assignments. A race between two creates ends at
 --     rubrics_assignment_id_review_round_key and is reported the same way.
---   * (#1403) A check whose fallback points change first has its unclassified (legacy)
---     comments classified against the check as it was, then the new fallback is copied only
---     to the comments whose points_source is 'check'. The summary counts the comments that
+--   * (#1403) A check whose fallback points or options change first has its unclassified
+--     (legacy) comments classified against the check as it was, then a new fallback is copied
+--     only to the comments whose points_source is 'check'. The summary counts the comments that
 --     kept their option or hand-set points.
 CREATE OR REPLACE FUNCTION public.update_rubric_full_with_report(
   p_rubric jsonb,
@@ -267,6 +272,7 @@ DECLARE
   v_old_is_additive boolean;
   v_old_is_deduction_only boolean;
   v_old_points numeric;
+  v_old_options jsonb;
   v_old_criteria_id bigint;
 
   v_bad_name text;
@@ -1112,17 +1118,24 @@ BEGIN
         v_check_id := (v_check_target->>v_check_map_key)::bigint;
 
         IF v_check_id IS NOT NULL THEN
-          SELECT points, rubric_criteria_id INTO v_old_points, v_old_criteria_id
+          SELECT points, data->'options', rubric_criteria_id
+          INTO v_old_points, v_old_options, v_old_criteria_id
           FROM public.rubric_checks WHERE id = v_check_id;
 
           IF v_old_points IS DISTINCT FROM COALESCE((v_check->>'points')::numeric, 0) THEN
             v_points_changed_check_ids := array_append(v_points_changed_check_ids, v_check_id);
+          END IF;
 
-            -- (#1403) Before the check changes, give every comment on it whose points have no
-            -- recorded source one, judged against the check as it stands now (the values those
-            -- comments were scored against). Setting points_source to NULL asks
-            -- set_rubric_comment_points_source() to infer it. The cascade below then moves only the
-            -- comments that took the fallback.
+          -- (#1403) Before the check's fallback or options change, give every comment on it whose
+          -- points have no recorded source one, judged against the check as it stands now (the
+          -- fallback and options those comments were scored against). Setting points_source to
+          -- NULL asks set_rubric_comment_points_source() to infer it. Waiting for the fallback to
+          -- change is not enough: if an option is renamed, repriced or removed first, a legacy
+          -- option comment no longer matches anything on the check, and a later fallback change
+          -- would classify it against the edited options as 'check' and overwrite it. The cascade
+          -- below then moves only the comments that took the fallback.
+          IF v_old_points IS DISTINCT FROM COALESCE((v_check->>'points')::numeric, 0)
+             OR v_old_options IS DISTINCT FROM (v_check->'data'->'options') THEN
             UPDATE public.submission_comments SET points_source = NULL
             WHERE rubric_check_id = v_check_id AND points_source IS NULL;
             UPDATE public.submission_file_comments SET points_source = NULL

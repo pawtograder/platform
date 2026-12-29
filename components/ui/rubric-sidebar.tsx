@@ -1275,6 +1275,9 @@ function SubmissionCommentForm({
   // A check generated from an exam question takes any amount from 0 to its points (#1069).
   const isExamCheck = check.exam_question_id != null;
   const [pointsInput, setPointsInput] = useState(String(check.points));
+  // True once the grader types in the points box after the last automatic fill. A typed score is
+  // 'custom' even when it equals the fallback or an option (#1403).
+  const [pointsManuallyEdited, setPointsManuallyEdited] = useState(false);
   const examPoints = isExamCheck ? parseAppliedExamPoints(pointsInput, check.points) : null;
   const selectedOption =
     selectedOptionIndex !== undefined && isRubricCheckDataWithOptions(check.data)
@@ -1287,6 +1290,7 @@ function SubmissionCommentForm({
   useEffect(() => {
     if (selectedOptionPoints !== undefined) {
       setPointsInput(String(selectedOptionPoints));
+      setPointsManuallyEdited(false);
     }
   }, [selectedOptionIndex, selectedOptionPoints]);
 
@@ -1321,7 +1325,10 @@ function SubmissionCommentForm({
               max={check.points}
               step="any"
               value={pointsInput}
-              onChange={(e) => setPointsInput(e.target.value)}
+              onChange={(e) => {
+                setPointsInput(e.target.value);
+                setPointsManuallyEdited(true);
+              }}
             />
             <Text fontSize="xs" color="fg.muted">
               out of {check.points}
@@ -1368,7 +1375,8 @@ function SubmissionCommentForm({
               hasCheck: true,
               checkPoints: check.points,
               points,
-              optionPoints: selectedOption?.points
+              optionPoints: selectedOption?.points,
+              manuallyEdited: examPoints !== null && pointsManuallyEdited
             }),
             released: submissionReview?.released ?? true,
             submission_review_id: submissionReview?.id ?? null,

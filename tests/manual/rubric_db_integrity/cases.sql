@@ -290,3 +290,171 @@ BEGIN
   UPDATE public.submission_comments SET comment = 'edited' WHERE id = 5;
   PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 5) = 'option', 'text edit keeps the source');
 END $$;
+
+-- ============================================================================================
+\echo '=== #1403 legacy comments are classified when a check''s options change, not only its fallback ==='
+-- ============================================================================================
+-- Payload for a saved rubric as it stands, with per-check overrides keyed by check name.
+CREATE OR REPLACE FUNCTION pg_temp.rubric_payload(p_rubric bigint, p_overrides jsonb DEFAULT '{}'::jsonb)
+RETURNS jsonb LANGUAGE sql AS $$
+  SELECT jsonb_build_object('id', r.id, 'class_id', r.class_id, 'assignment_id', r.assignment_id,
+    'review_round', r.review_round, 'name', r.name,
+    'parts', jsonb_build_array(jsonb_build_object('id', p.id, 'name', p.name, 'criteria', jsonb_build_array(
+      jsonb_build_object('id', c.id, 'name', c.name, 'checks', (
+        SELECT jsonb_agg(jsonb_build_object('id', k.id, 'name', k.name, 'data', k.data, 'points', k.points)
+                         || COALESCE(p_overrides->k.name, '{}'::jsonb) ORDER BY k.id)
+        FROM public.rubric_checks k WHERE k.rubric_id = r.id))))))
+  FROM public.rubrics r JOIN public.rubric_parts p ON p.rubric_id = r.id JOIN public.rubric_criteria c ON c.rubric_id = r.id
+  WHERE r.id = p_rubric
+$$;
+
+DO $$
+DECLARE v_rubric bigint; v_k bigint; v_u bigint;
+BEGIN
+  PERFORM public.update_rubric_full_with_report(
+    '{"class_id":1,"assignment_id":10,"review_round":"grading-review","name":"g10","parts":[
+       {"name":"P","criteria":[{"name":"C","checks":[
+         {"name":"K","points":5,"data":{"options":[{"label":"Full","points":5},{"label":"Partial","points":3}]}},
+         {"name":"U","points":5,"data":{"options":[{"label":"Full","points":5},{"label":"Partial","points":3}]}}]}]}]}'::jsonb);
+  SELECT id INTO v_rubric FROM public.rubrics WHERE assignment_id = 10;
+  SELECT id INTO v_k FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'K';
+  SELECT id INTO v_u FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'U';
+  PERFORM set_config('t.r10', v_rubric::text, false);
+
+  ALTER TABLE public.submission_comments DISABLE TRIGGER submission_comments_points_source;
+  ALTER TABLE public.submission_artifact_comments DISABLE TRIGGER submission_artifact_comments_points_source;
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id) VALUES
+    (101, v_k, 3, E'Partial\nlegacy', 86),   -- scored from Partial (3)
+    (102, v_k, 5, 'legacy fallback', 86),    -- took the fallback
+    (103, v_k, 4, 'legacy typed', 86),       -- typed
+    (104, v_k, 5, E'Full\nlegacy', 86),      -- scored from Full (5 = fallback)
+    (106, v_u, 3, E'Partial\nlegacy', 86);   -- on a check the saves leave alone
+  INSERT INTO public.submission_artifact_comments (id, rubric_check_id, points, comment, submission_review_id) VALUES
+    (105, v_k, 3, E'Partial\nlegacy', 87);
+  ALTER TABLE public.submission_comments ENABLE TRIGGER submission_comments_points_source;
+  ALTER TABLE public.submission_artifact_comments ENABLE TRIGGER submission_artifact_comments_points_source;
+
+  -- Save 1: the fallback stays 5; Partial is renamed and repriced (3 -> 2), Full is removed.
+  PERFORM public.update_rubric_full_with_report(pg_temp.rubric_payload(v_rubric,
+    '{"K":{"data":{"options":[{"label":"Half","points":2}]}}}'::jsonb));
+
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 101) = '3/option',
+    'options edit alone: legacy Partial comment classified option against the old options');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 102) = '5/check',
+    'options edit alone: legacy fallback comment classified check');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 103) = '4/custom',
+    'options edit alone: legacy typed comment classified custom');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 104) = '5/option',
+    'options edit alone: legacy comment from the removed Full option classified option');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_artifact_comments WHERE id = 105) = '3/option',
+    'options edit alone: legacy artifact comment classified option');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 106) IS NULL,
+    'a check whose fallback and options did not change leaves its legacy comments unclassified');
+
+  -- Save 2: only the fallback changes, 5 -> 6. The options already changed in save 1.
+  PERFORM public.update_rubric_full_with_report(pg_temp.rubric_payload(v_rubric, '{"K":{"points":6}}'::jsonb));
+
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 101) = '3/option',
+    'fallback change after an options edit: legacy Partial comment keeps 3');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 102) = '6/check',
+    'fallback change after an options edit: legacy fallback comment moves to 6');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 103) = '4/custom',
+    'fallback change after an options edit: legacy typed comment keeps 4');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 104) = '5/option',
+    'fallback change after an options edit: legacy Full comment keeps 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_artifact_comments WHERE id = 105) = '3/option',
+    'fallback change after an options edit: legacy artifact comment keeps 3');
+END $$;
+
+-- ============================================================================================
+\echo '=== #1403 moving a comment to another check keeps a source that holds there ==='
+-- ============================================================================================
+DO $$
+DECLARE v_rubric bigint; v_a bigint; v_b bigint; v_n bigint;
+BEGIN
+  PERFORM public.update_rubric_full_with_report(
+    '{"class_id":1,"assignment_id":11,"review_round":"grading-review","name":"g11","parts":[
+       {"name":"P","criteria":[{"name":"C","checks":[
+         {"name":"A","points":4,"data":{"options":[{"label":"Good","points":4},{"label":"Ok","points":1}]}},
+         {"name":"B","points":5,"data":{"options":[{"label":"Full","points":5},{"label":"Partial","points":3}]}},
+         {"name":"N","points":2}]}]}]}'::jsonb);
+  SELECT id INTO v_rubric FROM public.rubrics WHERE assignment_id = 11;
+  SELECT id INTO v_a FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'A';
+  SELECT id INTO v_b FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'B';
+  SELECT id INTO v_n FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'N';
+
+  INSERT INTO public.submission_file_comments (id, rubric_check_id, points, comment, submission_review_id, points_source) VALUES
+    (111, v_a, 1, 'see line 3', 88, 'option'),   -- picked Ok on A
+    (112, v_a, 1, 'see line 4', 88, 'option'),
+    (113, v_a, 3, 'typed', 88, 'custom'),
+    (114, v_n, 2, 'fallback', 88, 'check'),
+    (115, v_a, 1, 'see line 5', 88, 'option');
+  PERFORM pg_temp.ok((SELECT count(*) FROM public.submission_file_comments WHERE id IN (111, 112, 115) AND points_source = 'option') = 3,
+    'move fixtures start option-sourced');
+
+  -- The check selector moves the annotation to B and fills B's first option (5, also B's fallback),
+  -- restating 'option'. The comment text has no option label.
+  UPDATE public.submission_file_comments SET rubric_check_id = v_b, points = 5, points_source = 'option' WHERE id = 111;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_file_comments WHERE id = 111) = 'option',
+    'move restating option onto an option worth the new fallback stays option');
+  -- The same move by a writer that leaves points_source out: OLD's 'option' holds on B, so it is kept.
+  UPDATE public.submission_file_comments SET rubric_check_id = v_b, points = 5 WHERE id = 112;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_file_comments WHERE id = 112) = 'option',
+    'move omitting the source keeps a carried option that holds on the new check');
+  -- Hand-set points moved without restating stay custom.
+  UPDATE public.submission_file_comments SET rubric_check_id = v_b, points = 5 WHERE id = 113;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_file_comments WHERE id = 113) = 'custom',
+    'move omitting the source keeps custom');
+  -- A carried check that does not hold on the new check is inferred again.
+  UPDATE public.submission_file_comments SET rubric_check_id = v_b WHERE id = 114;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_file_comments WHERE id = 114) = 'custom',
+    'move carrying check that no longer holds (2 vs fallback 5, no option 2) is inferred custom');
+  -- A restated option that does not hold on the new check is corrected.
+  UPDATE public.submission_file_comments SET rubric_check_id = v_n, points = 2, points_source = 'option' WHERE id = 115;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_file_comments WHERE id = 115) = 'check',
+    'move restating option onto a check without options is corrected to check');
+
+  -- B's fallback 5 -> 6: the moved option comment keeps the grader's 5.
+  PERFORM public.update_rubric_full_with_report(pg_temp.rubric_payload(v_rubric, '{"B":{"points":6}}'::jsonb));
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_file_comments WHERE id = 111) = '5/option',
+    'fallback change after a move keeps the moved option comment at 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_file_comments WHERE id = 112) = '5/option',
+    'fallback change after a move keeps the moved (source omitted) option comment at 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_file_comments WHERE id = 113) = '5/custom',
+    'fallback change after a move keeps the moved custom comment at 5');
+END $$;
+
+-- ============================================================================================
+\echo '=== #1403 a typed score equal to the fallback is kept as custom ==='
+-- ============================================================================================
+DO $$
+DECLARE v_rubric bigint; v_e bigint;
+BEGIN
+  PERFORM public.update_rubric_full_with_report(
+    '{"class_id":1,"assignment_id":12,"review_round":"grading-review","name":"g12","parts":[
+       {"name":"P","criteria":[{"name":"C","checks":[
+         {"name":"E","points":5,"data":{"options":[{"label":"Full","points":5},{"label":"Partial","points":3}]}}]}]}]}'::jsonb);
+  SELECT id INTO v_rubric FROM public.rubrics WHERE assignment_id = 12;
+  SELECT id INTO v_e FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'E';
+
+  -- The grader picked Partial (the form writes its label first), then typed 5 over the 3. The UI
+  -- states custom (rubricCommentPointsSource with manuallyEdited).
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id, points_source) VALUES
+    (121, v_e, 5, E'Partial\ntyped five', 89, 'custom'),
+    (122, v_e, 5, 'typed five', 89, 'custom'),
+    (123, v_e, 5, 'fallback', 89, NULL);
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 121) = 'custom',
+    'stated custom equal to the fallback, with an option label, is kept');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 122) = 'custom',
+    'stated custom equal to the fallback is kept');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 123) = 'check',
+    'control: the same points with no stated source infer check');
+
+  PERFORM public.update_rubric_full_with_report(pg_temp.rubric_payload(v_rubric, '{"E":{"points":7}}'::jsonb));
+  PERFORM pg_temp.ok((SELECT points FROM public.submission_comments WHERE id = 121) = 5,
+    'fallback change keeps the typed 5 (option label in text)');
+  PERFORM pg_temp.ok((SELECT points FROM public.submission_comments WHERE id = 122) = 5,
+    'fallback change keeps the typed 5');
+  PERFORM pg_temp.ok((SELECT points FROM public.submission_comments WHERE id = 123) = 7,
+    'control: the fallback comment moves to 7');
+END $$;

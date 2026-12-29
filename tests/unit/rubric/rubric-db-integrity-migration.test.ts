@@ -133,6 +133,24 @@ describe("#1403 points_source and the fallback cascade", () => {
     }
   });
 
+  test("legacy comments are classified when the options change, not only the fallback", () => {
+    expect(afterResolve).toContain("SELECT points, data->'options', rubric_criteria_id");
+    const condition =
+      "IF v_old_points IS DISTINCT FROM COALESCE((v_check->>'points')::numeric, 0)\n" +
+      "             OR v_old_options IS DISTINCT FROM (v_check->'data'->'options') THEN\n" +
+      "            UPDATE public.submission_comments SET points_source = NULL";
+    expect(afterResolve).toContain(condition);
+  });
+
+  test("moving a comment to another check does not discard the source it was sent with", () => {
+    const trigger = functionBody(sql, "set_rubric_comment_points_source");
+    // The old body cleared points_source on a move whenever NEW matched OLD, which also cleared a
+    // source the writer restated.
+    expect(trigger).not.toMatch(
+      /rubric_check_id IS DISTINCT FROM OLD\.rubric_check_id[\s\S]*?NEW\.points_source := NULL/
+    );
+  });
+
   test("the trigger keeps a stated source only while it holds", () => {
     const trigger = functionBody(sql, "set_rubric_comment_points_source");
     expect(trigger).toContain("SECURITY DEFINER");

@@ -47,4 +47,41 @@ describe("rubricCommentPointsSource", () => {
   test("a null option (none picked) behaves like no option", () => {
     expect(rubricCommentPointsSource({ hasCheck: true, checkPoints: 5, points: 5, optionPoints: null })).toBe("check");
   });
+
+  describe("points the grader typed", () => {
+    test("a typed score equal to the fallback is custom, after picking an option", () => {
+      // Picked the 3-point option, then typed 5 over it; 5 happens to be the fallback.
+      expect(
+        rubricCommentPointsSource({ hasCheck: true, checkPoints: 5, points: 5, optionPoints: 3, manuallyEdited: true })
+      ).toBe("custom");
+    });
+
+    test("a typed score equal to the fallback is custom, with no option picked", () => {
+      expect(rubricCommentPointsSource({ hasCheck: true, checkPoints: 5, points: 5, manuallyEdited: true })).toBe(
+        "custom"
+      );
+    });
+
+    test("a typed score equal to the picked option's points is custom", () => {
+      expect(
+        rubricCommentPointsSource({ hasCheck: true, checkPoints: 5, points: 3, optionPoints: 3, manuallyEdited: true })
+      ).toBe("custom");
+    });
+
+    test("manuallyEdited false or omitted keeps the automatic classification", () => {
+      expect(
+        rubricCommentPointsSource({ hasCheck: true, checkPoints: 5, points: 5, optionPoints: 3, manuallyEdited: false })
+      ).toBe("check");
+      expect(rubricCommentPointsSource({ hasCheck: true, checkPoints: 5, points: 3, optionPoints: 3 })).toBe("option");
+    });
+
+    test("no check or no points still leaves it to the trigger", () => {
+      expect(
+        rubricCommentPointsSource({ hasCheck: false, checkPoints: undefined, points: 5, manuallyEdited: true })
+      ).toBeUndefined();
+      expect(
+        rubricCommentPointsSource({ hasCheck: true, checkPoints: 5, points: null, manuallyEdited: true })
+      ).toBeUndefined();
+    });
+  });
 });
