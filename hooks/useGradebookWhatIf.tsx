@@ -867,6 +867,9 @@ export class GradebookWhatIfController {
           // If evaluation failed, skip processing this policy
           if (evalError) {
             scores[policy as "report_only" | "assume_max" | "assume_zero"] = undefined;
+            // An entry left over from an earlier run would describe a simulation that no longer
+            // holds. Drop it so getWhatIfIncompleteValues() falls back to the stored advice.
+            if (policy === "report_only") delete this._incompleteValues[columnId];
             continue;
           }
           scores[policy as "report_only" | "assume_max" | "assume_zero"] = extractedScore ?? undefined;

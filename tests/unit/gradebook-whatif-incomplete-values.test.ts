@@ -51,6 +51,15 @@ async function setup() {
     { gradebook_column_id: 3, ...blank, incomplete_values: STORED },
     { gradebook_column_id: 4, ...blank, incomplete_values: STORED }
   ] as unknown as GradebookColumnStudent[];
+  const controller = buildController(columns, rows);
+  await Promise.resolve();
+  /** What the card would show for a column: the same call whatIf.tsx makes. */
+  const shown = (columnId: number) =>
+    resolveDisplayedIncompleteValues(controller.getWhatIfIncompleteValues(columnId), STORED);
+  return { controller, shown };
+}
+
+function buildController(columns: GradebookColumn[], rows: GradebookColumnStudent[]) {
   const gradebook = {
     columns,
     getGradebookColumn: (id: number) => columns.find((column) => column.id === id),
@@ -61,12 +70,7 @@ async function setup() {
     },
     gradebook_columns: { list: () => ({ unsubscribe: jest.fn() }) }
   } as unknown as GradebookController;
-  const controller = new GradebookWhatIfController(gradebook, "student", {} as CourseController);
-  await Promise.resolve();
-  /** What the card would show for a column: the same call whatIf.tsx makes. */
-  const shown = (columnId: number) =>
-    resolveDisplayedIncompleteValues(controller.getWhatIfIncompleteValues(columnId), STORED);
-  return { controller, shown };
+  return new GradebookWhatIfController(gradebook, "student", {} as CourseController);
 }
 
 describe("What-If incomplete values (#988)", () => {
@@ -107,6 +111,41 @@ describe("What-If incomplete values (#988)", () => {
     controller.clearAll();
     expect(controller.getWhatIfIncompleteValues(3)).toBeUndefined();
     expect(shown(3)).toEqual(STORED);
+    controller.cleanup();
+  });
+});
+
+describe("What-If incomplete values after a failed simulation", () => {
+  test("drops the previous result so the card falls back to the stored advice", async () => {
+    // gate evaluates to a string, which is not a valid score, once hw-1 is above 50.
+    const columns = [
+      { id: 1, slug: "hw-1", max_score: 100, optional_for_completeness: false },
+      {
+        id: 2,
+        slug: "gate",
+        max_score: 100,
+        score_expression:
+          'mean(gradebook_columns("hw-1"), false) > 50 ? "not a score" : mean(gradebook_columns("hw-1"), false)',
+        dependencies: { gradebook_columns: [1] }
+      }
+    ] as unknown as GradebookColumn[];
+    const blank = { score: null, score_override: null, released: false, is_missing: false, is_excused: false };
+    const rows = [
+      { gradebook_column_id: 1, ...blank, incomplete_values: null },
+      { gradebook_column_id: 2, ...blank, incomplete_values: STORED }
+    ] as unknown as GradebookColumnStudent[];
+    const controller = buildController(columns, rows);
+    await Promise.resolve();
+    const shown = () => resolveDisplayedIncompleteValues(controller.getWhatIfIncompleteValues(2), STORED);
+
+    controller.setWhatIfGrade(1, 40, null);
+    expect(controller.getWhatIfIncompleteValues(2)).toBeNull();
+    expect(shown()).toBeNull();
+
+    controller.setWhatIfGrade(1, 90, null);
+    expect(controller.getGrade(2)?.report_only).toBeUndefined();
+    expect(controller.getWhatIfIncompleteValues(2)).toBeUndefined();
+    expect(shown()).toEqual(STORED);
     controller.cleanup();
   });
 });
