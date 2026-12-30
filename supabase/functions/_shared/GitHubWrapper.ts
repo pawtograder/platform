@@ -124,6 +124,7 @@ import { createHash } from "node:crypto";
 import { FileListing } from "./FunctionTypes.d.ts";
 import { UserVisibleError } from "./HandlerUtils.ts";
 import { attachSnapshotToScope, countStep, StepTimings, type StepTimingsSnapshot, timeStep } from "./stepTimings.ts";
+import { cappedArchivedName } from "./repoNames.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "./requestScopedAuthOptions.ts";
 
 const adminsThatShouldNotBeListedAsAdmins = ["smaran-teja", "jonathantarun", "ricksva", "jondenman", "tsrats"];
@@ -1922,6 +1923,41 @@ async function isRepoPrivate(octokit: Octokit, owner: string, repo: string): Pro
 }
 
 /**
+ * Throws NonRetryableRepoError when `existing`, the repository that already has the requested name, isn't a fork of
+ * `sourceFullName`. An earlier attempt can have forked another source and failed before recording it. Adopting
+ * that repository would record an upstream that isn't its parent (#1278). When GitHub's answer doesn't say what the
+ * parent is, throws a plain Error, so the adoption is tried again later.
+ */
+export function assertAdoptedForkMatchesSource(
+  existing: { fork?: boolean; parent?: { full_name: string } | null },
+  fullName: string,
+  sourceFullName: string
+): void {
+  const parent = existing.parent?.full_name;
+  if (existing.fork !== false && (existing.fork !== true || !parent)) {
+    throw new Error(
+      `Could not verify fork parent of ${fullName}; deferring adoption until GitHub returns parent metadata`
+    );
+  }
+  if (existing.fork && parent?.toLowerCase() === sourceFullName.trim().toLowerCase()) return;
+  throw new NonRetryableRepoError(
+    `${fullName} already exists on GitHub ${existing.fork === false ? "and is not a fork" : `as a fork of ${parent}`}, ` +
+      `so it can't be used as a fork of ${sourceFullName}. Rename or delete it on GitHub, or choose its original ` +
+      `source on the assignment again, then use Retry.`
+  );
+}
+
+async function assertAdoptedForkParent(
+  octokit: Octokit,
+  org: string,
+  repoName: string,
+  sourceFullName: string
+): Promise<void> {
+  const { data } = await octokit.request("GET /repos/{owner}/{repo}", { owner: org, repo: repoName });
+  assertAdoptedForkMatchesSource(data, `${org}/${repoName}`, sourceFullName);
+}
+
+/**
  * True when a repo create/generate/fork request failed because the target name is already taken.
  * GitHub returns 422 and the human phrase ("Name already exists on this account") may live on the
  * top-level message OR inside response.data.errors[], so check both rather than a single brittle
@@ -2333,6 +2369,9 @@ async function createRepoInstrumented(
       scope?.setTag("adopted_despite_unforkable_source", "true");
       timings.setMeta("adopted_despite_unforkable_source", true);
       adoptWithoutCreating = true;
+      await timeStep(timings, "assert_adopted_fork_parent", () =>
+        assertAdoptedForkParent(octokit, org, repoName, template_repo)
+      );
     }
   }
 
@@ -2391,6 +2430,10 @@ async function createRepoInstrumented(
           }
           throw repairErr;
         }
+      } else if (creation_method === "fork") {
+        await timeStep(timings, "assert_adopted_fork_parent", () =>
+          assertAdoptedForkParent(octokit, org, repoName, template_repo)
+        );
       }
       // else: existing non-empty repo — fall through to the shared finalize block to adopt it.
     } else if (createErr instanceof UserVisibleError && createErr.message.includes("did not become ready")) {
@@ -3027,7 +3070,6 @@ async function reinterpretRepoNotFound(
   return undefined;
 }
 
-const GITHUB_MAX_REPO_NAME_LENGTH = 100;
 const ARCHIVED_GITHUB_REPO_NAME_RE = /^archived-\d{4}-\d{2}-\d{2}T\d{2}[:-]\d{2}[:-]\d{2}(?:[.-]\d{3})?Z-/i;
 
 /** True iff `repoName` matches our timestamped `archived-<ISO>-<repo>` archive naming format. */
@@ -3035,33 +3077,13 @@ export function isArchivedGitHubRepoName(repoName: string): boolean {
   return ARCHIVED_GITHUB_REPO_NAME_RE.test(repoName);
 }
 
-/** 32-bit FNV-1a as 8 lowercase hex digits: collision-resistant tag when truncating long archive names. */
-function fnv1aHex(input: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < input.length; i++) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
-}
-
 /**
  * Builds the `archived-<timestamp>-<repo>` destination name capped at GitHub's 100-character
- * repository name limit. Long names are truncated with a deterministic 8-hex-digit FNV-1a hash
- * of the full original name (matching `ForgejoWrapper.archivedRepoName`), with an optional
+ * repository name limit, as `ForgejoWrapper.archivedRepoName` does for Forgejo, with an optional
  * short disambiguator appended on a 422 name-collision retry.
  */
 export function buildArchivedGitHubRepoName(repo: string, now: Date = new Date(), disambiguator?: string): string {
-  const timestamp = now.toISOString().replace(/[:.]/g, "-");
-  const base = `archived-${timestamp}-${repo}`;
-  const full = disambiguator ? `${base}-${disambiguator}` : base;
-  if (full.length <= GITHUB_MAX_REPO_NAME_LENGTH) {
-    return full;
-  }
-  const hash = fnv1aHex(repo.toLowerCase());
-  const suffix = disambiguator ? `-${hash}-${disambiguator}` : `-${hash}`;
-  const prefixMaxLength = GITHUB_MAX_REPO_NAME_LENGTH - suffix.length;
-  return `${base.slice(0, prefixMaxLength)}${suffix}`;
+  return cappedArchivedName(repo, now, disambiguator);
 }
 
 /** GitHub returns 403 "Repository was archived so is read-only." on writes to an archived repo. */

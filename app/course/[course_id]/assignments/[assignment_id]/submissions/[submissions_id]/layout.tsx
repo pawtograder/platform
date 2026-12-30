@@ -46,6 +46,7 @@ import {
   useRubricById,
   useRubricParts
 } from "@/hooks/useAssignment";
+import { useIsSubmissionGroupArchived } from "@/hooks/useArchivedAssignmentGroups";
 import { useCapability, useClassProfiles, useIsGraderOrInstructor, useIsInstructor } from "@/hooks/useClassProfiles";
 import {
   useAssignmentDueDate,
@@ -203,7 +204,8 @@ function SubmissionReviewScoreTweak({ showSplitStudentTotals }: { showSplitStude
   const review = useSubmissionReviewOrGradingReview(reviewId);
   // #1010: editing score tweaks follows release_grades, so a TA who holds it can fix a released
   // grade (#1353). Instructors hold it, so they keep the editor; default graders still don't see it.
-  const canEditTweaks = useCapability("release_grades");
+  const isGroupArchived = useIsSubmissionGroupArchived();
+  const canEditTweaks = useCapability("release_grades") && !isGroupArchived;
   const { private_profile_id } = useClassProfiles();
   const assignmentGroupWithMembers = useAssignmentGroupWithMembers({
     assignment_group_id: submission.assignment_group_id
@@ -1431,8 +1433,10 @@ function ReviewStats() {
   const mostRecentGrader = allRubricInstances.find(
     (instance) => Date.parse(instance.created_at) === mostRecentCreationOrEdit
   )?.author;
-  // #1010: releasing and unreleasing a review follows release_grades.
-  const canReleaseGrades = useCapability("release_grades");
+  // #1010: releasing and unreleasing a review follows release_grades. An archived group's review
+  // can't be changed at all.
+  const isGroupArchived = useIsSubmissionGroupArchived();
+  const canReleaseGrades = useCapability("release_grades") && !isGroupArchived;
   if (!review) {
     return <Skeleton height="20px" />;
   }
@@ -2628,41 +2632,48 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
                     </Tooltip>
                   )
                 )}
-                <AdjustDueDateDialog
-                  student_id={submission.profile_id || ""}
-                  group={assignmentGroupWithMembers || undefined}
-                  assignment={assignment}
-                  compact
-                />
+                {assignmentGroupWithMembers?.archived_at == null && (
+                  <AdjustDueDateDialog
+                    student_id={submission.profile_id || ""}
+                    group={assignmentGroupWithMembers || undefined}
+                    assignment={assignment}
+                    compact
+                  />
+                )}
               </HStack>
             )}
             {/* Exams, quizzes and surveys are repo_mode 'none' too, but their submission is the scan,
               the quiz or the survey. An upload here would become the active submission and push the
-              graded one aside (#1459), so only code assignments offer it, as on the assignment page. */}
-            {assignment.repo_mode === "none" && (assignment.assignment_type ?? "code") === "code" && (
-              <UploadSubmissionDialog
-                assignmentId={assignment.id}
-                // Staff submit on behalf of the submission's owner/group; the
-                // student (viewing their own submission) submits for themselves.
-                target={
-                  isGraderOrInstructor
-                    ? submission.assignment_group_id
-                      ? { assignment_group_id: submission.assignment_group_id }
-                      : submission.profile_id
-                        ? { profile_id: submission.profile_id }
-                        : undefined
-                    : undefined
-                }
-                triggerLabel={isGraderOrInstructor ? "Upload submission for student" : "Upload new submission"}
-                helperText={
-                  isGraderOrInstructor
-                    ? "Upload the file(s) this student submitted. They will become the student's active submission."
-                    : "Upload file(s) for a new submission. This will become your active submission."
-                }
-                buttonLabel={isGraderOrInstructor ? "Create submission" : "Upload submission"}
-                onUploaded={(id) => router.push(`/course/${course_id}/assignments/${assignment.id}/submissions/${id}`)}
-              />
-            )}
+              graded one aside (#1459), so only code assignments offer it, as on the assignment page. An
+              archived group takes no new submissions. */}
+            {assignment.repo_mode === "none" &&
+              (assignment.assignment_type ?? "code") === "code" &&
+              assignmentGroupWithMembers?.archived_at == null && (
+                <UploadSubmissionDialog
+                  assignmentId={assignment.id}
+                  // Staff submit on behalf of the submission's owner/group; the
+                  // student (viewing their own submission) submits for themselves.
+                  target={
+                    isGraderOrInstructor
+                      ? submission.assignment_group_id
+                        ? { assignment_group_id: submission.assignment_group_id }
+                        : submission.profile_id
+                          ? { profile_id: submission.profile_id }
+                          : undefined
+                      : undefined
+                  }
+                  triggerLabel={isGraderOrInstructor ? "Upload submission for student" : "Upload new submission"}
+                  helperText={
+                    isGraderOrInstructor
+                      ? "Upload the file(s) this student submitted. They will become the student's active submission."
+                      : "Upload file(s) for a new submission. This will become your active submission."
+                  }
+                  buttonLabel={isGraderOrInstructor ? "Create submission" : "Upload submission"}
+                  onUploaded={(id) =>
+                    router.push(`/course/${course_id}/assignments/${assignment.id}/submissions/${id}`)
+                  }
+                />
+              )}
             {/* ExportSubmissionMetadataButton is instructor-only: UI gate + RLS policies enforce instructor-only access */}
             {isInstructor && <ExportSubmissionMetadataButton submission={submission} />}
           </HStack>

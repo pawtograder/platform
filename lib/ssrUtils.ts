@@ -498,7 +498,8 @@ async function fetchCourseControllerDataUntimed(
       assignmentsClient.from("assignments").select("*").eq("class_id", course_id).order("due_date", { ascending: true })
     ),
 
-    // Assignment groups with members
+    // Assignment groups with members. Archived groups are included, as in CourseController: their
+    // submissions still need a group name. Lists of groups to pick from filter on archived_at.
     fetchAllPages<
       Database["public"]["Tables"]["assignment_groups"]["Row"] & {
         assignment_groups_members: Database["public"]["Tables"]["assignment_groups_members"]["Row"][];
@@ -641,7 +642,7 @@ async function fetchAssignmentControllerDataUntimed(
         )
       : Promise.resolve(undefined),
 
-    // Assignment groups
+    // Assignment groups, archived ones included, as in AssignmentController
     fetchAllPages<AssignmentGroup>(
       assignmentGroupsClient.from("assignment_groups").select("*").eq("assignment_id", assignment_id)
     ),

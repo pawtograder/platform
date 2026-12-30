@@ -1,4 +1,4 @@
-import { createClient } from "jsr:@supabase/supabase-js@2";
+import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { TZDate } from "npm:@date-fns/tz";
 import Bottleneck from "npm:bottleneck";
@@ -6,13 +6,15 @@ import { AssignmentCreateAllReposRequest, AssignmentGroup } from "../_shared/Fun
 import * as github from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
 import { assertUserIsInstructor, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
-import { sanitizeRepoNameComponent } from "../_shared/repoNames.ts";
+import { forkUpstreamColumn, markRepositoryReady, recordCreatedRepo } from "../_shared/assignmentRepoSource.ts";
+import { isReadyForPermissionSync, syncAuthoritativeGroupRepoPermissions } from "../_shared/repoPermissionUsernames.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { shouldSkipRealGithubForE2eFixture } from "../_shared/e2eGithubGuard.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import {
   resolveRepoCreationStrategy,
   type AssignmentForRepoCreation,
+  type RepoCreationStrategy,
   type SourceRepoRow,
   type StudentIdentity
 } from "../_shared/repoCreationStrategy.ts";
@@ -78,6 +80,97 @@ async function ensureRepoCreated({ org, repo, scope }: { org: string; repo: stri
   }
 }
 
+const PAGE_SIZE = 1000;
+
+/** Every row of a query. PostgREST returns at most 1000 at a time, without saying that there are more. */
+async function fetchAllRows<T>(
+  what: string,
+  fetchPage: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (;;) {
+    const { data, error } = await fetchPage(rows.length, rows.length + PAGE_SIZE - 1);
+    if (error) throw new UserVisibleError(`Error fetching ${what}: ${error.message}`);
+    rows.push(...(data ?? []));
+    if (!data || data.length < PAGE_SIZE) return rows;
+  }
+}
+
+/**
+ * The assignment's repositories, without those of archived groups. They are kept as they were: with no members, the
+ * sync below would mark one not ready, and the reconciler would try to create it again.
+ */
+async function fetchLiveRepositories(adminSupabase: SupabaseClient<Database>, assignmentId: number) {
+  const profiles =
+    "profiles(user_roles!user_roles_private_profile_id_fkey(users(github_username), github_org_confirmed))";
+  const members = "assignment_groups_members(*,user_roles(users(github_username), github_org_confirmed))";
+  const [individual, group] = await Promise.all([
+    fetchAllRows("the assignment's repositories", (from, to) =>
+      adminSupabase
+        .from("repositories")
+        .select(`*, assignment_groups(name, archived_at, ${members}), ${profiles}`)
+        .eq("assignment_id", assignmentId)
+        .is("assignment_group_id", null)
+        .order("id")
+        .range(from, to)
+    ),
+    fetchAllRows("the assignment's group repositories", (from, to) =>
+      adminSupabase
+        .from("repositories")
+        .select(`*, assignment_groups!inner(name, archived_at, ${members}), ${profiles}`)
+        .eq("assignment_id", assignmentId)
+        .is("assignment_groups.archived_at", null)
+        .order("id")
+        .range(from, to)
+    )
+  ]);
+  return [...individual, ...group];
+}
+
+const SOURCE_REPO_SELECT =
+  "repository, profile_id, assignment_group_id, is_github_ready, creation_error, assignment_groups(name, archived_at)";
+
+/**
+ * The source assignment's repositories, and separately any other that one of `upstreams` names. The others can belong
+ * to an earlier source assignment, so a new repository must never be matched against them.
+ */
+async function fetchSourceRepos(
+  adminSupabase: SupabaseClient<Database>,
+  sourceAssignmentId: number,
+  upstreams: string[]
+): Promise<{ sourceAssignmentRepos: SourceRepoRow[]; recordedUpstreamRepos: SourceRepoRow[] }> {
+  const rows = await fetchAllRows("source assignment repositories", (from, to) =>
+    adminSupabase
+      .from("repositories")
+      .select(SOURCE_REPO_SELECT)
+      .eq("assignment_id", sourceAssignmentId)
+      .order("id")
+      .range(from, to)
+  );
+  const known = new Set(rows.map((r) => r.repository));
+  const others = [...new Set(upstreams)].filter((upstream) => !known.has(upstream));
+  const recorded: typeof rows = [];
+  // In parts, so the request URL stays short.
+  for (let i = 0; i < others.length; i += 50) {
+    const { data, error } = await adminSupabase
+      .from("repositories")
+      .select(SOURCE_REPO_SELECT)
+      .in("repository", others.slice(i, i + 50));
+    if (error) throw new UserVisibleError(`Error fetching recorded fork sources: ${error.message}`);
+    recorded.push(...data);
+  }
+  const toSourceRepo = (r: (typeof rows)[number]): SourceRepoRow => ({
+    repository: r.repository,
+    profile_id: r.profile_id,
+    assignment_group_id: r.assignment_group_id,
+    group_name: r.assignment_groups?.name ?? null,
+    group_archived_at: r.assignment_groups?.archived_at ?? null,
+    is_github_ready: r.is_github_ready,
+    creation_error: r.creation_error
+  });
+  return { sourceAssignmentRepos: rows.map(toSourceRepo), recordedUpstreamRepos: recorded.map(toSourceRepo) };
+}
+
 async function ensureExistingRepoCreated({
   repo,
   assignment,
@@ -87,7 +180,8 @@ async function ensureExistingRepoCreated({
   scope: requestScope,
   assignmentForStrategy,
   branchProtection,
-  sourceAssignmentRepos
+  sourceAssignmentRepos,
+  recordedUpstreamRepos
 }: {
   repo: any;
   assignment: any;
@@ -98,6 +192,7 @@ async function ensureExistingRepoCreated({
   assignmentForStrategy: AssignmentForRepoCreation;
   branchProtection: BranchProtectionConfig;
   sourceAssignmentRepos: SourceRepoRow[];
+  recordedUpstreamRepos: SourceRepoRow[];
 }) {
   const [org, repoName] = repo.repository.split("/");
   // PER-JOB SCOPE. The caller fans this function out over every existing repo with
@@ -114,119 +209,159 @@ async function ensureExistingRepoCreated({
   const scope = requestScope?.clone() ?? requestScope;
   scope?.setTag("repository", repo.repository);
 
+  let existingRepo: Awaited<ReturnType<typeof github.getRepo>> | null = null;
   try {
-    // Check if the repository exists in GitHub
-    await github.getRepo(org, repoName, scope);
-    console.log(`Repository ${repo.repository} exists in GitHub`);
+    existingRepo = await github.getRepo(org, repoName, scope);
   } catch (e) {
-    if (e instanceof Error && e.message.includes("Not Found")) {
-      console.log(`Repository ${repo.repository} does not exist in GitHub, creating it...`);
-
-      // Get student GitHub usernames for this repo
-      let student_github_usernames: (string | null | undefined)[] = [];
-      if (repo.assignment_groups?.assignment_groups_members) {
-        student_github_usernames = repo.assignment_groups.assignment_groups_members
-          .map((member: any) => member.user_roles.users.github_username)
-          .filter((username: string | null | undefined) => username);
-      } else if (repo.profiles?.user_roles?.users.github_username) {
-        student_github_usernames = [repo.profiles.user_roles.users.github_username];
-      }
-
-      // Filter out falsy values and deduplicate
-      const uniqueUsernames = [
-        ...new Set(student_github_usernames.filter((username): username is string => Boolean(username)))
-      ];
-
-      if (uniqueUsernames.length === 0) {
-        console.log(`No valid GitHub usernames found for repo ${repo.repository}, skipping creation`);
-        return;
-      }
-
-      // Resolve creation strategy using the same logic the synchronous path uses.
-      const student: StudentIdentity = {
-        profile_id: repo.profile_id ?? undefined,
-        assignment_group_id: repo.assignment_group_id ?? undefined,
-        group_name: repo.assignment_groups?.name ?? undefined
-      };
-      const strategy = resolveRepoCreationStrategy(assignmentForStrategy, student, sourceAssignmentRepos);
-      if (strategy.kind !== "create") {
-        console.log(
-          `Skipping recreation of ${repo.repository}: ${strategy.kind === "skip" ? strategy.reason : "unknown"}`
-        );
-        return;
-      }
-
-      try {
-        // E2E fixtures must never hit real GitHub (tripping the org-wide circuit breaker). Skip
-        // createRepo + syncRepoPermissions and mark the row ready with a fake SHA, matching every
-        // other direct createRepo caller.
-        if (shouldSkipRealGithubForE2eFixture({ org, courseSlug: assignment.classes!.slug, repoName })) {
-          await adminSupabase
-            .from("repositories")
-            .update({ synced_repo_sha: `e2e-skip-${repoName}`, is_github_ready: true })
-            .eq("id", repo.id);
-          return;
-        }
-        // From here on the repository may exist on GitHub, even if a later step fails. An error recorded by an
-        // earlier attempt would let cleanup_unprovisioned_repositories() remove the row as never created. If the
-        // request is denied or dies, reconcile_stuck_repo_creations() picks the row up again.
-        const { data: marked, error: attemptError } = await adminSupabase
-          .from("repositories")
-          .update({ creation_error: null, last_creation_attempt_at: new Date().toISOString() })
-          .eq("id", repo.id)
-          .select("id");
-        if (attemptError) throw attemptError;
-        // That cleanup may also have removed the row since it was read. Nothing would track the repository then.
-        if (marked.length === 0) {
-          console.log(`Skipping recreation of ${repo.repository}: its row was removed`);
-          return;
-        }
-        // Create the repository via template-generate or fork as configured.
-        const headSha = await getGitProvider().createRepo(
-          org,
-          repoName,
-          strategy.sourceRepo,
-          {
-            creation_method: strategy.creationMethod,
-            branch_protection: branchProtection
-          },
-          scope
-        );
-
-        // Sync repository permissions
-        await getGitProvider().syncRepoPermissions(org, repoName, assignment.classes!.slug!, uniqueUsernames, scope);
-
-        // Update the database with the new head SHA
-        await adminSupabase
-          .from("repositories")
-          .update({
-            synced_repo_sha: headSha
-          })
-          .eq("id", repo.id);
-
-        console.log(`Successfully created repository ${repo.repository} with head SHA ${headSha}`);
-      } catch (createError) {
-        console.error(`Error creating repository ${repo.repository}:`, createError);
-        scope?.setTag("repo_creation_error", "failed_to_create_missing_repo");
-        scope?.setTag("repository", repo.repository);
-        // Rethrow. The per-repo isolation the old comment wanted is what the caller's
-        // `Promise.allSettled` already provides, so this no longer stops the other repositories --
-        // it only lets summarizeSettled see the failure. Swallowing it meant every settlement was
-        // `fulfilled`, so `ensuredSummary.failed` was always 0 and a run where GitHub 5xx'd on
-        // every pre-existing repo reported the same "All repository operations succeeded" as a
-        // clean one.
-        throw createError;
-      }
-    } else {
-      // Some other error occurred while checking repo existence
+    if (!(e instanceof Error && e.message.includes("Not Found"))) {
       console.error(`Error checking repository ${repo.repository}:`, e);
       scope?.setTag("repo_check_error", "failed_to_check_repo_existence");
-      scope?.setTag("repository", repo.repository);
-      // Rethrow for the same reason as the creation failure above: a repo whose existence we could
+      // Rethrow for the same reason as the creation failure below: a repo whose existence we could
       // not determine has NOT been ensured, and reporting it as ensured is the fail-open this pass
       // exists to close.
       throw e;
     }
+  }
+  if (existingRepo && isReadyForPermissionSync(repo)) {
+    console.log(`Repository ${repo.repository} exists in GitHub`);
+    return;
+  }
+  console.log(
+    existingRepo
+      ? `Repository ${repo.repository} exists in GitHub, but its creation did not finish; finishing it...`
+      : `Repository ${repo.repository} does not exist in GitHub, creating it...`
+  );
+
+  // Get student GitHub usernames for this repo
+  let student_github_usernames: (string | null | undefined)[] = [];
+  if (repo.assignment_groups?.assignment_groups_members) {
+    student_github_usernames = repo.assignment_groups.assignment_groups_members
+      .map((member: any) => member.user_roles.users.github_username)
+      .filter((username: string | null | undefined) => username);
+  } else if (repo.profiles?.user_roles?.users.github_username) {
+    student_github_usernames = [repo.profiles.user_roles.users.github_username];
+  }
+
+  // Filter out falsy values and deduplicate
+  const uniqueUsernames = [
+    ...new Set(student_github_usernames.filter((username): username is string => Boolean(username)))
+  ];
+
+  if (uniqueUsernames.length === 0) {
+    console.log(`No valid GitHub usernames found for repo ${repo.repository}, skipping creation`);
+    return;
+  }
+
+  // Resolve creation strategy using the same logic the synchronous path uses.
+  const student: StudentIdentity = {
+    profile_id: repo.profile_id ?? undefined,
+    assignment_group_id: repo.assignment_group_id ?? undefined,
+    group_name: repo.assignment_groups?.name ?? undefined,
+    fork_upstream_repository: repo.fork_upstream_repository
+  };
+  const strategy: RepoCreationStrategy =
+    existingRepo && repo.synced_repo_sha && repo.fork_upstream_repository
+      ? // The fork was made and recorded, so its parent can't change, whatever the assignment says now.
+        { kind: "create", creationMethod: "fork", sourceRepo: repo.fork_upstream_repository }
+      : resolveRepoCreationStrategy(assignmentForStrategy, student, sourceAssignmentRepos, recordedUpstreamRepos);
+  const park = async (creation_error: string) => {
+    const { error: parkError } = await adminSupabase
+      .from("repositories")
+      .update({ creation_error, is_github_ready: false })
+      .eq("id", repo.id);
+    if (parkError) throw parkError;
+  };
+  if (strategy.kind !== "create") {
+    if (strategy.reason === "no_repo_mode") {
+      console.log(`Skipping recreation of ${repo.repository}: ${strategy.reason}`);
+      return;
+    }
+    // Report it, and when the repository it forks is gone, record that on the row where the instructor sees it.
+    if (repo.fork_upstream_repository) await park(strategy.error);
+    throw new UserVisibleError(`${repo.repository}: ${strategy.error}`);
+  }
+
+  try {
+    // E2E fixtures must never hit real GitHub (tripping the org-wide circuit breaker). Skip
+    // createRepo + syncRepoPermissions and mark the row ready with a fake SHA, matching every
+    // other direct createRepo caller.
+    if (shouldSkipRealGithubForE2eFixture({ org, courseSlug: assignment.classes!.slug, repoName })) {
+      await adminSupabase
+        .from("repositories")
+        .update({ synced_repo_sha: `e2e-skip-${repoName}`, is_github_ready: true })
+        .eq("id", repo.id);
+      return;
+    }
+    if (existingRepo) {
+      if (strategy.creationMethod === "fork") {
+        github.assertAdoptedForkMatchesSource(existingRepo, repo.repository, strategy.sourceRepo);
+      }
+      // Throws while the repository is empty. A worker may still be filling it, and createRepo would delete it.
+      await github.getDefaultBranchHeadSha(repo.repository, scope);
+    }
+    // From here on the repository may exist on GitHub, even if a later step fails. An error recorded by an
+    // earlier attempt would let cleanup_unprovisioned_repositories() remove the row as never created. If the
+    // request is denied or dies, reconcile_stuck_repo_creations() picks the row up again.
+    const { data: marked, error: attemptError } = await adminSupabase
+      .from("repositories")
+      .update({
+        creation_error: null,
+        last_creation_attempt_at: new Date().toISOString()
+      })
+      .eq("id", repo.id)
+      .select("id");
+    if (attemptError) throw attemptError;
+    // That cleanup may also have removed the row since it was read. Nothing would track the repository then.
+    if (marked.length === 0) {
+      console.log(`Skipping recreation of ${repo.repository}: its row was removed`);
+      return;
+    }
+    // Create the repository via template-generate or fork as configured. One that exists already is verified again
+    // and gets the settings that the unfinished attempt may have missed.
+    const headSha = await getGitProvider().createRepo(
+      org,
+      repoName,
+      strategy.sourceRepo,
+      {
+        creation_method: strategy.creationMethod,
+        branch_protection: branchProtection
+      },
+      scope
+    );
+
+    await recordCreatedRepo(adminSupabase, repo.id, headSha, strategy);
+
+    // Sync repository permissions
+    const sync = (usernames: string[]) =>
+      getGitProvider().syncRepoPermissions(org, repoName, assignment.classes!.slug!, usernames, scope);
+    if (repo.assignment_group_id == null) {
+      await sync(uniqueUsernames);
+    } else {
+      const { usernames } = await syncAuthoritativeGroupRepoPermissions(
+        adminSupabase,
+        repo.assignment_group_id,
+        sync,
+        repo.id
+      );
+      // The group was emptied or archived since, so its repository isn't one to mark ready.
+      if (usernames.length === 0) return;
+    }
+    // The group can also be archived right here. Then its repository stays unready.
+    if (!(await markRepositoryReady(adminSupabase, repo.id))) return;
+
+    console.log(`Successfully created repository ${repo.repository} with head SHA ${headSha}`);
+  } catch (createError) {
+    console.error(`Error creating repository ${repo.repository}:`, createError);
+    scope?.setTag("repo_creation_error", "failed_to_create_missing_repo");
+    // Only a terminal failure is recorded, as for a new repository in createAllRepos.
+    if (createError instanceof github.NonRetryableRepoError) await park(createError.message);
+    // Rethrow. The per-repo isolation the old comment wanted is what the caller's
+    // `Promise.allSettled` already provides, so this no longer stops the other repositories --
+    // it only lets summarizeSettled see the failure. Swallowing it meant every settlement was
+    // `fulfilled`, so `ensuredSummary.failed` was always 0 and a run where GitHub 5xx'd on
+    // every pre-existing repo reported the same "All repository operations succeeded" as a
+    // clean one.
+    throw createError;
   }
 }
 
@@ -248,6 +383,7 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
       "*, assignment_groups(*,assignment_groups_members(*,user_roles(users(github_username),profiles!private_profile_id(id, name, sortable_name)))), classes(slug,github_org,user_roles(users(github_username), disabled, profiles!private_profile_id(id, name, sortable_name)))"
     ) // , classes(canvas_id), user_roles(user_id)')
     .eq("id", assignmentId)
+    .is("assignment_groups.archived_at", null)
     .lte("release_date", TZDate.tz(timeZone || "America/New_York").toISOString())
     .eq("class_id", courseId)
     .single();
@@ -300,36 +436,18 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
 
   // For mode 3, fetch the source assignment's per-student/group repos so each
   // new repo can fork the right upstream.
+  const existingRepos = await fetchLiveRepositories(adminSupabase, assignmentId);
+  console.log(`Found ${existingRepos.length} existing repos`);
   let sourceAssignmentRepos: SourceRepoRow[] = [];
+  let recordedUpstreamRepos: SourceRepoRow[] = [];
   if (assignment.repo_mode === "fork_from_prior_assignment" && assignment.source_assignment_id) {
-    const { data: priorRepos, error: priorReposError } = await adminSupabase
-      .from("repositories")
-      .select("repository, profile_id, assignment_group_id, is_github_ready, creation_error, assignment_groups(name)")
-      .eq("assignment_id", assignment.source_assignment_id)
-      .limit(2000);
-    if (priorReposError) {
-      throw new UserVisibleError(`Error fetching source assignment repositories: ${priorReposError.message}`);
-    }
-    sourceAssignmentRepos = (priorRepos ?? []).map((r) => ({
-      repository: r.repository,
-      profile_id: r.profile_id,
-      assignment_group_id: r.assignment_group_id,
-      group_name: r.assignment_groups?.name ?? null,
-      is_github_ready: r.is_github_ready,
-      creation_error: r.creation_error
-    }));
+    ({ sourceAssignmentRepos, recordedUpstreamRepos } = await fetchSourceRepos(
+      adminSupabase,
+      assignment.source_assignment_id,
+      existingRepos.flatMap((repo) => repo.fork_upstream_repository ?? [])
+    ));
     scope.setTag("source_assignment_repo_count", String(sourceAssignmentRepos.length));
   }
-  // Select all existing repos for the assignment
-  const { data: existingRepos } = await adminSupabase
-    .from("repositories")
-    .select(
-      "*, assignment_groups(name, assignment_groups_members(*,user_roles(users(github_username), github_org_confirmed))), profiles(user_roles!user_roles_private_profile_id_fkey(users(github_username), github_org_confirmed))"
-    )
-    .eq("assignment_id", assignmentId)
-    .limit(1000);
-  console.log(`Found ${existingRepos?.length} existing repos`);
-
   const studentsInAGroup = assignment.assignment_groups?.flatMap((group) =>
     group.assignment_groups_members.map((member) => member.profile_id)
   );
@@ -341,7 +459,7 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
         userRole.users.github_username &&
         !studentsInAGroup?.includes(userRole.profiles!.id) &&
         !userRole.disabled &&
-        !existingRepos?.find((repo) => repo.profile_id === userRole.profiles!.id)
+        !existingRepos.find((repo) => repo.profile_id === userRole.profiles!.id)
     );
     reposToCreate.push(
       ...individualRepos.map((userRole) => ({
@@ -353,9 +471,9 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
   }
   if (assignment.group_config === "groups" || assignment.group_config === "both") {
     const groupRepos = assignment.assignment_groups
-      ?.filter((group) => !existingRepos?.find((repo) => repo.assignment_group_id === group.id))
+      ?.filter((group) => !existingRepos.find((repo) => repo.assignment_group_id === group.id))
       .map((group) => ({
-        name: `${assignment.classes?.slug}-${assignment.slug}-group-${sanitizeRepoNameComponent(group.name)}`,
+        name: `${assignment.classes?.slug}-${assignment.slug}-group-${group.repo_slug}`,
         assignment_group: group,
         student_github_usernames: group.assignment_groups_members.map(
           (member) => member.user_roles.users.github_username!
@@ -364,7 +482,7 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
     reposToCreate.push(...groupRepos);
   }
 
-  scope?.setTag("existing_repos_count", existingRepos?.length.toString() || "0");
+  scope?.setTag("existing_repos_count", existingRepos.length.toString());
   scope?.setTag("repos_to_create_count", reposToCreate.length.toString());
   scope?.setTag("students_in_groups_count", studentsInAGroup?.length.toString() || "0");
   scope?.setTag("assignment_groups_count", assignment.assignment_groups?.length.toString() || "0");
@@ -381,28 +499,45 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
   // written for, and a run where GitHub 5xx'd on every pre-existing repo reported exactly the same
   // success as a clean one.
   let ensuredSummary: SettledSummary = emptySettledSummary();
-  if (existingRepos && existingRepos.length > 0) {
+  let reposToSync: typeof existingRepos = [];
+  if (existingRepos.length > 0) {
     console.log(`Checking ${existingRepos.length} existing repositories in GitHub...`);
-    ensuredSummary = summarizeSettled(
-      await Promise.allSettled(
-        existingRepos.map((repo) =>
-          rateLimiter.schedule(() =>
-            ensureExistingRepoCreated({
-              repo,
-              assignment,
-              adminSupabase,
-              courseId,
-              assignmentId,
-              scope,
-              assignmentForStrategy,
-              branchProtection,
-              sourceAssignmentRepos
-            })
-          )
+    const ensured = await Promise.allSettled(
+      existingRepos.map((repo) =>
+        rateLimiter.schedule(() =>
+          ensureExistingRepoCreated({
+            repo,
+            assignment,
+            adminSupabase,
+            courseId,
+            assignmentId,
+            scope,
+            assignmentForStrategy,
+            branchProtection,
+            sourceAssignmentRepos,
+            recordedUpstreamRepos
+          })
         )
-      ),
-      { label: "ensure" }
+      )
     );
+    ensuredSummary = summarizeSettled(ensured, { label: "ensure" });
+    // The sync below gives students access and marks repositories ready, so it leaves out every repository that
+    // failed here or is still unfinished. The rows are read again because this pass changes them.
+    const finished = new Set(
+      (
+        await fetchAllRows("the assignment's repositories", (from, to) =>
+          adminSupabase
+            .from("repositories")
+            .select("id, is_github_ready, synced_repo_sha, creation_error")
+            .eq("assignment_id", assignmentId)
+            .order("id")
+            .range(from, to)
+        )
+      )
+        .filter(isReadyForPermissionSync)
+        .map((row) => row.id)
+    );
+    reposToSync = existingRepos.filter((repo, i) => ensured[i].status === "fulfilled" && finished.has(repo.id));
   }
 
   const createRepo = async (
@@ -414,7 +549,7 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
     // Group repos MUST carry the `-group-` infix so this name matches every other
     // site that derives it (the SQL enqueue existence-check, autograder-create-repos-for-student,
     // github-user-sync). Omitting it produces a divergent name and a duplicate repo enqueue.
-    const repoName = `${assignment.classes?.slug}-${assignment.slug}-${assignmentGroup ? "group-" + sanitizeRepoNameComponent(assignmentGroup.name) : github_username[0]}`;
+    const repoName = `${assignment.classes?.slug}-${assignment.slug}-${assignmentGroup ? "group-" + assignmentGroup.repo_slug : github_username[0]}`;
     console.log(`Creating repo ${repoName} for ${name}`);
 
     const strategy = resolveRepoCreationStrategy(
@@ -448,7 +583,8 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
         assignment_id: assignmentId,
         repository: assignment.classes!.github_org! + "/" + repoName,
         class_id: courseId,
-        synced_handout_sha: assignment.latest_template_sha
+        synced_handout_sha: assignment.latest_template_sha,
+        ...forkUpstreamColumn(strategy)
       })
       .select("id")
       .single();
@@ -490,20 +626,29 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
         },
         jobScope
       );
-      await getGitProvider().syncRepoPermissions(
-        assignment.classes!.github_org!,
-        repoName,
-        assignment.classes!.slug!,
-        github_username,
-        jobScope
-      );
-      await adminSupabase
-        .from("repositories")
-        .update({
-          synced_repo_sha: headSha,
-          is_github_ready: true
-        })
-        .eq("id", dbRepo.id);
+      await recordCreatedRepo(adminSupabase, dbRepo.id, headSha, strategy);
+      const sync = (usernames: string[]) =>
+        getGitProvider().syncRepoPermissions(
+          assignment.classes!.github_org!,
+          repoName,
+          assignment.classes!.slug!,
+          usernames,
+          jobScope
+        );
+      if (assignmentGroup) {
+        // If this throws, it queues a sync, which also runs when the group is archived and the row stays unready.
+        const { archived } = await syncAuthoritativeGroupRepoPermissions(
+          adminSupabase,
+          assignmentGroup.id,
+          sync,
+          dbRepo.id
+        );
+        if (archived) return;
+      } else {
+        await sync(github_username);
+      }
+      // Leaves the row unready when the group was archived since.
+      await markRepositoryReady(adminSupabase, dbRepo.id);
     } catch (e) {
       console.log(`Error creating repo: ${repoName}`);
       console.error(e);
@@ -531,10 +676,10 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
     { label: "create" }
   );
   let syncedSummary: SettledSummary = emptySettledSummary();
-  if (existingRepos) {
+  if (reposToSync.length > 0) {
     syncedSummary = summarizeSettled(
       await Promise.allSettled(
-        existingRepos.map((repo) =>
+        reposToSync.map((repo) =>
           rateLimiter.schedule(async () => {
             const [org, repoName] = repo.repository.split("/");
             let student_github_usernames: (string | null | undefined)[] = [];
@@ -572,13 +717,21 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
             // handed, and this map runs concurrently over every existing repo.
             const jobScope = scope?.clone() ?? scope;
             jobScope?.setTag("repository", repo.repository);
-            const { removalsSkipped } = await getGitProvider().syncRepoPermissions(
-              org,
-              repoName,
-              assignment.classes!.slug!,
-              uniqueUsernames,
-              jobScope
-            );
+            const sync = (usernames: string[]) =>
+              getGitProvider().syncRepoPermissions(org, repoName, assignment.classes!.slug!, usernames, jobScope);
+            if (repo.assignment_group_id !== null) {
+              // The list above was read when this run began, so the group is read again, before and after the sync.
+              // Incomplete removals throw, for the reason below.
+              const { usernames } = await syncAuthoritativeGroupRepoPermissions(
+                adminSupabase,
+                repo.assignment_group_id,
+                sync,
+                repo.id
+              );
+              // The group was emptied or archived since, so its repository isn't one to mark ready.
+              if (usernames.length === 0) return;
+            }
+            const removalsSkipped = repo.assignment_group_id === null && (await sync(uniqueUsernames)).removalsSkipped;
             // A sync that could not read the staff roster skipped every removal, so it did only half
             // the job. Leaving is_github_ready = false (with creation_error still NULL) is what keeps
             // the row inside reconcile_stuck_repo_creations' 15-minute sweep; writing `true` here
@@ -589,12 +742,9 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
                 `Staff roster unavailable while syncing ${repo.repository}; collaborator removals were skipped`
               );
             }
-            await adminSupabase
-              .from("repositories")
-              .update({
-                is_github_ready: true
-              })
-              .eq("id", repo.id);
+            // Leaves the row as it is when the group was archived since, or when it was ready without a recorded
+            // commit already.
+            await markRepositoryReady(adminSupabase, repo.id);
           })
         )
       ),

@@ -116,7 +116,7 @@ export async function assignmentGroupLeave(params: { assignment_id: number }, su
   return await invokeEdgeFunction<{ message: string }>(supabase, "assignment-group-leave", { body: params });
 }
 export async function assignmentGroupApproveRequest(
-  params: { join_request_id: number; course_id: number },
+  params: { join_request_id: number; course_id: number; assignment_group_id?: number },
   supabase: SupabaseClient<Database>
 ) {
   return await invokeEdgeFunction<{ message: string }>(supabase, "assignment-group-approve-request", { body: params });

@@ -131,8 +131,9 @@ existing downstream forks!).
      physical `repo_slug`).
 4. **Complete single-source-of-truth repo-naming & fork-lookup update (all 12 verified callsites):**
    Update every group repo-name constructor to read `ag.repo_slug` (and fork-source lookups to
-   prefer `r.fork_upstream_repository` for existing forks and `ag.archived_at IS NULL` for new
-   forks):
+   use `r.fork_upstream_repository` for existing forks and `ag.archived_at IS NULL` for new forks). A
+   recorded upstream is authoritative: when that repository is gone or failed, the fork is parked with
+   an error and never falls back to the group that has the name now:
    - `M/20261224170000_groups_only_no_individual_repos.sql:185-215,245` (`create_all_repos_for_assignment_internal`)
    - `M/20261224150000_assignment_repo_source_guards.sql:617-620,848-868,891` (`publish_assignment_group_changes` & retry lookup)
    - `M/20261118140200_forgejo_group_repos.sql:29-52,212-231` (`forgejo_group_repos_needed`, `save_forgejo_group_repo`)
@@ -177,7 +178,9 @@ existing downstream forks!).
      and deadlocking on upgrade!) before checking `archived_at IS NOT NULL`.
    - `BEFORE INSERT OR UPDATE` triggers on `assignment_group_invitations` and
      `assignment_group_join_request` (which never invoke Forgejo membership triggers) lock the
-     target `assignment_groups` row `FOR SHARE` before checking `archived_at IS NOT NULL`.
+     target `assignment_groups` row `FOR SHARE` before checking `archived_at IS NOT NULL`. An update
+     that only rejects or withdraws a join request checks `archived_at` without a lock: it already
+     holds the request row, which approval and archival lock after the group.
 3. **Consistent lock ordering & move ordering across ALL group writers:**
    - Lock `assignments FOR SHARE` → affected `assignment_groups FOR UPDATE ORDER BY id` across
      `publish_assignment_group_changes`, `publish_assignment_group_transitions`,
@@ -209,8 +212,9 @@ existing downstream forks!).
      `assignment_group_archive_snapshots`) whenever the emptied group has **any** of:
      - any `submissions` row (`assignment_group_id = p_group_id` or via `repositories.id`),
      - any `assignment_group_transitions` row referencing it,
-     - any `repository_seed_jobs` row referencing it or its repository (added in PR 2), or
-     - any `assignment_due_date_exceptions` row (#1545).
+     - any `repository_seed_jobs` row referencing it or its repository (added in PR 2),
+     - any `assignment_due_date_exceptions` row (#1545), or
+     - any other repository whose `fork_upstream_repository` names one of the group's repositories.
      - Revoke all student collaborators (`enqueue_github_sync_repo_permissions` with `[]` /
        `forgejo_group_repo_revocations`), delete pending invitations & join requests, and keep the
        repository intact.
@@ -306,7 +310,7 @@ ownership**:
     `assignment-group-join`, `assignment-group-approve-request`, `cli/commands/repos.ts:99-129`,
     `cli/commands/assessment.ts:1107`, `cli/commands/reviews.ts:590-620,742,1195`.
   - **Frontend:** `manageGroupWidget.tsx` (`JoinGroupButton`), `groups/page.tsx` (active views +
-    dedicated **Archived / Inactive Groups** tab), `repositories/page.tsx` (archived badge),
+    dedicated **Archived Groups** tab), `repositories/page.tsx` (archived badge),
     `createSubmissionForStudentDialog.tsx:40-58`, `reviews/assignReviewModal.tsx:187-204,283`,
     `reviews/bulk-assign/page.tsx:251,1037,1242`, `useCourseController.tsx:1110-1125`,
     `useAssignment.tsx:466` (exclude archived groups from active submission pools unless archived

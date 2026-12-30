@@ -4,7 +4,6 @@ import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { AssignmentGroupInstructorMoveStudentRequest } from "../_shared/FunctionTypes.d.ts";
 import { assertUserIsInstructor, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
-import { enqueueGithubArchiveRepo, enqueueSyncRepoPermissions } from "../_shared/GitHubWrapper.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 import { moveStudentBetweenGroups } from "./moveStudent.ts";
 
@@ -16,7 +15,7 @@ async function handleAssignmentGroupInstructorMoveStudent(req: Request, scope: S
   scope?.setTag("old_assignment_group_id", old_assignment_group_id?.toString() || "(null)");
   scope?.setTag("profile_id", profile_id.toString());
   scope?.setTag("class_id", class_id.toString());
-  const { supabase, enrollment } = await assertUserIsInstructor(class_id, req.headers.get("Authorization")!);
+  const { supabase } = await assertUserIsInstructor(class_id, req.headers.get("Authorization")!);
 
   const adminSupabase = createClient<Database>(
     Deno.env.get("SUPABASE_URL") || "",
@@ -26,17 +25,7 @@ async function handleAssignmentGroupInstructorMoveStudent(req: Request, scope: S
 
   await moveStudentBetweenGroups(
     { new_assignment_group_id, old_assignment_group_id, profile_id, class_id },
-    {
-      supabase,
-      adminSupabase,
-      addedBy: enrollment.private_profile_id,
-      enqueueGithubArchiveRepo,
-      enqueueSyncRepoPermissions,
-      reportError: (error) => {
-        console.error(error);
-        Sentry.captureException(error, scope);
-      }
-    }
+    { supabase, adminSupabase }
   );
 }
 Deno.serve(async (req) => {

@@ -211,9 +211,12 @@ function ReassignGradingForm({ handleReviewAssignmentChange }: { handleReviewAss
   // Map of assignment_group_id -> member profile ids
   const [groupMembersByGroupId, setGroupMembersByGroupId] = useState<Map<number, string[]>>(new Map());
   useEffect(() => {
-    const buildMap = (rows: Array<{ id: number; assignment_groups_members?: { profile_id: string }[] }>) => {
+    const buildMap = (
+      rows: Array<{ id: number; archived_at?: string | null; assignment_groups_members?: { profile_id: string }[] }>
+    ) => {
       const map = new Map<number, string[]>();
       for (const row of rows) {
+        if (row.archived_at != null) continue;
         const members = row.assignment_groups_members?.map((m) => m.profile_id) ?? [];
         map.set(row.id, members);
       }

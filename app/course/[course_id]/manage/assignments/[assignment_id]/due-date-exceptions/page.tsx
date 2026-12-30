@@ -789,10 +789,10 @@ export default function DueDateExceptions() {
   // Get assignment data
   const assignment = useTableControllerValueById(assignments, Number.parseInt(assignment_id as string));
 
-  // Get groups for this assignment
+  // Get active groups for this assignment
   const groupPredicate = useMemo(() => {
     return (group: AssignmentGroup) => {
-      return group.assignment_id === Number.parseInt(assignment_id as string);
+      return group.assignment_id === Number.parseInt(assignment_id as string) && group.archived_at == null;
     };
   }, [assignment_id]);
   const groups = useListTableControllerValues(assignmentGroupsWithMembers, groupPredicate);

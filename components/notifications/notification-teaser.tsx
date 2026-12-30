@@ -74,10 +74,11 @@ export type DiscussionThreadNotification = NotificationEnvelope & {
 export type AssignmentGroupMemberNotification = NotificationEnvelope & {
   type: "assignment_group_member";
   action: "join" | "leave";
-  added_by: string;
+  /** Null when a platform administrator without a profile in the class added the member. */
+  added_by: string | null;
   profile_id: string;
   name: string;
-  added_by_name: string;
+  added_by_name?: string | null;
   assignment_id: number;
   assignment_name: string;
   assignment_group_name: string;
@@ -354,7 +355,7 @@ function AssignmentGroupMemberNotificationTeaser({ notification }: { notificatio
   const body = notification.body as AssignmentGroupMemberNotification;
   return (
     <Markdown style={NOTIFICATION_BODY_STYLE}>
-      {`**${body.name}** ${body.action === "join" ? "joined" : "left"} your group **${body.assignment_group_name}** for **${body.assignment_name}**${body.action === "join" ? ` *(added by ${body.added_by_name})*` : ""}`}
+      {`**${body.name}** ${body.action === "join" ? "joined" : "left"} your group **${body.assignment_group_name}** for **${body.assignment_name}**${body.action === "join" ? ` *(added by ${body.added_by_name?.trim() || "an administrator"})*` : ""}`}
     </Markdown>
   );
 }

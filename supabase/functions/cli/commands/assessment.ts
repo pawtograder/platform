@@ -1087,6 +1087,10 @@ async function streamAutograderConfig(
  * Emit assignment_groups + members for group assignments. Group token is
  * derived from group.id; member references use subject tokens so analysts
  * can join groups → group members → subjects without a separate lookup.
+ *
+ * An archived group is exported too, because its submissions are. It has
+ * `archived_at` set, no `members`, and its last members in `former_members`
+ * (empty when they were not recorded).
  */
 async function streamGroups(
   supabase: ReturnType<typeof getAdminClient>,
@@ -1101,11 +1105,17 @@ async function streamGroups(
   // exported with empty or short `members` arrays. Nothing detected it: the meta
   // section's group count is `groups.length` and the client never asserts it, so a
   // group submission was silently attributed to a subset of its members.
-  const groups = await pageAll<{ id: number; name: string }>(
+  const groups = await pageAll<{
+    id: number;
+    name: string;
+    archived_at: string | null;
+    archived_reason: string | null;
+    assignment_group_archive_snapshots: { former_member_profile_ids: string[] } | null;
+  }>(
     () =>
       supabase
         .from("assignment_groups")
-        .select("id, name")
+        .select("id, name, archived_at, archived_reason, assignment_group_archive_snapshots(former_member_profile_ids)")
         .eq("assignment_id", assignmentId)
         .eq("class_id", classId)
         .order("id", { ascending: true }),
@@ -1138,11 +1148,13 @@ async function streamGroups(
 
   for (const g of groups) {
     const ref = tokenizer === null ? { id: g.id } : { token: await tokenizer.token("group", g.id) };
-    const memberRefs = await Promise.all(
-      (membersByGroup.get(g.id) ?? []).map(async (pid) =>
-        tokenizer === null ? { id: pid } : { token: await tokenizer.token("subject", pid) }
-      )
-    );
+    const subjectRefs = (profileIds: string[]) =>
+      Promise.all(
+        profileIds.map(async (pid) =>
+          tokenizer === null ? { id: pid } : { token: await tokenizer.token("subject", pid) }
+        )
+      );
+    const memberRefs = await subjectRefs(membersByGroup.get(g.id) ?? []);
     await writer.write({
       kind: "group",
       ...ref,
@@ -1150,7 +1162,12 @@ async function streamGroups(
       // them in raw form. If a course uses identifying group names this is
       // documented in the manifest's identity-mode notes for the analyst.
       name: g.name,
-      members: memberRefs
+      members: memberRefs,
+      archived_at: g.archived_at,
+      archived_reason: g.archived_reason,
+      ...(g.archived_at !== null && {
+        former_members: await subjectRefs(g.assignment_group_archive_snapshots?.former_member_profile_ids ?? [])
+      })
     });
   }
   return groups.length;

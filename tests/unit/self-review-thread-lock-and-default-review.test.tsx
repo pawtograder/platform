@@ -4,6 +4,7 @@
  */
 import { act, renderHook } from "@testing-library/react";
 import React from "react";
+import { useIsSubmissionGroupArchived } from "@/hooks/useArchivedAssignmentGroups";
 import {
   isLineThreadLockedForSelfReview,
   SubmissionReviewProvider,
@@ -15,6 +16,7 @@ import {
 const mockState = {
   role: "instructor" as "student" | "grader" | "instructor",
   selectedReviewId: "201" as string | null,
+  group: undefined as { archived_at: string | null } | undefined,
   writableReviews: [
     { id: 101, rubric_id: 10, name: "Grading Review" },
     { id: 201, rubric_id: 20, name: "Self Review" }
@@ -44,7 +46,7 @@ jest.mock("@/hooks/useClassProfiles", () => ({
   useIsGraderOrInstructor: () => mockState.role === "grader" || mockState.role === "instructor"
 }));
 jest.mock("@/hooks/useCourseController", () => ({
-  useAssignmentGroupWithMembersLoadState: () => ({ group: undefined, loaded: true })
+  useAssignmentGroupWithMembersLoadState: () => ({ group: mockState.group, loaded: true })
 }));
 jest.mock("@/hooks/useAssignment", () => ({
   useAssignmentController: () => ({
@@ -70,6 +72,7 @@ jest.mock("@/hooks/useSubmission", () => ({
 beforeEach(() => {
   mockState.role = "instructor";
   mockState.selectedReviewId = "201";
+  mockState.group = undefined;
   mockState.writableReviews = [
     { id: 101, rubric_id: 10, name: "Grading Review" },
     { id: 201, rubric_id: 20, name: "Self Review" }
@@ -208,5 +211,49 @@ describe("useReplySubmissionReview", () => {
       result.current.lock.unlock();
     });
     expect(result.current.replyReview?.id).toBe(201);
+  });
+});
+
+describe("a submission of an archived group (#1278)", () => {
+  const wrapper = ({ children }: { children: React.ReactNode }) => (
+    <SubmissionReviewProvider>{children}</SubmissionReviewProvider>
+  );
+  const useLocks = () => ({
+    archived: useIsSubmissionGroupArchived(),
+    grading: useStaffSelfReviewEditLock(10),
+    selfReview: useStaffSelfReviewEditLock(20),
+    noReview: useStaffSelfReviewEditLock(undefined),
+    defaultReview: useDefaultWritableSubmissionReview()
+  });
+
+  it.each(["student", "grader", "instructor"] as const)("locks every review for a %s", (role) => {
+    mockState.role = role;
+    mockState.group = { archived_at: "2026-12-20T00:00:00Z" };
+    const { result } = renderHook(useLocks, { wrapper });
+    expect(result.current.archived).toBe(true);
+    expect(result.current.grading.isLocked).toBe(true);
+    expect(result.current.selfReview.isLocked).toBe(true);
+    expect(result.current.noReview.isLocked).toBe(true);
+    // Nothing to write a check or comment to, and no banner that offers to unlock the self-review.
+    expect(result.current.defaultReview).toBeUndefined();
+    expect(result.current.selfReview.isStaffOnSelfReview).toBe(false);
+  });
+
+  it("stays locked after an attempt to unlock", () => {
+    mockState.role = "instructor";
+    mockState.group = { archived_at: "2026-12-20T00:00:00Z" };
+    const { result } = renderHook(useLocks, { wrapper });
+    act(() => result.current.selfReview.unlock());
+    expect(result.current.selfReview.isLocked).toBe(true);
+    expect(result.current.defaultReview).toBeUndefined();
+  });
+
+  it("leaves an active group's grading review writable", () => {
+    mockState.role = "instructor";
+    mockState.group = { archived_at: null };
+    const { result } = renderHook(useLocks, { wrapper });
+    expect(result.current.archived).toBe(false);
+    expect(result.current.grading.isLocked).toBe(false);
+    expect(result.current.defaultReview?.id).toBe(101);
   });
 });

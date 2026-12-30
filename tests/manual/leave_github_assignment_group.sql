@@ -1,4 +1,5 @@
--- Proof harness for 20261229130000_leave_github_assignment_group.sql (D2).
+-- Proof harness for leave_github_assignment_group (D2): 20261229130000_leave_github_assignment_group.sql, and
+-- 20261231130000_assignment_group_archival_and_lineage.sql, which also archives the groups that are kept below.
 --
 -- Makes its own fixtures and ends in ROLLBACK. Run against a migrated local Supabase DB:
 --
@@ -13,9 +14,11 @@
 --      are kept; sync_repo_permissions is enqueued with '{}'; no archive.
 --   4. Non-last member leaves a 2-member group: only that membership is deleted; group and repo row
 --      are kept; sync_repo_permissions is enqueued with the remaining confirmed student's username; no archive.
---   5. An empty group blocked from deletion by a NO ACTION FK (assignment_due_date_exceptions) rolls
---      back its savepoint (no repo delete, no archive enqueued), keeps the group/repo, and enqueues
---      sync_repo_permissions with '{}'.
+--   5. Last member leaves a group whose only history is a due date exception: group and repo row are kept;
+--      sync_repo_permissions is enqueued with '{}'; no archive.
+--   5b. An empty group without history that an unknown table refers to (NO ACTION) can't be deleted. What was done
+--      to delete it is rolled back (the repo row is still there, no archive is left on the queue), and the
+--      group is archived with sync_repo_permissions '{}'.
 --   6. Missing membership id returns false; Forgejo assignment membership returns false without deleting.
 \set ON_ERROR_STOP on
 \timing off
@@ -30,8 +33,9 @@ insert into fx_run values (left(replace(gen_random_uuid()::text, '-', ''), 8));
 
 create temp table fx_class(id bigint);
 with c as (
-  insert into public.classes (name, slug, github_org, forgejo_org)
-  values ('d2-test', 'd2-' || (select s from fx_run), 'd2-gh-org', 'd2-fj-org')
+  insert into public.classes (name, slug, github_org, forgejo_org, features)
+  values ('d2-test', 'd2-' || (select s from fx_run), 'd2-gh-org', 'd2-fj-org',
+          '[{"name": "cloud-workspaces", "enabled": true}]')
   returning id
 )
 insert into fx_class select id from c;
@@ -215,13 +219,14 @@ begin
   values (pg_temp.asgn('github'), pg_temp.cls(), v_gid, 'd2-gh-org/g-sub-repo-' || (select s from fx_run), 'github', true)
   returning id into v_rid;
 
-  insert into public.assignment_groups_members (assignment_id, class_id, assignment_group_id, profile_id, added_by)
-  values (pg_temp.asgn('github'), pg_temp.cls(), v_gid, pg_temp.pid('alice'), pg_temp.pid('alice'))
-  returning id into v_mid;
-
+  -- From before alice joined: a member's individual submission is refused.
   insert into public.submissions (assignment_id, class_id, profile_id, repository_id, sha, repository, run_number, run_attempt)
   values (pg_temp.asgn('github'), pg_temp.cls(), pg_temp.pid('alice'), v_rid, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
           'd2-gh-org/g-sub-repo-' || (select s from fx_run), 1, 1);
+
+  insert into public.assignment_groups_members (assignment_id, class_id, assignment_group_id, profile_id, added_by)
+  values (pg_temp.asgn('github'), pg_temp.cls(), v_gid, pg_temp.pid('alice'), pg_temp.pid('alice'))
+  returning id into v_mid;
 
   v_ok := public.leave_github_assignment_group(v_mid);
 
@@ -271,7 +276,7 @@ begin
   perform pg_temp.check('s4_sync_has_bob', pg_temp.latest_sync_users(v_dbg) = jsonb_build_array(pg_temp.gh('bob')));
 end $$;
 
--- ── Scenario 5: NO ACTION FK on assignment_groups rolls back dissolve savepoint
+-- ── Scenario 5: last member leaves a group that has only a due date exception ──
 do $$
 declare
   v_gid bigint;
@@ -301,8 +306,55 @@ begin
   perform pg_temp.check('s5_returns_true', v_ok is true);
   perform pg_temp.check('s5_group_kept', exists (select 1 from public.assignment_groups where id = v_gid));
   perform pg_temp.check('s5_repo_kept', exists (select 1 from public.repositories where id = v_rid));
-  perform pg_temp.check('s5_archive_rolled_back', pg_temp.queued_msgs('archive_repo_and_lock', v_dbg) = 0);
+  perform pg_temp.check('s5_no_archive', pg_temp.queued_msgs('archive_repo_and_lock', v_dbg) = 0);
   perform pg_temp.check('s5_sync_empty_list', pg_temp.latest_sync_users(v_dbg) = '[]'::jsonb);
+end $$;
+
+-- ── Scenario 5b: a reference the function doesn't know rolls the deletion back ─
+-- Not a temporary table: those can't refer to a permanent one. The rollback at the end removes it.
+create table public._test_unexpected_group_fk (
+  assignment_group_id bigint references public.assignment_groups(id) on delete no action
+);
+do $$
+declare
+  v_gid bigint;
+  v_rid bigint;
+  v_mid bigint;
+  v_ok boolean;
+  v_dbg text;
+begin
+  insert into public.assignment_groups (assignment_id, class_id, name)
+  values (pg_temp.asgn('github'), pg_temp.cls(), 'g-fk-unknown-' || (select s from fx_run))
+  returning id into v_gid;
+  v_dbg := 'assignment-group-leave-' || v_gid::text;
+
+  insert into public.repositories (assignment_id, class_id, assignment_group_id, repository, git_provider, is_github_ready)
+  values (pg_temp.asgn('github'), pg_temp.cls(), v_gid, 'd2-gh-org/g-fk-unknown-' || (select s from fx_run), 'github', true)
+  returning id into v_rid;
+
+  insert into public.assignment_groups_members (assignment_id, class_id, assignment_group_id, profile_id, added_by)
+  values (pg_temp.asgn('github'), pg_temp.cls(), v_gid, pg_temp.pid('alice'), pg_temp.pid('alice'))
+  returning id into v_mid;
+
+  insert into public._test_unexpected_group_fk values (v_gid);
+
+  v_ok := public.leave_github_assignment_group(v_mid);
+
+  perform pg_temp.check('s5b_returns_true', v_ok is true);
+  perform pg_temp.check('s5b_member_deleted', not exists (select 1 from public.assignment_groups_members where id = v_mid));
+  perform pg_temp.check('s5b_group_archived', exists (
+    select 1 from public.assignment_groups where id = v_gid and archived_at is not null and archived_reason = 'empty'));
+  perform pg_temp.check('s5b_repo_delete_rolled_back', exists (
+    select 1 from public.repositories where id = v_rid and assignment_group_id = v_gid));
+  perform pg_temp.check('s5b_archive_rolled_back', pg_temp.queued_msgs('archive_repo_and_lock', v_dbg) = 0);
+  perform pg_temp.check('s5b_sync_enqueued', pg_temp.queued_msgs('sync_repo_permissions', v_dbg) = 1);
+  perform pg_temp.check('s5b_sync_empty_list', pg_temp.latest_sync_users(v_dbg) = '[]'::jsonb);
+
+  -- Without the reference the same group would have been deleted, so it was the reference that kept it.
+  delete from public._test_unexpected_group_fk;
+  perform pg_temp.check('s5b_no_history', not exists (select 1 from public.submissions where assignment_group_id = v_gid or repository_id = v_rid)
+    and not exists (select 1 from public.assignment_due_date_exceptions where assignment_group_id = v_gid)
+    and not exists (select 1 from public.assignment_group_transitions where source_group_ids @> array[v_gid] or target_group_ids @> array[v_gid]));
 end $$;
 
 -- ── Scenario 6: missing membership and Forgejo assignment return false ────────

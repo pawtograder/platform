@@ -17,7 +17,9 @@ import {
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import type { AssignmentControllerInitialData } from "@/lib/ssrUtils";
 import TableController, {
+  fetchPostgrestAllPages,
   type BroadcastMessage,
+  useIsTableControllerReady,
   useListTableControllerValues,
   useTableControllerTableValues,
   useTableControllerValueById
@@ -232,7 +234,22 @@ export function useReviewAssignmentRubricParts(review_assignment_id: number | nu
 
   return parts;
 }
-export function useActiveSubmissions() {
+/** IDs of this assignment's archived groups (#1278). */
+function useArchivedAssignmentGroupIds(): ReadonlySet<number> {
+  const groups = useAssignmentGroups();
+  return useMemo(() => new Set(groups.filter((g) => g.archived_at != null).map((g) => g.id)), [groups]);
+}
+
+/**
+ * Whether the assignment's groups are loaded. Until then (and if loading fails) an archived group can't be told from
+ * an active one.
+ */
+export function useAssignmentGroupsReady(): boolean {
+  const { assignmentGroups } = useAssignmentController();
+  return useIsTableControllerReady(assignmentGroups);
+}
+
+function useActiveSubmissionRows() {
   const controller = useAssignmentController();
   const [submissions, setSubmissions] = useState<Submission[]>(controller.submissions.rows);
   useEffect(() => {
@@ -241,6 +258,74 @@ export function useActiveSubmissions() {
     return () => unsubscribe();
   }, [controller]);
   return submissions;
+}
+
+/**
+ * The submissions to grade and assign. An archived group's submission keeps is_active, but its
+ * reviews can't change, so it is left out. Look one up by ID with useSubmission to show it.
+ * Until the groups are loaded, every group's submission is left out.
+ */
+export function useActiveSubmissions() {
+  const submissions = useActiveSubmissionRows();
+  const archivedGroupIds = useArchivedAssignmentGroupIds();
+  const groupsReady = useAssignmentGroupsReady();
+  return useMemo(
+    () =>
+      groupsReady && archivedGroupIds.size === 0
+        ? submissions
+        : submissions.filter(
+            (s) => s.assignment_group_id == null || (groupsReady && !archivedGroupIds.has(s.assignment_group_id))
+          ),
+    [submissions, archivedGroupIds, groupsReady]
+  );
+}
+
+/**
+ * Every submission of an archived group. The controller holds only active submissions, but a review can be assigned
+ * on one that is no longer active, so the rest are read here. `ready` is false until the assignment's groups and those
+ * inactive submissions are loaded. It stays false if loading fails, so callers fail closed instead of surfacing
+ * unverified reviews.
+ */
+export function useArchivedGroupSubmissionIds(): { ids: ReadonlySet<number>; ready: boolean } {
+  const { assignment } = useAssignmentController();
+  const groupsReady = useAssignmentGroupsReady();
+  const assignmentId = assignment?.id;
+  const submissions = useActiveSubmissionRows();
+  const archivedGroupIds = useArchivedAssignmentGroupIds();
+  const archivedKey = useMemo(() => [...archivedGroupIds].sort((a, b) => a - b).join(","), [archivedGroupIds]);
+  const [loaded, setLoaded] = useState<{ key: string; ids: number[] }>({ key: "", ids: [] });
+  useEffect(() => {
+    if (!archivedKey) return;
+    let cancelled = false;
+    const load = async () => {
+      const rows = await fetchPostgrestAllPages<{ id: number }>(
+        createClient()
+          .from("submissions")
+          .select("id, assignment_groups!inner(archived_at)")
+          .eq("assignment_id", assignmentId)
+          .not("assignment_groups.archived_at", "is", null),
+        [{ column: "id" }]
+      );
+      if (!cancelled) setLoaded({ key: archivedKey, ids: rows.map((row) => row.id) });
+    };
+    load().catch((error) => {
+      // eslint-disable-next-line no-console
+      console.error("Could not load the submissions of archived groups:", error);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [assignmentId, archivedKey]);
+  return useMemo(() => {
+    const active = submissions
+      .filter((s) => s.assignment_group_id != null && archivedGroupIds.has(s.assignment_group_id))
+      .map((s) => s.id);
+    const ready = groupsReady && (archivedKey === "" || loaded.key === archivedKey);
+    return {
+      ids: new Set(loaded.key === archivedKey ? [...active, ...loaded.ids] : active),
+      ready
+    };
+  }, [submissions, archivedGroupIds, archivedKey, loaded, groupsReady]);
 }
 // A row is hidden from a real student until its release_date has passed (or is null).
 // RLS enforces this server-side for students, but in view-as the instructor's auth
@@ -474,6 +559,7 @@ export class AssignmentController {
       initialData: initialData?.submissions
     });
     this.assignmentGroups = new TableController({
+      // Archived groups included: their submissions still need a name.
       query: client.from("assignment_groups").select("*").eq("assignment_id", assignment_id),
       client: client,
       table: "assignment_groups",

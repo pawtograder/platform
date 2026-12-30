@@ -31,6 +31,7 @@ import {
   Spinner,
   Switch,
   Table,
+  Tabs,
   Text,
   VStack
 } from "@chakra-ui/react";
@@ -38,6 +39,7 @@ import { useShow } from "@refinedev/core";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FaArrowRight, FaCopy, FaEdit, FaRegTimesCircle, FaDownload } from "react-icons/fa";
+import { ArchivedGroupsSection } from "./archivedGroupsSection";
 import BulkAssignGroup from "./bulkCreateGroupModal";
 import BulkModifyGroup from "./bulkModifyGroup";
 import CreateNewGroup from "./createNewGroupModal";
@@ -171,7 +173,7 @@ function CopyGroupsFromAssignmentDialog({
         parts.push(`${result.groups_deleted} empty group(s) removed`);
       }
       if ((result.groups_preserved ?? 0) > 0) {
-        parts.push(`${result.groups_preserved} historical group(s) preserved`);
+        parts.push(`${result.groups_preserved} group(s) archived`);
       }
 
       toaster.create({
@@ -220,8 +222,8 @@ function CopyGroupsFromAssignmentDialog({
                   page&apos;s Publish Changes button.
                 </Text>
                 <Text fontSize="sm" color="text.muted">
-                  Existing groups that become empty are removed when they have no submission history. Groups with
-                  submission history are preserved so graded work stays intact.
+                  Existing groups that become empty are removed when they have no submissions or due date exceptions.
+                  The rest are archived, so graded work stays intact.
                 </Text>
                 <NativeSelect.Root disabled={copying}>
                   <NativeSelect.Field
@@ -281,9 +283,14 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
   const { assignmentGroupsWithMembers, assignments, userRolesWithProfiles } = courseController;
 
   const groupsPredicate = useCallback(
-    (g: AssignmentGroupWithMembersAndMentor) => g.assignment_id === assignment.id,
+    (g: AssignmentGroupWithMembersAndMentor) => g.assignment_id === assignment.id && g.archived_at === null,
     [assignment.id]
   );
+  const archivedGroupsPredicate = useCallback(
+    (g: AssignmentGroupWithMembersAndMentor) => g.assignment_id === assignment.id && g.archived_at !== null,
+    [assignment.id]
+  );
+  const archivedGroups = useListTableControllerValues(assignmentGroupsWithMembers, archivedGroupsPredicate);
   const groupsUnsorted = useListTableControllerValues(assignmentGroupsWithMembers, groupsPredicate);
   const groupsData = useMemo(() => [...groupsUnsorted].sort((a, b) => a.name.localeCompare(b.name)), [groupsUnsorted]);
   const allGroups = useTableControllerTableValues(assignmentGroupsWithMembers);
@@ -291,7 +298,12 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
     () =>
       new Set(
         allGroups
-          .filter((group) => group.assignment_id !== assignment.id && group.assignment_groups_members.length > 0)
+          .filter(
+            (group) =>
+              group.assignment_id !== assignment.id &&
+              group.archived_at === null &&
+              group.assignment_groups_members.length > 0
+          )
           .map((group) => group.assignment_id)
       ),
     [allGroups, assignment.id]
@@ -362,6 +374,8 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
         members_added: number;
         members_moved: number;
         groups_dissolved: number;
+        /** Emptied groups kept as a record because they had submissions or other history. Not in groups_dissolved. */
+        groups_archived: number;
         syncs_enqueued: number;
         repos_deferred: number;
         repos_skipped: number;
@@ -400,6 +414,7 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
         if (result.members_added > 0) parts.push(`${result.members_added} member(s) added`);
         if (result.members_moved > 0) parts.push(`${result.members_moved} student(s) moved`);
         if (result.groups_dissolved > 0) parts.push(`${result.groups_dissolved} group(s) dissolved`);
+        if (result.groups_archived > 0) parts.push(`${result.groups_archived} group(s) archived`);
         if (result.syncs_enqueued > 0) parts.push(`${result.syncs_enqueued} permission sync(s) queued`);
         if (result.repos_deferred > 0) parts.push(`${result.repos_deferred} repo(s) will be created at release`);
         if (result.repos_skipped > 0) {
@@ -666,54 +681,65 @@ function AssignmentGroupsTable({ assignment, course_id }: { assignment: Assignme
           </Box>
         )}
       </Flex>
-      <Box width="100%" height="10px">
-        <Switch.Root
-          height="1"
-          float="right"
-          size="md"
-          checked={groupViewOn}
-          onCheckedChange={(e) => setGroupViewOn(e.checked)}
-        >
-          <Switch.HiddenInput />
-          <Switch.Control>
-            <Switch.Thumb />
-          </Switch.Control>
-          <Switch.Label>View by group</Switch.Label>
-        </Switch.Root>
-      </Box>
+      <Tabs.Root defaultValue="active" variant="line" lazyMount width="100%">
+        <Tabs.List>
+          <Tabs.Trigger value="active">Active Groups</Tabs.Trigger>
+          <Tabs.Trigger value="archived">Archived Groups ({archivedGroups.length})</Tabs.Trigger>
+        </Tabs.List>
+        <Tabs.Content value="active">
+          <Box width="100%" height="10px">
+            <Switch.Root
+              height="1"
+              float="right"
+              size="md"
+              checked={groupViewOn}
+              onCheckedChange={(e) => setGroupViewOn(e.checked)}
+            >
+              <Switch.HiddenInput />
+              <Switch.Control>
+                <Switch.Thumb />
+              </Switch.Control>
+              <Switch.Label>View by group</Switch.Label>
+            </Switch.Root>
+          </Box>
 
-      {canEditGroups && (
-        <>
-          <Text fontSize="sm" color="text.muted">
-            This table allows you to tweak group configurations.{" "}
-            <Text as="span" fontWeight="bold">
-              Changes will be staged and must be published to take effect
-            </Text>
-          </Text>
-          <Heading size="md" pt="10px">
-            Options
-          </Heading>
-          <Flex gap="10px" flexDir={"row"} wrap={"wrap"}>
-            <CreateNewGroup groups={groupsData} assignment={assignment} />
-            <BulkAssignGroup groups={groupsData} assignment={assignment} />
-            <BulkModifyGroup
-              groups={groupsData}
-              assignment={assignment}
-              profiles={profiles}
-              trigger={
-                <Button size="sm" variant="outline">
-                  Tweak a Group
-                </Button>
-              }
-            />
-          </Flex>
-        </>
-      )}
-      {groupViewOn ? (
-        <TableByGroups assignment={assignment} profiles={profiles} groupsData={groupsData} />
-      ) : (
-        <TableByStudents assignment={assignment} groupsData={groupsData} profiles={profiles} loading={loading} />
-      )}
+          {canEditGroups && (
+            <>
+              <Text fontSize="sm" color="text.muted">
+                This table allows you to tweak group configurations.{" "}
+                <Text as="span" fontWeight="bold">
+                  Changes will be staged and must be published to take effect
+                </Text>
+              </Text>
+              <Heading size="md" pt="10px">
+                Options
+              </Heading>
+              <Flex gap="10px" flexDir={"row"} wrap={"wrap"}>
+                <CreateNewGroup groups={groupsData} assignment={assignment} />
+                <BulkAssignGroup groups={groupsData} assignment={assignment} />
+                <BulkModifyGroup
+                  groups={groupsData}
+                  assignment={assignment}
+                  profiles={profiles}
+                  trigger={
+                    <Button size="sm" variant="outline">
+                      Tweak a Group
+                    </Button>
+                  }
+                />
+              </Flex>
+            </>
+          )}
+          {groupViewOn ? (
+            <TableByGroups assignment={assignment} profiles={profiles} groupsData={groupsData} />
+          ) : (
+            <TableByStudents assignment={assignment} groupsData={groupsData} profiles={profiles} loading={loading} />
+          )}
+        </Tabs.Content>
+        <Tabs.Content value="archived">
+          <ArchivedGroupsSection assignment={assignment} course_id={course_id} archivedGroups={archivedGroups} />
+        </Tabs.Content>
+      </Tabs.Root>
     </Box>
   );
 }

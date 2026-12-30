@@ -4,6 +4,7 @@
 // 401 "auth method not allowed"), which repo provisioning (#1093) needs.
 
 import { gradingTagForSha, type GradingTagRef, markPreDispatchError } from "./GradingTag.ts";
+import { cappedArchivedName } from "./repoNames.ts";
 import { redactSecret } from "./SentryScrub.ts";
 
 export type ForgejoConfig = {
@@ -897,19 +898,7 @@ export function archivedRepoName(repository: string, now = new Date()): string {
   // Refuse anything that isn't a plain owner/name here too, where the name is chosen.
   repoPath(repository);
   const [owner, name] = repository.split("/");
-  const archived = `archived-${now.toISOString().replace(/[:.]/g, "-")}-${name}`;
-  if (archived.length <= 100) return `${owner}/${archived}`;
-  return `${owner}/${archived.slice(0, 91)}-${fnv1a(name.toLowerCase())}`;
-}
-
-/** 32-bit FNV-1a as 8 hex digits: a short, stable tag that tells cut names apart. Not for security. */
-function fnv1a(value: string): string {
-  let hash = 0x811c9dc5;
-  for (const byte of new TextEncoder().encode(value)) {
-    hash ^= byte;
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, "0");
+  return `${owner}/${cappedArchivedName(name, now)}`;
 }
 
 /**

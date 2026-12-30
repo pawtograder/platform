@@ -108,6 +108,7 @@ const NULLABLE_FUNCTION_RETURN_COLUMNS: Record<string, string[]> = {
     "grading_released_at",
     "grading_total_score"
   ],
+  list_live_deferred_replacement_submissions: ["assignment_group_id", "profile_id"], // a submission has one or the other
   office_hours_queue_health: ["unstaffed_seconds"], // NULL while a shift is running (CASE ... ELSE NULL)
   gradebook_config_audit_history: ["user_id", "actor_name", "old", "new"] // NULL on system actions, LEFT JOINs, or INSERT/DELETE audit rows
 };
@@ -149,6 +150,68 @@ function makeFunctionReturnColumnsNullable(content: string) {
   return updated.join("\n");
 }
 
+// Arguments of a function that callers may pass as NULL. The generator types every argument as non-null, and one
+// without a default as required, whatever the SQL accepts.
+const NULLABLE_FUNCTION_ARGS: Record<string, string[]> = {
+  apply_autograder_solution_config: ["p_autograder_points"], // NULL leaves the points as they are
+  commit_assignment_solution_repo: ["p_autograder_points", "p_config"], // NULL when the solution repo has no config
+  instructor_move_student_between_groups: ["p_old_group_id", "p_new_group_id"] // NULL is "in no group"
+};
+
+const FUNCTIONS_SECTION_PATTERN = /^\s{4}Functions:\s\{$/;
+const FUNCTIONS_SECTION_END_PATTERN = /^\s{4}\}/;
+const ARGS_KEY_PATTERN = /^\s{8}Args:\s\{$/;
+const INLINE_ARGS_PATTERN = /^(\s{8}Args:\s\{)(.+)(\};?)$/;
+const ARG_PATTERN = /(\b\w+)(\??):\s([^;]+)/g;
+
+/** Throws when a listed argument is gone, so the list can't silently stop applying. */
+function makeFunctionArgsNullable(content: string) {
+  const found = new Set<string>();
+  let functionName = "";
+  let inFunctions = false;
+  let inArgs = false;
+
+  const addNull = (args: string) =>
+    args.replace(ARG_PATTERN, (match, name: string, optional: string, type: string) => {
+      if (!NULLABLE_FUNCTION_ARGS[functionName]?.includes(name)) return match;
+      found.add(`${functionName}.${name}`);
+      const trimmed = type.trimEnd();
+      if (/\|\s*null$/.test(trimmed)) return match;
+      return `${name}${optional}: ${trimmed} | null${type.slice(trimmed.length)}`;
+    });
+
+  const updated = content.split("\n").map((line) => {
+    if (FUNCTIONS_SECTION_PATTERN.test(line)) inFunctions = true;
+    else if (FUNCTIONS_SECTION_END_PATTERN.test(line)) inFunctions = false;
+    if (!inFunctions) return line;
+
+    const functionMatch = line.match(TABLE_KEY_PATTERN);
+    if (functionMatch) {
+      functionName = functionMatch[1];
+      inArgs = false;
+      return line;
+    }
+    if (ARGS_KEY_PATTERN.test(line)) {
+      inArgs = true;
+      return line;
+    }
+    if (SECTION_END_PATTERN.test(line) || RETURNS_KEY_PATTERN.test(line)) inArgs = false;
+    const inline = line.match(INLINE_ARGS_PATTERN);
+    if (inline) return `${inline[1]}${addNull(inline[2])}${inline[3]}`;
+    return inArgs ? addNull(line) : line;
+  });
+
+  const missing = Object.entries(NULLABLE_FUNCTION_ARGS)
+    .flatMap(([name, args]) => args.map((arg) => `${name}.${arg}`))
+    .filter((key) => !found.has(key));
+  if (missing.length > 0) {
+    throw new Error(
+      `NULLABLE_FUNCTION_ARGS lists arguments that are not in the generated types: ${missing.join(", ")}`
+    );
+  }
+  return updated.join("\n");
+}
+
 async function run() {
   const targets = process.argv.slice(2);
   if (targets.length === 0) {
@@ -178,6 +241,13 @@ async function run() {
     if (updated !== beforeNullable) {
       // eslint-disable-next-line no-console
       console.log(`Marked nullable function return columns in ${target}`);
+    }
+
+    const beforeNullableArgs = updated;
+    updated = makeFunctionArgsNullable(updated);
+    if (updated !== beforeNullableArgs) {
+      // eslint-disable-next-line no-console
+      console.log(`Marked nullable function arguments in ${target}`);
     }
 
     // Brand classified Row columns as Pii<kind, T> for the pii-render lint rule (bug reporter, package 4b).

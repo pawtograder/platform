@@ -17,6 +17,14 @@ function handler(file: string, name = "handleRequest", context: object) {
   const text = fn.getText(source).replace(/^export /, "");
   return runInNewContext(`${ts.transpile(text, { target: ts.ScriptTarget.ES2022 })}\n${name}`, context);
 }
+const groupArchivedError = handler("_shared/archivedGroups.ts", "groupArchivedError", {
+  UserVisibleError: Error,
+  ARCHIVED_GROUP_MESSAGE: "This group is archived"
+});
+const archivedGroupContext = { groupArchivedError };
+const assertGroupIsActive = handler("_shared/archivedGroups.ts", "assertGroupIsActive", archivedGroupContext);
+const rethrowIfGroupArchived = handler("_shared/archivedGroups.ts", "rethrowIfGroupArchived", archivedGroupContext);
+
 // Fluent database mock with value-sensitive provider predicates.
 function query(data: unknown, overrides: object = {}) {
   const chain: Record<string, unknown> = {
@@ -73,12 +81,17 @@ test.each(["github-user-sync", "autograder-create-repos-for-student"])("%s scope
       repository: `org/${provider}-${kind}`,
       git_provider: provider,
       class_id: 1,
+      is_github_ready: true,
+      synced_repo_sha: "sha",
+      creation_error: null,
       assignments: { archived_at: null }
     });
     const memberships = ["github", "forgejo"].map((provider) => ({
       assignments: { id: provider, slug: provider, git_provider: provider, template_repo: "org/template" },
       assignment_groups: {
         name: provider,
+        repo_slug: provider,
+        archived_at: null,
         repositories: provider === "github" || mode !== "unprovisioned" ? [repo(provider, "group")] : [],
         assignment_groups_members: [{ user_roles: { users: { github_username: "student" } } }]
       }
@@ -108,7 +121,8 @@ test.each(["github-user-sync", "autograder-create-repos-for-student"])("%s scope
       from: (table: string) => {
         const data = table === "user_roles" ? classes : table === "users" ? { github_username: "student" } : [];
         return query(table === "repositories" ? [repo("github", "group")] : data, { insert });
-      }
+      },
+      rpc: async () => ({ data: true, error: null })
     };
     const reinviteToOrgTeam = jest.fn(async () => true);
     const syncRepoPermissions = jest.fn(async () => ({ madeChanges: false }));
@@ -121,6 +135,12 @@ test.each(["github-user-sync", "autograder-create-repos-for-student"])("%s scope
       ...runtime,
       TZDate,
       getGitProvider: () => ({ syncRepoPermissions }),
+      isReadyForPermissionSync: (repo: { is_github_ready: boolean }) => repo.is_github_ready,
+      syncAuthoritativeGroupRepoPermissions: async (
+        _client: unknown,
+        _group: unknown,
+        sync: (u: string[]) => unknown
+      ) => sync(["student"]),
       isServiceRoleRequest: () => true,
       isUserInOrg: async () => true,
       isOrgInviteWindowKnownClosed: () => false,
@@ -296,15 +316,14 @@ test("commit history never authorizes a same-named repository on another provide
 test.each(["github", "forgejo"])("%s group moves reach the move", async (provider) => {
   const rows = [{ id: 1, assignments: { git_provider: provider } }];
   const client = { from: () => query(rows) };
-  // Every membership, group and repository write happens inside the move, which skips GitHub jobs for Forgejo repos.
-  const moveStudentBetweenGroups = jest.fn(async () => {});
+  const caller = { from: () => query([]) };
+  // Every membership, group and repository write happens inside the move, which runs as the calling instructor.
+  const moveStudentBetweenGroups = jest.fn(async (..._args: unknown[]) => {});
   const invoke = handler("assignment-group-instructor-move-student", "handleAssignmentGroupInstructorMoveStudent", {
     createClient: () => client,
     ...runtime,
     moveStudentBetweenGroups,
-    enqueueGithubArchiveRepo: jest.fn(),
-    enqueueSyncRepoPermissions: jest.fn(),
-    assertUserIsInstructor: async () => ({ supabase: client, enrollment: {} })
+    assertUserIsInstructor: async () => ({ supabase: caller, enrollment: {} })
   });
   const response = invoke({
     headers: new Map(),
@@ -312,30 +331,52 @@ test.each(["github", "forgejo"])("%s group moves reach the move", async (provide
   });
   await expect(response).resolves.toBeUndefined();
   expect(moveStudentBetweenGroups).toHaveBeenCalledTimes(1);
+  expect(moveStudentBetweenGroups.mock.calls[0][1]).toEqual({ supabase: caller, adminSupabase: client });
 });
 
-test.each(["github", "forgejo"])("%s group leave delegates to its provider-specific atomic RPC", async (provider) => {
-  const client = {
-    from: (table: string) =>
-      table === "assignments"
-        ? query({ class_id: 1, git_provider: provider, group_formation_deadline: null, classes: { time_zone: null } })
-        : query({ id: 5 })
+// leave_assignment_group updates repository access for either provider and archives or deletes an emptied group, so
+// the function itself enqueues nothing.
+describe("group leave", () => {
+  const leave = (rpcError: { code: string; message: string; hint?: string } | null) => {
+    const admin = {
+      from: (table: string) =>
+        table === "assignments"
+          ? query({ class_id: 1, group_formation_deadline: null, classes: { time_zone: null } })
+          : query({ id: 5 }),
+      rpc: jest.fn()
+    };
+    const caller = { rpc: jest.fn(async () => ({ data: null, error: rpcError })) };
+    const errors = { IllegalArgumentError: class extends Error {}, SecurityError: class extends Error {} };
+    const invoke = handler("assignment-group-leave", "handleAssignmentGroupLeave", {
+      createClient: () => admin,
+      ...runtime,
+      TZDate,
+      ...errors,
+      leaveAssignmentGroupMembership: handler(
+        "assignment-group-leave/leaveGroup.ts",
+        "leaveAssignmentGroupMembership",
+        { ...errors, console: { error() {} } }
+      ),
+      assertUserIsInCourse: async () => ({ supabase: caller, enrollment: { private_profile_id: "student" } })
+    });
+    return { admin, caller, response: invoke({ headers: new Map(), json: async () => ({ assignment_id: 1 }) }) };
   };
-  const leaveAssignmentGroupMembership = jest.fn(async () => {});
-  const invoke = handler("assignment-group-leave", "handleAssignmentGroupLeave", {
-    createClient: () => client,
-    ...runtime,
-    TZDate,
-    IllegalArgumentError: Error,
-    SecurityError: Error,
-    leaveAssignmentGroupMembership,
-    assertUserIsInCourse: async () => ({ enrollment: { private_profile_id: "student" } })
+
+  test("leaves through leave_assignment_group, as the student", async () => {
+    const { admin, caller, response } = leave(null);
+    await expect(response).resolves.toEqual({ message: "You have left the group" });
+    expect(caller.rpc.mock.calls).toEqual([["leave_assignment_group", { p_membership_id: 5 }]]);
+    expect(admin.rpc).not.toHaveBeenCalled();
   });
-  await expect(invoke({ headers: new Map(), json: async () => ({ assignment_id: 1 }) })).resolves.toEqual({
-    message: "You have left the group"
+
+  test.each([
+    ["42501", "Not your membership", "assignment_group_membership_not_found", "You are not a member of any group"],
+    ["42501", "permission denied for function", undefined, "Failed to remove member from group"],
+    ["23514", "The group formation deadline has passed", undefined, "Group formation deadline has passed"],
+    ["XX000", "internal detail", undefined, "Failed to remove member from group"]
+  ])("reports a %s refusal (%s) in its own words", async (code, message, hint, shown) => {
+    await expect(leave({ code, message, hint }).response).rejects.toThrow(shown);
   });
-  expect(leaveAssignmentGroupMembership).toHaveBeenCalledTimes(1);
-  expect(leaveAssignmentGroupMembership).toHaveBeenCalledWith(client, provider, 5);
 });
 
 test("Forgejo assignment copies reject before database writes", async () => {
@@ -351,6 +392,7 @@ test.each(["github", "forgejo"])(
       assignment_groups: {
         id: 7,
         name: "group-a",
+        archived_at: null,
         assignments: { id: 1, group_formation_deadline: null, max_group_size: 3 },
         assignment_groups_members: [{ profile_id: "student" }],
         classes: { github_org: "org", slug: "cs1" },
@@ -376,6 +418,9 @@ test.each(["github", "forgejo"])(
       UserVisibleError: Error,
       groupFullForApprovalMessage,
       parseApproveJoinRequestResult,
+      assertGroupIsActive,
+      groupArchivedError,
+      rethrowIfGroupArchived,
       enqueueSyncRepoPermissions,
       assertUserIsInCourse: async () => ({
         enrollment: { private_profile_id: "student", classes: { time_zone: "UTC" } }
@@ -394,6 +439,49 @@ test.each(["github", "forgejo"])(
     expect(enqueueSyncRepoPermissions).toHaveBeenCalledTimes(provider === "github" ? 1 : 0);
   }
 );
+
+test("approving a request to join an archived group is refused before anyone is added", async () => {
+  const insert = jest.fn();
+  const request = {
+    profile_id: "joiner",
+    assignment_groups: {
+      id: 7,
+      name: "group-a",
+      archived_at: "2026-12-01T00:00:00Z",
+      assignments: { id: 1, group_formation_deadline: null, max_group_size: 3 },
+      assignment_groups_members: [{ profile_id: "student" }],
+      classes: { github_org: "org", slug: "cs1" },
+      repositories: []
+    }
+  };
+  const client = {
+    from: (table: string) => (table === "assignment_group_join_request" ? query(request) : query([], { insert }))
+  };
+  const invoke = handler("assignment-group-approve-request", "handleAssignmentGroupApproveRequest", {
+    createClient: () => client,
+    ...runtime,
+    TZDate,
+    SecurityError: Error,
+    assertGroupIsActive,
+    rethrowIfGroupArchived,
+    assertUserIsInCourse: async () => ({
+      enrollment: { private_profile_id: "student", classes: { time_zone: "UTC" } }
+    }),
+    console
+  });
+  await expect(
+    invoke({ headers: new Map(), json: async () => ({ join_request_id: 1, course_id: 1 }) })
+  ).rejects.toThrow("archived");
+  expect(insert).not.toHaveBeenCalled();
+});
+
+test("only the database's archived-group refusal is translated", () => {
+  expect(() => rethrowIfGroupArchived({ code: "23514", message: "Assignment group 7 is archived" })).toThrow(
+    "This group is archived"
+  );
+  expect(() => rethrowIfGroupArchived({ code: "23514", message: "too many members" })).not.toThrow();
+  expect(() => rethrowIfGroupArchived({ code: "23505", message: "duplicate" })).not.toThrow();
+});
 
 test.each(["github", "forgejo"])("pr-link-confirm reads the pull request only on a %s assignment", async (provider) => {
   const link = { id: 1, class_id: 1, assignment_id: 2, pr_repo: "same/name", pr_number: 3 };

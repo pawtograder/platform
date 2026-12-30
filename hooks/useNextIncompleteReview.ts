@@ -5,7 +5,12 @@ import {
   submissionUrl
 } from "@/app/course/[course_id]/assignments/[assignment_id]/submissions/[submissions_id]/utils";
 import { type IncompleteReview, pickNextIncompleteReview } from "@/lib/nextIncompleteReview";
-import { useActiveSubmissions, useAssignmentGroups, useMyReviewAssignments } from "@/hooks/useAssignment";
+import {
+  useActiveSubmissions,
+  useArchivedGroupSubmissionIds,
+  useAssignmentGroups,
+  useMyReviewAssignments
+} from "@/hooks/useAssignment";
 import { useAllProfilesForClass, useGradersAndInstructors } from "@/hooks/useCourseController";
 import { useParams, usePathname, useSearchParams } from "next/navigation";
 import { useMemo } from "react";
@@ -25,13 +30,24 @@ export type ReviewSubmissionOption = {
 
 /**
  * My review assignments grouped per submission, in the order the review dropdown shows them:
- * submissions with incomplete reviews first, then by submission id.
+ * submissions with incomplete reviews first, then by submission id. An incomplete review of an
+ * archived group's submission can never be completed, so it is left out (#1278).
  */
 export function useMyReviewSubmissionOptions(): ReviewSubmissionOption[] {
   const myReviewAssignments = useMyReviewAssignments();
+  const activeSubmissions = useActiveSubmissions();
+  const archivedSubmissions = useArchivedGroupSubmissionIds();
+  const gradableSubmissionIds = useMemo(() => new Set(activeSubmissions.map((s) => s.id)), [activeSubmissions]);
   return useMemo(() => {
     const bySubmission = new Map<number, typeof myReviewAssignments>();
     myReviewAssignments.forEach((ra) => {
+      if (!ra.completed_at) {
+        if (archivedSubmissions.ids.has(ra.submission_id)) return;
+        // Fail closed while the groups or the archived groups' inactive submissions are loading or
+        // failed to load: submissions known to be gradable remain so, and the others are withheld
+        // until we confirm they do not belong to an archived group.
+        if (!archivedSubmissions.ready && !gradableSubmissionIds.has(ra.submission_id)) return;
+      }
       const existing = bySubmission.get(ra.submission_id) || [];
       bySubmission.set(ra.submission_id, [...existing, ra]);
     });
@@ -57,7 +73,7 @@ export function useMyReviewSubmissionOptions(): ReviewSubmissionOption[] {
       return a.submissionId - b.submissionId;
     });
     return options;
-  }, [myReviewAssignments]);
+  }, [myReviewAssignments, gradableSubmissionIds, archivedSubmissions]);
 }
 
 export interface SubmissionOption {

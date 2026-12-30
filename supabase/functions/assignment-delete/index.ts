@@ -61,20 +61,37 @@ function isGitHubNotFoundError(error: unknown) {
   return maybeStatus === 404 || message.includes("Not Found");
 }
 
+/**
+ * An archived group's reviews can't be unreleased, so they don't block the delete (#1278).
+ * delete_assignment_with_all_data() in SQL has the same rule.
+ */
 async function assertNoReleasedSubmissionReviews(adminSupabase: SupabaseClient<Database>, assignmentId: number) {
-  const { data, error } = await adminSupabase
-    .from("submission_reviews")
-    .select("id, submissions!submission_reviews_submission_id_fkey!inner(assignment_id)")
-    .eq("released", true)
-    .eq("submissions.assignment_id", assignmentId)
-    .limit(1);
+  const [individual, activeGroups] = await Promise.all([
+    adminSupabase
+      .from("submission_reviews")
+      .select("id, submissions!submission_reviews_submission_id_fkey!inner(assignment_id, assignment_group_id)")
+      .eq("released", true)
+      .eq("submissions.assignment_id", assignmentId)
+      .is("submissions.assignment_group_id", null)
+      .limit(1),
+    adminSupabase
+      .from("submission_reviews")
+      .select(
+        "id, submissions!submission_reviews_submission_id_fkey!inner(assignment_id, assignment_groups!inner(archived_at))"
+      )
+      .eq("released", true)
+      .eq("submissions.assignment_id", assignmentId)
+      .is("submissions.assignment_groups.archived_at", null)
+      .limit(1)
+  ]);
 
+  const error = individual.error ?? activeGroups.error;
   if (error) {
     console.error("Failed to check released submission reviews:", error);
     throw new UserVisibleError(`Failed to check released submission reviews: ${error.message}`);
   }
 
-  if (data && data.length > 0) {
+  if ((individual.data ?? []).length > 0 || (activeGroups.data ?? []).length > 0) {
     throw new UserVisibleError(
       "Cannot delete assignment: This assignment has released submission reviews. Delete cannot proceed.",
       400

@@ -858,6 +858,31 @@ jobs:
           docker exec -i "supabase_db_${SUPABASE_PROJECT}" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
             < "$suite"
 
+      # Assignment group archival (#1278): the repo_slug backfill and allocator, copying, leaving and
+      # moving, archived groups' frozen reviews, and assignment deletion. The suite applies the
+      # migration file again to rows shaped as they were before it, so the file is copied to where
+      # psql runs. One transaction, rolled back. Run once on chromium-1, skipped (with a notice) on a
+      # checkout cut before the migration. assignment-group-archival-concurrency.sh is not run here:
+      # it commits its fixture.
+      - name: Run assignment group archival SQL tests
+        if: matrix.argos_index == 1
+        run: |
+          set -euo pipefail
+          migration="$(compgen -G 'supabase/migrations/*_assignment_group_archival_and_lineage.sql' | head -n 1 || true)"
+          if [ -z "$migration" ]; then
+            echo "::notice::Skipping the assignment group archival SQL tests: this checkout predates the assignment_group_archival_and_lineage migration."
+            exit 0
+          fi
+          suite=tests/sql/assignment-group-archival-and-lineage.sql
+          if [ ! -f "$suite" ]; then
+            echo "::error file=$suite::$migration is present but its SQL suite $suite is missing."
+            exit 1
+          fi
+          container="supabase_db_${SUPABASE_PROJECT}"
+          docker cp "$migration" "$container:/tmp/assignment_group_archival_and_lineage.sql"
+          docker exec -i "$container" psql -v ON_ERROR_STOP=1 -X -U postgres -d postgres \
+            -v migration=/tmp/assignment_group_archival_and_lineage.sql < "$suite"
+
       # Grading automation (#1530): the auto-assignment engine, tombstones, late-token windows, the
       # cron selector and units, manual bulk assignment, reminder digests and the registered delete
       # paths. Self-contained: creates its own rows in one transaction and rolls back, then CALLs the

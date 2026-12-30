@@ -14,15 +14,28 @@ import {
 } from "@/supabase/functions/_shared/repoCreationStrategy";
 
 // Not an import: tsc would follow it to the file's `jsr:` type import, which it can't resolve.
-const { createRepoOptions, resolveGroupRepoStrategy, resolveStudentRepoStrategy } = jest.requireActual(
-  "@/supabase/functions/_shared/assignmentRepoSource"
+const {
+  createRepoOptions,
+  currentQueuedRepoSource,
+  forkUpstreamColumn,
+  markRepositoryReady,
+  recordCreatedRepo,
+  resolveGroupRepoStrategy,
+  resolveStudentRepoStrategy
+} = jest.requireActual("@/supabase/functions/_shared/assignmentRepoSource");
+const { isReadyForPermissionSync, syncAuthoritativeGroupRepoPermissions } = jest.requireActual(
+  "@/supabase/functions/_shared/repoPermissionUsernames"
 );
+const settledSummary = jest.requireActual("@/supabase/functions/_shared/settledSummary");
 
 /** Runs one top-level function of an edge function file, which Jest can't import because of its Deno imports. */
 function load(path: string, name: string, context: object) {
   const source = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest);
   const fn = source.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name)!;
-  return runInNewContext(`${ts.transpile(fn.getText(source), { target: ts.ScriptTarget.ES2022 })}\n${name}`, context);
+  return runInNewContext(
+    `${ts.transpile(fn.getText(source).replace(/^export /, ""), { target: ts.ScriptTarget.ES2022 })}\n${name}`,
+    context
+  );
 }
 
 type Row = Record<string, unknown>;
@@ -62,12 +75,42 @@ describe("Fix GitHub (github-user-sync)", () => {
   };
   const classes = { slug: "course", github_org: "org", time_zone: "UTC", user_roles: [], assignments: [] };
 
-  async function sync(options: { assignment: Row; group?: string; sourceRepositories: Row[] }) {
-    const { assignment, group, sourceRepositories } = options;
+  /** Runs the repair. `events` has the created repositories, the row updates and the permission syncs, in order. */
+  async function sync(options: {
+    assignment: Row;
+    group?: string;
+    sourceRepositories: Row[];
+    onSync?: (group: Row) => void;
+    expectedErrors?: string[];
+  }) {
+    const { assignment, group, sourceRepositories, onSync, expectedErrors = [] } = options;
     const inserted: Row[] = [];
+    const events: unknown[] = [];
+    const student = {
+      role: "student",
+      disabled: false,
+      github_org_confirmed: true,
+      users: { github_username: "alice" }
+    };
+    const groupRow: Row = { id: 7, archived_at: null, assignment_groups_members: [{ user_roles: student }] };
+    const repositories = () => {
+      const chain = query(sourceRepositories, inserted);
+      chain.update = (row: Row) => {
+        events.push(row);
+        return query([{ id: 1 }], []);
+      };
+      return chain;
+    };
     const membership = {
       assignments: assignment,
-      assignment_groups: { id: 7, name: group, repositories: [], assignment_groups_members: [] }
+      assignment_groups: {
+        id: 7,
+        name: group,
+        repo_slug: group,
+        archived_at: null,
+        repositories: [],
+        assignment_groups_members: []
+      }
     };
     const enrollment = {
       class_id: 1,
@@ -79,19 +122,37 @@ describe("Fix GitHub (github-user-sync)", () => {
     };
     const client = {
       from: (table: string) =>
-        query(
-          table === "user_roles"
-            ? [enrollment]
-            : table === "assignments"
-              ? [{ group_config: "both", ...assignment, classes }]
-              : sourceRepositories,
-          inserted
-        )
+        table === "repositories"
+          ? repositories()
+          : query(
+              table === "user_roles"
+                ? [enrollment]
+                : table === "assignments"
+                  ? [{ group_config: "both", ...assignment, classes }]
+                  : [{ ...groupRow }],
+              []
+            ),
+      rpc: async (name: string) => {
+        if (name === "mark_repository_github_ready") events.push("ready");
+        return { data: true, error: null };
+      }
     };
-    const createRepo = jest.fn(async (..._args: unknown[]) => "sha");
+    const createRepo = jest.fn(async (..._args: unknown[]) => {
+      events.push("created");
+      return "sha";
+    });
+    const syncRepoPermissions = async (_org: string, _repo: string, _course: string, usernames: string[]) => {
+      events.push(["synced", ...usernames]);
+      onSync?.(groupRow);
+      return { madeChanges: false, removalsSkipped: false };
+    };
     const invoke = load("supabase/functions/github-user-sync/index.ts", "ensureAllReposExist", {
       getAdminSupabase: () => client,
-      getGitProvider: () => ({ createRepo, syncRepoPermissions: async () => ({ madeChanges: false }) }),
+      getGitProvider: () => ({ createRepo, syncRepoPermissions }),
+      isReadyForPermissionSync,
+      syncAuthoritativeGroupRepoPermissions,
+      markRepositoryReady,
+      recordCreatedRepo,
       reinviteToOrgTeam: async () => true,
       isOrgInviteWindowKnownClosed: () => false,
       shouldSkipRealGithubForE2eFixture: () => false,
@@ -99,14 +160,15 @@ describe("Fix GitHub (github-user-sync)", () => {
       resolveGroupRepoStrategy,
       resolveStudentRepoStrategy,
       createRepoOptions,
+      forkUpstreamColumn,
       NonRetryableRepoError: Error,
       UserVisibleError: Error,
       TZDate,
       Sentry: { addBreadcrumb: jest.fn(), captureException: jest.fn() }
     });
     const { errorMessages } = await invoke("user", "alice");
-    expect(errorMessages).toEqual([]);
-    return { created: createRepo.mock.calls.map((call) => call.slice(1, 4)), inserted };
+    expect(errorMessages).toEqual(expectedErrors);
+    return { created: createRepo.mock.calls.map((call) => call.slice(1, 4)), inserted, events };
   }
   const forkOptions = {
     creation_method: "fork",
@@ -121,6 +183,49 @@ describe("Fix GitHub (github-user-sync)", () => {
     // Also without a handout, which a fork doesn't need.
     const forStudent = await sync({ assignment: { ...fork, template_repo: null }, sourceRepositories: [studentRow] });
     expect(forStudent.created).toEqual([["course-hw2-alice", "org/hw1-alice", forkOptions]]);
+    // The row records what it was forked from, so a later regroup can't change the answer (#1278).
+    expect(forGroup.inserted).toEqual([expect.objectContaining({ fork_upstream_repository: "org/hw1-blue" })]);
+    expect(forStudent.inserted).toEqual([expect.objectContaining({ fork_upstream_repository: "org/hw1-alice" })]);
+  });
+
+  it("records the commit and the upstream together, before the permission sync that can fail (#1278)", async () => {
+    for (const [group, sourceRepositories, upstream, name] of [
+      ["blue", [groupRow], "org/hw1-blue", "course-hw2-group-blue"],
+      [undefined, [studentRow], "org/hw1-alice", "course-hw2-alice"]
+    ] as [string | undefined, Row[], string, string][]) {
+      const untilSync = [
+        "created",
+        // The upstream again: a change of the source during the creation clears the one the row was inserted with.
+        {
+          synced_repo_sha: "sha",
+          is_github_ready: false,
+          fork_upstream_repository: upstream,
+          synced_handout_sha: "handout-sha"
+        },
+        ["synced", "alice"]
+      ];
+      const assignment = { ...fork, latest_template_sha: "handout-sha" };
+      const { events } = await sync({ assignment, group, sourceRepositories });
+      expect(events).toEqual([...untilSync, "ready"]);
+
+      const onSync = () => {
+        throw new Error("GitHub is down");
+      };
+      const expectedErrors = [expect.stringContaining(name)];
+      const failed = await sync({ assignment, group, sourceRepositories, onSync, expectedErrors });
+      // NonRetryableRepoError is every Error here, so the failure also parks the row.
+      expect(failed.events).toEqual([...untilSync, { creation_error: "GitHub is down" }]);
+    }
+  });
+
+  it("doesn't mark a group's repository ready when the group is archived during the permission sync (#1278)", async () => {
+    const { events } = await sync({
+      assignment: fork,
+      group: "blue",
+      sourceRepositories: [groupRow],
+      onSync: (group) => Object.assign(group, { archived_at: "2026-12-29", assignment_groups_members: [] })
+    });
+    expect(events.slice(2)).toEqual([["synced", "alice"], ["synced"]]);
   });
 
   it("creates nothing, and no repositories row, when there is nothing to fork", async () => {
@@ -132,7 +237,11 @@ describe("Fix GitHub (github-user-sync)", () => {
       [undefined, []],
       [undefined, [{ ...studentRow, ...failed }]]
     ] as [string | undefined, Row[]][]) {
-      expect(await sync({ assignment: fork, group, sourceRepositories })).toEqual({ created: [], inserted: [] });
+      expect(await sync({ assignment: fork, group, sourceRepositories })).toEqual({
+        created: [],
+        inserted: [],
+        events: []
+      });
     }
   });
 
@@ -148,6 +257,121 @@ describe("Fix GitHub (github-user-sync)", () => {
   });
 });
 
+describe.each([
+  ["github-user-sync", "ensureAllReposExist"],
+  ["autograder-create-repos-for-student", "handleRequest"]
+])("permission syncs of existing repositories in %s (#1278)", (file, name) => {
+  const unfinished = { is_github_ready: false, synced_repo_sha: null, creation_error: null };
+
+  /** Runs the repair for a student with one existing repository, and returns the collaborators it granted. */
+  async function grants(kind: "individual" | "group", state: Row) {
+    const repo = {
+      id: 5,
+      assignment_id: 2,
+      class_id: 1,
+      git_provider: "github",
+      repository: `org/course-hw2-${kind}`,
+      assignments: { archived_at: null },
+      ...state
+    };
+    const assignment = {
+      id: 2,
+      slug: "hw2",
+      class_id: 1,
+      git_provider: "github",
+      archived_at: null,
+      repo_mode: "template_only_staff",
+      group_config: "both",
+      template_repo: "org/handout",
+      release_date: "2020-01-01T00:00:00Z"
+    };
+    const classes = { slug: "course", github_org: "org", time_zone: "UTC", user_roles: [], assignments: [] };
+    const membership = {
+      assignments: assignment,
+      assignment_groups: { id: 7, name: "blue", repo_slug: "blue", archived_at: null, repositories: [repo] }
+    };
+    const enrollment = {
+      class_id: 1,
+      role: "student",
+      disabled: false,
+      user_id: "user",
+      classes,
+      profiles: {
+        id: "profile",
+        repositories: kind === "individual" ? [repo] : [],
+        assignment_groups_members: kind === "group" ? [membership] : []
+      }
+    };
+    const alice = { github_username: "alice" };
+    const student = { role: "student", disabled: false, github_org_confirmed: true, users: alice };
+    const tables: Record<string, Row[]> = {
+      user_roles: [enrollment],
+      users: [{ user_id: "user", ...alice }],
+      assignments: [{ ...assignment, classes }],
+      assignment_groups: [{ id: 7, archived_at: null, assignment_groups_members: [{ user_roles: student }] }],
+      repositories: [repo]
+    };
+    const client = {
+      from: (table: string) => query(tables[table], []),
+      rpc: async () => ({ data: true, error: null })
+    };
+    const createRepo = jest.fn();
+    const syncRepoPermissions = jest.fn(async (..._args: unknown[]) => ({
+      madeChanges: false,
+      removalsSkipped: false
+    }));
+    const invoke = load(`supabase/functions/${file}/index.ts`, name, {
+      getAdminSupabase: () => client,
+      createClient: () => client,
+      Deno: { env: { get: () => "" } },
+      REQUEST_SCOPED_AUTH_OPTIONS: {},
+      getGitProvider: () => ({ createRepo, syncRepoPermissions }),
+      isReadyForPermissionSync,
+      syncAuthoritativeGroupRepoPermissions,
+      isServiceRoleRequest: () => true,
+      isUserInOrg: async () => true,
+      reinviteToOrgTeam: async () => true,
+      isOrgInviteWindowKnownClosed: () => false,
+      UserVisibleError: Error,
+      TZDate,
+      Sentry: { addBreadcrumb: jest.fn(), captureException: jest.fn() },
+      console: { log: jest.fn(), error: jest.fn() }
+    });
+    if (name === "ensureAllReposExist") expect((await invoke("user", "alice")).errorMessages).toEqual([]);
+    else {
+      const request = { headers: new Map(), method: "POST", json: async () => ({ user_id: "user" }) };
+      expect((await invoke(request)).message).not.toContain("Error");
+    }
+    expect(createRepo).not.toHaveBeenCalled();
+    return syncRepoPermissions.mock.calls.map((call) => call[3]);
+  }
+
+  it.each(["individual", "group"] as const)("grants nothing on a parked or unfinished %s repository", async (kind) => {
+    for (const state of [
+      { ...unfinished, creation_error: "incorrect parent" },
+      unfinished,
+      { is_github_ready: true, synced_repo_sha: "sha", creation_error: "incorrect parent" }
+    ]) {
+      expect(await grants(kind, state)).toEqual([]);
+    }
+  });
+
+  it.each(["individual", "group"] as const)("still syncs a finished %s repository", async (kind) => {
+    for (const state of [
+      { ...unfinished, synced_repo_sha: "sha" },
+      { ...unfinished, is_github_ready: true }
+    ]) {
+      const granted = await grants(kind, state);
+      expect(granted.length).toBeGreaterThan(0);
+      expect(new Set(granted.flat())).toEqual(new Set(["alice"]));
+    }
+  });
+});
+
+const CREATE_ALL_REPOS = "supabase/functions/assignment-create-all-repos/index.ts";
+
+class NonRetryableRepoError extends Error {}
+
 describe("creating an assignment's missing repositories (assignment-create-all-repos)", () => {
   it.each([
     ["creates one whose row is still there", [{ id: 5 }], 1],
@@ -155,10 +379,12 @@ describe("creating an assignment's missing repositories (assignment-create-all-r
   ])("%s", async (_label, rows, created) => {
     const createRepo = jest.fn(async () => "sha");
     const syncRepoPermissions = jest.fn(async () => ({ madeChanges: true }));
-    const ensure = load("supabase/functions/assignment-create-all-repos/index.ts", "ensureExistingRepoCreated", {
-      github: { getRepo: () => Promise.reject(new Error("Not Found")) },
+    const ensure = load(CREATE_ALL_REPOS, "ensureExistingRepoCreated", {
+      github: { getRepo: () => Promise.reject(new Error("Not Found")), NonRetryableRepoError },
       getGitProvider: () => ({ createRepo, syncRepoPermissions }),
       resolveRepoCreationStrategy,
+      markRepositoryReady,
+      recordCreatedRepo,
       shouldSkipRealGithubForE2eFixture: () => false,
       Error,
       console: { log: jest.fn(), error: jest.fn() }
@@ -166,12 +392,322 @@ describe("creating an assignment's missing repositories (assignment-create-all-r
     await ensure({
       repo: { id: 5, repository: "org/hw1-alice", profiles: { user_roles: { users: { github_username: "alice" } } } },
       assignment: { classes: { slug: "course" } },
-      adminSupabase: { from: () => query(rows, []) },
+      adminSupabase: { from: () => query(rows, []), rpc: async () => ({ data: true, error: null }) },
       assignmentForStrategy: { id: 1, repo_mode: "template_only_staff", template_repo: "org/handout" },
       sourceAssignmentRepos: []
     });
     expect(createRepo).toHaveBeenCalledTimes(created);
     expect(syncRepoPermissions).toHaveBeenCalledTimes(created);
+  });
+
+  it("records the commit and the upstream once the fork exists, before the permission sync that can fail", async () => {
+    const events: unknown[] = [];
+    const permissionSync = jest.fn(async () => ({ madeChanges: true }));
+    const ensure = load(CREATE_ALL_REPOS, "ensureExistingRepoCreated", {
+      github: { getRepo: () => Promise.reject(new Error("Not Found")), NonRetryableRepoError },
+      getGitProvider: () => ({
+        createRepo: async () => {
+          events.push("created");
+          return "sha";
+        },
+        syncRepoPermissions: () => {
+          events.push("synced");
+          return permissionSync();
+        }
+      }),
+      resolveRepoCreationStrategy,
+      markRepositoryReady,
+      recordCreatedRepo,
+      shouldSkipRealGithubForE2eFixture: () => false,
+      Error,
+      Date,
+      console: { log: jest.fn(), error: jest.fn() }
+    });
+    const table = () => {
+      const chain = query([{ id: 5 }], []);
+      chain.update = (row: Row) => {
+        events.push(row);
+        return chain;
+      };
+      return chain;
+    };
+    const run = () =>
+      ensure({
+        repo: {
+          id: 5,
+          repository: "org/hw2-alice",
+          profile_id: "p",
+          profiles: { user_roles: { users: { github_username: "alice" } } }
+        },
+        assignment: { classes: { slug: "course" } },
+        adminSupabase: {
+          from: table,
+          rpc: async (name: string) => {
+            events.push(name);
+            return { data: true, error: null };
+          }
+        },
+        assignmentForStrategy: { id: 2, repo_mode: "fork_from_prior_assignment", source_assignment_id: 1 },
+        sourceAssignmentRepos: [{ repository: "org/hw1-alice", profile_id: "p", is_github_ready: true }]
+      });
+    const untilSync = [
+      // Nothing about the upstream yet: the repository could still turn out to be a fork of something else.
+      { creation_error: null, last_creation_attempt_at: expect.any(String) },
+      "created",
+      { synced_repo_sha: "sha", is_github_ready: false, fork_upstream_repository: "org/hw1-alice" },
+      "synced"
+    ];
+    permissionSync.mockRejectedValueOnce(new Error("GitHub is down"));
+    await expect(run()).rejects.toThrow("GitHub is down");
+    expect(events).toEqual(untilSync);
+
+    events.length = 0;
+    await run();
+    expect(events).toEqual([...untilSync, "mark_repository_github_ready"]);
+  });
+});
+
+describe("a bulk run over repositories that exist on GitHub (#1278)", () => {
+  const ALICE = { github_username: "alice" };
+  const GROUP = {
+    id: 7,
+    name: "blue",
+    archived_at: null,
+    assignment_groups_members: [
+      { user_roles: { role: "student", disabled: false, github_org_confirmed: true, users: ALICE } }
+    ]
+  };
+
+  /** Runs createAllRepos for one group repository, a fork that says it is of org/hw1-B. */
+  async function runAll(
+    row: Row,
+    onGitHub: Row,
+    { head = true, duringSync = (_group: Row) => {}, beforeReady = (_group: Row) => {} } = {}
+  ) {
+    const group: Row = { ...GROUP };
+    const repo: Row = {
+      id: 5,
+      assignment_id: 2,
+      repository: "org/hw2-blue",
+      profile_id: null,
+      assignment_group_id: 7,
+      assignment_groups: group,
+      fork_upstream_repository: "org/hw1-B",
+      is_github_ready: false,
+      synced_repo_sha: null,
+      creation_error: null,
+      ...row
+    };
+    const tables: Record<string, Row[]> = {
+      classes: [{ id: 1, time_zone: "UTC" }],
+      assignments: [
+        {
+          id: 2,
+          class_id: 1,
+          slug: "hw2",
+          repo_mode: "fork_from_prior_assignment",
+          source_assignment_id: 1,
+          git_provider: "github",
+          group_config: "groups",
+          assignment_groups: [group],
+          classes: { slug: "course", github_org: "org", user_roles: [] }
+        }
+      ],
+      assignment_groups: [group],
+      repositories: [repo, { id: 1, assignment_id: 1, repository: "org/hw1-B", is_github_ready: true }]
+    };
+    const client = {
+      // Copies, as from PostgREST: what a run read earlier doesn't change.
+      from: (table: string) => {
+        let rows = tables[table];
+        let patch: Row | undefined;
+        const result = () => {
+          if (patch) for (const r of rows) Object.assign(r, patch);
+          return structuredClone(rows);
+        };
+        const chain: Record<string, unknown> = {
+          eq: (column: string, value: unknown) => {
+            rows = rows.filter((r) => r[column] === value);
+            return chain;
+          },
+          is: (column: string) => {
+            // The query for individual repositories. The other `is` filters are on the archived groups.
+            if (column === "assignment_group_id") rows = rows.filter((r) => r[column] == null);
+            return chain;
+          },
+          update: (row: Row) => {
+            patch = row;
+            return chain;
+          },
+          single: async () => ({ data: result()[0], error: null }),
+          then: (done: (result: unknown) => void) => done({ data: result(), error: null })
+        };
+        for (const method of ["select", "order", "range", "lte", "in"]) chain[method] = () => chain;
+        return chain;
+      },
+      rpc: async (name: string) => {
+        if (name !== "mark_repository_github_ready") return { error: null };
+        beforeReady(group);
+        const ready = Boolean(repo.synced_repo_sha) && !group.archived_at;
+        if (ready) Object.assign(repo, { is_github_ready: true, creation_error: null });
+        return { data: ready, error: null };
+      }
+    };
+    const createRepo = jest.fn(async () => "sha");
+    const syncRepoPermissions = jest.fn(async (..._args: unknown[]) => {
+      duringSync(group);
+      return { madeChanges: true, removalsSkipped: false };
+    });
+    const context: Record<string, unknown> = {
+      ...settledSummary,
+      createClient: () => client,
+      Deno: { env: { get: () => "" } },
+      REQUEST_SCOPED_AUTH_OPTIONS: {},
+      TZDate,
+      PAGE_SIZE: 1000,
+      SOURCE_REPO_SELECT: "",
+      rateLimiter: { schedule: (job: () => unknown) => job() },
+      github: {
+        getRepo: async () => onGitHub,
+        getDefaultBranchHeadSha: async () => {
+          if (!head) throw new Error("Git Repository is empty.");
+          return "sha";
+        },
+        assertAdoptedForkMatchesSource: load(
+          "supabase/functions/_shared/GitHubWrapper.ts",
+          "assertAdoptedForkMatchesSource",
+          { NonRetryableRepoError }
+        ),
+        NonRetryableRepoError
+      },
+      getGitProvider: () => ({ createRepo, syncRepoPermissions }),
+      resolveRepoCreationStrategy,
+      forkUpstreamColumn,
+      isReadyForPermissionSync,
+      markRepositoryReady,
+      recordCreatedRepo,
+      syncAuthoritativeGroupRepoPermissions,
+      shouldSkipRealGithubForE2eFixture: () => false,
+      UserVisibleError: Error,
+      Error,
+      Sentry: { withScope: jest.fn(), captureException: jest.fn() },
+      console: { log: jest.fn(), error: jest.fn() }
+    };
+    for (const name of ["fetchAllRows", "fetchLiveRepositories", "fetchSourceRepos", "ensureExistingRepoCreated"]) {
+      context[name] = load(CREATE_ALL_REPOS, name, context);
+    }
+    const scope = { setTag: jest.fn(), setContext: jest.fn(), clone: () => scope };
+    const summary = await load(CREATE_ALL_REPOS, "createAllRepos", context)(1, 2, scope);
+    return { repo, summary, createRepo, granted: syncRepoPermissions.mock.calls.map((call) => call[3]) };
+  }
+  const forkOf = (full_name: string) => ({ fork: true, parent: { full_name } });
+
+  it.each([
+    ["parked", { creation_error: "failed" }, forkOf("org/hw1-A")],
+    ["unfinished", {}, forkOf("org/hw1-A")],
+    ["parked, and not a fork", { creation_error: "failed" }, { fork: false }]
+  ])("a fork of another source that is %s gets no collaborators and is not ready", async (_label, row, onGitHub) => {
+    const { repo, summary, createRepo, granted } = await runAll(row, onGitHub);
+    expect(granted).toEqual([]);
+    expect(createRepo).not.toHaveBeenCalled();
+    expect(repo).toMatchObject({
+      is_github_ready: false,
+      synced_repo_sha: null,
+      creation_error: expect.stringContaining("can't be used as a fork of org/hw1-B")
+    });
+    expect(summary).toMatchObject({ failed: 1, succeeded: 0 });
+  });
+
+  it.each([
+    ["no parent", { fork: true }],
+    ["no fork information", {}]
+  ])("one that GitHub returns with %s waits, without collaborators or a recorded error", async (_label, onGitHub) => {
+    const { repo, summary, createRepo, granted } = await runAll({}, onGitHub);
+    expect([granted, createRepo.mock.calls]).toEqual([[], []]);
+    // Not parked, so it is tried again.
+    expect(repo).toMatchObject({ is_github_ready: false, synced_repo_sha: null, creation_error: null });
+    expect(summary).toMatchObject({ failed: 1, succeeded: 0 });
+    expect(JSON.stringify(summary.reasons)).toContain("Could not verify fork parent of org/hw2-blue");
+  });
+
+  it("an empty repository is left to the worker that may still be filling it", async () => {
+    const { repo, summary, createRepo, granted } = await runAll({}, forkOf("org/hw1-B"), { head: false });
+    expect([granted, createRepo.mock.calls, repo.is_github_ready, summary.failed]).toEqual([[], [], false, 1]);
+  });
+
+  it("an unfinished fork of the right source is finished, then synced", async () => {
+    const { repo, summary, createRepo, granted } = await runAll({ creation_error: "failed" }, forkOf("Org/hw1-b"));
+    expect(createRepo).toHaveBeenCalledTimes(1);
+    expect(granted).toEqual([["alice"], ["alice"]]);
+    expect(repo).toMatchObject({
+      is_github_ready: true,
+      synced_repo_sha: "sha",
+      creation_error: null,
+      fork_upstream_repository: "org/hw1-B"
+    });
+    expect(summary.failed).toBe(0);
+  });
+
+  it("a finished repository is only synced, whatever the assignment forks from now", async () => {
+    for (const row of [{ synced_repo_sha: "sha" }, { is_github_ready: true }]) {
+      const { repo, createRepo, granted } = await runAll(row, forkOf("org/renamed"));
+      expect([createRepo.mock.calls, granted, repo.is_github_ready]).toEqual([[], [["alice"]], true]);
+    }
+  });
+
+  it("a group archived during the permission sync loses access again, and its repository is not ready", async () => {
+    const duringSync = (group: Row) =>
+      Object.assign(group, { archived_at: "2026-12-29", assignment_groups_members: [] });
+    const { repo, granted } = await runAll({ synced_repo_sha: "sha" }, forkOf("org/hw1-B"), { duringSync });
+    expect([granted, repo.is_github_ready]).toEqual([[["alice"], []], false]);
+  });
+
+  it("a group archived right before its repository is marked ready leaves it unready", async () => {
+    const beforeReady = (group: Row) => Object.assign(group, { archived_at: "2026-12-29" });
+    for (const row of [{ synced_repo_sha: "sha" }, {}]) {
+      const { repo } = await runAll(row, forkOf("org/hw1-B"), { beforeReady });
+      expect([repo.synced_repo_sha, repo.is_github_ready]).toEqual(["sha", false]);
+    }
+  });
+});
+
+describe("creating a missing fork again whose recorded upstream can't be used (#1278)", () => {
+  it("parks the repository with the reason, and doesn't fork the group that has the name now", async () => {
+    const createRepo = jest.fn();
+    const updates: Row[] = [];
+    const ensure = load(CREATE_ALL_REPOS, "ensureExistingRepoCreated", {
+      github: { getRepo: () => Promise.reject(new Error("Not Found")), NonRetryableRepoError },
+      getGitProvider: () => ({ createRepo }),
+      resolveRepoCreationStrategy,
+      UserVisibleError: Error,
+      Error,
+      console: { log: jest.fn(), error: jest.fn() }
+    });
+    const table = {
+      update: (row: Row) => {
+        updates.push(row);
+        return { eq: async () => ({ error: null }) };
+      }
+    };
+    const members = [{ user_roles: { users: { github_username: "alice" } } }];
+    await expect(
+      ensure({
+        repo: {
+          id: 5,
+          repository: "org/hw2-group-blue",
+          fork_upstream_repository: "org/hw1-group-blue-old",
+          assignment_groups: { name: "blue", assignment_groups_members: members }
+        },
+        assignment: { classes: { slug: "course" } },
+        adminSupabase: { from: () => table },
+        assignmentForStrategy: { id: 2, repo_mode: "fork_from_prior_assignment", source_assignment_id: 1 },
+        sourceAssignmentRepos: [{ repository: "org/hw1-group-blue", group_name: "blue", is_github_ready: true }]
+      })
+    ).rejects.toThrow("no longer has a record of");
+    expect(createRepo).not.toHaveBeenCalled();
+    expect(updates).toEqual([
+      { creation_error: expect.stringContaining("org/hw1-group-blue-old"), is_github_ready: false }
+    ]);
   });
 });
 
@@ -189,6 +725,226 @@ describe("fork source", () => {
     ["failed to be created", { is_github_ready: false, creation_error: "failed" }, "skip"]
   ])("one that %s", (_label, state, kind) => {
     expect(resolveRepoCreationStrategy(assignment, { profile_id: "p" }, [{ ...source, ...state }]).kind).toBe(kind);
+  });
+});
+
+describe("fork source of a regrouped assignment (#1278)", () => {
+  const assignment = {
+    id: 2,
+    repo_mode: "fork_from_prior_assignment",
+    template_repo: null,
+    source_assignment_id: 1
+  } as const;
+  const ready = { profile_id: null, is_github_ready: true, creation_error: null };
+  const archived = { ...ready, repository: "org/hw1-blue-old", group_name: "blue", group_archived_at: "2026-12-01" };
+  const active = { ...ready, repository: "org/hw1-blue", group_name: "blue", group_archived_at: null };
+
+  it("never matches an archived group by name", () => {
+    expect(resolveRepoCreationStrategy(assignment, { group_name: "blue" }, [archived]).kind).toBe("skip");
+    expect(resolveRepoCreationStrategy(assignment, { group_name: "blue" }, [archived, active])).toMatchObject({
+      kind: "create",
+      sourceRepo: "org/hw1-blue"
+    });
+  });
+
+  it("prefers the upstream already recorded for the repository", () => {
+    const identity = { group_name: "blue", fork_upstream_repository: "org/hw1-blue-old" };
+    expect(resolveRepoCreationStrategy(assignment, identity, [active, archived])).toMatchObject({
+      kind: "create",
+      sourceRepo: "org/hw1-blue-old"
+    });
+  });
+
+  it("never matches recorded upstreams from a prior source assignment for a new group by name", () => {
+    const fromEarlierSource = {
+      ...ready,
+      repository: "org/old-source-blue",
+      group_name: "blue",
+      group_archived_at: null
+    };
+    expect(resolveRepoCreationStrategy(assignment, { group_name: "blue" }, [], [fromEarlierSource]).kind).toBe("skip");
+    expect(
+      resolveRepoCreationStrategy(
+        assignment,
+        { group_name: "blue", fork_upstream_repository: "org/old-source-blue" },
+        [],
+        [fromEarlierSource]
+      )
+    ).toMatchObject({
+      kind: "create",
+      creationMethod: "fork",
+      sourceRepo: "org/old-source-blue"
+    });
+  });
+
+  it("currentQueuedRepoSource tracks changed/cleared templates and re-resolves cleared fork upstreams without mutating DB", async () => {
+    const updates: unknown[] = [];
+    const makeClient = (repoRow: Row, sourceRows: Row[] = []) => ({
+      from: (table: string) => {
+        let isRepoById = false;
+        const chain: Record<string, unknown> = {
+          select: () => chain,
+          eq: (col: string) => {
+            if (col === "id") isRepoById = true;
+            return chain;
+          },
+          is: () => chain,
+          update: (payload: unknown) => {
+            updates.push({ table, payload });
+            return chain;
+          },
+          maybeSingle: async () => ({ data: isRepoById ? repoRow : null, error: null }),
+          then: (done: (result: unknown) => void) => done({ data: sourceRows, error: null })
+        };
+        return chain;
+      }
+    });
+
+    const queuedTemplate = {
+      kind: "create" as const,
+      creationMethod: "template" as const,
+      sourceRepo: "org/old-handout"
+    };
+    // Template changed while queued
+    const changedTemplate = await currentQueuedRepoSource(
+      makeClient({
+        synced_repo_sha: null,
+        fork_upstream_repository: null,
+        profile_id: null,
+        assignment_groups: { name: "blue" },
+        assignments: {
+          id: 2,
+          repo_mode: "template_only_staff",
+          template_repo: "org/new-handout",
+          source_assignment_id: null
+        }
+      }),
+      10,
+      queuedTemplate
+    );
+    expect(changedTemplate).toEqual({ kind: "create", creationMethod: "template", sourceRepo: "org/new-handout" });
+
+    // Template cleared while queued
+    const clearedTemplate = await currentQueuedRepoSource(
+      makeClient({
+        synced_repo_sha: null,
+        fork_upstream_repository: null,
+        profile_id: null,
+        assignment_groups: { name: "blue" },
+        assignments: {
+          id: 2,
+          repo_mode: "template_only_staff",
+          template_repo: null,
+          source_assignment_id: null
+        }
+      }),
+      10,
+      queuedTemplate
+    );
+    expect(clearedTemplate).toMatchObject({ kind: "skip", reason: "missing_source" });
+
+    // Source assignment changed (fork_upstream_repository cleared by trigger): resolves new source without writing DB
+    const queuedFork = { kind: "create" as const, creationMethod: "fork" as const, sourceRepo: "org/hw1-blue" };
+    const reResolvedFork = await currentQueuedRepoSource(
+      makeClient(
+        {
+          synced_repo_sha: null,
+          fork_upstream_repository: null,
+          profile_id: null,
+          assignment_groups: { name: "blue" },
+          assignments: {
+            id: 3,
+            repo_mode: "fork_from_prior_assignment",
+            template_repo: null,
+            source_assignment_id: 2
+          }
+        },
+        [{ repository: "org/hw2-blue", is_github_ready: true, creation_error: null }]
+      ),
+      11,
+      queuedFork
+    );
+    expect(reResolvedFork).toEqual({ kind: "create", creationMethod: "fork", sourceRepo: "org/hw2-blue" });
+    expect(updates).toEqual([]);
+  });
+
+  describe("a queued job for a repository with a recorded upstream", () => {
+    const queued = (creationMethod: string) => ({ kind: "create", creationMethod, sourceRepo: "org/handout" });
+    const original = { repository: "org/original-blue", is_github_ready: true, creation_error: null };
+    const reused = {
+      ...original,
+      repository: "org/reused-blue",
+      assignment_id: 1,
+      assignment_groups: { name: "blue" }
+    };
+    const row = {
+      id: 10,
+      repository: "org/hw2-group-blue",
+      synced_repo_sha: null,
+      fork_upstream_repository: "org/original-blue",
+      profile_id: null,
+      assignment_group_id: 7,
+      assignment_groups: { name: "blue", archived_at: null },
+      assignments: assignment
+    };
+    const resolve = (creationMethod: string, rows: Row[]) =>
+      currentQueuedRepoSource(
+        {
+          from: () => {
+            const chain = query(rows, []);
+            chain.ilike = chain.eq;
+            chain.maybeSingle = chain.single;
+            return chain;
+          }
+        },
+        10,
+        queued(creationMethod)
+      );
+
+    it.each(["template", "fork"])(
+      "forks it when the job says %s, not the group that has the name now",
+      async (method) => {
+        expect(await resolve(method, [row, reused, original])).toEqual({
+          kind: "create",
+          creationMethod: "fork",
+          sourceRepo: "org/original-blue"
+        });
+      }
+    );
+
+    it.each([
+      ["is gone", []],
+      ["could not be created", [{ ...original, is_github_ready: false, creation_error: "failed" }]]
+    ])("creates nothing when it %s", async (_label, upstreams) => {
+      for (const method of ["template", "fork"]) {
+        expect(await resolve(method, [row, reused, ...upstreams])).toMatchObject({
+          kind: "skip",
+          reason: "missing_source"
+        });
+      }
+    });
+
+    it("is obsolete once the row is gone or the group is archived", async () => {
+      expect(await resolve("fork", [original])).toEqual({ kind: "skip", reason: "repo_deleted" });
+      const archivedRow = { ...row, assignment_groups: { name: "blue", archived_at: "2026-12-01" } };
+      expect(await resolve("fork", [archivedRow, original])).toEqual({ kind: "skip", reason: "group_archived" });
+    });
+  });
+
+  it.each([
+    ["is gone", [active], "no longer has a record of"],
+    [
+      "could not be created",
+      [active, { ...archived, is_github_ready: false, creation_error: "failed" }],
+      "could not be created"
+    ]
+  ])("reports an error when that upstream %s, and doesn't match by name", (_label, repos, reason) => {
+    const identity = { group_name: "blue", fork_upstream_repository: "org/hw1-blue-old" };
+    expect(resolveRepoCreationStrategy(assignment, identity, repos)).toEqual({
+      kind: "skip",
+      reason: "missing_source",
+      error: expect.stringMatching(new RegExp(`org/hw1-blue-old, which .*${reason}`))
+    });
   });
 });
 

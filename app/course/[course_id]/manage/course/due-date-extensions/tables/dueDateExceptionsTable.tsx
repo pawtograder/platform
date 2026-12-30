@@ -91,10 +91,13 @@ export default function DueDateExceptionsTable() {
         if (exception.assignment_group_id) {
           const assignmentGroup = assignmentGroupMap.get(exception.assignment_group_id);
           const assigneeLabel = assignmentGroup?.name || `Group #${exception.assignment_group_id}`;
+          // An archived group has no members left; its exceptions stay listed as history.
           const assigneeDetails =
-            assignmentGroup?.assignment_groups_members
-              .map((groupMember) => studentMap.get(groupMember.profile_id)?.name || groupMember.profile_id)
-              .join(", ") || "Unknown group members";
+            assignmentGroup?.archived_at != null
+              ? "Archived group"
+              : assignmentGroup?.assignment_groups_members
+                  .map((groupMember) => studentMap.get(groupMember.profile_id)?.name || groupMember.profile_id)
+                  .join(", ") || "Unknown group members";
           return {
             exception,
             assignmentName,

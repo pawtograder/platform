@@ -99,10 +99,10 @@ export type QueueMessage<T> = {
 export type AssignmentGroupMemberNotification = NotificationEnvelope & {
   type: "assignment_group_member";
   action: "join" | "leave";
-  added_by: string;
+  added_by: string | null;
   profile_id: string;
   name: string;
-  added_by_name: string;
+  added_by_name?: string | null;
   assignment_id: number;
   assignment_name: string;
   assignment_group_name: string;

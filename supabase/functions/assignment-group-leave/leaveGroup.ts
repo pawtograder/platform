@@ -1,51 +1,34 @@
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
-import { IllegalArgumentError } from "../_shared/HandlerUtils.ts";
+import { IllegalArgumentError, SecurityError } from "../_shared/HandlerUtils.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 
 /**
- * Removes a student from an assignment group atomically via the provider-specific SQL RPC.
+ * Removes a student from an assignment group atomically through `leave_assignment_group`, for GitHub and Forgejo alike.
  *
- * Both RPCs lock `assignments FOR SHARE` then `assignment_groups FOR UPDATE` so departures
- * serialize against each other, concurrent joins (FK `FOR KEY SHARE` on `assignment_groups`),
- * and assignment deletion:
- *   - Forgejo: `leave_forgejo_assignment_group` removes membership and queues Forgejo archival
- *     when the group becomes empty.
- *   - GitHub (D2): `leave_github_assignment_group` dissolves empty groups with no submissions
- *     (deleting repository rows via `delete_repository_rows` and enqueueing `archive_repo_and_lock`),
- *     preserves empty groups with submissions (enqueueing `sync_repo_permissions` with an empty
- *     member list and no archive), and syncs remaining members when non-last members leave.
+ * `studentSupabase` is the student's own client, not the service role: the function checks that the membership is
+ * theirs and records who ended the group.
+ *
+ * The function locks the assignment, then the group, so departures serialize against each other, joins and assignment
+ * deletion. In that one transaction it removes the member and then:
+ *   - syncs the remaining members' repository access, when there are any;
+ *   - archives an emptied group that has submissions or other history (D2): its repository stays as it is, under the
+ *     same name, and nobody can push to it;
+ *   - deletes an emptied group with no history, with its repository row, and queues the repository for archiving.
  */
 export async function leaveAssignmentGroupMembership(
-  adminSupabase: SupabaseClient<Database>,
-  gitProvider: string | null | undefined,
+  studentSupabase: SupabaseClient<Database>,
   membershipId: number
 ): Promise<void> {
-  if (gitProvider === "forgejo") {
-    // Membership removal, readiness, and archive queueing must commit together.
-    // function-grants: service-role
-    const { data: removed, error } = await adminSupabase.rpc("leave_forgejo_assignment_group", {
-      p_membership_id: membershipId
-    });
-    if (error) {
-      console.error(error);
-      throw new Error("Failed to remove member from group");
-    }
-    if (!removed) {
-      throw new IllegalArgumentError("You are not a member of any group for this assignment");
-    }
-    return;
-  }
-
-  // Membership removal, D2 dissolution/preservation, and archive/sync queueing must commit together.
-  // function-grants: service-role
-  const { data: removed, error } = await adminSupabase.rpc("leave_github_assignment_group", {
-    p_membership_id: membershipId
-  });
-  if (error) {
-    console.error(error);
-    throw new Error("Failed to remove member from group");
-  }
-  if (!removed) {
+  const { error } = await studentSupabase.rpc("leave_assignment_group", { p_membership_id: membershipId });
+  if (!error) return;
+  // The function repeats the caller's checks under a lock. These are the answers when something changed in between.
+  // 42501 alone can also be a privilege that is missing in the database, which is not the student's to fix.
+  if (error.code === "42501" && error.hint === "assignment_group_membership_not_found") {
     throw new IllegalArgumentError("You are not a member of any group for this assignment");
   }
+  if (error.code === "23514" && error.message.includes("deadline has passed")) {
+    throw new SecurityError("Group formation deadline has passed");
+  }
+  console.error(error);
+  throw new Error("Failed to remove member from group");
 }

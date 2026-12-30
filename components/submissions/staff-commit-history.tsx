@@ -23,6 +23,7 @@ import {
   RepositoryCheckRunForHistory,
   SubmissionForCommitHistory
 } from "@/lib/commitHistory";
+import { useIsSubmissionGroupArchived } from "@/hooks/useArchivedAssignmentGroups";
 import { activateSubmission, repositoryListCommits, triggerWorkflow } from "@/lib/edgeFunctions";
 import type { BroadcastMessage } from "@/lib/TableController";
 import { createClient } from "@/utils/supabase/client";
@@ -305,7 +306,9 @@ export function StaffCommitHistory({
     assignmentGroupId,
     enabled: true
   });
-  const canActivateSubmissions = ownerGroupMembershipAllowsActivation(ownerGroup.status);
+  // submission_set_active refuses an archived group's submission.
+  const isGroupArchived = useIsSubmissionGroupArchived();
+  const canActivateSubmissions = !isGroupArchived && ownerGroupMembershipAllowsActivation(ownerGroup.status);
   const courseController = useCourseController();
   const invalidate = useInvalidate();
   const [githubCommits, setGithubCommits] = useState<Awaited<ReturnType<typeof repositoryListCommits>>["commits"]>([]);

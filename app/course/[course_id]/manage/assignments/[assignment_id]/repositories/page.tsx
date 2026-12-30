@@ -4,11 +4,13 @@ import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { toaster } from "@/components/ui/toaster";
 import { useCapability } from "@/hooks/useClassProfiles";
 import { useCourse, useCourseController } from "@/hooks/useCourseController";
+import { useFormerGroupMembers } from "@/hooks/useArchivedAssignmentGroups";
 import { useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { useTableControllerTable } from "@/hooks/useTableControllerTable";
 import { useVirtualizedRowWindow } from "@/hooks/useVirtualizedRowWindow";
 import { EdgeFunctionError, resendOrgInvitation } from "@/lib/edgeFunctions";
-import TableController from "@/lib/TableController";
+import TableController, { useListTableControllerValues } from "@/lib/TableController";
+import type { AssignmentGroupWithMembersAndMentor } from "@/utils/supabase/DatabaseTypes";
 import { createClient } from "@/utils/supabase/client";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 import {
@@ -48,6 +50,7 @@ import { FaExternalLinkAlt, FaTimes } from "react-icons/fa";
 import { useList, useOne } from "@refinedev/core";
 import { formatRelative } from "date-fns";
 import { TZDate } from "@date-fns/tz";
+import { formerMembersText, RepositoryGroupCell } from "./repositoryGroupCell";
 import { SyncReportIssuesLink } from "./SyncReportIssuesLink";
 import { computeSyncStatus, type RepositoryRow, type SyncData } from "./sync-status-utils";
 
@@ -90,6 +93,7 @@ function ResendOrgInvitation({ userId, classId }: { userId?: string; classId?: n
   );
 }
 
+const ARCHIVED_GROUP_REPOSITORY = "This repository belongs to an archived group, so it is kept as it is.";
 const FORGEJO_SYNC_UNAVAILABLE = "Handout sync isn't available for Forgejo repositories yet.";
 
 function SyncStatusBadge({ row, latestTemplateSha }: { row: RepositoryRow; latestTemplateSha?: string | null }) {
@@ -266,10 +270,12 @@ function SyncStatusBadge({ row, latestTemplateSha }: { row: RepositoryRow; lates
 function SyncButton({
   repoId,
   isForgejo,
+  isGroupArchived,
   tableController
 }: {
   repoId: number;
   isForgejo: boolean;
+  isGroupArchived: boolean;
   tableController: TableController<"repositories", typeof joinedSelect, number> | undefined;
 }) {
   const [isSyncing, setIsSyncing] = useState(false);
@@ -347,7 +353,14 @@ function SyncButton({
   };
 
   return (
-    <Button size="xs" variant="ghost" onClick={handleSync} loading={isSyncing} disabled={isSyncing}>
+    <Button
+      size="xs"
+      variant="ghost"
+      onClick={handleSync}
+      loading={isSyncing}
+      disabled={isSyncing || isGroupArchived}
+      title={isGroupArchived ? ARCHIVED_GROUP_REPOSITORY : undefined}
+    >
       <Icon as={RefreshCw} />
       Sync
     </Button>
@@ -357,10 +370,12 @@ function SyncButton({
 function RetryRepoCreationButton({
   repoId,
   isForgejo,
+  isGroupArchived,
   tableController
 }: {
   repoId: number;
   isForgejo: boolean;
+  isGroupArchived: boolean;
   tableController: TableController<"repositories", typeof joinedSelect, number> | undefined;
 }) {
   const [isRetrying, setIsRetrying] = useState(false);
@@ -398,7 +413,15 @@ function RetryRepoCreationButton({
   };
 
   return (
-    <Button size="xs" variant="outline" colorPalette="orange" onClick={handleRetry} loading={isRetrying}>
+    <Button
+      size="xs"
+      variant="outline"
+      colorPalette="orange"
+      onClick={handleRetry}
+      loading={isRetrying}
+      disabled={isGroupArchived}
+      title={isGroupArchived ? ARCHIVED_GROUP_REPOSITORY : undefined}
+    >
       <Icon as={RefreshCw} />
       Retry creation
     </Button>
@@ -797,6 +820,28 @@ export default function RepositoriesPage() {
 
   const [isBulkSyncing, setIsBulkSyncing] = useState(false);
 
+  const archivedGroupsPredicate = useCallback(
+    (g: AssignmentGroupWithMembersAndMentor) => g.assignment_id === Number(assignment_id) && g.archived_at !== null,
+    [assignment_id]
+  );
+  const archivedGroups = useListTableControllerValues(
+    courseController.assignmentGroupsWithMembers,
+    archivedGroupsPredicate
+  );
+  const archivedGroupIds = useMemo(() => archivedGroups.map((g) => g.id), [archivedGroups]);
+  // Archiving a group doesn't change its repository's row, so the group embedded in that row can be out of date.
+  const archivedGroupById = useMemo(() => new Map(archivedGroups.map((g) => [g.id, g])), [archivedGroups]);
+  const isArchivedGroupRepository = useCallback(
+    (row: RepositoryRow) =>
+      row.assignment_groups?.archived_at != null || archivedGroupById.has(row.assignment_group_id ?? -1),
+    [archivedGroupById]
+  );
+  const {
+    formerMembersByGroupId,
+    loaded: formerMembersLoaded,
+    failed: formerMembersFailed
+  } = useFormerGroupMembers(archivedGroupIds);
+
   const columns = useMemo<ColumnDef<RepositoryRow>[]>(
     () => [
       {
@@ -813,6 +858,7 @@ export default function RepositoriesPage() {
           <input
             type="checkbox"
             checked={row.getIsSelected()}
+            disabled={!row.getCanSelect()}
             onChange={row.getToggleSelectedHandler()}
             aria-label={`Select repository ${row.original.repository}`}
           />
@@ -825,9 +871,14 @@ export default function RepositoriesPage() {
         header: "Group",
         accessorFn: (row) => row.assignment_groups?.name ?? "—",
         cell: ({ row }) => (
-          <ReportBlock>
-            <Text>{row.original.assignment_groups?.name ?? "—"}</Text>
-          </ReportBlock>
+          <RepositoryGroupCell
+            group={archivedGroupById.get(row.original.assignment_group_id ?? -1) ?? row.original.assignment_groups}
+            formerMembers={formerMembersText(
+              formerMembersByGroupId.get(row.original.assignment_group_id ?? -1),
+              formerMembersLoaded,
+              formerMembersFailed
+            )}
+          />
         ),
         filterFn: (row, _id, filterValue) => {
           if (!filterValue || (Array.isArray(filterValue) && filterValue.length === 0)) return true;
@@ -901,6 +952,7 @@ export default function RepositoriesPage() {
                   <RetryRepoCreationButton
                     repoId={row.original.id}
                     isForgejo={isForgejo}
+                    isGroupArchived={isArchivedGroupRepository(row.original)}
                     tableController={repositories}
                   />
                 )}
@@ -911,7 +963,11 @@ export default function RepositoriesPage() {
               // repos), so the per-student "has not joined" copy doesn't apply.
               <>
                 <Icon as={FaTimes} color="red.500" />
-                <Text color="fg.muted">Not Ready, pending creation (group)</Text>
+                <Text color="fg.muted">
+                  {isArchivedGroupRepository(row.original)
+                    ? "Not Ready, group is archived"
+                    : "Not Ready, pending creation (group)"}
+                </Text>
               </>
             ) : (
               <>
@@ -995,6 +1051,7 @@ export default function RepositoriesPage() {
               <SyncButton
                 repoId={row.original.id}
                 isForgejo={row.original.git_provider === "forgejo"}
+                isGroupArchived={isArchivedGroupRepository(row.original)}
                 tableController={repositories}
               />
             </HStack>
@@ -1008,8 +1065,17 @@ export default function RepositoriesPage() {
       assignment?.data?.latest_template_sha,
       repoHost,
       isForgejo,
-      canManageStudentRepositories
+      canManageStudentRepositories,
+      formerMembersByGroupId,
+      formerMembersLoaded,
+      formerMembersFailed,
+      archivedGroupById,
+      isArchivedGroupRepository
     ]
+  );
+  const canSelectRow = useCallback(
+    (row: { original: RepositoryRow }) => canSync && !isArchivedGroupRepository(row.original),
+    [canSync, isArchivedGroupRepository]
   );
   const visibleColumns = useMemo(
     () => (canSync ? columns : columns.filter((column) => column.id !== "select" && column.id !== "actions")),
@@ -1032,7 +1098,7 @@ export default function RepositoriesPage() {
   } = useTableControllerTable({
     columns: visibleColumns,
     tableController: repositories,
-    enableRowSelection: canSync,
+    enableRowSelection: canSelectRow,
     // Select by repository id, not row position, so a checked row stays the same repository when
     // rows are added or removed.
     getRowId: (row) => String(row.id),
@@ -1046,7 +1112,11 @@ export default function RepositoriesPage() {
 
   const handleBulkSync = useCallback(async () => {
     const selectedRows = getSelectedRowModel().rows;
-    const selectedIds = selectedRows.map((row) => row.original.id).filter((id): id is number => id !== undefined);
+    // A group can be archived after its repository was checked.
+    const selectedIds = selectedRows
+      .filter((row) => !isArchivedGroupRepository(row.original))
+      .map((row) => row.original.id)
+      .filter((id): id is number => id !== undefined);
 
     if (selectedIds.length === 0) {
       toaster.error({
@@ -1102,7 +1172,7 @@ export default function RepositoriesPage() {
     } finally {
       setIsBulkSyncing(false);
     }
-  }, [getSelectedRowModel, toggleAllRowsSelected, repositories]);
+  }, [getSelectedRowModel, toggleAllRowsSelected, repositories, isArchivedGroupRepository]);
 
   const [pageCount, setPageCount] = useState(0);
   const nRows = getRowModel().rows.length;
@@ -1135,7 +1205,7 @@ export default function RepositoriesPage() {
     };
   }, [data]);
 
-  const selectedCount = getSelectedRowModel().rows.length;
+  const selectedCount = getSelectedRowModel().rows.filter((row) => !isArchivedGroupRepository(row.original)).length;
   // Clear the selection when Sync access goes, so Sync Selected can't act on old checks if it comes
   // back.
   useEffect(() => {

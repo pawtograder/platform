@@ -34,7 +34,7 @@ async function handleAssignmentGroupLeave(req: Request, scope: Sentry.Scope): Pr
   if (groupFormationDeadline && new TZDate(groupFormationDeadline, timeZone) < TZDate.tz(timeZone)) {
     throw new SecurityError("Group formation deadline has passed");
   }
-  const { enrollment } = await assertUserIsInCourse(assignment.class_id, req.headers.get("Authorization")!);
+  const { supabase, enrollment } = await assertUserIsInCourse(assignment.class_id, req.headers.get("Authorization")!);
 
   const { data: membership } = await adminSupabase
     .from("assignment_groups_members")
@@ -46,7 +46,7 @@ async function handleAssignmentGroupLeave(req: Request, scope: Sentry.Scope): Pr
     throw new IllegalArgumentError("You are not a member of any group for this assignment");
   }
 
-  await leaveAssignmentGroupMembership(adminSupabase, assignment.git_provider, membership.id);
+  await leaveAssignmentGroupMembership(supabase, membership.id);
   return {
     message: "You have left the group"
   };

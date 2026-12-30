@@ -10,6 +10,7 @@ import {
 } from "@/components/ui/dialog";
 import Markdown from "@/components/ui/markdown";
 import { useAssignmentController, useAssignmentData, useBareCheckRegradeRequest } from "@/hooks/useAssignment";
+import { useIsSubmissionGroupArchived } from "@/hooks/useArchivedAssignmentGroups";
 import { useClassProfiles, useIsGraderOrInstructor, useIsReadOnly } from "@/hooks/useClassProfiles";
 import { useSubmission } from "@/hooks/useSubmission";
 import { RubricCheck as RubricCheckType } from "@/utils/supabase/DatabaseTypes";
@@ -46,6 +47,7 @@ export default function RequestRegradeForCheckDialog({
   const submission = useSubmission();
   const isGraderOrInstructor = useIsGraderOrInstructor();
   const isReadOnly = useIsReadOnly();
+  const isGroupArchived = useIsSubmissionGroupArchived();
   const { private_profile_id } = useClassProfiles();
   const assignment = useAssignmentData();
   const { regradeRequests } = useAssignmentController();
@@ -136,8 +138,9 @@ export default function RequestRegradeForCheckDialog({
   }
 
   // Staff view existing bare-check requests on the rubric check; only students can create them.
-  // An instructor viewing as a student is read-only and cannot create them either.
-  if (isGraderOrInstructor || !isReleased || isReadOnly) {
+  // An instructor viewing as a student is read-only and cannot create them either, and nobody can on
+  // an archived group's submission.
+  if (isGraderOrInstructor || !isReleased || isReadOnly || isGroupArchived) {
     return null;
   }
 

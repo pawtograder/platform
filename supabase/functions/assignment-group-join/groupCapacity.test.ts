@@ -43,6 +43,12 @@ Deno.test("invitation accept: already_in_assignment_group is read", () => {
   });
 });
 
+Deno.test("invitation accept and join request approval: group_archived is read", () => {
+  const archived = { ok: false, error: "group_archived" } as const;
+  assertEquals(parseAcceptInvitationResult(archived), archived);
+  assertEquals(parseApproveJoinRequestResult(archived), archived);
+});
+
 Deno.test("invitation accept: unexpected result shape throws", () => {
   assertThrows(() => parseAcceptInvitationResult({ ok: false, error: "group_full" }));
   assertThrows(() => parseAcceptInvitationResult("ok"));

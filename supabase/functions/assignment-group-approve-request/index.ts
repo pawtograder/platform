@@ -1,6 +1,12 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { TZDate } from "npm:@date-fns/tz";
+import {
+  assertGroupIsActive,
+  assertGroupWasNotArchived,
+  groupArchivedError,
+  rethrowIfGroupArchived
+} from "../_shared/archivedGroups.ts";
 import { enqueueSyncRepoPermissions } from "../_shared/GitHubWrapper.ts";
 import {
   IllegalArgumentError,
@@ -14,8 +20,19 @@ import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 import { groupFullForApprovalMessage, parseApproveJoinRequestResult } from "../assignment-group-join/groupCapacity.ts";
 
-async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.Scope): Promise<{ message: string }> {
-  const { join_request_id, course_id } = (await req.json()) as { join_request_id: number; course_id: number };
+const joinRequestGoneError = () =>
+  new UserVisibleError("This join request no longer exists. Reload the page to see the current requests.", 404);
+
+export async function handleAssignmentGroupApproveRequest(
+  req: Request,
+  scope: Sentry.Scope
+): Promise<{ message: string }> {
+  // assignment_group_id only says which group a request that is gone was for. Older clients don't send it.
+  const { join_request_id, course_id, assignment_group_id } = (await req.json()) as {
+    join_request_id: number;
+    course_id: number;
+    assignment_group_id?: number;
+  };
   scope?.setTag("function", "assignment-group-approve-request");
   scope?.setTag("join_request_id", join_request_id.toString());
   scope?.setTag("course_id", course_id.toString());
@@ -31,10 +48,18 @@ async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.S
     .select("*, assignment_groups(*, assignments(*), classes(github_org, slug), repositories(*))")
     .eq("id", join_request_id)
     .eq("assignment_groups.class_id", course_id)
-    .single();
+    .maybeSingle();
   if (error) {
+    console.error(error);
     throw new Error("Failed to get join request");
   }
+  // The class filter is on the embedded group, so a request of another class comes back without one.
+  if (!data?.assignment_groups) {
+    if (!data && assignment_group_id) await assertGroupWasNotArchived(adminSupabase, assignment_group_id, course_id);
+    throw joinRequestGoneError();
+  }
+  // Before the membership check: an archived group has no members, so that would fail first with a vaguer error.
+  assertGroupIsActive(data.assignment_groups);
   const timeZone = enrollment.classes.time_zone || "America/New_York";
   const groupFormationDeadline = data.assignment_groups.assignments.group_formation_deadline;
   if (groupFormationDeadline && new TZDate(groupFormationDeadline, timeZone) < TZDate.tz(timeZone)) {
@@ -55,6 +80,7 @@ async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.S
   );
   if (approveError) {
     console.log(approveError);
+    rethrowIfGroupArchived(approveError);
     throw new Error("Failed to add user to group");
   }
   const outcome = parseApproveJoinRequestResult(approveResult);
@@ -73,29 +99,18 @@ async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.S
         throw new UserVisibleError("This student is already in another group for this assignment", 409);
       case "join_request_not_pending":
         throw new IllegalArgumentError(`This join request was already ${outcome.status}`);
+      case "group_archived":
+        throw groupArchivedError();
       case "join_request_not_found":
-        throw new IllegalArgumentError("Join request not found");
+        await assertGroupWasNotArchived(adminSupabase, data.assignment_groups.id, course_id);
+        throw joinRequestGoneError();
     }
-  }
-
-  //Deactivate any submissions for this assignment for this student
-  const { error: deactivateError } = await adminSupabase
-    .from("submissions")
-    .update({
-      is_active: false
-    })
-    .eq("assignment_id", data.assignment_groups.assignments.id)
-    .eq("is_active", true)
-    .eq("profile_id", data.profile_id);
-  if (deactivateError) {
-    console.error(deactivateError);
-    throw new Error("Failed to deactivate submissions");
   }
 
   //Sync repo permissions so the newly-approved member gets write access to the group's repo.
   //Mirrors the invitation-accept path in assignment-group-join. Without this, students who join
   //via request-and-approval are added to the group but never granted access to the group repo.
-  //Best-effort: the approval (member insert, request status, submission deactivation) has already
+  //Best-effort: the approval (member insert, request status) has already
   //committed, so a failure here must NOT fail the request — surfacing an error would report a false
   //failure for a committed approval and a retry could hit the full-group / duplicate-member paths.
   //Log it instead; the worker's other sync paths (and the org-confirm re-sync) reconcile later.
@@ -132,6 +147,9 @@ async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.S
     message: `Join request approved for group ${data.assignment_groups.name}`
   };
 }
-Deno.serve((req) => {
-  return wrapRequestHandler(req, handleAssignmentGroupApproveRequest);
-});
+// Imported by tests, which call the handler directly.
+if (import.meta.main) {
+  Deno.serve((req) => {
+    return wrapRequestHandler(req, handleAssignmentGroupApproveRequest);
+  });
+}
