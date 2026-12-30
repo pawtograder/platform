@@ -1,22 +1,23 @@
 /**
  * #1288: a push to an assignment whose autograder is not set up must not leave a submission row,
- * and a terminal failure after the insert must delete the row this run inserted. A retryable
- * failure keeps the row (inactive, leased) so a retry of the same run attempt reuses it and keeps
- * its ordinal, created_at and workflow_run_error linkage (#1544).
+ * a reloaded config whose grader_repo or submissionFiles became invalid must reject before
+ * submission activation, malformed submissionFiles entries must be handled identically by
+ * validation and ingestion, and a terminal failure after the insert must delete the row this run
+ * inserted while a retryable failure keeps the row (inactive, leased) for a retry to reuse (#1544).
  *
- * The decision logic is tested directly (submissionGuards.ts). Driving handleRequest to each exit
- * needs OIDC, GitHub and dozens of database stubs (see preservedRepairExits.test.ts), so the
- * wiring in index.ts is checked structurally: the guard runs before the insert RPC, and the catch
- * deletes the unfinished row before recording the workflow_run_error.
- *
- * Run from supabase/functions:  deno test --allow-read autograder-create-submission/submissionGuards.test.ts
+ * Run from supabase/functions:
+ *   deno test --no-check --allow-read autograder-create-submission/submissionGuards.test.ts
  */
-import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert@^1";
+import { assert, assertEquals, assertRejects, assertStringIncludes } from "jsr:@std/assert@^1";
+import micromatch from "npm:micromatch";
 import {
   autograderSetupProblem,
   expectedSubmissionPatterns,
+  guardAutograderSetupBeforeInsert,
   isRetryableSubmissionError,
-  shouldDeleteUnfinishedSubmission
+  runFailureCleanupAndRecordError,
+  shouldDeleteUnfinishedSubmission,
+  validateReloadedAutograderConfig
 } from "./submissionGuards.ts";
 
 const CONFIG = { submissionFiles: { files: ["src/**/*.java"], testFiles: [] } };
@@ -74,8 +75,152 @@ Deno.test("expectedSubmissionPatterns keeps files then testFiles and drops non-s
     "b",
     "t"
   ]);
+  assertEquals(expectedSubmissionPatterns({ submissionFiles: { files: {}, testFiles: ["tests/**"] } }), ["tests/**"]);
   assertEquals(expectedSubmissionPatterns(null), []);
 });
+
+// ---- Reloaded config validation & malformed pattern ingestion -----------------------------------
+
+Deno.test("validateReloadedAutograderConfig: malformed files object alongside valid testFiles ingests cleanly", () => {
+  const malformedRow = {
+    ...READY,
+    config: { submissionFiles: { files: {}, testFiles: ["tests/**", 42, "", null] } }
+  };
+  // Preflight accepts it because testFiles has a valid pattern.
+  assertEquals(autograderSetupProblem(malformedRow, { requireGraderRepo: true }), null);
+
+  // Reloaded validation must agree and return only the sanitized string patterns so ingestion
+  // never throws when matching zip entries or checking non-glob required files.
+  const result = validateReloadedAutograderConfig(malformedRow, { isRegressionRerun: false, isE2ERun: false });
+  assertEquals(result, { ok: true, expectedFiles: ["tests/**"] });
+  assert(result.ok);
+  const repoFiles = ["tests/FooTest.java", "README.md"];
+  const matched = repoFiles.filter((rel) => result.expectedFiles.some((pattern) => micromatch.isMatch(rel, pattern)));
+  assertEquals(matched, ["tests/FooTest.java"]);
+});
+
+Deno.test("validateReloadedAutograderConfig: rejects missing grader_repo before submission activation", () => {
+  const noRepo = { ...READY, grader_repo: null };
+  const nonE2E = validateReloadedAutograderConfig(noRepo, { isRegressionRerun: false, isE2ERun: false });
+  assertEquals(nonE2E.ok, false);
+  if (!nonE2E.ok) {
+    assertStringIncludes(nonE2E.problem, "no grader repo configured");
+  }
+
+  // E2E runs return before grader download and do not require grader_repo.
+  const e2e = validateReloadedAutograderConfig(noRepo, { isRegressionRerun: false, isE2ERun: true });
+  assertEquals(e2e, { ok: true, expectedFiles: ["src/**/*.java"] });
+
+  // Regression reruns require grader_repo even though they skip submissionFiles ingestion.
+  const regNoRepo = validateReloadedAutograderConfig(
+    { grader_repo: null, config: null },
+    { isRegressionRerun: true, isE2ERun: false }
+  );
+  assertEquals(regNoRepo.ok, false);
+  if (!regNoRepo.ok) {
+    assertStringIncludes(regNoRepo.problem, "no grader repo configured");
+  }
+
+  const regWithRepo = validateReloadedAutograderConfig(
+    { grader_repo: "org/hw1-solution", config: null },
+    { isRegressionRerun: true, isE2ERun: false }
+  );
+  assertEquals(regWithRepo, { ok: true, expectedFiles: [] });
+});
+
+Deno.test("validateReloadedAutograderConfig: rejects missing autograder row or empty submissionFiles", () => {
+  assertEquals(validateReloadedAutograderConfig(null, { isRegressionRerun: false, isE2ERun: false }), {
+    ok: false,
+    problem: "Grader config not found"
+  });
+  const emptyPatterns = validateReloadedAutograderConfig(
+    { ...READY, config: { submissionFiles: { files: {}, testFiles: [] } } },
+    { isRegressionRerun: false, isE2ERun: false }
+  );
+  assertEquals(emptyPatterns.ok, false);
+  if (!emptyPatterns.ok) {
+    assertStringIncludes(emptyPatterns.problem, "no submission files set");
+  }
+});
+
+// ---- Pre-insert guard + staff-trigger consumption -----------------------------------------------
+
+Deno.test(
+  "guardAutograderSetupBeforeInsert: rejects unconfigured autograder and consumes eligible staff trigger",
+  async () => {
+    const events: string[] = [];
+    const problem = await guardAutograderSetupBeforeInsert({
+      row: { grader_repo: null, config: null },
+      isE2ERun: false,
+      e2eMockGithub: false,
+      isRegressionRerun: false,
+      isStagedSubmission: false,
+      checkRunId: 77,
+      staffTriggeredBy: "prof-1",
+      onRejected: () => events.push("rejected"),
+      consumeTrigger: async (id, by) => {
+        events.push(`consume:${id}:${by}`);
+      }
+    });
+    assert(problem);
+    assertStringIncludes(problem, "no pawtograder config found");
+    assertEquals(events, ["rejected", "consume:77:prof-1"]);
+  }
+);
+
+Deno.test(
+  "guardAutograderSetupBeforeInsert: does not consume trigger for staged preview, E2E, or valid config",
+  async () => {
+    const consumed: string[] = [];
+    const consumeTrigger = async (id: number, by: string) => {
+      consumed.push(`${id}:${by}`);
+    };
+
+    // Staged preview must not consume a staff trigger belonging to a normal run.
+    const stagedProblem = await guardAutograderSetupBeforeInsert({
+      row: { grader_repo: null, config: null },
+      isE2ERun: false,
+      e2eMockGithub: false,
+      isRegressionRerun: false,
+      isStagedSubmission: true,
+      checkRunId: 77,
+      staffTriggeredBy: "prof-1",
+      consumeTrigger
+    });
+    assert(stagedProblem);
+    assertEquals(consumed, []);
+
+    // E2E_MOCK_GITHUB fast path bypasses setup check completely.
+    const mockResult = await guardAutograderSetupBeforeInsert({
+      row: null,
+      isE2ERun: true,
+      e2eMockGithub: true,
+      isRegressionRerun: false,
+      isStagedSubmission: false,
+      checkRunId: 77,
+      staffTriggeredBy: "prof-1",
+      consumeTrigger
+    });
+    assertEquals(mockResult, null);
+    assertEquals(consumed, []);
+
+    // Valid autograder passes without consuming the trigger early (startCheckRun does it later).
+    const okResult = await guardAutograderSetupBeforeInsert({
+      row: READY,
+      isE2ERun: false,
+      e2eMockGithub: false,
+      isRegressionRerun: false,
+      isStagedSubmission: false,
+      checkRunId: 77,
+      staffTriggeredBy: "prof-1",
+      consumeTrigger
+    });
+    assertEquals(okResult, null);
+    assertEquals(consumed, []);
+  }
+);
+
+// ---- Decision predicates & catch-block behavioral execution -------------------------------------
 
 const base = {
   createdSubmissionId: 42,
@@ -86,78 +231,191 @@ const base = {
 };
 
 Deno.test("isRetryableSubmissionError: transient errors are retryable, deterministic 4xx are not", () => {
-  // Unexpected errors (clone failure, storage timeout, a thrown Error) and 5xx.
   for (const status of [undefined, 500, 502, 503, 504]) {
     assertEquals(isRetryableSubmissionError(status), true, `status ${status}`);
   }
-  // Timeouts, conflicts with a concurrent attempt, rate limits.
   for (const status of [408, 409, 425, 429]) {
     assertEquals(isRetryableSubmissionError(status), true, `status ${status}`);
   }
-  // Invalid config, empty submission, disallowed files, forbidden, not found.
   for (const status of [400, 403, 404, 422]) {
     assertEquals(isRetryableSubmissionError(status), false, `status ${status}`);
   }
 });
 
-Deno.test("shouldDeleteUnfinishedSubmission: a terminal failure after this run's insert deletes the row", () => {
+Deno.test("shouldDeleteUnfinishedSubmission: deletes only terminal errors on leased rows inserted this run", () => {
   assertEquals(shouldDeleteUnfinishedSubmission(base), true);
   assertEquals(shouldDeleteUnfinishedSubmission({ ...base, errorStatus: 403 }), true);
   assertEquals(shouldDeleteUnfinishedSubmission({ ...base, errorStatus: 404 }), true);
-});
 
-Deno.test("shouldDeleteUnfinishedSubmission: a retryable failure keeps the row for the retry to reuse", () => {
-  // Keeping the row keeps its ordinal, its created_at (the deadline fallback without a check run)
-  // and the submission_id on the workflow_run_error that the retry's success clears.
   for (const errorStatus of [undefined, 500, 502, 503, 409, 429]) {
     assertEquals(shouldDeleteUnfinishedSubmission({ ...base, errorStatus }), false, `status ${errorStatus}`);
   }
-});
-
-Deno.test("shouldDeleteUnfinishedSubmission: rows this run did not insert are kept", () => {
   assertEquals(shouldDeleteUnfinishedSubmission({ ...base, createdSubmissionId: undefined }), false);
-});
-
-Deno.test("shouldDeleteUnfinishedSubmission: completed, recorded or lost-lease rows are kept", () => {
-  // Completion and the missing-required-files rejection end the lease.
   assertEquals(shouldDeleteUnfinishedSubmission({ ...base, leaseClaimed: false }), false);
-  // The lease is on another row.
   assertEquals(shouldDeleteUnfinishedSubmission({ ...base, leaseSubmissionId: 7 }), false);
-  // The catch could not confirm ownership (or a rejection path already deleted the row).
   assertEquals(shouldDeleteUnfinishedSubmission({ ...base, submissionId: undefined }), false);
 });
 
-// ---- Wiring in index.ts -------------------------------------------------------------------------
+function makeCatchHarness(
+  opts: {
+    createdSubmissionId?: number | undefined;
+    submissionId?: number | undefined;
+    leaseClaimed?: boolean;
+    leaseSubmissionId?: number | undefined;
+    renewResult?: { stillOwned: boolean; error: unknown };
+    cleanupDeletesRow?: boolean;
+    recordErrorThrows?: boolean;
+    initialSkipWorkflowRunError?: boolean;
+  } = {}
+) {
+  const createdSubmissionId = "createdSubmissionId" in opts ? opts.createdSubmissionId : 42;
+  const submissionId = "submissionId" in opts ? opts.submissionId : 42;
+  const leaseClaimed = opts.leaseClaimed ?? true;
+  const leaseSubmissionId = "leaseSubmissionId" in opts ? opts.leaseSubmissionId : 42;
+  const renewResult = opts.renewResult ?? { stillOwned: true, error: null as unknown };
+  const cleanupDeletesRow = opts.cleanupDeletesRow ?? true;
+  const recordErrorThrows = opts.recordErrorThrows ?? false;
+  const initialSkipWorkflowRunError = opts.initialSkipWorkflowRunError ?? false;
+  const events: string[] = [];
+  let currentSubmissionId = submissionId;
+  let claimed = leaseClaimed;
+  let leasedId = leaseSubmissionId;
+
+  const endLease = () => {
+    claimed = false;
+    leasedId = undefined;
+  };
+
+  const run = (errorStatus: number | undefined) =>
+    runFailureCleanupAndRecordError({
+      createdSubmissionId,
+      errorStatus,
+      initialSkipWorkflowRunError,
+      getSubmissionId: () => currentSubmissionId,
+      clearSubmissionId: () => {
+        currentSubmissionId = undefined;
+      },
+      isLeaseClaimed: () => claimed,
+      getLeaseSubmissionId: () => leasedId,
+      endLease,
+      renewLease: async (id) => {
+        events.push(`renew:${id}`);
+        return renewResult;
+      },
+      onBeforeCleanup: () => events.push("tag:cleanup"),
+      cleanUpRejectedSubmission: async (id) => {
+        events.push(`cleanup:${id}`);
+        if (cleanupDeletesRow) {
+          currentSubmissionId = undefined;
+          endLease();
+        }
+      },
+      recordError: async () => {
+        events.push(`recordError:submissionId=${currentSubmissionId ?? "none"}`);
+        if (recordErrorThrows) {
+          throw new Error("workflow_run_error insert failed");
+        }
+      },
+      releaseLease: async (id) => {
+        events.push(`release:${id}`);
+      }
+    });
+
+  return {
+    run,
+    events,
+    state: () => ({ submissionId: currentSubmissionId, leaseClaimed: claimed, leaseSubmissionId: leasedId })
+  };
+}
+
+Deno.test(
+  "runFailureCleanupAndRecordError: terminal 4xx deletes newly created row before recording unattached error",
+  async () => {
+    const h = makeCatchHarness();
+    await h.run(400);
+    // Cleanup removes the row and ends the lease before workflow_run_error is recorded,
+    // so no redundant releaseLease RPC is needed.
+    assertEquals(h.events, ["renew:42", "tag:cleanup", "cleanup:42", "recordError:submissionId=none"]);
+    assertEquals(h.state(), { submissionId: undefined, leaseClaimed: false, leaseSubmissionId: undefined });
+  }
+);
+
+Deno.test(
+  "runFailureCleanupAndRecordError: retryable 5xx/unexpected error keeps row, attaches error, then releases lease",
+  async () => {
+    for (const status of [500, 502, 409, undefined]) {
+      const h = makeCatchHarness();
+      await h.run(status);
+      assertEquals(h.events, ["renew:42", "recordError:submissionId=42", "release:42"], `status=${status}`);
+      assertEquals(h.state(), { submissionId: 42, leaseClaimed: false, leaseSubmissionId: undefined });
+    }
+  }
+);
+
+Deno.test(
+  "runFailureCleanupAndRecordError: failed cleanup on terminal 4xx still records error and releases lease",
+  async () => {
+    const h = makeCatchHarness({ cleanupDeletesRow: false });
+    await h.run(400);
+    assertEquals(h.events, ["renew:42", "tag:cleanup", "cleanup:42", "recordError:submissionId=42", "release:42"]);
+    assertEquals(h.state(), { submissionId: 42, leaseClaimed: false, leaseSubmissionId: undefined });
+  }
+);
+
+Deno.test(
+  "runFailureCleanupAndRecordError: lost lease ownership skips cleanup, error recording, and release",
+  async () => {
+    const h = makeCatchHarness({ renewResult: { stillOwned: false, error: null } });
+    await h.run(400);
+    assertEquals(h.events, ["renew:42"]);
+    assertEquals(h.state(), { submissionId: undefined, leaseClaimed: false, leaseSubmissionId: undefined });
+  }
+);
+
+Deno.test(
+  "runFailureCleanupAndRecordError: reused submission from earlier attempt is never deleted on terminal 4xx",
+  async () => {
+    const h = makeCatchHarness({ createdSubmissionId: undefined });
+    await h.run(400);
+    assertEquals(h.events, ["renew:42", "recordError:submissionId=42", "release:42"]);
+  }
+);
+
+Deno.test("runFailureCleanupAndRecordError: lease is still released in finally if recordError throws", async () => {
+  const h = makeCatchHarness({ recordErrorThrows: true });
+  await assertRejects(() => h.run(500), Error, "workflow_run_error insert failed");
+  assertEquals(h.events, ["renew:42", "recordError:submissionId=42", "release:42"]);
+  assertEquals(h.state().leaseClaimed, false);
+});
+
+Deno.test("runFailureCleanupAndRecordError: respects initialSkipWorkflowRunError while releasing lease", async () => {
+  const h = makeCatchHarness({ initialSkipWorkflowRunError: true });
+  await h.run(409);
+  assertEquals(h.events, ["renew:42", "release:42"]);
+});
+
+// ---- Minimal wiring smoke checks on index.ts ----------------------------------------------------
 
 const source = await Deno.readTextFile(new URL("./index.ts", import.meta.url));
 
-Deno.test("index.ts checks the autograder setup before inserting the submission", () => {
-  const guard = source.indexOf("const setupProblem = autograderSetupProblem(");
-  const insert = source.indexOf('"create_submission_with_ingestion_lease"');
-  assert(guard >= 0, "the pre-insert autograderSetupProblem guard is missing");
-  assert(insert >= 0, "create_submission_with_ingestion_lease call not found");
-  assert(guard < insert, "the guard must run before create_submission_with_ingestion_lease");
-  const between = source.slice(guard, insert);
-  assertStringIncludes(between, "throw new UserVisibleError(setupProblem, 400)");
-});
+Deno.test("index.ts routes pre-insert guard, reloaded validation, and catch cleanup through submissionGuards", () => {
+  const preInsertGuard = source.indexOf("await guardAutograderSetupBeforeInsert(");
+  const insertRpc = source.indexOf('"create_submission_with_ingestion_lease"');
+  assert(preInsertGuard >= 0 && insertRpc > preInsertGuard, "pre-insert guard must precede submission insert");
 
-Deno.test("index.ts records which submission this run inserted", () => {
+  const reloadValidation = source.indexOf("validateReloadedAutograderConfig(config,");
+  const activateRpc = source.indexOf('"complete_submission_ingestion_lease"', reloadValidation);
   assert(
-    /submission_id = createdSubmissionId;\s*createdSubmissionIdThisRun = createdSubmissionId;/.test(source),
-    "createdSubmissionIdThisRun must be set where the inserted id is adopted"
+    reloadValidation >= 0 && activateRpc > reloadValidation,
+    "reloaded config validation must precede submission activation"
   );
-});
+  assert(
+    !source.includes("pawtograderConfig.submissionFiles"),
+    "index.ts must use expectedSubmissionPatterns via validateReloadedAutograderConfig instead of spreading raw submissionFiles"
+  );
 
-Deno.test("index.ts deletes the unfinished row in the catch before recording the workflow error", () => {
-  const cleanup = source.indexOf("await cleanUpRejectedSubmission(createdSubmissionIdThisRun);");
-  assert(cleanup >= 0, "the catch no longer deletes the unfinished submission");
-  const decision = source.lastIndexOf("shouldDeleteUnfinishedSubmission({", cleanup);
-  assert(decision >= 0 && decision < cleanup, "the delete must be gated by shouldDeleteUnfinishedSubmission");
-  // After the ownership re-check, before the workflow_run_error insert and the lease release.
-  const ownership = source.lastIndexOf('"renew_submission_ingestion_lease"', cleanup);
-  const record = source.indexOf("if (!skipWorkflowRunError) {", cleanup);
-  const release = source.indexOf('"release_submission_ingestion_lease"', cleanup);
-  assert(ownership >= 0 && ownership < decision, "the delete must follow the lease-ownership re-check");
-  assert(record > cleanup, "the delete must precede recording workflow_run_error");
-  assert(release > record, "the lease release must come after both");
+  assert(
+    source.includes("await runFailureCleanupAndRecordError("),
+    "index.ts catch block must delegate cleanup/error/lease orchestration to runFailureCleanupAndRecordError"
+  );
 });

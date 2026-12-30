@@ -16,14 +16,20 @@ import { useAssignmentController } from "@/hooks/useAssignment";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 import { ErrorAudienceRole, getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 
+export const REGRESSION_TEST_UNIQUE_CONSTRAINT = "autograder_regression_test_autograder_id_repository_key";
+
 /**
  * Whether a refine/Supabase error is a Postgres unique violation (23505). refine's Supabase data
  * provider rejects with the PostgrestError's fields plus `statusCode: parseInt(code)`.
+ * When `constraintName` is given, also requires the error message to name that constraint so
+ * unrelated unique violations are not misclassified.
  */
-export function isUniqueViolation(error: unknown): boolean {
+export function isUniqueViolation(error: unknown, constraintName?: string): boolean {
   if (!error || typeof error !== "object") return false;
-  const { code, statusCode } = error as { code?: unknown; statusCode?: unknown };
-  return code === "23505" || statusCode === 23505;
+  const { code, statusCode, message } = error as { code?: unknown; statusCode?: unknown; message?: unknown };
+  if (code !== "23505" && statusCode !== 23505) return false;
+  if (constraintName === undefined) return true;
+  return typeof message === "string" && message.includes(`"${constraintName}"`);
 }
 
 // Type guard to check if a unit is a mutation test unit
@@ -345,7 +351,10 @@ export default function AutograderConfiguration({ graderRepo }: { graderRepo: st
     results.forEach((result, index) => {
       if (result.status !== "rejected") return;
       const isAddition = index < additions.length;
-      (isAddition && isUniqueViolation(result.reason) ? alreadyAdded : failures).push(result);
+      (isAddition && isUniqueViolation(result.reason, REGRESSION_TEST_UNIQUE_CONSTRAINT)
+        ? alreadyAdded
+        : failures
+      ).push(result);
     });
     if (alreadyAdded.length > 0) {
       toaster.info({

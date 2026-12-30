@@ -7,7 +7,11 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 
 import { createClient, SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { consumeStaffTrigger, startCheckRun } from "./startCheckRun.ts";
-import { autograderSetupProblem, shouldDeleteUnfinishedSubmission } from "./submissionGuards.ts";
+import {
+  guardAutograderSetupBeforeInsert,
+  runFailureCleanupAndRecordError,
+  validateReloadedAutograderConfig
+} from "./submissionGuards.ts";
 import { createHash } from "node:crypto";
 import { TZDate } from "npm:@date-fns/tz";
 import { addSeconds, format, isAfter } from "npm:date-fns@4";
@@ -40,7 +44,6 @@ import {
   SubmissionFileTooLargeError,
   SubmissionTooLargeError
 } from "../_shared/SubmissionIngestion.ts";
-import { PawtograderConfig } from "../_shared/PawtograderYml.d.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { indexSubmission } from "../_shared/CodeSymbolIndexer.ts";
 import { Buffer } from "node:buffer";
@@ -2020,27 +2023,27 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           // checks still run after the insert, in case the configuration changes meanwhile. The
           // E2E_MOCK_GITHUB fast path never reads the config, and E2E runs return before the
           // grader download, so they skip the config and the grader-repository check respectively.
-          if (!(isE2ERun && Deno.env.get("E2E_MOCK_GITHUB") === "true")) {
-            const setupProblem = autograderSetupProblem(repoData.assignments.autograder, {
-              requireGraderRepo: !isE2ERun
-            });
-            if (setupProblem) {
-              scope?.setTag("skipped_reason", "autograder_not_configured");
-              // This rejection happens before startCheckRun, which is where the staff trigger
-              // marker is normally consumed. Consume it here, with the same exclusions, so a
-              // student run of this commit after the instructor fixes the config cannot inherit
-              // the staff bypasses.
-              if (checkRun?.id && !isE2ERun && !isRegressionRerun && staffTriggeredBy !== null && !isStagedSubmission) {
-                try {
-                  await consumeStaffTrigger(adminSupabase, checkRun.id, staffTriggeredBy);
-                } catch (error) {
-                  scope?.setTag("staff_trigger_consume_failed", "true");
-                  Sentry.captureException(error, scope);
-                  throw error;
-                }
+          const setupProblem = await guardAutograderSetupBeforeInsert({
+            row: repoData.assignments.autograder,
+            isE2ERun,
+            e2eMockGithub: Deno.env.get("E2E_MOCK_GITHUB") === "true",
+            isRegressionRerun,
+            isStagedSubmission,
+            checkRunId: checkRun?.id,
+            staffTriggeredBy,
+            onRejected: () => scope?.setTag("skipped_reason", "autograder_not_configured"),
+            consumeTrigger: async (id, triggeredBy) => {
+              try {
+                await consumeStaffTrigger(adminSupabase, id, triggeredBy);
+              } catch (error) {
+                scope?.setTag("staff_trigger_consume_failed", "true");
+                Sentry.captureException(error, scope);
+                throw error;
               }
-              throw new UserVisibleError(setupProblem, 400);
             }
+          });
+          if (setupProblem) {
+            throw new UserVisibleError(setupProblem, 400);
           }
           // Atomically insert the new pending submission (with is_active=false until all
           // ingestion and rejection checks succeed) and create its initial ingestion lease in one
@@ -2468,9 +2471,23 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         const hashStrNoWhitespace = hashNoWhitespace.digest("hex");
 
         // Retrieve the autograder config
-        const { data: config } = await adminSupabase.from("autograder").select("*").eq("id", assignment_id).single();
-        if (!config) {
-          throw new UserVisibleError("Grader config not found");
+        const { data: config, error: configError } = await adminSupabase
+          .from("autograder")
+          .select("*")
+          .eq("id", assignment_id)
+          .maybeSingle();
+        if (configError) {
+          throw new UserVisibleError(`Failed to load grader config: ${configError.message}`, 500);
+        }
+        // Re-validate the reloaded config (including grader_repo and submissionFiles patterns)
+        // immediately after reload and BEFORE file ingestion / submission activation so a config
+        // change after preflight never activates an ungradeable submission.
+        const reloadedConfigCheck = validateReloadedAutograderConfig(config, { isRegressionRerun, isE2ERun });
+        if (!reloadedConfigCheck.ok || !config) {
+          throw new UserVisibleError(
+            reloadedConfigCheck.ok ? "Grader config not found" : reloadedConfigCheck.problem,
+            400
+          );
         }
 
         // Allow graders and instructors to submit even if the workflow SHA doesn't match, but show a warning.
@@ -2502,31 +2519,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             throw new UserVisibleError(mismatchMessage, 400);
           }
         }
-        const pawtograderConfig = config.config as unknown as PawtograderConfig;
         if (!isRegressionRerun) {
-          if (!pawtograderConfig) {
-            throw new UserVisibleError(
-              `Incorrect instructor setup for assignment: no pawtograder config found for grader repo ${config.grader_repo} at SHA ${config.grader_commit_sha}.`,
-              400
-            );
-          }
-          if (!pawtograderConfig.submissionFiles) {
-            throw new UserVisibleError(
-              `Incorrect instructor setup for assignment: no submission files set. Pawtograder.yml MUST include a submissionFiles section. Check grader repo: ${config.grader_repo} at SHA ${config.grader_commit_sha}. Include at least one file or glob pattern.`,
-              400
-            );
-          }
-          const expectedFiles = [
-            ...(pawtograderConfig.submissionFiles.files || []),
-            ...(pawtograderConfig.submissionFiles.testFiles || [])
-          ];
-
-          if (expectedFiles.length === 0) {
-            throw new UserVisibleError(
-              `Incorrect instructor setup for assignment: no submission files set. Pawtograder.yml MUST include a submissionFiles section. Check grader repo: ${config.grader_repo} at SHA ${config.grader_commit_sha}. Include at least one file or glob pattern.`,
-              400
-            );
-          }
+          const expectedFiles = reloadedConfigCheck.expectedFiles;
           const submittedFiles = zip.files.filter(
             (file: { path: string; type: string }) =>
               file.type === "File" && // Do not submit directories
@@ -2753,57 +2747,32 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
       }
     }
     // Record workflow_run_error WHILE still holding the ingestion lease (verifying lease ownership
-    // first so a timed-out worker cannot attach a stale error to a newer retry's submission), and
-    // release the lease in `finally` afterwards so a retry cannot claim the lease, wipe old errors,
-    // and finish before this error insert lands.
-    try {
-      if (
-        ingestionLeaseClaimed &&
-        ingestionLeaseSubmissionId !== undefined &&
-        submission_id === ingestionLeaseSubmissionId
-      ) {
-        try {
-          const { data: stillOwned, error: renewErr } = await adminSupabase.rpc("renew_submission_ingestion_lease", {
-            p_submission_id: ingestionLeaseSubmissionId,
-            p_lease_token: ingestionLeaseToken
-          });
-          if (!renewErr && !stillOwned) {
-            // Ownership was definitively lost to a replacement worker (or completed); suppress
-            // recording a stale unattached workflow_run_error that the winning worker cannot clear.
-            submission_id = undefined;
-            endIngestionLease();
-            skipWorkflowRunError = true;
-          } else if (renewErr) {
-            submission_id = undefined;
-          }
-        } catch {
-          submission_id = undefined;
-        }
-      }
-      // A run that inserted a submission and failed with a terminal (non-retryable 4xx) error
-      // before completing its ingestion deletes it (files, review, lease, row) while it still holds
-      // the lease, so a deterministic failure leaves no unfinished row in the student's submission
-      // list (#1288). cleanUpRejectedSubmission clears submission_id once the row is gone, so the
-      // workflow_run_error below is recorded against the repository and run instead. A retryable
-      // error (5xx, or an unexpected Error such as a clone or storage failure) keeps the row,
-      // inactive and with its lease released in `finally`: a retry of this run attempt reuses it,
-      // which keeps its ordinal and created_at, and the workflow_run_error below stays attached to
-      // it so the retry's success clears it. If the delete fails, the row stays as well.
-      const errorStatus = err instanceof UserVisibleError || err instanceof SecurityError ? err.status : undefined;
-      if (
-        createdSubmissionIdThisRun !== undefined &&
-        shouldDeleteUnfinishedSubmission({
-          createdSubmissionId: createdSubmissionIdThisRun,
-          submissionId: submission_id,
-          leaseClaimed: ingestionLeaseClaimed,
-          leaseSubmissionId: ingestionLeaseSubmissionId,
-          errorStatus
-        })
-      ) {
-        scope?.setTag("unfinished_submission_cleanup", "true");
-        await cleanUpRejectedSubmission(createdSubmissionIdThisRun);
-      }
-      if (!skipWorkflowRunError) {
+    // first so a timed-out worker cannot attach a stale error to a newer retry's submission),
+    // deleting a newly inserted unfinished submission first on terminal 4xx errors (#1288), and
+    // releasing the lease in `finally` afterwards so a retry cannot claim the lease, wipe old
+    // errors, and finish before this error insert lands.
+    const errorStatus = err instanceof UserVisibleError || err instanceof SecurityError ? err.status : undefined;
+    await runFailureCleanupAndRecordError({
+      createdSubmissionId: createdSubmissionIdThisRun,
+      errorStatus,
+      initialSkipWorkflowRunError: skipWorkflowRunError,
+      getSubmissionId: () => submission_id,
+      clearSubmissionId: () => {
+        submission_id = undefined;
+      },
+      isLeaseClaimed: () => ingestionLeaseClaimed,
+      getLeaseSubmissionId: () => ingestionLeaseSubmissionId,
+      endLease: endIngestionLease,
+      renewLease: async (leasedSubmissionId) => {
+        const { data: stillOwned, error: renewErr } = await adminSupabase.rpc("renew_submission_ingestion_lease", {
+          p_submission_id: leasedSubmissionId,
+          p_lease_token: ingestionLeaseToken
+        });
+        return { stillOwned: Boolean(stillOwned), error: renewErr };
+      },
+      onBeforeCleanup: () => scope?.setTag("unfinished_submission_cleanup", "true"),
+      cleanUpRejectedSubmission,
+      recordError: async () => {
         if (err instanceof UserVisibleError) {
           await recordWorkflowRunError({
             name: err.details,
@@ -2829,32 +2798,29 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             is_private: true
           });
         }
-      }
-    } finally {
-      if (ingestionLeaseClaimed && ingestionLeaseSubmissionId !== undefined) {
+      },
+      releaseLease: async (leasedSubmissionId) => {
         try {
           const { error: releaseError } = await adminSupabase.rpc("release_submission_ingestion_lease", {
-            p_submission_id: ingestionLeaseSubmissionId,
+            p_submission_id: leasedSubmissionId,
             p_lease_token: ingestionLeaseToken
           });
           if (releaseError) {
             console.error(
-              `Failed to release autograder ingestion lease for submission ${ingestionLeaseSubmissionId}:`,
+              `Failed to release autograder ingestion lease for submission ${leasedSubmissionId}:`,
               releaseError
             );
             Sentry.captureException(releaseError, scope);
           }
         } catch (releaseErr) {
           console.error(
-            `Exception releasing autograder ingestion lease for submission ${ingestionLeaseSubmissionId}:`,
+            `Exception releasing autograder ingestion lease for submission ${leasedSubmissionId}:`,
             releaseErr
           );
           Sentry.captureException(releaseErr, scope);
-        } finally {
-          endIngestionLease();
         }
       }
-    }
+    });
     throw err;
   }
 }

@@ -113,3 +113,165 @@ export function shouldDeleteUnfinishedSubmission({
   if (submissionId !== createdSubmissionId) return false;
   return !isRetryableSubmissionError(errorStatus);
 }
+
+export type ReloadedAutograderValidation = { ok: true; expectedFiles: string[] } | { ok: false; problem: string };
+
+/**
+ * Re-validates the reloaded autograder row immediately after fetching it from the database,
+ * BEFORE file ingestion and submission activation (#1288).
+ *
+ * Returns the sanitized submission file patterns from `expectedSubmissionPatterns()` so
+ * ingestion and preflight validation agree on malformed configs (e.g. `files: {}` alongside
+ * valid `testFiles`).
+ */
+export function validateReloadedAutograderConfig(
+  row: AutograderSetupRow | null | undefined,
+  { isRegressionRerun, isE2ERun }: { isRegressionRerun: boolean; isE2ERun: boolean }
+): ReloadedAutograderValidation {
+  if (!row) {
+    return { ok: false, problem: "Grader config not found" };
+  }
+  if (isRegressionRerun) {
+    if (!row.grader_repo) {
+      return {
+        ok: false,
+        problem:
+          "This assignment is not configured to use an autograder. Please let your instructor know that there is no grader repo configured for this assignment."
+      };
+    }
+    return { ok: true, expectedFiles: [] };
+  }
+  const problem = autograderSetupProblem(row, { requireGraderRepo: !isE2ERun });
+  if (problem) {
+    return { ok: false, problem };
+  }
+  return { ok: true, expectedFiles: expectedSubmissionPatterns(row.config) };
+}
+
+/**
+ * Pre-insert setup guard for new submissions (#1288).
+ *
+ * When the autograder cannot grade this run, rejects before `create_submission_with_ingestion_lease`
+ * and consumes an eligible manual staff trigger (since this exit precedes `startCheckRun`).
+ * Returns the rejection message (caller throws UserVisibleError(..., 400)), or null to proceed.
+ */
+export async function guardAutograderSetupBeforeInsert({
+  row,
+  isE2ERun,
+  e2eMockGithub,
+  isRegressionRerun,
+  isStagedSubmission,
+  checkRunId,
+  staffTriggeredBy,
+  onRejected,
+  consumeTrigger
+}: {
+  row: AutograderSetupRow | null | undefined;
+  isE2ERun: boolean;
+  e2eMockGithub: boolean;
+  isRegressionRerun: boolean;
+  isStagedSubmission: boolean;
+  checkRunId: number | undefined;
+  staffTriggeredBy: string | null;
+  onRejected?: () => void;
+  consumeTrigger: (checkRunId: number, triggeredBy: string) => Promise<void>;
+}): Promise<string | null> {
+  if (isE2ERun && e2eMockGithub) {
+    return null;
+  }
+  const setupProblem = autograderSetupProblem(row, { requireGraderRepo: !isE2ERun });
+  if (!setupProblem) {
+    return null;
+  }
+  onRejected?.();
+  if (checkRunId && !isE2ERun && !isRegressionRerun && staffTriggeredBy !== null && !isStagedSubmission) {
+    await consumeTrigger(checkRunId, staffTriggeredBy);
+  }
+  return setupProblem;
+}
+
+/**
+ * Catch-block orchestration for autograder-create-submission (#1288):
+ *   1. Re-verify ingestion lease ownership so a stalled worker never deletes or attaches errors
+ *      to a replacement worker's row.
+ *   2. If this run inserted the submission and failed with a terminal error while still holding
+ *      the lease, delete the unfinished submission BEFORE recording `workflow_run_error`.
+ *   3. Record `workflow_run_error` unless suppressed (e.g. lease contention or lost ownership).
+ *   4. In `finally`, release the lease if it is still claimed (retryable error, reused row, or
+ *      cleanup failure).
+ */
+export async function runFailureCleanupAndRecordError({
+  createdSubmissionId,
+  errorStatus,
+  initialSkipWorkflowRunError,
+  getSubmissionId,
+  clearSubmissionId,
+  isLeaseClaimed,
+  getLeaseSubmissionId,
+  endLease,
+  renewLease,
+  onBeforeCleanup,
+  cleanUpRejectedSubmission,
+  recordError,
+  releaseLease
+}: {
+  createdSubmissionId: number | undefined;
+  errorStatus: number | undefined;
+  initialSkipWorkflowRunError: boolean;
+  getSubmissionId: () => number | undefined;
+  clearSubmissionId: () => void;
+  isLeaseClaimed: () => boolean;
+  getLeaseSubmissionId: () => number | undefined;
+  endLease: () => void;
+  renewLease: (submissionId: number) => Promise<{ stillOwned: boolean; error: unknown }>;
+  onBeforeCleanup?: () => void;
+  cleanUpRejectedSubmission: (submissionId: number) => Promise<void>;
+  recordError: () => Promise<void>;
+  releaseLease: (submissionId: number) => Promise<void>;
+}): Promise<void> {
+  let skipWorkflowRunError = initialSkipWorkflowRunError;
+  try {
+    const leasedId = getLeaseSubmissionId();
+    if (isLeaseClaimed() && leasedId !== undefined && getSubmissionId() === leasedId) {
+      try {
+        const { stillOwned, error: renewErr } = await renewLease(leasedId);
+        if (!renewErr && !stillOwned) {
+          // Ownership was definitively lost to a replacement worker (or completed); suppress
+          // recording a stale unattached workflow_run_error that the winning worker cannot clear.
+          clearSubmissionId();
+          endLease();
+          skipWorkflowRunError = true;
+        } else if (renewErr) {
+          clearSubmissionId();
+        }
+      } catch {
+        clearSubmissionId();
+      }
+    }
+    if (
+      createdSubmissionId !== undefined &&
+      shouldDeleteUnfinishedSubmission({
+        createdSubmissionId,
+        submissionId: getSubmissionId(),
+        leaseClaimed: isLeaseClaimed(),
+        leaseSubmissionId: getLeaseSubmissionId(),
+        errorStatus
+      })
+    ) {
+      onBeforeCleanup?.();
+      await cleanUpRejectedSubmission(createdSubmissionId);
+    }
+    if (!skipWorkflowRunError) {
+      await recordError();
+    }
+  } finally {
+    const leasedId = getLeaseSubmissionId();
+    if (isLeaseClaimed() && leasedId !== undefined) {
+      try {
+        await releaseLease(leasedId);
+      } finally {
+        endLease();
+      }
+    }
+  }
+}

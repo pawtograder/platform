@@ -10,7 +10,10 @@
  */
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
-import AutograderConfiguration, { isUniqueViolation } from "@/components/ui/autograder-configuration";
+import AutograderConfiguration, {
+  isUniqueViolation,
+  REGRESSION_TEST_UNIQUE_CONSTRAINT
+} from "@/components/ui/autograder-configuration";
 import { toaster } from "@/components/ui/toaster";
 
 type Row = { id: number; autograder_id: number; repository: string };
@@ -133,6 +136,21 @@ describe("isUniqueViolation", () => {
     expect(isUniqueViolation({ statusCode: 23505 })).toBe(true);
   });
 
+  it("narrows to a specific constraint name when provided", () => {
+    expect(isUniqueViolation(UNIQUE_VIOLATION, REGRESSION_TEST_UNIQUE_CONSTRAINT)).toBe(true);
+    expect(
+      isUniqueViolation(
+        {
+          code: "23505",
+          statusCode: 23505,
+          message: 'duplicate key value violates unique constraint "autograder_regression_test_pkey"'
+        },
+        REGRESSION_TEST_UNIQUE_CONSTRAINT
+      )
+    ).toBe(false);
+    expect(isUniqueViolation({ code: "23505" }, REGRESSION_TEST_UNIQUE_CONSTRAINT)).toBe(false);
+  });
+
   it("rejects other errors", () => {
     expect(isUniqueViolation({ code: "23503", statusCode: 23503 })).toBe(false);
     expect(isUniqueViolation({ code: "42501" })).toBe(false);
@@ -198,6 +216,29 @@ describe("saving a regression test another tab already added (#1276)", () => {
 
     expect(toaster.error).not.toHaveBeenCalled();
     expect(toaster.info).toHaveBeenCalledWith(expect.objectContaining({ title: "2 repositories were already added" }));
+  });
+
+  it("reports an unrelated 23505 constraint violation as an error rather than already added", async () => {
+    const unrelatedUniqueViolation = {
+      code: "23505",
+      statusCode: 23505,
+      message: 'duplicate key value violates unique constraint "autograder_regression_test_pkey"'
+    };
+    mockCreate.mockReset().mockRejectedValue(unrelatedUniqueViolation);
+    mockRefetch.mockImplementation(refetchReturning([]));
+    renderConfig();
+
+    await click(screen.getByText("org/student-a"));
+    await click(saveButton());
+
+    expect(toaster.info).not.toHaveBeenCalled();
+    expect(toaster.error).toHaveBeenCalledTimes(1);
+    expect(toaster.error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Failed to save a regression test change",
+        description: "This was already saved or conflicts with existing data. Refresh the page and try again."
+      })
+    );
   });
 });
 

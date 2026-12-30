@@ -30,8 +30,7 @@
 --      (lib/assignmentRepoReadiness.ts) reports the autograder as not set up instead of "Ready for
 --      students". The other keys are unchanged.
 --
--- Step 1 uses public.merge_autograder_regression_test(from_id, into_id), which only merges rows of
--- the same repository.
+-- Step 1 deduplicates inline inside the migration's DO block, leaving no helper function in public.
 --
 -- The Autograder page treats a 23505 on insert as "already added"
 -- (components/ui/autograder-configuration.tsx).
@@ -40,55 +39,23 @@
 -- row's id. If the row was deleted here, autograder-submit-feedback rejects the report as an unknown
 -- regression test; the next regression run uses the kept row.
 
--- Moves every row that references regression test p_from_id to p_into_id, then deletes p_from_id.
--- The referencing columns are found in pg_constraint (every single-column foreign key to
--- autograder_regression_test(id)), so a foreign key added later is moved too.
-CREATE OR REPLACE FUNCTION public.merge_autograder_regression_test(p_from_id bigint, p_into_id bigint)
-RETURNS void
-LANGUAGE plpgsql
-SET search_path = public, pg_temp
-AS $function$
-DECLARE
-  v_fk record;
-  v_moved bigint;
-BEGIN
-  IF p_from_id IS NULL OR p_into_id IS NULL OR p_from_id = p_into_id THEN
-    RETURN;
-  END IF;
-  FOR v_fk IN
-    SELECT c.conrelid::regclass AS referencing_table, a.attname AS referencing_column
-    FROM pg_catalog.pg_constraint c
-    JOIN pg_catalog.pg_attribute a
-      ON a.attrelid = c.conrelid
-     AND a.attnum = c.conkey[1]
-    WHERE c.contype = 'f'
-      AND c.confrelid = 'public.autograder_regression_test'::regclass
-      AND array_length(c.conkey, 1) = 1
-  LOOP
-    EXECUTE format('UPDATE %s SET %I = $1 WHERE %I = $2', v_fk.referencing_table, v_fk.referencing_column, v_fk.referencing_column)
-      USING p_into_id, p_from_id;
-    GET DIAGNOSTICS v_moved = ROW_COUNT;
-    IF v_moved > 0 THEN
-      RAISE NOTICE 'Moved % row(s) of %.% from regression test % to %',
-        v_moved, v_fk.referencing_table, v_fk.referencing_column, p_from_id, p_into_id;
-    END IF;
-  END LOOP;
-  DELETE FROM public.autograder_regression_test WHERE id = p_from_id;
-END
-$function$;
-
--- Called by this migration and by assignment_before_update (SECURITY DEFINER, so it runs as the
--- owner). No client calls it.
-REVOKE ALL ON FUNCTION public.merge_autograder_regression_test(bigint, bigint) FROM public, anon, authenticated;
+SET LOCAL lock_timeout = '5s';
 
 DO $$
 DECLARE
   v_dup record;
+  v_fk record;
+  v_moved bigint;
   v_deleted bigint := 0;
 BEGIN
-  -- Inside the DO block so the lock holds for the whole statement even when the migration runner
-  -- does not wrap the file in a transaction.
-  LOCK TABLE public.autograder_regression_test IN ACCESS EXCLUSIVE MODE;
+  -- Set locally inside the DO block as well so lock_timeout applies both under
+  -- migrate.sh (--single-transaction) and under autocommit runners (e.g. supabase start).
+  SET LOCAL lock_timeout = '5s';
+
+  -- SHARE ROW EXCLUSIVE blocks concurrent INSERT/UPDATE/DELETE (preventing new duplicates
+  -- while we merge and delete existing ones) while still allowing concurrent SELECT reads.
+  -- Kept inside the DO block so autocommit runners never fail with SQLSTATE 25P01.
+  LOCK TABLE public.autograder_regression_test IN SHARE ROW EXCLUSIVE MODE;
 
   FOR v_dup IN
     SELECT ranked.id AS duplicate_id, ranked.keep_id
@@ -103,7 +70,33 @@ BEGIN
     ) ranked
     WHERE ranked.id <> ranked.keep_id
   LOOP
-    PERFORM public.merge_autograder_regression_test(v_dup.duplicate_id, v_dup.keep_id);
+    FOR v_fk IN
+      SELECT n.nspname AS referencing_schema, cls.relname AS referencing_table, a.attname AS referencing_column
+      FROM pg_catalog.pg_constraint c
+      JOIN pg_catalog.pg_class cls ON cls.oid = c.conrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = cls.relnamespace
+      JOIN pg_catalog.pg_attribute a
+        ON a.attrelid = c.conrelid
+       AND a.attnum = c.conkey[1]
+      WHERE c.contype = 'f'
+        AND c.confrelid = 'public.autograder_regression_test'::regclass
+        AND array_length(c.conkey, 1) = 1
+    LOOP
+      EXECUTE format(
+        'UPDATE %I.%I SET %I = $1 WHERE %I = $2',
+        v_fk.referencing_schema,
+        v_fk.referencing_table,
+        v_fk.referencing_column,
+        v_fk.referencing_column
+      ) USING v_dup.keep_id, v_dup.duplicate_id;
+      GET DIAGNOSTICS v_moved = ROW_COUNT;
+      IF v_moved > 0 THEN
+        RAISE NOTICE 'Moved % row(s) of %.%.% from regression test % to %',
+          v_moved, v_fk.referencing_schema, v_fk.referencing_table, v_fk.referencing_column, v_dup.duplicate_id, v_dup.keep_id;
+      END IF;
+    END LOOP;
+
+    DELETE FROM public.autograder_regression_test WHERE id = v_dup.duplicate_id;
     v_deleted := v_deleted + 1;
   END LOOP;
   RAISE NOTICE 'Removed % duplicate autograder_regression_test row(s)', v_deleted;
@@ -114,8 +107,14 @@ BEGIN
     WHERE conrelid = 'public.autograder_regression_test'::regclass
       AND conname = 'autograder_regression_test_autograder_id_repository_key'
   ) THEN
+    -- Build the unique index first (only needs SHARE lock, subsumed by SHARE ROW EXCLUSIVE, so
+    -- concurrent SELECTs stay unblocked), then attach it as the unique constraint so ACCESS
+    -- EXCLUSIVE is held only for the metadata catalog swap.
+    CREATE UNIQUE INDEX IF NOT EXISTS autograder_regression_test_autograder_id_repository_key
+      ON public.autograder_regression_test (autograder_id, repository);
     ALTER TABLE public.autograder_regression_test
-      ADD CONSTRAINT autograder_regression_test_autograder_id_repository_key UNIQUE (autograder_id, repository);
+      ADD CONSTRAINT autograder_regression_test_autograder_id_repository_key
+      UNIQUE USING INDEX autograder_regression_test_autograder_id_repository_key;
   END IF;
 END;
 $$;
@@ -132,7 +131,7 @@ AS $function$
 BEGIN
   CASE TG_OP
   WHEN 'UPDATE' THEN
-    IF OLD.template_repo IS NOT NULL AND OLD.template_repo != NEW.template_repo THEN
+    IF OLD.template_repo IS NOT NULL AND NEW.template_repo IS NOT NULL AND OLD.template_repo != NEW.template_repo THEN
       BEGIN
         UPDATE public.autograder_regression_test art
            SET repository = NEW.template_repo
@@ -149,9 +148,9 @@ BEGIN
       INSERT INTO public.autograder_regression_test (repository, autograder_id)
       VALUES (NEW.template_repo, NEW.id)
       ON CONFLICT (autograder_id, repository) DO NOTHING;
-    ELSIF OLD.template_repo IS NOT NULL AND NEW.template_repo IS NULL THEN
-      DELETE FROM public.autograder_regression_test
-       WHERE repository = NEW.template_repo AND autograder_id = NEW.id;
+    -- Clearing template_repo to NULL intentionally leaves any existing regression test row in
+    -- place (the previous WHERE repository = NEW.template_repo never matched when NULL, and
+    -- deleting a row referenced by grader_results/submission_artifacts would fail its NO ACTION FK).
     END IF;
     RETURN NEW;
   ELSE
