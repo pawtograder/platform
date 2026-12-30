@@ -1,16 +1,24 @@
 import {
+  addNoSubmissionPenalty,
   addNoSubmissionPenaltyPart,
   appendNoSubmissionPenaltyPartToYaml,
+  appendNoSubmissionPenaltyToYaml,
   buildNoSubmissionPenaltyPart,
   findCriteriaWithTooFewPlainChecks,
   findMissingNoSubmissionPenalty,
+  findRequiredAnnotationChecks,
+  hasRequiredAnnotationChecks,
   hasTooFewPlainChecks,
   isDeductFromTotalCriterion,
+  isRequiredAnnotationCheck,
   maxPointsForCheck,
   NO_SUBMISSION_PART_NAME,
+  noSubmissionPenaltyPlanFromYaml,
   noSubmissionPenaltyPointsFromYaml,
   noSubmissionPenaltyPointsOrThrow,
   plainCheckCount,
+  REQUIRED_ANNOTATION_CHECK_REASON,
+  requiredAnnotationChecksMessage,
   TOO_FEW_PLAIN_CHECKS_REASON,
   tooFewPlainChecksFix,
   tooFewPlainChecksMessage,
@@ -364,6 +372,183 @@ describe("findMissingNoSubmissionPenalty part grading modes", () => {
     const r = rubric([part([deductFromTotal(10, [check({ id: 9, points: 10 })])], { is_assign_to_student: true })]);
     expect(findMissingNoSubmissionPenalty(r)).toBeNull();
   });
+
+  // Codex P1: summing multiple assign_to_student parts into one shared penalty deducts more than
+  // any student starts with (e.g. two 10-pt parts -> 20-pt shared penalty eats 10 autograder pts).
+  it("scopes penalties inside each assign_to_student part on a group assignment instead of summing into a shared penalty", () => {
+    const r = rubric([
+      part([deductFromTotal(10)], { id: 1, name: "Member A", is_assign_to_student: true }),
+      part([deductFromTotal(10)], { id: 2, name: "Member B", is_assign_to_student: true })
+    ]);
+    const missing = findMissingNoSubmissionPenalty(r, { isGroupAssignment: true })!;
+    expect(missing).not.toBeNull();
+    // Each student starts with at most 10 manual points, never 20.
+    expect(missing.uncoveredPoints).toBe(10);
+    expect(missing.penaltyPoints).toBe(0);
+    expect(missing.assignToStudentPenalties).toEqual([
+      { partIndex: 0, partName: "Member A", uncoveredPoints: 10, penaltyPoints: 10 },
+      { partIndex: 1, partName: "Member B", uncoveredPoints: 10, penaltyPoints: 10 }
+    ]);
+
+    const updated = addNoSubmissionPenalty(r, missing);
+    // No shared "No submission" part added; each assigned part gets its own 10-pt criterion.
+    expect(updated.rubric_parts).toHaveLength(2);
+    expect(updated.rubric_parts[0].rubric_criteria.at(-1)).toMatchObject({
+      name: "No submission",
+      is_deduction_only: true,
+      total_points: 10
+    });
+    expect(updated.rubric_parts[1].rubric_criteria.at(-1)).toMatchObject({
+      name: "No submission",
+      is_deduction_only: true,
+      total_points: 10
+    });
+    expect(findMissingNoSubmissionPenalty(updated, { isGroupAssignment: true })).toBeNull();
+  });
+
+  it("splits shared + assign_to_student penalties on a mixed group rubric without over-deducting", () => {
+    const r = rubric([
+      part([deductFromTotal(8)], { id: 1, name: "Shared" }),
+      part([deductFromTotal(10)], { id: 2, name: "Member A", is_assign_to_student: true }),
+      part([deductFromTotal(4)], { id: 3, name: "Member B", is_assign_to_student: true })
+    ]);
+    const missing = findMissingNoSubmissionPenalty(r, { isGroupAssignment: true })!;
+    expect(missing.uncoveredPoints).toBe(18);
+    expect(missing.penaltyPoints).toBe(8);
+    expect(missing.assignToStudentPenalties).toEqual([
+      { partIndex: 1, partName: "Member A", uncoveredPoints: 10, penaltyPoints: 10 },
+      { partIndex: 2, partName: "Member B", uncoveredPoints: 4, penaltyPoints: 4 }
+    ]);
+
+    const updated = addNoSubmissionPenalty(r, missing);
+    expect(updated.rubric_parts).toHaveLength(4);
+    expect(updated.rubric_parts[1].rubric_criteria.at(-1)?.total_points).toBe(10);
+    expect(updated.rubric_parts[2].rubric_criteria.at(-1)?.total_points).toBe(4);
+    expect(updated.rubric_parts[3]).toMatchObject({ name: NO_SUBMISSION_PART_NAME, is_assign_to_student: false });
+    expect(updated.rubric_parts[3].rubric_criteria[0].total_points).toBe(8);
+    expect(findMissingNoSubmissionPenalty(updated, { isGroupAssignment: true })).toBeNull();
+  });
+
+  it("counts a penalty-only criterion inside an assign_to_student part as covering only that part", () => {
+    const r = rubric([
+      part([deductFromTotal(10), penaltyOnly(10, [check({ id: 9, points: 10 })])], {
+        id: 1,
+        name: "Member A",
+        is_assign_to_student: true
+      }),
+      part([deductFromTotal(10)], { id: 2, name: "Member B", is_assign_to_student: true })
+    ]);
+    const missing = findMissingNoSubmissionPenalty(r, { isGroupAssignment: true })!;
+    expect(missing.penaltyPoints).toBe(0);
+    expect(missing.assignToStudentPenalties).toEqual([
+      { partIndex: 1, partName: "Member B", uncoveredPoints: 10, penaltyPoints: 10 }
+    ]);
+  });
+
+  it("sums assign_to_student parts into one shared penalty on an individual assignment (sole submitter owns all parts)", () => {
+    const r = rubric([
+      part([deductFromTotal(10)], { id: 1, name: "Part A", is_assign_to_student: true }),
+      part([deductFromTotal(10)], { id: 2, name: "Part B", is_assign_to_student: true })
+    ]);
+    const missing = findMissingNoSubmissionPenalty(r, { isGroupAssignment: false })!;
+    expect(missing.uncoveredPoints).toBe(20);
+    expect(missing.penaltyPoints).toBe(20);
+    expect(missing.assignToStudentPenalties).toEqual([]);
+  });
+
+  it("includes is_individual_grading parts in the shared penalty because every group member starts with them", () => {
+    const r = rubric([
+      part([deductFromTotal(8)], { id: 1, name: "Shared" }),
+      part([deductFromTotal(5)], { id: 2, name: "Individual", is_individual_grading: true })
+    ]);
+    const missing = findMissingNoSubmissionPenalty(r, { isGroupAssignment: true })!;
+    expect(missing.uncoveredPoints).toBe(13);
+    expect(missing.penaltyPoints).toBe(13);
+    expect(missing.assignToStudentPenalties).toEqual([]);
+  });
+});
+
+// Codex P2: individually required annotation checks block completion even when plain checks meet
+// min_checks_per_submission (computeRubricGradingCompletion checks missing_required_checks separately).
+describe("individually required annotation checks (#1289)", () => {
+  it("flags an annotation check marked is_required even with no min_checks_per_submission", () => {
+    const reqAnn = annotation({ name: "Cite line", is_required: true });
+    const c = criterion({ min_checks_per_submission: null, rubric_checks: [reqAnn] });
+    expect(isRequiredAnnotationCheck(reqAnn)).toBe(true);
+    expect(hasTooFewPlainChecks(c)).toBe(false);
+    expect(hasRequiredAnnotationChecks(c)).toBe(true);
+  });
+
+  it("still flags an individually required annotation check even after adding enough plain checks", () => {
+    const reqAnn = annotation({ id: 1, name: "Line note", is_required: true });
+    const plain = check({ id: 2, name: "Not attempted", is_annotation: false, is_required: false });
+    const c = criterion({ min_checks_per_submission: 1, rubric_checks: [reqAnn, plain] });
+    expect(hasTooFewPlainChecks(c)).toBe(false);
+    expect(hasRequiredAnnotationChecks(c)).toBe(true);
+    const msg = requiredAnnotationChecksMessage(c);
+    expect(msg).toContain('"Line note"');
+    expect(msg).toContain(REQUIRED_ANNOTATION_CHECK_REASON);
+    expect(msg).toMatch(/cannot satisfy it/i);
+  });
+
+  it("does not flag plain required checks or optional annotation checks", () => {
+    const c = criterion({
+      rubric_checks: [
+        check({ id: 1, is_annotation: false, is_required: true }),
+        annotation({ id: 2, is_required: false })
+      ]
+    });
+    expect(hasRequiredAnnotationChecks(c)).toBe(false);
+  });
+
+  it("locates every individually required annotation check in rubric order", () => {
+    const r = rubric([
+      part(
+        [
+          criterion({
+            name: "Style",
+            rubric_checks: [
+              check({ id: 1, name: "Plain", is_required: true }),
+              annotation({ id: 2, name: "Docstring note", is_required: true })
+            ]
+          })
+        ],
+        { name: "Code" }
+      ),
+      part(
+        [
+          criterion({
+            name: "Design",
+            rubric_checks: [annotation({ id: 3, name: "", is_required: true })]
+          })
+        ],
+        { name: "Arch" }
+      )
+    ]);
+    expect(findRequiredAnnotationChecks(r)).toEqual([
+      {
+        partIndex: 0,
+        criterionIndex: 0,
+        partName: "Code",
+        criterionName: "Style",
+        path: "parts[0].criteria[0]",
+        checkIndex: 1,
+        checkName: "Docstring note",
+        checkPath: "parts[0].criteria[0].checks[1]"
+      },
+      {
+        partIndex: 1,
+        criterionIndex: 0,
+        partName: "Arch",
+        criterionName: "Design",
+        path: "parts[1].criteria[0]",
+        checkIndex: 0,
+        checkName: "",
+        checkPath: "parts[1].criteria[0].checks[0]"
+      }
+    ]);
+    expect(requiredAnnotationChecksMessage(r.rubric_parts[1].rubric_criteria[0])).toContain('"Check 1"');
+  });
 });
 
 // Codex P2: the Add button re-sizes the penalty from the live draft, not the debounced banner value.
@@ -524,5 +709,50 @@ parts:
     ["a number", "name: R\nparts: 3\n"]
   ])("rejects parts that is %s instead of replacing it", (_label, src) => {
     expect(() => appendNoSubmissionPenaltyPartToYaml(src, 3)).toThrow(/`parts` must be a list/);
+  });
+
+  it("appends scoped penalties inside each assign_to_student part in YAML and leaves comments intact", () => {
+    const splitYaml = `# group split rubric
+name: Split
+parts:
+  - name: Member A # part A comment
+    is_assign_to_student: true
+    criteria:
+      - name: Work A
+        is_additive: false
+        total_points: 10
+        checks:
+          - name: Bug A
+            is_annotation: true
+            max_annotations: 2
+            points: 2
+  - name: Member B
+    is_assign_to_student: true
+    criteria:
+      - name: Work B
+        is_additive: false
+        total_points: 10
+        checks:
+          - name: Bug B
+            is_annotation: true
+            max_annotations: 2
+            points: 2
+`;
+    const plan = noSubmissionPenaltyPlanFromYaml(splitYaml, { isGroupAssignment: true });
+    expect(plan.penaltyPoints).toBe(0);
+    expect(plan.assignToStudentPenalties).toHaveLength(2);
+    const out = appendNoSubmissionPenaltyToYaml(splitYaml, plan);
+    expect(out).toContain("# group split rubric");
+    expect(out).toContain("# part A comment");
+    const { rubric: parsed, warnings } = YamlRubricToHydratedRubric(YAML.parse(out) as YmlRubricType, {
+      assignment_id: 1,
+      is_private: false,
+      review_round: "grading-review"
+    });
+    expect(warnings).toEqual([]);
+    expect(parsed.rubric_parts).toHaveLength(2);
+    expect(parsed.rubric_parts[0].rubric_criteria.map((c) => c.name)).toEqual(["Work A", "No submission"]);
+    expect(parsed.rubric_parts[1].rubric_criteria.map((c) => c.name)).toEqual(["Work B", "No submission"]);
+    expect(findMissingNoSubmissionPenalty(parsed, { isGroupAssignment: true })).toBeNull();
   });
 });

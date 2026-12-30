@@ -1,5 +1,5 @@
 import { YamlRubricToHydratedRubric } from "@/lib/rubric/parse";
-import { hydratedRubricPartToYamlRubric } from "@/lib/rubric/serialize";
+import { hydratedRubricCriteriaToYamlRubric, hydratedRubricPartToYamlRubric } from "@/lib/rubric/serialize";
 import * as YAML from "yaml";
 import type {
   HydratedRubric,
@@ -15,7 +15,8 @@ import type {
  * anyway" stub, an upload that never finished, or a submission missing the file a check targets).
  */
 
-type CheckShape = Pick<HydratedRubricCheck, "is_annotation" | "points" | "data">;
+type CheckShape = Pick<HydratedRubricCheck, "is_annotation" | "points" | "data"> &
+  Partial<Pick<HydratedRubricCheck, "name" | "is_required">>;
 type CriterionShape = Pick<
   HydratedRubricCriteria,
   "name" | "is_additive" | "is_deduction_only" | "total_points" | "min_checks_per_submission"
@@ -32,6 +33,29 @@ type RubricShape = {
 /** A check a grader can apply to a submission with no files: anything that isn't an annotation. */
 function isPlainCheck(check: Pick<HydratedRubricCheck, "is_annotation">): boolean {
   return !check.is_annotation;
+}
+
+/**
+ * True when an annotation check is individually marked `is_required: true`.
+ *
+ * `computeRubricGradingCompletion` checks `missing_required_checks` independently of
+ * `min_checks_per_submission`, so adding a plain checkbox to the same criterion cannot satisfy an
+ * individually required annotation check on an empty submission.
+ */
+export function isRequiredAnnotationCheck(
+  check: Pick<HydratedRubricCheck, "is_annotation"> & { is_required?: boolean | null }
+): boolean {
+  return Boolean(check.is_annotation && check.is_required);
+}
+
+/** Individually required annotation checks on a criterion. */
+export function requiredAnnotationChecks(criterion: Pick<CriterionShape, "rubric_checks">): CheckShape[] {
+  return (criterion.rubric_checks ?? []).filter(isRequiredAnnotationCheck);
+}
+
+/** True when a criterion has at least one annotation check independently marked `is_required: true`. */
+export function hasRequiredAnnotationChecks(criterion: Pick<CriterionShape, "rubric_checks">): boolean {
+  return requiredAnnotationChecks(criterion).length > 0;
 }
 
 /** How many checks on the criterion a grader can apply to a submission with no files. */
@@ -83,6 +107,23 @@ export function tooFewPlainChecksMessage(criterion: CriterionShape): string {
   return `This criterion ${problem} ${TOO_FEW_PLAIN_CHECKS_REASON} ${tooFewPlainChecksFix(minChecks)}`;
 }
 
+/** Why individually required annotation checks block completion even with plain alternatives. */
+export const REQUIRED_ANNOTATION_CHECK_REASON =
+  "An individually required annotation check must itself be applied to complete a review, so adding a plain checkbox to the same criterion cannot satisfy it. On an empty submission (or one missing the target file), there is nothing to annotate, so the review can never be completed.";
+
+/** Criterion-card message for individually required annotation checks. */
+export function requiredAnnotationChecksMessage(criterion: CriterionShape): string {
+  const checks = (criterion.rubric_checks ?? [])
+    .map((ch, idx) => ({ ch, idx }))
+    .filter(({ ch }) => isRequiredAnnotationCheck(ch));
+  const names = checks.map(({ ch, idx }) => `"${ch.name || `Check ${idx + 1}`}"`);
+  const lead =
+    names.length === 1
+      ? `Check ${names[0]} is an annotation marked Required.`
+      : `Checks ${names.join(", ")} are annotations marked Required.`;
+  return `${lead} ${REQUIRED_ANNOTATION_CHECK_REASON} Make ${names.length === 1 ? "it" : "them"} optional (uncheck Required) or change ${names.length === 1 ? "it" : "them"} to a plain checkbox if empty submissions should be completable.`;
+}
+
 export type CriterionLocation = {
   partIndex: number;
   criterionIndex: number;
@@ -96,6 +137,13 @@ export type TooFewPlainChecksCriterion = CriterionLocation & {
   minChecks: number;
   plainChecks: number;
   totalChecks: number;
+};
+
+export type RequiredAnnotationCheck = CriterionLocation & {
+  checkIndex: number;
+  checkName: string;
+  /** Same path format as `validateRubric`, e.g. `parts[0].criteria[1].checks[0]`. */
+  checkPath: string;
 };
 
 function locate(
@@ -138,6 +186,25 @@ export function findCriteriaWithTooFewPlainChecks(
   return found;
 }
 
+/** Every annotation check independently marked `is_required: true`, in rubric order. */
+export function findRequiredAnnotationChecks(rubric: RubricShape | undefined | null): RequiredAnnotationCheck[] {
+  if (!rubric) return [];
+  const found: RequiredAnnotationCheck[] = [];
+  locate(rubric, (criterion, loc) => {
+    (criterion.rubric_checks ?? []).forEach((check, checkIndex) => {
+      if (isRequiredAnnotationCheck(check)) {
+        found.push({
+          ...loc,
+          checkIndex,
+          checkName: check.name ?? "",
+          checkPath: `${loc.path}.checks[${checkIndex}]`
+        });
+      }
+    });
+  });
+  return found;
+}
+
 /** "Deduct from total": students start at `total_points` and applied checks subtract from it. */
 export function isDeductFromTotalCriterion(criterion: CriterionShape): boolean {
   return !criterion.is_additive && !criterion.is_deduction_only && (criterion.total_points ?? 0) > 0;
@@ -156,18 +223,49 @@ export function maxPointsForCheck(check: Pick<HydratedRubricCheck, "points" | "d
   return check.points ?? 0;
 }
 
+export type AssignToStudentPartPenalty = {
+  partIndex: number;
+  partName: string;
+  uncoveredPoints: number;
+  /** Combined `total_points` of all Deduct from total criteria in this assign-to-student part. */
+  penaltyPoints: number;
+};
+
 export type MissingNoSubmissionPenalty = {
   /** The deduct-from-total criteria no plain check can zero, so an empty submission keeps them. */
   criteria: Array<CriterionLocation & { totalPoints: number }>;
-  /** Their combined `total_points`. */
+  /**
+   * Per-student worst-case uncovered Deduct from total points: shared + individual uncovered
+   * points plus the largest uncovered `is_assign_to_student` part (or the sum of all parts on an
+   * individual assignment).
+   */
   uncoveredPoints: number;
   /**
-   * The size of the "No submission" check to add: the combined `total_points` of EVERY Deduct
-   * from total criterion, including ones a plain check on the criterion could zero. Graders are
-   * told that applying "No submission" zeroes an empty submission, so it must not rely on them
-   * also finding and applying each criterion's own zeroing check.
+   * Size of the shared standard-part "No submission" check to add: the combined `total_points` of
+   * every Deduct from total criterion that every student receives (standard + `is_individual_grading`
+   * parts, plus `is_assign_to_student` parts on an individual assignment). On a group assignment,
+   * `is_assign_to_student` parts are excluded so a shared penalty never deducts more than a single
+   * student's manual credit and eats autograder points; they are covered per-part via
+   * `assignToStudentPenalties` instead. Zero when only `is_assign_to_student` parts need coverage.
    */
   penaltyPoints: number;
+  /**
+   * Per-part "No submission" penalty criteria to add inside each uncovered `is_assign_to_student`
+   * part on a group assignment, scoped so each penalty deducts only from the student assigned that
+   * part.
+   */
+  assignToStudentPenalties: AssignToStudentPartPenalty[];
+};
+
+export type NoSubmissionPenaltyOptions = {
+  /**
+   * Whether this assignment allows groups (default `true`, matching `computeRubricPointsBreakdown`).
+   * On an individual assignment (`false`), the sole submitter owns every `is_assign_to_student`
+   * part, so all parts share one penalty scope. On a group assignment (`true`), each
+   * `is_assign_to_student` part is scoped to one group member and must not be summed into a single
+   * shared penalty (which would deduct more than any member starts with and eat autograder points).
+   */
+  isGroupAssignment?: boolean;
 };
 
 /**
@@ -179,50 +277,127 @@ export type MissingNoSubmissionPenalty = {
  * submission has nothing to annotate:
  *
  * - a check on the criterion itself worth at least its `total_points`; or
- * - a "Penalty only" check worth at least the combined total of the criteria not covered above,
- *   on a criterion whose `total_points` (the penalty floor) is at least as large too, in a standard
- *   part. A check in an `is_assign_to_student` part only counts against the one student it is
- *   assigned to, and one in an `is_individual_grading` part against the one student it is applied
- *   for, so on a group submission neither zeroes the credit every member shares.
+ * - a "Penalty only" check worth at least the combined total of the uncovered criteria in its
+ *   scope, on a criterion whose `total_points` (the penalty floor) is at least as large too:
+ *   - For standard and `is_individual_grading` parts (which every group member receives in
+ *     `_submission_review_recompute_scores`), the covering penalty must live in a standard part.
+ *     A check in an `is_assign_to_student` or `is_individual_grading` part only lowers one
+ *     student's score, so it cannot cover shared credit.
+ *   - On a group assignment, each `is_assign_to_student` part is evaluated in its own scope: a
+ *     penalty-only check inside that part covers that part's Deduct from total criteria without
+ *     risking over-deducting other group members or eating autograder points. Summing multiple
+ *     `is_assign_to_student` parts into one shared penalty would deduct more than any single
+ *     member starts with (e.g. two 10-pt assigned parts -> -20 shared penalty against +10 manual
+ *     credit per member, eating 10 autograder points).
  *
- * Returns null when there is nothing to cover or the rubric already covers it. When it doesn't,
- * `penaltyPoints` sizes the check to add to all Deduct from total credit, so that one check alone
- * zeroes an empty submission (CS 3100 A4 uses a single 66-point "No submission" check). The submission
- * review score is floored at 0 server-side, so a penalty larger than needed is harmless. Summing
- * every part, whatever its grading mode, sizes the penalty for the worst case.
+ * Returns null when there is nothing to cover or every scope is already covered.
  */
 export function findMissingNoSubmissionPenalty(
-  rubric: RubricShape | undefined | null
+  rubric: RubricShape | undefined | null,
+  options: NoSubmissionPenaltyOptions = {}
 ): MissingNoSubmissionPenalty | null {
   if (!rubric) return null;
-  const uncovered: MissingNoSubmissionPenalty["criteria"] = [];
-  const penaltyCapacities: number[] = [];
-  let deductFromTotalPoints = 0;
+  const isGroup = options.isGroupAssignment ?? true;
+
+  const sharedUncovered: MissingNoSubmissionPenalty["criteria"] = [];
+  const standardPenaltyCapacities: number[] = [];
+  let sharedDftPoints = 0;
+
+  type AssignPartAccumulator = {
+    partIndex: number;
+    partName: string;
+    dftPoints: number;
+    uncovered: MissingNoSubmissionPenalty["criteria"];
+    penaltyCapacities: number[];
+  };
+  const assignParts = new Map<number, AssignPartAccumulator>();
+
   locate(rubric, (criterion, loc, part) => {
     const plainChecks = (criterion.rubric_checks ?? []).filter(isPlainCheck);
     const totalPoints = criterion.total_points ?? 0;
+    const isScopedAssignPart = isGroup && Boolean(part.is_assign_to_student);
+
+    if (isScopedAssignPart) {
+      let acc = assignParts.get(loc.partIndex);
+      if (!acc) {
+        acc = {
+          partIndex: loc.partIndex,
+          partName: part.name,
+          dftPoints: 0,
+          uncovered: [],
+          penaltyCapacities: []
+        };
+        assignParts.set(loc.partIndex, acc);
+      }
+      if (isDeductFromTotalCriterion(criterion)) {
+        acc.dftPoints += totalPoints;
+        const selfZeroing = plainChecks.some((check) => maxPointsForCheck(check) >= totalPoints);
+        if (!selfZeroing) acc.uncovered.push({ ...loc, totalPoints });
+      } else if (criterion.is_deduction_only) {
+        for (const check of plainChecks) {
+          acc.penaltyCapacities.push(Math.min(maxPointsForCheck(check), totalPoints));
+        }
+      }
+      return;
+    }
+
     if (isDeductFromTotalCriterion(criterion)) {
-      deductFromTotalPoints += totalPoints;
+      sharedDftPoints += totalPoints;
       const selfZeroing = plainChecks.some((check) => maxPointsForCheck(check) >= totalPoints);
-      if (!selfZeroing) uncovered.push({ ...loc, totalPoints });
+      if (!selfZeroing) sharedUncovered.push({ ...loc, totalPoints });
     } else if (criterion.is_deduction_only && !part.is_assign_to_student && !part.is_individual_grading) {
       for (const check of plainChecks) {
-        penaltyCapacities.push(Math.min(maxPointsForCheck(check), totalPoints));
+        standardPenaltyCapacities.push(Math.min(maxPointsForCheck(check), totalPoints));
       }
     }
   });
-  if (uncovered.length === 0) return null;
-  const uncoveredPoints = uncovered.reduce((sum, c) => sum + c.totalPoints, 0);
-  if (penaltyCapacities.some((capacity) => capacity >= uncoveredPoints)) return null;
-  return { criteria: uncovered, uncoveredPoints, penaltyPoints: deductFromTotalPoints };
+
+  const sharedUncoveredPoints = sharedUncovered.reduce((sum, c) => sum + c.totalPoints, 0);
+  const sharedNeedsPenalty =
+    sharedUncovered.length > 0 && !standardPenaltyCapacities.some((capacity) => capacity >= sharedUncoveredPoints);
+
+  const assignToStudentPenalties: AssignToStudentPartPenalty[] = [];
+  const uncoveredAssignCriteria: MissingNoSubmissionPenalty["criteria"] = [];
+  for (const acc of assignParts.values()) {
+    if (acc.uncovered.length === 0) continue;
+    const partUncoveredPoints = acc.uncovered.reduce((sum, c) => sum + c.totalPoints, 0);
+    if (acc.penaltyCapacities.some((capacity) => capacity >= partUncoveredPoints)) continue;
+    assignToStudentPenalties.push({
+      partIndex: acc.partIndex,
+      partName: acc.partName,
+      uncoveredPoints: partUncoveredPoints,
+      penaltyPoints: acc.dftPoints
+    });
+    uncoveredAssignCriteria.push(...acc.uncovered);
+  }
+
+  if (!sharedNeedsPenalty && assignToStudentPenalties.length === 0) return null;
+
+  const criteria = [...(sharedNeedsPenalty ? sharedUncovered : []), ...uncoveredAssignCriteria].sort(
+    (a, b) => a.partIndex - b.partIndex || a.criterionIndex - b.criterionIndex
+  );
+
+  const maxAssignUncovered =
+    assignToStudentPenalties.length > 0 ? Math.max(...assignToStudentPenalties.map((p) => p.uncoveredPoints)) : 0;
+  const uncoveredPoints = (sharedNeedsPenalty ? sharedUncoveredPoints : 0) + maxAssignUncovered;
+
+  return {
+    criteria,
+    uncoveredPoints,
+    penaltyPoints: sharedNeedsPenalty ? sharedDftPoints : 0,
+    assignToStudentPenalties
+  };
 }
 
 /**
- * Sizes the "No submission" penalty from rubric YAML as the source editor holds it right now, so a
- * click that lands before the editor's debounced parse settles can't insert a stale amount.
- * Throws when the YAML does not parse or no longer needs the penalty.
+ * Computes the penalty plan from rubric YAML as the source editor holds it right now, so a click
+ * that lands before the editor's debounced parse settles can't insert a stale amount.
+ * Throws when the YAML does not parse or no longer needs a penalty.
  */
-export function noSubmissionPenaltyPointsFromYaml(yamlSource: string): number {
+export function noSubmissionPenaltyPlanFromYaml(
+  yamlSource: string,
+  options: NoSubmissionPenaltyOptions = {}
+): MissingNoSubmissionPenalty {
   let rubric: HydratedRubric;
   try {
     ({ rubric } = YamlRubricToHydratedRubric(YAML.parse(yamlSource) as YmlRubricType, {
@@ -233,28 +408,49 @@ export function noSubmissionPenaltyPointsFromYaml(yamlSource: string): number {
   } catch (e) {
     throw new Error(`The rubric YAML does not parse. Fix it first: ${e instanceof Error ? e.message : String(e)}`);
   }
-  return noSubmissionPenaltyPointsOrThrow(rubric);
+  return noSubmissionPenaltyPlanOrThrow(rubric, options);
 }
 
-/** `penaltyPoints` for `rubric`, or throws when it no longer needs the penalty. */
-export function noSubmissionPenaltyPointsOrThrow(rubric: RubricShape): number {
-  const missing = findMissingNoSubmissionPenalty(rubric);
+/** The penalty plan for `rubric`, or throws when it no longer needs a penalty. */
+export function noSubmissionPenaltyPlanOrThrow(
+  rubric: RubricShape,
+  options: NoSubmissionPenaltyOptions = {}
+): MissingNoSubmissionPenalty {
+  const missing = findMissingNoSubmissionPenalty(rubric, options);
   if (!missing) {
     throw new Error(
       "The rubric no longer has Deduct from total credit that an empty submission would keep, so it needs no penalty."
     );
   }
-  return missing.penaltyPoints;
+  return missing;
+}
+
+/**
+ * Sizes the shared "No submission" penalty from rubric YAML as the source editor holds it right now.
+ * Throws when the YAML does not parse or no longer needs the penalty.
+ */
+export function noSubmissionPenaltyPointsFromYaml(
+  yamlSource: string,
+  options: NoSubmissionPenaltyOptions = {}
+): number {
+  return noSubmissionPenaltyPlanFromYaml(yamlSource, options).penaltyPoints;
+}
+
+/** Shared `penaltyPoints` for `rubric`, or throws when it no longer needs the penalty. */
+export function noSubmissionPenaltyPointsOrThrow(
+  rubric: RubricShape,
+  options: NoSubmissionPenaltyOptions = {}
+): number {
+  return noSubmissionPenaltyPlanOrThrow(rubric, options).penaltyPoints;
 }
 
 export const NO_SUBMISSION_PART_NAME = "No submission";
 
 /**
- * A new standard part holding one "Penalty only" criterion with a single plain "No submission"
- * check worth `points`, sized by `findMissingNoSubmissionPenalty` (`penaltyPoints`) to zero out all
- * of the rubric's "Deduct from total" credit. Ids are placeholders (<= 0), which the save RPC treats as new rows.
+ * A single "Penalty only" criterion with one plain "No submission" check worth `points`.
+ * Ids are placeholders (<= 0), which the save RPC treats as new rows.
  */
-export function buildNoSubmissionPenaltyPart(points: number, ordinal: number): HydratedRubricPart {
+export function buildNoSubmissionPenaltyCriterion(points: number, ordinal: number): HydratedRubricCriteria {
   const check: HydratedRubricCheck = {
     id: -1,
     name: "No submission",
@@ -280,13 +476,13 @@ export function buildNoSubmissionPenaltyPart(points: number, ordinal: number): H
     student_visibility: "if_applied",
     kpi_category: null
   };
-  const criterion: HydratedRubricCriteria = {
+  return {
     id: -1,
     name: "No submission",
     description: null,
     exam_question_id: null,
     is_deduction_only: true,
-    ordinal: 0,
+    ordinal,
     rubric_id: 0,
     assignment_id: 0,
     class_id: 0,
@@ -299,6 +495,15 @@ export function buildNoSubmissionPenaltyPart(points: number, ordinal: number): H
     min_checks_per_submission: null,
     rubric_checks: [check]
   };
+}
+
+/**
+ * A new standard part holding one "Penalty only" criterion with a single plain "No submission"
+ * check worth `points`, sized by `findMissingNoSubmissionPenalty` (`penaltyPoints`) to zero out all
+ * of the rubric's shared/individual "Deduct from total" credit. Ids are placeholders (<= 0), which
+ * the save RPC treats as new rows.
+ */
+export function buildNoSubmissionPenaltyPart(points: number, ordinal: number): HydratedRubricPart {
   return {
     id: -1,
     name: NO_SUBMISSION_PART_NAME,
@@ -312,32 +517,85 @@ export function buildNoSubmissionPenaltyPart(points: number, ordinal: number): H
     assignment_id: 0,
     is_individual_grading: false,
     is_assign_to_student: false,
-    rubric_criteria: [criterion]
+    rubric_criteria: [buildNoSubmissionPenaltyCriterion(points, 0)]
   };
 }
 
 /** Returns a copy of `rubric` with the "No submission" penalty part appended. */
 export function addNoSubmissionPenaltyPart(rubric: HydratedRubric, points: number): HydratedRubric {
-  const part = buildNoSubmissionPenaltyPart(points, rubric.rubric_parts.length);
-  // Keep placeholder ids unique within the draft, as the GUI's add-part/add-check handlers do.
-  const minPartId = rubric.rubric_parts.reduce((m, p) => Math.min(m, p.id), 0);
-  part.id = minPartId - 1;
-  part.rubric_id = rubric.id;
-  part.class_id = rubric.class_id;
-  part.assignment_id = rubric.assignment_id;
-  for (const criterion of part.rubric_criteria) {
+  return addNoSubmissionPenalty(rubric, { penaltyPoints: points, assignToStudentPenalties: [] });
+}
+
+/**
+ * Returns a copy of `rubric` with every penalty in `plan` applied:
+ * - Each uncovered `is_assign_to_student` part gets a scoped "No submission" penalty-only criterion
+ *   inside that part (so it deducts only from the student assigned that part).
+ * - If `plan.penaltyPoints > 0`, a standard "No submission" part is appended for shared/individual
+ *   Deduct from total credit.
+ */
+export function addNoSubmissionPenalty(
+  rubric: HydratedRubric,
+  plan: Pick<MissingNoSubmissionPenalty, "penaltyPoints" | "assignToStudentPenalties">
+): HydratedRubric {
+  let nextPartId = rubric.rubric_parts.reduce((m, p) => Math.min(m, p.id), 0);
+  let nextCriterionId = rubric.rubric_parts.reduce(
+    (m, p) => p.rubric_criteria.reduce((cm, c) => Math.min(cm, c.id), m),
+    0
+  );
+  let nextCheckId = rubric.rubric_parts.reduce(
+    (m, p) => p.rubric_criteria.reduce((cm, c) => c.rubric_checks.reduce((km, ch) => Math.min(km, ch.id), cm), m),
+    0
+  );
+
+  const assignByPartIndex = new Map(plan.assignToStudentPenalties.map((p) => [p.partIndex, p.penaltyPoints]));
+  const nextParts: HydratedRubricPart[] = rubric.rubric_parts.map((existingPart, partIndex) => {
+    const partPenalty = assignByPartIndex.get(partIndex);
+    if (!partPenalty || partPenalty <= 0) return existingPart;
+    const criterion = buildNoSubmissionPenaltyCriterion(partPenalty, existingPart.rubric_criteria.length);
+    nextCriterionId -= 1;
+    criterion.id = nextCriterionId;
     criterion.rubric_id = rubric.id;
     criterion.class_id = rubric.class_id;
     criterion.assignment_id = rubric.assignment_id;
-    criterion.rubric_part_id = part.id;
+    criterion.rubric_part_id = existingPart.id;
     for (const check of criterion.rubric_checks) {
+      nextCheckId -= 1;
+      check.id = nextCheckId;
       check.rubric_id = rubric.id;
       check.class_id = rubric.class_id;
       check.assignment_id = rubric.assignment_id;
       check.rubric_criteria_id = criterion.id;
     }
+    return { ...existingPart, rubric_criteria: [...existingPart.rubric_criteria, criterion] };
+  });
+
+  if (plan.penaltyPoints > 0) {
+    const part = buildNoSubmissionPenaltyPart(plan.penaltyPoints, nextParts.length);
+    nextPartId -= 1;
+    part.id = nextPartId;
+    part.rubric_id = rubric.id;
+    part.class_id = rubric.class_id;
+    part.assignment_id = rubric.assignment_id;
+    for (const criterion of part.rubric_criteria) {
+      nextCriterionId -= 1;
+      criterion.id = nextCriterionId;
+      criterion.rubric_id = rubric.id;
+      criterion.class_id = rubric.class_id;
+      criterion.assignment_id = rubric.assignment_id;
+      criterion.rubric_part_id = part.id;
+      for (const check of criterion.rubric_checks) {
+        nextCheckId -= 1;
+        check.id = nextCheckId;
+        check.rubric_id = rubric.id;
+        check.class_id = rubric.class_id;
+        check.assignment_id = rubric.assignment_id;
+        check.rubric_criteria_id = criterion.id;
+      }
+    }
+    nextParts.push(part);
   }
-  return { ...rubric, rubric_parts: [...rubric.rubric_parts, part] };
+
+  return { ...rubric, rubric_parts: nextParts };
 }
 
 /** Drops `id` keys and null/undefined values so the snippet reads like hand-written YAML. */
@@ -362,20 +620,62 @@ function stripIdsAndNulls(value: unknown): unknown {
  * null, so a malformed one is never replaced by a list holding just the penalty).
  */
 export function appendNoSubmissionPenaltyPartToYaml(yamlSource: string, points: number): string {
+  return appendNoSubmissionPenaltyToYaml(yamlSource, { penaltyPoints: points, assignToStudentPenalties: [] });
+}
+
+/**
+ * Source-mode counterpart of `addNoSubmissionPenalty`: applies per-part penalties inside uncovered
+ * `is_assign_to_student` parts and/or appends a shared standard "No submission" part while keeping
+ * existing comments and formatting intact.
+ */
+export function appendNoSubmissionPenaltyToYaml(
+  yamlSource: string,
+  plan: Pick<MissingNoSubmissionPenalty, "penaltyPoints" | "assignToStudentPenalties">
+): string {
   const doc = YAML.parseDocument(yamlSource);
   if (doc.errors.length > 0) throw new Error(`The rubric YAML does not parse. Fix it first: ${doc.errors[0].message}`);
   if (!YAML.isMap(doc.contents)) throw new Error("The rubric YAML must be a mapping with a `parts` list.");
-  const [partYaml] = hydratedRubricPartToYamlRubric([buildNoSubmissionPenaltyPart(points, 0)]);
-  const node = doc.createNode(stripIdsAndNulls(partYaml));
+
   const parts = doc.get("parts");
-  if (YAML.isSeq(parts)) {
-    // An empty `parts: []` is a flow sequence, which would print the whole new part in flow style.
-    if (parts.items.length === 0) parts.flow = false;
-    parts.add(node);
-  } else if (parts === undefined || parts === null) {
-    doc.set("parts", doc.createNode([node]));
-  } else {
-    throw new Error("`parts` must be a list of parts. Fix it, then add the penalty.");
+  if (plan.assignToStudentPenalties.length > 0) {
+    if (!YAML.isSeq(parts)) {
+      throw new Error("`parts` must be a list of parts. Fix it, then add the penalty.");
+    }
+    for (const entry of plan.assignToStudentPenalties) {
+      if (entry.penaltyPoints <= 0) continue;
+      const partNode = parts.items[entry.partIndex];
+      if (!YAML.isMap(partNode)) {
+        throw new Error(`Part ${entry.partIndex + 1} must be a mapping with a \`criteria\` list.`);
+      }
+      const [critYaml] = hydratedRubricCriteriaToYamlRubric([
+        buildNoSubmissionPenaltyCriterion(entry.penaltyPoints, 0)
+      ]);
+      const critNode = doc.createNode(stripIdsAndNulls(critYaml));
+      const criteria = partNode.get("criteria");
+      if (YAML.isSeq(criteria)) {
+        if (criteria.items.length === 0) criteria.flow = false;
+        criteria.add(critNode);
+      } else if (criteria === undefined || criteria === null) {
+        partNode.set("criteria", doc.createNode([critNode]));
+      } else {
+        throw new Error(`Part ${entry.partIndex + 1}'s \`criteria\` must be a list.`);
+      }
+    }
   }
+
+  if (plan.penaltyPoints > 0) {
+    const [partYaml] = hydratedRubricPartToYamlRubric([buildNoSubmissionPenaltyPart(plan.penaltyPoints, 0)]);
+    const node = doc.createNode(stripIdsAndNulls(partYaml));
+    if (YAML.isSeq(parts)) {
+      // An empty `parts: []` is a flow sequence, which would print the whole new part in flow style.
+      if (parts.items.length === 0) parts.flow = false;
+      parts.add(node);
+    } else if (parts === undefined || parts === null) {
+      doc.set("parts", doc.createNode([node]));
+    } else {
+      throw new Error("`parts` must be a list of parts. Fix it, then add the penalty.");
+    }
+  }
+
   return doc.toString();
 }

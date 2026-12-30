@@ -40,6 +40,7 @@ import {
   extractActiveItemKeys,
   findRemovedRubricCheckIds,
   HydratedRubricToYamlRubric,
+  MalformedReferencesError,
   maxPointsForCriterion,
   NEGATIVE_POINTS_REJECTED_MESSAGE,
   NegativePointsError,
@@ -77,14 +78,17 @@ import * as YAML from "yaml";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
 import { findIneffectivePartModes, isGroupAssignment, rubricPartModeLabel } from "@/lib/rubric/partModeWarnings";
 import {
-  addNoSubmissionPenaltyPart,
-  appendNoSubmissionPenaltyPartToYaml,
+  addNoSubmissionPenalty,
+  appendNoSubmissionPenaltyToYaml,
   findCriteriaWithTooFewPlainChecks,
   findMissingNoSubmissionPenalty,
-  noSubmissionPenaltyPointsFromYaml,
-  noSubmissionPenaltyPointsOrThrow,
+  findRequiredAnnotationChecks,
+  noSubmissionPenaltyPlanFromYaml,
+  noSubmissionPenaltyPlanOrThrow,
+  REQUIRED_ANNOTATION_CHECK_REASON,
   TOO_FEW_PLAIN_CHECKS_REASON,
-  tooFewPlainChecksProblem
+  tooFewPlainChecksProblem,
+  type MissingNoSubmissionPenalty
 } from "@/lib/rubric/authoringWarnings";
 import {
   hydrateSourceDraftForStash,
@@ -524,10 +528,17 @@ function InnerRubricPage() {
     () => findCriteriaWithTooFewPlainChecks(rubricForSidebar),
     [rubricForSidebar]
   );
+  const requiredAnnotationChecksList = useMemo(
+    () => findRequiredAnnotationChecks(rubricForSidebar),
+    [rubricForSidebar]
+  );
   // Only the grading rubric decides a submission's score, so only it needs the empty-submission nudge.
   const missingNoSubmissionPenalty = useMemo(
-    () => (activeReviewRound === "grading-review" ? findMissingNoSubmissionPenalty(rubricForSidebar) : null),
-    [activeReviewRound, rubricForSidebar]
+    () =>
+      activeReviewRound === "grading-review"
+        ? findMissingNoSubmissionPenalty(rubricForSidebar, { isGroupAssignment: assignmentIsGroup })
+        : null,
+    [activeReviewRound, rubricForSidebar, assignmentIsGroup]
   );
 
   const allHydratedRubrics = useAllHydratedRubrics();
@@ -1117,7 +1128,7 @@ function InnerRubricPage() {
   );
 
   // The banner's point amount comes from the last debounced parse, so the click handler re-sizes the
-  // penalty from the draft as it is right now (flushed GUI edits or live Monaco text) before adding it.
+  // penalty plan from the draft as it is right now (flushed GUI edits or live Monaco text) before adding it.
   const handleAddNoSubmissionPenalty = useCallback(() => {
     const failed = (e: unknown) =>
       // The draft is left as the author wrote it.
@@ -1125,22 +1136,22 @@ function InnerRubricPage() {
         title: "Could not add the penalty",
         description: e instanceof Error ? e.message : getUserFacingErrorMessage(e, { role: errorRole })
       });
-    let points: number;
+    let plan: MissingNoSubmissionPenalty;
     if (viewMode === "gui") {
       const current = guiEditorRef.current?.flushDraft() ?? pendingGuiRubricRef.current ?? activeRubric;
       if (!current) return;
       try {
-        points = noSubmissionPenaltyPointsOrThrow(current);
+        plan = noSubmissionPenaltyPlanOrThrow(current, { isGroupAssignment: assignmentIsGroup });
       } catch (e) {
         failed(e);
         return;
       }
       bumpEditorRevision(currentRoundRef.current);
-      const next = addNoSubmissionPenaltyPart(current, points);
+      const next = addNoSubmissionPenalty(current, plan);
       skipActiveRubricYamlSyncRef.current = true;
       pendingGuiRubricRef.current = next;
       setActiveRubric(next);
-      // Remount the GUI editor so its local draft picks up the new part.
+      // Remount the GUI editor so its local draft picks up the new part/criteria.
       setGuiEditorEpoch((e) => e + 1);
       setError(undefined);
       syncGuiRubricToYamlAndPreview(next);
@@ -1148,8 +1159,8 @@ function InnerRubricPage() {
       const liveValue = monacoEditorRef.current?.getValue() ?? value;
       let nextValue: string;
       try {
-        points = noSubmissionPenaltyPointsFromYaml(liveValue);
-        nextValue = appendNoSubmissionPenaltyPartToYaml(liveValue, points);
+        plan = noSubmissionPenaltyPlanFromYaml(liveValue, { isGroupAssignment: assignmentIsGroup });
+        nextValue = appendNoSubmissionPenaltyToYaml(liveValue, plan);
       } catch (e) {
         failed(e);
         return;
@@ -1160,11 +1171,30 @@ function InnerRubricPage() {
       debouncedParseYaml(nextValue, 0);
       setUpdatePaused(false);
     }
+    const perPartCount = plan.assignToStudentPenalties.length;
+    const summary =
+      perPartCount === 0
+        ? `Graders can apply it to an empty submission to remove all ${plan.penaltyPoints} points of Deduct from total credit. Save to keep it.`
+        : plan.penaltyPoints > 0
+          ? `Added a ${plan.penaltyPoints}-point shared penalty plus scoped penalties inside ${perPartCount} assigned part${perPartCount === 1 ? "" : "s"} so no student is over-deducted. Save to keep them.`
+          : `Added scoped penalties inside ${perPartCount} assigned part${perPartCount === 1 ? "" : "s"} so graders can zero each assigned student's Deduct from total credit without over-deducting other members. Save to keep them.`;
     toaster.success({
-      title: "Added a “No submission” penalty",
-      description: `Graders can apply it to an empty submission to remove all ${points} points of Deduct from total credit. Save to keep it.`
+      title:
+        perPartCount > 0 && (plan.penaltyPoints > 0 || perPartCount > 1)
+          ? "Added “No submission” penalties"
+          : "Added a “No submission” penalty",
+      description: summary
     });
-  }, [activeRubric, bumpEditorRevision, debouncedParseYaml, errorRole, syncGuiRubricToYamlAndPreview, value, viewMode]);
+  }, [
+    activeRubric,
+    assignmentIsGroup,
+    bumpEditorRevision,
+    debouncedParseYaml,
+    errorRole,
+    syncGuiRubricToYamlAndPreview,
+    value,
+    viewMode
+  ]);
 
   const guiReferenceContext = useMemo(
     () => ({
@@ -1742,13 +1772,20 @@ function InnerRubricPage() {
       const {
         refsByPath,
         unsavedTargetRounds,
-        errors: referenceErrors
+        errors: referenceErrors,
+        malformedErrors
       } = resolveRubricReferencesForSave(parsedRubricFromEditor, {
         allRubrics: allHydratedRubrics,
         rubricId,
         currentReviewRound: activeReviewRound,
         unsavedStatusPerTab
       });
+
+      // Block saving structurally malformed `references` (non-list or null/non-mapping entries)
+      // so a typo in source YAML cannot reach the RPC and wipe previously saved cross-round links.
+      if (malformedErrors.length > 0) {
+        throw new MalformedReferencesError(malformedErrors);
+      }
 
       for (const round of unsavedTargetRounds) {
         toaster.warning({
@@ -1868,7 +1905,11 @@ function InnerRubricPage() {
 
   const handleSaveError = useCallback(
     (saveError: unknown) => {
-      if (saveError instanceof NegativePointsError || saveError instanceof RubricSaveConflictError) {
+      if (
+        saveError instanceof NegativePointsError ||
+        saveError instanceof RubricSaveConflictError ||
+        saveError instanceof MalformedReferencesError
+      ) {
         // A rubric-authoring mistake or a save conflict, not a fault: show the message and
         // do not report it to Sentry as "an unexpected error occurred".
         toaster.error({
@@ -2423,6 +2464,32 @@ function InnerRubricPage() {
                 </Alert>
               )}
 
+              {requiredAnnotationChecksList.length > 0 && (
+                <Alert
+                  status="warning"
+                  variant="surface"
+                  title="Required annotation checks an empty submission can't satisfy"
+                  mt={2}
+                  data-testid="rubric-required-annotation-checks-warning"
+                >
+                  <VStack gap={1} align="stretch">
+                    {requiredAnnotationChecksList.map((c) => (
+                      <Text key={c.checkPath} fontSize="sm">
+                        &ldquo;{c.checkName || `Check ${c.checkIndex + 1}`}&rdquo; (in &ldquo;
+                        {c.criterionName || `Criterion ${c.criterionIndex + 1}`}&rdquo;, &ldquo;
+                        {c.partName || `Part ${c.partIndex + 1}`}&rdquo;) is an annotation marked Required.
+                      </Text>
+                    ))}
+                    <Text fontSize="sm" color="fg.muted">
+                      {REQUIRED_ANNOTATION_CHECK_REASON} Make{" "}
+                      {requiredAnnotationChecksList.length === 1 ? "this check" : "these checks"} optional (
+                      <code>is_required: false</code>) or a plain checkbox (<code>is_annotation: false</code>) if empty
+                      submissions should be completable. You can still save this rubric.
+                    </Text>
+                  </VStack>
+                </Alert>
+              )}
+
               {missingNoSubmissionPenalty && (
                 <Alert
                   status="warning"
@@ -2436,15 +2503,38 @@ function InnerRubricPage() {
                       {missingNoSubmissionPenalty.criteria.length === 1
                         ? `"${missingNoSubmissionPenalty.criteria[0].criterionName || `Criterion ${missingNoSubmissionPenalty.criteria[0].criterionIndex + 1}`}" uses Deduct from total, so every submission starts`
                         : `${missingNoSubmissionPenalty.criteria.length} Deduct from total criteria start every submission`}{" "}
-                      at full credit ({missingNoSubmissionPenalty.uncoveredPoints} points), including an empty one.
-                      Unless a grader applies a deduction, an empty submission keeps those points, and no check in this
-                      rubric can remove them all.
+                      at full credit (up to {missingNoSubmissionPenalty.uncoveredPoints} points per student), including
+                      an empty one. Unless a grader applies a deduction, an empty submission keeps those points, and no
+                      check in this rubric can remove them all.
                     </Text>
                     <Text fontSize="sm" color="fg.muted">
-                      Add a &ldquo;No submission&rdquo; penalty that graders apply to empty submissions. It is worth all{" "}
-                      {missingNoSubmissionPenalty.penaltyPoints} points of Deduct from total credit in this rubric, so
-                      applying it alone zeroes those criteria. It is a plain check (not an annotation), so it works when
-                      there is no file to annotate.
+                      {missingNoSubmissionPenalty.assignToStudentPenalties.length === 0 ? (
+                        <>
+                          Add a &ldquo;No submission&rdquo; penalty that graders apply to empty submissions. It is worth
+                          all {missingNoSubmissionPenalty.penaltyPoints} points of Deduct from total credit in this
+                          rubric, so applying it alone zeroes those criteria. It is a plain check (not an annotation),
+                          so it works when there is no file to annotate.
+                        </>
+                      ) : missingNoSubmissionPenalty.penaltyPoints > 0 ? (
+                        <>
+                          Add a {missingNoSubmissionPenalty.penaltyPoints}-point shared &ldquo;No submission&rdquo;
+                          penalty for the shared/individual parts plus a scoped &ldquo;No submission&rdquo; penalty
+                          inside each assign-to-student part (
+                          {missingNoSubmissionPenalty.assignToStudentPenalties
+                            .map((p) => `${p.partName || `Part ${p.partIndex + 1}`}: ${p.penaltyPoints} pts`)
+                            .join(", ")}
+                          ). Keeping assigned-part penalties scoped avoids deducting more than any student starts with.
+                        </>
+                      ) : (
+                        <>
+                          Add a scoped &ldquo;No submission&rdquo; penalty inside each assign-to-student part (
+                          {missingNoSubmissionPenalty.assignToStudentPenalties
+                            .map((p) => `${p.partName || `Part ${p.partIndex + 1}`}: ${p.penaltyPoints} pts`)
+                            .join(", ")}
+                          ) so graders can zero each assigned student&apos;s credit without over-deducting other group
+                          members or autograder points.
+                        </>
+                      )}
                     </Text>
                     <Box>
                       <Button
@@ -2453,7 +2543,12 @@ function InnerRubricPage() {
                         disabled={isSaving || pendingDeleteConfirmation !== null}
                         onClick={handleAddNoSubmissionPenalty}
                       >
-                        Add &ldquo;No submission&rdquo; penalty ({missingNoSubmissionPenalty.penaltyPoints} pts)
+                        {missingNoSubmissionPenalty.assignToStudentPenalties.length === 0
+                          ? `Add “No submission” penalty (${missingNoSubmissionPenalty.penaltyPoints} pts)`
+                          : missingNoSubmissionPenalty.penaltyPoints > 0 ||
+                              missingNoSubmissionPenalty.assignToStudentPenalties.length > 1
+                            ? "Add scoped “No submission” penalties"
+                            : `Add “No submission” penalty (${missingNoSubmissionPenalty.assignToStudentPenalties[0].penaltyPoints} pts)`}
                       </Button>
                     </Box>
                   </VStack>

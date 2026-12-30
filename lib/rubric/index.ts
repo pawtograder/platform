@@ -14,6 +14,7 @@ export {
 } from "@/lib/rubric/parse";
 export { findChanges, findUpdatedPropertyNames } from "@/lib/rubric/diff";
 export {
+  MalformedReferencesError,
   resolveReferences,
   resolveRubricReferencesForSave,
   rubricCheckPathKey,

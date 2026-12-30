@@ -222,6 +222,22 @@ export function resolveYamlReferencesForGui(
 
 export type DesiredRubricReference = { referenced_rubric_check_id: number };
 
+/**
+ * Thrown by the rubric editor's save path when one or more checks have structurally malformed
+ * `references` in YAML (a non-list value such as a mapping or scalar, or a list containing null or
+ * non-mapping entries). Blocking the save prevents the RPC from wiping previously saved
+ * cross-round links on those checks.
+ */
+export class MalformedReferencesError extends Error {
+  constructor(readonly errors: string[]) {
+    super(
+      "Malformed `references` must be fixed before saving so existing cross-round links are not lost:\n" +
+        errors.map((e) => `  \u2022 ${e}`).join("\n")
+    );
+    this.name = "MalformedReferencesError";
+  }
+}
+
 export type ResolveForSaveOptions = {
   /** All persisted/hydrated rubrics on the assignment. */
   allRubrics: HydratedRubric[];
@@ -237,8 +253,14 @@ export type ResolveForSaveResult = {
   refsByPath: Map<string, DesiredRubricReference[]>;
   /** Deduplicated review rounds referenced in YAML that have unsaved edits. */
   unsavedTargetRounds: string[];
-  /** Human-readable validation/resolution warnings, prefixed with the check name. */
+  /** Non-structural resolution warnings (e.g. target not found, ambiguous, same-round), prefixed with the check name. */
   errors: string[];
+  /**
+   * Structural validation errors (non-list `references`, or list entries that are null / not a
+   * mapping). Callers saving to the DB should block the save when this is non-empty so malformed
+   * YAML cannot wipe previously persisted cross-round links.
+   */
+  malformedErrors: string[];
 };
 
 export function rubricCheckPathKey(partIdx: number, critIdx: number, checkIdx: number): string {
@@ -250,8 +272,9 @@ export function rubricCheckPathKey(partIdx: number, critIdx: number, checkIdx: n
  *
  * Handles non-array `yaml_references` (e.g. a mapping, number, boolean, or string written by
  * mistake in YAML) and arrays containing null/non-mapping entries without throwing or silently
- * dropping them: they are passed to `resolveReferences` so the validation warnings surface to the
- * user while any valid entries in the same list still resolve.
+ * dropping them: structural problems are reported in `malformedErrors` (so `saveRubric` can refuse
+ * the save before touching the DB) and any existing `persistedRefs` on a malformed check are
+ * preserved in `refsByPath` as defense-in-depth.
  */
 export function resolveRubricReferencesForSave(
   rubric: HydratedRubric,
@@ -260,6 +283,7 @@ export function resolveRubricReferencesForSave(
   const otherHydratedRubrics = options.allRubrics.filter((r) => r.id !== options.rubricId);
   const referencesUnsavedNotice: string[] = [];
   const referenceErrors: string[] = [];
+  const malformedErrors: string[] = [];
   const refsByPath = new Map<string, DesiredRubricReference[]>();
 
   // Build a lookup: referenced check id -> its rubric review_round, so we can tell which
@@ -294,19 +318,37 @@ export function resolveRubricReferencesForSave(
           yamlRefs !== undefined && yamlRefs !== null && !(Array.isArray(yamlRefs) && yamlRefs.length === 0);
 
         if (hasYamlRefs) {
-          const refsToResolve = Array.isArray(yamlRefs)
-            ? (yamlRefs.filter((entry) => {
-                if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
-                  const targetRound = (entry as YamlReference).review_round;
-                  if (typeof targetRound === "string" && targetRound && options.unsavedStatusPerTab[targetRound]) {
-                    referencesUnsavedNotice.push(targetRound);
-                    return false;
-                  }
-                }
-                return true;
-              }) as YamlReference[])
-            : (yamlRefs as YamlReference[]);
-          const { resolved, errors } = resolveReferences(refsToResolve, {
+          if (!Array.isArray(yamlRefs)) {
+            malformedErrors.push(`${check.name}: \`references\` must be a list of references.`);
+            if (persistedRefs.length > 0) {
+              refsByPath.set(
+                rubricCheckPathKey(partIdx, critIdx, checkIdx),
+                persistedRefs.map((r) => ({ referenced_rubric_check_id: r.referenced_rubric_check_id }))
+              );
+            }
+            return;
+          }
+
+          let checkHasMalformed = false;
+          const mappingRefsToResolve: YamlReference[] = [];
+          yamlRefs.forEach((entry, index) => {
+            if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+              checkHasMalformed = true;
+              malformedErrors.push(
+                `${check.name}: Reference ${index + 1} is not a mapping with a check, criterion, part, review_round or id.`
+              );
+              return;
+            }
+            const ref = entry as YamlReference;
+            const targetRound = ref.review_round;
+            if (typeof targetRound === "string" && targetRound && options.unsavedStatusPerTab[targetRound]) {
+              referencesUnsavedNotice.push(targetRound);
+              return;
+            }
+            mappingRefsToResolve.push(ref);
+          });
+
+          const { resolved, errors } = resolveReferences(mappingRefsToResolve, {
             otherRubrics: otherHydratedRubrics,
             currentReviewRound: options.currentReviewRound,
             existingReferences: persistedRefs.map((r) => ({
@@ -315,7 +357,9 @@ export function resolveRubricReferencesForSave(
             }))
           });
           for (const e of errors) referenceErrors.push(`${check.name}: ${e}`);
-          // Merge: resolved refs from YAML + any persisted refs pointing at dirty tabs.
+
+          // Merge: resolved refs from YAML + any persisted refs pointing at dirty tabs
+          // (plus all persisted refs on a malformed check as defense-in-depth).
           // Dedupe on referenced_rubric_check_id so we don't double-list the same target.
           const merged: DesiredRubricReference[] = [];
           const seen = new Set<number>();
@@ -329,6 +373,14 @@ export function resolveRubricReferencesForSave(
             if (!seen.has(r.referenced_rubric_check_id)) {
               merged.push(r);
               seen.add(r.referenced_rubric_check_id);
+            }
+          }
+          if (checkHasMalformed) {
+            for (const r of persistedRefs) {
+              if (!seen.has(r.referenced_rubric_check_id)) {
+                merged.push({ referenced_rubric_check_id: r.referenced_rubric_check_id });
+                seen.add(r.referenced_rubric_check_id);
+              }
             }
           }
           refsByPath.set(rubricCheckPathKey(partIdx, critIdx, checkIdx), merged);
@@ -346,6 +398,7 @@ export function resolveRubricReferencesForSave(
   return {
     refsByPath,
     unsavedTargetRounds: Array.from(new Set(referencesUnsavedNotice)),
-    errors: referenceErrors
+    errors: referenceErrors,
+    malformedErrors
   };
 }

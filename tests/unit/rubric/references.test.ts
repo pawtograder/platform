@@ -1,5 +1,6 @@
 import { YamlRubricToHydratedRubric } from "@/lib/rubric/parse";
 import {
+  MalformedReferencesError,
   resolveReferences,
   resolveRubricReferencesForSave,
   resolveYamlReferencesForGui,
@@ -313,14 +314,24 @@ describe("resolveRubricReferencesForSave", () => {
     ]);
     const result = runSaveResolve(rubric);
     expect(result.errors).toEqual([]);
+    expect(result.malformedErrors).toEqual([]);
     expect(result.unsavedTargetRounds).toEqual([]);
     expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([{ referenced_rubric_check_id: 11 }]);
+  });
+
+  it("reports non-structural missing targets in errors without flagging malformedErrors", () => {
+    const rubric = gradingCheck([{ review_round: "self-review", check: "Does not exist" }]);
+    const result = runSaveResolve(rubric);
+    expect(result.malformedErrors).toEqual([]);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toMatch(/did not resolve/);
   });
 
   it("preserves persisted references when yaml_references is absent", () => {
     const rubric = gradingCheck(undefined, [{ id: 500, referenced_rubric_check_id: 11 }]);
     const result = runSaveResolve(rubric);
     expect(result.errors).toEqual([]);
+    expect(result.malformedErrors).toEqual([]);
     expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([{ referenced_rubric_check_id: 11 }]);
   });
 
@@ -334,6 +345,7 @@ describe("resolveRubricReferencesForSave", () => {
     );
     const result = runSaveResolve(rubric, { "self-review": true });
     expect(result.errors).toEqual([]);
+    expect(result.malformedErrors).toEqual([]);
     expect(result.unsavedTargetRounds).toEqual(["self-review"]);
     expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([
       { referenced_rubric_check_id: 31 },
@@ -349,46 +361,47 @@ describe("resolveRubricReferencesForSave", () => {
     ["an empty string", ""],
     ["a non-empty string", "self-review"]
   ])(
-    "surfaces a validation warning without throwing or silently dropping when yaml_references is %s",
+    "flags malformedErrors (blocking save) and preserves persisted refs when yaml_references is %s",
     (_label, badRefs) => {
-      const rubric = gradingCheck(badRefs);
+      const rubric = gradingCheck(badRefs, [{ id: 500, referenced_rubric_check_id: 11 }]);
       const result = runSaveResolve(rubric);
-      expect(result.errors).toEqual(["Matches self-review: `references` must be a list of references."]);
+      expect(result.malformedErrors).toEqual(["Matches self-review: `references` must be a list of references."]);
+      expect(result.errors).toEqual([]);
       expect(result.unsavedTargetRounds).toEqual([]);
-      expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([]);
+      expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([{ referenced_rubric_check_id: 11 }]);
     }
   );
 
-  it("surfaces a validation warning without throwing when yaml_references is [null]", () => {
-    const rubric = gradingCheck([null]);
+  it("flags malformedErrors without throwing and preserves persisted refs when yaml_references is [null]", () => {
+    const rubric = gradingCheck([null], [{ id: 500, referenced_rubric_check_id: 11 }]);
     const result = runSaveResolve(rubric);
-    expect(result.errors).toEqual([
-      "Matches self-review: Reference 1 is not a mapping with a check, criterion, part, review_round or id."
-    ]);
-    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([]);
-  });
-
-  it("reports null entries and still resolves valid sibling entries in the same list", () => {
-    const rubric = gradingCheck([
-      null,
-      { review_round: "self-review", part: "Self", criterion: "Reflection", check: "Explained design" }
-    ]);
-    const result = runSaveResolve(rubric);
-    expect(result.errors).toEqual([
+    expect(result.malformedErrors).toEqual([
       "Matches self-review: Reference 1 is not a mapping with a check, criterion, part, review_round or id."
     ]);
     expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([{ referenced_rubric_check_id: 11 }]);
   });
 
-  it("handles null entries alongside references to a dirty sibling round without throwing", () => {
+  it("reports null entries in malformedErrors and still resolves valid sibling entries in the same list", () => {
+    const rubric = gradingCheck([
+      null,
+      { review_round: "self-review", part: "Self", criterion: "Reflection", check: "Explained design" }
+    ]);
+    const result = runSaveResolve(rubric);
+    expect(result.malformedErrors).toEqual([
+      "Matches self-review: Reference 1 is not a mapping with a check, criterion, part, review_round or id."
+    ]);
+    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([{ referenced_rubric_check_id: 11 }]);
+  });
+
+  it("preserves original 1-based entry index when a dirty-round reference precedes a null entry", () => {
     const rubric = gradingCheck(
-      [null, { review_round: "self-review", part: "Self", criterion: "Reflection", check: "Explained design" }],
+      [{ review_round: "self-review", part: "Self", criterion: "Reflection", check: "Explained design" }, null],
       [{ id: 500, referenced_rubric_check_id: 11 }]
     );
     const result = runSaveResolve(rubric, { "self-review": true });
     expect(result.unsavedTargetRounds).toEqual(["self-review"]);
-    expect(result.errors).toEqual([
-      "Matches self-review: Reference 1 is not a mapping with a check, criterion, part, review_round or id."
+    expect(result.malformedErrors).toEqual([
+      "Matches self-review: Reference 2 is not a mapping with a check, criterion, part, review_round or id."
     ]);
     expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([{ referenced_rubric_check_id: 11 }]);
   });
@@ -399,8 +412,10 @@ describe("resolveRubricReferencesForSave", () => {
     ["a non-empty string", "references: self-review", /must be a list/],
     ["an empty string", 'references: ""', /must be a list/],
     ["a list with null", "references:\n              - null", /Reference 1 is not a mapping/]
-  ])("end-to-end YAML parse -> save resolution surfaces warning for %s", (_label, refsYaml, expectedError) => {
-    const yamlText = `name: Grading
+  ])(
+    "end-to-end YAML parse -> save resolution blocks save via malformedErrors for %s",
+    (_label, refsYaml, expectedError) => {
+      const yamlText = `name: Grading
 parts:
   - name: Code
     criteria:
@@ -411,19 +426,23 @@ parts:
             points: 1
             ${refsYaml}
 `;
-    const { rubric } = YamlRubricToHydratedRubric(YAML.parse(yamlText) as YmlRubricType, {
-      assignment_id: 1,
-      is_private: false,
-      review_round: "grading-review"
-    });
-    const result = resolveRubricReferencesForSave(rubric, {
-      allRubrics: [selfReview],
-      rubricId: 0,
-      currentReviewRound: "grading-review",
-      unsavedStatusPerTab: {}
-    });
-    expect(result.errors).toHaveLength(1);
-    expect(result.errors[0]).toMatch(expectedError);
-    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([]);
-  });
+      const { rubric } = YamlRubricToHydratedRubric(YAML.parse(yamlText) as YmlRubricType, {
+        assignment_id: 1,
+        is_private: false,
+        review_round: "grading-review"
+      });
+      const result = resolveRubricReferencesForSave(rubric, {
+        allRubrics: [selfReview],
+        rubricId: 0,
+        currentReviewRound: "grading-review",
+        unsavedStatusPerTab: {}
+      });
+      expect(result.malformedErrors).toHaveLength(1);
+      expect(result.malformedErrors[0]).toMatch(expectedError);
+      const err = new MalformedReferencesError(result.malformedErrors);
+      expect(err.name).toBe("MalformedReferencesError");
+      expect(err.message).toMatch(/Malformed `references`/);
+      expect(err.message).toMatch(expectedError);
+    }
+  );
 });
