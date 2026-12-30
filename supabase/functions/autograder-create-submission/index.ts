@@ -2023,7 +2023,7 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
           // checks still run after the insert, in case the configuration changes meanwhile. The
           // E2E_MOCK_GITHUB fast path never reads the config, and E2E runs return before the
           // grader download, so they skip the config and the grader-repository check respectively.
-          const setupProblem = await guardAutograderSetupBeforeInsert({
+          const setupCheck = await guardAutograderSetupBeforeInsert({
             row: repoData.assignments.autograder,
             isE2ERun,
             e2eMockGithub: Deno.env.get("E2E_MOCK_GITHUB") === "true",
@@ -2031,6 +2031,14 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
             isStagedSubmission,
             checkRunId: checkRun?.id,
             staffTriggeredBy,
+            refreshRow: async () => {
+              const { data, error } = await adminSupabase
+                .from("autograder")
+                .select("id, grader_repo, grader_commit_sha, config")
+                .eq("id", assignment_id)
+                .maybeSingle();
+              return { row: data, error };
+            },
             onRejected: () => scope?.setTag("skipped_reason", "autograder_not_configured"),
             consumeTrigger: async (id, triggeredBy) => {
               try {
@@ -2042,8 +2050,8 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
               }
             }
           });
-          if (setupProblem) {
-            throw new UserVisibleError(setupProblem, 400);
+          if (!setupCheck.ok) {
+            throw new UserVisibleError(setupCheck.message, setupCheck.status);
           }
           // Atomically insert the new pending submission (with is_active=false until all
           // ingestion and rejection checks succeed) and create its initial ingestion lease in one
@@ -2485,7 +2493,11 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         const reloadedConfigCheck = validateReloadedAutograderConfig(config, { isRegressionRerun, isE2ERun });
         if (!reloadedConfigCheck.ok || !config) {
           if (submission_id !== undefined && !preserveExistingGradingData) {
-            await cleanUpRejectedSubmission(submission_id);
+            // Only delete a row inserted by this run; a reused pending submission keeps its
+            // ordinal, created_at, and staff_triggered flag for a later retry after config is fixed.
+            if (createdSubmissionIdThisRun === submission_id) {
+              await cleanUpRejectedSubmission(submission_id);
+            }
           } else {
             await finishPreservedRepair(submission_id);
           }

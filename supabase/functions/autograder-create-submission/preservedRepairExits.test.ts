@@ -61,7 +61,7 @@ Deno.test("every preserved-repair rejection exit ends its lease through finishPr
   }
 });
 
-Deno.test("reloaded autograder config rejection finishes preserved repairs before throwing", () => {
+Deno.test("reloaded autograder config rejection finishes preserved repairs and preserves reused pending rows", () => {
   const check = source.indexOf("if (!reloadedConfigCheck.ok || !config) {");
   assert(check >= 0, "reloaded config rejection block not found");
   const open = source.indexOf("{", check);
@@ -71,8 +71,12 @@ Deno.test("reloaded autograder config rejection finishes preserved repairs befor
     "reloaded config rejection must guard preserveExistingGradingData"
   );
   assert(
+    block.includes("if (createdSubmissionIdThisRun === submission_id)"),
+    "reloaded config rejection must only delete rows inserted this run, preserving reused pending submissions"
+  );
+  assert(
     block.includes("await cleanUpRejectedSubmission(submission_id);"),
-    "reloaded config rejection must clean up non-preserved submissions"
+    "reloaded config rejection must clean up newly inserted non-preserved submissions"
   );
   assert(
     block.includes("await finishPreservedRepair(submission_id);"),

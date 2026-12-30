@@ -148,12 +148,16 @@ export function validateReloadedAutograderConfig(
   return { ok: true, expectedFiles: expectedSubmissionPatterns(row.config) };
 }
 
+export type PreInsertSetupGuardResult = { ok: true } | { ok: false; status: 400 | 500; message: string };
+
 /**
  * Pre-insert setup guard for new submissions (#1288).
  *
- * When the autograder cannot grade this run, rejects before `create_submission_with_ingestion_lease`
- * and consumes an eligible manual staff trigger (since this exit precedes `startCheckRun`).
- * Returns the rejection message (caller throws UserVisibleError(..., 400)), or null to proceed.
+ * When the initial autograder snapshot looks invalid, re-reads the autograder row via
+ * `refreshRow` (if provided) before rejecting or consuming a staff trigger, so a config
+ * published between the initial repository lookup and preflight is honored rather than
+ * spuriously rejected. A DB read error during refresh surfaces as retryable status 500
+ * without consuming the staff trigger.
  */
 export async function guardAutograderSetupBeforeInsert({
   row,
@@ -163,6 +167,7 @@ export async function guardAutograderSetupBeforeInsert({
   isStagedSubmission,
   checkRunId,
   staffTriggeredBy,
+  refreshRow,
   onRejected,
   consumeTrigger
 }: {
@@ -173,21 +178,37 @@ export async function guardAutograderSetupBeforeInsert({
   isStagedSubmission: boolean;
   checkRunId: number | undefined;
   staffTriggeredBy: string | null;
+  refreshRow?: () => Promise<{ row: AutograderSetupRow | null; error: { message: string } | null }>;
   onRejected?: () => void;
   consumeTrigger: (checkRunId: number, triggeredBy: string) => Promise<void>;
-}): Promise<string | null> {
+}): Promise<PreInsertSetupGuardResult> {
   if (isE2ERun && e2eMockGithub) {
-    return null;
+    return { ok: true };
   }
-  const setupProblem = autograderSetupProblem(row, { requireGraderRepo: !isE2ERun });
-  if (!setupProblem) {
-    return null;
+  const initialProblem = autograderSetupProblem(row, { requireGraderRepo: !isE2ERun });
+  if (!initialProblem) {
+    return { ok: true };
+  }
+  let setupProblem: string | null = initialProblem;
+  if (refreshRow) {
+    const { row: freshRow, error: refreshError } = await refreshRow();
+    if (refreshError) {
+      return {
+        ok: false,
+        status: 500,
+        message: `Failed to load grader config: ${refreshError.message}`
+      };
+    }
+    setupProblem = autograderSetupProblem(freshRow, { requireGraderRepo: !isE2ERun });
+    if (!setupProblem) {
+      return { ok: true };
+    }
   }
   onRejected?.();
   if (checkRunId && !isE2ERun && !isRegressionRerun && staffTriggeredBy !== null && !isStagedSubmission) {
     await consumeTrigger(checkRunId, staffTriggeredBy);
   }
-  return setupProblem;
+  return { ok: false, status: 400, message: setupProblem };
 }
 
 /**

@@ -149,7 +149,7 @@ Deno.test(
   "guardAutograderSetupBeforeInsert: rejects unconfigured autograder and consumes eligible staff trigger",
   async () => {
     const events: string[] = [];
-    const problem = await guardAutograderSetupBeforeInsert({
+    const result = await guardAutograderSetupBeforeInsert({
       row: { grader_repo: null, config: null },
       isE2ERun: false,
       e2eMockGithub: false,
@@ -157,14 +157,74 @@ Deno.test(
       isStagedSubmission: false,
       checkRunId: 77,
       staffTriggeredBy: "prof-1",
+      refreshRow: async () => {
+        events.push("refresh");
+        return { row: { grader_repo: null, grader_commit_sha: "fresh-sha", config: null }, error: null };
+      },
       onRejected: () => events.push("rejected"),
       consumeTrigger: async (id, by) => {
         events.push(`consume:${id}:${by}`);
       }
     });
-    assert(problem);
-    assertStringIncludes(problem, "no pawtograder config found");
-    assertEquals(events, ["rejected", "consume:77:prof-1"]);
+    assertEquals(result.ok, false);
+    if (!result.ok) {
+      assertEquals(result.status, 400);
+      assertStringIncludes(result.message, "no pawtograder config found");
+      assertStringIncludes(result.message, "fresh-sha");
+    }
+    assertEquals(events, ["refresh", "rejected", "consume:77:prof-1"]);
+  }
+);
+
+Deno.test(
+  "guardAutograderSetupBeforeInsert: stale invalid snapshot succeeds when refresh sees a valid config",
+  async () => {
+    const events: string[] = [];
+    const result = await guardAutograderSetupBeforeInsert({
+      row: { grader_repo: null, config: null },
+      isE2ERun: false,
+      e2eMockGithub: false,
+      isRegressionRerun: false,
+      isStagedSubmission: false,
+      checkRunId: 77,
+      staffTriggeredBy: "prof-1",
+      refreshRow: async () => {
+        events.push("refresh");
+        return { row: READY, error: null };
+      },
+      onRejected: () => events.push("rejected"),
+      consumeTrigger: async (id, by) => {
+        events.push(`consume:${id}:${by}`);
+      }
+    });
+    assertEquals(result, { ok: true });
+    assertEquals(events, ["refresh"]);
+  }
+);
+
+Deno.test(
+  "guardAutograderSetupBeforeInsert: DB error during refresh surfaces retryable 500 without consuming trigger",
+  async () => {
+    const events: string[] = [];
+    const result = await guardAutograderSetupBeforeInsert({
+      row: { grader_repo: null, config: null },
+      isE2ERun: false,
+      e2eMockGithub: false,
+      isRegressionRerun: false,
+      isStagedSubmission: false,
+      checkRunId: 77,
+      staffTriggeredBy: "prof-1",
+      refreshRow: async () => {
+        events.push("refresh");
+        return { row: null, error: { message: "connection reset" } };
+      },
+      onRejected: () => events.push("rejected"),
+      consumeTrigger: async (id, by) => {
+        events.push(`consume:${id}:${by}`);
+      }
+    });
+    assertEquals(result, { ok: false, status: 500, message: "Failed to load grader config: connection reset" });
+    assertEquals(events, ["refresh"]);
   }
 );
 
@@ -172,6 +232,7 @@ Deno.test(
   "guardAutograderSetupBeforeInsert: does not consume trigger for staged preview, E2E, or valid config",
   async () => {
     const consumed: string[] = [];
+    let refreshes = 0;
     const consumeTrigger = async (id: number, by: string) => {
       consumed.push(`${id}:${by}`);
     };
@@ -187,7 +248,7 @@ Deno.test(
       staffTriggeredBy: "prof-1",
       consumeTrigger
     });
-    assert(stagedProblem);
+    assertEquals(stagedProblem.ok, false);
     assertEquals(consumed, []);
 
     // E2E_MOCK_GITHUB fast path bypasses setup check completely.
@@ -199,12 +260,17 @@ Deno.test(
       isStagedSubmission: false,
       checkRunId: 77,
       staffTriggeredBy: "prof-1",
+      refreshRow: async () => {
+        refreshes++;
+        return { row: null, error: null };
+      },
       consumeTrigger
     });
-    assertEquals(mockResult, null);
+    assertEquals(mockResult, { ok: true });
     assertEquals(consumed, []);
+    assertEquals(refreshes, 0);
 
-    // Valid autograder passes without consuming the trigger early (startCheckRun does it later).
+    // Valid autograder passes without refreshing or consuming the trigger early.
     const okResult = await guardAutograderSetupBeforeInsert({
       row: READY,
       isE2ERun: false,
@@ -213,10 +279,15 @@ Deno.test(
       isStagedSubmission: false,
       checkRunId: 77,
       staffTriggeredBy: "prof-1",
+      refreshRow: async () => {
+        refreshes++;
+        return { row: READY, error: null };
+      },
       consumeTrigger
     });
-    assertEquals(okResult, null);
+    assertEquals(okResult, { ok: true });
     assertEquals(consumed, []);
+    assertEquals(refreshes, 0);
   }
 );
 
@@ -420,6 +491,10 @@ Deno.test("index.ts routes pre-insert guard, reloaded validation, and catch clea
   const preInsertGuard = source.indexOf("await guardAutograderSetupBeforeInsert(");
   const insertRpc = source.indexOf('"create_submission_with_ingestion_lease"');
   assert(preInsertGuard >= 0 && insertRpc > preInsertGuard, "pre-insert guard must precede submission insert");
+  assert(
+    source.slice(preInsertGuard, insertRpc).includes("refreshRow:"),
+    "pre-insert guard must refresh a stale invalid autograder snapshot before rejecting"
+  );
 
   const reloadValidation = source.indexOf("validateReloadedAutograderConfig(config,");
   const activateRpc = source.indexOf('"complete_submission_ingestion_lease"', reloadValidation);
