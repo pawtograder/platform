@@ -3,17 +3,23 @@
  */
 
 import {
+  buildAtomicImportPayload,
   buildPreviewRows,
   buildScoreUpdates,
-  ColumnImportError,
-  importColumnsWithRollback,
+  buildStudentRosterIndex,
+  collectInvalidScoreCells,
+  describeAtomicImportError,
+  IMPORT_OUTCOME_UNKNOWN,
   isConfirmedServerError,
+  makeGradebookColumnSlug,
   numberCsvRows,
+  parseGradeScore,
   parseStudentSid,
+  resolveCellScoreDecision,
   resolveStudentRows,
-  SCORES_OUTCOME_UNKNOWN,
   SupabaseRequestError,
-  type ImportPreviewStudent
+  type ImportPreviewStudent,
+  type RosterLookupEntry
 } from "@/lib/gradebookCsvImport";
 import { parse } from "csv-parse/sync";
 
@@ -29,11 +35,13 @@ function previewStudents(
   colIdx: number,
   oldValues: Record<string, number | null> = {}
 ): ImportPreviewStudent[] {
-  return rows.map(({ identifier, privateProfileId, row }) => ({
+  return rows.map(({ identifier, privateProfileId, row, rowNumber, ambiguous }) => ({
     identifier,
     privateProfileId,
     oldValue: privateProfileId ? (oldValues[privateProfileId] ?? null) : null,
-    newValue: (row[colIdx] ?? "").trim()
+    newValue: (row[colIdx] ?? "").trim(),
+    rowNumber,
+    ...(ambiguous ? { ambiguous } : {})
   }));
 }
 
@@ -44,13 +52,14 @@ describe("resolveStudentRows (#979)", () => {
       ["bob@example.com", "70"],
       ["alice@example.com", "95"]
     ];
-    const { rows, duplicates } = resolveStudentRows(dataRows, 0, "email", resolveByEmail);
+    const { rows, duplicates, ambiguous } = resolveStudentRows(dataRows, 0, "email", resolveByEmail);
 
     expect(rows.map((r) => [r.identifier, r.row[1], r.rowNumber])).toEqual([
       ["alice@example.com", "95", 4],
       ["bob@example.com", "70", 3]
     ]);
     expect(duplicates).toEqual([{ identifier: "alice@example.com", rowNumbers: [2, 4], usedRowNumber: 4 }]);
+    expect(ambiguous).toEqual([]);
   });
 
   it("treats emails that differ only in case as the same student", () => {
@@ -150,7 +159,255 @@ describe("resolveStudentRows (#979)", () => {
   });
 });
 
-describe("preview and import agree (#979)", () => {
+describe("buildStudentRosterIndex & ambiguous identity rejection", () => {
+  const entries: RosterLookupEntry[] = [
+    {
+      privateProfileId: "stu-alice",
+      role: "student",
+      disabled: false,
+      email: "Alice@Example.com",
+      sisUserId: 1001,
+      name: "Alice Active"
+    },
+    {
+      privateProfileId: "stu-alice-disabled",
+      role: "student",
+      disabled: true,
+      email: "alice@example.com",
+      sisUserId: 1001,
+      name: "Alice Dropped"
+    },
+    {
+      privateProfileId: "stu-dropped-only",
+      role: "student",
+      disabled: true,
+      email: "dropped@example.com",
+      sisUserId: 1002,
+      name: "Dropped Student"
+    },
+    {
+      privateProfileId: "staff-prof",
+      role: "instructor",
+      disabled: false,
+      email: "prof@example.com",
+      sisUserId: 1001,
+      name: "Prof One"
+    },
+    {
+      privateProfileId: "staff-only-sid",
+      role: "grader",
+      disabled: false,
+      email: "ta@example.com",
+      sisUserId: 9999,
+      name: "TA Grader"
+    },
+    {
+      privateProfileId: "stu-dup-1",
+      role: "student",
+      disabled: false,
+      email: "shared@example.com",
+      sisUserId: 2002,
+      name: "Shared One"
+    },
+    {
+      privateProfileId: "stu-dup-2",
+      role: "student",
+      disabled: false,
+      email: " SHARED@EXAMPLE.COM ",
+      sisUserId: 2002,
+      name: "Shared Two"
+    },
+    // Same profile listed twice should not trigger ambiguity with itself.
+    {
+      privateProfileId: "stu-alice",
+      role: "student",
+      disabled: false,
+      email: "alice@example.com",
+      sisUserId: 1001,
+      name: "Alice Active"
+    }
+  ];
+
+  const index = buildStudentRosterIndex(entries);
+
+  it("matches an active student uniquely even when a disabled student or staff shares the email or SID", () => {
+    expect(index.resolve("alice@example.com", "email")).toEqual({
+      status: "matched",
+      privateProfileId: "stu-alice"
+    });
+    expect(index.resolve("001001", "sid")).toEqual({
+      status: "matched",
+      privateProfileId: "stu-alice"
+    });
+  });
+
+  it("ignores disabled students and non-student roles", () => {
+    expect(index.resolve("dropped@example.com", "email")).toEqual({ status: "unmatched" });
+    expect(index.resolve("1002", "sid")).toEqual({ status: "unmatched" });
+    expect(index.resolve("prof@example.com", "email")).toEqual({ status: "unmatched" });
+    expect(index.resolve("9999", "sid")).toEqual({ status: "unmatched" });
+  });
+
+  it("flags ambiguous emails (>1 active student) and excludes them from import", () => {
+    expect(index.resolve("shared@example.com", "email")).toEqual({
+      status: "ambiguous",
+      matchedProfileIds: ["stu-dup-1", "stu-dup-2"],
+      matchedNames: ["Shared One", "Shared Two"]
+    });
+
+    const { rows, ambiguous } = resolveStudentRows(
+      [
+        ["alice@example.com", "92"],
+        ["shared@example.com", "88"]
+      ],
+      0,
+      "email",
+      (id) => index.resolve(id, "email")
+    );
+
+    expect(ambiguous).toEqual([
+      {
+        identifier: "shared@example.com",
+        rowNumbers: [3],
+        matchedProfileIds: ["stu-dup-1", "stu-dup-2"],
+        matchedNames: ["Shared One", "Shared Two"]
+      }
+    ]);
+    expect(rows[1].privateProfileId).toBeNull();
+    expect(rows[1].ambiguous).toEqual({
+      matchedProfileIds: ["stu-dup-1", "stu-dup-2"],
+      matchedNames: ["Shared One", "Shared Two"]
+    });
+
+    const students = previewStudents(rows, 1);
+    const { updates } = buildScoreUpdates([{ columnId: 10, students }]);
+    expect(updates).toEqual([{ gradebook_column_id: 10, entries: [{ student_id: "stu-alice", score: 92 }] }]);
+
+    const preview = buildPreviewRows(
+      [{ privateProfileId: "stu-alice", identifier: "alice@example.com", entry: "Alice" }],
+      [{ isNew: false, students }]
+    );
+    const unmatched = preview.filter((r) => r.roster === null);
+    expect(unmatched).toHaveLength(1);
+    expect(unmatched[0].identifier).toBe("shared@example.com");
+    expect(unmatched[0].ambiguous?.matchedNames).toEqual(["Shared One", "Shared Two"]);
+  });
+
+  it("flags ambiguous numeric SIDs (including leading-zero variants) and excludes them from import", () => {
+    const { rows, duplicates, ambiguous } = resolveStudentRows(
+      [
+        ["002002", "70"],
+        ["2002", "80"],
+        ["1001", "95"]
+      ],
+      0,
+      "sid",
+      (id) => index.resolve(id, "sid")
+    );
+
+    expect(ambiguous).toEqual([
+      {
+        identifier: "002002",
+        rowNumbers: [2, 3],
+        matchedProfileIds: ["stu-dup-1", "stu-dup-2"],
+        matchedNames: ["Shared One", "Shared Two"]
+      }
+    ]);
+    expect(duplicates).toEqual([{ identifier: "002002", rowNumbers: [2, 3], usedRowNumber: 3 }]);
+
+    const students = previewStudents(rows, 1);
+    const { updates } = buildScoreUpdates([{ columnId: 10, students }]);
+    expect(updates).toEqual([{ gradebook_column_id: 10, entries: [{ student_id: "stu-alice", score: 95 }] }]);
+  });
+});
+
+describe("parseGradeScore & non-finite score rejection", () => {
+  it.each(["1e309", "-1e309", "Infinity", "-Infinity", "+Infinity", "NaN", "nan"])(
+    "rejects non-finite string %j without returning a numeric score",
+    (raw) => {
+      expect(parseGradeScore(raw)).toEqual({ status: "invalid", reason: "non-finite", raw });
+    }
+  );
+
+  it.each([Infinity, -Infinity, Number.NaN])("rejects non-finite number %p", (num) => {
+    expect(parseGradeScore(num)).toEqual({ status: "invalid", reason: "non-finite", raw: String(num) });
+  });
+
+  it.each(["EX", "abc", "N/A", "85pts"])("classifies non-numeric text %j as invalid (non-numeric)", (raw) => {
+    expect(parseGradeScore(raw)).toEqual({ status: "invalid", reason: "non-numeric", raw });
+  });
+
+  it("normalizes valid finite numbers including -0 and decimal equivalents", () => {
+    expect(parseGradeScore("85.0")).toEqual({ status: "valid", score: 85 });
+    expect(parseGradeScore("  -0  ")).toEqual({ status: "valid", score: 0 });
+    expect(parseGradeScore(-0)).toEqual({ status: "valid", score: 0 });
+    expect(parseGradeScore("-5.5")).toEqual({ status: "valid", score: -5.5 });
+    expect(parseGradeScore("")).toEqual({ status: "empty" });
+    expect(parseGradeScore("   ")).toEqual({ status: "empty" });
+    expect(parseGradeScore(null)).toEqual({ status: "empty" });
+  });
+
+  it("never serializes 1e309/Infinity/-Infinity as null or erases an existing grade", () => {
+    const students: ImportPreviewStudent[] = [
+      {
+        identifier: "alice@example.com",
+        privateProfileId: "profile-alice",
+        oldValue: 85,
+        newValue: "1e309",
+        rowNumber: 2
+      },
+      {
+        identifier: "bob@example.com",
+        privateProfileId: "profile-bob",
+        oldValue: 90,
+        newValue: "Infinity",
+        rowNumber: 3
+      },
+      {
+        identifier: "carol@example.com",
+        privateProfileId: "profile-carol",
+        oldValue: null,
+        newValue: "-Infinity",
+        rowNumber: 4
+      }
+    ];
+
+    const { updates, preservedGradesCount, nonFiniteRejectedCount } = buildScoreUpdates([{ columnId: 7, students }]);
+    expect(updates).toEqual([]);
+    expect(preservedGradesCount).toBe(2);
+    expect(nonFiniteRejectedCount).toBe(3);
+
+    const invalidCells = collectInvalidScoreCells([{ name: "HW1", isNew: false, students }]);
+    expect(invalidCells).toEqual([
+      {
+        identifier: "alice@example.com",
+        columnName: "HW1",
+        rawValue: "1e309",
+        reason: "non-finite",
+        rowNumber: 2,
+        preservedOldScore: 85
+      },
+      {
+        identifier: "bob@example.com",
+        columnName: "HW1",
+        rawValue: "Infinity",
+        reason: "non-finite",
+        rowNumber: 3,
+        preservedOldScore: 90
+      },
+      {
+        identifier: "carol@example.com",
+        columnName: "HW1",
+        rawValue: "-Infinity",
+        reason: "non-finite",
+        rowNumber: 4,
+        preservedOldScore: null
+      }
+    ]);
+  });
+});
+
+describe("preview and import parity (resolveCellScoreDecision)", () => {
   const dataRows = [
     ["alice@example.com", "80"],
     ["alice@example.com", "95"]
@@ -160,7 +417,6 @@ describe("preview and import agree (#979)", () => {
     const { rows } = resolveStudentRows(dataRows, 0, "email", resolveByEmail);
     const students = previewStudents(rows, 1, { "profile-alice": 80 });
 
-    // What the preview table shows: the dialog looks the student up by identifier.
     const shown = students.find((s) => s.identifier.toLowerCase() === "alice@example.com");
     expect(shown?.newValue).toBe("95");
     expect(students.filter((s) => s.privateProfileId === "profile-alice")).toHaveLength(1);
@@ -169,11 +425,97 @@ describe("preview and import agree (#979)", () => {
     expect(updates).toEqual([{ gradebook_column_id: 7, entries: [{ student_id: "profile-alice", score: 95 }] }]);
   });
 
-  it("sends nothing when the preview shows no change for the duplicated student", () => {
-    const { rows } = resolveStudentRows(dataRows, 0, "email", resolveByEmail);
-    const students = previewStudents(rows, 1, { "profile-alice": 95 });
-    expect(students[0]).toMatchObject({ oldValue: 95, newValue: "95" });
+  it("does not mark EX over 85 as a change in preview when a duplicate row wins with EX", () => {
+    const { rows } = resolveStudentRows(
+      [
+        ["alice@example.com", "90"],
+        ["alice@example.com", "EX"]
+      ],
+      0,
+      "email",
+      resolveByEmail
+    );
+    const students = previewStudents(rows, 1, { "profile-alice": 85 });
+
+    expect(resolveCellScoreDecision("EX", 85)).toEqual({
+      kind: "invalid",
+      reason: "non-numeric",
+      rawValue: "EX",
+      oldScore: 85,
+      preserved: true
+    });
+
+    const preview = buildPreviewRows(
+      [{ privateProfileId: "profile-alice", identifier: "alice@example.com", entry: "alice" }],
+      [{ isNew: false, students }]
+    );
+    expect(preview[0].hasChange).toBe(false);
+
+    const { updates, preservedGradesCount } = buildScoreUpdates([{ columnId: 7, students }]);
+    expect(updates).toEqual([]);
+    expect(preservedGradesCount).toBe(1);
+  });
+
+  it("does not mark 85.0 over 85 as a change in preview or RPC payload", () => {
+    const { rows } = resolveStudentRows([["alice@example.com", "85.0"]], 0, "email", resolveByEmail);
+    const students = previewStudents(rows, 1, { "profile-alice": 85 });
+
+    expect(resolveCellScoreDecision("85.0", 85)).toEqual({
+      kind: "unchanged",
+      oldScore: 85,
+      numericValue: 85,
+      preserved: false
+    });
+
+    const preview = buildPreviewRows(
+      [{ privateProfileId: "profile-alice", identifier: "alice@example.com", entry: "alice" }],
+      [{ isNew: false, students }]
+    );
+    expect(preview[0].hasChange).toBe(false);
     expect(buildScoreUpdates([{ columnId: 7, students }]).updates).toEqual([]);
+  });
+
+  it("keeps buildPreviewRows hasChange strictly equal to whether buildScoreUpdates emits an entry", () => {
+    const cases: { oldValue: number | null; newValue: string; isNew: boolean; expectedChange: boolean }[] = [
+      { oldValue: 85, newValue: "90", isNew: false, expectedChange: true },
+      { oldValue: 85, newValue: "85", isNew: false, expectedChange: false },
+      { oldValue: 85, newValue: "85.0", isNew: false, expectedChange: false },
+      { oldValue: 85, newValue: " 085.00 ", isNew: false, expectedChange: false },
+      { oldValue: 85, newValue: "", isNew: false, expectedChange: false },
+      { oldValue: 85, newValue: "EX", isNew: false, expectedChange: false },
+      { oldValue: 85, newValue: "1e309", isNew: false, expectedChange: false },
+      { oldValue: 85, newValue: "Infinity", isNew: false, expectedChange: false },
+      { oldValue: 85, newValue: "-Infinity", isNew: false, expectedChange: false },
+      { oldValue: 85, newValue: "NaN", isNew: false, expectedChange: false },
+      { oldValue: 0, newValue: "-0", isNew: false, expectedChange: false },
+      { oldValue: null, newValue: "0", isNew: false, expectedChange: true },
+      { oldValue: null, newValue: "", isNew: false, expectedChange: false },
+      { oldValue: null, newValue: "EX", isNew: false, expectedChange: false },
+      { oldValue: null, newValue: "1e309", isNew: false, expectedChange: false },
+      { oldValue: null, newValue: "95", isNew: true, expectedChange: true },
+      { oldValue: null, newValue: "0", isNew: true, expectedChange: true },
+      { oldValue: null, newValue: "", isNew: true, expectedChange: false },
+      { oldValue: null, newValue: "EX", isNew: true, expectedChange: false },
+      { oldValue: null, newValue: "1e309", isNew: true, expectedChange: false }
+    ];
+
+    for (const c of cases) {
+      const students: ImportPreviewStudent[] = [
+        {
+          identifier: "alice@example.com",
+          privateProfileId: "profile-alice",
+          oldValue: c.oldValue,
+          newValue: c.newValue
+        }
+      ];
+      const preview = buildPreviewRows(
+        [{ privateProfileId: "profile-alice", identifier: "alice@example.com", entry: "alice" }],
+        [{ isNew: c.isNew, students }]
+      );
+      const { updates } = buildScoreUpdates([{ columnId: 1, isNew: c.isNew, students }]);
+      expect(preview[0].hasChange).toBe(c.expectedChange);
+      expect(updates.length > 0).toBe(c.expectedChange);
+    }
   });
 
   it("sends every payload value straight from a preview cell", () => {
@@ -243,41 +585,99 @@ describe("buildScoreUpdates", () => {
     expect(preservedGradesCount).toBe(1);
   });
 
-  it("treats a non-numeric cell as blank", () => {
+  it("skips non-numeric cells without writing null", () => {
     const { updates } = buildScoreUpdates([{ columnId: 1, students: [student({ newValue: "abc" })] }]);
     expect(updates).toEqual([]);
   });
 });
 
-/**
- * In-memory gradebook_columns and gradebook_column_students tables, standing in for Supabase.
- * `scores` holds the non-null imported scores per column.
- */
-function fakeGradebook(existing: string[]) {
-  let nextId = 100;
-  const columns = new Map<number, string>(existing.map((name, i) => [i + 1, name]));
-  const scores = new Map<number, number[]>();
-  const deleted: number[] = [];
-  return {
-    columns,
-    scores,
-    deleted,
-    createColumn: jest.fn(async (name: string) => {
-      const id = nextId++;
-      columns.set(id, name);
-      return id;
-    }),
-    /** Commits scores for a column, as import_gradebook_scores would. */
-    commitScores(columnId: number, values: number[]) {
-      scores.set(columnId, [...(scores.get(columnId) ?? []), ...values]);
-    },
-    deleteColumn: jest.fn(async (id: number) => {
-      deleted.push(id);
-      scores.delete(id);
-      columns.delete(id);
-    })
-  };
-}
+describe("buildAtomicImportPayload (#1393)", () => {
+  it("bundles new columns, CSV external_data metadata updates, and score updates into one payload", () => {
+    const payload = buildAtomicImportPayload({
+      columns: [
+        {
+          name: "Quiz 1 (Imported 12/30/2026)",
+          isNew: true,
+          existingCol: null,
+          maxScore: 50,
+          students: [
+            { identifier: "alice@example.com", privateProfileId: "profile-alice", oldValue: null, newValue: "45" },
+            { identifier: "bob@example.com", privateProfileId: "profile-bob", oldValue: null, newValue: "1e309" }
+          ]
+        },
+        {
+          name: "HW1",
+          isNew: false,
+          existingCol: { id: 10, external_data: { source: "csv", fileName: "old.csv" } },
+          students: [
+            { identifier: "alice@example.com", privateProfileId: "profile-alice", oldValue: 80, newValue: "85" },
+            { identifier: "bob@example.com", privateProfileId: "profile-bob", oldValue: 90, newValue: "EX" }
+          ]
+        },
+        {
+          name: "Midterm",
+          isNew: false,
+          existingCol: { id: 11, external_data: null },
+          students: [
+            { identifier: "alice@example.com", privateProfileId: "profile-alice", oldValue: 75, newValue: "75.0" }
+          ]
+        }
+      ],
+      fileName: "grades.csv",
+      creatorProfileId: "profile-instructor",
+      timestampIso: "2026-12-30T03:00:00.000Z",
+      generateSlug: (name) => makeGradebookColumnSlug(name, "abcd1234")
+    });
+
+    expect(payload.newColumns).toEqual([
+      {
+        name: "Quiz 1 (Imported 12/30/2026)",
+        slug: "quiz-1-imported-12-30-2026-abcd1234",
+        max_score: 50,
+        external_data: {
+          source: "csv",
+          fileName: "grades.csv",
+          date: "2026-12-30T03:00:00.000Z",
+          creator: "profile-instructor"
+        },
+        entries: [{ student_id: "profile-alice", score: 45 }]
+      }
+    ]);
+    // Only existing column 10 (with source === "csv") gets a metadata update; column 11 does not.
+    expect(payload.metadataUpdates).toEqual([
+      {
+        gradebook_column_id: 10,
+        external_data: {
+          source: "csv",
+          fileName: "grades.csv",
+          date: "2026-12-30T03:00:00.000Z",
+          creator: "profile-instructor"
+        }
+      }
+    ]);
+    // Only column 10 has an actual change; column 11 (75.0 over 75) emits nothing.
+    expect(payload.scoreUpdates).toEqual([
+      { gradebook_column_id: 10, entries: [{ student_id: "profile-alice", score: 85 }] }
+    ]);
+    expect(payload.preservedGradesCount).toBe(1);
+    expect(payload.nonFiniteRejectedCount).toBe(1);
+    expect(payload.existingTouchedColumnIds).toEqual([10]);
+  });
+
+  it("rejects non-finite or negative maxScore on new columns", () => {
+    for (const badMaxScore of [Infinity, -Infinity, Number.NaN, -1]) {
+      expect(() =>
+        buildAtomicImportPayload({
+          columns: [{ name: "Bad Col", isNew: true, existingCol: null, maxScore: badMaxScore, students: [] }],
+          fileName: "grades.csv",
+          creatorProfileId: "profile-instructor",
+          timestampIso: "2026-12-30T03:00:00.000Z",
+          generateSlug: (name) => makeGradebookColumnSlug(name, "abcd1234")
+        })
+      ).toThrow("finite non-negative");
+    }
+  });
+});
 
 /** An error response from PostgreSQL, as supabase-js returns it (here, a RAISE EXCEPTION). */
 const dbError = (message: string, code = "P0001") => new SupabaseRequestError({ message, code });
@@ -286,7 +686,7 @@ const fetchFailed = () => new SupabaseRequestError({ message: "TypeError: Failed
 /** A gateway timeout: the body is the gateway's, not PostgREST's, so there is no code. */
 const gatewayTimeout = () => new SupabaseRequestError({ message: "504 Gateway Timeout" });
 
-describe("isConfirmedServerError", () => {
+describe("isConfirmedServerError & describeAtomicImportError", () => {
   it.each(["P0001", "23505", "23514", "42501", "57014", "40001", "XX000", "PGRST116", "PGRST301"])(
     "treats %s as a confirmed database error",
     (code) => {
@@ -310,278 +710,24 @@ describe("isConfirmedServerError", () => {
   ])("treats an error with %s as ambiguous", (_label, error) => {
     expect(isConfirmedServerError(error)).toBe(false);
   });
-});
 
-describe("importColumnsWithRollback (#1393)", () => {
-  it("deletes only the newly created columns when the RPC fails with a confirmed database error", async () => {
-    const db = fakeGradebook(["HW1", "HW2"]);
-    const rpcError = dbError("import_gradebook_scores failed");
-
-    const attempt = importColumnsWithRollback({
-      newColumns: ["Quiz 1", "Quiz 2"],
-      createColumn: db.createColumn,
-      deleteColumn: db.deleteColumn,
-      importScores: async () => {
-        throw rpcError;
-      }
-    });
-
-    await expect(attempt).rejects.toBeInstanceOf(ColumnImportError);
-    await attempt.catch((error: ColumnImportError) => {
-      expect(error.cause).toBe(rpcError);
-      expect(error.createdColumnIds).toEqual([100, 101]);
-      expect(error.rollback).toEqual({ status: "rolled-back" });
-      expect(error.outcomeUnknown).toBe(false);
-      expect(error.message).toContain("import_gradebook_scores failed");
-      expect(error.message).toContain("were removed");
-    });
-    expect(db.deleted.sort()).toEqual([100, 101]);
-    // The pre-existing columns are untouched and never passed to deleteColumn.
-    expect([...db.columns.entries()]).toEqual([
-      [1, "HW1"],
-      [2, "HW2"]
-    ]);
-    expect(db.deleteColumn).not.toHaveBeenCalledWith(1);
-    expect(db.deleteColumn).not.toHaveBeenCalledWith(2);
+  it("reports a clean rollback for confirmed database errors", () => {
+    const described = describeAtomicImportError(dbError("duplicate key value violates unique constraint", "23505"));
+    expect(described.outcomeUnknown).toBe(false);
+    expect(described.title).toBe("Import failed");
+    expect(described.description).toContain("duplicate key");
+    expect(described.description).toContain("No columns or scores were changed");
   });
 
-  it("deletes the columns created so far when a later column insert fails with a confirmed database error", async () => {
-    const db = fakeGradebook(["HW1"]);
-    const createColumn = jest.fn(async (name: string) => {
-      if (name === "Quiz 2") throw dbError("duplicate key value violates unique constraint", "23505");
-      return db.createColumn(name);
-    });
-    const importScores = jest.fn();
-
-    await expect(
-      importColumnsWithRollback({
-        newColumns: ["Quiz 1", "Quiz 2", "Quiz 3"],
-        createColumn,
-        deleteColumn: db.deleteColumn,
-        importScores
-      })
-    ).rejects.toMatchObject({
-      createdColumnIds: [100],
-      rollback: { status: "rolled-back" },
-      outcomeUnknown: false,
-      message: expect.stringContaining("duplicate key")
-    });
-
-    expect(importScores).not.toHaveBeenCalled();
-    expect(createColumn).toHaveBeenCalledTimes(2);
-    expect(db.deleted).toEqual([100]);
-    expect([...db.columns.values()]).toEqual(["HW1"]);
-  });
-
-  it("does not duplicate columns when the import is retried after a confirmed failure", async () => {
-    const db = fakeGradebook(["HW1"]);
-    let rpcCalls = 0;
-    const importScores = async (createdIds: ReadonlyMap<string, number>) => {
-      rpcCalls++;
-      if (rpcCalls === 1) throw dbError("canceling statement due to statement timeout", "57014");
-      return Array.from(createdIds.values());
-    };
-    const run = () =>
-      importColumnsWithRollback({
-        newColumns: ["Quiz 1"],
-        createColumn: db.createColumn,
-        deleteColumn: db.deleteColumn,
-        importScores
-      });
-
-    await expect(run()).rejects.toBeInstanceOf(ColumnImportError);
-    expect([...db.columns.values()]).toEqual(["HW1"]);
-
-    await expect(run()).resolves.toEqual([101]);
-    expect([...db.columns.values()].filter((n) => n === "Quiz 1")).toHaveLength(1);
-  });
-
-  it("passes the created id for each new column to importScores", async () => {
-    const db = fakeGradebook([]);
-    const result = await importColumnsWithRollback({
-      newColumns: ["A", "B"],
-      createColumn: db.createColumn,
-      deleteColumn: db.deleteColumn,
-      importScores: async (ids) => [ids.get("A"), ids.get("B")]
-    });
-    expect(result).toEqual([100, 101]);
-    expect(db.deleteColumn).not.toHaveBeenCalled();
-  });
-
-  it("does not delete anything when the import fails with a confirmed error before creating a column", async () => {
-    const db = fakeGradebook(["HW1"]);
-    const attempt = importColumnsWithRollback({
-      newColumns: [] as string[],
-      createColumn: db.createColumn,
-      deleteColumn: db.deleteColumn,
-      importScores: async () => {
-        throw dbError("rpc failed");
-      }
-    });
-    await expect(attempt).rejects.toMatchObject({
-      createdColumnIds: [],
-      rollback: { status: "nothing-created" },
-      outcomeUnknown: false,
-      message: "rpc failed"
-    });
-    expect(db.deleteColumn).not.toHaveBeenCalled();
-    expect([...db.columns.values()]).toEqual(["HW1"]);
-  });
-
-  it("keeps rolling back after one delete fails, and names the column that is left", async () => {
-    const db = fakeGradebook([]);
-    const deleteColumn = jest.fn(async (id: number) => {
-      if (id === 100) throw { message: "permission denied" };
-      await db.deleteColumn(id);
-    });
-
-    const error: ColumnImportError = await importColumnsWithRollback({
-      newColumns: ["Quiz 1", "Quiz 2"],
-      createColumn: db.createColumn,
-      deleteColumn,
-      importScores: async () => {
-        throw dbError("rpc failed");
-      }
-    }).catch((e) => e);
-
-    expect(error).toBeInstanceOf(ColumnImportError);
-    expect(deleteColumn).toHaveBeenCalledTimes(2);
-    expect(error.rollback).toEqual({
-      status: "partially-rolled-back",
-      failures: [{ columnId: 100, error: { message: "permission denied" } }]
-    });
-    expect(error.message).toContain("rpc failed");
-    expect(error.message).toContain("could not be removed");
-    expect(error.message).toContain("#100 (permission denied)");
-    expect([...db.columns.keys()]).toEqual([100]);
-  });
-});
-
-describe("importColumnsWithRollback after an ambiguous RPC error (#1393)", () => {
   it.each([
-    ["a gateway timeout", gatewayTimeout],
-    ["a failed fetch", fetchFailed],
-    ["a plain Error", () => new Error("timeout")]
-  ])("keeps the new columns after %s, even when no scores are saved yet", async (_label, makeError) => {
-    // The client gives up while import_gradebook_scores is still running: at this point the new
-    // columns hold no scores, so a count would read 0, but the RPC is about to commit.
-    const db = fakeGradebook(["HW1"]);
-    let finishRpc: () => void = () => {};
-    const error: ColumnImportError = await importColumnsWithRollback({
-      newColumns: ["Quiz 1", "Quiz 2"],
-      createColumn: db.createColumn,
-      deleteColumn: db.deleteColumn,
-      importScores: async (ids) => {
-        finishRpc = () => db.commitScores(ids.get("Quiz 1")!, [90, 85]);
-        throw makeError();
-      }
-    }).catch((e) => e);
-    finishRpc();
-
-    expect(error).toBeInstanceOf(ColumnImportError);
-    expect(error.rollback).toEqual({ status: "scores-outcome-unknown" });
-    expect(error.outcomeUnknown).toBe(true);
-    expect(error.message.startsWith("Import may have finished: refresh and check before retrying.")).toBe(true);
-    expect(error.message.startsWith(SCORES_OUTCOME_UNKNOWN)).toBe(true);
-    expect(error.message).toContain("#100, #101");
-    expect(error.message).toContain("were kept");
-    expect(db.deleteColumn).not.toHaveBeenCalled();
-    // The grades the RPC committed after the client gave up are still there.
-    expect([...db.columns.values()]).toEqual(["HW1", "Quiz 1", "Quiz 2"]);
-    expect(db.scores.get(100)).toEqual([90, 85]);
-  });
-
-  it("reports an unknown outcome when the RPC times out and the import created no columns", async () => {
-    const db = fakeGradebook(["HW1"]);
-    const error: ColumnImportError = await importColumnsWithRollback({
-      newColumns: [] as string[],
-      createColumn: db.createColumn,
-      deleteColumn: db.deleteColumn,
-      importScores: async () => {
-        throw gatewayTimeout();
-      }
-    }).catch((e) => e);
-
-    expect(error.rollback).toEqual({ status: "scores-outcome-unknown" });
-    expect(error.outcomeUnknown).toBe(true);
-    expect(error.message).toBe(`${SCORES_OUTCOME_UNKNOWN} (504 Gateway Timeout)`);
-    expect(db.deleteColumn).not.toHaveBeenCalled();
-  });
-});
-
-describe("importColumnsWithRollback after an ambiguous column insert error (#1393)", () => {
-  it("removes the confirmed columns and reports the unconfirmed one as unknown", async () => {
-    const db = fakeGradebook(["HW1"]);
-    // The insert of "Quiz 2" commits, but the response is lost, so its id never reaches the client.
-    const createColumn = jest.fn(async (name: string) => {
-      const id = await db.createColumn(name);
-      if (name === "Quiz 2") throw gatewayTimeout();
-      return id;
-    });
-    const importScores = jest.fn(async () => undefined);
-
-    const error: ColumnImportError = await importColumnsWithRollback({
-      newColumns: [{ name: "Quiz 1" }, { name: "Quiz 2" }, { name: "Quiz 3" }].map((c) => c.name),
-      createColumn,
-      deleteColumn: db.deleteColumn,
-      importScores
-    }).catch((e) => e);
-
-    expect(error).toBeInstanceOf(ColumnImportError);
-    expect(importScores).not.toHaveBeenCalled();
-    expect(error.createdColumnIds).toEqual([100]);
-    expect(error.rollback).toEqual({ status: "column-outcome-unknown", column: "Quiz 2", failures: [] });
-    expect(error.outcomeUnknown).toBe(true);
-    expect(error.message).toContain("outcome unknown: refresh and check before retrying");
-    expect(error.message).toContain('If "Quiz 2" is in the gradebook, delete it');
-    expect(error.message).toContain("504 Gateway Timeout");
-    // The message must not claim that every new column was cleaned up.
-    expect(error.message).not.toContain("so you can try again");
-    expect(error.message).toContain("The other new column(s) #100 were removed.");
-    // Quiz 1 was confirmed and empty, so it is gone. Quiz 2 (id 101) is the one to check.
-    expect(db.deleted).toEqual([100]);
-    expect([...db.columns.entries()]).toEqual([
-      [1, "HW1"],
-      [101, "Quiz 2"]
-    ]);
-  });
-
-  it("reports an unknown outcome when the first column insert fails with a network error", async () => {
-    const db = fakeGradebook([]);
-    const error: ColumnImportError = await importColumnsWithRollback({
-      newColumns: [{ name: "Quiz 1" }],
-      createColumn: async () => {
-        throw fetchFailed();
-      },
-      deleteColumn: db.deleteColumn,
-      importScores: jest.fn(async () => undefined),
-      describeColumn: (c) => c.name
-    }).catch((e) => e);
-
-    expect(error.rollback).toEqual({ status: "column-outcome-unknown", column: "Quiz 1", failures: [] });
-    expect(error.outcomeUnknown).toBe(true);
-    expect(error.message).toContain('Creating column "Quiz 1" failed with outcome unknown');
-    expect(error.message).not.toContain("were removed");
-    expect(db.deleteColumn).not.toHaveBeenCalled();
-  });
-
-  it("lists the confirmed columns it could not remove", async () => {
-    const db = fakeGradebook([]);
-    let calls = 0;
-    const error: ColumnImportError = await importColumnsWithRollback({
-      newColumns: ["Quiz 1", "Quiz 2"],
-      createColumn: async (name) => {
-        if (calls++ === 1) throw gatewayTimeout();
-        return db.createColumn(name);
-      },
-      deleteColumn: async () => {
-        throw dbError("permission denied", "42501");
-      },
-      importScores: jest.fn(async () => undefined)
-    }).catch((e) => e);
-
-    expect(error.rollback).toMatchObject({ status: "column-outcome-unknown", column: "Quiz 2" });
-    expect(error.message).toContain("could not be removed and are still in the gradebook: #100 (permission denied)");
+    ["a gateway timeout", gatewayTimeout()],
+    ["a failed fetch", fetchFailed()],
+    ["a plain Error", new Error("timeout")]
+  ])("reports an unknown outcome for %s", (_label, error) => {
+    const described = describeAtomicImportError(error);
+    expect(described.outcomeUnknown).toBe(true);
+    expect(described.title).toBe("Import may have finished: refresh and check");
+    expect(described.description.startsWith(IMPORT_OUTCOME_UNKNOWN)).toBe(true);
   });
 });
 

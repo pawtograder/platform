@@ -7,16 +7,20 @@ import { useCourseController, useStudentRoster } from "@/hooks/useCourseControll
 import { getScore, useGradebookColumns, useGradebookController } from "@/hooks/useGradebook";
 import { createClient } from "@/utils/supabase/client";
 import {
+  buildAtomicImportPayload,
   buildPreviewRows,
-  buildScoreUpdates,
-  ColumnImportError,
-  importColumnsWithRollback,
+  buildStudentRosterIndex,
+  collectInvalidScoreCells,
+  describeAtomicImportError,
+  makeGradebookColumnSlug,
   numberCsvRows,
-  parseStudentSid,
+  resolveCellScoreDecision,
   resolveStudentRows,
   SupabaseRequestError,
+  type AmbiguousStudentMatch,
   type DuplicateStudentRows,
   type ImportPreviewStudent,
+  type InvalidScoreCell,
   type PreviewRosterStudent,
   type PreviewRow
 } from "@/lib/gradebookCsvImport";
@@ -58,7 +62,11 @@ type PreviewData = {
   previewCols: PreviewCol[];
   csvHeaders: string[]; // Full CSV headers for display
   duplicates: DuplicateStudentRows[]; // Students on more than one CSV row; the last row is imported
+  ambiguous: AmbiguousStudentMatch[]; // Identifiers matching >1 active student; excluded from import
+  nonFiniteCells: InvalidScoreCell[]; // Non-finite numeric cells (e.g. 1e309, Infinity); rejected
 };
+
+const WARNING_LIST_INITIAL_LIMIT = 10;
 
 export default function ImportGradebookColumns() {
   const courseController = useCourseController();
@@ -71,6 +79,9 @@ export default function ImportGradebookColumns() {
     notInFile: false,
     noRosterMatch: false
   });
+  const [showAllDuplicates, setShowAllDuplicates] = useState(false);
+  const [showAllAmbiguous, setShowAllAmbiguous] = useState(false);
+  const [showAllNonFinite, setShowAllNonFinite] = useState(false);
   const [importJob, setImportJob] = useState<ImportJob>();
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const gradebookController = useGradebookController();
@@ -90,135 +101,58 @@ export default function ImportGradebookColumns() {
     if (!previewData) return;
     setImporting(true);
     const supabase = createClient();
-    const existingColumnsNotFromHook = [...gradebookController.gradebook_columns.rows];
+    let payload: ReturnType<typeof buildAtomicImportPayload>;
     try {
-      const touchedGradebookColumnIds = new Set<number>();
-      // 1. Create the new columns, then import the scores. If anything after the first insert
-      //    fails with a confirmed database error, importColumnsWithRollback deletes the columns
-      //    this attempt created (#1393). After a timeout or network error it keeps them.
-      const newCols = previewData.previewCols.filter((col) => col.isNew);
-      let sortOrder = existingColumnsNotFromHook.length;
-      const { preservedGradesCount, updatesPayload, createdColumnIds } = await importColumnsWithRollback({
-        newColumns: newCols,
-        createColumn: async (col) => {
-          const randomChars = Math.random().toString(36).substring(2, 10);
-          const slug =
-            col.name
-              .toLowerCase()
-              .replace(/[^a-z0-9]+/g, "-")
-              .replace(/(^-|-$)/g, "") +
-            "-" +
-            randomChars;
-          const maxScore = col.maxScore ?? 100;
-
-          const insertObj = {
-            name: col.name,
-            gradebook_id: gradebookController.gradebook_id,
-            class_id: gradebookController.class_id,
-            external_data: {
-              source: "csv",
-              fileName: importJob?.filename,
-              date: new Date().toISOString(),
-              creator: private_profile_id
-            },
-            max_score: maxScore,
-            description: null,
-            dependencies: null,
-            slug,
-            sort_order: sortOrder++
-          };
-          const { data, error } = await supabase.from("gradebook_columns").insert(insertObj).select().single();
-          if (error) {
-            // Keep the code: without a confirmed database error the column may exist anyway.
-            throw new SupabaseRequestError(error);
-          }
-          return data.id;
-        },
-        describeColumn: (col) => col.name,
-        deleteColumn: async (columnId) => {
-          // gradebook_column_students has no ON DELETE CASCADE, so remove the cells first, as the
-          // Delete Column dialog does.
-          const { error: cellsError } = await supabase
-            .from("gradebook_column_students")
-            .delete()
-            .eq("gradebook_column_id", columnId);
-          if (cellsError) throw new Error(cellsError.message);
-          const { error, count } = await supabase
-            .from("gradebook_columns")
-            .delete({ count: "exact" })
-            .eq("id", columnId);
-          if (error) throw new Error(error.message);
-          // RLS refuses a delete by matching no rows rather than by failing.
-          if (count === 0) throw new Error("the delete was refused");
-        },
-        importScores: async (createdIds) => {
-          // 1b. For each OLD column that was created by an import, update its expression to refer to the new file
-          await Promise.all(
-            existingColumnsNotFromHook
-              .filter(
-                (c) =>
-                  previewData.previewCols.some((pc) => pc.existingCol?.id === c.id) &&
-                  c.external_data &&
-                  typeof c.external_data === "object" &&
-                  "source" in c.external_data &&
-                  c.external_data["source"] === "csv"
-              )
-              .map(async (col) => {
-                const { error } = await supabase
-                  .from("gradebook_columns")
-                  .update({
-                    external_data: {
-                      source: "csv",
-                      fileName: importJob?.filename,
-                      date: new Date().toLocaleDateString(),
-                      creator: private_profile_id
-                    }
-                  })
-                  .eq("id", col.id);
-                if (error) {
-                  throw new SupabaseRequestError(error);
-                }
-                touchedGradebookColumnIds.add(col.id);
-                return true;
-              })
-          );
-          // 2. Build a single batched payload from the same student rows the preview showed, and
-          //    call the RPC to update scores server-side.
-          const { updates, preservedGradesCount } = buildScoreUpdates(
-            previewData.previewCols.map((col) => ({
-              columnId: col.isNew ? createdIds.get(col) : col.existingCol?.id,
-              students: col.students
-            }))
-          );
-
-          if (updates.length > 0) {
-            const { error: rpcError } = await supabase.rpc("import_gradebook_scores", {
-              p_class_id: gradebookController.class_id,
-              p_updates: updates
-            });
-            // Keep the code: only a confirmed database error proves the RPC rolled back.
-            if (rpcError) throw new SupabaseRequestError(rpcError);
-          }
-          return { preservedGradesCount, updatesPayload: updates, createdColumnIds: Array.from(createdIds.values()) };
-        }
+      payload = buildAtomicImportPayload({
+        columns: previewData.previewCols,
+        fileName: importJob?.filename,
+        creatorProfileId: private_profile_id,
+        timestampIso: new Date().toISOString(),
+        generateSlug: (name) => makeGradebookColumnSlug(name, Math.random().toString(36).substring(2, 10))
       });
+    } catch (err: unknown) {
+      const error = err as Error;
+      toaster.error({
+        title: "Import failed",
+        description: error.message || "Invalid import settings."
+      });
+      setImporting(false);
+      return;
+    }
 
-      for (const id of createdColumnIds) {
-        touchedGradebookColumnIds.add(id);
+    try {
+      const { newColumns, metadataUpdates, scoreUpdates, preservedGradesCount, existingTouchedColumnIds } = payload;
+      let createdColumnIds: number[] = [];
+
+      // Run new column creation, existing CSV column external_data updates, and score writes inside
+      // one atomic Postgres transaction so any confirmed database error rolls back everything (#1393).
+      if (newColumns.length > 0 || metadataUpdates.length > 0 || scoreUpdates.length > 0) {
+        const { data, error: rpcError } = await supabase.rpc("import_gradebook_columns_and_scores", {
+          p_class_id: gradebookController.class_id,
+          p_gradebook_id: gradebookController.gradebook_id,
+          p_new_columns: newColumns,
+          p_metadata_updates: metadataUpdates,
+          p_score_updates: scoreUpdates
+        });
+        if (rpcError) {
+          throw new SupabaseRequestError(rpcError);
+        }
+        createdColumnIds = data ?? [];
       }
-      for (const u of updatesPayload) {
-        touchedGradebookColumnIds.add(u.gradebook_column_id);
-      }
+
+      const touchedGradebookColumnIds = Array.from(new Set([...createdColumnIds, ...existingTouchedColumnIds]));
 
       // Show warning if grades were preserved
       if (preservedGradesCount > 0) {
         toaster.info({
           title: "Some grades preserved",
-          description: `${preservedGradesCount} existing grade(s) were preserved because students had no entry in the import for those columns.`
+          description: `${preservedGradesCount} existing grade(s) were preserved because students had no valid numeric entry in the import for those columns.`
         });
       }
 
-      await gradebookController.gradebook_columns.refetchByIds(Array.from(touchedGradebookColumnIds));
+      if (touchedGradebookColumnIds.length > 0) {
+        await gradebookController.gradebook_columns.refetchByIds(touchedGradebookColumnIds);
+      }
       toaster.success({
         title: "Import successful!",
         description: "Gradebook columns and scores have been imported."
@@ -238,19 +172,17 @@ export default function ImportGradebookColumns() {
         notInFile: false,
         noRosterMatch: false
       });
+      setShowAllDuplicates(false);
+      setShowAllAmbiguous(false);
+      setShowAllNonFinite(false);
       setDialogOpen(false);
     } catch (err: unknown) {
       const error = err as Error;
       Sentry.captureException(error);
-      const rollbackStatus = error instanceof ColumnImportError ? error.rollback.status : null;
+      const { title, description } = describeAtomicImportError(error);
       toaster.error({
-        title:
-          rollbackStatus === "scores-outcome-unknown"
-            ? "Import may have finished: refresh and check"
-            : rollbackStatus === "column-outcome-unknown"
-              ? "Import failed: outcome unknown"
-              : "Import failed",
-        description: error.message || "An error occurred during import."
+        title,
+        description
       });
     } finally {
       setImporting(false);
@@ -353,6 +285,9 @@ export default function ImportGradebookColumns() {
           setColumnMappings({});
           setNewColumnMaxScores({});
           setPreviewData(null);
+          setShowAllDuplicates(false);
+          setShowAllAmbiguous(false);
+          setShowAllNonFinite(false);
           setImporting(false);
         }
       }}
@@ -639,28 +574,31 @@ export default function ImportGradebookColumns() {
                           // Build a map of identifier -> row
                           const idCol = studentIdentifierCol ?? 0;
                           const idType = studentIdentifierType;
-                          // One row per student, shared by every column, so the preview shows the
-                          // values the import saves (#979).
-                          const resolveStudent = (identifier: string): string | null => {
-                            if (idType === "email") {
-                              // Normalize email for comparison (lowercase, trimmed)
-                              const normalizedEmail = identifier.toLowerCase();
-                              return (
-                                courseController
-                                  .getRosterWithUserInfo()
-                                  .data.find((r) => r.users.email?.trim().toLowerCase() === normalizedEmail)
-                                  ?.private_profile_id ?? null
-                              );
-                            }
-                            const sid = parseStudentSid(identifier);
-                            if (sid === null) return null;
-                            return courseController.getProfileBySisId(sid)?.id ?? null;
-                          };
-                          const { rows: studentRows, duplicates } = resolveStudentRows(
+                          // Pre-index active student-only roster entries once so every CSV row resolves
+                          // in O(1), disabled enrollments and staff roles are never targeted, and
+                          // ambiguous identifiers (>1 active student) are flagged and excluded.
+                          const profileNameById = new Map(
+                            (studentRoster ?? []).map((profile) => [profile.id, profile.name ?? null])
+                          );
+                          const rosterIndex = buildStudentRosterIndex(
+                            courseController.getRosterWithUserInfo().data.map((r) => ({
+                              privateProfileId: r.private_profile_id,
+                              role: r.role,
+                              disabled: r.disabled,
+                              email: r.users.email,
+                              sisUserId: r.users.sis_user_id,
+                              name: profileNameById.get(r.private_profile_id) ?? null
+                            }))
+                          );
+                          const {
+                            rows: studentRows,
+                            duplicates,
+                            ambiguous
+                          } = resolveStudentRows(
                             dataRows,
                             idCol,
                             idType,
-                            resolveStudent,
+                            (identifier) => rosterIndex.resolve(identifier, idType),
                             dataRowNumbers
                           );
                           // Build a list of columns to import (excluding ignored and identifier)
@@ -681,7 +619,13 @@ export default function ImportGradebookColumns() {
                             }
                             // For each student, get identifier and new value
                             const students = studentRows.map(
-                              ({ identifier, privateProfileId, row }): PreviewStudent => {
+                              ({
+                                identifier,
+                                privateProfileId,
+                                row,
+                                rowNumber,
+                                ambiguous: rowAmbiguous
+                              }): PreviewStudent => {
                                 const newValue = (row[col.idx] ?? "").trim();
                                 let oldValue = null;
                                 if (existingCol && privateProfileId) {
@@ -691,7 +635,15 @@ export default function ImportGradebookColumns() {
                                   );
                                   oldValue = getScore(found) ?? null;
                                 }
-                                return { identifier, privateProfileId, oldValue, newValue, fullRow: row };
+                                return {
+                                  identifier,
+                                  privateProfileId,
+                                  oldValue,
+                                  newValue,
+                                  rowNumber,
+                                  ...(rowAmbiguous ? { ambiguous: rowAmbiguous } : {}),
+                                  fullRow: row
+                                };
                               }
                             );
                             return {
@@ -702,12 +654,20 @@ export default function ImportGradebookColumns() {
                               maxScore: col.mapping === "new" ? (newColumnMaxScores[col.idx] ?? 100) : undefined
                             };
                           });
+                          const nonFiniteCells = collectInvalidScoreCells(previewCols).filter(
+                            (cell) => cell.reason === "non-finite"
+                          );
+                          setShowAllDuplicates(false);
+                          setShowAllAmbiguous(false);
+                          setShowAllNonFinite(false);
                           setPreviewData({
                             idType,
                             idCol,
                             previewCols,
                             csvHeaders: header,
-                            duplicates
+                            duplicates,
+                            ambiguous,
+                            nonFiniteCells
                           });
                           setStep(3);
                         }}
@@ -803,9 +763,20 @@ export default function ImportGradebookColumns() {
                                 </Text>
                               </Table.Cell>
                               <Table.Cell style={{ width: nameColWidth, minWidth: nameColWidth }}>
-                                <Text truncate title={profile?.name ?? "-"}>
-                                  {profile?.name ?? "-"}
-                                </Text>
+                                {rowData.ambiguous ? (
+                                  <Text
+                                    color="fg.error"
+                                    fontSize="xs"
+                                    truncate
+                                    title={`Ambiguous match (${rowData.ambiguous.matchedNames.join(", ")}) — excluded from import`}
+                                  >
+                                    Ambiguous ({rowData.ambiguous.matchedNames.join(", ")})
+                                  </Text>
+                                ) : (
+                                  <Text truncate title={profile?.name ?? "-"}>
+                                    {profile?.name ?? "-"}
+                                  </Text>
+                                )}
                               </Table.Cell>
                               {previewData.idType === "sid" ? (
                                 <Table.Cell style={{ width: emailSidColWidth, minWidth: emailSidColWidth }}>
@@ -836,62 +807,59 @@ export default function ImportGradebookColumns() {
                                     </Table.Cell>
                                   );
 
-                                // Check if this is a preserved grade (has old value but no new value, and not a new column)
-                                const hasOldValue =
-                                  s.oldValue !== null && s.oldValue !== undefined && String(s.oldValue).trim() !== "";
-                                const hasNewValue =
-                                  s.newValue !== null && s.newValue !== undefined && String(s.newValue).trim() !== "";
-                                const isPreserved = !col.isNew && hasOldValue && !hasNewValue;
+                                // Derive preview cell display from the exact same normalized score decision
+                                // that buildAtomicImportPayload / buildScoreUpdates uses.
+                                const decision = resolveCellScoreDecision(s.newValue, s.oldValue, col.isNew);
 
-                                // For preserved grades (has old value but no new value), show old value like other no-changes
-                                if (isPreserved) {
+                                if (decision.kind === "change") {
+                                  if (decision.oldScore === null) {
+                                    return (
+                                      <Table.Cell
+                                        key={colIdx}
+                                        style={{ width: gradeColWidth, minWidth: gradeColWidth }}
+                                      >
+                                        <Text as="b" color="fg.success">
+                                          {decision.numericValue}
+                                        </Text>
+                                      </Table.Cell>
+                                    );
+                                  }
                                   return (
                                     <Table.Cell key={colIdx} style={{ width: gradeColWidth, minWidth: gradeColWidth }}>
-                                      {s.oldValue}
-                                    </Table.Cell>
-                                  );
-                                }
-
-                                // Check if this is a new entry (has new value but no old value)
-                                const isNewEntry = !hasOldValue && hasNewValue;
-
-                                // Check if values are unchanged
-                                const isUnchanged =
-                                  s.oldValue === null ||
-                                  s.oldValue === undefined ||
-                                  String(s.oldValue).trim() === String(s.newValue).trim();
-
-                                if (isNewEntry) {
-                                  // New entry - highlight in green/bold
-                                  return (
-                                    <Table.Cell key={colIdx} style={{ width: gradeColWidth, minWidth: gradeColWidth }}>
+                                      <s>{decision.oldScore}</s>{" "}
                                       <Text as="b" color="fg.success">
-                                        {s.newValue}
-                                      </Text>
-                                    </Table.Cell>
-                                  );
-                                } else if (isUnchanged) {
-                                  // Unchanged or no value
-                                  return (
-                                    <Table.Cell key={colIdx} style={{ width: gradeColWidth, minWidth: gradeColWidth }}>
-                                      {s.newValue !== null && s.newValue !== undefined && s.newValue !== ""
-                                        ? s.newValue
-                                        : "-"}
-                                    </Table.Cell>
-                                  );
-                                } else {
-                                  // Updated value - show old value struck through and new value in green/bold
-                                  return (
-                                    <Table.Cell key={colIdx} style={{ width: gradeColWidth, minWidth: gradeColWidth }}>
-                                      <s>{s.oldValue}</s>{" "}
-                                      <Text as="b" color="fg.success">
-                                        {s.newValue !== null && s.newValue !== undefined && s.newValue !== ""
-                                          ? s.newValue
-                                          : "-"}
+                                        {decision.numericValue}
                                       </Text>
                                     </Table.Cell>
                                   );
                                 }
+
+                                if (decision.kind === "invalid") {
+                                  const isNonFinite = decision.reason === "non-finite";
+                                  return (
+                                    <Table.Cell key={colIdx} style={{ width: gradeColWidth, minWidth: gradeColWidth }}>
+                                      {decision.oldScore !== null ? decision.oldScore : "-"}{" "}
+                                      <Text
+                                        as="span"
+                                        color={isNonFinite ? "fg.error" : "fg.muted"}
+                                        fontSize="xs"
+                                        title={
+                                          isNonFinite
+                                            ? `Rejected non-finite score "${decision.rawValue}"`
+                                            : `Ignored non-numeric value "${decision.rawValue}"`
+                                        }
+                                      >
+                                        ({isNonFinite ? "invalid" : "ignored"}: {decision.rawValue})
+                                      </Text>
+                                    </Table.Cell>
+                                  );
+                                }
+
+                                return (
+                                  <Table.Cell key={colIdx} style={{ width: gradeColWidth, minWidth: gradeColWidth }}>
+                                    {decision.oldScore !== null ? decision.oldScore : "-"}
+                                  </Table.Cell>
+                                );
                               })}
                             </Table.Row>
                           );
@@ -907,8 +875,96 @@ export default function ImportGradebookColumns() {
                       const emailSidColWidth = "150px";
                       const gradeColWidth = "100px";
 
+                      const visibleDuplicates = showAllDuplicates
+                        ? previewData.duplicates
+                        : previewData.duplicates.slice(0, WARNING_LIST_INITIAL_LIMIT);
+                      const visibleAmbiguous = showAllAmbiguous
+                        ? previewData.ambiguous
+                        : previewData.ambiguous.slice(0, WARNING_LIST_INITIAL_LIMIT);
+                      const visibleNonFinite = showAllNonFinite
+                        ? previewData.nonFiniteCells
+                        : previewData.nonFiniteCells.slice(0, WARNING_LIST_INITIAL_LIMIT);
+
                       return (
                         <VStack align="stretch" gap={2}>
+                          {previewData.ambiguous.length > 0 && (
+                            <Alert
+                              status="error"
+                              data-testid="gradebook-import-ambiguous-warning"
+                              title={
+                                previewData.ambiguous.length === 1
+                                  ? "1 identifier matches multiple active students and will be skipped"
+                                  : `${previewData.ambiguous.length} identifiers match multiple active students and will be skipped`
+                              }
+                            >
+                              <Text>
+                                These identifiers match more than one active student on the roster, so their grades are
+                                excluded from this import to avoid updating the wrong student.
+                              </Text>
+                              <List.Root ps={4} mt={1}>
+                                {visibleAmbiguous.map((a) => (
+                                  <List.Item key={`${a.identifier}-${a.rowNumbers[0]}`}>
+                                    {a.identifier} (row{a.rowNumbers.length > 1 ? "s" : ""} {a.rowNumbers.join(", ")}):
+                                    matches {a.matchedNames.join(", ")}
+                                  </List.Item>
+                                ))}
+                              </List.Root>
+                              {previewData.ambiguous.length > WARNING_LIST_INITIAL_LIMIT && (
+                                <Button
+                                  size="xs"
+                                  variant="plain"
+                                  mt={1}
+                                  aria-expanded={showAllAmbiguous}
+                                  onClick={() => setShowAllAmbiguous((prev) => !prev)}
+                                >
+                                  {showAllAmbiguous
+                                    ? "Show fewer"
+                                    : `Show all ${previewData.ambiguous.length} ambiguous identifiers`}
+                                </Button>
+                              )}
+                            </Alert>
+                          )}
+                          {previewData.nonFiniteCells.length > 0 && (
+                            <Alert
+                              status="error"
+                              data-testid="gradebook-import-nonfinite-warning"
+                              title={
+                                previewData.nonFiniteCells.length === 1
+                                  ? "1 non-finite score value was rejected"
+                                  : `${previewData.nonFiniteCells.length} non-finite score values were rejected`
+                              }
+                            >
+                              <Text>
+                                Score values must be finite numbers. These cells were rejected and will not be imported
+                                (any existing grades for those students will be preserved).
+                              </Text>
+                              <List.Root ps={4} mt={1}>
+                                {visibleNonFinite.map((cell, idx) => (
+                                  <List.Item key={`${cell.identifier}-${cell.columnName}-${idx}`}>
+                                    {cell.identifier}
+                                    {cell.rowNumber != null ? ` (row ${cell.rowNumber})` : ""} — {cell.columnName}:{" "}
+                                    <code>{cell.rawValue}</code>
+                                    {cell.preservedOldScore !== null
+                                      ? ` (keeping existing ${cell.preservedOldScore})`
+                                      : " (skipped)"}
+                                  </List.Item>
+                                ))}
+                              </List.Root>
+                              {previewData.nonFiniteCells.length > WARNING_LIST_INITIAL_LIMIT && (
+                                <Button
+                                  size="xs"
+                                  variant="plain"
+                                  mt={1}
+                                  aria-expanded={showAllNonFinite}
+                                  onClick={() => setShowAllNonFinite((prev) => !prev)}
+                                >
+                                  {showAllNonFinite
+                                    ? "Show fewer"
+                                    : `Show all ${previewData.nonFiniteCells.length} rejected scores`}
+                                </Button>
+                              )}
+                            </Alert>
+                          )}
                           {previewData.duplicates.length > 0 && (
                             <Alert
                               status="warning"
@@ -924,12 +980,25 @@ export default function ImportGradebookColumns() {
                                 ignored, and this preview shows the values from the last row. Row 1 is the header.
                               </Text>
                               <List.Root ps={4} mt={1}>
-                                {previewData.duplicates.map((d) => (
+                                {visibleDuplicates.map((d) => (
                                   <List.Item key={d.usedRowNumber}>
                                     {d.identifier}: rows {d.rowNumbers.join(", ")}; using row {d.usedRowNumber}
                                   </List.Item>
                                 ))}
                               </List.Root>
+                              {previewData.duplicates.length > WARNING_LIST_INITIAL_LIMIT && (
+                                <Button
+                                  size="xs"
+                                  variant="plain"
+                                  mt={1}
+                                  aria-expanded={showAllDuplicates}
+                                  onClick={() => setShowAllDuplicates((prev) => !prev)}
+                                >
+                                  {showAllDuplicates
+                                    ? "Show fewer"
+                                    : `Show all ${previewData.duplicates.length} duplicate students`}
+                                </Button>
+                              )}
                             </Alert>
                           )}
                           <Box overflowX="auto">
@@ -997,6 +1066,7 @@ export default function ImportGradebookColumns() {
                                     transition="opacity 0.2s"
                                     role="button"
                                     tabIndex={0}
+                                    aria-expanded={expandedSections.hasChanges}
                                     onClick={() =>
                                       setExpandedSections((prev) => ({ ...prev, hasChanges: !prev.hasChanges }))
                                     }
@@ -1040,6 +1110,7 @@ export default function ImportGradebookColumns() {
                                     transition="opacity 0.2s"
                                     role="button"
                                     tabIndex={0}
+                                    aria-expanded={expandedSections.noChangesInFile}
                                     onClick={() =>
                                       setExpandedSections((prev) => ({
                                         ...prev,
@@ -1092,6 +1163,7 @@ export default function ImportGradebookColumns() {
                                     transition="opacity 0.2s"
                                     role="button"
                                     tabIndex={0}
+                                    aria-expanded={expandedSections.notInFile}
                                     onClick={() =>
                                       setExpandedSections((prev) => ({ ...prev, notInFile: !prev.notInFile }))
                                     }
@@ -1135,6 +1207,7 @@ export default function ImportGradebookColumns() {
                                     transition="opacity 0.2s"
                                     role="button"
                                     tabIndex={0}
+                                    aria-expanded={expandedSections.noRosterMatch}
                                     onClick={() =>
                                       setExpandedSections((prev) => ({ ...prev, noRosterMatch: !prev.noRosterMatch }))
                                     }
