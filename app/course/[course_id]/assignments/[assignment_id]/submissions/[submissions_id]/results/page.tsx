@@ -1,4 +1,5 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { useAssignmentController } from "@/hooks/useAssignment";
 import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { Alert } from "@/components/ui/alert";
@@ -238,9 +239,11 @@ export default function GraderResults() {
   }, [isObfuscatedGradesMode, isGraderOrInstructor]);
   if (query.isLoading) {
     return (
-      <Box>
-        <Skeleton height="100px" />
-      </Box>
+      <LoadingRegion label="Loading autograder results…">
+        <Box>
+          <Skeleton height="100px" />
+        </Box>
+      </LoadingRegion>
     );
   }
   if (query.error) {
