@@ -228,6 +228,22 @@ CREATE SCHEMA public;
 GRANT ALL ON SCHEMA public TO postgres;
 GRANT USAGE, CREATE ON SCHEMA public TO anon, authenticated, service_role;
 
+-- Restore the default privileges a new cluster starts with, so the replay
+-- creates objects with the same grants as a first install. Dropping the schema
+-- removed the per-schema defaults. It did not undo the global one that
+-- 20261015120000_lock_down_security_definer_functions revoked. Without this,
+-- `authenticated` cannot execute authorizeforclassgrader() and the other
+-- functions that RLS policies call, and signed-in users get "permission denied
+-- for function". The replay reaches that migration again and locks down
+-- everything created after it, as before.
+ALTER DEFAULT PRIVILEGES GRANT EXECUTE ON FUNCTIONS TO PUBLIC;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+  GRANT ALL ON FUNCTIONS TO postgres, anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+  GRANT ALL ON TABLES TO postgres, anon, authenticated, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+  GRANT ALL ON SEQUENCES TO postgres, anon, authenticated, service_role;
+
 -- The storage schema is owned by the storage service, so we don't drop it —
 -- but our migrations create RLS policies (and buckets) in it. Those survive the
 -- public reset and then collide on replay ("policy ... already exists" on

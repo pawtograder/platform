@@ -1185,19 +1185,20 @@ assert_refused "a zero /work usage ratio is refused" \
 assert_refused "a /work usage ratio at or below the cache eviction mark is refused" \
   "is not above handoutSyncWorker.workEvictPercent" \
   "${HSW[@]}" "${MON[@]}" --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=0.6
-assert_refused "empty /work usage ratio applies 0.85 default before eviction-mark check" \
-  "handoutSyncWorkUsageRatio=0.85 is not above handoutSyncWorker.workEvictPercent (90%)" \
-  "${HSW[@]}" "${MON[@]}" --set handoutSyncWorker.workSizeLimit=80Gi \
-  --set handoutSyncWorker.workEvictPercent=90 \
-  --set-string 'monitoring.prometheusRules.handoutSyncWorkUsageRatio='
+# Empty is refused outright (#1025) rather than read as "use the default":
+# blanking a threshold looks like switching its alert off and changes nothing.
+# Deleting the key (null, below) is the way to ask for the default.
+assert_refused "empty /work usage ratio is refused, not defaulted" \
+  "monitoring.prometheusRules.handoutSyncWorkUsageRatio is empty" \
+  "${HSW[@]}" "${MON[@]}" --set-string 'monitoring.prometheusRules.handoutSyncWorkUsageRatio='
 assert_refused "null /work usage ratio applies 0.85 default before eviction-mark check" \
   "handoutSyncWorkUsageRatio=0.85 is not above handoutSyncWorker.workEvictPercent (90%)" \
   "${HSW[@]}" "${MON[@]}" --set handoutSyncWorker.workSizeLimit=80Gi \
   --set handoutSyncWorker.workEvictPercent=90 \
   --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=null
-assert_rendered_contains "empty /work usage ratio defaults to 0.85 with default eviction mark" \
+assert_rendered_contains "null /work usage ratio defaults to 0.85 with default eviction mark" \
   templates/prometheus-rules.yaml '}) > 0.85' \
-  "${HSW[@]}" "${MON[@]}" --set-string 'monitoring.prometheusRules.handoutSyncWorkUsageRatio='
+  "${HSW[@]}" "${MON[@]}" --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=null
 assert_rendered_contains "worker ephemeral-storage request is derived from /work + /tmp" "$HSW_T" \
   "ephemeral-storage: 20736Mi" "${HSW[@]}"
 assert_refused "a hand-set ephemeral-storage request is refused" \
@@ -2381,6 +2382,47 @@ assert_refused "refuses a non-numeric value on a pre-existing threshold" \
   --set monitoring.enabled=true --set monitoring.prometheusRules.labels.release=kps \
   --set monitoring.prometheusRules.queueOldestSeconds=twenty
 
+# EMPTY is not an off switch for any threshold (#1025). Before this guard an
+# empty value was skipped by the shape check and reached the rule as `> ` with
+# no operand (Prometheus rejects the whole group), as a cast 0 (divf/int64: the
+# alert fires permanently), or as the rule's own `| default` (blanking changed
+# nothing). The key list is read from values.yaml rather than copied from
+# validations.yaml, so a threshold added to values.yaml without being added to
+# the validator goes red here instead of shipping unguarded.
+PR_VALUES_KEYS="$(awk '/^  prometheusRules:/{f=1;next} f&&/^  [A-Za-z]/{f=0} f&&/^    [A-Za-z0-9]+:/{print}' "$CHART/values.yaml")"
+PR_NUMERIC_KEYS="$(printf '%s\n' "$PR_VALUES_KEYS" | awk '$2 ~ /^[0-9]+(\.[0-9]+)?$/ {sub(":","",$1); print $1}')"
+PR_DURATION_KEYS="$(printf '%s\n' "$PR_VALUES_KEYS" | awk '$2 ~ /^([0-9]+(ms|[smhdwy]))+$/ {sub(":","",$1); print $1}')"
+if [ "$(printf '%s\n' "$PR_NUMERIC_KEYS" | grep -c .)" -lt 23 ] || [ "$(printf '%s\n' "$PR_DURATION_KEYS" | grep -c .)" -lt 3 ]; then
+  echo "FAIL [prometheusRules threshold keys extracted from values.yaml]: found too few — the awk scrape no longer matches the values layout"
+  FAILED=1
+fi
+for k in $PR_NUMERIC_KEYS; do
+  assert_refused "refuses an empty $k" \
+    "monitoring.prometheusRules.$k is empty" \
+    --set monitoring.enabled=true --set monitoring.prometheusRules.labels.release=kps \
+    --set-string "monitoring.prometheusRules.$k="
+done
+for k in $PR_DURATION_KEYS; do
+  assert_refused "refuses an empty $k" \
+    "monitoring.prometheusRules.$k must be a Prometheus duration" \
+    --set monitoring.enabled=true --set monitoring.prometheusRules.labels.release=kps \
+    --set-string "monitoring.prometheusRules.$k="
+done
+
+# ABSENT differs by rule. A rule with `| default N` renders the shipped number,
+# so deleting the key is a legitimate way to say "use the default". A rule with
+# no fallback renders the same broken operand as empty, so deleting it is refused.
+assert_renders "a deleted threshold whose rule has a default renders" \
+  --set monitoring.enabled=true --set monitoring.prometheusRules.labels.release=kps \
+  --set monitoring.prometheusRules.queueOldestSeconds=null \
+  --set monitoring.prometheusRules.discordCircuitOpenFor=null
+for k in connectionUsagePercentWarning connectionUsagePercentCritical sharedMemoryPercentWarning sharedMemoryPercentCritical postgrestSchemaCacheLoadsPerHour replicationLagBytesWarning; do
+  assert_refused "refuses a deleted $k (its rule has no fallback)" \
+    "monitoring.prometheusRules.$k must be set to a number" \
+    --set monitoring.enabled=true --set monitoring.prometheusRules.labels.release=kps \
+    --set "monitoring.prometheusRules.$k=null"
+done
+
 # Gated on the rules actually rendering. A deployment that emits no
 # PrometheusRule must not fail an upgrade over numbers with no effect — the same
 # rule the org-slot coherence checks follow, and the reason an install that once
@@ -2560,6 +2602,16 @@ assert_refused "refuses a msg_id critical at or below the warning" \
   "is not above queueMsgIdWarning" \
   --set monitoring.enabled=true --set monitoring.prometheusRules.labels.release=kps \
   --set monitoring.prometheusRules.queueMsgIdCritical=1000000000
+
+# The tier order is checked against what RENDERS. With the warning key deleted
+# the rule falls back to `| default 1e12`; the check used to skip the comparison
+# whenever the warning was blank, so a critical below that default slipped
+# through and every msg_id warning would also page (#1025).
+assert_refused "refuses a msg_id critical below the warning's rendered default" \
+  "is not above queueMsgIdWarning" \
+  --set monitoring.enabled=true --set monitoring.prometheusRules.labels.release=kps \
+  --set monitoring.prometheusRules.queueMsgIdWarning=null \
+  --set monitoring.prometheusRules.queueMsgIdCritical=500000000000
 
 # A value inside the band must still be accepted -- the bounds are a band, not a
 # pin, and an operator who wants more lead time has to be able to take it.

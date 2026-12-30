@@ -1,3 +1,4 @@
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { Box, Skeleton, SkeletonText, Stack } from "@chakra-ui/react";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
@@ -8,14 +9,16 @@ import StudentDashboard from "./studentDashboard";
 
 function CourseHomeDashboardFallback() {
   return (
-    <Box p={2}>
-      <Stack gap={4}>
-        <Skeleton height="28px" width="45%" maxW="320px" borderRadius="md" />
-        <Skeleton height="100px" borderRadius="md" />
-        <SkeletonText noOfLines={5} gap={3} />
-        <Skeleton height="180px" borderRadius="md" />
-      </Stack>
-    </Box>
+    <LoadingRegion label="Loading course dashboard…">
+      <Box p={2}>
+        <Stack gap={4}>
+          <Skeleton height="28px" width="45%" maxW="320px" borderRadius="md" />
+          <Skeleton height="100px" borderRadius="md" />
+          <SkeletonText noOfLines={5} gap={3} />
+          <Skeleton height="180px" borderRadius="md" />
+        </Stack>
+      </Box>
+    </LoadingRegion>
   );
 }
 

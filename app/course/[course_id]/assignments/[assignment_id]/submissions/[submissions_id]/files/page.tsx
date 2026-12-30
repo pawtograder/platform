@@ -1,4 +1,5 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 
 import { Alert } from "@/components/ui/alert";
@@ -185,7 +186,13 @@ function TextFileView({
 
   // If the text can't be fetched, fall back to the binary download view.
   if (error) return <BinaryFilePreview file={file} />;
-  if (!hydrated) return <Skeleton height="200px" />;
+  if (!hydrated) {
+    return (
+      <LoadingRegion label="Loading file…">
+        <Skeleton height="200px" />
+      </LoadingRegion>
+    );
+  }
   return isMarkdownFile(hydrated.name) ? (
     <MarkdownFilePreview file={hydrated} allFiles={allFiles} onNavigateToFile={onNavigateToFile} />
   ) : (
@@ -1020,6 +1027,14 @@ function ExamArtifact({ artifact }: { artifact: SubmissionArtifact }) {
   );
 }
 
+function ArtifactLoading() {
+  return (
+    <LoadingRegion label="Loading artifact…">
+      <Spinner />
+    </LoadingRegion>
+  );
+}
+
 function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtifact; artifactKey: string }) {
   const [siteUrl, setSiteUrl] = useState<string | null>(null);
   const [signedUrl, setSignedUrl] = useState<string | null>(null);
@@ -1097,7 +1112,7 @@ function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtif
         />
       );
     } else {
-      return <Spinner />;
+      return <ArtifactLoading />;
     }
   } else if (artifact.data.format === "zip") {
     if (artifact.data.display === "html_site") {
@@ -1135,7 +1150,7 @@ function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtif
           </Box>
         );
       } else {
-        return <Spinner />;
+        return <ArtifactLoading />;
       }
     }
   } else if (artifact.data.format === "plaintext") {
@@ -1158,7 +1173,7 @@ function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtif
         </Box>
       );
     }
-    return <Spinner />;
+    return <ArtifactLoading />;
   } else if (artifact.data.format === "markdown") {
     if (textContent !== null) {
       return (
@@ -1175,7 +1190,7 @@ function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtif
         </Box>
       );
     }
-    return <Spinner />;
+    return <ArtifactLoading />;
   } else if (artifact.data.format === "exam_v1") {
     return <ExamArtifact artifact={artifact} />;
   } else {
@@ -1249,7 +1264,7 @@ export function ArtifactView({ artifact }: { artifact: SubmissionArtifact }) {
       </DownloadLink>
     );
   } else {
-    return <Spinner />;
+    return <ArtifactLoading />;
   }
 }
 
@@ -1992,7 +2007,11 @@ export default function FilesView() {
   }, [isSwitching]);
 
   if (isLoading) {
-    return <Spinner />;
+    return (
+      <LoadingRegion label="Loading files…">
+        <Spinner />
+      </LoadingRegion>
+    );
   }
 
   const submission = submissionData;

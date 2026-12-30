@@ -19,6 +19,7 @@ import {
   PrimaryRateLimitError,
   SecondaryRateLimitError,
   NonRetryableGitHubError,
+  isGitHubArchivedRepoError,
   missingRepoSourceMessage,
   NonRetryableRepoError,
   NonRetryableUserError,
@@ -2352,6 +2353,8 @@ export async function processEnvelope(
         return true;
       }
       case "archive_repo_and_lock": {
+        // Queue invariant (D3): nothing that can rename, delete or lock a repo by name may run on a
+        // different queue from the creates for that name, unless the create path checks for it.
         const { org, repo } = envelope.args as ArchiveRepoAndLockArgs;
         if (shouldSkipRealGithubForE2eFixture({ org, repoName: repo })) {
           //No action, no metrics, no logging
@@ -2505,6 +2508,7 @@ export async function processEnvelope(
         let applyGuardedRepositoryUpdate:
           | ((update: Database["public"]["Tables"]["repositories"]["Update"]) => Promise<boolean>)
           | undefined;
+        let carriedPrForCatch: Record<string, unknown> = {};
 
         try {
           // Check to see if the repo is already up to date. Use full-SHA equality
@@ -2666,6 +2670,7 @@ export async function processEnvelope(
                   branch_name: priorSyncData.branch_name
                 }
               : {};
+          carriedPrForCatch = carriedPr;
 
           // WHAT THIS JOB SAW WHEN IT STARTED, and the price of writing anything after the
           // long GitHub work without checking it is still true.
@@ -3216,13 +3221,29 @@ export async function processEnvelope(
           // race does not replace a live revision's state with its own failure. A zero-row
           // result is that case and is not an error to report: this job's account of the
           // repository is simply not the one that counts any more.
-          const errorSyncData = {
-            sync_data: {
-              last_sync_attempt: new Date().toISOString(),
-              last_sync_error: error instanceof Error ? error.message : String(error),
-              status: "error"
-            }
-          };
+          const errMsg = error instanceof Error ? error.message : String(error);
+          const nowIso = new Date().toISOString();
+          const errorSyncData: Database["public"]["Tables"]["repositories"]["Update"] = isGitHubArchivedRepoError(error)
+            ? {
+                sync_blocked_at: nowIso,
+                sync_block_reason: `repo_archived: ${errMsg}`,
+                sync_data: {
+                  ...carriedPrForCatch,
+                  last_sync_attempt: nowIso,
+                  last_sync_error: errMsg,
+                  status: "error",
+                  terminal_reason: "repo_archived",
+                  blocked_handout_sha: to_sha
+                }
+              }
+            : {
+                sync_data: {
+                  ...carriedPrForCatch,
+                  last_sync_attempt: nowIso,
+                  last_sync_error: errMsg,
+                  status: "error"
+                }
+              };
           try {
             if (applyGuardedRepositoryUpdate) {
               const applied = await applyGuardedRepositoryUpdate(errorSyncData);
@@ -3999,6 +4020,92 @@ export async function processEnvelope(
         throw new Error(`Unknown async method: ${(envelope as GitHubAsyncEnvelope).method}`);
     }
   } catch (error) {
+    // Narrow terminal handling for GitHub's 403 "Repository was archived so is read-only." response.
+    // Because archived repos are permanently read-only (D1), a write that raced an archive or hit a
+    // repo archived out-of-band can never succeed on retry and says nothing about GitHub's health.
+    // Log it, close the api_gateway_calls row, and retire the message without retrying, DLQ-ing,
+    // or tripping the org's circuit breaker.
+    if (isGitHubArchivedRepoError(error)) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `[archived-repo] terminal 403 on ${envelope.method} msg_id=${meta.msg_id} queue=${queueName}: ${errMsg}`
+      );
+      scope.setTag("github_repo_archived", "true");
+      scope.setFingerprint(["github-repo-archived", envelope.method]);
+      const warnScope = scope.clone();
+      warnScope.setLevel("warning");
+      Sentry.captureMessage(`Skipped ${envelope.method}: repository is archived (read-only)`, warnScope);
+      const archivedSetupTarget = assignmentRepoSetupTarget(envelope);
+      if (archivedSetupTarget) {
+        const failOutcome = await recordAssignmentRepoSetupEvent(
+          adminSupabase,
+          {
+            assignmentId: archivedSetupTarget.assignmentId,
+            kind: archivedSetupTarget.kind,
+            event: "gave_up",
+            error,
+            claimToken: setupClaimToken,
+            expectedGeneration: archivedSetupTarget.generation,
+            incrementFailures: true
+          },
+          scope
+        );
+        if (failOutcome === "error" && setupClaimToken) {
+          await releaseAssignmentRepoSetupClaim(
+            adminSupabase,
+            {
+              assignmentId: archivedSetupTarget.assignmentId,
+              kind: archivedSetupTarget.kind,
+              claimToken: setupClaimToken
+            },
+            scope
+          );
+        }
+        setupClaimToken = null;
+      }
+      // Park create_repo rows with creation_error so reconcile_stuck_repo_creations does not keep
+      // re-enqueuing create_repo forever and staff can see why provisioning stopped.
+      if (envelope.method === "create_repo") {
+        try {
+          if (envelope.repo_id) {
+            const { error: markErr } = await adminSupabase
+              .from("repositories")
+              .update({ creation_error: errMsg })
+              .eq("id", envelope.repo_id)
+              .eq("is_github_ready", false);
+            if (markErr) throw markErr;
+          } else if (envelope.class_id) {
+            const { org: eo, repoName: ern } = envelope.args as CreateRepoArgs;
+            const { error: markErr } = await adminSupabase
+              .from("repositories")
+              .update({ creation_error: errMsg })
+              .eq("class_id", envelope.class_id)
+              .eq("git_provider", "github")
+              .eq("repository", `${eo}/${ern}`)
+              .eq("is_github_ready", false);
+            if (markErr) throw markErr;
+          }
+        } catch (markErr) {
+          console.error("Failed to record creation_error on repository row after archived-repo 403:", markErr);
+          Sentry.captureException(markErr, scope);
+        }
+      }
+      recordMetric(
+        adminSupabase,
+        {
+          method: envelope.method,
+          status_code: 403,
+          class_id: envelope.class_id,
+          debug_id: envelope.debug_id,
+          enqueued_at: meta.enqueued_at,
+          log_id: envelope.log_id
+        },
+        scope
+      );
+      await ackMessage(adminSupabase, meta, scope, queueName);
+      return false;
+    }
+
     // Handle GitHub rate limits by re-queueing with a visibility delay
     console.trace(error);
     const rt = detectRateLimitType(error);

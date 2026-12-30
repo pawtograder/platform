@@ -834,8 +834,10 @@ fails at render time regardless of whether monitoring is on.
 {{- end -}}
 
 {{/*
-Effective handoutSyncWorkUsageRatio after applying the 0.85 default when unset
-or empty. Preserves an explicit "0" so validations.yaml can still reject it.
+Effective handoutSyncWorkUsageRatio after applying the 0.85 default when unset.
+Preserves an explicit "0" so validations.yaml can still reject it. An empty
+string is refused by validations.yaml (#1025); the "" branch below only keeps
+this helper safe to call on its own.
 */}}
 {{- define "pawtograder.handoutSyncWorkUsageRatio" -}}
 {{- $v := index .Values.monitoring.prometheusRules "handoutSyncWorkUsageRatio" -}}
