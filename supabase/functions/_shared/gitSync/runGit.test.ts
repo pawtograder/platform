@@ -11,6 +11,7 @@
  */
 import { assert, assertEquals, assertInstanceOf, assertRejects, assertStringIncludes } from "jsr:@std/assert@^1";
 import {
+  GitRepoArchivedError,
   GitSyncError,
   GitSyncTerminalError,
   GitUnfetchableError,
@@ -2020,3 +2021,29 @@ Deno.test({
     });
   }
 });
+
+Deno.test(
+  "classifyGitStderr: git push against an archived GitHub repo returns GitRepoArchivedError (403, non-retryable)",
+  () => {
+    const stderr =
+      "remote: Repository was archived so is read-only.\n" +
+      "fatal: unable to access 'https://github.com/my-org/hw1-alice.git/': The requested URL returned error: 403\n";
+    const err = classifyGitStderr("push", stderr);
+    assertInstanceOf(err, GitRepoArchivedError);
+    assertEquals(err.kind, "repo_archived");
+    assertEquals(err.retryable, false);
+    assertEquals(err.status, 403);
+
+    // Generic 403 on push still classifies as retryable auth_failed.
+    const authErr = classifyGitStderr(
+      "push",
+      "fatal: unable to access 'https://github.com/my-org/hw1-alice.git/': The requested URL returned error: 403\n"
+    );
+    assertEquals(authErr?.kind, "auth_failed");
+    assertEquals(authErr?.retryable, true);
+
+    // Fetch is read-only and must not be classified as repo_archived even if stderr mentions it.
+    const fetchErr = classifyGitStderr("fetch", stderr);
+    assertEquals(fetchErr instanceof GitRepoArchivedError, false);
+  }
+);
