@@ -9,6 +9,7 @@ import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import type { RegradeRequest } from "@/utils/supabase/DatabaseTypes";
 import {
   isRegradeRequestOutsideReviewAssignment,
+  parseRegradeRequestIdFromHash,
   regradeRequestFilesHref,
   regradeRequestHrefFromSubmissionView
 } from "@/lib/regradeRequestLinks";
@@ -35,6 +36,20 @@ const mockCriteria: Record<number, { id: number; rubric_id: number; rubric_part_
   500: { id: 500, rubric_id: 2, rubric_part_id: 50 }
 };
 let mockAssignedPartIds: number[] = [];
+const mockFileComments: Record<number, { id: number; rubric_check_id: number | null; deleted_at: string | null }> = {
+  701: { id: 701, rubric_check_id: 4, deleted_at: null },
+  702: { id: 702, rubric_check_id: 3, deleted_at: null }
+};
+const mockSubmissionComments: Record<
+  number,
+  { id: number; rubric_check_id: number | null; deleted_at: string | null }
+> = {
+  801: { id: 801, rubric_check_id: 4, deleted_at: null }
+};
+const mockArtifactComments: Record<number, { id: number; rubric_check_id: number | null; deleted_at: string | null }> =
+  {
+    901: { id: 901, rubric_check_id: 4, deleted_at: null }
+  };
 jest.mock("@/hooks/useAssignment", () => ({
   useAssignmentController: () => ({ assignment: { repo_mode: mockRepoMode } }),
   useRegradeRequestsBySubmission: () => mockRequests,
@@ -42,6 +57,12 @@ jest.mock("@/hooks/useAssignment", () => ({
   useRubricCriteria: (id: number | null | undefined) => (id == null ? undefined : mockCriteria[id]),
   useReviewAssignmentRubricParts: (id: number | undefined) =>
     id === undefined ? [] : mockAssignedPartIds.map((rubric_part_id) => ({ review_assignment_id: id, rubric_part_id }))
+}));
+
+jest.mock("@/hooks/useSubmission", () => ({
+  useSubmissionFileComment: (id: number | null | undefined) => (id == null ? undefined : mockFileComments[id]),
+  useSubmissionComment: (id: number | null | undefined) => (id == null ? undefined : mockSubmissionComments[id]),
+  useSubmissionArtifactComment: (id: number | null | undefined) => (id == null ? undefined : mockArtifactComments[id])
 }));
 
 let mockReviewAssignment:
@@ -54,6 +75,7 @@ jest.mock("@/hooks/useSubmissionReview", () => ({
 
 let mockOrphaned = false;
 jest.mock("@/hooks/useOrphanedRegradeRequest", () => ({
+  ...jest.requireActual("@/hooks/useOrphanedRegradeRequest"),
   useIsOrphanedRegradeRequest: () => mockOrphaned,
   useRegradeRequestCheckName: () => "Style"
 }));
@@ -276,6 +298,38 @@ describe("SubmissionRegradeRequestsPanel View link", () => {
       expect(url.searchParams.get("file_id")).toBe("34");
     });
 
+    it("opens the full rubric for a comment-backed request whose rubric_check_id is null on an unassigned part", () => {
+      // Requests created by create_regrade_request store the backing comment id and leave
+      // request.rubric_check_id null; the check must be resolved through the comment.
+      for (const commentRef of [
+        { submission_file_comment_id: 701 },
+        { submission_comment_id: 801 },
+        { submission_artifact_comment_id: 901 }
+      ]) {
+        mockRequests = [makeRequest({ rubric_check_id: null, ...commentRef })];
+        const { unmount } = renderPanel();
+        const href = screen.getByRole("link", { name: "View" }).getAttribute("href")!;
+        const url = new URL(href, "http://localhost");
+        expect(url.pathname).toBe("/course/7/grade/assignments/42/submissions/99/files");
+        expect(url.hash).toBe("#regrade-request-555");
+        expect(url.searchParams.has("review_assignment_id")).toBe(false);
+        expect(url.searchParams.get("ignore_review")).toBe("true");
+        expect(url.searchParams.get("return_review_assignment_id")).toBe("12");
+        expect(url.searchParams.get("selected_review_id")).toBe("88");
+        expect(url.searchParams.get("file_id")).toBe("34");
+        unmount();
+      }
+    });
+
+    it("keeps the review assignment for a comment-backed request in an assigned part", () => {
+      mockRequests = [makeRequest({ rubric_check_id: null, submission_file_comment_id: 702 })];
+      renderPanel();
+      expect(screen.getByRole("link", { name: "View" })).toHaveAttribute(
+        "href",
+        "/course/7/grade/assignments/42/submissions/99/files?review_assignment_id=12&file_id=34#regrade-request-555"
+      );
+    });
+
     it("keeps the review assignment for a request on another rubric, which renders in full", () => {
       mockRequests = [makeRequest({ rubric_check_id: 5 })];
       renderPanel();
@@ -312,6 +366,14 @@ describe("regrade request link helpers", () => {
 
   it("builds the canonical Files deep link", () => {
     expect(regradeRequestFilesHref(target)).toBe("/course/7/assignments/42/submissions/99/files#regrade-request-555");
+  });
+
+  it("parses regrade request IDs from #regrade-request-<id> hashes only", () => {
+    expect(parseRegradeRequestIdFromHash("#regrade-request-555")).toBe(555);
+    expect(parseRegradeRequestIdFromHash("")).toBeNull();
+    expect(parseRegradeRequestIdFromHash(null)).toBeNull();
+    expect(parseRegradeRequestIdFromHash("#other-555")).toBeNull();
+    expect(parseRegradeRequestIdFromHash("#regrade-request-abc")).toBeNull();
   });
 
   it("falls back to the canonical link outside this submission's views", () => {

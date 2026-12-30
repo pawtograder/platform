@@ -1,9 +1,22 @@
+const REGRADE_REQUEST_HASH_RE = /^#regrade-request-(\d+)$/;
+
 /**
  * DOM id that the rubric sidebar (and the orphaned-request panel) put on a regrade request.
  * Deep links target it with `#regrade-request-<id>`.
  */
 export function regradeRequestAnchorId(regradeRequestId: number): string {
   return `regrade-request-${regradeRequestId}`;
+}
+
+/**
+ * Extracts the regrade request ID from a `#regrade-request-<id>` URL hash, or returns null.
+ */
+export function parseRegradeRequestIdFromHash(hash: string | null | undefined): number | null {
+  if (!hash) return null;
+  const match = hash.match(REGRADE_REQUEST_HASH_RE);
+  if (!match) return null;
+  const id = Number(match[1]);
+  return Number.isSafeInteger(id) ? id : null;
 }
 
 /**

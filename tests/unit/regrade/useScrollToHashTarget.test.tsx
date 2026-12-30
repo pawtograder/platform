@@ -34,7 +34,8 @@ jest.mock("@/hooks/useSubmissionReview", () => ({
 
 jest.mock("@/hooks/useOrphanedRegradeRequest", () => ({
   useIsOrphanedRegradeRequest: () => false,
-  useRegradeRequestCheckName: () => "Style"
+  useRegradeRequestCheckName: () => "Style",
+  useRegradeRequestRubricCheck: () => ({ id: 3, rubric_id: 1, rubric_criteria_id: 300, name: "Style" })
 }));
 
 jest.mock("@/components/ui/regrade-request-wrapper", () => ({

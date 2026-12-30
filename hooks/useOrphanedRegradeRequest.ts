@@ -3,11 +3,27 @@ import { useSubmissionArtifactComment, useSubmissionComment, useSubmissionFileCo
 import type { RegradeRequest } from "@/utils/supabase/DatabaseTypes";
 
 /** Returns the backing grading comment for a regrade request, including soft-deleted rows. */
-export function useRegradeRequestBackingComment(request: RegradeRequest) {
-  const fileComment = useSubmissionFileComment(request.submission_file_comment_id);
-  const submissionComment = useSubmissionComment(request.submission_comment_id);
-  const artifactComment = useSubmissionArtifactComment(request.submission_artifact_comment_id);
+export function useRegradeRequestBackingComment(request: RegradeRequest | null | undefined) {
+  const fileComment = useSubmissionFileComment(request?.submission_file_comment_id ?? null);
+  const submissionComment = useSubmissionComment(request?.submission_comment_id ?? null);
+  const artifactComment = useSubmissionArtifactComment(request?.submission_artifact_comment_id ?? null);
   return fileComment ?? submissionComment ?? artifactComment;
+}
+
+/**
+ * Resolves the rubric check ID for a regrade request, falling back to its backing grading comment
+ * when `request.rubric_check_id` is null (comment-backed requests store the comment ID rather than
+ * copying `rubric_check_id`).
+ */
+export function useRegradeRequestRubricCheckId(request: RegradeRequest | null | undefined): number | null {
+  const backingComment = useRegradeRequestBackingComment(request);
+  return request?.rubric_check_id ?? backingComment?.rubric_check_id ?? null;
+}
+
+/** Resolves the rubric check for a regrade request via `request.rubric_check_id` or its backing comment. */
+export function useRegradeRequestRubricCheck(request: RegradeRequest | null | undefined) {
+  const checkId = useRegradeRequestRubricCheckId(request);
+  return useRubricCheck(checkId);
 }
 
 /**
@@ -15,8 +31,12 @@ export function useRegradeRequestBackingComment(request: RegradeRequest) {
  * comment or target rubric check was deleted, or is otherwise unavailable). These
  * requests must render their full thread in SubmissionRegradeRequestsPanel instead.
  */
-export function useIsOrphanedRegradeRequest(request: RegradeRequest): boolean {
+export function useIsOrphanedRegradeRequest(request: RegradeRequest | null | undefined): boolean {
   const backingComment = useRegradeRequestBackingComment(request);
+
+  if (!request) {
+    return false;
+  }
 
   if (request.resolution_reason === "comment_deleted" || request.resolution_reason === "rubric_check_deleted") {
     return true;
@@ -35,9 +55,7 @@ export function useIsOrphanedRegradeRequest(request: RegradeRequest): boolean {
 }
 
 export function useRegradeRequestCheckName(request: RegradeRequest): string {
-  const backingComment = useRegradeRequestBackingComment(request);
-  const checkId = request.rubric_check_id ?? backingComment?.rubric_check_id ?? null;
-  const rubricCheck = useRubricCheck(checkId);
+  const rubricCheck = useRegradeRequestRubricCheck(request);
   if (rubricCheck?.name) {
     return rubricCheck.name;
   }

@@ -6,11 +6,14 @@ import {
   useAssignmentController,
   useRegradeRequestsBySubmission,
   useReviewAssignmentRubricParts,
-  useRubricCheck,
   useRubricCriteria
 } from "@/hooks/useAssignment";
 import { useActiveReviewAssignment, useActiveReviewAssignmentId } from "@/hooks/useSubmissionReview";
-import { useIsOrphanedRegradeRequest, useRegradeRequestCheckName } from "@/hooks/useOrphanedRegradeRequest";
+import {
+  useIsOrphanedRegradeRequest,
+  useRegradeRequestCheckName,
+  useRegradeRequestRubricCheck
+} from "@/hooks/useOrphanedRegradeRequest";
 import type { RegradeRequest, RegradeStatus, ReviewAssignments } from "@/utils/supabase/DatabaseTypes";
 import { Badge, Box, Heading, HStack, Icon, Link as ChakraLink, Text, VStack } from "@chakra-ui/react";
 import { formatRelative } from "date-fns";
@@ -91,7 +94,7 @@ function OrphanedRegradeRequestAlert({ request }: { request: RegradeRequest }) {
 
 function OrphanedRegradeRequestPanel({ request }: { request: RegradeRequest }) {
   const checkName = useRegradeRequestCheckName(request);
-  const rubricCheck = useRubricCheck(request.rubric_check_id);
+  const rubricCheck = useRegradeRequestRubricCheck(request);
   const boxRef = useRef<HTMLDivElement>(null);
   // This panel is the only anchor for a request whose comment is gone, and it renders only after
   // the regrade requests load, long after the browser's own anchor jump.
@@ -132,7 +135,7 @@ function AnchoredRegradeRequestRow({
   request: RegradeRequest;
   reviewAssignmentScope: ActiveReviewAssignmentScope;
 }) {
-  const rubricCheck = useRubricCheck(request.rubric_check_id);
+  const rubricCheck = useRegradeRequestRubricCheck(request);
   const rubricCriteria = useRubricCriteria(rubricCheck?.rubric_criteria_id);
   const checkName = useRegradeRequestCheckName(request);
   const config = statusConfig[request.status as RegradeStatus] ?? statusConfig.opened;
