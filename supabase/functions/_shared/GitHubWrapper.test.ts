@@ -18,7 +18,9 @@ import { isPreDispatchError } from "./GradingTag.ts";
 // import so the env is set first — static imports would hoist above this).
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
 const {
+  archiveRepoAndLockWithOctokit,
   assertSourceForkable,
+  buildArchivedGitHubRepoName,
   destinationHasContent,
   dispatchGradingWorkflow,
   assertSourceNotEmpty,
@@ -31,6 +33,8 @@ const {
   getGitHubUserIfExists,
   getTeamAndCreateIfNeeded,
   getTeamMembers,
+  isGitHubArchivedRepoError,
+  isGitHubRepoNameCollisionError,
   isRepoEmpty,
   isTeamAlreadyExistsError,
   isValidRepoFullName,
@@ -1397,3 +1401,240 @@ Deno.test("dispatchGradingWorkflow: a preview dispatches on its generation tag",
     ]
   );
 });
+
+Deno.test("buildArchivedGitHubRepoName: preserves short names and caps >100-char names with FNV-1a hash", () => {
+  const now = new Date("2026-12-24T19:55:13.123Z");
+  assertEquals(buildArchivedGitHubRepoName("hw1-alice", now), "archived-2026-12-24T19-55-13-123Z-hw1-alice");
+
+  // 34-char prefix + 66-char repo = exactly 100 chars (not truncated)
+  const exact66 = "a".repeat(66);
+  const exactResult = buildArchivedGitHubRepoName(exact66, now);
+  assertEquals(exactResult.length, 100);
+  assertEquals(exactResult, `archived-2026-12-24T19-55-13-123Z-${exact66}`);
+
+  // >100 chars: truncated to 100 chars with distinct hashes for names sharing a prefix
+  const longA = `cs3500-fall2026-assignment-07-really-long-group-name-alpha-${"x".repeat(30)}`;
+  const longB = `cs3500-fall2026-assignment-07-really-long-group-name-alpha-${"y".repeat(30)}`;
+  const resA = buildArchivedGitHubRepoName(longA, now);
+  const resB = buildArchivedGitHubRepoName(longB, now);
+  assertEquals(resA.length, 100);
+  assertEquals(resB.length, 100);
+  assertEquals(resA === resB, false);
+
+  // With disambiguator on long name: still capped at 100 chars
+  const disambig = buildArchivedGitHubRepoName(longA, now, "a1b2c3");
+  assertEquals(disambig.length, 100);
+  assertEquals(disambig.endsWith("-a1b2c3"), true);
+});
+
+Deno.test("isGitHubRepoNameCollisionError: matches only 422 name-collision responses", () => {
+  assertEquals(
+    isGitHubRepoNameCollisionError(
+      requestError(422, "Validation Failed", {
+        message: "Repository creation failed.",
+        errors: [{ resource: "Repository", code: "already_exists", field: "name" }]
+      })
+    ),
+    true
+  );
+  assertEquals(isGitHubRepoNameCollisionError(requestError(422, "name already exists on this account")), true);
+  assertEquals(
+    isGitHubRepoNameCollisionError(
+      requestError(422, "Validation Failed", { errors: [{ field: "description", code: "invalid" }] })
+    ),
+    false
+  );
+  assertEquals(isGitHubRepoNameCollisionError(requestError(403, "name already exists")), false);
+});
+
+Deno.test("isGitHubArchivedRepoError: matches only 403 archived read-only errors", () => {
+  assertEquals(isGitHubArchivedRepoError(requestError(403, "Repository was archived so is read-only.")), true);
+  assertEquals(
+    isGitHubArchivedRepoError(requestError(403, "HttpError", { message: "Repository was archived so is read-only." })),
+    true
+  );
+  assertEquals(isGitHubArchivedRepoError(requestError(403, "Resource not accessible by integration")), false);
+  assertEquals(isGitHubArchivedRepoError(requestError(403, "You have exceeded a secondary rate limit")), false);
+  assertEquals(isGitHubArchivedRepoError(requestError(404, "Repository was archived so is read-only.")), false);
+});
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: renames then sets archived=true, issuing no collaborator or team DELETEs",
+  async () => {
+    const now = new Date("2026-12-24T20:00:00.000Z");
+    const calls: Array<{ route: string; params: Record<string, unknown> }> = [];
+    const expectedNewName = "archived-2026-12-24T20-00-00-000Z-hw1-team-alpha";
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": (params) => {
+        calls.push({ route: "GET repo", params });
+        return { data: { full_name: "my-org/hw1-team-alpha", archived: false } };
+      },
+      "PATCH /repos/{owner}/{repo}": (params) => {
+        calls.push({ route: "PATCH repo", params });
+        return { data: { name: params.name ?? params.repo, archived: params.archived ?? false } };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "ignored-org", "my-org/hw1-team-alpha", { now });
+
+    // Only GET repo + two sequential PATCHes (rename, then archive). No collaborator/team routes exist on the fake.
+    assertEquals(calls, [
+      { route: "GET repo", params: { owner: "my-org", repo: "hw1-team-alpha" } },
+      { route: "PATCH repo", params: { owner: "my-org", repo: "hw1-team-alpha", name: expectedNewName } },
+      { route: "PATCH repo", params: { owner: "my-org", repo: expectedNewName, archived: true } }
+    ]);
+  }
+);
+
+Deno.test("archiveRepoAndLockWithOctokit: 404 on initial GET treats repo as already archived", async () => {
+  const octokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => {
+      throw requestError(404, "Not Found");
+    }
+  });
+  await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-gone");
+});
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: redirect to archived-* that is not yet archived sets archived=true without renaming again",
+  async () => {
+    const patches: Array<Record<string, unknown>> = [];
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: {
+          full_name: "my-org/archived-2026-12-24T19-59-00-000Z-hw1-alice",
+          archived: false
+        }
+      }),
+      "PATCH /repos/{owner}/{repo}": (params) => {
+        patches.push(params);
+        return { data: { archived: true } };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice");
+    assertEquals(patches, [{ owner: "my-org", repo: "archived-2026-12-24T19-59-00-000Z-hw1-alice", archived: true }]);
+  }
+);
+
+Deno.test("archiveRepoAndLockWithOctokit: redirect to already-archived archived-* repo is a no-op", async () => {
+  const octokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: {
+        full_name: "my-org/archived-2026-12-24T19-59-00-000Z-hw1-alice",
+        archived: true
+      }
+    })
+  });
+
+  // fakeOctokit throws on any unexpected route (including PATCH), proving no mutation occurred.
+  await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice");
+});
+
+Deno.test("archiveRepoAndLockWithOctokit: unexpected redirect logs and returns without mutating", async () => {
+  const octokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: {
+        full_name: "my-org/hw1-alice-manually-renamed",
+        archived: false
+      }
+    })
+  });
+
+  await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice");
+});
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: retries rename once with disambiguator on 422 collision, then archives",
+  async () => {
+    const now = new Date("2026-12-24T20:00:00.000Z");
+    const patches: Array<Record<string, unknown>> = [];
+    let renameAttempt = 0;
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { full_name: "my-org/hw1-alice", archived: false }
+      }),
+      "PATCH /repos/{owner}/{repo}": (params) => {
+        patches.push(params);
+        if ("name" in params) {
+          renameAttempt++;
+          if (renameAttempt === 1) {
+            throw requestError(422, "Validation Failed", {
+              errors: [{ resource: "Repository", field: "name", code: "already_exists" }]
+            });
+          }
+          return { data: { name: params.name } };
+        }
+        return { data: { archived: true } };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-alice", {
+      now,
+      disambiguatorFactory: () => "abc123"
+    });
+
+    assertEquals(patches, [
+      { owner: "my-org", repo: "hw1-alice", name: "archived-2026-12-24T20-00-00-000Z-hw1-alice" },
+      { owner: "my-org", repo: "hw1-alice", name: "archived-2026-12-24T20-00-00-000Z-hw1-alice-abc123" },
+      { owner: "my-org", repo: "archived-2026-12-24T20-00-00-000Z-hw1-alice-abc123", archived: true }
+    ]);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: caps long repository names at 100 characters when renaming and archiving",
+  async () => {
+    const now = new Date("2026-12-24T20:00:00.000Z");
+    const longRepo = `cs3500-fall2026-assignment-07-really-long-group-name-${"z".repeat(40)}`;
+    const expectedName = buildArchivedGitHubRepoName(longRepo, now);
+    assertEquals(expectedName.length, 100);
+
+    const patches: Array<Record<string, unknown>> = [];
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { full_name: `my-org/${longRepo}`, archived: false }
+      }),
+      "PATCH /repos/{owner}/{repo}": (params) => {
+        patches.push(params);
+        return { data: { name: params.name ?? params.repo } };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", longRepo, { now });
+
+    assertEquals(patches, [
+      { owner: "my-org", repo: longRepo, name: expectedName },
+      { owner: "my-org", repo: expectedName, archived: true }
+    ]);
+  }
+);
+
+Deno.test(
+  "archiveRepoAndLockWithOctokit: repo already archived at original name unarchives to rename, then re-archives",
+  async () => {
+    const now = new Date("2026-12-24T20:00:00.000Z");
+    const expectedNewName = "archived-2026-12-24T20-00-00-000Z-hw1-locked";
+    const patches: Array<Record<string, unknown>> = [];
+
+    const octokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { full_name: "my-org/hw1-locked", archived: true }
+      }),
+      "PATCH /repos/{owner}/{repo}": (params) => {
+        patches.push(params);
+        return { data: { name: params.name ?? params.repo } };
+      }
+    });
+
+    await archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-locked", { now });
+
+    assertEquals(patches, [
+      { owner: "my-org", repo: "hw1-locked", archived: false },
+      { owner: "my-org", repo: "hw1-locked", name: expectedNewName },
+      { owner: "my-org", repo: expectedNewName, archived: true }
+    ]);
+  }
+);
