@@ -79,6 +79,7 @@ describe("LLM Hint API Route", () => {
     order: jest.MockedFunction<(column?: string, options?: { ascending: boolean }) => MockQueryBuilder>;
     limit: jest.MockedFunction<(count?: number) => MockQueryBuilder>;
     single: jest.MockedFunction<() => Promise<{ data: unknown; error: unknown | null }>>;
+    maybeSingle: jest.MockedFunction<() => Promise<{ data: unknown; error: unknown | null; status?: number }>>;
     insert: jest.MockedFunction<(data: unknown) => Promise<{ error: unknown | null }>>;
     update: jest.MockedFunction<
       (data: unknown) => {
@@ -90,7 +91,7 @@ describe("LLM Hint API Route", () => {
     >;
     // Settable resolution for `await <builder>` (used by the assignment_total query, which
     // ends on `.neq(...)` and awaits the builder directly).
-    awaitResult?: { count?: number; data?: unknown; error: unknown | null };
+    awaitResult?: { count?: number; data?: unknown; error: unknown | null; status?: number };
     then?: (
       onFulfilled?: (value: { count?: number; data?: unknown; error: unknown }) => unknown,
       onRejected?: (reason: unknown) => unknown
@@ -126,6 +127,8 @@ describe("LLM Hint API Route", () => {
         id: number;
         class_id: number;
         assignment_id: number;
+        profile_id: string | null;
+        assignment_group_id: number | null;
       };
     };
   };
@@ -165,7 +168,9 @@ describe("LLM Hint API Route", () => {
         submissions: {
           id: 456,
           class_id: 100,
-          assignment_id: 789
+          assignment_id: 789,
+          profile_id: "profile-123",
+          assignment_group_id: null
         }
       }
     };
@@ -213,8 +218,8 @@ describe("LLM Hint API Route", () => {
     // .eq(...).neq(...)`. So the builder itself must be thenable. We make it a PromiseLike
     // whose resolution value defaults to `{ count: 0, error: null }` and can be overridden
     // per-test via `serviceQueryBuilder.awaitResult` (used by the assignment_total tests).
-    // The cooldown query still terminates on `.single()` and the class_total query still
-    // terminates on `.eq(...)`, so those keep using their own `mockResolvedValue(Once)`.
+    // The cooldown query terminates on `.maybeSingle()` and the class_total query terminates
+    // on `.eq(...)`, so those keep using their own `mockResolvedValue(Once)`.
     serviceQueryBuilder = {
       select: jest.fn().mockReturnThis(),
       eq: jest.fn().mockReturnThis(),
@@ -222,6 +227,7 @@ describe("LLM Hint API Route", () => {
       order: jest.fn().mockReturnThis(),
       limit: jest.fn().mockReturnThis(),
       single: jest.fn().mockResolvedValue({ data: null, error: null }),
+      maybeSingle: jest.fn().mockResolvedValue({ data: null, error: null }),
       insert: jest.fn().mockResolvedValue({ error: null }),
       update: jest.fn().mockReturnValue({
         eq: jest.fn().mockResolvedValue({ error: null })
@@ -395,13 +401,7 @@ describe("LLM Hint API Route", () => {
         const recentUsage = {
           created_at: new Date(Date.now() - 2 * 60 * 1000).toISOString()
         };
-        const cooldownSingle = (mockServiceSupabase.from() as unknown as MockQueryBuilder)
-          .select("*")
-          .eq("submissions.assignment_id", 1)
-          .neq("submission_id", 1)
-          .order("created_at", { ascending: false })
-          .limit(1).single as unknown as jest.Mock;
-        cooldownSingle.mockResolvedValue({
+        serviceQueryBuilder.maybeSingle.mockResolvedValue({
           data: recentUsage,
           error: null
         });
@@ -426,7 +426,7 @@ describe("LLM Hint API Route", () => {
         const oldUsage = {
           created_at: new Date(Date.now() - 10 * 60 * 1000).toISOString()
         };
-        serviceQueryBuilder.single.mockResolvedValue({
+        serviceQueryBuilder.maybeSingle.mockResolvedValue({
           data: oldUsage,
           error: null
         });
@@ -448,7 +448,7 @@ describe("LLM Hint API Route", () => {
         mockTestResult.extra_data.llm!.rate_limit = rateLimitConfig;
 
         // Mock no previous usage
-        serviceQueryBuilder.single.mockResolvedValue({
+        serviceQueryBuilder.maybeSingle.mockResolvedValue({
           data: null,
           error: null
         });
@@ -463,6 +463,52 @@ describe("LLM Hint API Route", () => {
 
         expect(response.status).toBe(200);
         expect(data.success).toBe(true);
+      });
+
+      // The cooldown query runs first, then assignment_total. Both must match the same
+      // submissions: the student's own, or the group's, on this assignment.
+      it("scopes the cooldown to the student's own submissions, as assignment_total is", async () => {
+        mockTestResult.extra_data.llm!.rate_limit = { cooldown: 5, assignment_total: 10 };
+
+        const request = new NextRequest("http://localhost:3000/api/llm-hint", {
+          method: "POST",
+          body: JSON.stringify({ testId: 1 })
+        });
+
+        const response = await POST(request);
+        expect(response.status).toBe(200);
+
+        const filters = [
+          ["submissions.assignment_id", 789],
+          ["submissions.profile_id", "profile-123"]
+        ];
+        expect(serviceQueryBuilder.eq.mock.calls).toEqual([...filters, ...filters]);
+        expect(serviceQueryBuilder.neq.mock.calls).toEqual([
+          ["submission_id", 456],
+          ["submission_id", 456]
+        ]);
+        expect(serviceQueryBuilder.maybeSingle).toHaveBeenCalledTimes(1);
+      });
+
+      it("scopes the cooldown to the group's submissions on a group submission, as assignment_total is", async () => {
+        mockTestResult.extra_data.llm!.rate_limit = { cooldown: 5, assignment_total: 10 };
+        mockTestResult.grader_results.submissions.profile_id = null;
+        mockTestResult.grader_results.submissions.assignment_group_id = 42;
+
+        const request = new NextRequest("http://localhost:3000/api/llm-hint", {
+          method: "POST",
+          body: JSON.stringify({ testId: 1 })
+        });
+
+        const response = await POST(request);
+        expect(response.status).toBe(200);
+
+        const filters = [
+          ["submissions.assignment_id", 789],
+          ["submissions.assignment_group_id", 42]
+        ];
+        expect(serviceQueryBuilder.eq.mock.calls).toEqual([...filters, ...filters]);
+        expect(serviceQueryBuilder.maybeSingle).toHaveBeenCalledTimes(1);
       });
     });
 
@@ -486,6 +532,11 @@ describe("LLM Hint API Route", () => {
         expect(response.status).toBe(429);
         expect(data.error).toContain(
           "Rate limit: Maximum number of Feedbot responses (10) for this assignment has been reached"
+        );
+        // #1193: without the embed, PostgREST rejects the submissions.* filters and the count comes back null.
+        expect(serviceQueryBuilder.select).toHaveBeenCalledWith(
+          expect.stringMatching(/submissions!inner\(assignment_id, profile_id, assignment_group_id\)/),
+          { count: "exact", head: true }
         );
       });
 
@@ -567,8 +618,8 @@ describe("LLM Hint API Route", () => {
         };
         mockTestResult.extra_data.llm!.rate_limit = rateLimitConfig;
 
-        // Cooldown query terminates on `.single()` -> no recent usage.
-        serviceQueryBuilder.single.mockResolvedValue({
+        // Cooldown query terminates on `.maybeSingle()` -> no recent usage.
+        serviceQueryBuilder.maybeSingle.mockResolvedValue({
           data: null, // No recent usage
           error: null
         });
@@ -589,6 +640,66 @@ describe("LLM Hint API Route", () => {
 
         expect(response.status).toBe(200);
         expect(data.success).toBe(true);
+      });
+    });
+
+    // A failed rate-limit query must block the hint (fail closed), not skip the limit.
+    describe("Rate limit query errors", () => {
+      // PostgREST messages can echo filter values such as profile ids, so the route logs only
+      // the status and code.
+      const queryError = { code: "XX000", message: "query failed for profile-secret", details: "", hint: "" };
+      let consoleErrorSpy: jest.SpyInstance;
+
+      beforeEach(() => {
+        consoleErrorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+      });
+
+      afterEach(() => {
+        consoleErrorSpy.mockRestore();
+      });
+
+      async function expectFailedClosed(check: string) {
+        const request = new NextRequest("http://localhost:3000/api/llm-hint", {
+          method: "POST",
+          body: JSON.stringify({ testId: 1 })
+        });
+
+        const response = await POST(request);
+        const data = await response.json();
+
+        expect(response.status).toBe(500);
+        expect(data.error).toBe("Could not check Feedbot rate limits. Please try again.");
+        expect(mockChatOpenAI).not.toHaveBeenCalled();
+        expect(serviceQueryBuilder.insert).not.toHaveBeenCalled();
+        expect(consoleErrorSpy).toHaveBeenCalledWith(
+          `llm-hint ${check} rate limit query failed (status 500, code XX000)`
+        );
+        expect(JSON.stringify(consoleErrorSpy.mock.calls)).not.toContain("profile-secret");
+      }
+
+      it("returns 500 without a hint when the cooldown query fails", async () => {
+        mockTestResult.extra_data.llm!.rate_limit = { cooldown: 5 };
+        serviceQueryBuilder.maybeSingle.mockResolvedValue({ data: null, error: queryError, status: 500 });
+
+        await expectFailedClosed("cooldown");
+      });
+
+      it("returns 500 without a hint when the assignment_total query fails", async () => {
+        mockTestResult.extra_data.llm!.rate_limit = { assignment_total: 10 };
+        serviceQueryBuilder.awaitResult = { count: undefined, error: queryError, status: 500 };
+
+        await expectFailedClosed("assignment_total");
+      });
+
+      it("returns 500 without a hint when the class_total query fails", async () => {
+        mockTestResult.extra_data.llm!.rate_limit = { class_total: 50 };
+        (serviceQueryBuilder.eq as unknown as jest.Mock).mockResolvedValueOnce({
+          count: undefined,
+          error: queryError,
+          status: 500
+        });
+
+        await expectFailedClosed("class_total");
       });
     });
   });
