@@ -22,6 +22,7 @@ import { binary, GitFixture, R, shouldSkipRealGit, type Snapshot, T, text, world
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
 const {
   DEFAULT_MAX_REPO_KIB,
+  defaultGitSyncDeps,
   escapeLikePattern,
   handoutSyncEngineFor,
   listSyncPullRequests,
@@ -2315,7 +2316,8 @@ Deno.test(
     );
 
     for (const thrown of [rest403, gitPush403]) {
-      const deps: Partial<GitSyncDeps> = {
+      const deps: GitSyncDeps = {
+        ...defaultGitSyncDeps(),
         loadSolutionRepos: () => Promise.reject(thrown),
         captureException: (err) => captured.push(err)
       };

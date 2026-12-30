@@ -212,7 +212,11 @@ Deno.test({
       assertEquals(repoUpdate?.ops.find(([op]) => op === "update")?.[1], [
         { creation_error: "Repository was archived so is read-only." }
       ]);
-      assertEquals(repoUpdate?.ops.find(([op]) => op === "eq")?.[1], ["id", 77]);
+      const eqOps = repoUpdate?.ops.filter(([op]) => op === "eq").map(([, args]) => args);
+      assertEquals(eqOps, [
+        ["id", 77],
+        ["is_github_ready", false]
+      ]);
 
       const names = rpcNames(rpcs);
       assertEquals(names.filter((n) => n === "archive").length, 1);
@@ -332,6 +336,13 @@ Deno.test({
 
     for (const archivedErr of errors) {
       const rpcs: RpcCall[] = [];
+      const repoUpdates: Array<Record<string, unknown>> = [];
+      const openPr = {
+        pr_number: 19,
+        pr_url: "https://github.com/my-org/hw1-alice/pull/19",
+        pr_state: "open",
+        branch_name: "sync-to-0000000"
+      };
       const builder = (table: string): unknown => {
         const ops: Array<[string, unknown[]]> = [];
         const proxy: unknown = new Proxy(
@@ -341,7 +352,8 @@ Deno.test({
               if (prop === "then") {
                 return (resolve: (v: unknown) => void, reject: (e: unknown) => void) => {
                   const select = ops.find(([op]) => op === "select")?.[1][0];
-                  const isUpdate = ops.some(([op]) => op === "update");
+                  const updateOp = ops.find(([op]) => op === "update");
+                  const isUpdate = Boolean(updateOp);
                   if (table === "repositories" && !isUpdate && select === "class_id") {
                     // First read inside syncRepositoryToHandoutGit: inject the archived-repo 403.
                     reject(archivedErr);
@@ -358,7 +370,7 @@ Deno.test({
                         synced_handout_sha: null,
                         synced_repo_sha: null,
                         desired_handout_sha: toSha,
-                        sync_data: {},
+                        sync_data: openPr,
                         assignments: { latest_template_sha: toSha }
                       },
                       error: null
@@ -366,6 +378,9 @@ Deno.test({
                     return;
                   }
                   if (isUpdate) {
+                    if (table === "repositories" && updateOp?.[1][0]) {
+                      repoUpdates.push(updateOp[1][0] as Record<string, unknown>);
+                    }
                     resolve({ data: [{ id: 1 }], error: null });
                     return;
                   }
@@ -418,6 +433,19 @@ Deno.test({
       assertEquals(names.filter((n) => n === "handout_worker_ack").length, 1);
       assertEquals(rpcs.find((r) => r.name === "handout_worker_ack")?.args, { p_msg_id: 789, p_read_ct: 2 });
       assertEquals(rpcs.find((r) => r.name === "update_api_gateway_call")?.args.p_status_code, 403);
+      const errorUpdate = repoUpdates[repoUpdates.length - 1];
+      assertEquals(typeof errorUpdate?.sync_blocked_at, "string");
+      assertEquals(
+        typeof errorUpdate?.sync_block_reason === "string" &&
+          errorUpdate.sync_block_reason.startsWith("repo_archived:"),
+        true
+      );
+      const syncData = errorUpdate?.sync_data as Record<string, unknown>;
+      assertEquals(syncData?.pr_number, 19);
+      assertEquals(syncData?.pr_state, "open");
+      assertEquals(syncData?.terminal_reason, "repo_archived");
+      assertEquals(syncData?.blocked_handout_sha, toSha);
+
       assertEquals(names.includes("open_github_circuit"), false);
       assertEquals(names.includes("record_github_async_error"), false);
       assertEquals(names.includes("handout_worker_requeue"), false);

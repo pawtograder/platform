@@ -33,6 +33,7 @@ const {
   getGitHubUserIfExists,
   getTeamAndCreateIfNeeded,
   getTeamMembers,
+  isArchivedGitHubRepoName,
   isGitHubArchivedRepoError,
   isGitHubRepoNameCollisionError,
   isRepoEmpty,
@@ -1639,6 +1640,64 @@ Deno.test(
       { owner: "my-org", repo: "hw1-locked", archived: false },
       { owner: "my-org", repo: "hw1-locked", name: expectedNewName },
       { owner: "my-org", repo: expectedNewName, archived: true }
+    ]);
+  }
+);
+
+Deno.test("archiveRepoAndLockWithOctokit: re-archives repo if rename fails after temporary unarchive", async () => {
+  const patches: Array<Record<string, unknown>> = [];
+  const octokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: { full_name: "my-org/hw1-locked", archived: true }
+    }),
+    "PATCH /repos/{owner}/{repo}": (params) => {
+      patches.push(params);
+      if ("name" in params) {
+        throw requestError(500, "Internal Server Error");
+      }
+      return { data: { archived: params.archived } };
+    }
+  });
+
+  await assertRejects(() => archiveRepoAndLockWithOctokit(octokit, "my-org", "hw1-locked"), RequestError);
+  assertEquals(patches, [
+    { owner: "my-org", repo: "hw1-locked", archived: false },
+    { owner: "my-org", repo: "hw1-locked", name: patches[1].name },
+    { owner: "my-org", repo: "hw1-locked", archived: true }
+  ]);
+});
+
+Deno.test(
+  "isArchivedGitHubRepoName & archiveRepoAndLockWithOctokit: ignores manual archived-* redirects and renames repos literally starting with archived-",
+  async () => {
+    assertEquals(isArchivedGitHubRepoName("archived-2026-12-24T20-00-00-000Z-hw1"), true);
+    assertEquals(isArchivedGitHubRepoName("archived-manually-renamed"), false);
+    assertEquals(isArchivedGitHubRepoName("archived-hw1"), false);
+
+    // Unexpected same-org redirect starting with archived- (not our timestamped format): refuse without mutating.
+    const unexpectedOctokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { full_name: "my-org/archived-manually-renamed", archived: false }
+      })
+    });
+    await archiveRepoAndLockWithOctokit(unexpectedOctokit, "my-org", "hw1-alice");
+
+    // Legitimate repo literally named archived-hw1 gets renamed and archived normally.
+    const now = new Date("2026-12-24T20:00:00.000Z");
+    const patches: Array<Record<string, unknown>> = [];
+    const literalOctokit = fakeOctokit({
+      "GET /repos/{owner}/{repo}": () => ({
+        data: { full_name: "my-org/archived-hw1", archived: false }
+      }),
+      "PATCH /repos/{owner}/{repo}": (params) => {
+        patches.push(params);
+        return { data: { name: params.name ?? params.repo } };
+      }
+    });
+    await archiveRepoAndLockWithOctokit(literalOctokit, "my-org", "archived-hw1", { now });
+    assertEquals(patches, [
+      { owner: "my-org", repo: "archived-hw1", name: "archived-2026-12-24T20-00-00-000Z-archived-hw1" },
+      { owner: "my-org", repo: "archived-2026-12-24T20-00-00-000Z-archived-hw1", archived: true }
     ]);
   }
 );

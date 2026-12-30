@@ -2508,6 +2508,7 @@ export async function processEnvelope(
         let applyGuardedRepositoryUpdate:
           | ((update: Database["public"]["Tables"]["repositories"]["Update"]) => Promise<boolean>)
           | undefined;
+        let carriedPrForCatch: Record<string, unknown> = {};
 
         try {
           // Check to see if the repo is already up to date. Use full-SHA equality
@@ -2669,6 +2670,7 @@ export async function processEnvelope(
                   branch_name: priorSyncData.branch_name
                 }
               : {};
+          carriedPrForCatch = carriedPr;
 
           // WHAT THIS JOB SAW WHEN IT STARTED, and the price of writing anything after the
           // long GitHub work without checking it is still true.
@@ -3219,13 +3221,29 @@ export async function processEnvelope(
           // race does not replace a live revision's state with its own failure. A zero-row
           // result is that case and is not an error to report: this job's account of the
           // repository is simply not the one that counts any more.
-          const errorSyncData = {
-            sync_data: {
-              last_sync_attempt: new Date().toISOString(),
-              last_sync_error: error instanceof Error ? error.message : String(error),
-              status: "error"
-            }
-          };
+          const errMsg = error instanceof Error ? error.message : String(error);
+          const nowIso = new Date().toISOString();
+          const errorSyncData: Database["public"]["Tables"]["repositories"]["Update"] = isGitHubArchivedRepoError(error)
+            ? {
+                sync_blocked_at: nowIso,
+                sync_block_reason: `repo_archived: ${errMsg}`,
+                sync_data: {
+                  ...carriedPrForCatch,
+                  last_sync_attempt: nowIso,
+                  last_sync_error: errMsg,
+                  status: "error",
+                  terminal_reason: "repo_archived",
+                  blocked_handout_sha: to_sha
+                }
+              }
+            : {
+                sync_data: {
+                  ...carriedPrForCatch,
+                  last_sync_attempt: nowIso,
+                  last_sync_error: errMsg,
+                  status: "error"
+                }
+              };
           try {
             if (applyGuardedRepositoryUpdate) {
               const applied = await applyGuardedRepositoryUpdate(errorSyncData);
@@ -4053,7 +4071,8 @@ export async function processEnvelope(
             const { error: markErr } = await adminSupabase
               .from("repositories")
               .update({ creation_error: errMsg })
-              .eq("id", envelope.repo_id);
+              .eq("id", envelope.repo_id)
+              .eq("is_github_ready", false);
             if (markErr) throw markErr;
           } else if (envelope.class_id) {
             const { org: eo, repoName: ern } = envelope.args as CreateRepoArgs;
@@ -4062,7 +4081,8 @@ export async function processEnvelope(
               .update({ creation_error: errMsg })
               .eq("class_id", envelope.class_id)
               .eq("git_provider", "github")
-              .eq("repository", `${eo}/${ern}`);
+              .eq("repository", `${eo}/${ern}`)
+              .eq("is_github_ready", false);
             if (markErr) throw markErr;
           }
         } catch (markErr) {

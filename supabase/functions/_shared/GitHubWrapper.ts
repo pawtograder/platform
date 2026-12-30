@@ -2059,6 +2059,7 @@ async function finalizeRepo(
       )
     );
   } catch (patchErr) {
+    if (isGitHubArchivedRepoError(patchErr)) throw patchErr;
     console.error("Error patching repo settings (squash merge / template flag)", patchErr);
     scope?.setTag("patch_repo_settings_failed", "true");
     attachHandledFailureTimings(timings, scope, "patch_repo_settings", patchErr);
@@ -2082,6 +2083,7 @@ async function finalizeRepo(
       )
     );
   } catch (actionsErr) {
+    if (isGitHubArchivedRepoError(actionsErr)) throw actionsErr;
     console.error("Error enabling GitHub Actions", actionsErr);
     scope?.setTag("enable_actions_failed", "true");
     attachHandledFailureTimings(timings, scope, "enable_actions", actionsErr);
@@ -2103,6 +2105,9 @@ async function finalizeRepo(
       scope
     )
   );
+  if (repoMeta.data.archived === true) {
+    throw Object.assign(new Error(`Repository ${org}/${repoName} was archived so is read-only.`), { status: 403 });
+  }
   const defaultBranch = repoMeta.data.default_branch || "main";
   scope?.setTag("default_branch", defaultBranch);
   scope?.setTag("github_operation", "get_head_sha");
@@ -2131,6 +2136,7 @@ async function finalizeRepo(
   try {
     await applyBranchProtectionRuleset(org, repoName, branch_protection, scope, timings);
   } catch (rulesetError) {
+    if (isGitHubArchivedRepoError(rulesetError)) throw rulesetError;
     // Log but don't fail repo creation if ruleset creation fails
     console.error("Error applying branch protection ruleset", rulesetError);
     scope?.setTag("ruleset_creation_failed", "true");
@@ -3022,6 +3028,12 @@ async function reinterpretRepoNotFound(
 }
 
 const GITHUB_MAX_REPO_NAME_LENGTH = 100;
+const ARCHIVED_GITHUB_REPO_NAME_RE = /^archived-\d{4}-\d{2}-\d{2}T\d{2}[:-]\d{2}[:-]\d{2}(?:[.-]\d{3})?Z-/i;
+
+/** True iff `repoName` matches our timestamped `archived-<ISO>-<repo>` archive naming format. */
+export function isArchivedGitHubRepoName(repoName: string): boolean {
+  return ARCHIVED_GITHUB_REPO_NAME_RE.test(repoName);
+}
 
 /** 32-bit FNV-1a as 8 lowercase hex digits: collision-resistant tag when truncating long archive names. */
 function fnv1aHex(input: string): string {
@@ -3174,7 +3186,7 @@ export async function archiveRepoAndLockWithOctokit(
     const redirectSlash = repoData.full_name.indexOf("/");
     const resolvedOwner = redirectSlash >= 0 ? repoData.full_name.slice(0, redirectSlash) : "";
     const resolvedRepo = redirectSlash >= 0 ? repoData.full_name.slice(redirectSlash + 1) : repoData.full_name;
-    if (resolvedOwner.toLowerCase() === org.toLowerCase() && resolvedRepo.toLowerCase().startsWith("archived-")) {
+    if (resolvedOwner.toLowerCase() === org.toLowerCase() && isArchivedGitHubRepoName(resolvedRepo)) {
       if (repoData.archived === true) {
         console.log(`repo ${expectedFullName} already redirected to archived repo ${repoData.full_name}; no-op`);
         return;
@@ -3196,8 +3208,8 @@ export async function archiveRepoAndLockWithOctokit(
     return;
   }
 
-  // Already at an archived-* name (e.g. direct call with the archived name).
-  if (repo.toLowerCase().startsWith("archived-")) {
+  // Already at a timestamped archived-<ISO>-* name (e.g. direct call with the archived name).
+  if (isArchivedGitHubRepoName(repo)) {
     if (repoData.archived !== true) {
       await setArchived(org, repo);
     }
@@ -3206,6 +3218,7 @@ export async function archiveRepoAndLockWithOctokit(
 
   // GitHub refuses to rename a repository while archived=true (403 read-only).
   // Temporarily unarchive so the rename frees the original name, then re-archive immediately.
+  let temporarilyUnarchived = false;
   if (repoData.archived === true) {
     try {
       await octokit.request("PATCH /repos/{owner}/{repo}", {
@@ -3213,6 +3226,7 @@ export async function archiveRepoAndLockWithOctokit(
         repo,
         archived: false
       });
+      temporarilyUnarchived = true;
     } catch (error) {
       if (isGitHubNotFoundError(error)) {
         console.log(`repo ${org}/${repo} not found while unarchiving for rename; treating as done`);
@@ -3234,6 +3248,15 @@ export async function archiveRepoAndLockWithOctokit(
     return typeof resolvedName === "string" && resolvedName.length > 0 ? resolvedName : candidateName;
   };
 
+  const restoreArchivedAfterRenameFailure = async () => {
+    if (!temporarilyUnarchived) return;
+    try {
+      await setArchived(org, repo);
+    } catch (restoreError) {
+      console.error(`Failed to re-archive ${org}/${repo} after rename failure:`, restoreError);
+    }
+  };
+
   let renamedRepo: string | null = null;
   const firstTarget = buildArchivedGitHubRepoName(repo, now);
   try {
@@ -3252,9 +3275,11 @@ export async function archiveRepoAndLockWithOctokit(
           console.log(`repo ${org}/${repo} not found on rename retry; treating as already archived`);
           return;
         }
+        await restoreArchivedAfterRenameFailure();
         throw retryError;
       }
     } else {
+      await restoreArchivedAfterRenameFailure();
       throw error;
     }
   }

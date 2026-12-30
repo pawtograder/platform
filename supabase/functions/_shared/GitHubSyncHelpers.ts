@@ -1216,9 +1216,12 @@ async function copyBlobBetweenRepos(
   });
   if (!postResponse.ok) {
     const errBody = await postResponse.text().catch(() => "");
-    throw new Error(
-      `Failed to upload blob for ${filePath} to ${studentRepoFullName}: ` +
-        `${postResponse.status} ${postResponse.statusText}: ${errBody.slice(0, 200)}`
+    throw Object.assign(
+      new Error(
+        `Failed to upload blob for ${filePath} to ${studentRepoFullName}: ` +
+          `${postResponse.status} ${postResponse.statusText}: ${errBody.slice(0, 200)}`
+      ),
+      { status: postResponse.status }
     );
   }
   const json = (await postResponse.json()) as { sha?: string };
