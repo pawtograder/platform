@@ -86,6 +86,7 @@ import { TZDate } from "@date-fns/tz";
 import * as Sentry from "@sentry/nextjs";
 import { format, formatRelative, isAfter } from "date-fns";
 import NextLink from "next/link";
+import { emptySubmissionGraderNotice, emptySubmissionKind } from "@/lib/emptySubmission";
 import {
   otherFeedbackDetail,
   otherFeedbackSentence,
@@ -2402,6 +2403,19 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
         ? `${owner} active submission is #${activeRef.ordinal}${activeGrade ? ` (${activeGrade.label.toLowerCase()})` : ""}. Only the active submission is graded.`
         : "Only the active submission is graded.",
       action: goToActive
+    });
+  }
+  // Graders only: a student already knows what they turned in. Prominent because on such a
+  // submission "Deduct from total" criteria give full credit unless the grader deducts (#1290).
+  const emptyKind = isGraderOrInstructor
+    ? emptySubmissionKind(submission, assignment, { artifactCount: submission.submission_artifacts?.length ?? 0 })
+    : null;
+  if (emptyKind) {
+    headerNotices.push({
+      id: "empty-submission",
+      tone: "warning",
+      prominent: true,
+      ...emptySubmissionGraderNotice(emptyKind)
     });
   }
   if (isGraderOrInstructor && canStillSubmit) {
