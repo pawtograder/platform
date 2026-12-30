@@ -28,7 +28,7 @@ export function isAssignmentVisibleToStudents(
   if (assignment.archived_at) {
     return false;
   }
-  if (!assignment.release_date) {
+  if (assignment.release_date === null) {
     return true;
   }
   return new Date(assignment.release_date).getTime() <= now;

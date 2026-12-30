@@ -415,8 +415,8 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
     if (classSection) {
       updateTimes.push(new Date(classSection.updated_at || classSection.created_at));
     }
-    const lastModified =
-      updateTimes.length > 0 ? new Date(Math.max(...updateTimes.map((d) => d.getTime()))) : new Date();
+    const validUpdateTimes = updateTimes.map((d) => d.getTime()).filter(Number.isFinite);
+    const lastModified = validUpdateTimes.length > 0 ? new Date(Math.max(...validUpdateTimes)) : new Date();
 
     // Return ICS file with proper headers
     return new NextResponse(icsContent, {
