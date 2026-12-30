@@ -17,6 +17,7 @@ import {
   activeSubmissionFor,
   allocateRoundRobin,
   buildActiveSubmissionIndex,
+  bulkAssignSlotCoverageArgs,
   findCoverageConflicts,
   flattenExistingCoverage,
   planStaleRetargets,
@@ -871,5 +872,47 @@ describe("reconcileRetargetOutcome", () => {
       ],
       unverifiedRowIds: []
     });
+  });
+});
+
+describe("bulk_assign_reviews slot coverage is a CSV-only opt-in (#1205)", () => {
+  // Grader X (disabled) still holds a review on student S's superseded submission 100; S's active
+  // submission is 200. Before the fix, round-robin asked the RPC to skip covered slots, and the
+  // RPC counted X's stale row as coverage of S, so the draft for 200 was skipped as "assigned
+  // concurrently" on every run and 200 was never assigned.
+  const staleByDisabledReviewer: ExistingAssignmentRow = {
+    rowId: 7,
+    assignee: GRADER_C,
+    rawSubmissionId: 100,
+    activeSubmissionId: 200,
+    rubricPartId: null,
+    dueDate: "2026-03-01T05:00:00Z"
+  };
+
+  it("round-robin drafts the current submission and sends no coverage check to the RPC", () => {
+    const plan = planStaleRetargets([staleByDisabledReviewer], (r) =>
+      r.assignee === GRADER_C ? "assignee_ineligible" : null
+    );
+    expect(plan.blockedRows.map((b) => b.review_assignment_id)).toEqual([7]);
+    expect(plan.retargetDrafts).toEqual([]);
+
+    const { drafts, skippedAlreadyAssigned } = allocateRoundRobin({
+      submissionIds: [200],
+      assigneeProfileIds: [GRADER_A, GRADER_B],
+      rubricPartIds: null,
+      existing: plan.existing
+    });
+    expect(skippedAlreadyAssigned).toBe(0);
+    expect(drafts).toEqual([{ assignee_profile_id: GRADER_A, submission_id: 200, rubric_part_id: null }]);
+
+    // The round-robin write leaves p_skip_covered_slots off, so bulk_assign_reviews keeps the
+    // draft instead of matching it against the blocked stale row.
+    const args = bulkAssignSlotCoverageArgs(false);
+    expect(args).toEqual({});
+    expect(args).not.toHaveProperty("p_skip_covered_slots");
+  });
+
+  it("the CSV path still asks the RPC to skip covered slots", () => {
+    expect(bulkAssignSlotCoverageArgs(true)).toEqual({ p_skip_covered_slots: true });
   });
 });

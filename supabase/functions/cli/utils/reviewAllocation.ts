@@ -649,3 +649,17 @@ export function reconcileRetargetOutcome(
   }
   return outcome;
 }
+
+/**
+ * The `p_skip_covered_slots` argument `reviews.assign` passes to `bulk_assign_reviews`.
+ *
+ * Only a CSV import (#1205) asks the RPC to take the exclusive per-rubric slot lock and skip a
+ * draft whose slot another review already covers on the student's active submission. Round-robin
+ * allocation and `--file` manifests omit the argument and keep the RPC's default behaviour: the
+ * allocator already decides coverage itself, and it treats a stale row whose reviewer may no
+ * longer have the work (a disabled reviewer, a grading conflict) as covering nothing, so a
+ * server-side coverage check would leave that student's current submission unassigned.
+ */
+export function bulkAssignSlotCoverageArgs(fromCsv: boolean): { p_skip_covered_slots?: true } {
+  return fromCsv ? { p_skip_covered_slots: true } : {};
+}

@@ -26,6 +26,7 @@ import {
   activeSubmissionFor,
   allocateRoundRobin,
   buildActiveSubmissionIndex,
+  bulkAssignSlotCoverageArgs,
   findCoverageConflicts,
   flattenExistingCoverageWithStaleness,
   planStaleRetargets,
@@ -1087,19 +1088,16 @@ async function runReviewsAssign(
   // at the write. Re-minting reuses the cache when it is still comfortably valid.
   const writeClient = await createAuthenticatedSupabaseClient(ctx.userId);
 
-  // Gap-filling callers (CSV import and round-robin allocation) enforce atomic exclusive slot
-  // coverage inside bulk_assign_reviews so concurrent manual runs cannot double-assign the same
-  // slot. Explicit `--file` manifests keep default behavior for deliberate operator overrides.
-  const isExplicitManifest = !fromCsv && p.drafts !== undefined && p.drafts !== null;
-  const skipCoveredSlots = !isExplicitManifest;
-
+  // Only a CSV import asks bulk_assign_reviews to enforce exclusive slot coverage, so two
+  // concurrent imports cannot both fill the same empty slot (#1205). Round-robin allocation and
+  // `--file` manifests keep the RPC's default behaviour (see bulkAssignSlotCoverageArgs).
   const { data: rpcResult, error: rpcError } = await writeClient.rpc("bulk_assign_reviews", {
     p_class_id: classData.id,
     p_assignment_id: assignment.id,
     p_rubric_id: rubricId,
     p_draft_assignments: drafts as unknown as Json,
     p_due_date: dueDateIso,
-    ...(skipCoveredSlots ? { p_skip_covered_slots: true } : {})
+    ...bulkAssignSlotCoverageArgs(fromCsv)
   });
 
   if (rpcError) {
