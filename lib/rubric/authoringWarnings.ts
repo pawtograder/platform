@@ -394,7 +394,6 @@ export function findMissingNoSubmissionPenalty(
   const assignParts = new Map<number, AssignPartAccumulator>();
 
   locate(rubric, (criterion, loc, part) => {
-    const plainChecks = (criterion.rubric_checks ?? []).filter(isPlainCheck);
     const totalPoints = criterion.total_points ?? 0;
     const isScopedAssignPart = isGroup && Boolean(part.is_assign_to_student);
 
@@ -416,7 +415,7 @@ export function findMissingNoSubmissionPenalty(
         const remainingCredit = Math.max(0, totalPoints - mandatoryDeduction);
         acc.dftPoints += remainingCredit;
         if (remainingCredit > 0) {
-          const selfZeroing = plainChecks.some((check) => maxPointsForCheck(check) >= totalPoints);
+          const selfZeroing = mandatoryDeduction + additionalPlainPenaltyCapacity(criterion) >= totalPoints;
           if (!selfZeroing) acc.uncovered.push({ ...loc, totalPoints: remainingCredit });
         }
       } else if (criterion.is_deduction_only) {
@@ -431,7 +430,7 @@ export function findMissingNoSubmissionPenalty(
       const remainingCredit = Math.max(0, totalPoints - mandatoryDeduction);
       sharedDftPoints += remainingCredit;
       if (remainingCredit > 0) {
-        const selfZeroing = plainChecks.some((check) => maxPointsForCheck(check) >= totalPoints);
+        const selfZeroing = mandatoryDeduction + additionalPlainPenaltyCapacity(criterion) >= totalPoints;
         if (!selfZeroing) sharedUncovered.push({ ...loc, totalPoints: remainingCredit });
       }
     } else if (criterion.is_deduction_only) {

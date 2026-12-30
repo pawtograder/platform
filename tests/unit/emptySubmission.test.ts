@@ -71,6 +71,14 @@ describe("emptySubmissionGraderNotice", () => {
     expect(body).toMatch(/don't deduct the same points twice/);
     expect(body).toMatch(/manual score total is 0/);
   });
+
+  // Codex P1: starter_code only compares configured submissionFiles globs against the handout
+  // (artifacts or unconfigured files may still exist), so its copy must be conditional.
+  it("phrases starter_code conditionally instead of asserting unconditionally there is nothing to grade", () => {
+    const { body } = emptySubmissionGraderNotice("starter_code");
+    expect(body).not.toMatch(/^There is no student work to grade/);
+    expect(body).toMatch(/The submitted files match the starter code\. If there is no other student work to grade/);
+  });
 });
 
 // Codex P1: a code submission with no files can still have imported grading artifacts.

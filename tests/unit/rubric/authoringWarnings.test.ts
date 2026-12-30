@@ -635,6 +635,27 @@ describe("mandatory deductions in findMissingNoSubmissionPenalty (#1290)", () =>
     expect(missing.assignToStudentPenalties).toEqual([]);
     expect(findMissingNoSubmissionPenalty(addNoSubmissionPenalty(r, missing), { isGroupAssignment: true })).toBeNull();
   });
+
+  // Codex P2: a criterion with max_checks_per_submission: 1, a required 0-pt plain check, and an
+  // optional 10-pt plain check cannot apply both checks, so it is NOT self-zeroing.
+  it("does not treat a criterion as self-zeroing when max_checks_per_submission + required checks block applying the optional zeroing check", () => {
+    const blocked = criterion({
+      name: "Blocked",
+      is_additive: false,
+      is_deduction_only: false,
+      total_points: 10,
+      max_checks_per_submission: 1,
+      rubric_checks: [
+        check({ id: 1, name: "Required ack", is_required: true, points: 0 }),
+        check({ id: 2, name: "Zero out", is_required: false, points: 10 })
+      ]
+    });
+    const missing = findMissingNoSubmissionPenalty(rubric([part([blocked])]))!;
+    expect(missing).not.toBeNull();
+    expect(missing.uncoveredPoints).toBe(10);
+    expect(missing.penaltyPoints).toBe(10);
+    expect(missing.criteria.map((c) => c.criterionName)).toEqual(["Blocked"]);
+  });
 });
 
 // Codex P2: individually required annotation checks block completion even when plain checks meet
