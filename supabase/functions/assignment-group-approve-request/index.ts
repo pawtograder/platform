@@ -69,6 +69,8 @@ async function handleAssignmentGroupApproveRequest(req: Request, scope: Sentry.S
         throw new SecurityError("You are not a member of this group");
       case "already_member":
         throw new IllegalArgumentError("This student is already in the group");
+      case "already_in_assignment_group":
+        throw new UserVisibleError("This student is already in another group for this assignment", 409);
       case "join_request_not_pending":
         throw new IllegalArgumentError(`This join request was already ${outcome.status}`);
       case "join_request_not_found":

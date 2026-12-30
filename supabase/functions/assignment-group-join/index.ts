@@ -75,16 +75,19 @@ async function handleAssignmentGroupJoin(
     }
     const outcome = parseAcceptInvitationResult(acceptResult);
     if (!outcome.ok) {
-      if (outcome.error === "group_full") {
-        throw new UserVisibleError(
-          groupFullMessage(assignmentGroup.name, outcome.member_count, outcome.max_group_size),
-          409
-        );
+      switch (outcome.error) {
+        case "group_full":
+          throw new UserVisibleError(
+            groupFullMessage(assignmentGroup.name, outcome.member_count, outcome.max_group_size),
+            409
+          );
+        case "already_member":
+          throw new IllegalArgumentError("You are already in this group");
+        case "already_in_assignment_group":
+          throw new UserVisibleError("You are already in a group for this assignment", 409);
+        case "invitation_not_found":
+          throw new IllegalArgumentError("This invitation is no longer available");
       }
-      if (outcome.error === "already_member") {
-        throw new IllegalArgumentError("You are already in this group");
-      }
-      throw new IllegalArgumentError("This invitation is no longer available");
     }
     //Sync repo permissions
     const { data: remaining_members, error: remaining_members_error } = await adminSupabase
