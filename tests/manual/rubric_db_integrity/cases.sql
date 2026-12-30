@@ -787,3 +787,146 @@ BEGIN
   PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 172) = 'check',
     'stated check score added to NULL-point comment -> check');
 END $$;
+
+-- ============================================================================================
+\echo '=== #1403 legacy option comment edited to fallback via CheckScoreEditor stays custom ==='
+-- ============================================================================================
+DO $$
+DECLARE v_rubric bigint; v_k bigint;
+BEGIN
+  PERFORM public.update_rubric_full_with_report(
+    '{"class_id":1,"assignment_id":17,"review_round":"grading-review","name":"g17","parts":[
+       {"name":"P","criteria":[{"name":"C","checks":[
+         {"name":"K","points":5,"data":{"options":[{"label":"Partial","points":3},{"label":"Full","points":5}]}}]}]}]}'::jsonb);
+  SELECT id INTO v_rubric FROM public.rubrics WHERE assignment_id = 17;
+  SELECT id INTO v_k FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'K';
+
+  -- Legacy comments (points_source IS NULL): grader picked Partial (3 pts), then used
+  -- CheckScoreEditor to set points = 5 (= fallback), leaving "Partial" in comment text.
+  ALTER TABLE public.submission_comments DISABLE TRIGGER submission_comments_points_source;
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id) VALUES
+    (181, v_k, 5, 'Partial', 94),
+    (182, v_k, 5, E'Partial\nedited via CheckScoreEditor', 94),
+    (183, v_k, 5, E'Full\npicked full option', 94),
+    (184, v_k, 5, 'Partially related plain comment', 94);
+  ALTER TABLE public.submission_comments ENABLE TRIGGER submission_comments_points_source;
+
+  -- Fallback changes 5 -> 7: 181 & 182 must classify as custom and keep 5; 183 keeps 5 as option;
+  -- 184 ("Partially..." is not the whole label "Partial") classifies as check and moves to 7.
+  PERFORM public.update_rubric_full_with_report(pg_temp.rubric_payload(v_rubric, '{"K":{"points":7}}'::jsonb));
+
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 181) = '5/custom',
+    'legacy "Partial" (3pt option) edited to fallback 5 -> custom and survives 5 -> 7');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 182) = '5/custom',
+    'legacy "Partial\\n..." edited to fallback 5 -> custom and survives 5 -> 7');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 183) = '5/option',
+    'legacy "Full\\n..." matching 5pt option -> option and survives 5 -> 7');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 184) = '7/check',
+    'control: prefix-only "Partially..." -> check and follows 5 -> 7');
+END $$;
+
+-- ============================================================================================
+\echo '=== #1403 points_source-only updates skip submissionreviewrecompute ==='
+-- ============================================================================================
+DO $$
+DECLARE v_rubric bigint; v_k bigint;
+BEGIN
+  SELECT id INTO v_rubric FROM public.rubrics WHERE assignment_id = 17;
+  SELECT id INTO v_k FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'K';
+
+  ALTER TABLE public.submission_comments DISABLE TRIGGER submission_comments_points_source;
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id) VALUES
+    (185, v_k, 7, 'legacy check for recompute test', 95),
+    (186, v_k, 3, E'Partial\nlegacy option for recompute test', 96);
+  ALTER TABLE public.submission_comments ENABLE TRIGGER submission_comments_points_source;
+
+  -- 1. Options-only edit triggers lazy classification (points_source-only UPDATE) and MUST NOT
+  --    invoke _submission_review_recompute_scores() via submissionreviewrecompute().
+  DELETE FROM public._recomputed;
+  PERFORM public.update_rubric_full_with_report(pg_temp.rubric_payload(v_rubric,
+    '{"K":{"data":{"options":[{"label":"Partial","points":2},{"label":"Full","points":5}]}}}'::jsonb));
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 185) = 'check',
+    'options-only edit classified legacy comment 185 as check');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 186) = 'option',
+    'options-only edit classified legacy comment 186 as option');
+  PERFORM pg_temp.ok((SELECT count(*) FROM public._recomputed WHERE review_id IN (95, 96)) = 0,
+    'lazy classification (points_source-only update) does NOT invoke submissionreviewrecompute');
+
+  -- 2. Direct points_source-only UPDATE skips recompute.
+  DELETE FROM public._recomputed;
+  UPDATE public.submission_comments SET points_source = 'custom' WHERE id = 185;
+  PERFORM pg_temp.ok((SELECT count(*) FROM public._recomputed WHERE review_id = 95) = 0,
+    'direct points_source-only update skips submissionreviewrecompute');
+
+  -- 3. Real points UPDATE DOES invoke recompute.
+  DELETE FROM public._recomputed;
+  UPDATE public.submission_comments SET points = 4 WHERE id = 185;
+  PERFORM pg_temp.ok((SELECT count(*) FROM public._recomputed WHERE review_id = 95) = 1,
+    'real points update invokes submissionreviewrecompute');
+
+  -- 4. Soft-delete (deleted_at) UPDATE DOES invoke recompute.
+  DELETE FROM public._recomputed;
+  UPDATE public.submission_comments SET deleted_at = now() WHERE id = 186;
+  PERFORM pg_temp.ok((SELECT count(*) FROM public._recomputed WHERE review_id = 96) = 1,
+    'deleted_at soft-delete update invokes submissionreviewrecompute');
+END $$;
+
+-- ============================================================================================
+\echo '=== #1402 legacy duplicate exclusions are restricted to their original groups ==='
+-- ============================================================================================
+DO $$
+DECLARE v_hint text;
+BEGIN
+  -- 1. Moving legacy duplicate 201 (assignment 2, meta-grading-review) into another group that
+  --    already has a rubric (assignment 4, grading-review, rubric 401) must be refused.
+  BEGIN
+    UPDATE public.rubrics SET assignment_id = 4, review_round = 'grading-review' WHERE id = 201;
+    PERFORM pg_temp.ok(false, 'moving legacy duplicate into another occupied group is refused');
+  EXCEPTION WHEN unique_violation THEN
+    PERFORM pg_temp.ok(true, 'moving legacy duplicate into another occupied group is refused');
+  END;
+
+  -- 2. Moving legacy duplicate 201 into a different occupied round on the same assignment (first
+  --    give assignment 2 a grading-review rubric) must be refused.
+  INSERT INTO public.rubrics (name, assignment_id, class_id, review_round) VALUES ('g2', 2, 1, 'grading-review');
+  BEGIN
+    UPDATE public.rubrics SET review_round = 'grading-review' WHERE id = 201;
+    PERFORM pg_temp.ok(false, 'changing legacy duplicate review_round to an occupied round is refused');
+  EXCEPTION WHEN unique_violation THEN
+    PERFORM pg_temp.ok(true, 'changing legacy duplicate review_round to an occupied round is refused');
+  END;
+
+  -- 3. Deleting keeper 202 leaves only legacy duplicate 201 in (2, meta-grading-review).
+  --    Inserting a brand-new rubric into (2, meta-grading-review) must STILL be refused
+  --    (both direct INSERT and update_rubric_full_with_report).
+  UPDATE public.assignments SET meta_grading_rubric_id = NULL WHERE id = 2;
+  DELETE FROM public.rubrics WHERE id = 202;
+  BEGIN
+    INSERT INTO public.rubrics (name, assignment_id, class_id, review_round)
+    VALUES ('new meta after keeper delete', 2, 1, 'meta-grading-review');
+    PERFORM pg_temp.ok(false, 'direct insert after deleting keeper of legacy group is refused');
+  EXCEPTION WHEN unique_violation THEN
+    PERFORM pg_temp.ok(true, 'direct insert after deleting keeper of legacy group is refused');
+  END;
+
+  BEGIN
+    PERFORM public.update_rubric_full_with_report(
+      '{"class_id":1,"assignment_id":2,"review_round":"meta-grading-review","name":"rpc meta after keeper delete","parts":[]}'::jsonb);
+    PERFORM pg_temp.ok(false, 'RPC create after deleting keeper of legacy group is refused');
+  EXCEPTION WHEN unique_violation THEN
+    GET STACKED DIAGNOSTICS v_hint = PG_EXCEPTION_HINT;
+    PERFORM pg_temp.ok(v_hint = 'rubric_round_conflict',
+      'RPC create after deleting keeper of legacy group is refused with hint rubric_round_conflict');
+  END;
+
+  -- 4. Moving legacy duplicate 302 into an empty group (1, code-walk) succeeds, and then
+  --    inserting a second rubric into (1, code-walk) is refused!
+  UPDATE public.rubrics SET assignment_id = 1, review_round = 'code-walk' WHERE id = 302;
+  BEGIN
+    INSERT INTO public.rubrics (name, assignment_id, class_id, review_round)
+    VALUES ('dup after legacy move', 1, 1, 'code-walk');
+    PERFORM pg_temp.ok(false, 'insert next to a moved legacy duplicate is refused');
+  EXCEPTION WHEN unique_violation THEN
+    PERFORM pg_temp.ok(true, 'insert next to a moved legacy duplicate is refused');
+  END;
+END $$;

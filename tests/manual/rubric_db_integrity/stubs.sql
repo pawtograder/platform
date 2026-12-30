@@ -185,9 +185,24 @@ CREATE TABLE public._recomputed (review_id bigint);
 CREATE FUNCTION public._submission_review_recompute_scores(p_review_id bigint)
 RETURNS void LANGUAGE sql AS $$ INSERT INTO public._recomputed VALUES (p_review_id) $$;
 
--- Fixtures shared by every case: class 1, assignments 1..16, and one active staff profile.
+-- Mirror production's AFTER INSERT OR UPDATE recompute triggers on the three comment tables;
+-- 20261229120200 replaces public.submissionreviewrecompute() in place.
+CREATE FUNCTION public.submissionreviewrecompute()
+RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+
+CREATE TRIGGER submission_comment_recalculate_submission_review
+  AFTER INSERT OR UPDATE ON public.submission_comments
+  FOR EACH ROW EXECUTE FUNCTION public.submissionreviewrecompute();
+CREATE TRIGGER submission_file_comment_recalculate_submission_review
+  AFTER INSERT OR UPDATE ON public.submission_file_comments
+  FOR EACH ROW EXECUTE FUNCTION public.submissionreviewrecompute();
+CREATE TRIGGER submission_artifact_comment_recalculate_submission_review
+  AFTER INSERT OR UPDATE ON public.submission_artifact_comments
+  FOR EACH ROW EXECUTE FUNCTION public.submissionreviewrecompute();
+
+-- Fixtures shared by every case: class 1, assignments 1..17, and one active staff profile.
 INSERT INTO public.assignments (id, class_id)
-SELECT g, 1 FROM generate_series(1, 16) g;
+SELECT g, 1 FROM generate_series(1, 17) g;
 
 INSERT INTO public.profiles (id, name)
 VALUES ('00000000-0000-0000-0000-0000000000aa', 'Staff Grader');

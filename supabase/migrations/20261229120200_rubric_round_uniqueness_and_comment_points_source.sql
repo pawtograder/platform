@@ -44,7 +44,9 @@ COMMENT ON TYPE public.rubric_comment_points_source IS
 --         auto-resolved comment deletion) -> 'custom';
 --       points = fallback                 -> 'check', unless an option is worth the same and the
 --         comment text is that option's whole label, alone or followed by a line break (every
---         grading path that applies an option writes it that way) -> 'option';
+--         grading path that applies an option writes it that way) -> 'option', or the comment
+--         text carries a DIFFERENT option's whole label (e.g. a legacy option comment whose
+--         points were later edited to the fallback in CheckScoreEditor) -> 'custom';
 --       points = an option's points        -> 'option';
 --       otherwise                          -> 'custom'.
 -- Moving a comment to another check is judged the same way: the source in NEW is checked
@@ -168,7 +170,23 @@ BEGIN
              OR pg_catalog.starts_with(COALESCE(NEW.comment, ''), (o->>'label') || E'\n')
              OR pg_catalog.starts_with(COALESCE(NEW.comment, ''), (o->>'label') || E'\r\n'))
     );
-    NEW.points_source := CASE WHEN v_label_matches_option THEN 'option' ELSE 'check' END;
+    IF v_label_matches_option THEN
+      NEW.points_source := 'option';
+    ELSIF EXISTS (
+      -- A legacy comment that started from a different option (its text carries that option's
+      -- label) and later had its points edited to the fallback (e.g. via CheckScoreEditor) is
+      -- hand-set, not fallback-sourced.
+      SELECT 1
+      FROM pg_catalog.jsonb_array_elements(v_options) o
+      WHERE COALESCE(o->>'label', '') <> ''
+        AND (pg_catalog.btrim(COALESCE(NEW.comment, '')) = o->>'label'
+             OR pg_catalog.starts_with(COALESCE(NEW.comment, ''), (o->>'label') || E'\n')
+             OR pg_catalog.starts_with(COALESCE(NEW.comment, ''), (o->>'label') || E'\r\n'))
+    ) THEN
+      NEW.points_source := 'custom';
+    ELSE
+      NEW.points_source := 'check';
+    END IF;
   ELSIF v_matches_option THEN
     NEW.points_source := 'option';
   ELSE
@@ -1547,6 +1565,65 @@ $$;
 COMMENT ON INDEX public.rubrics_assignment_id_review_round_key IS
   'At most one rubric per (assignment, review_round) (#1402). Any predicate lists legacy duplicate rubric ids that existed when 20261229120200 ran; they are left out so the deploy could not fail on them.';
 
+-- Restrict legacy index exclusions strictly to their original (assignment_id, review_round)
+-- groups (#1402). Without this trigger, a legacy excluded rubric could be UPDATEd into another
+-- group (creating a new duplicate), or deleting a group's keeper could leave only excluded
+-- legacy rows so a brand-new duplicate could be INSERTed into that group.
+CREATE OR REPLACE FUNCTION public.enforce_rubric_round_uniqueness()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $function$
+BEGIN
+  IF NEW.review_round IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  -- Editing a rubric (including a legacy duplicate) without changing its (assignment_id,
+  -- review_round) group is always allowed.
+  IF TG_OP = 'UPDATE'
+     AND NEW.assignment_id IS NOT DISTINCT FROM OLD.assignment_id
+     AND NEW.review_round IS NOT DISTINCT FROM OLD.review_round THEN
+    RETURN NEW;
+  END IF;
+
+  -- Serialize inserts and group-changing updates per (assignment_id, review_round) so a
+  -- concurrent keeper delete or legacy-row move cannot race with an insert into the same group.
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtext('public.rubrics:round'),
+    pg_catalog.hashtext(NEW.assignment_id::text || ':' || NEW.review_round::text)
+  );
+
+  IF EXISTS (
+    SELECT 1
+    FROM public.rubrics r
+    WHERE r.assignment_id = NEW.assignment_id
+      AND r.review_round = NEW.review_round
+      AND (TG_OP = 'INSERT' OR r.id <> NEW.id)
+  ) THEN
+    RAISE EXCEPTION 'duplicate key value violates unique constraint "rubrics_assignment_id_review_round_key"'
+      USING ERRCODE = 'unique_violation',
+            CONSTRAINT = 'rubrics_assignment_id_review_round_key',
+            DETAIL = pg_catalog.format(
+              'Key (assignment_id, review_round)=(%s, %s) already exists.',
+              NEW.assignment_id, NEW.review_round
+            );
+  END IF;
+
+  RETURN NEW;
+END;
+$function$;
+
+COMMENT ON FUNCTION public.enforce_rubric_round_uniqueness() IS
+  'BEFORE INSERT/UPDATE OF assignment_id, review_round trigger on public.rubrics: enforces one rubric per (assignment_id, review_round) even when legacy duplicates are excluded from rubrics_assignment_id_review_round_key, preventing legacy rows from moving into other groups or allowing new inserts after a keeper is deleted (#1402).';
+
+REVOKE ALL ON FUNCTION public.enforce_rubric_round_uniqueness() FROM PUBLIC, anon, authenticated;
+
+CREATE TRIGGER rubrics_enforce_round_uniqueness
+  BEFORE INSERT OR UPDATE OF assignment_id, review_round ON public.rubrics
+  FOR EACH ROW EXECUTE FUNCTION public.enforce_rubric_round_uniqueness();
+
 -- =============================================================================================
 -- 4. points_source on the comment tables (#1403). Last: ALTER TABLE takes ACCESS EXCLUSIVE,
 --    held until the file commits. A nullable column with no default is a catalog-only change.
@@ -2336,3 +2413,92 @@ $function$;
 
 REVOKE ALL ON FUNCTION public.update_regrade_request_points(bigint, uuid, numeric, numeric) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.update_regrade_request_points(bigint, uuid, numeric, numeric) TO authenticated, service_role;
+
+-- =============================================================================================
+-- 7. Skip review score recomputation on points_source-only comment updates (#1403)
+-- =============================================================================================
+-- Lazy classification during rubric save updates only `points_source` on legacy comments.
+-- Without this short-circuit, the AFTER UPDATE trigger would invoke
+-- _submission_review_recompute_scores() once per classified comment on heavily graded rubrics.
+-- Unchanged from 20261207120100_grading_and_release_by_capability.sql except for the
+-- points_source-only short-circuit.
+CREATE OR REPLACE FUNCTION public.submissionreviewrecompute()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+AS $function$
+DECLARE
+  existing_submission_review_id int8;
+  v_comment_deleted_at_changed boolean;
+BEGIN
+  v_comment_deleted_at_changed := false;
+  IF TG_OP = 'UPDATE' AND TG_TABLE_NAME IN (
+    'submission_comments',
+    'submission_file_comments',
+    'submission_artifact_comments'
+  ) THEN
+    IF (to_jsonb(NEW) - 'points_source') = (to_jsonb(OLD) - 'points_source') THEN
+      RETURN NEW;
+    END IF;
+    v_comment_deleted_at_changed := OLD.deleted_at IS DISTINCT FROM NEW.deleted_at;
+  END IF;
+
+  IF NOT v_comment_deleted_at_changed AND pg_trigger_depth() > 1 THEN
+    RETURN NEW;
+  END IF;
+
+  IF 'rubric_check_id' = ANY (SELECT jsonb_object_keys(to_jsonb(NEW))) THEN
+    IF (
+      CASE
+        WHEN TG_OP = 'UPDATE' THEN COALESCE(NEW.rubric_check_id, OLD.rubric_check_id)
+        ELSE NEW.rubric_check_id
+      END
+    ) IS NULL THEN
+      RETURN NEW;
+    END IF;
+  END IF;
+
+  IF TG_TABLE_NAME = 'submission_reviews' THEN
+    existing_submission_review_id := NEW.id;
+  ELSIF 'submission_review_id' = ANY (SELECT jsonb_object_keys(to_jsonb(NEW))) THEN
+    existing_submission_review_id :=
+      CASE
+        WHEN TG_OP = 'UPDATE' THEN COALESCE(NEW.submission_review_id, OLD.submission_review_id)
+        ELSE NEW.submission_review_id
+      END;
+    IF existing_submission_review_id IS NULL THEN
+      RETURN NEW;
+    END IF;
+  ELSE
+    SELECT grading_review_id INTO existing_submission_review_id
+    FROM public.submissions
+    WHERE id = NEW.submission_id;
+  END IF;
+
+  IF existing_submission_review_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  PERFORM public._submission_review_recompute_scores(existing_submission_review_id);
+
+  -- A comment moved off a review: recompute that one too. Nested, so OLD.submission_review_id is
+  -- only read on the comment tables, which have it.
+  IF TG_OP = 'UPDATE' AND TG_TABLE_NAME IN (
+    'submission_comments',
+    'submission_file_comments',
+    'submission_artifact_comments'
+  ) THEN
+    IF OLD.submission_review_id IS NOT NULL
+       AND OLD.submission_review_id IS DISTINCT FROM existing_submission_review_id THEN
+      PERFORM public._submission_review_recompute_scores(OLD.submission_review_id);
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$function$;
+
+COMMENT ON FUNCTION public.submissionreviewrecompute() IS
+  'Recompute submission review scores; skips points_source-only comment updates; on comment soft-delete/restore (deleted_at change), runs even at nested trigger depth and uses COALESCE(NEW, OLD) for rubric_check_id / submission_review_id. A comment moved to another review recomputes both reviews.';
+
+REVOKE ALL ON FUNCTION public.submissionreviewrecompute() FROM PUBLIC;

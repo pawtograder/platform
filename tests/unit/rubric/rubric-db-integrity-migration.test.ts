@@ -105,6 +105,17 @@ describe("#1402 one rubric per (assignment, review round)", () => {
     // The migration never deletes rubrics to make room for the index.
     expect(sql).not.toMatch(/DELETE FROM public\.rubrics\b/);
   });
+
+  test("a trigger restricts legacy duplicate exclusions to their original groups and blocks inserts after keeper deletion", () => {
+    const fn = functionBody(sql, "enforce_rubric_round_uniqueness");
+    expect(fn).toContain("SECURITY DEFINER");
+    expect(fn).toContain("SET search_path = ''");
+    expect(fn).toContain("pg_catalog.pg_advisory_xact_lock(");
+    expect(fn).toContain("CONSTRAINT = 'rubrics_assignment_id_review_round_key'");
+    expect(sql).toContain(
+      "BEFORE INSERT OR UPDATE OF assignment_id, review_round ON public.rubrics\n  FOR EACH ROW EXECUTE FUNCTION public.enforce_rubric_round_uniqueness();"
+    );
+  });
 });
 
 describe("#1403 points_source and the fallback cascade", () => {
@@ -211,6 +222,8 @@ describe("#1403 points_source and the fallback cascade", () => {
     expect(trigger).toContain("pg_catalog.btrim(COALESCE(NEW.comment, '')) = o->>'label'");
     expect(trigger).toContain("pg_catalog.starts_with(COALESCE(NEW.comment, ''), (o->>'label') || E'\\n')");
     expect(trigger).toContain("pg_catalog.starts_with(COALESCE(NEW.comment, ''), (o->>'label') || E'\\r\\n')");
+    // Legacy option comment whose points were edited to the fallback (another option's label) -> custom.
+    expect(trigger).toContain("NEW.points_source := 'custom';\n    ELSE\n      NEW.points_source := 'check';");
   });
 
   test("a comment materialized by a regrade states custom", () => {
@@ -252,6 +265,20 @@ describe("#1403 points_source and the fallback cascade", () => {
         expect(matches).toHaveLength(2);
       }
     }
+  });
+
+  test("submissionreviewrecompute is newest and skips points_source-only comment updates", () => {
+    const definers = readdirSync(MIGRATIONS_DIR)
+      .filter((f) => f.endsWith(".sql"))
+      .sort()
+      .filter((f) =>
+        readFileSync(join(MIGRATIONS_DIR, f), "utf8").includes(
+          "CREATE OR REPLACE FUNCTION public.submissionreviewrecompute("
+        )
+      );
+    expect(definers[definers.length - 1]).toBe(MIGRATION);
+    const body = functionBody(sql, "submissionreviewrecompute");
+    expect(body).toContain("IF (to_jsonb(NEW) - 'points_source') = (to_jsonb(OLD) - 'points_source') THEN");
   });
 });
 
