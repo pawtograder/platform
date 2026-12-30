@@ -12,7 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { GENERATOR_VERSION, type ReplayPlan } from "../agent/replay";
-import { getTask } from "../agent/tasks";
+import { getTask, TASKS } from "../agent/tasks";
 
 export interface LoadedPlan {
   /** `${pageId}__${taskId}` — matches the spec filename stem. */
@@ -25,6 +25,16 @@ export interface LoadedPlan {
 
 const PLAN_LITERAL = /const PLAN: ReplayPlan = (\{[\s\S]*?\n\});/;
 const FIXME_LINE = /test\.fixme\(true,\s*("(?:[^"\\]|\\.)*")\)/;
+
+/**
+ * Tasks defined in agent/tasks.ts that no replay spec covers. A run enumerates
+ * specs, so without this check a missing one is invisible: SUBMISSION_FILES_TASK
+ * had no spec and every run still read "9 of 9" (issue #916).
+ */
+export function tasksWithoutSpec(plans: LoadedPlan[]): string[] {
+  const covered = new Set(plans.map((p) => p.id));
+  return TASKS.map((t) => `${t.pageId}__${t.id}`).filter((id) => !covered.has(id));
+}
 
 export function loadPlans(dir = path.join("tests", "e2e", "a11y-tasks")): LoadedPlan[] {
   const specs = fs
