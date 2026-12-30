@@ -196,7 +196,85 @@ export async function main(): Promise<void> {
     log({ step, name, found, focusSpeech, heard, reported, focus });
   };
 
+  /**
+   * Can an NVDA user read submitted code (issue #916)? Three routes: arrow down
+   * the page, arrow through the focused Monaco editor, and the plain view behind
+   * the "New editor view" switch.
+   */
+  const codeViewer = async (marker: string) => {
+    const heardBy = async (command: () => Promise<void>) => {
+      const from = (await nvda.spokenPhraseLog()).length;
+      await command();
+      return (await nvda.spokenPhraseLog()).slice(from).join(" | ");
+    };
+    const down = (options: { capture: boolean | "initial" }) => nvda.press("ArrowDown", options);
+    const readDown = async (route: string, max: number) => {
+      await nvda.perform(kc.exitFocusMode, { capture: false });
+      await sleep(300);
+      await nvda.press("Control+Home", { capture: false });
+      await sleep(500);
+      const heard: string[] = [];
+      let blanks = 0;
+      while (heard.length < max && blanks < 5) {
+        const phrase = await heardBy(() => down({ capture: "initial" }));
+        heard.push(phrase);
+        blanks = phrase === "blank" ? blanks + 1 : 0;
+        if (phrase.includes(marker)) break;
+      }
+      log({ page: "code", route, foundMarker: heard.some((h) => h.includes(marker)), presses: heard.length, heard });
+    };
+    const editorState = `(() => {
+      const t = document.querySelector(".monaco-editor textarea, .monaco-editor .native-edit-context");
+      const a = document.activeElement;
+      return JSON.stringify({ input: t ? t.tagName + " " + t.getAttribute("aria-label") : null, valueLength: t ? (t.value || t.textContent || "").length : 0, editorFocused: !!t && a === t, active: a ? a.tagName + "[" + (a.getAttribute("aria-label") || "") + "]" : "none" });
+    })()`;
+
+    await until(
+      async () => (await chrome.evalJs(`String(!!document.querySelector(".monaco-editor .view-line"))`)) === "true",
+      30_000
+    );
+    log({ page: "code", route: "loaded", ...JSON.parse(await chrome.evalJs(editorState)) });
+    await readDown("monaco, arrow down the page", 90);
+
+    await nvda.press("Control+Home", { capture: false });
+    await sleep(500);
+    const hops: string[] = [];
+    for (let hop = 0; hop < 8 && !/code viewer/i.test(hops.at(-1) ?? ""); hop++) {
+      hops.push(await heardBy(() => nvda.perform(kc.moveToNextEditField, { capture: "initial" })));
+    }
+    const entered = await heardBy(() => nvda.press("Enter", { capture: true }));
+    await sleep(800);
+    const lines: string[] = [];
+    for (let line = 0; line < 5; line++) lines.push(await heardBy(() => down({ capture: true })));
+    log({
+      page: "code",
+      route: "monaco, arrow in the editor",
+      foundMarker: lines.some((l) => l.includes(marker)),
+      hops,
+      entered,
+      lines,
+      ...JSON.parse(await chrome.evalJs(editorState))
+    });
+
+    // The switch, focused as Tab would, then operated from the keyboard.
+    await chrome.evalJs(
+      `(() => { const i = [...document.querySelectorAll("label")].find((l) => /new editor view/i.test(l.textContent || ""))?.querySelector("input"); i?.focus(); return String(!!i); })()`
+    );
+    await sleep(800);
+    const announced = await heardBy(() => nvda.perform(kc.reportCurrentFocus, { capture: true }));
+    const toggled = await heardBy(() => nvda.press("Space", { capture: true }));
+    const switched = await until(
+      async () => (await chrome.evalJs(`String(!document.querySelector(".monaco-editor"))`)) === "true",
+      15_000
+    );
+    await sleep(2_000);
+    log({ page: "code", route: "view switch", announced, toggled, switchedMs: switched });
+    if (switched !== null) await readDown("plain view, arrow down the page", 90);
+  };
+
   const guarded = async (name: string, fn: () => Promise<void>) => {
+    // The workflow's task filter also picks probe sections, to keep runs short.
+    if (process.env.TASK_FILTER && !name.includes(process.env.TASK_FILTER)) return;
     try {
       await fn();
     } catch (e) {
@@ -230,6 +308,10 @@ export async function main(): Promise<void> {
         "#main-content input[type=text], #main-content input:not([type])",
         /what is your name/i
       );
+    });
+    await guarded("submission-files", async () => {
+      await openApp(seed.routes["submission-files"]);
+      await codeViewer(seed.seedValues.codeMarkerText);
     });
     await guarded("help-request", async () => {
       await openApp(seed.routes["office-hours"]);
