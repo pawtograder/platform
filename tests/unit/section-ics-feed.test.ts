@@ -83,7 +83,7 @@ jest.mock("@supabase/supabase-js", () => ({
     from: (table: string) => {
       const result = () => ({ data: rows[table], error: null });
       const builder: Record<string, unknown> = {};
-      for (const method of ["select", "eq", "is", "order"]) {
+      for (const method of ["select", "eq", "is", "or", "order"]) {
         builder[method] = () => builder;
       }
       builder.single = () => Promise.resolve(result());
