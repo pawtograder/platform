@@ -49,11 +49,12 @@ describe("saveHelpRequestCodeReferences privacy transition ordering", () => {
 
     expect(result).toEqual({ status: "saved", privacyEscalated: true });
     expect(events).toEqual([
-      'helpRequests.update(42, {"referenced_submission_id":100,"is_private":true})',
+      'helpRequests.update(42, {"is_private":true})',
       "helpRequestFileReferences.create(file=501, line=12)",
-      "helpRequestFileReferences.create(file=502, line=null)"
+      "helpRequestFileReferences.create(file=502, line=null)",
+      'helpRequests.update(42, {"referenced_submission_id":100})'
     ]);
-    expect(store.updateHelpRequest).toHaveBeenCalledTimes(1);
+    expect(store.updateHelpRequest).toHaveBeenCalledTimes(2);
     expect(store.createFileReference).toHaveBeenCalledTimes(2);
     expect(store.createFileReference).toHaveBeenNthCalledWith(1, {
       help_request_id: 42,
@@ -199,5 +200,102 @@ describe("saveHelpRequestCodeReferences privacy transition ordering", () => {
     expect(store.createFileReference).not.toHaveBeenCalled();
     expect(store.updateFileReference).not.toHaveBeenCalled();
     expect(store.deleteFileReference).not.toHaveBeenCalled();
+  });
+
+  it("flips privacy and sets referenced_submission_id in a single update when adding a submission-only reference", async () => {
+    const store: HelpRequestCodeReferenceStore = {
+      updateHelpRequest: jest.fn(async () => undefined),
+      createFileReference: jest.fn(async () => undefined),
+      updateFileReference: jest.fn(async () => undefined),
+      deleteFileReference: jest.fn(async () => undefined)
+    };
+
+    const result = await saveHelpRequestCodeReferences({
+      request: {
+        id: 42,
+        class_id: 7,
+        is_private: false,
+        referenced_submission_id: null
+      },
+      currentReferences: [],
+      editingReferences: [],
+      editingBaselineIds: [],
+      editingBaselineSubmissionId: null,
+      editingSubmissionId: 100,
+      userSubmissions: [{ id: 100, assignment_id: 9 }],
+      store
+    });
+
+    expect(result).toEqual({ status: "saved", privacyEscalated: true });
+    expect(store.updateHelpRequest).toHaveBeenCalledTimes(1);
+    expect(store.updateHelpRequest).toHaveBeenCalledWith(42, {
+      referenced_submission_id: 100,
+      is_private: true
+    });
+    expect(store.createFileReference).not.toHaveBeenCalled();
+  });
+
+  it("remains retryable without a false conflict when a file reference write fails after flipping is_private = true", async () => {
+    const requestState = {
+      id: 42,
+      class_id: 7,
+      is_private: false,
+      referenced_submission_id: null as number | null
+    };
+    let shouldFailCreate = true;
+    const store: HelpRequestCodeReferenceStore = {
+      updateHelpRequest: jest.fn(async (_id, patch) => {
+        if (patch.is_private !== undefined) {
+          requestState.is_private = patch.is_private;
+        }
+        if ("referenced_submission_id" in patch) {
+          requestState.referenced_submission_id = patch.referenced_submission_id ?? null;
+        }
+      }),
+      createFileReference: jest.fn(async () => {
+        if (shouldFailCreate) {
+          shouldFailCreate = false;
+          throw new Error("Transient file ref write error");
+        }
+      }),
+      updateFileReference: jest.fn(async () => undefined),
+      deleteFileReference: jest.fn(async () => undefined)
+    };
+
+    // Attempt 1: privacy flips to true, then file reference write fails before referenced_submission_id changes.
+    await expect(
+      saveHelpRequestCodeReferences({
+        request: { ...requestState },
+        currentReferences: [],
+        editingReferences: [{ submission_file_id: 501, line_number: 12 }],
+        editingBaselineIds: [],
+        editingBaselineSubmissionId: null,
+        editingSubmissionId: 100,
+        userSubmissions: [{ id: 100, assignment_id: 9 }],
+        store
+      })
+    ).rejects.toThrow("Transient file ref write error");
+
+    expect(requestState.is_private).toBe(true);
+    expect(requestState.referenced_submission_id).toBeNull();
+
+    // Attempt 2: retrying Save with the same editingBaselineSubmissionId succeeds instead of hitting conflict.
+    const retryResult = await saveHelpRequestCodeReferences({
+      request: { ...requestState },
+      currentReferences: [],
+      editingReferences: [{ submission_file_id: 501, line_number: 12 }],
+      editingBaselineIds: [],
+      editingBaselineSubmissionId: null,
+      editingSubmissionId: 100,
+      userSubmissions: [{ id: 100, assignment_id: 9 }],
+      store
+    });
+
+    expect(retryResult).toEqual({ status: "saved", privacyEscalated: false });
+    expect(requestState.is_private).toBe(true);
+    expect(requestState.referenced_submission_id).toBe(100);
+    expect(store.createFileReference).toHaveBeenCalledTimes(2);
+    expect(store.updateHelpRequest).toHaveBeenNthCalledWith(1, 42, { is_private: true });
+    expect(store.updateHelpRequest).toHaveBeenNthCalledWith(2, 42, { referenced_submission_id: 100 });
   });
 });

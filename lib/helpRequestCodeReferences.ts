@@ -23,7 +23,7 @@ export type HelpRequestCodeReferenceTarget = {
 export type HelpRequestCodeReferenceStore = {
   updateHelpRequest: (
     id: number,
-    patch: { referenced_submission_id: number | null; is_private?: boolean }
+    patch: { referenced_submission_id?: number | null; is_private?: boolean }
   ) => Promise<unknown>;
   createFileReference: (input: {
     help_request_id: number;
@@ -115,12 +115,22 @@ export async function saveHelpRequestCodeReferences({
   const mustBePrivate = hasFileReferences || hasSubmissionReference;
   const nextIsPrivate = request.is_private || mustBePrivate;
   const privacyEscalated = nextIsPrivate && !request.is_private;
+  const hasFileRefWrites =
+    refsToDelete.length > 0 || refsToUpdate.length > 0 || (editingSubmissionId !== null && refsToCreate.length > 0);
 
-  if (privacyEscalated) {
-    // Flip is_private = true FIRST before inserting or updating any file references.
-    // RLS on help_request_file_references (authorizeforhelprequestparticipant) continues to
-    // allow participants and staff to write references after is_private = true, while
-    // non-participants immediately lose SELECT visibility before any file ref exists.
+  if (privacyEscalated && hasFileRefWrites) {
+    // Flip is_private = true FIRST (without changing referenced_submission_id yet) before any
+    // help_request_file_references write:
+    //   1. Non-participants lose SELECT visibility before any file ref row exists.
+    //   2. Participants and staff retain write access under authorizeforhelprequestparticipant.
+    //   3. If a subsequent file-reference write fails transiently, referenced_submission_id still
+    //      matches editingBaselineSubmissionId so the user can retry Save without a false conflict.
+    await store.updateHelpRequest(request.id, {
+      is_private: true
+    });
+  } else if (privacyEscalated) {
+    // No file-reference writes follow (submission-only reference on a public request), so flip
+    // privacy and record referenced_submission_id in a single update.
     await store.updateHelpRequest(request.id, {
       referenced_submission_id: editingSubmissionId,
       is_private: true
@@ -155,9 +165,10 @@ export async function saveHelpRequestCodeReferences({
     }
   }
 
-  if (!privacyEscalated) {
-    // Only send referenced_submission_id when privacy did not change, so a no-op save
-    // cannot trip forbid_help_request_privacy_downgrade or churn privacy broadcasts.
+  if (!privacyEscalated || hasFileRefWrites) {
+    // Record referenced_submission_id after file-reference writes succeed. Never resend
+    // is_private here so a no-op save cannot trip forbid_help_request_privacy_downgrade or
+    // churn privacy broadcasts.
     await store.updateHelpRequest(request.id, {
       referenced_submission_id: editingSubmissionId
     });

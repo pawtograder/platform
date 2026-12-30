@@ -566,7 +566,30 @@ describe("OfficeHoursController real-controller private transition eviction (#13
         () => controller.helpRequests.rows.find((r) => r.id === PUBLIC_TO_PRIVATE_REQUEST_ID)?.is_private === true
       );
 
-      // Channel stays open and subsequent private file references & messages still arrive.
+      // Channel stays open and subsequent private file references & messages (broadcast as
+      // ID-only payloads on help_request:<id> by broadcast_help_request_data_change()) are
+      // refetched under RLS and delivered to the participant.
+      db.fileReferences.push({
+        id: 3099,
+        class_id: CLASS_ID,
+        help_request_id: PUBLIC_TO_PRIVATE_REQUEST_ID,
+        assignment_id: 5,
+        submission_id: 77,
+        submission_file_id: 777,
+        line_number: 42,
+        created_at: "2026-12-29T10:05:01Z",
+        updated_at: "2026-12-29T10:05:01Z"
+      });
+      db.messages.push({
+        id: 1099,
+        class_id: CLASS_ID,
+        help_request_id: PUBLIC_TO_PRIVATE_REQUEST_ID,
+        author: "student-owner",
+        message: "Follow-up private message",
+        instructors_only: false,
+        created_at: "2026-12-29T10:05:02Z"
+      });
+
       expect(activeChannels.has(`help_request:${PUBLIC_TO_PRIVATE_REQUEST_ID}`)).toBe(true);
       expect(ohRt.hasHelpRequestChannel(PUBLIC_TO_PRIVATE_REQUEST_ID)).toBe(true);
 
@@ -577,16 +600,7 @@ describe("OfficeHoursController real-controller private transition eviction (#13
         row_id: 3099,
         help_request_id: PUBLIC_TO_PRIVATE_REQUEST_ID,
         class_id: CLASS_ID,
-        data: {
-          id: 3099,
-          class_id: CLASS_ID,
-          help_request_id: PUBLIC_TO_PRIVATE_REQUEST_ID,
-          assignment_id: 5,
-          submission_id: 77,
-          submission_file_id: 777,
-          line_number: 42,
-          created_at: "2026-12-29T10:05:01Z"
-        },
+        data: { id: 3099 },
         timestamp: "2026-12-29T10:05:01Z"
       });
       emitOnTopic(`help_request:${PUBLIC_TO_PRIVATE_REQUEST_ID}`, {
@@ -596,15 +610,7 @@ describe("OfficeHoursController real-controller private transition eviction (#13
         row_id: 1099,
         help_request_id: PUBLIC_TO_PRIVATE_REQUEST_ID,
         class_id: CLASS_ID,
-        data: {
-          id: 1099,
-          class_id: CLASS_ID,
-          help_request_id: PUBLIC_TO_PRIVATE_REQUEST_ID,
-          author: "student-owner",
-          message: "Follow-up private message",
-          instructors_only: false,
-          created_at: "2026-12-29T10:05:02Z"
-        },
+        data: { id: 1099 },
         timestamp: "2026-12-29T10:05:02Z"
       });
 
@@ -647,6 +653,177 @@ describe("OfficeHoursController real-controller private transition eviction (#13
 
       // Request flips private in DB; broadcast_help_queue_data_change() sends ID-only queue_change
       // to help_queues:<class_id>.
+      db.helpRequests[0] = {
+        ...db.helpRequests[0],
+        is_private: true,
+        updated_at: "2026-12-29T10:05:00Z"
+      };
+
+      expect(
+        emitOnTopic(`help_queues:${CLASS_ID}`, {
+          type: "queue_change",
+          operation: "UPDATE",
+          table: "help_requests",
+          row_id: PUBLIC_TO_PRIVATE_REQUEST_ID,
+          help_queue_id: QUEUE_ID,
+          class_id: CLASS_ID,
+          data: { id: PUBLIC_TO_PRIVATE_REQUEST_ID },
+          timestamp: "2026-12-29T10:05:00Z"
+        })
+      ).toBe(true);
+
+      await waitForCondition(() => !activeChannels.has(`help_request:${PUBLIC_TO_PRIVATE_REQUEST_ID}`));
+      expect(unsubscribedTopics).toContain(`help_request:${PUBLIC_TO_PRIVATE_REQUEST_ID}`);
+      expect(controller.getHelpRequestMessagesController(PUBLIC_TO_PRIVATE_REQUEST_ID)).toBeUndefined();
+    } finally {
+      controller.close();
+      classRt.close();
+    }
+  });
+
+  it("drops queued debounced file-reference broadcasts from _pendingOperations so eviction cannot be undone when debounce timers fire", async () => {
+    const db = makeInitialDb();
+    const { client, activeChannels, emitOnTopic } = createTestEnvironment("student-unrelated", db);
+
+    const classRt = new ClassRealTimeController({
+      client,
+      classId: CLASS_ID,
+      profileId: "student-unrelated",
+      isStaff: false
+    });
+    const ohRt = new OfficeHoursRealTimeController({
+      client,
+      classId: CLASS_ID,
+      profileId: "student-unrelated",
+      isStaff: false
+    });
+    await Promise.all([classRt.start(), ohRt.start()]);
+
+    const controller = new OfficeHoursController(CLASS_ID, client, classRt, ohRt);
+    try {
+      await Promise.all([controller.helpRequests.readyPromise, controller.helpRequestFileReferences.readyPromise]);
+      await ohRt.ensureHelpRequestChannelReady(PUBLIC_TO_PRIVATE_REQUEST_ID);
+
+      // A debounced file-reference broadcast arrives on help_request:900 BEFORE eviction runs
+      // (queued in helpRequestFileReferences._pendingOperations during the 500-1000ms debounce window).
+      expect(
+        emitOnTopic(`help_request:${PUBLIC_TO_PRIVATE_REQUEST_ID}`, {
+          type: "request_change",
+          operation: "INSERT",
+          table: "help_request_file_references",
+          row_id: 3099,
+          help_request_id: PUBLIC_TO_PRIVATE_REQUEST_ID,
+          class_id: CLASS_ID,
+          data: {
+            id: 3099,
+            class_id: CLASS_ID,
+            help_request_id: PUBLIC_TO_PRIVATE_REQUEST_ID,
+            assignment_id: 5,
+            submission_id: 77,
+            submission_file_id: 777,
+            line_number: 42,
+            created_at: "2026-12-29T10:05:00Z"
+          },
+          timestamp: "2026-12-29T10:05:00Z"
+        })
+      ).toBe(true);
+
+      // Also queue a file-reference broadcast for unrelated public request #901 to prove
+      // eviction only drops entries for #900 and preserves other queued broadcasts.
+      expect(
+        emitOnTopic(`help_queues:${CLASS_ID}`, {
+          type: "request_change",
+          operation: "INSERT",
+          table: "help_request_file_references",
+          row_id: 3098,
+          help_request_id: OTHER_PUBLIC_REQUEST_ID,
+          class_id: CLASS_ID,
+          data: {
+            id: 3098,
+            class_id: CLASS_ID,
+            help_request_id: OTHER_PUBLIC_REQUEST_ID,
+            assignment_id: 5,
+            submission_id: 55,
+            submission_file_id: 556,
+            line_number: 99,
+            created_at: "2026-12-29T10:05:00Z"
+          },
+          timestamp: "2026-12-29T10:05:00Z"
+        })
+      ).toBe(true);
+
+      // Flip #900 private and deliver the class-students ID-only update immediately (debounceInterval: 0).
+      db.helpRequests[0] = {
+        ...db.helpRequests[0],
+        is_private: true,
+        updated_at: "2026-12-29T10:05:00Z"
+      };
+      emitOnTopic(`class:${CLASS_ID}:students`, {
+        type: "table_change",
+        operation: "UPDATE",
+        table: "help_requests",
+        row_id: PUBLIC_TO_PRIVATE_REQUEST_ID,
+        help_request_id: PUBLIC_TO_PRIVATE_REQUEST_ID,
+        class_id: CLASS_ID,
+        data: { id: PUBLIC_TO_PRIVATE_REQUEST_ID },
+        timestamp: "2026-12-29T10:05:00Z"
+      });
+
+      await waitForCondition(() => !activeChannels.has(`help_request:${PUBLIC_TO_PRIVATE_REQUEST_ID}`));
+
+      // Wait for the debounce window (500-1000ms) to flush queued operations for #901.
+      await waitForCondition(() => controller.helpRequestFileReferences.rows.some((f) => f.id === 3098), 3_000);
+
+      // The queued private file reference #3099 for #900 must NOT have been restored!
+      expect(controller.helpRequestFileReferences.rows.some((f) => f.id === 3099)).toBe(false);
+      expect(
+        controller.helpRequestFileReferences.rows.every((f) => f.help_request_id === OTHER_PUBLIC_REQUEST_ID)
+      ).toBe(true);
+    } finally {
+      controller.close();
+      classRt.close();
+    }
+  });
+
+  it("evicts help_request:<id> via help_queues:<class_id> even when controller.helpRequests is instantiated but lacks the row", async () => {
+    const db = makeInitialDb();
+    // Simulate controller.helpRequests being instantiated while row #900 is not yet present in its
+    // cache (e.g. initial load empty or racing a direct open of help_request:900).
+    const initialRequests = db.helpRequests;
+    db.helpRequests = [];
+
+    const { client, activeChannels, unsubscribedTopics, emitOnTopic } = createTestEnvironment("student-unrelated", db);
+
+    const classRt = new ClassRealTimeController({
+      client,
+      classId: CLASS_ID,
+      profileId: "student-unrelated",
+      isStaff: false
+    });
+    const ohRt = new OfficeHoursRealTimeController({
+      client,
+      classId: CLASS_ID,
+      profileId: "student-unrelated",
+      isStaff: false
+    });
+    await Promise.all([classRt.start(), ohRt.start()]);
+
+    const controller = new OfficeHoursController(CLASS_ID, client, classRt, ohRt);
+    try {
+      // Instantiate controller.helpRequests (so this._helpRequests is truthy, but does not hold #900).
+      await controller.helpRequests.readyPromise;
+      expect(controller.helpRequests.rows).toHaveLength(0);
+
+      // Restore #900 as public in the DB and open help_request:900 directly.
+      db.helpRequests = initialRequests;
+      await ohRt.ensureHelpRequestChannelReady(PUBLIC_TO_PRIVATE_REQUEST_ID);
+      const msgController = controller.loadMessagesForHelpRequest(PUBLIC_TO_PRIVATE_REQUEST_ID);
+      await msgController.readyPromise;
+      expect(msgController.rows).toHaveLength(1);
+      expect(activeChannels.has(`help_request:${PUBLIC_TO_PRIVATE_REQUEST_ID}`)).toBe(true);
+
+      // Flip #900 private; class:<id>:students won't fire delta.left because helpRequests doesn't
+      // hold #900, so the help_queues:<class_id> fallback MUST still check RLS and evict.
       db.helpRequests[0] = {
         ...db.helpRequests[0],
         is_private: true,

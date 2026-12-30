@@ -3,6 +3,7 @@
 import { OfficeHoursRealTimeController } from "@/lib/OfficeHoursRealTimeController";
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import TableController, {
+  type BroadcastMessage,
   useTableControllerTableValues,
   useTableControllerValueById,
   useListTableControllerValues
@@ -558,29 +559,45 @@ export class OfficeHoursController {
     const msgController = this._helpRequestMessageControllers.get(helpRequestId);
     if (msgController) {
       this._helpRequestMessageControllers.delete(helpRequestId);
-      msgController.evictMatching(() => true);
+      msgController.evictMatching(
+        () => true,
+        () => true
+      );
       msgController.close();
     }
 
     const receiptController = this._helpRequestReadReceiptControllers.get(helpRequestId);
     if (receiptController) {
       this._helpRequestReadReceiptControllers.delete(helpRequestId);
-      receiptController.evictMatching(() => true);
+      receiptController.evictMatching(
+        () => true,
+        () => true
+      );
       receiptController.close();
     }
 
-    this._helpRequestFileReferences?.evictMatching((row) => row.help_request_id === helpRequestId);
-    this._helpRequestStudents?.evictMatching((row) => row.help_request_id === helpRequestId);
-    this._helpRequestWorkSessions?.evictMatching((row) => row.help_request_id === helpRequestId);
-    this._videoMeetingSessions?.evictMatching((row) => row.help_request_id === helpRequestId);
-    this._helpRequestFeedback?.evictMatching((row) => row.help_request_id === helpRequestId);
-    this._studentHelpActivity?.evictMatching((row) => row.help_request_id === helpRequestId);
+    const matchesPendingChild = (msg: BroadcastMessage) => {
+      if (msg.type === "gradebook_row_recalc_state") {
+        return false;
+      }
+      if ((msg as { help_request_id?: number }).help_request_id === helpRequestId) {
+        return true;
+      }
+      return msg.data != null && (msg.data as { help_request_id?: number }).help_request_id === helpRequestId;
+    };
+
+    this._helpRequestFileReferences?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
+    this._helpRequestStudents?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
+    this._helpRequestWorkSessions?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
+    this._videoMeetingSessions?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
+    this._helpRequestFeedback?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
+    this._studentHelpActivity?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
   }
 
   /**
    * Fallback access check when a privacy-transition `queue_change` arrives on `help_queues:<class_id>`
-   * while `helpRequests` has not been lazily instantiated (e.g. a client opened `help_request:<id>`
-   * directly without subscribing to the class-level request list).
+   * while `helpRequests` has not been lazily instantiated OR does not currently contain `helpRequestId`
+   * (e.g. still loading its initial query while `help_request:<id>` was opened directly).
    */
   private _verifyHelpRequestAccessOrEvict(helpRequestId: number): Promise<void> {
     if (this._closed) {
@@ -630,10 +647,12 @@ export class OfficeHoursController {
           : isIdOnly && typeof message.data?.id === "number"
             ? message.data.id
             : undefined;
+      const helpRequestsHoldsRow =
+        helpRequestId !== undefined && (this._helpRequests?.rows.some((row) => row.id === helpRequestId) ?? false);
       if (
         helpRequestId !== undefined &&
         isIdOnly &&
-        !this._helpRequests &&
+        !helpRequestsHoldsRow &&
         this._hasActiveHelpRequestState(helpRequestId)
       ) {
         void this._verifyHelpRequestAccessOrEvict(helpRequestId);
