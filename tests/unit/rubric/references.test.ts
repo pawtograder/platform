@@ -406,6 +406,122 @@ describe("resolveRubricReferencesForSave", () => {
     expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([{ referenced_rubric_check_id: 11 }]);
   });
 
+  // Codex P1: saveRubric passes a freshly YAML-parsed rubric where `check.references` is undefined
+  // (only `yaml_references` is populated). Persisted links to a dirty sibling round must be looked
+  // up by check id from the saved rubric so saving an unrelated edit does not delete them.
+  it("preserves persisted references from the saved rubric when saving YAML-parsed check with a dirty sibling round", () => {
+    const savedGrading = gradingCheck(undefined, [
+      { id: 500, referenced_rubric_check_id: 11 },
+      { id: 501, referenced_rubric_check_id: 31 }
+    ]);
+    const yamlText = `name: Grading
+parts:
+  - id: 20
+    name: Code
+    criteria:
+      - id: 200
+        name: Design
+        checks:
+          - id: 21
+            name: Matches self-review
+            is_annotation: false
+            points: 1
+            references:
+              - review_round: self-review
+                part: Self
+                criterion: Reflection
+                check: Explained design
+              - review_round: meta-grading-review
+                part: Meta
+                criterion: Quality
+                check: Fair grading
+`;
+    const { rubric: parsedFromYaml } = YamlRubricToHydratedRubric(YAML.parse(yamlText) as YmlRubricType, {
+      assignment_id: 1,
+      is_private: false,
+      review_round: "grading-review"
+    });
+    // Confirm the YAML parser left `check.references` undefined, matching real saveRubric input.
+    expect(parsedFromYaml.rubric_parts[0].rubric_criteria[0].rubric_checks[0].references).toBeUndefined();
+
+    const result = resolveRubricReferencesForSave(parsedFromYaml, {
+      allRubrics: [selfReview, savedGrading, metaReview],
+      rubricId: savedGrading.id,
+      currentReviewRound: "grading-review",
+      unsavedStatusPerTab: { "self-review": true }
+    });
+    expect(result.errors).toEqual([]);
+    expect(result.malformedErrors).toEqual([]);
+    expect(result.unsavedTargetRounds).toEqual(["self-review"]);
+    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([
+      { referenced_rubric_check_id: 31 },
+      { referenced_rubric_check_id: 11 }
+    ]);
+  });
+
+  it("does not resurrect references deliberately deleted from YAML even when saved rubric has them", () => {
+    const savedGrading = gradingCheck(undefined, [{ id: 500, referenced_rubric_check_id: 11 }]);
+    const yamlWithoutRefs = `name: Grading
+parts:
+  - id: 20
+    name: Code
+    criteria:
+      - id: 200
+        name: Design
+        checks:
+          - id: 21
+            name: Matches self-review
+            is_annotation: false
+            points: 1
+`;
+    const { rubric: parsedFromYaml } = YamlRubricToHydratedRubric(YAML.parse(yamlWithoutRefs) as YmlRubricType, {
+      assignment_id: 1,
+      is_private: false,
+      review_round: "grading-review"
+    });
+    const result = resolveRubricReferencesForSave(parsedFromYaml, {
+      allRubrics: [selfReview, savedGrading],
+      rubricId: savedGrading.id,
+      currentReviewRound: "grading-review",
+      unsavedStatusPerTab: {}
+    });
+    expect(result.errors).toEqual([]);
+    expect(result.malformedErrors).toEqual([]);
+    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toBeUndefined();
+  });
+
+  it("preserves persisted references from the saved rubric on malformed YAML-parsed references too", () => {
+    const savedGrading = gradingCheck(undefined, [{ id: 500, referenced_rubric_check_id: 11 }]);
+    const malformedYaml = `name: Grading
+parts:
+  - id: 20
+    name: Code
+    criteria:
+      - id: 200
+        name: Design
+        checks:
+          - id: 21
+            name: Matches self-review
+            is_annotation: false
+            points: 1
+            references:
+              check: Correctness
+`;
+    const { rubric: parsedFromYaml } = YamlRubricToHydratedRubric(YAML.parse(malformedYaml) as YmlRubricType, {
+      assignment_id: 1,
+      is_private: false,
+      review_round: "grading-review"
+    });
+    const result = resolveRubricReferencesForSave(parsedFromYaml, {
+      allRubrics: [selfReview, savedGrading],
+      rubricId: savedGrading.id,
+      currentReviewRound: "grading-review",
+      unsavedStatusPerTab: {}
+    });
+    expect(result.malformedErrors).toHaveLength(1);
+    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([{ referenced_rubric_check_id: 11 }]);
+  });
+
   it.each([
     ["a mapping", "references:\n              check: Correctness", /must be a list/],
     ["a number", "references: 42", /must be a list/],

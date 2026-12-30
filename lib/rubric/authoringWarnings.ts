@@ -223,11 +223,51 @@ export function maxPointsForCheck(check: Pick<HydratedRubricCheck, "points" | "d
   return check.points ?? 0;
 }
 
+/**
+ * The least a single application of this check can deduct: the smallest non-negative option when
+ * the check has options, otherwise `Math.max(0, check.points ?? 0)`.
+ */
+export function minPointsForCheck(check: Pick<HydratedRubricCheck, "points" | "data">): number {
+  const data = check.data as { options?: Array<{ points?: number | null }> } | null | undefined;
+  const options = data && Array.isArray(data.options) ? data.options : [];
+  if (options.length > 0) {
+    return Math.min(...options.map((o) => (typeof o.points === "number" ? Math.max(0, o.points) : 0)));
+  }
+  return Math.max(0, check.points ?? 0);
+}
+
+/**
+ * Minimum unavoidable deduction a grader MUST apply to this criterion with plain checks in order
+ * to complete a review of an empty submission, capped at `criterion.total_points`.
+ *
+ * Counts every individually required plain check (`is_required: true`) plus, if
+ * `min_checks_per_submission` exceeds the required plain check count, the smallest remaining
+ * optional plain checks needed to reach that minimum. Used so a generated "No submission" penalty
+ * never sums with mandatory deductions to push manual score below 0 and eat autograder credit.
+ */
+export function unavoidablePlainDeduction(criterion: CriterionShape): number {
+  const totalPoints = Math.max(0, criterion.total_points ?? 0);
+  if (totalPoints === 0) return 0;
+  const plainChecks = (criterion.rubric_checks ?? []).filter(isPlainCheck);
+  const requiredPlain = plainChecks.filter((ch) => Boolean(ch.is_required));
+  const optionalPlain = plainChecks.filter((ch) => !ch.is_required);
+  let minSum = requiredPlain.reduce((sum, ch) => sum + minPointsForCheck(ch), 0);
+  const minChecks = Math.max(0, criterion.min_checks_per_submission ?? 0);
+  const additionalNeeded = Math.max(0, minChecks - requiredPlain.length);
+  if (additionalNeeded > 0 && optionalPlain.length > 0) {
+    const smallestOptional = optionalPlain.map(minPointsForCheck).sort((a, b) => a - b);
+    for (let i = 0; i < Math.min(additionalNeeded, smallestOptional.length); i++) {
+      minSum += smallestOptional[i];
+    }
+  }
+  return Math.min(totalPoints, minSum);
+}
+
 export type AssignToStudentPartPenalty = {
   partIndex: number;
   partName: string;
   uncoveredPoints: number;
-  /** Combined `total_points` of all Deduct from total criteria in this assign-to-student part. */
+  /** Remaining Deduct from total credit in this assign-to-student part after mandatory deductions. */
   penaltyPoints: number;
 };
 
@@ -237,16 +277,18 @@ export type MissingNoSubmissionPenalty = {
   /**
    * Per-student worst-case uncovered Deduct from total points: shared + individual uncovered
    * points plus the largest uncovered `is_assign_to_student` part (or the sum of all parts on an
-   * individual assignment).
+   * individual assignment), net of mandatory plain deductions that completing the review already
+   * requires.
    */
   uncoveredPoints: number;
   /**
-   * Size of the shared standard-part "No submission" check to add: the combined `total_points` of
-   * every Deduct from total criterion that every student receives (standard + `is_individual_grading`
-   * parts, plus `is_assign_to_student` parts on an individual assignment). On a group assignment,
-   * `is_assign_to_student` parts are excluded so a shared penalty never deducts more than a single
-   * student's manual credit and eats autograder points; they are covered per-part via
-   * `assignToStudentPenalties` instead. Zero when only `is_assign_to_student` parts need coverage.
+   * Size of the shared standard-part "No submission" check to add: the combined remaining credit
+   * (net of unavoidable mandatory plain deductions) of every Deduct from total criterion that every
+   * student receives (standard + `is_individual_grading` parts, plus `is_assign_to_student` parts
+   * on an individual assignment). On a group assignment, `is_assign_to_student` parts are excluded
+   * so a shared penalty never deducts more than a single student's manual credit and eats
+   * autograder points; they are covered per-part via `assignToStudentPenalties` instead. Zero when
+   * only `is_assign_to_student` parts need coverage.
    */
   penaltyPoints: number;
   /**
@@ -276,9 +318,11 @@ export type NoSubmissionPenaltyOptions = {
  * on an empty submission in two ways, both with a plain (non-annotation) check, since an empty
  * submission has nothing to annotate:
  *
- * - a check on the criterion itself worth at least its `total_points`; or
- * - a "Penalty only" check worth at least the combined total of the uncovered criteria in its
- *   scope, on a criterion whose `total_points` (the penalty floor) is at least as large too:
+ * - a check on the criterion itself worth at least its `total_points` (or mandatory plain
+ *   deductions on the criterion already equal `total_points`); or
+ * - a "Penalty only" check worth at least the combined remaining uncovered credit in its scope
+ *   (net of unavoidable mandatory plain deductions), on a criterion whose `total_points` (the
+ *   penalty floor) is at least as large too:
  *   - For standard and `is_individual_grading` parts (which every group member receives in
  *     `_submission_review_recompute_scores`), the covering penalty must live in a standard part.
  *     A check in an `is_assign_to_student` or `is_individual_grading` part only lowers one
@@ -302,11 +346,13 @@ export function findMissingNoSubmissionPenalty(
   const sharedUncovered: MissingNoSubmissionPenalty["criteria"] = [];
   const standardPenaltyCapacities: number[] = [];
   let sharedDftPoints = 0;
+  let sharedMandatoryPenalty = 0;
 
   type AssignPartAccumulator = {
     partIndex: number;
     partName: string;
     dftPoints: number;
+    mandatoryPenalty: number;
     uncovered: MissingNoSubmissionPenalty["criteria"];
     penaltyCapacities: number[];
   };
@@ -324,16 +370,22 @@ export function findMissingNoSubmissionPenalty(
           partIndex: loc.partIndex,
           partName: part.name,
           dftPoints: 0,
+          mandatoryPenalty: 0,
           uncovered: [],
           penaltyCapacities: []
         };
         assignParts.set(loc.partIndex, acc);
       }
       if (isDeductFromTotalCriterion(criterion)) {
-        acc.dftPoints += totalPoints;
-        const selfZeroing = plainChecks.some((check) => maxPointsForCheck(check) >= totalPoints);
-        if (!selfZeroing) acc.uncovered.push({ ...loc, totalPoints });
+        const mandatoryDeduction = unavoidablePlainDeduction(criterion);
+        const remainingCredit = Math.max(0, totalPoints - mandatoryDeduction);
+        acc.dftPoints += remainingCredit;
+        if (remainingCredit > 0) {
+          const selfZeroing = plainChecks.some((check) => maxPointsForCheck(check) >= totalPoints);
+          if (!selfZeroing) acc.uncovered.push({ ...loc, totalPoints: remainingCredit });
+        }
       } else if (criterion.is_deduction_only) {
+        acc.mandatoryPenalty += unavoidablePlainDeduction(criterion);
         for (const check of plainChecks) {
           acc.penaltyCapacities.push(Math.min(maxPointsForCheck(check), totalPoints));
         }
@@ -342,31 +394,47 @@ export function findMissingNoSubmissionPenalty(
     }
 
     if (isDeductFromTotalCriterion(criterion)) {
-      sharedDftPoints += totalPoints;
-      const selfZeroing = plainChecks.some((check) => maxPointsForCheck(check) >= totalPoints);
-      if (!selfZeroing) sharedUncovered.push({ ...loc, totalPoints });
+      const mandatoryDeduction = unavoidablePlainDeduction(criterion);
+      const remainingCredit = Math.max(0, totalPoints - mandatoryDeduction);
+      sharedDftPoints += remainingCredit;
+      if (remainingCredit > 0) {
+        const selfZeroing = plainChecks.some((check) => maxPointsForCheck(check) >= totalPoints);
+        if (!selfZeroing) sharedUncovered.push({ ...loc, totalPoints: remainingCredit });
+      }
     } else if (criterion.is_deduction_only && !part.is_assign_to_student && !part.is_individual_grading) {
+      sharedMandatoryPenalty += unavoidablePlainDeduction(criterion);
       for (const check of plainChecks) {
         standardPenaltyCapacities.push(Math.min(maxPointsForCheck(check), totalPoints));
       }
     }
   });
 
-  const sharedUncoveredPoints = sharedUncovered.reduce((sum, c) => sum + c.totalPoints, 0);
+  const sharedUncoveredPoints = Math.max(
+    0,
+    sharedUncovered.reduce((sum, c) => sum + c.totalPoints, 0) - sharedMandatoryPenalty
+  );
+  const sharedNetDftPoints = Math.max(0, sharedDftPoints - sharedMandatoryPenalty);
   const sharedNeedsPenalty =
-    sharedUncovered.length > 0 && !standardPenaltyCapacities.some((capacity) => capacity >= sharedUncoveredPoints);
+    sharedUncoveredPoints > 0 &&
+    sharedNetDftPoints > 0 &&
+    !standardPenaltyCapacities.some((capacity) => capacity >= sharedUncoveredPoints);
 
   const assignToStudentPenalties: AssignToStudentPartPenalty[] = [];
   const uncoveredAssignCriteria: MissingNoSubmissionPenalty["criteria"] = [];
   for (const acc of assignParts.values()) {
     if (acc.uncovered.length === 0) continue;
-    const partUncoveredPoints = acc.uncovered.reduce((sum, c) => sum + c.totalPoints, 0);
+    const partUncoveredPoints = Math.max(
+      0,
+      acc.uncovered.reduce((sum, c) => sum + c.totalPoints, 0) - acc.mandatoryPenalty
+    );
+    const partNetDftPoints = Math.max(0, acc.dftPoints - acc.mandatoryPenalty);
+    if (partUncoveredPoints <= 0 || partNetDftPoints <= 0) continue;
     if (acc.penaltyCapacities.some((capacity) => capacity >= partUncoveredPoints)) continue;
     assignToStudentPenalties.push({
       partIndex: acc.partIndex,
       partName: acc.partName,
       uncoveredPoints: partUncoveredPoints,
-      penaltyPoints: acc.dftPoints
+      penaltyPoints: partNetDftPoints
     });
     uncoveredAssignCriteria.push(...acc.uncovered);
   }
@@ -384,7 +452,7 @@ export function findMissingNoSubmissionPenalty(
   return {
     criteria,
     uncoveredPoints,
-    penaltyPoints: sharedNeedsPenalty ? sharedDftPoints : 0,
+    penaltyPoints: sharedNeedsPenalty ? sharedNetDftPoints : 0,
     assignToStudentPenalties
   };
 }

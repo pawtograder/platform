@@ -12,6 +12,7 @@ import {
   isDeductFromTotalCriterion,
   isRequiredAnnotationCheck,
   maxPointsForCheck,
+  minPointsForCheck,
   NO_SUBMISSION_PART_NAME,
   noSubmissionPenaltyPlanFromYaml,
   noSubmissionPenaltyPointsFromYaml,
@@ -22,7 +23,8 @@ import {
   TOO_FEW_PLAIN_CHECKS_REASON,
   tooFewPlainChecksFix,
   tooFewPlainChecksMessage,
-  tooFewPlainChecksProblem
+  tooFewPlainChecksProblem,
+  unavoidablePlainDeduction
 } from "@/lib/rubric/authoringWarnings";
 import { YamlRubricToHydratedRubric } from "@/lib/rubric/parse";
 import type {
@@ -465,6 +467,109 @@ describe("findMissingNoSubmissionPenalty part grading modes", () => {
     expect(missing.uncoveredPoints).toBe(13);
     expect(missing.penaltyPoints).toBe(13);
     expect(missing.assignToStudentPenalties).toEqual([]);
+  });
+});
+
+// Codex P1: mandatory deductions on Deduct-from-total (or Penalty-only) criteria already reduce
+// the manual score when completing a review; the generated penalty must subtract them so applying
+// both never drives manual score negative and eats autograder points.
+describe("mandatory deductions in findMissingNoSubmissionPenalty (#1290)", () => {
+  it("computes minPointsForCheck and unavoidablePlainDeduction accurately", () => {
+    expect(minPointsForCheck(check({ points: 3 }))).toBe(3);
+    expect(
+      minPointsForCheck(
+        check({
+          points: 5,
+          data: {
+            options: [
+              { label: "minor", points: 2 },
+              { label: "major", points: 6 }
+            ]
+          }
+        })
+      )
+    ).toBe(2);
+    expect(
+      unavoidablePlainDeduction(
+        deductFromTotal(10, [
+          check({ id: 1, is_required: true, points: 2 }),
+          annotation({ id: 2, is_required: true, points: 5 })
+        ])
+      )
+    ).toBe(2);
+    expect(
+      unavoidablePlainDeduction(
+        criterion({
+          is_additive: false,
+          is_deduction_only: false,
+          total_points: 10,
+          min_checks_per_submission: 2,
+          rubric_checks: [check({ id: 1, points: 3 }), check({ id: 2, points: 5 }), check({ id: 3, points: 1 })]
+        })
+      )
+    ).toBe(4);
+  });
+
+  it("subtracts a required 2-pt plain check on a 10-pt shared Deduct-from-total criterion (penalty = 8, not 10)", () => {
+    const c = deductFromTotal(10, [check({ id: 1, is_required: true, points: 2 }), annotation({ id: 2, points: 4 })]);
+    const r = rubric([part([c])]);
+    const missing = findMissingNoSubmissionPenalty(r)!;
+    expect(missing.uncoveredPoints).toBe(8);
+    expect(missing.penaltyPoints).toBe(8);
+    const updated = addNoSubmissionPenalty(r, missing);
+    expect(updated.rubric_parts.at(-1)!.rubric_criteria[0].total_points).toBe(8);
+    expect(updated.rubric_parts.at(-1)!.rubric_criteria[0].rubric_checks[0].points).toBe(8);
+    expect(findMissingNoSubmissionPenalty(updated)).toBeNull();
+  });
+
+  it("subtracts a required 2-pt plain check on a 10-pt assign_to_student Deduct-from-total criterion (scoped penalty = 8)", () => {
+    const c = deductFromTotal(10, [check({ id: 1, is_required: true, points: 2 }), annotation({ id: 2, points: 4 })]);
+    const r = rubric([part([c], { id: 1, name: "Member A", is_assign_to_student: true })]);
+    const missing = findMissingNoSubmissionPenalty(r, { isGroupAssignment: true })!;
+    expect(missing.uncoveredPoints).toBe(8);
+    expect(missing.penaltyPoints).toBe(0);
+    expect(missing.assignToStudentPenalties).toEqual([
+      { partIndex: 0, partName: "Member A", uncoveredPoints: 8, penaltyPoints: 8 }
+    ]);
+    const updated = addNoSubmissionPenalty(r, missing);
+    expect(updated.rubric_parts[0].rubric_criteria.at(-1)?.total_points).toBe(8);
+    expect(findMissingNoSubmissionPenalty(updated, { isGroupAssignment: true })).toBeNull();
+  });
+
+  it("subtracts minimum plain deduction forced by min_checks_per_submission >= 1", () => {
+    const c = criterion({
+      name: "Style",
+      is_additive: false,
+      is_deduction_only: false,
+      total_points: 10,
+      min_checks_per_submission: 1,
+      rubric_checks: [check({ id: 1, points: 3 }), check({ id: 2, points: 5 })]
+    });
+    const r = rubric([part([c])]);
+    const missing = findMissingNoSubmissionPenalty(r)!;
+    expect(missing.uncoveredPoints).toBe(7);
+    expect(missing.penaltyPoints).toBe(7);
+    expect(findMissingNoSubmissionPenalty(addNoSubmissionPenalty(r, missing))).toBeNull();
+  });
+
+  it("returns null when mandatory plain deductions already zero the criterion", () => {
+    const c = criterion({
+      name: "Style",
+      is_additive: false,
+      is_deduction_only: false,
+      total_points: 10,
+      min_checks_per_submission: 2,
+      rubric_checks: [check({ id: 1, points: 5 }), check({ id: 2, points: 6 })]
+    });
+    expect(findMissingNoSubmissionPenalty(rubric([part([c])]))).toBeNull();
+  });
+
+  it("subtracts mandatory plain deductions on a standard penalty-only criterion", () => {
+    const r = rubric([part([deductFromTotal(10), penaltyOnly(10, [check({ id: 2, is_required: true, points: 2 })])])]);
+    const missing = findMissingNoSubmissionPenalty(r)!;
+    expect(missing.uncoveredPoints).toBe(8);
+    expect(missing.penaltyPoints).toBe(8);
+    expect(findMissingNoSubmissionPenalty(addNoSubmissionPenalty(r, missing))).toBeNull();
   });
 });
 

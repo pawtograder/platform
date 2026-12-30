@@ -247,6 +247,13 @@ export type ResolveForSaveOptions = {
   currentReviewRound: HydratedRubric["review_round"];
   /** Sibling review rounds with unsaved local edits whose targets cannot be resolved yet. */
   unsavedStatusPerTab: Record<string, boolean>;
+  /**
+   * Optional persisted copy of the rubric being saved (defaults to the entry in `allRubrics`
+   * matching `rubricId`). Used to look up each check's persisted `references` by check id when
+   * `rubric` was freshly parsed from YAML (where `check.references` is absent and only
+   * `check.yaml_references` is populated).
+   */
+  existingRubric?: HydratedRubric;
 };
 
 export type ResolveForSaveResult = {
@@ -273,8 +280,8 @@ export function rubricCheckPathKey(partIdx: number, critIdx: number, checkIdx: n
  * Handles non-array `yaml_references` (e.g. a mapping, number, boolean, or string written by
  * mistake in YAML) and arrays containing null/non-mapping entries without throwing or silently
  * dropping them: structural problems are reported in `malformedErrors` (so `saveRubric` can refuse
- * the save before touching the DB) and any existing `persistedRefs` on a malformed check are
- * preserved in `refsByPath` as defense-in-depth.
+ * the save before touching the DB) and any existing persisted references on a malformed check or
+ * targeting a skipped dirty sibling round are preserved in `refsByPath`.
  */
 export function resolveRubricReferencesForSave(
   rubric: HydratedRubric,
@@ -300,19 +307,37 @@ export function resolveRubricReferencesForSave(
     }
   }
 
+  // Build a lookup: referencing check id -> its DB-persisted references from the saved rubric.
+  // A freshly YAML-parsed rubric populates only `yaml_references` (leaving `check.references`
+  // undefined), so looking up persisted refs by check id lets us preserve links to dirty sibling
+  // rounds and round-trip existing DB row ids.
+  const existingRubric =
+    options.existingRubric ??
+    (options.rubricId > 0 ? options.allRubrics.find((r) => r.id === options.rubricId) : undefined);
+  const persistedRefsByCheckId = new Map<number, HydratedRubricCheckReference[]>();
+  if (existingRubric) {
+    for (const p of existingRubric.rubric_parts) {
+      for (const cr of p.rubric_criteria) {
+        for (const ck of cr.rubric_checks) {
+          if (ck.id > 0 && ck.references && ck.references.length > 0) {
+            persistedRefsByCheckId.set(ck.id, ck.references);
+          }
+        }
+      }
+    }
+  }
+
   rubric.rubric_parts.forEach((part, partIdx) => {
     part.rubric_criteria.forEach((crit, critIdx) => {
       crit.rubric_checks.forEach((check, checkIdx) => {
         const yamlRefs = check.yaml_references as unknown;
-        const persistedRefs = check.references ?? [];
-        // Persisted references whose target lives in a dirty sibling round must survive
-        // the save even though we can't re-resolve them from the (stale) YAML.
-        const preservedFromDirty: DesiredRubricReference[] = persistedRefs
-          .filter((r) => {
-            const targetRound = roundByCheckId.get(r.referenced_rubric_check_id);
-            return !!targetRound && !!options.unsavedStatusPerTab[targetRound];
-          })
-          .map((r) => ({ referenced_rubric_check_id: r.referenced_rubric_check_id }));
+        const inlinePersistedRefs = check.references ?? [];
+        const persistedRefs =
+          inlinePersistedRefs.length > 0
+            ? inlinePersistedRefs
+            : check.id > 0
+              ? (persistedRefsByCheckId.get(check.id) ?? [])
+              : [];
 
         const hasYamlRefs =
           yamlRefs !== undefined && yamlRefs !== null && !(Array.isArray(yamlRefs) && yamlRefs.length === 0);
@@ -330,6 +355,7 @@ export function resolveRubricReferencesForSave(
           }
 
           let checkHasMalformed = false;
+          const skippedDirtyRoundsForCheck = new Set<string>();
           const mappingRefsToResolve: YamlReference[] = [];
           yamlRefs.forEach((entry, index) => {
             if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
@@ -343,10 +369,20 @@ export function resolveRubricReferencesForSave(
             const targetRound = ref.review_round;
             if (typeof targetRound === "string" && targetRound && options.unsavedStatusPerTab[targetRound]) {
               referencesUnsavedNotice.push(targetRound);
+              skippedDirtyRoundsForCheck.add(targetRound);
               return;
             }
             mappingRefsToResolve.push(ref);
           });
+
+          // Persisted references whose target lives in a dirty sibling round that was skipped
+          // above must survive the save even though we can't re-resolve them from unsaved YAML.
+          const preservedFromDirty: DesiredRubricReference[] = persistedRefs
+            .filter((r) => {
+              const targetRound = roundByCheckId.get(r.referenced_rubric_check_id);
+              return !!targetRound && skippedDirtyRoundsForCheck.has(targetRound);
+            })
+            .map((r) => ({ referenced_rubric_check_id: r.referenced_rubric_check_id }));
 
           const { resolved, errors } = resolveReferences(mappingRefsToResolve, {
             otherRubrics: otherHydratedRubrics,
@@ -358,7 +394,7 @@ export function resolveRubricReferencesForSave(
           });
           for (const e of errors) referenceErrors.push(`${check.name}: ${e}`);
 
-          // Merge: resolved refs from YAML + any persisted refs pointing at dirty tabs
+          // Merge: resolved refs from YAML + any persisted refs pointing at skipped dirty tabs
           // (plus all persisted refs on a malformed check as defense-in-depth).
           // Dedupe on referenced_rubric_check_id so we don't double-list the same target.
           const merged: DesiredRubricReference[] = [];
@@ -384,11 +420,12 @@ export function resolveRubricReferencesForSave(
             }
           }
           refsByPath.set(rubricCheckPathKey(partIdx, critIdx, checkIdx), merged);
-        } else if (persistedRefs.length > 0) {
-          // No fresh YAML refs — preserve the already-resolved DB references.
+        } else if (inlinePersistedRefs.length > 0) {
+          // No fresh YAML refs — preserve inline already-resolved DB references (not
+          // `persistedRefsByCheckId`, so deliberately removing `references:` in YAML still deletes).
           refsByPath.set(
             rubricCheckPathKey(partIdx, critIdx, checkIdx),
-            persistedRefs.map((r) => ({ referenced_rubric_check_id: r.referenced_rubric_check_id }))
+            inlinePersistedRefs.map((r) => ({ referenced_rubric_check_id: r.referenced_rubric_check_id }))
           );
         }
       });

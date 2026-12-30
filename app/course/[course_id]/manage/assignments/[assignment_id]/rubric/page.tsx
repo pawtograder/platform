@@ -1138,11 +1138,17 @@ function InnerRubricPage() {
       });
     let plan: MissingNoSubmissionPenalty;
     if (viewMode === "gui") {
-      const current = guiEditorRef.current?.flushDraft() ?? pendingGuiRubricRef.current ?? activeRubric;
+      const flushed = guiEditorRef.current?.flushDraft();
+      const current = flushed ?? pendingGuiRubricRef.current ?? activeRubric;
       if (!current) return;
       try {
         plan = noSubmissionPenaltyPlanOrThrow(current, { isGroupAssignment: assignmentIsGroup });
       } catch (e) {
+        // flushDraft() cancelled the GUI editor's pending debounced commit; commit the flushed
+        // draft now so the sidebar, YAML buffer, banner, and preview-paused indicator stay in sync.
+        if (flushed) {
+          handleGuiCommit(flushed);
+        }
         failed(e);
         return;
       }
@@ -1191,6 +1197,7 @@ function InnerRubricPage() {
     bumpEditorRevision,
     debouncedParseYaml,
     errorRole,
+    handleGuiCommit,
     syncGuiRubricToYamlAndPreview,
     value,
     viewMode
@@ -1769,6 +1776,8 @@ function InnerRubricPage() {
       // Resolve cross-rubric YAML references against the live set of sibling
       // rubrics. We pass the resolved (referencing, referenced) pairs in the
       // payload; the RPC diffs them against existing rows owned by this rubric.
+      const existingRubricForDiff =
+        allHydratedRubrics.find((r) => r.id === rubricId) ?? existingRubricForRound ?? initialActiveRubricSnapshot;
       const {
         refsByPath,
         unsavedTargetRounds,
@@ -1778,7 +1787,8 @@ function InnerRubricPage() {
         allRubrics: allHydratedRubrics,
         rubricId,
         currentReviewRound: activeReviewRound,
-        unsavedStatusPerTab
+        unsavedStatusPerTab,
+        existingRubric: existingRubricForDiff
       });
 
       // Block saving structurally malformed `references` (non-list or null/non-mapping entries)
@@ -1854,8 +1864,6 @@ function InnerRubricPage() {
       // Pre-flight check: if any existing DB rubric checks are being removed, inspect whether they
       // have active comments (or bare active regrade requests). Checks with zero active comments
       // (including checks with ONLY soft-deleted comments) bypass confirmation and save cleanly.
-      const existingRubricForDiff =
-        allHydratedRubrics.find((r) => r.id === rubricId) ?? existingRubricForRound ?? initialActiveRubricSnapshot;
       const removedCheckIds =
         rubricId > 0 ? findRemovedRubricCheckIds(existingRubricForDiff, parsedRubricFromEditor) : [];
 
