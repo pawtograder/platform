@@ -146,11 +146,15 @@ export type ResolvedImportRow = {
   ambiguous?: AmbiguousMatchInfo;
 };
 
-/** A student who appears on more than one CSV row. The last row is the one imported. */
+/**
+ * An identifier that appears on more than one CSV row. For `"matched"` students, the last row is
+ * imported; `"ambiguous"` and `"unmatched"` duplicates are excluded from import.
+ */
 export type DuplicateStudentRows = {
   identifier: string;
   rowNumbers: number[];
   usedRowNumber: number;
+  status: "matched" | "unmatched" | "ambiguous";
 };
 
 /** An identifier in the CSV that matches multiple active students and is excluded from import. */
@@ -260,10 +264,16 @@ export function resolveStudentRows(
     const group = groups.get(entry)!;
     rows.push(group.last);
     if (group.rowNumbers.length > 1) {
+      const status: DuplicateStudentRows["status"] = group.last.privateProfileId
+        ? "matched"
+        : group.last.ambiguous
+          ? "ambiguous"
+          : "unmatched";
       duplicates.push({
         identifier: group.first.identifier,
         rowNumbers: group.rowNumbers,
-        usedRowNumber: group.last.rowNumber
+        usedRowNumber: group.last.rowNumber,
+        status
       });
     }
     if (group.last.ambiguous) {

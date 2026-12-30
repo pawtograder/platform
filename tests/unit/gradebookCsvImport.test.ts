@@ -58,7 +58,9 @@ describe("resolveStudentRows (#979)", () => {
       ["alice@example.com", "95", 4],
       ["bob@example.com", "70", 3]
     ]);
-    expect(duplicates).toEqual([{ identifier: "alice@example.com", rowNumbers: [2, 4], usedRowNumber: 4 }]);
+    expect(duplicates).toEqual([
+      { identifier: "alice@example.com", rowNumbers: [2, 4], usedRowNumber: 4, status: "matched" }
+    ]);
     expect(ambiguous).toEqual([]);
   });
 
@@ -74,7 +76,9 @@ describe("resolveStudentRows (#979)", () => {
     );
     expect(rows).toHaveLength(1);
     expect(rows[0].row[1]).toBe("95");
-    expect(duplicates).toEqual([{ identifier: "Alice@Example.com", rowNumbers: [2, 3], usedRowNumber: 3 }]);
+    expect(duplicates).toEqual([
+      { identifier: "Alice@Example.com", rowNumbers: [2, 3], usedRowNumber: 3, status: "matched" }
+    ]);
   });
 
   it("detects duplicates among identifiers that match no one on the roster", () => {
@@ -90,7 +94,9 @@ describe("resolveStudentRows (#979)", () => {
     expect(rows).toEqual([
       { identifier: "GHOST@example.com", privateProfileId: null, row: ["GHOST@example.com", "2"], rowNumber: 3 }
     ]);
-    expect(duplicates).toHaveLength(1);
+    expect(duplicates).toEqual([
+      { identifier: "ghost@example.com", rowNumbers: [2, 3], usedRowNumber: 3, status: "unmatched" }
+    ]);
   });
 
   it("groups student IDs that resolve to the same profile even when the text differs", () => {
@@ -106,7 +112,7 @@ describe("resolveStudentRows (#979)", () => {
     );
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ identifier: "123", privateProfileId: "profile-123", rowNumber: 3 });
-    expect(duplicates).toEqual([{ identifier: "00123", rowNumbers: [2, 3], usedRowNumber: 3 }]);
+    expect(duplicates).toEqual([{ identifier: "00123", rowNumbers: [2, 3], usedRowNumber: 3, status: "matched" }]);
   });
 
   it("keeps rows with a blank identifier and never reports them as duplicates", () => {
@@ -348,7 +354,7 @@ describe("buildStudentRosterIndex & ambiguous identity rejection", () => {
         matchedNames: ["Shared One", "Shared Two"]
       }
     ]);
-    expect(duplicates).toEqual([{ identifier: "002002", rowNumbers: [2, 3], usedRowNumber: 3 }]);
+    expect(duplicates).toEqual([{ identifier: "002002", rowNumbers: [2, 3], usedRowNumber: 3, status: "ambiguous" }]);
 
     const students = previewStudents(rows, 1);
     const { updates } = buildScoreUpdates([{ columnId: 10, students }]);
@@ -940,7 +946,9 @@ describe("CSV row numbers (#979 duplicate warning)", () => {
       resolveByEmail,
       rowNumbers.slice(1)
     );
-    expect(duplicates).toEqual([{ identifier: "alice@example.com", rowNumbers: [3, 7], usedRowNumber: 7 }]);
+    expect(duplicates).toEqual([
+      { identifier: "alice@example.com", rowNumbers: [3, 7], usedRowNumber: 7, status: "matched" }
+    ]);
     expect(resolved.map((r) => r.rowNumber)).toEqual([7, 5]);
   });
 
@@ -950,7 +958,9 @@ describe("CSV row numbers (#979 duplicate warning)", () => {
     expect(rows[0]).toEqual(["email", "note"]);
     expect(rowNumbers).toEqual([3, 4, 5]);
     const { duplicates } = resolveStudentRows(rows.slice(1), 0, "email", resolveByEmail, rowNumbers.slice(1));
-    expect(duplicates).toEqual([{ identifier: "alice@example.com", rowNumbers: [4, 5], usedRowNumber: 5 }]);
+    expect(duplicates).toEqual([
+      { identifier: "alice@example.com", rowNumbers: [4, 5], usedRowNumber: 5, status: "matched" }
+    ]);
   });
 
   it("rejects row numbers that don't line up with the rows", () => {

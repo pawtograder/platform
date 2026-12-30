@@ -46,6 +46,8 @@ DECLARE
   v_new_column_id bigint;
   v_student_id uuid;
   v_ineligible_student_id uuid;
+  v_missing_col_id bigint;
+  v_missing_student_id uuid;
   v_score_json jsonb;
   v_parsed_score numeric;
   v_student_ids uuid[] := '{}';
@@ -365,8 +367,37 @@ BEGIN
     END IF;
   END IF;
 
-  -- 3. Import all scores (for both existing and newly created columns) atomically.
+  -- 3. Verify every requested (gradebook_column_id, student_id) has an existing private cell
+  --    before calling import_gradebook_scores, which uses an inner join and would otherwise
+  --    silently drop missing cells. Any missing cell rolls back the entire transaction.
   IF jsonb_array_length(v_all_score_updates) > 0 THEN
+    SELECT req.gradebook_column_id, req.student_id
+      INTO v_missing_col_id, v_missing_student_id
+    FROM (
+      SELECT DISTINCT
+        (col_elem ->> 'gradebook_column_id')::bigint AS gradebook_column_id,
+        (btrim(entry_elem ->> 'student_id'))::uuid AS student_id
+      FROM jsonb_array_elements(v_all_score_updates) AS col_elem
+      CROSS JOIN LATERAL jsonb_array_elements(
+        COALESCE(col_elem -> 'entries', col_elem -> 'student_scores', '[]'::jsonb)
+      ) AS entry_elem
+    ) AS req
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM public.gradebook_column_students gcs
+      WHERE gcs.gradebook_column_id = req.gradebook_column_id
+        AND gcs.student_id = req.student_id
+        AND gcs.class_id = p_class_id
+        AND gcs.is_private = true
+    )
+    LIMIT 1;
+
+    IF v_missing_col_id IS NOT NULL THEN
+      RAISE EXCEPTION 'Missing private gradebook cell for column % and student % in class %',
+        v_missing_col_id, v_missing_student_id, p_class_id
+        USING ERRCODE = 'P0001';
+    END IF;
+
     PERFORM public.import_gradebook_scores(p_class_id, v_all_score_updates);
   END IF;
 

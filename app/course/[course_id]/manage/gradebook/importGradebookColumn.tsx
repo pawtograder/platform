@@ -990,18 +990,24 @@ export default function ImportGradebookColumns() {
                               data-testid="gradebook-import-duplicate-warning"
                               title={
                                 previewData.duplicates.length === 1
-                                  ? "1 student appears on more than one row"
-                                  : `${previewData.duplicates.length} students appear on more than one row`
+                                  ? "1 identifier appears on more than one row"
+                                  : `${previewData.duplicates.length} identifiers appear on more than one row`
                               }
                             >
                               <Text>
-                                Only the last row for each student is imported, for every column. The other rows are
-                                ignored, and this preview shows the values from the last row. Row 1 is the header.
+                                {previewData.duplicates.some((d) => d.status !== "matched")
+                                  ? "For matched students, only the last row is imported for every column and shown in this preview; earlier rows are ignored. Unmatched or ambiguous identifiers listed below are excluded from import. Row 1 is the header."
+                                  : "Only the last row for each student is imported, for every column. The other rows are ignored, and this preview shows the values from the last row. Row 1 is the header."}
                               </Text>
                               <List.Root ps={4} mt={1}>
                                 {visibleDuplicates.map((d) => (
                                   <List.Item key={d.usedRowNumber}>
-                                    {d.identifier}: rows {d.rowNumbers.join(", ")}; using row {d.usedRowNumber}
+                                    {d.identifier}: rows {d.rowNumbers.join(", ")};{" "}
+                                    {d.status === "matched"
+                                      ? `using row ${d.usedRowNumber}`
+                                      : d.status === "ambiguous"
+                                        ? "excluded (ambiguous roster match)"
+                                        : "skipped (no roster match)"}
                                   </List.Item>
                                 ))}
                               </List.Root>
