@@ -1,7 +1,7 @@
 "use client";
 
 import { Card, Text, IconButton, Flex, Box, HStack, Badge, Button, Heading, VStack } from "@chakra-ui/react";
-import { useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { FaEye, FaUndo } from "react-icons/fa";
 import Markdown from "@/components/ui/markdown";
 import {
@@ -43,8 +43,20 @@ type GotItPileProps = {
  */
 export default function GotItPile({ gotItCards, onReturnCard }: GotItPileProps) {
   const [reviewCardId, setReviewCardId] = useState<number | null>(null);
+  const idPrefix = useId();
+  const questionHeadingId = `${idPrefix}-question`;
+  const answerHeadingId = `${idPrefix}-answer`;
   // Look the card up by id so the dialog closes on its own if the card leaves the pile.
   const reviewCard = reviewCardId === null ? undefined : gotItCards.find((card) => card.id === reviewCardId);
+
+  // Controlled DialogRoot does not invoke onOpenChange when `open` flips true -> false externally
+  // (or when the empty-pile early return runs). Clear reviewCardId so the dialog cannot
+  // spontaneously reopen if the same card is mastered again later.
+  useEffect(() => {
+    if (reviewCardId !== null && !reviewCard) {
+      setReviewCardId(null);
+    }
+  }, [reviewCardId, reviewCard]);
 
   if (gotItCards.length === 0) {
     return null;
@@ -53,6 +65,7 @@ export default function GotItPile({ gotItCards, onReturnCard }: GotItPileProps) 
   return (
     <Card.Root variant="outline">
       <DialogRoot
+        lazyMount
         open={reviewCard !== undefined}
         onOpenChange={(details) => {
           if (!details.open) setReviewCardId(null);
@@ -70,20 +83,20 @@ export default function GotItPile({ gotItCards, onReturnCard }: GotItPileProps) 
               Reviewing a mastered card does not change your progress or your practice pile.
             </DialogDescription>
             <VStack align="stretch" gap={5}>
-              <Box as="section" aria-labelledby="mastered-review-question">
-                <Heading as="h3" size="sm" mb={2} id="mastered-review-question">
+              <Box as="section" aria-labelledby={questionHeadingId}>
+                <Heading as="h3" size="sm" mb={2} id={questionHeadingId}>
                   Question
                 </Heading>
                 <Box overflowWrap="break-word" wordBreak="break-word">
-                  <Markdown>{reviewCard?.prompt}</Markdown>
+                  {reviewCard && <Markdown>{reviewCard.prompt}</Markdown>}
                 </Box>
               </Box>
-              <Box as="section" aria-labelledby="mastered-review-answer">
-                <Heading as="h3" size="sm" mb={2} id="mastered-review-answer">
+              <Box as="section" aria-labelledby={answerHeadingId}>
+                <Heading as="h3" size="sm" mb={2} id={answerHeadingId}>
                   Answer
                 </Heading>
                 <Box overflowWrap="break-word" wordBreak="break-word">
-                  <Markdown>{reviewCard?.answer}</Markdown>
+                  {reviewCard && <Markdown>{reviewCard.answer}</Markdown>}
                 </Box>
               </Box>
             </VStack>
