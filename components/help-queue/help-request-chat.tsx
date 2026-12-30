@@ -4,7 +4,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import type { Assignment, HelpRequest, Submission, SubmissionFile } from "@/utils/supabase/DatabaseTypes";
 import { Accordion, Badge, Box, Flex, HStack, Icon, IconButton, Input, Stack, Text } from "@chakra-ui/react";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BsArrowLeft,
   BsArrowUpCircle,
@@ -326,6 +326,8 @@ const HelpRequestAssignment = ({ request, compact = false }: { request: HelpRequ
  */
 const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest; canEdit: boolean }) => {
   const [isEditing, setIsEditing] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
   const [editingReferences, setEditingReferences] = useState<EditingFileReference[]>([]);
   const [editingBaselineIds, setEditingBaselineIds] = useState<number[]>([]);
   const [editingBaselineSubmissionId, setEditingBaselineSubmissionId] = useState<number | null>(null);
@@ -425,6 +427,9 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
    * Cancel editing and revert changes
    */
   const handleCancelEdit = useCallback(() => {
+    if (isSavingRef.current) {
+      return;
+    }
     setIsEditing(false);
     setEditingReferences([]);
     setEditingBaselineIds([]);
@@ -475,6 +480,11 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
    * Save file reference and submission changes
    */
   const handleSaveChanges = useCallback(async () => {
+    if (isSavingRef.current) {
+      return;
+    }
+    isSavingRef.current = true;
+    setIsSaving(true);
     try {
       const result = await saveHelpRequestCodeReferences({
         request: {
@@ -531,6 +541,9 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
         title: "Failed to update code references",
         description: "There was an error updating the code references: " + (error as Error).message
       });
+    } finally {
+      isSavingRef.current = false;
+      setIsSaving(false);
     }
   }, [
     request,
@@ -716,10 +729,16 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
                   )}
 
                   <HStack>
-                    <Button size="sm" onClick={handleCancelEdit}>
+                    <Button size="sm" onClick={handleCancelEdit} disabled={isSaving}>
                       Cancel
                     </Button>
-                    <Button size="sm" colorPalette="green" onClick={handleSaveChanges} loading={false}>
+                    <Button
+                      size="sm"
+                      colorPalette="green"
+                      onClick={handleSaveChanges}
+                      loading={isSaving}
+                      disabled={isSaving}
+                    >
                       Save Changes
                     </Button>
                   </HStack>

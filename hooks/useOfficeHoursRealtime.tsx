@@ -56,6 +56,7 @@ export class OfficeHoursController {
   private _pendingFileRefFollowUps: Set<number> = new Set();
   private _inFlightStudentRefreshes: Map<number, Promise<void>> = new Map();
   private _inFlightAccessChecks: Map<number, Promise<void>> = new Map();
+  private _evictingHelpRequestIds: Set<number> = new Set();
 
   // Track read receipts that have been marked to prevent duplicates across component mounts
   private _markedAsReadSet: Set<number> = new Set();
@@ -548,50 +549,86 @@ export class OfficeHoursController {
    * that this user can no longer access (e.g. a public request that turned private).
    */
   private _evictHelpRequest(helpRequestId: number): void {
-    if (this._closed) {
+    if (this._closed || this._evictingHelpRequestIds.has(helpRequestId)) {
       return;
     }
 
-    this._officeHoursRealTimeController?.unsubscribeFromHelpRequest?.(helpRequestId);
-    this._pendingFileRefFollowUps.delete(helpRequestId);
-    this._loadedHelpRequestIds.delete(helpRequestId);
+    this._evictingHelpRequestIds.add(helpRequestId);
+    try {
+      this._officeHoursRealTimeController?.unsubscribeFromHelpRequest?.(helpRequestId);
+      this._pendingFileRefFollowUps.delete(helpRequestId);
+      this._loadedHelpRequestIds.delete(helpRequestId);
 
-    const msgController = this._helpRequestMessageControllers.get(helpRequestId);
-    if (msgController) {
-      this._helpRequestMessageControllers.delete(helpRequestId);
-      msgController.evictMatching(
-        () => true,
-        () => true
-      );
-      msgController.close();
-    }
-
-    const receiptController = this._helpRequestReadReceiptControllers.get(helpRequestId);
-    if (receiptController) {
-      this._helpRequestReadReceiptControllers.delete(helpRequestId);
-      receiptController.evictMatching(
-        () => true,
-        () => true
-      );
-      receiptController.close();
-    }
-
-    const matchesPendingChild = (msg: BroadcastMessage) => {
-      if (msg.type === "gradebook_row_recalc_state") {
-        return false;
+      const msgController = this._helpRequestMessageControllers.get(helpRequestId);
+      if (msgController) {
+        this._helpRequestMessageControllers.delete(helpRequestId);
+        msgController.evictMatching(
+          () => true,
+          () => true
+        );
+        msgController.close();
       }
-      if ((msg as { help_request_id?: number }).help_request_id === helpRequestId) {
-        return true;
-      }
-      return msg.data != null && (msg.data as { help_request_id?: number }).help_request_id === helpRequestId;
-    };
 
-    this._helpRequestFileReferences?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
-    this._helpRequestStudents?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
-    this._helpRequestWorkSessions?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
-    this._videoMeetingSessions?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
-    this._helpRequestFeedback?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
-    this._studentHelpActivity?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
+      const receiptController = this._helpRequestReadReceiptControllers.get(helpRequestId);
+      if (receiptController) {
+        this._helpRequestReadReceiptControllers.delete(helpRequestId);
+        receiptController.evictMatching(
+          () => true,
+          () => true
+        );
+        receiptController.close();
+      }
+
+      const matchesPendingChild = (msg: BroadcastMessage) => {
+        if (msg.type === "gradebook_row_recalc_state") {
+          return false;
+        }
+        if ((msg as { help_request_id?: number }).help_request_id === helpRequestId) {
+          return true;
+        }
+        return msg.data != null && (msg.data as { help_request_id?: number }).help_request_id === helpRequestId;
+      };
+
+      this._helpRequestFileReferences?.evictMatching(
+        (row) => row.help_request_id === helpRequestId,
+        matchesPendingChild
+      );
+      this._helpRequestStudents?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
+      this._helpRequestWorkSessions?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
+      this._videoMeetingSessions?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
+      this._helpRequestFeedback?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
+      this._studentHelpActivity?.evictMatching((row) => row.help_request_id === helpRequestId, matchesPendingChild);
+
+      // Reconcile the parent helpRequests cache too (e.g. when fallback eviction ran via
+      // help_queues:<class_id> while helpRequests was still completing its initial load and
+      // later hydrates the stale pre-flip public row).
+      const helpRequestsCtrl = this._helpRequests;
+      if (helpRequestsCtrl) {
+        const matchesPendingRequest = (msg: BroadcastMessage) => {
+          if (msg.type === "gradebook_row_recalc_state") {
+            return false;
+          }
+          return (
+            msg.row_id === helpRequestId ||
+            (msg as { help_request_id?: number }).help_request_id === helpRequestId ||
+            (msg.data != null && (msg.data as { id?: number }).id === helpRequestId)
+          );
+        };
+        helpRequestsCtrl.evictMatching((row) => row.id === helpRequestId, matchesPendingRequest);
+        if (!helpRequestsCtrl.ready) {
+          void helpRequestsCtrl.readyPromise
+            .then(() => {
+              if (this._closed) return;
+              if (helpRequestsCtrl.rows.some((row) => row.id === helpRequestId)) {
+                void this._verifyHelpRequestAccessOrEvict(helpRequestId);
+              }
+            })
+            .catch(() => {});
+        }
+      }
+    } finally {
+      this._evictingHelpRequestIds.delete(helpRequestId);
+    }
   }
 
   /**
@@ -762,7 +799,11 @@ export class OfficeHoursController {
         .select("*")
         .eq("class_id", this.classId)
         .eq("help_request_id", helpRequestId),
-      additionalRealTimeControllers: this._officeHoursRealTimeController ? [this._officeHoursRealTimeController] : []
+      additionalRealTimeControllers: this._officeHoursRealTimeController ? [this._officeHoursRealTimeController] : [],
+      realtimeFilter: {
+        class_id: this.classId,
+        help_request_id: helpRequestId
+      }
     });
 
     this._helpRequestReadReceiptControllers.set(helpRequestId, controller);
@@ -792,6 +833,7 @@ export class OfficeHoursController {
     this._pendingFileRefFollowUps.clear();
     this._inFlightStudentRefreshes.clear();
     this._inFlightAccessChecks.clear();
+    this._evictingHelpRequestIds.clear();
 
     if (this._helpRequestsEvictionUnsubscribe) {
       this._helpRequestsEvictionUnsubscribe();

@@ -1059,6 +1059,32 @@ export default class TableController<
       return;
     }
 
+    // Fast-path envelope filter: when a broadcast carries top-level routing metadata (e.g.
+    // help_request_id, class_id, submission_id) that contradicts a record-based realtimeFilter
+    // and the row is not currently cached here, drop it before enqueueing so ID-only broadcasts
+    // for unrelated tickets/scopes do not fan out into redundant per-controller refetches.
+    if (
+      message.type !== "gradebook_row_recalc_state" &&
+      this._realtimeFilter &&
+      typeof this._realtimeFilter !== "function"
+    ) {
+      const candidateId = (message.row_id ?? idOnlyRowId(message.data)) as IDType | undefined;
+      const isHeld = candidateId !== undefined && this._rowsById.has(candidateId);
+      if (!isHeld) {
+        const envelope = message as unknown as Record<string, unknown>;
+        for (const [key, expected] of Object.entries(this._realtimeFilter)) {
+          if (expected === undefined) continue;
+          const actual = envelope[key];
+          if (actual === undefined || actual === null) continue;
+          if (Array.isArray(expected)) {
+            if (!expected.includes(actual)) return;
+          } else if (actual !== expected) {
+            return;
+          }
+        }
+      }
+    }
+
     // Handle bulk operations (BULK_UPDATE or large INSERT/DELETE) immediately
     // These already represent batched operations from statement-level triggers
     if (

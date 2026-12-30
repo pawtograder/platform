@@ -246,7 +246,7 @@ function createTestEnvironment(viewerProfileId: string, db: DbState) {
     return true;
   };
 
-  return { client, activeChannels, unsubscribedTopics, emitOnTopic };
+  return { client, activeChannels, unsubscribedTopics, emitOnTopic, fetchStub };
 }
 
 function makeInitialDb(): DbState {
@@ -846,6 +846,188 @@ describe("OfficeHoursController real-controller private transition eviction (#13
       await waitForCondition(() => !activeChannels.has(`help_request:${PUBLIC_TO_PRIVATE_REQUEST_ID}`));
       expect(unsubscribedTopics).toContain(`help_request:${PUBLIC_TO_PRIVATE_REQUEST_ID}`);
       expect(controller.getHelpRequestMessagesController(PUBLIC_TO_PRIVATE_REQUEST_ID)).toBeUndefined();
+    } finally {
+      controller.close();
+      classRt.close();
+    }
+  });
+
+  it("reconciles helpRequests when an in-flight initial load hydrates a stale public row after fallback eviction", async () => {
+    const db = makeInitialDb();
+    const { client, activeChannels, emitOnTopic, fetchStub } = createTestEnvironment("student-unrelated", db);
+
+    // Pause the initial GET /help_requests snapshot (which read #900 while still public) until
+    // after the fallback eviction via help_queues:42 has already fired.
+    const originalFetchImpl = fetchStub.getMockImplementation()!;
+    let releaseInitialHelpRequestsFetch!: () => void;
+    let interceptedInitialList = false;
+    fetchStub.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === "string" ? input : input.toString();
+      const url = new URL(urlStr);
+      if (url.pathname.endsWith("/help_requests") && !url.searchParams.has("id") && !interceptedInitialList) {
+        interceptedInitialList = true;
+        // Capture pre-flip public snapshot before pausing.
+        const staleSnapshot = await originalFetchImpl(input, init);
+        await new Promise<void>((resolve) => {
+          releaseInitialHelpRequestsFetch = resolve;
+        });
+        return staleSnapshot;
+      }
+      return originalFetchImpl(input, init);
+    });
+
+    const classRt = new ClassRealTimeController({
+      client,
+      classId: CLASS_ID,
+      profileId: "student-unrelated",
+      isStaff: false
+    });
+    const ohRt = new OfficeHoursRealTimeController({
+      client,
+      classId: CLASS_ID,
+      profileId: "student-unrelated",
+      isStaff: false
+    });
+    await Promise.all([classRt.start(), ohRt.start()]);
+
+    const controller = new OfficeHoursController(CLASS_ID, client, classRt, ohRt);
+    try {
+      // Kick off helpRequests initial load (stays paused in flight), while opening help_request:900.
+      const helpRequests = controller.helpRequests;
+      expect(helpRequests.ready).toBe(false);
+      await waitForCondition(() => typeof releaseInitialHelpRequestsFetch === "function");
+
+      await ohRt.ensureHelpRequestChannelReady(PUBLIC_TO_PRIVATE_REQUEST_ID);
+      const msgController = controller.loadMessagesForHelpRequest(PUBLIC_TO_PRIVATE_REQUEST_ID);
+      await msgController.readyPromise;
+
+      // Flip #900 private while initial GET /help_requests is still in flight.
+      db.helpRequests[0] = {
+        ...db.helpRequests[0],
+        is_private: true,
+        updated_at: "2026-12-29T10:05:00Z"
+      };
+      emitOnTopic(`help_queues:${CLASS_ID}`, {
+        type: "queue_change",
+        operation: "UPDATE",
+        table: "help_requests",
+        row_id: PUBLIC_TO_PRIVATE_REQUEST_ID,
+        help_queue_id: QUEUE_ID,
+        class_id: CLASS_ID,
+        data: { id: PUBLIC_TO_PRIVATE_REQUEST_ID },
+        timestamp: "2026-12-29T10:05:00Z"
+      });
+
+      await waitForCondition(() => !activeChannels.has(`help_request:${PUBLIC_TO_PRIVATE_REQUEST_ID}`));
+
+      // Now release the stale initial GET /help_requests response containing both #900 and #901.
+      releaseInitialHelpRequestsFetch();
+      await helpRequests.readyPromise;
+
+      // readyPromise reconciliation must re-check under RLS and evict stale row #900 while keeping #901.
+      await waitForCondition(() => !helpRequests.rows.some((r) => r.id === PUBLIC_TO_PRIVATE_REQUEST_ID));
+      expect(helpRequests.rows.map((r) => r.id)).toEqual([OTHER_PUBLIC_REQUEST_ID]);
+    } finally {
+      controller.close();
+      classRt.close();
+    }
+  });
+
+  it("does not fan out ID-only private chat/receipt broadcasts for ticket #901 into refetches on ticket #900's controllers", async () => {
+    const db = makeInitialDb();
+    db.helpRequests[0] = { ...db.helpRequests[0], is_private: true };
+    db.helpRequests[1] = { ...db.helpRequests[1], created_by: "student-owner", is_private: true };
+    db.students.push({
+      id: 4003,
+      class_id: CLASS_ID,
+      help_request_id: OTHER_PUBLIC_REQUEST_ID,
+      profile_id: "student-owner",
+      created_at: "2026-12-29T10:01:00Z",
+      updated_at: "2026-12-29T10:01:00Z"
+    });
+
+    const { client, emitOnTopic, fetchStub } = createTestEnvironment("student-owner", db);
+
+    const classRt = new ClassRealTimeController({
+      client,
+      classId: CLASS_ID,
+      profileId: "student-owner",
+      isStaff: false
+    });
+    const ohRt = new OfficeHoursRealTimeController({
+      client,
+      classId: CLASS_ID,
+      profileId: "student-owner",
+      isStaff: false
+    });
+    await Promise.all([classRt.start(), ohRt.start()]);
+
+    const controller = new OfficeHoursController(CLASS_ID, client, classRt, ohRt);
+    try {
+      await ohRt.ensureHelpRequestChannelReady(PUBLIC_TO_PRIVATE_REQUEST_ID);
+      await ohRt.ensureHelpRequestChannelReady(OTHER_PUBLIC_REQUEST_ID);
+
+      const msg900 = controller.loadMessagesForHelpRequest(PUBLIC_TO_PRIVATE_REQUEST_ID);
+      const msg901 = controller.loadMessagesForHelpRequest(OTHER_PUBLIC_REQUEST_ID);
+      const receipt900 = controller.loadReadReceiptsForHelpRequest(PUBLIC_TO_PRIVATE_REQUEST_ID);
+      const receipt901 = controller.loadReadReceiptsForHelpRequest(OTHER_PUBLIC_REQUEST_ID);
+      await Promise.all([msg900.readyPromise, msg901.readyPromise, receipt900.readyPromise, receipt901.readyPromise]);
+
+      db.messages.push({
+        id: 1901,
+        class_id: CLASS_ID,
+        help_request_id: OTHER_PUBLIC_REQUEST_ID,
+        author: "student-owner",
+        message: "Message for ticket 901 only",
+        instructors_only: false,
+        created_at: "2026-12-29T10:06:00Z"
+      });
+      db.readReceipts.push({
+        id: 2901,
+        class_id: CLASS_ID,
+        help_request_id: OTHER_PUBLIC_REQUEST_ID,
+        message_id: 1901,
+        viewer_id: "ta-1",
+        created_at: "2026-12-29T10:06:01Z"
+      });
+
+      fetchStub.mockClear();
+
+      emitOnTopic(`help_request:${OTHER_PUBLIC_REQUEST_ID}`, {
+        type: "request_change",
+        operation: "INSERT",
+        table: "help_request_messages",
+        row_id: 1901,
+        help_request_id: OTHER_PUBLIC_REQUEST_ID,
+        class_id: CLASS_ID,
+        data: { id: 1901 },
+        timestamp: "2026-12-29T10:06:00Z"
+      });
+      emitOnTopic(`help_request:${OTHER_PUBLIC_REQUEST_ID}`, {
+        type: "request_change",
+        operation: "INSERT",
+        table: "help_request_message_read_receipts",
+        row_id: 2901,
+        help_request_id: OTHER_PUBLIC_REQUEST_ID,
+        class_id: CLASS_ID,
+        data: { id: 2901 },
+        timestamp: "2026-12-29T10:06:01Z"
+      });
+
+      await waitForCondition(() => msg901.rows.some((m) => m.id === 1901));
+      await waitForCondition(() => receipt901.rows.some((r) => r.id === 2901));
+      // Allow enough time for any stray debounced refetch on ticket #900 (debounceInterval 50ms)
+      await new Promise((resolve) => setTimeout(resolve, 150));
+
+      const fetchedUrls = fetchStub.mock.calls.map(([input]) => (typeof input === "string" ? input : input.toString()));
+      const msgRefetches = fetchedUrls.filter((u) => u.includes("/help_request_messages"));
+      const receiptRefetches = fetchedUrls.filter((u) => u.includes("/help_request_message_read_receipts"));
+
+      // Exactly 1 refetch per table (for #901 only), NOT 2 (no refetch from #900's controllers).
+      expect(msgRefetches).toHaveLength(1);
+      expect(receiptRefetches).toHaveLength(1);
+      expect(msg900.rows.some((m) => m.id === 1901)).toBe(false);
+      expect(receipt900.rows.some((r) => r.id === 2901)).toBe(false);
     } finally {
       controller.close();
       classRt.close();
