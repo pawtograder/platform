@@ -1,13 +1,60 @@
-import { expect, test } from "@playwright/test";
 import { addDays } from "date-fns";
+import { deflateSync } from "node:zlib";
+// The global-setup fixture installs the visual-test masking the grader-view capture below relies on.
+import { expect, test } from "../global-setup";
 import { createClass, createUserInClass, insertAssignment, loginAsUser, setUserSisId, supabase } from "./TestingUtils";
+import { visualScreenshot } from "./VisualTestUtils";
 
-// A 1x1 transparent PNG — enough bytes for storage upload; the `fake` vision
-// provider derives identity/OCR from the object path, not the pixels.
-const PNG_1x1 = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
-  "base64"
-);
+// The `fake` vision provider derives identity/OCR from the object path, not the pixels, so
+// the image only matters for the grader-view screenshot. It has the page's 1000x1400 aspect
+// ratio and a grid of 10px cells that each get their own color, so a crop with the wrong
+// backgroundPosition or backgroundSize, or no background at all, shows up as a visual diff.
+const PAGE_PNG = makeGridPng(100, 140, 10);
+
+/** Builds an RGB PNG of `cell`-pixel squares whose color depends on the square's row and column. */
+function makeGridPng(width: number, height: number, cell: number): Buffer {
+  const raw = Buffer.alloc((width * 3 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * (width * 3 + 1); // first byte of each scanline is filter type 0 (None)
+    for (let x = 0; x < width; x++) {
+      const col = Math.floor(x / cell);
+      const row = Math.floor(y / cell);
+      const o = rowStart + 1 + x * 3;
+      raw[o] = (col * 25) % 256;
+      raw[o + 1] = (row * 18) % 256;
+      raw[o + 2] = (row + col) % 2 === 0 ? 230 : 40;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // color type: RGB
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0))
+  ]);
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  const typeAndData = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(typeAndData));
+  return Buffer.concat([length, typeAndData, crc]);
+}
+
+function crc32(bytes: Buffer): number {
+  let c = 0xffffffff;
+  for (const b of bytes) {
+    c ^= b;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
 
 const FUNCTIONS_URL = process.env.SUPABASE_URL ?? process.env.NEXT_PUBLIC_SUPABASE_URL ?? "http://127.0.0.1:54321";
 const EDGE_SECRET = process.env.EDGE_FUNCTION_SECRET ?? "some-secret-value";
@@ -71,7 +118,7 @@ test.describe("Exam grading OCR pipeline", () => {
     const templatePath = `classes/${course.id}/exams/${examId}/template/page-1.png`;
     const templateUp = await supabase.storage
       .from("exam-templates")
-      .upload(templatePath, PNG_1x1, { contentType: "image/png", upsert: true });
+      .upload(templatePath, PAGE_PNG, { contentType: "image/png", upsert: true });
     expect(templateUp.error).toBeNull();
     await supabase.from("exam_template_pages").insert({
       class_id: course.id,
@@ -144,7 +191,7 @@ test.describe("Exam grading OCR pipeline", () => {
     ];
     for (let i = 0; i < scans.length; i++) {
       const path = `classes/${course.id}/exams/${examId}/batches/${batchId}/sis-${scans[i].sis}__name-${scans[i].name}__page-${i}.png`;
-      const up = await supabase.storage.from("exam-scans").upload(path, PNG_1x1, {
+      const up = await supabase.storage.from("exam-scans").upload(path, PAGE_PNG, {
         contentType: "image/png",
         upsert: true
       });
@@ -306,7 +353,8 @@ test.describe("Exam grading OCR pipeline", () => {
     expect(stillUnmatched?.submission_id).toBeNull();
 
     // --- 7b) a grader gives partial credit on an exam check, and the score follows ---
-    const grader = await createUserInClass({ role: "grader", class_id: course.id });
+    // A fixed name: the default embeds a per-worker counter, which would leak into the capture below.
+    const grader = await createUserInClass({ role: "grader", class_id: course.id, name: "Exam Grader" });
     const graded = (submissions ?? [])[1]!;
     await loginAsUser(page, grader, course);
     await page.goto(`/course/${course.id}/assignments/${assignment.id}/submissions/${graded.id}/files`);
@@ -348,6 +396,44 @@ test.describe("Exam grading OCR pipeline", () => {
     await expect(page.getByText(`sis-${gradedSis}`).first()).toBeVisible();
     await expect(page.getByText(`sis-${otherSis}`)).toHaveCount(0);
     await expect(page.getByText(/Error downloading artifact/)).toHaveCount(0);
+
+    // Argos: the grader view of the finalized artifact, captured before grading changes it (#1349).
+    // Scoped to the renderer (question heading, crop, OCR panel, page thumbnails): the rest of the
+    // page names whichever student `graded` happens to be, which the query above doesn't order.
+    const examView = page
+      .locator("div")
+      .filter({ has: questionCard })
+      .filter({ has: page.getByRole("heading", { name: "All scanned pages" }) })
+      .last();
+    await expect(examView).toBeVisible();
+    // Both images come from signed URLs that load after the view renders. The thumbnails are
+    // loading="lazy", which waitForVisualIdle skips, so bring each into view and wait for it to decode.
+    const pageThumbnails = examView.getByRole("img");
+    await expect(pageThumbnails).toHaveCount(1);
+    for (const thumbnail of await pageThumbnails.all()) {
+      await thumbnail.scrollIntoViewIfNeeded();
+      await expect
+        .poll(() => thumbnail.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0))
+        .toBe(true);
+    }
+    // The crop is a CSS background, not an <img>, so it has no load state to read. Load the same
+    // URL through an Image: once it decodes, the background paints from the browser's image cache.
+    const cropUrls = await examView.evaluate((root) =>
+      Array.from(root.querySelectorAll<HTMLElement>("[style*='background-image']"))
+        .map((el) => /url\("?(.*?)"?\)/.exec(el.style.backgroundImage)?.[1])
+        .filter((url): url is string => !!url)
+    );
+    expect(cropUrls).toHaveLength(1);
+    for (const url of cropUrls) {
+      const naturalWidth = await page.evaluate(async (src) => {
+        const img = new Image();
+        img.src = src;
+        await img.decode();
+        return img.naturalWidth;
+      }, url);
+      expect(naturalWidth).toBeGreaterThan(0);
+    }
+    await visualScreenshot(page, "Exam grading - grader view of a finalized exam", { element: examView });
 
     // Click the check's visible root (its label): a forced .check() on Chakra's hidden input does
     // not toggle it on WebKit.

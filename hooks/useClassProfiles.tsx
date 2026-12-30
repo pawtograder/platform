@@ -1,4 +1,5 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { signOutAction } from "@/app/actions";
 import Logo from "@/components/ui/logo";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -474,7 +475,11 @@ export function ClassProfileProvider({ children }: { children: React.ReactNode }
   }, [course_id, selfPreview]);
 
   if (isLoading || isResolvingViewAs) {
-    return <Skeleton height="100px" width="100%" />;
+    return (
+      <LoadingRegion label="Loading course information…">
+        <Skeleton height="100px" width="100%" />
+      </LoadingRegion>
+    );
   }
   if (loadError) {
     return (

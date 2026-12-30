@@ -57,6 +57,26 @@ describe("YamlChecksToHydratedChecks - references", () => {
     const [hydrated] = YamlChecksToHydratedChecks([makeCheck({ references: [] })]);
     expect(hydrated.yaml_references).toBeUndefined();
   });
+
+  it("omits yaml_references when references is null", () => {
+    const [hydrated] = YamlChecksToHydratedChecks([
+      makeCheck({ references: null as unknown as YmlRubricChecksType["references"] })
+    ]);
+    expect(hydrated.yaml_references).toBeUndefined();
+  });
+
+  // Codex P2: a mapping has no `.length`, so it used to be dropped silently instead of rejected.
+  it.each([
+    ["a mapping", { check: "Correctness" }],
+    ["a string", "self-review"],
+    ["a number", 7],
+    ["an empty string", ""]
+  ])("keeps %s so reference resolution can reject it", (_label, references) => {
+    const [hydrated] = YamlChecksToHydratedChecks([
+      makeCheck({ references: references as unknown as YmlRubricChecksType["references"] })
+    ]);
+    expect(hydrated.yaml_references).toEqual(references);
+  });
 });
 
 describe("YamlChecksToHydratedChecks", () => {

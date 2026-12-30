@@ -1,4 +1,6 @@
 "use client";
+import { useViewerErrorRole } from "@/hooks/useStaffErrorRole";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import TableController, {
   fetchPostgrestAllPages,
@@ -2552,9 +2554,11 @@ export function useGradebookController() {
 
 function LoadingScreen() {
   return (
-    <Box w="100vh" h="100vh">
-      <Spinner size="xl" />
-    </Box>
+    <LoadingRegion label="Loading gradebook…">
+      <Box w="100vh" h="100vh">
+        <Spinner size="xl" />
+      </Box>
+    </LoadingRegion>
   );
 }
 
@@ -2580,7 +2584,10 @@ export function GradebookProvider({
   /** Increments each time `controller.current` is assigned a new `GradebookController` (avoids stale context when a boolean dep fails to change). */
   const [controllerGeneration, setControllerGeneration] = useState(0);
   const [studentSubmissionsEpoch, setStudentSubmissionsEpoch] = useState(0);
-  const [submissionsLoadError, setSubmissionsLoadError] = useState<Error | null>(null);
+  // The raw error, wrapped so a rejection with a falsy value still shows. The message is built where
+  // it is shown, with the viewer's role.
+  const [submissionsLoadError, setSubmissionsLoadError] = useState<{ error: unknown } | null>(null);
+  const errorRole = useViewerErrorRole();
   const [submissionsFetchNonce, setSubmissionsFetchNonce] = useState(0);
   const onStudentSubmissionsHydrated = useCallback(() => {
     setStudentSubmissionsEpoch((e) => e + 1);
@@ -2737,7 +2744,7 @@ export function GradebookProvider({
             </Heading>
             <Text>Could not load submission data for the gradebook.</Text>
             <Text fontSize="sm" color="text.subtle">
-              Error: {submissionsLoadError.message}
+              Error: {getUserFacingErrorMessage(submissionsLoadError.error, { role: errorRole })}
             </Text>
             <Button onClick={retrySubmissionsFetch}>Retry</Button>
           </VStack>
@@ -2765,7 +2772,7 @@ function GradebookControllerCreator({
   controller: GradebookController;
   onStudentSubmissionsHydrated: () => void;
   submissionsFetchNonce: number;
-  onSubmissionsLoadError: (error: Error | null) => void;
+  onSubmissionsLoadError: (error: { error: unknown } | null) => void;
 }) {
   const [controllerIsReady, setControllerIsReady] = useState(controller.isReady);
   useEffect(() => {
@@ -2829,7 +2836,7 @@ function GradebookControllerCreator({
       } catch (err) {
         if (!cancelled) {
           Sentry.captureException(err);
-          onSubmissionsLoadError(err instanceof Error ? err : new Error(String(err)));
+          onSubmissionsLoadError({ error: err });
         }
       }
     })();

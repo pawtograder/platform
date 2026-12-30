@@ -1,5 +1,6 @@
 "use client";
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import Link from "@/components/ui/link";
 import PersonName from "@/components/ui/person-name";
 import { PopConfirm } from "@/components/ui/popconfirm";
@@ -1064,7 +1065,11 @@ export default function ManageGroupWidget({
   }
 
   if (!groups?.data) {
-    return <Skeleton height="100px" />;
+    return (
+      <LoadingRegion label="Loading group information…" announce={false}>
+        <Skeleton height="100px" />
+      </LoadingRegion>
+    );
   }
   let heading;
   let description;

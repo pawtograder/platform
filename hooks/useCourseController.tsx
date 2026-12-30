@@ -1,5 +1,6 @@
 "use client";
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { toaster } from "@/components/ui/toaster";
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import { isDiscussionTeaserVisibleToStudent } from "@/lib/viewAsStudentDataMask";
@@ -1999,9 +2000,11 @@ export function CourseControllerProvider({
 
   if (!courseController || !userId) {
     return (
-      <Box display="flex" justifyContent="center" alignItems="center" height="100vh">
-        <Spinner />
-      </Box>
+      <LoadingRegion label="Loading course…">
+        <Box display="flex" justifyContent="center" alignItems="center" height="100vh">
+          <Spinner />
+        </Box>
+      </LoadingRegion>
     );
   }
 

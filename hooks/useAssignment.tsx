@@ -1,4 +1,5 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import {
   AssignmentWithRubricsAndReferences,
   RegradeRequest,
@@ -802,7 +803,7 @@ export function AssignmentProvider({
   }
 
   if (!controller) {
-    return null;
+    return <LoadingRegion label="Loading assignment…" />;
   }
 
   return (
@@ -812,7 +813,7 @@ export function AssignmentProvider({
         setAssignmentLoaded={setAssignmentLoaded}
         controller={controller}
       />
-      {assignmentLoaded && children}
+      {assignmentLoaded ? children : <LoadingRegion label="Loading assignment…" />}
     </AssignmentContext.Provider>
   );
 }

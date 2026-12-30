@@ -1,5 +1,6 @@
 "use client";
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { useParams, useRouter } from "next/navigation";
 import CurrentRequest from "../currentRequest";
 import { useQueueData } from "@/hooks/useQueueData";
@@ -242,9 +243,11 @@ export default function RequestDetailPage() {
       return <div>Unable to load this request right now. Please try again in a moment.</div>;
     }
     return (
-      <Flex justify="center" align="center" py={12}>
-        <Spinner />
-      </Flex>
+      <LoadingRegion label="Loading help request…">
+        <Flex justify="center" align="center" py={12}>
+          <Spinner />
+        </Flex>
+      </LoadingRegion>
     );
   }
 
