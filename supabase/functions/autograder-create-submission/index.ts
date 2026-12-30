@@ -2484,6 +2484,11 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
         // change after preflight never activates an ungradeable submission.
         const reloadedConfigCheck = validateReloadedAutograderConfig(config, { isRegressionRerun, isE2ERun });
         if (!reloadedConfigCheck.ok || !config) {
+          if (submission_id !== undefined && !preserveExistingGradingData) {
+            await cleanUpRejectedSubmission(submission_id);
+          } else {
+            await finishPreservedRepair(submission_id);
+          }
           throw new UserVisibleError(
             reloadedConfigCheck.ok ? "Grader config not found" : reloadedConfigCheck.problem,
             400

@@ -51,7 +51,7 @@ function guardedExits(): { line: number; elseBody: string | null }[] {
 
 Deno.test("every preserved-repair rejection exit ends its lease through finishPreservedRepair", () => {
   const exits = guardedExits();
-  assert(exits.length >= 5, `expected the five rejection exits, found ${exits.length}`);
+  assert(exits.length >= 6, `expected at least six rejection exits, found ${exits.length}`);
   for (const { line, elseBody } of exits) {
     assert(elseBody !== null, `index.ts:${line}: the preserve guard has no else branch`);
     assert(
@@ -59,6 +59,25 @@ Deno.test("every preserved-repair rejection exit ends its lease through finishPr
       `index.ts:${line}: the else branch does not call finishPreservedRepair(submission_id)`
     );
   }
+});
+
+Deno.test("reloaded autograder config rejection finishes preserved repairs before throwing", () => {
+  const check = source.indexOf("if (!reloadedConfigCheck.ok || !config) {");
+  assert(check >= 0, "reloaded config rejection block not found");
+  const open = source.indexOf("{", check);
+  const block = source.slice(open, closingBrace(source, open) + 1);
+  assert(
+    block.includes("if (submission_id !== undefined && !preserveExistingGradingData)"),
+    "reloaded config rejection must guard preserveExistingGradingData"
+  );
+  assert(
+    block.includes("await cleanUpRejectedSubmission(submission_id);"),
+    "reloaded config rejection must clean up non-preserved submissions"
+  );
+  assert(
+    block.includes("await finishPreservedRepair(submission_id);"),
+    "reloaded config rejection must finish preserved repairs so they do not remain ingestion_pending"
+  );
 });
 
 Deno.test("finishPreservedRepair completes the lease without activating the row", () => {

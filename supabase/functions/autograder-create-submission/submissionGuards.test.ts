@@ -394,6 +394,24 @@ Deno.test("runFailureCleanupAndRecordError: respects initialSkipWorkflowRunError
   assertEquals(h.events, ["renew:42", "release:42"]);
 });
 
+Deno.test(
+  "runFailureCleanupAndRecordError: preserved repair finished before throw keeps row and records attached error",
+  async () => {
+    // When finishPreservedRepair completes the lease before a setup rejection throws 400,
+    // the catch block sees leaseClaimed=false and submissionId=42: it preserves the row,
+    // skips renew/cleanup/release, and records the workflow_run_error against submission 42.
+    const h = makeCatchHarness({
+      createdSubmissionId: undefined,
+      submissionId: 42,
+      leaseClaimed: false,
+      leaseSubmissionId: undefined
+    });
+    await h.run(400);
+    assertEquals(h.events, ["recordError:submissionId=42"]);
+    assertEquals(h.state(), { submissionId: 42, leaseClaimed: false, leaseSubmissionId: undefined });
+  }
+);
+
 // ---- Minimal wiring smoke checks on index.ts ----------------------------------------------------
 
 const source = await Deno.readTextFile(new URL("./index.ts", import.meta.url));
