@@ -630,6 +630,7 @@ export type PreviewRow<S extends ImportPreviewStudent, R> = {
 };
 
 function cellHasChange(student: ImportPreviewStudent, isNew: boolean): boolean {
+  if (!student.privateProfileId) return false;
   return resolveCellScoreDecision(student.newValue, student.oldValue, isNew).kind === "change";
 }
 

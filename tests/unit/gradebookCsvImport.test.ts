@@ -285,12 +285,47 @@ describe("buildStudentRosterIndex & ambiguous identity rejection", () => {
 
     const preview = buildPreviewRows(
       [{ privateProfileId: "stu-alice", identifier: "alice@example.com", entry: "Alice" }],
-      [{ isNew: false, students }]
+      [
+        { isNew: false, students },
+        { isNew: true, students }
+      ]
     );
     const unmatched = preview.filter((r) => r.roster === null);
     expect(unmatched).toHaveLength(1);
     expect(unmatched[0].identifier).toBe("shared@example.com");
+    expect(unmatched[0].hasChange).toBe(false);
     expect(unmatched[0].ambiguous?.matchedNames).toEqual(["Shared One", "Shared Two"]);
+  });
+
+  it("marks unmatched rows with numeric grades as hasChange: false in both existing and new columns", () => {
+    const { rows } = resolveStudentRows(
+      [
+        ["ghost@example.com", "99"],
+        ["dropped@example.com", "88"],
+        ["alice@example.com", "91"]
+      ],
+      0,
+      "email",
+      (id) => index.resolve(id, "email")
+    );
+    const students = previewStudents(rows, 1);
+    const preview = buildPreviewRows(
+      [{ privateProfileId: "stu-alice", identifier: "alice@example.com", entry: "Alice" }],
+      [
+        { isNew: false, students },
+        { isNew: true, students }
+      ]
+    );
+    const alice = preview.find((r) => r.roster === "Alice")!;
+    expect(alice.hasChange).toBe(true);
+
+    const unresolved = preview.filter((r) => r.roster === null);
+    expect(unresolved.map((r) => [r.identifier, r.hasChange])).toEqual([
+      ["ghost@example.com", false],
+      ["dropped@example.com", false]
+    ]);
+    const { updates } = buildScoreUpdates([{ columnId: 10, students }]);
+    expect(updates).toEqual([{ gradebook_column_id: 10, entries: [{ student_id: "stu-alice", score: 91 }] }]);
   });
 
   it("flags ambiguous numeric SIDs (including leading-zero variants) and excludes them from import", () => {

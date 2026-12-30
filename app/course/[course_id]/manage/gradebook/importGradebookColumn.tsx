@@ -807,6 +807,25 @@ export default function ImportGradebookColumns() {
                                     </Table.Cell>
                                   );
 
+                                if (!s.privateProfileId) {
+                                  const rawText = String(s.newValue ?? "").trim();
+                                  return (
+                                    <Table.Cell key={colIdx} style={{ width: gradeColWidth, minWidth: gradeColWidth }}>
+                                      <Text
+                                        as="span"
+                                        color="fg.muted"
+                                        title={
+                                          rowData.ambiguous
+                                            ? "Excluded from import (ambiguous student identifier)"
+                                            : "Skipped (no matching active student on roster)"
+                                        }
+                                      >
+                                        {rawText !== "" ? rawText : "-"}
+                                      </Text>
+                                    </Table.Cell>
+                                  );
+                                }
+
                                 // Derive preview cell display from the exact same normalized score decision
                                 // that buildAtomicImportPayload / buildScoreUpdates uses.
                                 const decision = resolveCellScoreDecision(s.newValue, s.oldValue, col.isNew);

@@ -44,7 +44,11 @@ DECLARE
   v_sort_order integer;
   v_col_id bigint;
   v_new_column_id bigint;
+  v_student_id uuid;
+  v_ineligible_student_id uuid;
+  v_score_json jsonb;
   v_parsed_score numeric;
+  v_student_ids uuid[] := '{}';
   v_created_column_ids bigint[] := '{}';
   v_all_score_updates jsonb := '[]'::jsonb;
 BEGIN
@@ -157,18 +161,33 @@ BEGIN
           USING ERRCODE = 'invalid_parameter_value';
       END IF;
 
-      v_parsed_score := CASE
-        WHEN v_entry_elem ? 'score' THEN NULLIF(v_entry_elem ->> 'score', '')::numeric
-        WHEN v_entry_elem ? 'value' THEN NULLIF(v_entry_elem ->> 'value', '')::numeric
-        ELSE NULL
-      END;
-      IF v_parsed_score IS NOT NULL
-         AND (
-           v_parsed_score = 'NaN'::numeric
-           OR v_parsed_score = 'Infinity'::numeric
-           OR v_parsed_score = '-Infinity'::numeric
-         ) THEN
-        RAISE EXCEPTION 'Score values must be finite numbers'
+      IF NULLIF(btrim(COALESCE(v_entry_elem ->> 'student_id', '')), '') IS NULL THEN
+        RAISE EXCEPTION 'Each score entry must specify student_id'
+          USING ERRCODE = 'invalid_parameter_value';
+      END IF;
+      v_student_id := (btrim(v_entry_elem ->> 'student_id'))::uuid;
+      v_student_ids := array_append(v_student_ids, v_student_id);
+
+      IF v_entry_elem ? 'score' THEN
+        v_score_json := v_entry_elem -> 'score';
+      ELSIF v_entry_elem ? 'value' THEN
+        v_score_json := v_entry_elem -> 'value';
+      ELSE
+        RAISE EXCEPTION 'Each score entry must provide a finite numeric score'
+          USING ERRCODE = 'invalid_parameter_value';
+      END IF;
+
+      IF v_score_json IS NULL OR jsonb_typeof(v_score_json) NOT IN ('number', 'string') THEN
+        RAISE EXCEPTION 'Score values must be finite non-null numbers'
+          USING ERRCODE = 'invalid_parameter_value';
+      END IF;
+
+      v_parsed_score := NULLIF(btrim(v_score_json #>> '{}'), '')::numeric;
+      IF v_parsed_score IS NULL
+         OR v_parsed_score = 'NaN'::numeric
+         OR v_parsed_score = 'Infinity'::numeric
+         OR v_parsed_score = '-Infinity'::numeric THEN
+        RAISE EXCEPTION 'Score values must be finite non-null numbers'
           USING ERRCODE = 'invalid_parameter_value';
       END IF;
     END LOOP;
@@ -230,7 +249,7 @@ BEGIN
       v_sort_order := NULL;
     END IF;
 
-    v_entries := COALESCE(v_col_elem -> 'entries', '[]'::jsonb);
+    v_entries := COALESCE(v_col_elem -> 'entries', v_col_elem -> 'student_scores', '[]'::jsonb);
     IF jsonb_typeof(v_entries) <> 'array' THEN
       RAISE EXCEPTION 'New gradebook column entries must be a JSON array'
         USING ERRCODE = 'invalid_parameter_value';
@@ -244,18 +263,33 @@ BEGIN
           USING ERRCODE = 'invalid_parameter_value';
       END IF;
 
-      v_parsed_score := CASE
-        WHEN v_entry_elem ? 'score' THEN NULLIF(v_entry_elem ->> 'score', '')::numeric
-        WHEN v_entry_elem ? 'value' THEN NULLIF(v_entry_elem ->> 'value', '')::numeric
-        ELSE NULL
-      END;
-      IF v_parsed_score IS NOT NULL
-         AND (
-           v_parsed_score = 'NaN'::numeric
-           OR v_parsed_score = 'Infinity'::numeric
-           OR v_parsed_score = '-Infinity'::numeric
-         ) THEN
-        RAISE EXCEPTION 'Score values must be finite numbers'
+      IF NULLIF(btrim(COALESCE(v_entry_elem ->> 'student_id', '')), '') IS NULL THEN
+        RAISE EXCEPTION 'Each score entry must specify student_id'
+          USING ERRCODE = 'invalid_parameter_value';
+      END IF;
+      v_student_id := (btrim(v_entry_elem ->> 'student_id'))::uuid;
+      v_student_ids := array_append(v_student_ids, v_student_id);
+
+      IF v_entry_elem ? 'score' THEN
+        v_score_json := v_entry_elem -> 'score';
+      ELSIF v_entry_elem ? 'value' THEN
+        v_score_json := v_entry_elem -> 'value';
+      ELSE
+        RAISE EXCEPTION 'Each score entry must provide a finite numeric score'
+          USING ERRCODE = 'invalid_parameter_value';
+      END IF;
+
+      IF v_score_json IS NULL OR jsonb_typeof(v_score_json) NOT IN ('number', 'string') THEN
+        RAISE EXCEPTION 'Score values must be finite non-null numbers'
+          USING ERRCODE = 'invalid_parameter_value';
+      END IF;
+
+      v_parsed_score := NULLIF(btrim(v_score_json #>> '{}'), '')::numeric;
+      IF v_parsed_score IS NULL
+         OR v_parsed_score = 'NaN'::numeric
+         OR v_parsed_score = 'Infinity'::numeric
+         OR v_parsed_score = '-Infinity'::numeric THEN
+        RAISE EXCEPTION 'Score values must be finite non-null numbers'
           USING ERRCODE = 'invalid_parameter_value';
       END IF;
     END LOOP;
@@ -307,6 +341,29 @@ BEGIN
       AND gc.gradebook_id = p_gradebook_id
       AND gc.external_data ->> 'source' = 'csv';
   END LOOP;
+
+  -- Revalidate that every targeted student_id is currently an active student in p_class_id.
+  -- Protects against enrollments disabled between preview and confirm, or forged payloads
+  -- targeting staff / disabled / other-class profiles. Any failure rolls back the transaction.
+  IF array_length(v_student_ids, 1) IS NOT NULL THEN
+    SELECT s.student_id
+      INTO v_ineligible_student_id
+    FROM (SELECT DISTINCT unnest(v_student_ids) AS student_id) AS s
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM public.user_roles ur
+      WHERE ur.class_id = p_class_id
+        AND ur.private_profile_id = s.student_id
+        AND ur.role = 'student'
+        AND ur.disabled = false
+    )
+    LIMIT 1;
+
+    IF v_ineligible_student_id IS NOT NULL THEN
+      RAISE EXCEPTION 'Student % is not an active student in class %', v_ineligible_student_id, p_class_id
+        USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+  END IF;
 
   -- 3. Import all scores (for both existing and newly created columns) atomically.
   IF jsonb_array_length(v_all_score_updates) > 0 THEN
