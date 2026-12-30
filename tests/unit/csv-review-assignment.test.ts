@@ -678,6 +678,45 @@ describe("applyCsvWriteSkips: per-row write outcomes", () => {
       error: 3
     });
   });
+
+  it("matches conflict/auto-assigned/unready/retarget skips at the individual draft level so sibling parts on the same submission stay ready", () => {
+    const resolution = resolveCsvAssignments(
+      [
+        row("alice@school.edu", "grader1@school.edu", "Design"),
+        row("alice@school.edu", "prof@school.edu", "Testing"),
+        row("bob@school.edu", "grader1@school.edu", "Design"),
+        row("carol@school.edu", "prof@school.edu", "Testing")
+      ],
+      baseContext()
+    );
+    expect(resolution.summary).toMatchObject({ ready: 4, error: 0 });
+
+    // Submission 101: only prof (part 2) hit a grading conflict; grader1 (part 1) succeeded.
+    // Submission 102: only grader1 (part 1) was skipped by automation; prof (part 2) succeeded.
+    const updated = applyCsvWriteSkips(resolution, {
+      conflictSlots: [{ submission_id: 101, assignee_profile_id: "i1", rubric_part_id: 2 }],
+      conflictSubmissionIds: [101],
+      autoAssignedSlots: [{ submission_id: 102, assignee_profile_id: "g1", rubric_part_id: 1 }],
+      autoAssignedSubmissionIds: [102],
+      unreadySlots: [],
+      alreadyCoveredSlots: [],
+      retargetRemovedSlots: []
+    });
+
+    expect(updated.rows.map((r) => r.status)).toEqual(["ready", "error", "error", "ready"]);
+    expect(updated.rows[0]!.errors).toEqual([]);
+    expect(updated.rows[1]!.errors[0]).toMatch(/grading conflict was recorded before the write/);
+    expect(updated.rows[2]!.errors[0]).toMatch(/grading automation assigned this submission/);
+    expect(updated.rows[3]!.errors).toEqual([]);
+    expect(updated.summary).toEqual({
+      rows: 4,
+      ready: 2,
+      duplicate: 0,
+      already_assigned: 0,
+      stale_assignment: 0,
+      error: 2
+    });
+  });
 });
 
 describe("resolveCsvAssignments: assignments on superseded submissions (Codex P2)", () => {

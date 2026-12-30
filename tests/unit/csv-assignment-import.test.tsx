@@ -301,4 +301,43 @@ describe("CsvAssignmentImport", () => {
       expect(screen.getByRole("button", { name: /Assign 1 review\(s\)/ })).not.toBeDisabled();
     });
   });
+
+  it("resets the file input value after selection so a corrected CSV at the same path can be re-selected", async () => {
+    mockLoadContext.mockResolvedValue(baseContext());
+
+    render(
+      <ChakraProvider value={defaultSystem}>
+        <CsvAssignmentImport
+          classId={1}
+          assignmentId={7}
+          assignmentRepoMode="upload"
+          rubric={RUBRIC}
+          gradingRoleIds={GRADING_ROLES}
+          rolesReady={true}
+          timeZone="UTC"
+          defaultDueDate="2026-09-10T23:59:00.000Z"
+          onAssigned={jest.fn()}
+        />
+      </ChakraProvider>
+    );
+
+    const input = screen.getByLabelText("CSV file") as HTMLInputElement;
+    const badFile = makeCsvFile("student_email,grader_email\nalice@school.edu,nobody@school.edu\n", "graders.csv");
+    fireEvent.change(input, { target: { files: [badFile] } });
+
+    expect(input.value).toBe("");
+    await waitFor(() => {
+      expect(screen.getByText(/No one in this class has the email nobody@school\.edu/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Assign 0 review\(s\)/ })).toBeDisabled();
+    });
+
+    // Re-selecting an edited file with the exact same filename re-parses and updates the preview.
+    const fixedFile = makeCsvFile("student_email,grader_email\nalice@school.edu,grader1@school.edu\n", "graders.csv");
+    fireEvent.change(input, { target: { files: [fixedFile] } });
+
+    expect(input.value).toBe("");
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Assign 1 review\(s\)/ })).not.toBeDisabled();
+    });
+  });
 });

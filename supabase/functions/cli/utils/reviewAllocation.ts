@@ -594,6 +594,7 @@ export function reconcileRetargetOutcome(
   skipped: {
     conflictSubmissionIds: Iterable<number>;
     autoAssignedSubmissionIds: Iterable<number>;
+    alreadyCoveredSubmissionIds?: Iterable<number>;
     retargetSkippedRowIds?: Iterable<number>;
     unreadySubmissionIds?: Iterable<number>;
   },
@@ -602,6 +603,7 @@ export function reconcileRetargetOutcome(
 ): RetargetOutcome {
   const conflicted = new Set(skipped.conflictSubmissionIds);
   const autoAssigned = new Set(skipped.autoAssignedSubmissionIds);
+  const alreadyCovered = new Set(skipped.alreadyCoveredSubmissionIds ?? []);
   const notMoved = new Set(skipped.retargetSkippedRowIds ?? []);
   const unready = new Set(skipped.unreadySubmissionIds ?? []);
   const seen = new Set<number>();
@@ -627,7 +629,8 @@ export function reconcileRetargetOutcome(
     }
     const inConflicts = conflicted.has(row.rawSubmissionId);
     const inAutoAssigned = autoAssigned.has(row.rawSubmissionId);
-    if (!inConflicts && !inAutoAssigned) {
+    const inAlreadyCovered = alreadyCovered.has(row.rawSubmissionId);
+    if (!inConflicts && !inAutoAssigned && !inAlreadyCovered) {
       outcome.retargetedCount++;
       continue;
     }
@@ -635,8 +638,11 @@ export function reconcileRetargetOutcome(
     if (current === undefined) {
       outcome.unverifiedRowIds.push(row.rowId);
     } else if (current === row.rawSubmissionId) {
-      const conflictApplies = inConflicts && (!inAutoAssigned || conflictedNow(row) !== false);
-      skip(row, conflictApplies ? "grading_conflict" : "auto_assigned");
+      const conflictApplies = inConflicts && ((!inAutoAssigned && !inAlreadyCovered) || conflictedNow(row) !== false);
+      skip(
+        row,
+        conflictApplies ? "grading_conflict" : inAutoAssigned ? "auto_assigned" : "current_submission_assigned"
+      );
     } else {
       outcome.retargetedCount++;
     }

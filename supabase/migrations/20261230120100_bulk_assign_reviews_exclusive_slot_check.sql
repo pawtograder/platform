@@ -61,10 +61,13 @@ DECLARE
     v_assignments_replaced integer := 0;
     v_skipped_auto_assigned integer := 0;
     v_skipped_auto_assigned_submission_ids bigint[] := '{}'::bigint[];
+    v_skipped_auto_assigned_slots jsonb := '[]'::jsonb;
     v_submission_profile_id uuid;
     v_submission_group_id bigint;
+    v_submission_is_active boolean;
     v_skipped_conflicts integer := 0;
     v_skipped_conflict_submission_ids bigint[] := '{}'::bigint[];
+    v_skipped_conflict_slots jsonb := '[]'::jsonb;
     v_replace_conflict_submission_ids bigint[] := '{}'::bigint[];
     v_eligible_assignee_ids uuid[];
     v_bad_assignee_count integer;
@@ -75,11 +78,13 @@ DECLARE
     v_retarget_skipped_ids bigint[] := '{}'::bigint[];
     v_retarget_removed_ids bigint[] := '{}'::bigint[];
     v_retarget_removed_submission_ids bigint[] := '{}'::bigint[];
+    v_skipped_retarget_removed_slots jsonb := '[]'::jsonb;
     v_retarget_removed_parts integer := 0;
     v_retarget_reviews_created integer := 0;
     v_unready_submission_ids bigint[] := '{}'::bigint[];
     v_skipped_unready integer := 0;
     v_skipped_unready_submission_ids bigint[] := '{}'::bigint[];
+    v_skipped_unready_slots jsonb := '[]'::jsonb;
     v_skip_covered_slots boolean := COALESCE(p_skip_covered_slots, false);
     v_skipped_already_covered integer := 0;
     v_skipped_already_covered_submission_ids bigint[] := '{}'::bigint[];
@@ -282,9 +287,9 @@ BEGIN
         END IF;
 
         -- Validate the submission belongs to this class/assignment (do not require is_active).
-        -- Its student and group are kept for the grading-conflict and slot-coverage checks below.
-        SELECT s.profile_id, s.assignment_group_id
-        INTO v_submission_profile_id, v_submission_group_id
+        -- Its student, group, and active flag are kept for the conflict and slot-coverage checks below.
+        SELECT s.profile_id, s.assignment_group_id, s.is_active
+        INTO v_submission_profile_id, v_submission_group_id, v_submission_is_active
         FROM public.submissions s
         WHERE s.id = v_submission_id
           AND s.assignment_id = p_assignment_id
@@ -302,6 +307,13 @@ BEGIN
             IF NOT (v_submission_id = ANY (v_skipped_unready_submission_ids)) THEN
                 v_skipped_unready_submission_ids := array_append(v_skipped_unready_submission_ids, v_submission_id);
             END IF;
+            v_skipped_unready_slots := v_skipped_unready_slots || jsonb_build_array(
+                jsonb_build_object(
+                    'submission_id', v_submission_id,
+                    'rubric_part_id', v_rubric_part_id,
+                    'assignee_profile_id', v_assignee_profile_id
+                )
+            );
             CONTINUE;
         END IF;
 
@@ -320,6 +332,13 @@ BEGIN
             IF NOT (v_submission_id = ANY (v_skipped_conflict_submission_ids)) THEN
                 v_skipped_conflict_submission_ids := array_append(v_skipped_conflict_submission_ids, v_submission_id);
             END IF;
+            v_skipped_conflict_slots := v_skipped_conflict_slots || jsonb_build_array(
+                jsonb_build_object(
+                    'submission_id', v_submission_id,
+                    'rubric_part_id', v_rubric_part_id,
+                    'assignee_profile_id', v_assignee_profile_id
+                )
+            );
             CONTINUE;
         END IF;
 
@@ -341,22 +360,38 @@ BEGIN
             IF NOT (v_submission_id = ANY (v_skipped_auto_assigned_submission_ids)) THEN
                 v_skipped_auto_assigned_submission_ids := array_append(v_skipped_auto_assigned_submission_ids, v_submission_id);
             END IF;
+            v_skipped_auto_assigned_slots := v_skipped_auto_assigned_slots || jsonb_build_array(
+                jsonb_build_object(
+                    'submission_id', v_submission_id,
+                    'rubric_part_id', v_rubric_part_id,
+                    'assignee_profile_id', v_assignee_profile_id
+                )
+            );
             CONTINUE;
         END IF;
 
-        -- Concurrent slot coverage (#1205): when p_skip_covered_slots is enabled (CSV imports),
-        -- verify atomically under the exclusive per-rubric advisory lock that no review assignment
-        -- for this student/group and rubric already covers (or overlaps) this slot:
+        -- Concurrent slot coverage (#1205): when p_skip_covered_slots is enabled (CSV imports and
+        -- ordinary gap-filling bulk assigns), verify atomically under the exclusive per-rubric
+        -- advisory lock that no review assignment for this student/group and rubric already covers
+        -- (or overlaps) this slot:
         --   * whole-rubric draft (v_rubric_part_id IS NULL): any existing review_assignment overlaps.
         --   * specific-part draft: an existing whole-rubric review_assignment (no part rows) or an
         --     existing review_assignment that already links v_rubric_part_id overlaps. Adding an
         --     uncovered part B to a grader who already holds part A is NOT covered and proceeds.
+        --   * retarget repair draft (inactive submission matching the same grader's existing stale
+        --     row): that row does not block its own Phase 2 move, while any other review on the
+        --     active or stale submission still blocks it.
         IF v_skip_covered_slots AND p_replace_assignee_profile_id IS NULL AND EXISTS (
             SELECT 1
             FROM public.review_assignments ra_cov
             JOIN public.submissions s_cov ON s_cov.id = ra_cov.submission_id
             WHERE ra_cov.assignment_id = p_assignment_id
               AND ra_cov.rubric_id = p_rubric_id
+              AND NOT (
+                    NOT v_submission_is_active
+                AND ra_cov.submission_id = v_submission_id
+                AND ra_cov.assignee_profile_id = v_assignee_profile_id
+              )
               AND (
                     ra_cov.submission_id = v_submission_id
                  OR (v_submission_group_id IS NOT NULL AND s_cov.assignment_group_id = v_submission_group_id)
@@ -673,6 +708,23 @@ BEGIN
         FROM public.review_assignments ra
         WHERE ra.id = ANY (v_retarget_removed_ids);
 
+        SELECT COALESCE(
+            jsonb_agg(
+                jsonb_build_object(
+                    'submission_id', ra.submission_id,
+                    'rubric_part_id', rarp.rubric_part_id,
+                    'assignee_profile_id', ra.assignee_profile_id
+                )
+                ORDER BY ra.submission_id, ra.assignee_profile_id, rarp.rubric_part_id NULLS FIRST
+            ),
+            '[]'::jsonb
+        )
+        INTO v_skipped_retarget_removed_slots
+        FROM public.review_assignments ra
+        LEFT JOIN public.review_assignment_rubric_parts rarp
+          ON rarp.review_assignment_id = ra.id
+        WHERE ra.id = ANY (v_retarget_removed_ids);
+
         SELECT count(*)::integer
         INTO v_retarget_removed_parts
         FROM public.review_assignment_rubric_parts rarp
@@ -711,10 +763,13 @@ BEGIN
         'submission_reviews_created', v_submission_reviews_created,
         'skipped_auto_assigned', v_skipped_auto_assigned,
         'skipped_auto_assigned_submission_ids', to_jsonb(v_skipped_auto_assigned_submission_ids),
+        'skipped_auto_assigned_slots', v_skipped_auto_assigned_slots,
         'skipped_conflicts', v_skipped_conflicts,
         'skipped_conflict_submission_ids', to_jsonb(v_skipped_conflict_submission_ids),
+        'skipped_conflict_slots', v_skipped_conflict_slots,
         'skipped_unready', v_skipped_unready,
         'skipped_unready_submission_ids', to_jsonb(v_skipped_unready_submission_ids),
+        'skipped_unready_slots', v_skipped_unready_slots,
         'skipped_already_covered', v_skipped_already_covered,
         'skipped_already_covered_submission_ids', to_jsonb(v_skipped_already_covered_submission_ids),
         'skipped_already_covered_slots', v_skipped_already_covered_slots,
@@ -726,6 +781,7 @@ BEGIN
             ORDER BY t.id
         )),
         'skipped_retarget_removed_submission_ids', to_jsonb(v_retarget_removed_submission_ids),
+        'skipped_retarget_removed_slots', v_skipped_retarget_removed_slots,
         'total_processed', jsonb_array_length(p_draft_assignments)
     );
 

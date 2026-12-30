@@ -1963,13 +1963,15 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         rubric_part_id: review.part?.id || null
       }));
 
-      // Call the bulk_assign_reviews RPC
+      // Call the bulk_assign_reviews RPC (gap-filling: enforce exclusive slot coverage so a
+      // concurrent CSV import or another Bulk Assign cannot double-assign the same slot)
       const { data: result, error: rpcError } = await supabase.rpc("bulk_assign_reviews", {
         p_class_id: Number(course_id),
         p_assignment_id: Number(assignment_id),
         p_rubric_id: selectedRubric.id,
         p_draft_assignments: rpcDraftAssignments,
-        p_due_date: new TZDate(dueDate, course.time_zone ?? "America/New_York").toISOString()
+        p_due_date: new TZDate(dueDate, course.time_zone ?? "America/New_York").toISOString(),
+        p_skip_covered_slots: true
       });
 
       if (rpcError) {
@@ -1998,6 +2000,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
         submission_reviews_created: number;
         total_processed: number;
         skipped_auto_assigned?: number;
+        skipped_already_covered?: number;
         skipped_conflicts?: number;
         skipped_retargets?: number;
         skipped_unready?: number;
@@ -2033,6 +2036,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
           submission_reviews_created: typedResult.submission_reviews_created,
           total_processed: typedResult.total_processed,
           skipped_auto_assigned: typedResult.skipped_auto_assigned ?? 0,
+          skipped_already_covered: typedResult.skipped_already_covered ?? 0,
           skipped_conflicts: typedResult.skipped_conflicts ?? 0,
           skipped_retargets: typedResult.skipped_retargets ?? 0,
           skipped_unready: typedResult.skipped_unready ?? 0

@@ -321,7 +321,11 @@ export default function CsvAssignmentImport({
                 accept=".csv,text/csv"
                 p={1.5}
                 disabled={!rubric || !rolesReady || isResolving || isAssigning}
-                onChange={(e) => void onFileChange(e.target.files?.[0])}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  void onFileChange(file);
+                }}
               />
               {!rolesReady && <Field.HelperText>Loading class roles…</Field.HelperText>}
             </Field.Root>

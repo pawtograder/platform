@@ -894,13 +894,24 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
   return { rows: results, drafts, summary };
 }
 
+/** One individual draft slot skipped by `bulk_assign_reviews`. */
+export interface CsvWriteSkipSlot {
+  submission_id: number;
+  rubric_part_id: number | null;
+  assignee_profile_id?: string | null;
+}
+
 /** Write-time skip details reported by `bulk_assign_reviews`. */
 export interface CsvWriteSkipInfo {
+  unreadySlots?: ReadonlyArray<CsvWriteSkipSlot>;
   unreadySubmissionIds?: Iterable<number>;
+  conflictSlots?: ReadonlyArray<CsvWriteSkipSlot>;
   conflictSubmissionIds?: Iterable<number>;
+  autoAssignedSlots?: ReadonlyArray<CsvWriteSkipSlot>;
   autoAssignedSubmissionIds?: Iterable<number>;
-  alreadyCoveredSlots?: ReadonlyArray<{ submission_id: number; rubric_part_id: number | null }>;
+  alreadyCoveredSlots?: ReadonlyArray<CsvWriteSkipSlot>;
   alreadyCoveredSubmissionIds?: Iterable<number>;
+  retargetRemovedSlots?: ReadonlyArray<CsvWriteSkipSlot>;
   retargetRemovedSubmissionIds?: Iterable<number>;
 }
 
@@ -908,45 +919,79 @@ export interface CsvWriteSkipInfo {
  * Updates per-row outcomes and summary counts in a {@link CsvResolution} after `bulk_assign_reviews`
  * finishes, so rows whose draft was skipped at write time are reported as `error` with the reason
  * rather than still showing as `ready`.
+ *
+ * When draft-level slot arrays (`*Slots`) are provided, matching uses
+ * `(submission_id, assignee_profile_id, rubric_part_id)` so a sibling grader's succeeded part on
+ * the same submission is not misreported as skipped. Falls back to `submission_id` only when the
+ * corresponding slot array is absent.
  */
 export function applyCsvWriteSkips(resolution: CsvResolution, skips: CsvWriteSkipInfo): CsvResolution {
-  const unreadySubs = new Set(skips.unreadySubmissionIds ?? []);
-  const conflictSubs = new Set(skips.conflictSubmissionIds ?? []);
-  const autoAssignedSubs = new Set(skips.autoAssignedSubmissionIds ?? []);
-  const coveredSlotKeys = new Set(
-    (skips.alreadyCoveredSlots ?? []).map((slot) => slotKey(slot.submission_id, slot.rubric_part_id))
-  );
-  const coveredSubs = new Set(skips.alreadyCoveredSubmissionIds ?? []);
-  const retargetRemovedSubs = new Set(skips.retargetRemovedSubmissionIds ?? []);
+  const buildMatcher = (
+    slots: ReadonlyArray<CsvWriteSkipSlot> | undefined,
+    submissionIds: Iterable<number> | undefined
+  ): {
+    hasAny: boolean;
+    matches: (submissionId: number, assigneeProfileId: string | null, rubricPartId: number | null) => boolean;
+  } => {
+    if (slots !== undefined) {
+      const byDraft = new Set<string>();
+      const bySlotOnly = new Set<string>();
+      for (const slot of slots) {
+        if (slot.assignee_profile_id != null) {
+          byDraft.add(`${slot.submission_id}:${slot.assignee_profile_id}:${slot.rubric_part_id ?? "whole"}`);
+        } else {
+          bySlotOnly.add(slotKey(slot.submission_id, slot.rubric_part_id));
+        }
+      }
+      return {
+        hasAny: byDraft.size > 0 || bySlotOnly.size > 0,
+        matches: (submissionId, assigneeProfileId, rubricPartId) =>
+          (assigneeProfileId !== null &&
+            byDraft.has(`${submissionId}:${assigneeProfileId}:${rubricPartId ?? "whole"}`)) ||
+          bySlotOnly.has(slotKey(submissionId, rubricPartId))
+      };
+    }
+    const bySub = new Set(submissionIds ?? []);
+    return {
+      hasAny: bySub.size > 0,
+      matches: (submissionId) => bySub.has(submissionId)
+    };
+  };
+
+  const unready = buildMatcher(skips.unreadySlots, skips.unreadySubmissionIds);
+  const conflict = buildMatcher(skips.conflictSlots, skips.conflictSubmissionIds);
+  const autoAssigned = buildMatcher(skips.autoAssignedSlots, skips.autoAssignedSubmissionIds);
+  const alreadyCovered = buildMatcher(skips.alreadyCoveredSlots, skips.alreadyCoveredSubmissionIds);
+  const retargetRemoved = buildMatcher(skips.retargetRemovedSlots, skips.retargetRemovedSubmissionIds);
 
   if (
-    unreadySubs.size === 0 &&
-    conflictSubs.size === 0 &&
-    autoAssignedSubs.size === 0 &&
-    coveredSlotKeys.size === 0 &&
-    coveredSubs.size === 0 &&
-    retargetRemovedSubs.size === 0
+    !unready.hasAny &&
+    !conflict.hasAny &&
+    !autoAssigned.hasAny &&
+    !alreadyCovered.hasAny &&
+    !retargetRemoved.hasAny
   ) {
     return resolution;
   }
 
-  const skipReasonFor = (submissionId: number, rubricPartId: number | null): string | null => {
-    if (unreadySubs.has(submissionId)) {
+  const skipReasonFor = (
+    submissionId: number,
+    assigneeProfileId: string | null,
+    rubricPartId: number | null
+  ): string | null => {
+    if (unready.matches(submissionId, assigneeProfileId, rubricPartId)) {
       return "Skipped at write time: submission is not ready for grading";
     }
-    if (conflictSubs.has(submissionId)) {
+    if (conflict.matches(submissionId, assigneeProfileId, rubricPartId)) {
       return "Skipped at write time: a grading conflict was recorded before the write";
     }
-    if (autoAssignedSubs.has(submissionId)) {
+    if (autoAssigned.matches(submissionId, assigneeProfileId, rubricPartId)) {
       return "Skipped at write time: grading automation assigned this submission to another grader before the write";
     }
-    if (
-      coveredSlotKeys.has(slotKey(submissionId, rubricPartId)) ||
-      (coveredSlotKeys.size === 0 && coveredSubs.has(submissionId))
-    ) {
+    if (alreadyCovered.matches(submissionId, assigneeProfileId, rubricPartId)) {
       return "Skipped at write time: this slot was already assigned to another grader concurrently";
     }
-    if (retargetRemovedSubs.has(submissionId)) {
+    if (retargetRemoved.matches(submissionId, assigneeProfileId, rubricPartId)) {
       return "Skipped at write time: submission was superseded and its active replacement already has an overlapping review";
     }
     return null;
@@ -955,7 +1000,7 @@ export function applyCsvWriteSkips(resolution: CsvResolution, skips: CsvWriteSki
   const skippedSlots = new Map<string, string>();
   const rows = resolution.rows.map((row) => {
     if (row.status !== "ready" || row.submission_id === null) return row;
-    const reason = skipReasonFor(row.submission_id, row.rubric_part_id);
+    const reason = skipReasonFor(row.submission_id, row.assignee_profile_id, row.rubric_part_id);
     if (!reason) return row;
     skippedSlots.set(slotKey(row.submission_id, row.rubric_part_id), reason);
     return {

@@ -1087,13 +1087,19 @@ async function runReviewsAssign(
   // at the write. Re-minting reuses the cache when it is still comfortably valid.
   const writeClient = await createAuthenticatedSupabaseClient(ctx.userId);
 
+  // Gap-filling callers (CSV import and round-robin allocation) enforce atomic exclusive slot
+  // coverage inside bulk_assign_reviews so concurrent manual runs cannot double-assign the same
+  // slot. Explicit `--file` manifests keep default behavior for deliberate operator overrides.
+  const isExplicitManifest = !fromCsv && p.drafts !== undefined && p.drafts !== null;
+  const skipCoveredSlots = !isExplicitManifest;
+
   const { data: rpcResult, error: rpcError } = await writeClient.rpc("bulk_assign_reviews", {
     p_class_id: classData.id,
     p_assignment_id: assignment.id,
     p_rubric_id: rubricId,
     p_draft_assignments: drafts as unknown as Json,
     p_due_date: dueDateIso,
-    ...(fromCsv ? { p_skip_covered_slots: true } : {})
+    ...(skipCoveredSlots ? { p_skip_covered_slots: true } : {})
   });
 
   if (rpcError) {
@@ -1102,26 +1108,31 @@ async function runReviewsAssign(
 
   // The RPC traps its own exceptions and reports them in the payload, so a
   // missing PostgREST error does not mean the work succeeded.
+  type RpcSkipSlot = {
+    submission_id: number;
+    rubric_part_id: number | null;
+    assignee_profile_id: string;
+  };
   const result = (rpcResult ?? {}) as {
     success?: boolean;
     error?: string;
     error_code?: string;
     skipped_conflicts?: number;
     skipped_conflict_submission_ids?: number[];
+    skipped_conflict_slots?: RpcSkipSlot[];
     skipped_auto_assigned?: number;
     skipped_auto_assigned_submission_ids?: number[];
+    skipped_auto_assigned_slots?: RpcSkipSlot[];
     skipped_already_covered?: number;
     skipped_already_covered_submission_ids?: number[];
-    skipped_already_covered_slots?: Array<{
-      submission_id: number;
-      rubric_part_id: number | null;
-      assignee_profile_id: string;
-    }>;
+    skipped_already_covered_slots?: RpcSkipSlot[];
     skipped_retargets?: number;
     skipped_retarget_review_assignment_ids?: number[];
     skipped_retarget_removed_submission_ids?: number[];
+    skipped_retarget_removed_slots?: RpcSkipSlot[];
     skipped_unready?: number;
     skipped_unready_submission_ids?: number[];
+    skipped_unready_slots?: RpcSkipSlot[];
   };
   if (result.success !== true) {
     throw new CLICommandError(
@@ -1145,6 +1156,7 @@ async function runReviewsAssign(
   const rpcSkipped = {
     conflictSubmissionIds: new Set(result.skipped_conflict_submission_ids ?? []),
     autoAssignedSubmissionIds: new Set(result.skipped_auto_assigned_submission_ids ?? []),
+    alreadyCoveredSubmissionIds: new Set(result.skipped_already_covered_submission_ids ?? []),
     retargetSkippedRowIds: new Set(result.skipped_retarget_review_assignment_ids ?? []),
     unreadySubmissionIds: new Set(result.skipped_unready_submission_ids ?? [])
   };
@@ -1156,7 +1168,8 @@ async function runReviewsAssign(
             !rpcSkipped.retargetSkippedRowIds.has(row.rowId) &&
             !rpcSkipped.unreadySubmissionIds.has(row.rawSubmissionId) &&
             (rpcSkipped.conflictSubmissionIds.has(row.rawSubmissionId) ||
-              rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId))
+              rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId) ||
+              rpcSkipped.alreadyCoveredSubmissionIds.has(row.rawSubmissionId))
         )
         .map((row) => row.rowId)
     )
@@ -1181,7 +1194,8 @@ async function runReviewsAssign(
         (row) =>
           !rpcSkipped.retargetSkippedRowIds.has(row.rowId) &&
           rpcSkipped.conflictSubmissionIds.has(row.rawSubmissionId) &&
-          rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId)
+          (rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId) ||
+            rpcSkipped.alreadyCoveredSubmissionIds.has(row.rawSubmissionId))
       )
       .map((row) => row.activeSubmissionId)
   );
@@ -1201,9 +1215,11 @@ async function runReviewsAssign(
     conflictsNow ? (conflictsNow.get(row.activeSubmissionId)?.has(row.assignee) ?? false) : undefined
   );
   for (const row of retargetOutcome.skippedRows) {
-    // A row the RPC declined to move had its deadline rewritten before that, so it is restored
-    // like a repaired one. The other skips happened before the RPC touched the row.
-    if (row.reason !== "current_submission_assigned") deadlinesToRestore.delete(row.review_assignment_id);
+    // Only rows that reached Phase 2 (retargetSkippedRowIds) had their deadline rewritten before
+    // Phase 2 declined to move them. Rows skipped earlier in the loop were untouched.
+    if (!rpcSkipped.retargetSkippedRowIds.has(row.review_assignment_id)) {
+      deadlinesToRestore.delete(row.review_assignment_id);
+    }
     staleBlocked.push(row);
   }
   const retargetedStale = retargetOutcome.retargetedCount;
@@ -1240,15 +1256,20 @@ async function runReviewsAssign(
     deadlinesRestored = deadlinesToRestore.size;
   }
 
-  // Reflect write-time RPC skips back into `csv.rows` and `csv.summary` so skipped drafts are
-  // reported as errors with their reason rather than still appearing as `ready`.
+  // Reflect write-time RPC skips back into `csv.rows` and `csv.summary` at the individual draft
+  // level so skipped drafts are reported as errors with their reason rather than still appearing
+  // as `ready`, without misreporting a sibling grader's succeeded part on the same submission.
   if (csvReport) {
     const updatedCsv = applyCsvWriteSkips(csvReport, {
+      unreadySlots: result.skipped_unready_slots,
       unreadySubmissionIds: result.skipped_unready_submission_ids ?? [],
+      conflictSlots: result.skipped_conflict_slots,
       conflictSubmissionIds: result.skipped_conflict_submission_ids ?? [],
+      autoAssignedSlots: result.skipped_auto_assigned_slots,
       autoAssignedSubmissionIds: result.skipped_auto_assigned_submission_ids ?? [],
-      alreadyCoveredSlots: result.skipped_already_covered_slots ?? [],
+      alreadyCoveredSlots: result.skipped_already_covered_slots,
       alreadyCoveredSubmissionIds: result.skipped_already_covered_submission_ids ?? [],
+      retargetRemovedSlots: result.skipped_retarget_removed_slots,
       retargetRemovedSubmissionIds: result.skipped_retarget_removed_submission_ids ?? []
     });
     csvReport = { ...updatedCsv, ignored_columns: csvReport.ignored_columns };
