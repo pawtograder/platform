@@ -1,5 +1,6 @@
 "use client";
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import Link from "@/components/ui/link";
 import { useSubmission } from "@/hooks/useSubmission";
 import { httpUrlOrNull } from "@/lib/commitHistory";
@@ -108,9 +109,11 @@ export default function SubmissionChecksPage() {
 
   if (loading) {
     return (
-      <Flex justify="center" py={8}>
-        <Spinner size="xl" />
-      </Flex>
+      <LoadingRegion label="Loading CI checks…">
+        <Flex justify="center" py={8}>
+          <Spinner size="xl" />
+        </Flex>
+      </LoadingRegion>
     );
   }
 

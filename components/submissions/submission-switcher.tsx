@@ -1,5 +1,6 @@
 "use client";
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { Button } from "@/components/ui/button";
 import Link from "@/components/ui/link";
@@ -500,7 +501,11 @@ function SubmissionSwitcherList({
   };
 
   if (isLoading) {
-    return <Skeleton height="80px" m={3} />;
+    return (
+      <LoadingRegion label="Loading submissions…">
+        <Skeleton height="80px" m={3} />
+      </LoadingRegion>
+    );
   }
 
   return (

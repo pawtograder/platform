@@ -138,7 +138,7 @@ describe("saving regression tests", () => {
     expect(toaster.error).toHaveBeenCalledWith(
       expect.objectContaining({
         title: "Couldn't reload the regression test list",
-        description: "TypeError: Failed to fetch"
+        description: "The server couldn't be reached. Check your connection and try again."
       })
     );
     expect(screen.getByText("The regression test list didn't load")).toBeInTheDocument();

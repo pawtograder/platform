@@ -1,5 +1,6 @@
 "use client";
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { OfficeHoursRealTimeController } from "@/lib/OfficeHoursRealTimeController";
 import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import TableController, {
@@ -740,9 +741,11 @@ export function OfficeHoursControllerProvider({
 
   if (!controller) {
     return (
-      <Box display="flex" justifyContent="center" alignItems="center" height="100vh">
-        <Spinner />
-      </Box>
+      <LoadingRegion label="Loading course…">
+        <Box display="flex" justifyContent="center" alignItems="center" height="100vh">
+          <Spinner />
+        </Box>
+      </LoadingRegion>
     );
   }
   return (

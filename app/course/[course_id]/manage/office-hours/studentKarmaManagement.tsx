@@ -23,6 +23,25 @@ type KarmaEntryWithDetails = StudentKarmaNotes & {
   created_by?: { name: string };
 };
 
+/** Epoch ms of a timestamp, or null when it is missing or unparsable. */
+function timestampMs(value: string | Date | null | undefined): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const ms = new Date(value).getTime();
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * "3 minutes ago" for a timestamp, or null when it is missing or unparsable.
+ *
+ * `formatDistanceToNow` throws "RangeError: Invalid time value" on an invalid Date, and a throw
+ * during render takes the whole page into the error boundary (#1081). A cached row can lack a
+ * timestamp for a moment, for example an optimistic row from `TableController.create`.
+ */
+export function formatRelativeTimestamp(value: string | Date | null | undefined): string | null {
+  const ms = timestampMs(value);
+  return ms === null ? null : formatDistanceToNow(ms, { addSuffix: true });
+}
+
 /**
  * Component for managing student karma scores and internal notes.
  * Allows instructors and TAs to track student behavior and participation.
@@ -81,7 +100,8 @@ export default function StudentKarmaManagement() {
       if (a.karma_score !== b.karma_score) {
         return b.karma_score - a.karma_score;
       }
-      return new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+      // Rows without a parsable updated_at sort last instead of making the comparator return NaN.
+      return (timestampMs(b.updated_at) ?? -Infinity) - (timestampMs(a.updated_at) ?? -Infinity) || 0;
     });
   }, [karmaEntries, searchTerm]);
 
@@ -151,72 +171,74 @@ export default function StudentKarmaManagement() {
     return stars;
   };
 
-  const KarmaEntryCard = ({ entry }: { entry: KarmaEntryWithDetails }) => (
-    <Box p={4} borderWidth="1px" borderRadius="md">
-      <Flex justify="space-between" align="flex-start">
-        <Box flex="1">
-          <Flex align="center" gap={3} mb={2}>
-            <Icon as={BsPerson} />
-            <Text fontWeight="semibold">{entry.student_profile?.name || "Unknown Student"}</Text>
-            <ReportBlock>
-              <Badge colorPalette={getKarmaColor(entry.karma_score)} size="sm">
-                {entry.karma_score} - {getKarmaLabel(entry.karma_score)}
-              </Badge>
-            </ReportBlock>
-          </Flex>
-
-          <ReportBlock>
-            <HStack mb={3}>
-              {renderStars(entry.karma_score)}
-              <Text fontSize="sm" color="fg.subtle" ml={2}>
-                ({entry.karma_score} points)
-              </Text>
-            </HStack>
-          </ReportBlock>
-
-          {entry.internal_notes && (
-            <Box mb={3} p={3} borderRadius="md">
+  const KarmaEntryCard = ({ entry }: { entry: KarmaEntryWithDetails }) => {
+    const updated = formatRelativeTimestamp(entry.updated_at) ?? formatRelativeTimestamp(entry.created_at);
+    const lastActivity = formatRelativeTimestamp(entry.last_activity_at);
+    return (
+      <Box p={4} borderWidth="1px" borderRadius="md">
+        <Flex justify="space-between" align="flex-start">
+          <Box flex="1">
+            <Flex align="center" gap={3} mb={2}>
+              <Icon as={BsPerson} />
+              <Text fontWeight="semibold">{entry.student_profile?.name || "Unknown Student"}</Text>
               <ReportBlock>
-                <Text fontSize="sm" color="fg.subtle" fontStyle="italic">
-                  &ldquo;{entry.internal_notes}&rdquo;
-                </Text>
+                <Badge colorPalette={getKarmaColor(entry.karma_score)} size="sm">
+                  {entry.karma_score} - {getKarmaLabel(entry.karma_score)}
+                </Badge>
               </ReportBlock>
-            </Box>
-          )}
+            </Flex>
 
-          <HStack spaceX={4} fontSize="sm" color="fg.subtle">
-            <Text>Updated {formatDistanceToNow(new Date(entry.updated_at), { addSuffix: true })}</Text>
-            {entry.last_activity_at && (
-              <Text>Last activity {formatDistanceToNow(new Date(entry.last_activity_at), { addSuffix: true })}</Text>
+            <ReportBlock>
+              <HStack mb={3}>
+                {renderStars(entry.karma_score)}
+                <Text fontSize="sm" color="fg.subtle" ml={2}>
+                  ({entry.karma_score} points)
+                </Text>
+              </HStack>
+            </ReportBlock>
+
+            {entry.internal_notes && (
+              <Box mb={3} p={3} borderRadius="md">
+                <ReportBlock>
+                  <Text fontSize="sm" color="fg.subtle" fontStyle="italic">
+                    &ldquo;{entry.internal_notes}&rdquo;
+                  </Text>
+                </ReportBlock>
+              </Box>
             )}
-          </HStack>
-        </Box>
 
-        {canHelpStudents && (
-          <HStack spaceX={2}>
-            <Button size="sm" onClick={() => editModal.openModal(entry)}>
-              <Icon as={BsPencil} />
-              Edit
-            </Button>
-            <PopConfirm
-              triggerLabel="Delete karma entry"
-              trigger={
-                <Button size="sm" colorPalette="red">
-                  <Icon as={BsTrash} />
-                  Delete
-                </Button>
-              }
-              confirmHeader="Delete Karma Entry"
-              confirmText={`Are you sure you want to delete the karma entry for ${entry.student_profile?.name || "this student"}? This action cannot be undone.`}
-              onConfirm={async () =>
-                await handleDeleteKarmaEntry(entry.id, entry.student_profile?.name || "Unknown Student")
-              }
-            />
-          </HStack>
-        )}
-      </Flex>
-    </Box>
-  );
+            <HStack spaceX={4} fontSize="sm" color="fg.subtle">
+              {updated && <Text>Updated {updated}</Text>}
+              {lastActivity && <Text>Last activity {lastActivity}</Text>}
+            </HStack>
+          </Box>
+
+          {canHelpStudents && (
+            <HStack spaceX={2}>
+              <Button size="sm" onClick={() => editModal.openModal(entry)}>
+                <Icon as={BsPencil} />
+                Edit
+              </Button>
+              <PopConfirm
+                triggerLabel="Delete karma entry"
+                trigger={
+                  <Button size="sm" colorPalette="red">
+                    <Icon as={BsTrash} />
+                    Delete
+                  </Button>
+                }
+                confirmHeader="Delete Karma Entry"
+                confirmText={`Are you sure you want to delete the karma entry for ${entry.student_profile?.name || "this student"}? This action cannot be undone.`}
+                onConfirm={async () =>
+                  await handleDeleteKarmaEntry(entry.id, entry.student_profile?.name || "Unknown Student")
+                }
+              />
+            </HStack>
+          )}
+        </Flex>
+      </Box>
+    );
+  };
 
   // Calculate statistics
   const totalEntries = karmaEntries.length;

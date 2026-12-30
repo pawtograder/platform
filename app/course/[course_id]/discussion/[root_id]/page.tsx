@@ -1,5 +1,6 @@
 "use client";
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { AIHelpIconButton } from "@/components/ai-help/AIHelpButton";
 import { useBranding } from "@/components/branding/branding-provider";
 import { useDiscussionThreadDocumentTitle } from "@/lib/discussionTitle";
@@ -464,7 +465,11 @@ function DiscussionPost({ root_id }: { root_id: number }) {
     );
   }
   if (!discussion_topics || !rootThread) {
-    return <Skeleton height="100px" />;
+    return (
+      <LoadingRegion label="Loading discussion post…">
+        <Skeleton height="100px" />
+      </LoadingRegion>
+    );
   }
 
   const topic = discussion_topics.find((t) => t.id === rootThread.topic_id);

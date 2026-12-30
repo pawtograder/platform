@@ -1280,10 +1280,15 @@ jobs:
           # the quota's status write can lose a resourceVersion race, and the
           # apiserver then returns 409 "Operation cannot be fulfilled on
           # resourcequotas" for one of helm's creates. Helm does not retry.
-          # Anything else fails as before. A first install that failed leaves
-          # a release with no deployed revision, which `upgrade` refuses, so
-          # that release is uninstalled first (the Postgres PVC survives
-          # uninstall; see the destroy job).
+          # Anything else fails as before.
+          #
+          # A retry upgrades the failed release in place. Uninstalling between
+          # attempts made each one a fresh install that created every object
+          # again and met the same race: on #1536, three installs in a row used
+          # all three attempts. In place, a retry creates only what is missing.
+          # Helm upgrades a release whose first install is `failed`. It refuses
+          # one left `pending-install`, so only that case is uninstalled (the
+          # Postgres PVC survives uninstall; see the destroy job).
           attempt=1
           while :; do
             set +e
@@ -1320,11 +1325,12 @@ jobs:
             rc=${PIPESTATUS[0]}
             set -e
             [ "$rc" -eq 0 ] && break
-            if [ "$attempt" -ge 3 ] || ! grep -q 'Operation cannot be fulfilled on resourcequotas' "$RUNNER_TEMP/helm-attempt.log"; then
+            if [ "$attempt" -ge 5 ] || ! grep -q 'Operation cannot be fulfilled on resourcequotas' "$RUNNER_TEMP/helm-attempt.log"; then
               exit "$rc"
             fi
-            echo "::warning title=Quota conflict, retrying::helm hit a ResourceQuota resourceVersion conflict (attempt ${attempt}/3); retrying"
-            if ! helm history "$RELEASE" -n "$NAMESPACE" -o json 2>/dev/null | jq -e 'any(.[]; .status == "deployed" or .status == "superseded")' >/dev/null; then
+            echo "::warning title=Quota conflict, retrying::helm hit a ResourceQuota resourceVersion conflict (attempt ${attempt}/5); retrying"
+            status=$(helm status "$RELEASE" -n "$NAMESPACE" -o json 2>/dev/null | jq -r '.info.status' || true)
+            if [ "$status" = "pending-install" ]; then
               helm uninstall "$RELEASE" -n "$NAMESPACE" --wait --timeout 5m || true
             fi
             attempt=$((attempt + 1))

@@ -40,8 +40,15 @@ export function YamlChecksToHydratedChecks(checks: YmlRubricChecksType[]): Hydra
     annotation_target: valOrNull(check.annotation_target),
     student_visibility: check.student_visibility || "always",
     // Carry parsed YAML references through. Resolution (target-check-id lookup) is
-    // out of band and happens at save time when other rubrics are available.
-    yaml_references: check.references && check.references.length > 0 ? check.references : undefined
+    // out of band and happens at save time when other rubrics are available. Only an absent value
+    // or an empty list is dropped: anything else, including a mapping or scalar the author wrote by
+    // mistake, is kept so resolveReferences rejects it instead of it vanishing on the next save.
+    yaml_references:
+      check.references === undefined ||
+      check.references === null ||
+      (Array.isArray(check.references) && check.references.length === 0)
+        ? undefined
+        : check.references
   }));
 }
 

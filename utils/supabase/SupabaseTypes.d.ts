@@ -17795,6 +17795,10 @@ export type Database = {
         Args: { p_membership_id: number };
         Returns: boolean;
       };
+      leave_github_assignment_group: {
+        Args: { p_membership_id: number };
+        Returns: boolean;
+      };
       list_live_deferred_replacement_submissions: {
         Args: { p_assignment_id: number };
         Returns: {

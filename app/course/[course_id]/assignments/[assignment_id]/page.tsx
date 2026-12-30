@@ -1,4 +1,5 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import RepoLink from "@/components/ui/link";
 import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
@@ -281,7 +282,9 @@ export default function AssignmentPage() {
                   </Alert.Description>
                 </Alert.Root>
               ) : (
-                <Skeleton height="10" m={4} maxW="4xl" />
+                <LoadingRegion label="Loading your group…">
+                  <Skeleton height="10" m={4} maxW="4xl" />
+                </LoadingRegion>
               )
             ) : (
               <UploadSubmission assignmentId={Number(assignment_id)} onUploaded={() => refetchSubmissions()} />
