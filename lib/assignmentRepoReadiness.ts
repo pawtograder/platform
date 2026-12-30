@@ -26,7 +26,7 @@ export type RepoSetupChecks = {
   graded_parts_count: number;
   /**
    * Non-empty submissionFiles.files and submissionFiles.testFiles entries in the parsed config.
-   * Absent from responses that predate 20261229120000_unique_autograder_regression_test.sql, in
+   * Absent from responses that predate 20261230140000_unique_autograder_regression_test.sql, in
    * which case it is not checked.
    */
   submission_patterns_count?: number;
