@@ -160,6 +160,43 @@ test.describe("File-tree navigation (#288 / #103a)", () => {
     await expect(nav.locator(`[data-active='true'][data-file-id='${alphaId}']`)).toBeVisible();
   });
 
+  test("the file list and open files work from the keyboard alone", async ({ page }) => {
+    await loginAsUser(page, student!, course);
+    await openFiles(page);
+
+    const tree = page.getByRole("tree", { name: "Submitted files" });
+    const row = (name: string) => tree.getByRole("treeitem", { name, exact: true });
+    await row("Alpha.java").click();
+    await expect(row("Alpha.java")).toHaveAttribute("aria-selected", "true");
+
+    // The arrows open the next file, and focus stays in the tree.
+    await page.keyboard.press("ArrowDown");
+    await expect(row("Beta.java")).toBeFocused();
+    await expect(row("Beta.java")).toHaveAttribute("aria-selected", "true");
+    // The page's own j/k keys still work from here, and focus follows them.
+    await page.keyboard.press("k");
+    await expect(row("Alpha.java")).toHaveAttribute("aria-selected", "true");
+    await expect(row("Alpha.java")).toBeFocused();
+
+    // Left goes to the folder, then closes it; Enter opens it again.
+    await page.keyboard.press("ArrowLeft");
+    await expect(row("main")).toBeFocused();
+    await page.keyboard.press("ArrowLeft");
+    await expect(row("Alpha.java")).toBeHidden();
+    await page.keyboard.press("Enter");
+    await expect(row("Alpha.java")).toBeVisible();
+
+    // Open files: switch to one, then close it.
+    const tabs = page.getByRole("group", { name: "Open files" });
+    await tabs.getByRole("button", { name: "Beta.java", exact: true }).focus();
+    await page.keyboard.press("Enter");
+    await expect(row("Beta.java")).toHaveAttribute("aria-selected", "true");
+    await tabs.getByRole("button", { name: "Close Beta.java" }).focus();
+    await page.keyboard.press("Enter");
+    await expect(tabs.getByRole("button", { name: "Beta.java", exact: true })).toHaveCount(0);
+    await expect(tabs.locator("button:focus")).toHaveCount(1);
+  });
+
   test("GUARD: keystrokes are ignored while typing in a comment box", async ({ page }) => {
     // The free-text comment popup ("Leave a comment") lives in the classic plain/starry-night viewer,
     // so opt this grader out of the now-default Monaco editor before loading the page.
