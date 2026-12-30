@@ -4,7 +4,7 @@
  * the other tabs it stays in-page.
  */
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import type { RegradeRequest } from "@/utils/supabase/DatabaseTypes";
 import {
@@ -12,6 +12,7 @@ import {
   regradeRequestFilesHref,
   regradeRequestHrefFromSubmissionView
 } from "@/lib/regradeRequestLinks";
+import { HASH_TARGET_SCROLL_EVENT } from "@/lib/scrollToHashTarget";
 
 let mockPathname = "/course/7/assignments/42/submissions/99/grade";
 let mockSearch = "";
@@ -105,6 +106,11 @@ describe("SubmissionRegradeRequestsPanel View link", () => {
     mockReviewAssignment = undefined;
     mockAssignedPartIds = [];
     mockUseScrollToHashTarget.mockClear();
+    window.history.replaceState(null, "", mockPathname);
+  });
+
+  afterEach(() => {
+    window.history.replaceState(null, "", "/");
   });
 
   it("links from the Grade tab to the Files tab anchor, not a bare hash", () => {
@@ -154,6 +160,88 @@ describe("SubmissionRegradeRequestsPanel View link", () => {
       "href",
       "/course/7/assignments/42/submissions/99/grade?review_assignment_id=12#regrade-request-555"
     );
+  });
+
+  it("stays on /survey for a survey-linked no-submission assignment, where the rubric renders beside the survey", () => {
+    mockRepoMode = "no_submission";
+    mockPathname = "/course/7/assignments/42/submissions/99/survey";
+    mockSearch = "review_assignment_id=12";
+    renderPanel();
+    expect(screen.getByRole("link", { name: "View" })).toHaveAttribute(
+      "href",
+      "/course/7/assignments/42/submissions/99/survey?review_assignment_id=12#regrade-request-555"
+    );
+  });
+
+  describe("in-page View click behavior", () => {
+    it("updates window.location.hash in-page when clicking View on the same tab with a different hash", () => {
+      mockPathname = "/course/7/assignments/42/submissions/99/files";
+      mockSearch = "file_id=34";
+      window.history.replaceState(null, "", `${mockPathname}?${mockSearch}`);
+      renderPanel();
+
+      const link = screen.getByRole("link", { name: "View" });
+      const event = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+      const notPrevented = link.dispatchEvent(event);
+
+      expect(notPrevented).toBe(false);
+      expect(window.location.hash).toBe("#regrade-request-555");
+    });
+
+    it("dispatches a re-scroll request when clicking View again while the hash already matches", () => {
+      mockPathname = "/course/7/assignments/42/submissions/99/files";
+      mockSearch = "file_id=34";
+      window.history.replaceState(null, "", `${mockPathname}?${mockSearch}#regrade-request-555`);
+      const onScrollRequest = jest.fn();
+      window.addEventListener(HASH_TARGET_SCROLL_EVENT, onScrollRequest);
+      try {
+        renderPanel();
+        const link = screen.getByRole("link", { name: "View" });
+        const event = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+        const notPrevented = link.dispatchEvent(event);
+
+        expect(notPrevented).toBe(false);
+        expect(onScrollRequest).toHaveBeenCalledTimes(1);
+        expect((onScrollRequest.mock.calls[0][0] as CustomEvent<string>).detail).toBe("regrade-request-555");
+      } finally {
+        window.removeEventListener(HASH_TARGET_SCROLL_EVENT, onScrollRequest);
+      }
+    });
+
+    it("does not intercept modified clicks (e.g. ctrl/meta-click to open in a new tab)", () => {
+      mockPathname = "/course/7/assignments/42/submissions/99/files";
+      window.history.replaceState(null, "", `${mockPathname}#regrade-request-555`);
+      const onScrollRequest = jest.fn();
+      window.addEventListener(HASH_TARGET_SCROLL_EVENT, onScrollRequest);
+      try {
+        renderPanel();
+        const link = screen.getByRole("link", { name: "View" });
+        fireEvent.click(link, { ctrlKey: true });
+        fireEvent.click(link, { metaKey: true });
+        expect(onScrollRequest).not.toHaveBeenCalled();
+      } finally {
+        window.removeEventListener(HASH_TARGET_SCROLL_EVENT, onScrollRequest);
+      }
+    });
+
+    it("lets navigation proceed normally when View targets a different tab or query string", () => {
+      mockPathname = "/course/7/assignments/42/submissions/99/grade";
+      window.history.replaceState(null, "", mockPathname);
+      const onScrollRequest = jest.fn();
+      window.addEventListener(HASH_TARGET_SCROLL_EVENT, onScrollRequest);
+      try {
+        renderPanel();
+        const link = screen.getByRole("link", { name: "View" });
+        const event = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+        const notPrevented = link.dispatchEvent(event);
+
+        expect(notPrevented).toBe(true);
+        expect(onScrollRequest).not.toHaveBeenCalled();
+        expect(window.location.hash).toBe("");
+      } finally {
+        window.removeEventListener(HASH_TARGET_SCROLL_EVENT, onScrollRequest);
+      }
+    });
   });
 
   describe("part-scoped review assignments", () => {
@@ -235,6 +323,13 @@ describe("regrade request link helpers", () => {
     expect(regradeRequestHrefFromSubmissionView("/course/7/assignments/42/submissions/990/files", target)).toBe(
       regradeRequestFilesHref(target)
     );
+    // Regex metacharacters in submissionId are matched literally, not as wildcards.
+    expect(
+      regradeRequestHrefFromSubmissionView("/course/7/assignments/42/submissions/9a9/results", {
+        ...target,
+        submissionId: "9.9"
+      })
+    ).toBe("/course/7/assignments/42/submissions/9.9/files#regrade-request-555");
   });
 
   it("rewrites the bare submission root, whose redirect would drop the hash", () => {
@@ -280,11 +375,17 @@ describe("regrade request link helpers", () => {
       ).toBe("/course/7/grade/assignments/42/submissions/99/results#regrade-request-555");
     });
 
-    it("goes to /grade from the submission root or the Survey tab", () => {
-      expect(regradeRequestHrefFromSubmissionView("/course/7/assignments/42/submissions/99", target, opts)).toBe(
-        "/course/7/assignments/42/submissions/99/grade#regrade-request-555"
-      );
+    it("stays on /survey for a survey-linked no-submission assignment", () => {
       expect(regradeRequestHrefFromSubmissionView("/course/7/assignments/42/submissions/99/survey", target, opts)).toBe(
+        "/course/7/assignments/42/submissions/99/survey#regrade-request-555"
+      );
+      expect(
+        regradeRequestHrefFromSubmissionView("/course/7/grade/assignments/42/submissions/99/survey", target, opts)
+      ).toBe("/course/7/grade/assignments/42/submissions/99/survey#regrade-request-555");
+    });
+
+    it("goes to /grade from the bare submission root", () => {
+      expect(regradeRequestHrefFromSubmissionView("/course/7/assignments/42/submissions/99", target, opts)).toBe(
         "/course/7/assignments/42/submissions/99/grade#regrade-request-555"
       );
     });

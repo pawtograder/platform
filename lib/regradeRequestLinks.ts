@@ -25,6 +25,10 @@ export function regradeRequestFilesHref({
   return `/course/${courseId}/assignments/${assignmentId}/submissions/${submissionId}/files#${regradeRequestAnchorId(regradeRequestId)}`;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /**
  * Link from inside a submission view to one of its regrade requests. Stays in the route tree the
  * viewer is already in, so staff on `/course/.../grade/assignments/.../submissions/<id>` keep the
@@ -36,9 +40,10 @@ export function regradeRequestFilesHref({
  * Checks, Files and the rest the link is an in-page anchor and the tab keeps its state. From Grade
  * or the bare submission root it goes to Files.
  *
- * No-submission assignments have no Files tab: the layout renders the rubric on every sub-route
- * except Survey, and the student route redirects everything else to `/grade`. There the link stays
- * on the current page, or goes to `/grade` from Survey and the bare root.
+ * No-submission assignments render the rubric on every sub-route (standalone on `/grade` and the
+ * others, beside the survey on `/survey`), so from any sub-page the link stays on the current page.
+ * From the bare submission root it goes to `/grade` (or `/files` on the staff grading route, which
+ * has no `/grade` page).
  */
 export function regradeRequestHrefFromSubmissionView(
   currentPathname: string | null | undefined,
@@ -51,14 +56,15 @@ export function regradeRequestHrefFromSubmissionView(
     isNoSubmissionAssignment?: boolean;
   } = {}
 ): string {
+  const escapedSubmissionId = escapeRegExp(String(target.submissionId));
   const submissionRoot = currentPathname?.match(
-    new RegExp(`^(/course/[^/]+/.*?/submissions/${target.submissionId})(?:/([^/?#]+))?(?:[/?#]|$)`)
+    new RegExp(`^(/course/[^/]+/.*?/submissions/${escapedSubmissionId})(?:/([^/?#]+))?(?:[/?#]|$)`)
   );
   if (!submissionRoot) {
     return regradeRequestFilesHref(target);
   }
   const [, root, currentSubPage] = submissionRoot;
-  const subPageWithoutRubric = isNoSubmissionAssignment ? "survey" : "grade";
+  const subPageWithoutRubric = isNoSubmissionAssignment ? null : "grade";
   let subPage: string;
   if (currentSubPage && currentSubPage !== subPageWithoutRubric) {
     subPage = currentSubPage;

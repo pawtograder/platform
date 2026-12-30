@@ -18,7 +18,8 @@ export function linkToSubPage(pathname: string, page: string, searchParams?: URL
   const newPath = SUBMISSION_SUB_PAGE_RE.test(base)
     ? `${base.slice(0, base.lastIndexOf("/"))}/${page}`
     : `${base}/${page}`;
-  return `${newPath}${searchParams ? `?${searchParams.toString()}` : ""}`;
+  const qs = searchParams?.toString();
+  return `${newPath}${qs ? `?${qs}` : ""}`;
 }
 
 /**

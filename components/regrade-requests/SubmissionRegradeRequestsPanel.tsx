@@ -18,7 +18,7 @@ import { AlertCircle, ArrowUp, CheckCircle, Clock, XCircle } from "lucide-react"
 import type { LucideIcon } from "lucide-react";
 import { usePathname, useSearchParams } from "next/navigation";
 import NextLink from "next/link";
-import { useMemo, useRef } from "react";
+import { useMemo, useRef, type MouseEvent } from "react";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { useScrollToHashTarget } from "@/hooks/useScrollToHashTarget";
 import { ignoreAssignedReviewParams } from "@/lib/ignoreAssignedReviewParams";
@@ -27,6 +27,7 @@ import {
   regradeRequestAnchorId,
   regradeRequestHrefFromSubmissionView
 } from "@/lib/regradeRequestLinks";
+import { requestHashTargetScroll } from "@/lib/scrollToHashTarget";
 
 // Mirror of statusConfig used across the regrade request UIs (InstructorRegradeTableShared,
 // RegradeRequestsTable). Kept local so this panel renders consistent status badges.
@@ -172,6 +173,35 @@ function AnchoredRegradeRequestRow({
     { searchParams: linkSearchParams, isNoSubmissionAssignment: assignment?.repo_mode === "no_submission" }
   );
 
+  // When the target anchor is already on the current page, handle the jump in-page: NextLink's
+  // client router updates the URL via history.pushState (which does not fire `hashchange`), and a
+  // repeat click when the hash already matches will not fire `hashchange` either.
+  const handleViewClick = (e: MouseEvent<HTMLAnchorElement>) => {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+      return;
+    }
+    let targetUrl: URL;
+    try {
+      targetUrl = new URL(viewHref, window.location.href);
+    } catch {
+      return;
+    }
+    const isSamePage =
+      targetUrl.origin === window.location.origin &&
+      targetUrl.pathname === window.location.pathname &&
+      targetUrl.search === window.location.search &&
+      targetUrl.hash.length > 1;
+    if (!isSamePage) {
+      return;
+    }
+    e.preventDefault();
+    if (window.location.hash === targetUrl.hash) {
+      requestHashTargetScroll(targetUrl.hash.slice(1));
+    } else {
+      window.location.hash = targetUrl.hash;
+    }
+  };
+
   return (
     <Box borderWidth="1px" borderColor="border.subtle" borderRadius="md" p={2} w="100%">
       <HStack justify="space-between" align="start" flexWrap="wrap" gap={2}>
@@ -221,7 +251,9 @@ function AnchoredRegradeRequestRow({
           </HStack>
         </VStack>
         <ChakraLink asChild fontSize="sm" colorPalette="blue">
-          <NextLink href={viewHref}>View</NextLink>
+          <NextLink href={viewHref} onClick={handleViewClick}>
+            View
+          </NextLink>
         </ChakraLink>
       </HStack>
     </Box>

@@ -1,6 +1,20 @@
 /** Input that means the user has taken over scrolling, so a pending deep-link scroll must stop. */
 const USER_SCROLL_EVENTS = ["wheel", "touchstart", "keydown", "pointerdown"] as const;
 
+/**
+ * Custom window event dispatched to re-trigger scrolling for a hash target whose fragment is
+ * already active (so the browser will not fire `hashchange`).
+ */
+export const HASH_TARGET_SCROLL_EVENT = "pawtograder:scroll-to-hash-target";
+
+/**
+ * Ask the mounted `useScrollToHashTarget` hook for `targetId` to scroll its target into view.
+ */
+export function requestHashTargetScroll(targetId: string): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent<string>(HASH_TARGET_SCROLL_EVENT, { detail: targetId }));
+}
+
 export type HashScrollOptions = {
   /** How often to look for the target and re-check its position. */
   pollMs?: number;

@@ -47,9 +47,12 @@ describe("staff regrade tables", () => {
     "app/course/[course_id]/manage/assignments/[assignment_id]/regrade-requests/RegradeRequestsTable.tsx"
   ];
 
-  it.each(tables)("%s renders the shared centered cell", (file) => {
+  it.each(tables)("%s renders the shared centered cell for the Student/Group column", (file) => {
     const source = fs.readFileSync(path.join(process.cwd(), file), "utf8");
-    expect(source).toContain("<StudentOrGroupCell");
-    expect(source).not.toContain('<HStack align="flex-start">');
+    const studentColumnMatch = source.match(/id:\s*"student"[\s\S]*?enableColumnFilter/);
+    expect(studentColumnMatch).not.toBeNull();
+    const studentColumn = studentColumnMatch![0];
+    expect(studentColumn).toContain("<StudentOrGroupCell");
+    expect(studentColumn).not.toContain('align="flex-start"');
   });
 });
