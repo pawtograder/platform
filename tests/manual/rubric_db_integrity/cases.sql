@@ -829,19 +829,20 @@ END $$;
 \echo '=== #1403 points_source-only updates skip submissionreviewrecompute ==='
 -- ============================================================================================
 DO $$
-DECLARE v_rubric bigint; v_k bigint;
+DECLARE v_rubric bigint; v_k bigint; v_prev_updated_at timestamptz; v_prev_185_updated_at timestamptz;
 BEGIN
   SELECT id INTO v_rubric FROM public.rubrics WHERE assignment_id = 17;
   SELECT id INTO v_k FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'K';
 
   ALTER TABLE public.submission_comments DISABLE TRIGGER submission_comments_points_source;
-  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id) VALUES
-    (185, v_k, 7, 'legacy check for recompute test', 95),
-    (186, v_k, 3, E'Partial\nlegacy option for recompute test', 96);
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id, updated_at) VALUES
+    (185, v_k, 7, 'legacy check for recompute test', 95, now() - interval '1 hour'),
+    (186, v_k, 3, E'Partial\nlegacy option for recompute test', 96, now() - interval '1 hour');
   ALTER TABLE public.submission_comments ENABLE TRIGGER submission_comments_points_source;
+  SELECT updated_at INTO v_prev_updated_at FROM public.submission_comments WHERE id = 185;
 
-  -- 1. Options-only edit triggers lazy classification (points_source-only UPDATE) and MUST NOT
-  --    invoke _submission_review_recompute_scores() via submissionreviewrecompute().
+  -- 1. Options-only edit triggers lazy classification (points_source-only UPDATE, with
+  --    set_updated_at advancing updated_at) and MUST NOT invoke _submission_review_recompute_scores().
   DELETE FROM public._recomputed;
   PERFORM public.update_rubric_full_with_report(pg_temp.rubric_payload(v_rubric,
     '{"K":{"data":{"options":[{"label":"Partial","points":2},{"label":"Full","points":5}]}}}'::jsonb));
@@ -849,14 +850,19 @@ BEGIN
     'options-only edit classified legacy comment 185 as check');
   PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 186) = 'option',
     'options-only edit classified legacy comment 186 as option');
+  PERFORM pg_temp.ok((SELECT updated_at > v_prev_updated_at FROM public.submission_comments WHERE id = 185),
+    'set_updated_at advanced updated_at during lazy classification');
   PERFORM pg_temp.ok((SELECT count(*) FROM public._recomputed WHERE review_id IN (95, 96)) = 0,
-    'lazy classification (points_source-only update) does NOT invoke submissionreviewrecompute');
+    'lazy classification (points_source + updated_at only) does NOT invoke submissionreviewrecompute');
 
-  -- 2. Direct points_source-only UPDATE skips recompute.
+  -- 2. Direct points_source-only UPDATE skips recompute even as updated_at advances.
+  SELECT updated_at INTO v_prev_185_updated_at FROM public.submission_comments WHERE id = 185;
   DELETE FROM public._recomputed;
   UPDATE public.submission_comments SET points_source = 'custom' WHERE id = 185;
+  PERFORM pg_temp.ok((SELECT updated_at > v_prev_185_updated_at FROM public.submission_comments WHERE id = 185),
+    'set_updated_at advanced updated_at during direct points_source update');
   PERFORM pg_temp.ok((SELECT count(*) FROM public._recomputed WHERE review_id = 95) = 0,
-    'direct points_source-only update skips submissionreviewrecompute');
+    'direct points_source-only update skips submissionreviewrecompute even with updated_at change');
 
   -- 3. Real points UPDATE DOES invoke recompute.
   DELETE FROM public._recomputed;

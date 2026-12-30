@@ -1620,7 +1620,12 @@ COMMENT ON FUNCTION public.enforce_rubric_round_uniqueness() IS
 
 REVOKE ALL ON FUNCTION public.enforce_rubric_round_uniqueness() FROM PUBLIC, anon, authenticated;
 
-CREATE TRIGGER rubrics_enforce_round_uniqueness
+-- Named with a `_z_` prefix so it sorts strictly after `rubrics_keep_place` (PostgreSQL fires
+-- BEFORE triggers in alphabetical order), preserving `rubrics_keep_place`'s SQLSTATE 23514 on
+-- disallowed assignment/round moves while still guarding inserts and any permitted move.
+DROP TRIGGER IF EXISTS rubrics_enforce_round_uniqueness ON public.rubrics;
+DROP TRIGGER IF EXISTS rubrics_z_enforce_round_uniqueness ON public.rubrics;
+CREATE TRIGGER rubrics_z_enforce_round_uniqueness
   BEFORE INSERT OR UPDATE OF assignment_id, review_round ON public.rubrics
   FOR EACH ROW EXECUTE FUNCTION public.enforce_rubric_round_uniqueness();
 
@@ -2437,7 +2442,9 @@ BEGIN
     'submission_file_comments',
     'submission_artifact_comments'
   ) THEN
-    IF (to_jsonb(NEW) - 'points_source') = (to_jsonb(OLD) - 'points_source') THEN
+    -- Exclude updated_at as well: BEFORE UPDATE set_updated_at_on_* triggers advance updated_at
+    -- on every row update, including points_source-only lazy classification updates.
+    IF (to_jsonb(NEW) - 'points_source' - 'updated_at') = (to_jsonb(OLD) - 'points_source' - 'updated_at') THEN
       RETURN NEW;
     END IF;
     v_comment_deleted_at_changed := OLD.deleted_at IS DISTINCT FROM NEW.deleted_at;

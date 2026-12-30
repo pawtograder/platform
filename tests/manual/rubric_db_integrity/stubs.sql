@@ -102,7 +102,8 @@ CREATE TABLE public.submission_comments (
   submission_id bigint, author uuid, released boolean NOT NULL DEFAULT true,
   target_student_profile_id uuid, submission_file_id bigint, line int, submission_artifact_id bigint,
   deleted_at timestamptz, edited_at timestamptz, edited_by uuid,
-  created_at timestamptz NOT NULL DEFAULT now()
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE public.submission_file_comments (LIKE public.submission_comments INCLUDING ALL);
 ALTER TABLE public.submission_file_comments
@@ -184,6 +185,25 @@ RETURNS jsonb LANGUAGE sql STABLE AS $$ SELECT '[]'::jsonb $$;
 CREATE TABLE public._recomputed (review_id bigint);
 CREATE FUNCTION public._submission_review_recompute_scores(p_review_id bigint)
 RETURNS void LANGUAGE sql AS $$ INSERT INTO public._recomputed VALUES (p_review_id) $$;
+
+-- Mirror production's BEFORE UPDATE set_updated_at triggers on all three comment tables
+-- (using clock_timestamp() so updated_at visibly advances even inside a single transaction/DO block).
+CREATE FUNCTION public.set_updated_at()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.updated_at := clock_timestamp();
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER set_updated_at_on_submission_comments
+  BEFORE UPDATE ON public.submission_comments
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+CREATE TRIGGER set_updated_at_on_submission_file_comments
+  BEFORE UPDATE ON public.submission_file_comments
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
+CREATE TRIGGER set_updated_at_on_submission_artifact_comments
+  BEFORE UPDATE ON public.submission_artifact_comments
+  FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 -- Mirror production's AFTER INSERT OR UPDATE recompute triggers on the three comment tables;
 -- 20261229120200 replaces public.submissionreviewrecompute() in place.
