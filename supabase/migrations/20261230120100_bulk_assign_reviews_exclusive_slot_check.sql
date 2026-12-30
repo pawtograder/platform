@@ -371,9 +371,9 @@ BEGIN
         END IF;
 
         -- Concurrent slot coverage (#1205): when p_skip_covered_slots is enabled (CSV imports and
-        -- ordinary gap-filling bulk assigns), verify atomically under the exclusive per-rubric
-        -- advisory lock that no review assignment for this student/group and rubric already covers
-        -- (or overlaps) this slot:
+        -- CLI round-robin allocation), verify atomically under the exclusive per-rubric advisory
+        -- lock that no review assignment for this student/group and rubric already covers (or
+        -- overlaps) this slot:
         --   * whole-rubric draft (v_rubric_part_id IS NULL): any existing review_assignment overlaps.
         --   * specific-part draft: an existing whole-rubric review_assignment (no part rows) or an
         --     existing review_assignment that already links v_rubric_part_id overlaps. Adding an
@@ -826,7 +826,10 @@ review would land on a submission that is not ready to grade (_submission_review
 still ingesting, an upload or pull request without files, a rejected push, an unfinalized exam scan, or a
 newer submission still syncing. The target is the drafted submission, or the submitter''s newest active
 one when the drafted one is inactive. When replacing, such a submission keeps the replaced grader.
-Concurrent CSV slot coverage (#1205): when p_skip_covered_slots is true, holds an exclusive per-rubric
-advisory lock (ordinary callers hold it shared) and skips any draft whose (submission/owner, rubric_part)
-slot is already covered, reporting skipped_already_covered, skipped_already_covered_submission_ids, and
-skipped_already_covered_slots.';
+Concurrent slot coverage (#1205): when p_skip_covered_slots is true (CSV imports and CLI round-robin),
+holds an exclusive per-rubric advisory lock (other callers hold it shared so concurrent writers serialize
+cleanly without changing multi-leader or partial-coverage planner semantics) and skips any draft whose
+(submission/owner, rubric_part) slot is already covered, reporting skipped_already_covered,
+skipped_already_covered_submission_ids, and skipped_already_covered_slots. Also reports draft-level skip
+arrays (skipped_conflict_slots, skipped_unready_slots, skipped_auto_assigned_slots,
+skipped_retarget_removed_slots) alongside the existing *_submission_ids fields.';
