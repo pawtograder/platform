@@ -1,4 +1,5 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { Button } from "@/components/ui/button";
 import { IndividualScores, SubmissionWithGraderResultsAndFiles } from "@/utils/supabase/DatabaseTypes";
@@ -2032,7 +2033,9 @@ function RubricView({
             only ever have their own self-review, so they keep the single Review Task box. */}
         {isGraderOrInstructor && <SubmissionReviewAssignments submissionId={submission.id} />}
         {!isGraderOrInstructor && reviewAssignment === undefined && activeReviewAssignmentId && (
-          <Skeleton height="100px" />
+          <LoadingRegion label="Loading review task…" announce={false}>
+            <Skeleton height="100px" />
+          </LoadingRegion>
         )}
         {!isGraderOrInstructor && activeReviewAssignmentId && reviewAssignment && (
           <Box mb={2} p={2} borderWidth="1px" borderRadius="md" borderColor="border.default">

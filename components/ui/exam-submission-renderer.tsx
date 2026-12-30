@@ -1,5 +1,6 @@
 "use client";
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { SubmissionArtifact } from "@/utils/supabase/DatabaseTypes";
 import { createClient } from "@/utils/supabase/client";
 import { cropAspect, cropDisplayWidth } from "@/lib/exam/regionMath";
@@ -146,7 +147,13 @@ export default function ExamSubmissionRenderer({
   if (!data || data.format !== "exam_v1") {
     return <Text color="fg.muted">Unsupported exam artifact.</Text>;
   }
-  if (loading) return <Spinner />;
+  if (loading) {
+    return (
+      <LoadingRegion label="Loading exam pages…">
+        <Spinner />
+      </LoadingRegion>
+    );
+  }
 
   return (
     <VStack align="stretch" gap={4}>

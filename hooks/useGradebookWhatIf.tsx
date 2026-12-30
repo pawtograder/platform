@@ -1,3 +1,4 @@
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { GradebookColumn, GradebookColumnStudent, GradebookColumnWithEntries } from "@/utils/supabase/DatabaseTypes";
 import { all, create, FunctionNode, MathNode } from "mathjs";
 import { minimatch } from "minimatch";
@@ -976,7 +977,11 @@ export function GradebookWhatIfProvider({
     gradebookController.readyPromise.then(() => setIsReady(true));
   }, [gradebookController]);
   if (!isReady) {
-    return <Spinner />;
+    return (
+      <LoadingRegion label="Loading gradebook…">
+        <Spinner />
+      </LoadingRegion>
+    );
   }
 
   return (

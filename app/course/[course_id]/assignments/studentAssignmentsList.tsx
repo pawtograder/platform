@@ -1,4 +1,5 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { repoWebUrl, useForgejoInstanceUrl } from "@/hooks/useForgejoInstanceUrl";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import LinkAccount from "@/components/github/link-account";
@@ -360,8 +361,10 @@ export default function StudentAssignmentsList() {
           {isLoading && (
             <Table.Row>
               <Table.Cell colSpan={5}>
-                <Skeleton height="20px" />
-                <Skeleton height="20px" />
+                <LoadingRegion label="Loading upcoming assignments…">
+                  <Skeleton height="20px" />
+                  <Skeleton height="20px" />
+                </LoadingRegion>
               </Table.Cell>
             </Table.Row>
           )}
@@ -449,8 +452,10 @@ export default function StudentAssignmentsList() {
           {isLoading && (
             <Table.Row>
               <Table.Cell colSpan={5}>
-                <Skeleton height="20px" />
-                <Skeleton height="20px" />
+                <LoadingRegion label="Loading past assignments…" announce={false}>
+                  <Skeleton height="20px" />
+                  <Skeleton height="20px" />
+                </LoadingRegion>
               </Table.Cell>
             </Table.Row>
           )}

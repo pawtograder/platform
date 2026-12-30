@@ -1,5 +1,6 @@
 "use client";
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { useSubmissionLanding } from "@/components/submissions/submission-landing-context";
 import { useSubmissionMaybe } from "@/hooks/useSubmission";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
@@ -41,5 +42,9 @@ export default function SubmissionsView() {
     router.replace(redirectUrl);
   }, [router, course_id, assignment_id, submissions_id, searchParams, submission, ready, targetPage, superseded]);
 
-  return <div></div>;
+  return (
+    <div>
+      <LoadingRegion label="Loading submission…" />
+    </div>
+  );
 }
