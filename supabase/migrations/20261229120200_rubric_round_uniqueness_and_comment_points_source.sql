@@ -1600,7 +1600,7 @@ BEGIN
     FROM public.rubrics r
     WHERE r.assignment_id = NEW.assignment_id
       AND r.review_round = NEW.review_round
-      AND (TG_OP = 'INSERT' OR r.id <> NEW.id)
+      AND r.id <> NEW.id
   ) THEN
     RAISE EXCEPTION 'duplicate key value violates unique constraint "rubrics_assignment_id_review_round_key"'
       USING ERRCODE = 'unique_violation',
@@ -1616,17 +1616,17 @@ END;
 $function$;
 
 COMMENT ON FUNCTION public.enforce_rubric_round_uniqueness() IS
-  'BEFORE INSERT/UPDATE OF assignment_id, review_round trigger on public.rubrics: enforces one rubric per (assignment_id, review_round) even when legacy duplicates are excluded from rubrics_assignment_id_review_round_key, preventing legacy rows from moving into other groups or allowing new inserts after a keeper is deleted (#1402).';
+  'AFTER INSERT/UPDATE OF assignment_id, review_round trigger on public.rubrics: enforces one rubric per (assignment_id, review_round) even when legacy duplicates are excluded from rubrics_assignment_id_review_round_key, preventing legacy rows from moving into other groups or allowing new inserts after a keeper is deleted (#1402). Runs AFTER so RLS WITH CHECK (42501) and BEFORE triggers like rubrics_keep_place (23514) always run first.';
 
 REVOKE ALL ON FUNCTION public.enforce_rubric_round_uniqueness() FROM PUBLIC, anon, authenticated;
 
--- Named with a `_z_` prefix so it sorts strictly after `rubrics_keep_place` (PostgreSQL fires
--- BEFORE triggers in alphabetical order), preserving `rubrics_keep_place`'s SQLSTATE 23514 on
--- disallowed assignment/round moves while still guarding inserts and any permitted move.
+-- AFTER trigger so both RLS WITH CHECK policies (SQLSTATE 42501) and BEFORE triggers such as
+-- rubrics_keep_place (SQLSTATE 23514) run first, while legitimate inserts and permitted moves
+-- that collide with any existing rubric (including legacy duplicates) still fail with 23505.
 DROP TRIGGER IF EXISTS rubrics_enforce_round_uniqueness ON public.rubrics;
 DROP TRIGGER IF EXISTS rubrics_z_enforce_round_uniqueness ON public.rubrics;
 CREATE TRIGGER rubrics_z_enforce_round_uniqueness
-  BEFORE INSERT OR UPDATE OF assignment_id, review_round ON public.rubrics
+  AFTER INSERT OR UPDATE OF assignment_id, review_round ON public.rubrics
   FOR EACH ROW EXECUTE FUNCTION public.enforce_rubric_round_uniqueness();
 
 -- =============================================================================================

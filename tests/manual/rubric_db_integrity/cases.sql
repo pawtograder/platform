@@ -936,3 +936,40 @@ BEGIN
     PERFORM pg_temp.ok(true, 'insert next to a moved legacy duplicate is refused');
   END;
 END $$;
+
+-- ============================================================================================
+\echo '=== #1402 RLS WITH CHECK (42501) runs before the AFTER uniqueness trigger (23505) ==='
+-- ============================================================================================
+BEGIN;
+  GRANT INSERT, SELECT ON public.rubrics TO authenticated;
+  GRANT USAGE, SELECT ON SEQUENCE public.rubrics_id_seq TO authenticated;
+  ALTER TABLE public.rubrics ENABLE ROW LEVEL SECURITY;
+  CREATE POLICY test_deny_insert ON public.rubrics FOR INSERT TO authenticated WITH CHECK (false);
+  SET LOCAL ROLE authenticated;
+
+  DO $$
+  DECLARE v_state text;
+  BEGIN
+    -- Occupied non-legacy group (assignment 4, grading-review has rubric 401): must raise 42501, not 23505.
+    BEGIN
+      INSERT INTO public.rubrics (name, assignment_id, class_id, review_round)
+      VALUES ('unauth dup non-legacy', 4, 1, 'grading-review');
+      PERFORM pg_temp.ok(false, 'unauthorized insert into occupied round raises 42501 (RLS), not 23505');
+    EXCEPTION WHEN OTHERS THEN
+      v_state := SQLSTATE;
+      PERFORM pg_temp.ok(v_state = '42501',
+        'unauthorized insert into occupied round raises 42501 (RLS), not 23505');
+    END;
+
+    -- Occupied legacy-only group (assignment 2, meta-grading-review has only legacy 201): must also raise 42501.
+    BEGIN
+      INSERT INTO public.rubrics (name, assignment_id, class_id, review_round)
+      VALUES ('unauth dup legacy-only', 2, 1, 'meta-grading-review');
+      PERFORM pg_temp.ok(false, 'unauthorized insert into legacy-only round raises 42501 (RLS), not 23505');
+    EXCEPTION WHEN OTHERS THEN
+      v_state := SQLSTATE;
+      PERFORM pg_temp.ok(v_state = '42501',
+        'unauthorized insert into legacy-only round raises 42501 (RLS), not 23505');
+    END;
+  END $$;
+ROLLBACK;

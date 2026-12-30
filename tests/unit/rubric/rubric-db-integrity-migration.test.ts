@@ -106,19 +106,18 @@ describe("#1402 one rubric per (assignment, review round)", () => {
     expect(sql).not.toMatch(/DELETE FROM public\.rubrics\b/);
   });
 
-  test("a trigger restricts legacy duplicate exclusions to their original groups and sorts after rubrics_keep_place", () => {
+  test("an AFTER trigger restricts legacy duplicate exclusions without preempting RLS (42501) or rubrics_keep_place (23514)", () => {
     const fn = functionBody(sql, "enforce_rubric_round_uniqueness");
     expect(fn).toContain("SECURITY DEFINER");
     expect(fn).toContain("SET search_path = ''");
     expect(fn).toContain("pg_catalog.pg_advisory_xact_lock(");
+    expect(fn).toContain("AND r.id <> NEW.id");
     expect(fn).toContain("CONSTRAINT = 'rubrics_assignment_id_review_round_key'");
     const triggerMatch = sql.match(
-      /CREATE TRIGGER (\w+)\n {2}BEFORE INSERT OR UPDATE OF assignment_id, review_round ON public\.rubrics\n {2}FOR EACH ROW EXECUTE FUNCTION public\.enforce_rubric_round_uniqueness\(\);/
+      /CREATE TRIGGER (\w+)\n {2}AFTER INSERT OR UPDATE OF assignment_id, review_round ON public\.rubrics\n {2}FOR EACH ROW EXECUTE FUNCTION public\.enforce_rubric_round_uniqueness\(\);/
     );
     expect(triggerMatch).not.toBeNull();
     const triggerName = triggerMatch![1];
-    // PostgreSQL runs BEFORE triggers in alphabetical order; must sort strictly after rubrics_keep_place
-    // so rubrics_keep_place continues to raise SQLSTATE 23514 for disallowed moves.
     expect(triggerName > "rubrics_keep_place").toBe(true);
   });
 });
