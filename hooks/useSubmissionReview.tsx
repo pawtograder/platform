@@ -6,6 +6,7 @@ import {
   useRegradeRequest,
   useReviewAssignment,
   useReviewAssignmentRubricParts,
+  useRubricCheck,
   useRubricChecksByRubric,
   useRubricCriteria,
   useRubricCriteriaByRubric,
@@ -20,7 +21,7 @@ import {
   useSubmissionReviews,
   useWritableSubmissionReviews
 } from "./useSubmission";
-import { useIsOrphanedRegradeRequest, useRegradeRequestRubricCheck } from "@/hooks/useOrphanedRegradeRequest";
+import { useIsOrphanedRegradeRequest, useRegradeRequestRubricCheckId } from "@/hooks/useOrphanedRegradeRequest";
 import { useNavigationProgress } from "@/components/ui/navigation-progress";
 import { useCapabilityOnceLoaded, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembersLoadState } from "@/hooks/useCourseController";
@@ -119,18 +120,31 @@ function RegradeHashReviewScopeGuard({
 }) {
   const router = useRouter();
   const regradeRequest = useRegradeRequest(regradeRequestId);
-  const targetRequest = regradeRequest?.submission_id === submissionId ? regradeRequest : undefined;
+  // Guard every hop against stale intermediate values from `useTableControllerValueById` across renders.
+  const targetRequest =
+    regradeRequest?.id === regradeRequestId && regradeRequest.submission_id === submissionId
+      ? regradeRequest
+      : undefined;
   const isOrphaned = useIsOrphanedRegradeRequest(targetRequest);
-  const rubricCheck = useRegradeRequestRubricCheck(targetRequest);
-  const rubricCriteria = useRubricCriteria(rubricCheck?.rubric_criteria_id);
+  const resolvedCheckId = useRegradeRequestRubricCheckId(targetRequest);
+  const rubricCheckRaw = useRubricCheck(resolvedCheckId);
+  const rubricCheck = resolvedCheckId != null && rubricCheckRaw?.id === resolvedCheckId ? rubricCheckRaw : undefined;
+  const rubricCriteriaRaw = useRubricCriteria(rubricCheck?.rubric_criteria_id);
+  const rubricCriteria =
+    rubricCheck?.rubric_criteria_id != null && rubricCriteriaRaw?.id === rubricCheck.rubric_criteria_id
+      ? rubricCriteriaRaw
+      : undefined;
   const assignedRubricParts = useReviewAssignmentRubricParts(activeReviewAssignment.id);
+  const matchingAssignedPartIds = assignedRubricParts
+    .filter((part) => part.review_assignment_id === activeReviewAssignment.id)
+    .map((part) => part.rubric_part_id);
 
   const shouldWiden =
     isReady &&
     !isOrphaned &&
     isRegradeRequestOutsideReviewAssignment({
       reviewAssignmentRubricId: activeReviewAssignment.rubric_id,
-      assignedRubricPartIds: assignedRubricParts.map((part) => part.rubric_part_id),
+      assignedRubricPartIds: matchingAssignedPartIds,
       checkRubricId: rubricCheck?.rubric_id,
       checkRubricPartId: rubricCriteria?.rubric_part_id
     });
@@ -506,6 +520,7 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     <SubmissionReviewContext.Provider value={value}>
       {hashRegradeRequestId !== null && activeReviewAssignmentForGuard && submission?.id != null && (
         <RegradeHashReviewScopeGuard
+          key={`${hashRegradeRequestId}:${activeReviewAssignmentForGuard.id}`}
           regradeRequestId={hashRegradeRequestId}
           submissionId={submission.id}
           activeReviewAssignment={activeReviewAssignmentForGuard}

@@ -9,7 +9,7 @@
  *   (`ignore_review=true`, remembering the assignment) while keeping the hash.
  */
 import React from "react";
-import { render } from "@testing-library/react";
+import { act, render } from "@testing-library/react";
 
 const mockReplace = jest.fn();
 const mockPush = jest.fn();
@@ -39,12 +39,15 @@ let mockAssignedPartIds: number[] = [];
 let mockRegradeRequests: Record<number, MockRegradeRequest> = {};
 const mockChecks: Record<number, { id: number; rubric_id: number; rubric_criteria_id: number }> = {
   3: { id: 3, rubric_id: 1, rubric_criteria_id: 300 },
-  4: { id: 4, rubric_id: 1, rubric_criteria_id: 400 }
+  4: { id: 4, rubric_id: 1, rubric_criteria_id: 400 },
+  5: { id: 5, rubric_id: 2, rubric_criteria_id: 500 }
 };
 const mockCriteria: Record<number, { id: number; rubric_id: number; rubric_part_id: number }> = {
   300: { id: 300, rubric_id: 1, rubric_part_id: 30 },
-  400: { id: 400, rubric_id: 1, rubric_part_id: 40 }
+  400: { id: 400, rubric_id: 1, rubric_part_id: 40 },
+  500: { id: 500, rubric_id: 2, rubric_part_id: 50 }
 };
+let staleCriteriaOverride: { id: number; rubric_id: number; rubric_part_id: number } | undefined;
 let mockFileComments: Record<number, { id: number; rubric_check_id: number | null; deleted_at: string | null }> = {};
 
 jest.mock("@/hooks/useAssignment", () => ({
@@ -58,7 +61,8 @@ jest.mock("@/hooks/useAssignment", () => ({
   useReviewAssignmentRubricParts: (id: number | null | undefined) =>
     id == null ? [] : mockAssignedPartIds.map((rubric_part_id) => ({ review_assignment_id: id, rubric_part_id })),
   useRubricCheck: (id: number | null | undefined) => (id == null ? undefined : mockChecks[id]),
-  useRubricCriteria: (id: number | null | undefined) => (id == null ? undefined : mockCriteria[id]),
+  useRubricCriteria: (id: number | null | undefined) =>
+    staleCriteriaOverride ?? (id == null ? undefined : mockCriteria[id]),
   useRubricChecksByRubric: () => [],
   useRubricCriteriaByRubric: () => [],
   useRubricById: () => undefined,
@@ -100,6 +104,7 @@ describe("SubmissionReviewProvider review auto-selection", () => {
     mockAssignedPartIds = [];
     mockRegradeRequests = {};
     mockFileComments = {};
+    staleCriteriaOverride = undefined;
   });
 
   afterEach(() => {
@@ -253,6 +258,35 @@ describe("SubmissionReviewProvider review auto-selection", () => {
 
       expect(mockReplace).toHaveBeenCalledTimes(1);
       expect(mockReplace).toHaveBeenCalledWith(`${mockPathname}?review_assignment_id=12#regrade-request-555`);
+    });
+
+    it("does not spuriously widen when switching requests with stale intermediate criterion lookups", () => {
+      // Request 554 is on another rubric (rubric 2, criterion 500, part 50); request 555 is on the
+      // assigned part (rubric 1, criterion 300, part 30). Even if useRubricCriteria temporarily
+      // returns the previous criterion (500, part 50) for a render after switching to #555,
+      // keying the guard and verifying rubricCriteria.id === rubricCheck.rubric_criteria_id
+      // prevents pairing rubric 1 with part 50 and spuriously widening to Full Rubric.
+      mockSearch = "review_assignment_id=12";
+      mockRegradeRequests = {
+        554: { id: 554, submission_id: 99, rubric_check_id: 5 },
+        555: { id: 555, submission_id: 99, rubric_check_id: 3 }
+      };
+      window.history.replaceState(null, "", `${mockPathname}?${mockSearch}#regrade-request-554`);
+
+      render(
+        <SubmissionReviewProvider>
+          <div />
+        </SubmissionReviewProvider>
+      );
+      expect(mockReplace).not.toHaveBeenCalled();
+
+      // Switch to #555 while useRubricCriteria still returns stale criterion 500 (part 50).
+      staleCriteriaOverride = mockCriteria[500];
+      window.history.replaceState(null, "", `${mockPathname}?${mockSearch}#regrade-request-555`);
+      act(() => {
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+      });
+      expect(mockReplace).not.toHaveBeenCalled();
     });
   });
 });

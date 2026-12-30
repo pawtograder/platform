@@ -7,7 +7,19 @@ export function useRegradeRequestBackingComment(request: RegradeRequest | null |
   const fileComment = useSubmissionFileComment(request?.submission_file_comment_id ?? null);
   const submissionComment = useSubmissionComment(request?.submission_comment_id ?? null);
   const artifactComment = useSubmissionArtifactComment(request?.submission_artifact_comment_id ?? null);
-  return fileComment ?? submissionComment ?? artifactComment;
+  const matchingFileComment =
+    request?.submission_file_comment_id != null && fileComment?.id === request.submission_file_comment_id
+      ? fileComment
+      : undefined;
+  const matchingSubmissionComment =
+    request?.submission_comment_id != null && submissionComment?.id === request.submission_comment_id
+      ? submissionComment
+      : undefined;
+  const matchingArtifactComment =
+    request?.submission_artifact_comment_id != null && artifactComment?.id === request.submission_artifact_comment_id
+      ? artifactComment
+      : undefined;
+  return matchingFileComment ?? matchingSubmissionComment ?? matchingArtifactComment;
 }
 
 /**

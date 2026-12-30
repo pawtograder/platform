@@ -264,4 +264,39 @@ describe("useScrollToHashTarget", () => {
     fireEvent.click(viewLink);
     expect(onScroll).toHaveBeenCalledTimes(2);
   });
+
+  it("scrolls only the canonical first element when duplicate elements share the same targetId", () => {
+    const onScrollFirst = jest.fn();
+    const onScrollDuplicate = jest.fn();
+    window.history.replaceState(null, "", `${mockPathname}#regrade-request-555`);
+
+    render(
+      <>
+        <HashTarget id="regrade-request-555" onScroll={onScrollFirst} getTop={() => 200} />
+        <HashTarget id="regrade-request-555" onScroll={onScrollDuplicate} getTop={() => 900} />
+      </>
+    );
+
+    // Only the canonical (first connected) element scrolls and owns the settle timer.
+    expect(onScrollFirst).toHaveBeenCalledTimes(1);
+    expect(onScrollDuplicate).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(1);
+
+    // Advancing through the settle window never triggers a competing scroll on the duplicate.
+    jest.advanceTimersByTime(1500);
+    expect(onScrollFirst).toHaveBeenCalledTimes(1);
+    expect(onScrollDuplicate).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+
+    // Repeat scroll requests and hashchange still only scroll the canonical first element.
+    requestHashTargetScroll("regrade-request-555");
+    expect(onScrollFirst).toHaveBeenCalledTimes(2);
+    expect(onScrollDuplicate).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(1);
+
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(onScrollFirst).toHaveBeenCalledTimes(3);
+    expect(onScrollDuplicate).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(1);
+  });
 });
