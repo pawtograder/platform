@@ -1,4 +1,9 @@
 export { valOrNull, valOrUndefined } from "@/lib/rubric/nullish";
+export {
+  getLinkedRubricIdForRound,
+  pickPreferredRubricForRound,
+  type AssignmentRubricLinks
+} from "@/lib/rubric/preferredRubric";
 export { rubricCheckDataOrThrow } from "@/lib/rubric/validate";
 export {
   HydratedRubricToYamlRubric,

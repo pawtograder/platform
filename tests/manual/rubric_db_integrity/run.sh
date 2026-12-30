@@ -19,15 +19,27 @@ DIR=tests/manual/rubric_db_integrity
 MIGRATION=${RUBRIC_MIGRATION:-supabase/migrations/20261229120200_rubric_round_uniqueness_and_comment_points_source.sql}
 OLD=supabase/migrations/20261217060000_rubric_check_delete_regrade_visibility.sql
 DB=rubric_db_integrity_$$
+DB_AUTO=rubric_db_integrity_auto_$$
 
 psql -qX -d postgres -c "create database $DB" >/dev/null
-trap 'psql -qX -d postgres -c "drop database if exists $DB" >/dev/null' EXIT
+psql -qX -d postgres -c "create database $DB_AUTO" >/dev/null
+trap 'psql -qX -d postgres -c "drop database if exists $DB" >/dev/null; psql -qX -d postgres -c "drop database if exists $DB_AUTO" >/dev/null' EXIT
 run() { psql -qX -v ON_ERROR_STOP=1 -d "$DB" "$@"; }
 
 run -f "$DIR/stubs.sql" >/dev/null
 run -f "$DIR/legacy_duplicates.sql" >/dev/null
 echo "--- applying $MIGRATION (single transaction, as migrate.sh does)"
 run --single-transaction -f "$MIGRATION" 2>&1 | grep -E "WARNING|ERROR" || true
+
+echo "--- applying $MIGRATION (autocommit, as supabase start does)"
+psql -qX -v ON_ERROR_STOP=1 -d "$DB_AUTO" -f "$DIR/stubs.sql" >/dev/null
+psql -qX -v ON_ERROR_STOP=1 -d "$DB_AUTO" -f "$DIR/legacy_duplicates.sql" >/dev/null
+auto_out=$(psql -qX -v ON_ERROR_STOP=1 -d "$DB_AUTO" -f "$MIGRATION" 2>&1) || {
+  echo "FAIL autocommit migration failed (e.g. bare LOCK TABLE outside DO block):"
+  echo "$auto_out"
+  exit 1
+}
+echo "$auto_out" | grep -E "WARNING|ERROR" || true
 
 if [[ "${1:-}" == "--baseline" ]]; then
   echo "--- BASELINE: restoring update_rubric_full_with_report from $OLD"
@@ -57,6 +69,7 @@ if [[ "$count" == "1" ]]; then
 else
   out+=$'\nWARNING:  FAIL race leaves exactly one code-walk rubric (found '"$count"')'
 fi
+out+=$'\nNOTICE:  PASS migration applies cleanly in autocommit mode (LOCK TABLE inside DO block)'
 
 sed -E 's/^psql:[^ ]+ //' <<<"$out" | grep -E "^(NOTICE|WARNING|ERROR):  " | sed -E 's/^(NOTICE|WARNING):  //'
 pass=$(grep -c "PASS " <<<"$out" || true)

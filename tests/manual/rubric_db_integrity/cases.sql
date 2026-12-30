@@ -585,3 +585,205 @@ BEGIN
   PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 141) = '6/check',
     '"Not enough detail" follows the fallback to 6');
 END $$;
+
+-- ============================================================================================
+\echo '=== #1403 regrade adjudicated at the fallback value (new & legacy) survives a fallback change ==='
+-- ============================================================================================
+DO $$
+DECLARE
+  v_rubric bigint;
+  v_k bigint;
+  v_staff uuid := '00000000-0000-0000-0000-0000000000aa';
+  v_req_res_sc bigint;
+  v_req_res_sfc bigint;
+  v_req_res_sac bigint;
+  v_req_cls_sc bigint;
+  v_req_pts_sc bigint;
+  v_req_leg_res bigint;
+  v_req_leg_esc bigint;
+  v_req_leg_cls bigint;
+  v_req_leg_open bigint;
+  v_req_leg_del bigint;
+BEGIN
+  PERFORM public.update_rubric_full_with_report(
+    '{"class_id":1,"assignment_id":15,"review_round":"grading-review","name":"g15","parts":[
+       {"name":"P","criteria":[{"name":"C","checks":[
+         {"name":"K","points":5,"data":{"options":[{"label":"Partial","points":3}]}}]}]}]}'::jsonb);
+  SELECT id INTO v_rubric FROM public.rubrics WHERE assignment_id = 15;
+  SELECT id INTO v_k FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'K';
+
+  INSERT INTO public.submissions (id, profile_id) VALUES (150, '00000000-0000-0000-0000-0000000000cc');
+
+  -- Post-migration check-sourced comments at fallback = 5.
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id, submission_id, points_source) VALUES
+    (151, v_k, 5, 'check fallback', 92, 150, 'check'),
+    (154, v_k, 5, 'check fallback closed', 92, 150, 'check'),
+    (155, v_k, 5, 'check fallback points-edit', 92, 150, 'check'),
+    (159, v_k, 5, 'untouched fallback control', 92, 150, 'check');
+  INSERT INTO public.submission_file_comments (id, rubric_check_id, points, comment, submission_review_id, submission_id, points_source) VALUES
+    (152, v_k, 5, 'file fallback', 92, 150, 'check');
+  INSERT INTO public.submission_artifact_comments (id, rubric_check_id, points, comment, submission_review_id, submission_id, points_source) VALUES
+    (153, v_k, 5, 'artifact fallback', 92, 150, 'check');
+
+  -- Create opened regrade requests and resolve/close them AT 5 (= current fallback, unchanged points!).
+  INSERT INTO public.submission_regrade_requests (rubric_check_id, submission_id, assignment_id, class_id, submission_review_id, submission_comment_id, status)
+  VALUES (v_k, 150, 15, 1, 92, 151, 'opened') RETURNING id INTO v_req_res_sc;
+  UPDATE public.submission_comments SET regrade_request_id = v_req_res_sc WHERE id = 151;
+
+  INSERT INTO public.submission_regrade_requests (rubric_check_id, submission_id, assignment_id, class_id, submission_review_id, submission_file_comment_id, status)
+  VALUES (v_k, 150, 15, 1, 92, 152, 'opened') RETURNING id INTO v_req_res_sfc;
+  UPDATE public.submission_file_comments SET regrade_request_id = v_req_res_sfc WHERE id = 152;
+
+  INSERT INTO public.submission_regrade_requests (rubric_check_id, submission_id, assignment_id, class_id, submission_review_id, submission_artifact_comment_id, status)
+  VALUES (v_k, 150, 15, 1, 92, 153, 'opened') RETURNING id INTO v_req_res_sac;
+  UPDATE public.submission_artifact_comments SET regrade_request_id = v_req_res_sac WHERE id = 153;
+
+  INSERT INTO public.submission_regrade_requests (rubric_check_id, submission_id, assignment_id, class_id, submission_review_id, submission_comment_id, status)
+  VALUES (v_k, 150, 15, 1, 92, 154, 'opened') RETURNING id INTO v_req_cls_sc;
+  UPDATE public.submission_comments SET regrade_request_id = v_req_cls_sc WHERE id = 154;
+
+  INSERT INTO public.submission_regrade_requests (rubric_check_id, submission_id, assignment_id, class_id, submission_review_id, submission_comment_id, status, resolved_points)
+  VALUES (v_k, 150, 15, 1, 92, 155, 'resolved', 5) RETURNING id INTO v_req_pts_sc;
+  UPDATE public.submission_comments SET regrade_request_id = v_req_pts_sc WHERE id = 155;
+
+  PERFORM public.update_regrade_request_status(v_req_res_sc, 'resolved', v_staff, 5, NULL);
+  PERFORM public.update_regrade_request_status(v_req_res_sfc, 'resolved', v_staff, 5, NULL);
+  PERFORM public.update_regrade_request_status(v_req_res_sac, 'resolved', v_staff, 5, NULL);
+  PERFORM public.update_regrade_request_status(v_req_cls_sc, 'closed', v_staff, NULL, 5);
+  PERFORM public.update_regrade_request_points(v_req_pts_sc, v_staff, 5, NULL);
+
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 151) = 'custom',
+    'update_regrade_request_status(resolved) at fallback 5 -> custom on submission_comments');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_file_comments WHERE id = 152) = 'custom',
+    'update_regrade_request_status(resolved) at fallback 5 -> custom on submission_file_comments');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_artifact_comments WHERE id = 153) = 'custom',
+    'update_regrade_request_status(resolved) at fallback 5 -> custom on submission_artifact_comments');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 154) = 'custom',
+    'update_regrade_request_status(closed) at fallback 5 -> custom');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 155) = 'custom',
+    'update_regrade_request_points at unchanged fallback 5 -> custom');
+
+  -- Pre-migration legacy comments (points_source IS NULL) with equal-to-fallback regrades.
+  INSERT INTO public.submission_regrade_requests (rubric_check_id, submission_id, assignment_id, class_id, submission_review_id, status, resolved_points, resolution_reason)
+  VALUES (v_k, 150, 15, 1, 92, 'resolved', 5, 'grader') RETURNING id INTO v_req_leg_res;
+  INSERT INTO public.submission_regrade_requests (rubric_check_id, submission_id, assignment_id, class_id, submission_review_id, status, resolved_points, resolution_reason)
+  VALUES (v_k, 150, 15, 1, 92, 'escalated', 5, 'grader') RETURNING id INTO v_req_leg_esc;
+  INSERT INTO public.submission_regrade_requests (rubric_check_id, submission_id, assignment_id, class_id, submission_review_id, status, closed_points, resolution_reason)
+  VALUES (v_k, 150, 15, 1, 92, 'closed', 5, NULL) RETURNING id INTO v_req_leg_cls;
+  INSERT INTO public.submission_regrade_requests (rubric_check_id, submission_id, assignment_id, class_id, submission_review_id, status)
+  VALUES (v_k, 150, 15, 1, 92, 'opened') RETURNING id INTO v_req_leg_open;
+  INSERT INTO public.submission_regrade_requests (rubric_check_id, submission_id, assignment_id, class_id, submission_review_id, status, resolved_points, resolution_reason)
+  VALUES (v_k, 150, 15, 1, 92, 'resolved', 5, 'comment_deleted') RETURNING id INTO v_req_leg_del;
+
+  ALTER TABLE public.submission_comments DISABLE TRIGGER submission_comments_points_source;
+  ALTER TABLE public.submission_file_comments DISABLE TRIGGER submission_file_comments_points_source;
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id, regrade_request_id) VALUES
+    (156, v_k, 5, 'legacy resolved at fallback', 92, v_req_leg_res),
+    (157, v_k, 5, 'legacy escalated at fallback', 92, v_req_leg_esc),
+    (158, v_k, 5, 'legacy closed (null reason) at fallback', 92, v_req_leg_cls),
+    (160, v_k, 5, 'legacy opened (unadjudicated) at fallback', 92, v_req_leg_open),
+    (161, v_k, 5, 'legacy comment_deleted auto-resolved', 92, v_req_leg_del);
+  INSERT INTO public.submission_file_comments (id, rubric_check_id, points, comment, submission_review_id, regrade_request_id) VALUES
+    (162, v_k, 5, 'legacy file resolved at fallback', 92, v_req_leg_res);
+  ALTER TABLE public.submission_comments ENABLE TRIGGER submission_comments_points_source;
+  ALTER TABLE public.submission_file_comments ENABLE TRIGGER submission_file_comments_points_source;
+
+  -- Now change fallback 5 -> 7: adjudicated regrades (both new & legacy) must stay at 5!
+  PERFORM public.update_rubric_full_with_report(pg_temp.rubric_payload(v_rubric, '{"K":{"points":7}}'::jsonb));
+
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 151) = '5/custom',
+    'fallback 5 -> 7 keeps resolved regrade comment at 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_file_comments WHERE id = 152) = '5/custom',
+    'fallback 5 -> 7 keeps resolved regrade file comment at 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_artifact_comments WHERE id = 153) = '5/custom',
+    'fallback 5 -> 7 keeps resolved regrade artifact comment at 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 154) = '5/custom',
+    'fallback 5 -> 7 keeps closed regrade comment at 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 155) = '5/custom',
+    'fallback 5 -> 7 keeps update_regrade_request_points comment at 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 156) = '5/custom',
+    'fallback 5 -> 7 classifies legacy resolved regrade as custom and keeps 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 157) = '5/custom',
+    'fallback 5 -> 7 classifies legacy escalated regrade as custom and keeps 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 158) = '5/custom',
+    'fallback 5 -> 7 classifies legacy closed regrade (null reason) as custom and keeps 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_file_comments WHERE id = 162) = '5/custom',
+    'fallback 5 -> 7 classifies legacy file resolved regrade as custom and keeps 5');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 160) = '7/check',
+    'fallback 5 -> 7 classifies unadjudicated opened regrade as check and moves it to 7');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 161) = '7/check',
+    'fallback 5 -> 7 does not treat comment_deleted auto-resolve as adjudicated');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 159) = '7/check',
+    'control: untouched fallback comment moves to 7');
+END $$;
+
+-- ============================================================================================
+\echo '=== #1403 NULL check-associated points stay NULL across fallback edits ==='
+-- ============================================================================================
+DO $$
+DECLARE v_rubric bigint; v_k bigint;
+BEGIN
+  PERFORM public.update_rubric_full_with_report(
+    '{"class_id":1,"assignment_id":16,"review_round":"grading-review","name":"g16","parts":[
+       {"name":"P","criteria":[{"name":"C","checks":[
+         {"name":"K","points":5,"data":{"options":[{"label":"Full","points":5}]}}]}]}]}'::jsonb);
+  SELECT id INTO v_rubric FROM public.rubrics WHERE assignment_id = 16;
+  SELECT id INTO v_k FROM public.rubric_checks WHERE rubric_id = v_rubric AND name = 'K';
+
+  -- Post-migration unscored check-associated annotations (both unstated and erroneously stating 'check').
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id, points_source) VALUES
+    (171, v_k, NULL, 'unscored annotation', 93, NULL),
+    (172, v_k, NULL, 'unscored claiming check', 93, 'check'),
+    (176, v_k, 5, 'scored then cleared', 93, 'check'),
+    (177, v_k, 5, 'control scored fallback', 93, 'check');
+  INSERT INTO public.submission_file_comments (id, rubric_check_id, points, comment, submission_review_id) VALUES
+    (173, v_k, NULL, 'autograder unscored file annotation', 93);
+  INSERT INTO public.submission_artifact_comments (id, rubric_check_id, points, comment, submission_review_id) VALUES
+    (174, v_k, NULL, 'unscored artifact annotation', 93);
+
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 171) IS NULL,
+    'insert with check and NULL points -> points_source NULL');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 172) IS NULL,
+    'insert with check, NULL points, stated check -> points_source NULL');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_file_comments WHERE id = 173) IS NULL,
+    'file comment with check and NULL points -> points_source NULL');
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_artifact_comments WHERE id = 174) IS NULL,
+    'artifact comment with check and NULL points -> points_source NULL');
+
+  -- Clearing points to NULL clears points_source to NULL.
+  UPDATE public.submission_comments SET points = NULL WHERE id = 176;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 176) IS NULL,
+    'updating points to NULL clears points_source to NULL');
+
+  -- Pre-migration legacy row with check, NULL points, NULL points_source.
+  ALTER TABLE public.submission_comments DISABLE TRIGGER submission_comments_points_source;
+  INSERT INTO public.submission_comments (id, rubric_check_id, points, comment, submission_review_id) VALUES
+    (175, v_k, NULL, 'legacy unscored check annotation', 93);
+  ALTER TABLE public.submission_comments ENABLE TRIGGER submission_comments_points_source;
+
+  -- Fallback 5 -> 9: NONE of the NULL-point comments may gain a score!
+  PERFORM public.update_rubric_full_with_report(pg_temp.rubric_payload(v_rubric, '{"K":{"points":9}}'::jsonb));
+
+  PERFORM pg_temp.ok((SELECT points IS NULL AND points_source IS NULL FROM public.submission_comments WHERE id = 171),
+    'fallback edit preserves NULL points and NULL source on submission_comments');
+  PERFORM pg_temp.ok((SELECT points IS NULL AND points_source IS NULL FROM public.submission_comments WHERE id = 172),
+    'fallback edit preserves NULL points when insert erroneously claimed check');
+  PERFORM pg_temp.ok((SELECT points IS NULL AND points_source IS NULL FROM public.submission_file_comments WHERE id = 173),
+    'fallback edit preserves NULL points on submission_file_comments');
+  PERFORM pg_temp.ok((SELECT points IS NULL AND points_source IS NULL FROM public.submission_artifact_comments WHERE id = 174),
+    'fallback edit preserves NULL points on submission_artifact_comments');
+  PERFORM pg_temp.ok((SELECT points IS NULL AND points_source IS NULL FROM public.submission_comments WHERE id = 175),
+    'fallback edit skips legacy NULL-point row (stays NULL/NULL)');
+  PERFORM pg_temp.ok((SELECT points IS NULL AND points_source IS NULL FROM public.submission_comments WHERE id = 176),
+    'fallback edit preserves cleared NULL-point comment');
+  PERFORM pg_temp.ok((SELECT points || '/' || points_source FROM public.submission_comments WHERE id = 177) = '9/check',
+    'control: scored fallback comment moves 5 -> 9');
+
+  -- Later assigning numeric points to an unscored comment classifies it cleanly.
+  UPDATE public.submission_comments SET points = 9 WHERE id = 171;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 171) = 'custom',
+    'unstated score added to NULL-point comment -> custom');
+  UPDATE public.submission_comments SET points = 9, points_source = 'check' WHERE id = 172;
+  PERFORM pg_temp.ok((SELECT points_source FROM public.submission_comments WHERE id = 172) = 'check',
+    'stated check score added to NULL-point comment -> check');
+END $$;

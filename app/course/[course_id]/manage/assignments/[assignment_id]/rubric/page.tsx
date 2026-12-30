@@ -39,12 +39,14 @@ import {
   computeRubricPointsBreakdown,
   extractActiveItemKeys,
   findRemovedRubricCheckIds,
+  getLinkedRubricIdForRound,
   HydratedRubricToYamlRubric,
   maxPointsForCriterion,
   NEGATIVE_POINTS_REJECTED_MESSAGE,
   NegativePointsError,
   parseDeletedRubricChecksReport,
   parseRubricCheckDeletionPreview,
+  pickPreferredRubricForRound,
   resolveReferences,
   sanitizeHydratedRubricPoints,
   YamlRubricToHydratedRubric,
@@ -187,7 +189,7 @@ function hydrateRubricForReviewRoundFromController(
   controller: AssignmentController,
   reviewRound: NonNullable<HydratedRubric["review_round"]>
 ): HydratedRubric | undefined {
-  const rubric = controller.rubricsController.rows.find((r) => r.review_round === reviewRound);
+  const rubric = pickPreferredRubricForRound(controller.rubricsController.rows, controller.assignment, reviewRound);
   if (!rubric || rubric.review_round !== reviewRound) return undefined;
   return hydrateRubricTree(
     rubric as Omit<HydratedRubric, "rubric_parts">,
@@ -198,34 +200,19 @@ function hydrateRubricForReviewRoundFromController(
   );
 }
 
-type AssignmentRubricFkColumn = "grading_rubric_id" | "self_review_rubric_id" | "meta_grading_rubric_id";
-
-function assignmentRubricFkForRound(
-  reviewRound: NonNullable<HydratedRubric["review_round"]>
-): AssignmentRubricFkColumn | null {
-  switch (reviewRound) {
-    case "grading-review":
-      return "grading_rubric_id";
-    case "self-review":
-      return "self_review_rubric_id";
-    case "meta-grading-review":
-      return "meta_grading_rubric_id";
-    default:
-      return null;
-  }
-}
-
-/** Prefer the loaded rubric row, then the assignment FK column for this review round. */
+/** Prefer the canonical loaded rubric row (linked first, then oldest), then the assignment FK column for this review round. */
 function resolveExistingRubricIdForRound(
   assignment: Assignment | undefined,
   reviewRound: NonNullable<HydratedRubric["review_round"]>,
   hydratedRubrics: HydratedRubric[]
 ): number | undefined {
-  const fromList = hydratedRubrics.find((r) => r.review_round === reviewRound && r.id > 0)?.id;
+  const fromList = pickPreferredRubricForRound(
+    hydratedRubrics.filter((r) => r.id > 0),
+    assignment,
+    reviewRound
+  )?.id;
   if (fromList) return fromList;
-  const fkColumn = assignment ? assignmentRubricFkForRound(reviewRound) : null;
-  if (!fkColumn || !assignment) return undefined;
-  const fkId = assignment[fkColumn];
+  const fkId = getLinkedRubricIdForRound(assignment, reviewRound);
   return fkId && fkId > 0 ? fkId : undefined;
 }
 
@@ -1572,7 +1559,11 @@ function InnerRubricPage() {
 
       // Identify the existing rubric (if any) for this review round; the RPC
       // distinguishes update-vs-create from the `id` field in the payload.
-      const existingRubricForRound = allHydratedRubrics.find((r) => r.review_round === activeReviewRound && r.id > 0);
+      const existingRubricForRound = pickPreferredRubricForRound(
+        allHydratedRubrics.filter((r) => r.id > 0),
+        assignmentDetails,
+        activeReviewRound
+      );
       const resolvedExistingId = resolveExistingRubricIdForRound(
         assignmentDetails,
         activeReviewRound,

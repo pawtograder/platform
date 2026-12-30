@@ -85,11 +85,20 @@ describe("#1402 one rubric per (assignment, review round)", () => {
     expect(rpc.match(/HINT = 'rubric_round_conflict'/g)?.length).toBeGreaterThanOrEqual(3);
   });
 
-  test("the unique index is created whether or not legacy duplicates exist, after locking rubrics", () => {
-    const lock = sql.indexOf("LOCK TABLE public.rubrics IN SHARE ROW EXCLUSIVE MODE;");
-    const create = sql.indexOf("CREATE UNIQUE INDEX rubrics_assignment_id_review_round_key");
-    expect(lock).toBeGreaterThan(0);
+  test("the unique index is created whether or not legacy duplicates exist, after locking rubrics inside the DO block", () => {
+    const doBlockStart = sql.indexOf("DO $$\nDECLARE\n  v_legacy_ids bigint[];");
+    const doBlockEnd = sql.indexOf("END;\n$$;", doBlockStart);
+    expect(doBlockStart).toBeGreaterThan(0);
+    expect(doBlockEnd).toBeGreaterThan(doBlockStart);
+    const doBlock = sql.slice(doBlockStart, doBlockEnd);
+    const timeout = doBlock.indexOf("SET LOCAL lock_timeout = '5s';");
+    const lock = doBlock.indexOf("LOCK TABLE public.rubrics IN SHARE ROW EXCLUSIVE MODE;");
+    const create = doBlock.indexOf("CREATE UNIQUE INDEX rubrics_assignment_id_review_round_key");
+    expect(timeout).toBeGreaterThan(0);
+    expect(lock).toBeGreaterThan(timeout);
     expect(create).toBeGreaterThan(lock);
+    // No bare top-level LOCK TABLE outside DO $$ (fails under supabase start autocommit with SQLSTATE 25P01).
+    expect(sql.match(/LOCK TABLE public\.rubrics/g)).toHaveLength(1);
     expect(sql).toContain(
       "'CREATE UNIQUE INDEX rubrics_assignment_id_review_round_key ON public.rubrics (assignment_id, review_round) WHERE id <> ALL (%L::bigint[])'"
     );
@@ -112,23 +121,23 @@ describe("#1403 points_source and the fallback cascade", () => {
     }
   });
 
-  test("the cascade moves only comments whose points came from the fallback", () => {
+  test("the cascade moves only scored comments whose points came from the fallback", () => {
     const cascades = afterResolve.split("SET points = rc.points").slice(1);
     expect(cascades).toHaveLength(3);
     for (const statement of cascades) {
       const upToSemicolon = statement.slice(0, statement.indexOf(";"));
-      expect(upToSemicolon).toMatch(/points_source = 'check'$/);
+      expect(upToSemicolon).toMatch(/points_source = 'check'\s+AND \w+\.points IS NOT NULL$/);
     }
   });
 
-  test("legacy comments are classified before the check's points change", () => {
+  test("legacy scored comments are classified before the check's points change, skipping NULL points", () => {
     const classify = afterResolve.indexOf("UPDATE public.submission_comments SET points_source = NULL");
     const checkUpdate = afterResolve.indexOf("UPDATE public.rubric_checks");
     expect(classify).toBeGreaterThan(0);
     expect(checkUpdate).toBeGreaterThan(classify);
     for (const table of TABLES) {
       expect(afterResolve).toContain(
-        `UPDATE public.${table} SET points_source = NULL\n            WHERE rubric_check_id = v_check_id AND points_source IS NULL;`
+        `UPDATE public.${table} SET points_source = NULL\n            WHERE rubric_check_id = v_check_id AND points_source IS NULL AND points IS NOT NULL;`
       );
     }
   });
@@ -151,24 +160,37 @@ describe("#1403 points_source and the fallback cascade", () => {
     );
   });
 
-  test("the trigger keeps a stated source only while it holds", () => {
+  test("the trigger preserves NULL for unscored comments and keeps a stated source only while it holds", () => {
     const trigger = functionBody(sql, "set_rubric_comment_points_source");
     expect(trigger).toContain("SECURITY DEFINER");
     expect(trigger).toContain("SET search_path = ''");
+    expect(trigger).toContain("IF NEW.rubric_check_id IS NULL OR NEW.points IS NULL THEN");
     expect(trigger).toContain("NEW.points_source = 'custom'");
-    expect(trigger).toContain("(NEW.points_source = 'check' AND (NEW.points IS NULL OR NEW.points = v_check_points))");
+    expect(trigger).toContain("(NEW.points_source = 'check' AND NEW.points = v_check_points)");
     expect(trigger).toContain("(NEW.points_source = 'option' AND v_matches_option)");
+  });
+
+  test("the trigger recognizes existing adjudicated regrades as custom during inference", () => {
+    const trigger = functionBody(sql, "set_rubric_comment_points_source");
+    expect(trigger).toContain("FROM public.submission_regrade_requests srr");
+    expect(trigger).toContain("srr.status IN ('resolved', 'escalated', 'closed')");
+    expect(trigger).toContain("(srr.resolved_points IS NOT NULL OR srr.closed_points IS NOT NULL)");
+    expect(trigger).toContain("COALESCE(srr.resolution_reason, '') <> 'comment_deleted'");
+    // Adjudicated regrade check runs before inferring 'check' from NEW.points = v_check_points.
+    expect(trigger.indexOf("FROM public.submission_regrade_requests srr")).toBeLessThan(
+      trigger.indexOf("IF NEW.points = v_check_points THEN")
+    );
   });
 
   test("a points-only change outside the cascade is a person's score, not the fallback", () => {
     const trigger = functionBody(sql, "set_rubric_comment_points_source");
-    const rule = trigger.slice(trigger.indexOf("IF TG_OP = 'UPDATE'\n     AND NEW.points IS NOT NULL"));
+    const rule = trigger.slice(trigger.indexOf("IF TG_OP = 'UPDATE'\n     AND NEW.points IS DISTINCT FROM OLD.points"));
     expect(rule).toMatch(
-      /^IF TG_OP = 'UPDATE'\n {5}AND NEW\.points IS NOT NULL\n {5}AND NEW\.points IS DISTINCT FROM OLD\.points\n {5}AND NEW\.rubric_check_id IS NOT DISTINCT FROM OLD\.rubric_check_id\n {5}AND NEW\.points_source IS NOT DISTINCT FROM OLD\.points_source\n {5}AND COALESCE\(pg_catalog\.current_setting\('pawtograder\.rubric_cascade', true\), ''\) <> 'on' THEN/
+      /^IF TG_OP = 'UPDATE'\n {5}AND NEW\.points IS DISTINCT FROM OLD\.points\n {5}AND NEW\.rubric_check_id IS NOT DISTINCT FROM OLD\.rubric_check_id\n {5}AND NEW\.points_source IS NOT DISTINCT FROM OLD\.points_source\n {5}AND COALESCE\(pg_catalog\.current_setting\('pawtograder\.rubric_cascade', true\), ''\) <> 'on' THEN/
     );
     expect(rule.slice(0, rule.indexOf("END IF;"))).toContain("ELSE 'custom'");
     // The rule runs before a carried-over source is checked against the new points.
-    expect(trigger.indexOf("IF TG_OP = 'UPDATE'\n     AND NEW.points IS NOT NULL")).toBeLessThan(
+    expect(trigger.indexOf("IF TG_OP = 'UPDATE'\n     AND NEW.points IS DISTINCT FROM OLD.points")).toBeLessThan(
       trigger.indexOf("IF NEW.points_source = 'custom'")
     );
   });
@@ -207,6 +229,28 @@ describe("#1403 points_source and the fallback cascade", () => {
       const statement = insert.slice(0, insert.indexOf(";"));
       expect(statement).toMatch(/target_student_profile_id,\n\s+points_source\n\s+\) values \(/);
       expect(statement).toMatch(/v_target_student_profile_id,\n\s+'custom'\n\s+\) returning/);
+    }
+  });
+
+  test("update_regrade_request_status and update_regrade_request_points are newest and state custom", () => {
+    for (const fnName of ["update_regrade_request_status", "update_regrade_request_points"]) {
+      const definers = readdirSync(MIGRATIONS_DIR)
+        .filter((f) => f.endsWith(".sql"))
+        .sort()
+        .filter((f) =>
+          readFileSync(join(MIGRATIONS_DIR, f), "utf8").includes(`CREATE OR REPLACE FUNCTION public.${fnName}(`)
+        );
+      expect(definers[definers.length - 1]).toBe(MIGRATION);
+      const body = functionBody(sql, fnName);
+      for (const table of TABLES) {
+        const matches = body.match(
+          new RegExp(
+            `update public\\.${table}\\s+set points = param_(resolved|closed)_points,\\s+points_source = 'custom'`,
+            "g"
+          )
+        );
+        expect(matches).toHaveLength(2);
+      }
     }
   });
 });
