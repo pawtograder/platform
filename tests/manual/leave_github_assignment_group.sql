@@ -1,4 +1,4 @@
--- Proof harness for 20261229120000_leave_github_assignment_group.sql (D2).
+-- Proof harness for 20261229130000_leave_github_assignment_group.sql (D2).
 --
 -- Makes its own fixtures and ends in ROLLBACK. Run against a migrated local Supabase DB:
 --
