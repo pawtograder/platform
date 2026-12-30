@@ -175,6 +175,8 @@ defect on the assignments search input (raw Chakra Input) — fixed.
   is caret-navigation-only); agent completed the read-task only via the "New editor view"
   toggle. Toggle now announces the accessible alternative; **real-AT (NVDA/VoiceOver) validation
   of Monaco caret reading is owed** before filing as a WCAG failure.
+  Update 2026-12-30: with real NVDA, the arrow keys read every line once focus is in the editor, but
+  reading down the page finds the editor empty (#916). VoiceOver has not been tried yet.
 - Disabled "New Request" button offers no accessible explanation of why/how to enable (3.3.2).
 
 **VSR fidelity issues found & compensated (fix-the-harness loop):** re-announcement spam
