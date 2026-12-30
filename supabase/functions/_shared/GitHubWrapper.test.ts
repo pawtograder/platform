@@ -1455,6 +1455,10 @@ Deno.test("isGitHubArchivedRepoError: matches only 403 archived read-only errors
   );
   assertEquals(isGitHubArchivedRepoError(requestError(403, "Resource not accessible by integration")), false);
   assertEquals(isGitHubArchivedRepoError(requestError(403, "You have exceeded a secondary rate limit")), false);
+  assertEquals(
+    isGitHubArchivedRepoError(requestError(403, "Permission denied for repository my-org/archived-read-only-hw1")),
+    false
+  );
   assertEquals(isGitHubArchivedRepoError(requestError(404, "Repository was archived so is read-only.")), false);
 });
 

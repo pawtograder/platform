@@ -12,6 +12,7 @@
 import { assertEquals } from "jsr:@std/assert@^1";
 import { RequestError } from "npm:octokit";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
+import { GitRepoArchivedError } from "./gitSync/errors.ts";
 
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
 const { getGitProvider } = await import("./GitProvider.ts");
@@ -165,5 +166,263 @@ Deno.test({
     const names = rpcNames(rpcs);
     assertEquals(names.includes("open_github_circuit"), true, "generic 403 still opens circuit breaker");
     assertEquals(names.includes("send"), true, "generic 403 still requeues");
+  }
+});
+
+Deno.test({
+  name: "processEnvelope: create_repo 403 archived read-only parks repositories.creation_error before acking",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const { client, rpcs, queries } = fakeSupabase({
+      archive: { data: true, error: null },
+      update_api_gateway_call: { data: null, error: null }
+    });
+    const provider = getGitProvider();
+    const originalCreate = provider.createRepo;
+    provider.createRepo = () => Promise.reject(requestError(403, "Repository was archived so is read-only."));
+    try {
+      const returned = await processEnvelope(
+        client as unknown as Parameters<typeof processEnvelope>[0],
+        {
+          method: "create_repo",
+          args: {
+            org: "my-org",
+            repoName: "hw1-alice",
+            templateRepo: "my-org/hw1-template",
+            courseSlug: "cs101",
+            githubUsernames: ["alice"]
+          },
+          class_id: 7,
+          repo_id: 77,
+          log_id: 42,
+          retry_count: 0
+        },
+        {
+          msg_id: 321,
+          enqueued_at: new Date().toISOString(),
+          read_ct: 1,
+          queue_name: "async_calls"
+        },
+        new Sentry.Scope()
+      );
+
+      assertEquals(returned, false);
+      const repoUpdate = queries.find((q) => q.table === "repositories" && q.ops.some(([op]) => op === "update"));
+      assertEquals(repoUpdate?.ops.find(([op]) => op === "update")?.[1], [
+        { creation_error: "Repository was archived so is read-only." }
+      ]);
+      assertEquals(repoUpdate?.ops.find(([op]) => op === "eq")?.[1], ["id", 77]);
+
+      const names = rpcNames(rpcs);
+      assertEquals(names.filter((n) => n === "archive").length, 1);
+      assertEquals(names.includes("open_github_circuit"), false);
+      assertEquals(names.includes("record_github_async_error"), false);
+      assertEquals(names.includes("send"), false);
+    } finally {
+      provider.createRepo = originalCreate;
+    }
+  }
+});
+
+Deno.test({
+  name: "processEnvelope: setup_handout_repo 403 archived read-only records terminal gave_up event and falls back to claim release on RPC error",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    for (const recordError of [false, true]) {
+      const rpcs: RpcCall[] = [];
+      const queries: TableOp[] = [];
+      const archivedErr = requestError(403, "Repository was archived so is read-only.");
+      const builder = (table: string): unknown => {
+        const ops: Array<[string, unknown[]]> = [];
+        queries.push({ table, ops });
+        const proxy: unknown = new Proxy(
+          {},
+          {
+            get(_t, prop) {
+              if (prop === "then") {
+                return (resolve: (v: unknown) => void) => {
+                  const select = ops.find(([op]) => op === "select")?.[1][0];
+                  if (table === "assignments") {
+                    if (select === "*, classes(slug,github_org,forgejo_org)") {
+                      // Inside setupHandoutRepo after claim_assignment_repo_setup has acquired setupClaimToken.
+                      resolve({ data: null, error: archivedErr });
+                      return;
+                    }
+                    resolve({ data: { classes: { github_org: "my-org" } }, error: null });
+                    return;
+                  }
+                  resolve({ data: null, error: null });
+                };
+              }
+              return (...args: unknown[]) => {
+                ops.push([String(prop), args]);
+                return proxy;
+              };
+            }
+          }
+        );
+        return proxy;
+      };
+      const rpc = (name: string, args: Record<string, unknown> = {}) => {
+        rpcs.push({ name, args });
+        if (name === "claim_assignment_repo_setup") return Promise.resolve({ data: "claimed", error: null });
+        if (name === "record_assignment_repo_setup_event") {
+          return Promise.resolve(
+            recordError ? { data: null, error: new Error("db blip") } : { data: "recorded", error: null }
+          );
+        }
+        return Promise.resolve({ data: true, error: null });
+      };
+      const client = { from: builder, rpc, schema: () => ({ from: builder, rpc }) };
+
+      const returned = await processEnvelope(
+        client as unknown as Parameters<typeof processEnvelope>[0],
+        {
+          method: "setup_handout_repo",
+          args: { assignment_id: 55, org: "my-org", generation: 3 },
+          class_id: 7,
+          log_id: 42,
+          retry_count: 0
+        },
+        {
+          msg_id: 456,
+          enqueued_at: new Date().toISOString(),
+          read_ct: 1,
+          queue_name: "async_calls"
+        },
+        new Sentry.Scope()
+      );
+
+      assertEquals(returned, false);
+      const eventRpc = rpcs.find((r) => r.name === "record_assignment_repo_setup_event");
+      assertEquals(eventRpc?.args.p_assignment_id, 55);
+      assertEquals(eventRpc?.args.p_kind, "handout");
+      assertEquals(eventRpc?.args.p_event, "gave_up");
+      assertEquals(eventRpc?.args.p_expected_generation, 3);
+      assertEquals(eventRpc?.args.p_increment_failures, true);
+      assertEquals(typeof eventRpc?.args.p_claim_token, "string");
+
+      const releaseUpdate = queries.find(
+        (q) => q.table === "assignment_repo_setup" && q.ops.some(([op]) => op === "update")
+      );
+      assertEquals(Boolean(releaseUpdate), recordError);
+
+      const names = rpcNames(rpcs);
+      assertEquals(names.filter((n) => n === "archive").length, 1);
+      assertEquals(names.includes("open_github_circuit"), false);
+      assertEquals(names.includes("send"), false);
+    }
+  }
+});
+
+Deno.test({
+  name: "processEnvelope: sync_repo_to_handout on handout_sync treats REST 403 and git push GitRepoArchivedError as terminal",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const toSha = "1".repeat(40);
+    const errors: unknown[] = [
+      requestError(403, "Repository was archived so is read-only."),
+      new GitRepoArchivedError(
+        "git push: repository was archived so is read-only: remote: Repository was archived so is read-only."
+      )
+    ];
+
+    for (const archivedErr of errors) {
+      const rpcs: RpcCall[] = [];
+      const builder = (table: string): unknown => {
+        const ops: Array<[string, unknown[]]> = [];
+        const proxy: unknown = new Proxy(
+          {},
+          {
+            get(_t, prop) {
+              if (prop === "then") {
+                return (resolve: (v: unknown) => void, reject: (e: unknown) => void) => {
+                  const select = ops.find(([op]) => op === "select")?.[1][0];
+                  const isUpdate = ops.some(([op]) => op === "update");
+                  if (table === "repositories" && !isUpdate && select === "class_id") {
+                    // First read inside syncRepositoryToHandoutGit: inject the archived-repo 403.
+                    reject(archivedErr);
+                    return;
+                  }
+                  if (
+                    table === "repositories" &&
+                    !isUpdate &&
+                    typeof select === "string" &&
+                    select.startsWith("synced_handout_sha")
+                  ) {
+                    resolve({
+                      data: {
+                        synced_handout_sha: null,
+                        synced_repo_sha: null,
+                        desired_handout_sha: toSha,
+                        sync_data: {},
+                        assignments: { latest_template_sha: toSha }
+                      },
+                      error: null
+                    });
+                    return;
+                  }
+                  if (isUpdate) {
+                    resolve({ data: [{ id: 1 }], error: null });
+                    return;
+                  }
+                  resolve({ data: null, error: null });
+                };
+              }
+              return (...args: unknown[]) => {
+                ops.push([String(prop), args]);
+                return proxy;
+              };
+            }
+          }
+        );
+        return proxy;
+      };
+      const rpc = (name: string, args: Record<string, unknown> = {}) => {
+        rpcs.push({ name, args });
+        if (name === "handout_worker_ack") return Promise.resolve({ data: "acked", error: null });
+        return Promise.resolve({ data: true, error: null });
+      };
+      const client = { from: builder, rpc, schema: () => ({ from: builder, rpc }) };
+
+      const returned = await processEnvelope(
+        client as unknown as Parameters<typeof processEnvelope>[0],
+        {
+          method: "sync_repo_to_handout",
+          args: {
+            repository_id: 1,
+            repository_full_name: "my-org/hw1-alice",
+            template_repo: "my-org/hw1-template",
+            from_sha: null,
+            to_sha: toSha,
+            assignment_title: "hw1"
+          },
+          class_id: 7,
+          log_id: 42,
+          retry_count: 0
+        },
+        {
+          msg_id: 789,
+          enqueued_at: new Date().toISOString(),
+          read_ct: 2,
+          queue_name: "handout_sync"
+        },
+        new Sentry.Scope()
+      );
+
+      assertEquals(returned, false);
+      const names = rpcNames(rpcs);
+      assertEquals(names.filter((n) => n === "handout_worker_ack").length, 1);
+      assertEquals(rpcs.find((r) => r.name === "handout_worker_ack")?.args, { p_msg_id: 789, p_read_ct: 2 });
+      assertEquals(rpcs.find((r) => r.name === "update_api_gateway_call")?.args.p_status_code, 403);
+      assertEquals(names.includes("open_github_circuit"), false);
+      assertEquals(names.includes("record_github_async_error"), false);
+      assertEquals(names.includes("handout_worker_requeue"), false);
+      assertEquals(names.includes("handout_worker_dead_letter"), false);
+      assertEquals(names.includes("send"), false);
+    }
   }
 });

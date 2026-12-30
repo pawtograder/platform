@@ -37,6 +37,8 @@
  * - `remote_repo_not_found`: the remote answered "Repository not found". GitHub says this both
  *   for a missing repo and for one the token cannot see, so it is reported but not made terminal
  *   here. The REST pre-check (§8.4) is where a real 404 becomes terminal.
+ * - `repo_archived`: GitHub refused a push because the target repository is archived (read-only).
+ *   Terminal; carries `status = 403` so the worker retires the message without breaker/DLQ.
  * - `git_version_unsupported`: the installed git is older than the engine needs.
  * - `runtime_unsupported`: this Deno does not put a spawned child in its own process group, so a
  *   kill could not reach the helpers git starts (see `assertGitRuntime`).
@@ -66,6 +68,7 @@ export type GitFailureKind =
   | "output_cap_exceeded"
   | "output_incomplete"
   | "remote_repo_not_found"
+  | "repo_archived"
   | "auth_failed"
   | "git_version_unsupported"
   | "runtime_unsupported"
@@ -124,9 +127,22 @@ export class InvalidSyncInputError extends GitSyncTerminalError {
 
 /** A failure the worker should retry by throwing and letting the message redeliver. */
 export class GitSyncRetryableError extends GitSyncError {
-  constructor(message: string, kind: Exclude<GitFailureKind, GitTerminalReason | "unfetchable">) {
+  constructor(message: string, kind: Exclude<GitFailureKind, GitTerminalReason | "unfetchable" | "repo_archived">) {
     super(message, kind, true);
     this.name = "GitSyncRetryableError";
+  }
+}
+
+/**
+ * GitHub refused a push because the target repository is archived (`403 Repository was archived so
+ * is read-only.`). Carries `status = 403` so `isGitHubArchivedRepoError` recognizes it and the
+ * async worker retires the job terminally without tripping the org's circuit breaker or DLQ.
+ */
+export class GitRepoArchivedError extends GitSyncError {
+  readonly status = 403;
+  constructor(message: string) {
+    super(message, "repo_archived", false);
+    this.name = "GitRepoArchivedError";
   }
 }
 

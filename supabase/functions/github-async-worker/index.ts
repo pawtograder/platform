@@ -4018,8 +4018,21 @@ export async function processEnvelope(
       warnScope.setLevel("warning");
       Sentry.captureMessage(`Skipped ${envelope.method}: repository is archived (read-only)`, warnScope);
       const archivedSetupTarget = assignmentRepoSetupTarget(envelope);
-      if (archivedSetupTarget && setupClaimToken) {
-        try {
+      if (archivedSetupTarget) {
+        const failOutcome = await recordAssignmentRepoSetupEvent(
+          adminSupabase,
+          {
+            assignmentId: archivedSetupTarget.assignmentId,
+            kind: archivedSetupTarget.kind,
+            event: "gave_up",
+            error,
+            claimToken: setupClaimToken,
+            expectedGeneration: archivedSetupTarget.generation,
+            incrementFailures: true
+          },
+          scope
+        );
+        if (failOutcome === "error" && setupClaimToken) {
           await releaseAssignmentRepoSetupClaim(
             adminSupabase,
             {
@@ -4029,10 +4042,33 @@ export async function processEnvelope(
             },
             scope
           );
-        } catch (releaseErr) {
-          console.error("Failed to release setup claim after archived-repo 403:", releaseErr);
         }
         setupClaimToken = null;
+      }
+      // Park create_repo rows with creation_error so reconcile_stuck_repo_creations does not keep
+      // re-enqueuing create_repo forever and staff can see why provisioning stopped.
+      if (envelope.method === "create_repo") {
+        try {
+          if (envelope.repo_id) {
+            const { error: markErr } = await adminSupabase
+              .from("repositories")
+              .update({ creation_error: errMsg })
+              .eq("id", envelope.repo_id);
+            if (markErr) throw markErr;
+          } else if (envelope.class_id) {
+            const { org: eo, repoName: ern } = envelope.args as CreateRepoArgs;
+            const { error: markErr } = await adminSupabase
+              .from("repositories")
+              .update({ creation_error: errMsg })
+              .eq("class_id", envelope.class_id)
+              .eq("git_provider", "github")
+              .eq("repository", `${eo}/${ern}`);
+            if (markErr) throw markErr;
+          }
+        } catch (markErr) {
+          console.error("Failed to record creation_error on repository row after archived-repo 403:", markErr);
+          Sentry.captureException(markErr, scope);
+        }
       }
       recordMetric(
         adminSupabase,

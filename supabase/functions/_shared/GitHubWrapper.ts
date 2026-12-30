@@ -3059,7 +3059,7 @@ export function isGitHubArchivedRepoError(error: unknown): boolean {
   const responseMessage = (error as { response?: { data?: { message?: unknown } } })?.response?.data?.message;
   const combined =
     `${error instanceof Error ? error.message : String(error)} ${typeof responseMessage === "string" ? responseMessage : ""}`.toLowerCase();
-  return combined.includes("archived") && combined.includes("read-only");
+  return combined.includes("archived so is read-only") || combined.includes("repository was archived");
 }
 
 /** GitHub returns 422 when renaming a repository onto a name that already exists in the org. */
@@ -3272,6 +3272,9 @@ export async function archiveRepoAndLock(org: string, repo: string, scope?: Sent
     org = repo.slice(0, slashIdx);
     repo = repo.slice(slashIdx + 1);
   }
+  scope?.setTag("github_operation", "archive_repo");
+  scope?.setTag("org", org);
+  scope?.setTag("repo", repo);
   const octokit = await getOctoKit(org, scope);
   if (!octokit) {
     throw new Error("No octokit found for organization " + org);

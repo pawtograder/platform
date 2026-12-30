@@ -12,6 +12,7 @@
 import { assert, assertEquals, assertMatch, assertRejects } from "jsr:@std/assert@^1";
 import type { SyncResult } from "../GitHubSyncHelpers.ts";
 import type { GitSyncDeps, SolutionRepos, SyncRepositoryToHandoutGitParams } from "./syncEntry.ts";
+import { GitRepoArchivedError } from "./errors.ts";
 import { withSyncJob } from "./engine.ts";
 import { TemplateCache } from "./templateCache.ts";
 import { binary, GitFixture, R, shouldSkipRealGit, type Snapshot, T, text, world, type World } from "./testFixtures.ts";
@@ -2290,3 +2291,37 @@ gitTest("an unreachable synced_repo_sha falls back to main and the PR body says 
     assert(!body.includes(`at the last sync (${lost.substring(0, 7)})`));
   });
 });
+
+Deno.test(
+  "syncRepositoryToHandoutGit: rethrows REST 403 archived-repo error and GitRepoArchivedError without flattening or reporting to Sentry",
+  async () => {
+    const captured: unknown[] = [];
+    const baseParams: SyncRepositoryToHandoutGitParams = {
+      repositoryId: 1,
+      repositoryFullName: "my-org/hw1-alice",
+      templateRepo: "my-org/hw1-template",
+      fromSha: null,
+      toSha: "1".repeat(40),
+      syncedRepoSha: null,
+      autoMerge: true,
+      adminSupabase: {} as never,
+      retryCount: 0,
+      jobId: "archived-test"
+    };
+
+    const rest403 = httpError(403, "Repository was archived so is read-only.");
+    const gitPush403 = new GitRepoArchivedError(
+      "git push: repository was archived so is read-only: remote: Repository was archived so is read-only."
+    );
+
+    for (const thrown of [rest403, gitPush403]) {
+      const deps: Partial<GitSyncDeps> = {
+        loadSolutionRepos: () => Promise.reject(thrown),
+        captureException: (err) => captured.push(err)
+      };
+      const caught = await assertRejects(() => syncRepositoryToHandoutGit(baseParams, deps));
+      assertEquals(caught, thrown);
+    }
+    assertEquals(captured, [], "archived-repo 403s propagate to processEnvelope without duplicate Sentry capture");
+  }
+);
