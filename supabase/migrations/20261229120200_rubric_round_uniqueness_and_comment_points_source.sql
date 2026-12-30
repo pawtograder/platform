@@ -1468,14 +1468,17 @@ GRANT EXECUTE ON FUNCTION public.update_rubric_full_with_report(jsonb, bigint[],
 -- migration can recreate the index without the predicate.
 --
 -- SHARE ROW EXCLUSIVE blocks writes to rubrics (not reads) from the duplicate scan until the
--- file commits, so a rubric created meanwhile cannot make the CREATE UNIQUE INDEX fail.
-LOCK TABLE public.rubrics IN SHARE ROW EXCLUSIVE MODE;
-
+-- CREATE UNIQUE INDEX finishes (and until the file commits under --single-transaction), so a
+-- rubric created meanwhile cannot make the CREATE UNIQUE INDEX fail. Kept inside the DO block
+-- because `supabase start` runs top-level migration statements outside a transaction block,
+-- where a bare LOCK TABLE raises SQLSTATE 25P01.
 DO $$
 DECLARE
   v_legacy_ids bigint[];
   v_report text;
 BEGIN
+  LOCK TABLE public.rubrics IN SHARE ROW EXCLUSIVE MODE;
+
   WITH ranked AS (
     SELECT
       r.id,
