@@ -1,5 +1,5 @@
 -- Minimal schema stub for testing
--- supabase/migrations/20261229120600_atomic_assignment_group_invitation_accept.sql
+-- supabase/migrations/20261230140600_atomic_assignment_group_invitation_accept.sql
 -- against a throwaway PostgreSQL 16 instance.
 --
 -- Includes the real foreign keys (notably assignment_groups_members.assignment_id -> assignments.id

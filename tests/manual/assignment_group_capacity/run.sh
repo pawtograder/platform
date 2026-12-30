@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # Executable PostgreSQL 16 concurrency & capacity proof harness for
-# supabase/migrations/20261229120600_atomic_assignment_group_invitation_accept.sql.
+# supabase/migrations/20261230140600_atomic_assignment_group_invitation_accept.sql.
 #
 # Usage:
 #   tests/manual/assignment_group_capacity/run.sh
@@ -31,7 +31,7 @@ export LC_ALL=C
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../../.." && pwd)"
-MIGRATION="$REPO/supabase/migrations/20261229120600_atomic_assignment_group_invitation_accept.sql"
+MIGRATION="$REPO/supabase/migrations/20261230140600_atomic_assignment_group_invitation_accept.sql"
 
 IMAGE="${HARNESS_IMAGE:-postgres:16}"
 PORT="${HARNESS_PORT:-55441}"
