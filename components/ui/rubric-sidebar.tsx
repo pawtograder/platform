@@ -318,6 +318,22 @@ export function isArtifactComment(
   return "submission_artifact_id" in comment;
 }
 
+/**
+ * Maps a comment returned by `useRubricCheckInstances` (union of file, artifact, and submission
+ * comments) to the `comment_type` expected by `useSubmissionCommentByType` / `RubricCheckComment`.
+ */
+export function getRubricCheckCommentType(
+  comment: SubmissionFileComment | SubmissionArtifactComment | SubmissionComments
+): "file" | "artifact" | "submission" {
+  if ("submission_artifact_id" in comment) {
+    return "artifact";
+  }
+  if ("submission_file_id" in comment) {
+    return "file";
+  }
+  return "submission";
+}
+
 export function SubmissionArtifactCommentLink({ comment }: { comment: SubmissionArtifactComment }) {
   const submission = useSubmissionMaybe();
   const pathname = usePathname();
@@ -835,15 +851,18 @@ export function RubricCheckAnnotation({
           </HStack>
         </Link>
       )}
-      {rubricCheckComments.map((comment) => (
-        <RubricCheckComment
-          key={comment.id}
-          comment_id={comment.id}
-          comment_type="file"
-          criteria={criteria}
-          check={check}
-        />
-      ))}
+      {rubricCheckComments.map((comment) => {
+        const commentType = getRubricCheckCommentType(comment);
+        return (
+          <RubricCheckComment
+            key={`${commentType}-${comment.id}`}
+            comment_id={comment.id}
+            comment_type={commentType}
+            criteria={criteria}
+            check={check}
+          />
+        );
+      })}
 
       {/* Bare-check regrade requests render here for students (create) and staff (view/respond). */}
       {!isPreviewMode && !isApplied && !isSelfReviewRubric && reviewForThisRubric && (
@@ -1193,15 +1212,18 @@ export function RubricCheckGlobal({
           onSuccess={onCommentSuccess}
         />
       )}
-      {rubricCheckComments.map((comment) => (
-        <RubricCheckComment
-          key={comment.id}
-          comment_id={comment.id}
-          comment_type="submission"
-          criteria={criteria}
-          check={check}
-        />
-      ))}
+      {rubricCheckComments.map((comment) => {
+        const commentType = getRubricCheckCommentType(comment);
+        return (
+          <RubricCheckComment
+            key={`${commentType}-${comment.id}`}
+            comment_id={comment.id}
+            comment_type={commentType}
+            criteria={criteria}
+            check={check}
+          />
+        );
+      })}
 
       {/* Bare-check regrade requests render here for students (create) and staff (view/respond). */}
       {!isPreviewMode && !isApplied && !isSelfReviewRubric && reviewForThisRubric && (
