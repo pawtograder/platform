@@ -20,7 +20,7 @@
  *   - a public request switched to private sends its full row to help_queues:<class_id>:staff and
  *     only an ID-only event ({ id }) to the two student topics, so students who loaded the public
  *     copy refetch and drop it (#1310,
- *     supabase/migrations/20261229120100_help_request_private_transition_broadcast.sql); when the
+ *     supabase/migrations/20261230140100_help_request_private_transition_broadcast.sql); when the
  *     same update also moves the request to another queue, the ID-only event goes to the old
  *     queue's topic, where students hold the public copy;
  *   - a student cannot join help_queues:<class_id>:staff;

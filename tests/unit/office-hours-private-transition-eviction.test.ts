@@ -25,7 +25,7 @@
  *  3. An unrelated student who opened `help_request:900` directly without ever instantiating
  *     `controller.helpRequests` still evicts `help_request:900` and child caches upon receiving
  *     the ID-only `queue_change` UPDATE on `help_queues:<class_id>`
- *     (`broadcast_help_queue_data_change()`, 20261229120100).
+ *     (`broadcast_help_queue_data_change()`, 20261230140100).
  */
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
