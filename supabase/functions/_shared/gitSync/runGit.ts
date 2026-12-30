@@ -30,6 +30,7 @@
  * `classifyGitFailure` maps a failed result onto the error types of §7.
  */
 import {
+  GitRepoArchivedError,
   GitSyncError,
   GitSyncRetryableError,
   GitSyncTerminalError,
@@ -1083,6 +1084,8 @@ const GH001_RE = /^remote: error: GH001:/m;
 const LEASE_RE = /\(stale info\)|cannot lock ref|incorrect old value|failed to update ref/i;
 const UNFETCHABLE_RE = /not our ref|unadvertised object|couldn't find remote ref|no such remote ref/i;
 const REPO_NOT_FOUND_RE = /Repository not found/i;
+/** GitHub's read-only push rejection on an archived repository (paired with HTTP 403). */
+const ARCHIVED_REPO_RE = /archived so is read-only|repository was archived/i;
 const AUTH_RE =
   /returned error: 40[13]\b|HTTP 40[13]\b|Authentication failed|could not read Username|terminal prompts disabled|Permission to \S{1,200} denied/i;
 const NETWORK_RE = new RegExp(
@@ -1162,6 +1165,9 @@ export function classifyGitStderr(op: string, stderr: string): GitSyncError | nu
   if (!NETWORK_OPS.has(op)) return null;
   if (REPO_NOT_FOUND_RE.test(stderr)) {
     return new GitSyncRetryableError(`git ${op}: repository not found: ${detail}`, "remote_repo_not_found");
+  }
+  if (op === "push" && ARCHIVED_REPO_RE.test(stderr)) {
+    return new GitRepoArchivedError(`git ${op}: repository was archived so is read-only: ${detail}`);
   }
   if (AUTH_RE.test(stderr)) {
     return new GitSyncRetryableError(`git ${op}: remote refused the credential: ${detail}`, "auth_failed");

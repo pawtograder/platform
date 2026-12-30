@@ -1,5 +1,6 @@
 "use client";
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import {
   Accordion,
   Badge,
@@ -342,9 +343,11 @@ export default function SubmissionSurveyPanel({ submissionId }: { submissionId: 
 
   if (loading) {
     return (
-      <Flex data-testid="submission-survey-panel" justify="center" py={8}>
-        <Spinner size="xl" />
-      </Flex>
+      <LoadingRegion label="Loading survey responses…">
+        <Flex data-testid="submission-survey-panel" justify="center" py={8}>
+          <Spinner size="xl" />
+        </Flex>
+      </LoadingRegion>
     );
   }
 

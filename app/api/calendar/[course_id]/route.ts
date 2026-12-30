@@ -6,6 +6,7 @@ import { generateICS, ICSEvent } from "@/lib/ics-generator";
 import { withRouteMetrics } from "@/lib/routeMetrics";
 import { labMeetingWindow } from "@/lib/labDueDate";
 import { meetingDatesInTerm } from "@/lib/sectionMeetings";
+import { isAssignmentVisibleToStudents, isFeedCalendarEvent } from "@/lib/calendarFeedVisibility";
 
 /**
  * Parse class section meeting times string (e.g., "MWF 10:00-11:00" or "T/R 2:30pm-3:30pm")
@@ -171,7 +172,11 @@ async function optionsHandler() {
 
 /**
  * Generate ICS calendar feed for a course
- * GET /api/calendar/[course_id]?classSection={id}&labSection={id}
+ * GET /api/calendar/[course_id]?classSection={id}&labSection={id}&includeOfficeHours=false
+ *
+ * Anyone with the URL can read the feed, without signing in, so it serves only what every enrolled
+ * student can see (lib/calendarFeedVisibility.ts): office hours, released assignments, and the
+ * chosen sections' meetings. The staff-only events calendar is never served.
  */
 async function getHandler(request: NextRequest, { params }: { params: Promise<{ course_id: string }> }) {
   try {
@@ -186,7 +191,8 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
     const classSectionId = searchParams.get("classSection");
     const labSectionId = searchParams.get("labSection");
     const includeOfficeHours = searchParams.get("includeOfficeHours") !== "false"; // Default to true
-    const includeCourseEvents = searchParams.get("includeCourseEvents") !== "false"; // Default to true
+    // One instant for the release gate, so the query and the filter below agree.
+    const now = Date.now();
 
     // Create service role client for public access (bypasses RLS)
     const supabase = createClient<Database>(
@@ -213,15 +219,23 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
     // Fetch all data in parallel
     const [calendarEventsResult, assignmentsResult, labSectionsResult, labMeetingsResult, classSectionsResult] =
       await Promise.all([
-        // Calendar events (office hours and events)
-        supabase.from("calendar_events").select("*").eq("class_id", courseId).order("start_time", { ascending: true }),
+        // Calendar events: office hours only. The staff-only events calendar stays in the database.
+        supabase
+          .from("calendar_events")
+          .select("*")
+          .eq("class_id", courseId)
+          .eq("calendar_type", "office_hours")
+          .order("start_time", { ascending: true }),
 
-        // Assignments (excluding lab-based due dates)
+        // Released assignments (excluding lab-based due dates). The loop below applies the same gate.
         supabase
           .from("assignments")
-          .select("id, title, description, release_date, due_date, minutes_due_after_lab, updated_at, created_at")
+          .select(
+            "id, title, description, release_date, due_date, minutes_due_after_lab, archived_at, updated_at, created_at"
+          )
           .eq("class_id", courseId)
           .is("archived_at", null)
+          .or(`release_date.is.null,release_date.lte."${new Date(now).toISOString()}"`)
           .is("minutes_due_after_lab", null), // Exclude lab-based assignments
 
         // Lab sections (if labSection param provided)
@@ -258,8 +272,13 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
       console.error("Error fetching assignments:", assignmentsResult.error);
     }
 
-    const calendarEvents = calendarEventsResult.data || [];
-    const assignments = assignmentsResult.data || [];
+    // The queries already filter; filtering again here keeps the rule in one tested place.
+    const calendarEvents = (calendarEventsResult.data || []).filter((event) =>
+      isFeedCalendarEvent(event, includeOfficeHours)
+    );
+    const assignments = (assignmentsResult.data || []).filter((assignment) =>
+      isAssignmentVisibleToStudents(assignment, now)
+    );
     const labSection = labSectionsResult.data;
     const labMeetings = labMeetingsResult.data || [];
     const classSection = classSectionsResult.data;
@@ -267,16 +286,8 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
     // Build ICS events array
     const icsEvents: ICSEvent[] = [];
 
-    // 1. Add calendar events (office hours and events) - filtered by include flags
+    // 1. Add office hours
     for (const event of calendarEvents) {
-      // Filter based on include flags
-      if (event.calendar_type === "office_hours" && !includeOfficeHours) {
-        continue;
-      }
-      if (event.calendar_type === "events" && !includeCourseEvents) {
-        continue;
-      }
-
       icsEvents.push({
         uid: event.uid,
         title: event.title,
@@ -382,13 +393,17 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
     // Generate ICS content
     const icsContent = generateICS(icsEvents, calendarName, timezone);
 
-    // Find most recent update time for Last-Modified header
+    // Find most recent update time for Last-Modified header, over what the feed serves
     const updateTimes: Date[] = [];
     if (calendarEvents.length > 0) {
       updateTimes.push(...calendarEvents.map((e) => new Date(e.updated_at)));
     }
-    if (assignments.length > 0) {
-      updateTimes.push(...assignments.map((a) => new Date(a.updated_at || a.created_at)));
+    for (const assignment of assignments) {
+      updateTimes.push(new Date(assignment.updated_at || assignment.created_at));
+      // An assignment enters the feed when it is released, which can be after its last edit.
+      if (assignment.release_date) {
+        updateTimes.push(new Date(assignment.release_date));
+      }
     }
     if (labMeetings.length > 0) {
       updateTimes.push(...labMeetings.map((m) => new Date(m.updated_at || m.created_at)));
@@ -400,8 +415,8 @@ async function getHandler(request: NextRequest, { params }: { params: Promise<{ 
     if (classSection) {
       updateTimes.push(new Date(classSection.updated_at || classSection.created_at));
     }
-    const lastModified =
-      updateTimes.length > 0 ? new Date(Math.max(...updateTimes.map((d) => d.getTime()))) : new Date();
+    const validUpdateTimes = updateTimes.map((d) => d.getTime()).filter(Number.isFinite);
+    const lastModified = validUpdateTimes.length > 0 ? new Date(Math.max(...validUpdateTimes)) : new Date();
 
     // Return ICS file with proper headers
     return new NextResponse(icsContent, {

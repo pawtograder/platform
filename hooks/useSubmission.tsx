@@ -1,4 +1,5 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { toaster } from "@/components/ui/toaster";
 import {
   useAllRubricChecks,
@@ -197,7 +198,11 @@ export function SubmissionProvider({
   return (
     <SubmissionContext.Provider value={{ submissionController: controller.current }}>
       <SubmissionControllerCreator submission_id={submission_id} setReady={setReady} />
-      {(!ready || !newControllersReady) && <Spinner />}
+      {(!ready || !newControllersReady) && (
+        <LoadingRegion label="Loading submission…">
+          <Spinner />
+        </LoadingRegion>
+      )}
       {ready && newControllersReady && <SubmissionReviewProvider>{children}</SubmissionReviewProvider>}
     </SubmissionContext.Provider>
   );
@@ -608,7 +613,11 @@ function SubmissionControllerCreator({
 
   if (query.isLoading || !submissionFiles) {
     return (
-      <div className="fixed inset-0 w-full h-full flex justify-center items-center bg-white/80 z-[9999]">
+      // Hidden from screen readers: SubmissionProvider's LoadingRegion already says this.
+      <div
+        aria-hidden="true"
+        className="fixed inset-0 w-full h-full flex justify-center items-center bg-white/80 z-[9999]"
+      >
         <Spinner />
         <Text>Loading submission...</Text>
       </div>

@@ -10,6 +10,7 @@ import {
   setCourseFeature,
   supabase
 } from "./TestingUtils";
+import { visualScreenshot } from "./VisualTestUtils";
 
 // A 1x1 transparent PNG, enough for the template page to load.
 const PNG_1x1 = Buffer.from(
@@ -136,6 +137,12 @@ test.describe("Exam structure editor", () => {
       .filter({ visible: true });
     // ManageAssignmentNav renders the page twice (desktop and mobile) and hides one, so filter to visible.
     const pageImage = page.getByAltText("Template page 1").filter({ visible: true });
+    // The image loads from a signed URL after the editor renders. Wait for it to decode before the first drag,
+    // so the boxes are measured on the image rather than the placeholder, and so the capture below has the page.
+    await expect(pageImage).toBeVisible();
+    await expect
+      .poll(() => pageImage.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0))
+      .toBe(true);
     const drag = async (from: [number, number], to: [number, number]) => {
       const box = (await pageImage.boundingBox())!;
       await page.mouse.move(box.x + box.width * from[0], box.y + box.height * from[1]);
@@ -159,6 +166,13 @@ test.describe("Exam structure editor", () => {
     const regionBox = (await region.boundingBox())!;
     const labelBox = (await region.getByText("Item 1").boundingBox())!;
     expect(labelBox.y + labelBox.height).toBeLessThanOrEqual(regionBox.y + 1);
+
+    // Argos: the drawing surface with the region box and its label tag (#1349). The "Choose a question first"
+    // toast from the second drag is a fixed overlay that an element capture would still include, so let it close.
+    await expect(page.getByText("Choose a question first")).toBeHidden();
+    await visualScreenshot(page, "Exam template editor - answer region with its label tag", {
+      element: pageImage.locator("..")
+    });
   });
 
   test("lists each question under its parent (#1264)", async ({ page }) => {

@@ -1216,9 +1216,12 @@ async function copyBlobBetweenRepos(
   });
   if (!postResponse.ok) {
     const errBody = await postResponse.text().catch(() => "");
-    throw new Error(
-      `Failed to upload blob for ${filePath} to ${studentRepoFullName}: ` +
-        `${postResponse.status} ${postResponse.statusText}: ${errBody.slice(0, 200)}`
+    throw Object.assign(
+      new Error(
+        `Failed to upload blob for ${filePath} to ${studentRepoFullName}: ` +
+          `${postResponse.status} ${postResponse.statusText}: ${errBody.slice(0, 200)}`
+      ),
+      { status: postResponse.status }
     );
   }
   const json = (await postResponse.json()) as { sha?: string };
@@ -3440,6 +3443,9 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
           unresolved_paths: unresolved.length > 0 ? unresolved.map((f) => f.path) : undefined
         };
       } catch (error) {
+        if (github.isGitHubArchivedRepoError(error)) {
+          throw error;
+        }
         console.trace(error);
         if (error instanceof TerminalSyncError) {
           // One repository's own problem, and one the instructor or the student can act on.

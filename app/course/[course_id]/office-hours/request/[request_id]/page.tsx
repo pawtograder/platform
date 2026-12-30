@@ -1,5 +1,6 @@
 "use client";
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import HelpRequestChat from "@/components/help-queue/help-request-chat";
 import { Alert } from "@/components/ui/alert";
 import { CourseControllerProvider } from "@/hooks/useCourseController";
@@ -86,7 +87,11 @@ function StudentHelpRequestPageInner() {
   const request = useHelpRequest(Number(request_id));
 
   if (!request) {
-    return <Skeleton />;
+    return (
+      <LoadingRegion label="Loading help request…">
+        <Skeleton />
+      </LoadingRegion>
+    );
   }
   const isRequestInactive = request.status === "resolved" || request.status === "closed";
 
@@ -170,9 +175,11 @@ export default function StudentHelpRequestPage() {
   // Popup mode - show loading state
   if (loading) {
     return (
-      <Box display="flex" justifyContent="center" alignItems="center" minH="60vh">
-        <Skeleton height="200px" width="100%" />
-      </Box>
+      <LoadingRegion label="Loading help request…">
+        <Box display="flex" justifyContent="center" alignItems="center" minH="60vh">
+          <Skeleton height="200px" width="100%" />
+        </Box>
+      </LoadingRegion>
     );
   }
 
