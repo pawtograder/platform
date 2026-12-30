@@ -3519,6 +3519,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   is_instructor_for_student: "none",
   kick_forgejo_reconciler: "none",
   leave_forgejo_assignment_group: "none",
+  leave_github_assignment_group: "none",
   list_live_deferred_replacement_submissions: "none",
   lock_submission_review_for_comment: "none",
   log_api_gateway_call: "none",
