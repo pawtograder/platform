@@ -1,5 +1,5 @@
 import { YamlRubricToHydratedRubric } from "@/lib/rubric/parse";
-import type { PointsValidationWarning } from "@/lib/rubric/pointsSanitize";
+import { NegativePointsError, type PointsValidationWarning } from "@/lib/rubric/pointsSanitize";
 import { resolveYamlReferencesForGui } from "@/lib/rubric/references";
 import { HydratedRubricToYamlRubric } from "@/lib/rubric/serialize";
 import type { HydratedRubric, YmlRubricType } from "@/utils/supabase/DatabaseTypes";
@@ -232,4 +232,101 @@ export function sourceOnlyRestoreMessage(round: string, reason: SourceOnlyReason
           ? `its unsaved YAML has names that are not text${detail.length > 0 ? ` (${detail.join(", ")})` : ""}`
           : `its unsaved YAML has references that don't resolve${detail.length > 0 ? ` (${detail.join(" ")})` : ""}`;
   return `The '${round}' rubric reopened in source mode because ${why}. Fix it there to keep editing visually; your text is unchanged.`;
+}
+
+export type PrepareSourceYamlForGuiResult =
+  | { ok: true; rubric: HydratedRubric | undefined }
+  | { ok: false; reason: SourceOnlyReason; message: string; detail: string[] };
+
+/**
+ * Parses and validates live YAML source text before switching the rubric editor from source mode
+ * to GUI mode. Refuses the switch whenever the GUI would crash (unparseable YAML, non-string
+ * names) or silently alter/drop what the author typed (negative points, unresolved or malformed
+ * references).
+ */
+export function prepareSourceYamlForGui(args: {
+  liveValue: string;
+  assignmentId: number;
+  classId?: number;
+  reviewRound: NonNullable<HydratedRubric["review_round"]>;
+  existingRubricId?: number;
+  otherRubrics: HydratedRubric[];
+}): PrepareSourceYamlForGuiResult {
+  if (!args.liveValue || args.liveValue.trim() === "") {
+    return { ok: true, rubric: undefined };
+  }
+  let parsedHydrated: HydratedRubric;
+  let switchWarnings: PointsValidationWarning[];
+  try {
+    const parsed = YAML.parse(args.liveValue) as YmlRubricType;
+    ({ rubric: parsedHydrated, warnings: switchWarnings } = YamlRubricToHydratedRubric(parsed, {
+      assignment_id: args.assignmentId,
+      is_private: false,
+      review_round: args.reviewRound
+    }));
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return {
+      ok: false,
+      reason: "unparseable",
+      message: `YAML must be valid before switching: ${msg}`,
+      detail: [msg]
+    };
+  }
+  const badNames = nonStringNamePaths(parsedHydrated);
+  if (badNames.length > 0) {
+    return {
+      ok: false,
+      reason: "non_string_names",
+      message: `Names must be text before switching to GUI: ${badNames.join(", ")}`,
+      detail: badNames
+    };
+  }
+  if (switchWarnings.length > 0) {
+    // Refuse rather than switch. Switching materializes the absolutized values into the
+    // GUI draft, and the next GUI -> source flush would then overwrite the user's own `-5`
+    // with `5` in their buffer — silently changing what they wrote.
+    return {
+      ok: false,
+      reason: "negative_points",
+      message: new NegativePointsError(switchWarnings).message,
+      detail: []
+    };
+  }
+  // The GUI edits check.references; the YAML's references arrive as yaml_references and
+  // would be dropped by the next GUI -> YAML sync unless resolved here.
+  let withReferences: HydratedRubric;
+  let referenceErrors: string[];
+  try {
+    ({ rubric: withReferences, errors: referenceErrors } = resolveYamlReferencesForGui(parsedHydrated, {
+      otherRubrics: args.otherRubrics,
+      currentReviewRound: args.reviewRound
+    }));
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return {
+      ok: false,
+      reason: "unresolved_references",
+      message: `Fix these references first, or the GUI would drop them: ${msg}`,
+      detail: [msg]
+    };
+  }
+  if (referenceErrors.length > 0) {
+    return {
+      ok: false,
+      reason: "unresolved_references",
+      message: `Fix these references first, or the GUI would drop them: ${referenceErrors.join(" ")}`,
+      detail: referenceErrors
+    };
+  }
+  const hydrated = withReferences;
+  hydrated.assignment_id = args.assignmentId;
+  if (args.classId !== undefined) {
+    hydrated.class_id = args.classId;
+  }
+  hydrated.review_round = args.reviewRound;
+  if (args.existingRubricId && args.existingRubricId > 0) {
+    hydrated.id = args.existingRubricId;
+  }
+  return { ok: true, rubric: hydrated };
 }

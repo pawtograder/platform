@@ -1,6 +1,14 @@
-import { resolveReferences, resolveYamlReferencesForGui, serializeReferences } from "@/lib/rubric/references";
+import { YamlRubricToHydratedRubric } from "@/lib/rubric/parse";
+import {
+  resolveReferences,
+  resolveRubricReferencesForSave,
+  resolveYamlReferencesForGui,
+  rubricCheckPathKey,
+  serializeReferences
+} from "@/lib/rubric/references";
 import { HydratedRubricToYamlRubric } from "@/lib/rubric/serialize";
-import { HydratedRubric, HydratedRubricCheck } from "@/utils/supabase/DatabaseTypes";
+import { HydratedRubric, HydratedRubricCheck, YmlRubricType } from "@/utils/supabase/DatabaseTypes";
+import * as YAML from "yaml";
 
 function makeCheck(id: number, name: string): HydratedRubricCheck {
   return {
@@ -272,5 +280,150 @@ describe("resolveYamlReferencesForGui", () => {
     expect(rubric.rubric_parts[0].rubric_criteria[0].rubric_checks[0]).toBe(
       input.rubric_parts[0].rubric_criteria[0].rubric_checks[0]
     );
+  });
+});
+
+describe("resolveRubricReferencesForSave", () => {
+  const selfReview = makeRubric(1, "self-review", "Self", "Reflection", [makeCheck(11, "Explained design")]);
+  const metaReview = makeRubric(3, "meta-grading-review", "Meta", "Quality", [makeCheck(31, "Fair grading")]);
+
+  function gradingCheck(yamlRefs: unknown, persistedRefs?: HydratedRubricCheck["references"]): HydratedRubric {
+    const check = makeCheck(21, "Matches self-review");
+    if (yamlRefs !== undefined) {
+      check.yaml_references = yamlRefs as HydratedRubricCheck["yaml_references"];
+    }
+    if (persistedRefs !== undefined) {
+      check.references = persistedRefs;
+    }
+    return makeRubric(2, "grading-review", "Code", "Design", [check]);
+  }
+
+  function runSaveResolve(rubric: HydratedRubric, unsavedStatusPerTab: Record<string, boolean> = {}) {
+    return resolveRubricReferencesForSave(rubric, {
+      allRubrics: [selfReview, rubric, metaReview],
+      rubricId: rubric.id,
+      currentReviewRound: "grading-review",
+      unsavedStatusPerTab
+    });
+  }
+
+  it("resolves valid cross-round YAML references keyed by path", () => {
+    const rubric = gradingCheck([
+      { review_round: "self-review", part: "Self", criterion: "Reflection", check: "Explained design" }
+    ]);
+    const result = runSaveResolve(rubric);
+    expect(result.errors).toEqual([]);
+    expect(result.unsavedTargetRounds).toEqual([]);
+    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([{ referenced_rubric_check_id: 11 }]);
+  });
+
+  it("preserves persisted references when yaml_references is absent", () => {
+    const rubric = gradingCheck(undefined, [{ id: 500, referenced_rubric_check_id: 11 }]);
+    const result = runSaveResolve(rubric);
+    expect(result.errors).toEqual([]);
+    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([{ referenced_rubric_check_id: 11 }]);
+  });
+
+  it("skips targets in dirty sibling rounds, reports them once, and preserves persisted dirty references", () => {
+    const rubric = gradingCheck(
+      [
+        { review_round: "self-review", part: "Self", criterion: "Reflection", check: "Explained design" },
+        { review_round: "meta-grading-review", part: "Meta", criterion: "Quality", check: "Fair grading" }
+      ],
+      [{ id: 500, referenced_rubric_check_id: 11 }]
+    );
+    const result = runSaveResolve(rubric, { "self-review": true });
+    expect(result.errors).toEqual([]);
+    expect(result.unsavedTargetRounds).toEqual(["self-review"]);
+    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([
+      { referenced_rubric_check_id: 31 },
+      { referenced_rubric_check_id: 11 }
+    ]);
+  });
+
+  it.each([
+    ["a mapping", { check: "Correctness" }],
+    ["a positive number", 7],
+    ["zero", 0],
+    ["false", false],
+    ["an empty string", ""],
+    ["a non-empty string", "self-review"]
+  ])(
+    "surfaces a validation warning without throwing or silently dropping when yaml_references is %s",
+    (_label, badRefs) => {
+      const rubric = gradingCheck(badRefs);
+      const result = runSaveResolve(rubric);
+      expect(result.errors).toEqual(["Matches self-review: `references` must be a list of references."]);
+      expect(result.unsavedTargetRounds).toEqual([]);
+      expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([]);
+    }
+  );
+
+  it("surfaces a validation warning without throwing when yaml_references is [null]", () => {
+    const rubric = gradingCheck([null]);
+    const result = runSaveResolve(rubric);
+    expect(result.errors).toEqual([
+      "Matches self-review: Reference 1 is not a mapping with a check, criterion, part, review_round or id."
+    ]);
+    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([]);
+  });
+
+  it("reports null entries and still resolves valid sibling entries in the same list", () => {
+    const rubric = gradingCheck([
+      null,
+      { review_round: "self-review", part: "Self", criterion: "Reflection", check: "Explained design" }
+    ]);
+    const result = runSaveResolve(rubric);
+    expect(result.errors).toEqual([
+      "Matches self-review: Reference 1 is not a mapping with a check, criterion, part, review_round or id."
+    ]);
+    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([{ referenced_rubric_check_id: 11 }]);
+  });
+
+  it("handles null entries alongside references to a dirty sibling round without throwing", () => {
+    const rubric = gradingCheck(
+      [null, { review_round: "self-review", part: "Self", criterion: "Reflection", check: "Explained design" }],
+      [{ id: 500, referenced_rubric_check_id: 11 }]
+    );
+    const result = runSaveResolve(rubric, { "self-review": true });
+    expect(result.unsavedTargetRounds).toEqual(["self-review"]);
+    expect(result.errors).toEqual([
+      "Matches self-review: Reference 1 is not a mapping with a check, criterion, part, review_round or id."
+    ]);
+    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([{ referenced_rubric_check_id: 11 }]);
+  });
+
+  it.each([
+    ["a mapping", "references:\n              check: Correctness", /must be a list/],
+    ["a number", "references: 42", /must be a list/],
+    ["a non-empty string", "references: self-review", /must be a list/],
+    ["an empty string", 'references: ""', /must be a list/],
+    ["a list with null", "references:\n              - null", /Reference 1 is not a mapping/]
+  ])("end-to-end YAML parse -> save resolution surfaces warning for %s", (_label, refsYaml, expectedError) => {
+    const yamlText = `name: Grading
+parts:
+  - name: Code
+    criteria:
+      - name: Design
+        checks:
+          - name: Matches self-review
+            is_annotation: false
+            points: 1
+            ${refsYaml}
+`;
+    const { rubric } = YamlRubricToHydratedRubric(YAML.parse(yamlText) as YmlRubricType, {
+      assignment_id: 1,
+      is_private: false,
+      review_round: "grading-review"
+    });
+    const result = resolveRubricReferencesForSave(rubric, {
+      allRubrics: [selfReview],
+      rubricId: 0,
+      currentReviewRound: "grading-review",
+      unsavedStatusPerTab: {}
+    });
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toMatch(expectedError);
+    expect(result.refsByPath.get(rubricCheckPathKey(0, 0, 0))).toEqual([]);
   });
 });

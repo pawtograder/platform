@@ -13,8 +13,19 @@ export {
   YamlRubricToHydratedRubric
 } from "@/lib/rubric/parse";
 export { findChanges, findUpdatedPropertyNames } from "@/lib/rubric/diff";
-export { resolveReferences, serializeReferences } from "@/lib/rubric/references";
-export type { ResolvedReference, ResolveContext } from "@/lib/rubric/references";
+export {
+  resolveReferences,
+  resolveRubricReferencesForSave,
+  rubricCheckPathKey,
+  serializeReferences
+} from "@/lib/rubric/references";
+export type {
+  DesiredRubricReference,
+  ResolveContext,
+  ResolvedReference,
+  ResolveForSaveOptions,
+  ResolveForSaveResult
+} from "@/lib/rubric/references";
 export {
   computeRubricMaxPoints,
   computeRubricPointsBreakdown,

@@ -45,7 +45,8 @@ import {
   NegativePointsError,
   parseDeletedRubricChecksReport,
   parseRubricCheckDeletionPreview,
-  resolveReferences,
+  resolveRubricReferencesForSave,
+  rubricCheckPathKey,
   sanitizeHydratedRubricPoints,
   YamlRubricToHydratedRubric,
   type DeletedRubricChecksReport,
@@ -88,11 +89,11 @@ import {
 import {
   hydrateSourceDraftForStash,
   planServerRubricSync,
+  prepareSourceYamlForGui,
   sourceBufferDiffersFromSaved,
   sourceOnlyRestoreMessage,
   type SourceOnlyReason
 } from "@/lib/rubric/roundDrafts";
-import { resolveYamlReferencesForGui } from "@/lib/rubric/references";
 import {
   getUserFacingErrorMessage,
   isExpectedUserError,
@@ -830,11 +831,14 @@ function InnerRubricPage() {
           }
         } else {
           // Source mode edits only the text; activeRubric is still the rubric the draft started
-          // from, and the sidebar lags the text by the YAML debounce cancelled below. Hydrate the
-          // text so the draft and its preview come back with it, and flag text the GUI can't show
-          // faithfully so the round reopens in source mode.
+          // from, and the sidebar lags the text by the YAML debounce cancelled below. Read the
+          // live Monaco text (matching handleViewModeChange and handleAddNoSubmissionPenalty) so
+          // edits that haven't settled into React state yet are stashed, and flag text the GUI
+          // can't show faithfully so the round reopens in source mode.
+          const liveValue = monacoEditorRef.current?.getValue() ?? value;
+          draftValue = liveValue;
           const stashed = hydrateSourceDraftForStash({
-            value,
+            value: liveValue,
             baseRubric: activeRubric,
             currentSidebar: rubricForSidebar,
             currentPointsWarnings: pointsWarnings,
@@ -1179,7 +1183,23 @@ function InnerRubricPage() {
         // toggle fired right after the model changed (e.g. paste-then-click) would otherwise
         // validate stale text — wrongly switching to GUI on YAML that should be rejected.
         const liveValue = monacoEditorRef.current?.getValue() ?? value;
-        if (!liveValue || liveValue.trim() === "") {
+        const prepared = prepareSourceYamlForGui({
+          liveValue,
+          assignmentId: Number(assignment_id),
+          classId: assignmentDetails?.class_id,
+          reviewRound: activeReviewRound,
+          existingRubricId: activeRubric && activeRubric.id > 0 ? activeRubric.id : undefined,
+          otherRubrics: allHydratedRubrics.filter((r) => r.review_round !== activeReviewRound)
+        });
+        if (!prepared.ok) {
+          toaster.error({
+            title: "Cannot switch to GUI",
+            description: prepared.message,
+            ...(prepared.reason === "unparseable" ? {} : { duration: 15000, meta: { closable: true } })
+          });
+          return;
+        }
+        if (!prepared.rubric) {
           // Empty YAML means the rubric was wiped. Clear the hydrated state too so the GUI
           // doesn't resurrect whatever was previously in activeRubric / rubricForSidebar.
           setActiveRubric(undefined);
@@ -1188,69 +1208,23 @@ function InnerRubricPage() {
           persistViewMode("gui");
           return;
         }
-        try {
-          const parsed = YAML.parse(liveValue) as YmlRubricType;
-          const { rubric: parsedHydrated, warnings: switchWarnings } = YamlRubricToHydratedRubric(parsed, {
-            assignment_id: Number(assignment_id),
-            is_private: false,
-            review_round: activeReviewRound
-          });
-          if (switchWarnings.length > 0) {
-            // Refuse rather than switch. Switching materializes the absolutized values into the
-            // GUI draft, and the next GUI -> source flush would then overwrite the user's own `-5`
-            // with `5` in their buffer — silently changing what they wrote.
-            toaster.error({
-              title: "Cannot switch to GUI",
-              description: new NegativePointsError(switchWarnings).message,
-              duration: 15000,
-              meta: { closable: true }
-            });
-            return;
-          }
-          // The GUI edits check.references; the YAML's references arrive as yaml_references and
-          // would be dropped by the next GUI -> YAML sync unless resolved here.
-          const { rubric: withReferences, errors: referenceErrors } = resolveYamlReferencesForGui(parsedHydrated, {
-            otherRubrics: allHydratedRubrics.filter((r) => r.review_round !== activeReviewRound),
-            currentReviewRound: activeReviewRound
-          });
-          if (referenceErrors.length > 0) {
-            toaster.error({
-              title: "Cannot switch to GUI",
-              description: `Fix these references first, or the GUI would drop them: ${referenceErrors.join(" ")}`,
-              duration: 15000,
-              meta: { closable: true }
-            });
-            return;
-          }
-          const hydrated = withReferences;
-          if (assignmentDetails) {
-            hydrated.assignment_id = Number(assignment_id);
-            hydrated.class_id = assignmentDetails.class_id;
-          }
-          hydrated.review_round = activeReviewRound;
-          if (activeRubric && activeRubric.id > 0) hydrated.id = activeRubric.id;
-          setActiveRubric(hydrated);
-          setGuiEditorEpoch((e) => e + 1);
-          setRubricForSidebar(hydrated);
-          setError(undefined);
-          // Record the YAML we just validated so the source buffer and dirty-state
-          // bookkeeping reflect what the GUI now shows. We read `liveValue` straight off
-          // the editor, which can be ahead of the debounced `value` state; without syncing
-          // here, pasting valid YAML and immediately switching to GUI would leave
-          // `value`/`hasUnsavedChanges` stale (the source-mode dirty effect is skipped in
-          // GUI mode), so Save would stay disabled even though the rubric changed. Normalize
-          // through HydratedRubricToYamlRubric so it matches the snapshot form that
-          // applyGuiUnsavedStatus diffs against.
-          const consumedYaml = YAML.stringify(HydratedRubricToYamlRubric(hydrated, { allRubrics: allHydratedRubrics }));
-          setValue(consumedYaml);
-          applyGuiUnsavedStatus(hydrated, consumedYaml);
-          persistViewMode("gui");
-        } catch (e) {
-          toaster.error({
-            title: "Cannot switch to GUI",
-            description: `YAML must be valid before switching: ${(e as Error).message}`
-          });
-        }
+        const hydrated = prepared.rubric;
+        setActiveRubric(hydrated);
+        setGuiEditorEpoch((e) => e + 1);
+        setRubricForSidebar(hydrated);
+        setError(undefined);
+        // Record the YAML we just validated so the source buffer and dirty-state
+        // bookkeeping reflect what the GUI now shows. We read `liveValue` straight off
+        // the editor, which can be ahead of the debounced `value` state; without syncing
+        // here, pasting valid YAML and immediately switching to GUI would leave
+        // `value`/`hasUnsavedChanges` stale (the source-mode dirty effect is skipped in
+        // GUI mode), so Save would stay disabled even though the rubric changed. Normalize
+        // through HydratedRubricToYamlRubric so it matches the snapshot form that
+        // applyGuiUnsavedStatus diffs against.
+        const consumedYaml = YAML.stringify(HydratedRubricToYamlRubric(hydrated, { allRubrics: allHydratedRubrics }));
+        setValue(consumedYaml);
+        applyGuiUnsavedStatus(hydrated, consumedYaml);
+        persistViewMode("gui");
       } else {
         // GUI -> Source: flush debounced YAML so the editor shows the latest GUI edits.
         flushPendingGuiSync();
@@ -1765,88 +1739,18 @@ function InnerRubricPage() {
       // Resolve cross-rubric YAML references against the live set of sibling
       // rubrics. We pass the resolved (referencing, referenced) pairs in the
       // payload; the RPC diffs them against existing rows owned by this rubric.
-      const otherHydratedRubrics = allHydratedRubrics.filter((r) => r.id !== rubricId);
-      const referencesUnsavedNotice: string[] = [];
-      const referenceErrors: string[] = [];
-      type DesiredRef = { referenced_rubric_check_id: number };
-      const refsByPath = new Map<string, DesiredRef[]>();
-      const pathKey = (p: number, c: number, k: number) => `${p}.${c}.${k}`;
-
-      // Build a lookup: referenced check id -> its rubric review_round, so we can tell which
-      // already-persisted references point at a dirty sibling tab and need to be preserved
-      // verbatim (since we can't resolve them against unsaved YAML).
-      const roundByCheckId = new Map<number, string | null>();
-      for (const rubric of allHydratedRubrics) {
-        for (const p of rubric.rubric_parts) {
-          for (const cr of p.rubric_criteria) {
-            for (const ck of cr.rubric_checks) {
-              if (ck.id > 0) roundByCheckId.set(ck.id, rubric.review_round);
-            }
-          }
-        }
-      }
-
-      parsedRubricFromEditor.rubric_parts.forEach((part, partIdx) => {
-        part.rubric_criteria.forEach((crit, critIdx) => {
-          crit.rubric_checks.forEach((check, checkIdx) => {
-            const yamlRefs = check.yaml_references;
-            const persistedRefs = check.references ?? [];
-            // Persisted references whose target lives in a dirty sibling round must survive
-            // the save even though we can't re-resolve them from the (stale) YAML.
-            const preservedFromDirty: DesiredRef[] = persistedRefs
-              .filter((r) => {
-                const targetRound = roundByCheckId.get(r.referenced_rubric_check_id);
-                return !!targetRound && !!unsavedStatusPerTab[targetRound];
-              })
-              .map((r) => ({ referenced_rubric_check_id: r.referenced_rubric_check_id }));
-
-            if (yamlRefs && yamlRefs.length > 0) {
-              const filteredYamlRefs = yamlRefs.filter((ref) => {
-                const targetRound = ref.review_round;
-                if (targetRound && unsavedStatusPerTab[targetRound]) {
-                  referencesUnsavedNotice.push(targetRound);
-                  return false;
-                }
-                return true;
-              });
-              const { resolved, errors } = resolveReferences(filteredYamlRefs, {
-                otherRubrics: otherHydratedRubrics,
-                currentReviewRound: activeReviewRound,
-                existingReferences: persistedRefs.map((r) => ({
-                  id: r.id,
-                  referenced_rubric_check_id: r.referenced_rubric_check_id
-                }))
-              });
-              for (const e of errors) referenceErrors.push(`${check.name}: ${e}`);
-              // Merge: resolved refs from YAML + any persisted refs pointing at dirty tabs.
-              // Dedupe on referenced_rubric_check_id so we don't double-list the same target.
-              const merged: DesiredRef[] = [];
-              const seen = new Set<number>();
-              for (const r of resolved) {
-                if (!seen.has(r.referenced_rubric_check_id)) {
-                  merged.push({ referenced_rubric_check_id: r.referenced_rubric_check_id });
-                  seen.add(r.referenced_rubric_check_id);
-                }
-              }
-              for (const r of preservedFromDirty) {
-                if (!seen.has(r.referenced_rubric_check_id)) {
-                  merged.push(r);
-                  seen.add(r.referenced_rubric_check_id);
-                }
-              }
-              refsByPath.set(pathKey(partIdx, critIdx, checkIdx), merged);
-            } else if (persistedRefs.length > 0) {
-              // No fresh YAML refs — preserve the already-resolved DB references.
-              refsByPath.set(
-                pathKey(partIdx, critIdx, checkIdx),
-                persistedRefs.map((r) => ({ referenced_rubric_check_id: r.referenced_rubric_check_id }))
-              );
-            }
-          });
-        });
+      const {
+        refsByPath,
+        unsavedTargetRounds,
+        errors: referenceErrors
+      } = resolveRubricReferencesForSave(parsedRubricFromEditor, {
+        allRubrics: allHydratedRubrics,
+        rubricId,
+        currentReviewRound: activeReviewRound,
+        unsavedStatusPerTab
       });
 
-      for (const round of Array.from(new Set(referencesUnsavedNotice))) {
+      for (const round of unsavedTargetRounds) {
         toaster.warning({
           title: "Reference target unsaved",
           description: `Save '${round}' first to finalize the cross-round reference(s).`
@@ -1904,7 +1808,7 @@ function InnerRubricPage() {
               annotation_target: check.annotation_target,
               student_visibility: check.student_visibility ?? "always",
               kpi_category: check.kpi_category,
-              references: refsByPath.get(pathKey(partIdx, critIdx, checkIdx)) ?? []
+              references: refsByPath.get(rubricCheckPathKey(partIdx, critIdx, checkIdx)) ?? []
             }))
           }))
         }))
@@ -2530,7 +2434,7 @@ function InnerRubricPage() {
                   <VStack gap={2} align="stretch">
                     <Text fontSize="sm">
                       {missingNoSubmissionPenalty.criteria.length === 1
-                        ? `"${missingNoSubmissionPenalty.criteria[0].criterionName}" uses Deduct from total, so every submission starts`
+                        ? `"${missingNoSubmissionPenalty.criteria[0].criterionName || `Criterion ${missingNoSubmissionPenalty.criteria[0].criterionIndex + 1}`}" uses Deduct from total, so every submission starts`
                         : `${missingNoSubmissionPenalty.criteria.length} Deduct from total criteria start every submission`}{" "}
                       at full credit ({missingNoSubmissionPenalty.uncoveredPoints} points), including an empty one.
                       Unless a grader applies a deduction, an empty submission keeps those points, and no check in this

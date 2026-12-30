@@ -3,6 +3,7 @@ import {
   hydrateSourceDraftForStash,
   nonStringNamePaths,
   planServerRubricSync,
+  prepareSourceYamlForGui,
   sourceBufferDiffersFromSaved,
   sourceOnlyRestoreMessage
 } from "@/lib/rubric/roundDrafts";
@@ -411,5 +412,108 @@ describe("sourceOnlyRestoreMessage", () => {
     expect(sourceOnlyRestoreMessage("grading-review", "non_string_names", ["parts[0].name"])).toMatch(
       /names that are not text \(parts\[0\]\.name\)/
     );
+  });
+});
+
+describe("prepareSourceYamlForGui", () => {
+  const prepare = (liveValue: string, otherRubrics: HydratedRubric[] = [selfReview]) =>
+    prepareSourceYamlForGui({
+      liveValue,
+      assignmentId: 5,
+      classId: 3,
+      reviewRound: "grading-review",
+      existingRubricId: 42,
+      otherRubrics
+    });
+
+  it("treats empty or whitespace-only YAML as a wiped rubric", () => {
+    expect(prepare("  \n")).toEqual({ ok: true, rubric: undefined });
+  });
+
+  it("hydrates valid YAML, resolves references, and applies page context", () => {
+    const referencingCheck = `          - name: Matches self-review
+            is_annotation: false
+            points: 1
+            references:
+              - review_round: self-review
+                part: Self
+                criterion: Reflection
+                check: Explained design
+`;
+    const result = prepare(draftYaml(referencingCheck));
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("expected ok");
+    expect(result.rubric).toMatchObject({
+      id: 42,
+      class_id: 3,
+      assignment_id: 5,
+      review_round: "grading-review",
+      name: "Draft grading"
+    });
+    expect(result.rubric!.rubric_parts[0].rubric_criteria[0].rubric_checks[1].references).toEqual([
+      { referenced_rubric_check_id: 11 }
+    ]);
+  });
+
+  it.each([
+    ["the rubric", (y: string) => y.replace("name: Draft grading", "name: 2026"), "name"],
+    ["a part", (y: string) => y.replace("- name: Code", "- name: [Code]"), "parts[0].name"],
+    ["a criterion", (y: string) => y.replace("- name: Design", "- name: 7"), "parts[0].criteria[0].name"],
+    [
+      "a check",
+      (y: string) => y.replace("- name: Unclear naming", "- name: {a: b}"),
+      "parts[0].criteria[0].checks[0].name"
+    ]
+  ])("refuses to switch to GUI when %s name is not a string", (_label, edit, path) => {
+    const result = prepare(edit(draftYaml()));
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.reason).toBe("non_string_names");
+    expect(result.detail).toEqual([path]);
+    expect(result.message).toContain(path);
+  });
+
+  it("refuses to switch to GUI when YAML has negative points", () => {
+    const result = prepare(draftYaml().replace("points: 2", "points: -2"));
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.reason).toBe("negative_points");
+    expect(result.message).toMatch(/negative/i);
+  });
+
+  it.each([
+    ["an unresolvable reference", "              - review_round: self-review\n                check: Nope\n"],
+    ["a null reference entry", "              - null\n"]
+  ])("refuses to switch to GUI when YAML has %s", (_label, entry) => {
+    const result = prepare(
+      draftYaml(`          - name: Matches self-review
+            is_annotation: false
+            points: 1
+            references:
+${entry}`)
+    );
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.reason).toBe("unresolved_references");
+    expect(result.message).toMatch(/Fix these references first/);
+  });
+
+  it("refuses to switch to GUI when YAML is unparseable", () => {
+    const result = prepare("name: [unclosed");
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.reason).toBe("unparseable");
+    expect(result.message).toMatch(/^YAML must be valid before switching:/);
+  });
+
+  it("refuses to switch to GUI cleanly if reference resolution throws", () => {
+    jest.mocked(resolveYamlReferencesForGui).mockImplementationOnce(() => {
+      throw new TypeError("boom");
+    });
+    const result = prepare(draftYaml());
+    expect(result.ok).toBe(false);
+    if (result.ok) throw new Error("expected failure");
+    expect(result.reason).toBe("unresolved_references");
+    expect(result.detail).toEqual(["boom"]);
   });
 });
