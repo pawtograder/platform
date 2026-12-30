@@ -949,7 +949,7 @@ export interface RubricImportPlan {
  * the rubric as it stood before the call, once (#1402); an id repeated in the payload
  * claims its row once there, which `validateRubricYaml` rejects before it gets this far.
  * Kept in step with `update_rubric_full_with_report` in
- * `supabase/migrations/20261229120200_rubric_round_uniqueness_and_comment_points_source.sql`
+ * `supabase/migrations/20261230140200_rubric_round_uniqueness_and_comment_points_source.sql`
  * — if that function's diff rules change, this must too, or the dry run starts lying.
  */
 export function planRubricImport(current: RubricTreeLike, payload: UpdateRubricFullPayload): RubricImportPlan {

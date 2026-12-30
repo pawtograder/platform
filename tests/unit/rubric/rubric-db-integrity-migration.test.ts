@@ -1,5 +1,5 @@
 /**
- * Static checks on supabase/migrations/20261229120200_rubric_round_uniqueness_and_comment_points_source.sql
+ * Static checks on supabase/migrations/20261230140200_rubric_round_uniqueness_and_comment_points_source.sql
  * (#1402, #1403). Jest has no database here, so the behaviour itself is proved by the SQL harness
  * tests/manual/rubric_db_integrity/run.sh (99 cases on PostgreSQL 16; --baseline and RUBRIC_MIGRATION=
  * run them against earlier function bodies as controls). These checks keep the properties that
@@ -9,7 +9,7 @@ import { readdirSync, readFileSync } from "fs";
 import { join } from "path";
 
 const MIGRATIONS_DIR = join(process.cwd(), "supabase/migrations");
-const MIGRATION = "20261229120200_rubric_round_uniqueness_and_comment_points_source.sql";
+const MIGRATION = "20261230140200_rubric_round_uniqueness_and_comment_points_source.sql";
 const sql = readFileSync(join(MIGRATIONS_DIR, MIGRATION), "utf8");
 
 function functionBody(source: string, name: string): string {

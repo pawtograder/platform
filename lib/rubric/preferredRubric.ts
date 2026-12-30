@@ -3,7 +3,7 @@ import type { RubricReviewRound } from "@/utils/supabase/DatabaseTypes";
 /**
  * Assignment foreign-key columns linking canonical rubrics per review round.
  * Matches the keeper order used by the `rubrics_assignment_id_review_round_key`
- * partial unique index in `20261229120200_rubric_round_uniqueness_and_comment_points_source.sql`.
+ * partial unique index in `20261230140200_rubric_round_uniqueness_and_comment_points_source.sql`.
  */
 export type AssignmentRubricLinks = {
   grading_rubric_id?: number | null;

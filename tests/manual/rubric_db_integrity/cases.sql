@@ -1,4 +1,4 @@
--- Cases for 20261229120200 (#1402, #1403). Each check prints `PASS <label>` (NOTICE) or
+-- Cases for 20261230140200 (#1402, #1403). Each check prints `PASS <label>` (NOTICE) or
 -- `FAIL <label>` (WARNING); run.sh counts them. ON_ERROR_STOP is off so a baseline run against the
 -- old function reports every case it gets wrong instead of stopping at the first.
 \set ON_ERROR_STOP off

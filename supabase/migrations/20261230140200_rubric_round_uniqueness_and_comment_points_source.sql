@@ -1563,7 +1563,7 @@ END;
 $$;
 
 COMMENT ON INDEX public.rubrics_assignment_id_review_round_key IS
-  'At most one rubric per (assignment, review_round) (#1402). Any predicate lists legacy duplicate rubric ids that existed when 20261229120200 ran; they are left out so the deploy could not fail on them.';
+  'At most one rubric per (assignment, review_round) (#1402). Any predicate lists legacy duplicate rubric ids that existed when 20261230140200 ran; they are left out so the deploy could not fail on them.';
 
 -- Restrict legacy index exclusions strictly to their original (assignment_id, review_round)
 -- groups (#1402). Without this trigger, a legacy excluded rubric could be UPDATEd into another
@@ -1641,11 +1641,11 @@ ALTER TABLE public.submission_artifact_comments
   ADD COLUMN points_source public.rubric_comment_points_source;
 
 COMMENT ON COLUMN public.submission_comments.points_source IS
-  'Where points came from when the comment applies a rubric check: check (fallback), option, or custom. NULL = no check, or written before 20261229120200. Set by set_rubric_comment_points_source().';
+  'Where points came from when the comment applies a rubric check: check (fallback), option, or custom. NULL = no check, or written before 20261230140200. Set by set_rubric_comment_points_source().';
 COMMENT ON COLUMN public.submission_file_comments.points_source IS
-  'Where points came from when the comment applies a rubric check: check (fallback), option, or custom. NULL = no check, or written before 20261229120200. Set by set_rubric_comment_points_source().';
+  'Where points came from when the comment applies a rubric check: check (fallback), option, or custom. NULL = no check, or written before 20261230140200. Set by set_rubric_comment_points_source().';
 COMMENT ON COLUMN public.submission_artifact_comments.points_source IS
-  'Where points came from when the comment applies a rubric check: check (fallback), option, or custom. NULL = no check, or written before 20261229120200. Set by set_rubric_comment_points_source().';
+  'Where points came from when the comment applies a rubric check: check (fallback), option, or custom. NULL = no check, or written before 20261230140200. Set by set_rubric_comment_points_source().';
 
 CREATE TRIGGER submission_comments_points_source
   BEFORE INSERT OR UPDATE OF points, rubric_check_id, points_source ON public.submission_comments

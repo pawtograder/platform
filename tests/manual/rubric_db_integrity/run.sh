@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Proof harness for supabase/migrations/20261229120200_rubric_round_uniqueness_and_comment_points_source.sql
+# Proof harness for supabase/migrations/20261230140200_rubric_round_uniqueness_and_comment_points_source.sql
 # (#1402, #1403). Runs on a bare PostgreSQL 16 cluster with stub tables (stubs.sql), not on Supabase.
 #
 #   PGHOST=/tmp/rs PGPORT=54411 PGUSER=postgres tests/manual/rubric_db_integrity/run.sh            # the migration
@@ -16,7 +16,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 DIR=tests/manual/rubric_db_integrity
-MIGRATION=${RUBRIC_MIGRATION:-supabase/migrations/20261229120200_rubric_round_uniqueness_and_comment_points_source.sql}
+MIGRATION=${RUBRIC_MIGRATION:-supabase/migrations/20261230140200_rubric_round_uniqueness_and_comment_points_source.sql}
 OLD=supabase/migrations/20261217060000_rubric_check_delete_regrade_visibility.sql
 DB=rubric_db_integrity_$$
 DB_AUTO=rubric_db_integrity_auto_$$

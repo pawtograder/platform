@@ -1,4 +1,4 @@
--- Minimal stand-ins for what 20261229120200 and update_rubric_full_with_report touch, so the
+-- Minimal stand-ins for what 20261230140200 and update_rubric_full_with_report touch, so the
 -- migration can run on a bare PostgreSQL 16 cluster. Column names and types follow the real
 -- schema; anything the functions do not read is left out. See run.sh.
 \set ON_ERROR_STOP on
@@ -206,7 +206,7 @@ CREATE TRIGGER set_updated_at_on_submission_artifact_comments
   FOR EACH ROW EXECUTE FUNCTION public.set_updated_at();
 
 -- Mirror production's AFTER INSERT OR UPDATE recompute triggers on the three comment tables;
--- 20261229120200 replaces public.submissionreviewrecompute() in place.
+-- 20261230140200 replaces public.submissionreviewrecompute() in place.
 CREATE FUNCTION public.submissionreviewrecompute()
 RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
 
