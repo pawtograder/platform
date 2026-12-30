@@ -15,9 +15,12 @@
 --      cleanly with exclusive slot-checked imports. Fixed lock order guarantees deadlock freedom.
 --   2. Inside the loop (when `p_replace_assignee_profile_id IS NULL`), any draft whose
 --      (submission/owner, rubric_part) slot is already covered by an existing review assignment for
---      the rubric is skipped and reported in `skipped_already_covered`,
---      `skipped_already_covered_submission_ids`, and `skipped_already_covered_slots`.
---   3. Also reports `skipped_retarget_removed_submission_ids` when Phase 2 removes a newly-created
+--      the rubric on the student's or group's active submission is skipped and reported in
+--      `skipped_already_covered`, `skipped_already_covered_submission_ids`, and
+--      `skipped_already_covered_slots`.
+--   3. A 5s lock_timeout bounds the call's lock waits. Callers that leave p_skip_covered_slots
+--      off (Bulk Assign, Reassign, CLI round-robin and --file) keep their previous waits.
+--   4. Also reports `skipped_retarget_removed_submission_ids` when Phase 2 removes a newly-created
 --      draft whose submission was superseded while the call ran and whose active replacement was
 --      already covered, so callers can reflect write-time skips per row.
 --
@@ -91,7 +94,6 @@ DECLARE
     v_skipped_already_covered_slots jsonb := '[]'::jsonb;
 BEGIN
     set statement_timeout to '3min';
-    SET LOCAL lock_timeout = '5s';
 
     -- Authorization (#1010): manage_review_assignments in the class, the check the Manage Review
     -- Assignments pages, Run Auto-Assign Now and the review_assignments SELECT and DELETE policies
@@ -138,6 +140,10 @@ BEGIN
     -- lock shared so they still run concurrently with each other while serializing with exclusive
     -- slot-checked callers. Always acquired after the auto-assign lock above (fixed lock order).
     IF v_skip_covered_slots THEN
+        -- Only the opt-in CSV path bounds its lock waits: a queued import fails fast with 55P03
+        -- (reported in the result) instead of waiting out the statement timeout behind another
+        -- import. Ordinary callers keep waiting as before.
+        SET LOCAL lock_timeout = '5s';
         PERFORM pg_advisory_xact_lock(
             hashtext('pawtograder_bulk_assign_reviews_slot'),
             (p_rubric_id % 2147483647)::integer
@@ -370,10 +376,14 @@ BEGIN
             CONTINUE;
         END IF;
 
-        -- Concurrent slot coverage (#1205): when p_skip_covered_slots is enabled (CSV imports and
-        -- CLI round-robin allocation), verify atomically under the exclusive per-rubric advisory
-        -- lock that no review assignment for this student/group and rubric already covers (or
-        -- overlaps) this slot:
+        -- Concurrent slot coverage (#1205): when p_skip_covered_slots is enabled (CSV imports only;
+        -- round-robin allocation and Bulk Assign leave it off), verify atomically under the
+        -- exclusive per-rubric advisory lock that no review assignment for this student/group and
+        -- rubric already covers (or overlaps) this slot. Only reviews on the student's or group's
+        -- active submission count, plus any on the draft's own submission if it was superseded
+        -- while the call ran: a review left on an older submission is stale, and the CSV planners
+        -- (csvReviewAssignment.ts) refuse such rows as stale_assignment rather than treating them
+        -- as coverage, so the server applies the same rule:
         --   * whole-rubric draft (v_rubric_part_id IS NULL): any existing review_assignment overlaps.
         --   * specific-part draft: an existing whole-rubric review_assignment (no part rows) or an
         --     existing review_assignment that already links v_rubric_part_id overlaps. Adding an
@@ -387,6 +397,7 @@ BEGIN
             JOIN public.submissions s_cov ON s_cov.id = ra_cov.submission_id
             WHERE ra_cov.assignment_id = p_assignment_id
               AND ra_cov.rubric_id = p_rubric_id
+              AND (s_cov.is_active OR ra_cov.submission_id = v_submission_id)
               AND NOT (
                     NOT v_submission_is_active
                 AND ra_cov.submission_id = v_submission_id
@@ -826,10 +837,10 @@ review would land on a submission that is not ready to grade (_submission_review
 still ingesting, an upload or pull request without files, a rejected push, an unfinalized exam scan, or a
 newer submission still syncing. The target is the drafted submission, or the submitter''s newest active
 one when the drafted one is inactive. When replacing, such a submission keeps the replaced grader.
-Concurrent slot coverage (#1205): when p_skip_covered_slots is true (CSV imports and CLI round-robin),
-holds an exclusive per-rubric advisory lock (other callers hold it shared so concurrent writers serialize
-cleanly without changing multi-leader or partial-coverage planner semantics) and skips any draft whose
-(submission/owner, rubric_part) slot is already covered, reporting skipped_already_covered,
-skipped_already_covered_submission_ids, and skipped_already_covered_slots. Also reports draft-level skip
+Concurrent slot coverage (#1205): when p_skip_covered_slots is true (CSV imports only), sets a 5s
+lock_timeout, holds an exclusive per-rubric advisory lock (other callers hold it shared so concurrent writers
+serialize cleanly without changing multi-leader or partial-coverage planner semantics) and skips any draft
+whose (submission/owner, rubric_part) slot is already covered by a review on the active submission,
+reporting skipped_already_covered, skipped_already_covered_submission_ids, and skipped_already_covered_slots. Also reports draft-level skip
 arrays (skipped_conflict_slots, skipped_unready_slots, skipped_auto_assigned_slots,
 skipped_retarget_removed_slots) alongside the existing *_submission_ids fields.';
