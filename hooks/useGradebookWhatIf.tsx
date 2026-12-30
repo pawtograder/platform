@@ -377,6 +377,30 @@ export class GradebookWhatIfController {
     return this._incompleteValues[columnId] ?? null;
   }
 
+  /**
+   * What the simulation says is still incomplete about a column, for display. `undefined` means
+   * the column does not reflect any hypothetical value (neither it nor anything it depends on was
+   * set by the student), so the stored `incomplete_values` still apply. `null` means the column was
+   * simulated and nothing is missing: the stored advice predates the simulation and must not be
+   * shown.
+   */
+  getWhatIfIncompleteValues(columnId: number): IncompleteValuesAdvice | null | undefined {
+    if (!this.reflectsUserSetWhatIf(columnId)) return undefined;
+    if (!(columnId in this._incompleteValues)) return undefined;
+    return this._incompleteValues[columnId] ?? null;
+  }
+
+  /** Whether the column, or anything it transitively depends on, has a student-set what-if value. */
+  private reflectsUserSetWhatIf(columnId: number, visited = new Set<number>()): boolean {
+    if (this._userSetWhatIfColumns.has(columnId)) return true;
+    if (visited.has(columnId)) return false;
+    visited.add(columnId);
+    const allColumns = this.gradebookController.columns as GradebookColumnWithEntries[];
+    const column = allColumns.find((c) => c.id === columnId);
+    const dependencies = column?.dependencies?.gradebook_columns ?? [];
+    return dependencies.some((depId) => this.reflectsUserSetWhatIf(depId, visited));
+  }
+
   // Check if a column depends on other columns that have user-set what-if values
   private hasWhatIfDependencies(columnId: number): boolean {
     const allColumns = this.gradebookController.columns as GradebookColumnWithEntries[];
@@ -510,8 +534,15 @@ export class GradebookWhatIfController {
           }
           const scoreForColumnID = (columnId: number) => {
             const whatIfVal = this.getGrade(columnId);
-            const incompleteValues = this.getIncompleteValues(columnId);
             const columnStudent = this.gradebookController.getGradebookColumnStudent(columnId, this.private_profile_id);
+            // No entry means the simulation has no result for this dependency (its evaluation
+            // failed, or it was cleared or never simulated), so its stored score is what gets
+            // read below. Pair that score with its stored advice; reading `null` here would tell
+            // this column the dependency is complete and hide this column's own warning.
+            const incompleteValues =
+              columnId in this._incompleteValues
+                ? this.getIncompleteValues(columnId)
+                : ((columnStudent?.incomplete_values as IncompleteValuesAdvice | null | undefined) ?? null);
 
             const thisColumn = allColumns.find((c) => c.id === columnId);
             if (!thisColumn) {
@@ -843,6 +874,9 @@ export class GradebookWhatIfController {
           // If evaluation failed, skip processing this policy
           if (evalError) {
             scores[policy as "report_only" | "assume_max" | "assume_zero"] = undefined;
+            // An entry left over from an earlier run would describe a simulation that no longer
+            // holds. Drop it so getWhatIfIncompleteValues() falls back to the stored advice.
+            if (policy === "report_only") delete this._incompleteValues[columnId];
             continue;
           }
           scores[policy as "report_only" | "assume_max" | "assume_zero"] = extractedScore ?? undefined;

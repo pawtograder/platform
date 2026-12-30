@@ -104,7 +104,7 @@ class WhatIfStore {
     this.values.clear();
     this.notify();
   };
-  getIncompleteValues = () => undefined;
+  getWhatIfIncompleteValues = () => undefined;
 }
 let whatIfStore: WhatIfStore;
 
