@@ -1,6 +1,7 @@
 import {
   addNoSubmissionPenalty,
   addNoSubmissionPenaltyPart,
+  additionalPlainPenaltyCapacity,
   appendNoSubmissionPenaltyPartToYaml,
   appendNoSubmissionPenaltyToYaml,
   buildNoSubmissionPenaltyPart,
@@ -570,6 +571,69 @@ describe("mandatory deductions in findMissingNoSubmissionPenalty (#1290)", () =>
     expect(missing.uncoveredPoints).toBe(8);
     expect(missing.penaltyPoints).toBe(8);
     expect(findMissingNoSubmissionPenalty(addNoSubmissionPenalty(r, missing))).toBeNull();
+  });
+
+  // Codex P1: a single required 5-pt penalty cannot be applied twice; after subtracting its 5
+  // unavoidable pts from 10 uncovered pts, the remaining 5 pts are NOT covered by that same check.
+  it("does not double-count a required 5-pt penalty as also covering the remaining 5 pts (shared and assign_to_student)", () => {
+    const req5 = penaltyOnly(10, [check({ id: 2, is_required: true, points: 5 })]);
+    expect(additionalPlainPenaltyCapacity(req5)).toBe(0);
+
+    const sharedRubric = rubric([part([deductFromTotal(10), req5])]);
+    const sharedMissing = findMissingNoSubmissionPenalty(sharedRubric)!;
+    expect(sharedMissing).not.toBeNull();
+    expect(sharedMissing.uncoveredPoints).toBe(5);
+    expect(sharedMissing.penaltyPoints).toBe(5);
+    expect(findMissingNoSubmissionPenalty(addNoSubmissionPenalty(sharedRubric, sharedMissing))).toBeNull();
+
+    const assignRubric = rubric([
+      part([deductFromTotal(10), req5], { id: 1, name: "Member A", is_assign_to_student: true })
+    ]);
+    const assignMissing = findMissingNoSubmissionPenalty(assignRubric, { isGroupAssignment: true })!;
+    expect(assignMissing).not.toBeNull();
+    expect(assignMissing.penaltyPoints).toBe(0);
+    expect(assignMissing.uncoveredPoints).toBe(5);
+    expect(assignMissing.assignToStudentPenalties).toEqual([
+      { partIndex: 0, partName: "Member A", uncoveredPoints: 5, penaltyPoints: 5 }
+    ]);
+    expect(
+      findMissingNoSubmissionPenalty(addNoSubmissionPenalty(assignRubric, assignMissing), { isGroupAssignment: true })
+    ).toBeNull();
+  });
+
+  it("still counts extra capacity from a required options penalty check whose max option exceeds its min", () => {
+    const reqOptions = penaltyOnly(10, [
+      check({
+        id: 2,
+        is_required: true,
+        points: 1,
+        data: {
+          options: [
+            { label: "minor", points: 2 },
+            { label: "no submission", points: 10 }
+          ]
+        }
+      })
+    ]);
+    expect(additionalPlainPenaltyCapacity(reqOptions)).toBe(8);
+    expect(findMissingNoSubmissionPenalty(rubric([part([deductFromTotal(10), reqOptions])]))).toBeNull();
+  });
+
+  // Codex P2: mandatory penalties inside is_individual_grading parts apply to every group member,
+  // reducing their starting manual score without making optional individual checks shared coverage.
+  it("subtracts a required 2-pt penalty inside an is_individual_grading part from the shared penalty (10 -> 8)", () => {
+    const r = rubric([
+      part([deductFromTotal(10), penaltyOnly(10, [check({ id: 2, is_required: true, points: 2 })])], {
+        id: 1,
+        name: "Individual",
+        is_individual_grading: true
+      })
+    ]);
+    const missing = findMissingNoSubmissionPenalty(r, { isGroupAssignment: true })!;
+    expect(missing.uncoveredPoints).toBe(8);
+    expect(missing.penaltyPoints).toBe(8);
+    expect(missing.assignToStudentPenalties).toEqual([]);
+    expect(findMissingNoSubmissionPenalty(addNoSubmissionPenalty(r, missing), { isGroupAssignment: true })).toBeNull();
   });
 });
 

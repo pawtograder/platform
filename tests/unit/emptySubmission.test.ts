@@ -62,12 +62,14 @@ describe("emptySubmissionGraderNotice", () => {
     }
   });
 
-  // Codex P2: the editor's generated check covers all Deduct from total credit, but a hand-written
-  // one may not, so the banner must not promise that applying it always zeroes the submission.
-  it("says the editor's check removes all the credit and to clear anything that remains", () => {
+  // Codex P2: penalty-only checks offset the manual score total without changing each criterion's
+  // displayed score, and split/mandatory-check rubrics may have scoped checks, so tell graders to
+  // apply the relevant check(s) and verify the manual score total instead of double-deducting.
+  it("tells graders to apply relevant penalty check(s), avoid double-deducting, and verify the manual score total", () => {
     const { body } = emptySubmissionGraderNotice("no_files");
-    expect(body).toMatch(/added by the rubric editor removes all Deduct from total credit/);
-    expect(body).toMatch(/or points remain after it, apply deductions until each Deduct from total criterion is at 0/);
+    expect(body).toMatch(/No submission.*penalty check\(s\)/);
+    expect(body).toMatch(/don't deduct the same points twice/);
+    expect(body).toMatch(/manual score total is 0/);
   });
 });
 

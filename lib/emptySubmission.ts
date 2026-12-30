@@ -38,13 +38,14 @@ export function emptySubmissionKind(
 
 /**
  * Banner text for graders (#1290). Deduct-from-total criteria give an empty submission full credit.
- * The rubric editor sizes the "No submission" check it adds to all Deduct from total credit, so that
- * check alone zeroes those criteria; a hand-written one may be smaller, so the text also says to
- * clear whatever remains.
+ * A "No submission" penalty-only check offsets those points at the review/part total level without
+ * changing each individual criterion's displayed score, and split or mandatory-check rubrics may
+ * have more than one penalty check to apply. Tell graders to apply the relevant penalty check(s)
+ * and verify the resulting manual score total so they don't double-deduct.
  */
 export function emptySubmissionGraderNotice(kind: EmptySubmissionKind): { title: string; body: string } {
   return {
     title: kind === "no_files" ? "This submission has no files." : "This submission matches the starter code.",
-    body: "There is no student work to grade, but every Deduct from total criterion starts at full credit, so this submission keeps those points until you remove them. Apply the rubric's “No submission” check if it has one; one added by the rubric editor removes all Deduct from total credit at once. If the rubric has no such check, or points remain after it, apply deductions until each Deduct from total criterion is at 0, then complete the review."
+    body: "There is no student work to grade, but every Deduct from total criterion starts at full credit, so this submission keeps those points until you remove them. Apply the rubric's “No submission” penalty check(s) if it has any (a split rubric may have one per assigned part, alongside any required checks), then check the manual score total — a penalty-only check offsets the total without changing each criterion's displayed score, so don't deduct the same points twice. If no penalty check exists, or manual credit still remains, apply deductions until the manual score total is 0, then complete the review."
   };
 }

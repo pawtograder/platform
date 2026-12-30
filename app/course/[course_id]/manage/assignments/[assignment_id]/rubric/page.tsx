@@ -203,7 +203,10 @@ function hydrateAllRubricsFromController(controller: AssignmentController): Hydr
   const parts = controller.rubricPartsController.rows as HydratedRubricPart[];
   const criteria = controller.rubricCriteriaController.rows as HydratedRubricCriteria[];
   const checks = controller.rubricChecksController.rows as HydratedRubricCheck[];
-  return rubrics.map((r) => hydrateRubricTree(r as Omit<HydratedRubric, "rubric_parts">, parts, criteria, checks));
+  const references = controller.rubricCheckReferencesController.rows;
+  return rubrics.map((r) =>
+    hydrateRubricTree(r as Omit<HydratedRubric, "rubric_parts">, parts, criteria, checks, references)
+  );
 }
 
 function hydrateRubricForReviewRoundFromController(
@@ -299,9 +302,9 @@ function useHydratedRubricByReviewRound(
 }
 
 /**
- * Hydrate all rubrics on this assignment (parts + criteria + checks) without
- * loading references. Used at save time to resolve cross-round references and
- * by the GUI typeahead to enumerate candidate targets.
+ * Hydrate all rubrics on this assignment (parts + criteria + checks + references).
+ * Used at save time to resolve cross-round references (and preserve persisted links when a
+ * sibling round is dirty) and by the GUI typeahead to enumerate candidate targets.
  */
 function useAllHydratedRubrics(): HydratedRubric[] {
   const controller = useAssignmentController();
@@ -318,10 +321,22 @@ function useAllHydratedRubrics(): HydratedRubric[] {
     controller.rubricChecksController,
     useCallback(() => true, [])
   );
+  const references = useListTableControllerValues(
+    controller.rubricCheckReferencesController,
+    useCallback(() => true, [])
+  );
   return useMemo(() => {
     if (!rubrics) return [];
-    return hydrateAllRubricsFromController(controller);
-  }, [controller, rubrics, parts, criteria, checks]);
+    return rubrics.map((r) =>
+      hydrateRubricTree(
+        r as Omit<HydratedRubric, "rubric_parts">,
+        parts as HydratedRubricPart[],
+        criteria as HydratedRubricCriteria[],
+        checks as HydratedRubricCheck[],
+        references
+      )
+    );
+  }, [rubrics, parts, criteria, checks, references]);
 }
 /**
  * Renders the main rubric editing page for managing and editing handgrading rubrics.

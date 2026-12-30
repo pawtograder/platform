@@ -20,7 +20,8 @@ type CheckShape = Pick<HydratedRubricCheck, "is_annotation" | "points" | "data">
 type CriterionShape = Pick<
   HydratedRubricCriteria,
   "name" | "is_additive" | "is_deduction_only" | "total_points" | "min_checks_per_submission"
-> & { rubric_checks: CheckShape[] };
+> &
+  Partial<Pick<HydratedRubricCriteria, "max_checks_per_submission">> & { rubric_checks: CheckShape[] };
 type RubricShape = {
   rubric_parts: Array<
     Pick<HydratedRubricPart, "name"> &
@@ -263,6 +264,40 @@ export function unavoidablePlainDeduction(criterion: CriterionShape): number {
   return Math.min(totalPoints, minSum);
 }
 
+/**
+ * Maximum *additional* plain-check penalty achievable on a Penalty-only criterion beyond
+ * `unavoidablePlainDeduction(criterion)`, using at most one optional plain check (or the
+ * minimum optional checks required, if larger) bounded by `max_checks_per_submission` and capped
+ * at `total_points`.
+ *
+ * Subtracting `unavoidablePlainDeduction` prevents double-counting a mandatory penalty check as
+ * both an unavoidable reduction and an additional covering check (a single check cannot be applied
+ * twice).
+ */
+export function additionalPlainPenaltyCapacity(criterion: CriterionShape): number {
+  const totalPoints = Math.max(0, criterion.total_points ?? 0);
+  if (totalPoints === 0) return 0;
+  const mandatory = unavoidablePlainDeduction(criterion);
+  const plainChecks = (criterion.rubric_checks ?? []).filter(isPlainCheck);
+  const requiredPlain = plainChecks.filter((ch) => Boolean(ch.is_required));
+  const optionalPlain = plainChecks.filter((ch) => !ch.is_required);
+  const minChecks = Math.max(0, criterion.min_checks_per_submission ?? 0);
+  const maxChecks =
+    criterion.max_checks_per_submission != null ? Math.max(0, criterion.max_checks_per_submission) : null;
+  const neededOptional = Math.max(0, minChecks - requiredPlain.length);
+  const allowedOptional =
+    maxChecks != null ? Math.max(0, maxChecks - requiredPlain.length) : Math.max(1, neededOptional);
+  const optionalSlots = Math.min(optionalPlain.length, allowedOptional, Math.max(1, neededOptional));
+  const requiredMaxSum = requiredPlain.reduce((sum, ch) => sum + maxPointsForCheck(ch), 0);
+  const optionalMaxSum = optionalPlain
+    .map(maxPointsForCheck)
+    .sort((a, b) => b - a)
+    .slice(0, optionalSlots)
+    .reduce((sum, pts) => sum + pts, 0);
+  const maxAchievable = Math.min(totalPoints, requiredMaxSum + optionalMaxSum);
+  return Math.max(0, maxAchievable - mandatory);
+}
+
 export type AssignToStudentPartPenalty = {
   partIndex: number;
   partName: string;
@@ -386,9 +421,7 @@ export function findMissingNoSubmissionPenalty(
         }
       } else if (criterion.is_deduction_only) {
         acc.mandatoryPenalty += unavoidablePlainDeduction(criterion);
-        for (const check of plainChecks) {
-          acc.penaltyCapacities.push(Math.min(maxPointsForCheck(check), totalPoints));
-        }
+        acc.penaltyCapacities.push(additionalPlainPenaltyCapacity(criterion));
       }
       return;
     }
@@ -401,10 +434,18 @@ export function findMissingNoSubmissionPenalty(
         const selfZeroing = plainChecks.some((check) => maxPointsForCheck(check) >= totalPoints);
         if (!selfZeroing) sharedUncovered.push({ ...loc, totalPoints: remainingCredit });
       }
-    } else if (criterion.is_deduction_only && !part.is_assign_to_student && !part.is_individual_grading) {
-      sharedMandatoryPenalty += unavoidablePlainDeduction(criterion);
-      for (const check of plainChecks) {
-        standardPenaltyCapacities.push(Math.min(maxPointsForCheck(check), totalPoints));
+    } else if (criterion.is_deduction_only) {
+      if (!part.is_assign_to_student && !part.is_individual_grading) {
+        sharedMandatoryPenalty += unavoidablePlainDeduction(criterion);
+        standardPenaltyCapacities.push(additionalPlainPenaltyCapacity(criterion));
+      } else if (part.is_individual_grading) {
+        // Every group member receives is_individual_grading criteria independently, so an
+        // unavoidable mandatory penalty-only check here lowers every member's starting manual score.
+        // Optional checks in an individual-grading part still do not count as shared coverage.
+        sharedMandatoryPenalty += unavoidablePlainDeduction(criterion);
+      } else if (!isGroup && part.is_assign_to_student) {
+        // On an individual assignment, the sole submitter owns assign_to_student parts too.
+        sharedMandatoryPenalty += unavoidablePlainDeduction(criterion);
       }
     }
   });
