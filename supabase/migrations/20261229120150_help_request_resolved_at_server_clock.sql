@@ -21,6 +21,8 @@
 -- The trigger name sorts after enforce_help_request_update_columns_tr and
 -- forbid_help_request_privacy_downgrade_tr, so those checks see the row as the client wrote it.
 
+SET LOCAL lock_timeout = '5s';
+
 CREATE OR REPLACE FUNCTION public.stamp_help_request_resolved_at()
  RETURNS trigger
  LANGUAGE plpgsql

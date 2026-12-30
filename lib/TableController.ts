@@ -3360,6 +3360,20 @@ export default class TableController<
     }
   }
 
+  /**
+   * Evict cached rows matching `predicate` locally without issuing a database delete
+   * (e.g. purging related child rows when a parent help request becomes private under RLS).
+   */
+  evictMatching(predicate: (row: PossiblyTentativeResult<ResultOne>) => boolean): void {
+    if (this._closed) {
+      return;
+    }
+    const idsToEvict = this._rows.filter((row) => predicate(row)).map((row) => (row as ResultOne & { id: IDType }).id);
+    for (const id of idsToEvict) {
+      this._removeRow(id);
+    }
+  }
+
   async invalidate(id: IDType) {
     if (this._closed) {
       throw new Error(

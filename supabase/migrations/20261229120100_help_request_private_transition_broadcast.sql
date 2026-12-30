@@ -1,26 +1,26 @@
 -- Tell student queue topics when a public help request turns private (#1310).
 --
+-- broadcast_help_requests_to_class() already sends an ID-only payload ({ "id": <row id> }) on
+-- class:<id>:students for every private request; OfficeHoursController.helpRequests listens on
+-- ClassRealTimeController, refetches under RLS, evicts the row for unauthorized students, and
+-- tears down the per-request help_request:<id> channel and child caches.
+--
 -- broadcast_help_queue_data_change() (last defined in
 -- 20261119200000_restore_class_scoped_help_queue_broadcast.sql) sends every update to a private
--- help request only to help_queues:<class_id>:staff. That includes the update that makes a public
--- request private, for example adding a code reference. Clients that loaded the request from
--- help_queue:<id> or help_queues:<class_id> while it was public got no message at all, so they
--- kept showing the public copy until a reload.
---
--- On a false -> true transition of is_private, this version also sends an ID-only queue_change
--- ({ "id": <row id> }) to help_queue:<OLD.help_queue> and help_queues:<class_id>. The queue topic is
--- the old queue because that is where students subscribed while the request was public; when the
--- same update also moves the request to another queue, the new queue's subscribers never had the
--- public copy, and the old queue's subscribers would otherwise keep it. The payload carries no row
--- data, so nothing private reaches the student topics, and TableController treats an ID-only
--- update for a cached row as "refetch this id": the refetch returns nothing under RLS for a
--- student who is not on the request, and the row is evicted. The full row still goes only to
--- help_queues:<class_id>:staff.
---
--- broadcast_help_requests_to_class() already sends an ID-only payload on class:<id>:students for
--- every private request, so no change is needed there.
+-- help request only to help_queues:<class_id>:staff. On a false -> true transition of is_private,
+-- this version also sends an ID-only queue_change ({ "id": <row id> }) to
+-- help_queue:<OLD.help_queue> and help_queues:<class_id>. That keeps the queue-topic contract
+-- consistent for any consumer subscribed to those topics (including OfficeHoursController when
+-- help_request:<id> was opened without instantiating the class-level helpRequests list). The
+-- queue topic is the old queue because that is where students subscribed while the request was
+-- public; when the same update also moves the request to another queue, the new queue's
+-- subscribers never had the public copy, and the old queue's subscribers would otherwise keep it.
+-- The payload carries no row data, so nothing private reaches the student topics, and the full
+-- row still goes only to help_queues:<class_id>:staff.
 --
 -- Same function as 20261119200000 plus the transition branch.
+
+SET LOCAL lock_timeout = '5s';
 
 CREATE OR REPLACE FUNCTION public.broadcast_help_queue_data_change()
  RETURNS trigger

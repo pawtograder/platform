@@ -11,7 +11,8 @@ import * as React from "react";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
 import { RealtimeChat } from "@/components/realtime-chat";
 
-let mockRequest: { id: number; status: string; is_video_live: boolean };
+let mockRequest: { id: number; status: string; is_video_live: boolean } | undefined;
+let mockIsViewingAsStudent = false;
 
 jest.mock("next/navigation", () => ({ useParams: () => ({ course_id: "42" }) }));
 jest.mock("@/hooks/use-chat-scroll", () => ({
@@ -19,7 +20,7 @@ jest.mock("@/hooks/use-chat-scroll", () => ({
 }));
 jest.mock("@/hooks/useAuthState", () => ({ __esModule: true, default: () => ({ user: { id: "user-1" } }) }));
 jest.mock("@/hooks/useClassProfiles", () => ({
-  useClassProfiles: () => ({ private_profile_id: "priv-1", isReadOnly: false })
+  useClassProfiles: () => ({ private_profile_id: "priv-1", isReadOnly: mockIsViewingAsStudent })
 }));
 jest.mock("@/hooks/useMessageNotifications", () => ({ useMessageNotifications: () => undefined }));
 jest.mock("@/hooks/useModerationStatus", () => ({
@@ -91,7 +92,10 @@ describe("RealtimeChat resolve transition (#1383)", () => {
 
   beforeEach(() => {
     mockRequest = { id: 1, status: "in_progress", is_video_live: false };
+    mockIsViewingAsStudent = false;
   });
+
+  const withStatus = (status: string) => ({ id: 1, status, is_video_live: false });
 
   it("mounts an empty polite live region before anything changes", () => {
     render(<Harness readOnly={false} />);
@@ -101,7 +105,7 @@ describe("RealtimeChat resolve transition (#1383)", () => {
   });
 
   it("does not announce a chat that was already historical when it opened", () => {
-    mockRequest = { ...mockRequest, status: "resolved" };
+    mockRequest = withStatus("resolved");
     render(<Harness readOnly />);
     expect(liveRegion()).toHaveTextContent("");
     expect(screen.getByTestId("chat-read-only-notice")).not.toHaveFocus();
@@ -113,7 +117,7 @@ describe("RealtimeChat resolve transition (#1383)", () => {
     act(() => input.focus());
     expect(input).toHaveFocus();
 
-    mockRequest = { ...mockRequest, status: "resolved" };
+    mockRequest = withStatus("resolved");
     rerender(<Harness readOnly />);
 
     expect(screen.queryByRole("textbox", { name: "Type your message" })).not.toBeInTheDocument();
@@ -128,7 +132,7 @@ describe("RealtimeChat resolve transition (#1383)", () => {
     const { rerender } = render(<Harness readOnly={false} />);
     act(() => screen.getByRole("button", { name: "Send" }).focus());
 
-    mockRequest = { ...mockRequest, status: "closed" };
+    mockRequest = withStatus("closed");
     rerender(<Harness readOnly />);
 
     expect(liveRegion()).toHaveTextContent("This help request was closed. The chat is now read-only.");
@@ -146,7 +150,7 @@ describe("RealtimeChat resolve transition (#1383)", () => {
     act(() => dialogButton.focus());
     expect(dialogButton).toHaveFocus();
 
-    mockRequest = { ...mockRequest, status: "resolved" };
+    mockRequest = withStatus("resolved");
     rerender(<Harness readOnly dialog />);
 
     expect(dialogButton).toHaveFocus();
@@ -159,7 +163,7 @@ describe("RealtimeChat resolve transition (#1383)", () => {
     act(() => screen.getByRole("textbox", { name: "Type your message" }).focus());
 
     // Same commit: the composer unmounts (no blur) and a modal dialog appears.
-    mockRequest = { ...mockRequest, status: "resolved" };
+    mockRequest = withStatus("resolved");
     rerender(<Harness readOnly dialog />);
     // The dialog button may not have focused yet; either way the notice must not grab focus.
     expect(screen.getByTestId("chat-read-only-notice")).not.toHaveFocus();
@@ -179,7 +183,7 @@ describe("RealtimeChat resolve transition (#1383)", () => {
     );
     act(() => screen.getByRole("textbox", { name: "Type your message" }).focus());
 
-    mockRequest = { ...mockRequest, status: "resolved" };
+    mockRequest = withStatus("resolved");
     rerender(
       <>
         {closedDialog}
@@ -201,7 +205,7 @@ describe("RealtimeChat resolve transition (#1383)", () => {
     const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
     act(() => elsewhere.focus());
 
-    mockRequest = { ...mockRequest, status: "resolved" };
+    mockRequest = withStatus("resolved");
     rerender(
       <>
         <button type="button">Elsewhere</button>
@@ -222,7 +226,7 @@ describe("RealtimeChat resolve transition (#1383)", () => {
     );
     act(() => screen.getByRole("textbox", { name: "Type your message" }).focus());
 
-    mockRequest = { ...mockRequest, status: "resolved" };
+    mockRequest = withStatus("resolved");
     rerender(
       <>
         <button type="button">Elsewhere</button>
@@ -235,7 +239,7 @@ describe("RealtimeChat resolve transition (#1383)", () => {
     // The student moves on while the check-in is pending; staff then click "End ticket".
     const elsewhere = screen.getByRole("button", { name: "Elsewhere" });
     act(() => elsewhere.focus());
-    mockRequest = { ...mockRequest, status: "closed" };
+    mockRequest = withStatus("closed");
     rerender(
       <>
         <button type="button">Elsewhere</button>
@@ -249,11 +253,11 @@ describe("RealtimeChat resolve transition (#1383)", () => {
   });
 
   it("announces closure of a resolved ticket that was already read-only when the chat opened", () => {
-    mockRequest = { ...mockRequest, status: "resolved" };
+    mockRequest = withStatus("resolved");
     const { rerender } = render(<Harness readOnly />);
     expect(liveRegion()).toHaveTextContent("");
 
-    mockRequest = { ...mockRequest, status: "closed" };
+    mockRequest = withStatus("closed");
     rerender(<Harness readOnly />);
     expect(liveRegion()).toHaveTextContent("This help request was closed. The chat is now read-only.");
     expect(screen.getByTestId("chat-read-only-notice")).not.toHaveFocus();
@@ -261,13 +265,50 @@ describe("RealtimeChat resolve transition (#1383)", () => {
 
   it("clears the announcement when the ticket reopens, so the next resolve is announced again", () => {
     const { rerender } = render(<Harness readOnly={false} />);
-    mockRequest = { ...mockRequest, status: "resolved" };
+    mockRequest = withStatus("resolved");
     rerender(<Harness readOnly />);
     expect(liveRegion()).toHaveTextContent("resolved");
 
-    mockRequest = { ...mockRequest, status: "open" };
+    mockRequest = withStatus("open");
     rerender(<Harness readOnly={false} />);
     expect(liveRegion()).toHaveTextContent("");
     expect(screen.getByRole("textbox", { name: "Type your message" })).toBeInTheDocument();
+  });
+
+  it("does not announce resolved when readOnly toggles on while status stays open", () => {
+    mockRequest = { id: 1, status: "open", is_video_live: false };
+    const { rerender } = render(<Harness readOnly={false} />);
+    act(() => screen.getByRole("textbox", { name: "Type your message" }).focus());
+
+    rerender(<Harness readOnly />);
+
+    expect(liveRegion()).toHaveTextContent("");
+    expect(screen.getByTestId("chat-read-only-notice")).not.toHaveFocus();
+  });
+
+  it("does not announce resolved when view-as-student enables read-only on an open request", () => {
+    mockRequest = { id: 1, status: "open", is_video_live: false };
+    const { rerender } = render(<Harness readOnly={false} />);
+    expect(screen.getByRole("textbox", { name: "Type your message" })).toBeInTheDocument();
+
+    mockIsViewingAsStudent = true;
+    rerender(<Harness readOnly={false} />);
+
+    expect(liveRegion()).toHaveTextContent("");
+    expect(screen.getByTestId("chat-read-only-notice")).toHaveTextContent(
+      "Read-only preview of the student's view. Replies are disabled."
+    );
+  });
+
+  it("does not announce resolved when a historical read-only chat hydrates its resolved status", () => {
+    mockRequest = undefined;
+    const { rerender } = render(<Harness readOnly />);
+    expect(liveRegion()).toHaveTextContent("");
+
+    mockRequest = { id: 1, status: "resolved", is_video_live: false };
+    rerender(<Harness readOnly />);
+
+    expect(liveRegion()).toHaveTextContent("");
+    expect(screen.getByTestId("chat-read-only-notice")).not.toHaveFocus();
   });
 });

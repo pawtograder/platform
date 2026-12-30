@@ -49,10 +49,12 @@ export class OfficeHoursController {
   private _closed = false;
   private _officeHoursRealTimeController: OfficeHoursRealTimeController | null = null;
   private _broadcastUnsubscribe: (() => void) | null = null;
+  private _helpRequestsEvictionUnsubscribe: (() => void) | null = null;
   private _client: SupabaseClient<Database>;
   private _inFlightFileRefRefreshes: Map<number, Promise<void>> = new Map();
   private _pendingFileRefFollowUps: Set<number> = new Set();
   private _inFlightStudentRefreshes: Map<number, Promise<void>> = new Map();
+  private _inFlightAccessChecks: Map<number, Promise<void>> = new Map();
 
   // Track read receipts that have been marked to prevent duplicates across component mounts
   private _markedAsReadSet: Set<number> = new Set();
@@ -136,6 +138,19 @@ export class OfficeHoursController {
           ) ??
             false)
       });
+
+      // Whenever a help request is evicted from the class list (e.g. a public request flipped to
+      // private and the RLS refetch on class:<id>:students returned empty, or the request was
+      // deleted), tear down its help_request:<id> channel and purge cached child rows so the
+      // unauthorized viewer stops receiving subsequent related-row broadcasts (#1310).
+      const { unsubscribe } = this._helpRequests.list((_rows, delta) => {
+        if (delta?.left?.length) {
+          for (const removed of delta.left) {
+            this._evictHelpRequest(removed.id);
+          }
+        }
+      });
+      this._helpRequestsEvictionUnsubscribe = unsubscribe;
     }
     return this._helpRequests;
   }
@@ -504,9 +519,128 @@ export class OfficeHoursController {
   }
 
   /**
+   * Returns true if this controller holds a live channel or cached child state for `helpRequestId`.
+   */
+  private _hasActiveHelpRequestState(helpRequestId: number): boolean {
+    if (this._officeHoursRealTimeController?.hasHelpRequestChannel?.(helpRequestId)) {
+      return true;
+    }
+    if (
+      this._helpRequestMessageControllers.has(helpRequestId) ||
+      this._helpRequestReadReceiptControllers.has(helpRequestId) ||
+      this._loadedHelpRequestIds.has(helpRequestId)
+    ) {
+      return true;
+    }
+    return (
+      (this._helpRequestFileReferences?.rows.some((r) => r.help_request_id === helpRequestId) ?? false) ||
+      (this._helpRequestStudents?.rows.some((r) => r.help_request_id === helpRequestId) ?? false) ||
+      (this._helpRequestWorkSessions?.rows.some((r) => r.help_request_id === helpRequestId) ?? false) ||
+      (this._videoMeetingSessions?.rows.some((r) => r.help_request_id === helpRequestId) ?? false) ||
+      (this._helpRequestFeedback?.rows.some((r) => r.help_request_id === helpRequestId) ?? false) ||
+      (this._studentHelpActivity?.rows.some((r) => r.help_request_id === helpRequestId) ?? false)
+    );
+  }
+
+  /**
+   * Tear down the per-request realtime channel and purge all cached child rows for a help request
+   * that this user can no longer access (e.g. a public request that turned private).
+   */
+  private _evictHelpRequest(helpRequestId: number): void {
+    if (this._closed) {
+      return;
+    }
+
+    this._officeHoursRealTimeController?.unsubscribeFromHelpRequest?.(helpRequestId);
+    this._pendingFileRefFollowUps.delete(helpRequestId);
+    this._loadedHelpRequestIds.delete(helpRequestId);
+
+    const msgController = this._helpRequestMessageControllers.get(helpRequestId);
+    if (msgController) {
+      this._helpRequestMessageControllers.delete(helpRequestId);
+      msgController.evictMatching(() => true);
+      msgController.close();
+    }
+
+    const receiptController = this._helpRequestReadReceiptControllers.get(helpRequestId);
+    if (receiptController) {
+      this._helpRequestReadReceiptControllers.delete(helpRequestId);
+      receiptController.evictMatching(() => true);
+      receiptController.close();
+    }
+
+    this._helpRequestFileReferences?.evictMatching((row) => row.help_request_id === helpRequestId);
+    this._helpRequestStudents?.evictMatching((row) => row.help_request_id === helpRequestId);
+    this._helpRequestWorkSessions?.evictMatching((row) => row.help_request_id === helpRequestId);
+    this._videoMeetingSessions?.evictMatching((row) => row.help_request_id === helpRequestId);
+    this._helpRequestFeedback?.evictMatching((row) => row.help_request_id === helpRequestId);
+    this._studentHelpActivity?.evictMatching((row) => row.help_request_id === helpRequestId);
+  }
+
+  /**
+   * Fallback access check when a privacy-transition `queue_change` arrives on `help_queues:<class_id>`
+   * while `helpRequests` has not been lazily instantiated (e.g. a client opened `help_request:<id>`
+   * directly without subscribing to the class-level request list).
+   */
+  private _verifyHelpRequestAccessOrEvict(helpRequestId: number): Promise<void> {
+    if (this._closed) {
+      return Promise.resolve();
+    }
+    const existing = this._inFlightAccessChecks.get(helpRequestId);
+    if (existing) {
+      return existing;
+    }
+
+    const run = (async () => {
+      try {
+        const { data, error } = await this._client
+          .from("help_requests")
+          .select("id")
+          .eq("id", helpRequestId)
+          .maybeSingle();
+        if (!error && !data && !this._closed) {
+          this._evictHelpRequest(helpRequestId);
+        }
+      } catch {
+        // Network/transient failure: never spuriously evict.
+      } finally {
+        this._inFlightAccessChecks.delete(helpRequestId);
+      }
+    })();
+
+    this._inFlightAccessChecks.set(helpRequestId, run);
+    return run;
+  }
+
+  /**
    * Handle broadcast messages from OfficeHoursRealTimeController and update data maps
    */
   private _handleBroadcastMessage(message: DatabaseBroadcastMessage) {
+    if (
+      message.type === "queue_change" &&
+      message.table === "help_requests" &&
+      message.operation === "UPDATE" &&
+      !this._classRealTimeController.isStaff
+    ) {
+      const dataKeys = message.data ? Object.keys(message.data) : [];
+      const isIdOnly = message.data == null || (dataKeys.length === 1 && dataKeys[0] === "id");
+      const helpRequestId =
+        typeof message.row_id === "number"
+          ? message.row_id
+          : isIdOnly && typeof message.data?.id === "number"
+            ? message.data.id
+            : undefined;
+      if (
+        helpRequestId !== undefined &&
+        isIdOnly &&
+        !this._helpRequests &&
+        this._hasActiveHelpRequestState(helpRequestId)
+      ) {
+        void this._verifyHelpRequestAccessOrEvict(helpRequestId);
+      }
+      return;
+    }
+
     if (message.type !== "table_change" || !message.table || !message.operation || !message.data) {
       return;
     }
@@ -638,6 +772,12 @@ export class OfficeHoursController {
     this._inFlightFileRefRefreshes.clear();
     this._pendingFileRefFollowUps.clear();
     this._inFlightStudentRefreshes.clear();
+    this._inFlightAccessChecks.clear();
+
+    if (this._helpRequestsEvictionUnsubscribe) {
+      this._helpRequestsEvictionUnsubscribe();
+      this._helpRequestsEvictionUnsubscribe = null;
+    }
 
     if (this._broadcastUnsubscribe) {
       this._broadcastUnsubscribe();

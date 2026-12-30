@@ -354,13 +354,23 @@ export const RealtimeChat = ({
   useEffect(() => {
     const wasReadOnly = previousReadOnlyRef.current;
     const previousStatus = previousStatusRef.current;
+    const status = request?.status;
     previousReadOnlyRef.current = readOnly;
-    previousStatusRef.current = request?.status;
+    previousStatusRef.current = status;
+
+    const isTerminalStatus = status === "resolved" || status === "closed";
+
     if (wasReadOnly === readOnly) {
       // Staff "End ticket" during a pending check-in moves resolved -> closed while the chat is
       // already read-only. Say so, but leave focus where it is: the composer is long gone.
-      if (readOnly && previousStatus === "resolved" && request?.status === "closed") {
-        setReadOnlyAnnouncement("This help request was closed. The chat is now read-only.");
+      // Require previousStatus !== undefined so initial hydration of a historical chat never
+      // spuriously announces.
+      if (readOnly && isTerminalStatus && previousStatus !== undefined && previousStatus !== status) {
+        setReadOnlyAnnouncement(
+          status === "closed"
+            ? "This help request was closed. The chat is now read-only."
+            : "This help request was resolved. The chat is now read-only."
+        );
       }
       return;
     }
@@ -370,14 +380,22 @@ export const RealtimeChat = ({
       return;
     }
 
+    const composerHadFocus = composerHasFocusRef.current;
+    composerHasFocusRef.current = false;
+
+    // Only announce resolution/closure when the request actually entered a terminal status.
+    // Non-terminal read-only transitions (e.g. toggling view-as-student on an open request)
+    // must not claim the ticket was resolved.
+    if (!isTerminalStatus) {
+      return;
+    }
+
     setReadOnlyAnnouncement(
-      request?.status === "closed"
+      status === "closed"
         ? "This help request was closed. The chat is now read-only."
         : "This help request was resolved. The chat is now read-only."
     );
 
-    const composerHadFocus = composerHasFocusRef.current;
-    composerHasFocusRef.current = false;
     if (!composerHadFocus) return;
     // Something else already took focus, such as the check-in dialog: leave it there.
     const active = document.activeElement;
