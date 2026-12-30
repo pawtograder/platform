@@ -36,14 +36,17 @@ MIGRATION="$REPO/supabase/migrations/20261229120600_atomic_assignment_group_invi
 IMAGE="${HARNESS_IMAGE:-postgres:16}"
 PORT="${HARNESS_PORT:-55441}"
 CONTAINER="${HARNESS_CONTAINER:-pawtograder-group-capacity-harness-$$}"
+CREATED_CONTAINER_ID=""
 WORK="$(mktemp -d -t group-capacity-harness-XXXXXX)"
 
 cleanup() {
   local rc=$?
-  if [ "${HARNESS_KEEP:-0}" = "1" ]; then
-    echo ">> HARNESS_KEEP=1: leaving container $CONTAINER on 127.0.0.1:$PORT"
-  else
-    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+  if [[ -n "${CREATED_CONTAINER_ID:-}" ]]; then
+    if [ "${HARNESS_KEEP:-0}" = "1" ]; then
+      echo ">> HARNESS_KEEP=1: leaving container $CONTAINER ($CREATED_CONTAINER_ID) on 127.0.0.1:$PORT"
+    else
+      docker rm -f "$CREATED_CONTAINER_ID" >/dev/null 2>&1 || true
+    fi
   fi
   rm -rf "$WORK"
   exit "$rc"
@@ -138,11 +141,11 @@ close_session() {
 }
 
 echo ">> Starting throwaway $IMAGE as $CONTAINER on 127.0.0.1:$PORT"
-docker run -d --rm \
+CREATED_CONTAINER_ID="$(docker run -d --rm \
   --name "$CONTAINER" \
   -e POSTGRES_PASSWORD=postgres \
   -p "127.0.0.1:$PORT:5432" \
-  "$IMAGE" >/dev/null
+  "$IMAGE")"
 
 printf '>> Waiting for PostgreSQL 16'
 ready=0
