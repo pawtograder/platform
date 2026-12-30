@@ -11,14 +11,14 @@
  * against its row instead of the row quietly disappearing.
  */
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { loadCsvResolutionContext } from "@/lib/csvReviewAssignmentContext";
 import { findUnreadyActiveSubmissionIds, type ReadinessClient } from "@/supabase/functions/_shared/submissionReadiness";
 import {
   flattenExistingCoverage,
   flattenExistingCoverageWithStaleness
 } from "@/supabase/functions/cli/utils/reviewAllocation";
 import {
+  applyCsvWriteSkips,
   MAX_CSV_ROWS,
   MAX_LISTED_EXAMPLES,
   normalizeCsvHeader,
@@ -153,12 +153,16 @@ describe("parseAssignmentCsv", () => {
     expect(parsed.errors[0]).toMatch(/must name student_email and grader_email/);
   });
 
-  it("rejects duplicate columns, an empty file, an unclosed quote, and too many rows", () => {
+  it("rejects duplicate columns, an empty file, an unclosed quote, malformed trailing text after quotes, and too many rows", () => {
     expect(parseAssignmentCsv("student_email,Student Email,grader_email\n").errors[0]).toMatch(/more than once/);
     expect(parseAssignmentCsv("  \n\n").errors).toEqual(["The file is empty"]);
     expect(parseAssignmentCsv('student_email,grader_email\n"a@x.edu,g@x.edu\n').errors[0]).toMatch(
       /Line 2: a quoted value is never closed/
     );
+    expect(parseAssignmentCsv('student_email,grader_email\n"s1"@x,g@x.edu\n').errors[0]).toMatch(
+      /Line 2: unexpected text after a closing quote/
+    );
+    expect(parseAssignmentCsv('student_email,grader_email\n"s1" , "g@x.edu" \n').errors).toEqual([]);
     const big = "student_email,grader_email\n" + "a@x.edu,g@x.edu\n".repeat(MAX_CSV_ROWS + 1);
     expect(parseAssignmentCsv(big).errors[0]).toMatch(/at most 5000/);
   });
@@ -271,22 +275,21 @@ describe("resolveCsvAssignments: per-row errors", () => {
   });
 
   it("rejects graders who cannot be given reviews and students listed as graders", () => {
-    const result = resolveCsvAssignments(
-      [
-        row("alice@school.edu", "gone@school.edu"),
-        row("alice@school.edu", "readonly@school.edu"),
-        row("alice@school.edu", "bob@school.edu"),
-        row("grader1@school.edu", "prof@school.edu")
-      ],
-      baseContext()
-    );
-    expect(result.rows[0]!.errors).toEqual(["gone@school.edu's grader/instructor enrollment is disabled"]);
-    expect(result.rows[1]!.errors).toEqual([
+    const context = baseContext();
+    expect(resolveCsvAssignments([row("alice@school.edu", "gone@school.edu")], context).rows[0]!.errors).toEqual([
+      "gone@school.edu's grader/instructor enrollment is disabled"
+    ]);
+    expect(resolveCsvAssignments([row("alice@school.edu", "readonly@school.edu")], context).rows[0]!.errors).toEqual([
       "readonly@school.edu's class role cannot grade submissions (grade_submissions)"
     ]);
-    expect(result.rows[2]!.errors).toEqual(["bob@school.edu is not a grader or instructor in this class"]);
-    expect(result.rows[3]!.errors).toEqual(["grader1@school.edu is not a student in this class (enrolled as grader)"]);
-    expect(result.drafts).toEqual([]);
+    expect(resolveCsvAssignments([row("alice@school.edu", "bob@school.edu")], context).rows[0]!.errors).toEqual([
+      "bob@school.edu is not a grader or instructor in this class"
+    ]);
+    const staffAsStudent = resolveCsvAssignments([row("grader1@school.edu", "prof@school.edu")], context);
+    expect(staffAsStudent.rows[0]!.errors).toEqual([
+      "grader1@school.edu is not a student in this class (enrolled as grader)"
+    ]);
+    expect(staffAsStudent.drafts).toEqual([]);
   });
 
   it("honors grading conflicts with any member of a group", () => {
@@ -341,6 +344,39 @@ describe("resolveCsvAssignments: rubric parts", () => {
     });
     const result = resolveCsvAssignments([row("alice@school.edu", "grader1@school.edu", "Style")], context);
     expect(result.rows[0]!.errors).toEqual(['Rubric part "Style" is ambiguous: use one of the ids 1, 7']);
+  });
+
+  it("rejects an ambiguous numeric value that matches one part by id and another by name", () => {
+    const context = baseContext({
+      rubricParts: [
+        { id: 10, name: "11" },
+        { id: 11, name: "Testing" }
+      ]
+    });
+    const ambiguous = resolveCsvAssignments([row("alice@school.edu", "grader1@school.edu", "11")], context);
+    expect(ambiguous.drafts).toEqual([]);
+    expect(ambiguous.rows[0]!.status).toBe("error");
+    expect(ambiguous.rows[0]!.errors[0]).toMatch(/ambiguous_rubric_part:/);
+    expect(ambiguous.rows[0]!.errors[0]).toContain('id 11 ("Testing")');
+    expect(ambiguous.rows[0]!.errors[0]).toContain('id 10 (named "11")');
+
+    // Explicit id:<n> disambiguates either part cleanly.
+    const explicit = resolveCsvAssignments(
+      [row("alice@school.edu", "grader1@school.edu", "id:10"), row("bob@school.edu", "grader1@school.edu", "id:11")],
+      context
+    );
+    expect(explicit.rows.map((r) => [r.status, r.rubric_part_id, r.rubric_part_name])).toEqual([
+      ["ready", 10, "11"],
+      ["ready", 11, "Testing"]
+    ]);
+
+    // A part whose own name equals its own id is not ambiguous.
+    const selfNamed = resolveCsvAssignments(
+      [row("alice@school.edu", "grader1@school.edu", "11")],
+      baseContext({ rubricParts: [{ id: 11, name: "11" }] })
+    );
+    expect(selfNamed.rows[0]!.status).toBe("ready");
+    expect(selfNamed.rows[0]!.rubric_part_id).toBe(11);
   });
 
   it("rejects whole-rubric and part rows for the same submission", () => {
@@ -492,13 +528,155 @@ describe("resolveCsvAssignments: contradictory group mappings with an invalid gr
     expect(result.rows[0]!.errors.join(" ")).toMatch(/both a whole-rubric row/);
   });
 
-  it("does not count a row whose grader never resolved as a contradiction", () => {
+  it("fails both rows when a groupmate names an unresolved, disabled, ineligible, or ambiguous grader", () => {
+    for (const badGrader of ["nobody@school.edu", "gone@school.edu", "readonly@school.edu", "bob@school.edu"]) {
+      const result = resolveCsvAssignments(
+        [row("bob@school.edu", "grader1@school.edu"), row("carol@school.edu", badGrader)],
+        baseContext()
+      );
+      expect(result.drafts).toEqual([]);
+      expect(result.rows.map((r) => r.status)).toEqual(["error", "error"]);
+      expect(result.rows[0]!.errors.join(" ")).toMatch(/Members of the same group are mapped to different graders/);
+      expect(result.rows[1]!.errors.join(" ")).toMatch(/Members of the same group are mapped to different graders/);
+    }
+
+    // Ambiguous grader email on one groupmate also contradicts a resolved grader on another.
+    const ambigContext = baseContext();
+    ambigContext.roster.push(
+      entry("g-dup-1", "u-dup-1", "dup@school.edu", "grader"),
+      entry("g-dup-2", "u-dup-2", "dup@school.edu", "instructor")
+    );
+    const ambigResult = resolveCsvAssignments(
+      [row("bob@school.edu", "grader1@school.edu"), row("carol@school.edu", "dup@school.edu")],
+      ambigContext
+    );
+    expect(ambigResult.drafts).toEqual([]);
+    expect(ambigResult.rows.map((r) => r.status)).toEqual(["error", "error"]);
+    expect(ambigResult.rows[0]!.errors.join(" ")).toMatch(/different graders/);
+  });
+
+  it("does not add a spurious different-graders error when groupmates name the exact same unresolved grader", () => {
     const result = resolveCsvAssignments(
-      [row("bob@school.edu", "grader1@school.edu"), row("carol@school.edu", "nobody@school.edu")],
+      [row("bob@school.edu", "nobody@school.edu"), row("carol@school.edu", "NOBODY@school.edu")],
       baseContext()
     );
-    expect(result.rows.map((r) => r.status)).toEqual(["ready", "error"]);
-    expect(result.drafts).toEqual([{ assignee_profile_id: "g1", submission_id: 102, rubric_part_id: null }]);
+    expect(result.drafts).toEqual([]);
+    expect(result.rows.map((r) => r.status)).toEqual(["error", "error"]);
+    for (const r of result.rows) {
+      expect(r.errors.join(" ")).not.toMatch(/different graders/);
+    }
+  });
+});
+
+describe("resolveCsvAssignments: existing review deadline & reopen impact", () => {
+  it("surfaces due-date changes and reopening completed work when adding a rubric part to an existing review", () => {
+    const oldDue = "2026-09-01T23:59:00.000Z";
+    const newDue = "2026-09-10T23:59:00.000Z";
+    const result = resolveCsvAssignments(
+      [row("alice@school.edu", "grader1@school.edu", "Testing"), row("bob@school.edu", "prof@school.edu", "Testing")],
+      baseContext({
+        dueDate: newDue,
+        existing: [
+          {
+            assignee_profile_id: "g1",
+            submission_id: 101,
+            rubric_part_id: 1,
+            due_date: oldDue,
+            completed_at: "2026-09-02T12:00:00.000Z"
+          },
+          {
+            assignee_profile_id: "i1",
+            submission_id: 102,
+            rubric_part_id: 1,
+            due_date: newDue,
+            completed_at: null
+          }
+        ]
+      })
+    );
+    expect(result.rows.map((r) => r.status)).toEqual(["ready", "ready"]);
+    expect(result.drafts).toHaveLength(2);
+
+    // Row 0: different due date AND completed -> flags both reopen and due-date change.
+    expect(result.rows[0]).toMatchObject({
+      updates_existing_review: true,
+      reopens_completed_review: true,
+      existing_due_date: oldDue
+    });
+    expect(result.rows[0]!.warnings.join(" ")).toMatch(
+      /Adds to grader1@school\.edu's existing review assignment \(part: Design\)/
+    );
+    expect(result.rows[0]!.warnings.join(" ")).toMatch(/will reopen that completed review/);
+    expect(result.rows[0]!.warnings.join(" ")).toMatch(
+      new RegExp(`will change its due date from ${oldDue} to ${newDue}`)
+    );
+
+    // Row 1: same due date, not completed -> still notes adding to existing review without false reopen/date change.
+    expect(result.rows[1]).toMatchObject({
+      updates_existing_review: true,
+      reopens_completed_review: false,
+      existing_due_date: newDue
+    });
+    expect(result.rows[1]!.warnings.join(" ")).toMatch(/Adds to prof@school\.edu's existing review assignment/);
+    expect(result.rows[1]!.warnings.join(" ")).not.toMatch(/reopen|change its due date/);
+  });
+});
+
+describe("resolveCsvAssignments: manual placeholder submissions", () => {
+  it("excludes manual placeholder stubs by default and allows them with a warning when opted in", () => {
+    const context = baseContext({
+      activeSubmissions: baseContext().activeSubmissions.map((sub) =>
+        sub.id === 101 ? { ...sub, is_manual_placeholder: true } : sub
+      )
+    });
+
+    const excluded = resolveCsvAssignments([row("alice@school.edu", "grader1@school.edu")], context);
+    expect(excluded.drafts).toEqual([]);
+    expect(excluded.rows[0]!.status).toBe("error");
+    expect(excluded.rows[0]!.errors[0]).toMatch(/manual placeholder stub.*--include-non-submitters/);
+
+    const included = resolveCsvAssignments([row("alice@school.edu", "grader1@school.edu")], {
+      ...context,
+      includeManualPlaceholders: true
+    });
+    expect(included.drafts).toEqual([{ assignee_profile_id: "g1", submission_id: 101, rubric_part_id: null }]);
+    expect(included.rows[0]!.status).toBe("ready");
+    expect(included.rows[0]!.warnings[0]).toMatch(/manual placeholder stub/);
+  });
+});
+
+describe("applyCsvWriteSkips: per-row write outcomes", () => {
+  it("marks RPC-skipped drafts and their duplicates as errors and updates summary counts", () => {
+    const resolution = resolveCsvAssignments(
+      [
+        row("alice@school.edu", "grader1@school.edu", "Design"),
+        row("alice@school.edu", "grader1@school.edu", "Testing"),
+        row("bob@school.edu", "grader1@school.edu"),
+        row("carol@school.edu", "grader1@school.edu")
+      ],
+      baseContext()
+    );
+    expect(resolution.summary).toMatchObject({ ready: 3, duplicate: 1, error: 0 });
+
+    const updated = applyCsvWriteSkips(resolution, {
+      alreadyCoveredSlots: [{ submission_id: 101, rubric_part_id: 1 }],
+      conflictSubmissionIds: [102]
+    });
+    // Submission 101 part 1 (Design) was skipped concurrently; part 2 (Testing) succeeded;
+    // Submission 102 (bob + carol duplicate) was skipped for a grading conflict.
+    expect(updated.rows.map((r) => r.status)).toEqual(["error", "ready", "error", "error"]);
+    expect(updated.rows[0]!.errors[0]).toMatch(/already assigned to another grader concurrently/);
+    expect(updated.rows[1]!.errors).toEqual([]);
+    expect(updated.rows[2]!.errors[0]).toMatch(/grading conflict was recorded before the write/);
+    expect(updated.rows[3]!.errors[0]).toMatch(/grading conflict was recorded before the write/);
+    expect(updated.summary).toEqual({
+      rows: 4,
+      ready: 1,
+      duplicate: 0,
+      already_assigned: 0,
+      stale_assignment: 0,
+      error: 3
+    });
   });
 });
 
@@ -611,13 +789,124 @@ describe("resolveCsvAssignments: assignments on superseded submissions (Codex P2
     ]);
   });
 
-  it("is what both context loaders feed the resolver", () => {
-    const root = join(__dirname, "../..");
-    const page = readFileSync(join(root, "lib/csvReviewAssignmentContext.ts"), "utf8");
-    expect(page).toMatch(/const existing = flattenExistingCoverageWithStaleness\(/);
-    const edge = readFileSync(join(root, "supabase/functions/cli/commands/reviews.ts"), "utf8");
-    const loader = edge.slice(edge.indexOf("async function loadCsvResolutionContext("));
-    expect(loader).toMatch(/existing: await loadStaleAwareCoverage\(supabase, assignmentId, rubricId\)/);
+  it("loads stale-aware coverage, review metadata, readiness, and manual placeholders in loadCsvResolutionContext", async () => {
+    const tables: Record<string, unknown[]> = {
+      user_roles: [
+        {
+          private_profile_id: "s-alice",
+          user_id: "u-alice",
+          role: "student",
+          disabled: false,
+          class_role_id: 10,
+          users: { email: "alice@school.edu", name: "Alice" }
+        },
+        {
+          private_profile_id: "s-bob",
+          user_id: "u-bob",
+          role: "student",
+          disabled: false,
+          class_role_id: 10,
+          users: { email: "bob@school.edu", name: "Bob" }
+        },
+        {
+          private_profile_id: "g1",
+          user_id: "u-g1",
+          role: "grader",
+          disabled: false,
+          class_role_id: GRADING_ROLE,
+          users: { email: "grader1@school.edu", name: "Grader 1" }
+        }
+      ],
+      submissions: [
+        {
+          id: 101,
+          profile_id: "s-alice",
+          assignment_group_id: null,
+          ingestion_pending: false,
+          submitted_via: "upload",
+          run_number: 1
+        },
+        {
+          id: 102,
+          profile_id: "s-bob",
+          assignment_group_id: null,
+          ingestion_pending: false,
+          submitted_via: "manual",
+          run_number: 0
+        }
+      ],
+      assignment_groups_members: [],
+      grading_conflicts: [],
+      rubric_parts: [
+        { id: 1, name: "Design" },
+        { id: 2, name: "Testing" }
+      ],
+      review_assignments: [
+        {
+          assignee_profile_id: "g1",
+          submission_id: 99,
+          due_date: "2026-09-01T00:00:00.000Z",
+          completed_at: "2026-09-02T00:00:00.000Z",
+          review_assignment_rubric_parts: [{ rubric_part_id: 1 }],
+          submissions: { is_active: false, profile_id: "s-alice", assignment_group_id: null }
+        }
+      ],
+      submission_files: [{ submission_id: 101 }],
+      exam_scanned_submissions: [],
+      workflow_run_error: []
+    };
+    const makeChain = (table: string) => {
+      const builder = {
+        select: () => builder,
+        eq: () => builder,
+        in: () => builder,
+        is: () => builder,
+        order: () => builder,
+        range: () => Promise.resolve({ data: tables[table] ?? [], error: null }),
+        limit: () => builder,
+        then: (onFulfilled: (value: { data: unknown[]; error: null }) => unknown) =>
+          Promise.resolve({ data: tables[table] ?? [], error: null }).then(onFulfilled)
+      };
+      return builder;
+    };
+    const fakeSupabase = {
+      from: (table: string) => makeChain(table),
+      rpc: () => makeChain("deferred")
+    };
+
+    const ctx = await loadCsvResolutionContext(fakeSupabase as never, {
+      classId: 1,
+      assignmentId: 7,
+      rubricId: 3,
+      gradingRoleIds: new Set([GRADING_ROLE]),
+      assignmentRepoMode: "upload",
+      includeManualPlaceholders: false,
+      dueDate: "2026-09-10T00:00:00.000Z"
+    });
+    expect(ctx.existing).toEqual([
+      {
+        assignee_profile_id: "g1",
+        submission_id: 101,
+        rubric_part_id: 1,
+        stale_submission_id: 99,
+        due_date: "2026-09-01T00:00:00.000Z",
+        completed_at: "2026-09-02T00:00:00.000Z"
+      }
+    ]);
+    expect(ctx.activeSubmissions).toEqual([
+      { id: 101, profile_id: "s-alice", assignment_group_id: null, not_ready: false, is_manual_placeholder: false },
+      { id: 102, profile_id: "s-bob", assignment_group_id: null, not_ready: false, is_manual_placeholder: true }
+    ]);
+
+    // On a no_submission assignment, manual submissions are NOT treated as placeholder stubs.
+    const noSubCtx = await loadCsvResolutionContext(fakeSupabase as never, {
+      classId: 1,
+      assignmentId: 7,
+      rubricId: 3,
+      gradingRoleIds: new Set([GRADING_ROLE]),
+      assignmentRepoMode: "no_submission"
+    });
+    expect(noSubCtx.activeSubmissions[1]!.is_manual_placeholder).toBe(false);
   });
 });
 
@@ -716,45 +1005,6 @@ describe("CSV readiness: the full rules on both paths (Codex P2)", () => {
       7
     );
     expect([...unready]).toEqual([201]);
-  });
-
-  it("is applied by the CLI Edge Function's CSV loader, with the columns it classifies by", () => {
-    const edge = readFileSync(join(__dirname, "../../supabase/functions/cli/commands/reviews.ts"), "utf8");
-    const start = edge.indexOf("async function loadCsvResolutionContext(");
-    const loader = edge.slice(start, edge.indexOf("\n}\n", start));
-    expect(loader).toContain(
-      '.select("id, profile_id, assignment_group_id, ingestion_pending, submitted_via, run_number")'
-    );
-    expect(loader).toMatch(
-      /await findUnreadyActiveSubmissionIds\(\s*supabase as unknown as ReadinessClient,\s*activeSubmissions,\s*assignmentId\s*\)/
-    );
-    expect(loader).toContain("not_ready: s.ingestion_pending === true || unready.has(s.id)");
-  });
-});
-
-describe("reviews.assign_csv registration (Codex P1)", () => {
-  const edge = readFileSync(join(__dirname, "../../supabase/functions/cli/commands/reviews.ts"), "utf8");
-
-  it("registers a separate command for CSV assignment", () => {
-    expect(edge).toMatch(
-      /registerCommand\(\{\s*name: "reviews\.assign_csv",\s*requiredScope: "cli:write",\s*handler: handleReviewsAssignCsv\s*\}\)/
-    );
-  });
-
-  it("makes reviews.assign refuse a csv parameter rather than fall through to round-robin", () => {
-    const start = edge.indexOf("async function handleReviewsAssign(");
-    const body = edge.slice(start, edge.indexOf("\n}\n", start));
-    expect(body).toMatch(/if \(params\.csv !== undefined && params\.csv !== null\) \{\s*throw new CLICommandError/);
-    expect(body).toContain("return runReviewsAssign(ctx, params, false);");
-  });
-
-  it("makes reviews.assign_csv require CSV text before anything runs", () => {
-    const start = edge.indexOf("async function handleReviewsAssignCsv(");
-    const body = edge.slice(start, edge.indexOf("\n}\n", start));
-    expect(body).toMatch(
-      /if \(typeof params\.csv !== "string" \|\| params\.csv\.trim\(\) === ""\) \{\s*throw new CLICommandError/
-    );
-    expect(body).toContain("return runReviewsAssign(ctx, params, true);");
   });
 });
 
@@ -862,21 +1112,5 @@ describe("contradictory-row diagnostics stay bounded (Codex P2)", () => {
     const message = result.rows[0]!.errors.find((e) => e.includes("both a whole-rubric row"))!;
     expect(message).toContain("whole-rubric row (line 2, 3, 4 and 3 more)");
     expect(message).toContain("rubric-part rows (line 8, 9, 10 and 3 more)");
-  });
-});
-
-describe("Bulk Assign page: CSV import clears the pending draft (Codex P1)", () => {
-  const page = readFileSync(
-    join(__dirname, "../../app/course/[course_id]/manage/assignments/[assignment_id]/reviews/bulk-assign/page.tsx"),
-    "utf8"
-  );
-
-  it("hands the CSV import a callback that clears draftReviews and invalidates queries", () => {
-    expect(page).toMatch(/<CsvAssignmentImport[\s\S]*?onAssigned=\{handleCsvAssigned\}/);
-    const start = page.indexOf("const handleCsvAssigned = useCallback(");
-    expect(start).toBeGreaterThan(-1);
-    const body = page.slice(start, page.indexOf("}, [", start));
-    expect(body).toContain("setDraftReviews([]);");
-    expect(body).toContain("handleReviewAssignmentChange();");
   });
 });

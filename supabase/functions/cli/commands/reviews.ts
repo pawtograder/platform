@@ -38,6 +38,7 @@ import {
 } from "../utils/reviewAllocation.ts";
 import { resolveDueDate } from "../utils/zonedDate.ts";
 import {
+  applyCsvWriteSkips,
   parseAssignmentCsv,
   resolveCsvAssignments,
   type CsvResolution,
@@ -472,7 +473,9 @@ async function loadStaleAwareCoverage(
       submission: embeddedSubmission(row),
       rubricPartIds: ((row.review_assignment_rubric_parts ?? []) as Array<{ rubric_part_id: number }>).map(
         (part) => part.rubric_part_id
-      )
+      ),
+      dueDate: (row.due_date as string | null) ?? null,
+      completedAt: (row.completed_at as string | null) ?? null
     })),
     activeByOwner
   );
@@ -641,9 +644,9 @@ async function runReviewsAssign(
     if (p.drafts !== undefined && p.drafts !== null) {
       throw new CLICommandError("csv and drafts cannot be combined; pass one or the other", 400);
     }
-    if ((p.graders && p.graders.length > 0) || p.by_part === true || p.include_non_submitters === true) {
+    if ((p.graders && p.graders.length > 0) || p.by_part === true) {
       throw new CLICommandError(
-        "csv supplies explicit assignments; it cannot be combined with graders, by_part, or include_non_submitters",
+        "csv supplies explicit assignments; it cannot be combined with graders or by_part",
         400
       );
     }
@@ -655,7 +658,16 @@ async function runReviewsAssign(
     }
     if (parsed.rows.length === 0) throw new CLICommandError("The CSV has a header but no rows", 400);
 
-    const context = await loadCsvResolutionContext(supabase, classData.id, assignment.id, rubricId, gradingRoleIds);
+    const context = await loadCsvResolutionContext(
+      supabase,
+      classData.id,
+      assignment.id,
+      rubricId,
+      gradingRoleIds,
+      assignment.repo_mode,
+      p.include_non_submitters === true,
+      dueDateIso
+    );
     const resolution = resolveCsvAssignments(parsed.rows, context);
     csvReport = { ...resolution, ignored_columns: parsed.ignored_columns };
     drafts = resolution.drafts;
@@ -881,13 +893,17 @@ async function runReviewsAssign(
 
     let rubricPartIds: number[] | null = null;
     if (p.by_part === true) {
-      const { data: parts, error: partError } = await supabase
-        .from("rubric_parts")
-        .select("id")
-        .eq("rubric_id", rubricId)
-        .order("ordinal", { ascending: true });
-      if (partError) throw new CLICommandError(`Failed to load rubric parts: ${partError.message}`, 500);
-      if (!parts || parts.length === 0) {
+      const parts = await pageAll<{ id: number }>(
+        () =>
+          supabase
+            .from("rubric_parts")
+            .select("id")
+            .eq("rubric_id", rubricId)
+            .order("ordinal", { ascending: true })
+            .order("id", { ascending: true }),
+        "Failed to load rubric parts"
+      );
+      if (parts.length === 0) {
         throw new CLICommandError(`Rubric ${rubricId} has no parts to fan out over`, 400);
       }
       rubricPartIds = parts.map((part) => part.id);
@@ -1076,7 +1092,8 @@ async function runReviewsAssign(
     p_assignment_id: assignment.id,
     p_rubric_id: rubricId,
     p_draft_assignments: drafts as unknown as Json,
-    p_due_date: dueDateIso
+    p_due_date: dueDateIso,
+    ...(fromCsv ? { p_skip_covered_slots: true } : {})
   });
 
   if (rpcError) {
@@ -1093,8 +1110,16 @@ async function runReviewsAssign(
     skipped_conflict_submission_ids?: number[];
     skipped_auto_assigned?: number;
     skipped_auto_assigned_submission_ids?: number[];
+    skipped_already_covered?: number;
+    skipped_already_covered_submission_ids?: number[];
+    skipped_already_covered_slots?: Array<{
+      submission_id: number;
+      rubric_part_id: number | null;
+      assignee_profile_id: string;
+    }>;
     skipped_retargets?: number;
     skipped_retarget_review_assignment_ids?: number[];
+    skipped_retarget_removed_submission_ids?: number[];
     skipped_unready?: number;
     skipped_unready_submission_ids?: number[];
   };
@@ -1215,10 +1240,25 @@ async function runReviewsAssign(
     deadlinesRestored = deadlinesToRestore.size;
   }
 
+  // Reflect write-time RPC skips back into `csv.rows` and `csv.summary` so skipped drafts are
+  // reported as errors with their reason rather than still appearing as `ready`.
+  if (csvReport) {
+    const updatedCsv = applyCsvWriteSkips(csvReport, {
+      unreadySubmissionIds: result.skipped_unready_submission_ids ?? [],
+      conflictSubmissionIds: result.skipped_conflict_submission_ids ?? [],
+      autoAssignedSubmissionIds: result.skipped_auto_assigned_submission_ids ?? [],
+      alreadyCoveredSlots: result.skipped_already_covered_slots ?? [],
+      alreadyCoveredSubmissionIds: result.skipped_already_covered_submission_ids ?? [],
+      retargetRemovedSubmissionIds: result.skipped_retarget_removed_submission_ids ?? []
+    });
+    csvReport = { ...updatedCsv, ignored_columns: csvReport.ignored_columns };
+  }
+
   return {
     success: true,
     data: {
       ...response,
+      csv: csvReport,
       dry_run: false,
       retargeted_stale: retargetedStale,
       stale_skipped: staleBlocked,
@@ -1236,6 +1276,13 @@ async function runReviewsAssign(
        */
       skipped_auto_assigned: result.skipped_auto_assigned ?? 0,
       skipped_auto_assigned_submission_ids: result.skipped_auto_assigned_submission_ids ?? [],
+      /**
+       * Drafts bulk_assign_reviews skipped under the exclusive per-rubric slot lock because
+       * another writer already covered the (submission, rubric part) slot concurrently.
+       */
+      skipped_already_covered: result.skipped_already_covered ?? 0,
+      skipped_already_covered_submission_ids: result.skipped_already_covered_submission_ids ?? [],
+      skipped_already_covered_slots: result.skipped_already_covered_slots ?? [],
       /**
        * Reviews bulk_assign_reviews did not move onto the student's current submission because it
        * already had an overlapping review. Repairs among them are listed in stale_skipped with
@@ -1278,6 +1325,9 @@ function statusForRpcErrorCode(errorCode: string | undefined): number {
     case "23503": // foreign_key_violation
     case "P0001": // raise_exception — the RPC's bare RAISE EXCEPTION validations
       return 400;
+    // Concurrent lock wait exceeded lock_timeout while serializing exclusive slot imports.
+    case "55P03": // lock_not_available
+      return 409;
     // Anything else is ours: statement timeout (57014), deadlock, a bug.
     default:
       return 500;
@@ -1294,7 +1344,10 @@ async function loadCsvResolutionContext(
   classId: number,
   assignmentId: number,
   rubricId: number,
-  gradingRoleIds: Set<number>
+  gradingRoleIds: Set<number>,
+  assignmentRepoMode: string | null | undefined,
+  includeManualPlaceholders: boolean,
+  dueDate: string
 ): Promise<CsvResolutionContext> {
   const roles = await pageAll<{
     private_profile_id: string;
@@ -1386,12 +1439,16 @@ async function loadCsvResolutionContext(
     "Failed to load grading conflicts"
   );
 
-  const { data: parts, error: partsError } = await supabase
-    .from("rubric_parts")
-    .select("id, name")
-    .eq("rubric_id", rubricId)
-    .order("ordinal", { ascending: true });
-  if (partsError) throw new CLICommandError(`Failed to load rubric parts: ${partsError.message}`, 500);
+  const parts = await pageAll<{ id: number; name: string }>(
+    () =>
+      supabase
+        .from("rubric_parts")
+        .select("id, name")
+        .eq("rubric_id", rubricId)
+        .order("ordinal", { ascending: true })
+        .order("id", { ascending: true }),
+    "Failed to load rubric parts"
+  );
 
   return {
     roster,
@@ -1400,12 +1457,15 @@ async function loadCsvResolutionContext(
       id: s.id,
       profile_id: s.profile_id,
       assignment_group_id: s.assignment_group_id,
-      not_ready: s.ingestion_pending === true || unready.has(s.id)
+      not_ready: s.ingestion_pending === true || unready.has(s.id),
+      is_manual_placeholder: s.submitted_via === "manual" && assignmentRepoMode !== "no_submission"
     })),
     groupMembers,
     gradingConflicts,
-    rubricParts: parts ?? [],
-    existing: await loadStaleAwareCoverage(supabase, assignmentId, rubricId)
+    rubricParts: parts,
+    existing: await loadStaleAwareCoverage(supabase, assignmentId, rubricId),
+    dueDate,
+    includeManualPlaceholders
   };
 }
 

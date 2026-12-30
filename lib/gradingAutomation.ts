@@ -351,6 +351,7 @@ export function reviewAssigneeOptions({
 /** The skip counts `bulk_assign_reviews` reports in a successful result. */
 export interface BulkAssignSkips {
   skipped_auto_assigned?: number | null;
+  skipped_already_covered?: number | null;
   skipped_conflicts?: number | null;
   skipped_retargets?: number | null;
   skipped_unready?: number | null;
@@ -375,6 +376,7 @@ export function describeBulkAssignSkips(
   options: { reassigning?: boolean } = {}
 ): string | null {
   const autoAssigned = result.skipped_auto_assigned ?? 0;
+  const alreadyCovered = result.skipped_already_covered ?? 0;
   const conflicts = result.skipped_conflicts ?? 0;
   const retargets = result.skipped_retargets ?? 0;
   const unready = result.skipped_unready ?? 0;
@@ -388,6 +390,11 @@ export function describeBulkAssignSkips(
   if (autoAssigned > 0) {
     sentences.push(
       `${draftsWere(autoAssigned)} skipped because grading automation had already assigned the submission to another grader. Use Reassign to move those reviews.`
+    );
+  }
+  if (alreadyCovered > 0) {
+    sentences.push(
+      `${draftsWere(alreadyCovered)} skipped because another staff member had already assigned that submission or rubric part concurrently. Review the updated assignments.`
     );
   }
   if (conflicts > 0) {

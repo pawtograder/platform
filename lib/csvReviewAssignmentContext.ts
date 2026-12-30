@@ -38,8 +38,19 @@ export async function loadCsvResolutionContext(
     classId,
     assignmentId,
     rubricId,
-    gradingRoleIds
-  }: { classId: number; assignmentId: number; rubricId: number; gradingRoleIds: Iterable<number> }
+    gradingRoleIds,
+    assignmentRepoMode,
+    includeManualPlaceholders = false,
+    dueDate = null
+  }: {
+    classId: number;
+    assignmentId: number;
+    rubricId: number;
+    gradingRoleIds: Iterable<number>;
+    assignmentRepoMode?: string | null;
+    includeManualPlaceholders?: boolean;
+    dueDate?: string | null;
+  }
 ): Promise<CsvResolutionContext> {
   const [roles, submissions, groupMembers, gradingConflicts, parts, reviewAssignments] = await Promise.all([
     pageAll<{
@@ -99,12 +110,15 @@ export async function loadCsvResolutionContext(
           .from("rubric_parts")
           .select("id, name")
           .eq("rubric_id", rubricId)
-          .order("ordinal", { ascending: true }),
+          .order("ordinal", { ascending: true })
+          .order("id", { ascending: true }),
       "Failed to load rubric parts"
     ),
     pageAll<{
       assignee_profile_id: string;
       submission_id: number;
+      due_date: string | null;
+      completed_at: string | null;
       review_assignment_rubric_parts: Array<{ rubric_part_id: number }>;
       submissions: { is_active: boolean; profile_id: string | null; assignment_group_id: number | null } | null;
     }>(
@@ -112,7 +126,8 @@ export async function loadCsvResolutionContext(
         supabase
           .from("review_assignments")
           .select(
-            "assignee_profile_id, submission_id, review_assignment_rubric_parts(rubric_part_id), " +
+            "assignee_profile_id, submission_id, due_date, completed_at, " +
+              "review_assignment_rubric_parts(rubric_part_id), " +
               "submissions(is_active, profile_id, assignment_group_id)"
           )
           .eq("assignment_id", assignmentId)
@@ -142,7 +157,9 @@ export async function loadCsvResolutionContext(
       assignee: row.assignee_profile_id,
       rawSubmissionId: row.submission_id,
       submission: row.submissions,
-      rubricPartIds: (row.review_assignment_rubric_parts ?? []).map((part) => part.rubric_part_id)
+      rubricPartIds: (row.review_assignment_rubric_parts ?? []).map((part) => part.rubric_part_id),
+      dueDate: row.due_date ?? null,
+      completedAt: row.completed_at ?? null
     })),
     buildActiveSubmissionIndex(submissions)
   );
@@ -154,11 +171,14 @@ export async function loadCsvResolutionContext(
       id: s.id,
       profile_id: s.profile_id,
       assignment_group_id: s.assignment_group_id,
-      not_ready: s.ingestion_pending === true || unready.has(s.id)
+      not_ready: s.ingestion_pending === true || unready.has(s.id),
+      is_manual_placeholder: s.submitted_via === "manual" && assignmentRepoMode !== "no_submission"
     })),
     groupMembers,
     gradingConflicts,
     rubricParts: parts,
-    existing
+    existing,
+    dueDate,
+    includeManualPlaceholders
   };
 }

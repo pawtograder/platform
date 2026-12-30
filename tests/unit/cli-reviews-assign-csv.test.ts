@@ -20,6 +20,7 @@ jest.mock("@/cli/utils/api", () => ({ apiCall: jest.fn() }));
 
 import { apiCall } from "@/cli/utils/api";
 import { CLIError } from "@/cli/utils/logger";
+import { MAX_CSV_FILE_BYTES } from "@/supabase/functions/_shared/csvReviewAssignment";
 import { builder as reviewsBuilder, countSkippedDrafts } from "../../cli/commands/reviews/index";
 
 const apiCallMock = apiCall as jest.MockedFunction<typeof apiCall>;
@@ -131,6 +132,77 @@ describe("reviews assign --csv / --file", () => {
     expect(params).not.toHaveProperty("graders");
   });
 
+  it("allows --include-non-submitters with --csv while rejecting --grader and --by-part", async () => {
+    const file = path.join(dir, "graders.csv");
+    fs.writeFileSync(file, "student_email,grader_email\nalice@school.edu,ta@school.edu\n");
+    apiCallMock.mockResolvedValue(
+      dryRunResponse({
+        rows: [],
+        summary: { rows: 0, ready: 0, duplicate: 0, already_assigned: 0, stale_assignment: 0, error: 0 },
+        ignored_columns: []
+      })
+    );
+
+    expect(await run([...BASE, "--csv", file, "--include-non-submitters", "--dry-run"])).toBeNull();
+    expect(apiCallMock).toHaveBeenCalledWith(
+      "reviews.assign_csv",
+      expect.objectContaining({ include_non_submitters: true })
+    );
+
+    apiCallMock.mockReset();
+    const byPartErr = await run([...BASE, "--csv", file, "--by-part"]);
+    expect(byPartErr?.message).toMatch(/--csv supplies explicit assignments/);
+    const manifest = path.join(dir, "drafts.json");
+    fs.writeFileSync(manifest, "[]");
+    const fileStubErr = await run([...BASE, "--file", manifest, "--include-non-submitters"]);
+    expect(fileStubErr?.message).toMatch(/--file supplies explicit assignments/);
+    expect(apiCallMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects an oversized CSV file before calling the API", async () => {
+    const file = path.join(dir, "huge.csv");
+    fs.writeFileSync(file, Buffer.alloc(MAX_CSV_FILE_BYTES + 1, "a"));
+    await run([...BASE, "--csv", file, "--dry-run"]);
+    expect(apiCallMock).not.toHaveBeenCalled();
+    expect(exitCode).toBe(1);
+    expect(output.join("\n")).toMatch(/is too large/);
+  });
+
+  it("surfaces warnings when CSV rows update existing review deadlines or reopen completed work", async () => {
+    const file = path.join(dir, "graders.csv");
+    fs.writeFileSync(file, "student_email,grader_email,rubric_part\nalice@school.edu,ta@school.edu,Testing\n");
+    apiCallMock.mockResolvedValue(
+      dryRunResponse({
+        rows: [
+          {
+            line: 2,
+            student_email: "alice@school.edu",
+            grader_email: "ta@school.edu",
+            rubric_part: "Testing",
+            status: "ready",
+            errors: [],
+            warnings: [
+              "Adds to ta@school.edu's existing review assignment (part: Design); will reopen that completed review and will change its due date from 2026-08-20T00:00:00Z to 2026-09-01T12:00:00Z"
+            ],
+            submission_id: 101,
+            rubric_part_name: "Testing",
+            updates_existing_review: true,
+            reopens_completed_review: true,
+            existing_due_date: "2026-08-20T00:00:00Z"
+          }
+        ],
+        summary: { rows: 1, ready: 1, duplicate: 0, already_assigned: 0, stale_assignment: 0, error: 0 },
+        ignored_columns: []
+      })
+    );
+
+    expect(await run([...BASE, "--csv", file, "--dry-run"])).toBeNull();
+    expect(process.exitCode).toBeUndefined();
+    const text = output.join("\n");
+    expect(text).toMatch(/1 row\(s\) add a rubric part to an existing review assignment.*1 will reopen completed work/);
+    expect(text).toMatch(/line 2: Adds to ta@school\.edu's existing review assignment/);
+  });
+
   it("keeps round-robin and --file on reviews.assign", async () => {
     apiCallMock.mockResolvedValue(dryRunResponse());
     expect(await run([...BASE, "--dry-run"])).toBeNull();
@@ -201,6 +273,8 @@ describe("reviews assign --csv / --file", () => {
         skipped_conflicts: 0,
         skipped_auto_assigned: 0,
         skipped_auto_assigned_submission_ids: [],
+        skipped_already_covered: 0,
+        skipped_already_covered_submission_ids: [],
         skipped_retargets: 0,
         skipped_unready: 0,
         skipped_unready_submission_ids: [],
@@ -217,13 +291,20 @@ describe("reviews assign --csv / --file", () => {
     it("counts every skipped-draft field the server reports", () => {
       expect(countSkippedDrafts({})).toBe(0);
       expect(
-        countSkippedDrafts({ skipped_conflicts: 1, skipped_auto_assigned: 2, skipped_unready: 3, skipped_retargets: 4 })
-      ).toBe(10);
+        countSkippedDrafts({
+          skipped_conflicts: 1,
+          skipped_auto_assigned: 2,
+          skipped_already_covered: 5,
+          skipped_unready: 3,
+          skipped_retargets: 4
+        })
+      ).toBe(15);
     });
 
     it.each([
       ["skipped_conflicts", { skipped_conflicts: 1 }],
       ["skipped_auto_assigned", { skipped_auto_assigned: 1, skipped_auto_assigned_submission_ids: [101] }],
+      ["skipped_already_covered", { skipped_already_covered: 1, skipped_already_covered_submission_ids: [101] }],
       ["skipped_unready", { skipped_unready: 1, skipped_unready_submission_ids: [101] }],
       ["skipped_retargets", { skipped_retargets: 1 }]
     ])("fails the exit status on %s with human output", async (_label, skipped) => {

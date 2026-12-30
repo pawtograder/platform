@@ -2234,6 +2234,7 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
       <CsvAssignmentImport
         classId={Number(course_id)}
         assignmentId={Number(assignment_id)}
+        assignmentRepoMode={assignment.repo_mode}
         rubric={selectedRubric}
         gradingRoleIds={gradingRoleIds}
         rolesReady={roleCapabilitiesReady && !roleCapabilitiesFailed}

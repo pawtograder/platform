@@ -21,6 +21,9 @@
 /** Rows accepted in one file. A class roster is far below this. */
 export const MAX_CSV_ROWS = 5000;
 
+/** File size limit (bytes) checked before reading a CSV into memory. */
+export const MAX_CSV_FILE_BYTES = 2 * 1024 * 1024;
+
 export interface CsvAssignmentRow {
   /** 1-based line number in the file, counting the header, for messages. */
   line: number;
@@ -45,11 +48,16 @@ interface RawRecord {
 }
 
 /** RFC 4180 records: quoted fields may hold commas, doubled quotes and line breaks. */
-function splitCsvRecords(text: string): { records: RawRecord[]; unterminatedQuoteLine: number | null } {
+function splitCsvRecords(text: string): {
+  records: RawRecord[];
+  unterminatedQuoteLine: number | null;
+  malformedQuoteLine: number | null;
+} {
   const records: RawRecord[] = [];
   let field = "";
   let fields: string[] = [];
   let inQuotes = false;
+  let afterClosingQuote = false;
   let line = 1;
   let recordLine = 1;
   let quoteStartLine = 1;
@@ -61,6 +69,7 @@ function splitCsvRecords(text: string): { records: RawRecord[]; unterminatedQuot
     fields = [];
     field = "";
     fieldStarted = false;
+    afterClosingQuote = false;
   };
 
   for (let i = 0; i < text.length; i++) {
@@ -72,10 +81,29 @@ function splitCsvRecords(text: string): { records: RawRecord[]; unterminatedQuot
           i++;
         } else {
           inQuotes = false;
+          afterClosingQuote = true;
         }
       } else {
         if (ch === "\n") line++;
         field += ch;
+      }
+      continue;
+    }
+    if (afterClosingQuote) {
+      if (ch === ",") {
+        fields.push(field);
+        field = "";
+        fieldStarted = true;
+        afterClosingQuote = false;
+      } else if (ch === "\r" || ch === "\n") {
+        if (ch === "\r" && text[i + 1] === "\n") i++;
+        endRecord();
+        line++;
+        recordLine = line;
+      } else if (ch === " " || ch === "\t") {
+        // Ignore stray horizontal whitespace after a closing quote, matching leading whitespace.
+      } else {
+        return { records, unterminatedQuoteLine: null, malformedQuoteLine: line };
       }
       continue;
     }
@@ -99,9 +127,9 @@ function splitCsvRecords(text: string): { records: RawRecord[]; unterminatedQuot
       fieldStarted = true;
     }
   }
-  if (inQuotes) return { records, unterminatedQuoteLine: quoteStartLine };
+  if (inQuotes) return { records, unterminatedQuoteLine: quoteStartLine, malformedQuoteLine: null };
   if (fieldStarted || field !== "" || fields.length > 0) endRecord();
-  return { records, unterminatedQuoteLine: null };
+  return { records, unterminatedQuoteLine: null, malformedQuoteLine: null };
 }
 
 /** `Student Email`, ` student-email `, and `STUDENT_EMAIL` all name the same column. */
@@ -133,11 +161,18 @@ export function sampleList(items: string[], limit: number = MAX_LISTED_EXAMPLES)
 export function parseAssignmentCsv(text: string): ParsedAssignmentCsv {
   const errors: string[] = [];
   const stripped = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const { records, unterminatedQuoteLine } = splitCsvRecords(stripped);
+  const { records, unterminatedQuoteLine, malformedQuoteLine } = splitCsvRecords(stripped);
   if (unterminatedQuoteLine !== null) {
     return {
       rows: [],
       errors: [`Line ${unterminatedQuoteLine}: a quoted value is never closed`],
+      ignored_columns: []
+    };
+  }
+  if (malformedQuoteLine !== null) {
+    return {
+      rows: [],
+      errors: [`Line ${malformedQuoteLine}: unexpected text after a closing quote`],
       ignored_columns: []
     };
   }
@@ -234,6 +269,12 @@ export interface CsvActiveSubmission {
    * `bulk_assign_reviews` applies when it skips a draft.
    */
   not_ready?: boolean;
+  /**
+   * True when `submitted_via === "manual"` on an assignment whose `repo_mode !== "no_submission"`
+   * (a "Grade anyway" placeholder stub for a student who did not submit). Excluded by default
+   * unless `context.includeManualPlaceholders` is true, matching Bulk Assign.
+   */
+  is_manual_placeholder?: boolean;
 }
 
 /** An existing assignment, in active submission ids, one entry per rubric part (null = whole rubric). */
@@ -248,6 +289,10 @@ export interface CsvExistingAssignment {
    * the assignment is on the active submission.
    */
   stale_submission_id?: number | null;
+  /** Current due date (ISO string) of the existing review_assignment row, when loaded. */
+  due_date?: string | null;
+  /** Non-null when the existing review_assignment row is already marked completed. */
+  completed_at?: string | null;
 }
 
 export interface CsvResolutionContext {
@@ -266,6 +311,16 @@ export interface CsvResolutionContext {
    * submission kept in `stale_submission_id` for those that still point at one.
    */
   existing: CsvExistingAssignment[];
+  /**
+   * Target review due date (ISO string) for this import. When set, rows adding a rubric part to an
+   * existing review assignment whose deadline differs surface the exact deadline change.
+   */
+  dueDate?: string | null;
+  /**
+   * Whether to allow manual placeholder stubs (`is_manual_placeholder === true`) to be assigned.
+   * Defaults to false, matching Bulk Assign and round-robin `reviews assign`.
+   */
+  includeManualPlaceholders?: boolean;
 }
 
 /**
@@ -296,6 +351,12 @@ export interface CsvRowResult {
   assignment_group_id: number | null;
   rubric_part_id: number | null;
   rubric_part_name: string | null;
+  /** True when this draft reuses an existing active review_assignment row for the same grader. */
+  updates_existing_review?: boolean;
+  /** True when reusing the existing review_assignment will clear its completed_at (reopen it). */
+  reopens_completed_review?: boolean;
+  /** Existing due_date on the reused review_assignment row, when known. */
+  existing_due_date?: string | null;
 }
 
 export interface CsvDraft {
@@ -325,6 +386,17 @@ function push<K, V>(map: Map<K, V[]>, key: K, value: V) {
   const list = map.get(key);
   if (list) list.push(value);
   else map.set(key, [value]);
+}
+
+function sameInstant(a: string, b: string): boolean {
+  if (a === b) return true;
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  return Number.isFinite(ta) && Number.isFinite(tb) && ta === tb;
+}
+
+function slotKey(submissionId: number, partId: number | null): string {
+  return `${submissionId}:${partId ?? "whole"}`;
 }
 
 /**
@@ -466,6 +538,16 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
                 "or were rejected)"
             );
           }
+          if (submission.is_manual_placeholder) {
+            if (!context.includeManualPlaceholders) {
+              result.errors.push(
+                `Submission ${submission.id} is a manual placeholder stub (student did not submit); ` +
+                  "opt in to include manual placeholder stubs (--include-non-submitters in the CLI) to assign it"
+              );
+            } else {
+              result.warnings.push(`Submission ${submission.id} is a manual placeholder stub (no student submission)`);
+            }
+          }
         }
       }
     }
@@ -505,23 +587,49 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
       }
     }
 
-    // Rubric part, by id or by name.
+    // Rubric part, by explicit `id:<n>`, bare id, or case-insensitive name.
     if (row.rubric_part !== null) {
       const raw = row.rubric_part.trim();
-      const byId = /^\d+$/.test(raw) ? partsById.get(Number(raw)) : undefined;
-      const byName = partsByName.get(raw.toLowerCase()) ?? [];
-      if (byId) {
-        result.rubric_part_id = byId.id;
-        result.rubric_part_name = byId.name;
-      } else if (byName.length === 1) {
-        result.rubric_part_id = byName[0]!.id;
-        result.rubric_part_name = byName[0]!.name;
-      } else if (byName.length > 1) {
-        result.errors.push(
-          `Rubric part "${raw}" is ambiguous: use one of the ids ${byName.map((part) => part.id).join(", ")}`
-        );
+      const explicitIdMatch = /^id:(\d+)$/i.exec(raw);
+      if (explicitIdMatch) {
+        const matched = partsById.get(Number(explicitIdMatch[1]));
+        if (matched) {
+          result.rubric_part_id = matched.id;
+          result.rubric_part_name = matched.name;
+        } else {
+          result.errors.push(`Rubric part "${raw}" is not a part of this rubric`);
+        }
       } else {
-        result.errors.push(`Rubric part "${raw}" is not a part of this rubric`);
+        const byId = /^\d+$/.test(raw) ? partsById.get(Number(raw)) : undefined;
+        const byName = partsByName.get(raw.toLowerCase()) ?? [];
+        const distinctMatches = new Map<number, { id: number; name: string }>();
+        if (byId) distinctMatches.set(byId.id, byId);
+        for (const part of byName) distinctMatches.set(part.id, part);
+
+        if (distinctMatches.size === 1) {
+          const matched = [...distinctMatches.values()][0]!;
+          result.rubric_part_id = matched.id;
+          result.rubric_part_name = matched.name;
+        } else if (distinctMatches.size > 1) {
+          const conflictingNames = byId ? byName.filter((part) => part.id !== byId.id) : [];
+          if (byId && conflictingNames.length > 0) {
+            const candidates = [
+              `id ${byId.id} ("${byId.name}")`,
+              ...conflictingNames.map((part) => `id ${part.id} (named "${part.name}")`)
+            ];
+            const idHints = [`"id:${byId.id}"`, ...conflictingNames.map((part) => `"id:${part.id}"`)];
+            result.errors.push(
+              `ambiguous_rubric_part: Rubric part "${raw}" matches both by id and by name (${candidates.join(", ")}); ` +
+                `specify ${idHints.join(" or ")}`
+            );
+          } else {
+            result.errors.push(
+              `Rubric part "${raw}" is ambiguous: use one of the ids ${byName.map((part) => part.id).join(", ")}`
+            );
+          }
+        } else {
+          result.errors.push(`Rubric part "${raw}" is not a part of this rubric`);
+        }
       }
     }
 
@@ -552,17 +660,20 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
   });
 
   // ── Rows against each other ────────────────────────────────────────────────
-  // Every row that resolved a submission, a grader, and its rubric part takes part, including rows
-  // that already failed for another reason (a grading conflict, self-review, an unready
-  // submission). Leaving those out let one member of a group get a grader while the file named a
-  // different one for a groupmate: the file contradicts itself, so neither row is assigned.
-  const slotKey = (submissionId: number, partId: number | null) => `${submissionId}:${partId ?? "whole"}`;
+  // Every row that resolved a submission and its rubric part takes part, even when its grader
+  // failed lookup or eligibility (disabled, lacks grade_submissions, unknown email, ambiguous
+  // email) or the row failed another check (grading conflict, self-review, unready submission,
+  // placeholder stub). Leaving unresolved/ineligible grader rows out let one member of a group get
+  // a grader while the file named a different one for a groupmate: the file contradicts itself, so
+  // neither row is assigned.
   const candidates = results.filter(
-    (r) =>
-      r.submission_id !== null &&
-      r.assignee_profile_id !== null &&
-      (r.rubric_part === null || r.rubric_part_id !== null)
+    (r) => r.submission_id !== null && (r.rubric_part === null || r.rubric_part_id !== null)
   );
+  const graderIdentity = (r: CsvRowResult): string | null => {
+    if (r.assignee_profile_id !== null) return `profile:${r.assignee_profile_id}`;
+    const email = normalizeEmail(r.grader_email);
+    return email ? `email:${email}` : null;
+  };
 
   const bySlot = new Map<string, CsvRowResult[]>();
   const wholeRowsBySubmission = new Map<number, CsvRowResult[]>();
@@ -574,11 +685,12 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
 
   // Two graders named for the same work: typically two members of one group mapped differently.
   for (const slotRows of bySlot.values()) {
-    const assignees = new Set(slotRows.map((r) => r.assignee_profile_id));
+    const namedRows = slotRows.filter((r) => graderIdentity(r) !== null);
+    const assignees = new Set(namedRows.map((r) => graderIdentity(r)!));
     if (assignees.size <= 1) continue;
-    const isGroup = slotRows[0]!.assignment_group_id != null;
-    const listing = sampleList(slotRows.map((r) => `line ${r.line} (${r.student_email} → ${r.grader_email})`));
-    for (const row of slotRows) {
+    const isGroup = namedRows[0]!.assignment_group_id != null;
+    const listing = sampleList(namedRows.map((r) => `line ${r.line} (${r.student_email} → ${r.grader_email})`));
+    for (const row of namedRows) {
       row.errors.push(
         `${isGroup ? "Members of the same group" : "Rows for the same submission"} are mapped to different graders` +
           `${row.rubric_part_id !== null ? ` for rubric part "${row.rubric_part_name}"` : ""}: ${listing}`
@@ -604,6 +716,11 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
   // ── Rows against existing work ─────────────────────────────────────────────
   const existingWhole = new Map<number, Set<string>>();
   const existingParts = new Map<number, Map<number, Set<string>>>();
+  /** Active per-part review assignments by (submission_id, assignee_profile_id), for reuse warnings. */
+  const existingReviewBySubAssignee = new Map<
+    string,
+    { partIds: Set<number>; dueDate: string | null; completedAt: string | null }
+  >();
   /** Assignments still on a superseded submission, by the active submission they belong to. */
   const staleBySubmission = new Map<number, CsvExistingAssignment[]>();
   for (const e of context.existing) {
@@ -621,6 +738,17 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
       set.add(e.assignee_profile_id);
       parts.set(e.rubric_part_id, set);
       existingParts.set(e.submission_id, parts);
+
+      const reviewKey = `${e.submission_id}:${e.assignee_profile_id}`;
+      const info = existingReviewBySubAssignee.get(reviewKey) ?? {
+        partIds: new Set<number>(),
+        dueDate: null,
+        completedAt: null
+      };
+      info.partIds.add(e.rubric_part_id);
+      if (e.due_date && !info.dueDate) info.dueDate = e.due_date;
+      if (e.completed_at && !info.completedAt) info.completedAt = e.completed_at;
+      existingReviewBySubAssignee.set(reviewKey, info);
     }
   }
   const names = (ids: Iterable<string>) => [...ids].map(describe).join(", ");
@@ -711,6 +839,41 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
         );
         continue;
       }
+
+      // Surface when adding a rubric part reuses the grader's existing review_assignment row for
+      // this submission: bulk_assign_reviews updates that row's due_date to p_due_date and clears
+      // completed_at/completed_by if it was already completed.
+      if (row.rubric_part_id !== null) {
+        const existingReview = existingReviewBySubAssignee.get(`${submissionId}:${assignee}`);
+        if (existingReview && existingReview.partIds.size > 0) {
+          row.updates_existing_review = true;
+          row.existing_due_date = existingReview.dueDate;
+          row.reopens_completed_review = existingReview.completedAt !== null;
+          const existingPartNames = [...existingReview.partIds].map(partName).join(", ");
+          const impacts: string[] = [];
+          if (existingReview.completedAt !== null) {
+            impacts.push("will reopen that completed review");
+          }
+          const dueDiffers =
+            existingReview.dueDate != null &&
+            context.dueDate != null &&
+            !sameInstant(existingReview.dueDate, context.dueDate);
+          if (dueDiffers) {
+            impacts.push(`will change its due date from ${existingReview.dueDate} to ${context.dueDate}`);
+          } else if (existingReview.dueDate != null && context.dueDate == null) {
+            impacts.push(`will update its due date (currently ${existingReview.dueDate})`);
+          } else if (existingReview.dueDate == null) {
+            impacts.push("will update its due date to the chosen review due date");
+          }
+          const suffix = impacts.length > 0 ? `; ${impacts.join(" and ")}` : "";
+          row.warnings.push(
+            `Adds to ${row.grader_email}'s existing review assignment (part${
+              existingReview.partIds.size === 1 ? "" : "s"
+            }: ${existingPartNames})${suffix}`
+          );
+        }
+      }
+
       drafts.push({ assignee_profile_id: assignee, submission_id: submissionId, rubric_part_id: row.rubric_part_id });
     }
   }
@@ -729,4 +892,99 @@ export function resolveCsvAssignments(rows: CsvAssignmentRow[], context: CsvReso
   const summary = { rows: results.length, ready: 0, duplicate: 0, already_assigned: 0, stale_assignment: 0, error: 0 };
   for (const row of results) summary[row.status]++;
   return { rows: results, drafts, summary };
+}
+
+/** Write-time skip details reported by `bulk_assign_reviews`. */
+export interface CsvWriteSkipInfo {
+  unreadySubmissionIds?: Iterable<number>;
+  conflictSubmissionIds?: Iterable<number>;
+  autoAssignedSubmissionIds?: Iterable<number>;
+  alreadyCoveredSlots?: ReadonlyArray<{ submission_id: number; rubric_part_id: number | null }>;
+  alreadyCoveredSubmissionIds?: Iterable<number>;
+  retargetRemovedSubmissionIds?: Iterable<number>;
+}
+
+/**
+ * Updates per-row outcomes and summary counts in a {@link CsvResolution} after `bulk_assign_reviews`
+ * finishes, so rows whose draft was skipped at write time are reported as `error` with the reason
+ * rather than still showing as `ready`.
+ */
+export function applyCsvWriteSkips(resolution: CsvResolution, skips: CsvWriteSkipInfo): CsvResolution {
+  const unreadySubs = new Set(skips.unreadySubmissionIds ?? []);
+  const conflictSubs = new Set(skips.conflictSubmissionIds ?? []);
+  const autoAssignedSubs = new Set(skips.autoAssignedSubmissionIds ?? []);
+  const coveredSlotKeys = new Set(
+    (skips.alreadyCoveredSlots ?? []).map((slot) => slotKey(slot.submission_id, slot.rubric_part_id))
+  );
+  const coveredSubs = new Set(skips.alreadyCoveredSubmissionIds ?? []);
+  const retargetRemovedSubs = new Set(skips.retargetRemovedSubmissionIds ?? []);
+
+  if (
+    unreadySubs.size === 0 &&
+    conflictSubs.size === 0 &&
+    autoAssignedSubs.size === 0 &&
+    coveredSlotKeys.size === 0 &&
+    coveredSubs.size === 0 &&
+    retargetRemovedSubs.size === 0
+  ) {
+    return resolution;
+  }
+
+  const skipReasonFor = (submissionId: number, rubricPartId: number | null): string | null => {
+    if (unreadySubs.has(submissionId)) {
+      return "Skipped at write time: submission is not ready for grading";
+    }
+    if (conflictSubs.has(submissionId)) {
+      return "Skipped at write time: a grading conflict was recorded before the write";
+    }
+    if (autoAssignedSubs.has(submissionId)) {
+      return "Skipped at write time: grading automation assigned this submission to another grader before the write";
+    }
+    if (
+      coveredSlotKeys.has(slotKey(submissionId, rubricPartId)) ||
+      (coveredSlotKeys.size === 0 && coveredSubs.has(submissionId))
+    ) {
+      return "Skipped at write time: this slot was already assigned to another grader concurrently";
+    }
+    if (retargetRemovedSubs.has(submissionId)) {
+      return "Skipped at write time: submission was superseded and its active replacement already has an overlapping review";
+    }
+    return null;
+  };
+
+  const skippedSlots = new Map<string, string>();
+  const rows = resolution.rows.map((row) => {
+    if (row.status !== "ready" || row.submission_id === null) return row;
+    const reason = skipReasonFor(row.submission_id, row.rubric_part_id);
+    if (!reason) return row;
+    skippedSlots.set(slotKey(row.submission_id, row.rubric_part_id), reason);
+    return {
+      ...row,
+      status: "error" as const,
+      errors: row.errors.includes(reason) ? row.errors : [...row.errors, reason]
+    };
+  });
+
+  // Duplicates share the fate of their primary row when that draft was skipped at write time.
+  const updatedRows = rows.map((row) => {
+    if (row.status !== "duplicate" || row.submission_id === null) return row;
+    const reason = skippedSlots.get(slotKey(row.submission_id, row.rubric_part_id));
+    if (!reason) return row;
+    return {
+      ...row,
+      status: "error" as const,
+      errors: row.errors.includes(reason) ? row.errors : [...row.errors, reason]
+    };
+  });
+
+  const summary = {
+    rows: updatedRows.length,
+    ready: 0,
+    duplicate: 0,
+    already_assigned: 0,
+    stale_assignment: 0,
+    error: 0
+  };
+  for (const row of updatedRows) summary[row.status]++;
+  return { ...resolution, rows: updatedRows, summary };
 }

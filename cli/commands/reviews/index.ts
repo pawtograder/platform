@@ -14,6 +14,7 @@ import { apiCall } from "@/cli/utils/api";
 import { logger, handleError, CLIError } from "@/cli/utils/logger";
 import { addJsonOption, emitJson, printTable, formatDateTime, formatZoneLabel, truncate } from "@/cli/utils/output";
 import { normalizeDate } from "@/cli/utils/schedule";
+import { MAX_CSV_FILE_BYTES } from "@/supabase/functions/_shared/csvReviewAssignment";
 
 export const command = "reviews <action>";
 export const describe = "Manage submission reviews and review assignments";
@@ -46,6 +47,19 @@ function readCsvFile(filePath: string): string {
   if (!fs.existsSync(filePath)) {
     throw new CLIError(`CSV file not found: ${filePath}`);
   }
+  let size: number;
+  try {
+    size = fs.statSync(filePath).size;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new CLIError(`Failed to inspect ${filePath}: ${msg}`);
+  }
+  if (size > MAX_CSV_FILE_BYTES) {
+    throw new CLIError(
+      `CSV file ${filePath} is too large (${(size / (1024 * 1024)).toFixed(2)} MB); ` +
+        `maximum size is ${Math.round(MAX_CSV_FILE_BYTES / (1024 * 1024))} MB`
+    );
+  }
   try {
     return fs.readFileSync(filePath, "utf-8");
   } catch (err) {
@@ -56,17 +70,20 @@ function readCsvFile(filePath: string): string {
 
 /**
  * Planned drafts `bulk_assign_reviews` skipped when it wrote them: a grading conflict, grading
- * automation, an unready submission, or a submission superseded while the command ran.
+ * automation, concurrent slot coverage, an unready submission, or a submission superseded while
+ * the command ran.
  */
 export function countSkippedDrafts(data: {
   skipped_conflicts?: number;
   skipped_auto_assigned?: number;
+  skipped_already_covered?: number;
   skipped_unready?: number;
   skipped_retargets?: number;
 }): number {
   return (
     (data.skipped_conflicts ?? 0) +
     (data.skipped_auto_assigned ?? 0) +
+    (data.skipped_already_covered ?? 0) +
     (data.skipped_unready ?? 0) +
     (data.skipped_retargets ?? 0)
   );
@@ -107,6 +124,9 @@ interface CsvRowReport {
   warnings: string[];
   submission_id: number | null;
   rubric_part_name: string | null;
+  updates_existing_review?: boolean;
+  reopens_completed_review?: boolean;
+  existing_due_date?: string | null;
 }
 
 /** Prints the per-row outcome of a `--csv` run. Returns whether any row had an error. */
@@ -151,6 +171,17 @@ function printCsvReport(csv: {
       `duplicates: ${summary.duplicate}, on a superseded submission: ${summary.stale_assignment ?? 0}, ` +
       `errors: ${summary.error}`
   );
+  const updatingExisting = csv.rows.filter((row) => row.status === "ready" && row.updates_existing_review);
+  if (updatingExisting.length > 0) {
+    const reopenedCount = updatingExisting.filter((row) => row.reopens_completed_review).length;
+    logger.warning(
+      `${updatingExisting.length} row(s) add a rubric part to an existing review assignment and will update its ` +
+        `due date${reopenedCount > 0 ? ` (${reopenedCount} will reopen completed work)` : ""}:`
+    );
+    for (const row of updatingExisting) {
+      for (const message of row.warnings) logger.info(`  line ${row.line}: ${message}`);
+    }
+  }
   const failed = csv.rows.filter((row) => row.status === "error" || row.status === "stale_assignment");
   if (failed.length > 0) {
     logger.warning(`${failed.length} row(s) were not assigned:`);
@@ -343,11 +374,15 @@ export const builder = (yargs: Argv) => {
               if (argv.file && argv.csv) {
                 throw new Error("--file and --csv cannot be combined; pass one or the other");
               }
-              const explicit = argv.file ? "--file" : argv.csv ? "--csv" : null;
-              if (explicit && (argv.grader || argv.byPart || argv.includeNonSubmitters)) {
+              if (argv.file && (argv.grader || argv.byPart || argv.includeNonSubmitters)) {
                 throw new Error(
-                  `${explicit} supplies explicit assignments; it cannot be combined with --grader, --by-part, ` +
+                  "--file supplies explicit assignments; it cannot be combined with --grader, --by-part, " +
                     "or --include-non-submitters"
+                );
+              }
+              if (argv.csv && (argv.grader || argv.byPart)) {
+                throw new Error(
+                  "--csv supplies explicit assignments; it cannot be combined with --grader or --by-part"
                 );
               }
               return true;
@@ -375,6 +410,7 @@ export const builder = (yargs: Argv) => {
             params.drafts = readDraftManifest(args.file as string);
           } else if (args.csv !== undefined) {
             params.csv = readCsvFile(args.csv as string);
+            if (args.includeNonSubmitters) params.include_non_submitters = true;
           } else {
             if (args.grader) params.graders = args.grader as string[];
             params.by_part = args.byPart as boolean;
@@ -577,6 +613,14 @@ export const builder = (yargs: Argv) => {
                   `submission to another grader while the command ran (submission ${ids.slice(0, 10).join(", ")}` +
                   `${ids.length > 10 ? ", …" : ""}). Another grader has that work; assignments that could not be ` +
                   "repointed for this reason are listed above."
+              );
+            }
+            if (data.skipped_already_covered > 0) {
+              const ids = (data.skipped_already_covered_submission_ids ?? []) as number[];
+              logger.warning(
+                `${data.skipped_already_covered} draft(s) were skipped because another staff member assigned that ` +
+                  `submission or rubric part concurrently (submission ${ids.slice(0, 10).join(", ")}` +
+                  `${ids.length > 10 ? ", …" : ""}). Review the current assignments and re-run if needed.`
               );
             }
             if (data.skipped_unready > 0) {

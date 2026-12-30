@@ -198,6 +198,10 @@ export interface ExistingCoverageRow {
   submission: { is_active: boolean; profile_id: string | null; assignment_group_id: number | null } | null;
   /** Empty for a whole-rubric assignment. */
   rubricPartIds: number[];
+  /** Existing due date on the review_assignment row, when loaded. */
+  dueDate?: string | null;
+  /** Existing completion timestamp on the review_assignment row, when loaded. */
+  completedAt?: string | null;
 }
 
 /**
@@ -229,6 +233,10 @@ export interface StaleAwareCoverage extends DraftAssignment {
    * remapped from it; null when the assignment is on `submission_id` itself.
    */
   stale_submission_id: number | null;
+  /** Current due date of the review_assignment row, when provided by the caller. */
+  due_date?: string | null;
+  /** Non-null when the review_assignment row is already completed, when provided by the caller. */
+  completed_at?: string | null;
 }
 
 /**
@@ -256,12 +264,15 @@ export function flattenExistingCoverageWithStaleness(
     const staleSubmissionId = submissionId !== row.rawSubmissionId ? row.rawSubmissionId : null;
     const partIds: Array<number | null> = row.rubricPartIds.length === 0 ? [null] : row.rubricPartIds;
     for (const partId of partIds) {
-      out.push({
+      const entry: StaleAwareCoverage = {
         assignee_profile_id: row.assignee,
         submission_id: submissionId,
         rubric_part_id: partId,
         stale_submission_id: staleSubmissionId
-      });
+      };
+      if (row.dueDate !== undefined) entry.due_date = row.dueDate;
+      if (row.completedAt !== undefined) entry.completed_at = row.completedAt;
+      out.push(entry);
     }
   }
   return out;
