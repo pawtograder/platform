@@ -19,6 +19,7 @@ import {
   PrimaryRateLimitError,
   SecondaryRateLimitError,
   NonRetryableGitHubError,
+  isGitHubArchivedRepoError,
   missingRepoSourceMessage,
   NonRetryableRepoError,
   NonRetryableUserError,
@@ -2352,6 +2353,8 @@ export async function processEnvelope(
         return true;
       }
       case "archive_repo_and_lock": {
+        // Queue invariant (D3): nothing that can rename, delete or lock a repo by name may run on a
+        // different queue from the creates for that name, unless the create path checks for it.
         const { org, repo } = envelope.args as ArchiveRepoAndLockArgs;
         if (shouldSkipRealGithubForE2eFixture({ org, repoName: repo })) {
           //No action, no metrics, no logging
@@ -3999,6 +4002,54 @@ export async function processEnvelope(
         throw new Error(`Unknown async method: ${(envelope as GitHubAsyncEnvelope).method}`);
     }
   } catch (error) {
+    // Narrow terminal handling for GitHub's 403 "Repository was archived so is read-only." response.
+    // Because archived repos are permanently read-only (D1), a write that raced an archive or hit a
+    // repo archived out-of-band can never succeed on retry and says nothing about GitHub's health.
+    // Log it, close the api_gateway_calls row, and retire the message without retrying, DLQ-ing,
+    // or tripping the org's circuit breaker.
+    if (isGitHubArchivedRepoError(error)) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `[archived-repo] terminal 403 on ${envelope.method} msg_id=${meta.msg_id} queue=${queueName}: ${errMsg}`
+      );
+      scope.setTag("github_repo_archived", "true");
+      scope.setFingerprint(["github-repo-archived", envelope.method]);
+      const warnScope = scope.clone();
+      warnScope.setLevel("warning");
+      Sentry.captureMessage(`Skipped ${envelope.method}: repository is archived (read-only)`, warnScope);
+      const archivedSetupTarget = assignmentRepoSetupTarget(envelope);
+      if (archivedSetupTarget && setupClaimToken) {
+        try {
+          await releaseAssignmentRepoSetupClaim(
+            adminSupabase,
+            {
+              assignmentId: archivedSetupTarget.assignmentId,
+              kind: archivedSetupTarget.kind,
+              claimToken: setupClaimToken
+            },
+            scope
+          );
+        } catch (releaseErr) {
+          console.error("Failed to release setup claim after archived-repo 403:", releaseErr);
+        }
+        setupClaimToken = null;
+      }
+      recordMetric(
+        adminSupabase,
+        {
+          method: envelope.method,
+          status_code: 403,
+          class_id: envelope.class_id,
+          debug_id: envelope.debug_id,
+          enqueued_at: meta.enqueued_at,
+          log_id: envelope.log_id
+        },
+        scope
+      );
+      await ackMessage(adminSupabase, meta, scope, queueName);
+      return false;
+    }
+
     // Handle GitHub rate limits by re-queueing with a visibility delay
     console.trace(error);
     const rt = detectRateLimitType(error);

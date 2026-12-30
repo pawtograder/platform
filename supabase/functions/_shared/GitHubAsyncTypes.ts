@@ -169,6 +169,12 @@ export type GitHubAsyncArgs =
   | FetchRepoAnalyticsArgs
   | SetupAssignmentRepoArgs;
 
+/**
+ * Envelope for `pgmq` jobs consumed by `github-async-worker` / `handout-sync-worker`.
+ *
+ * Message formats change additively only: new fields must be optional with safe defaults, old
+ * workers ignore unknown fields, and method names are never renamed or versioned (see AGENTS.md).
+ */
 export type GitHubAsyncEnvelope = {
   method: GitHubAsyncMethod;
   args: GitHubAsyncArgs;

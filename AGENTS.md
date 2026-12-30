@@ -184,6 +184,14 @@ We prefer failing safe to failing dangerously, so foreign keys into `repositorie
 
 `npm run check:delete-paths` (CI runs it after the migrations) fails on a new or changed foreign key into either table. It also fails when a registered SQL path does not clear a `NO ACTION` child table, and when any other SQL function or source file deletes from either table directly. It cannot check the TypeScript rollbacks, so review those by hand.
 
+### Async worker message formats
+
+Worker message formats (`supabase/functions/_shared/GitHubAsyncTypes.ts` and `pgmq` payloads) change additively only so rolling deploys between migrations and workers stay safe:
+
+- New envelope or `args` fields must be optional and default safely when absent.
+- Old workers must be able to ignore unknown fields without failing.
+- Method names are never renamed or versioned (no `*_v2` methods).
+
 ### GitHub App webhook subscription (ACTION REQUIRED for deployment ingestion)
 
 The App-level webhook event subscription lives in the **GitHub App settings UI**, not in this repo

@@ -3440,6 +3440,9 @@ ${syncableFiles.map((f) => `- ${f.path}`).join("\n")}`;
           unresolved_paths: unresolved.length > 0 ? unresolved.map((f) => f.path) : undefined
         };
       } catch (error) {
+        if (github.isGitHubArchivedRepoError(error)) {
+          throw error;
+        }
         console.trace(error);
         if (error instanceof TerminalSyncError) {
           // One repository's own problem, and one the instructor or the student can act on.
