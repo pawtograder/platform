@@ -4,7 +4,7 @@
 -- review-assignment writes that follow manage_review_assignments
 -- (supabase/migrations/20261226105000_review_assignment_writes_by_capability.sql, section 13), and
 -- bulk_assign_reviews' opt-in slot coverage for CSV imports
--- (supabase/migrations/20261230120100_bulk_assign_reviews_exclusive_slot_check.sql, section 14).
+-- (supabase/migrations/20261231120000_bulk_assign_reviews_exclusive_slot_check.sql, section 14).
 --
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i <supabase_db_container> psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
@@ -2582,7 +2582,7 @@ BEGIN
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
--- 14. Slot coverage in bulk_assign_reviews is a CSV-only opt-in (#1205, 20261230120100). g_off,
+-- 14. Slot coverage in bulk_assign_reviews is a CSV-only opt-in (#1205, 20261231120000). g_off,
 --    now disabled, still holds a review on s2's and s_tok's superseded submissions. Without
 --    p_skip_covered_slots (Bulk Assign, Reassign, CLI round-robin) a draft for s2's current
 --    submission is written, and the call leaves lock_timeout alone. With it (CSV import), the stale
