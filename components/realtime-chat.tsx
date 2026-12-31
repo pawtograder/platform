@@ -16,14 +16,14 @@ import {
   useHelpRequest,
   type ChatMessage
 } from "@/hooks/useOfficeHoursRealtime";
-import { Box, Button, Flex, HStack, Icon, Stack, Text } from "@chakra-ui/react";
+import { Box, Button, Flex, HStack, Icon, Stack, Text, VisuallyHidden } from "@chakra-ui/react";
 import { useAllProfilesForClass } from "@/hooks/useCourseController";
 import { useMeetingWindows } from "@/hooks/useMeetingWindows";
 import { BsCameraVideo, BsPersonVideo2 } from "react-icons/bs";
 import { useCreate } from "@refinedev/core";
 import { X } from "lucide-react";
 import { useParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FocusEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 interface RealtimeChatProps {
   onMessage?: (messages: UnifiedMessage[]) => void;
@@ -135,6 +135,17 @@ export const RealtimeChat = ({
 
   // Reply state
   const [replyToMessage, setReplyToMessage] = useState<UnifiedMessage | null>(null);
+
+  // When the request is resolved or closed while the student is typing, the composer unmounts and
+  // is replaced by the read-only notice (#1383). Without help, focus falls to <body> and nothing is
+  // said. composerHasFocusRef follows focus inside the composer (input, pickers, Send); a move to
+  // another element, including a dialog that opens on resolve, fires blur and clears it. Removing
+  // the focused element fires no blur, so the flag is still set when the composer disappears.
+  const composerHasFocusRef = useRef(false);
+  const readOnlyNoticeRef = useRef<HTMLDivElement>(null);
+  const previousReadOnlyRef = useRef(readOnly);
+  const previousStatusRef = useRef(request?.status);
+  const [readOnlyAnnouncement, setReadOnlyAnnouncement] = useState("");
 
   // Refs for intersection observer
   const messageRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -340,6 +351,64 @@ export const RealtimeChat = ({
     [allMessages]
   );
 
+  useEffect(() => {
+    const wasReadOnly = previousReadOnlyRef.current;
+    const previousStatus = previousStatusRef.current;
+    const status = request?.status;
+    previousReadOnlyRef.current = readOnly;
+    previousStatusRef.current = status;
+
+    const isTerminalStatus = status === "resolved" || status === "closed";
+
+    if (wasReadOnly === readOnly) {
+      // Staff "End ticket" during a pending check-in moves resolved -> closed while the chat is
+      // already read-only. Say so, but leave focus where it is: the composer is long gone.
+      // Require previousStatus !== undefined so initial hydration of a historical chat never
+      // spuriously announces.
+      if (readOnly && isTerminalStatus && previousStatus !== undefined && previousStatus !== status) {
+        setReadOnlyAnnouncement(
+          status === "closed"
+            ? "This help request was closed. The chat is now read-only."
+            : "This help request was resolved. The chat is now read-only."
+        );
+      }
+      return;
+    }
+    if (!readOnly) {
+      // Reopened (e.g. the student escalated): clear the message so the next resolve is announced.
+      setReadOnlyAnnouncement("");
+      return;
+    }
+
+    const composerHadFocus = composerHasFocusRef.current;
+    composerHasFocusRef.current = false;
+
+    // Only announce resolution/closure when the request actually entered a terminal status.
+    // Non-terminal read-only transitions (e.g. toggling view-as-student on an open request)
+    // must not claim the ticket was resolved.
+    if (!isTerminalStatus) {
+      return;
+    }
+
+    setReadOnlyAnnouncement(
+      status === "closed"
+        ? "This help request was closed. The chat is now read-only."
+        : "This help request was resolved. The chat is now read-only."
+    );
+
+    if (!composerHadFocus) return;
+    // Something else already took focus, such as the check-in dialog: leave it there.
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    // Chakra keeps closed dialogs mounted with `hidden`, so only an open one counts.
+    if (
+      document.querySelector('[role="dialog"][aria-modal="true"]:not([hidden]), [role="alertdialog"]:not([hidden])')
+    ) {
+      return;
+    }
+    readOnlyNoticeRef.current?.focus();
+  }, [readOnly, request?.status]);
+
   // Show loading state during validation
   if (isValidating) {
     return (
@@ -374,6 +443,11 @@ export const RealtimeChat = ({
       bg="bg.subtle"
       minH={0}
     >
+      {/* Always mounted, so screen readers pick up the text when it changes (#1383). */}
+      <VisuallyHidden role="status" aria-live="polite" aria-atomic="true">
+        {readOnlyAnnouncement}
+      </VisuallyHidden>
+
       {/* Connection status indicator */}
       {!isConnected && (
         <Box p={2} bg="bg.warning" borderBottom="1px" borderColor="border.emphasized">
@@ -527,7 +601,15 @@ export const RealtimeChat = ({
       </Box>
 
       {effectiveReadOnly ? (
-        <Box p={{ base: 3, md: 4 }} borderTop="1px" borderColor="border.emphasized" bg="bg.muted">
+        <Box
+          ref={readOnlyNoticeRef}
+          tabIndex={-1}
+          p={{ base: 3, md: 4 }}
+          borderTop="1px"
+          borderColor="border.emphasized"
+          bg="bg.muted"
+          data-testid="chat-read-only-notice"
+        >
           <Text fontSize="sm" color="fg.muted" textAlign="center">
             {isViewingAsStudent
               ? "Read-only preview of the student's view. Replies are disabled."
@@ -545,7 +627,18 @@ export const RealtimeChat = ({
           </Text>
         </Box>
       ) : (
-        <Box borderTop="1px" borderColor="border.emphasized">
+        <Box
+          borderTop="1px"
+          borderColor="border.emphasized"
+          onFocus={() => {
+            composerHasFocusRef.current = true;
+          }}
+          onBlur={(e: FocusEvent<HTMLDivElement>) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              composerHasFocusRef.current = false;
+            }
+          }}
+        >
           {/* Reply Preview */}
           {replyToMessage && (
             <ReplyPreview replyToMessage={replyToMessage} onCancel={cancelReply} allMessages={allMessages} />

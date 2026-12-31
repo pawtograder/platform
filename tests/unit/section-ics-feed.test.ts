@@ -83,7 +83,7 @@ jest.mock("@supabase/supabase-js", () => ({
     from: (table: string) => {
       const result = () => ({ data: rows[table], error: null });
       const builder: Record<string, unknown> = {};
-      for (const method of ["select", "eq", "is", "order"]) {
+      for (const method of ["select", "eq", "is", "or", "order"]) {
         builder[method] = () => builder;
       }
       builder.single = () => Promise.resolve(result());
@@ -207,12 +207,19 @@ const instantOf = (ics: string, name: "DTSTART" | "DTEND", uid: string) => {
   return firstWallClockOccurrence(wallClockInstant(`${y}-${mo}-${d}`, `${h}:${mi}:${s}`, zone), zone).getTime();
 };
 
+const FIXED_NOW_MS = new Date("2026-10-15T12:00:00Z").getTime();
+
 beforeEach(() => {
+  jest.spyOn(Date, "now").mockReturnValue(FIXED_NOW_MS);
   rows.calendar_events = [];
   rows.assignments = [];
   rows.lab_sections = null;
   rows.lab_section_meetings = [];
   rows.class_sections = null;
+});
+
+afterEach(() => {
+  jest.restoreAllMocks();
 });
 
 describe("calendar-level time zone and VTIMEZONE blocks (review item 3)", () => {

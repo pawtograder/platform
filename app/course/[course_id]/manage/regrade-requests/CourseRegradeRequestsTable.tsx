@@ -4,11 +4,10 @@ import {
   AppealGrantedCell,
   AssignmentTitleCell,
   isRubricCheckDeletedForRegrade,
-  RegradeRequestContextLink,
   REMOVED_RUBRIC_CHECK_LABEL,
   RubricCheckRemovedBadge,
   StatusCell,
-  StudentOrGroupLabel,
+  StudentOrGroupCell,
   statusConfig
 } from "@/components/regrade-requests/InstructorRegradeTableShared";
 import DiscordMessageLink from "@/components/discord/discord-message-link";
@@ -160,18 +159,16 @@ export default function CourseRegradeRequestsTable() {
         cell: ({ row }) => {
           const submission = row.original.submissions;
           return (
-            <HStack align="flex-start">
-              <StudentOrGroupLabel
-                assignmentGroupsMembers={submission?.assignment_groups?.assignment_groups_members}
-                profileName={submission?.profiles?.name}
-              />
-              <RegradeRequestContextLink
-                courseId={courseIdNum}
-                assignmentId={row.original.assignment_id}
-                submissionId={row.original.submission_id}
-                regradeRequestId={row.original.id}
-              />
-            </HStack>
+            <StudentOrGroupCell
+              assignmentGroupsMembers={submission?.assignment_groups?.assignment_groups_members}
+              profileName={submission?.profiles?.name}
+              link={{
+                courseId: courseIdNum,
+                assignmentId: row.original.assignment_id,
+                submissionId: row.original.submission_id,
+                regradeRequestId: row.original.id
+              }}
+            />
           );
         },
         enableColumnFilter: true,

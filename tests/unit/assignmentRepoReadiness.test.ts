@@ -415,3 +415,114 @@ describe("an assignment that creates repositories without a handout (#1282)", ()
     expect(summarize({ repoMode: "fork_from_prior_assignment" }).label).not.toBe("No handout");
   });
 });
+
+describe("an autograded assignment whose autograder is not set up (#1288)", () => {
+  const now = new Date("2026-05-10T12:00:00Z").getTime();
+  const summarize = (over: Partial<Parameters<typeof summarizeRepoReadiness>[0]> = {}) =>
+    summarizeRepoReadiness({
+      rows: { handout: makeRow("handout"), solution: makeRow("solution") },
+      checks: makeChecks({
+        grader_repo: null,
+        config_present: false,
+        graded_parts_count: 0,
+        latest_autograder_sha: null
+      }),
+      repoMode: "new_template",
+      hasAutograder: true,
+      isForgejo: false,
+      hasTemplateRepo: true,
+      releaseDate: "2026-05-01T00:00:00Z",
+      nowMs: now,
+      ...over
+    });
+
+  it("is an error banner once released, with no grader repository (the hw-cyb4 state)", () => {
+    const summary = summarize();
+    expect(summary).toMatchObject({
+      tone: "error",
+      label: "Autograder not set up",
+      showInlineBanner: true,
+      issueTitle: "The autograder is not set up: student submissions cannot be graded."
+    });
+    expect(summary.issueMessage).toContain("No solution repository is recorded");
+  });
+
+  it("is a warning banner before release", () => {
+    const summary = summarize({ releaseDate: "2026-06-01T00:00:00Z" });
+    expect(summary.tone).toBe("warning");
+    expect(summary.showInlineBanner).toBe(true);
+    expect(summary.issueTitle).toContain("will not be graded");
+  });
+
+  it("names the grader repository when pawtograder.yml was not read from it", () => {
+    const summary = summarize({
+      checks: makeChecks({ config_present: false, graded_parts_count: 0 })
+    });
+    expect(summary.label).toBe("Autograder not set up");
+    expect(summary.issueMessage).toContain("pawtograder.yml has not been read from org/cs101-hw1-solution");
+  });
+
+  it("flags a parsed config with graded parts but no submissionFiles patterns", () => {
+    const summary = summarize({
+      checks: makeChecks({ graded_parts_count: 3, submission_patterns_count: 0 })
+    });
+    expect(summary).toMatchObject({
+      tone: "error",
+      label: "Autograder not set up",
+      showInlineBanner: true
+    });
+    expect(summary.issueMessage).toContain("pawtograder.yml in org/cs101-hw1-solution has no submissionFiles patterns");
+    const configItem = summary.items.find((item) => item.id === "config_present");
+    expect(configItem).toMatchObject({ ok: false, required: true });
+    expect(configItem?.detail).toContain("every submission is rejected");
+    expect(summary.passedCount).toBe(summary.totalCount - 1);
+  });
+
+  it("is ready when the config has submissionFiles patterns", () => {
+    const summary = summarize({ checks: makeChecks({ submission_patterns_count: 2 }) });
+    expect(summary.label).toBe("Ready for students");
+    expect(summary.items.find((item) => item.id === "config_present")?.ok).toBe(true);
+  });
+
+  it("does not check patterns when the RPC response predates submission_patterns_count", () => {
+    const checks = makeChecks();
+    expect(checks.submission_patterns_count).toBeUndefined();
+    expect(summarize({ checks }).label).toBe("Ready for students");
+  });
+
+  it("does not report missing patterns as the problem when pawtograder.yml was never read", () => {
+    const summary = summarize({
+      checks: makeChecks({ config_present: false, graded_parts_count: 0, submission_patterns_count: 0 })
+    });
+    expect(summary.issueMessage).toContain("pawtograder.yml has not been read from");
+  });
+
+  it("does not apply to assignments without an autograder", () => {
+    const summary = summarize({
+      hasAutograder: false,
+      checks: makeChecks({ has_autograder: false, grader_repo: null, config_present: false })
+    });
+    expect(summary.label).not.toBe("Autograder not set up");
+    expect(summary.tone).toBe("ready");
+  });
+
+  it("leaves running and failed setup to their own states", () => {
+    expect(
+      summarize({
+        rows: {
+          handout: makeRow("handout"),
+          solution: makeRow("solution", { state: "in_progress", repo_full_name: null })
+        }
+      }).label
+    ).toBe("Setup not ready");
+    expect(
+      summarize({
+        rows: { handout: makeRow("handout"), solution: makeRow("solution", { state: "failed", repo_full_name: null }) }
+      }).label
+    ).toBe("Setup failed");
+  });
+
+  it("leaves a configured autograder ready", () => {
+    expect(summarize({ checks: makeChecks() }).label).toBe("Ready for students");
+  });
+});

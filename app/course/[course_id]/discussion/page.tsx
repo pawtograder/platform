@@ -1,4 +1,5 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { PinnedPostsSidebar } from "@/components/discussion/PinnedPostsSidebar";
 import { VirtualizedPostRowList } from "@/components/discussion/VirtualizedPostRowList";
 import { TopPostsSidebar } from "@/components/discussion/TopPostsSidebar";
@@ -142,30 +143,32 @@ export default function DiscussionPage() {
 
   if (!discussionDataReady) {
     return (
-      <Box flex="1" minH={0} display="flex" flexDirection="column" aria-busy="true" aria-live="polite">
-        <Flex direction={{ base: "column", lg: "row" }} gap={{ base: 4, lg: 6 }} flex="1" minH={0} align="stretch">
-          <Box flex={{ lg: 4 }} minW={0}>
-            <Stack spaceY={2}>
-              {Array.from({ length: 5 }).map((_, i) => (
-                <Skeleton key={i} height="72px" borderRadius="md" />
-              ))}
-            </Stack>
-          </Box>
-          <Box flex={{ base: 1, lg: 8 }} minW={0} display="flex" flexDirection="column">
-            <Skeleton height="32px" width="min(240px, 55%)" mb="4" borderRadius="md" />
-            <Box
-              flex="1"
-              minH="min(320px, 50dvh)"
-              borderWidth="1px"
-              borderColor="border.emphasized"
-              rounded="md"
-              overflow="hidden"
-            >
-              <Skeleton height="100%" minH="200px" borderRadius="md" />
+      <LoadingRegion label="Loading discussion…">
+        <Box flex="1" minH={0} display="flex" flexDirection="column">
+          <Flex direction={{ base: "column", lg: "row" }} gap={{ base: 4, lg: 6 }} flex="1" minH={0} align="stretch">
+            <Box flex={{ lg: 4 }} minW={0}>
+              <Stack spaceY={2}>
+                {Array.from({ length: 5 }).map((_, i) => (
+                  <Skeleton key={i} height="72px" borderRadius="md" />
+                ))}
+              </Stack>
             </Box>
-          </Box>
-        </Flex>
-      </Box>
+            <Box flex={{ base: 1, lg: 8 }} minW={0} display="flex" flexDirection="column">
+              <Skeleton height="32px" width="min(240px, 55%)" mb="4" borderRadius="md" />
+              <Box
+                flex="1"
+                minH="min(320px, 50dvh)"
+                borderWidth="1px"
+                borderColor="border.emphasized"
+                rounded="md"
+                overflow="hidden"
+              >
+                <Skeleton height="100%" minH="200px" borderRadius="md" />
+              </Box>
+            </Box>
+          </Flex>
+        </Box>
+      </LoadingRegion>
     );
   }
 

@@ -1,4 +1,5 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 import { Button } from "@/components/ui/button";
 import { IndividualScores, SubmissionWithGraderResultsAndFiles } from "@/utils/supabase/DatabaseTypes";
@@ -86,6 +87,7 @@ import { TZDate } from "@date-fns/tz";
 import * as Sentry from "@sentry/nextjs";
 import { format, formatRelative, isAfter } from "date-fns";
 import NextLink from "next/link";
+import { emptySubmissionGraderNotice, emptySubmissionKind } from "@/lib/emptySubmission";
 import {
   otherFeedbackDetail,
   otherFeedbackSentence,
@@ -134,7 +136,8 @@ import { RxQuestionMarkCircled } from "react-icons/rx";
 import { TbMathFunction } from "react-icons/tb";
 import {
   getSubmissionFilesOrResultsTab,
-  linkToSubPage
+  linkToSubPage,
+  noSubmissionLandingHref
 } from "@/app/course/[course_id]/assignments/[assignment_id]/submissions/[submissions_id]/utils";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
@@ -2032,7 +2035,9 @@ function RubricView({
             only ever have their own self-review, so they keep the single Review Task box. */}
         {isGraderOrInstructor && <SubmissionReviewAssignments submissionId={submission.id} />}
         {!isGraderOrInstructor && reviewAssignment === undefined && activeReviewAssignmentId && (
-          <Skeleton height="100px" />
+          <LoadingRegion label="Loading review task…" announce={false}>
+            <Skeleton height="100px" />
+          </LoadingRegion>
         )}
         {!isGraderOrInstructor && activeReviewAssignmentId && reviewAssignment && (
           <Box mb={2} p={2} borderWidth="1px" borderRadius="md" borderColor="border.default">
@@ -2227,7 +2232,7 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
   useEffect(() => {
     if (isStaffGradeRoute || !isNoSubmissionAssignment || explicitSubPage === "grade" || isSurveySubPage) return;
     if (linkedSurveysLoading) return;
-    router.replace(linkToSubPage(pathname, noSubmissionLandingPage, searchParams));
+    router.replace(noSubmissionLandingHref(pathname, noSubmissionLandingPage, searchParams, window.location.hash));
   }, [
     isStaffGradeRoute,
     isNoSubmissionAssignment,
@@ -2402,6 +2407,19 @@ function SubmissionsLayout({ children, isStaffGradeRoute }: { children: React.Re
         ? `${owner} active submission is #${activeRef.ordinal}${activeGrade ? ` (${activeGrade.label.toLowerCase()})` : ""}. Only the active submission is graded.`
         : "Only the active submission is graded.",
       action: goToActive
+    });
+  }
+  // Graders only: a student already knows what they turned in. Prominent because on such a
+  // submission "Deduct from total" criteria give full credit unless the grader deducts (#1290).
+  const emptyKind = isGraderOrInstructor
+    ? emptySubmissionKind(submission, assignment, { artifactCount: submission.submission_artifacts?.length ?? 0 })
+    : null;
+  if (emptyKind) {
+    headerNotices.push({
+      id: "empty-submission",
+      tone: "warning",
+      prominent: true,
+      ...emptySubmissionGraderNotice(emptyKind)
     });
   }
   if (isGraderOrInstructor && canStillSubmit) {

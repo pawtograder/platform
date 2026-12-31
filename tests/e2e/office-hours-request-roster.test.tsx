@@ -142,18 +142,11 @@ test.describe("Office hours request roster", () => {
       await expect.soft(page.getByText("1 student", { exact: true })).toBeVisible();
       await expect.soft(page.getByRole("button", { name: "Resolve", exact: true })).toBeVisible();
 
-      // In WebKit and Safari, the first click on the Resolve button scrolls the page instead of
-      // opening the confirm popover. Focus lands on <main tabIndex={-1}> and the page scrolls main to
-      // the top of the window, so the click ends on another element. Click again until the confirm
-      // button shows. This loop works around #1231 and does not fix it. Remove it once #1231 is
-      // fixed.
+      // One click opens the confirm popover. In Safari it used to take two (#1231): see PopoverTrigger
+      // in components/ui/popover.tsx.
+      await taPage.getByRole("button", { name: "Resolve", exact: true }).click();
       const confirmResolve = taPage.getByRole("button", { name: "Confirm action" });
-      await expect(async () => {
-        if (!(await confirmResolve.isVisible())) {
-          await taPage.getByRole("button", { name: "Resolve", exact: true }).click();
-        }
-        await expect(confirmResolve).toBeVisible({ timeout: 2_000 });
-      }).toPass();
+      await expect(confirmResolve).toBeVisible();
       await confirmResolve.click();
       await expect
         .poll(async () => {

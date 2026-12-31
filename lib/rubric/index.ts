@@ -1,4 +1,9 @@
 export { valOrNull, valOrUndefined } from "@/lib/rubric/nullish";
+export {
+  getLinkedRubricIdForRound,
+  pickPreferredRubricForRound,
+  type AssignmentRubricLinks
+} from "@/lib/rubric/preferredRubric";
 export { rubricCheckDataOrThrow } from "@/lib/rubric/validate";
 export {
   HydratedRubricToYamlRubric,
@@ -13,8 +18,20 @@ export {
   YamlRubricToHydratedRubric
 } from "@/lib/rubric/parse";
 export { findChanges, findUpdatedPropertyNames } from "@/lib/rubric/diff";
-export { resolveReferences, serializeReferences } from "@/lib/rubric/references";
-export type { ResolvedReference, ResolveContext } from "@/lib/rubric/references";
+export {
+  MalformedReferencesError,
+  resolveReferences,
+  resolveRubricReferencesForSave,
+  rubricCheckPathKey,
+  serializeReferences
+} from "@/lib/rubric/references";
+export type {
+  DesiredRubricReference,
+  ResolveContext,
+  ResolvedReference,
+  ResolveForSaveOptions,
+  ResolveForSaveResult
+} from "@/lib/rubric/references";
 export {
   computeRubricMaxPoints,
   computeRubricPointsBreakdown,

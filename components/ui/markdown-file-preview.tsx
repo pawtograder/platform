@@ -78,6 +78,7 @@ import { StudentVisibilityIndicator } from "./rubric-sidebar";
 import { Tooltip } from "./tooltip";
 import { toaster } from "./toaster";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { rubricCommentPointsSource } from "@/lib/rubric/commentPointsSource";
 
 // Use line 0 as convention for file-level comments on markdown files
 const MARKDOWN_FILE_COMMENT_LINE = 0;
@@ -686,6 +687,12 @@ function MarkdownLineActionPopup({
                   author: authorProfileId,
                   released: review ? review.released : true,
                   points: points ?? null,
+                  points_source: rubricCommentPointsSource({
+                    hasCheck: !!selectedCheckOption.check,
+                    checkPoints: selectedCheckOption.check?.points,
+                    points,
+                    optionPoints: selectedSubOption?.points
+                  }),
                   submission_review_id: submissionReviewId ?? null,
                   eventually_visible: selectedCheckOption.check
                     ? selectedCheckOption.check.student_visibility !== "never"

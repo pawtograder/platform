@@ -38,7 +38,7 @@ let controller: {
 let whatIfController: {
   setWhatIfGrade: () => void;
   clearGrade: () => void;
-  getIncompleteValues: () => undefined;
+  getWhatIfIncompleteValues: () => undefined;
   subscribe: () => () => void;
   getGrade: () => undefined;
 };
@@ -124,7 +124,7 @@ beforeEach(() => {
   whatIfController = {
     setWhatIfGrade: () => {},
     clearGrade: () => {},
-    getIncompleteValues: () => undefined,
+    getWhatIfIncompleteValues: () => undefined,
     subscribe: () => () => {},
     getGrade: () => undefined
   };

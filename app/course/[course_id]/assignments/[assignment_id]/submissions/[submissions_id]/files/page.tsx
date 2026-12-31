@@ -1,4 +1,5 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 
 import { Alert } from "@/components/ui/alert";
@@ -11,6 +12,7 @@ import CodeFile, {
   type CodeFileHandle
 } from "@/components/ui/code-file";
 import { FileTreeSidebar, ancestorFolderPaths, buildFileTree, flattenVisibleTree } from "@/components/ui/file-tree";
+import { OpenFileTabs } from "@/components/ui/open-file-tabs";
 import DownloadLink from "@/components/ui/download-link";
 import { GroupMemberSelectOption } from "@/components/ui/group-member-select-option";
 import Link from "@/components/ui/link";
@@ -112,9 +114,10 @@ import { chakraComponents, Select, SelectComponentsConfig } from "chakra-react-s
 import { format } from "date-fns";
 import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { FaCheckCircle, FaColumns, FaDownload, FaEyeSlash, FaTimes, FaTimesCircle } from "react-icons/fa";
+import { FaCheckCircle, FaColumns, FaDownload, FaEyeSlash, FaTimesCircle } from "react-icons/fa";
 import { Group, Panel, Separator as PanelSeparator } from "react-resizable-panels";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { rubricCommentPointsSource } from "@/lib/rubric/commentPointsSource";
 
 // Module-stable style — `<Markdown>` is `memo`-wrapped (see
 // `components/ui/markdown.tsx`); inline literals defeat the memo.
@@ -184,7 +187,13 @@ function TextFileView({
 
   // If the text can't be fetched, fall back to the binary download view.
   if (error) return <BinaryFilePreview file={file} />;
-  if (!hydrated) return <Skeleton height="200px" />;
+  if (!hydrated) {
+    return (
+      <LoadingRegion label="Loading file…">
+        <Skeleton height="200px" />
+      </LoadingRegion>
+    );
+  }
   return isMarkdownFile(hydrated.name) ? (
     <MarkdownFilePreview file={hydrated} allFiles={allFiles} onNavigateToFile={onNavigateToFile} />
   ) : (
@@ -939,6 +948,12 @@ function ArtifactCheckPopover({
                       author: profile_id,
                       released: releasedForWrite,
                       points: points ?? null,
+                      points_source: rubricCommentPointsSource({
+                        hasCheck: !!selectedCheckOption.check,
+                        checkPoints: selectedCheckOption.check?.points,
+                        points,
+                        optionPoints: selectedSubOption?.points
+                      }),
                       submission_review_id: finalSubmissionReviewId,
                       eventually_visible: eventuallyVisible,
                       regrade_request_id: null,
@@ -1010,6 +1025,14 @@ function ExamArtifact({ artifact }: { artifact: SubmissionArtifact }) {
       checkedQuestionIds={checkedQuestionIds}
       onShowRubricCheck={setScrollToExamQuestionId}
     />
+  );
+}
+
+function ArtifactLoading() {
+  return (
+    <LoadingRegion label="Loading artifact…">
+      <Spinner />
+    </LoadingRegion>
   );
 }
 
@@ -1090,7 +1113,7 @@ function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtif
         />
       );
     } else {
-      return <Spinner />;
+      return <ArtifactLoading />;
     }
   } else if (artifact.data.format === "zip") {
     if (artifact.data.display === "html_site") {
@@ -1128,7 +1151,7 @@ function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtif
           </Box>
         );
       } else {
-        return <Spinner />;
+        return <ArtifactLoading />;
       }
     }
   } else if (artifact.data.format === "plaintext") {
@@ -1151,7 +1174,7 @@ function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtif
         </Box>
       );
     }
-    return <Spinner />;
+    return <ArtifactLoading />;
   } else if (artifact.data.format === "markdown") {
     if (textContent !== null) {
       return (
@@ -1168,7 +1191,7 @@ function RenderedArtifact({ artifact, artifactKey }: { artifact: SubmissionArtif
         </Box>
       );
     }
-    return <Spinner />;
+    return <ArtifactLoading />;
   } else if (artifact.data.format === "exam_v1") {
     return <ExamArtifact artifact={artifact} />;
   } else {
@@ -1242,7 +1265,7 @@ export function ArtifactView({ artifact }: { artifact: SubmissionArtifact }) {
       </DownloadLink>
     );
   } else {
-    return <Spinner />;
+    return <ArtifactLoading />;
   }
 }
 
@@ -1985,7 +2008,11 @@ export default function FilesView() {
   }, [isSwitching]);
 
   if (isLoading) {
-    return <Spinner />;
+    return (
+      <LoadingRegion label="Loading files…">
+        <Spinner />
+      </LoadingRegion>
+    );
   }
 
   const submission = submissionData;
@@ -2037,95 +2064,16 @@ export default function FilesView() {
     );
   };
 
-  // A VS Code-style tab strip over the open files. `extra` renders trailing controls (e.g. close-split).
-  const FileTabBar = ({
-    activeId,
-    onSelect,
-    extra
-  }: {
-    activeId: number | null;
-    onSelect: (id: number) => void;
-    extra?: ReactNode;
-  }) => (
-    <Flex
-      bg="bg.subtle"
-      borderBottom="1px solid"
-      borderColor="border.emphasized"
-      alignItems="stretch"
-      overflowX="auto"
-      flexShrink={0}
-      // `aria-label` needs a role that supports naming — on a bare div it is
-      // prohibited, and axe cannot tell whether AT will expose it (#909, 4.1.2).
-      // `group` rather than `tablist`: these look like editor tabs but the
-      // children are click-only Flexes with no `tab` role, no tabpanel wiring
-      // and no arrow-key handling, so claiming tablist would promise a keyboard
-      // model that is not there.
-      role="group"
-      aria-label="Open files"
-    >
-      {openFiles.map((f) => {
-        const isActive = f.id === activeId;
-        const name = f.name.split("/").pop() || f.name;
-        return (
-          <Flex
-            key={f.id}
-            data-tab-file-id={f.id}
-            data-active={isActive ? "true" : undefined}
-            alignItems="center"
-            gap={1}
-            px={3}
-            py={1.5}
-            cursor="pointer"
-            minW="fit-content"
-            bg={isActive ? "bg.default" : "transparent"}
-            borderRight="1px solid"
-            borderColor="border.emphasized"
-            borderBottom={isActive ? "2px solid" : "2px solid transparent"}
-            borderBottomColor={isActive ? "fg.info" : "transparent"}
-            onClick={() => onSelect(f.id)}
-          >
-            <Text fontSize="sm" fontWeight={isActive ? "semibold" : "normal"} lineClamp={1} maxW="180px">
-              {name}
-            </Text>
-            <Icon
-              as={FaTimes}
-              boxSize={2.5}
-              color="fg.muted"
-              _hover={{ color: "fg.default" }}
-              aria-label={`Close ${name}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                closeTab(f.id);
-              }}
-            />
-          </Flex>
-        );
-      })}
-      <Box flex="1" />
-      {extra}
-    </Flex>
-  );
-
   const fileNavigator = (
     <Box
-      // Same 4.1.2 problem as the tab strip: a named div with no role. `region`
-      // fits here — it is a distinct, focusable pane of the page holding the
-      // file tree and artifact picker, and the name it already carries is what
-      // a region needs. Keeping the name matters beyond AT: file-tree-navigation
-      // and grading-quick-apply-palette both find this pane by `getByLabel`.
+      // A named region, so it can be found from a landmark list. The tree inside is the tab stop.
+      // file-tree-navigation and grading-quick-apply-palette both find this pane by its name.
       role="region"
       aria-label="File navigator"
-      tabIndex={0}
       h="100%"
       display="flex"
       flexDirection="column"
       minH={0}
-      // `outline="none"` plus `tabIndex={0}` is a tab stop with no visible focus
-      // indicator (WCAG 2.4.7). Naming it as a region makes it a destination, so
-      // restore the ring for keyboard focus only — `:focus-visible` keeps the
-      // mouse-click case unchanged.
-      outline="none"
-      _focusVisible={{ outline: "2px solid", outlineColor: "blue.500", outlineOffset: "-2px" }}
       data-file-navigator=""
     >
       <Box flex="1" minH={0} display="flex">
@@ -2145,65 +2093,70 @@ export default function FilesView() {
     </Box>
   );
 
-  const editorArea = isSwitching ? (
-    <Skeleton height="100%" width="100%" />
-  ) : selectedArtifact ? (
-    <Box data-artifact-id={selectedArtifact.id} h="100%" overflow="auto" scrollMarginTop="80px">
-      {selectedArtifact.data !== null ? (
-        <ArtifactWithComments
-          key={selectedArtifact.id}
-          artifact={selectedArtifact as SubmissionArtifact}
-          reviewAssignmentId={activeReviewAssignmentId}
-          submissionReviewId={finalActiveSubmissionReviewId}
-        />
-      ) : (
-        <ArtifactView key={selectedArtifact.id} artifact={selectedArtifact as SubmissionArtifact} />
-      )}
-    </Box>
-  ) : selectedFile ? (
-    <Group orientation="horizontal" style={{ height: "100%" }}>
-      <Panel minSize="25">
-        <Flex direction="column" h="100%" minH={0}>
-          <FileTabBar
-            activeId={effectiveFileId}
-            onSelect={handleSelectFile}
-            extra={
-              <Button
-                size="xs"
-                variant="ghost"
-                aria-label={splitFile ? "Close split view" : "Split editor"}
-                title={splitFile ? "Close split view" : "Split editor"}
-                onClick={toggleSplit}
-                m={1}
-              >
-                <Icon as={FaColumns} />
-              </Button>
-            }
+  // While switching files only the code is replaced, not the open-file strip: replacing the strip would
+  // drop keyboard focus from the button that was just pressed.
+  const editorArea =
+    selectedArtifact && isSwitching ? (
+      <Skeleton height="100%" width="100%" />
+    ) : selectedArtifact ? (
+      <Box data-artifact-id={selectedArtifact.id} h="100%" overflow="auto" scrollMarginTop="80px">
+        {selectedArtifact.data !== null ? (
+          <ArtifactWithComments
+            key={selectedArtifact.id}
+            artifact={selectedArtifact as SubmissionArtifact}
+            reviewAssignmentId={activeReviewAssignmentId}
+            submissionReviewId={finalActiveSubmissionReviewId}
           />
-          <Box flex="1" minH={0} overflow="auto" data-file-id={selectedFile.id} scrollMarginTop="80px">
-            {renderFileContent(selectedFile, true)}
-          </Box>
-        </Flex>
-      </Panel>
-      {splitFile && (
-        <>
-          <PanelSeparator>
-            <Box w="6px" h="100%" bg="bg.muted" _hover={{ bg: "border.emphasized" }} cursor="col-resize" />
-          </PanelSeparator>
-          <Panel minSize="25">
-            <Flex direction="column" h="100%" minH={0}>
-              <FileTabBar activeId={splitFileId} onSelect={(id) => setSplitFileId(id)} />
-              <Box flex="1" minH={0} overflow="auto">
-                {renderFileContent(splitFile, false)}
-              </Box>
-            </Flex>
-          </Panel>
-        </>
-      )}
-    </Group>
-  ) : (
-    <Text>Select a file or artifact to view.</Text>
-  );
+        ) : (
+          <ArtifactView key={selectedArtifact.id} artifact={selectedArtifact as SubmissionArtifact} />
+        )}
+      </Box>
+    ) : selectedFile ? (
+      <Group orientation="horizontal" style={{ height: "100%" }}>
+        <Panel minSize="25">
+          <Flex direction="column" h="100%" minH={0}>
+            <OpenFileTabs
+              files={openFiles}
+              activeId={effectiveFileId}
+              onSelect={handleSelectFile}
+              onClose={closeTab}
+              extra={
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  aria-label={splitFile ? "Close split view" : "Split editor"}
+                  title={splitFile ? "Close split view" : "Split editor"}
+                  onClick={toggleSplit}
+                  m={1}
+                >
+                  <Icon as={FaColumns} />
+                </Button>
+              }
+            />
+            <Box flex="1" minH={0} overflow="auto" data-file-id={selectedFile.id} scrollMarginTop="80px">
+              {isSwitching ? <Skeleton height="100%" width="100%" /> : renderFileContent(selectedFile, true)}
+            </Box>
+          </Flex>
+        </Panel>
+        {splitFile && (
+          <>
+            <PanelSeparator>
+              <Box w="6px" h="100%" bg="bg.muted" _hover={{ bg: "border.emphasized" }} cursor="col-resize" />
+            </PanelSeparator>
+            <Panel minSize="25">
+              <Flex direction="column" h="100%" minH={0}>
+                <OpenFileTabs files={openFiles} activeId={splitFileId} onSelect={setSplitFileId} onClose={closeTab} />
+                <Box flex="1" minH={0} overflow="auto">
+                  {renderFileContent(splitFile, false)}
+                </Box>
+              </Flex>
+            </Panel>
+          </>
+        )}
+      </Group>
+    ) : (
+      <Text>Select a file or artifact to view.</Text>
+    );
 
   // Desktop: resizable tree|code columns inside a fixed-height shell (each pane scrolls internally,
   // so editors fill their pane). Mobile: stack the navigator above the editor and let the page scroll.

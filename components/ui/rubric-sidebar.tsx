@@ -122,10 +122,13 @@ import { CompleteReviewAssignmentButton, CompleteReviewButton } from "./submissi
 import { GroupMemberSelectOption } from "./group-member-select-option";
 import PersonName from "./person-name";
 import RegradeRequestWrapper from "./regrade-request-wrapper";
+import { useScrollToHashTarget } from "@/hooks/useScrollToHashTarget";
+import { regradeRequestAnchorId } from "@/lib/regradeRequestLinks";
 import RequestRegradeDialog from "./request-regrade-dialog";
 import RequestRegradeForCheckDialog from "@/components/ui/RequestRegradeForCheckDialog";
 import { Tooltip } from "./tooltip";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { rubricCommentPointsSource } from "@/lib/rubric/commentPointsSource";
 
 // Module-stable style — see `components/ui/markdown.tsx` for why
 // `<Markdown style={{...}}>` literals defeat its `memo` wrapper.
@@ -316,6 +319,22 @@ export function isArtifactComment(
   return "submission_artifact_id" in comment;
 }
 
+/**
+ * Maps a comment returned by `useRubricCheckInstances` (union of file, artifact, and submission
+ * comments) to the `comment_type` expected by `useSubmissionCommentByType` / `RubricCheckComment`.
+ */
+export function getRubricCheckCommentType(
+  comment: SubmissionFileComment | SubmissionArtifactComment | SubmissionComments
+): "file" | "artifact" | "submission" {
+  if ("submission_artifact_id" in comment) {
+    return "artifact";
+  }
+  if ("submission_file_id" in comment) {
+    return "file";
+  }
+  return "submission";
+}
+
 export function SubmissionArtifactCommentLink({ comment }: { comment: SubmissionArtifactComment }) {
   const submission = useSubmissionMaybe();
   const pathname = usePathname();
@@ -417,23 +436,12 @@ export function RubricCheckComment({
     }
   }, [isLockedByStaffSelfReviewGuard]);
 
-  // Auto-scroll to this regrade request if the URL hash matches
-  useEffect(() => {
-    if (comment?.regrade_request_id && boxRef.current) {
-      const hash = window.location.hash;
-      const targetId = `#regrade-request-${comment.regrade_request_id}`;
-
-      if (hash === targetId) {
-        // Small delay to ensure all rendering is complete
-        setTimeout(() => {
-          boxRef.current?.scrollIntoView({
-            behavior: "smooth",
-            block: "center"
-          });
-        }, 100);
-      }
-    }
-  }, [comment?.regrade_request_id]);
+  // Deep links (#regrade-request-<id>) usually arrive before this comment has loaded, so wait for it
+  // to render and keep it in view while the rest of the page loads.
+  useScrollToHashTarget(
+    comment?.regrade_request_id ? regradeRequestAnchorId(comment.regrade_request_id) : undefined,
+    boxRef
+  );
 
   const rubricForCriteria = useRubricById(criteria?.rubric_id);
   const isStudent = useIsStudent();
@@ -515,7 +523,7 @@ export function RubricCheckComment({
       ref={boxRef}
       role="region"
       aria-label={`Grading check ${check?.name}`}
-      id={comment.regrade_request_id ? `regrade-request-${comment.regrade_request_id}` : undefined}
+      id={comment.regrade_request_id ? regradeRequestAnchorId(comment.regrade_request_id) : undefined}
     >
       <RegradeRequestWrapper regradeRequestId={comment.regrade_request_id}>
         <Box
@@ -844,15 +852,18 @@ export function RubricCheckAnnotation({
           </HStack>
         </Link>
       )}
-      {rubricCheckComments.map((comment) => (
-        <RubricCheckComment
-          key={comment.id}
-          comment_id={comment.id}
-          comment_type="file"
-          criteria={criteria}
-          check={check}
-        />
-      ))}
+      {rubricCheckComments.map((comment) => {
+        const commentType = getRubricCheckCommentType(comment);
+        return (
+          <RubricCheckComment
+            key={`${commentType}-${comment.id}`}
+            comment_id={comment.id}
+            comment_type={commentType}
+            criteria={criteria}
+            check={check}
+          />
+        );
+      })}
 
       {/* Bare-check regrade requests render here for students (create) and staff (view/respond). */}
       {!isPreviewMode && !isApplied && !isSelfReviewRubric && reviewForThisRubric && (
@@ -1202,15 +1213,18 @@ export function RubricCheckGlobal({
           onSuccess={onCommentSuccess}
         />
       )}
-      {rubricCheckComments.map((comment) => (
-        <RubricCheckComment
-          key={comment.id}
-          comment_id={comment.id}
-          comment_type="submission"
-          criteria={criteria}
-          check={check}
-        />
-      ))}
+      {rubricCheckComments.map((comment) => {
+        const commentType = getRubricCheckCommentType(comment);
+        return (
+          <RubricCheckComment
+            key={`${commentType}-${comment.id}`}
+            comment_id={comment.id}
+            comment_type={commentType}
+            criteria={criteria}
+            check={check}
+          />
+        );
+      })}
 
       {/* Bare-check regrade requests render here for students (create) and staff (view/respond). */}
       {!isPreviewMode && !isApplied && !isSelfReviewRubric && reviewForThisRubric && (
@@ -1274,6 +1288,9 @@ function SubmissionCommentForm({
   // A check generated from an exam question takes any amount from 0 to its points (#1069).
   const isExamCheck = check.exam_question_id != null;
   const [pointsInput, setPointsInput] = useState(String(check.points));
+  // True once the grader types in the points box after the last automatic fill. A typed score is
+  // 'custom' even when it equals the fallback or an option (#1403).
+  const [pointsManuallyEdited, setPointsManuallyEdited] = useState(false);
   const examPoints = isExamCheck ? parseAppliedExamPoints(pointsInput, check.points) : null;
   const selectedOption =
     selectedOptionIndex !== undefined && isRubricCheckDataWithOptions(check.data)
@@ -1286,6 +1303,7 @@ function SubmissionCommentForm({
   useEffect(() => {
     if (selectedOptionPoints !== undefined) {
       setPointsInput(String(selectedOptionPoints));
+      setPointsManuallyEdited(false);
     }
   }, [selectedOptionIndex, selectedOptionPoints]);
 
@@ -1320,7 +1338,10 @@ function SubmissionCommentForm({
               max={check.points}
               step="any"
               value={pointsInput}
-              onChange={(e) => setPointsInput(e.target.value)}
+              onChange={(e) => {
+                setPointsInput(e.target.value);
+                setPointsManuallyEdited(true);
+              }}
             />
             <Text fontSize="xs" color="fg.muted">
               out of {check.points}
@@ -1348,6 +1369,12 @@ function SubmissionCommentForm({
               }
             : {};
 
+          const points =
+            examPoints !== null
+              ? examPoints
+              : selectedOption?.points !== undefined
+                ? selectedOption.points
+                : check.points;
           const values = {
             comment,
             rubric_check_id: check.id,
@@ -1355,12 +1382,15 @@ function SubmissionCommentForm({
             submission_id: submission.id,
             // Use the determined author profile based on grader pseudonymous mode
             author: authorProfileId,
-            points:
-              examPoints !== null
-                ? examPoints
-                : selectedOption?.points !== undefined
-                  ? selectedOption.points
-                  : check.points,
+            points,
+            // #1403: an option worth the fallback must not follow a later fallback change.
+            points_source: rubricCommentPointsSource({
+              hasCheck: true,
+              checkPoints: check.points,
+              points,
+              optionPoints: selectedOption?.points,
+              manuallyEdited: examPoints !== null && pointsManuallyEdited
+            }),
             released: submissionReview?.released ?? true,
             submission_review_id: submissionReview?.id ?? null,
             eventually_visible: true,

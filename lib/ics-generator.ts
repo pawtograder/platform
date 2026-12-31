@@ -37,7 +37,7 @@ function formatICSDateTime(date: Date | string, timezone: string, allDay: boolea
 
   if (allDay) {
     // All-day events use date-only format: YYYYMMDD
-    const year = dateObj.getUTCFullYear();
+    const year = String(dateObj.getUTCFullYear()).padStart(4, "0");
     const month = String(dateObj.getUTCMonth() + 1).padStart(2, "0");
     const day = String(dateObj.getUTCDate()).padStart(2, "0");
     return `${year}${month}${day}`;
@@ -46,7 +46,7 @@ function formatICSDateTime(date: Date | string, timezone: string, allDay: boolea
   // Timed events: convert to the specified timezone and format
   const tzDate = new TZDate(dateObj, timezone);
 
-  const year = tzDate.getFullYear();
+  const year = String(tzDate.getFullYear()).padStart(4, "0");
   const month = String(tzDate.getMonth() + 1).padStart(2, "0");
   const day = String(tzDate.getDate()).padStart(2, "0");
   const hour = String(tzDate.getHours()).padStart(2, "0");
@@ -56,34 +56,55 @@ function formatICSDateTime(date: Date | string, timezone: string, allDay: boolea
   return `${year}${month}${day}T${hour}${minute}${second}`;
 }
 
+type TimeZoneSpan = { earliest: number; latest: number };
+
 /**
  * A timed DTSTART or DTEND line. Normally the local time with a TZID, so clients show it in the
- * event's own zone. RFC 5545 reads a local time that occurs twice (the hour repeated when DST
- * ends) as its first occurrence, so when a client would read the local time back as a different
- * instant, the line is written in UTC instead. A lab ending at 01:30 Pacific on the night DST
- * ends ends at 09:30Z (as the database computes the deadline), not 08:30Z; one ending at 01:30
- * in London ends at 01:30Z, not 00:30Z.
+ * event's own zone. Instants outside [windowStart, windowEnd] are written in UTC instead so an
+ * extreme date (e.g. 9999-12-31) cannot force generateVTIMEZONE into a multi-millennium daily
+ * scan. RFC 5545 also reads a local time that occurs twice (the hour repeated when DST ends) as
+ * its first occurrence, so when a client would read the local time back as a different instant,
+ * the line is written in UTC instead. A lab ending at 01:30 Pacific on the night DST ends ends at
+ * 09:30Z (as the database computes the deadline), not 08:30Z; one ending at 01:30 in London ends
+ * at 01:30Z, not 00:30Z.
  */
 function timedICSProperty(
   name: "DTSTART" | "DTEND",
   instant: Date | string,
   timezone: string,
-  usedTimeZones: Set<string>
+  zoneSpans: Map<string, TimeZoneSpan>,
+  windowStart: number,
+  windowEnd: number
 ): string {
   const date = typeof instant === "string" ? new Date(instant) : instant;
-  // NaN for a zone TZDate does not know, which also differs from the instant: written in UTC.
-  const readBack = firstWallClockOccurrence(date, timezone);
-  if (readBack.getTime() !== Math.floor(date.getTime() / 1000) * 1000) {
+  const time = date.getTime();
+  if (time < windowStart || time > windowEnd) {
     return `${name}:${formatICSDateTime(date, "UTC", false)}Z`;
   }
-  usedTimeZones.add(timezone);
+  // NaN for a zone TZDate does not know, which also differs from the instant: written in UTC.
+  const readBack = firstWallClockOccurrence(date, timezone);
+  if (readBack.getTime() !== Math.floor(time / 1000) * 1000) {
+    return `${name}:${formatICSDateTime(date, "UTC", false)}Z`;
+  }
+  const existing = zoneSpans.get(timezone);
+  if (existing) {
+    existing.earliest = Math.min(existing.earliest, time);
+    existing.latest = Math.max(existing.latest, time);
+  } else {
+    zoneSpans.set(timezone, { earliest: time, latest: time });
+  }
   return `${name};TZID=${timezone}:${formatICSDateTime(date, timezone, false)}`;
 }
 
 /**
  * Generate a VEVENT entry for ICS format
  */
-function generateVEVENT(event: ICSEvent, usedTimeZones: Set<string>): string {
+function generateVEVENT(
+  event: ICSEvent,
+  zoneSpans: Map<string, TimeZoneSpan>,
+  windowStart: number,
+  windowEnd: number
+): string {
   const lines: string[] = [];
 
   lines.push("BEGIN:VEVENT");
@@ -101,7 +122,7 @@ function generateVEVENT(event: ICSEvent, usedTimeZones: Set<string>): string {
     const dtstart = formatICSDateTime(event.startTime, event.timezone, true);
     lines.push(`DTSTART;VALUE=DATE:${dtstart}`);
   } else {
-    lines.push(timedICSProperty("DTSTART", event.startTime, event.timezone, usedTimeZones));
+    lines.push(timedICSProperty("DTSTART", event.startTime, event.timezone, zoneSpans, windowStart, windowEnd));
   }
 
   // DTEND. A timed event with no length is written without one: RFC 5545 3.8.2.2 requires DTEND
@@ -115,7 +136,7 @@ function generateVEVENT(event: ICSEvent, usedTimeZones: Set<string>): string {
     const dtend = formatICSDateTime(nextDay, event.timezone, true);
     lines.push(`DTEND;VALUE=DATE:${dtend}`);
   } else if (hasLength) {
-    lines.push(timedICSProperty("DTEND", event.endTime, event.timezone, usedTimeZones));
+    lines.push(timedICSProperty("DTEND", event.endTime, event.timezone, zoneSpans, windowStart, windowEnd));
   }
 
   // SUMMARY (title)
@@ -153,6 +174,13 @@ function formatICSLocal(instant: number, offsetMs: number): string {
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
+const YEAR_MS = 365 * DAY_MS;
+
+/**
+ * Half-span around `now` for which events receive a TZID and a VTIMEZONE block (±5 years).
+ * Timed instants outside this window serialize in UTC (`Z`), keeping `generateVTIMEZONE` bounded.
+ */
+export const VTIMEZONE_WINDOW_HALF_SPAN_MS = 5 * YEAR_MS;
 
 /**
  * A VTIMEZONE for `timezone` covering [from, to]: the observance in force at `from`, then one
@@ -220,10 +248,11 @@ export function generateICS(
   calendarTimeZone?: string
 ): string {
   // Events first, so the header knows which zones their TZIDs name and what span to cover.
-  const usedTimeZones = new Set<string>();
+  const now = Date.now();
+  const windowStart = now - VTIMEZONE_WINDOW_HALF_SPAN_MS;
+  const windowEnd = now + VTIMEZONE_WINDOW_HALF_SPAN_MS;
+  const zoneSpans = new Map<string, TimeZoneSpan>();
   const vevents: string[] = [];
-  let earliest = Infinity;
-  let latest = -Infinity;
   for (const event of events) {
     const start = new Date(event.startTime).getTime();
     const end = new Date(event.endTime).getTime();
@@ -231,15 +260,21 @@ export function generateICS(
     if (Number.isNaN(start) || Number.isNaN(end)) {
       continue;
     }
-    const eventZones = new Set<string>();
+    const eventZoneSpans = new Map<string, TimeZoneSpan>();
     try {
-      vevents.push(generateVEVENT(event, eventZones));
+      vevents.push(generateVEVENT(event, eventZoneSpans, windowStart, windowEnd));
     } catch {
       continue;
     }
-    eventZones.forEach((zone) => usedTimeZones.add(zone));
-    earliest = Math.min(earliest, start);
-    latest = Math.max(latest, end);
+    for (const [zone, span] of eventZoneSpans) {
+      const existing = zoneSpans.get(zone);
+      if (existing) {
+        existing.earliest = Math.min(existing.earliest, span.earliest);
+        existing.latest = Math.max(existing.latest, span.latest);
+      } else {
+        zoneSpans.set(zone, { ...span });
+      }
+    }
   }
 
   const lines: string[] = [];
@@ -254,9 +289,9 @@ export function generateICS(
     lines.push(`X-WR-TIMEZONE:${calendarTimeZone}`);
   }
 
-  // One VTIMEZONE per zone a TZID names, covering a day either side of the events.
-  for (const zone of usedTimeZones) {
-    lines.push(generateVTIMEZONE(zone, earliest - DAY_MS, latest + DAY_MS));
+  // One VTIMEZONE per zone a TZID names, covering a day either side of that zone's events.
+  for (const [zone, span] of zoneSpans) {
+    lines.push(generateVTIMEZONE(zone, span.earliest - DAY_MS, span.latest + DAY_MS));
   }
 
   lines.push(...vevents);

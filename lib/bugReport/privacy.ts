@@ -2005,6 +2005,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submission_artifact_comments.eventually_visible": "none",
   "submission_artifact_comments.id": "none",
   "submission_artifact_comments.points": "grade",
+  "submission_artifact_comments.points_source": "none",
   "submission_artifact_comments.regrade_request_id": "none",
   "submission_artifact_comments.released": "none",
   "submission_artifact_comments.rubric_check_id": "none",
@@ -2035,6 +2036,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submission_comments.eventually_visible": "none",
   "submission_comments.id": "none",
   "submission_comments.points": "grade",
+  "submission_comments.points_source": "none",
   "submission_comments.regrade_request_id": "none",
   "submission_comments.released": "none",
   "submission_comments.rubric_check_id": "none",
@@ -2053,6 +2055,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "submission_file_comments.id": "none",
   "submission_file_comments.line": "none",
   "submission_file_comments.points": "grade",
+  "submission_file_comments.points_source": "none",
   "submission_file_comments.regrade_request_id": "none",
   "submission_file_comments.released": "none",
   "submission_file_comments.rubric_check_id": "none",
@@ -2638,6 +2641,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // rubric part names (course content)
   _unassigned_assign_to_student_parts: "none",
   _validate_rubric_report_filter: "none",
+  // service_role atomic invitation accept: returns { ok, error, member_count, max_group_size }
+  accept_assignment_group_invitation: "none",
   acquire_assignment_due_date_exception_lock: "none",
   admin_bind_lti_context: { $table: "lti_context_links" },
   admin_bulk_set_user_roles_disabled: "none",
@@ -2763,6 +2768,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$.old_hand_points": "grade"
   },
   apply_late_token_extension: { $: "none", "$.tokens_needed": "grade", "$.tokens_remaining": "grade" },
+  // service_role atomic join-request approval: returns { ok, error, status, member_count, max_group_size }
+  approve_assignment_group_join_request: "none",
   assignment_due_date_exception_lock_key: "none",
   assignment_has_repo_source: "none",
   assignment_repo_setup_jobs_dead_lettered: {
@@ -3492,6 +3499,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   help_request_creation_notification_setting: "none",
   help_request_is_private: "none",
   help_request_notification: "none",
+  // bigint[]: created gradebook_column ids for an atomic CSV import; no personal data.
+  import_gradebook_columns_and_scores: "none",
   import_gradebook_scores: "none",
   ingest_pr_submission: "none",
   // the inserted exception ids
@@ -3519,6 +3528,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   is_instructor_for_student: "none",
   kick_forgejo_reconciler: "none",
   leave_forgejo_assignment_group: "none",
+  leave_github_assignment_group: "none",
   list_live_deferred_replacement_submissions: "none",
   lock_submission_review_for_comment: "none",
   log_api_gateway_call: "none",

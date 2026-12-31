@@ -7,7 +7,7 @@ import { createListCollection } from "@chakra-ui/react";
 import { SelectRoot, SelectTrigger, SelectValueText, SelectContent, SelectItem } from "@/components/ui/select";
 import { PopoverRoot, PopoverTrigger, PopoverContent, PopoverHeader, PopoverBody } from "@/components/ui/popover";
 import { Checkbox } from "@/components/ui/checkbox";
-import { useClassProfiles } from "@/hooks/useClassProfiles";
+import { useClassProfiles, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useCourseController } from "@/hooks/useCourseController";
 import { useTableControllerTableValues } from "@/lib/TableController";
 import { useParams } from "next/navigation";
@@ -19,6 +19,7 @@ import { createClient } from "@/utils/supabase/client";
 export default function CalendarSubscribeButton({ iconOnly = false }: { iconOnly?: boolean }) {
   const { course_id } = useParams();
   const { role } = useClassProfiles();
+  const isStaff = useIsGraderOrInstructor();
   const controller = useCourseController();
 
   // Get available sections
@@ -35,9 +36,8 @@ export default function CalendarSubscribeButton({ iconOnly = false }: { iconOnly
   const [selectedLabSectionId, setSelectedLabSectionId] = useState<string>(userLabSectionId?.toString() || "");
   const [copied, setCopied] = useState(false);
 
-  // State for include flags (default to true)
+  // State for the include flag (default to true)
   const [includeOfficeHours, setIncludeOfficeHours] = useState(true);
-  const [includeCourseEvents, setIncludeCourseEvents] = useState(true);
 
   // State for instructor/leader information
   const [classSectionInstructors, setClassSectionInstructors] = useState<Map<number, string[]>>(new Map());
@@ -161,16 +161,13 @@ export default function CalendarSubscribeButton({ iconOnly = false }: { iconOnly
       url.searchParams.set("labSection", selectedLabSectionId);
     }
 
-    // Add include flags (only add if false, since true is the default)
+    // Add the include flag (only add if false, since true is the default)
     if (!includeOfficeHours) {
       url.searchParams.set("includeOfficeHours", "false");
     }
-    if (!includeCourseEvents) {
-      url.searchParams.set("includeCourseEvents", "false");
-    }
 
     return url.toString();
-  }, [course_id, selectedClassSectionId, selectedLabSectionId, includeOfficeHours, includeCourseEvents]);
+  }, [course_id, selectedClassSectionId, selectedLabSectionId, includeOfficeHours]);
 
   // Build webcal URL (for calendar apps)
   const webcalUrl = useMemo(() => {
@@ -222,6 +219,12 @@ export default function CalendarSubscribeButton({ iconOnly = false }: { iconOnly
             <Text fontSize="sm" color="fg.muted">
               Subscribe to this course calendar in your calendar app (Google Calendar, Apple Calendar, Outlook, etc.)
             </Text>
+            {isStaff && (
+              <Text fontSize="xs" color="fg.muted">
+                Anyone with this URL can read the feed, so it has only what students see: no staff events and no
+                unreleased assignments.
+              </Text>
+            )}
 
             {/* Class Section Selector */}
             {classSections.length > 0 && (
@@ -284,12 +287,6 @@ export default function CalendarSubscribeButton({ iconOnly = false }: { iconOnly
                   onCheckedChange={(details) => setIncludeOfficeHours(details.checked === true)}
                 >
                   <Text fontSize="xs">Include office hours</Text>
-                </Checkbox>
-                <Checkbox
-                  checked={includeCourseEvents}
-                  onCheckedChange={(details) => setIncludeCourseEvents(details.checked === true)}
-                >
-                  <Text fontSize="xs">Include course events</Text>
                 </Checkbox>
               </VStack>
             </Box>

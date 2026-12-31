@@ -26,6 +26,7 @@ import {
 import { StudentVisibilityIndicator } from "./rubric-sidebar";
 import { formatPoints } from "./code-file-shared";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { rubricCommentPointsSource } from "@/lib/rubric/commentPointsSource";
 
 export type AnnotationCommentDialogProps = {
   isOpen: boolean;
@@ -132,6 +133,12 @@ export function AnnotationCommentDialog({
       author: authorProfileId!,
       released,
       points,
+      points_source: rubricCommentPointsSource({
+        hasCheck: !!rubricCheck,
+        checkPoints: rubricCheck?.points,
+        points,
+        optionPoints: subOptionPoints
+      }),
       submission_review_id: submissionReviewId ?? null,
       eventually_visible: rubricCheck ? rubricCheck.student_visibility !== "never" : eventuallyVisible,
       regrade_request_id: null

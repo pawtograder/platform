@@ -3,6 +3,10 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { TZDate } from "@date-fns/tz";
+import {
+  groupFullForApprovalMessage,
+  parseApproveJoinRequestResult
+} from "@/supabase/functions/assignment-group-join/groupCapacity";
 
 const runtime = { REQUEST_SCOPED_AUTH_OPTIONS: {}, Deno: { env: { get: () => "test" } } };
 
@@ -310,41 +314,28 @@ test.each(["github", "forgejo"])("%s group moves reach the move", async (provide
   expect(moveStudentBetweenGroups).toHaveBeenCalledTimes(1);
 });
 
-test.each(["github", "forgejo"])("%s group leave enqueues GitHub jobs only for a GitHub repo", async (provider) => {
-  const membership = {
-    id: 5,
-    class_id: 1,
-    assignment_group_id: 7,
-    classes: { github_org: "org", slug: "cs1" },
-    assignment_groups: { repositories: [{ repository: "org/cs1-hw1-group-a", git_provider: provider }] }
-  };
-  const remaining = [{ profiles: { user_roles: { users: { github_username: "other" } } } }];
+test.each(["github", "forgejo"])("%s group leave delegates to its provider-specific atomic RPC", async (provider) => {
   const client = {
     from: (table: string) =>
       table === "assignments"
-        ? query({ class_id: 1, group_formation_deadline: null, classes: { time_zone: null } })
-        : query(membership, {
-            delete: () => query(null),
-            select: (columns: string) => (columns.includes("assignment_groups(") ? query(membership) : query(remaining))
-          })
+        ? query({ class_id: 1, git_provider: provider, group_formation_deadline: null, classes: { time_zone: null } })
+        : query({ id: 5 })
   };
-  const enqueueGithubArchiveRepo = jest.fn();
-  const enqueueSyncRepoPermissions = jest.fn();
+  const leaveAssignmentGroupMembership = jest.fn(async () => {});
   const invoke = handler("assignment-group-leave", "handleAssignmentGroupLeave", {
     createClient: () => client,
     ...runtime,
     TZDate,
     IllegalArgumentError: Error,
     SecurityError: Error,
-    enqueueGithubArchiveRepo,
-    enqueueSyncRepoPermissions,
+    leaveAssignmentGroupMembership,
     assertUserIsInCourse: async () => ({ enrollment: { private_profile_id: "student" } })
   });
   await expect(invoke({ headers: new Map(), json: async () => ({ assignment_id: 1 }) })).resolves.toEqual({
     message: "You have left the group"
   });
-  expect(enqueueSyncRepoPermissions).toHaveBeenCalledTimes(provider === "github" ? 1 : 0);
-  expect(enqueueGithubArchiveRepo).not.toHaveBeenCalled();
+  expect(leaveAssignmentGroupMembership).toHaveBeenCalledTimes(1);
+  expect(leaveAssignmentGroupMembership).toHaveBeenCalledWith(client, provider, 5);
 });
 
 test("Forgejo assignment copies reject before database writes", async () => {
@@ -367,18 +358,24 @@ test.each(["github", "forgejo"])(
       }
     };
     const members = [{ profiles: { user_roles: { users: { github_username: "student" } } } }];
+    const rpc = jest.fn(async () => ({ data: { ok: true, member_id: 99 }, error: null }));
     const client = {
       from: (table: string) =>
         table === "assignment_group_join_request"
           ? query(request)
-          : query(members, { insert: async () => ({ error: null }) })
+          : query(members, { insert: async () => ({ error: null }) }),
+      rpc
     };
     const enqueueSyncRepoPermissions = jest.fn();
     const invoke = handler("assignment-group-approve-request", "handleAssignmentGroupApproveRequest", {
       createClient: () => client,
       ...runtime,
       TZDate,
+      IllegalArgumentError: Error,
       SecurityError: Error,
+      UserVisibleError: Error,
+      groupFullForApprovalMessage,
+      parseApproveJoinRequestResult,
       enqueueSyncRepoPermissions,
       assertUserIsInCourse: async () => ({
         enrollment: { private_profile_id: "student", classes: { time_zone: "UTC" } }
@@ -389,6 +386,11 @@ test.each(["github", "forgejo"])(
     await expect(
       invoke({ headers: new Map(), json: async () => ({ join_request_id: 1, course_id: 1 }) })
     ).resolves.toEqual({ message: "Join request approved for group group-a" });
+    expect(rpc).toHaveBeenCalledWith("approve_assignment_group_join_request", {
+      p_join_request_id: 1,
+      p_class_id: 1,
+      p_decision_maker: "student"
+    });
     expect(enqueueSyncRepoPermissions).toHaveBeenCalledTimes(provider === "github" ? 1 : 0);
   }
 );

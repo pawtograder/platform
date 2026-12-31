@@ -49,6 +49,7 @@ import {
   useGradebookWhatIf,
   useWhatIfGrade
 } from "@/hooks/useGradebookWhatIf";
+import { resolveDisplayedIncompleteValues } from "@/lib/gradebookWhatIfIncompleteValues";
 import { GradebookColumn } from "@/utils/supabase/DatabaseTypes";
 import {
   Accordion,
@@ -621,9 +622,15 @@ function GradebookCard({
     whatIfVal?.what_if !== score;
   const canEdit = whatIfEnabled && canEditColumn(column) && !isExcused;
   const whatIfController = useGradebookWhatIf();
-  const whatIfIncompleteValues = whatIfController.getIncompleteValues(column.id);
-  const incompleteValues = whatIfIncompleteValues ?? studentGrade?.incomplete_values;
-  const hasIncompleteValues = incompleteValues && Object.keys(incompleteValues).length > 0;
+  // Once the student simulates a dependency, the stored advice is stale: a simulation that finds
+  // nothing missing must hide the banner rather than fall back to it (#988).
+  const incompleteValues = resolveDisplayedIncompleteValues(
+    whatIfController.getWhatIfIncompleteValues(column.id),
+    studentGrade?.incomplete_values as IncompleteValuesAdvice | null | undefined
+  );
+  // Pressing the card while the editor is open blurs the editor closed (mousedown -> blur); the
+  // click that follows must leave it closed rather than reopen it (#1008).
+  const editingAtPressRef = useRef(false);
   const initialLinkToAssignment = useLinkToAssignment(column.id, private_profile_id);
   const assignmentIds = useAssignmentIdsForColumn(column.id);
   const feedback = useAssignmentFeedbackSummary(assignmentIds);
@@ -683,14 +690,23 @@ function GradebookCard({
       justifyContent="space-between"
       cursor={canEdit ? "pointer" : "default"}
       display="flex"
+      onMouseDown={
+        canEdit
+          ? () => {
+              editingAtPressRef.current = isEditing;
+            }
+          : undefined
+      }
       onClick={
         canEdit
           ? (e: MouseEvent<HTMLDivElement>) => {
+              const wasEditing = editingAtPressRef.current;
+              editingAtPressRef.current = false;
               const target = e.target as HTMLElement;
               if (target.closest("a, button, input, textarea, select, [role='link']")) {
                 return;
               }
-              setIsEditing(true);
+              setIsEditing(!wasEditing);
             }
           : undefined
       }
@@ -756,7 +772,10 @@ function GradebookCard({
             </VStack>
           )}
         </Card.Header>
-        <Card.Body p={0} flexShrink={0} flexGrow={0} alignItems="flex-end">
+        {/* The card recipe gives Card.Body `flex: 1` (a 0% basis), which squeezed the editor's hint
+            into a min-content column. An auto basis sizes the body to its content (the hint caps
+            itself at maxW="xs"), and maxW keeps it from overflowing a narrow card (#1008). */}
+        <Card.Body p={0} flexShrink={0} flexGrow={0} flexBasis="auto" maxW="100%" alignItems="flex-end">
           <WhatIfScoreCell
             column={column}
             private_profile_id={private_profile_id}
@@ -778,9 +797,9 @@ function GradebookCard({
       >
         <Markdown style={COLUMN_DESCRIPTION_STYLE}>{column.description}</Markdown>
       </Box>
-      {hasIncompleteValues && (
+      {incompleteValues && (
         <IncompleteValuesNote
-          incompleteValues={incompleteValues as IncompleteValuesAdvice}
+          incompleteValues={incompleteValues}
           column_id={column.id}
           private_profile_id={private_profile_id}
         />

@@ -1,5 +1,6 @@
 "use client";
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import React from "react";
 import { useAssignmentController } from "@/hooks/useAssignment";
 import { useSubmission } from "@/hooks/useSubmission";
@@ -463,9 +464,11 @@ export default function SubmissionRepoAnalyticsPage() {
       </Flex>
 
       {loading ? (
-        <Flex justify="center" py={8}>
-          <Spinner size="xl" />
-        </Flex>
+        <LoadingRegion label="Loading repository analytics…">
+          <Flex justify="center" py={8}>
+            <Spinner size="xl" />
+          </Flex>
+        </LoadingRegion>
       ) : items.length === 0 ? (
         <Box textAlign="center" py={8}>
           <Text color="fg.muted">

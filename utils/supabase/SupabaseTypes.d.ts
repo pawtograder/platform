@@ -10934,6 +10934,7 @@ export type Database = {
           eventually_visible: boolean;
           id: number;
           points: Pii<"grade", number> | null;
+          points_source: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id: number | null;
           released: boolean;
           rubric_check_id: number | null;
@@ -10954,6 +10955,7 @@ export type Database = {
           eventually_visible?: boolean;
           id?: number;
           points?: number | null;
+          points_source?: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id?: number | null;
           released?: boolean;
           rubric_check_id?: number | null;
@@ -10974,6 +10976,7 @@ export type Database = {
           eventually_visible?: boolean;
           id?: number;
           points?: number | null;
+          points_source?: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id?: number | null;
           released?: boolean;
           rubric_check_id?: number | null;
@@ -11269,6 +11272,7 @@ export type Database = {
           eventually_visible: boolean;
           id: number;
           points: Pii<"grade", number> | null;
+          points_source: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id: number | null;
           released: boolean;
           rubric_check_id: number | null;
@@ -11288,6 +11292,7 @@ export type Database = {
           eventually_visible?: boolean;
           id?: number;
           points?: number | null;
+          points_source?: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id?: number | null;
           released?: boolean;
           rubric_check_id?: number | null;
@@ -11307,6 +11312,7 @@ export type Database = {
           eventually_visible?: boolean;
           id?: number;
           points?: number | null;
+          points_source?: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id?: number | null;
           released?: boolean;
           rubric_check_id?: number | null;
@@ -11415,6 +11421,7 @@ export type Database = {
           id: number;
           line: number;
           points: Pii<"grade", number> | null;
+          points_source: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id: number | null;
           released: boolean;
           rubric_check_id: number | null;
@@ -11436,6 +11443,7 @@ export type Database = {
           id?: number;
           line: number;
           points?: number | null;
+          points_source?: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id?: number | null;
           released?: boolean;
           rubric_check_id?: number | null;
@@ -11457,6 +11465,7 @@ export type Database = {
           id?: number;
           line?: number;
           points?: number | null;
+          points_source?: Database["public"]["Enums"]["rubric_comment_points_source"] | null;
           regrade_request_id?: number | null;
           released?: boolean;
           rubric_check_id?: number | null;
@@ -15035,6 +15044,10 @@ export type Database = {
         Args: { p_depth: number; p_node: Json };
         Returns: undefined;
       };
+      accept_assignment_group_invitation: {
+        Args: { p_invitation_id: number; p_profile_id: string };
+        Returns: Json;
+      };
       acquire_assignment_due_date_exception_lock: {
         Args: {
           _assignment_group_id: number;
@@ -15413,6 +15426,14 @@ export type Database = {
           p_hours_late: number;
           p_student_id: string;
           p_tokens_needed: number;
+        };
+        Returns: Json;
+      };
+      approve_assignment_group_join_request: {
+        Args: {
+          p_class_id: number;
+          p_decision_maker: string;
+          p_join_request_id: number;
         };
         Returns: Json;
       };
@@ -17663,6 +17684,16 @@ export type Database = {
         };
         Returns: undefined;
       };
+      import_gradebook_columns_and_scores: {
+        Args: {
+          p_class_id: number;
+          p_gradebook_id: number;
+          p_metadata_updates?: Json;
+          p_new_columns?: Json;
+          p_score_updates?: Json;
+        };
+        Returns: number[];
+      };
       import_gradebook_scores: {
         Args: { p_class_id: number; p_updates: Json };
         Returns: boolean;
@@ -17781,6 +17812,10 @@ export type Database = {
       };
       kick_forgejo_reconciler: { Args: never; Returns: undefined };
       leave_forgejo_assignment_group: {
+        Args: { p_membership_id: number };
+        Returns: boolean;
+      };
+      leave_github_assignment_group: {
         Args: { p_membership_id: number };
         Returns: boolean;
       };
@@ -18907,6 +18942,7 @@ export type Database = {
         | "commits";
       review_round: "self-review" | "grading-review" | "meta-grading-review" | "code-walk";
       rubric_check_student_visibility: "always" | "if_released" | "if_applied" | "never";
+      rubric_comment_points_source: "check" | "option" | "custom";
       student_help_activity_type:
         | "request_created"
         | "request_updated"
@@ -19129,6 +19165,7 @@ export const Constants = {
       ],
       review_round: ["self-review", "grading-review", "meta-grading-review", "code-walk"],
       rubric_check_student_visibility: ["always", "if_released", "if_applied", "never"],
+      rubric_comment_points_source: ["check", "option", "custom"],
       student_help_activity_type: [
         "request_created",
         "request_updated",

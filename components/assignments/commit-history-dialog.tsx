@@ -1,4 +1,5 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import { repoWebUrl, useRepoWebHost } from "@/hooks/useForgejoInstanceUrl";
 
 import { TimeZoneAwareDate } from "@/components/TimeZoneAwareDate";
@@ -259,7 +260,11 @@ export function RepositoryCommitHistoryDialog({
                 </Text>
               </Box>
             )}
-            {(checkRunsQuery.isLoading || submissionsQuery.isLoading) && <Skeleton height="80px" />}
+            {(checkRunsQuery.isLoading || submissionsQuery.isLoading) && (
+              <LoadingRegion label="Loading commits…">
+                <Skeleton height="80px" />
+              </LoadingRegion>
+            )}
             <Box overflowX="auto">
               <Table.Root size="sm" minW="1100px">
                 <Table.Header>

@@ -455,6 +455,11 @@ export async function syncRepositoryToHandoutGit(
     }
     return delivered.result;
   } catch (caught) {
+    // Let archived-repo 403s (from REST or git push) propagate to processEnvelope's narrow terminal
+    // handler instead of flattening them into `{ success: false, error }` without HTTP status.
+    if (github.isGitHubArchivedRepoError(caught)) {
+      throw caught;
+    }
     // Every engine failure's kind, retryable or not, so `disk_full`, `auth_failed` and
     // `lease_rejected` can be told apart in Sentry and metrics (§7).
     if (caught instanceof GitSyncError) scope?.setTag("sync_git_error_kind", caught.kind);

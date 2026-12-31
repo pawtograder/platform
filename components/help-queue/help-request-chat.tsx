@@ -4,7 +4,7 @@ import { Tooltip } from "@/components/ui/tooltip";
 import type { Assignment, HelpRequest, Submission, SubmissionFile } from "@/utils/supabase/DatabaseTypes";
 import { Accordion, Badge, Box, Flex, HStack, Icon, IconButton, Input, Stack, Text } from "@chakra-ui/react";
 import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BsArrowLeft,
   BsArrowUpCircle,
@@ -46,6 +46,7 @@ import { StaffEscalateDialog } from "./escalate-dialog";
 import { EscalationHistory } from "./escalation-history";
 import { useHelpRequestEscalationActions } from "@/hooks/useHelpRequestEscalationActions";
 import { isCheckInPending } from "@/lib/helpRequestEscalation";
+import { saveHelpRequestCodeReferences } from "@/lib/helpRequestCodeReferences";
 
 import StudentGroupPicker from "@/components/ui/student-group-picker";
 import { useAllProfilesForClass } from "@/hooks/useCourseController";
@@ -325,6 +326,8 @@ const HelpRequestAssignment = ({ request, compact = false }: { request: HelpRequ
  */
 const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest; canEdit: boolean }) => {
   const [isEditing, setIsEditing] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
   const [editingReferences, setEditingReferences] = useState<EditingFileReference[]>([]);
   const [editingBaselineIds, setEditingBaselineIds] = useState<number[]>([]);
   const [editingBaselineSubmissionId, setEditingBaselineSubmissionId] = useState<number | null>(null);
@@ -424,6 +427,9 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
    * Cancel editing and revert changes
    */
   const handleCancelEdit = useCallback(() => {
+    if (isSavingRef.current) {
+      return;
+    }
     setIsEditing(false);
     setEditingReferences([]);
     setEditingBaselineIds([]);
@@ -474,13 +480,34 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
    * Save file reference and submission changes
    */
   const handleSaveChanges = useCallback(async () => {
+    if (isSavingRef.current) {
+      return;
+    }
+    isSavingRef.current = true;
+    setIsSaving(true);
     try {
-      const currentRefs = currentFileReferences || [];
-      const newRefs = editingReferences;
+      const result = await saveHelpRequestCodeReferences({
+        request: {
+          id: request.id,
+          class_id: request.class_id,
+          is_private: request.is_private,
+          referenced_submission_id: request.referenced_submission_id
+        },
+        currentReferences: currentFileReferences || [],
+        editingReferences,
+        editingBaselineIds,
+        editingBaselineSubmissionId,
+        editingSubmissionId,
+        userSubmissions: userSubmissions?.data,
+        store: {
+          updateHelpRequest: (id, patch) => helpRequests.update(id, patch),
+          createFileReference: (input) => helpRequestFileReferences.create(input),
+          updateFileReference: (id, patch) => helpRequestFileReferences.update(id, patch),
+          deleteFileReference: (id) => helpRequestFileReferences.delete(id)
+        }
+      });
 
-      // Abort if another participant changed the referenced submission while this editor was open
-      // so we don't delete their new references or overwrite their selection.
-      if (request.referenced_submission_id !== editingBaselineSubmissionId) {
+      if (result.status === "conflict") {
         toaster.error({
           title: "Referenced submission changed",
           description:
@@ -489,83 +516,7 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
         return;
       }
 
-      // Determine which references to create, update, and delete.
-      // When keeping the same submission, compute deletions against the snapshot captured when
-      // editing began so references discovered asynchronously by realtime/reconciliation while
-      // editing are never accidentally deleted.
-      const refsToCreate = newRefs.filter((ref) => !ref.id);
-      const refsToUpdate = newRefs.filter((ref) => ref.id);
-      const submissionChanged = editingSubmissionId !== editingBaselineSubmissionId;
-      const baselineIdSet = new Set(editingBaselineIds);
-      const refsToDelete = currentRefs.filter(
-        (current) =>
-          (submissionChanged || baselineIdSet.has(current.id)) && !newRefs.some((newRef) => newRef.id === current.id)
-      );
-
-      // Delete removed references
-      for (const ref of refsToDelete) {
-        await helpRequestFileReferences.delete(ref.id);
-      }
-
-      // Update existing references
-      for (const ref of refsToUpdate) {
-        if (ref.id) {
-          await helpRequestFileReferences.update(ref.id, {
-            line_number: ref.line_number
-          });
-        }
-      }
-
-      // Create new references (only if we have a submission reference)
-      if (editingSubmissionId && newRefs.length > 0) {
-        const selectedSubmission = userSubmissions?.data?.find((s) => s.id === editingSubmissionId);
-        if (!selectedSubmission?.assignment_id) {
-          throw new Error("Assignment ID not found for the selected submission");
-        }
-
-        for (const ref of refsToCreate) {
-          await helpRequestFileReferences.create({
-            help_request_id: request.id,
-            class_id: request.class_id,
-            assignment_id: selectedSubmission.assignment_id,
-            submission_file_id: ref.submission_file_id,
-            submission_id: editingSubmissionId,
-            line_number: ref.line_number ?? null
-          });
-        }
-      }
-
-      // Update the submission reference, and escalate privacy if the new reference set
-      // requires it. Referencing code can only ever turn privacy ON.
-      //
-      // This used to derive is_private from the reference set on every save
-      // (`is_private: hasFileReferences || hasSubmissionReference`), which meant removing
-      // the last code reference silently published a request the student had chosen to
-      // keep private. That leaked the whole conversation, not just the row: RLS on
-      // help_request_messages goes through can_access_help_request(), which reads this
-      // same flag, and the row is re-broadcast to the class:<id>:students channel.
-      //
-      // is_private is the student's own setting (the create form forces it on when a
-      // submission is referenced, and disables the checkbox), so an edit to the code
-      // references must never take it back down. A privacy downgrade is now also
-      // rejected in the database for non-staff callers, by the
-      // forbid_help_request_privacy_downgrade trigger. If we ever want to give students
-      // an explicit "make this public" control, it needs a dedicated SECURITY DEFINER
-      // RPC that re-checks who is asking and what is attached -- not a direct column
-      // write from a form-save path like this one.
-      const hasFileReferences = newRefs.length > 0;
-      const hasSubmissionReference = editingSubmissionId !== null;
-      const mustBePrivate = hasFileReferences || hasSubmissionReference;
-      const nextIsPrivate = request.is_private || mustBePrivate;
-
-      await helpRequests.update(request.id, {
-        referenced_submission_id: editingSubmissionId,
-        // Only send the column when it actually changes, so a no-op save can't trip the
-        // downgrade trigger or churn the realtime broadcast.
-        ...(nextIsPrivate === request.is_private ? {} : { is_private: nextIsPrivate })
-      });
-
-      if (nextIsPrivate && !request.is_private) {
+      if (result.privacyEscalated) {
         toaster.success({
           title: "Privacy Updated",
           description: "Help request has been marked as private due to code references."
@@ -590,6 +541,9 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
         title: "Failed to update code references",
         description: "There was an error updating the code references: " + (error as Error).message
       });
+    } finally {
+      isSavingRef.current = false;
+      setIsSaving(false);
     }
   }, [
     request,
@@ -775,10 +729,16 @@ const HelpRequestFileReferences = ({ request, canEdit }: { request: HelpRequest;
                   )}
 
                   <HStack>
-                    <Button size="sm" onClick={handleCancelEdit}>
+                    <Button size="sm" onClick={handleCancelEdit} disabled={isSaving}>
                       Cancel
                     </Button>
-                    <Button size="sm" colorPalette="green" onClick={handleSaveChanges} loading={false}>
+                    <Button
+                      size="sm"
+                      colorPalette="green"
+                      onClick={handleSaveChanges}
+                      loading={isSaving}
+                      disabled={isSaving}
+                    >
                       Save Changes
                     </Button>
                   </HStack>

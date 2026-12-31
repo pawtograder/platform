@@ -1,11 +1,11 @@
 "use client";
+import { LoadingRegion } from "@/components/ui/loading-region";
 import {
   AssignmentWithRubricsAndReferences,
   RegradeRequest,
   RegradeStatus,
   ReviewAssignmentParts,
   ReviewAssignments,
-  Rubric,
   RubricCheck,
   RubricCheckReference,
   RubricCriteria,
@@ -18,11 +18,11 @@ import { ClassRealTimeController } from "@/lib/ClassRealTimeController";
 import type { AssignmentControllerInitialData } from "@/lib/ssrUtils";
 import TableController, {
   type BroadcastMessage,
-  useFindTableControllerValue,
   useListTableControllerValues,
   useTableControllerTableValues,
   useTableControllerValueById
 } from "@/lib/TableController";
+import { pickPreferredRubricForRound } from "@/lib/rubric/preferredRubric";
 import { createClient } from "@/utils/supabase/client";
 import { Database } from "@/utils/supabase/SupabaseTypes";
 import { Text } from "@chakra-ui/react";
@@ -106,9 +106,13 @@ export function useRubricWithParts(rubric_id: number | null | undefined) {
 }
 
 export function useRubric(review_round: RubricReviewRound) {
-  const findRubricPredicate = useCallback((rubric: Rubric) => rubric.review_round === review_round, [review_round]);
   const controller = useAssignmentController();
-  return useFindTableControllerValue(controller.rubricsController, findRubricPredicate);
+  const rubrics = useTableControllerTableValues(controller.rubricsController);
+  const assignment = controller.assignment;
+  return useMemo(
+    () => pickPreferredRubricForRound(rubrics, assignment, review_round),
+    [rubrics, assignment, review_round]
+  );
 }
 
 /**
@@ -802,7 +806,7 @@ export function AssignmentProvider({
   }
 
   if (!controller) {
-    return null;
+    return <LoadingRegion label="Loading assignment…" />;
   }
 
   return (
@@ -812,7 +816,7 @@ export function AssignmentProvider({
         setAssignmentLoaded={setAssignmentLoaded}
         controller={controller}
       />
-      {assignmentLoaded && children}
+      {assignmentLoaded ? children : <LoadingRegion label="Loading assignment…" />}
     </AssignmentContext.Provider>
   );
 }

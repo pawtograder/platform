@@ -1,5 +1,6 @@
 "use client";
 
+import { regradeRequestFilesHref } from "@/lib/regradeRequestLinks";
 import type { RegradeStatus } from "@/utils/supabase/DatabaseTypes";
 import { Badge, Box, Button, HStack, Icon, Link as ChakraLink, Tag, Text } from "@chakra-ui/react";
 import type { LucideIcon } from "lucide-react";
@@ -166,7 +167,7 @@ export function RegradeRequestContextLink({
   submissionId: number;
   regradeRequestId: number;
 }) {
-  const href = `/course/${courseId}/assignments/${assignmentId}/submissions/${submissionId}/files#regrade-request-${regradeRequestId}`;
+  const href = regradeRequestFilesHref({ courseId, assignmentId, submissionId, regradeRequestId });
 
   return (
     <HStack>
@@ -201,6 +202,29 @@ export function StudentOrGroupLabel({
     );
   }
   return <Text>{profileName || "Unknown"}</Text>;
+}
+
+/**
+ * Student/Group column cell shared by the course-wide and per-assignment regrade tables: the
+ * student or group name followed by an Open link to the request. Centered vertically so a
+ * single-line name lines up with the Open button and the rest of the row.
+ */
+export function StudentOrGroupCell({
+  assignmentGroupsMembers,
+  profileName,
+  link
+}: {
+  assignmentGroupsMembers?: { profiles: { name: string | null } | null }[] | null;
+  profileName?: string | null;
+  /** Omit to render the name without an Open link. */
+  link?: { courseId: number; assignmentId: number; submissionId: number; regradeRequestId: number };
+}) {
+  return (
+    <HStack align="center">
+      <StudentOrGroupLabel assignmentGroupsMembers={assignmentGroupsMembers} profileName={profileName} />
+      {link && <RegradeRequestContextLink {...link} />}
+    </HStack>
+  );
 }
 
 export function AssignmentTitleCell({ title, href }: { title: string; href: string }) {

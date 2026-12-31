@@ -36,6 +36,7 @@ export class OfficeHoursRealTimeController implements PawtograderRealTimeControl
   private _channelManager: RealtimeChannelManager;
   private _channelUnsubscribers: Map<string, () => void> = new Map();
   private _pendingHelpRequestChannels: Map<string, Promise<void>> = new Map();
+  private _helpRequestChannelVersions: Map<number, number> = new Map();
 
   // Subscription management
   private _subscriptions: Map<string, MessageSubscription> = new Map();
@@ -155,6 +156,8 @@ export class OfficeHoursRealTimeController implements PawtograderRealTimeControl
       return;
     }
 
+    const version = this._helpRequestChannelVersions.get(helpRequestId) ?? 0;
+
     const initPromise = (async () => {
       const mainUnsubscriber = await this._channelManager.subscribe(
         mainChannelName,
@@ -167,14 +170,16 @@ export class OfficeHoursRealTimeController implements PawtograderRealTimeControl
         }
       );
 
-      if (this._closed) {
+      if (this._closed || (this._helpRequestChannelVersions.get(helpRequestId) ?? 0) !== version) {
         mainUnsubscriber();
         return;
       }
 
       this._channelUnsubscribers.set(mainChannelName, mainUnsubscriber);
     })().finally(() => {
-      this._pendingHelpRequestChannels.delete(mainChannelName);
+      if (this._pendingHelpRequestChannels.get(mainChannelName) === initPromise) {
+        this._pendingHelpRequestChannels.delete(mainChannelName);
+      }
     });
 
     this._pendingHelpRequestChannels.set(mainChannelName, initPromise);
@@ -326,6 +331,42 @@ export class OfficeHoursRealTimeController implements PawtograderRealTimeControl
       return () => {};
     }
     return this._channelManager.subscribeToChannelLease(`help_request:${helpRequestId}`, callback);
+  }
+
+  /**
+   * Returns true if this controller currently holds (or is opening) a subscription to
+   * `help_request:<helpRequestId>`.
+   */
+  hasHelpRequestChannel(helpRequestId: number): boolean {
+    const mainChannelName = `help_request:${helpRequestId}`;
+    return this._channelUnsubscribers.has(mainChannelName) || this._pendingHelpRequestChannels.has(mainChannelName);
+  }
+
+  /**
+   * Tear down the per-request realtime channel (`help_request:<id>`) and drop any request-scoped
+   * listener callbacks (e.g. when a previously public help request becomes private and is evicted
+   * from an unauthorized student's view). Cancels any in-flight join for the same channel.
+   */
+  unsubscribeFromHelpRequest(helpRequestId: number): void {
+    const mainChannelName = `help_request:${helpRequestId}`;
+    this._helpRequestChannelVersions.set(helpRequestId, (this._helpRequestChannelVersions.get(helpRequestId) ?? 0) + 1);
+    this._pendingHelpRequestChannels.delete(mainChannelName);
+
+    const unsubscriber = this._channelUnsubscribers.get(mainChannelName);
+    if (unsubscriber) {
+      this._channelUnsubscribers.delete(mainChannelName);
+      unsubscriber();
+    }
+
+    for (const [subId, sub] of this._subscriptions.entries()) {
+      if (sub.filter.help_request_id === helpRequestId) {
+        this._subscriptions.delete(subId);
+      }
+    }
+
+    if (!this._closed) {
+      this._notifyStatusChange();
+    }
   }
 
   /**
@@ -500,6 +541,7 @@ export class OfficeHoursRealTimeController implements PawtograderRealTimeControl
     this._subscriptions.clear();
     this._statusChangeListeners = [];
     this._pendingHelpRequestChannels.clear();
+    this._helpRequestChannelVersions.clear();
 
     // Unsubscribe from all channels using the stored unsubscribe functions
     for (const unsubscriber of this._channelUnsubscribers.values()) {

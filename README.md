@@ -34,9 +34,11 @@ The quickest way to get started with development is to use our staging environme
 2. Clone this repository.
 3. Run `npm install` to install the dependencies. You can ignore the warnings from `amazon-chime-sdk-component-library-react` complaining about Node versions, along with the wall of "deprecated" warnings.
 4. Copy the `.env.local.staging` file to `.env.local` and fill in your own values.
-5. Run `npm run dev` to start the development server. Follow the instructions in the terminal to view the application. The application will automatically reload if you make changes to the code. The frontend will be available at `https://localhost:3000`. It will set up a self-signed certificate to host the page (HTTPS is required to access camera/microphone for the help queue), so you'll need to click through a browser warning.
+5. Run `npm run dev` to start the development server. The frontend will be available at `http://localhost:3000` and reloads automatically when you change the code. Browsers treat `localhost` as a secure context, so the camera and microphone in the help queue work without HTTPS.
 
-In a clean development environment, it is possible to register an account with any email address without confirmation. To get started, simply create a new account. By default, it will be added to the "demo class" as a student. To create a new account in the demo class as an instructor, include the word "instructor" in your email address.
+Signing in against staging is limited. `.env.local.staging` sets `NEXT_PUBLIC_ENABLE_SIGNUPS=false`, so the sign-in page has no "Sign up" button, and the Microsoft SSO button redirects back to the deployed staging site rather than to `localhost`. Use an existing staging account with an email and password.
+
+To log in with the seeded test users or to create your own accounts, run against a local Supabase instead (see [Setting up Supabase locally](#setting-up-supabase-locally)). With `ENABLE_SIGNUPS=true` in `.env.local`, you can register an account there with any email address and no confirmation. A new account joins the "demo class" as a student. Include the word "instructor" in the email address to join as an instructor.
 
 ## Setting up Supabase locally
 
@@ -58,7 +60,8 @@ For development work that requires changes to the database schema or backend fun
    - `NEXT_PUBLIC_SUPABASE_URL` - Same as `SUPABASE_URL` for client-side SDKs
    - `NEXT_PUBLIC_SUPABASE_ANON_KEY` - The "anon key" from the output
    - `SUPABASE_SERVICE_ROLE_KEY` - The "service_role key" (server-side only; used by admin scripts/e2e)
-   - (Optional) `ENABLE_SIGNUPS=true` - If you want to easily create new users using the UI for local dev
+   - `NEXT_PUBLIC_PAWTOGRADER_WEB_URL=http://localhost:3000` - Base URL for links the app and scripts generate (for example, `scripts/GenerateMagicLink.ts`). `.env.local.staging` points it at `https://staging.pawtograder.net`, which sends those links to staging.
+   - `ENABLE_SIGNUPS=true` - Shows the "Sign up" button so you can create users from the UI. Without it, a `.env.local` copied from `.env.local.staging` keeps signups disabled.
 
    Instead of copying the values by hand, you can append them to `.env.local` directly:
 
@@ -69,11 +72,12 @@ For development work that requires changes to the database schema or backend fun
      --override-name auth.service_role_key=SUPABASE_SERVICE_ROLE_KEY >> .env.local
    npx supabase status -o env --override-name api.url=SUPABASE_URL |
      grep '^SUPABASE_URL=' >> .env.local
+   printf '%s\n' NEXT_PUBLIC_PAWTOGRADER_WEB_URL=http://localhost:3000 ENABLE_SIGNUPS=true >> .env.local
    ```
 
-   `--override-name` renames each value once, so the API URL needs the second command to also land under the server-side name `SUPABASE_URL`.
+   `--override-name` renames each value once, so the API URL needs the second command to also land under the server-side name `SUPABASE_URL`. The last command adds the web URL and signup flag, which `supabase status` does not report.
 
-   This appends rather than replaces, so delete any earlier copies of those keys from `.env.local` afterwards.
+   This appends rather than replaces, so delete any earlier copies of these keys from `.env.local` afterwards. A `.env.local` copied from `.env.local.staging` already sets `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` and `NEXT_PUBLIC_PAWTOGRADER_WEB_URL`, pointed at staging.
 
    > Security: Never expose `SUPABASE_SERVICE_ROLE_KEY` to the browser or commit it. Keep it in server-only code and CI secrets.
 

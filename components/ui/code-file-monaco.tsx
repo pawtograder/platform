@@ -41,8 +41,10 @@ import {
   type CodeFileProps
 } from "./code-file-shared";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { exposeCodeWhileUnfocused } from "@/lib/monacoScreenReaderText";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { rubricCommentPointsSource } from "@/lib/rubric/commentPointsSource";
 
 const Editor = dynamic(() => import("@monaco-editor/react").then((mod) => mod.default), {
   ssr: false,
@@ -358,6 +360,12 @@ const CodeFileMonaco = forwardRef<CodeFileHandle, CodeFileProps>(
           author: authorProfileId!,
           released: review?.released ?? true,
           points,
+          points_source: rubricCommentPointsSource({
+            hasCheck: true,
+            checkPoints: check.points,
+            points,
+            optionPoints: subOption?.points
+          }),
           submission_review_id: submissionReview.id,
           eventually_visible: check.student_visibility !== "never",
           regrade_request_id: null
@@ -842,6 +850,8 @@ const CodeFileMonaco = forwardRef<CodeFileHandle, CodeFileProps>(
             editor.setModel(model);
           }
         }
+
+        exposeCodeWhileUnfocused(editor);
 
         // Dispose the library's throwaway model now that ours is attached. Guard against the case
         // where we never swapped (no currentFile) and it's still the editor's active model.
@@ -1349,6 +1359,8 @@ const CodeFileMonaco = forwardRef<CodeFileHandle, CodeFileProps>(
             onMount={handleEditorDidMount}
             options={{
               readOnly: true,
+              // Also marks the text box read-only, so it is not announced as something to type in.
+              domReadOnly: true,
               // Screen-reader support: name the editor after the file, read in
               // large chunks, and let Tab move focus out — a read-only viewer
               // must not be a keyboard trap (WCAG 2.1.2).

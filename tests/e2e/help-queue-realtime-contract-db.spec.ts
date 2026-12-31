@@ -16,8 +16,13 @@
  * routing and channel access (#1162, #1382, #1490, #1491):
  *   - a queue edit reaches staff on help_queues:<class_id>;
  *   - a public help request reaches students on help_queue:<id> and help_queues:<class_id>, while
- *     a private one (and a public request switched to private) reaches help_queues:<class_id>:staff
- *     and never those two student topics;
+ *     a private one reaches help_queues:<class_id>:staff and never those two student topics;
+ *   - a public request switched to private sends its full row to help_queues:<class_id>:staff and
+ *     only an ID-only event ({ id }) to the two student topics, so students who loaded the public
+ *     copy refetch and drop it (#1310,
+ *     supabase/migrations/20261230140100_help_request_private_transition_broadcast.sql); when the
+ *     same update also moves the request to another queue, the ID-only event goes to the old
+ *     queue's topic, where students hold the public copy;
  *   - a student cannot join help_queues:<class_id>:staff;
  *   - help_request:<id> for a private request admits staff and a student on the request, and
  *     blocks an unrelated student in the same class;
@@ -540,7 +545,7 @@ test.describe("help queue realtime routing contract", () => {
     expect(receivedMatching(unrelatedUserChannel, { table: "help_request_file_references" })).toHaveLength(0);
   });
 
-  test("a public request switched to private sends that update to help_queues:<class_id>:staff only", async () => {
+  test("a public request switched to private sends the row to staff and only its id to student topics", async () => {
     const switchRequest = await insertHelpRequest({
       class_id: classId,
       help_queue_id: queueId,
@@ -597,9 +602,127 @@ test.describe("help queue realtime routing contract", () => {
       )
       .toBeGreaterThan(0);
 
-    // Give any misrouted copy time to arrive before asserting neither student topic got the switch.
+    // Both student topics get exactly one new event for the switch, and it carries only the id, so
+    // clients holding the public copy refetch it (empty under RLS) and evict it.
+    await expect
+      .poll(
+        () =>
+          Math.min(
+            received(unrelatedOnQueueTopic, "help_requests", switchRequestId).length - beforeQueueCount,
+            received(unrelatedOnClassTopic, "help_requests", switchRequestId).length - beforeClassCount
+          ),
+        { timeout: 15_000 }
+      )
+      .toBeGreaterThan(0);
+
+    // Give any extra copy time to arrive before asserting on the full set.
     await new Promise((resolve) => setTimeout(resolve, 3_000));
-    expect(received(unrelatedOnQueueTopic, "help_requests", switchRequestId)).toHaveLength(beforeQueueCount);
-    expect(received(unrelatedOnClassTopic, "help_requests", switchRequestId)).toHaveLength(beforeClassCount);
+    for (const [listener, before] of [
+      [unrelatedOnQueueTopic, beforeQueueCount],
+      [unrelatedOnClassTopic, beforeClassCount]
+    ] as const) {
+      const switchMessages = received(listener, "help_requests", switchRequestId).slice(before);
+      expect(switchMessages).toHaveLength(1);
+      expect(switchMessages[0].operation).toBe("UPDATE");
+      expect(switchMessages[0].data).toEqual({ id: switchRequestId });
+      expect(JSON.stringify(switchMessages[0])).not.toContain("Switched to private secret");
+    }
+  });
+
+  test("a public request moved to another queue and switched to private evicts it from the old queue topic", async () => {
+    const otherQueueId = (
+      await insertOfficeHoursQueue({ class_id: classId, name: `HQ Contract Move Target ${Date.now()}` })
+    ).id;
+    const moveRequestId = (
+      await insertHelpRequest({
+        class_id: classId,
+        help_queue_id: queueId,
+        student_profile_id: student.private_profile_id,
+        request: "Public request before move and privacy switch"
+      })
+    ).id;
+
+    const staffChannel = await listen(graderClient, `help_queues:${classId}:staff`);
+    const unrelatedOnOldQueueTopic = await listen(unrelatedStudentClient, `help_queue:${queueId}`);
+    const unrelatedOnNewQueueTopic = await listen(unrelatedStudentClient, `help_queue:${otherQueueId}`);
+    const unrelatedOnClassTopic = await listen(unrelatedStudentClient, `help_queues:${classId}`);
+    listeners.push(staffChannel, unrelatedOnOldQueueTopic, unrelatedOnNewQueueTopic, unrelatedOnClassTopic);
+
+    // Warm the listeners: the public request reaches the old queue and class topics, a public
+    // request touched on the new queue reaches that topic, and privateRequestId reaches staff.
+    const newQueueProbeId = (
+      await insertHelpRequest({
+        class_id: classId,
+        help_queue_id: otherQueueId,
+        student_profile_id: coMemberStudent.private_profile_id,
+        request: "Public probe on the move target queue"
+      })
+    ).id;
+    await expect(async () => {
+      const now = new Date().toISOString();
+      const { error } = await supabase
+        .from("help_requests")
+        .update({ updated_at: now })
+        .in("id", [moveRequestId, newQueueProbeId, privateRequestId]);
+      expect(error).toBeNull();
+      await expect
+        .poll(
+          () =>
+            Math.min(
+              received(unrelatedOnOldQueueTopic, "help_requests", moveRequestId).length,
+              received(unrelatedOnClassTopic, "help_requests", moveRequestId).length,
+              received(unrelatedOnNewQueueTopic, "help_requests", newQueueProbeId).length,
+              received(staffChannel, "help_requests", privateRequestId).length
+            ),
+          { timeout: 5_000 }
+        )
+        .toBeGreaterThan(0);
+    }).toPass({ timeout: 45_000 });
+
+    const beforeOldQueueCount = received(unrelatedOnOldQueueTopic, "help_requests", moveRequestId).length;
+    const beforeClassCount = received(unrelatedOnClassTopic, "help_requests", moveRequestId).length;
+
+    const { error: switchError } = await supabase
+      .from("help_requests")
+      .update({ help_queue: otherQueueId, is_private: true, request: "Moved and switched secret" })
+      .eq("id", moveRequestId);
+    expect(switchError).toBeNull();
+
+    // Positive control: staff get the full row, now on the new queue and private.
+    await expect
+      .poll(
+        () =>
+          received(staffChannel, "help_requests", moveRequestId).filter(
+            (m) => m.operation === "UPDATE" && m.data?.is_private === true && m.data?.help_queue === otherQueueId
+          ).length,
+        { timeout: 15_000 }
+      )
+      .toBeGreaterThan(0);
+
+    // The old queue's topic is where students hold the public copy, so the eviction goes there.
+    await expect
+      .poll(
+        () =>
+          Math.min(
+            received(unrelatedOnOldQueueTopic, "help_requests", moveRequestId).length - beforeOldQueueCount,
+            received(unrelatedOnClassTopic, "help_requests", moveRequestId).length - beforeClassCount
+          ),
+        { timeout: 15_000 }
+      )
+      .toBeGreaterThan(0);
+
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    for (const [listener, before] of [
+      [unrelatedOnOldQueueTopic, beforeOldQueueCount],
+      [unrelatedOnClassTopic, beforeClassCount]
+    ] as const) {
+      const switchMessages = received(listener, "help_requests", moveRequestId).slice(before);
+      expect(switchMessages).toHaveLength(1);
+      expect(switchMessages[0].operation).toBe("UPDATE");
+      expect(switchMessages[0].data).toEqual({ id: moveRequestId });
+      expect(JSON.stringify(switchMessages[0])).not.toContain("Moved and switched secret");
+    }
+    // Nothing about the request reaches the new queue's student topic: it was never public there.
+    expect(received(unrelatedOnNewQueueTopic, "help_requests", moveRequestId)).toHaveLength(0);
   });
 });

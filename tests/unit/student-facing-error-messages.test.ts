@@ -197,6 +197,16 @@ describe("getUserFacingErrorMessage", () => {
     expect(getUserFacingErrorMessage({ message: "x", details: "Failing row contains (12, null, 3)." })).toBe("x");
   });
 
+  it("never shows the stack trace supabase-js puts in details when a request gets no response", () => {
+    const message = getUserFacingErrorMessage({
+      message: "TypeError: Failed to fetch",
+      details: "TypeError: Failed to fetch\n    at https://example.test/_next/static/chunks/1.js:1:1",
+      hint: "",
+      code: ""
+    });
+    expect(message).toBe("The server couldn't be reached. Check your connection and try again.");
+  });
+
   describe("refused writes (refine data provider or TableController)", () => {
     const refused = refusedWriteError("update");
     const refusedMessage = refused.message;

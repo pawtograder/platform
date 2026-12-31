@@ -1,7 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { TZDate } from "npm:@date-fns/tz";
-import { enqueueGithubArchiveRepo, enqueueSyncRepoPermissions } from "../_shared/GitHubWrapper.ts";
 import {
   IllegalArgumentError,
   SecurityError,
@@ -11,6 +10,8 @@ import {
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
+import { leaveAssignmentGroupMembership } from "./leaveGroup.ts";
+
 async function handleAssignmentGroupLeave(req: Request, scope: Sentry.Scope): Promise<{ message: string }> {
   const { assignment_id } = (await req.json()) as { assignment_id: number };
   scope?.setTag("function", "assignment-group-leave");
@@ -37,7 +38,7 @@ async function handleAssignmentGroupLeave(req: Request, scope: Sentry.Scope): Pr
 
   const { data: membership } = await adminSupabase
     .from("assignment_groups_members")
-    .select("*, assignments(slug), classes(*), assignment_groups(*, repositories(*))")
+    .select("id")
     .eq("assignment_id", assignment_id)
     .eq("profile_id", enrollment.private_profile_id)
     .single();
@@ -45,64 +46,7 @@ async function handleAssignmentGroupLeave(req: Request, scope: Sentry.Scope): Pr
     throw new IllegalArgumentError("You are not a member of any group for this assignment");
   }
 
-  if (assignment.git_provider === "forgejo") {
-    // Membership removal, readiness, and archive queueing must commit together.
-    // function-grants: service-role
-    const { data: removed, error } = await adminSupabase.rpc("leave_forgejo_assignment_group", {
-      p_membership_id: membership.id
-    });
-    if (error) {
-      console.error(error);
-      throw new Error("Failed to remove member from group");
-    }
-    if (!removed) {
-      throw new IllegalArgumentError("You are not a member of any group for this assignment");
-    }
-    return { message: "You have left the group" };
-  }
-
-  //OK I guess we can do it!
-  const { error: remove_member_error } = await adminSupabase
-    .from("assignment_groups_members")
-    .delete()
-    .eq("id", membership!.id);
-  if (remove_member_error) {
-    throw new Error("Failed to remove member from group");
-  }
-
-  //Get remaining members, update the repo permissions or archive it
-  const { data: remaining_members, error: remaining_members_error } = await adminSupabase
-    .from("assignment_groups_members")
-    .select("*, profiles!profile_id(user_roles!user_roles_private_profile_id_fkey(users(github_username)))")
-    .eq("assignment_group_id", membership!.assignment_group_id);
-  if (remaining_members_error) {
-    console.error(remaining_members_error);
-    throw new Error("Failed to get remaining members");
-  }
-  if (!remaining_members) {
-    throw new Error("Failed to get remaining members");
-  }
-  const repository = membership.assignment_groups!.repositories[0];
-  if (repository?.git_provider === "github") {
-    // Only a GitHub row gets these jobs: a Forgejo repo's owner/name could also name a GitHub repo, which they
-    // would change.
-    if (remaining_members.length === 0) {
-      //Archive
-      await enqueueGithubArchiveRepo(membership.class_id, membership.classes!.github_org!, repository.repository);
-    } else {
-      //Update the repo permissions
-      await enqueueSyncRepoPermissions({
-        class_id: membership.class_id,
-        course_slug: membership.classes!.slug!,
-        org: membership.classes!.github_org!,
-        repo: repository.repository,
-        githubUsernames: remaining_members
-          .map((m) => m.profiles?.user_roles?.users?.github_username)
-          .filter((u): u is string => !!u),
-        debug_id: `assignment-group-leave-${membership.assignment_group_id}`
-      });
-    }
-  }
+  await leaveAssignmentGroupMembership(adminSupabase, assignment.git_provider, membership.id);
   return {
     message: "You have left the group"
   };

@@ -6,7 +6,7 @@ import { formatWaitDuration, totalQueueWaitMs } from "@/lib/helpRequestEscalatio
 import { HelpRequest, HelpRequestEscalation } from "@/utils/supabase/DatabaseTypes";
 import { Box, DataList, Heading, Stack, Text } from "@chakra-ui/react";
 import { format } from "date-fns";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 
 function ProfileName({ id }: { id: string | null }) {
@@ -57,7 +57,17 @@ export function EscalationHistory({ request }: { request: HelpRequest }) {
       ),
     [workSessions]
   );
-  const waitedMs = totalQueueWaitMs(request, workSessions, escalations);
+  const isWaiting = request.status === "open";
+  const [now, setNow] = useState(() => Date.now());
+  // While the ticket is in line the current wait grows with no change to the request, so a
+  // once-a-minute clock keeps "Time waited in line" current (the total is shown in minutes).
+  useEffect(() => {
+    if (!isWaiting) return;
+    setNow(Date.now());
+    const interval = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(interval);
+  }, [isWaiting]);
+  const waitedMs = totalQueueWaitMs(request, workSessions, escalations, now);
 
   if (request.escalation_count === 0) return null;
 

@@ -4,6 +4,7 @@
 // quiz_get_for_student RPC, renders it with the shared SurveyJS component, and on submit
 // maps answers back to exam_question_ids and calls quiz_submit (which auto-grades).
 
+import { LoadingRegion } from "@/components/ui/loading-region";
 import SurveyComponent from "@/components/Survey";
 import { toaster } from "@/components/ui/toaster";
 import { examQuestionIdFromField, examTreeToSurveyJson, type StudentQuizQuestion } from "@/lib/exam/examToSurveyJs";
@@ -114,7 +115,13 @@ export default function StudentQuizPage() {
     [submitAnswers]
   );
 
-  if (loading) return <Spinner />;
+  if (loading) {
+    return (
+      <LoadingRegion label="Loading quiz…">
+        <Spinner />
+      </LoadingRegion>
+    );
+  }
 
   return (
     <VStack align="stretch" gap={4} pt={2}>

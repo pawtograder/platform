@@ -85,6 +85,10 @@ export function getUserFacingErrorMessage(error: unknown, context?: StudentFacin
     return message?.trim() || permissionDeniedMessage(context?.role);
   }
 
+  if (isNoResponseError(error, message)) {
+    return "The server couldn't be reached. Check your connection and try again.";
+  }
+
   if (code) {
     const mapped = mapPostgrestOrPostgresCode(code, message, details, hint, context?.role);
     if (mapped) {
@@ -104,6 +108,15 @@ export function getUserFacingErrorMessage(error: unknown, context?: StudentFacin
   }
 
   return "Something went wrong. Please try again.";
+}
+
+/**
+ * True for a request that got no response, such as when the network is down. supabase-js reports it
+ * as a plain object: `{ message: "TypeError: Failed to fetch", details: <stack trace>, code: "" }`.
+ * Without this check the reader would get the stack trace.
+ */
+function isNoResponseError(error: unknown, message: string | undefined): boolean {
+  return !(error instanceof Error) && /^(TypeError|AbortError|FetchError): /.test(message ?? "");
 }
 
 function getErrorCode(error: unknown): string | undefined {
