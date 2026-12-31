@@ -17662,6 +17662,16 @@ export type Database = {
         };
         Returns: undefined;
       };
+      import_gradebook_columns_and_scores: {
+        Args: {
+          p_class_id: number;
+          p_gradebook_id: number;
+          p_metadata_updates?: Json;
+          p_new_columns?: Json;
+          p_score_updates?: Json;
+        };
+        Returns: number[];
+      };
       import_gradebook_scores: {
         Args: { p_class_id: number; p_updates: Json };
         Returns: boolean;
