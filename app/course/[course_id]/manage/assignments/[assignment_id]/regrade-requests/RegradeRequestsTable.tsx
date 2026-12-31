@@ -3,12 +3,11 @@
 import {
   AppealGrantedCell,
   isRubricCheckDeletedForRegrade,
-  RegradeRequestContextLink,
   REMOVED_RUBRIC_CHECK_FILTER_VALUE,
   REMOVED_RUBRIC_CHECK_LABEL,
   RubricCheckRemovedBadge,
   StatusCell,
-  StudentOrGroupLabel
+  StudentOrGroupCell
 } from "@/components/regrade-requests/InstructorRegradeTableShared";
 import PersonName from "@/components/ui/person-name";
 import { useAllRubricChecks, useRubricCheck } from "@/hooks/useAssignment";
@@ -177,20 +176,20 @@ export default function RegradeRequestsTable() {
         cell: ({ row }) => {
           const submission = row.original.submissions;
           return (
-            <HStack align="flex-start">
-              <StudentOrGroupLabel
-                assignmentGroupsMembers={submission?.assignment_groups?.assignment_groups_members}
-                profileName={submission?.profiles?.name}
-              />
-              {hasValidRouteIds && (
-                <RegradeRequestContextLink
-                  courseId={courseIdNum}
-                  assignmentId={assignmentIdNum}
-                  submissionId={row.original.submission_id}
-                  regradeRequestId={row.original.id}
-                />
-              )}
-            </HStack>
+            <StudentOrGroupCell
+              assignmentGroupsMembers={submission?.assignment_groups?.assignment_groups_members}
+              profileName={submission?.profiles?.name}
+              link={
+                hasValidRouteIds
+                  ? {
+                      courseId: courseIdNum,
+                      assignmentId: assignmentIdNum,
+                      submissionId: row.original.submission_id,
+                      regradeRequestId: row.original.id
+                    }
+                  : undefined
+              }
+            />
           );
         },
         enableColumnFilter: true,
