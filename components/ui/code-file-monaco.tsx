@@ -41,6 +41,7 @@ import {
   type CodeFileProps
 } from "./code-file-shared";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { exposeCodeWhileUnfocused } from "@/lib/monacoScreenReaderText";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { rubricCommentPointsSource } from "@/lib/rubric/commentPointsSource";
@@ -850,6 +851,8 @@ const CodeFileMonaco = forwardRef<CodeFileHandle, CodeFileProps>(
           }
         }
 
+        exposeCodeWhileUnfocused(editor);
+
         // Dispose the library's throwaway model now that ours is attached. Guard against the case
         // where we never swapped (no currentFile) and it's still the editor's active model.
         if (libraryInitialModel && libraryInitialModel !== editor.getModel() && !libraryInitialModel.isDisposed()) {
@@ -1356,6 +1359,8 @@ const CodeFileMonaco = forwardRef<CodeFileHandle, CodeFileProps>(
             onMount={handleEditorDidMount}
             options={{
               readOnly: true,
+              // Also marks the text box read-only, so it is not announced as something to type in.
+              domReadOnly: true,
               // Screen-reader support: name the editor after the file, read in
               // large chunks, and let Tab move focus out — a read-only viewer
               // must not be a keyboard trap (WCAG 2.1.2).

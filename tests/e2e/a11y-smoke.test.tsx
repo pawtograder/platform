@@ -226,11 +226,13 @@ test.describe("a11y smoke — seeded student pages (assignments, files/Monaco, r
     await expect(page.getByText(A11Y_CODE_FILE_NAME).first()).toBeVisible({ timeout: 30_000 });
     // Monaco is deliberately NOT excluded from this scan — the read-only code
     // viewer is configured for accessibility (components/ui/code-file-monaco.tsx).
-    await page
-      .locator(".monaco-editor")
-      .first()
-      .waitFor({ state: "visible", timeout: 60_000 })
-      .catch(() => {});
+    await expect(page.locator(".monaco-editor").first()).toBeVisible({ timeout: 60_000 });
+    // Axe passes on an empty code viewer, so check what a screen reader finds there before anyone
+    // moves focus into it (#916).
+    const viewer = page.getByRole("textbox", { name: `Code viewer: ${A11Y_CODE_FILE_NAME}` });
+    await expect(viewer).toHaveValue(A11Y_CODE_FILES[0].contents);
+    await expect(viewer).not.toBeEditable();
+    await expect(page.getByRole("treeitem", { name: A11Y_CODE_FILE_NAME, selected: true })).toBeVisible();
     await assertPageHasLandmarks(page, "submission files");
     await assertStudentPageAccessible(page, "submission files");
   });
