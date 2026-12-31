@@ -105,6 +105,7 @@ import {
   type RubricCheckSubOptions
 } from "./code-file-shared";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { rubricCommentPointsSource } from "@/lib/rubric/commentPointsSource";
 
 export type { RubricCheckSubOption, RubricCheckDataWithOptions };
 // Re-export the single shared annotation component so existing importers (e.g. markdown-file-preview)
@@ -874,6 +875,12 @@ function LineActionPopup({ lineNumber, top, left, visible, close, file }: LineAc
         author: authorProfileId,
         released: review ? review.released : true,
         points: points ?? null,
+        points_source: rubricCommentPointsSource({
+          hasCheck: !!selectedCheckOption?.check,
+          checkPoints: selectedCheckOption?.check?.points,
+          points,
+          optionPoints: selectedSubOption?.points
+        }),
         submission_review_id: submissionReviewId ?? null,
         eventually_visible: selectedCheckOption?.check
           ? selectedCheckOption.check.student_visibility !== "never"

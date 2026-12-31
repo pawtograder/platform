@@ -9,7 +9,9 @@
  *     such, independent of the grading release;
  *   - a row with no code-walk review (no submission, or an assignment without a code-walk rubric)
  *     has count 0 and null booleans;
- *   - with two code-walk rubrics, the booleans are true only when every code walk satisfies them;
+ *   - an assignment holds one code-walk rubric: a second is refused (#1402,
+ *     rubrics_assignment_id_review_round_key). The view still requires every code walk to satisfy
+ *     the booleans, which matters only for legacy duplicates the index leaves out;
  *   - the view stays security_invoker: a student reads only their own row.
  *
  * Lives at tests/e2e/ root, NOT in a subdirectory, so playwright.config.ts's testIgnore does not
@@ -101,10 +103,9 @@ test.describe("submissions_with_grades_for_assignment_nice code-walk columns", (
   let assignmentId: number;
   let plainAssignmentId: number;
   let twoRubricAssignmentId: number;
+  let courseId: number;
   /** Code walks on the single-rubric assignment, one per submitting student [0..2]. */
   let codeWalkIds: number[];
-  /** The two code walks of student 0's submission on the two-rubric assignment. */
-  let twoRubricIds: number[];
   let gradingReviewIds: number[];
 
   test.beforeAll(async () => {
@@ -156,16 +157,11 @@ test.describe("submissions_with_grades_for_assignment_nice code-walk columns", (
 
     const twoRubric = await newAssignment("Two code walk rubrics assignment");
     twoRubricAssignmentId = twoRubric.id;
-    const twoRubricSubmission = await submit(twoRubric.id, students[0]);
-    const rubricA = await insertCodeWalkRubric(course.id, twoRubric.id, "Code Walk A");
-    const rubricB = await insertCodeWalkRubric(course.id, twoRubric.id, "Code Walk B");
-    twoRubricIds = [
-      await codeWalkReviewId(twoRubricSubmission.submission_id, rubricA),
-      await codeWalkReviewId(twoRubricSubmission.submission_id, rubricB)
-    ];
+    courseId = course.id;
+    await insertCodeWalkRubric(course.id, twoRubric.id, "Code Walk A");
 
     // Start from a known state: nothing complete, nothing released.
-    for (const id of [...codeWalkIds, ...twoRubricIds, ...gradingReviewIds]) {
+    for (const id of [...codeWalkIds, ...gradingReviewIds]) {
       await setReview(id, { completed: false, released: false }, instructor.private_profile_id);
     }
     instructorClient = await createAuthenticatedClient(instructor);
@@ -201,19 +197,25 @@ test.describe("submissions_with_grades_for_assignment_nice code-walk columns", (
     expect(plain.state).toEqual(NONE);
   });
 
-  test("with two code-walk rubrics, released and completed require every code walk", async () => {
-    const by = instructor.private_profile_id;
-    const read = async () =>
-      (await stateFor(instructorClient, twoRubricAssignmentId, students[0].private_profile_id)).state;
-
-    await setReview(twoRubricIds[0], { completed: true, released: true }, by);
-    expect(await read()).toEqual({ code_walk_review_count: 2, code_walk_completed: false, code_walk_released: false });
-
-    await setReview(twoRubricIds[1], { completed: true }, by);
-    expect(await read()).toEqual({ code_walk_review_count: 2, code_walk_completed: true, code_walk_released: false });
-
-    await setReview(twoRubricIds[1], { released: true }, by);
-    expect(await read()).toEqual({ code_walk_review_count: 2, code_walk_completed: true, code_walk_released: true });
+  test("a second code-walk rubric on the same assignment is refused (#1402)", async () => {
+    const { error } = await supabase
+      .from("rubrics")
+      .insert({
+        class_id: courseId,
+        assignment_id: twoRubricAssignmentId,
+        name: "Code Walk B",
+        review_round: "code-walk"
+      })
+      .select("id")
+      .single();
+    expect(error?.code).toBe("23505");
+    expect(error?.message).toContain("rubrics_assignment_id_review_round_key");
+    const { data: rubrics } = await supabase
+      .from("rubrics")
+      .select("name")
+      .eq("assignment_id", twoRubricAssignmentId)
+      .eq("review_round", "code-walk");
+    expect(rubrics).toEqual([{ name: "Code Walk A" }]);
   });
 
   test("a student reads only their own row", async () => {

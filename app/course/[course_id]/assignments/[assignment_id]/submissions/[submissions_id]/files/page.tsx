@@ -116,6 +116,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import { FaCheckCircle, FaColumns, FaDownload, FaEyeSlash, FaTimes, FaTimesCircle } from "react-icons/fa";
 import { Group, Panel, Separator as PanelSeparator } from "react-resizable-panels";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
+import { rubricCommentPointsSource } from "@/lib/rubric/commentPointsSource";
 
 // Module-stable style — `<Markdown>` is `memo`-wrapped (see
 // `components/ui/markdown.tsx`); inline literals defeat the memo.
@@ -946,6 +947,12 @@ function ArtifactCheckPopover({
                       author: profile_id,
                       released: releasedForWrite,
                       points: points ?? null,
+                      points_source: rubricCommentPointsSource({
+                        hasCheck: !!selectedCheckOption.check,
+                        checkPoints: selectedCheckOption.check?.points,
+                        points,
+                        optionPoints: selectedSubOption?.points
+                      }),
                       submission_review_id: finalSubmissionReviewId,
                       eventually_visible: eventuallyVisible,
                       regrade_request_id: null,

@@ -39,6 +39,7 @@ import {
   computeRubricPointsBreakdown,
   extractActiveItemKeys,
   findRemovedRubricCheckIds,
+  getLinkedRubricIdForRound,
   HydratedRubricToYamlRubric,
   MalformedReferencesError,
   maxPointsForCriterion,
@@ -46,6 +47,7 @@ import {
   NegativePointsError,
   parseDeletedRubricChecksReport,
   parseRubricCheckDeletionPreview,
+  pickPreferredRubricForRound,
   resolveRubricReferencesForSave,
   rubricCheckPathKey,
   sanitizeHydratedRubricPoints,
@@ -213,7 +215,7 @@ function hydrateRubricForReviewRoundFromController(
   controller: AssignmentController,
   reviewRound: NonNullable<HydratedRubric["review_round"]>
 ): HydratedRubric | undefined {
-  const rubric = controller.rubricsController.rows.find((r) => r.review_round === reviewRound);
+  const rubric = pickPreferredRubricForRound(controller.rubricsController.rows, controller.assignment, reviewRound);
   if (!rubric || rubric.review_round !== reviewRound) return undefined;
   return hydrateRubricTree(
     rubric as Omit<HydratedRubric, "rubric_parts">,
@@ -224,34 +226,19 @@ function hydrateRubricForReviewRoundFromController(
   );
 }
 
-type AssignmentRubricFkColumn = "grading_rubric_id" | "self_review_rubric_id" | "meta_grading_rubric_id";
-
-function assignmentRubricFkForRound(
-  reviewRound: NonNullable<HydratedRubric["review_round"]>
-): AssignmentRubricFkColumn | null {
-  switch (reviewRound) {
-    case "grading-review":
-      return "grading_rubric_id";
-    case "self-review":
-      return "self_review_rubric_id";
-    case "meta-grading-review":
-      return "meta_grading_rubric_id";
-    default:
-      return null;
-  }
-}
-
-/** Prefer the loaded rubric row, then the assignment FK column for this review round. */
+/** Prefer the canonical loaded rubric row (linked first, then oldest), then the assignment FK column for this review round. */
 function resolveExistingRubricIdForRound(
   assignment: Assignment | undefined,
   reviewRound: NonNullable<HydratedRubric["review_round"]>,
   hydratedRubrics: HydratedRubric[]
 ): number | undefined {
-  const fromList = hydratedRubrics.find((r) => r.review_round === reviewRound && r.id > 0)?.id;
+  const fromList = pickPreferredRubricForRound(
+    hydratedRubrics.filter((r) => r.id > 0),
+    assignment,
+    reviewRound
+  )?.id;
   if (fromList) return fromList;
-  const fkColumn = assignment ? assignmentRubricFkForRound(reviewRound) : null;
-  if (!fkColumn || !assignment) return undefined;
-  const fkId = assignment[fkColumn];
+  const fkId = getLinkedRubricIdForRound(assignment, reviewRound);
   return fkId && fkId > 0 ? fkId : undefined;
 }
 
@@ -1750,7 +1737,8 @@ function InnerRubricPage() {
       // "Invalid YAML".
       //
       // Blocking rather than absolutizing: update_rubric_full cascades a points change into every
-      // existing grading comment, so silently saving `-5` as `+5` rewrites grades that have already
+      // existing grading comment that took the check's fallback points (#1403: not those scored
+      // from an option or by hand), so silently saving `-5` as `+5` rewrites grades that have already
       // been issued — a 10-point swing the wrong way on every student who has that check. The CLI
       // path already rejects this (supabase/functions/_shared/rubricYaml.ts); the web save path
       // bypasses that validator, so the check has to exist here too.
@@ -1760,7 +1748,11 @@ function InnerRubricPage() {
 
       // Identify the existing rubric (if any) for this review round; the RPC
       // distinguishes update-vs-create from the `id` field in the payload.
-      const existingRubricForRound = allHydratedRubrics.find((r) => r.review_round === activeReviewRound && r.id > 0);
+      const existingRubricForRound = pickPreferredRubricForRound(
+        allHydratedRubrics.filter((r) => r.id > 0),
+        assignmentDetails,
+        activeReviewRound
+      );
       const resolvedExistingId = resolveExistingRubricIdForRound(
         assignmentDetails,
         activeReviewRound,

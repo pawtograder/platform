@@ -43,6 +43,7 @@ import {
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { configureMonacoWorkers } from "@/lib/monacoWorkers";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { rubricCommentPointsSource } from "@/lib/rubric/commentPointsSource";
 
 const Editor = dynamic(() => import("@monaco-editor/react").then((mod) => mod.default), {
   ssr: false,
@@ -358,6 +359,12 @@ const CodeFileMonaco = forwardRef<CodeFileHandle, CodeFileProps>(
           author: authorProfileId!,
           released: review?.released ?? true,
           points,
+          points_source: rubricCommentPointsSource({
+            hasCheck: true,
+            checkPoints: check.points,
+            points,
+            optionPoints: subOption?.points
+          }),
           submission_review_id: submissionReview.id,
           eventually_visible: check.student_visibility !== "never",
           regrade_request_id: null

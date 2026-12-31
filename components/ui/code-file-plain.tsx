@@ -25,6 +25,7 @@ import { Skeleton } from "./skeleton";
 import { toaster } from "./toaster";
 import { ReportBlock } from "@/components/bugReport/ReportBlock";
 import { getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
+import { rubricCommentPointsSource } from "@/lib/rubric/commentPointsSource";
 
 export type { CodeFileHandle, CodeFileProps };
 
@@ -171,6 +172,12 @@ const CodeFilePlain = forwardRef<CodeFileHandle, CodeFileProps>(
           author: authorProfileId!,
           released: review?.released ?? true,
           points,
+          points_source: rubricCommentPointsSource({
+            hasCheck: true,
+            checkPoints: check.points,
+            points,
+            optionPoints: subOption?.points
+          }),
           submission_review_id: submissionReview.id,
           eventually_visible: check.student_visibility !== "never",
           regrade_request_id: null
