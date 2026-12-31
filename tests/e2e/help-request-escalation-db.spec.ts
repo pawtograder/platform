@@ -434,4 +434,39 @@ test.describe("help request escalation RPCs", () => {
     expect(r.status).toBe("resolved");
     expect(r.check_in_expires_at).toBeNull();
   });
+
+  test("resolved_at comes from the database clock, matching the work session's ended_at", async () => {
+    const id = await freshRequest("in_progress");
+    // A browser clock 10 minutes fast. Before the stamp trigger this value was stored as-is and
+    // landed after the session's ended_at, which the wait-time calculation counted as a wait.
+    const fastClientClock = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const { error } = await studentClient
+      .from("help_requests")
+      .update({ status: "resolved", resolved_by: student.private_profile_id, resolved_at: fastClientClock })
+      .eq("id", id);
+    expect(error).toBeNull();
+
+    const r = await row(id);
+    expect(r.status).toBe("resolved");
+    expect(r.resolved_at).not.toBe(fastClientClock);
+    const { data: sessions, error: sessionsError } = await supabase
+      .from("help_request_work_sessions")
+      .select("ended_at")
+      .eq("help_request_id", id);
+    expect(sessionsError).toBeNull();
+    expect(sessions).toHaveLength(1);
+    expect(new Date(r.resolved_at!).getTime()).toBe(new Date(sessions![0].ended_at!).getTime());
+
+    // An update that is not a transition into resolved/closed keeps the written value, so a
+    // correction to an already-terminal row (the CLI's --force close) is not restamped.
+    const backdated = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const { error: closeError } = await supabase
+      .from("help_requests")
+      .update({ status: "closed", resolved_at: backdated })
+      .eq("id", id);
+    expect(closeError).toBeNull();
+    const closed = await row(id);
+    expect(closed.status).toBe("closed");
+    expect(new Date(closed.resolved_at!).getTime()).toBe(new Date(backdated).getTime());
+  });
 });

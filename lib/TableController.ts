@@ -882,6 +882,10 @@ export default class TableController<
   private _pendingOperations: BroadcastMessage[] = [];
   private _debounceTimeout: NodeJS.Timeout | null = null;
   private _isProcessingBatch: boolean = false;
+  // Eviction predicates registered while a batch flush is already in flight, so an async
+  // refetch or later sub-batch in the same flush cannot restore rows evicted mid-flight.
+  private _inFlightEvictionRowPredicates: Array<(row: PossiblyTentativeResult<ResultOne>) => boolean> = [];
+  private _inFlightEvictionPendingPredicates: Array<(message: BroadcastMessage) => boolean> = [];
   /** Tracks the maximum updated_at timestamp (ms) of rows currently loaded. Used for incremental refetches. */
   private _maxUpdatedAtMs: number | null = null;
   /**
@@ -1055,6 +1059,32 @@ export default class TableController<
       return;
     }
 
+    // Fast-path envelope filter: when a broadcast carries top-level routing metadata (e.g.
+    // help_request_id, class_id, submission_id) that contradicts a record-based realtimeFilter
+    // and the row is not currently cached here, drop it before enqueueing so ID-only broadcasts
+    // for unrelated tickets/scopes do not fan out into redundant per-controller refetches.
+    if (
+      message.type !== "gradebook_row_recalc_state" &&
+      this._realtimeFilter &&
+      typeof this._realtimeFilter !== "function"
+    ) {
+      const candidateId = (message.row_id ?? idOnlyRowId(message.data)) as IDType | undefined;
+      const isHeld = candidateId !== undefined && this._rowsById.has(candidateId);
+      if (!isHeld) {
+        const envelope = message as unknown as Record<string, unknown>;
+        for (const [key, expected] of Object.entries(this._realtimeFilter)) {
+          if (expected === undefined) continue;
+          const actual = envelope[key];
+          if (actual === undefined || actual === null) continue;
+          if (Array.isArray(expected)) {
+            if (!expected.includes(actual)) return;
+          } else if (actual !== expected) {
+            return;
+          }
+        }
+      }
+    }
+
     // Handle bulk operations (BULK_UPDATE or large INSERT/DELETE) immediately
     // These already represent batched operations from statement-level triggers
     if (
@@ -1113,6 +1143,8 @@ export default class TableController<
 
     // Set processing flag and take snapshot of pending operations
     this._isProcessingBatch = true;
+    this._inFlightEvictionRowPredicates = [];
+    this._inFlightEvictionPendingPredicates = [];
     const operations = [...this._pendingOperations];
     this._pendingOperations = [];
     this._debounceTimeout = null;
@@ -1150,27 +1182,40 @@ export default class TableController<
 
     // Process batches in chronological order, awaiting each batch to complete
     // before moving to the next to prevent race conditions
-    for (const batch of batches) {
-      try {
-        switch (batch.type) {
-          case "INSERT":
-            await this._handleInsertBatch(batch.messages);
-            break;
-          case "UPDATE":
-            await this._handleUpdateBatch(batch.messages);
-            break;
-          case "DELETE":
-            await this._handleDeleteBatch(batch.messages);
-            break;
+    try {
+      for (const batch of batches) {
+        const remainingMessages =
+          this._inFlightEvictionPendingPredicates.length === 0
+            ? batch.messages
+            : batch.messages.filter(
+                (msg) => !this._inFlightEvictionPendingPredicates.some((predicate) => predicate(msg))
+              );
+        if (remainingMessages.length === 0) {
+          continue;
         }
-      } catch (error) {
-        // Log error but continue processing remaining batches
-        Sentry.captureException(error);
+        try {
+          switch (batch.type) {
+            case "INSERT":
+              await this._handleInsertBatch(remainingMessages);
+              break;
+            case "UPDATE":
+              await this._handleUpdateBatch(remainingMessages);
+              break;
+            case "DELETE":
+              await this._handleDeleteBatch(remainingMessages);
+              break;
+          }
+        } catch (error) {
+          // Log error but continue processing remaining batches
+          Sentry.captureException(error);
+        }
       }
+    } finally {
+      // Clear processing flag and in-flight eviction guards
+      this._inFlightEvictionRowPredicates = [];
+      this._inFlightEvictionPendingPredicates = [];
+      this._isProcessingBatch = false;
     }
-
-    // Clear processing flag
-    this._isProcessingBatch = false;
 
     // If more operations arrived while we were processing, schedule another batch
     if (this._pendingOperations.length > 0) {
@@ -2236,6 +2281,8 @@ export default class TableController<
     this._lastChannelStates.clear();
     this._channelsCompletedInitialConnection.clear();
     this._pendingOperations = [];
+    this._inFlightEvictionRowPredicates = [];
+    this._inFlightEvictionPendingPredicates = [];
     this._isProcessingBatch = false;
   }
 
@@ -2273,7 +2320,11 @@ export default class TableController<
     if (idsToRefetch.length > 0) {
       try {
         const refetchedRows = await this._refetchRowsByIds(idsToRefetch);
+        if (this._closed) return;
         for (const [id, row] of refetchedRows) {
+          if (this._inFlightEvictionRowPredicates.some((p) => p(row as PossiblyTentativeResult<ResultOne>))) {
+            continue;
+          }
           if (!this._rows.find((r) => (r as ResultOne & { id: IDType }).id === id)) {
             // Check if the fetched row matches our realtime filter
             if (this._matchesRealtimeFilter(row as unknown as Record<string, unknown>)) {
@@ -2346,6 +2397,7 @@ export default class TableController<
       try {
         const queriedIds = new Set<IDType>();
         const refetchedRows = await this._refetchRowsByIds(idsToRefetch, queriedIds);
+        if (this._closed) return;
         // A successful refetch that returns nothing means the row is no longer visible to this
         // user (e.g. a public help request made private, which non-participants receive as an
         // ID-only payload). Failed batches are not in queriedIds, so errors never evict.
@@ -2355,6 +2407,12 @@ export default class TableController<
           }
         }
         for (const [id, row] of refetchedRows) {
+          if (this._inFlightEvictionRowPredicates.some((p) => p(row as PossiblyTentativeResult<ResultOne>))) {
+            if (this._rows.some((r) => (r as ResultOne & { id: IDType }).id === id)) {
+              this._removeRow(id);
+            }
+            continue;
+          }
           const existingRow = this._rows.find((r) => (r as ResultOne & { id: IDType }).id === id);
           const matchesFilter = this._matchesRealtimeFilter(row as unknown as Record<string, unknown>);
 
@@ -3357,6 +3415,67 @@ export default class TableController<
           for (const l of listListeners) l(matched);
         }
       }
+    }
+  }
+
+  private _shouldDropEvictedMessage(
+    message: BroadcastMessage,
+    evictedIds: Set<IDType>,
+    rowPredicate: (row: PossiblyTentativeResult<ResultOne>) => boolean,
+    pendingPredicate?: (message: BroadcastMessage) => boolean
+  ): boolean {
+    if (pendingPredicate?.(message)) {
+      return true;
+    }
+    if (message.type === "gradebook_row_recalc_state") {
+      return false;
+    }
+    const idOnly = idOnlyRowId(message.data);
+    if (message.data && idOnly === undefined && rowPredicate(message.data as PossiblyTentativeResult<ResultOne>)) {
+      return true;
+    }
+    const rowId = (message.row_id ?? idOnly) as IDType | undefined;
+    if (rowId !== undefined && evictedIds.has(rowId)) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Evict cached rows matching `predicate` locally without issuing a database delete
+   * (e.g. purging related child rows when a parent help request becomes private under RLS).
+   * Also drops matching queued entries from `_pendingOperations` and guards any in-flight
+   * batch flush so a debounced broadcast cannot restore evicted rows after eviction.
+   */
+  evictMatching(
+    predicate: (row: PossiblyTentativeResult<ResultOne>) => boolean,
+    pendingPredicate?: (message: BroadcastMessage) => boolean
+  ): void {
+    if (this._closed) {
+      return;
+    }
+    const idsToEvict = this._rows.filter((row) => predicate(row)).map((row) => (row as ResultOne & { id: IDType }).id);
+    const evictedIds = new Set<IDType>(idsToEvict);
+
+    if (this._pendingOperations.length > 0) {
+      this._pendingOperations = this._pendingOperations.filter(
+        (op) => !this._shouldDropEvictedMessage(op, evictedIds, predicate, pendingPredicate)
+      );
+      if (this._pendingOperations.length === 0 && this._debounceTimeout) {
+        clearTimeout(this._debounceTimeout);
+        this._debounceTimeout = null;
+      }
+    }
+
+    if (this._isProcessingBatch) {
+      this._inFlightEvictionRowPredicates.push(predicate);
+      this._inFlightEvictionPendingPredicates.push((msg) =>
+        this._shouldDropEvictedMessage(msg, evictedIds, predicate, pendingPredicate)
+      );
+    }
+
+    for (const id of idsToEvict) {
+      this._removeRow(id);
     }
   }
 

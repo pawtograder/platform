@@ -46,4 +46,33 @@ export const PopoverFooter = ChakraPopover.Footer;
 export const PopoverHeader = ChakraPopover.Header;
 export const PopoverRoot = ChakraPopover.Root;
 export const PopoverBody = ChakraPopover.Body;
-export const PopoverTrigger = ChakraPopover.Trigger;
+
+/**
+ * Keeps focus on the trigger through mousedown, so one click opens the popover in Safari (#1231).
+ *
+ * In Safari, Zag's trigger focuses itself on pointerdown. On macOS a <button> is not
+ * mouse-focusable, so WebKit's mousedown default then moves focus to the nearest focusable
+ * ancestor, the <main tabIndex={-1}> landmark, and scrolls that into view. The button moves out
+ * from under the pointer, mouseup lands on another element, and no click fires. The second click
+ * works only because main is already in view by then. Preventing the mousedown default stops the
+ * focus move and the scroll, and focusing the trigger here (without scrolling) gives every browser
+ * the same focus to restore when the popover closes.
+ */
+export const PopoverTrigger = React.forwardRef<HTMLButtonElement, ChakraPopover.TriggerProps>(function PopoverTrigger(
+  { onMouseDown, ...props },
+  ref
+) {
+  return (
+    <ChakraPopover.Trigger
+      ref={ref}
+      {...props}
+      onMouseDown={(event) => {
+        onMouseDown?.(event);
+        const trigger = event.currentTarget;
+        if (event.defaultPrevented || event.button !== 0) return;
+        event.preventDefault();
+        trigger.focus({ preventScroll: true });
+      }}
+    />
+  );
+});
