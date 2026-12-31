@@ -16,6 +16,22 @@ import { useAssignmentController } from "@/hooks/useAssignment";
 import { useStaffErrorRole } from "@/hooks/useStaffErrorRole";
 import { ErrorAudienceRole, getUserFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 
+export const REGRESSION_TEST_UNIQUE_CONSTRAINT = "autograder_regression_test_autograder_id_repository_key";
+
+/**
+ * Whether a refine/Supabase error is a Postgres unique violation (23505). refine's Supabase data
+ * provider rejects with the PostgrestError's fields plus `statusCode: parseInt(code)`.
+ * When `constraintName` is given, also requires the error message to name that constraint so
+ * unrelated unique violations are not misclassified.
+ */
+export function isUniqueViolation(error: unknown, constraintName?: string): boolean {
+  if (!error || typeof error !== "object") return false;
+  const { code, statusCode, message } = error as { code?: unknown; statusCode?: unknown; message?: unknown };
+  if (code !== "23505" && statusCode !== 23505) return false;
+  if (constraintName === undefined) return true;
+  return typeof message === "string" && message.includes(`"${constraintName}"`);
+}
+
 // Type guard to check if a unit is a mutation test unit
 export function isMutationTestUnit(unit: GradedUnit): unit is MutationTestUnit {
   return "locations" in unit;
@@ -221,8 +237,9 @@ export default function AutograderConfiguration({ graderRepo }: { graderRepo: st
     filters: [{ field: "assignment_id", operator: "eq", value: Number(assignment_id) }]
   });
   // `isError` is true while the latest load of this list failed, including a failed refetch that
-  // kept the old rows. Save is off then: there is no unique constraint on (autograder_id,
-  // repository), so a Save computed from an out-of-date list can insert the same row twice (#1248).
+  // kept the old rows. Save is off then, so a Save is never computed from an out-of-date list
+  // (#1248). The database also refuses a second (autograder_id, repository) row (#1276), and
+  // Save treats that refusal as "already added".
   const {
     data: regressionTestRepos,
     isLoading: regressionTestReposLoading,
@@ -326,7 +343,28 @@ export default function AutograderConfiguration({ graderRepo }: { graderRepo: st
       ),
       ...(deletions ?? []).map((id) => deleteRegressionTest({ resource: "autograder_regression_test", id: id }))
     ]);
-    const failures = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+    // Another tab (or a retry) already added the repository: the unique constraint on
+    // (autograder_id, repository) refuses the insert with 23505 (#1276). The row the user asked
+    // for exists, so that is not a failure. The reload below shows it.
+    const alreadyAdded: PromiseRejectedResult[] = [];
+    const failures: PromiseRejectedResult[] = [];
+    results.forEach((result, index) => {
+      if (result.status !== "rejected") return;
+      const isAddition = index < additions.length;
+      (isAddition && isUniqueViolation(result.reason, REGRESSION_TEST_UNIQUE_CONSTRAINT)
+        ? alreadyAdded
+        : failures
+      ).push(result);
+    });
+    if (alreadyAdded.length > 0) {
+      toaster.info({
+        title:
+          alreadyAdded.length === 1
+            ? "That repository was already added"
+            : `${alreadyAdded.length} repositories were already added`,
+        description: "Another tab saved it first. The list below shows the saved regression tests."
+      });
+    }
     if (failures.length > 0) {
       toaster.error({
         title:

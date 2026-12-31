@@ -1,4 +1,7 @@
 /**
+ * #1276: the database refuses a duplicate (autograder_id, repository) row with 23505, and Save
+ * treats that as "already added" rather than a failure.
+ *
  * #1248: after saving regression tests, a failed list refresh is reported and Save stays off
  * until the list reloads, so a retry can't insert the same (autograder_id, repository) row twice.
  *
@@ -7,7 +10,10 @@
  */
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { ChakraProvider, defaultSystem } from "@chakra-ui/react";
-import AutograderConfiguration from "@/components/ui/autograder-configuration";
+import AutograderConfiguration, {
+  isUniqueViolation,
+  REGRESSION_TEST_UNIQUE_CONSTRAINT
+} from "@/components/ui/autograder-configuration";
 import { toaster } from "@/components/ui/toaster";
 
 type Row = { id: number; autograder_id: number; repository: string };
@@ -26,7 +32,7 @@ const mockList = {
   },
   snapshot: () => mockList.state
 };
-const mockRepos = { data: [{ repository: "org/student-a" }] };
+const mockRepos = { data: [{ repository: "org/student-a" }, { repository: "org/student-b" }] };
 const mockCreate = jest.fn();
 const mockRefetch = jest.fn();
 
@@ -54,7 +60,7 @@ jest.mock("next/navigation", () => ({ useParams: () => ({ course_id: "1", assign
 jest.mock("@/hooks/useAssignment", () => ({ useAssignmentController: () => ({ assignment: undefined }) }));
 jest.mock("@/lib/edgeFunctions", () => ({ repositoryGetFile: jest.fn() }));
 jest.mock("@/utils/supabase/client", () => ({ createClient: () => ({}) }));
-jest.mock("@/components/ui/toaster", () => ({ toaster: { error: jest.fn(), success: jest.fn() } }));
+jest.mock("@/components/ui/toaster", () => ({ toaster: { error: jest.fn(), success: jest.fn(), info: jest.fn() } }));
 jest.mock("@/hooks/useStaffErrorRole", () => ({ useStaffErrorRole: () => "instructor" }));
 
 const SAVED_ROW: Row = { id: 1, autograder_id: 5, repository: "org/student-a" };
@@ -110,6 +116,130 @@ beforeEach(() => {
   mockCreate.mockReset().mockResolvedValue({ data: SAVED_ROW });
   mockRefetch.mockReset();
   jest.mocked(toaster.error).mockClear();
+  jest.mocked(toaster.info).mockClear();
+});
+
+/** How refine's Supabase data provider rejects a unique violation: PostgrestError fields + statusCode. */
+const UNIQUE_VIOLATION = {
+  code: "23505",
+  statusCode: 23505,
+  message: 'duplicate key value violates unique constraint "autograder_regression_test_autograder_id_repository_key"',
+  details: "Key (autograder_id, repository)=(5, org/student-a) already exists.",
+  hint: null
+};
+const ROW_B: Row = { id: 2, autograder_id: 5, repository: "org/student-b" };
+
+describe("isUniqueViolation", () => {
+  it("recognizes 23505 by code or by refine's statusCode", () => {
+    expect(isUniqueViolation(UNIQUE_VIOLATION)).toBe(true);
+    expect(isUniqueViolation({ code: "23505" })).toBe(true);
+    expect(isUniqueViolation({ statusCode: 23505 })).toBe(true);
+  });
+
+  it("narrows to a specific constraint name when provided", () => {
+    expect(isUniqueViolation(UNIQUE_VIOLATION, REGRESSION_TEST_UNIQUE_CONSTRAINT)).toBe(true);
+    expect(
+      isUniqueViolation(
+        {
+          code: "23505",
+          statusCode: 23505,
+          message: 'duplicate key value violates unique constraint "autograder_regression_test_pkey"'
+        },
+        REGRESSION_TEST_UNIQUE_CONSTRAINT
+      )
+    ).toBe(false);
+    expect(isUniqueViolation({ code: "23505" }, REGRESSION_TEST_UNIQUE_CONSTRAINT)).toBe(false);
+  });
+
+  it("rejects other errors", () => {
+    expect(isUniqueViolation({ code: "23503", statusCode: 23503 })).toBe(false);
+    expect(isUniqueViolation({ code: "42501" })).toBe(false);
+    expect(isUniqueViolation(new Error("Failed to fetch"))).toBe(false);
+    expect(isUniqueViolation(null)).toBe(false);
+    expect(isUniqueViolation("23505")).toBe(false);
+  });
+});
+
+describe("saving a regression test another tab already added (#1276)", () => {
+  it("treats a 23505 on insert as already added: no error, an info toast, and a reload", async () => {
+    mockCreate.mockReset().mockRejectedValue(UNIQUE_VIOLATION);
+    mockRefetch.mockImplementation(refetchReturning([SAVED_ROW]));
+    renderConfig();
+
+    await click(screen.getByText("org/student-a"));
+    await click(saveButton());
+
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+    expect(toaster.error).not.toHaveBeenCalled();
+    expect(toaster.info).toHaveBeenCalledWith(expect.objectContaining({ title: "That repository was already added" }));
+    expect(mockRefetch).toHaveBeenCalledTimes(1);
+    expect(saveButton()).toBeEnabled();
+
+    // The reloaded list holds the row, so saving again inserts nothing.
+    await click(saveButton());
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("still reports a real failure alongside an already-added repository", async () => {
+    const networkError = { message: "TypeError: Failed to fetch", code: "" };
+    mockCreate
+      .mockReset()
+      .mockImplementation(({ values }: { values: { repository: string } }) =>
+        Promise.reject(values.repository === "org/student-a" ? UNIQUE_VIOLATION : networkError)
+      );
+    mockRefetch.mockImplementation(refetchReturning([SAVED_ROW]));
+    renderConfig();
+
+    await click(screen.getByText("org/student-a"));
+    await click(screen.getByText("org/student-b"));
+    await click(saveButton());
+
+    expect(mockCreate).toHaveBeenCalledTimes(2);
+    expect(toaster.info).toHaveBeenCalledWith(expect.objectContaining({ title: "That repository was already added" }));
+    expect(toaster.error).toHaveBeenCalledTimes(1);
+    expect(toaster.error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Failed to save a regression test change",
+        description: "TypeError: Failed to fetch"
+      })
+    );
+  });
+
+  it("counts several already-added repositories in one toast", async () => {
+    mockCreate.mockReset().mockRejectedValue(UNIQUE_VIOLATION);
+    mockRefetch.mockImplementation(refetchReturning([SAVED_ROW, ROW_B]));
+    renderConfig();
+
+    await click(screen.getByText("org/student-a"));
+    await click(screen.getByText("org/student-b"));
+    await click(saveButton());
+
+    expect(toaster.error).not.toHaveBeenCalled();
+    expect(toaster.info).toHaveBeenCalledWith(expect.objectContaining({ title: "2 repositories were already added" }));
+  });
+
+  it("reports an unrelated 23505 constraint violation as an error rather than already added", async () => {
+    const unrelatedUniqueViolation = {
+      code: "23505",
+      statusCode: 23505,
+      message: 'duplicate key value violates unique constraint "autograder_regression_test_pkey"'
+    };
+    mockCreate.mockReset().mockRejectedValue(unrelatedUniqueViolation);
+    mockRefetch.mockImplementation(refetchReturning([]));
+    renderConfig();
+
+    await click(screen.getByText("org/student-a"));
+    await click(saveButton());
+
+    expect(toaster.info).not.toHaveBeenCalled();
+    expect(toaster.error).toHaveBeenCalledTimes(1);
+    expect(toaster.error).toHaveBeenCalledWith(
+      expect.objectContaining({
+        title: "Failed to save a regression test change",
+        description: "This was already saved or conflicts with existing data. Refresh the page and try again."
+      })
+    );
+  });
 });
 
 describe("saving regression tests", () => {
