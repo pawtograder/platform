@@ -212,12 +212,12 @@ export default function BulkModifyGroup({
             </Dialog.Body>
             <Dialog.Footer>
               <Flex gap="var(--chakra-spacing-3)">
-                <Dialog.CloseTrigger asChild>
+                <Dialog.ActionTrigger asChild>
                   <Button variant="outline" colorPalette={"gray"}>
                     Cancel
                   </Button>
-                </Dialog.CloseTrigger>
-                <Dialog.CloseTrigger asChild>
+                </Dialog.ActionTrigger>
+                <Dialog.ActionTrigger asChild>
                   <Button
                     colorPalette={"green"}
                     disabled={(selectedMembers.length == 0 && membersToRemove.length == 0) || groupToMod == null}
@@ -249,7 +249,7 @@ export default function BulkModifyGroup({
                     {" "}
                     Stage changes
                   </Button>
-                </Dialog.CloseTrigger>
+                </Dialog.ActionTrigger>
               </Flex>
             </Dialog.Footer>
           </Dialog.Content>

@@ -1186,7 +1186,7 @@ function TableByStudents({
                                 </NativeSelect.Root>
 
                                 <Dialog.Footer>
-                                  <Dialog.CloseTrigger as="div">
+                                  <Dialog.ActionTrigger asChild>
                                     <Button
                                       colorPalette={"red"}
                                       variant="surface"
@@ -1196,8 +1196,8 @@ function TableByStudents({
                                     >
                                       Cancel
                                     </Button>
-                                  </Dialog.CloseTrigger>
-                                  <Dialog.CloseTrigger as="div">
+                                  </Dialog.ActionTrigger>
+                                  <Dialog.ActionTrigger asChild>
                                     <Button
                                       colorPalette={"green"}
                                       onClick={() => {
@@ -1235,7 +1235,7 @@ function TableByStudents({
                                     >
                                       Stage Changes
                                     </Button>
-                                  </Dialog.CloseTrigger>
+                                  </Dialog.ActionTrigger>
                                 </Dialog.Footer>
                               </Dialog.Body>
                             </Dialog.Content>

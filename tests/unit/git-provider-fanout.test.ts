@@ -3,6 +3,10 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { TZDate } from "@date-fns/tz";
+import {
+  groupFullForApprovalMessage,
+  parseApproveJoinRequestResult
+} from "@/supabase/functions/assignment-group-join/groupCapacity";
 
 const runtime = { REQUEST_SCOPED_AUTH_OPTIONS: {}, Deno: { env: { get: () => "test" } } };
 
@@ -354,18 +358,24 @@ test.each(["github", "forgejo"])(
       }
     };
     const members = [{ profiles: { user_roles: { users: { github_username: "student" } } } }];
+    const rpc = jest.fn(async () => ({ data: { ok: true, member_id: 99 }, error: null }));
     const client = {
       from: (table: string) =>
         table === "assignment_group_join_request"
           ? query(request)
-          : query(members, { insert: async () => ({ error: null }) })
+          : query(members, { insert: async () => ({ error: null }) }),
+      rpc
     };
     const enqueueSyncRepoPermissions = jest.fn();
     const invoke = handler("assignment-group-approve-request", "handleAssignmentGroupApproveRequest", {
       createClient: () => client,
       ...runtime,
       TZDate,
+      IllegalArgumentError: Error,
       SecurityError: Error,
+      UserVisibleError: Error,
+      groupFullForApprovalMessage,
+      parseApproveJoinRequestResult,
       enqueueSyncRepoPermissions,
       assertUserIsInCourse: async () => ({
         enrollment: { private_profile_id: "student", classes: { time_zone: "UTC" } }
@@ -376,6 +386,11 @@ test.each(["github", "forgejo"])(
     await expect(
       invoke({ headers: new Map(), json: async () => ({ join_request_id: 1, course_id: 1 }) })
     ).resolves.toEqual({ message: "Join request approved for group group-a" });
+    expect(rpc).toHaveBeenCalledWith("approve_assignment_group_join_request", {
+      p_join_request_id: 1,
+      p_class_id: 1,
+      p_decision_maker: "student"
+    });
     expect(enqueueSyncRepoPermissions).toHaveBeenCalledTimes(provider === "github" ? 1 : 0);
   }
 );
