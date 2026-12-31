@@ -15,12 +15,14 @@ import { useSubmission } from "@/hooks/useSubmission";
 import { RubricCheck as RubricCheckType } from "@/utils/supabase/DatabaseTypes";
 import { createClient } from "@/utils/supabase/client";
 import { Box, Button, Text, VStack } from "@chakra-ui/react";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useMemo, useRef, useState, type CSSProperties } from "react";
 import { getStudentFacingErrorMessage } from "@/lib/studentFacingErrorMessages";
 import { toaster } from "@/components/ui/toaster";
 import { Alert } from "@/components/ui/alert";
 import { format, formatDistanceToNow } from "date-fns";
 import RegradeRequestWrapper from "@/components/ui/regrade-request-wrapper";
+import { useScrollToHashTarget } from "@/hooks/useScrollToHashTarget";
+import { regradeRequestAnchorId } from "@/lib/regradeRequestLinks";
 
 const RUBRIC_DESCRIPTION_STYLE: CSSProperties = { fontSize: "0.8rem" };
 
@@ -53,21 +55,10 @@ export default function RequestRegradeForCheckDialog({
   const isGroupSubmission = submission.assignment_group_id !== null;
 
   // Auto-scroll when deep-linking to this regrade request
-  useEffect(() => {
-    if (bareCheckRegradeRequest?.id && boxRef.current) {
-      const hash = window.location.hash;
-      const targetId = `#regrade-request-${bareCheckRegradeRequest.id}`;
-
-      if (hash === targetId) {
-        setTimeout(() => {
-          boxRef.current?.scrollIntoView({
-            behavior: "smooth",
-            block: "center"
-          });
-        }, 100);
-      }
-    }
-  }, [bareCheckRegradeRequest?.id]);
+  useScrollToHashTarget(
+    bareCheckRegradeRequest?.id ? regradeRequestAnchorId(bareCheckRegradeRequest.id) : undefined,
+    boxRef
+  );
 
   // Calculate regrade deadline status
   const regradeDeadlineInfo = useMemo(() => {
@@ -122,7 +113,7 @@ export default function RequestRegradeForCheckDialog({
 
   if (bareCheckRegradeRequest) {
     return (
-      <Box ref={boxRef} id={`regrade-request-${bareCheckRegradeRequest.id}`} pl={2} pb={2} w="100%">
+      <Box ref={boxRef} id={regradeRequestAnchorId(bareCheckRegradeRequest.id)} pl={2} pb={2} w="100%">
         <RegradeRequestWrapper regradeRequestId={bareCheckRegradeRequest.id}>
           <Box border="1px solid" borderColor="border.emphasized" borderRadius="md" p={1} w="100%" fontSize="sm">
             {check && (

@@ -1,10 +1,14 @@
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   useAssignmentController,
   useMyReviewAssignments,
+  useRegradeRequest,
   useReviewAssignment,
+  useReviewAssignmentRubricParts,
+  useRubricCheck,
   useRubricChecksByRubric,
+  useRubricCriteria,
   useRubricCriteriaByRubric,
   useRubricById,
   useRubricParts,
@@ -17,6 +21,7 @@ import {
   useSubmissionReviews,
   useWritableSubmissionReviews
 } from "./useSubmission";
+import { useIsOrphanedRegradeRequest, useRegradeRequestRubricCheckId } from "@/hooks/useOrphanedRegradeRequest";
 import { useNavigationProgress } from "@/components/ui/navigation-progress";
 import { useCapabilityOnceLoaded, useIsGraderOrInstructor } from "@/hooks/useClassProfiles";
 import { useAssignmentGroupWithMembersLoadState } from "@/hooks/useCourseController";
@@ -27,6 +32,7 @@ import {
   unassignedAssignToStudentParts
 } from "@/lib/rubricGradingCompletion";
 import { ignoreAssignedReviewParams, RETURN_REVIEW_ASSIGNMENT_PARAM } from "@/lib/ignoreAssignedReviewParams";
+import { isRegradeRequestOutsideReviewAssignment, parseRegradeRequestIdFromHash } from "@/lib/regradeRequestLinks";
 
 export type SubmissionReviewContextType = {
   activeReviewAssignmentId: number | undefined;
@@ -77,6 +83,101 @@ export function useScrollToExamQuestion() {
   };
 }
 
+/**
+ * Mounted only when the URL targets `#regrade-request-<id>` while a review assignment is active.
+ * If that assignment is limited to other rubric parts of the same rubric (so `rubric-sidebar`
+ * would hide the target anchor), widens the URL to Full Rubric via `ignore_review=true` while
+ * remembering the assignment for the one-click Return button.
+ */
+function RegradeHashReviewScopeGuard({
+  regradeRequestId,
+  submissionId,
+  activeReviewAssignment,
+  myAssignedReviews,
+  isReady,
+  pathname,
+  searchParams,
+  wideningRef
+}: {
+  regradeRequestId: number;
+  submissionId: number;
+  activeReviewAssignment: {
+    id: number;
+    rubric_id: number;
+    completed_at: string | null;
+    submission_review_id?: number | null;
+  };
+  myAssignedReviews: readonly {
+    id: number;
+    rubric_id: number;
+    completed_at: string | null;
+    submission_review_id?: number | null;
+  }[];
+  isReady: boolean;
+  pathname: string;
+  searchParams: ReturnType<typeof useSearchParams>;
+  wideningRef: React.MutableRefObject<boolean>;
+}) {
+  const router = useRouter();
+  const regradeRequest = useRegradeRequest(regradeRequestId);
+  // Guard every hop against stale intermediate values from `useTableControllerValueById` across renders.
+  const targetRequest =
+    regradeRequest?.id === regradeRequestId && regradeRequest.submission_id === submissionId
+      ? regradeRequest
+      : undefined;
+  const isOrphaned = useIsOrphanedRegradeRequest(targetRequest);
+  const resolvedCheckId = useRegradeRequestRubricCheckId(targetRequest);
+  const rubricCheckRaw = useRubricCheck(resolvedCheckId);
+  const rubricCheck = resolvedCheckId != null && rubricCheckRaw?.id === resolvedCheckId ? rubricCheckRaw : undefined;
+  const rubricCriteriaRaw = useRubricCriteria(rubricCheck?.rubric_criteria_id);
+  const rubricCriteria =
+    rubricCheck?.rubric_criteria_id != null && rubricCriteriaRaw?.id === rubricCheck.rubric_criteria_id
+      ? rubricCriteriaRaw
+      : undefined;
+  const assignedRubricParts = useReviewAssignmentRubricParts(activeReviewAssignment.id);
+  const matchingAssignedPartIds = assignedRubricParts
+    .filter((part) => part.review_assignment_id === activeReviewAssignment.id)
+    .map((part) => part.rubric_part_id);
+
+  const shouldWiden =
+    isReady &&
+    !isOrphaned &&
+    isRegradeRequestOutsideReviewAssignment({
+      reviewAssignmentRubricId: activeReviewAssignment.rubric_id,
+      assignedRubricPartIds: matchingAssignedPartIds,
+      checkRubricId: rubricCheck?.rubric_id,
+      checkRubricPartId: rubricCriteria?.rubric_part_id
+    });
+
+  useEffect(() => {
+    if (!shouldWiden || parseRegradeRequestIdFromHash(window.location.hash) !== regradeRequestId) {
+      wideningRef.current = false;
+      return;
+    }
+    wideningRef.current = true;
+    const nextParams = ignoreAssignedReviewParams(new URLSearchParams(searchParams.toString()), true, {
+      activeReviewAssignmentId: activeReviewAssignment.id,
+      myAssignedReviews
+    });
+    const qs = nextParams.toString();
+    router.replace(`${qs ? `${pathname}?${qs}` : pathname}${window.location.hash}`);
+    return () => {
+      wideningRef.current = false;
+    };
+  }, [
+    shouldWiden,
+    regradeRequestId,
+    activeReviewAssignment.id,
+    myAssignedReviews,
+    pathname,
+    searchParams,
+    router,
+    wideningRef
+  ]);
+
+  return null;
+}
+
 export function SubmissionReviewProvider({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
@@ -96,7 +197,18 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
   const [scrollToExamQuestionId, setScrollToExamQuestionId] = useState<number | undefined>(undefined);
   const [clientActiveRubricId, setClientActiveRubricId] = useState<number | undefined>(undefined);
   const [staffSelfReviewEditUnlocked, setStaffSelfReviewEditUnlocked] = useState<boolean>(false);
+  const [, setHashChangeVersion] = useState(0);
+  const wideningForRegradeHashRef = useRef(false);
   const { startNavigation } = useNavigationProgress();
+
+  useEffect(() => {
+    const onHashChange = () => setHashChangeVersion((v) => v + 1);
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  const hashRegradeRequestId =
+    typeof window === "undefined" ? null : parseRegradeRequestIdFromHash(window.location.hash);
 
   // Reset the self-review edit unlock whenever navigating to a different submission so an override
   // on one student's self-review never carries over to another student's submission (#1029).
@@ -145,8 +257,9 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
         changed = true;
       } else {
         // If we have an active review assignment but no URL parameter for it,
-        // add it to the URL to ensure the state is properly reflected
-        if (!reviewAssignmentIdParam && !ignoreReviewParam) {
+        // add it to the URL to ensure the state is properly reflected — unless
+        // RegradeHashReviewScopeGuard just widened to Full Rubric for a hidden regrade target.
+        if (!reviewAssignmentIdParam && !ignoreReviewParam && !wideningForRegradeHashRef.current) {
           params.set("review_assignment_id", String(activeReviewAssignmentId));
           changed = true;
         }
@@ -193,7 +306,9 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
 
     if (changed) {
       const qs = params.toString();
-      router.replace(qs ? `${pathname}?${qs}` : pathname);
+      // Keep the fragment: a `/files#regrade-request-<id>` deep link must survive the auto-selection
+      // of an incomplete review assignment, or the rubric never scrolls to the request (#985).
+      router.replace(`${qs ? `${pathname}?${qs}` : pathname}${window.location.hash}`);
     }
   }, [
     activeReviewAssignmentId,
@@ -393,7 +508,32 @@ export function SubmissionReviewProvider({ children }: { children: React.ReactNo
     lockedStaffSelfReviewIds
   };
 
-  return <SubmissionReviewContext.Provider value={value}>{children}</SubmissionReviewContext.Provider>;
+  const activeReviewAssignmentForGuard = useMemo(
+    () =>
+      activeReviewAssignmentId !== undefined
+        ? myAssignedReviews.find((ra) => ra.id === activeReviewAssignmentId)
+        : undefined,
+    [activeReviewAssignmentId, myAssignedReviews]
+  );
+
+  return (
+    <SubmissionReviewContext.Provider value={value}>
+      {hashRegradeRequestId !== null && activeReviewAssignmentForGuard && submission?.id != null && (
+        <RegradeHashReviewScopeGuard
+          key={`${hashRegradeRequestId}:${activeReviewAssignmentForGuard.id}`}
+          regradeRequestId={hashRegradeRequestId}
+          submissionId={submission.id}
+          activeReviewAssignment={activeReviewAssignmentForGuard}
+          myAssignedReviews={myAssignedReviews}
+          isReady={assignmentController.isReady}
+          pathname={pathname}
+          searchParams={searchParams}
+          wideningRef={wideningForRegradeHashRef}
+        />
+      )}
+      {children}
+    </SubmissionReviewContext.Provider>
+  );
 }
 
 export function useMissingRubricChecksForActiveReview() {

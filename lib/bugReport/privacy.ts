@@ -3496,6 +3496,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   help_request_creation_notification_setting: "none",
   help_request_is_private: "none",
   help_request_notification: "none",
+  // bigint[]: created gradebook_column ids for an atomic CSV import; no personal data.
+  import_gradebook_columns_and_scores: "none",
   import_gradebook_scores: "none",
   ingest_pr_submission: "none",
   // the inserted exception ids

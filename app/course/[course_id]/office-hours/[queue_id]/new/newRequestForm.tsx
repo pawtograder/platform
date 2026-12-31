@@ -24,6 +24,7 @@ import { useFeatureEnabled } from "@/hooks/useCourseFeatures";
 import { COURSE_FEATURES } from "@/lib/courseFeatures";
 import { newRequestFormHelperText } from "@/lib/officeHoursOnboarding";
 import { useTimeZone } from "@/lib/TimeZoneProvider";
+import { useIsTableControllerReady, useTableControllerLoadFailed } from "@/lib/TableController";
 import * as Sentry from "@sentry/nextjs";
 import {
   Assignment,
@@ -141,8 +142,16 @@ export default function HelpRequestForm({
   // Get available help queues using individual hook
   const allHelpQueues = useHelpQueues();
   const helpQueues = allHelpQueues.filter((queue) => queue.available);
-  const isLoadingQueues = false; // Individual hooks don't expose loading state
   const connectionError = null; // Will be handled by connection status if needed
+
+  // Until both tables have loaded, an empty assignment list means "not loaded yet", not "nobody
+  // is working", so the form must not call a staffed queue unstaffed (#1000).
+  const helpQueuesReady = useIsTableControllerReady(controller.helpQueues);
+  const helpQueueAssignmentsReady = useIsTableControllerReady(controller.helpQueueAssignments);
+  const helpQueuesLoadFailed = useTableControllerLoadFailed(controller.helpQueues);
+  const helpQueueAssignmentsLoadFailed = useTableControllerLoadFailed(controller.helpQueueAssignments);
+  const staffingLoadFailed = helpQueuesLoadFailed || helpQueueAssignmentsLoadFailed;
+  const staffingKnown = helpQueuesReady && helpQueueAssignmentsReady;
 
   // Get active help queue assignments to check for active staff
   // Uses useActiveHelpQueueAssignments which subscribes to individual item changes
@@ -337,6 +346,8 @@ export default function HelpRequestForm({
 
   // Watch the selected help queue to validate against existing requests
   const selectedHelpQueue = watch("help_queue");
+  const selectedHelpQueueNeedsStaffingCheck =
+    !staffingKnown && Boolean(selectedHelpQueue) && !allHelpQueues.find((q) => q.id === selectedHelpQueue)?.is_demo;
 
   // Count open requests ahead in the selected queue
   const openRequestsAhead = useMemo(() => {
@@ -382,18 +393,30 @@ export default function HelpRequestForm({
       if (!selectedQueue) {
         // Queue is not available (available === false) or doesn't exist
         const queueFromAll = allHelpQueues.find((q) => q.id === selectedHelpQueue);
-        if (queueFromAll) {
-          setError("help_queue", {
-            type: "manual",
-            message: "This queue is not currently accepting new requests. Please select a different queue."
-          });
+        // Only set when the message would change: setError makes a new error object, and this
+        // effect depends on errors.help_queue, so an unconditional call re-runs it forever.
+        const message = "This queue is not currently accepting new requests. Please select a different queue.";
+        if (queueFromAll && errors.help_queue?.message !== message) {
+          setError("help_queue", { type: "manual", message });
+        }
+      } else if (!selectedQueue.is_demo && !staffingKnown) {
+        // Staffing is still loading (or failed to load): say nothing definitive yet. The field
+        // shows a "checking" hint instead, and a stale "not staffed" error from an earlier queue
+        // selection is cleared below.
+        const errorMessage = errors.help_queue?.message;
+        if (
+          errors.help_queue?.type === "manual" &&
+          typeof errorMessage === "string" &&
+          errorMessage.includes("not currently staffed")
+        ) {
+          clearErrors("help_queue");
         }
       } else if (!selectedQueue.is_demo && !queueIdsWithActiveStaff.has(selectedHelpQueue)) {
         // Demo queues don't require active staff
-        setError("help_queue", {
-          type: "manual",
-          message: "This queue is not currently staffed. Please select a queue with active staff members."
-        });
+        const message = "This queue is not currently staffed. Please select a queue with active staff members.";
+        if (errors.help_queue?.message !== message) {
+          setError("help_queue", { type: "manual", message });
+        }
       } else {
         // Clear any manual queue errors if queue is available and staffed (or is demo)
         const errorMessage = errors.help_queue?.message;
@@ -406,7 +429,16 @@ export default function HelpRequestForm({
         }
       }
     }
-  }, [selectedHelpQueue, helpQueues, allHelpQueues, queueIdsWithActiveStaff, setError, clearErrors, errors.help_queue]);
+  }, [
+    selectedHelpQueue,
+    helpQueues,
+    allHelpQueues,
+    queueIdsWithActiveStaff,
+    staffingKnown,
+    setError,
+    clearErrors,
+    errors.help_queue
+  ]);
 
   // Clear students error when students are selected
   useEffect(() => {
@@ -479,6 +511,15 @@ export default function HelpRequestForm({
         // Check if selected queue has active staff (skip for demo queues)
         const selectedQueueId = getValues("help_queue");
         const selectedQueue = helpQueues.find((q) => q.id === selectedQueueId);
+        if (selectedQueueId && !selectedQueue?.is_demo && !staffingKnown) {
+          toaster.error({
+            title: staffingLoadFailed ? "Couldn't check staffing" : "Still checking staffing",
+            description: staffingLoadFailed
+              ? "We couldn't check whether this queue is staffed. Refresh the page and try again."
+              : "We're still checking whether this queue is staffed. Try again in a moment."
+          });
+          return;
+        }
         if (selectedQueueId && !selectedQueue?.is_demo && !queueIdsWithActiveStaff.has(selectedQueueId)) {
           toaster.error({
             title: "Error",
@@ -726,6 +767,8 @@ export default function HelpRequestForm({
       setIsSubmittingGuard,
       onSubmittingChange,
       queueIdsWithActiveStaff,
+      staffingKnown,
+      staffingLoadFailed,
       setError,
       private_profile_id,
       course_id,
@@ -753,7 +796,7 @@ export default function HelpRequestForm({
       </Box>
     );
   }
-  if (!query || isLoadingQueues) {
+  if (!query) {
     return (
       <Box textAlign="center" py={8}>
         <Text>Loading form data...</Text>
@@ -847,7 +890,20 @@ export default function HelpRequestForm({
               required={true}
               errorText={errors.help_queue?.message?.toString()}
               invalid={!!errors.help_queue}
-              helperText={helperText.helpQueue}
+              helperText={
+                selectedHelpQueueNeedsStaffingCheck ? (
+                  <>
+                    {helperText.helpQueue}{" "}
+                    <Text as="span" role="status" color={staffingLoadFailed ? "fg.error" : "fg.muted"}>
+                      {staffingLoadFailed
+                        ? "Couldn't check whether this queue is staffed. Refresh the page to try again."
+                        : "Checking whether this queue is staffed…"}
+                    </Text>
+                  </>
+                ) : (
+                  helperText.helpQueue
+                )
+              }
             >
               <Controller
                 name="help_queue"
@@ -881,7 +937,9 @@ export default function HelpRequestForm({
 
                       // Immediately validate if selected queue has active staff (skip for demo queues)
                       const selectedQueue = helpQueues.find((q) => q.id === queueId);
-                      if (queueId && !selectedQueue?.is_demo && !queueIdsWithActiveStaff.has(queueId)) {
+                      if (queueId && !selectedQueue?.is_demo && !staffingKnown) {
+                        // Staffing still loading; the validation effect decides once it has.
+                      } else if (queueId && !selectedQueue?.is_demo && !queueIdsWithActiveStaff.has(queueId)) {
                         setError("help_queue", {
                           type: "manual",
                           message:
