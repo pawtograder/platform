@@ -5,6 +5,7 @@
  * Run from supabase/functions:  deno test --no-check --allow-env --allow-net forgejo-reconciler/
  */
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert@^1";
+import { FakeTime } from "jsr:@std/testing@^1/time";
 import type { ForgejoConfig, ForgejoUser } from "../_shared/ForgejoWrapper.ts";
 import {
   CLASS_PAGE_SIZE,
@@ -563,6 +564,62 @@ function archiveLookup(pending: string[] = []) {
   return query;
 }
 
+/** One row when `found` says so for the profile that is asked about. `profile-a` is the user `user-a`. */
+function membershipLookup(found: (profileId: string) => boolean) {
+  let profile = "";
+  const query = {
+    select: () => query,
+    eq: (column: string, value: unknown) => {
+      if (column.endsWith("profile_id")) profile = value as string;
+      return query;
+    },
+    limit: () => query,
+    maybeSingle: () =>
+      Promise.resolve({
+        data: found(profile) ? { id: 1, user_id: profile.replace("profile-", "user-") } : null,
+        error: null
+      })
+  };
+  return query;
+}
+
+/** The student's `git_accounts` row. `logins` has the ones that differ from the profile's own name. */
+function accountLookup(logins: Record<string, string | null> = {}) {
+  const filters: Record<string, unknown> = {};
+  const query = {
+    select: () => query,
+    eq: (column: string, value: unknown) => ((filters[column] = value), query),
+    not: () => query,
+    maybeSingle: () => {
+      assertEquals([filters.provider, filters.instance_url], ["forgejo", config.url]);
+      const own = String(filters.user_id).replace("user-", "");
+      const login = own in logins ? logins[own] : own;
+      return Promise.resolve({ data: login === null ? null : { login }, error: null });
+    }
+  };
+  return query;
+}
+
+/** An update that is written when awaited, unless a filter besides the id doesn't match `current`. */
+function guardedUpdate(current: Record<string, unknown>, write: (id: unknown) => void) {
+  let id: unknown;
+  let matches = true;
+  const filter = (column: string, value: unknown) => {
+    if (column === "id") id = value;
+    else matches &&= current[column] === value;
+    return query;
+  };
+  const query = {
+    eq: filter,
+    is: filter,
+    then: (done: (result: { error: null }) => void) => {
+      if (matches) write(id);
+      done({ error: null });
+    }
+  };
+  return query;
+}
+
 function fakeRepoSupabase(
   needed: NeededRepo[],
   existing: Record<
@@ -570,7 +627,27 @@ function fakeRepoSupabase(
     { id: number; assignment_id: number; profile_id: string | null; assignment_group_id: null }
   > = {},
   taken: string[] = [],
-  pendingArchives: string[] = []
+  pendingArchives: string[] = [],
+  /**
+   * Whether another job holds every repo, and the profiles that left the class or joined a group. `logins` are the
+   * students' logins now. `onLease` runs when a lease is asked for. `row` has the columns a guarded write is
+   * compared with, when the row isn't the fresh one.
+   */
+  {
+    busy = false,
+    left = [],
+    grouped = [],
+    logins = {},
+    onLease = () => {},
+    row: stored = {}
+  }: {
+    busy?: boolean;
+    left?: string[];
+    grouped?: string[];
+    logins?: Record<string, string | null>;
+    onLease?: () => void;
+    row?: Record<string, unknown>;
+  } = {}
 ) {
   const rpcCalls: { name: string; args: Record<string, unknown> }[] = [];
   const writes: { kind: "insert" | "update"; row: Record<string, unknown>; id?: unknown }[] = [];
@@ -578,10 +655,15 @@ function fakeRepoSupabase(
   const client = {
     rpc(name: string, args: Record<string, unknown>) {
       rpcCalls.push({ name, args });
+      if (name === "acquire_repository_git_lease") onLease();
+      if (name.endsWith("_git_lease")) return Promise.resolve({ data: !busy, error: null });
       return Promise.resolve({ data: needed, error: null });
     },
     from(table: string) {
       if (table === "forgejo_repo_archives") return archiveLookup(pendingArchives);
+      if (table === "user_roles") return membershipLookup((profile) => !left.includes(profile));
+      if (table === "git_accounts") return accountLookup(logins);
+      if (table === "assignment_groups_members") return membershipLookup((profile) => grouped.includes(profile));
       assertEquals(table, "repositories");
       const filters: Record<string, unknown> = {};
       const lookup = {
@@ -610,12 +692,8 @@ function fakeRepoSupabase(
           };
         },
         update(row: Record<string, unknown>) {
-          return {
-            eq(_column: string, id: unknown) {
-              writes.push({ kind: "update", row, id });
-              return Promise.resolve({ error: null });
-            }
-          };
+          const current: Record<string, unknown> = { is_github_ready: false, synced_repo_sha: null, ...stored };
+          return guardedUpdate(current, (id) => writes.push({ kind: "update", row, id }));
         }
       };
     }
@@ -632,7 +710,7 @@ function stubOps(overrides: Partial<GroupRepoOps> = {}) {
     },
     ensureRepoFromTemplate: (_cfg, template, owner, name) => {
       calls.push(`repo ${owner}/${name} from ${template}`);
-      return Promise.resolve();
+      return Promise.resolve({ created: false, headSha: null, verifiedHandoutSha: null });
     },
     grantWrite: (_cfg, repository, login) => {
       calls.push(`write ${login} on ${repository}`);
@@ -659,7 +737,7 @@ Deno.test("repos: claims the name, creates the repo, grants write, then marks it
   const { client, writes } = fakeRepoSupabase([neededRepo("a"), neededRepo("b")]);
   const { ops, calls } = stubOps();
   const result = await reconcileForgejoRepos(client, config, ops);
-  assertEquals(result, { created: 2, failures: [] });
+  assertEquals(result, { created: 2, deferred: 0, failures: [] });
   // The org is checked once per pass, not once per repo.
   assertEquals(calls, [
     "org cs4535",
@@ -851,7 +929,7 @@ Deno.test("repos: a row that already exists for this student is updated, not ins
     "cs4535/hw1-a": { id: 77, assignment_id: 9, profile_id: "profile-a", assignment_group_id: null }
   });
   const result = await reconcileForgejoRepos(client, config, stubOps().ops);
-  assertEquals(result, { created: 1, failures: [] });
+  assertEquals(result, { created: 1, deferred: 0, failures: [] });
   assertEquals(writes, [{ kind: "update", row: { is_github_ready: true }, id: 77 }]);
 });
 
@@ -902,14 +980,20 @@ function fakeGroupSupabase(
   notReady: number[] = [],
   taken: number[] = [],
   // The roster each forgejo_group_member_logins read returns, in order; the backlog's logins by default.
-  rosters: Record<number, string[][]> = {}
+  rosters: Record<number, string[][]> = {},
+  busy = false,
+  /** The columns a guarded write is compared with, when the row isn't the fresh one. */
+  stored: Record<string, unknown> = {}
 ) {
+  const reserved: Record<string, unknown> = {};
+  const updates: Record<string, unknown>[] = [];
   const rpcCalls: { name: string; args: Record<string, unknown> }[] = [];
   const saves: Record<string, unknown>[] = [];
   const rosterReads: Record<number, number> = {};
   const client = {
     rpc(name: string, args: Record<string, unknown>) {
       rpcCalls.push({ name, args });
+      if (name.endsWith("_git_lease")) return Promise.resolve({ data: !busy, error: null });
       if (name === "forgejo_group_member_logins") {
         const id = args.p_assignment_group_id as number;
         const read = (rosterReads[id] = (rosterReads[id] ?? 0) + 1);
@@ -922,6 +1006,14 @@ function fakeGroupSupabase(
         const group = needed.find((g) => g.assignment_group_id === args.p_assignment_group_id)!;
         if ((args.p_granted as string[]).length === 0) {
           const error = taken.includes(group.assignment_group_id) ? { code: "23505", message: "duplicate" } : null;
+          if (!error) {
+            reserved[args.p_repository as string] = {
+              id: 200 + group.assignment_group_id,
+              assignment_id: group.assignment_id,
+              profile_id: null,
+              assignment_group_id: group.assignment_group_id
+            };
+          }
           return Promise.resolve({ data: false, error });
         }
         const ready = group.all_members_have_logins && !notReady.includes(group.assignment_group_id);
@@ -932,15 +1024,25 @@ function fakeGroupSupabase(
     from(table: string) {
       if (table === "forgejo_repo_archives") return archiveLookup();
       assertEquals(table, "repositories");
+      let name = "";
       const lookup = {
         select: () => lookup,
-        eq: () => lookup,
-        maybeSingle: () => Promise.resolve({ data: null, error: null })
+        eq: (column: string, value: unknown) => {
+          if (column === "repository") name = value as string;
+          return lookup;
+        },
+        maybeSingle: () => Promise.resolve({ data: reserved[name] ?? null, error: null })
       };
-      return { select: () => lookup };
+      return {
+        select: () => lookup,
+        update: (row: Record<string, unknown>) =>
+          guardedUpdate({ is_github_ready: false, synced_repo_sha: null, ...stored }, (id) =>
+            updates.push({ ...row, id })
+          )
+      };
     }
   };
-  return { client: client as unknown as Parameters<typeof reconcileForgejoGroupRepos>[0], rpcCalls, saves };
+  return { client: client as unknown as Parameters<typeof reconcileForgejoGroupRepos>[0], rpcCalls, saves, updates };
 }
 
 Deno.test("group repos: one repo per group, every member a writer, saved through the database", async () => {
@@ -951,7 +1053,7 @@ Deno.test("group repos: one repo per group, every member a writer, saved through
     name: "forgejo_group_repos_needed",
     args: { p_instance_url: config.url, p_limit: MAX_REPOS_PER_PASS }
   });
-  assertEquals(result, { created: 1, failures: [] });
+  assertEquals(result, { created: 1, deferred: 0, failures: [] });
   assertEquals(calls, [
     "org cs4535",
     "repo cs4535/hw1-group-team-5 from cs4535/hw1-handout",
@@ -977,7 +1079,7 @@ Deno.test("group repos: a name another group claimed first gets no Forgejo calls
 Deno.test("group repos: a member who joined during the pass leaves the repo not ready, without a failure", async () => {
   const { client, saves } = fakeGroupSupabase([neededGroup(5, ["a", "b"])], [5]);
   const result = await reconcileForgejoGroupRepos(client, config, stubOps().ops);
-  assertEquals(result, { created: 0, failures: [] });
+  assertEquals(result, { created: 0, deferred: 0, failures: [] });
   assertEquals(saves.length, 2);
 });
 
@@ -996,7 +1098,7 @@ Deno.test("group repos: a template outside the class's org is refused before any
 Deno.test("group repos: a member without an account yet leaves the repo not ready", async () => {
   const { client, saves } = fakeGroupSupabase([neededGroup(5, ["a"], false)]);
   const result = await reconcileForgejoGroupRepos(client, config, stubOps().ops);
-  assertEquals(result, { created: 0, failures: [] });
+  assertEquals(result, { created: 0, deferred: 0, failures: [] });
   assertEquals(saves.length, 2);
 });
 
@@ -1020,7 +1122,7 @@ Deno.test("group repos: a member who left before the row was reserved is not gra
   const { client, saves } = fakeGroupSupabase([neededGroup(5, ["a", "b"])], [], [], { 5: [["a"]] });
   const { ops, calls } = stubOps();
   const result = await reconcileForgejoGroupRepos(client, config, ops);
-  assertEquals(result, { created: 1, failures: [] });
+  assertEquals(result, { created: 1, deferred: 0, failures: [] });
   assertEquals(
     calls.filter((c) => !c.startsWith("org") && !c.startsWith("repo")),
     ["write a on cs4535/hw1-group-team-5"]
@@ -1032,7 +1134,7 @@ Deno.test("group repos: a member who left while the grants ran is removed again 
   const { client, saves } = fakeGroupSupabase([neededGroup(5, ["a", "b"])], [], [], { 5: [["a", "b"], ["a"]] });
   const { ops, calls } = stubOps();
   const result = await reconcileForgejoGroupRepos(client, config, ops);
-  assertEquals(result, { created: 1, failures: [] });
+  assertEquals(result, { created: 1, deferred: 0, failures: [] });
   assertEquals(
     calls.filter((c) => !c.startsWith("org") && !c.startsWith("repo")),
     [
@@ -1085,6 +1187,7 @@ function overlappingPasses(first: "student" | "group") {
   const client = (by: "student" | "group", needed: unknown[]) =>
     ({
       async rpc(name: string, args: Record<string, unknown>) {
+        if (name.endsWith("_git_lease")) return { data: true, error: null };
         if (name === "forgejo_group_member_logins") {
           return { data: (needed as NeededGroup[])[0].logins.map((login) => ({ login })), error: null };
         }
@@ -1096,6 +1199,9 @@ function overlappingPasses(first: "student" | "group") {
       },
       from(table: string) {
         if (table === "forgejo_repo_archives") return archiveLookup();
+        if (table === "user_roles") return membershipLookup(() => true);
+        if (table === "git_accounts") return accountLookup();
+        if (table === "assignment_groups_members") return membershipLookup(() => false);
         const filters: Record<string, unknown> = {};
         const lookup = {
           select: () => lookup,
@@ -1103,7 +1209,10 @@ function overlappingPasses(first: "student" | "group") {
           maybeSingle: async () => {
             if (++lookups === 2) bothLooked();
             await lookedUp;
-            return { data: null, error: null };
+            // Only the group's pass looks again, once it holds the name.
+            const mine = rows.get(filters.repository as string) === by;
+            const row = { id: 1, assignment_id: 9, profile_id: null, assignment_group_id: 5 };
+            return { data: mine ? row : null, error: null };
           }
         };
         return {
@@ -1116,7 +1225,7 @@ function overlappingPasses(first: "student" | "group") {
               }
             })
           }),
-          update: () => ({ eq: () => Promise.resolve({ error: null }) })
+          update: () => guardedUpdate({}, () => {})
         };
       }
     }) as unknown as Parameters<typeof reconcileForgejoRepos>[0];
@@ -1848,4 +1957,195 @@ Deno.test("pass: a failed staff-team sync still runs the group revocation, and f
     "staffTeams",
     "groupLeavers"
   ]);
+});
+
+const verified = { created: true, headSha: "base-sha", verifiedHandoutSha: "handout-sha" };
+const PROVENANCE = {
+  provisioning_base_sha: "base-sha",
+  provisioning_handout_sha: "handout-sha",
+  verified_handout_sha: "handout-sha",
+  synced_repo_sha: "base-sha"
+};
+
+Deno.test("provenance: recorded for a repo generated with the handout's files, and for no other", async () => {
+  for (const made of [
+    verified,
+    { created: true, headSha: "base-sha", verifiedHandoutSha: null },
+    { created: false, headSha: null, verifiedHandoutSha: null }
+  ]) {
+    const expected = made === verified ? [PROVENANCE] : [];
+    const { ops } = stubOps({ ensureRepoFromTemplate: () => Promise.resolve(made) });
+    const student = fakeRepoSupabase([neededRepo("a")]);
+    await reconcileForgejoRepos(student.client, config, ops);
+    assertEquals(
+      student.writes.filter((w) => w.kind === "update").map((w) => w.row),
+      [...expected, { is_github_ready: true }]
+    );
+    const group = fakeGroupSupabase([neededGroup(5, ["a"])]);
+    await reconcileForgejoGroupRepos(group.client, config, ops);
+    assertEquals(
+      group.updates,
+      expected.map((row) => ({ ...row, id: 205 }))
+    );
+  }
+});
+
+Deno.test("leases: a repo another job holds is deferred without a grant, a save or a failure", async () => {
+  const student = fakeRepoSupabase([neededRepo("a")], {}, [], [], { busy: true });
+  const group = fakeGroupSupabase([neededGroup(5, ["a"])], [], [], {}, true);
+  const { ops, calls } = stubOps();
+  const deferred = { created: 0, deferred: 1, failures: [] };
+  assertEquals(await reconcileForgejoRepos(student.client, config, ops), deferred);
+  assertEquals(await reconcileForgejoGroupRepos(group.client, config, ops), deferred);
+  assertEquals(
+    calls.filter((c) => c.startsWith("write")),
+    []
+  );
+  assertEquals(
+    student.writes.filter((w) => w.kind === "update"),
+    []
+  );
+  // Only the claim of the name.
+  assertEquals(
+    group.saves.map((s) => s.p_granted),
+    [[]]
+  );
+});
+
+Deno.test("leases: a lease lost during a grant stops the grants, the save and the ready flag", async () => {
+  for (const kind of ["student", "group"]) {
+    using time = new FakeTime();
+    const student = fakeRepoSupabase([neededRepo("a")]);
+    const group = fakeGroupSupabase([neededGroup(5, ["a", "b"])]);
+    const { ops } = stubOps();
+    const granted: string[] = [];
+    const slow = {
+      ...ops,
+      grantWrite: async (_config: ForgejoConfig, _repository: string, login: string) => {
+        granted.push(login);
+        // Past the lease, which the fake database never renews.
+        await time.tickAsync(120_000);
+        return true;
+      }
+    };
+    const run =
+      kind === "student"
+        ? reconcileForgejoRepos(student.client, config, slow)
+        : reconcileForgejoGroupRepos(group.client, config, slow);
+    assertEquals(await run, { created: 0, deferred: 1, failures: [] });
+    assertEquals(granted, ["a"]);
+    // For the group, only the claim of the name.
+    assertEquals(
+      group.saves.map((s) => s.p_granted),
+      kind === "group" ? [[]] : []
+    );
+    assertEquals(
+      student.writes.filter((w) => w.kind === "update" && w.row.is_github_ready),
+      []
+    );
+  }
+});
+
+Deno.test(
+  "leases: grants are made between taking and releasing the lease, with the roster read inside it",
+  async () => {
+    const { client, rpcCalls } = fakeGroupSupabase([neededGroup(5, ["a"])]);
+    await reconcileForgejoGroupRepos(client, config, stubOps().ops);
+    assertEquals(
+      rpcCalls.map((c) => c.name),
+      [
+        "forgejo_group_repos_needed",
+        "save_forgejo_group_repo",
+        "acquire_repository_git_lease",
+        "forgejo_group_member_logins",
+        "forgejo_group_member_logins",
+        "save_forgejo_group_repo",
+        "release_repository_git_lease"
+      ]
+    );
+  }
+);
+
+Deno.test("repos: a student who left the class or joined a group during the pass is not granted", async () => {
+  for (const change of [{ left: ["profile-a"] }, { grouped: ["profile-a"] }]) {
+    const { client } = fakeRepoSupabase([neededRepo("a")], {}, [], [], change);
+    const { ops, calls } = stubOps();
+    const result = await reconcileForgejoRepos(client, config, ops);
+    assertEquals([result.created, result.failures.length], [0, 1]);
+    assertEquals(
+      calls.filter((c) => c.startsWith("write")),
+      []
+    );
+  }
+});
+
+Deno.test("repos: a login that changed while the pass waited for the lease is the one granted", async () => {
+  const logins: Record<string, string | null> = {};
+  const { client } = fakeRepoSupabase([neededRepo("a")], {}, [], [], {
+    logins,
+    onLease: () => (logins.a = "a-renamed")
+  });
+  const { ops, calls } = stubOps();
+  assertEquals(await reconcileForgejoRepos(client, config, ops), { created: 1, deferred: 0, failures: [] });
+  assertEquals(
+    calls.filter((c) => c.startsWith("write")),
+    ["write a-renamed on cs4535/hw1-a"]
+  );
+});
+
+Deno.test("repos: a student whose account is gone by the time of the lease is not granted", async () => {
+  const { client, writes } = fakeRepoSupabase([neededRepo("a")], {}, [], [], { logins: { a: null } });
+  const { ops, calls } = stubOps();
+  const result = await reconcileForgejoRepos(client, config, ops);
+  assertEquals([result.created, result.failures.length], [0, 1]);
+  assertEquals(
+    calls.filter((c) => c.startsWith("write")),
+    []
+  );
+  assertEquals(
+    writes.filter((w) => w.row.is_github_ready === true),
+    []
+  );
+});
+
+Deno.test("provenance: a pass that finishes late leaves a repo that was seeded or finished since alone", async () => {
+  for (const row of [
+    { synced_repo_sha: "seeded" },
+    { synced_repo_sha: "seeded", is_github_ready: true },
+    { is_github_ready: true }
+  ]) {
+    const { ops } = stubOps({ ensureRepoFromTemplate: () => Promise.resolve(verified) });
+    const student = fakeRepoSupabase([neededRepo("a")], {}, [], [], { row });
+    await reconcileForgejoRepos(student.client, config, ops);
+    const group = fakeGroupSupabase([neededGroup(5, ["a"])], [], [], {}, false, row);
+    await reconcileForgejoGroupRepos(group.client, config, ops);
+    assertEquals(
+      student.writes.filter((w) => w.kind === "update").map((w) => w.row),
+      [{ is_github_ready: true }]
+    );
+    assertEquals(group.updates, []);
+  }
+});
+
+Deno.test("git worker team: once per org, apart from the staff teams, and only when it is configured", async () => {
+  // Two classes share cs4535.
+  const classes = [staffClass(1, "cs4535"), staffClass(2, "cs4535"), staffClass(3, "cs3500")];
+  const ensured: string[] = [];
+  const ensureTeam = (_cfg: unknown, org: string, username: string) => {
+    ensured.push(`${username} in ${org}`);
+    return org === "cs3500" ? Promise.reject(new Error("no such account")) : Promise.resolve(9);
+  };
+  const gitWorker = { username: "pawtograder-git", ensureTeam };
+  const { ops, calls } = stubStaffOps({ gitWorker });
+  const result = await reconcileForgejoStaffTeams(fakeStaffSupabase(classes).client, config, ops);
+  assertEquals(ensured, ["pawtograder-git in cs4535", "pawtograder-git in cs3500"]);
+  assertEquals([result.synced, result.failures.map((f) => f.classId)], [3, [3]]);
+  // The staff team's members are still only staff.
+  assertEquals(
+    calls.filter((c) => c.startsWith("members")),
+    ["members 7 prof,ta", "members 7 prof,ta", "members 8 prof,ta"]
+  );
+  ensured.length = 0;
+  await reconcileForgejoStaffTeams(fakeStaffSupabase(classes).client, config, stubStaffOps().ops);
+  assertEquals(ensured, []);
 });

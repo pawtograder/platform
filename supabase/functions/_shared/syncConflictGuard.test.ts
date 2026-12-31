@@ -40,34 +40,14 @@ const TREE_A = "c".repeat(40);
 const TREE_B = "d".repeat(40);
 const COMMIT_A = "e".repeat(40);
 const blob = (sha: string): TreeEntry => ({ sha, type: "blob" });
-/**
- * A commit GitHub built on our behalf: the merge API, the Contents API, the web editor.
- * `khoury-pawtograder[bot]` authors it, GitHub's own `web-flow` account commits it, and
- * GitHub signs it. This is the shape a SQUASH-MERGED sync PR leaves on the default branch.
- */
+const APP_SLUG = "khoury-pawtograder";
+const APP_LOGIN = "khoury-pawtograder[bot]";
+/** A commit as either engine leaves it on the sync branch: the App is author and committer, and it is unsigned. */
 const ours = (sha = "abc1234"): SyncBranchCommit => ({
   subject: `Sync handout updates to ${sha}`,
+  authorLogin: APP_LOGIN,
   authorType: "Bot",
-  committerLogin: "web-flow",
-  committerType: "User",
-  verified: true
-});
-
-/**
- * A commit the sync itself wrote, which is a different object from the one above and the
- * one that actually sits on the sync BRANCH: the only commit `assertSyncBranchSafeToReset`
- * ever reads. `createBranchAndCommit` builds it with the Git Database API
- * (`POST /git/commits`) passing no author, no committer and no signature, so GitHub fills
- * both identities from the installation token and leaves it unsigned.
- *
- * Sampling the merged commit on `main` and concluding the branch commit looks the same is
- * how this guard came to demand `web-flow` and a valid signature from commits that can have
- * neither.
- */
-const oursOnBranch = (sha = "abc1234"): SyncBranchCommit => ({
-  subject: `Sync handout updates to ${sha}`,
-  authorType: "Bot",
-  committerLogin: "khoury-pawtograder[bot]",
+  committerLogin: APP_LOGIN,
   committerType: "Bot",
   verified: false
 });
@@ -180,6 +160,20 @@ Deno.test("an unknown mode leaves the sha comparison standing on its own", () =>
     "unmodified"
   );
   assertEquals(classifyStudentFile({ sha: BLOB_A, type: "blob" }, { sha: BLOB_B, type: "blob" }), "content_differs");
+});
+
+Deno.test("an unknown mode is no proof that the handout's file is there", () => {
+  const known: TreeEntry = { sha: BLOB_A, type: "blob", mode: "100755" };
+  const unknown: TreeEntry = { sha: BLOB_A, type: "blob" };
+  for (const [student, handout, verdict] of [
+    [known, known, "unmodified"],
+    [unknown, known, "content_differs"],
+    [known, unknown, "content_differs"],
+    [unknown, unknown, "content_differs"],
+    [undefined, undefined, "unmodified"]
+  ] as const) {
+    assertEquals(classifyStudentFile(student, handout, { unknownMode: "differs" }), verdict);
+  }
 });
 
 // The mirror of the directory case: the handout replaces a FILE at `config` with a directory
@@ -300,17 +294,7 @@ Deno.test("a caller that did not request auto-merge still does not get it", () =
 });
 
 Deno.test("a sync branch carrying only our commits can be reset", () => {
-  assertEquals(isSyncBranchSafeToReset([ours("abc1234"), ours("9f8e7d6")]), true);
-});
-
-// THE REGRESSION THIS FILE EXISTS TO PIN. `createBranchAndCommit` writes the commit that
-// actually sits on the sync branch with the Git Database API, which GitHub neither signs nor
-// attributes to web-flow. Demanding both rejected the sync's own commit, so every branch
-// reset threw SyncBranchNotOursError and the repository became permanently unsyncable,
-// telling the instructor to delete a branch the sync itself had written.
-Deno.test("the commit the sync writes onto the branch is recognized as ours", () => {
-  assertEquals(isSyncBranchSafeToReset([oursOnBranch()]), true);
-  assertEquals(isSyncBranchSafeToReset([oursOnBranch("abc1234"), oursOnBranch("9f8e7d6")]), true);
+  assertEquals(isSyncBranchSafeToReset([ours("abc1234"), ours("9f8e7d6")], APP_SLUG), true);
 });
 
 // A student resolving the update by hand pushes to this branch. Force-updating it then
@@ -323,8 +307,7 @@ Deno.test("a sync branch with someone else's commit is not ours to reset", () =>
     committerType: "User",
     verified: false
   };
-  assertEquals(isSyncBranchSafeToReset([ours(), student]), false);
-  assertEquals(isSyncBranchSafeToReset([oursOnBranch(), student]), false);
+  assertEquals(isSyncBranchSafeToReset([ours(), student], APP_SLUG), false);
 });
 
 // `git commit --amend` keeps the original AUTHOR, so a student amending our commit hands
@@ -333,12 +316,13 @@ Deno.test("a sync branch with someone else's commit is not ours to reset", () =>
 Deno.test("an amended commit is not ours, even though the author survives the amend", () => {
   const amended: SyncBranchCommit = {
     subject: "Sync handout updates to abc1234",
+    authorLogin: APP_LOGIN,
     authorType: "Bot",
     committerLogin: "student42",
     committerType: "User",
     verified: false
   };
-  assertEquals(isSyncBranchSafeToReset([amended]), false);
+  assertEquals(isSyncBranchSafeToReset([amended], APP_SLUG), false);
 });
 
 // The same amend from a student who has commit signing set up. GitHub reports the commit
@@ -346,56 +330,44 @@ Deno.test("an amended commit is not ours, even though the author survives the am
 Deno.test("a verified signature is not ours when the committer is the student", () => {
   const signedAmend: SyncBranchCommit = {
     subject: "Sync handout updates to abc1234",
+    authorLogin: APP_LOGIN,
     authorType: "Bot",
     committerLogin: "student42",
     committerType: "User",
     verified: true
   };
-  assertEquals(isSyncBranchSafeToReset([signedAmend]), false);
+  assertEquals(isSyncBranchSafeToReset([signedAmend], APP_SLUG), false);
 });
 
-// GitHub maps a commit to an account by email, so committing as GitHub's own address makes
-// the committer login match. For the web-flow shape, signing is what that cannot fake.
-Deno.test("a spoofed web-flow committer without a valid signature is not ours", () => {
-  const spoofed: SyncBranchCommit = {
-    subject: "Sync handout updates to abc1234",
-    authorType: "Bot",
-    committerLogin: "web-flow",
-    committerType: "User",
-    verified: false
-  };
-  assertEquals(isSyncBranchSafeToReset([spoofed]), false);
+// KNOWN LIMIT, pinned so it is a decision rather than a surprise. The sync's own commits are unsigned, so a signature
+// can't be required, and committing with the App's noreply address makes GitHub attribute a commit to it. That takes
+// deliberate forgery and costs the forger their own commit. The guard is there for accidental loss.
+Deno.test("a commit forged to look like the App's is accepted, which is the documented limit", () => {
+  const forged = { ...ours(), verified: undefined };
+  assertEquals(isSyncBranchSafeToReset([forged], APP_SLUG), true);
 });
 
-// KNOWN LIMIT, pinned so it is a decision rather than a surprise. Because the sync's own
-// commits are unsigned, the Git-Database shape cannot require a signature, and every field
-// it does check is one a student can set locally: committing with the App's noreply address
-// makes GitHub attribute the commit to the bot. Defeating the guard this way takes
-// deliberate forgery and costs the forger their own commit, while requiring a signature
-// would reject every commit the sync writes. The guard's job is accidental loss: a student
-// resolving the update by hand, which the case above still covers.
-Deno.test("a commit forged to look bot-committed is accepted, which is the documented limit", () => {
-  const forged: SyncBranchCommit = {
-    subject: "Sync handout updates to abc1234",
-    authorType: "Bot",
-    committerLogin: "khoury-pawtograder[bot]",
-    committerType: "Bot",
-    verified: false
-  };
-  assertEquals(isSyncBranchSafeToReset([forged]), true);
+// Another App, or a workflow of the student's, is of type "Bot" too, and can use the sync's subject.
+for (const [what, change] of [
+  ["author and committer", { authorLogin: "github-actions[bot]", committerLogin: "github-actions[bot]" }],
+  ["author", { authorLogin: "github-actions[bot]" }],
+  ["committer", { committerLogin: "github-actions[bot]" }],
+  ["unknown author", { authorLogin: undefined }]
+] as [string, Partial<SyncBranchCommit>][]) {
+  Deno.test(`a commit under the sync's subject with another bot as ${what} is not ours`, () => {
+    assertEquals(isSyncBranchSafeToReset([{ ...ours(), ...change }], APP_SLUG), false);
+    assertEquals(isSyncBranchSafeToReset([ours(), { ...ours(), ...change }], APP_SLUG), false);
+  });
+}
+
+Deno.test("without the App's slug no commit is ours", () => {
+  for (const slug of [undefined, ""]) assertEquals(isSyncBranchSafeToReset([ours()], slug), false);
+  const undefinedBot = { ...ours(), authorLogin: "undefined[bot]", committerLogin: "undefined[bot]" };
+  assertEquals(isSyncBranchSafeToReset([undefinedBot], undefined), false);
 });
 
-// Another bot on the org is not this one. Dependabot never writes our anchored subject, so
-// the subject check is what keeps `committerType: "Bot"` from meaning "any bot".
-Deno.test("a different bot's commit is not ours", () => {
-  const dependabot: SyncBranchCommit = {
-    subject: "Bump lodash from 4.17.20 to 4.17.21",
-    authorType: "Bot",
-    committerLogin: "dependabot[bot]",
-    committerType: "Bot",
-    verified: true
-  };
-  assertEquals(isSyncBranchSafeToReset([dependabot]), false);
+Deno.test("the App's login is compared as GitHub does, ignoring case", () => {
+  assertEquals(isSyncBranchSafeToReset([ours()], "Khoury-Pawtograder"), true);
 });
 
 // The subject is a string anyone can type. handoutSyncPush.ts records this repo already
@@ -408,28 +380,34 @@ Deno.test("a student commit wearing our subject line is still not ours", () => {
     committerLogin: "student42",
     verified: false
   };
-  assertEquals(isSyncBranchSafeToReset([impostor]), false);
+  assertEquals(isSyncBranchSafeToReset([impostor], APP_SLUG), false);
 });
 
 // A check we cannot make is not a check that passed.
 Deno.test("an unattributed commit is not safe to reset", () => {
-  assertEquals(isSyncBranchSafeToReset([{ subject: "Sync handout updates to abc1234" }]), false);
+  assertEquals(isSyncBranchSafeToReset([{ subject: "Sync handout updates to abc1234" }], APP_SLUG), false);
 });
 
-// GitHub's own committer account is an ordinary User, so the web-flow shape is recognized by
-// LOGIN plus a valid signature, not by account type.
-Deno.test("a GitHub-built commit passes, with GitHub as an ordinary User committer", () => {
-  assertEquals(isSyncBranchSafeToReset([{ ...ours(), committerLogin: "web-flow", committerType: "User" }]), true);
+// GitHub commits what the web editor and the merge API build. A sync never writes to its branch through those.
+Deno.test("a commit that GitHub built is not the sync's", () => {
+  const built = { ...ours(), committerLogin: "web-flow", committerType: "User", verified: true };
+  assertEquals(isSyncBranchSafeToReset([built], APP_SLUG), false);
 });
 
 Deno.test("a branch with no commits ahead of the base is trivially resettable", () => {
-  assertEquals(isSyncBranchSafeToReset([]), true);
+  assertEquals(isSyncBranchSafeToReset([], APP_SLUG), true);
 });
 
 // A commit subject that merely mentions the sync must not pass as ours.
 Deno.test("a subject that only looks like ours does not pass, even from the App", () => {
-  assertEquals(isSyncBranchSafeToReset([{ ...ours(), subject: 'Revert "Sync handout updates to abc1234"' }]), false);
-  assertEquals(isSyncBranchSafeToReset([{ ...ours(), subject: "Sync handout updates to my own branch" }]), false);
+  assertEquals(
+    isSyncBranchSafeToReset([{ ...ours(), subject: 'Revert "Sync handout updates to abc1234"' }], APP_SLUG),
+    false
+  );
+  assertEquals(
+    isSyncBranchSafeToReset([{ ...ours(), subject: "Sync handout updates to my own branch" }], APP_SLUG),
+    false
+  );
 });
 
 // A normal text patch, the shape the sync can actually merge.

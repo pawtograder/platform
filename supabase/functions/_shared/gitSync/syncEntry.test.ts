@@ -13,6 +13,8 @@ import { assert, assertEquals, assertMatch, assertRejects } from "jsr:@std/asser
 import type { SyncResult } from "../GitHubSyncHelpers.ts";
 import type { GitSyncDeps, SolutionRepos, SyncRepositoryToHandoutGitParams } from "./syncEntry.ts";
 import { GitRepoArchivedError } from "./errors.ts";
+import { treeHoldsHandout } from "../syncConflictGuard.ts";
+import { deliveredHandoutSha, syncPullRequestOutcome } from "../syncPullRequestMerge.ts";
 import { withSyncJob } from "./engine.ts";
 import { TemplateCache } from "./templateCache.ts";
 import { binary, GitFixture, R, shouldSkipRealGit, type Snapshot, T, text, world, type World } from "./testFixtures.ts";
@@ -21,6 +23,7 @@ import { binary, GitFixture, R, shouldSkipRealGit, type Snapshot, T, text, world
 // private key. Nothing here authenticates. A static import would hoist above this line.
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
 const {
+  confirmResetSafe,
   DEFAULT_MAX_REPO_KIB,
   defaultGitSyncDeps,
   escapeLikePattern,
@@ -55,7 +58,6 @@ const TOKEN = "ghs_testtoken0123456789";
 const TEMPLATE_TOKEN = "ghs_templatetoken9876543210";
 const APP_SLUG = "pawtograder-test";
 const BOT_ID = 4242;
-const MERGE_SHA = "c0ffee0000000000000000000000000000000001";
 
 // ---------------------------------------------------------------------------------------------
 // The REST stub
@@ -92,20 +94,28 @@ class FakeGitHub {
   sizes = new Map<string, number>();
   pulls: FakePr[] = [];
   mergeable = true;
+  /** The student repo's default branch, by its metadata. */
+  defaultBranch: string | undefined = "main";
   /** The commits `GET compare` reports, keyed by nothing: one answer per test. */
   compareCommits: unknown[] = [];
   /** Runs when a single PR is read, before the answer is built. Lets a test move the branch. */
   onGetPull?: (pr: FakePr) => Promise<void>;
+  /** Runs before a merge that was asked for. Lets a test move the PR or its base. */
+  onMerge?: (pr: FakePr) => Promise<void> | void;
   /** Overrides `total_commits` in the compare answer, to model GitHub's 250-commit cap. */
   compareTotal?: number;
   /** Every PR create answers "No commits between", with no merged PR to explain it. */
   noCommitsBetween = false;
+  /** Tree listings say that GitHub cut them short. */
+  truncateTrees = false;
   /** The PR list fails with a 502. */
   failList = false;
   /** The next N PR lists answer empty, as if a concurrent job's PR were not visible yet. */
   hiddenLists = 0;
   /** Runs when a PR is created, before the answer. Lets a test push onto the branch meanwhile. */
   onCreatePull?: () => Promise<void>;
+  /** The commit of the last merge. */
+  merged: string | undefined;
   /** What `GET commits/{ref}` answers for a ref the template does not have (GitHub: 404 or 422). */
   missingCommitStatus = 404;
 
@@ -125,23 +135,45 @@ class FakeGitHub {
     }
     switch (route) {
       case "GET /repos/{owner}/{repo}":
-        return { data: { size: this.sizes.get(full) ?? 100 } };
+        return { data: { size: this.sizes.get(full) ?? 100, default_branch: this.defaultBranch } };
       case "GET /users/{username}":
         return { data: { id: BOT_ID, login: params.username, type: "Bot" } };
       case "GET /repos/{owner}/{repo}/compare/{basehead}": {
         const [base, head] = String(params.basehead).split("...");
-        // `main...<commit>` asks where a commit stands against main: answered from the student's
-        // real history. Every other compare is the branch-safety check, answered from the fields.
-        if (base === "main") return { data: { status: await this.statusAgainstMain(head) } };
-        return {
-          data: { total_commits: this.compareTotal ?? this.compareCommits.length, commits: this.compareCommits }
-        };
+        const status = await this.statusAgainst(base, head);
+        // Only the branch-safety check asks about a commit that is the head of a sync's branch or pull request. A test
+        // that says who wrote those commits gets its own answer there. Everything else is the student's real history.
+        const isSyncHead =
+          this.pulls.some((pr) => pr.head.sha === head) ||
+          (await this.w.student.ref(`refs/heads/${branchFor(this.w)}`)) === head;
+        if (isSyncHead && (this.compareCommits.length > 0 || this.compareTotal !== undefined)) {
+          const total_commits = this.compareTotal ?? this.compareCommits.length;
+          return { data: { status, total_commits, commits: this.compareCommits } };
+        }
+        const commits = await this.commitsBetween(base, head);
+        return { data: { status, total_commits: commits.length, commits } };
       }
       case "GET /repos/{owner}/{repo}/commits/{ref}": {
         // GitHub resolves an abbreviated id (or a branch or tag name) to the commit.
         const sha = await this.w.template.ref(`${params.ref}^{commit}`);
         if (!sha) throw httpError(this.missingCommitStatus, `No commit found for SHA: ${params.ref}`);
         return { data: { sha } };
+      }
+      case "GET /repos/{owner}/{repo}/git/ref/{ref}": {
+        const sha = await this.w.student.ref(`refs/${params.ref}`);
+        if (!sha) throw httpError(404, "Not Found");
+        return { data: { object: { sha } } };
+      }
+      case "GET /repos/{owner}/{repo}/git/trees/{tree_sha}": {
+        const listing = await this.w.student.git(["ls-tree", "-r", "-t", "-z", String(params.tree_sha)]);
+        const tree = text(listing)
+          .split("\0")
+          .filter(Boolean)
+          .map((line) => {
+            const [, mode, type, sha, path] = line.match(/^(\d+) (\w+) (\w+)\t(.*)$/s)!;
+            return { path, mode, type, sha };
+          });
+        return { data: { tree, truncated: this.truncateTrees } };
       }
       case "GET /repos/{owner}/{repo}/pulls": {
         if (this.failList) throw httpError(502, "Bad Gateway");
@@ -161,6 +193,7 @@ class FakeGitHub {
             .slice()
             .reverse()
             .slice((page - 1) * perPage, page * perPage)
+            .map((p) => ({ ...p, base: p.base ?? { ref: "main" } }))
         };
       }
       case "POST /repos/{owner}/{repo}/pulls": {
@@ -168,16 +201,15 @@ class FakeGitHub {
         const head = await this.w.student.ref(`refs/heads/${branch}`);
         if (!head) throw httpError(422, "Validation Failed: head does not exist");
         await this.onCreatePull?.();
-        if (this.noCommitsBetween) throw httpError(422, `Validation Failed: No commits between main and ${branch}`);
-        if (this.pulls.some((p) => p.head.ref === branch && (p.base?.ref ?? "main") === "main" && p.state === "open")) {
+        const base = String(params.base);
+        const intoBase = (p: FakePr) => (p.base?.ref ?? "main") === base;
+        if (this.noCommitsBetween) throw httpError(422, `Validation Failed: No commits between ${base} and ${branch}`);
+        if (this.pulls.some((p) => p.head.ref === branch && intoBase(p) && p.state === "open")) {
           throw httpError(422, `Validation Failed: A pull request already exists for ${params.owner}:${branch}.`);
         }
-        // What GitHub says once the branch's commit is already in main, as after a merge.
-        const intoMain = (p: FakePr) => (p.base?.ref ?? "main") === "main";
-        if (
-          this.pulls.some((p) => p.head.ref === branch && intoMain(p) && p.merged_at !== null && p.head.sha === head)
-        ) {
-          throw httpError(422, `Validation Failed: No commits between main and ${branch}`);
+        // What GitHub says while the branch's commit is in the base, as after a merge that nobody reset away.
+        if (["identical", "behind"].includes(await this.statusAgainst(base, head))) {
+          throw httpError(422, `Validation Failed: No commits between ${base} and ${branch}`);
         }
         const pr: FakePr = {
           number: 100 + this.pulls.length,
@@ -186,6 +218,7 @@ class FakeGitHub {
           merged_at: null,
           merge_commit_sha: null,
           head: { sha: head, ref: branch },
+          base: { ref: base },
           body: String(params.body)
         };
         this.pulls.push(pr);
@@ -200,15 +233,15 @@ class FakeGitHub {
             number: pr.number,
             mergeable: this.mergeable,
             head: { sha: pr.head.sha },
-            base: { ref: pr.base?.ref ?? "main" }
+            base: { ref: pr.base?.ref ?? "main", repo: { full_name: full, default_branch: this.defaultBranch } }
           }
         };
       }
       case "PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge": {
         const pr = this.pulls.find((p) => p.number === params.pull_number)!;
         if (params.sha !== pr.head.sha) throw httpError(409, "Head branch was modified");
-        Object.assign(pr, { state: "closed", merged_at: "2026-11-02T00:00:00Z", merge_commit_sha: MERGE_SHA });
-        return { data: { sha: MERGE_SHA, merged: true } };
+        await this.onMerge?.(pr);
+        return { data: { sha: await this.merge(pr), merged: true } };
       }
       case "PATCH /repos/{owner}/{repo}/pulls/{pull_number}": {
         const pr = this.pulls.find((p) => p.number === params.pull_number)!;
@@ -225,13 +258,37 @@ class FakeGitHub {
     }
   };
 
+  /**
+   * Merges a PR as GitHub does: the base branch moves to a commit whose parents are its head and the PR's, in that order,
+   * with a three-way merge of their files. Returns that commit.
+   */
+  async merge(pr: FakePr): Promise<string> {
+    const { student } = this.w;
+    const branch = `refs/heads/${pr.base?.ref ?? "main"}`;
+    const base = (await student.ref(branch))!;
+    const merged = await student.git(["merge-tree", "--write-tree", base, pr.head.sha], { allowFail: true });
+    if (merged.code !== 0) throw httpError(405, "Pull Request is not mergeable");
+    const who = { NAME: "GitHub", EMAIL: "noreply@github.com", DATE: "2026-11-02T00:00:00Z" };
+    const env = Object.fromEntries(
+      ["AUTHOR", "COMMITTER"].flatMap((role) =>
+        Object.entries(who).map(([key, value]) => [`GIT_${role}_${key}`, value])
+      )
+    );
+    const message = `Merge pull request #${pr.number}`;
+    const args = ["commit-tree", text(merged), "-p", base, "-p", pr.head.sha, "-m", message];
+    this.merged = text(await student.git(args, { env }));
+    await student.setRef(branch, this.merged);
+    Object.assign(pr, { state: "closed", merged_at: "2026-11-02T00:00:00Z", merge_commit_sha: this.merged });
+    return this.merged;
+  }
+
   routes(): string[] {
     return this.calls.map((c) => c.route);
   }
 
-  /** GitHub's compare `status` for `main...head` in the student repo. */
-  private async statusAgainstMain(head: string): Promise<string> {
-    const main = (await this.w.student.ref("refs/heads/main"))!;
+  /** GitHub's compare `status` for `<base>...head` in the student repo. `base` is a branch or a commit. */
+  private async statusAgainst(base: string, head: string): Promise<string> {
+    const main = (await this.w.student.ref(`${base}^{commit}`))!;
     if (!(await this.w.student.hasObject(head))) throw httpError(404, "Not Found");
     if (main === head) return "identical";
     const isAncestor = async (a: string, b: string) =>
@@ -239,6 +296,30 @@ class FakeGitHub {
     if (await isAncestor(head, main)) return "behind";
     if (await isAncestor(main, head)) return "ahead";
     return "diverged";
+  }
+
+  /** The commits that a compare of `base...head` lists, oldest first, with their parents. The App wrote the sync's. */
+  private async commitsBetween(base: string, head: string): Promise<unknown[]> {
+    const log = await this.w.student.git(["log", "--reverse", "--format=%H%x00%P%x00%ce%x00%s", `${base}..${head}`]);
+    return text(log)
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        const [sha, parents, email, message] = line.split("\0");
+        const by = email.startsWith(`${BOT_ID}+`)
+          ? { login: `${APP_SLUG}[bot]`, type: "Bot" }
+          : { login: "stu", type: "User" };
+        return {
+          sha,
+          parents: parents
+            .split(" ")
+            .filter(Boolean)
+            .map((parent) => ({ sha: parent })),
+          commit: { message, verification: { verified: false } },
+          author: by,
+          committer: by
+        };
+      });
   }
 
   /** An open PR's head follows its branch, as on GitHub. */
@@ -397,13 +478,419 @@ Deno.test("the handout_sync queue takes the git engine; every other queue takes 
 // Successful shapes
 // ---------------------------------------------------------------------------------------------
 
-gitTest("no_changes: an empty handout diff opens nothing and reports no head", async () => {
+gitTest("no_changes: an empty handout diff opens nothing, and the whole handout at the head verifies it", async () => {
   await GitFixture.with(async (fx) => {
     const w = await world(fx, { before: { "a.txt": "same\n" }, after: { "a.txt": "same\n" } });
     const h = harness(w);
-    assertEquals(await h.run(), { success: true, no_changes: true });
+    assertEquals(await h.run(), {
+      success: true,
+      no_changes: true,
+      repo_head_sha: w.S,
+      verified_delivered_handout_sha: w.H
+    });
     assert(!h.gh.routes().some((r) => r.includes("/pulls")), "no PR call for an empty diff");
   });
+});
+
+/** The handout's new revision changes no file, and the student has edited one, so no branch of theirs is whole. */
+const emptyDiffWorld = (fx: GitFixture) =>
+  world(fx, {
+    before: { "a.txt": "same\n", "b.txt": "b\n" },
+    after: { "a.txt": "same\n", "b.txt": "b\n" },
+    student: (b) => ({ ...b, "a.txt": "mine\n" })
+  });
+
+gitTest("no_changes: an empty diff doesn't verify a student's edited file without a verified handout", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await emptyDiffWorld(fx);
+    assertEquals(await harness(w).run(), { success: true, no_changes: true });
+  });
+});
+
+gitTest("no_changes: a verified handout counts where the default branch has moved on from the last sync", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await emptyDiffWorld(fx);
+    // Two commits on, so that the job's depth-1 fetch doesn't have the synced commit in the branch's history.
+    await w.student.commitOn("main", { "a.txt": "mine 2\n", "b.txt": "b\n" });
+    const head = await w.student.commitOn("main", { "a.txt": "mine 3\n", "b.txt": "b\n" });
+    assertEquals(await harness(w).run({ fromVerifiedHandout: true }), {
+      success: true,
+      no_changes: true,
+      repo_head_sha: head,
+      verified_delivered_handout_sha: w.H
+    });
+  });
+});
+
+gitTest("no_changes: a verified handout doesn't count without the commit it was delivered to", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await emptyDiffWorld(fx);
+    const lost = await w.student.commit({ "a.txt": "lost\n" }, { parents: [w.S] });
+    await w.student.gc();
+    for (const syncedRepoSha of [null, lost]) {
+      assertEquals(await harness(w).run({ syncedRepoSha, fromVerifiedHandout: true }), {
+        success: true,
+        no_changes: true
+      });
+    }
+  });
+});
+
+for (const isWholeOnDev of [false, true]) {
+  const holds = isWholeOnDev ? "holds the handout: verified there" : "lacks the handout: not verified";
+  gitTest(`no_changes: the default branch was switched before the sync to one that ${holds}`, async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await world(fx, { before: { "a.txt": "same\n" }, after: { "a.txt": "same\n" } });
+      const dev = await w.student.commitOn("dev", { "dev.txt": "d\n", ...(isWholeOnDev ? { "a.txt": "same\n" } : {}) });
+      const h = harness(w);
+      h.gh.defaultBranch = "dev";
+      assertEquals(await h.run({ fromVerifiedHandout: true }), {
+        success: true,
+        no_changes: true,
+        ...(isWholeOnDev ? { repo_head_sha: dev, verified_delivered_handout_sha: w.H } : {})
+      });
+    });
+  });
+}
+
+for (const how of ["merged by the sync", "merged by a person", "already in dev", "blocked paths already in dev"]) {
+  // `old.txt` is in main and in the commit built on it. dev deleted it, and a merge into dev doesn't bring it back.
+  gitTest(`an update on a default branch switched before the sync, without an older file: ${how}`, async () => {
+    await GitFixture.with(async (fx) => {
+      const isBlocked = how === "blocked paths already in dev";
+      const w = await world(fx, {
+        before: { "a.txt": "one\n", "old.txt": "old\n" },
+        after: { "a.txt": "two\n", "old.txt": "old\n" },
+        student: (b) => ({ ...b, ...(isBlocked ? { "a.txt": "mine\n" } : { "main.txt": "m\n" }) })
+      });
+      const root = text(await w.student.git(["rev-parse", `${w.S}^`]));
+      await w.student.setRef("refs/heads/dev", root);
+      const dev = await w.student.commitOn("dev", { "a.txt": how.endsWith("already in dev") ? "two\n" : "one\n" });
+      const h = harness(w);
+      h.gh.defaultBranch = "dev";
+      h.gh.mergeable = how !== "merged by a person";
+      const result = await h.run({ fromVerifiedHandout: true });
+      assertEquals(result.success, true, result.error);
+      if (how.startsWith("merged by")) {
+        assertEquals(result.merged, how === "merged by the sync");
+        assertEquals(await w.student.show(result.pr_head_sha!, "old.txt"), "old\n", "the commit itself is whole");
+      } else assertEquals(result.no_changes, true);
+      assertEquals([result.verified_delivered_handout_sha, result.verifiable_delivery], [undefined, undefined]);
+      if (!how.startsWith("merged by")) return;
+
+      if (!result.merged) await h.gh.merge(h.gh.pulls[0]);
+      const merge = (await w.student.ref("refs/heads/dev"))!;
+      const parents = text(await w.student.git(["rev-parse", `${merge}^@`])).split("\n");
+      assertEquals(parents, [dev, result.pr_head_sha]);
+      assertEquals(Object.keys(await w.student.lsTree(merge)).includes("old.txt"), false, "dev still lacks the file");
+      // The merge put the last sync's commit in dev's history. A retry after a crash still doesn't take it as proof.
+      const isAncestor = await w.student.git(["merge-base", "--is-ancestor", w.S, merge], { allowFail: true });
+      assertEquals(isAncestor.code, 0);
+      const later = await w.student.commitOn("dev", { "a.txt": "two\n", "later.txt": "l\n" });
+      for (const head of [merge, later]) {
+        await w.student.setRef("refs/heads/dev", head);
+        const retry = await h.run({ fromVerifiedHandout: true, retryCount: 1 });
+        assertEquals([retry.success, retry.merged, retry.merge_sha], [true, true, merge], retry.error);
+        assertEquals([retry.verified_delivered_handout_sha, retry.verifiable_delivery], [undefined, undefined]);
+      }
+    });
+  });
+}
+
+/**
+ * A verified repository whose H changes a.txt only. `dev` branched off before the last sync and deleted old.txt, which
+ * the sync's commit, built on main's, still has.
+ */
+async function worldWithoutOldFile(fx: GitFixture) {
+  const w = await world(fx, {
+    before: { "a.txt": "one\n", "old.txt": "old\n" },
+    after: { "a.txt": "two\n", "old.txt": "old\n" },
+    student: (b) => ({ ...b, "main.txt": "m\n" })
+  });
+  const root = text(await w.student.git(["rev-parse", `${w.S}^`]));
+  const without = await w.student.commit({ "a.txt": "one\n" }, { parents: [root] });
+  const h = harness(w);
+  /** Asserts that `merge` has `parents`, with the last sync's commit in its history but not old.txt. */
+  const assertLacksOldFile = async (merge: string, ...parents: string[]) => {
+    assertEquals(text(await w.student.git(["rev-parse", `${merge}^@`])).split("\n"), parents);
+    assertEquals((await w.student.git(["merge-base", "--is-ancestor", w.S, merge], { allowFail: true })).code, 0);
+    assertEquals(Object.keys(await w.student.lsTree(merge)).includes("old.txt"), false);
+  };
+  return { w, h, without, assertLacksOldFile };
+}
+
+for (const isMergedBySync of [true, false]) {
+  const how = isMergedBySync ? "by a sync that died before it recorded it" : "by a person, and its event is late";
+  gitTest(`an earlier handout merged ${how} doesn't make the next one verified`, async () => {
+    await GitFixture.with(async (fx) => {
+      const { w, h, without, assertLacksOldFile } = await worldWithoutOldFile(fx);
+      await w.student.setRef("refs/heads/dev", without);
+      h.gh.defaultBranch = "dev";
+      h.gh.mergeable = isMergedBySync;
+      const second = await h.run({ fromVerifiedHandout: true });
+      assertEquals([second.merged, second.verified_delivered_handout_sha], [isMergedBySync, undefined], second.error);
+      if (!isMergedBySync) await h.gh.merge(h.gh.pulls[0]);
+      const merge = h.gh.merged!;
+      await assertLacksOldFile(merge, without, second.pr_head_sha!);
+
+      // The row still has the first handout and the commit it was delivered to.
+      const H3 = await w.template.commitOn("main", { "a.txt": "three\n", "old.txt": "old\n" });
+      h.gh.mergeable = true;
+      // Both sides changed a.txt since main's commit, which git leaves to a person. dev takes main's line back first.
+      const back = await w.student.commitOn("dev", { "a.txt": "one\n" });
+      const third = await h.run({ toSha: H3, fromVerifiedHandout: true });
+      assertEquals([third.success, third.merged], [true, true], third.error);
+      await assertLacksOldFile(h.gh.merged!, back, third.pr_head_sha!);
+      assertEquals([third.verified_delivered_handout_sha, third.verifiable_delivery], [undefined, undefined]);
+    });
+  });
+}
+
+gitTest("a default branch whose history is replaced before the merge isn't verified, nor by a retry", async () => {
+  await GitFixture.with(async (fx) => {
+    const { w, h, without, assertLacksOldFile } = await worldWithoutOldFile(fx);
+    h.gh.onMerge = () => w.student.setRef("refs/heads/main", without);
+    const result = await h.run({ fromVerifiedHandout: true });
+    assertEquals([result.success, result.merged, result.base_branch], [true, true, "main"], result.error);
+    await assertLacksOldFile(h.gh.merged!, without, result.pr_head_sha!);
+    assertEquals([result.verified_delivered_handout_sha, result.verifiable_delivery], [undefined, undefined]);
+
+    const retry = await h.run({ fromVerifiedHandout: true, retryCount: 1 });
+    assertEquals([retry.merged, retry.merge_sha], [true, h.gh.merged], retry.error);
+    assertEquals([retry.verified_delivered_handout_sha, retry.verifiable_delivery], [undefined, undefined]);
+  });
+});
+
+gitTest("nor is one that got the sync's commit by a merge into a replaced history, with nothing to merge", async () => {
+  await GitFixture.with(async (fx) => {
+    const { w, h, without, assertLacksOldFile } = await worldWithoutOldFile(fx);
+    h.gh.noCommitsBetween = true;
+    h.gh.onCreatePull = async () => {
+      const commit = (await w.student.ref(`refs/heads/${branchFor(w)}`))!;
+      const merge = await w.student.commit({ "a.txt": "two\n" }, { parents: [without, commit] });
+      await assertLacksOldFile(merge, without, commit);
+      await w.student.setRef("refs/heads/main", merge);
+    };
+    const result = await h.run({ fromVerifiedHandout: true });
+    assertEquals([result.success, result.no_changes], [true, true], result.error);
+    assertEquals(result.verified_delivered_handout_sha, undefined);
+  });
+});
+
+gitTest(
+  "a pull request pointed at another branch just before the merge is no delivery, and is made again",
+  async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await cleanWorld(fx);
+      await w.student.setRef("refs/heads/dev", w.S);
+      const h = harness(w);
+      h.gh.onMerge = (pr) => void (pr.base = { ref: "dev" });
+      const result = await h.run({ fromVerifiedHandout: true });
+      assertEquals([await w.student.ref("refs/heads/dev"), h.gh.defaultBranch], [h.gh.merged, "main"]);
+      assertEquals(await w.student.ref("refs/heads/main"), w.S);
+      assertEquals([result.success, result.redeliver_kind], [false, "branch_moved_before_pr"]);
+      assertMatch(result.error!, /isn't in main/);
+      assertEquals(
+        [result.merged, result.merge_sha, result.verified_delivered_handout_sha],
+        [undefined, undefined, undefined]
+      );
+
+      h.gh.onMerge = undefined;
+      const retry = await h.run({ fromVerifiedHandout: true, retryCount: 1 });
+      assertEquals([retry.merged, retry.verified_delivered_handout_sha], [true, w.H], retry.error);
+      assertEquals(await w.student.ref("refs/heads/main"), retry.merge_sha);
+    });
+  }
+);
+
+gitTest("a merge that a student's commit follows at once is still a delivery", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await cleanWorld(fx);
+    const h = harness(w);
+    const merge = h.gh.merge.bind(h.gh);
+    h.gh.merge = async (pr) => {
+      const sha = await merge(pr);
+      await w.student.commitOn("main", { "a.txt": "two\n", "mine.txt": "x\n" });
+      return sha;
+    };
+    const result = await h.run({ fromVerifiedHandout: true });
+    assertEquals([result.merged, result.merge_sha, result.verified_delivered_handout_sha], [true, h.gh.merged, w.H]);
+  });
+});
+
+gitTest(
+  "a retry finds the merge as verified as the attempt that made it, when the student had edited a file",
+  async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await world(fx, {
+        before: { "a.txt": "one\n", "b.txt": "b\n" },
+        after: { "a.txt": "two\n", "b.txt": "b\n" },
+        student: (b) => ({ ...b, "b.txt": "mine\n" })
+      });
+      const h = harness(w);
+      // Not the whole handout, so only the history before the merge tells.
+      for (const retryCount of [0, 1]) {
+        const { merged, verified_delivered_handout_sha } = await h.run({ fromVerifiedHandout: true, retryCount });
+        assertEquals([merged, verified_delivered_handout_sha], [true, w.H]);
+      }
+      assertEquals(h.gh.pulls.length, 1);
+    });
+  }
+);
+
+gitTest("a retry verifies a merge that left the whole handout in a branch without the last sync's commit", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await world(fx, {
+      before: { "a.txt": "one\n", "b.txt": "b\n" },
+      after: { "a.txt": "two\n", "b.txt": "b\n" },
+      student: (b) => ({ ...b, "main.txt": "m\n" })
+    });
+    await w.student.setRef("refs/heads/dev", text(await w.student.git(["rev-parse", `${w.S}^`])));
+    await w.student.commitOn("dev", { "a.txt": "one\n", "b.txt": "b\n", "dev.txt": "d\n" });
+    const h = harness(w);
+    h.gh.defaultBranch = "dev";
+    assertEquals((await h.run({ fromVerifiedHandout: true })).merged, true);
+    // dev has moved on since, so the job has to fetch the merge.
+    await w.student.commitOn("dev", { "a.txt": "two\n", "dev.txt": "d\n" });
+    const retry = await h.run({ fromVerifiedHandout: true, retryCount: 1 });
+    assertEquals([retry.merged, retry.merge_sha], [true, h.gh.merged], retry.error);
+    assertEquals(retry.verified_delivered_handout_sha, w.H);
+  });
+});
+
+for (const how of ["merged by the sync", "already in main", "found merged"]) {
+  // `a.txt` is still the student's own from an earlier, partial delivery, and this update doesn't touch it.
+  gitTest(`a clean update on top of a partial one doesn't verify the handout: ${how}`, async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await world(fx, {
+        before: { "a.txt": "two\n", "b.txt": "2\n" },
+        after: { "a.txt": "two\n", "b.txt": "3\n" },
+        student: (b) => ({ ...b, "a.txt": "mine\n" })
+      });
+      const h = harness(w);
+      if (how === "already in main") await w.student.commitOn("main", { "a.txt": "mine\n", "b.txt": "3\n" });
+      let result = await h.run();
+      if (how === "found merged") result = await h.run();
+      assertEquals([result.success, result.merged ?? result.no_changes], [true, true], result.error);
+      assertEquals([result.unresolved_paths, result.verified_delivered_handout_sha], [undefined, undefined]);
+      const verified = await h.run({ fromVerifiedHandout: true });
+      assertEquals(verified.verified_delivered_handout_sha, w.H, "from a verified handout, the same delivery counts");
+    });
+  });
+}
+
+/** The handout changes the text and the mode of a script that the student has edited. */
+const modeWorld = (fx: GitFixture, student = "echo\nstudent\n") =>
+  world(fx, {
+    before: { "run.sh": "echo\n\n\nend\n", "b.txt": "b\n" },
+    after: { "run.sh": { content: "echo 2\n\n\nend\n", mode: "100755" }, "b.txt": "b\n" },
+    student: (b) => ({ ...b, "run.sh": student })
+  });
+
+for (const how of ["merged by the sync", "found merged", "merged by a person"]) {
+  gitTest(`a change of mode that the student's file doesn't get is no delivery: ${how}`, async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await modeWorld(fx, "echo\n\n\nend\nstudent\n");
+      const h = harness(w);
+      h.gh.mergeable = how !== "merged by a person";
+      let result = await h.run({ fromVerifiedHandout: true });
+      if (how === "found merged") result = await h.run({ fromVerifiedHandout: true });
+      assertEquals([result.success, result.merged], [true, how !== "merged by a person"], result.error);
+      const file = text(await w.student.git(["ls-tree", result.pr_head_sha!, "run.sh"]));
+      assertMatch(file, /^100644 /);
+      const merged = text(await w.student.git(["cat-file", "blob", `${result.pr_head_sha}:run.sh`]));
+      assertEquals(merged.trimEnd(), "echo 2\n\n\nend\nstudent");
+      assertEquals([result.unresolved_paths, result.verified_delivered_handout_sha], [undefined, undefined]);
+
+      const start = { from_sha: w.F, from_verified_handout: true };
+      const { syncData, shas } = syncPullRequestOutcome(result, w.H, {}, new Date(), start);
+      assertEquals([shas.verifiedHandoutSha, syncData.verifiable_delivery], [undefined, false]);
+      const repo = { full_name: R, default_branch: "main" };
+      const head = { ref: branchFor(w), sha: result.pr_head_sha!, repo };
+      const event = { number: result.pr_number!, head, base: { ref: "main", repo } };
+      assertEquals(deliveredHandoutSha(event, syncData, { baseAncestryConfirmed: true }), null);
+    });
+  });
+}
+
+gitTest("a change of mode is no delivery when the student's file has the handout's text already", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await modeWorld(fx, "echo 2\n\n\nend\n");
+    const result = await harness(w).run({ fromVerifiedHandout: true });
+    assertEquals([result.success, result.verified_delivered_handout_sha], [true, undefined], result.error);
+  });
+});
+
+for (const how of ["merged by the sync", "nothing to merge"]) {
+  gitTest(`a repo whose default branch is dev gets its update there, although it has a main: ${how}`, async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await cleanWorld(fx);
+      const h = harness(w);
+      h.gh.defaultBranch = "dev";
+      // main has moved on, and holds the handout's files already.
+      const dev = await w.student.commitOn("dev", { "a.txt": "one\n", "README.md": "readme\n", "dev.txt": "d\n" });
+      const main = await w.student.commitOn("main", { "a.txt": "two\n", "img.bin": new Uint8Array([0, 1, 2, 3]) });
+      if (how === "nothing to merge") {
+        h.gh.noCommitsBetween = true;
+        // The commit reaches main only.
+        h.gh.onCreatePull = async () =>
+          await w.student.setRef("refs/heads/main", (await w.student.ref(`refs/heads/${branchFor(w)}`))!);
+      }
+      const result = await h.run({ syncedRepoSha: null, fromVerifiedHandout: true });
+      if (how === "nothing to merge") {
+        assertEquals([result.success, result.redeliver_kind], [false, "branch_moved_before_pr"]);
+        assertMatch(result.error!, /is not in dev at/);
+        return;
+      }
+      assertEquals([result.merged, result.verified_delivered_handout_sha], [true, w.H], result.error);
+      assertEquals(h.gh.pulls.length, 1);
+      assertEquals(h.gh.pulls[0].base, { ref: "dev" });
+      const parents = text(await w.student.git(["rev-parse", `${result.pr_head_sha}^`])).trim();
+      assertEquals([parents, await w.student.ref("refs/heads/main")], [dev, main]);
+      const lists = h.gh.calls.filter((c) => c.route === "GET /repos/{owner}/{repo}/pulls");
+      assert(lists.length > 0 && lists.every((c) => c.params.base === "dev"), "every lookup asks for base dev");
+    });
+  });
+}
+
+gitTest("a repo whose default branch GitHub doesn't name gets nothing, although it has a main", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await cleanWorld(fx);
+    const h = harness(w);
+    h.gh.defaultBranch = undefined;
+    assertTerminal(await h.run({ fromVerifiedHandout: true }), "student_repo_has_no_main");
+    assertEquals([h.gh.pulls.length, await w.student.ref(`refs/heads/${branchFor(w)}`)], [0, null]);
+    assertEquals(await w.student.ref("refs/heads/main"), w.S);
+  });
+});
+
+gitTest("a pull request that was pointed at main is not merged when the default branch is dev", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await cleanWorld(fx);
+    const h = harness(w);
+    h.gh.defaultBranch = "dev";
+    await w.student.setRef("refs/heads/dev", w.S);
+    h.gh.onGetPull = (pr) => {
+      pr.base = { ref: "main" };
+      return Promise.resolve();
+    };
+    const result = await h.run({ fromVerifiedHandout: true });
+    assertEquals([result.success, result.redeliver_kind], [false, "branch_moved_before_pr"]);
+    assertMatch(result.error!, /targets "main" instead of dev/);
+    assert(!h.gh.routes().some((r) => r.endsWith("/merge")), "nothing is merged");
+  });
+});
+
+Deno.test("a mode that the handout has and the student doesn't is no whole handout", () => {
+  const tree = (mode: string) => new Map([["run.sh", { type: "blob" as const, sha: "1".repeat(40), mode }]]);
+  assertEquals(treeHoldsHandout(tree("100644"), tree("100755")), false);
+  assertEquals(
+    treeHoldsHandout(
+      new Map([...tree("100755"), ["mine", { type: "blob" as const, sha: "2", mode: "100644" }]]),
+      tree("100755")
+    ),
+    true
+  );
 });
 
 gitTest("blocked_by_student_changes: every file is the student's and still differs at main", async () => {
@@ -426,7 +913,12 @@ gitTest("§6.3 recheck: blocked paths already current at main become no_changes 
     // After the last sync the student applied the handout's change by hand.
     const head = await w.student.commitOn("main", { "a.txt": "two\n" }, { message: "apply handout by hand\n" });
     const h = harness(w);
-    assertEquals(await h.run(), { success: true, no_changes: true, repo_head_sha: head });
+    assertEquals(await h.run(), {
+      success: true,
+      no_changes: true,
+      repo_head_sha: head,
+      verified_delivered_handout_sha: w.H
+    });
   });
 });
 
@@ -442,8 +934,13 @@ gitTest("merged: a clean update is pushed, opened with the REST title and body, 
       pr_number: 100,
       pr_url: `https://github.com/${R}/pull/100`,
       merged: true,
-      merge_sha: MERGE_SHA,
-      unresolved_paths: undefined
+      merge_sha: h.gh.merged,
+      pr_head_sha: commit,
+      base_branch: "main",
+      from_repo_sha: w.S,
+      unresolved_paths: undefined,
+      verifiable_delivery: true,
+      verified_delivered_handout_sha: w.H
     });
     const create = h.gh.calls.find((c) => c.route === "POST /repos/{owner}/{repo}/pulls")!;
     assertEquals(create.params.title, syncPullRequestTitle(w.H));
@@ -481,12 +978,16 @@ gitTest("open PR with unresolved_paths: a partial update is held open and names 
       student: (b) => ({ ...b, "a.txt": "mine\n" })
     });
     const h = harness(w);
-    assertEquals(await h.run(), {
+    const result = await h.run();
+    assertEquals(result, {
       success: true,
       pr_number: 100,
       pr_url: `https://github.com/${R}/pull/100`,
       merged: false,
       merge_sha: undefined,
+      pr_head_sha: (await w.student.ref(`refs/heads/${branchFor(w)}`))!,
+      base_branch: "main",
+      from_repo_sha: w.S,
       unresolved_paths: ["a.txt"]
     });
     assert(!h.gh.routes().some((r) => r.endsWith("/merge")), "auto-merge is off with files left to the student");
@@ -556,7 +1057,12 @@ gitTest("already in sync: main holds the handout's content at every touched path
       { message: "apply the handout by hand\n" }
     );
     const h = harness(w);
-    assertEquals(await h.run(), { success: true, no_changes: true, repo_head_sha: head });
+    assertEquals(await h.run(), {
+      success: true,
+      no_changes: true,
+      repo_head_sha: head,
+      verified_delivered_handout_sha: w.H
+    });
     assertEquals(await w.student.ref(`refs/heads/${branchFor(w)}`), null, "nothing was pushed");
     assert(!h.gh.routes().some((r) => r.startsWith("POST") || r.startsWith("PUT")), "no PR was opened");
   });
@@ -582,7 +1088,7 @@ gitTest("already in sync counts the files left to the student: one still differi
 
 for (const status of ["identical", "behind"] as const) {
   gitTest(
-    `'No commits between' with our commit in main (${status}) reports no_changes with that commit as the head`,
+    `'No commits between' with our commit in main (${status}) reports no_changes with the head of main`,
     async () => {
       await GitFixture.with(async (fx) => {
         const w = await cleanWorld(fx);
@@ -591,24 +1097,305 @@ for (const status of ["identical", "behind"] as const) {
         let commit: string | null = null;
         h.gh.onCreatePull = async () => {
           commit = await w.student.ref(`refs/heads/${branchFor(w)}`);
-          // Our commit reached main some other way (a person merged the branch by hand).
-          const main =
-            status === "identical" ? commit! : await w.student.commit({ "later.txt": "x\n" }, { parents: [commit!] });
-          await w.student.setRef("refs/heads/main", main);
+          // Our commit reached main some other way (a person fast-forwarded main to the branch by hand).
+          await w.student.setRef("refs/heads/main", commit!);
+          if (status === "behind") {
+            const files = { "a.txt": "two\n", "README.md": "readme\n", "img.bin": new Uint8Array([0, 1, 2, 3]) };
+            await w.student.commitOn("main", { ...files, "later.txt": "x\n" });
+          }
         };
         const result = await h.run();
         assert(commit && commit !== w.S);
-        assertEquals(result, { success: true, no_changes: true, repo_head_sha: commit });
-        const compare = h.gh.calls.find((c) => c.route.includes("/compare/") && c.token === TOKEN);
-        assertEquals(
-          compare?.params.basehead,
-          `main...${commit}`,
-          "the pushed commit itself is checked, not the branch"
-        );
+        assertEquals(result, {
+          success: true,
+          no_changes: true,
+          repo_head_sha: (await w.student.ref("refs/heads/main"))!,
+          verified_delivered_handout_sha: w.H
+        });
+        assertEquals(result.repo_head_sha === commit, status === "identical");
         assertEquals(await w.student.ref(`refs/heads/${branchFor(w)}`), null, "the branch is cleaned up");
       });
     }
   );
+}
+
+gitTest(
+  "'No commits between' after later commits undid the update: synced to that head, but not verified",
+  async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await cleanWorld(fx);
+      const h = harness(w);
+      h.gh.noCommitsBetween = true;
+      let head = "";
+      h.gh.onCreatePull = async () => {
+        await w.student.setRef("refs/heads/main", (await w.student.ref(`refs/heads/${branchFor(w)}`))!);
+        head = await w.student.commitOn("main", { "a.txt": "mine\n", "README.md": "readme\n" });
+      };
+      assertEquals(await h.run({ fromVerifiedHandout: true }), {
+        success: true,
+        no_changes: true,
+        repo_head_sha: head
+      });
+    });
+  }
+);
+
+for (const [what, files, isTruncated] of [
+  ["kept none of the sync's files (-s ours)", { "a.txt": "one\n", "README.md": "readme\n" }, false],
+  ["kept only one of them", { "a.txt": "two\n", "README.md": "readme\n" }, false],
+  ["kept them all", { "a.txt": "two\n", "README.md": "readme\n", "img.bin": new Uint8Array([0, 1, 2, 3]) }, false],
+  ["kept them, in a listing cut short", { "a.txt": "two\n", "img.bin": new Uint8Array([0, 1, 2, 3]) }, true]
+] as const) {
+  const isDelivered = what === "kept them all";
+  gitTest(`'No commits between' after a merge that ${what} is ${isDelivered ? "a" : "no"} delivery`, async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await cleanWorld(fx);
+      const h = harness(w);
+      h.gh.noCommitsBetween = true;
+      h.gh.truncateTrees = isTruncated;
+      let [commit, head] = ["", ""];
+      h.gh.onCreatePull = async () => {
+        commit = (await w.student.ref(`refs/heads/${branchFor(w)}`))!;
+        // The verified baseline is the first parent, and the sync's commit only the second.
+        head = await w.student.commit(files, { parents: [w.S, commit] });
+        await w.student.setRef("refs/heads/main", head);
+      };
+      const result = await h.run({ fromVerifiedHandout: true });
+      assertEquals((await w.student.git(["merge-base", "--is-ancestor", commit, head], { allowFail: true })).code, 0);
+      if (isDelivered) {
+        const verified_delivered_handout_sha = w.H;
+        assertEquals(result, { success: true, no_changes: true, repo_head_sha: head, verified_delivered_handout_sha });
+        return;
+      }
+      assertEquals([result.success, result.redeliver_kind], [false, "branch_moved_before_pr"], result.error);
+      assertEquals(
+        [result.no_changes, result.merged, result.verified_delivered_handout_sha],
+        [undefined, undefined, undefined]
+      );
+      assertEquals(await w.student.ref(`refs/heads/${branchFor(w)}`), commit, "the branch is kept");
+    });
+  });
+}
+
+for (const isBranchDeleted of [false, true]) {
+  const branch = isBranchDeleted ? "deleted" : "kept";
+  gitTest(
+    `a merge that main was reset away from is no delivery for a retry, which delivers (branch ${branch})`,
+    async () => {
+      await GitFixture.with(async (fx) => {
+        const w = await cleanWorld(fx);
+        const h = harness(w);
+        const merge = h.gh.merge.bind(h.gh);
+        h.gh.merge = async (pr) => {
+          const sha = await merge(pr);
+          await w.student.setRef("refs/heads/main", w.S);
+          return sha;
+        };
+        const first = await h.run({ fromVerifiedHandout: true });
+        assertEquals([first.success, first.redeliver_kind], [false, "branch_moved_before_pr"], first.error);
+        const discarded = h.gh.merged!;
+        if (isBranchDeleted) await w.student.deleteRef(`refs/heads/${branchFor(w)}`);
+
+        // While nobody can merge it, the retry leaves its own pull request open and claims nothing.
+        h.gh.merge = merge;
+        h.gh.mergeable = false;
+        const open = await h.run({ fromVerifiedHandout: true, retryCount: 1 });
+        assertEquals(
+          [open.success, open.pr_number, open.merged, open.merge_sha],
+          [true, 101, false, undefined],
+          open.error
+        );
+        assertEquals([open.no_changes, open.verified_delivered_handout_sha], [undefined, undefined]);
+        assertEquals(await w.student.ref("refs/heads/main"), w.S);
+
+        h.gh.mergeable = true;
+        const retry = await h.run({ fromVerifiedHandout: true, retryCount: 2 });
+        assertEquals(
+          [retry.pr_number, retry.merged, retry.verified_delivered_handout_sha],
+          [101, true, w.H],
+          retry.error
+        );
+        assertEquals([retry.merge_sha === discarded, retry.merge_sha], [false, await w.student.ref("refs/heads/main")]);
+        assertEquals(await w.student.show(retry.merge_sha!, "a.txt"), "two\n");
+      });
+    }
+  );
+}
+
+for (const isBranchDeleted of [false, true]) {
+  const branch = isBranchDeleted ? "deleted" : "kept";
+  gitTest(`nothing survived, and main was reset away from the earlier merge: blocked (branch ${branch})`, async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await blockedWorld(fx);
+      const x = await w.student.commit({ "a.txt": "two\n" }, { parents: [w.S] });
+      await w.student.setRef(`refs/heads/${branchFor(w)}`, x);
+      const h = harness(w);
+      h.gh.compareCommits = [botCompareCommit(w)];
+      h.gh.pulls.push({
+        number: 90,
+        html_url: `https://github.com/${R}/pull/90`,
+        state: "open",
+        merged_at: null,
+        merge_commit_sha: null,
+        head: { sha: x, ref: branchFor(w) }
+      });
+      await h.gh.merge(h.gh.pulls[0]);
+      await w.student.setRef("refs/heads/main", w.S);
+      if (isBranchDeleted) await w.student.deleteRef(`refs/heads/${branchFor(w)}`);
+      const blocked = { success: true, blocked_by_student_changes: true, unresolved_paths: ["a.txt"] };
+      assertEquals(await h.run({ fromVerifiedHandout: true }), blocked);
+    });
+  });
+}
+
+/** Runs `move` once, when the job first asks for the sync's pull requests: after its fetch, before it reads main again. */
+function onFirstPullList(h: Harness, move: () => Promise<unknown>) {
+  const request = h.gh.request;
+  let isMoved = false;
+  h.gh.request = async (route, params, token) => {
+    if (route === "GET /repos/{owner}/{repo}/pulls" && !isMoved) {
+      isMoved = true;
+      await move();
+    }
+    return await request(route, params, token);
+  };
+}
+
+/** `result` says that the default branch moved, for the reason `why`, and nothing about a delivery. */
+function assertMoved(result: SyncResult, why: RegExp) {
+  assertEquals([result.success, result.redeliver_kind], [false, "branch_moved_before_pr"], result.error);
+  assertMatch(result.error!, why);
+  assertEquals(
+    [result.no_changes, result.merged, result.repo_head_sha, result.verified_delivered_handout_sha],
+    [undefined, undefined, undefined, undefined]
+  );
+}
+
+const DISCARDED_MERGE = /The merge of sync PR #\d+ is no longer in main/;
+const DISCARDED_HEAD = /The sync found the update in .* which is no longer in main/;
+
+for (const isBranchDeleted of [false, true]) {
+  const branch = isBranchDeleted ? "deleted" : "kept";
+  gitTest(`main reset away from the merge after the job fetched it is no delivery (branch ${branch})`, async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await cleanWorld(fx);
+      const h = harness(w);
+      // Merged, but the worker died before it wrote the row.
+      const first = await h.run({ fromVerifiedHandout: true });
+      assertEquals([first.merged, await w.student.ref("refs/heads/main")], [true, h.gh.merged!], first.error);
+      if (isBranchDeleted) await w.student.deleteRef(`refs/heads/${branchFor(w)}`);
+
+      onFirstPullList(h, () => w.student.setRef("refs/heads/main", w.S));
+      assertMoved(await h.run({ fromVerifiedHandout: true, retryCount: 1 }), DISCARDED_MERGE);
+
+      const retry = await h.run({ fromVerifiedHandout: true, retryCount: 2 });
+      assertEquals([retry.merged, retry.verified_delivered_handout_sha], [true, w.H], retry.error);
+      assertEquals(await w.student.show("refs/heads/main", "a.txt"), "two\n");
+    });
+  });
+
+  gitTest(`nothing survived, and main reset away from the merge after the fetch (branch ${branch})`, async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await blockedWorld(fx);
+      const x = await w.student.commit({ "a.txt": "two\n" }, { parents: [w.S] });
+      await w.student.setRef(`refs/heads/${branchFor(w)}`, x);
+      const h = harness(w);
+      h.gh.compareCommits = [botCompareCommit(w)];
+      h.gh.pulls.push({
+        number: 90,
+        html_url: `https://github.com/${R}/pull/90`,
+        state: "open",
+        merged_at: null,
+        merge_commit_sha: null,
+        head: { sha: x, ref: branchFor(w) }
+      });
+      await h.gh.merge(h.gh.pulls[0]);
+      if (isBranchDeleted) await w.student.deleteRef(`refs/heads/${branchFor(w)}`);
+      onFirstPullList(h, () => w.student.setRef("refs/heads/main", w.S));
+      assertMoved(await h.run({ fromVerifiedHandout: true }), DISCARDED_MERGE);
+    });
+  });
+}
+
+/**
+ * Runs `move` once, when the job asks whether the baseline is in the merge's history: after it confirmed that main has
+ * the merge, before its last check.
+ */
+function duringMergeVerification(w: World, h: Harness, move: () => Promise<unknown>) {
+  const request = h.gh.request;
+  h.gh.request = async (route, params, token) => {
+    if (h.gh.merged !== undefined && params.basehead === `${w.S}...${h.gh.merged}`) {
+      h.gh.request = request;
+      await move();
+    }
+    return await request(route, params, token);
+  };
+}
+
+for (const isRecovery of [false, true]) {
+  const which = isRecovery ? "a merge that an earlier job made" : "the job's own merge";
+  gitTest(`main reset away from ${which} after that was confirmed is no delivery`, async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await cleanWorld(fx);
+      const h = harness(w);
+      // Merged, but the worker died before it wrote the row.
+      if (isRecovery) assertEquals((await h.run({ fromVerifiedHandout: true })).merged, true);
+      duringMergeVerification(w, h, () => w.student.setRef("refs/heads/main", w.S));
+      assertMoved(await h.run({ fromVerifiedHandout: true }), DISCARDED_HEAD);
+      const discarded = h.gh.merged!;
+      assertEquals(await w.student.ref("refs/heads/main"), w.S);
+
+      const retry = await h.run({ fromVerifiedHandout: true, retryCount: 1 });
+      assertEquals([retry.merged, retry.verified_delivered_handout_sha], [true, w.H], retry.error);
+      assertEquals([retry.merge_sha === discarded, retry.merge_sha], [false, await w.student.ref("refs/heads/main")]);
+    });
+  });
+
+  gitTest(`a push on top of ${which} after that was confirmed takes nothing away`, async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await cleanWorld(fx);
+      const h = harness(w);
+      if (isRecovery) assertEquals((await h.run({ fromVerifiedHandout: true })).merged, true);
+      let later = "";
+      duringMergeVerification(w, h, async () => {
+        const files = { "a.txt": "two\n", "README.md": "readme\n", "img.bin": new Uint8Array([0, 1, 2, 3]) };
+        later = await w.student.commitOn("main", { ...files, "later.txt": "x\n" });
+      });
+      const result = await h.run({ fromVerifiedHandout: true });
+      assertEquals(
+        [result.merged, result.merge_sha, result.verified_delivered_handout_sha],
+        [true, h.gh.merged, w.H],
+        result.error
+      );
+      assertEquals([later === h.gh.merged, await w.student.ref("refs/heads/main")], [false, later]);
+    });
+  });
+}
+
+for (const isBlocked of [false, true]) {
+  const what = isBlocked ? "blocked paths" : "an update";
+  gitTest(`${what} already in main, which is reset before the job ends: no delivery`, async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await (isBlocked ? blockedWorld : cleanWorld)(fx);
+      const files: Record<string, string | Uint8Array> = { "a.txt": "two\n" };
+      if (!isBlocked) Object.assign(files, { "README.md": "readme\n", "img.bin": new Uint8Array([0, 1, 2, 3]) });
+      const inspected = await w.student.commitOn("main", files);
+      const h = harness(w);
+      onFirstPullList(h, () => w.student.setRef("refs/heads/main", w.S));
+      assertMoved(await h.run({ fromVerifiedHandout: true }), DISCARDED_HEAD);
+
+      // A commit on top of the inspected one takes nothing away.
+      await w.student.setRef("refs/heads/main", inspected);
+      const later = harness(w);
+      onFirstPullList(later, () => w.student.commitOn("main", { ...files, "later.txt": "x\n" }));
+      assertEquals(await later.run({ fromVerifiedHandout: true }), {
+        success: true,
+        no_changes: true,
+        repo_head_sha: inspected,
+        verified_delivered_handout_sha: w.H
+      });
+    });
+  });
 }
 
 for (const status of ["ahead", "diverged"] as const) {
@@ -638,9 +1425,9 @@ for (const status of ["ahead", "diverged"] as const) {
         assertEquals(result.no_changes, undefined);
         assertEquals(result.terminal_reason, undefined, "retryable");
         assertEquals(result.redeliver_kind, "branch_moved_before_pr", "stays out of the org circuit breaker");
-        assertMatch(result.error!, /is not in main/);
+        assertMatch(result.error!, /is not in main at/);
         assertEquals(tags.sync_git_error_kind, "branch_moved_before_pr");
-        assertEquals(tags.sync_branch_moved_before_pr, status);
+        assertEquals(tags.sync_branch_moved_before_pr, "true");
         assertEquals(await w.student.ref("refs/heads/main"), main, "main is untouched");
         assertEquals(await w.student.ref(`refs/heads/${branchFor(w)}`), main, "the moved branch is not deleted");
         assert(!h.pushes.some((argv) => argv.includes(`:refs/heads/${branchFor(w)}`)), "no cleanup push");
@@ -661,7 +1448,12 @@ gitTest("'No commits between' cleanup runs with git under a lease, after the lim
     };
     const result = await h.run();
     assert(commit && commit !== w.S);
-    assertEquals(result, { success: true, no_changes: true, repo_head_sha: commit });
+    assertEquals(result, {
+      success: true,
+      no_changes: true,
+      repo_head_sha: commit,
+      verified_delivered_handout_sha: w.H
+    });
     // ... and the branch is cleaned up with git, under a lease on that commit, never by REST.
     assertEquals(await w.student.ref(`refs/heads/${branchFor(w)}`), null, "the branch is cleaned up");
     assert(!h.gh.routes().some((r) => r.startsWith("DELETE")), "no unconditional REST delete");
@@ -689,7 +1481,7 @@ gitTest("'No commits between' cleanup: a student commit pushed onto the branch m
     const tags: Record<string, string> = {};
     const scope = { setTag: (k: string, v: string) => void (tags[k] = v), addBreadcrumb: () => {} };
     const result = await h.run({ scope: scope as unknown as SyncRepositoryToHandoutGitParams["scope"] });
-    assertEquals(result, { success: true, no_changes: true, repo_head_sha: ours });
+    assertEquals(result, { success: true, no_changes: true, repo_head_sha: ours, verified_delivered_handout_sha: w.H });
     assertEquals(await w.student.ref(`refs/heads/${branchFor(w)}`), theirs, "the student's commit is still there");
     assertEquals(tags.sync_branch_cleanup, "lease_rejected");
   });
@@ -711,7 +1503,7 @@ gitTest("'already exists' race: a PR another job opened after the lookup is foun
     // Both lookups (before the push and before the create) miss it.
     h.gh.hiddenLists = 2;
     const result = await h.run();
-    assertEquals([result.success, result.pr_number, result.merged, result.merge_sha], [true, 77, true, MERGE_SHA]);
+    assertEquals([result.success, result.pr_number, result.merged, result.merge_sha], [true, 77, true, h.gh.merged]);
     assertEquals(h.gh.pulls.length, 1, "no second PR");
     assert(h.gh.pulls[0].body!.startsWith("## Handout Update"), "the body was refreshed");
   });
@@ -742,7 +1534,7 @@ gitTest("a PR closed without merging at our commit is not a merge: a new PR is o
     assertEquals(h.gh.pulls[0].head.sha, commit);
     h.gh.mergeable = true;
     const second = await h.run();
-    assertEquals([second.pr_number, second.merged, second.merge_sha], [101, true, MERGE_SHA]);
+    assertEquals([second.pr_number, second.merged, second.merge_sha], [101, true, h.gh.merged]);
   });
 });
 
@@ -799,16 +1591,10 @@ for (const branchDeletedOnMerge of [false, true]) {
         const w = await cleanWorld(fx);
         const h = harness(w);
         const first = await h.run();
-        assertEquals([first.merged, first.merge_sha], [true, MERGE_SHA]);
+        assertEquals([first.merged, first.merge_sha], [true, h.gh.merged]);
         const commit = (await w.student.ref(`refs/heads/${branchFor(w)}`))!;
         // GitHub merged it into main. The worker then died before writing the row.
-        await w.student.setRef(
-          "refs/heads/main",
-          await w.student.commit(
-            { "a.txt": "two\n", "README.md": "readme\n", "img.bin": new Uint8Array([0, 1, 2, 3]) },
-            { parents: [w.S, commit], message: "Merge pull request #100\n" }
-          )
-        );
+        assertEquals(await w.student.ref("refs/heads/main"), first.merge_sha);
         if (branchDeletedOnMerge) await w.student.deleteRef(`refs/heads/${branchFor(w)}`);
         const pushesBefore = h.timeline.filter((e) => e === "git push").length;
 
@@ -818,7 +1604,11 @@ for (const branchDeletedOnMerge of [false, true]) {
           pr_number: 100,
           pr_url: `https://github.com/${R}/pull/100`,
           merged: true,
-          merge_sha: MERGE_SHA
+          merge_sha: h.gh.merged,
+          pr_head_sha: commit,
+          base_branch: "main",
+          verifiable_delivery: true,
+          verified_delivered_handout_sha: w.H
         });
         assertEquals(retry.no_changes, undefined);
         assertEquals(h.gh.routes().filter((r) => r === "POST /repos/{owner}/{repo}/pulls").length, 1);
@@ -960,11 +1750,11 @@ gitTest("§8.2: a handout in another org syncs end to end with that org's instal
       F,
       H,
       S,
-      input: { templateRepo: otherT, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R }
+      input: { templateRepo: otherT, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R, defaultBranch: "main" }
     };
     const h = harness(w);
     const result = await h.run();
-    assertEquals([result.success, result.merged, result.merge_sha], [true, true, MERGE_SHA]);
+    assertEquals([result.success, result.merged, result.merge_sha], [true, true, h.gh.merged]);
     assertEquals(
       h.tokenRequests.map((t) => [t.org, t.repositories, t.permissions]),
       [
@@ -1251,17 +2041,19 @@ gitTest(
             message: `Sync handout updates to ${w.H.substring(0, 7)}\n\nbody`,
             verification: { verified: false }
           },
-          author: { type: "Bot" },
+          author: { login: `${APP_SLUG}[bot]`, type: "Bot" },
           committer: { login: `${APP_SLUG}[bot]`, type: "Bot" }
         }
       ];
       const result = await h.run();
       assertEquals(result.merged, true);
-      const compares = h.gh.calls.filter((c) => c.route.includes("/compare/"));
-      assertEquals(compares.length, 1);
-      assertEquals(compares[0].params.basehead, `${w.S}...${stale}`);
+      const compares = h.gh.calls.filter((c) => String(c.params.basehead).endsWith(`...${stale}`));
+      assertEquals(
+        compares.map((c) => c.params.basehead),
+        [`${w.S}...${stale}`]
+      );
       assert(
-        !h.gh.routes().some((r) => r.includes("/git/ref") || r.includes("/branches")),
+        !h.gh.calls.some((c) => c.params.ref === `heads/${branchFor(w)}` || c.route.includes("/branches")),
         "the branch head comes from ls-remote, not REST"
       );
       assert((await w.student.ref(`refs/heads/${branchFor(w)}`)) !== stale, "reset over our own stale commit");
@@ -1294,6 +2086,15 @@ gitTest("the limiters are held only for the PR calls, never during git", async (
 // ---------------------------------------------------------------------------------------------
 // §7 terminals
 // ---------------------------------------------------------------------------------------------
+
+function assertDefaultBranchChanged(result: SyncResult): void {
+  assertEquals([result.success, result.redeliver_kind], [false, "branch_moved_before_pr"], result.error);
+  assertEquals(
+    [result.merged, result.no_changes, result.verified_delivered_handout_sha],
+    [undefined, undefined, undefined]
+  );
+  assertMatch(String(result.error), /default branch/);
+}
 
 function assertTerminal(result: SyncResult, reason: string): void {
   assertEquals(result.success, false);
@@ -1386,13 +2187,157 @@ gitTest("§5.8: foreign commits on the sync branch are terminal sync_branch_not_
   });
 });
 
+/** A commit under the sync's subject, as `compare` reports it, by these accounts. */
+const syncCommitBy = (w: World, author: string, committer: string) => ({
+  commit: { message: `Sync handout updates to ${w.H.substring(0, 7)}\n\nbody`, verification: { verified: false } },
+  author: { login: author, type: "Bot" },
+  committer: { login: committer, type: "Bot" }
+});
+const APP_LOGIN = `${APP_SLUG}[bot]`;
+const ACTIONS_LOGIN = "github-actions[bot]";
+
+for (const [author, committer] of [
+  [ACTIONS_LOGIN, ACTIONS_LOGIN],
+  [APP_LOGIN, ACTIONS_LOGIN],
+  [ACTIONS_LOGIN, APP_LOGIN]
+]) {
+  gitTest(
+    `§5.8: another bot's commit (${author}, ${committer}) under the sync's subject is not overwritten`,
+    async () => {
+      await GitFixture.with(async (fx) => {
+        const w = await cleanWorld(fx);
+        const theirs = await w.student.commit({ "a.txt": "bot\n", "README.md": "readme\n" }, { parents: [w.S] });
+        await w.student.setRef(`refs/heads/${branchFor(w)}`, theirs);
+        const h = harness(w);
+        h.gh.pulls.push({
+          number: 90,
+          html_url: `https://github.com/${R}/pull/90`,
+          state: "open",
+          merged_at: null,
+          merge_commit_sha: null,
+          head: { sha: theirs, ref: branchFor(w) }
+        });
+        h.gh.compareCommits = [syncCommitBy(w, author, committer)];
+        assertTerminal(await h.run(), "sync_branch_not_ours");
+        assertEquals(await w.student.ref(`refs/heads/${branchFor(w)}`), theirs, "their commit is still there");
+        assertEquals([h.gh.pulls.length, h.gh.pulls[0].state], [1, "open"]);
+        assert(!h.gh.routes().some((r) => /^(PUT|PATCH|POST|DELETE)/.test(r)), "the PR is neither edited nor merged");
+      });
+    }
+  );
+}
+
+gitTest("§5.6: a merged PR whose head is another bot's commit is not taken for the sync's", async () => {
+  await GitFixture.with(async (fx) => {
+    const { w, h } = await mergedPartialThenBranchDeleted(fx);
+    h.gh.compareCommits = [syncCommitBy(w, ACTIONS_LOGIN, ACTIONS_LOGIN)];
+    const retry = await h.run({ retryCount: 1, syncedRepoSha: null });
+    assertEquals(retry, { success: true, blocked_by_student_changes: true, unresolved_paths: ["a.txt"] });
+  });
+});
+
+for (const slug of [undefined, "", "other-app"]) {
+  Deno.test(`§5.8: with ${JSON.stringify(slug)} as the App's slug, the App's commit is not ours to reset`, async () => {
+    const commit = {
+      commit: { message: "Sync handout updates to 1234567" },
+      author: { login: APP_LOGIN, type: "Bot" },
+      committer: { login: APP_LOGIN, type: "Bot" }
+    };
+    const octokit = {
+      request: () => Promise.resolve({ data: { total_commits: 1, commits: [commit] } })
+    } as unknown as Parameters<typeof confirmResetSafe>[0];
+    const reset = (appSlug: string | undefined) => confirmResetSafe(octokit, R, "sync-to-1234567", "b", "h", appSlug);
+    await assertRejects(() => reset(slug), Error, "Refusing to reset");
+    assertEquals(await reset(APP_SLUG), "h");
+  });
+}
+
+// The default branch can change while a job runs. What reached the earlier one is no delivery.
+for (const now of ["dev", undefined]) {
+  gitTest(
+    `§5.9: no merge once the default branch is ${now} when the PR is inspected; the next attempt delivers`,
+    async () => {
+      await GitFixture.with(async (fx) => {
+        const w = await cleanWorld(fx);
+        await w.student.setRef("refs/heads/dev", w.S);
+        const h = harness(w);
+        h.gh.onGetPull = () => {
+          h.gh.defaultBranch = now;
+          return Promise.resolve();
+        };
+        const result = await h.run({ fromVerifiedHandout: true });
+        assertDefaultBranchChanged(result);
+        assert(!h.gh.routes().some((r) => r.endsWith("/merge")), "nothing is merged");
+        h.gh.onGetPull = undefined;
+        h.gh.defaultBranch = "dev";
+        const retry = await h.run({ fromVerifiedHandout: true });
+        assertEquals([retry.merged, retry.verified_delivered_handout_sha], [true, w.H], retry.error);
+        assertEquals(h.gh.pulls.find((pr) => pr.number === retry.pr_number)!.base?.ref, "dev");
+      });
+    }
+  );
+}
+
+for (const [how, prepare, on] of [
+  ["the PR is merged", () => Promise.resolve(), "PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge"],
+  [
+    "an earlier merge is found",
+    async (h: Harness) => {
+      assertEquals((await h.run()).merged, true);
+    },
+    "GET /repos/{owner}/{repo}/pulls"
+  ],
+  [
+    "the update is found in it",
+    async (_h: Harness, w: World) => {
+      await w.student.commitOn("main", {
+        "a.txt": "two\n",
+        "README.md": "readme\n",
+        "img.bin": new Uint8Array([0, 1, 2, 3])
+      });
+    },
+    "GET /repos/{owner}/{repo}/pulls"
+  ],
+  [
+    // `confirmInDefaultBranch` finds it there.
+    "nothing is left to merge into it",
+    (h: Harness, w: World) => {
+      h.gh.noCommitsBetween = true;
+      h.gh.onCreatePull = async () =>
+        await w.student.setRef("refs/heads/main", (await w.student.ref(`refs/heads/${branchFor(w)}`))!);
+      return Promise.resolve();
+    },
+    "GET /repos/{owner}/{repo}/git/trees/{tree_sha}"
+  ]
+] as [string, (h: Harness, w: World) => Promise<void>, string][]) {
+  gitTest(`§5.9: a default branch that changes as ${how} makes that no delivery`, async () => {
+    await GitFixture.with(async (fx) => {
+      const w = await cleanWorld(fx);
+      const h = harness(w);
+      await prepare(h, w);
+      const request = h.gh.request;
+      h.gh.request = async (route, params, token) => {
+        const answer = await request(route, params, token);
+        if (route === on) h.gh.defaultBranch = "dev";
+        return answer;
+      };
+      assertDefaultBranchChanged(await h.run({ fromVerifiedHandout: true }));
+      assertEquals(
+        h.pushes.filter((argv) => argv.some((arg) => arg.startsWith(":refs/heads/"))),
+        [],
+        "no branch is deleted"
+      );
+    });
+  });
+}
+
 for (const [label, commits, total] of [
   [
     "a truncated compare (over GitHub's 250-commit cap)",
     [
       {
         commit: { message: "Sync handout updates to 1234567", verification: { verified: false } },
-        author: { type: "Bot" },
+        author: { login: `${APP_SLUG}[bot]`, type: "Bot" },
         committer: { login: `${APP_SLUG}[bot]`, type: "Bot" }
       }
     ],
@@ -1458,7 +2403,7 @@ for (const [label, overrides] of [
   });
 }
 
-gitTest("§5.2: a student repo with no main is terminal student_repo_has_no_main", async () => {
+gitTest("§5.2: a student repo without its default branch is terminal student_repo_has_no_main", async () => {
   await GitFixture.with(async (fx) => {
     const template = await fx.createRepo(T);
     const F = await template.commitOn("main", { "a.txt": "a\n" });
@@ -1472,9 +2417,15 @@ gitTest("§5.2: a student repo with no main is terminal student_repo_has_no_main
       F,
       H,
       S,
-      input: { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R }
+      input: { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R, defaultBranch: "main" }
     };
-    assertTerminal(await harness(w).run({ syncedRepoSha: null }), "student_repo_has_no_main");
+    // GitHub names a branch that isn't there, or none. A guess must not take its place.
+    for (const name of ["main", undefined]) {
+      const h = harness(w);
+      h.gh.defaultBranch = name;
+      assertTerminal(await h.run({ syncedRepoSha: null }), "student_repo_has_no_main");
+      assertEquals(h.pushes, []);
+    }
   });
 });
 
@@ -1495,7 +2446,7 @@ gitTest("§5.3: a non-UTF-8 handout path is terminal non_utf8_path", async () =>
       F,
       H,
       S,
-      input: { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R }
+      input: { templateRepo: T, fromSha: F, toSha: H, syncedRepoSha: S, repoFullName: R, defaultBranch: "main" }
     };
     assertTerminal(await harness(w).run(), "non_utf8_path");
   });
@@ -1727,6 +2678,37 @@ gitTest("an abort during the wait before the merge stops the merge", async () =>
   });
 });
 
+gitTest("an abort reaches the GitHub request in flight, which is never reported as done", async () => {
+  await GitFixture.with(async (fx) => {
+    const w = await cleanWorld(fx);
+    for (const answer of ["never", "too late"]) {
+      const h = abortableHarness(w);
+      const sent: { route: string; signal?: AbortSignal }[] = [];
+      const octokitForToken = h.deps.octokitForToken;
+      h.deps.octokitForToken = (token) => {
+        const octokit = octokitForToken(token);
+        const request = async (route: string, params: Record<string, unknown> & { request?: RequestInit }) => {
+          const signal = params.request?.signal ?? undefined;
+          sent.push({ route, signal });
+          if (!route.startsWith("POST ")) return await octokit.request(route as never, params as never);
+          assertEquals(signal?.aborted, false);
+          h.controller.abort(new Error("handout sync job 123 aborted: lost lease"));
+          // Octokit hands the signal to fetch, which rejects like this.
+          if (answer === "never" && signal?.aborted) throw new DOMException("This operation was aborted", "AbortError");
+          return { data: { number: 100, html_url: "https://github.com/x/pull/100" } };
+        };
+        return { request } as unknown as typeof octokit;
+      };
+      const result = await h.run();
+      assertEquals(result.success, false, answer);
+      assertMatch(String(result.error), /aborted: lost lease/);
+      assertEquals(sent.at(-1)?.route, "POST /repos/{owner}/{repo}/pulls", "nothing was sent after the abort");
+      assertEquals([sent.at(-1)?.signal?.aborted, sent.every((call) => call.signal !== undefined)], [true, true]);
+      await w.student.deleteRef(`refs/heads/${branchFor(w)}`);
+    }
+  });
+});
+
 gitTest("an aborted job's octokit refuses requests it has not sent yet", async () => {
   await GitFixture.with(async (fx) => {
     const w = await cleanWorld(fx);
@@ -1746,7 +2728,7 @@ gitTest("an aborted job's octokit refuses requests it has not sent yet", async (
 function botCompareCommit(w: World): unknown {
   return {
     commit: { message: `Sync handout updates to ${w.H.substring(0, 7)}\n\nbody`, verification: { verified: false } },
-    author: { type: "Bot" },
+    author: { login: `${APP_SLUG}[bot]`, type: "Bot" },
     committer: { login: `${APP_SLUG}[bot]`, type: "Bot" }
   };
 }
@@ -1883,14 +2865,7 @@ gitTest("§5.6: nothing survived, but our earlier PR at the branch head was merg
     assertEquals([first.pr_number, first.merged, first.unresolved_paths], [100, false, ["a.txt"]]);
     const x = (await w.student.ref(`refs/heads/${branchFor(w)}`))!;
     // A person merged it; the worker died before the row was written. The branch stays.
-    Object.assign(h.gh.pulls[0], { state: "closed", merged_at: "2026-11-02T00:00:00Z", merge_commit_sha: MERGE_SHA });
-    await w.student.setRef(
-      "refs/heads/main",
-      await w.student.commit(
-        { "a.txt": "mine\n", "b.txt": "bee2\n" },
-        { parents: [(await w.student.ref("refs/heads/main"))!, x], message: "Merge pull request #100\n" }
-      )
-    );
+    await h.gh.merge(h.gh.pulls[0]);
     h.gh.compareCommits = [botCompareCommit(w)];
     const pushesBefore = h.pushes.length;
 
@@ -1900,7 +2875,9 @@ gitTest("§5.6: nothing survived, but our earlier PR at the branch head was merg
       pr_number: 100,
       pr_url: `https://github.com/${R}/pull/100`,
       merged: true,
-      merge_sha: MERGE_SHA,
+      merge_sha: h.gh.merged,
+      pr_head_sha: x,
+      base_branch: "main",
       unresolved_paths: ["a.txt"]
     });
     assertEquals(h.pushes.length, pushesBefore, "nothing was pushed or deleted");
@@ -2036,13 +3013,13 @@ gitTest("a PR from the sync branch into another base is never reported as the me
     });
     h.gh.mergeable = true;
     const retry = await h.run({ retryCount: 1 });
-    assertEquals([retry.pr_number, retry.merged, retry.merge_sha], [102, true, MERGE_SHA]);
+    assertEquals([retry.pr_number, retry.merged, retry.merge_sha], [102, true, h.gh.merged]);
     const lists = h.gh.calls.filter((c) => c.route === "GET /repos/{owner}/{repo}/pulls");
     assert(lists.length > 0 && lists.every((c) => c.params.base === "main"), "every lookup asks for base main");
   });
 });
 
-Deno.test("listSyncPullRequests asks for base main and drops any answer into another base", async () => {
+Deno.test("listSyncPullRequests asks for the default branch and drops any answer into another base", async () => {
   const calls: Array<Record<string, unknown>> = [];
   const pr = (number: number, base?: string) => ({
     number,
@@ -2057,20 +3034,21 @@ Deno.test("listSyncPullRequests asks for base main and drops any answer into ano
     request: (_route: string, params: Record<string, unknown>) => {
       calls.push(params);
       // An answer that ignored the filter.
-      return Promise.resolve({ data: [pr(1, "dev"), pr(2, "main"), pr(3)] });
+      return Promise.resolve({ data: [pr(1, "main"), pr(2, "dev"), pr(3)] });
     }
   };
   const found = await listSyncPullRequests(
     octokit as unknown as Parameters<typeof listSyncPullRequests>[0],
     R,
-    "sync-to-1234567"
+    "sync-to-1234567",
+    "dev"
   );
   assertEquals(
     found.map((p) => p.number),
-    [2, 3]
+    [2]
   );
   assertEquals(calls.length, 1);
-  assertEquals(calls[0].base, "main");
+  assertEquals(calls[0].base, "dev");
   assertEquals(calls[0].head, "org:sync-to-1234567");
 });
 
@@ -2086,15 +3064,17 @@ gitTest("§5.9: a retry that finds its partial PR merged keeps unresolved_paths"
     const h = harness(w);
     const first = await h.run();
     assertEquals([first.pr_number, first.merged, first.unresolved_paths], [100, false, ["a.txt"]]);
-    // Merged at our commit; the job died before the row was written, and main still reads as before.
-    Object.assign(h.gh.pulls[0], { state: "closed", merged_at: "2026-11-02T00:00:00Z", merge_commit_sha: MERGE_SHA });
+    // Merged at our commit; the job died before the row was written.
+    await h.gh.merge(h.gh.pulls[0]);
     const retry = await h.run({ retryCount: 1 });
     assertEquals(retry, {
       success: true,
       pr_number: 100,
       pr_url: `https://github.com/${R}/pull/100`,
       merged: true,
-      merge_sha: MERGE_SHA,
+      merge_sha: h.gh.merged,
+      pr_head_sha: h.gh.pulls.find((pr) => pr.number === 100)!.head.sha,
+      base_branch: "main",
       unresolved_paths: ["a.txt"]
     });
   });
@@ -2127,7 +3107,11 @@ gitTest("§5.9: a merged PR behind 100 newer closed PRs on the branch is still f
       pr_number: 100,
       pr_url: `https://github.com/${R}/pull/100`,
       merged: true,
-      merge_sha: MERGE_SHA
+      merge_sha: h.gh.merged,
+      pr_head_sha: commit,
+      base_branch: "main",
+      verifiable_delivery: true,
+      verified_delivered_handout_sha: w.H
     });
     assertEquals(await w.student.ref(`refs/heads/${branchFor(w)}`), commit, "the merged branch is not pushed to again");
     const pages = h.gh.calls.filter((c) => c.route === "GET /repos/{owner}/{repo}/pulls").slice(-2);
@@ -2153,7 +3137,7 @@ for (const [label, abbreviate] of [
       const h = harness(w);
       const short = abbreviate(w.F);
       const result = await h.run({ fromSha: short });
-      assertEquals([result.success, result.merged, result.merge_sha], [true, true, MERGE_SHA], result.error);
+      assertEquals([result.success, result.merged, result.merge_sha], [true, true, h.gh.merged], result.error);
       const lookup = h.gh.calls.find((c) => c.route === "GET /repos/{owner}/{repo}/commits/{ref}")!;
       assertEquals(lookup.token, TEMPLATE_TOKEN, "asked of the template with the read-only token");
       assertEquals(`${lookup.params.owner}/${lookup.params.repo}`, T);
@@ -2217,12 +3201,7 @@ async function mergedPartialThenBranchDeleted(fx: GitFixture) {
   assertEquals([first.pr_number, first.merged, first.unresolved_paths], [100, false, ["a.txt"]]);
   const x = (await w.student.ref(`refs/heads/${branchFor(w)}`))!;
   // A person merged it, GitHub deleted the branch, and the worker died before the row was written.
-  Object.assign(h.gh.pulls[0], { state: "closed", merged_at: "2026-11-02T00:00:00Z", merge_commit_sha: MERGE_SHA });
-  const merge = await w.student.commit(
-    { "a.txt": "mine\n", "b.txt": "bee2\n" },
-    { parents: [(await w.student.ref("refs/heads/main"))!, x], message: "Merge pull request #100\n" }
-  );
-  await w.student.setRef("refs/heads/main", merge);
+  const merge = await h.gh.merge(h.gh.pulls[0]);
   await w.student.deleteRef(`refs/heads/${branchFor(w)}`);
   return { w, h, x, merge };
 }
@@ -2241,7 +3220,9 @@ gitTest("§5.6: nothing survived, our partial PR merged and its branch deleted: 
       pr_number: 100,
       pr_url: `https://github.com/${R}/pull/100`,
       merged: true,
-      merge_sha: MERGE_SHA,
+      merge_sha: h.gh.merged,
+      pr_head_sha: x,
+      base_branch: "main",
       unresolved_paths: ["a.txt"]
     });
     assertEquals(h.gh.calls.findLast((c) => c.route.includes("/compare/"))?.params.basehead, `${merge}...${x}`);

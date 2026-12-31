@@ -9,7 +9,7 @@
  * (--no-check: this module transitively imports octokit whose bundled types trip deno's local
  *  checker; that's pre-existing and unrelated to the logic under test.)
  */
-import { assertEquals, assertRejects } from "jsr:@std/assert@^1";
+import { assertEquals, assertRejects, assertStringIncludes } from "jsr:@std/assert@^1";
 import { Octokit, RequestError } from "npm:octokit";
 import { isPreDispatchError } from "./GradingTag.ts";
 
@@ -19,6 +19,7 @@ import { isPreDispatchError } from "./GradingTag.ts";
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
 const {
   archiveRepoAndLockWithOctokit,
+  assertAdoptedForkMatchesSource,
   assertSourceForkable,
   buildArchivedGitHubRepoName,
   destinationHasContent,
@@ -27,6 +28,8 @@ const {
   cancelLapsedInvitation,
   computeCollaboratorRemovals,
   confirmedRemovals,
+  confirmRepoReaders,
+  getOrgPermissionSyncExemptions,
   createRepo,
   filterToDirectCollaborators,
   findPendingOrgInvitation,
@@ -41,21 +44,29 @@ const {
   isValidRepoFullName,
   classifyRepoPresence,
   listCollaboratorsOrThrowMissing,
+  mergeForkUpstream,
   MissingInstallationError,
   NonRetryableGitHubError,
   NonRetryableRepoError,
   planPendingInvitation,
   publicSupabaseUrl,
   RepositoryMissingError,
+  NonRetryableUserError,
   RepositoryUnreadableError,
   resolveExistingTeamSlug,
   resolveTeamIds,
   resolveTeamSlugIfExists,
+  syncRepoPermissions,
   TeamMembersUnreadableError,
   TeamNotFoundError,
-  toPublicSupabaseUrl
+  toPublicSupabaseUrl,
+  UnconfirmedReadersError,
+  verifyApprovedAccounts
 } = await import("./GitHubWrapper.ts");
 const { UserVisibleError } = await import("./HandlerUtils.ts");
+const { runQueuedRepoCreation } = await import("./queuedRepoCreation.ts");
+const { syncAuthoritativeGroupRepoPermissions, syncLeasedIndividualRepoPermissions, syncQueuedRepoPermissions } =
+  await import("./repoPermissionUsernames.ts");
 
 type Handler = (params: Record<string, unknown>) => unknown;
 
@@ -1701,3 +1712,870 @@ Deno.test(
     ]);
   }
 );
+
+// ---------------------------------------------------------------------------------------------
+// confirmRepoReaders: who can read a repository before a student's work is pushed to it
+// ---------------------------------------------------------------------------------------------
+
+let readerCourse = 0;
+
+/** A fresh course each time, because team slugs are cached for the life of the process. */
+const ACCOUNT_IDS: Record<string, number> = { alice: 11, prof: 12, "org-owner": 13, "course-bot": 14 };
+const APPROVED: Parameters<typeof confirmRepoReaders>[3] = {
+  students: [{ login: "Alice", accountId: "11" }],
+  staff: [{ login: "prof", accountId: "12" }]
+};
+
+/** A reader given as a login has its own account id. One given with an id is whoever has the login now. */
+function confirmReaders(
+  readers: (string | { login: string; id: number })[],
+  handlers: Record<string, Handler> = {},
+  options: Parameters<typeof confirmRepoReaders>[5] = {},
+  people = APPROVED
+) {
+  const octokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({ data: { private: true, visibility: "private" } }),
+    "GET /orgs/{org}/teams/{team_slug}": (p) => ({ data: { slug: p.team_slug } }),
+    "GET /orgs/{org}/teams/{team_slug}/members": () => [{ login: "Prof" }],
+    "GET /orgs/{org}/members": (p) => {
+      assertEquals(p.role, "admin");
+      return [{ login: "Org-Owner" }];
+    },
+    "GET /repos/{owner}/{repo}/collaborators": (p) => {
+      assertEquals([p.affiliation, p.permission], ["all", undefined], "every origin and every permission level");
+      return readers.map((reader) =>
+        typeof reader === "string" ? { login: reader, id: ACCOUNT_IDS[reader.toLowerCase()] ?? 99 } : reader
+      );
+    },
+    ...handlers
+  });
+  return confirmRepoReaders("org", "hw1", `readers-${readerCourse++}`, people, undefined, {
+    octokit,
+    exemptLogins: () => Promise.resolve(["course-bot"]),
+    ...options
+  });
+}
+
+Deno.test(
+  "confirmRepoReaders: approved students, staff, owners and configured accounts pass, in any case",
+  async () => {
+    await confirmReaders(["ALICE", "prof", "org-owner", "Course-Bot"]);
+  }
+);
+
+Deno.test("confirmRepoReaders: anybody else is named and refused", async () => {
+  const e = await assertRejects(() => confirmReaders(["alice", "zed", "eve"]), UnconfirmedReadersError);
+  assertStringIncludes(e.message, "eve, zed can still read org/hw1");
+});
+
+for (const [label, readers, people] of [
+  ["an approved student's login", [{ login: "ALICE", id: 666 }], APPROVED],
+  ["a staff member's login", ["alice", { login: "Prof", id: 666 }], APPROVED],
+  // Being trusted for another reason doesn't make up for being the wrong account.
+  [
+    "an owner's login that is recorded for a student",
+    [{ login: "org-owner", id: 13 }],
+    { students: [{ login: "org-owner", accountId: "15" }], staff: [] }
+  ],
+  [
+    "an exempt login that is recorded for staff",
+    ["alice", { login: "course-bot", id: 14 }],
+    { ...APPROVED, staff: [{ login: "Course-Bot", accountId: "15" }] }
+  ]
+] as [string, Parameters<typeof confirmReaders>[0], typeof APPROVED][]) {
+  Deno.test(`confirmRepoReaders: ${label} that is another account now is refused`, async () => {
+    await assertRejects(
+      () => confirmReaders(readers, {}, {}, people),
+      UnconfirmedReadersError,
+      "is another GitHub account than the one recorded"
+    );
+  });
+}
+
+Deno.test("confirmRepoReaders: an approved student without a recorded account id is refused", async () => {
+  const people = { ...APPROVED, students: [{ login: "alice", accountId: null }] };
+  const e = await assertRejects(() => confirmReaders(["alice"], {}, {}, people), UnconfirmedReadersError);
+  assertStringIncludes(e.message, "No GitHub account id is recorded for alice");
+});
+
+Deno.test("confirmRepoReaders: an exemption removed within the cache's minute no longer counts", async () => {
+  const env = { SUPABASE_URL: "http://stub.invalid", SUPABASE_SERVICE_ROLE_KEY: "service-role" };
+  const before = Object.keys(env).map((name) => [name, Deno.env.get(name)] as const);
+  for (const [name, value] of Object.entries(env)) Deno.env.set(name, value);
+  const originalFetch = globalThis.fetch;
+  let exempt = ["former-bot"];
+  globalThis.fetch = (input) => {
+    assertStringIncludes(String(input instanceof Request ? input.url : input), "/github_orgs?");
+    return Promise.resolve(Response.json([{ permission_sync_exempt_users: exempt }]));
+  };
+  try {
+    const confirm = () => confirmReaders(["alice", "former-bot"], {}, { exemptLogins: undefined });
+    assertEquals(await getOrgPermissionSyncExemptions("org"), ["former-bot"]);
+    await confirm();
+    exempt = [];
+    await assertRejects(confirm, UnconfirmedReadersError, "former-bot can still read");
+    // And the other way around: an account exempted just now passes.
+    exempt = ["former-bot"];
+    await confirm();
+    exempt = [];
+    assertEquals(await getOrgPermissionSyncExemptions("org"), ["former-bot"], "other callers still use the cache");
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [name, value] of before) value === undefined ? Deno.env.delete(name) : Deno.env.set(name, value);
+  }
+});
+
+for (const data of [{ private: false }, { private: true, visibility: "internal" }, {}]) {
+  Deno.test(`confirmRepoReaders: a repository that isn't private is refused: ${JSON.stringify(data)}`, async () => {
+    await assertRejects(
+      () => confirmReaders(["alice"], { "GET /repos/{owner}/{repo}": () => ({ data }) }),
+      UnconfirmedReadersError,
+      "not private"
+    );
+  });
+}
+
+for (const [label, route] of [
+  ["the staff team", "GET /orgs/{org}/teams/{team_slug}/members"],
+  ["the owners", "GET /orgs/{org}/members"],
+  ["the collaborators", "GET /repos/{owner}/{repo}/collaborators"]
+]) {
+  Deno.test(`confirmRepoReaders: ${label} being unreadable is a failure, not an empty list`, async () => {
+    const unavailable: Handler = () => {
+      throw requestError(503, "unavailable");
+    };
+    await assertRejects(() => confirmReaders(["alice"], { [route]: unavailable }), Error, "unavailable");
+  });
+}
+
+Deno.test("confirmRepoReaders: no staff team, or an unreadable exemption list, is a failure", async () => {
+  const missing: Handler = () => {
+    throw requestError(404, "Not Found");
+  };
+  await assertRejects(
+    () =>
+      confirmReaders(["alice"], { "GET /orgs/{org}/teams/{team_slug}": missing, "GET /orgs/{org}/teams": () => [] }),
+    UnconfirmedReadersError
+  );
+  const exemptLogins = () => Promise.reject(new Error("exemptions unavailable"));
+  await assertRejects(() => confirmReaders(["alice"], {}, { exemptLogins }), Error, "exemptions unavailable");
+});
+
+Deno.test("confirmRepoReaders: a lease lost while reading is not a confirmation", async () => {
+  const lease = {
+    signal: new AbortController().signal,
+    assertHeld: () => {
+      throw new Error("lease lost");
+    }
+  };
+  await assertRejects(() => confirmReaders(["alice"], {}, { lease }), Error, "lease lost");
+});
+
+// ---------------------------------------------------------------------------------------------
+// verifyApprovedAccounts: whose login it is, before the login is given access
+// ---------------------------------------------------------------------------------------------
+
+/** GitHub's accounts by login. Any request but a lookup fails the test, so nothing here can grant access. */
+function verifyAccounts(
+  live: Record<string, number>,
+  students = [{ login: "Alice", accountId: "11" as string | null }]
+) {
+  const lookup = (found: [string, number] | undefined) => {
+    if (!found) throw requestError(404, "Not Found");
+    return { data: { login: found[0], id: found[1] } };
+  };
+  const octokit = fakeOctokit({
+    "GET /users/{username}": (p) =>
+      lookup(Object.entries(live).find(([login]) => login.toLowerCase() === String(p.username).toLowerCase())),
+    "GET /user/{account_id}": (p) => lookup(Object.entries(live).find(([, id]) => id === p.account_id))
+  });
+  return verifyApprovedAccounts("org", students, undefined, { octokit });
+}
+
+Deno.test("verifyApprovedAccounts: the recorded account passes, in any case, and under its new name", async () => {
+  assertEquals(await verifyAccounts({ alice: 11 }), [{ login: "alice", accountId: "11" }]);
+  assertEquals(await verifyAccounts({ "alice-new": 11 }), [{ login: "alice-new", accountId: "11" }]);
+});
+
+Deno.test("verifyApprovedAccounts: a login that another account took over is refused", async () => {
+  // Also when the student's own account still exists under another name.
+  for (const live of [{ alice: 22 }, { alice: 22, "alice-new": 11 }] as Record<string, number>[]) {
+    await assertRejects(() => verifyAccounts(live), UnconfirmedReadersError, "another GitHub account");
+  }
+});
+
+Deno.test("verifyApprovedAccounts: one bad account among several refuses them all", async () => {
+  const both = [
+    { login: "alice", accountId: "11" },
+    { login: "bob", accountId: "12" }
+  ];
+  await assertRejects(() => verifyAccounts({ alice: 11, bob: 22 }, both), UnconfirmedReadersError, "bob");
+  await assertRejects(() => verifyAccounts({ alice: 11 }, both), RequestError, "Not Found");
+  await assertRejects(
+    () => verifyAccounts({ alice: 11, bob: 12 }, [both[0], { login: "bob", accountId: null as unknown as string }]),
+    UnconfirmedReadersError,
+    "recorded for bob"
+  );
+});
+
+Deno.test("verifyApprovedAccounts: nothing is looked up without the lease", async () => {
+  const lease = {
+    signal: new AbortController().signal,
+    assertHeld: () => {
+      throw new Error("lease lost");
+    }
+  };
+  await assertRejects(
+    () =>
+      verifyApprovedAccounts("org", [{ login: "alice", accountId: "11" }], undefined, {
+        octokit: fakeOctokit({}),
+        lease
+      }),
+    Error,
+    "lease lost"
+  );
+});
+
+// ---------------------------------------------------------------------------------------------
+// Ordinary permission syncs of a repository that was seeded already: whose login it is, before a grant
+// ---------------------------------------------------------------------------------------------
+
+let permissionOrgs = 0;
+type Collaborator = { login: string; id: number; role_name: string };
+/**
+ * Syncs the repository of a student, or of a group with `members`, through the production resolver. `members` has the
+ * account id that the database records for each login, and `live` the one that has the login on GitHub now. Returns the
+ * logins that were given and that lost access, and both in the order of the writes.
+ */
+async function syncMembers(
+  kind: "individual" | "group",
+  members: Record<string, string | null>,
+  live: Record<string, number>,
+  {
+    cached = live,
+    collaborators = [] as Collaborator[],
+    staff = [] as string[] | null,
+    exempt = [] as string[],
+    lease = undefined as { signal: AbortSignal; assertHeld: () => void } | undefined
+  } = {}
+): Promise<{ granted: string[]; removed: string[]; writes: string[]; error?: unknown }> {
+  // The wrapper caches members and staff for each organization.
+  const org = `permission-org-${permissionOrgs++}`;
+  const granted: string[] = [];
+  const removed: string[] = [];
+  const writes: string[] = [];
+  const octokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({ data: { name: "hw1-alice" } }),
+    "GET /orgs/{org}/teams/{team_slug}": (p) => {
+      if (staff === null && p.team_slug === "course-staff") throw requestError(404, "Not Found");
+      return { data: { slug: p.team_slug } };
+    },
+    "GET /orgs/{org}/teams": () => [],
+    "GET /orgs/{org}/teams/{team_slug}/members": () => {
+      if (staff === null) throw requestError(404, "Not Found");
+      return staff.map((login) => ({ login }));
+    },
+    "GET /orgs/{org}/members": () => Object.entries(cached).map(([login, id]) => ({ login, id })),
+    "GET /repos/{owner}/{repo}/collaborators": () => collaborators,
+    "GET /repos/{owner}/{repo}/teams": () => [{ slug: "course-staff" }],
+    "GET /users/{username}": (p) => {
+      const id = live[p.username as string];
+      if (id === undefined) throw requestError(404, "Not Found");
+      return { data: { login: p.username, id } };
+    },
+    "PUT /repos/{owner}/{repo}/collaborators/{username}": (p) => {
+      granted.push(p.username as string);
+      writes.push(`+${p.username}`);
+      return { status: 201 };
+    },
+    "DELETE /repos/{owner}/{repo}/collaborators/{username}": (p) => {
+      removed.push(p.username as string);
+      writes.push(`-${p.username}`);
+      return { status: 204 };
+    }
+  });
+  const roles = Object.entries(members).map(([github_username, github_user_id]) => ({
+    role: "student",
+    disabled: false,
+    github_org_confirmed: true,
+    users: { github_username, github_user_id }
+  }));
+  const query = {
+    select: () => query,
+    eq: () => query,
+    single: () =>
+      Promise.resolve({
+        data: { archived_at: null, assignment_groups_members: roles.map((role) => ({ user_roles: role })) },
+        error: null
+      }),
+    then: (done: (result: unknown) => void) => done({ data: roles, error: null })
+  };
+  const database = { from: () => query, rpc: () => Promise.resolve({ data: true, error: null }) } as never;
+  const sync = (usernames: string[], given?: never, expectedAccountIds?: ReadonlyMap<string, string | null>) =>
+    syncRepoPermissions(org, "hw1-alice", "course", usernames, undefined, {
+      lease: lease ?? given,
+      expectedAccountIds,
+      octokit
+    });
+
+  const originalFetch = globalThis.fetch;
+  // The organization's exemptions are read from Supabase.
+  globalThis.fetch = () => Promise.resolve(Response.json([{ permission_sync_exempt_users: exempt }]));
+  Deno.env.set("SUPABASE_URL", "http://supabase.test");
+  Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "key");
+  try {
+    if (kind === "group") await syncAuthoritativeGroupRepoPermissions(database, 7, sync as never);
+    else await syncLeasedIndividualRepoPermissions(database, { profile_id: "p", class_id: 1 }, sync as never, 5);
+    return { granted, removed, writes };
+  } catch (error) {
+    return { granted, removed, writes, error };
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+/**
+ * Alice, whose account id isn't recorded, joins Carol's group before its repository is created or `whileCarolIsAdded`. So
+ * the creation fails and parks the repository. Carol leaves afterwards. With `isCleanupDown`, GitHub fails every removal
+ * until then.
+ */
+for (const [when, whileCarolIsAdded, isCleanupDown] of [
+  ["before the creation", false, false],
+  ["while Carol gets access", true, false],
+  ["while Carol gets access, and it can't be taken back at once", true, true]
+] as [string, boolean, boolean][]) {
+  Deno.test({
+    name: `an unverified member who joins ${when} fails the creation, and a member who leaves then keeps no access`,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      let isDown = isCleanupDown;
+      const org = `permission-org-${permissionOrgs++}`;
+      const live: Record<string, number> = { alice: 11, carol: 33, ta: 44 };
+      // An instructor's assistant, whom every removal has to leave alone.
+      const access = new Set<string>(["ta"]);
+      const granted: string[] = [];
+      const octokit = fakeOctokit({
+        "GET /repos/{owner}/{repo}": () => ({ data: { name: "hw1-blue" } }),
+        "GET /orgs/{org}/teams/{team_slug}": (p) => ({ data: { slug: p.team_slug } }),
+        "GET /orgs/{org}/teams": () => [],
+        "GET /orgs/{org}/teams/{team_slug}/members": () => [{ login: "ta" }],
+        "GET /orgs/{org}/members": () => Object.entries(live).map(([login, id]) => ({ login, id })),
+        "GET /repos/{owner}/{repo}/collaborators": () => [...access].map((login) => writer(login, live[login])),
+        "GET /repos/{owner}/{repo}/teams": () => [{ slug: "course-staff" }],
+        "GET /users/{username}": (p) => ({ data: { login: p.username, id: live[p.username as string] } }),
+        "PUT /repos/{owner}/{repo}/collaborators/{username}": (p) => {
+          access.add(p.username as string);
+          granted.push(p.username as string);
+          if (whileCarolIsAdded) group.assignment_groups_members.unshift(member("Alice", null));
+          return { status: 201 };
+        },
+        "DELETE /repos/{owner}/{repo}/collaborators/{username}": (p) => {
+          if (isDown) throw requestError(403, "Forbidden");
+          access.delete(p.username as string);
+          return { status: 204 };
+        }
+      });
+      const member = (github_username: string, github_user_id: string | null) => ({
+        user_roles: {
+          role: "student",
+          disabled: false,
+          github_org_confirmed: true,
+          users: { github_username, github_user_id }
+        }
+      });
+      const group = {
+        archived_at: null,
+        assignment_groups_members: [...(whileCarolIsAdded ? [] : [member("Alice", null)]), member("Carol", "33")]
+      };
+      const row = {
+        id: 10,
+        class_id: 1,
+        profile_id: null,
+        assignment_group_id: 7,
+        is_github_ready: false,
+        creation_error: null as string | null,
+        synced_repo_sha: null as string | null,
+        assignment_groups: group,
+        // Without one, the queued source counts.
+        assignments: null
+      };
+      const from = (table: string) => {
+        const answer = () =>
+          Promise.resolve({ data: structuredClone(table === "assignment_groups" ? group : row), error: null });
+        const query = {
+          select: () => query,
+          eq: () => query,
+          is: () => query,
+          update: (patch: Partial<typeof row>) => (Object.assign(row, patch), query),
+          single: answer,
+          maybeSingle: answer,
+          then: (done: (result: unknown) => void) => void answer().then(done)
+        };
+        return query;
+      };
+      const queued: number[] = [];
+      const rpc = (name: string, args: { p_repo_id: number }) => {
+        if (name === "enqueue_sync_repo_permissions_for_repo") queued.push(args.p_repo_id);
+        return Promise.resolve({ data: true, error: null });
+      };
+      const database = { from, rpc } as never;
+      const syncPermissions: Parameters<typeof runQueuedRepoCreation>[2]["syncPermissions"] = (
+        usernames,
+        lease,
+        expectedAccountIds,
+        options
+      ) =>
+        syncRepoPermissions(org, "hw1-blue", "course", usernames, undefined, {
+          ...options,
+          lease,
+          expectedAccountIds,
+          octokit
+        });
+
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = () => Promise.resolve(Response.json([{ permission_sync_exempt_users: [] }]));
+      Deno.env.set("SUPABASE_URL", "http://supabase.test");
+      Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "key");
+      try {
+        await assertRejects(
+          () =>
+            runQueuedRepoCreation(
+              database,
+              {
+                repositoryId: 10,
+                classId: 1,
+                fullName: `${org}/hw1-blue`,
+                githubUsernames: ["Alice", "Carol"],
+                source: { kind: "create", creationMethod: "template", sourceRepo: `${org}/handout` }
+              },
+              {
+                schedule: (create) => create(),
+                create: () => Promise.resolve({ headSha: "head", freshlyCreated: true, verifiedHandoutSha: null }),
+                syncPermissions,
+                archive: () => Promise.resolve(),
+                cannotCreate: (reason) => new Error(reason)
+              }
+            ),
+          NonRetryableUserError,
+          "alice"
+        );
+        assertEquals([row.synced_repo_sha, row.is_github_ready], ["head", false]);
+        assertEquals(granted, whileCarolIsAdded ? ["carol"] : []);
+        assertEquals([...access], isCleanupDown ? ["ta", "carol"] : ["ta"]);
+        // Somebody has to come back for the access that couldn't be taken away.
+        assertEquals(queued, isCleanupDown ? [10] : []);
+
+        const deliver = () => syncQueuedRepoPermissions(database, row, ["Alice"], syncPermissions, () => false);
+        // As the worker's error handler does. Until then the sync waits.
+        assertEquals(await deliver(), false);
+        row.creation_error = "No GitHub account id is recorded for alice";
+        isDown = false;
+
+        // Carol leaves, which queues a sync. It doesn't fail on Alice, and gives Alice nothing.
+        group.assignment_groups_members.pop();
+        assertEquals(await deliver(), true);
+        assertEquals([[...access], granted.includes("alice")], [["ta"], false]);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    }
+  });
+}
+
+for (const isOurs of [false, true]) {
+  Deno.test({
+    name: isOurs
+      ? "a repository that a failed creation made loses the collaborators who aren't members"
+      : "a repository that a creation refused to adopt keeps its collaborators when a permission sync follows",
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      const org = `permission-org-${permissionOrgs++}`;
+      const writes: string[] = [];
+      const octokit = fakeOctokit({
+        "GET /repos/{owner}/{repo}": () => ({ data: { name: "hw1-blue", fork: false } }),
+        "GET /orgs/{org}/teams/{team_slug}": (p) => ({ data: { slug: p.team_slug } }),
+        "GET /orgs/{org}/teams": () => [],
+        "GET /orgs/{org}/teams/{team_slug}/members": () => [{ login: "ta" }],
+        "GET /orgs/{org}/members": () => [{ login: "carol", id: 33 }],
+        "GET /repos/{owner}/{repo}/collaborators": () => [writer("carol", 33)],
+        "GET /repos/{owner}/{repo}/teams": () => [{ slug: "course-staff" }],
+        "DELETE /repos/{owner}/{repo}/collaborators/{username}": (p) => {
+          writes.push(`remove ${p.username}`);
+          return { status: 204 };
+        }
+      });
+      const group = { archived_at: null as string | null, assignment_groups_members: [] };
+      const row = {
+        id: 10,
+        class_id: 1,
+        profile_id: null,
+        assignment_group_id: 7,
+        is_github_ready: false,
+        creation_error: null as string | null,
+        synced_repo_sha: null as string | null,
+        assignment_groups: group,
+        assignments: null
+      };
+      const from = (table: string) => {
+        const answer = () =>
+          Promise.resolve({ data: structuredClone(table === "assignment_groups" ? group : row), error: null });
+        const query = {
+          select: () => query,
+          eq: () => query,
+          is: () => query,
+          update: (patch: Partial<typeof row>) => (Object.assign(row, patch), query),
+          single: answer,
+          maybeSingle: answer,
+          then: (done: (result: unknown) => void) => void answer().then(done)
+        };
+        return query;
+      };
+      const database = { from, rpc: () => Promise.resolve({ data: true, error: null }) } as never;
+      const syncPermissions: Parameters<typeof runQueuedRepoCreation>[2]["syncPermissions"] = (
+        usernames,
+        lease,
+        expectedAccountIds,
+        options
+      ) =>
+        syncRepoPermissions(org, "hw1-blue", "course", usernames, undefined, {
+          ...options,
+          lease,
+          expectedAccountIds,
+          octokit
+        });
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = () => Promise.resolve(Response.json([{ permission_sync_exempt_users: [] }]));
+      Deno.env.set("SUPABASE_URL", "http://supabase.test");
+      Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "key");
+      try {
+        const error = await assertRejects(
+          () =>
+            runQueuedRepoCreation(
+              database,
+              {
+                repositoryId: 10,
+                classId: 1,
+                fullName: `${org}/hw1-blue`,
+                githubUsernames: [],
+                source: { kind: "create", creationMethod: "template", sourceRepo: `${org}/handout` }
+              },
+              {
+                schedule: (create) => create(),
+                // The repository with this name isn't a fork, so it isn't adopted.
+                create: () => {
+                  assertAdoptedForkMatchesSource({ fork: false }, `${org}/hw1-blue`, `${org}/handout`);
+                  throw new Error("not reached");
+                },
+                syncPermissions,
+                archive: () => Promise.resolve(),
+                cannotCreate: (reason) => new Error(reason)
+              }
+            ),
+          NonRetryableRepoError
+        );
+        // As the worker's error handler does.
+        row.creation_error = error.message;
+        assertEquals([row.synced_repo_sha, row.is_github_ready], [null, false]);
+        if (isOurs) row.synced_repo_sha = "head";
+
+        const deliver = () => syncQueuedRepoPermissions(database, row, ["carol"], syncPermissions, () => false);
+        assertEquals([await deliver(), writes], [true, isOurs ? ["remove carol"] : []]);
+        // Nor once the group is archived.
+        group.archived_at = "2026-12-30T00:00:00Z";
+        writes.length = 0;
+        assertEquals([await deliver(), writes], [true, isOurs ? ["remove carol"] : []]);
+        // Nor when it was archived before its creation ran, which then records no error.
+        row.creation_error = null;
+        writes.length = 0;
+        assertEquals([await deliver(), writes], [true, isOurs ? ["remove carol"] : []]);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    }
+  });
+}
+
+Deno.test({
+  name: "a sync of removals only takes access from those a full sync would, and gives none to anybody",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const run = async (staff: string[] | null) => {
+      const org = `permission-org-${permissionOrgs++}`;
+      const writes: string[] = [];
+      const record =
+        (what: string, answer = {}) =>
+        (p: Record<string, unknown>) => (writes.push(`${what} ${p.username ?? p.team_slug}`), answer);
+      const octokit = fakeOctokit({
+        "GET /orgs/{org}/teams/{team_slug}": (p) => {
+          if (staff === null) throw requestError(404, "Not Found");
+          return { data: { slug: p.team_slug } };
+        },
+        "GET /orgs/{org}/teams": () => [],
+        "GET /orgs/{org}/teams/{team_slug}/members": () => {
+          if (staff === null) throw requestError(404, "Not Found");
+          return staff.map((login) => ({ login }));
+        },
+        "GET /repos/{owner}/{repo}/collaborators": () => [
+          writer("carol-renamed", 33),
+          writer("dave", 99),
+          writer("erin", 55),
+          writer("former", 66),
+          writer("prof", 77),
+          writer("course-bot", 88)
+        ],
+        // The staff team is missing here, and a full sync would add it.
+        "GET /repos/{owner}/{repo}/teams": () => [],
+        "PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}": record("+team"),
+        "PUT /repos/{owner}/{repo}/collaborators/{username}": record("+", { status: 201 }),
+        "DELETE /repos/{owner}/{repo}/collaborators/{username}": record("-", { status: 204 })
+      });
+      const recorded = new Map([
+        ["alice", null],
+        ["bob", "12"],
+        ["carol", "33"],
+        // Somebody else has this login now.
+        ["dave", "44"],
+        ["erin", "55"]
+      ]);
+      const result = await syncRepoPermissions(org, "hw1", "course", [...recorded.keys()], undefined, {
+        expectedAccountIds: recorded,
+        freshStaffRoster: true,
+        studentTeamPermission: "pull",
+        removalsOnly: true,
+        octokit
+      });
+      return { ...result, writes };
+    };
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = () => Promise.resolve(Response.json([{ permission_sync_exempt_users: ["course-bot"] }]));
+    Deno.env.set("SUPABASE_URL", "http://supabase.test");
+    Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "key");
+    try {
+      assertEquals(await run(["prof"]), {
+        madeChanges: true,
+        removalsSkipped: false,
+        writes: ["- dave", "- former"]
+      });
+      assertEquals(await run(null), { madeChanges: false, removalsSkipped: true, writes: [] });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }
+});
+
+/** `syncMembers` for the student Alice alone, whose login is account `liveId` on GitHub and `recorded` in the database. */
+const syncAlice = (
+  kind: "individual" | "group",
+  recorded: string | null,
+  liveId: number,
+  { cachedId = liveId, collaborators = [] as Collaborator[] } = {}
+) => syncMembers(kind, { Alice: recorded }, { alice: liveId }, { cached: { alice: cachedId }, collaborators });
+
+const writer = (login: string, id: number, role_name = "write"): Collaborator => ({ login, id, role_name });
+const membersTest = (name: string, fn: () => Promise<void>) =>
+  Deno.test({ name: `group permission sync: ${name}`, sanitizeOps: false, sanitizeResources: false, fn });
+
+for (const [what, members, live, collaborators, writes] of [
+  ["a member without a recorded account id", { Alice: null }, { alice: 11, bob: 12 }, [writer("Bob", 12)], ["-bob"]],
+  [
+    "a member without a recorded account id who has access",
+    { Alice: null },
+    { alice: 11, bob: 12 },
+    [writer("alice", 11), writer("bob", 12)],
+    ["-bob"]
+  ],
+  [
+    "a member whose login another account took over, and has access with,",
+    { Alice: "11" },
+    { alice: 22, bob: 12 },
+    [writer("Alice", 22), writer("bob", 12)],
+    ["-alice", "-bob"]
+  ],
+  [
+    "a member whose login another account took over, and can read with,",
+    { Alice: "11" },
+    { alice: 22, bob: 12 },
+    [writer("bob", 12), writer("alice", 22, "read")],
+    ["-alice", "-bob"]
+  ],
+  [
+    "a member whose login another account took over",
+    { Alice: "11" },
+    { alice: 22, bob: 12 },
+    [writer("bob", 12)],
+    ["-bob"]
+  ],
+  [
+    "a member without a recorded account id, next to a new one with,",
+    { Alice: null, Carol: "33" },
+    { alice: 11, bob: 12, carol: 33 },
+    [writer("bob", 12)],
+    ["-bob"]
+  ],
+  [
+    "a member whose login another account took over, next to a new one,",
+    { Alice: "11", Carol: "33" },
+    { alice: 22, bob: 12, carol: 33 },
+    [writer("bob", 12)],
+    ["-bob"]
+  ]
+] as [string, Record<string, string | null>, Record<string, number>, Collaborator[], string[]][]) {
+  membersTest(`${what} doesn't keep a former member's access, and is reported`, async () => {
+    const result = await syncMembers("group", members, live, { collaborators });
+    assertEquals(
+      [...result.writes].sort((a, b) => (a[0] === b[0] ? (a < b ? -1 : 1) : a[0] === "-" ? -1 : 1)),
+      writes
+    );
+    assertEquals(
+      result.writes.findLastIndex((w) => w[0] === "-"),
+      result.removed.length - 1,
+      "removals come first"
+    );
+    assertEquals(result.error instanceof NonRetryableUserError, true, String(result.error));
+    assertStringIncludes(String(result.error), "alice");
+  });
+}
+
+membersTest("staff and exempt accounts stay when a member can't be verified", async () => {
+  const collaborators = [writer("bob", 12), writer("prof", 13), writer("course-bot", 14)];
+  const { writes, error } = await syncMembers(
+    "group",
+    { Alice: null },
+    { alice: 11 },
+    {
+      collaborators,
+      staff: ["prof"],
+      exempt: ["course-bot"]
+    }
+  );
+  assertEquals([writes, error instanceof NonRetryableUserError], [["-bob"], true], String(error));
+});
+
+membersTest("an unverified member isn't a final failure while the removals couldn't be made", async () => {
+  const collaborators = [writer("bob", 12)];
+  const { writes, error } = await syncMembers("group", { Alice: null }, { alice: 11 }, { collaborators, staff: null });
+  assertEquals([writes, error instanceof NonRetryableUserError], [[], false]);
+  assertStringIncludes(String(error), "removals were skipped");
+});
+
+membersTest("a member who renamed their account keeps their access while others are removed", async () => {
+  // The cached member list still has the old login, which nobody has now.
+  const { writes, error } = await syncMembers(
+    "group",
+    { Alice: "11" },
+    { alice2: 11, bob: 12 },
+    {
+      cached: { alice: 11, bob: 12 },
+      collaborators: [writer("alice2", 11), writer("bob", 12)]
+    }
+  );
+  assertEquals(writes, ["-bob"]);
+  assertEquals([(error as { status?: number }).status, error instanceof NonRetryableUserError], [404, false]);
+});
+
+membersTest("nothing is removed once the lease is lost", async () => {
+  const lease = {
+    signal: new AbortController().signal,
+    assertHeld: () => {
+      throw new Error("lease lost");
+    }
+  };
+  const collaborators = [writer("bob", 12)];
+  const { writes, error } = await syncMembers("group", { Alice: null }, { alice: 11 }, { collaborators, lease });
+  assertEquals(writes, []);
+  assertStringIncludes(String(error), "lease lost");
+});
+
+for (const kind of ["individual", "group"] as const) {
+  const permissionTest = (name: string, fn: () => Promise<void>) =>
+    Deno.test({ name: `${kind} permission sync: ${name}`, sanitizeOps: false, sanitizeResources: false, fn });
+
+  permissionTest("a login that another account took over gets no access", async () => {
+    // Also when the cached member list is from before that.
+    for (const cachedId of [22, 11]) {
+      const { granted, error } = await syncAlice(kind, "11", 22, { cachedId });
+      assertEquals([granted, error instanceof NonRetryableUserError], [[], true], String(error));
+    }
+  });
+
+  permissionTest("an impostor who has access already loses it and is reported", async () => {
+    const collaborators = [{ login: "alice", id: 22, role_name: "write" }];
+    const { writes, error } = await syncAlice(kind, "11", 22, { collaborators });
+    assertEquals([writes, error instanceof NonRetryableUserError], [["-alice"], true], String(error));
+  });
+
+  permissionTest("the recorded account gets access", async () => {
+    const { granted, error } = await syncAlice(kind, "11", 11);
+    assertEquals([granted, error], [["alice"], undefined]);
+  });
+
+  permissionTest(
+    "a student without a recorded account id gets no access, and is reported if they have it",
+    async () => {
+      for (const recorded of [null, ""]) {
+        for (const collaborators of [[], [{ login: "alice", id: 11, role_name: "write" }]]) {
+          const { granted, error } = await syncAlice(kind, recorded, 11, { collaborators });
+          assertEquals([granted, error instanceof NonRetryableUserError], [[], true], String(error));
+          assertStringIncludes(String(error), "link their GitHub account again");
+        }
+      }
+    }
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// mergeForkUpstream: which upstream commit the fork is known to hold afterwards
+// ---------------------------------------------------------------------------------------------
+
+/** `heads` are the upstream's head before and after the merge, `defaults` the fork's default branch at each read. */
+function mergeFork(
+  heads: (string | Error)[],
+  options: { tip?: string; compare?: string; mergeType?: string; defaults?: (string | undefined)[] } = {}
+) {
+  const upstream = [...heads];
+  const defaults = [...(options.defaults ?? ["main", "main"])];
+  const octokit = fakeOctokit({
+    "GET /repos/{owner}/{repo}": () => ({
+      data: { fork: true, default_branch: defaults.shift(), parent: { full_name: "org/handout" } }
+    }),
+    "GET /repos/{owner}/{repo}/branches/{branch}": (p) => {
+      if (p.repo === "student") return { data: { commit: { sha: options.tip ?? "merged" } } };
+      const head = upstream.shift()!;
+      if (head instanceof Error) throw head;
+      return { data: { commit: { sha: head } } };
+    },
+    "GET /repos/{owner}/{repo}/compare/{basehead}": () => ({ data: { status: options.compare ?? "ahead" } }),
+    "POST /repos/{owner}/{repo}/merge-upstream": () => ({ data: { merge_type: options.mergeType ?? "merge" } })
+  });
+  return mergeForkUpstream("org/student", "main", "org/handout", undefined, undefined, { octokit });
+}
+
+for (const [label, args, kind, upstreamSha] of [
+  ["a merge commit on top of it", [["h2", "h2"]], "synced", "h2"],
+  ["a fast-forward to it", [["h2", "h2"], { tip: "h2" }], "synced", "h2"],
+  ["already up to date", [["h2", "h2"], { mergeType: "none" }], "already_up_to_date", "h2"],
+  ["the upstream moved during the merge", [["h2", "h3"]], "synced", null],
+  ["the fork doesn't contain it", [["h2", "h2"], { compare: "diverged" }], "synced", null],
+  ["the upstream's head couldn't be read", [[new Error("unavailable")]], "synced", null]
+] as [string, Parameters<typeof mergeFork>, string, string | null][]) {
+  Deno.test(`mergeForkUpstream: upstreamSha is ${upstreamSha}: ${label}`, async () => {
+    const result = await mergeFork(...args);
+    assertEquals([result.kind, "upstreamSha" in result && result.upstreamSha], [kind, upstreamSha]);
+  });
+}
+
+for (const [label, mergeType] of [
+  ["a fast-forward", "fast-forward"],
+  ["already up to date", "none"]
+]) {
+  for (const now of ["dev", undefined]) {
+    Deno.test(`mergeForkUpstream: ${label} is no delivery when the default branch is ${now} afterwards`, async () => {
+      const result = await mergeFork(["h2", "h2"], { tip: "h2", mergeType, defaults: ["main", now] });
+      assertEquals(result.kind, "default_branch_moved");
+      assertEquals(["upstreamSha" in result, "mergedSha" in result], [false, false], "nothing for a caller to record");
+    });
+  }
+}

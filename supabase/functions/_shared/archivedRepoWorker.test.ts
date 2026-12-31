@@ -183,8 +183,9 @@ Deno.test({
       update_api_gateway_call: { data: null, error: null }
     });
     const provider = getGitProvider();
-    const originalCreate = provider.createRepo;
-    provider.createRepo = () => Promise.reject(requestError(403, "Repository was archived so is read-only."));
+    const originalCreate = provider.createRepoWithProvenance;
+    provider.createRepoWithProvenance = () =>
+      Promise.reject(requestError(403, "Repository was archived so is read-only."));
     try {
       const returned = await processEnvelope(
         client as unknown as Parameters<typeof processEnvelope>[0],
@@ -228,7 +229,7 @@ Deno.test({
       assertEquals(names.includes("record_github_async_error"), false);
       assertEquals(names.includes("send"), false);
     } finally {
-      provider.createRepo = originalCreate;
+      provider.createRepoWithProvenance = originalCreate;
     }
   }
 });

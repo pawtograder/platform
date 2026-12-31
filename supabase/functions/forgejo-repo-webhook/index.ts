@@ -21,7 +21,8 @@ serveWithSentryFlush((req) =>
     handlePush: (push, scope) =>
       handleForgejoPush(adminClient(), push, scope, {
         forgejo: forgejoConfig(),
-        adminLogin: Deno.env.get("FORGEJO_ADMIN_USERNAME")
+        adminLogin: Deno.env.get("FORGEJO_ADMIN_USERNAME"),
+        workerLogin: Deno.env.get("FORGEJO_WORKER_USERNAME")
       }),
     handleActionRun: (run, scope) => handleForgejoActionRun(adminClient(), run, scope)
   })

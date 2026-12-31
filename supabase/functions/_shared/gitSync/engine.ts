@@ -35,6 +35,7 @@ import {
   findBlockingAncestor,
   isBlobMode,
   isHandoutOwnedPath,
+  treeHoldsHandout,
   type TreeEntry,
   type UnresolvedFile,
   type UnresolvedReason
@@ -72,7 +73,14 @@ import {
   runGitChecked
 } from "./runGit.ts";
 import type { TemplateCache } from "./templateCache.ts";
-import { EMPTY_TREE_SHA, syncBranchFor, validateLocalPath, validateRepoFullName, validateSha } from "./validate.ts";
+import {
+  EMPTY_TREE_SHA,
+  syncBranchFor,
+  validateBranchName,
+  validateLocalPath,
+  validateRepoFullName,
+  validateSha
+} from "./validate.ts";
 
 // ---------------------------------------------------------------------------------------------
 // Inputs, context and results
@@ -86,10 +94,12 @@ export interface SyncInput {
   fromSha: string | null;
   /** `H`: target handout revision. */
   toSha: string;
-  /** `S`: student commit at the last sync, or null to use the current head of `main`, once. */
+  /** `S`: student commit at the last sync, or null to use the current head of the default branch, once. */
   syncedRepoSha: string | null;
   /** `R`: the student repo, `owner/repo`. */
   repoFullName: string;
+  /** The default branch of `R`, from GitHub. A fork has its upstream's, which needn't be `main`. */
+  defaultBranch: string;
 }
 
 /** Phase boundaries, for logs and for the crash-convergence tests (§6.1). */
@@ -181,8 +191,8 @@ export interface ClassifiedFile {
  * value "true" unless noted.
  *
  * - `sync_without_handout_history`: `F` was null (today's tag for the same situation).
- * - `sync_baseline_from_head`: `S` was null and the head of main stood in for it.
- * - `sync_baseline_unreachable`: `S` could not be fetched and the head of main stood in for it.
+ * - `sync_baseline_from_head`: `S` was null and the head of the default branch stood in for it.
+ * - `sync_baseline_unreachable`: `S` could not be fetched and the head of the default branch stood in for it.
  * - `template_cache_stale_locks`: the number of stale lock files removed before fetching.
  * - `gitlinks_dropped`: the number of submodule entries left out of the diff.
  * - `merge_file_too_large`: files not merged because a blob was over `maxMergeBytes` (§5.5).
@@ -194,9 +204,9 @@ export type SyncTags = Record<string, string>;
 /** Everything §5.1–§5.4 established about one sync, before any object is written. */
 export interface SyncAnalysis {
   input: SyncInput;
-  /** The `S` actually used: the input, or the head of main when it was null or unreachable. */
+  /** The `S` actually used: the input, or the head of the default branch when it was null or unreachable. */
   baselineSha: string;
-  /** The head of the student's `main` when it was fetched. */
+  /** The head of the student's default branch when it was fetched. */
   mainSha: string;
   /** `F`'s tree, or the empty tree when `F` is null. */
   handoutBeforeTree: string;
@@ -260,6 +270,8 @@ export interface NothingSurvivedPlan {
   kind: "nothing_survived";
   analysis: SyncAnalysis;
   unresolved: UnresolvedFile[];
+  /** As in `CommitPlan`: the student's own file already has the handout's text, under another mode. */
+  undeliveredModes: string[];
 }
 
 /** A commit built and ready to push to `branch`. Nothing has been pushed yet. */
@@ -278,6 +290,11 @@ export interface CommitPlan {
   changedFiles: string[];
   /** Files left to the student, in diff order. */
   unresolved: UnresolvedFile[];
+  /**
+   * Files whose mode the handout changed and the commit doesn't: its text was merged into the student's file, which
+   * keeps the student's mode. The commit doesn't bring all of the handout then.
+   */
+  undeliveredModes: string[];
 }
 
 export type SyncPlan = NoChangesPlan | NothingSurvivedPlan | CommitPlan;
@@ -311,8 +328,8 @@ export interface PushOptions {
 
 const JOB_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
-/** The local ref the student's `main` is fetched into. */
-const STUDENT_MAIN_REF = "refs/remotes/student/main";
+/** The local ref the student's default branch is fetched into. */
+const STUDENT_DEFAULT_REF = "refs/remotes/student/default";
 
 /** A sync job: one bare repo, used for one sync and then removed. */
 export interface SyncJob {
@@ -328,7 +345,7 @@ export interface SyncJob {
   /** §5.8: pushes a commit plan from this job to its sync branch with a compare-and-swap. */
   push(plan: CommitPlan, opts: PushOptions): Promise<PushResult>;
   /**
-   * §6.3: classifies `paths` with the student's current `main` (fetched in `analyze`) as the
+   * §6.3: classifies `paths` with the student's current default branch (fetched in `analyze`) as the
    * student side and `H` as the handout side, exactly as `blockedByStudentChanges` calls
    * `findStudentModifiedFiles(head, H, paths, removedPaths)` today. An empty map means every path
    * already holds the handout's content.
@@ -337,6 +354,13 @@ export interface SyncJob {
     analysis: SyncAnalysis,
     paths: readonly string[]
   ): Promise<{ headSha: string; stillDiffering: Map<string, UnresolvedReason> }>;
+  /**
+   * Whether `treeish`, from this job's repo, holds every file of `H` with the handout's content and mode. Files that only
+   * the student has don't count.
+   */
+  holdsWholeHandout(analysis: SyncAnalysis, treeish: string): Promise<boolean>;
+  /** `holdsWholeHandout` for a commit of the student's repo that the job needn't have. False when it is gone there. */
+  commitHoldsWholeHandout(analysis: SyncAnalysis, commit: string): Promise<boolean>;
   /** The head of `refs/heads/<branch>` in `repo`, read with `ls-remote`, or null when absent. */
   readSyncBranch(repo: string, branch: string): Promise<string | null>;
   /**
@@ -352,8 +376,8 @@ export interface SyncJob {
  * Creates a job repo, runs `fn` with it, and removes the job directory however `fn` ends.
  *
  * A callback rather than separate plan and push functions because the push (§5.8) sends objects
- * that only exist in the job repo, and the blocked recheck (§6.3) reads the `main` this job
- * fetched. Both have to run before the directory goes.
+ * that only exist in the job repo, and the blocked recheck (§6.3) reads the default branch this
+ * job fetched. Both have to run before the directory goes.
  */
 export async function withSyncJob<T>(ctx: SyncJobContext, fn: (job: SyncJob) => Promise<T>): Promise<T> {
   if (typeof ctx.jobId !== "string" || !JOB_ID_RE.test(ctx.jobId)) {
@@ -406,6 +430,9 @@ export async function planHandoutSync(input: SyncInput, ctx: SyncJobContext): Pr
   return await withSyncJob(ctx, (job) => job.plan(input));
 }
 
+/** A seed attempt's scratch, `<job_id>-<attempt_uuid>` (seedRepo.ts). */
+const SEED_JOB_DIR_RE = /^\d+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
 /**
  * Removes job directories left behind by a process that died mid-job. Run once at worker
  * startup, before any job starts: the emptyDir outlives a container restart, so an OOM-killed
@@ -416,7 +443,7 @@ export async function sweepStaleJobDirs(jobsDir: string): Promise<string[]> {
   const removed: string[] = [];
   try {
     for await (const entry of Deno.readDir(jobsDir)) {
-      if (!entry.isDirectory || !entry.name.endsWith(".git")) continue;
+      if (!entry.isDirectory || !(entry.name.endsWith(".git") || SEED_JOB_DIR_RE.test(entry.name))) continue;
       await Deno.remove(`${jobsDir}/${entry.name}`, { recursive: true });
       removed.push(entry.name);
     }
@@ -476,6 +503,7 @@ class Job implements SyncJob {
     const toSha = validateSha(input.toSha, "to sha");
     const fromSha = input.fromSha === null ? null : validateSha(input.fromSha, "from sha");
     const syncedRepoSha = input.syncedRepoSha === null ? null : validateSha(input.syncedRepoSha, "synced repo sha");
+    const defaultBranch = validateBranchName(input.defaultBranch, "default branch");
     const tags: SyncTags = {};
 
     // §5.1: the handout, through the cache.
@@ -499,7 +527,7 @@ class Job implements SyncJob {
       throw new HandoutBaseUnfetchableError(templateRepo, fromSha);
     }
 
-    // §5.2: the student repo. `main` first: it is the fallback baseline, the push's exclusion
+    // §5.2: the student repo. Its default branch first: it is the fallback baseline, the push's exclusion
     // set and the blocked recheck's head, and a repo without it is terminal before anything
     // else is asked of it.
     //
@@ -507,8 +535,8 @@ class Job implements SyncJob {
     // template shares commits with it, so with alternates in place a baseline the student
     // force-pushed away and GitHub collected could still resolve out of the template cache, and
     // the sync would build on a commit the student's repo no longer has instead of falling back
-    // to `main` (`sync_baseline_unreachable`). Only the student remote may vouch for `S`.
-    const mainSha = await this.#fetchStudentMain(repo);
+    // to the default branch (`sync_baseline_unreachable`). Only the student remote may vouch for `S`.
+    const mainSha = await this.#fetchDefaultBranch(repo, defaultBranch);
     let baselineSha: string;
     if (syncedRepoSha === null) {
       baselineSha = mainSha;
@@ -524,7 +552,7 @@ class Job implements SyncJob {
         baselineSha = syncedRepoSha;
       } catch (e) {
         if (!(e instanceof GitUnfetchableError)) throw e;
-        // The student force-pushed the baseline away and GitHub collected it. The head of main
+        // The student force-pushed the baseline away and GitHub collected it. The head of the default branch
         // is the documented null-baseline stand-in (`resolveSyncBaselineSha`).
         baselineSha = mainSha;
         tags.sync_baseline_unreachable = "true";
@@ -565,7 +593,7 @@ class Job implements SyncJob {
     await this.#phaseDone("classify");
 
     return {
-      input: { templateRepo, fromSha, toSha, syncedRepoSha, repoFullName: repo },
+      input: { templateRepo, fromSha, toSha, syncedRepoSha, repoFullName: repo, defaultBranch },
       baselineSha,
       mainSha,
       handoutBeforeTree,
@@ -587,6 +615,7 @@ class Job implements SyncJob {
     const sets: IndexInfoEntry[] = [];
     const unresolved: UnresolvedFile[] = [];
     const changedFiles: string[] = [];
+    const undeliveredModes: string[] = [];
     for (const { change, reason, action } of analysis.files) {
       const { path } = change;
       if (action === "noop") continue;
@@ -620,7 +649,9 @@ class Job implements SyncJob {
       if (merged === null) {
         unresolved.push({ path, reason: "content_differs" });
       } else {
-        sets.push({ kind: "set", path, mode: this.#modeFor(path, change.newMode, true), oid: merged });
+        const mode = this.#modeFor(path, change.newMode, true);
+        if (change.newMode !== change.oldMode && change.newMode !== mode) undeliveredModes.push(path);
+        sets.push({ kind: "set", path, mode, oid: merged });
       }
     }
 
@@ -646,7 +677,7 @@ class Job implements SyncJob {
     // Nothing survived: every file was left to the student, or every write was already there.
     // No ref exists yet, so unlike the REST path there is no empty branch to clean up.
     if (tree === (await this.#commitHeader(parent)).tree) {
-      return { kind: "nothing_survived", analysis, unresolved };
+      return { kind: "nothing_survived", analysis, unresolved, undeliveredModes };
     }
 
     // §5.7: deterministic. Identity, date, tree, parent and message are all functions of the
@@ -681,7 +712,8 @@ class Job implements SyncJob {
       parent,
       message,
       changedFiles,
-      unresolved
+      unresolved,
+      undeliveredModes
     };
     this.#plans.add(plan);
     return plan;
@@ -838,28 +870,52 @@ class Job implements SyncJob {
     };
   }
 
+  async holdsWholeHandout(analysis: SyncAnalysis, treeish: string): Promise<boolean> {
+    const [student, handout] = await Promise.all([this.#lsTree(treeish), this.#lsTree(analysis.handoutTree)]);
+    return treeHoldsHandout(student, handout);
+  }
+
+  async commitHoldsWholeHandout(analysis: SyncAnalysis, commit: string): Promise<boolean> {
+    if (!(await this.#hasCommit(commit))) {
+      const target = { kind: "sha" as const, sha: validateSha(commit, "merge commit") };
+      try {
+        const { repoFullName } = analysis.input;
+        await runGitChecked({ op: "fetch", gitDir: this.gitDir, repo: repoFullName, target, depth: 1 }, this.git);
+      } catch (e) {
+        if (e instanceof GitUnfetchableError) return false;
+        throw e;
+      }
+    }
+    return await this.holdsWholeHandout(analysis, commit);
+  }
+
   /**
-   * Fetches `refs/heads/main` (depth 1) and returns its SHA. A remote with no `main` is terminal
-   * `student_repo_has_no_main` (§5.2): an empty repo, or one whose default branch has another
-   * name. It must not fall through to the unreachable-baseline path, which would read the head of
-   * a branch that does not exist.
+   * Fetches the default branch (depth 1) and returns its SHA. A remote without it, such as an empty
+   * repo, is terminal `student_repo_has_no_main` (§5.2). It must not fall through to the
+   * unreachable-baseline path, which would read the head of a branch that does not exist.
    */
-  async #fetchStudentMain(repo: string): Promise<string> {
+  async #fetchDefaultBranch(repo: string, branch: string): Promise<string> {
     try {
       await runGitChecked(
-        { op: "fetch", gitDir: this.gitDir, repo, target: { kind: "main", trackingRef: STUDENT_MAIN_REF }, depth: 1 },
+        {
+          op: "fetch",
+          gitDir: this.gitDir,
+          repo,
+          target: { kind: "branch", branch, trackingRef: STUDENT_DEFAULT_REF },
+          depth: 1
+        },
         this.git
       );
     } catch (e) {
       if (e instanceof GitUnfetchableError) {
         throw new GitSyncTerminalError(
-          `${repo} has no refs/heads/main to sync onto (empty, or its default branch has another name)`,
+          `${repo} has no refs/heads/${branch}, its default branch, to sync onto (it may be empty)`,
           "student_repo_has_no_main"
         );
       }
       throw e;
     }
-    return await readLocalRef(this.gitDir, STUDENT_MAIN_REF);
+    return await readLocalRef(this.gitDir, STUDENT_DEFAULT_REF);
   }
 
   async #hasCommit(sha: string): Promise<boolean> {

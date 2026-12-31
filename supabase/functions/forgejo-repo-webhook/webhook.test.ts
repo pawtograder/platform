@@ -521,6 +521,7 @@ function pushDirectDeps(overrides: Partial<ForgejoPushDeps> = {}) {
   const deps: ForgejoPushDeps = {
     forgejo: FORGEJO_CONFIG,
     adminLogin: "pawtograder-admin",
+    workerLogin: "Pawtograder-Git",
     getHeadSha: (_config, repository, branch) => {
       headCalls.push(`${repository}@${branch}`);
       return Promise.resolve(HEAD);
@@ -751,6 +752,15 @@ Deno.test("handleForgejoPush skips Pawtograder's own pushes, recording them in t
   assertEquals(recordedShas(inserts), [PARENT, HEAD]);
   assertEquals(submissions, []);
   assertEquals(standingCalls, []);
+  assertEquals(scope.getScopeData().tags.skipped_reason, "handout_sync_push");
+});
+
+Deno.test("handleForgejoPush skips the git worker's pushes as it does the admin's", async () => {
+  const { client, inserts } = fakeSupabase(pushDirectTables());
+  const { deps, submissions } = pushDirectDeps();
+  const scope = new Sentry.Scope();
+  await handleForgejoPush(client, pushBy("pawtograder-git"), scope, deps);
+  assertEquals([recordedShas(inserts), submissions], [[PARENT, HEAD], []]);
   assertEquals(scope.getScopeData().tags.skipped_reason, "handout_sync_push");
 });
 

@@ -12,7 +12,11 @@ import { forgejoConfig } from "../_shared/ForgejoWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
 import { isServiceRoleRequest, SecurityError, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { forkUpstreamColumn, recordCreatedRepo } from "../_shared/assignmentRepoSource.ts";
-import { isReadyForPermissionSync, syncAuthoritativeGroupRepoPermissions } from "../_shared/repoPermissionUsernames.ts";
+import {
+  isReadyForPermissionSync,
+  syncLeasedGroupRepoPermissions,
+  syncLeasedIndividualRepoPermissions
+} from "../_shared/repoPermissionUsernames.ts";
 import { shouldSkipRealGithubForE2eFixture } from "../_shared/e2eGithubGuard.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
@@ -593,20 +597,21 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             }
             // jobScope (not the shared request scope) so this repo's step timings and github_*
             // tags land on an object only this job writes to.
-            const headSha = await getGitProvider().createRepo(
+            const created = await getGitProvider().createRepoWithProvenance(
               c.classes!.github_org!,
               repoName,
               strategy.sourceRepo,
               {
                 creation_method: strategy.creationMethod,
-                branch_protection: branchProtectionFromAssignment(assignment)
+                branch_protection: branchProtectionFromAssignment(assignment),
+                handout: { repository: assignment.template_repo, sha: assignment.latest_template_sha }
               },
               jobScope
             );
             // The repo exists on GitHub by this point, so if createRepo returned no commit, read its head. If even
             // that comes back empty, leave the row unready and let the reconciler have another go.
             const baselineSha =
-              headSha || (await getDefaultBranchHeadSha(`${c.classes!.github_org!}/${repoName}`, jobScope));
+              created.headSha || (await getDefaultBranchHeadSha(`${c.classes!.github_org!}/${repoName}`, jobScope));
             if (!baselineSha) {
               throw new UserVisibleError(
                 `Group repository ${repoName} was created but GitHub reported no head commit for it. ` +
@@ -615,7 +620,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             }
             // Checked, and before the permission sync: a ready row never lacks its commit, and a sync that fails
             // can't lose what the fork was made from.
-            await recordCreatedRepo(adminSupabase, dbRepo!.id, baselineSha, strategy, {
+            await recordCreatedRepo(adminSupabase, dbRepo!.id, { ...created, headSha: baselineSha }, strategy, {
               synced_handout_sha: assignment.latest_template_sha
             });
             // Sync permissions and mark ready HERE. This branch returns below without
@@ -625,16 +630,17 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             // group's real pushes would be ignored until a reconciler happened to fix
             // it. Sync first, then flag: a permission failure must leave the row
             // unready, because the reconciler only repairs is_github_ready=false rows.
-            const { archived } = await syncAuthoritativeGroupRepoPermissions(
+            const { archived } = await syncLeasedGroupRepoPermissions(
               adminSupabase,
               group.id,
-              (usernames) =>
+              (usernames, lease, expectedAccountIds) =>
                 getGitProvider().syncRepoPermissions(
                   c.classes!.github_org!,
                   repoName,
                   c.classes!.slug!,
                   usernames,
-                  jobScope
+                  jobScope,
+                  { lease, expectedAccountIds }
                 ),
               dbRepo!.id
             );
@@ -683,18 +689,19 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
         }
 
         try {
-          const { archived } = await syncAuthoritativeGroupRepoPermissions(
+          const { archived } = await syncLeasedGroupRepoPermissions(
             adminSupabase,
             group.id,
-            (usernames) =>
+            (usernames, lease, expectedAccountIds) =>
               getGitProvider().syncRepoPermissions(
                 c.classes!.github_org!,
                 repoName,
                 c.classes!.slug!,
                 usernames,
-                jobScope
+                jobScope,
+                { lease, expectedAccountIds }
               ),
-            repoRowId
+            repoRowId!
           );
           if (archived) return;
           // Only NOW is the repo genuinely usable: it exists and its members can
@@ -867,29 +874,38 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             .eq("id", dbRepo!.id);
           return `e2e-skip-${repoName}`;
         }
-        const new_repo_sha = await getGitProvider().createRepo(
+        const created = await getGitProvider().createRepoWithProvenance(
           assignment.classes!.github_org!,
           repoName,
           sourceTemplateRepo,
           {
             creation_method: strategy.creationMethod,
-            branch_protection: branchProtectionFromAssignment(assignment)
+            branch_protection: branchProtectionFromAssignment(assignment),
+            handout: { repository: assignment.template_repo, sha: assignment.latest_template_sha }
           },
           jobScope
         );
         const baselineSha =
-          new_repo_sha || (await getDefaultBranchHeadSha(`${assignment.classes!.github_org!}/${repoName}`, jobScope));
+          created.headSha ||
+          (await getDefaultBranchHeadSha(`${assignment.classes!.github_org!}/${repoName}`, jobScope));
         // Before the permission sync, as for a group's repository above.
-        await recordCreatedRepo(adminSupabase, dbRepo!.id, baselineSha, createdFrom, {
+        await recordCreatedRepo(adminSupabase, dbRepo!.id, { ...created, headSha: baselineSha }, createdFrom, {
           synced_handout_sha: assignment.latest_template_sha
         });
         console.log(`courseSlug: ${courseSlug}`);
-        await getGitProvider().syncRepoPermissions(
-          assignment.classes!.github_org!,
-          repoName,
-          courseSlug!,
-          [githubUsername],
-          jobScope
+        await syncLeasedIndividualRepoPermissions(
+          adminSupabase,
+          { profile_id: userProfileID, class_id: assignment.class_id! },
+          (usernames, lease, expectedAccountIds) =>
+            getGitProvider().syncRepoPermissions(
+              assignment.classes!.github_org!,
+              repoName,
+              courseSlug!,
+              usernames,
+              jobScope,
+              { lease, expectedAccountIds }
+            ),
+          dbRepo!.id
         );
         // See the group-repo path above: createRepo + syncRepoPermissions have both succeeded, so mark the
         // row ready rather than leaving it for a later reconciler.
@@ -910,7 +926,7 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
           );
         }
 
-        return new_repo_sha;
+        return created.headSha;
       } catch (e) {
         errorMessages.push(
           `Error creating repo: ${repoName}, please ask your instructor to check that this is configured correctly.`
@@ -944,7 +960,16 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
           const [orgName, repoName] = repo.repository.split("/");
           const classSlug = classes.find((c) => c.class_id === repo.class_id)?.classes?.slug;
           if (classSlug) {
-            await getGitProvider().syncRepoPermissions(orgName, repoName, classSlug, [githubUsername], jobScope);
+            await syncLeasedIndividualRepoPermissions(
+              adminSupabase,
+              { profile_id: repo.profile_id!, class_id: repo.class_id },
+              (usernames, lease, expectedAccountIds) =>
+                getGitProvider().syncRepoPermissions(orgName, repoName, classSlug, usernames, jobScope, {
+                  lease,
+                  expectedAccountIds
+                }),
+              repo.id
+            );
             console.log(`Synced permissions for individual repo: ${repo.repository}`);
           }
         } catch (e) {
@@ -975,10 +1000,14 @@ async function handleRequest(req: Request, scope: Sentry.Scope) {
             .find((gm) => gm.assignment_groups.repositories.some((r) => r.id === repo.id));
 
           if (classSlug && groupMembership) {
-            await syncAuthoritativeGroupRepoPermissions(
+            await syncLeasedGroupRepoPermissions(
               adminSupabase,
               groupMembership.assignment_groups.id,
-              (usernames) => getGitProvider().syncRepoPermissions(orgName, repoName, classSlug, usernames, jobScope),
+              (usernames, lease, expectedAccountIds) =>
+                getGitProvider().syncRepoPermissions(orgName, repoName, classSlug, usernames, jobScope, {
+                  lease,
+                  expectedAccountIds
+                }),
               repo.id
             );
             console.log(`Synced permissions for group repo: ${repo.repository}`);

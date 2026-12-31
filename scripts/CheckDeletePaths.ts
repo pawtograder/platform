@@ -121,6 +121,27 @@ const FOREIGN_KEYS: Record<
     onDelete: "no action",
     note: "deleted by delete_repository_rows and delete_assignment_with_all_data"
   },
+  repository_seed_jobs_source_repository_id_fkey: {
+    table: "repository_seed_jobs",
+    column: "source_repository_id",
+    target: "repositories",
+    onDelete: "no action",
+    note: "delete_repository_rows refuses an active job and deletes the others"
+  },
+  repository_seed_jobs_target_repository_id_fkey: {
+    table: "repository_seed_jobs",
+    column: "target_repository_id",
+    target: "repositories",
+    onDelete: "no action",
+    note: "delete_repository_rows refuses an active job and deletes the others"
+  },
+  repository_git_leases_repository_id_fkey: {
+    table: "repository_git_leases",
+    column: "repository_id",
+    target: "repositories",
+    onDelete: "no action",
+    note: "delete_repository_rows refuses a live lease and deletes an expired one"
+  },
   // ── into submissions ──
   grader_results_submission_id_fkey: {
     table: "grader_results",
@@ -311,6 +332,20 @@ const FOREIGN_KEYS: Record<
     onDelete: "no action",
     note: "short-lived file ingestion lease; deleted by cleanup_individual_repositories_for_assignment, delete_assignment_with_all_data and delete_rejected_submission_with_lease"
   },
+  repository_seed_jobs_source_submission_id_fkey: {
+    table: "repository_seed_jobs",
+    column: "source_submission_id",
+    target: "submissions",
+    onDelete: "no action",
+    note: "cleared by cleanup_individual_repositories_for_assignment; delete_assignment_with_all_data deletes the job"
+  },
+  repository_seed_jobs_resulting_submission_id_fkey: {
+    table: "repository_seed_jobs",
+    column: "resulting_submission_id",
+    target: "submissions",
+    onDelete: "no action",
+    note: "cleared by cleanup_individual_repositories_for_assignment; delete_assignment_with_all_data deletes the job"
+  },
   // ── into assignment_groups ──
   assignment_groups_members_assignment_group_id_fkey: {
     table: "assignment_groups_members",
@@ -423,6 +458,13 @@ const FOREIGN_KEYS: Record<
     target: "assignment_groups",
     onDelete: "set null",
     note: "derived, recomputable"
+  },
+  repository_seed_jobs_target_group_id_fkey: {
+    table: "repository_seed_jobs",
+    column: "target_group_id",
+    target: "assignment_groups",
+    onDelete: "no action",
+    note: "every job has a transition that names its group, and a group with a transition is archived, not deleted"
   }
 };
 
@@ -446,8 +488,8 @@ const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: string[] }>
   cleanup_individual_repositories_for_assignment: { targets: ["submissions"] },
   delete_assignment_with_all_data: { targets: ["submissions", "assignment_groups"] },
   // Deletes a group only when it has no members, submissions, due date exceptions or transitions, and archives it
-  // otherwise. The first five tables in `leaves` are filled from a submission, so such a group has none, and
-  // delete_repository_rows clears the last two.
+  // otherwise. The first five tables in `leaves` are filled from a submission, so such a group has none.
+  // delete_repository_rows clears the next two, and a seed job's transition names its group.
   dissolve_or_archive_empty_assignment_group: {
     targets: ["assignment_groups"],
     leaves: [
@@ -457,7 +499,8 @@ const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: string[] }>
       "grader_result_tests",
       "grader_result_output",
       "repository_check_runs",
-      "deadline_regrade_candidates"
+      "deadline_regrade_candidates",
+      "repository_seed_jobs"
     ]
   },
   // Deletes one submission autograder-create-submission just rejected. It clears only what the
@@ -475,7 +518,8 @@ const SQL_DELETE_PATHS: Record<string, { targets: Target[]; leaves?: string[] }>
       "submission_regrade_requests",
       "submission_regrade_request_comments",
       "repository_check_runs",
-      "deadline_regrade_candidates"
+      "deadline_regrade_candidates",
+      "repository_seed_jobs"
     ]
   }
 };

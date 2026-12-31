@@ -8,24 +8,22 @@
  * was authorized against, as `beforeOid`, so the server does the comparing.
  *
  * What the tests pin is mostly what it does NOT do. It returns false rather than throwing for
- * every failure, because the caller's fallback is the REST path, which re-reads the branch and
- * refuses the write if it moved. A rejected `beforeOid` therefore reaches the same refusal by
- * another route, and an unavailable mutation reaches exactly the behavior this sync had before
- * the mutation was added. That is the property that made it safe to put an untested GraphQL
- * call on this path at all, so it is the property worth a test.
+ * every failure, and the caller then writes nothing: it reads the branch again to say why, and
+ * has the job redelivered. No REST call replaces the swap, because none takes an expected head.
  *
  * It takes an Octokit as a parameter, so a fake with a `graphql` method drives it.
  *
  * Run from supabase/functions:
  *   deno test --no-check --allow-all _shared/GitHubSyncHelpers.test.ts
  */
-import { assertEquals } from "jsr:@std/assert@^1";
+import { assertEquals, assertRejects } from "jsr:@std/assert@^1";
 
 // GitHubWrapper, which this module imports, builds a GitHub App at import time and needs a
 // non-empty private key. Nothing under test authenticates. Set it before the dynamic import;
 // a static import would hoist above this line.
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
-const { updateRefWithExpectedHead, GIT_NULL_OID } = await import("./GitHubSyncHelpers.ts");
+const { attemptAutoMerge, foundPullRequestResult, SyncRedeliveryError, updateRefWithExpectedHead, GIT_NULL_OID } =
+  await import("./GitHubSyncHelpers.ts");
 
 const EXPECTED = "a".repeat(40);
 const TARGET = "b".repeat(40);
@@ -85,9 +83,9 @@ Deno.test("a rejected beforeOid reports not-done rather than throwing", async ()
 });
 
 // A deployment where the mutation is not available -- GitHub Enterprise Server, the feature
-// flag withdrawn, the schema changed under us -- has to degrade to the behavior that shipped
-// before it, not park every repository whose sync branch already exists.
-Deno.test("an unavailable mutation reports not-done, so the caller falls back", async () => {
+// flag withdrawn, the schema changed under us -- leaves the branch as it is. The caller has the
+// job redelivered.
+Deno.test("an unavailable mutation reports not-done, so the caller leaves the branch", async () => {
   const { octokit } = fakeOctokit(() => {
     throw new Error("Field 'updateRefs' doesn't exist on type 'Mutation'");
   });
@@ -98,7 +96,7 @@ Deno.test("an unavailable mutation reports not-done, so the caller falls back", 
 });
 
 // A repository the id query cannot answer for is not a repository we can mutate by node id.
-// Nothing is attempted, and the caller falls back.
+// Nothing is attempted, and the caller leaves the branch.
 Deno.test("no repository id means no mutation is attempted at all", async () => {
   const calls: GraphqlCall[] = [];
   const octokit = {
@@ -139,4 +137,94 @@ Deno.test("the repository id is looked up once and reused", async () => {
   assertEquals(await updateRefWithExpectedHead(octokit, repo, "sync-to-def5678", EXPECTED, TARGET), true);
   assertEquals(calls.filter((c) => c.query.includes("repository(owner:")).length, 1);
   assertEquals(calls.filter((c) => c.query.includes("updateRefs")).length, 2);
+});
+
+/** A mergeable pull request whose head is `head`. GitHub refuses a merge that names another one. */
+function mergeOctokit(head: string, base = "main", defaultBranch: string | undefined = "main") {
+  const merges: Record<string, unknown>[] = [];
+  const request = (route: string, params: Record<string, unknown>) => {
+    if (route.startsWith("GET "))
+      return Promise.resolve({
+        data: { mergeable: true, head: { sha: head }, base: { ref: base, repo: { default_branch: defaultBranch } } }
+      });
+    merges.push(params);
+    if (params.sha === head) return Promise.resolve({ data: { sha: "m".repeat(40) } });
+    return Promise.reject(Object.assign(new Error("Head branch was modified"), { status: 409 }));
+  };
+  const octokit = { request } as unknown as NonNullable<Parameters<typeof attemptAutoMerge>[6]>["octokit"];
+  return { octokit, merges };
+}
+
+Deno.test("an auto-merge names the commit that the sync built", async () => {
+  const { octokit, merges } = mergeOctokit(EXPECTED);
+  const result = await attemptAutoMerge("org/repo", 7, EXPECTED, "main", undefined, undefined, { octokit });
+  assertEquals(result, { merged: true, mergeSha: "m".repeat(40) });
+  assertEquals(
+    merges.map((merge) => merge.sha),
+    [EXPECTED]
+  );
+});
+
+// A student pushed before the pull request was read, so its head is not the sync's commit. The merge used to name
+// the head just read, which merged the student's commit as if the sync had written it.
+Deno.test("an auto-merge doesn't merge a commit pushed since", async () => {
+  const { octokit, merges } = mergeOctokit(TARGET);
+  const result = await attemptAutoMerge("org/repo", 7, EXPECTED, "main", undefined, undefined, { octokit });
+  assertEquals(result, { merged: false });
+  assertEquals(
+    merges.map((merge) => merge.sha),
+    [EXPECTED]
+  );
+});
+
+for (const [what, base, defaultBranch] of [
+  ["a pull request into another branch", "dev", "main"],
+  ["a pull request into what was the default branch", "main", "dev"],
+  ["a pull request that followed the default branch", "dev", "dev"],
+  ["a pull request whose repository names no default branch", "main", ""]
+]) {
+  Deno.test(`an auto-merge leaves ${what} alone, to be tried again`, async () => {
+    const { octokit, merges } = mergeOctokit(EXPECTED, base, defaultBranch);
+    const error = await assertRejects(
+      () => attemptAutoMerge("org/repo", 7, EXPECTED, "main", undefined, undefined, { octokit }),
+      SyncRedeliveryError
+    );
+    assertEquals([error.kind, merges], ["branch_moved_before_pr", []]);
+  });
+}
+
+Deno.test("an auto-merge without the lease sends nothing", async () => {
+  const { octokit, merges } = mergeOctokit(EXPECTED);
+  const lease = {
+    signal: new AbortController().signal,
+    assertHeld: () => {
+      throw new Error("lease lost");
+    }
+  };
+  await assertRejects(
+    () => attemptAutoMerge("org/repo", 7, EXPECTED, "main", undefined, lease, { octokit }),
+    Error,
+    "lease"
+  );
+  assertEquals(merges, []);
+});
+
+Deno.test("a pull request that was only found claims no delivery and no head", () => {
+  const url = "https://github.com/org/repo/pull/7";
+  assertEquals(
+    foundPullRequestResult({ number: 7, html_url: url, merged_at: "2026-12-30T00:00:00Z", merge_commit_sha: TARGET }),
+    {
+      success: true,
+      pr_number: 7,
+      pr_url: url,
+      merged: true,
+      merge_sha: TARGET
+    }
+  );
+  assertEquals(foundPullRequestResult({ number: 7, html_url: url, merged_at: null, merge_commit_sha: TARGET }), {
+    success: true,
+    pr_number: 7,
+    pr_url: url,
+    merged: false
+  });
 });

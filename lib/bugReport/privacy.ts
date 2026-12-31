@@ -1806,6 +1806,8 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "repositories.is_github_ready": "none",
   "repositories.last_creation_attempt_at": "none",
   "repositories.profile_id": "none",
+  "repositories.provisioning_base_sha": "none",
+  "repositories.provisioning_handout_sha": "none",
   "repositories.repository": "handle",
   "repositories.rerun_queued_at": "none",
   // UNCERTAIN: error or sync message; free_text assumes upstream errors can echo usernames or emails
@@ -1816,6 +1818,7 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "repositories.synced_handout_sha": "none",
   "repositories.synced_repo_sha": "none",
   "repositories.updated_at": "none",
+  "repositories.verified_handout_sha": "none",
   "repository_analytics_daily.assignment_id": "none",
   "repository_analytics_daily.class_id": "none",
   "repository_analytics_daily.commits": "none",
@@ -1870,6 +1873,63 @@ export const COLUMNS: Readonly<Record<string, PiiKind>> = {
   "repository_check_runs.status": "free_text",
   "repository_check_runs.target_submission_id": "none",
   "repository_check_runs.triggered_by": "none",
+  // Service-role only: who may change a repository's git content right now
+  "repository_git_leases.acquired_at": "none",
+  "repository_git_leases.leased_until": "none",
+  "repository_git_leases.operation": "none",
+  // A secret: whoever has it can renew or release the lease. No 'secret' kind exists, so free_text redacts it
+  "repository_git_leases.owner_token": "free_text",
+  "repository_git_leases.repository_id": "none",
+  "repository_seed_jobs.approved_recipient_profile_ids": "none",
+  "repository_seed_jobs.assignment_id": "none",
+  "repository_seed_jobs.attempts": "none",
+  "repository_seed_jobs.backup_branch": "none",
+  "repository_seed_jobs.claimed_run_attempt": "none",
+  "repository_seed_jobs.claimed_run_id": "none",
+  "repository_seed_jobs.class_id": "none",
+  "repository_seed_jobs.completed_at": "none",
+  "repository_seed_jobs.created_at": "none",
+  "repository_seed_jobs.dispatch_generation": "none",
+  "repository_seed_jobs.dispatched_at": "none",
+  "repository_seed_jobs.effective_handout_sha": "none",
+  // Worker or git error text; can name repositories and branches
+  "repository_seed_jobs.error": "free_text",
+  "repository_seed_jobs.expected_target_sha": "none",
+  "repository_seed_jobs.git_provider": "none",
+  "repository_seed_jobs.id": "none",
+  "repository_seed_jobs.import_mode": "none",
+  "repository_seed_jobs.mode": "none",
+  "repository_seed_jobs.planned_result_sha": "none",
+  "repository_seed_jobs.planned_tree_sha": "none",
+  "repository_seed_jobs.pr_number": "none",
+  // Contains the repository name, which can contain a student's username
+  "repository_seed_jobs.pr_url": "handle",
+  "repository_seed_jobs.reserved_at": "none",
+  "repository_seed_jobs.result_sha": "none",
+  "repository_seed_jobs.resulting_submission_id": "none",
+  "repository_seed_jobs.seed_ordered_at": "none",
+  "repository_seed_jobs.source_default_branch": "none",
+  "repository_seed_jobs.source_handout_sha": "none",
+  "repository_seed_jobs.source_repository_id": "none",
+  "repository_seed_jobs.source_sha": "none",
+  "repository_seed_jobs.source_submission_id": "none",
+  "repository_seed_jobs.status": "none",
+  // Worker or GitHub error text
+  "repository_seed_jobs.submission_dispatch_error": "free_text",
+  "repository_seed_jobs.submission_dispatch_status": "none",
+  // import/<student login> or import/group-<group name>
+  "repository_seed_jobs.target_branch": "handle",
+  "repository_seed_jobs.target_default_branch": "none",
+  "repository_seed_jobs.target_group_id": "none",
+  "repository_seed_jobs.target_profile_id": "none",
+  "repository_seed_jobs.target_repository_id": "none",
+  "repository_seed_jobs.transition_id": "none",
+  "repository_seed_jobs.trigger_submission": "none",
+  "repository_seed_jobs.triggered_by_profile_id": "none",
+  "repository_seed_jobs.triggered_by_user_id": "none",
+  "repository_seed_jobs.updated_at": "none",
+  // Worker text, like error
+  "repository_seed_jobs.warning": "free_text",
   "review_assignment_rubric_parts.class_id": "none",
   "review_assignment_rubric_parts.created_at": "none",
   "review_assignment_rubric_parts.id": "none",
@@ -2600,6 +2660,8 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _check_direct_review_assignment_write: "none",
   // internal: profile ids of the staff who can be given review work in a class
   _class_review_assignee_profile_ids: "none",
+  // service_role internal: ids of seed jobs that are being deleted
+  _claim_idle_repository_seed_jobs: "none",
   _cli_resolve_submission_file_id: "none",
   _collect_rubric_check_usage: {
     $: "none",
@@ -2633,6 +2695,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _due_date_lookup_allowed: "none",
   // service_role internal: the cron's daily repo analytics refresh (a count of assignments)
   _enqueue_daily_repo_analytics_refresh: "none",
+  _enqueue_repository_seed_job: "none",
   _eval_rubric_report_filter: "none",
   // a deadline timestamp
   _final_due_date: "none",
@@ -2643,6 +2706,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _grader_result_errors_indicate_failure: "none",
   // a token count
   _group_assignment_late_tokens_used: "none",
+  _group_repo_transitions_enabled: "none",
   _help_request_public_payload: { $: "none", "$.data": { $table: "help_requests" } },
   // Internal leave helper; jsonb result conservatively tainted as free_text
   _leave_assignment_group: "free_text",
@@ -2665,6 +2729,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _select_grading_automation_cron_assignments: "none",
   // service_role internal cron reminder class selector (returns class IDs)
   _select_grading_reminder_cron_classes: "none",
+  // service_role internal repository seeding: a boolean, private profile ids, and an advisory lock (void)
+  _seed_job_recipients_current: "none",
+  _seed_target_lock: "none",
+  _seed_target_recipient_ids: "none",
   // service_role internal: a self-review's start time (a timestamp)
   _self_review_readiness_baseline: "none",
   // internal: profile ids of graders with a grading conflict with a submission's students
@@ -2685,7 +2753,9 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   _validate_rubric_report_filter: "none",
   // service_role atomic invitation accept: returns { ok, error, member_count, max_group_size }
   accept_assignment_group_invitation: "none",
+  _wake_repository_seed_jobs: "none",
   acquire_assignment_due_date_exception_lock: "none",
+  acquire_repository_git_lease: "none",
   admin_bind_lti_context: { $table: "lti_context_links" },
   admin_bulk_set_user_roles_disabled: "none",
   admin_create_class: "none",
@@ -3049,6 +3119,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   enqueue_github_sync_student_team: "none",
   enqueue_gradebook_row_recalculation: "none",
   enqueue_gradebook_row_recalculation_batch: "none",
+  enqueue_post_seed_handout_sync: "none",
   enqueue_repo_analytics_fetch: "none",
   enqueue_sync_repo_permissions_for_repo: "none",
   enumerate_deadline_regrade_candidates: "none",
@@ -3238,7 +3309,11 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
     "$[*].gradebook_row_recalculate_oldest_seconds": "none",
     "$[*].gradebook_row_recalculate_queue_size": "none",
     "$[*].notification_emails_oldest_seconds": "none",
-    "$[*].notification_emails_queue_size": "none"
+    "$[*].notification_emails_queue_size": "none",
+    "$[*].repository_seed_dlq_oldest_seconds": "none",
+    "$[*].repository_seed_dlq_queue_size": "none",
+    "$[*].repository_seed_oldest_seconds": "none",
+    "$[*].repository_seed_queue_size": "none"
   },
   get_bug_report_retention_purge_candidates: { "$[*].class_id": "none", "$[*].end_date": "none" },
   get_circuit_breaker_statuses: {
@@ -3714,8 +3789,10 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   // A count, ids and status labels only.
   release_grading_reviews_if_self_review_matches: "none",
   release_instructor_only_gradebook_column: "none",
+  release_repository_git_lease: "none",
   release_submission_ingestion_lease: "none",
   remove_course_gemini_key: "none",
+  renew_repository_git_lease: "none",
   renew_submission_ingestion_lease: "none",
   reorder_surveys_in_series: "none",
   repo_ids_with_dead_lettered_create: { "$[*].dead_lettered_at": "none", "$[*].repo_id": "none" },
@@ -3745,6 +3822,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   save_forgejo_group_repo: "none",
   // DRAFT: new entry, review and remove this comment
   seed_default_class_roles: "none",
+  seed_repair_sweep: "none",
   // Internal: not executable by clients (#1052). Profile ids and status labels only.
   self_review_statuses: { "$[*].status": "none", "$[*].student_profile_id": "none" },
   send_signup_welcome_message: "none",
@@ -3825,6 +3903,7 @@ export const RPCS: Readonly<Record<string, RpcClassification>> = {
   update_gradebook_rows_batch: "none",
   update_regrade_request_points: "none",
   update_regrade_request_status: "none",
+  update_repository_metadata_with_lease: "none",
   update_rubric_full: "none",
   update_rubric_full_with_report: {
     $: "none",

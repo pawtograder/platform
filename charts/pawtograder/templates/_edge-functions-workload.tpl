@@ -453,6 +453,14 @@ spec:
                   name: {{ include "pawtograder.forgejo.adminSecret" $ctx }}
                   key: password
                   optional: true
+            # The git worker's account, never its token: forgejo-reconciler puts the account in the
+            # pawtograder-git-worker team, and the push hook ignores what it pushes.
+            - name: FORGEJO_WORKER_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pawtograder.forgejo.gitWorkerSecret" $ctx }}
+                  key: FORGEJO_WORKER_USERNAME
+                  optional: true
             {{- with include "pawtograder.forgejo.authSourceId" $ctx }}
             - name: FORGEJO_AUTH_SOURCE_ID
               value: {{ . | quote }}

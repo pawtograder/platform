@@ -4,7 +4,9 @@ import {
   archivedRepoName,
   archiveRepo,
   classForgejoOrg,
+  type EnsuredRepo,
   ensureAccountForUser,
+  ensureGitWorkerTeam,
   ensureOrg,
   ensureRepoFromTemplate,
   ensureStaffTeam,
@@ -18,6 +20,11 @@ import {
   syncTeamMembers
 } from "../_shared/ForgejoWrapper.ts";
 import { gradeWorkflowSha } from "../_shared/forgejoGradeWorkflow.ts";
+import {
+  RepositoryLeaseBusyError,
+  RepositoryLeaseLostError,
+  withRepositoryLease
+} from "../_shared/repositoryGitLease.ts";
 
 export { STALE_CLAIM_MINUTES };
 
@@ -166,8 +173,75 @@ export function assertTemplateInOrg(template: string, org: string | null): void 
   }
 }
 
+/**
+ * Records where a repo that was just generated started, when its files were checked against the handout. An adopted
+ * or unverified repo keeps what the row has, which is nothing unless an earlier pass generated it. So does a row that
+ * was finished or seeded since: its commits are newer than the one this pass started from.
+ */
+async function recordProvenance(
+  supabase: SupabaseClient<Database>,
+  repositoryId: number,
+  made: EnsuredRepo
+): Promise<void> {
+  if (!made.created || made.headSha === null || made.verifiedHandoutSha === null) return;
+  const { error } = await supabase
+    .from("repositories")
+    .update({
+      provisioning_base_sha: made.headSha,
+      provisioning_handout_sha: made.verifiedHandoutSha,
+      verified_handout_sha: made.verifiedHandoutSha,
+      synced_repo_sha: made.headSha
+    })
+    .eq("id", repositoryId)
+    .eq("is_github_ready", false)
+    .is("synced_repo_sha", null);
+  if (error) throw error;
+}
+
+/**
+ * The owner's Forgejo login as the database has it now, or null when they have left the class or have no account. A
+ * student who is in a group for the assignment uses the group's repo, so they get null too.
+ */
+async function currentOwnerLogin(
+  supabase: SupabaseClient<Database>,
+  owner: { assignment_id: number; class_id: number; profile_id: string },
+  instanceUrl: string
+): Promise<string | null> {
+  const { data: role, error } = await supabase
+    .from("user_roles")
+    .select("user_id")
+    .eq("private_profile_id", owner.profile_id)
+    .eq("class_id", owner.class_id)
+    .eq("disabled", false)
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  if (!role) return null;
+  const { data: membership, error: membershipError } = await supabase
+    .from("assignment_groups_members")
+    .select("id")
+    .eq("assignment_id", owner.assignment_id)
+    .eq("profile_id", owner.profile_id)
+    .limit(1)
+    .maybeSingle();
+  if (membershipError) throw membershipError;
+  if (membership) return null;
+  const { data: account, error: accountError } = await supabase
+    .from("git_accounts")
+    .select("login")
+    .eq("user_id", role.user_id)
+    .eq("provider", "forgejo")
+    .eq("instance_url", instanceUrl)
+    .not("remote_user_id", "is", null)
+    .maybeSingle();
+  if (accountError) throw accountError;
+  return account?.login ?? null;
+}
+
+/** `deferred`: repos another job holds. They stay not ready, so the next pass lists them again. */
 export type RepoReconcileResult = {
   created: number;
+  deferred: number;
   failures: { assignmentId: number; profileId: string; error: unknown }[];
 };
 
@@ -185,7 +259,8 @@ export type StudentRepoSpec = {
 /**
  * Creates one student's repo from the handout and makes them a writer, then records the repository row ready.
  * Shared by the reconciler's backlog and by a staff member's Test Assignment repo, which is made the same way.
- * `orgsReady` lets a pass check each org once. Returns the repository's owner/name.
+ * `orgsReady` lets a pass check each org once. Returns the repository's owner/name. Throws
+ * `RepositoryLeaseBusyError`, before granting anything, while another job holds the repository.
  */
 export async function provisionForgejoStudentRepo(
   supabase: SupabaseClient<Database>,
@@ -212,14 +287,29 @@ export async function provisionForgejoStudentRepo(
     await ops.ensureOrg(config, repo.owner);
     orgsReady.add(repo.owner);
   }
-  await ops.ensureRepoFromTemplate(config, repo.template_repo, repo.owner, repo.name);
-  if (!(await ops.grantWrite(config, repository, repo.login))) {
-    throw new Error("Forgejo doesn't report write access for the student");
-  }
+  await recordProvenance(
+    supabase,
+    id,
+    await ops.ensureRepoFromTemplate(config, repo.template_repo, repo.owner, repo.name)
+  );
+  await withRepositoryLease(supabase, id, "sync_repo_permissions", async (lease) => {
+    // Not repo.login, which was read before the wait for the lease.
+    const login = await currentOwnerLogin(supabase, repo, config.url);
+    if (login === null) {
+      throw new Error("The student left the class, joined a group or lost their account before getting access");
+    }
+    lease.assertHeld();
+    if (!(await ops.grantWrite({ ...config, lease }, repository, login))) {
+      throw new Error("Forgejo doesn't report write access for the student");
+    }
+  });
   const { error: readyError } = await supabase.from("repositories").update({ is_github_ready: true }).eq("id", id);
   if (readyError) throw readyError;
   return repository;
 }
+
+/** The pass had to leave a repo to another job. The repo stays in the backlog, so the next pass finishes it. */
+const isLeaseFailure = (e: unknown) => e instanceof RepositoryLeaseBusyError || e instanceof RepositoryLeaseLostError;
 
 export async function reconcileForgejoRepos(
   supabase: SupabaseClient<Database>,
@@ -233,14 +323,15 @@ export async function reconcileForgejoRepos(
   });
   if (error) throw error;
 
-  const result: RepoReconcileResult = { created: 0, failures: [] };
+  const result: RepoReconcileResult = { created: 0, deferred: 0, failures: [] };
   const orgsReady = new Set<string>();
   for (const repo of needed ?? []) {
     try {
       await provisionForgejoStudentRepo(supabase, config, repo, ops, orgsReady);
       result.created++;
     } catch (failure) {
-      result.failures.push({ assignmentId: repo.assignment_id, profileId: repo.profile_id, error: failure });
+      if (isLeaseFailure(failure)) result.deferred++;
+      else result.failures.push({ assignmentId: repo.assignment_id, profileId: repo.profile_id, error: failure });
     }
   }
   return result;
@@ -266,6 +357,8 @@ async function currentGroupLogins(
 /** Accounts first, so students who just got one get their repos in the same pass. */
 export type GroupRepoReconcileResult = {
   created: number;
+  /** Groups whose repo another job holds or took over. They are still listed in the next pass. */
+  deferred: number;
   failures: { assignmentId: number; assignmentGroupId: number; error: unknown }[];
 };
 
@@ -288,7 +381,7 @@ export async function reconcileForgejoGroupRepos(
   });
   if (error) throw error;
 
-  const result: GroupRepoReconcileResult = { created: 0, failures: [] };
+  const result: GroupRepoReconcileResult = { created: 0, deferred: 0, failures: [] };
   const orgsReady = new Set<string>();
   for (const group of needed ?? []) {
     const repository = `${group.owner}/${group.name}`;
@@ -301,7 +394,7 @@ export async function reconcileForgejoGroupRepos(
     try {
       assertTemplateInOrg(group.template_repo, group.owner);
       // Refuses a name another assignment, student or group already holds.
-      await existingRepositoryRow(supabase, repository, owner);
+      const existingId = await existingRepositoryRow(supabase, repository, owner);
       // Claim the name before any grant. Classes can share a forgejo_org, and passes can overlap, so
       // another group may be about to take the same name; the unique index on (git_provider, repository)
       // lets only one row exist, and nothing granted is left on a repo this group doesn't own.
@@ -313,42 +406,62 @@ export async function reconcileForgejoGroupRepos(
         p_granted: []
       });
       if (reserveError) throw reserveError;
+      const id = existingId ?? (await existingRepositoryRow(supabase, repository, owner));
+      if (id === null) throw new Error("The group's repository row is gone right after it was reserved");
       if (!orgsReady.has(group.owner)) {
         await ops.ensureOrg(config, group.owner);
         orgsReady.add(group.owner);
       }
-      await ops.ensureRepoFromTemplate(config, group.template_repo, group.owner, group.name);
-      // The backlog's roster may be stale. Read it again now the row exists, so a member who left before
-      // the reserve (and so queued no revocation) is not granted.
-      const granting = await currentGroupLogins(supabase, group.assignment_group_id, config.url);
-      let allWrite = true;
-      for (const login of granting) {
-        if (!(await ops.grantWrite(config, repository, login))) allWrite = false;
-      }
-      // And once more after the grants: anyone granted who has left since is removed here, rather than left
-      // to a revocation whose second removal could run before a slow grant. A leave after this read finds
-      // the row and queues a revocation that runs after these grants.
-      const members = new Set(
-        (await currentGroupLogins(supabase, group.assignment_group_id, config.url)).map((l) => l.toLowerCase())
+      await recordProvenance(
+        supabase,
+        id,
+        await ops.ensureRepoFromTemplate(config, group.template_repo, group.owner, group.name)
       );
-      const granted: string[] = [];
-      for (const login of granting) {
-        if (members.has(login.toLowerCase())) granted.push(login);
-        else await ops.removeCollaborator(config, repository, login);
-      }
-      if (!allWrite) throw new Error("Forgejo doesn't report write access for every group member");
-      // The database decides readiness against the current roster, so a member who joined during this
-      // pass leaves the repo not ready and the next pass grants them.
-      // function-grants: service-role
-      const { data: ready, error: saveError } = await supabase.rpc("save_forgejo_group_repo", {
-        p_assignment_group_id: group.assignment_group_id,
-        p_repository: repository,
-        p_instance_url: config.url,
-        p_granted: granted
+      const ready = await withRepositoryLease(supabase, id, "sync_repo_permissions", async (lease) => {
+        const leased = { ...config, lease };
+        // The backlog's roster may be stale. Read it again now the row exists, so a member who left before
+        // the reserve (and so queued no revocation) is not granted.
+        const granting = await currentGroupLogins(supabase, group.assignment_group_id, config.url);
+        let allWrite = true;
+        for (const login of granting) {
+          lease.assertHeld();
+          if (!(await ops.grantWrite(leased, repository, login))) allWrite = false;
+        }
+        // And once more after the grants: anyone granted who has left since is removed here, rather than left
+        // to a revocation whose second removal could run before a slow grant. A leave after this read finds
+        // the row and queues a revocation that runs after these grants.
+        const members = new Set(
+          (await currentGroupLogins(supabase, group.assignment_group_id, config.url)).map((l) => l.toLowerCase())
+        );
+        const granted: string[] = [];
+        for (const login of granting) {
+          if (members.has(login.toLowerCase())) {
+            granted.push(login);
+            continue;
+          }
+          lease.assertHeld();
+          await ops.removeCollaborator(leased, repository, login);
+        }
+        if (!allWrite) throw new Error("Forgejo doesn't report write access for every group member");
+        lease.assertHeld();
+        // The database decides readiness against the current roster, so a member who joined during this
+        // pass leaves the repo not ready and the next pass grants them.
+        // function-grants: service-role
+        const { data: ready, error: saveError } = await supabase.rpc("save_forgejo_group_repo", {
+          p_assignment_group_id: group.assignment_group_id,
+          p_repository: repository,
+          p_instance_url: config.url,
+          p_granted: granted
+        });
+        if (saveError) throw saveError;
+        return ready;
       });
-      if (saveError) throw saveError;
       if (ready) result.created++;
     } catch (failure) {
+      if (isLeaseFailure(failure)) {
+        result.deferred++;
+        continue;
+      }
       result.failures.push({
         assignmentId: group.assignment_id,
         assignmentGroupId: group.assignment_group_id,
@@ -570,7 +683,19 @@ export type StaffTeamOps = {
   ensureStaffTeam: typeof ensureStaffTeam;
   syncTeamMembers: typeof syncTeamMembers;
   grantTeamRepos: typeof grantTeamRepos;
+  /** Set only when the deployment has a Forgejo account for the git worker. */
+  gitWorker?: { username: string; ensureTeam: typeof ensureGitWorkerTeam };
 };
+
+function defaultStaffTeamOps(): StaffTeamOps {
+  const username = Deno.env.get("FORGEJO_WORKER_USERNAME");
+  return {
+    ensureStaffTeam,
+    syncTeamMembers,
+    grantTeamRepos,
+    ...(username ? { gitWorker: { username, ensureTeam: ensureGitWorkerTeam } } : {})
+  };
+}
 
 export type StaffTeamResult = {
   synced: number;
@@ -581,12 +706,13 @@ export type StaffTeamResult = {
  * Each class's staff team in its Forgejo org, like the `{slug}-staff` team on GitHub: its members are the
  * class's instructors, graders and admins with a Forgejo account, and it can write to every ready student
  * and group repo and to the handouts. A class is listed every pass, since a role change or a new repo
- * leaves no mark for a backlog query; when nothing changed that costs three reads.
+ * leaves no mark for a backlog query; when nothing changed that costs three reads. Each org also gets the
+ * git worker's own team, which is separate so that the staff team's members stay exactly the class's staff.
  */
 export async function reconcileForgejoStaffTeams(
   supabase: SupabaseClient<Database>,
   config: ForgejoConfig,
-  ops: StaffTeamOps = { ensureStaffTeam, syncTeamMembers, grantTeamRepos }
+  ops: StaffTeamOps = defaultStaffTeamOps()
 ): Promise<StaffTeamResult> {
   // function-grants: service-role
   const { data: classes, error } = await supabase.rpc("forgejo_staff_teams", {
@@ -602,6 +728,18 @@ export async function reconcileForgejoStaffTeams(
       result.synced++;
     } catch (failure) {
       result.failures.push({ classId: cls.class_id, error: failure });
+    }
+  }
+  if (ops.gitWorker) {
+    const { username, ensureTeam } = ops.gitWorker;
+    // Once per org, which classes can share.
+    const classByOrg = new Map((classes ?? []).map((cls) => [cls.org, cls.class_id]));
+    for (const [org, classId] of classByOrg) {
+      try {
+        await ensureTeam(config, org, username);
+      } catch (failure) {
+        result.failures.push({ classId, error: failure });
+      }
     }
   }
   return result;
@@ -644,7 +782,7 @@ export async function syncForgejoStaffTeamsForClass(
   supabase: SupabaseClient<Database>,
   config: ForgejoConfig,
   classId: number,
-  ops: StaffTeamOps = { ensureStaffTeam, syncTeamMembers, grantTeamRepos }
+  ops: StaffTeamOps = defaultStaffTeamOps()
 ): Promise<number> {
   // function-grants: service-role
   const { data: teams, error } = await supabase.rpc("forgejo_staff_teams", {

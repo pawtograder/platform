@@ -190,6 +190,12 @@ async function generatePrometheusMetrics(): Promise<Response> {
     const handoutSyncQueueCount = queueSizes?.[0]?.handout_sync_queue_size || 0;
     const handoutSyncDlqQueueCount = queueSizes?.[0]?.handout_sync_dlq_queue_size || 0;
 
+    // Repository seeds, which the same worker runs (20261231140000).
+    const seedQueueCount = queueSizes?.[0]?.repository_seed_queue_size || 0;
+    const seedDlqQueueCount = queueSizes?.[0]?.repository_seed_dlq_queue_size || 0;
+    const seedOldestSeconds = queueSizes?.[0]?.repository_seed_oldest_seconds || 0;
+    const seedDlqOldestSeconds = queueSizes?.[0]?.repository_seed_dlq_oldest_seconds || 0;
+
     // Oldest-message age per queue. Depth alone cannot tell a healthy busy queue from a stalled
     // one, and depth thresholds need retuning every term; age is scale-free.
     const queueOldestSeconds: { queue: string; seconds: number }[] = [
@@ -208,7 +214,9 @@ async function generatePrometheusMetrics(): Promise<Response> {
       { queue: "async_calls_low_priority", seconds: queueSizes?.[0]?.async_low_priority_oldest_seconds || 0 },
       { queue: "notification_emails", seconds: queueSizes?.[0]?.notification_emails_oldest_seconds || 0 },
       { queue: "handout_sync", seconds: queueSizes?.[0]?.handout_sync_oldest_seconds || 0 },
-      { queue: "handout_sync_dlq", seconds: queueSizes?.[0]?.handout_sync_dlq_oldest_seconds || 0 }
+      { queue: "handout_sync_dlq", seconds: queueSizes?.[0]?.handout_sync_dlq_oldest_seconds || 0 },
+      { queue: "repository_seed", seconds: seedOldestSeconds },
+      { queue: "repository_seed_dlq", seconds: seedDlqOldestSeconds }
     ];
 
     // Depth per queue, as a LABELLED series parallel to queueOldestSeconds above.
@@ -238,7 +246,9 @@ async function generatePrometheusMetrics(): Promise<Response> {
       { queue: "async_calls_low_priority", depth: asyncLowPriorityQueueCount },
       { queue: "notification_emails", depth: notificationEmailsQueueCount },
       { queue: "handout_sync", depth: handoutSyncQueueCount },
-      { queue: "handout_sync_dlq", depth: handoutSyncDlqQueueCount }
+      { queue: "handout_sync_dlq", depth: handoutSyncDlqQueueCount },
+      { queue: "repository_seed", depth: seedQueueCount },
+      { queue: "repository_seed_dlq", depth: seedDlqQueueCount }
     ];
 
     // Generate Prometheus metrics format
@@ -289,6 +299,22 @@ pawtograder_discord_dlq_size ${discordDlqQueueCount} ${timestamp}
 # HELP pawtograder_notification_emails_queue_size Current number of messages in the notification email queue
 # TYPE pawtograder_notification_emails_queue_size gauge
 pawtograder_notification_emails_queue_size ${notificationEmailsQueueCount} ${timestamp}
+
+# HELP pawtograder_repository_seed_queue_size Current number of messages in the repository seed queue
+# TYPE pawtograder_repository_seed_queue_size gauge
+pawtograder_repository_seed_queue_size ${seedQueueCount} ${timestamp}
+
+# HELP pawtograder_repository_seed_dlq_queue_size Current number of messages in the repository seed dead letter queue
+# TYPE pawtograder_repository_seed_dlq_queue_size gauge
+pawtograder_repository_seed_dlq_queue_size ${seedDlqQueueCount} ${timestamp}
+
+# HELP pawtograder_repository_seed_oldest_seconds Age of the oldest message in the repository seed queue
+# TYPE pawtograder_repository_seed_oldest_seconds gauge
+pawtograder_repository_seed_oldest_seconds ${seedOldestSeconds} ${timestamp}
+
+# HELP pawtograder_repository_seed_dlq_oldest_seconds Age of the oldest message in the repository seed dead letter queue
+# TYPE pawtograder_repository_seed_dlq_oldest_seconds gauge
+pawtograder_repository_seed_dlq_oldest_seconds ${seedDlqOldestSeconds} ${timestamp}
 
 # HELP pawtograder_queue_oldest_message_seconds Age of the oldest message in each queue, including messages deferred by retry backoff
 # TYPE pawtograder_queue_oldest_message_seconds gauge

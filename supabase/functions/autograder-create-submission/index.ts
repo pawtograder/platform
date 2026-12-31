@@ -36,7 +36,12 @@ import {
 } from "../_shared/groupSubmissionPolicy.ts";
 import { parsePreviewTagRef, previewFailureReason } from "../_shared/GradingTag.ts";
 import { hasActiveRepositoryEnrollment } from "../_shared/RepoPush.ts";
-import { ArchiveTooLargeError, downloadArchive, forgejoConfig } from "../_shared/ForgejoWrapper.ts";
+import {
+  ArchiveTooLargeError,
+  downloadArchive,
+  forgejoConfig,
+  pawtograderForgejoLogins
+} from "../_shared/ForgejoWrapper.ts";
 import { SecurityError, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { attachWorkflowRunLink, workflowRunUrl } from "../_shared/workflowRunUrl.ts";
 import {
@@ -649,6 +654,28 @@ export async function handleRequest(req: Request, scope: Sentry.Scope) {
     scope?.setTag("class_id", repoData.assignments.class_id?.toString() || "unknown");
     scope?.setTag("profile_id", repoData.profile_id || "none");
     scope?.setTag("assignment_group_id", repoData.assignment_group_id?.toString() || "none");
+  }
+
+  // Pawtograder's own push to a Forgejo student repository (its creation, a staff file edit, a seed) starts grade.yml
+  // like a student's push does, but it isn't a submission. forgejo-repo-webhook drops the same pushes. A seed that
+  // should be graded is dispatched on purpose, which arrives here as `workflow_dispatch`.
+  if (
+    repoData &&
+    decoded.provider === "forgejo" &&
+    decoded.event_name === "push" &&
+    pawtograderForgejoLogins().some((login) => login.toLowerCase() === decoded.actor.toLowerCase())
+  ) {
+    scope?.setTag("skipped_reason", "pawtograder_push");
+    console.log(`Ignoring the workflow run for Pawtograder's own push to ${repository}@${sha}`);
+    // The response the action treats as finished without a submission or an error.
+    return {
+      grader_url: "",
+      grader_sha: "",
+      handout_notice: {
+        message: "Pawtograder made this push, so it is not graded as a submission. There is nothing to do here.",
+        assignments: []
+      }
+    };
   }
 
   // If repository isn't a student repo, check if it's a handout (template) repo for any assignment(s)

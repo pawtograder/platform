@@ -5,15 +5,22 @@
 
 import { gradingTagForSha, type GradingTagRef, markPreDispatchError } from "./GradingTag.ts";
 import { cappedArchivedName } from "./repoNames.ts";
+import { impostors, readersWithoutId, type RepoReader } from "./repoReaders.ts";
+import type { LeaseGuard } from "./repositoryGitLease.ts";
 import { redactSecret } from "./SentryScrub.ts";
 
 export type ForgejoConfig = {
+  /** FORGEJO_URL: the instance's public identity, as stored in `git_accounts.instance_url`. */
   url: string;
+  /** FORGEJO_INTERNAL_URL: where requests go when that isn't the public URL. */
+  internalUrl?: string;
   authorization: string;
   authSourceId: number;
   // Where each class org's push hook delivers (forgejo-repo-webhook, #1228), when the deployment has a secret for it.
   pushHook?: { url: string; secret: string };
   fetch?: typeof fetch;
+  /** The lease on the repository these calls are about. No call starts without it, and a write that outlived it throws. */
+  lease?: LeaseGuard;
 };
 export type ForgejoUser = { id: number; login: string; login_name: string; source_id: number };
 
@@ -30,6 +37,8 @@ export function forgejoConfig(env: { get(name: string): string | undefined } = D
     return null;
   }
   const config: ForgejoConfig = { url, authorization: "Basic " + btoa(`${username}:${password}`), authSourceId };
+  const internalUrl = env.get("FORGEJO_INTERNAL_URL")?.replace(/\/+$/, "");
+  if (internalUrl) config.internalUrl = internalUrl;
   // The public URL, as for grade.yml's grading_server: Forgejo refuses to deliver to a private address by default.
   const functionsUrl = (env.get("SUPABASE_PUBLIC_URL") || env.get("SUPABASE_URL"))?.replace(/\/+$/, "");
   const secret = env.get("FORGEJO_WEBHOOK_SECRET");
@@ -37,14 +46,101 @@ export function forgejoConfig(env: { get(name: string): string | undefined } = D
   return config;
 }
 
+/** The base URL for HTTP and git requests. Never compare it with a stored `instance_url`. */
+export function forgejoTransportUrl(config: Pick<ForgejoConfig, "url" | "internalUrl">): string {
+  return config.internalUrl ?? config.url;
+}
+
+type Env = { get(name: string): string | undefined };
+
+/** The shortest admin password the git worker accepts when it falls back to the admin account. */
+const MIN_ADMIN_SECRET_LENGTH = 12;
+
+/**
+ * The git worker's Forgejo login. FORGEJO_WORKER_USERNAME and FORGEJO_WORKER_TOKEN name an account
+ * that is only in the `pawtograder-git-worker` team. A deployment without one can set
+ * FORGEJO_WORKER_USE_ADMIN=true to run git as the admin, which can write to every repository.
+ *
+ * Never uses mintRepoToken() or revokeRepoToken(): those tokens belong to Coder workspaces.
+ */
+export function getForgejoWorkerAuth(env: Env = Deno.env): { username: string; secret: string } {
+  const username = env.get("FORGEJO_WORKER_USERNAME");
+  const secret = env.get("FORGEJO_WORKER_TOKEN");
+  if (username && secret) return { username, secret };
+  if (username || secret) throw new Error("Set both FORGEJO_WORKER_USERNAME and FORGEJO_WORKER_TOKEN, or neither");
+  if (env.get("FORGEJO_WORKER_USE_ADMIN") !== "true") {
+    throw new Error("The git worker has no Forgejo account: set FORGEJO_WORKER_USERNAME and FORGEJO_WORKER_TOKEN");
+  }
+  const admin = { username: env.get("FORGEJO_ADMIN_USERNAME"), secret: env.get("FORGEJO_ADMIN_PASSWORD") };
+  if (!admin.username || !admin.secret) throw new Error("FORGEJO_WORKER_USE_ADMIN needs the Forgejo admin credentials");
+  if (admin.secret.length < MIN_ADMIN_SECRET_LENGTH) {
+    throw new Error(
+      `FORGEJO_ADMIN_PASSWORD must have at least ${MIN_ADMIN_SECRET_LENGTH} characters for the git worker`
+    );
+  }
+  return { username: admin.username, secret: admin.secret };
+}
+
+/**
+ * API settings for the git worker, signed in as `getForgejoWorkerAuth()`. Null without FORGEJO_URL. The worker sends a
+ * password or token with every request, so only a FORGEJO_INTERNAL_URL that names it may be plain HTTP.
+ */
+export function forgejoWorkerConfig(env: Env = Deno.env): ForgejoConfig | null {
+  const url = env.get("FORGEJO_URL")?.replace(/\/+$/, "");
+  if (!url) return null;
+  const { username, secret } = getForgejoWorkerAuth(env);
+  const internalUrl = env.get("FORGEJO_INTERNAL_URL")?.replace(/\/+$/, "");
+  const protocol = URL.canParse(internalUrl || url) ? new URL(internalUrl || url).protocol : null;
+  if (internalUrl ? protocol !== "https:" && protocol !== "http:" : protocol !== "https:") {
+    throw new Error(
+      internalUrl
+        ? "FORGEJO_INTERNAL_URL must be an http or https URL"
+        : "FORGEJO_URL must be an https URL for the git worker. To reach Forgejo over HTTP inside the cluster, set FORGEJO_INTERNAL_URL"
+    );
+  }
+  return {
+    url,
+    ...(internalUrl ? { internalUrl } : {}),
+    authorization: "Basic " + btoa(`${username}:${secret}`),
+    // The worker never looks up or creates accounts.
+    authSourceId: 0
+  };
+}
+
+/**
+ * Checks the git worker's Forgejo settings when it starts, so that a mistake in them stops the rollout and not the
+ * first seed. Settings that are there must be usable. A deployment with Forgejo but no account for the worker
+ * ("unconfigured") still syncs GitHub repositories, and only its Forgejo seeds fail.
+ */
+export function checkForgejoWorkerConfig(env: Env = Deno.env): "off" | "ready" | "unconfigured" {
+  if (!env.get("FORGEJO_URL")) return "off";
+  const hasAccount =
+    env.get("FORGEJO_WORKER_USERNAME") ||
+    env.get("FORGEJO_WORKER_TOKEN") ||
+    env.get("FORGEJO_WORKER_USE_ADMIN") === "true";
+  if (!hasAccount) return "unconfigured";
+  forgejoWorkerConfig(env);
+  return "ready";
+}
+
+/** The accounts whose pushes are Pawtograder's own, never student work. */
+export function pawtograderForgejoLogins(env: Env = Deno.env): string[] {
+  return [env.get("FORGEJO_ADMIN_USERNAME"), env.get("FORGEJO_WORKER_USERNAME")].filter((l): l is string => !!l);
+}
+
 async function forgejo(config: ForgejoConfig, method: string, path: string, body?: unknown): Promise<Response> {
-  return await (config.fetch ?? fetch)(`${config.url}/api/v1${path}`, {
+  const { lease } = config;
+  // A stalled call would hold up the rest of a sequential pass until the runtime limit.
+  const timeout = AbortSignal.timeout(15_000);
+  lease?.assertHeld();
+  const res = await (config.fetch ?? fetch)(`${forgejoTransportUrl(config)}/api/v1${path}`, {
     method,
     headers: { Authorization: config.authorization, "Content-Type": "application/json", Accept: "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
-    // A stalled call would hold up the rest of a sequential pass until the runtime limit.
-    signal: AbortSignal.timeout(15_000)
+    signal: lease ? AbortSignal.any([timeout, lease.signal]) : timeout
   });
+  if (method !== "GET") lease?.assertHeld();
+  return res;
 }
 
 // These errors go to Sentry, and Forgejo's response text can name the user ("e-mail already in use
@@ -386,10 +482,13 @@ export async function downloadArchive(
   maxBytes: number,
   timeoutMs = 60_000
 ): Promise<Uint8Array> {
-  const res = await fetch(`${config.url}/api/v1/repos/${repoPath(repository)}/archive/${encodeURIComponent(sha)}.zip`, {
-    headers: { Authorization: config.authorization },
-    signal: AbortSignal.timeout(timeoutMs)
-  });
+  const res = await (config.fetch ?? fetch)(
+    `${forgejoTransportUrl(config)}/api/v1/repos/${repoPath(repository)}/archive/${encodeURIComponent(sha)}.zip`,
+    {
+      headers: { Authorization: config.authorization },
+      signal: AbortSignal.timeout(timeoutMs)
+    }
+  );
   if (!res.ok) throw await failure(res, "archive download");
   if (!res.body) return new Uint8Array();
   const declared = res.headers.get("content-encoding") ? NaN : Number(res.headers.get("content-length") ?? NaN);
@@ -528,24 +627,71 @@ async function claimOrg(config: ForgejoConfig, org: string): Promise<void> {
   }
 }
 
+export type EnsuredRepo = {
+  /** True only when this call created the repo (201). An adopted one may already hold student work. */
+  created: boolean;
+  /** For a created repo, its first commit. Null when adopted. */
+  headSha: string | null;
+  /**
+   * The handout commit whose files the new repo was checked against. Null when adopted, or when the
+   * files differ because the handout changed while the repo was being generated.
+   */
+  verifiedHandoutSha: string | null;
+};
+
 /**
  * Generates owner/name from the template, or adopts the repo if it already exists: a pass that died
  * after creating it, or one running at the same time. The template must be marked as a template.
+ *
+ * A created repo is compared with the handout before anyone gets access to it. Forgejo reports a
+ * commit's own sha as its tree sha, so the comparison is of the top-level tree entries, whose modes,
+ * names and object ids decide the tree sha.
  */
 export async function ensureRepoFromTemplate(
   config: ForgejoConfig,
   template: string,
   owner: string,
   name: string
-): Promise<void> {
+): Promise<EnsuredRepo> {
   const res = await forgejo(config, "POST", `/repos/${repoPath(template)}/generate`, {
     owner,
     name,
     private: true,
     git_content: true
   });
-  if (res.ok || res.status === 409) return;
-  throw await failure(res, "repo generate from template");
+  if (res.status === 409) {
+    await res.body?.cancel();
+    return { created: false, headSha: null, verifiedHandoutSha: null };
+  }
+  if (!res.ok) throw await failure(res, "repo generate from template");
+  await res.body?.cancel();
+  try {
+    const head = await defaultBranchHead(config, `${owner}/${name}`);
+    const handout = await defaultBranchHead(config, template);
+    if (head === null || handout === null) return { created: true, headSha: head, verifiedHandoutSha: null };
+    const [made, wanted] = [
+      await readTopLevelTree(config, `${owner}/${name}`, head),
+      await readTopLevelTree(config, template, handout)
+    ];
+    return { created: true, headSha: head, verifiedHandoutSha: made !== null && made === wanted ? handout : null };
+  } catch (e) {
+    // The repo exists and works. Only its provenance is unknown, and that is never guessed.
+    console.warn(`Could not verify a new Forgejo repo against its handout: ${e instanceof Error ? e.message : e}`);
+    return { created: true, headSha: null, verifiedHandoutSha: null };
+  }
+}
+
+/** The default branch's head, or null for an empty repo. */
+async function defaultBranchHead(config: ForgejoConfig, repository: string): Promise<string | null> {
+  const path = repoPath(repository);
+  const repo = await forgejo(config, "GET", `/repos/${path}`);
+  if (!repo.ok) throw await failure(repo, "repo lookup");
+  const { empty, default_branch } = (await repo.json()) as { empty?: boolean; default_branch?: string };
+  if (empty || !default_branch) return null;
+  const branch = await forgejo(config, "GET", `/repos/${path}/branches/${encodeURIComponent(default_branch)}`);
+  if (!branch.ok) throw await failure(branch, "branch lookup");
+  const { commit } = (await branch.json()) as { commit?: { id?: string } };
+  return commit?.id ?? null;
 }
 
 /**
@@ -1190,6 +1336,154 @@ export async function ensureStaffTeam(config: ForgejoConfig, org: string, name: 
     await res.body?.cancel();
   }
   return existing.id;
+}
+
+export const GIT_WORKER_TEAM = "pawtograder-git-worker";
+
+/**
+ * The org team that lets the git worker read and write every repo in the org, whoever it belongs to.
+ * It is separate from the staff team, whose members are exactly the class's staff, and its only
+ * member is `workerUsername`.
+ */
+export async function ensureGitWorkerTeam(config: ForgejoConfig, org: string, workerUsername: string): Promise<number> {
+  const orgPath = `/orgs/${encodeURIComponent(org)}`;
+  const settings = {
+    name: GIT_WORKER_TEAM,
+    description: "Pawtograder's git worker. Managed by Pawtograder.",
+    permission: "write",
+    includes_all_repositories: true,
+    can_create_org_repo: false,
+    units: ["repo.code", "repo.pulls"],
+    units_map: { "repo.code": "write", "repo.pulls": "write" }
+  };
+  const teams = await listAll<ForgejoTeam>(config, `${orgPath}/teams`, "org teams read");
+  const existing = teams.find((t) => t.name.toLowerCase() === GIT_WORKER_TEAM);
+  let id: number;
+  if (!existing) {
+    const res = await forgejo(config, "POST", `${orgPath}/teams`, settings);
+    if (!res.ok) throw await failure(res, "git worker team create");
+    id = ((await res.json()) as ForgejoTeam).id;
+  } else {
+    if (existing.permission === "owner") throw new Error("The Forgejo git worker team is the org's owners");
+    id = existing.id;
+    if (existing.permission !== "write" || !existing.includes_all_repositories || existing.can_create_org_repo) {
+      const res = await forgejo(config, "PATCH", `/teams/${id}`, settings);
+      if (!res.ok) throw await failure(res, "git worker team update");
+      await res.body?.cancel();
+    }
+  }
+  await syncTeamMembers(config, id, [workerUsername]);
+  // syncTeamMembers skips a login Forgejo doesn't know, which here means the worker has no access.
+  const members = await listAll<{ login: string }>(config, `/teams/${id}/members`, "team members read");
+  if (!members.some((m) => m.login.toLowerCase() === workerUsername.toLowerCase())) {
+    throw new Error("The Forgejo git worker account doesn't exist");
+  }
+  return id;
+}
+
+/** The repo's size in KiB and whether it is archived, as Forgejo reports them. */
+export async function repoSizeAndArchived(
+  config: ForgejoConfig,
+  repository: string
+): Promise<{ sizeKib: number; archived: boolean }> {
+  const res = await forgejo(config, "GET", `/repos/${repoPath(repository)}`);
+  if (!res.ok) throw await failure(res, "repo read");
+  const { size, archived } = (await res.json()) as { size?: unknown; archived?: unknown };
+  if (typeof size !== "number") throw new Error("Forgejo didn't report the repo's size");
+  return { sizeKib: size, archived: archived === true };
+}
+
+/** Who may read a class's repo besides its students. */
+export type TrustedForgejoReaders = {
+  /** The class's staff teams in the repo's org, by name. */
+  teams: string[];
+  /** The class's staff. */
+  staff: RepoReader[];
+  /** Pawtograder's own accounts. */
+  logins: string[];
+};
+
+/**
+ * Throws unless everybody who can read the repo is one of `approved` or `trusted`, or an owner of its org. A
+ * collaborator who isn't is removed first, which only an account that administers the repo may do. A login that
+ * belongs to another account than the recorded one is refused, not removed.
+ *
+ * Access through a team doesn't show among the collaborators, so the members of the repo's teams are checked too. A
+ * team whose members this account can't list fails the check: its name doesn't say who is in it.
+ */
+export async function confirmRepoReaders(
+  config: ForgejoConfig,
+  repository: string,
+  approved: RepoReader[],
+  trusted: TrustedForgejoReaders
+): Promise<void> {
+  if (readersWithoutId(approved).length > 0) {
+    throw new Error("An approved student's Forgejo account has no recorded id, so it can't be verified");
+  }
+  const repo = `/repos/${repoPath(repository)}`;
+  const metadata = await forgejo(config, "GET", repo);
+  if (!metadata.ok) throw await failure(metadata, "repo read");
+  // The lists below leave out the readers of a public or instance-wide ("internal") repo.
+  const { private: isPrivate, internal } = (await metadata.json()) as { private?: boolean; internal?: boolean };
+  if (isPrivate !== true || internal === true) throw new Error("The Forgejo repo is not private");
+
+  const lower = (names: string[]) => new Set(names.map((name) => name.toLowerCase()));
+  const known = [...approved, ...trusted.staff];
+  const allowed = lower([...known.map((reader) => reader.login), ...trusted.logins]);
+  type Account = { login: string; id?: number };
+  const extra = (people: Account[]) => people.filter(({ login }) => !allowed.has(login.toLowerCase()));
+  const assertIdentities = (people: Account[]) => {
+    if (impostors(people, known).length > 0) {
+      throw new Error("A Forgejo login that can read the repo belongs to another account than the recorded one");
+    }
+  };
+  const collaborators = () => listAll<Account>(config, `${repo}/collaborators`, "collaborators read");
+  for (const { login } of extra(await collaborators())) await removeCollaborator(config, repository, login);
+  // Read again, because a removal that was accepted isn't proof that it took effect.
+  const left = await collaborators();
+  if (extra(left).length > 0) {
+    throw new Error(`The Forgejo repo still has ${extra(left).length} collaborators who weren't approved`);
+  }
+  assertIdentities(left);
+  // The list shows who has an approved login only once they are on it. The others get access later, by login.
+  const listed = lower(left.map(({ login }) => login));
+  for (const student of approved.filter(({ login }) => !listed.has(login.toLowerCase()))) {
+    const res = await forgejo(config, "GET", `/users/${encodeURIComponent(student.login)}`);
+    if (!res.ok) throw await failure(res, "approved student's account read");
+    const account = (await res.json()) as Account;
+    if (String(account.id) !== student.accountId || account.login?.toLowerCase() !== student.login.toLowerCase()) {
+      throw new Error("An approved student's Forgejo login belongs to another account than the recorded one");
+    }
+  }
+
+  const trustedTeams = lower([...trusted.teams, GIT_WORKER_TEAM]);
+  for (const team of await listAll<ForgejoTeam>(config, `${repo}/teams`, "repo teams read")) {
+    if (team.permission === "owner") continue;
+    if (!trustedTeams.has(team.name.toLowerCase())) {
+      throw new Error("The Forgejo repo can be read by a team that isn't the class's staff");
+    }
+    const members = await verifiableTeamMembers(config, team);
+    if (extra(members).length > 0) {
+      throw new Error("The Forgejo staff team still has a member who isn't on the class's staff");
+    }
+    assertIdentities(members);
+  }
+}
+
+/** The team's members. Throws, naming the team, when they can't be listed for any reason. */
+async function verifiableTeamMembers(config: ForgejoConfig, team: ForgejoTeam) {
+  try {
+    return await listAll<{ login: string; id?: number }>(config, `/teams/${team.id}/members`, "team members read");
+  } catch (cause) {
+    // Losing the lease says nothing about the team.
+    config.lease?.assertHeld();
+    const why = cause instanceof Error ? cause.message : String(cause);
+    throw new Error(
+      `The members of the Forgejo team ${team.name} could not be verified, so nothing is pushed (${why}). ` +
+        "The git worker's account must be able to list them.",
+      { cause }
+    );
+  }
 }
 
 /**

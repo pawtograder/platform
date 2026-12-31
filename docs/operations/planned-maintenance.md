@@ -376,11 +376,11 @@ pull on the new node.
 sequence below with live status output and exact-restore state capture. Use it as
 the primary path; the numbered steps that follow are the underlying reference (and
 the fallback if you need to do it by hand). Its `down` does, in order: pause
-pg_cron → (page up + scale every writer tier to 0, in one fence) → suspend
+pg_cron and turn off `group_repo_transitions_enabled` → (page up + scale every writer tier to 0, in one fence) → suspend
 write CronJobs → block until all writer pods terminate → report SAFE TO BOUNCE /
 NOT READY. `up` is the reverse (writable preflight → restore writers/channels →
-unsuspend CronJobs → re-apply the functions HPA → resume pg_cron → drop the page
-last). When the release holds `maintenance.active`, `up` leaves the HPA to the
+unsuspend CronJobs → re-apply the functions HPA → resume pg_cron and restore
+`group_repo_transitions_enabled` → drop the page last). When the release holds `maintenance.active`, `up` leaves the HPA to the
 exit upgrade; see
 [above](#deploying-a-postgres-restarting-release-in-a-window).
 
@@ -404,7 +404,8 @@ charts/pawtograder/scripts/maintenance.sh up
 charts/pawtograder/scripts/maintenance.sh status          # read-only posture, any time
 ```
 
-`down` captures prior state (active `cron.job` rows, the edge-functions HPA,
+`down` captures prior state (active `cron.job` rows, the
+`group_repo_transitions_enabled` setting, the edge-functions HPA,
 writer replica counts, suspended CronJobs, the ingress web-host backend) into the
 `pawtograder-maintenance-state` ConfigMap; `up` restores from it and deletes it.
 `NAMESPACE`/`RELEASE` are configurable (`-n`/`-r`, default `pawtograder-prod` /

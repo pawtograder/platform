@@ -41,6 +41,10 @@ import { redactSecrets } from "./redact.ts";
 import {
   EMPTY_TREE_SHA,
   type IndexBlobMode,
+  validateAuthSecret,
+  validateAuthUsername,
+  validateBranchName,
+  validateForgejoRepoFullName,
   validateGitDate,
   validateIdentityPart,
   validateIndexMode,
@@ -51,7 +55,8 @@ import {
   validateSha,
   validateSyncBranch,
   validateToken,
-  validateTrackingRef
+  validateTrackingRef,
+  validateTransitionBranch
 } from "./validate.ts";
 
 // ---------------------------------------------------------------------------------------------
@@ -84,7 +89,11 @@ export const DEFAULT_TIMEOUT_MS: Readonly<Record<GitOp, number>> = {
   "write-tree": 60_000,
   "commit-tree": 60_000,
   "cat-file": 60_000,
-  "count-objects": 60_000
+  "count-objects": 60_000,
+  "rev-parse": 60_000,
+  "merge-base": 60_000,
+  "rev-list": 60_000,
+  "merge-tree": 120_000
 };
 
 /**
@@ -126,7 +135,11 @@ export type GitOp =
   | "write-tree"
   | "commit-tree"
   | "cat-file"
-  | "count-objects";
+  | "count-objects"
+  | "rev-parse"
+  | "merge-base"
+  | "rev-list"
+  | "merge-tree";
 
 interface RequestBase {
   /** Absolute path of the bare repo the call runs against. The worker created it. */
@@ -140,18 +153,24 @@ export interface InitRequest extends RequestBase {
   op: "init";
 }
 
-/** What a fetch asks for. `main` is named here, never taken from input. */
+/** What a fetch asks for. */
 export type FetchTarget =
   /** One commit by SHA, stored under no ref (§5.1, §5.2 baseline). */
   | { kind: "sha"; sha: string }
-  /** `refs/heads/main` into a local tracking ref such as `refs/remotes/student/main` (§5.2). */
-  | { kind: "main"; trackingRef: string };
+  /**
+   * A default branch, by the name the remote or GitHub gave, into a local tracking ref such as
+   * `refs/remotes/student/default` (§5.2).
+   */
+  | { kind: "branch"; branch: string; trackingRef: string };
 
 export interface FetchRequest extends RequestBase {
   op: "fetch";
   repo: string;
   target: FetchTarget;
-  /** Shallow depth. The engine always passes 1. Omit for a full fetch. */
+  /**
+   * Shallow depth. The handout sync passes 1. Seeding omits it: a shallow fetch cuts the history
+   * that `isAncestor` and `revListCount` walk.
+   */
   depth?: number;
 }
 
@@ -163,12 +182,20 @@ export interface FetchRequest extends RequestBase {
 interface LsRemoteRequest extends RequestBase {
   op: "ls-remote";
   repo: string;
-  branch: string;
+  /** One branch by its full ref, or the remote's HEAD with the branch it names. */
+  target: { kind: "branch"; branch: string; branchKind: BranchKind } | { kind: "head" };
 }
 
 /**
- * `push --force-with-lease` of one commit to one sync branch (§5.8), or the deletion of that
- * branch when `commit` is `null`.
+ * Which branches a request may name. `sync` is the handout sync's `sync-to-*`, `transition` is what
+ * seeding creates (`import/*`, `archive/pre-split-job-*`), and `default` is a default branch whose
+ * name came from the remote.
+ */
+export type BranchKind = "sync" | "transition" | "default";
+
+/**
+ * `push --force-with-lease` of one commit to one branch (§5.8), or the deletion of a sync branch
+ * when `commit` is `null`.
  */
 export type PushRequest = PushCommitRequest | PushDeleteRequest;
 
@@ -177,6 +204,8 @@ interface PushCommitRequest extends RequestBase {
   repo: string;
   commit: string;
   branch: string;
+  /** Defaults to `sync`. */
+  branchKind?: BranchKind;
   /** Current branch head the push replaces, or `null` for "the branch must not exist". */
   expect: string | null;
 }
@@ -286,6 +315,35 @@ export interface CountObjectsRequest extends RequestBase {
   op: "count-objects";
 }
 
+/** Resolves a commit id to itself (checking that it is one) or to its tree. */
+export interface RevParseRequest extends RequestBase {
+  op: "rev-parse";
+  object: string;
+  peel: "commit" | "tree";
+}
+
+/** `merge-base --is-ancestor`. Exit 0 is yes and 1 is no. */
+export interface MergeBaseRequest extends RequestBase {
+  op: "merge-base";
+  ancestor: string;
+  descendant: string;
+}
+
+/** `rev-list --count`: the commits reachable from `include` and not from `exclude`. */
+export interface RevListRequest extends RequestBase {
+  op: "rev-list";
+  include: string;
+  exclude?: string;
+}
+
+/** A three-way merge of whole trees that touches no index or working tree. All three are commits. */
+export interface MergeTreeRequest extends RequestBase {
+  op: "merge-tree";
+  mergeBase: string;
+  ours: string;
+  theirs: string;
+}
+
 export type GitRequest =
   | InitRequest
   | FetchRequest
@@ -298,7 +356,11 @@ export type GitRequest =
   | WriteTreeRequest
   | CommitTreeRequest
   | CatFileRequest
-  | CountObjectsRequest;
+  | CountObjectsRequest
+  | RevParseRequest
+  | MergeBaseRequest
+  | RevListRequest
+  | MergeTreeRequest;
 
 /**
  * The only variables `testOnly.extraEnv` may add. Proxies cannot weaken anything here: curl tunnels
@@ -327,21 +389,102 @@ type AnyGitRequest = GitRequest | LsRemoteRequest;
 // Context and results
 // ---------------------------------------------------------------------------------------------
 
+/** Closed list of what a remote can be. `test_file` is refused in production. */
+export type GitRemoteProvider = "github" | "forgejo" | "test_file";
+
 /**
- * Where remotes live. Production uses `GITHUB_REMOTE`. Hermetic tests pass `protocol: "file"` with
- * a `remoteUrlFor` that returns `file://` URLs (§9.1). The protocol both selects the allow list
- * git enforces and is checked against every URL `remoteUrlFor` returns, so a remote config cannot
- * hand git a transport it did not declare.
+ * Where remotes live. Production uses `GITHUB_REMOTE` or `forgejoRemote()`. Hermetic tests use
+ * `protocol: "file"` with a `remoteUrlFor` that returns `file://` URLs (§9.1). The protocol both
+ * selects the allow list git enforces and is checked against every URL `remoteUrlFor` returns, so
+ * a remote config cannot hand git a transport it did not declare.
  */
 export interface RemoteConfig {
-  protocol: "https" | "file";
+  /** Omitted: `https` is GitHub and `file` is `test_file`. A Forgejo remote must say so. */
+  provider?: GitRemoteProvider;
+  protocol: "https" | "http" | "file";
+  /** Forgejo only: the configured transport base URL, without a trailing slash. */
+  baseUrl?: string;
   remoteUrlFor(repoFullName: string): string;
 }
 
+const GITHUB_ORIGIN = "https://github.com";
+
 export const GITHUB_REMOTE: RemoteConfig = {
+  provider: "github",
   protocol: "https",
-  remoteUrlFor: (repoFullName) => `https://github.com/${repoFullName}.git`
+  remoteUrlFor: (repoFullName) => `${GITHUB_ORIGIN}/${repoFullName}.git`
 };
+
+/** `base` is FORGEJO_INTERNAL_URL, or FORGEJO_URL when that is unset. */
+export function forgejoRemote(base: string): RemoteConfig {
+  const baseUrl = base.replace(/\/+$/, "");
+  const url = parseForgejoBase(baseUrl);
+  return {
+    provider: "forgejo",
+    protocol: url.protocol === "http:" ? "http" : "https",
+    baseUrl,
+    remoteUrlFor: (repoFullName) => `${baseUrl}/${repoFullName}.git`
+  };
+}
+
+function parseForgejoBase(baseUrl: string | undefined): URL {
+  let url: URL | null = null;
+  try {
+    url = new URL(baseUrl ?? "");
+  } catch {
+    // Reported below.
+  }
+  if (
+    url === null ||
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
+    url.username !== "" ||
+    url.password !== "" ||
+    url.search !== "" ||
+    url.hash !== ""
+  ) {
+    // The value can hold credentials when it is misconfigured, so it is not echoed.
+    throw new InvalidSyncInputError("Forgejo URL", "(redacted)", "must be a plain http(s) URL");
+  }
+  return url;
+}
+
+interface ResolvedRemote {
+  provider: GitRemoteProvider;
+  protocol: RemoteConfig["protocol"];
+  /** The only http(s) origin this call may reach, and the one the auth header is scoped to. */
+  origin: string | null;
+  config: RemoteConfig;
+}
+
+function isProduction(): boolean {
+  return Deno.env.get("NODE_ENV") === "production" || Deno.env.get("ENVIRONMENT") === "production";
+}
+
+function resolveRemote(ctx: GitContext): ResolvedRemote {
+  const config = ctx.remote ?? GITHUB_REMOTE;
+  const { protocol } = config;
+  const provider =
+    config.provider ?? (protocol === "https" ? "github" : protocol === "file" ? "test_file" : ("(none)" as never));
+  const refuse = (why: string): never => {
+    throw new InvalidSyncInputError("remote", `${String(provider)}/${String(protocol)}`, why);
+  };
+  switch (provider) {
+    case "github":
+      if (protocol !== "https") refuse("GitHub is reached over https only");
+      return { provider, protocol, origin: GITHUB_ORIGIN, config };
+    case "forgejo": {
+      const url = parseForgejoBase(config.baseUrl);
+      if (url.protocol !== `${protocol}:`) refuse("the protocol must be the configured Forgejo URL's");
+      return { provider, protocol, origin: url.origin, config };
+    }
+    case "test_file":
+      if (protocol !== "file") refuse("test_file uses file:// only");
+      if (isProduction()) refuse("test_file is refused in production");
+      return { provider, protocol, origin: null, config };
+    default:
+      return refuse("must be github, forgejo or test_file");
+  }
+}
 
 /** What `runGit` logs for each call. It never includes the environment. */
 export interface GitLogEntry {
@@ -386,8 +529,10 @@ export interface GitTestHooks {
 export interface GitContext {
   /** The job directory. Becomes `HOME`, so nothing in the worker's real home is read. */
   home: string;
-  /** Installation token for this job (§8.2). Omit for local-only calls. */
+  /** GitHub installation token for this job (§8.2). Omit for local-only calls. */
   token?: string;
+  /** Forgejo's basic-auth credential. Used only with a Forgejo remote, as `token` is only with GitHub. */
+  credentials?: { username: string; secret: string };
   /** Fires at the job deadline. Kills the running child. */
   signal?: AbortSignal;
   /** Defaults to `GITHUB_REMOTE`. */
@@ -474,6 +619,8 @@ function hardeningFlags(protocol: RemoteConfig["protocol"], safeDirectory: strin
     "core.packedGitLimit=128m",
     "core.deltaBaseCacheAllowance=32m",
     "core.bigFileThreshold=16m",
+    // A redirect would carry the auth header to wherever the server points.
+    "http.followRedirects=false",
     "http.lowSpeedLimit=1000",
     "http.lowSpeedTime=60",
     "gc.auto=0",
@@ -489,7 +636,7 @@ function hardeningFlags(protocol: RemoteConfig["protocol"], safeDirectory: strin
  * `GIT_ATTR_NOSYSTEM=1` is the attributes counterpart of `GIT_CONFIG_NOSYSTEM`: without it git
  * reads `/etc/gitattributes` from the image.
  */
-function baseEnv(ctx: GitContext, protocol: RemoteConfig["protocol"]): Record<string, string> {
+function baseEnv(ctx: GitContext, remote: ResolvedRemote): Record<string, string> {
   const env: Record<string, string> = {
     PATH: CHILD_PATH,
     HOME: ctx.home,
@@ -498,37 +645,63 @@ function baseEnv(ctx: GitContext, protocol: RemoteConfig["protocol"]): Record<st
     GIT_CONFIG_GLOBAL: "/dev/null",
     GIT_ATTR_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
-    GIT_ALLOW_PROTOCOL: protocol
+    GIT_ALLOW_PROTOCOL: remote.protocol
   };
-  if (ctx.token !== undefined) {
+  const auth = authFor(ctx, remote);
+  if (auth !== null) {
     env.GIT_CONFIG_COUNT = "1";
-    env.GIT_CONFIG_KEY_0 = "http.https://github.com/.extraheader";
-    env.GIT_CONFIG_VALUE_0 = authHeader(ctx.token);
+    // A file remote never makes an HTTP request, so its scope only has to be one nothing uses.
+    env.GIT_CONFIG_KEY_0 = `http.${remote.origin ?? GITHUB_ORIGIN}/.extraheader`;
+    env.GIT_CONFIG_VALUE_0 = auth.header;
   }
   return env;
 }
 
-function authHeader(token: string): string {
-  // validateToken admits only ASCII, so btoa's Latin-1 input rule holds.
-  const basic = btoa(`x-access-token:${validateToken(token)}`);
-  return `AUTHORIZATION: basic ${basic}`;
+interface Auth {
+  header: string;
+  /** Strings that must never appear in a log line or error. */
+  secrets: string[];
 }
 
-/** Strings that must never appear in a log line or error: the token and the header built from it. */
-function knownSecrets(ctx: GitContext): string[] {
-  if (ctx.token === undefined) return [];
-  const header = authHeader(ctx.token);
-  return [ctx.token, header, header.slice("AUTHORIZATION: basic ".length)];
+function authFor(ctx: GitContext, remote: ResolvedRemote): Auth | null {
+  if (ctx.token !== undefined && ctx.credentials !== undefined) {
+    throw new InvalidSyncInputError("git credential", "(redacted)", "token and credentials are exclusive");
+  }
+  let username: string;
+  let secret: string;
+  if (ctx.token !== undefined) {
+    if (remote.provider === "forgejo") {
+      throw new InvalidSyncInputError("git credential", "(redacted)", "a GitHub token can't go to Forgejo");
+    }
+    username = "x-access-token";
+    secret = validateToken(ctx.token);
+  } else if (ctx.credentials !== undefined) {
+    if (remote.provider === "github") {
+      throw new InvalidSyncInputError("git credential", "(redacted)", "a Forgejo credential can't go to GitHub");
+    }
+    username = validateAuthUsername(ctx.credentials.username);
+    secret = validateAuthSecret(ctx.credentials.secret);
+  } else return null;
+  // Both validators admit only ASCII, so btoa's Latin-1 input rule holds.
+  const basic = btoa(`${username}:${secret}`);
+  const header = `AUTHORIZATION: basic ${basic}`;
+  return { header, secrets: [secret, basic, header] };
+}
+
+/** The raw credential, its base64 payload and the whole header. */
+function knownSecrets(ctx: GitContext, remote: ResolvedRemote): string[] {
+  return authFor(ctx, remote)?.secrets ?? [];
 }
 
 /**
- * Builds the URL for `owner/repo` and checks it against the declared protocol. In production
- * that means `https://github.com/...` with no userinfo, because the auth header is scoped to that
- * origin and nothing else should receive it. A `file` remote may only return `file://` URLs.
+ * Builds the URL for `owner/repo` and checks it against the remote. An http(s) URL must be on the
+ * remote's exact origin with no userinfo, because the auth header is scoped to that origin and
+ * nothing else should receive it. A Forgejo URL must also be exactly the configured base plus
+ * the repo. A `file` remote may only return `file://` URLs.
  */
-function remoteUrl(repo: string, remote: RemoteConfig): string {
-  const name = validateRepoFullName(repo);
-  const raw = remote.remoteUrlFor(name);
+function remoteUrl(repo: string, remote: ResolvedRemote): string {
+  const name = remote.provider === "forgejo" ? validateForgejoRepoFullName(repo) : validateRepoFullName(repo);
+  const raw = remote.config.remoteUrlFor(name);
   let url: URL;
   try {
     url = new URL(raw);
@@ -536,9 +709,10 @@ function remoteUrl(repo: string, remote: RemoteConfig): string {
     throw new InvalidSyncInputError("remote url", raw, "does not parse");
   }
   const ok =
-    remote.protocol === "https"
-      ? url.protocol === "https:" && url.hostname === "github.com" && url.port === ""
-      : url.protocol === "file:" && url.host === "";
+    remote.origin === null
+      ? url.protocol === "file:" && url.host === ""
+      : url.origin === remote.origin &&
+        (remote.provider !== "forgejo" || raw === `${remote.config.baseUrl}/${name}.git`);
   if (!ok || url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
     throw new InvalidSyncInputError("remote url", raw, `is not a plain ${remote.protocol} URL`);
   }
@@ -557,10 +731,7 @@ function positiveInt(value: unknown, field: string): number {
  * can throw `InvalidSyncInputError` runs here, before `spawnGit` is reached.
  */
 function buildInvocation(req: AnyGitRequest, ctx: GitContext): Invocation {
-  const remote = ctx.remote ?? GITHUB_REMOTE;
-  if (remote.protocol !== "https" && remote.protocol !== "file") {
-    throw new InvalidSyncInputError("remote protocol", String(remote.protocol), "must be https or file");
-  }
+  const remote = resolveRemote(ctx);
   validateLocalPath(ctx.home, "home");
   const gitDir = validateLocalPath(req.gitDir, "gitDir");
   const timeoutMs = req.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS[req.op] : positiveInt(req.timeoutMs, "timeoutMs");
@@ -583,8 +754,8 @@ function buildInvocation(req: AnyGitRequest, ctx: GitContext): Invocation {
       const refspec =
         req.target.kind === "sha"
           ? validateSha(req.target.sha, "fetch sha")
-          : req.target.kind === "main"
-            ? `+refs/heads/main:${validateTrackingRef(req.target.trackingRef)}`
+          : req.target.kind === "branch"
+            ? `+refs/heads/${validateBranchName(req.target.branch)}:${validateTrackingRef(req.target.trackingRef)}`
             : invalidVariant("fetch target", req.target);
       const depth = req.depth === undefined ? [] : [`--depth=${positiveInt(req.depth, "depth")}`];
       args = inRepo(
@@ -602,13 +773,23 @@ function buildInvocation(req: AnyGitRequest, ctx: GitContext): Invocation {
 
     case "ls-remote": {
       const url = remoteUrl(req.repo, remote);
-      args = inRepo("ls-remote", "--refs", "--", url, `refs/heads/${validateSyncBranch(req.branch)}`);
+      args =
+        req.target.kind === "head"
+          ? inRepo("ls-remote", "--symref", "--", url, "HEAD")
+          : inRepo(
+              "ls-remote",
+              "--refs",
+              "--",
+              url,
+              `refs/heads/${checkBranch(req.target.branch, req.target.branchKind)}`
+            );
       break;
     }
 
     case "push": {
       const url = remoteUrl(req.repo, remote);
-      const branch = validateSyncBranch(req.branch);
+      const branch =
+        req.commit === null ? validateSyncBranch(req.branch) : checkBranch(req.branch, req.branchKind ?? "sync");
       // A delete (`:refs/heads/<branch>`) must name the head it removes; `null` there would be
       // "delete only if absent", which git accepts and which means nothing.
       const commit = req.commit === null ? "" : validateSha(req.commit, "push commit");
@@ -755,11 +936,59 @@ function buildInvocation(req: AnyGitRequest, ctx: GitContext): Invocation {
       args = inRepo("count-objects", "-v");
       break;
 
+    case "rev-parse": {
+      const object = validateSha(req.object, "rev-parse object");
+      if (req.peel !== "commit" && req.peel !== "tree") {
+        throw new InvalidSyncInputError("rev-parse peel", String(req.peel), "commit or tree");
+      }
+      args = inRepo("rev-parse", "--verify", "--end-of-options", `${object}^{${req.peel}}`);
+      break;
+    }
+
+    case "merge-base":
+      args = inRepo(
+        "merge-base",
+        "--is-ancestor",
+        validateSha(req.ancestor, "merge-base ancestor"),
+        validateSha(req.descendant, "merge-base descendant")
+      );
+      break;
+
+    case "rev-list":
+      args = inRepo(
+        "rev-list",
+        "--count",
+        validateSha(req.include, "rev-list include"),
+        ...(req.exclude === undefined ? [] : [`^${validateSha(req.exclude, "rev-list exclude")}`]),
+        "--"
+      );
+      break;
+
+    case "merge-tree":
+      args = inRepo(
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "--name-only",
+        "-z",
+        `--merge-base=${validateSha(req.mergeBase, "merge-tree base")}`,
+        validateSha(req.ours, "merge-tree ours"),
+        validateSha(req.theirs, "merge-tree theirs")
+      );
+      break;
+
     default:
       invalidVariant("git op", req);
   }
 
   return { op: req.op, args, cwd, extraEnv, stdin, timeoutMs };
+}
+
+function checkBranch(branch: string, kind: BranchKind): string {
+  if (kind === "sync") return validateSyncBranch(branch);
+  if (kind === "transition") return validateTransitionBranch(branch);
+  if (kind === "default") return validateBranchName(branch);
+  throw new InvalidSyncInputError("branch kind", String(kind), "must be sync, transition or default");
 }
 
 function invalidVariant(field: string, value: unknown): never {
@@ -811,11 +1040,130 @@ export async function lsRemoteSyncBranch(
   req: { gitDir: string; repo: string; branch: string; timeoutMs?: number },
   ctx: GitContext
 ): Promise<{ sha: string } | null> {
-  const branch = validateSyncBranch(req.branch);
-  const result = await spawnGit(buildInvocation({ ...req, op: "ls-remote", branch }, ctx), ctx);
+  return await lsRemote({ ...req, branchKind: "sync" }, ctx);
+}
+
+/** `lsRemoteSyncBranch` for any branch kind. */
+export async function lsRemote(
+  req: { gitDir: string; repo: string; branch: string; branchKind: BranchKind; timeoutMs?: number },
+  ctx: GitContext
+): Promise<{ sha: string } | null> {
+  const branch = checkBranch(req.branch, req.branchKind);
+  const { gitDir, repo, timeoutMs } = req;
+  const target = { kind: "branch" as const, branch, branchKind: req.branchKind };
+  const result = await spawnGit(buildInvocation({ op: "ls-remote", gitDir, repo, timeoutMs, target }, ctx), ctx);
   const error = classifyGitFailure(result);
   if (error) throw error;
   return parseLsRemoteExact(new TextDecoder().decode(result.stdout), `refs/heads/${branch}`);
+}
+
+/**
+ * The remote's default branch and its head, or `null` when the remote is empty. Read from git
+ * itself, so it works the same on every provider.
+ */
+export async function lsRemoteDefaultBranch(
+  req: { gitDir: string; repo: string; timeoutMs?: number },
+  ctx: GitContext
+): Promise<{ branch: string; sha: string } | null> {
+  const result = await spawnGit(buildInvocation({ ...req, op: "ls-remote", target: { kind: "head" } }, ctx), ctx);
+  const error = classifyGitFailure(result);
+  if (error) throw error;
+  const stdout = new TextDecoder().decode(result.stdout);
+  const head = parseLsRemoteExact(
+    stdout
+      .split("\n")
+      .filter((l) => !l.startsWith("ref: "))
+      .join("\n"),
+    "HEAD"
+  );
+  if (head === null) return null;
+  const symrefs = stdout.split("\n").filter((l) => l.startsWith("ref: refs/heads/") && l.endsWith("\tHEAD"));
+  if (symrefs.length !== 1) throw new GitSyncError("ls-remote did not name the default branch", "git_failed", true);
+  const branch = symrefs[0].slice("ref: refs/heads/".length, -"\tHEAD".length);
+  return { branch: validateBranchName(branch, "default branch"), sha: head.sha };
+}
+
+/** The commit itself, or its tree. Throws when the object is missing or isn't a commit. */
+export async function revParse(
+  gitDir: string,
+  commit: string,
+  peel: "commit" | "tree",
+  ctx: GitContext
+): Promise<string> {
+  const result = await runGitChecked({ op: "rev-parse", gitDir, object: commit, peel }, ctx);
+  return validateSha(new TextDecoder().decode(result.stdout).trim(), "rev-parse output");
+}
+
+/** Whether `ancestor` is reachable from `descendant` (a commit is its own ancestor). Both must exist locally. */
+export async function isAncestor(
+  gitDir: string,
+  ancestor: string,
+  descendant: string,
+  ctx: GitContext
+): Promise<boolean> {
+  const result = await runGit({ op: "merge-base", gitDir, ancestor, descendant }, ctx);
+  if (isAnswer(result, 1)) return false;
+  const error = classifyGitFailure(result);
+  if (error) throw error;
+  return true;
+}
+
+export async function revListCount(
+  gitDir: string,
+  include: string,
+  exclude: string | undefined,
+  ctx: GitContext
+): Promise<number> {
+  const result = await runGitChecked({ op: "rev-list", gitDir, include, exclude }, ctx);
+  const count = new TextDecoder().decode(result.stdout).trim();
+  if (!/^\d+$/.test(count)) throw new GitSyncError("rev-list printed no count", "git_failed", true);
+  return Number(count);
+}
+
+/** Merges `theirs` into `ours` relative to `mergeBase`. `null` means the merge has conflicts. */
+export async function mergeTreeWriteTree(
+  gitDir: string,
+  input: { mergeBase: string; ours: string; theirs: string },
+  ctx: GitContext
+): Promise<string | null> {
+  const result = await runGit({ op: "merge-tree", gitDir, ...input }, ctx);
+  if (isAnswer(result, 1)) return null;
+  const error = classifyGitFailure(result);
+  if (error) throw error;
+  return validateSha(new TextDecoder().decode(result.stdout).split("\0")[0], "merge-tree output");
+}
+
+/** Writes a commit and returns its id, which is a pure function of the request. */
+export async function commitTree(req: Omit<CommitTreeRequest, "op">, ctx: GitContext): Promise<string> {
+  const result = await runGitChecked({ ...req, op: "commit-tree" }, ctx);
+  return validateSha(new TextDecoder().decode(result.stdout).trim(), "commit-tree output");
+}
+
+/** Pushes one commit to a transition branch or a default branch, guarded by `--force-with-lease`. */
+export async function pushRef(
+  req: {
+    gitDir: string;
+    repo: string;
+    commit: string;
+    branch: string;
+    branchKind: "transition" | "default";
+    expect: string | null;
+  },
+  ctx: GitContext
+): Promise<void> {
+  await runGitChecked({ ...req, op: "push" }, ctx);
+}
+
+/** True when the child finished on its own with this exit status, so the status is an answer. */
+function isAnswer(result: GitResult, code: number): boolean {
+  return (
+    result.code === code &&
+    result.signal === null &&
+    !result.aborted &&
+    !result.timedOut &&
+    result.outputCapExceeded === null &&
+    result.incompleteOutput === null
+  );
 }
 
 /**
@@ -841,14 +1189,14 @@ export function parseLsRemoteExact(stdout: string, refname: string): { sha: stri
 }
 
 async function spawnGit(inv: Invocation, ctx: GitContext): Promise<GitResult> {
-  const remote = ctx.remote ?? GITHUB_REMOTE;
-  const secrets = knownSecrets(ctx);
+  const remote = resolveRemote(ctx);
+  const secrets = knownSecrets(ctx, remote);
   const argv = ["git", ...inv.args].map((a) => redactSecrets(a, secrets));
   if (ctx.signal?.aborted) {
     throw new GitSyncRetryableError(`git ${inv.op} not started: job deadline reached`, "deadline_exceeded");
   }
   // Test variables go first, so the base environment would win even if the key check were bypassed.
-  const env = { ...testExtraEnv(ctx), ...baseEnv(ctx, remote.protocol), ...inv.extraEnv };
+  const env = { ...testExtraEnv(ctx), ...baseEnv(ctx, remote), ...inv.extraEnv };
   const stdoutCap = ctx.testOnly?.stdoutCapBytes ?? STDOUT_CAP_BYTES;
   const stderrCap = ctx.testOnly?.stderrCapBytes ?? STDERR_CAP_BYTES;
   const killGraceMs = ctx.testOnly?.killGraceMs ?? KILL_GRACE_MS;
@@ -1081,6 +1429,12 @@ function tail(text: string, max: number): string {
 const DISK_FULL_RE = /No space left on device|ENOSPC/i;
 /** GitHub's rejection line. Anchored, so a path or message that merely contains "GH001" is ignored. */
 const GH001_RE = /^remote: error: GH001:/m;
+/**
+ * GitHub's classic branch protection and rulesets, and Forgejo's pre-receive hook. Anchored for the
+ * same reason as GH001.
+ */
+const PROTECTED_BRANCH_RE =
+  /^remote: error: GH0(?:06|13):|^remote: (?:Forgejo|Gitea): Not allowed to push to protected branch/m;
 const LEASE_RE = /\(stale info\)|cannot lock ref|incorrect old value|failed to update ref/i;
 const UNFETCHABLE_RE = /not our ref|unadvertised object|couldn't find remote ref|no such remote ref/i;
 const REPO_NOT_FOUND_RE = /Repository not found/i;
@@ -1155,6 +1509,9 @@ export function classifyGitStderr(op: string, stderr: string): GitSyncError | nu
   }
   if (DISK_FULL_RE.test(stderr)) {
     return new GitSyncRetryableError(`git ${op}: disk full: ${detail}`, "disk_full");
+  }
+  if (op === "push" && PROTECTED_BRANCH_RE.test(stderr)) {
+    return new GitSyncRetryableError(`git ${op}: a branch rule refused the push: ${detail}`, "protected_branch");
   }
   if (op === "push" && LEASE_RE.test(stderr)) {
     return new GitSyncRetryableError(`git ${op}: branch lease rejected: ${detail}`, "lease_rejected");

@@ -22,6 +22,10 @@
  * - SIGTERM (§3.1): stop reading, wait up to `HANDOUT_SYNC_SHUTDOWN_GRACE_SECONDS` for running
  *   jobs, then fence and abort the rest and exit without archiving them. Their messages come back
  *   after one visibility timeout, and a re-run from scratch converges (§6.1).
+ * - Repository seeds (`repository_seed`): the same slots, deadline and drain, run by
+ *   `runSeedMessage`. The two queues take turns being read first, so neither can starve the other.
+ *   The heartbeat also renews the seed's `repository_git_leases` row, and losing that row stops the
+ *   job like a lost message: a roster change may have gone through since.
  * - Shadow copies (`envelope.shadow`) never reach `processEnvelope`. They run the
  *   plan only, with read-only tokens, and record the prediction in `handout_sync_shadow_results`.
  * - `/healthz` on `HANDOUT_SYNC_METRICS_PORT`: whether the poll loop is still turning, not whether
@@ -41,7 +45,14 @@ import type { GitHubAsyncEnvelope, SyncRepoToHandoutArgs } from "../_shared/GitH
 import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 import { sweepStaleJobDirs } from "../_shared/gitSync/engine.ts";
-import { assertGitRuntime, type RemoteConfig } from "../_shared/gitSync/runGit.ts";
+import {
+  REPOSITORY_SEED_QUEUE,
+  runSeedMessage,
+  type SeedLease,
+  type SeedMessage,
+  type SeedMessageContext
+} from "../_shared/gitSync/seedEntry.ts";
+import { assertGitRuntime, type GitLogEntry, type RemoteConfig } from "../_shared/gitSync/runGit.ts";
 import {
   configureHandoutSyncGit,
   DEFAULT_MAX_REPO_KIB,
@@ -51,6 +62,8 @@ import {
   type ShadowPrediction
 } from "../_shared/gitSync/syncEntry.ts";
 import { directorySizeBytes, TemplateCache } from "../_shared/gitSync/templateCache.ts";
+import { checkForgejoWorkerConfig } from "../_shared/ForgejoWrapper.ts";
+import { leaseSafetyMarginMs, renewRepositoryLease } from "../_shared/repositoryGitLease.ts";
 import { ackHandoutMessage, processEnvelope } from "../github-async-worker/index.ts";
 import { WorkerMetrics } from "./metrics.ts";
 
@@ -217,7 +230,9 @@ type Envelope = GitHubAsyncEnvelope & { original_enqueued_at?: string };
 // ---------------------------------------------------------------------------------------------
 
 /** Why a job's AbortController fired. */
-export type AbortReason = "deadline" | "lost" | "vt_lapsing" | "shutdown";
+export type AbortReason = "deadline" | "lost" | "vt_lapsing" | "lease_lost" | "shutdown";
+
+type QueueName = typeof HANDOUT_SYNC_QUEUE | typeof REPOSITORY_SEED_QUEUE;
 
 /** One structured worker event. Never carries credentials or file content. */
 export type WorkerEvent = { msg: string } & Record<string, unknown>;
@@ -232,6 +247,8 @@ export interface WorkerTestHooks {
   fetch?: typeof fetch;
   /** Replaces the startup `assertGitRuntime` check in unit tests that do not spawn git. */
   assertGitRuntime?: () => Promise<[number, number, number]>;
+  /** Replaces the GitHub and Forgejo calls, or the git engine, of repository seeds. */
+  seed?: SeedMessageContext["testOnly"];
 }
 
 class RunningJob {
@@ -244,8 +261,13 @@ class RunningJob {
   #release!: () => void;
   /** Resolves when `processEnvelope` (or the shadow plan) has returned. */
   settled: Promise<void> = Promise.resolve();
+  /** The target repository's lease, while a seed holds one. `#holdLease` sets it. */
+  lease: SeedLease | null = null;
+  /** Fires shortly before `lease` expires. */
+  leaseDeadline: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
+    readonly queue: QueueName,
     readonly message: PgmqMessageRecord<Envelope>,
     /** Wall-clock timestamp taken just BEFORE `pgmq_public.read` was issued. */
     readonly readStartedAt: number
@@ -269,10 +291,11 @@ class RunningJob {
   abort(reason: AbortReason): void {
     if (this.controller.signal.aborted) return;
     this.abortReason = reason;
-    this.controller.abort(new Error(`handout sync job ${this.message.msg_id} aborted: ${reason}`));
+    this.controller.abort(new Error(`${this.queue} job ${this.message.msg_id} aborted: ${reason}`));
   }
 
   release(): void {
+    clearTimeout(this.leaseDeadline);
     this.stopHeartbeat();
     this.#release();
   }
@@ -308,6 +331,8 @@ export class HandoutSyncWorker {
   #wake = new AbortController();
   #lastTickMs = 0;
   #started = false;
+  /** Which queue is read first. Flips every tick. */
+  #seedFirst = false;
   #evicting = false;
   readonly metrics = new WorkerMetrics();
   #workBytes: number | null = null;
@@ -323,7 +348,6 @@ export class HandoutSyncWorker {
     this.#templateCache = new TemplateCache(`${config.workDir}/templates`);
     this.#scope = new Sentry.Scope();
     this.#scope.setTag("function", "handout_sync_worker");
-    this.#scope.setTag("queue_name", HANDOUT_SYNC_QUEUE);
   }
 
   /** A service-role client whose every request is refused once `fenced()` is true. */
@@ -337,6 +361,12 @@ export class HandoutSyncWorker {
       global: { fetch: fencedFetch }
     });
   }
+
+  /** runGit's own line per call, plus the per-op counters on /metrics. */
+  readonly #gitLog = (entry: GitLogEntry): void => {
+    this.metrics.gitCall(entry);
+    console.log(JSON.stringify({ msg: "git", ...entry }));
+  };
 
   #log(event: WorkerEvent): void {
     console.log(JSON.stringify({ component: "handout-sync-worker", ...event }));
@@ -396,6 +426,9 @@ export class HandoutSyncWorker {
 
   /** Startup (§3.1, §8.6): git runtime checks, stale job dirs, the git path's runtime. */
   async start(): Promise<void> {
+    if (checkForgejoWorkerConfig() === "unconfigured") {
+      this.#log({ msg: "FORGEJO_URL is set but the git worker has no Forgejo account; Forgejo seeds will fail" });
+    }
     await Deno.mkdir(this.#jobsDir, { recursive: true });
     await Deno.mkdir(`${this.#config.workDir}/templates`, { recursive: true });
     const version = this.testOnly.assertGitRuntime
@@ -409,11 +442,7 @@ export class HandoutSyncWorker {
         remote: this.testOnly.remote,
         maxMergeBytes: this.#config.maxMergeBytes,
         maxRepoKib: this.#config.maxRepoKib,
-        // runGit's own line per call, plus the per-op counters on /metrics.
-        gitLog: (entry) => {
-          this.metrics.gitCall(entry);
-          console.log(JSON.stringify({ msg: "git", ...entry }));
-        }
+        gitLog: this.#gitLog
       },
       { testOnly: this.testOnly.gitDeps ? { deps: this.testOnly.gitDeps } : undefined }
     );
@@ -438,11 +467,16 @@ export class HandoutSyncWorker {
       this.#lastTickMs = Date.now();
       const free = this.#config.concurrency - this.#jobs.size;
       let read = 0;
-      if (free > 0) {
+      const queues: QueueName[] = [HANDOUT_SYNC_QUEUE, REPOSITORY_SEED_QUEUE];
+      if (this.#seedFirst) queues.reverse();
+      this.#seedFirst = !this.#seedFirst;
+      for (const queue of queues) {
+        if (read >= free || this.#stop.signal.aborted) break;
         try {
-          read = await this.#readAndStart(free);
+          read += await this.#readAndStart(queue, free - read);
         } catch (e) {
-          this.#log({ msg: "queue read failed", error: describeError(e) });
+          // One queue's failure must not stop the other from being read.
+          this.#log({ msg: "queue read failed", queue, error: describeError(e) });
           Sentry.captureException(e, this.#scope);
         }
       }
@@ -455,20 +489,19 @@ export class HandoutSyncWorker {
     await this.#drain();
   }
 
-  async #readAndStart(free: number): Promise<number> {
+  async #readAndStart(queue: QueueName, free: number): Promise<number> {
     // Capture the time BEFORE issuing `read`: PostgreSQL sets `vt = now() + vt` during the RPC,
     // so `readStartedAt + vtMs` is a conservative lower bound on the true lease expiry with no
     // cross-host clock-skew assumption.
     const readStartedAt = Date.now();
     // Bounded, so a hung read cannot stop the loop (and /healthz) from turning.
-    const { data, error } = await this.#admin
-      .schema("pgmq_public")
-      .rpc("read", {
-        queue_name: HANDOUT_SYNC_QUEUE,
-        sleep_seconds: this.#config.visibilityTimeoutSeconds,
-        n: free
-      })
-      .abortSignal(AbortSignal.timeout(this.#config.rpcTimeoutMs));
+    const pgmq = this.#admin.schema("pgmq_public");
+    const vt = this.#config.visibilityTimeoutSeconds;
+    const timeout = AbortSignal.timeout(this.#config.rpcTimeoutMs);
+    const { data, error } =
+      queue === REPOSITORY_SEED_QUEUE
+        ? await pgmq.rpc("seed_worker_read", { p_vt: vt, p_qty: free }).abortSignal(timeout)
+        : await pgmq.rpc("read", { queue_name: queue, sleep_seconds: vt, n: free }).abortSignal(timeout);
     if (error) throw error;
     const messages = (data ?? []) as unknown as PgmqMessageRecord<Envelope>[];
     for (const message of messages) {
@@ -478,16 +511,17 @@ export class HandoutSyncWorker {
         this.#log({ msg: "read after stop; leaving message for redelivery", msg_id: message.msg_id });
         continue;
       }
-      this.#startJob(message, readStartedAt);
+      this.#startJob(queue, message, readStartedAt);
     }
     return messages.length;
   }
 
-  #startJob(message: PgmqMessageRecord<Envelope>, readStartedAt: number): void {
-    const job = new RunningJob(message, readStartedAt);
+  #startJob(queue: QueueName, message: PgmqMessageRecord<Envelope>, readStartedAt: number): void {
+    const job = new RunningJob(queue, message, readStartedAt);
     this.#jobs.add(job);
-    const shadow = message.message?.shadow === true;
-    this.#log({ msg: "job started", msg_id: message.msg_id, read_ct: message.read_ct, shadow });
+    const shadow = queue === HANDOUT_SYNC_QUEUE && message.message?.shadow === true;
+    const kind = queue === REPOSITORY_SEED_QUEUE ? "seed" : shadow ? "shadow" : "sync";
+    this.#log({ msg: "job started", queue, msg_id: message.msg_id, read_ct: message.read_ct, shadow });
 
     const deadline = setTimeout(() => {
       this.#log({ msg: "job deadline reached; killing its git children", msg_id: message.msg_id });
@@ -517,10 +551,17 @@ export class HandoutSyncWorker {
     });
     const client = this.#client(() => job.fenced);
     const scope = this.#scope.clone();
+    scope.setTag("queue_name", queue);
     scope.setTag("msg_id", String(message.msg_id));
     scope.setTag("read_ct", String(message.read_ct));
     const startedAt = performance.now();
-    job.settled = (shadow ? this.#runShadow(job, client, scope) : this.#runEnvelope(job, client, scope))
+    const run =
+      kind === "seed"
+        ? this.#runSeed(job, client, scope)
+        : kind === "shadow"
+          ? this.#runShadow(job, client, scope)
+          : this.#runEnvelope(job, client, scope);
+    job.settled = run
       .catch((e): string => {
         this.#log({ msg: "job threw", msg_id: message.msg_id, error: e instanceof Error ? e.message : String(e) });
         Sentry.captureException(e, scope);
@@ -528,11 +569,7 @@ export class HandoutSyncWorker {
       })
       .then((outcome) => {
         const seconds = (performance.now() - startedAt) / 1000;
-        this.metrics.jobFinished(
-          shadow ? "shadow" : "sync",
-          job.abortReason ? `aborted_${job.abortReason}` : outcome,
-          seconds
-        );
+        this.metrics.jobFinished(kind, job.abortReason ? `aborted_${job.abortReason}` : outcome, seconds);
       })
       .finally(() => {
         clearTimeout(deadline);
@@ -548,17 +585,15 @@ export class HandoutSyncWorker {
   }
 
   /**
-   * Renews the job's VT every heartbeat until the job releases its slot, with
-   * `set_vt_if_claimed` and the `read_ct` of this worker's read. A renewal that returns false
-   * means the claim is gone: another reader took the message (its `read_ct` moved on), or it left
-   * the queue under us. Abort the job and fence it, since whoever holds or removed the message
-   * owns what happens next. A renewal that fails or times out is counted and retried at the next
-   * beat, unless the VT would lapse before that beat could land: then the message is about to
-   * become visible to another reader, and this job is fenced and aborted (`vt_lapsing`) rather
-   * than run alongside its own redelivery.
+   * Renews the job's VT, and a seed's repository lease, every heartbeat until the job releases its
+   * slot. The two calls run side by side, so a slow one uses up none of the other's time, and each
+   * acts on a refusal as soon as it has one.
+   *
+   * A renewal that fails or times out is counted and retried at the next beat, unless the VT or the
+   * lease would lapse before that beat could land: then the message or the repository is about to
+   * go to somebody else, and this job is fenced and aborted rather than run alongside them.
    */
   async #heartbeat(job: RunningJob): Promise<void> {
-    const msgId = job.message.msg_id;
     const beatMs = this.#config.heartbeatSeconds * 1000;
     const vtMs = this.#config.visibilityTimeoutSeconds * 1000;
     // The read set the VT when PostgreSQL claimed the message, no earlier than readStartedAt;
@@ -568,58 +603,127 @@ export class HandoutSyncWorker {
       await sleep(beatMs, job.heartbeatSignal);
       if (job.heartbeatSignal.aborted) return;
       const sentAt = Date.now();
-      let claimed = false;
-      let failure: string | null = null;
-      try {
-        const { data, error } = await this.#admin
-          .schema("pgmq_public")
-          .rpc("set_vt_if_claimed", {
-            queue_name: HANDOUT_SYNC_QUEUE,
-            msg_id: msgId,
-            read_ct: job.message.read_ct,
-            vt: this.#config.visibilityTimeoutSeconds
-          })
-          .abortSignal(AbortSignal.timeout(this.#config.rpcTimeoutMs));
-        if (error) failure = error.message || error.code || "set_vt_if_claimed failed";
-        else claimed = data === true;
-      } catch (e) {
-        failure = e instanceof Error ? e.message : String(e);
-      }
+      const [claimed] = await Promise.all([this.#renewClaim(job, sentAt + vtMs), this.#renewLease(job, sentAt + vtMs)]);
       if (job.heartbeatSignal.aborted) return;
-      if (failure !== null) {
-        this.metrics.heartbeat("error");
-        this.#log({ msg: "heartbeat failed", msg_id: msgId, error: failure });
-        // The next beat starts beatMs from now and may itself take rpcTimeoutMs.
-        if (Date.now() + beatMs + this.#config.rpcTimeoutMs >= vtExpiresAt) {
-          this.#log({ msg: "visibility timeout lapsing without a renewal; fencing the job", msg_id: msgId });
-          job.fence();
-          job.abort("vt_lapsing");
-          job.stopHeartbeat();
-          return;
-        }
-        continue;
-      }
-      if (!claimed) {
-        this.metrics.heartbeat("lost");
-        this.#log({
-          msg: "message no longer claimed by this read; aborting its job",
-          msg_id: msgId,
-          read_ct: job.message.read_ct
-        });
-        job.fence();
-        job.abort("lost");
-        job.stopHeartbeat();
+      // The next beat starts beatMs from now and may itself take rpcTimeoutMs.
+      const nextBeatLandsAt = Date.now() + beatMs + this.#config.rpcTimeoutMs;
+      if (claimed) vtExpiresAt = sentAt + vtMs;
+      else if (nextBeatLandsAt >= vtExpiresAt) {
+        this.#giveUp(job, "vt_lapsing", "visibility timeout lapsing without a renewal; fencing the job");
         return;
       }
-      vtExpiresAt = sentAt + vtMs;
-      this.metrics.heartbeat("ok");
-      this.#log({
-        msg: "heartbeat",
-        msg_id: msgId,
-        read_ct: job.message.read_ct,
-        vt_expires_at: new Date(vtExpiresAt).toISOString()
-      });
+      if (job.lease && nextBeatLandsAt >= job.lease.expiresAt) {
+        this.#loseLease(job, job.lease);
+        return;
+      }
     }
+  }
+
+  /** Fences the job before aborting it, so that nothing it does on the way out reaches the database. */
+  #giveUp(job: RunningJob, reason: AbortReason, msg: string, detail: Record<string, unknown> = {}): void {
+    this.#log({ msg, msg_id: job.message.msg_id, ...detail });
+    job.fence();
+    job.abort(reason);
+    job.stopHeartbeat();
+  }
+
+  /**
+   * One VT renewal, with the `read_ct` of this worker's read. False when it failed. An answer of
+   * false means the claim is gone: another reader took the message (its `read_ct` moved on), or it
+   * left the queue under us. The job is given up at once, since whoever holds or removed the message
+   * owns what happens next.
+   */
+  async #renewClaim(job: RunningJob, expiresAt: number): Promise<boolean> {
+    const { msg_id, read_ct } = job.message;
+    const vt = this.#config.visibilityTimeoutSeconds;
+    let claimed: boolean;
+    try {
+      const pgmq = this.#admin.schema("pgmq_public");
+      const timeout = AbortSignal.timeout(this.#config.rpcTimeoutMs);
+      const { data, error } =
+        job.queue === REPOSITORY_SEED_QUEUE
+          ? await pgmq
+              .rpc("seed_worker_set_vt", { p_msg_id: msg_id, p_read_ct: read_ct, p_vt: vt })
+              .abortSignal(timeout)
+          : await pgmq.rpc("set_vt_if_claimed", { queue_name: job.queue, msg_id, read_ct, vt }).abortSignal(timeout);
+      if (error) throw new Error(error.message || error.code || "set_vt_if_claimed failed");
+      claimed = data === true;
+    } catch (e) {
+      if (job.heartbeatSignal.aborted) return false;
+      this.metrics.heartbeat("error");
+      this.#log({ msg: "heartbeat failed", msg_id, error: describeError(e) });
+      return false;
+    }
+    if (job.heartbeatSignal.aborted) return false;
+    if (!claimed) {
+      this.metrics.heartbeat("lost");
+      this.#giveUp(job, "lost", "message no longer claimed by this read; aborting its job", { read_ct });
+      return false;
+    }
+    this.metrics.heartbeat("ok");
+    this.#log({ msg: "heartbeat", msg_id, read_ct, vt_expires_at: new Date(expiresAt).toISOString() });
+    return true;
+  }
+
+  /** One renewal of a seed's lease. Only a confirmed one moves the lease's expiry. */
+  async #renewLease(job: RunningJob, expiresAt: number): Promise<void> {
+    const lease = job.lease;
+    if (lease === null) return;
+    const ttl = this.#config.visibilityTimeoutSeconds;
+    let held: boolean;
+    try {
+      const timeout = AbortSignal.timeout(this.#config.rpcTimeoutMs);
+      held = await renewRepositoryLease(this.#admin, lease.repositoryId, lease.ownerToken, ttl, timeout);
+    } catch (e) {
+      this.#log({ msg: "lease renewal failed", msg_id: job.message.msg_id, error: describeError(e) });
+      return;
+    }
+    // Released, or given up, while the renewal was in flight: the answer means nothing.
+    if (job.lease !== lease || job.fenced) return;
+    if (!held) return this.#loseLease(job, lease);
+    lease.expiresAt = expiresAt;
+    this.#holdLease(job, lease);
+  }
+
+  /**
+   * Sets the job's lease and the timer that gives the job up shortly before that lease expires.
+   * The timer waits for no renewal, so one that hangs can't carry a push past the expiry.
+   */
+  #holdLease(job: RunningJob, lease: SeedLease | null): void {
+    clearTimeout(job.leaseDeadline);
+    job.lease = lease;
+    if (lease === null) return;
+    const giveUpAt = lease.expiresAt - leaseSafetyMarginMs(this.#config.visibilityTimeoutSeconds);
+    job.leaseDeadline = setTimeout(() => this.#loseLease(job, lease), Math.max(0, giveUpAt - Date.now()));
+  }
+
+  /** The lease is gone or about to lapse, and another job may take the repository. */
+  #loseLease(job: RunningJob, lease: SeedLease): void {
+    if (job.lease !== lease || job.fenced) return;
+    this.metrics.heartbeat("lease_lost");
+    this.#giveUp(job, "lease_lost", "repository lease lost; aborting its job", { repository_id: lease.repositoryId });
+  }
+
+  async #runSeed(job: RunningJob, client: SupabaseClient<Database>, scope: Sentry.Scope): Promise<string> {
+    return await runSeedMessage(job.message as SeedMessage, {
+      client,
+      admin: this.#admin,
+      runtime: {
+        jobsDir: this.#jobsDir,
+        remote: this.testOnly.remote,
+        maxRepoKib: this.#config.maxRepoKib,
+        gitLog: this.#gitLog,
+        onDiskFull: async () => void (await this.#templateCache.evictAllIdle()),
+        leaseTtlSeconds: this.#config.visibilityTimeoutSeconds,
+        maxReadCount: this.#config.maxReadCount
+      },
+      signal: job.controller.signal,
+      scope,
+      onLease: (lease) => this.#holdLease(job, lease),
+      beforeSettle: () => job.stopHeartbeat(),
+      log: (event) => this.#log(event),
+      testOnly: this.testOnly.seed
+    });
   }
 
   /** Returns the job's `outcome` label for `/metrics`. */

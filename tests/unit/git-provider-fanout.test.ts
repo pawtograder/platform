@@ -136,11 +136,10 @@ test.each(["github-user-sync", "autograder-create-repos-for-student"])("%s scope
       TZDate,
       getGitProvider: () => ({ syncRepoPermissions }),
       isReadyForPermissionSync: (repo: { is_github_ready: boolean }) => repo.is_github_ready,
-      syncAuthoritativeGroupRepoPermissions: async (
-        _client: unknown,
-        _group: unknown,
-        sync: (u: string[]) => unknown
-      ) => sync(["student"]),
+      syncLeasedIndividualRepoPermissions: async (_client: unknown, _owner: unknown, sync: (u: string[]) => unknown) =>
+        sync(["student"]),
+      syncLeasedGroupRepoPermissions: async (_client: unknown, _group: unknown, sync: (u: string[]) => unknown) =>
+        sync(["student"]),
       isServiceRoleRequest: () => true,
       isUserInOrg: async () => true,
       isOrgInviteWindowKnownClosed: () => false,

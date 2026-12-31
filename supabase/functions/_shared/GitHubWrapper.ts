@@ -125,7 +125,9 @@ import { FileListing } from "./FunctionTypes.d.ts";
 import { UserVisibleError } from "./HandlerUtils.ts";
 import { attachSnapshotToScope, countStep, StepTimings, type StepTimingsSnapshot, timeStep } from "./stepTimings.ts";
 import { cappedArchivedName } from "./repoNames.ts";
+import { impostors, readersWithoutId, type RepoReader } from "./repoReaders.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "./requestScopedAuthOptions.ts";
+import { type LeaseGuard, writeUnderLease } from "./repositoryGitLease.ts";
 
 const adminsThatShouldNotBeListedAsAdmins = ["smaran-teja", "jonathantarun", "ricksva", "jondenman", "tsrats"];
 /**
@@ -1140,6 +1142,14 @@ export async function writeFileToRepo(
  * student syncs a target.
  */
 export async function getDefaultBranchHeadSha(repoName: string, scope?: Sentry.Scope): Promise<string | undefined> {
+  return (await getDefaultBranchHead(repoName, scope))?.sha;
+}
+
+/** The repository's default branch and its head commit. Undefined when `getDefaultBranchHeadSha` is. */
+export async function getDefaultBranchHead(
+  repoName: string,
+  scope?: Sentry.Scope
+): Promise<{ branch: string; sha: string } | undefined> {
   scope?.setTag("github_operation", "get_default_branch_head");
   scope?.setTag("repository", repoName);
   if (isGithubStubEnabled()) {
@@ -1171,7 +1181,7 @@ export async function getDefaultBranchHeadSha(repoName: string, scope?: Sentry.S
     repo,
     ref: `heads/${repoData.default_branch}`
   });
-  return ref.object.sha;
+  return { branch: repoData.default_branch, sha: ref.object.sha };
 }
 
 /**
@@ -1677,6 +1687,11 @@ export async function getRepos(org: string, scope?: Sentry.Scope) {
 }
 
 export type CreateRepoOptions = {
+  /**
+   * The handout commit the repository should start from. `createRepoWithProvenance` compares it with
+   * what a new repository really contains, because the template can change while GitHub copies it.
+   */
+  handout?: { repository: string | null; sha: string | null };
   is_template_repo?: boolean;
   /**
    * "template" (default) uses GitHub's "Generate from template" API. "fork"
@@ -2186,6 +2201,49 @@ async function finalizeRepo(
   return heads.data.object.sha as string;
 }
 
+/** What `createRepoWithProvenance` made or found. */
+export type CreatedRepo = {
+  headSha: string;
+  /** False when a repository with this name already existed and was adopted: students can have changed it. */
+  freshlyCreated: boolean;
+  /** The handout commit whose tree `headSha` has. Null for an adopted repository, and when that isn't certain. */
+  verifiedHandoutSha: string | null;
+};
+
+/**
+ * Whether a repository that was just made starts with exactly the handout's files. Never throws: a
+ * repository whose origin can't be verified is still usable, and its provenance stays unknown.
+ */
+async function verifyStartsFromHandout(
+  octokit: Octokit,
+  repository: string,
+  headSha: string,
+  source: string,
+  handout: CreateRepoOptions["handout"]
+): Promise<string | null> {
+  // A fork of a student's earlier repository isn't made from the handout.
+  if (!handout?.sha || handout.repository?.toLowerCase() !== source.toLowerCase()) return null;
+  try {
+    const treeOf = async (fullName: string, sha: string) => {
+      const [owner, repo] = fullName.split("/");
+      const { data } = await octokit.request("GET /repos/{owner}/{repo}/git/commits/{commit_sha}", {
+        owner,
+        repo,
+        commit_sha: sha
+      });
+      return data.tree?.sha;
+    };
+    const [created, expected] = await Promise.all([
+      treeOf(repository, headSha),
+      treeOf(handout.repository!, handout.sha)
+    ]);
+    return created && created === expected ? handout.sha : null;
+  } catch (e) {
+    console.warn(`Could not compare ${repository} with its handout; its provenance stays unknown:`, e);
+    return null;
+  }
+}
+
 /** What to tell an instructor whose assignment creates repositories but has nothing to create them from (#1282). */
 export function missingRepoSourceMessage(fullName: string): string {
   return (
@@ -2206,13 +2264,13 @@ export function missingRepoSourceMessage(fullName: string): string {
  * in `getCreateContentLimiter(org).schedule(...)`, so any wait for a limiter slot happens before we
  * are entered and is deliberately not part of this number.
  */
-export async function createRepo(
+export async function createRepoWithProvenance(
   org: string,
   repoName: string,
   template_repo: string,
   options: CreateRepoOptions = {},
   scope?: Sentry.Scope
-): Promise<string> {
+): Promise<CreatedRepo> {
   const timings = new StepTimings("create_repo", {
     meta: {
       org,
@@ -2235,6 +2293,11 @@ export async function createRepo(
   }
 }
 
+/** `createRepoWithProvenance` for callers that only need the head commit. */
+export async function createRepo(...args: Parameters<typeof createRepoWithProvenance>): Promise<string> {
+  return (await createRepoWithProvenance(...args)).headSha;
+}
+
 async function createRepoInstrumented(
   org: string,
   repoName: string,
@@ -2242,7 +2305,7 @@ async function createRepoInstrumented(
   options: CreateRepoOptions,
   scope: Sentry.Scope | undefined,
   timings: StepTimings
-): Promise<string> {
+): Promise<CreatedRepo> {
   const { is_template_repo, creation_method = "template", branch_protection = DEFAULT_BRANCH_PROTECTION } = options;
   scope?.setTag("github_operation", "create_repo");
   scope?.setTag("org", org);
@@ -2273,7 +2336,7 @@ async function createRepoInstrumented(
       },
       scope
     );
-    return stubFakeSha("e2e-stub-", repoName);
+    return { headSha: stubFakeSha("e2e-stub-", repoName), freshlyCreated: true, verifiedHandoutSha: null };
   }
 
   // Timed because it is not free on a cold isolate: the FIRST getOctoKit in a process does
@@ -2355,6 +2418,7 @@ async function createRepoInstrumented(
   // made private afterwards -- work that used to succeed would start reporting a config error.
   // So when the source cannot be forked, ask whether there is anything to adopt before giving up.
   let adoptWithoutCreating = false;
+  let freshlyCreated = false;
   if (creation_method === "fork") {
     try {
       await timeStep(timings, "assert_source_forkable", () =>
@@ -2381,6 +2445,7 @@ async function createRepoInstrumented(
       // duplicate-name adoption path below does.
     } else {
       await createAndWaitReady();
+      freshlyCreated = true;
     }
   } catch (createErr) {
     if (isRepoNameAlreadyExistsError(createErr)) {
@@ -2416,6 +2481,7 @@ async function createRepoInstrumented(
         await timeStep(timings, "post_delete_sleep", () => new Promise((resolve) => setTimeout(resolve, 2000)));
         try {
           await createAndWaitReady();
+          freshlyCreated = true;
         } catch (repairErr) {
           // If the regenerated repo still never receives content, diagnose the source. A genuinely
           // empty/missing template makes assertSourceNotEmpty throw a terminal NonRetryableRepoError.
@@ -2463,7 +2529,13 @@ async function createRepoInstrumented(
   scope?.setTag("github_operation", "create_repo_request_done");
   // Shared finalize (settings, Actions, head SHA, branch protection) for fresh, repaired, and
   // adopted-pre-existing repos alike.
-  return await finalizeRepo(octokit, org, repoName, { is_template_repo, branch_protection }, scope, timings);
+  const headSha = await finalizeRepo(octokit, org, repoName, { is_template_repo, branch_protection }, scope, timings);
+  const verifiedHandoutSha = freshlyCreated
+    ? await timeStep(timings, "verify_handout_tree", () =>
+        verifyStartsFromHandout(octokit, `${org}/${repoName}`, headSha, template_repo, options.handout)
+      )
+    : null;
+  return { headSha, freshlyCreated, verifiedHandoutSha };
 }
 
 /**
@@ -4171,10 +4243,17 @@ const orgExemptionCache = new Map<string, { readAt: number; users: Promise<strin
  * creation paths, github-user-sync, the async worker) would record the repo as ready: a student
  * dropped from the course keeps write access and nothing retries. An exemption list that silently
  * reads as absent is the other half of the same failure — it strips a protected account off a repo.
+ *
+ * `fresh` reads the database even when the cache still holds an answer. A check of who may read a repository needs
+ * it: for up to a minute, the cache can list an account an admin has just removed.
  */
-async function getOrgPermissionSyncExemptions(org: string, scope?: Sentry.Scope): Promise<string[]> {
+export async function getOrgPermissionSyncExemptions(
+  org: string,
+  scope?: Sentry.Scope,
+  { fresh = false }: { fresh?: boolean } = {}
+): Promise<string[]> {
   try {
-    return await readOrgPermissionSyncExemptions(org);
+    return await readOrgPermissionSyncExemptions(org, fresh);
   } catch (err) {
     // Tagged before rethrowing so the abort is attributable to the config read rather than looking
     // like a GitHub failure. The failure is not cached, so the retry re-asks.
@@ -4183,9 +4262,9 @@ async function getOrgPermissionSyncExemptions(org: string, scope?: Sentry.Scope)
   }
 }
 
-function readOrgPermissionSyncExemptions(org: string): Promise<string[]> {
+function readOrgPermissionSyncExemptions(org: string, fresh: boolean): Promise<string[]> {
   const cached = orgExemptionCache.get(org);
-  if (cached && Date.now() - cached.readAt < ORG_EXEMPTION_CACHE_TTL_MS) {
+  if (!fresh && cached && Date.now() - cached.readAt < ORG_EXEMPTION_CACHE_TTL_MS) {
     return cached.users;
   }
   const pending = (async () => {
@@ -4560,7 +4639,71 @@ export type SyncRepoPermissionsOptions = {
    * from. Default `null` keeps the existing staff-team-only behavior.
    */
   studentTeamPermission?: "pull" | null;
+  /**
+   * Read the staff roster again instead of using this process's cached copy. A long-running worker
+   * would otherwise keep a former staff member's access for as long as it runs.
+   */
+  freshStaffRoster?: boolean;
+  /** The repository's lease. Checked around every write, and the write is aborted when the lease is lost. */
+  lease?: LeaseGuard;
+  /**
+   * The GitHub account id recorded for each login, by the login in lower case. Pass it for students. A login that is
+   * another account now, or that has no id here, can't be verified. The sync then still removes everybody who has to go,
+   * gives nobody access, and throws `NonRetryableUserError`. Without this map the logins are trusted by name, which is for staff and for logins the caller just verified.
+   */
+  expectedAccountIds?: ReadonlyMap<string, string | null>;
+  /**
+   * Only take access away, from the same people that a full sync would, and give none to anybody, teams included. It
+   * doesn't fail on a login that can't be verified, because nobody is let in by it. For a repository that isn't ready.
+   */
+  removalsOnly?: boolean;
+  /** For tests. */
+  octokit?: Octokit;
 };
+
+/**
+ * Those of `logins` that are another account than the recorded one. GitHub gives a released login to whoever asks for
+ * it. The organization's cached member list can be from before that, so this asks GitHub again.
+ */
+async function loginsOfOtherAccounts(
+  octokit: Octokit,
+  org: string,
+  logins: string[],
+  expectedAccountIds: ReadonlyMap<string, string | null>,
+  lease?: LeaseGuard
+): Promise<string[]> {
+  const others: string[] = [];
+  for (const login of logins) {
+    const expected = expectedAccountIds.get(login.toLowerCase());
+    if (!expected) continue;
+    lease?.assertHeld();
+    try {
+      const { data } = await octokit.request("GET /users/{username}", {
+        username: login,
+        ...(lease ? { request: { signal: lease.signal } } : {})
+      });
+      if (String(data.id) !== String(expected)) others.push(login);
+    } catch (error) {
+      // The login is gone, so the cached member list is out of date. A retry reads it again and finds the new login.
+      if ((error as { status?: number }).status === 404) orgMembershipCache.delete(org);
+      throw error;
+    }
+  }
+  return others;
+}
+
+/** Why some students got no access. `unrecorded` have no account id, and `taken` are logins of other accounts now. */
+function unverifiedAccountsError(unrecorded: string[], taken: string[]): NonRetryableUserError {
+  const reasons: string[] = [];
+  if (unrecorded.length > 0) {
+    reasons.push(
+      `No GitHub account id is recorded for ${unrecorded.join(", ")}, so whose login it is can't be verified. ` +
+        `They have to link their GitHub account again`
+    );
+  }
+  if (taken.length > 0) reasons.push(`Another GitHub account than the one recorded has the login ${taken.join(", ")}`);
+  return new NonRetryableUserError(`${reasons.join(". ")}. Nobody was given access`, [...unrecorded, ...taken][0]);
+}
 
 /**
  * Step-timing wrapper, same shape and same motivation as the one on `createRepo`.
@@ -4618,7 +4761,7 @@ export async function syncRepoPermissions(
     let reinterpreted: RepositoryMissingError | RepositoryUnreadableError | undefined;
     try {
       const [owner, repoName] = repo.includes("/") ? repo.split("/") : [org, repo];
-      const octokit = await getOctoKit(owner, _scope);
+      const octokit = options.octokit ?? (await getOctoKit(owner, _scope));
       if (octokit) {
         reinterpreted = await reinterpretRepoNotFound(octokit, owner, repoName, error, () =>
           fetchRepositorySelection(owner)
@@ -4665,12 +4808,24 @@ async function syncRepoPermissionsInstrumented(
   if (isGithubStubEnabled()) {
     await recordE2eGithubCall(
       "syncRepoPermissions",
-      { org, repo, courseSlug, githubUsernames: githubUsernamesMixedCase, options },
+      {
+        org,
+        repo,
+        courseSlug,
+        githubUsernames: githubUsernamesMixedCase,
+        options: {
+          studentTeamPermission: options.studentTeamPermission,
+          freshStaffRoster: options.freshStaffRoster,
+          removalsOnly: options.removalsOnly
+        }
+      },
       _scope
     );
     return { madeChanges: false, removalsSkipped: false };
   }
   let madeChanges = false;
+  const { lease, removalsOnly = false } = options;
+  const underLease = lease ? { request: { signal: lease.signal } } : {};
   const scope = _scope?.clone();
   const githubUsernames = githubUsernamesMixedCase.map((u) => u.toLowerCase());
   scope?.setTag("github_operation", "sync_repo_permissions");
@@ -4684,7 +4839,7 @@ async function syncRepoPermissionsInstrumented(
     org = owner;
     repo = repoName;
   }
-  const octokit = await timeStep(timings, "get_octokit", () => getOctoKit(org, scope));
+  const octokit = options.octokit ?? (await timeStep(timings, "get_octokit", () => getOctoKit(org, scope)));
   if (!octokit) {
     throw new Error("No octokit found for organization " + org);
   }
@@ -4700,6 +4855,7 @@ async function syncRepoPermissionsInstrumented(
   // JSON tuple, not `org + "-" + courseSlug`, for the same reason as teamSlugCache above: string
   // concat is ambiguous and could serve one course's staff roster to another.
   const staffCacheKey = JSON.stringify([org, courseSlug]);
+  if (options.freshStaffRoster) staffTeamCache.delete(staffCacheKey);
   if (!staffTeamCache.has(staffCacheKey)) {
     staffTeamCache.set(
       staffCacheKey,
@@ -4749,8 +4905,8 @@ async function syncRepoPermissionsInstrumented(
   // handout creation outlive the browser's patience. Both consumers below are optional-chained, so
   // leaving it undefined is the same code path as a failed lookup.
   let allOrgMembers: string[] | undefined;
-  if (githubUsernames.length === 0) {
-    scope?.setTag("org_members_skipped", "no_desired_users");
+  if (githubUsernames.length === 0 || removalsOnly) {
+    scope?.setTag("org_members_skipped", removalsOnly ? "removals_only" : "no_desired_users");
   } else {
     if (!orgMembershipCache.has(org)) {
       orgMembershipCache.set(
@@ -4801,16 +4957,21 @@ async function syncRepoPermissionsInstrumented(
   // team must not be broken by it, and the staff-team sync is what owns creating one.
   if (resolvedStaffTeamSlug === null) {
     scope?.setTag("staff_team_grant", "skipped_absent");
+  } else if (removalsOnly) {
+    scope?.setTag("staff_team_grant", "skipped_removals_only");
   } else if (!teamsWithAccess.length || !teamsWithAccess.some((t) => t.slug === team_slug)) {
     madeChanges = true;
     await timeStep(timings, "grant_staff_team", () =>
-      octokit.request("PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
-        org,
-        team_slug,
-        owner: org,
-        repo,
-        permission: "maintain"
-      })
+      writeUnderLease(lease, () =>
+        octokit.request("PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
+          org,
+          team_slug,
+          owner: org,
+          repo,
+          permission: "maintain",
+          ...underLease
+        })
+      )
     );
   }
   // Optionally grant the students team read access (mode 2 handout repos). Resolve the real slug for
@@ -4829,14 +4990,14 @@ async function syncRepoPermissionsInstrumented(
   // let creation report success while leaving the repo unreadable, and nothing revisits the
   // handout's team grants once the team later appears. Creating an empty `<slug>-students` team is
   // exactly what the student-team sync would do on the next enrollment anyway.
-  if (options.studentTeamPermission && studentsTeamSlug === null) {
+  if (options.studentTeamPermission && !removalsOnly && studentsTeamSlug === null) {
     const created = await timeStep(timings, "create_students_team", () =>
-      getTeamAndCreateIfNeeded(org, `${courseSlug}-students`, octokit)
+      writeUnderLease(lease, () => getTeamAndCreateIfNeeded(org, `${courseSlug}-students`, octokit))
     );
     studentsTeamSlug = created.data.slug ?? `${courseSlug}-students`;
     scope?.setTag("students_team_created", "true");
   }
-  if (options.studentTeamPermission && studentsTeamSlug) {
+  if (options.studentTeamPermission && !removalsOnly && studentsTeamSlug) {
     // Bound to locals so the narrowing survives into the closure below: TypeScript discards the
     // `if (options.studentTeamPermission)` narrowing inside a callback (options is a mutable
     // parameter), so passing `options.studentTeamPermission` there would widen back to
@@ -4851,13 +5012,16 @@ async function syncRepoPermissionsInstrumented(
     if (!hasStudentsTeam) {
       madeChanges = true;
       await timeStep(timings, "grant_students_team", () =>
-        octokit.request("PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
-          org,
-          team_slug: studentsTeam,
-          owner: org,
-          repo,
-          permission: studentTeamPermission
-        })
+        writeUnderLease(lease, () =>
+          octokit.request("PUT /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
+            org,
+            team_slug: studentsTeam,
+            owner: org,
+            repo,
+            permission: studentTeamPermission,
+            ...underLease
+          })
+        )
       );
       scope?.addBreadcrumb({
         category: "github",
@@ -4865,7 +5029,7 @@ async function syncRepoPermissionsInstrumented(
         level: "info"
       });
     }
-  } else if (studentsTeamSlug) {
+  } else if (!options.studentTeamPermission && studentsTeamSlug) {
     // No student access desired — revoke any stale students-team grant. Guarded on the team
     // existing: with no students team there is no grant to revoke, and `teamsWithAccess` could
     // never match an absent team anyway.
@@ -4874,12 +5038,15 @@ async function syncRepoPermissionsInstrumented(
     if (hasStudentsTeamAccess) {
       madeChanges = true;
       await timeStep(timings, "revoke_students_team", () =>
-        octokit.request("DELETE /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
-          org,
-          team_slug: studentsTeam,
-          owner: org,
-          repo
-        })
+        writeUnderLease(lease, () =>
+          octokit.request("DELETE /orgs/{org}/teams/{team_slug}/repos/{owner}/{repo}", {
+            org,
+            team_slug: studentsTeam,
+            owner: org,
+            repo,
+            ...underLease
+          })
+        )
       );
       scope?.addBreadcrumb({
         category: "github",
@@ -4888,11 +5055,14 @@ async function syncRepoPermissionsInstrumented(
       });
     }
   }
-  const desiredUsersNotInCachedOrg = githubUsernames.filter((u) => !allOrgMembers?.includes(u));
+  // Membership decides only who can be added. A member who renamed their account is recognized by its id below.
+  const desiredUsersNotInCachedOrg = removalsOnly ? [] : githubUsernames.filter((u) => !allOrgMembers?.includes(u));
   console.log(`${org}/${repo} desired users not in cached org members: ${desiredUsersNotInCachedOrg.join(", ")}`);
   //The API for PUT /repos/{owner}/{repo}/collaborators/{username} REQUIRES the username, can't be user id.
   //So, if a student changes their username, we won't be able to sync their repo permissions here because
   //we have the old username on file. But, we can find those becuase they won't be in the org members list.
+
+  const expectedAccountIds = new Map(options.expectedAccountIds);
 
   // For users not in cached org members, verify their membership individually with fresh API calls.
   // This handles the race condition where a user joins the org after the cache was populated.
@@ -4967,6 +5137,8 @@ async function syncRepoPermissionsInstrumented(
         if (index !== -1) {
           githubUsernames[index] = newUsername;
         }
+        const accountId = expectedAccountIds.get(username);
+        if (accountId !== undefined) expectedAccountIds.set(newUsername.toLowerCase(), accountId);
         if (isInOrg) {
           verifiedOrgMembers.add(newUsername.toLowerCase());
         }
@@ -4976,9 +5148,19 @@ async function syncRepoPermissionsInstrumented(
     }
   }
 
-  const newAccess = githubUsernames.filter(
-    (u) => !existingUsernames.includes(u) && verifiedOrgMembers.has(u.toLowerCase())
-  );
+  // Whose logins these are. One that can't be verified blocks every grant, but no removal: somebody who left must not
+  // keep their access because of another member's account.
+  const unrecorded = options.expectedAccountIds ? githubUsernames.filter((u) => !expectedAccountIds.get(u)).sort() : [];
+  const recordedAccounts = [...expectedAccountIds]
+    .filter(([login]) => githubUsernames.includes(login))
+    .map(([login, accountId]) => ({ login, accountId }));
+  // The collaborator list has the ids of those with access already.
+  const existingImpostors = impostors(existingAccess, recordedAccounts).map((login) => login.toLowerCase());
+  // A member who renamed their account is listed under a login that isn't among the desired ones yet.
+  const recordedIds = new Set(recordedAccounts.map(({ accountId }) => accountId));
+  const membersByAccount = existingAccess
+    .filter((c) => recordedIds.has(String(c.id)))
+    .map((c) => c.login.toLowerCase());
   // Read BEFORE computing removals, and it THROWS rather than degrading when the read fails, for
   // the same reason the staff roster aborts on a 403: a removal made against an incomplete
   // exemption list is not recoverable by the next sync — the access is already gone — and a run
@@ -4988,8 +5170,9 @@ async function syncRepoPermissionsInstrumented(
     getOrgPermissionSyncExemptions(org, scope)
   );
   const removalCandidates = computeCollaboratorRemovals({
-    existingUsernames,
-    desiredUsernames: githubUsernames,
+    // An impostor has to go whatever their role is.
+    existingUsernames: [...new Set([...existingUsernames, ...existingImpostors])],
+    desiredUsernames: [...githubUsernames.filter((u) => !existingImpostors.includes(u)), ...membersByAccount],
     staffRoster: staffTeamUsernames,
     // Per-org config first, then the legacy global constant as a backstop. Once every org that
     // needs one has a row, the constant can be deleted.
@@ -5023,6 +5206,50 @@ async function syncRepoPermissionsInstrumented(
     // shows up as a number rather than as latency somebody has to go and explain.
     countStep(timings, "removals_skipped_not_direct", removalCandidates.length - removeAccess.length);
   }
+  // Before the grants, and before anything about them can fail.
+  for (const username of removeAccess) {
+    madeChanges = true;
+    scope?.addBreadcrumb({
+      category: "github",
+      message: `${org}/${repo} removing collaborator ${username}`,
+      level: "info"
+    });
+
+    console.log(`removing collaborator ${username} from ${org}/${repo}`);
+    countStep(timings, "collaborators_removed");
+    await timeStep(timings, "remove_collaborator", () =>
+      writeUnderLease(lease, () =>
+        octokit.request("DELETE /repos/{owner}/{repo}/collaborators/{username}", {
+          owner: org,
+          repo,
+          username,
+          ...underLease
+        })
+      )
+    );
+  }
+
+  if (removalsOnly) return { madeChanges, removalsSkipped: staffTeamUsernames === null };
+
+  const newAccess = githubUsernames.filter(
+    (u) => !existingUsernames.includes(u) && verifiedOrgMembers.has(u.toLowerCase())
+  );
+  const taken = await timeStep(timings, "verify_accounts", () =>
+    loginsOfOtherAccounts(octokit, org, newAccess, expectedAccountIds, lease)
+  );
+  // Before the first grant, so that a failure leaves no grant of this sync behind. A creation that fails here is parked,
+  // and permission syncs only take access away from a parked repository.
+  const allTaken = [...new Set([...existingImpostors, ...taken])].sort();
+  if (unrecorded.length > 0 || allTaken.length > 0) {
+    const unverified = unverifiedAccountsError(unrecorded, allTaken);
+    // Terminal only once nobody is left to remove. Otherwise the job has to come back for them.
+    if (staffTeamUsernames === null) {
+      throw new Error(
+        `The staff roster was unavailable, so collaborator removals were skipped. Also: ${unverified.message}`
+      );
+    }
+    throw unverified;
+  }
   for (const username of newAccess) {
     madeChanges = true;
     // Accumulated across the loop, with a counter for how many writes were actually issued. One
@@ -5030,12 +5257,15 @@ async function syncRepoPermissionsInstrumented(
     // latency), and the counter is what lets us divide those two apart after the fact.
     countStep(timings, "collaborators_added");
     const resp = await timeStep(timings, "add_collaborator", () =>
-      octokit.request("PUT /repos/{owner}/{repo}/collaborators/{username}", {
-        owner: org,
-        repo,
-        username,
-        permission: "write"
-      })
+      writeUnderLease(lease, () =>
+        octokit.request("PUT /repos/{owner}/{repo}/collaborators/{username}", {
+          owner: org,
+          repo,
+          username,
+          permission: "write",
+          ...underLease
+        })
+      )
     );
     scope?.addBreadcrumb({
       category: "github",
@@ -5051,24 +5281,6 @@ async function syncRepoPermissionsInstrumented(
       Sentry.captureException(new Error(`Failed to add collaborator to repo`), localScope);
     }
   }
-  for (const username of removeAccess) {
-    madeChanges = true;
-    scope?.addBreadcrumb({
-      category: "github",
-      message: `${org}/${repo} removing collaborator ${username}`,
-      level: "info"
-    });
-
-    console.log(`removing collaborator ${username} from ${org}/${repo}`);
-    countStep(timings, "collaborators_removed");
-    await timeStep(timings, "remove_collaborator", () =>
-      octokit.request("DELETE /repos/{owner}/{repo}/collaborators/{username}", {
-        owner: org,
-        repo,
-        username
-      })
-    );
-  }
   // `removalsSkipped` is REPORTED, not just logged. A run that could not read the staff roster
   // performed only the additive half of the sync, and a caller that then writes
   // is_github_ready = true makes that run indistinguishable from a complete one — so a student
@@ -5080,6 +5292,148 @@ async function syncRepoPermissionsInstrumented(
   // throws out of this function rather than reaching this line.
   return { madeChanges, removalsSkipped: staffTeamUsernames === null };
 }
+/** Somebody who was not approved can read the repository, or its readers can't be told. Clears once access is fixed. */
+export class UnconfirmedReadersError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnconfirmedReadersError";
+  }
+}
+
+/**
+ * The approved students under the logins their recorded accounts have right now. Throws unless every one of them is
+ * confirmed, and writes nothing to GitHub.
+ *
+ * GitHub grants access by login, and gives a released login to whoever asks for it. So this has to run before
+ * `syncRepoPermissions`: `confirmRepoReaders` would notice the wrong account only after it was let in.
+ */
+export async function verifyApprovedAccounts(
+  org: string,
+  students: RepoReader[],
+  scope?: Sentry.Scope,
+  options: { lease?: LeaseGuard; octokit?: Octokit } = {}
+): Promise<RepoReader[]> {
+  const unidentified = readersWithoutId(students);
+  if (unidentified.length > 0) {
+    throw new UnconfirmedReadersError(
+      `No GitHub account id is recorded for ${unidentified.sort().join(", ")}, so who has the login now can't be verified`
+    );
+  }
+  if (isGithubStubEnabled()) return students;
+  const { lease } = options;
+  const octokit = options.octokit ?? (await getOctoKit(org, scope));
+  if (!octokit) throw new Error("No octokit found for organization " + org);
+  const underLease = lease ? { request: { signal: lease.signal } } : {};
+
+  const verified: RepoReader[] = [];
+  for (const { login, accountId } of students) {
+    lease?.assertHeld();
+    let account: { login: string; id: number | bigint };
+    try {
+      account = (await octokit.request("GET /users/{username}", { username: login, ...underLease })).data;
+    } catch (error) {
+      if ((error as { status?: number }).status !== 404) throw error;
+      // Nobody has the login, so the student renamed their account. The recorded id still finds it.
+      lease?.assertHeld();
+      const { data } = await octokit.request("GET /user/{account_id}", {
+        account_id: Number(accountId),
+        ...underLease
+      });
+      account = data;
+      if (String(account.id) === accountId && account.login) {
+        verified.push({ login: account.login, accountId });
+        continue;
+      }
+    }
+    if (String(account.id) !== accountId || account.login?.toLowerCase() !== login.toLowerCase()) {
+      throw new UnconfirmedReadersError(
+        `${login} is another GitHub account than the one recorded, so nobody was given access`
+      );
+    }
+    verified.push({ login: account.login, accountId });
+  }
+  lease?.assertHeld();
+  return verified;
+}
+
+/**
+ * Throws unless everybody who can read the repository was approved, so that a student's work can be pushed to it.
+ *
+ * `syncRepoPermissions` can't answer this: it looks only at people who can push, leaves access that comes from the
+ * organization, and trusts that its removals took effect. This reads GitHub's list again after it, at every
+ * permission level and from every origin. The only people trusted are the approved `students`, the class's staff
+ * team, the organization's owners, and the accounts configured for it in `permission_sync_exempt_users`.
+ *
+ * A login of a student or of recorded `staff` counts only with the account id recorded for them, because GitHub
+ * gives a released login to whoever asks for it. No other reason to trust the login overrides that. `staff` grants
+ * nobody access: it only says which accounts the staff's logins are.
+ */
+export async function confirmRepoReaders(
+  org: string,
+  repo: string,
+  courseSlug: string,
+  { students, staff }: { students: RepoReader[]; staff: RepoReader[] },
+  scope?: Sentry.Scope,
+  options: {
+    lease?: LeaseGuard;
+    octokit?: Octokit;
+    exemptLogins?: (org: string) => Promise<string[]>;
+  } = {}
+): Promise<void> {
+  const approvedLogins = students.map((student) => student.login);
+  if (isGithubStubEnabled()) {
+    await recordE2eGithubCall("confirmRepoReaders", { org, repo, courseSlug, approvedLogins }, scope);
+    return;
+  }
+  const unidentified = readersWithoutId(students);
+  if (unidentified.length > 0) {
+    throw new UnconfirmedReadersError(
+      `No GitHub account id is recorded for ${unidentified.sort().join(", ")}, so who has the login now can't be verified`
+    );
+  }
+  const octokit = options.octokit ?? (await getOctoKit(org, scope));
+  if (!octokit) throw new Error("No octokit found for organization " + org);
+  const read = options.lease ? { request: { signal: options.lease.signal } } : {};
+
+  const { data: metadata } = await octokit.request("GET /repos/{owner}/{repo}", { owner: org, repo, ...read });
+  // The collaborator list leaves out the readers of a public or enterprise-internal repository.
+  if (metadata.private !== true || metadata.visibility === "internal") {
+    throw new UnconfirmedReadersError(`${org}/${repo} is not private, so other people can read it`);
+  }
+
+  // Each list is read now and not from a cache, and each failure to read one is thrown.
+  const staffTeam = await resolveTeamSlugIfExists(org, `${courseSlug}-staff`, octokit);
+  if (staffTeam === null) {
+    throw new UnconfirmedReadersError(`${org} has no ${courseSlug}-staff team, so staff can't be told from students`);
+  }
+  const teamMembers = await getTeamMembers(org, staffTeam, octokit);
+  const owners = await octokit.paginate("GET /orgs/{org}/members", { org, role: "admin", per_page: 100, ...read });
+  const readExemptions = options.exemptLogins ?? ((o) => getOrgPermissionSyncExemptions(o, scope, { fresh: true }));
+  const exempt = await readExemptions(org);
+  const trusted = new Set(
+    [...approvedLogins, ...teamMembers, ...owners.map((owner) => owner.login), ...exempt].map((login) =>
+      login.toLowerCase()
+    )
+  );
+
+  const readers = await listCollaboratorsOrThrowMissing(octokit, org, repo, () => fetchRepositorySelection(org), {
+    affiliation: "all"
+  });
+  options.lease?.assertHeld();
+  const others = readers.map((reader) => reader.login).filter((login) => !trusted.has(login.toLowerCase()));
+  if (others.length > 0) {
+    throw new UnconfirmedReadersError(
+      `${others.sort().join(", ")} can still read ${org}/${repo} without being approved`
+    );
+  }
+  const taken = impostors(readers, [...students, ...staff]);
+  if (taken.length > 0) {
+    throw new UnconfirmedReadersError(
+      `${taken.sort().join(", ")} can read ${org}/${repo}, but is another GitHub account than the one recorded`
+    );
+  }
+}
+
 /**
  * Mark the user_role row for a specific (org, team_slug) as github_org_confirmed = true.
  *
@@ -5269,9 +5623,14 @@ export async function getPullRequest(
  * Returns:
  *   - { kind: "synced", mergedSha }   if GitHub fast-forwarded / merged the upstream HEAD
  *   - { kind: "already_up_to_date" }  if the fork was already at the same SHA
+ *     Both carry `upstreamSha`: the upstream commit the fork is known to contain now, or null when that
+ *     can't be told. GitHub merges whatever the upstream's head is at that moment, which is not always the
+ *     revision the caller asked for.
  *   - { kind: "dirty" }               if the working branch has diverged and GitHub
  *                                     refuses to merge — caller should fall back to the
  *                                     template_pr path.
+ *   - { kind: "default_branch_moved" } if the fork's default branch changed meanwhile, or can't be told. The
+ *                                     upstream isn't known to be in the new one. Caller should try again.
  *   - { kind: "not_a_fork" }          if GitHub reports the repo is not a fork of the
  *                                     expected upstream. Caller should fall back.
  *
@@ -5285,11 +5644,13 @@ export async function mergeForkUpstream(
   branch: string,
   expectedUpstreamFullName: string | null,
   scope?: Sentry.Scope,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  testOnly?: { octokit?: Octokit }
 ): Promise<
-  | { kind: "synced"; mergedSha: string; message: string }
-  | { kind: "already_up_to_date"; mergedSha: string; message: string }
+  | { kind: "synced"; mergedSha: string; upstreamSha: string | null; message: string }
+  | { kind: "already_up_to_date"; mergedSha: string; upstreamSha: string | null; message: string }
   | { kind: "dirty"; message: string }
+  | { kind: "default_branch_moved"; message: string }
   | { kind: "not_a_fork"; reason: string }
 > {
   const checkAborted = (stage: string) => {
@@ -5307,28 +5668,30 @@ export async function mergeForkUpstream(
 
   // E2E stub seam — return a deterministic shape (default "synced") and record
   // the intent. PAWTOGRADER_GITHUB_STUB_MERGE_RESULT can flip the outcome so
-  // tests can exercise the dirty / not_a_fork / already_up_to_date branches.
+  // tests can exercise the other branches.
   if (isGithubStubEnabled()) {
     await recordE2eGithubCall("mergeForkUpstream", { repoFullName, branch, expectedUpstreamFullName }, scope);
     const override = Deno.env.get("PAWTOGRADER_GITHUB_STUB_MERGE_RESULT");
     const fakeSha = stubFakeSha("e2e-stub-merge-", repoFullName.split("/").slice(-1)[0] ?? repoFullName);
     switch (override) {
       case "already_up_to_date":
-        return { kind: "already_up_to_date", mergedSha: fakeSha, message: "stub: up to date" };
+        return { kind: "already_up_to_date", mergedSha: fakeSha, upstreamSha: null, message: "stub: up to date" };
       case "dirty":
         return { kind: "dirty", message: "stub: dirty (forced)" };
       case "not_a_fork":
         return { kind: "not_a_fork", reason: "stub: not_a_fork (forced)" };
+      case "default_branch_moved":
+        return { kind: "default_branch_moved", message: "stub: default branch moved (forced)" };
       case "synced":
       case undefined:
       case "":
       default:
-        return { kind: "synced", mergedSha: fakeSha, message: "stub: merged" };
+        return { kind: "synced", mergedSha: fakeSha, upstreamSha: null, message: "stub: merged" };
     }
   }
 
   const [org, repo] = repoFullName.split("/");
-  const octokit = await getOctoKit(org, scope);
+  const octokit = testOnly?.octokit ?? (await getOctoKit(org, scope));
   if (!octokit) {
     throw new Error("No octokit found for organization " + org);
   }
@@ -5356,6 +5719,43 @@ export async function mergeForkUpstream(
   const targetBranch = repoMeta.data.default_branch || branch;
   scope?.setTag("merge_target_branch", targetBranch);
 
+  // The upstream's head, read on both sides of the merge. GitHub doesn't say which commit it merged; when the head
+  // didn't move in between, it was this one. Best effort: not knowing must not fail a merge.
+  const readUpstreamHead = async (): Promise<string | null> => {
+    if (!actualUpstream) return null;
+    const [upstreamOwner, upstreamRepo] = actualUpstream.split("/");
+    try {
+      const { data } = await octokit.request("GET /repos/{owner}/{repo}/branches/{branch}", {
+        owner: upstreamOwner,
+        repo: upstreamRepo,
+        branch: targetBranch,
+        ...reqOpts
+      });
+      return data.commit.sha;
+    } catch (e) {
+      checkAborted("reading the upstream head");
+      console.warn(`Could not read the head of ${actualUpstream}: ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    }
+  };
+  const forkContains = async (sha: string, tip: string): Promise<boolean> => {
+    if (sha === tip) return true;
+    try {
+      const { data } = await octokit.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
+        owner: org,
+        repo,
+        basehead: `${sha}...${tip}`,
+        per_page: 1,
+        ...reqOpts
+      });
+      return data.status === "ahead" || data.status === "identical";
+    } catch {
+      checkAborted("comparing with the upstream head");
+      return false;
+    }
+  };
+  const upstreamBefore = await readUpstreamHead();
+
   checkAborted("before merge-upstream");
   try {
     const res = await octokit.request("POST /repos/{owner}/{repo}/merge-upstream", {
@@ -5374,11 +5774,27 @@ export async function mergeForkUpstream(
       ...reqOpts
     });
     const tipSha = branchRes.data.commit.sha;
+    const upstreamAfter = upstreamBefore && (await readUpstreamHead());
+    const upstreamSha =
+      upstreamBefore && upstreamBefore === upstreamAfter && (await forkContains(upstreamBefore, tipSha))
+        ? upstreamBefore
+        : null;
+    // Read last: what this merged, or found up to date, counts only in the default branch.
+    const { data: repoNow } = await octokit.request("GET /repos/{owner}/{repo}", { owner: org, repo, ...reqOpts });
+    checkAborted("after merge-upstream");
+    if (repoNow.default_branch !== targetBranch) {
+      return {
+        kind: "default_branch_moved",
+        message:
+          `The default branch of ${repoFullName} was ${targetBranch} when the sync started and is ` +
+          `${repoNow.default_branch ?? "unknown"} now, so the update isn't known to be delivered`
+      };
+    }
     const merge_type = (res.data as { merge_type?: string }).merge_type;
     if (merge_type === "none") {
-      return { kind: "already_up_to_date", mergedSha: tipSha, message: res.data.message ?? "up to date" };
+      return { kind: "already_up_to_date", mergedSha: tipSha, upstreamSha, message: res.data.message ?? "up to date" };
     }
-    return { kind: "synced", mergedSha: tipSha, message: res.data.message ?? "merged" };
+    return { kind: "synced", mergedSha: tipSha, upstreamSha, message: res.data.message ?? "merged" };
   } catch (e) {
     // GitHub returns 409 when the branch has diverged and a fast-forward / merge
     // can't happen without a conflict. Fall back to template_pr in that case.

@@ -11,6 +11,7 @@ type AssignmentWithRepoConfig = AssignmentForRepoCreation & {
   protect_block_force_push: boolean | null;
   protect_require_pull_request: boolean | null;
   protect_required_reviewers: number | null;
+  latest_template_sha?: string | null;
 };
 export type CreateStrategy = Extract<RepoCreationStrategy, { kind: "create" }>;
 /** A queued create_repo job whose repository must not be created any more. Nothing is wrong, so nothing is parked. */
@@ -76,7 +77,25 @@ function branchProtection(assignment: AssignmentWithRepoConfig): BranchProtectio
 
 /** The createRepo options that depend on the assignment's repository configuration. */
 export function createRepoOptions(assignment: AssignmentWithRepoConfig, strategy: CreateStrategy) {
-  return { creation_method: strategy.creationMethod, branch_protection: branchProtection(assignment) };
+  return {
+    creation_method: strategy.creationMethod,
+    branch_protection: branchProtection(assignment),
+    handout: { repository: assignment.template_repo, sha: assignment.latest_template_sha ?? null }
+  };
+}
+
+/**
+ * The provenance columns of a repository that was just created. They say that the repository started
+ * from exactly this handout commit, so they are written only when that was verified. Otherwise nothing
+ * is written: an adopted repository keeps what its own creation recorded.
+ */
+export function provenanceColumns(created: { headSha: string; verifiedHandoutSha: string | null }) {
+  if (created.verifiedHandoutSha === null) return {};
+  return {
+    provisioning_base_sha: created.headSha,
+    provisioning_handout_sha: created.verifiedHandoutSha,
+    verified_handout_sha: created.verifiedHandoutSha
+  };
 }
 
 /** The repositories column that records what a fork was made from; enqueue_github_create_repo sets it in SQL. */
@@ -87,24 +106,44 @@ export function forkUpstreamColumn(strategy: CreateStrategy) {
 /**
  * Records a repository createRepo just made, before its permissions are synced. The commit and the upstream go in
  * one statement: a change of the assignment's source while GitHub made the fork can have cleared the upstream, and
- * once the row has a commit forget_fork_upstreams_on_source_change() leaves it alone (#1278). Throws when nothing
- * was recorded, so the caller doesn't give anybody access to an untracked repository.
+ * once the row has a commit forget_fork_upstreams_on_source_change() leaves it alone (#1278).
+ *
+ * Only the first write counts. `recorded` is false, and the row is untouched, when another creation, a seed or a sync
+ * has recorded a commit since: its head is no longer the one this creation saw. Throws when the row is gone, so the
+ * caller doesn't give anybody access to an untracked repository.
  */
 export async function recordCreatedRepo(
   adminSupabase: SupabaseClient<Database>,
   repositoryId: number,
-  headSha: string | undefined,
+  created: { headSha: string | undefined; verifiedHandoutSha: string | null },
   strategy: CreateStrategy,
   handout: { synced_handout_sha?: string | null } = {}
-): Promise<void> {
+): Promise<{ recorded: boolean }> {
+  const { headSha, verifiedHandoutSha } = created;
   if (!headSha) throw new Error(`Repository ${repositoryId} was created, but GitHub reported no head commit for it`);
   const { data, error } = await adminSupabase
     .from("repositories")
-    .update({ synced_repo_sha: headSha, is_github_ready: false, ...forkUpstreamColumn(strategy), ...handout })
+    .update({
+      synced_repo_sha: headSha,
+      is_github_ready: false,
+      ...forkUpstreamColumn(strategy),
+      ...handout,
+      ...provenanceColumns({ headSha, verifiedHandoutSha })
+    })
     .eq("id", repositoryId)
+    .eq("is_github_ready", false)
+    .is("synced_repo_sha", null)
     .select("id");
   if (error) throw error;
-  if (data.length === 0) throw new Error(`Repository ${repositoryId} was deleted while it was created`);
+  if (data.length > 0) return { recorded: true };
+  const { data: existing, error: existingError } = await adminSupabase
+    .from("repositories")
+    .select("id")
+    .eq("id", repositoryId)
+    .maybeSingle();
+  if (existingError) throw existingError;
+  if (!existing) throw new Error(`Repository ${repositoryId} was deleted while it was created`);
+  return { recorded: false };
 }
 
 /**

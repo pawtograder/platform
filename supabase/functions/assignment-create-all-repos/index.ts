@@ -7,7 +7,12 @@ import * as github from "../_shared/GitHubWrapper.ts";
 import { getGitProvider } from "../_shared/GitProvider.ts";
 import { assertUserIsInstructor, UserVisibleError, wrapRequestHandler } from "../_shared/HandlerUtils.ts";
 import { forkUpstreamColumn, markRepositoryReady, recordCreatedRepo } from "../_shared/assignmentRepoSource.ts";
-import { isReadyForPermissionSync, syncAuthoritativeGroupRepoPermissions } from "../_shared/repoPermissionUsernames.ts";
+import {
+  isReadyForPermissionSync,
+  type SyncCollaborators,
+  syncLeasedGroupRepoPermissions,
+  syncLeasedIndividualRepoPermissions
+} from "../_shared/repoPermissionUsernames.ts";
 import { Database } from "../_shared/SupabaseTypes.d.ts";
 import { shouldSkipRealGithubForE2eFixture } from "../_shared/e2eGithubGuard.ts";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
@@ -311,6 +316,22 @@ async function ensureExistingRepoCreated({
       .eq("id", repo.id)
       .select("id");
     if (attemptError) throw attemptError;
+    if (!existingRepo && repo.synced_repo_sha) {
+      // GitHub no longer has the repository these commits were in. recordCreatedRepo keeps a recorded commit, so
+      // they are forgotten first, unless another job has recorded a new one since.
+      const { error: forgetError } = await adminSupabase
+        .from("repositories")
+        .update({
+          is_github_ready: false,
+          synced_repo_sha: null,
+          provisioning_base_sha: null,
+          provisioning_handout_sha: null,
+          verified_handout_sha: null
+        })
+        .eq("id", repo.id)
+        .eq("synced_repo_sha", repo.synced_repo_sha);
+      if (forgetError) throw forgetError;
+    }
     // That cleanup may also have removed the row since it was read. Nothing would track the repository then.
     if (marked.length === 0) {
       console.log(`Skipping recreation of ${repo.repository}: its row was removed`);
@@ -318,26 +339,31 @@ async function ensureExistingRepoCreated({
     }
     // Create the repository via template-generate or fork as configured. One that exists already is verified again
     // and gets the settings that the unfinished attempt may have missed.
-    const headSha = await getGitProvider().createRepo(
+    const created = await getGitProvider().createRepoWithProvenance(
       org,
       repoName,
       strategy.sourceRepo,
       {
         creation_method: strategy.creationMethod,
-        branch_protection: branchProtection
+        branch_protection: branchProtection,
+        handout: { repository: assignment.template_repo, sha: assignment.latest_template_sha }
       },
       scope
     );
 
-    await recordCreatedRepo(adminSupabase, repo.id, headSha, strategy);
+    await recordCreatedRepo(adminSupabase, repo.id, created, strategy);
 
     // Sync repository permissions
-    const sync = (usernames: string[]) =>
-      getGitProvider().syncRepoPermissions(org, repoName, assignment.classes!.slug!, usernames, scope);
+    const sync: SyncCollaborators = (usernames, lease, expectedAccountIds) =>
+      getGitProvider().syncRepoPermissions(org, repoName, assignment.classes!.slug!, usernames, scope, {
+        lease,
+        expectedAccountIds
+      });
     if (repo.assignment_group_id == null) {
-      await sync(uniqueUsernames);
+      const owner = { profile_id: repo.profile_id, class_id: courseId };
+      await syncLeasedIndividualRepoPermissions(adminSupabase, owner, sync, repo.id);
     } else {
-      const { usernames } = await syncAuthoritativeGroupRepoPermissions(
+      const { usernames } = await syncLeasedGroupRepoPermissions(
         adminSupabase,
         repo.assignment_group_id,
         sync,
@@ -349,7 +375,7 @@ async function ensureExistingRepoCreated({
     // The group can also be archived right here. Then its repository stays unready.
     if (!(await markRepositoryReady(adminSupabase, repo.id))) return;
 
-    console.log(`Successfully created repository ${repo.repository} with head SHA ${headSha}`);
+    console.log(`Successfully created repository ${repo.repository} with head SHA ${created.headSha}`);
   } catch (createError) {
     console.error(`Error creating repository ${repo.repository}:`, createError);
     scope?.setTag("repo_creation_error", "failed_to_create_missing_repo");
@@ -616,36 +642,34 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
           .eq("id", dbRepo.id);
         return;
       }
-      const headSha = await getGitProvider().createRepo(
+      const created = await getGitProvider().createRepoWithProvenance(
         assignment.classes!.github_org!,
         repoName,
         strategy.sourceRepo,
         {
           creation_method: strategy.creationMethod,
-          branch_protection: branchProtection
+          branch_protection: branchProtection,
+          handout: { repository: assignment.template_repo, sha: assignment.latest_template_sha }
         },
         jobScope
       );
-      await recordCreatedRepo(adminSupabase, dbRepo.id, headSha, strategy);
-      const sync = (usernames: string[]) =>
+      await recordCreatedRepo(adminSupabase, dbRepo.id, created, strategy);
+      const sync: SyncCollaborators = (usernames, lease, expectedAccountIds) =>
         getGitProvider().syncRepoPermissions(
           assignment.classes!.github_org!,
           repoName,
           assignment.classes!.slug!,
           usernames,
-          jobScope
+          jobScope,
+          { lease, expectedAccountIds }
         );
       if (assignmentGroup) {
         // If this throws, it queues a sync, which also runs when the group is archived and the row stays unready.
-        const { archived } = await syncAuthoritativeGroupRepoPermissions(
-          adminSupabase,
-          assignmentGroup.id,
-          sync,
-          dbRepo.id
-        );
+        const { archived } = await syncLeasedGroupRepoPermissions(adminSupabase, assignmentGroup.id, sync, dbRepo.id);
         if (archived) return;
       } else {
-        await sync(github_username);
+        const owner = { profile_id: profile_id!, class_id: courseId };
+        await syncLeasedIndividualRepoPermissions(adminSupabase, owner, sync, dbRepo.id);
       }
       // Leaves the row unready when the group was archived since.
       await markRepositoryReady(adminSupabase, dbRepo.id);
@@ -682,65 +706,36 @@ export async function createAllRepos(courseId: number, assignmentId: number, sco
         reposToSync.map((repo) =>
           rateLimiter.schedule(async () => {
             const [org, repoName] = repo.repository.split("/");
-            let student_github_usernames: (string | null | undefined)[] = [];
-            if (repo.assignment_groups?.assignment_groups_members) {
-              student_github_usernames = repo.assignment_groups.assignment_groups_members
-                .filter((member) => member.user_roles.github_org_confirmed)
-                .map((member) => member.user_roles.users.github_username)
-                .filter((username) => username); // Filter out falsy values
-            } else {
-              const github_username = repo.profiles?.user_roles?.users.github_username;
-              if (github_username && repo.profiles?.user_roles?.github_org_confirmed) {
-                student_github_usernames = [github_username];
-              }
-            }
-
-            // Deduplicate and filter out any remaining falsy values
-            const uniqueUsernames = [
-              ...new Set(student_github_usernames.filter((username): username is string => Boolean(username)))
-            ];
-
-            // Skip if no valid usernames
-            if (uniqueUsernames.length === 0) {
-              console.log(`No valid github usernames for repo ${repo.repository}`);
-              await adminSupabase
-                .from("repositories")
-                .update({
-                  is_github_ready: false
-                })
-                .eq("id", repo.id);
-              return;
-            }
-
             // Per-job clone, same invariant as the two fan-outs above: syncRepoPermissions writes a
             // `step_timings_sync_repo_permissions` context and tag set to whatever scope it is
             // handed, and this map runs concurrently over every existing repo.
             const jobScope = scope?.clone() ?? scope;
             jobScope?.setTag("repository", repo.repository);
-            const sync = (usernames: string[]) =>
-              getGitProvider().syncRepoPermissions(org, repoName, assignment.classes!.slug!, usernames, jobScope);
+            const sync: SyncCollaborators = (usernames, lease, expectedAccountIds) =>
+              getGitProvider().syncRepoPermissions(org, repoName, assignment.classes!.slug!, usernames, jobScope, {
+                lease,
+                expectedAccountIds
+              });
+            // Who has access is read under the repository's lease, before and after the sync, and never taken from the
+            // rows this run began with: a student confirmed since then would lose a repository that is ready. A sync that could not read the staff roster skipped every removal, and throws: marked
+            // ready, a half-done sync would look complete, and a dropped student would keep push access with nothing
+            // scheduled to fix it.
             if (repo.assignment_group_id !== null) {
-              // The list above was read when this run began, so the group is read again, before and after the sync.
-              // Incomplete removals throw, for the reason below.
-              const { usernames } = await syncAuthoritativeGroupRepoPermissions(
+              const { usernames } = await syncLeasedGroupRepoPermissions(
                 adminSupabase,
                 repo.assignment_group_id,
                 sync,
                 repo.id
               );
-              // The group was emptied or archived since, so its repository isn't one to mark ready.
+              // Nobody to give it to, or an archived group: not one to mark ready. Nor one to mark unready, because
+              // another job may have finished it since.
               if (usernames.length === 0) return;
-            }
-            const removalsSkipped = repo.assignment_group_id === null && (await sync(uniqueUsernames)).removalsSkipped;
-            // A sync that could not read the staff roster skipped every removal, so it did only half
-            // the job. Leaving is_github_ready = false (with creation_error still NULL) is what keeps
-            // the row inside reconcile_stuck_repo_creations' 15-minute sweep; writing `true` here
-            // would make a half-done sync indistinguishable from a complete one and let a dropped
-            // student keep push access with nothing scheduled to fix it.
-            if (removalsSkipped) {
-              throw new Error(
-                `Staff roster unavailable while syncing ${repo.repository}; collaborator removals were skipped`
-              );
+            } else if (repo.profile_id) {
+              const owner = { profile_id: repo.profile_id, class_id: courseId };
+              const { usernames } = await syncLeasedIndividualRepoPermissions(adminSupabase, owner, sync, repo.id);
+              if (usernames.length === 0) return;
+            } else {
+              return;
             }
             // Leaves the row as it is when the group was archived since, or when it was ready without a recorded
             // commit already.

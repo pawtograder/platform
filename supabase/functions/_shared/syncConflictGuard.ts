@@ -346,10 +346,14 @@ function safeJsonParse(raw: string): unknown {
  *
  * Returns "unmodified" when the two agree, which is the only case where the student's
  * copy is known to be the handout's copy and overwriting costs nothing.
+ *
+ * `unknownMode: "differs"` is for a caller that takes "unmodified" as proof that the handout's version is there. Equal
+ * bytes are no proof while either mode is unknown.
  */
 export function classifyStudentFile(
   student: TreeEntry | undefined,
-  handout: TreeEntry | undefined
+  handout: TreeEntry | undefined,
+  options: { unknownMode?: "ignored" | "differs" } = {}
 ): "unmodified" | UnresolvedReason {
   // A directory or submodule where the handout wants a file is the worst case in this whole
   // module. Writing a blob at that path replaces the tree, which deletes every file the
@@ -397,7 +401,33 @@ export function classifyStudentFile(
   // student's work). Unknown means the sha comparison stands on its own, which is where this
   // module was before modes were carried at all.
   if (student.mode && handout.mode && student.mode !== handout.mode) return "content_differs";
+  if (options.unknownMode === "differs" && !(student.mode && handout.mode)) return "content_differs";
   return "unmodified";
+}
+
+/**
+ * Whether the student's tree holds every file of the handout's, by content and mode. Unlike `classifyStudentFile`, a
+ * mode that isn't known is no match: this is proof that a handout was delivered. Both listings must be complete.
+ * Submodules are left out, because a sync doesn't deliver them.
+ */
+export function treeHoldsHandout(
+  student: ReadonlyMap<string, TreeEntry>,
+  handout: ReadonlyMap<string, TreeEntry>
+): boolean {
+  for (const [path, entry] of handout) {
+    if (entry.type === "blob" && !isSameFile(student.get(path), entry)) return false;
+  }
+  return true;
+}
+
+/** Whether both are the same file: the same content under the same mode, with both modes known. */
+export function isSameFile(student: TreeEntry | undefined, handout: TreeEntry): boolean {
+  return student?.type === "blob" && student.sha === handout.sha && hasSameMode(student, handout.mode);
+}
+
+/** Whether a file is known to have `mode`. */
+export function hasSameMode(student: TreeEntry | undefined, mode: string | undefined): boolean {
+  return student?.type === "blob" && mode !== undefined && student.mode === mode;
 }
 
 /** Every proper ancestor of a path, shortest first. Never the path itself. */
@@ -498,40 +528,34 @@ export function resolveAutoMerge(requested: boolean, unresolved: readonly Unreso
   return requested && unresolved.length === 0;
 }
 
-/**
- * The account GitHub records as the committer when GitHub itself builds a commit: the web
- * editor, the Contents API, the merge API. Global to github.com rather than specific to a
- * deployment or an org, unlike the App's own login, which differs everywhere this chart is
- * installed.
- *
- * NOT the committer of the commits this sync writes. `createBranchAndCommit` builds those
- * with the Git Database API (`POST /git/commits`), which records the App's own
- * `<slug>[bot]` account and leaves them unsigned. See `isOurSyncCommit`.
- */
-export const GITHUB_API_COMMITTER_LOGIN = "web-flow";
-
 /** One commit on a sync branch, as much of it as the reset decision needs. */
 export type SyncBranchCommit = {
   subject: string;
+  /** Login of the author. */
+  authorLogin?: string;
   /**
-   * GitHub account type of the commit's author. "Bot" is the App that writes these
-   * commits. Undefined when GitHub could not attribute the commit, which is not a claim
-   * that we wrote it.
+   * GitHub account type of the commit's author, for the error message only. Undefined when GitHub could not attribute
+   * the commit.
    */
   authorType?: string;
   /** Login of the committer. */
   committerLogin?: string;
   /**
-   * GitHub account type of the commit's committer. "Bot" for a commit the App itself
-   * committed, which is what the Git Database API produces.
+   * GitHub account type of the commit's committer, for the error message only.
    */
   committerType?: string;
   /** Whether GitHub considers the commit's signature valid. */
   verified?: boolean;
 };
 
+/** Whether `login` is the bot account of the GitHub App `appSlug`. False when the slug is unknown. */
+export function isAppBotLogin(login: string | undefined, appSlug: string | undefined): boolean {
+  return !!appSlug && login?.toLowerCase() === `${appSlug}[bot]`.toLowerCase();
+}
+
 /**
- * Whether one commit on a sync branch is one this sync wrote.
+ * Whether one commit on a sync branch is one this sync wrote: it has the sync's subject, and `appSlug`'s bot account is
+ * both its author and its committer.
  *
  * The SUBJECT is a string anyone can type, and this repo has already lost work to matching
  * on it too loosely: the comments on SYNC_COMMIT_SUBJECT_RE and SYNC_PR_TITLE_RE record
@@ -539,41 +563,38 @@ export type SyncBranchCommit = {
  * submission on a repo-only assignment. Here the same mistake deletes their commit outright.
  * So the subject is necessary and never sufficient.
  *
- * The AUTHOR being a Bot is also necessary and not sufficient, because `git commit --amend`
- * keeps the original author. A student can check out the sync branch, amend our commit, and
- * hand back something that still says the App wrote it.
+ * The AUTHOR alone isn't enough either, because `git commit --amend` keeps it. An amend always rewrites the COMMITTER
+ * to the person who amended.
  *
- * What separates the two is the COMMITTER, which an amend always rewrites to the person who
- * amended. There are two shapes it legitimately takes, because two different APIs write
- * commits into these repos:
+ * Both have to be our own App, by login. Another App, or a workflow of the student's (`github-actions[bot]`), is an
+ * account of type "Bot" too, and can use the same subject.
  *
- *   * `createBranchAndCommit` builds the sync commit with the Git Database API
- *     (`POST /git/blobs` -> `POST /git/trees` -> `POST /git/commits`) and passes no
- *     `author`, no `committer` and no `signature`. GitHub fills both identities from the
- *     installation token, so the committer is the App's own `<slug>[bot]` account, an
- *     account of type "Bot", and the commit is UNSIGNED. Requiring `web-flow` or
- *     `verified` here would reject every commit this sync has ever written, refuse every
- *     branch reset, and leave the repository permanently unsyncable.
- *   * Anything GitHub builds on our behalf (the merge API, the Contents API) is committed
- *     by GitHub's own `web-flow` account and IS signed with GitHub's key.
+ * Both engines leave the App as author and committer, on an unsigned commit: REST through the Git Database API, which
+ * takes both from the installation token, and git through the bot's noreply address. So a signature can't be required.
+ * GitHub's own `web-flow` account commits what the web editor and the merge API build, and a sync never writes to its
+ * branch through those.
  *
- * Checking the committer by TYPE rather than by login is what makes the first shape work on
- * any deployment: the App's login differs everywhere this chart is installed, and hardcoding
- * one would be wrong on GitHub Enterprise Server. A student's amend gives a committer of
- * type "User", so it is still rejected. A different bot's commit would have to also carry
- * our anchored, sha-qualified subject to pass, which Dependabot and friends do not.
- *
- * Anything unreadable is unsafe, matching this module's stance that a check we cannot make
- * is not a check that passed. The failure direction is a refused reset, which is loud, and
- * never a deleted commit, which is not.
+ * Anything unreadable, the App's slug included, is unsafe: a check we cannot make is not a check that passed. The
+ * failure direction is a refused reset, which is loud, and never a deleted commit, which is not.
  */
-export function isOurSyncCommit(commit: SyncBranchCommit): boolean {
-  if (commit.authorType !== "Bot") return false;
-  if (!SYNC_COMMIT_SUBJECT_RE.test(commit.subject.trim())) return false;
-  // GitHub built it: its own account, its own signature.
-  if (commit.committerLogin === GITHUB_API_COMMITTER_LOGIN && commit.verified === true) return true;
-  // We built it with the Git Database API: committed by the App, unsigned.
-  return commit.committerType === "Bot";
+export function isOurSyncCommit(commit: SyncBranchCommit, appSlug: string | undefined): boolean {
+  return (
+    SYNC_COMMIT_SUBJECT_RE.test(commit.subject.trim()) &&
+    isAppBotLogin(commit.authorLogin, appSlug) &&
+    isAppBotLogin(commit.committerLogin, appSlug)
+  );
+}
+
+/** Names the commits that `isOurSyncCommit` rejects, for the error about them. */
+export function describeForeignCommits(commits: readonly SyncBranchCommit[], appSlug: string | undefined): string[] {
+  return commits
+    .filter((commit) => !isOurSyncCommit(commit, appSlug))
+    .map(
+      (commit) =>
+        `${commit.subject} (author: ${commit.authorLogin ?? "unattributed"} [${commit.authorType ?? "unattributed"}], ` +
+        `committer: ${commit.committerLogin ?? "unattributed"} [${commit.committerType ?? "unattributed"}], ` +
+        `verified: ${commit.verified === true})`
+    );
 }
 
 /**
@@ -583,8 +604,8 @@ export function isOurSyncCommit(commit: SyncBranchCommit): boolean {
  * it. That is fine while every commit is one of ours, and destroys a student's conflict
  * resolution as soon as it is not.
  */
-export function isSyncBranchSafeToReset(commits: readonly SyncBranchCommit[]): boolean {
-  return commits.every(isOurSyncCommit);
+export function isSyncBranchSafeToReset(commits: readonly SyncBranchCommit[], appSlug: string | undefined): boolean {
+  return commits.every((commit) => isOurSyncCommit(commit, appSlug));
 }
 
 const REASON_TEXT: Record<UnresolvedReason, string> = {

@@ -18,6 +18,8 @@
  * - `invalid_sync_input`: a repo name, SHA, branch, path or identity failed validation. Nothing was
  *   spawned. Terminal.
  * - `file_too_large`: GitHub refused the push with `GH001` (a file over 100 MB). Terminal.
+ * - `protected_branch`: the server's branch rules refused the push (GitHub `GH006`/`GH013`, or a
+ *   Forgejo protected branch). Retryable by default; seeding catches it and opens a pull request.
  * - `lease_rejected`: `--force-with-lease` lost the race, or the server refused the ref update.
  *   Retryable: the next attempt re-reads the branch head.
  * - `unfetchable`: the remote refused to serve a SHA (`not our ref`, unadvertised object). Whether
@@ -44,8 +46,9 @@
  *   kill could not reach the helpers git starts (see `assertGitRuntime`).
  * - `spawn_failed`: the child could not be started (git missing, or the cwd is gone).
  * - `git_failed`: a non-zero exit that matched none of the above.
- * - `student_repo_has_no_main`: the student repo has no `refs/heads/main` (it is empty, or its
- *   default branch has another name). Raised by the engine, not by `runGit`. Terminal (§5.2).
+ * - `student_repo_has_no_main`: the student repo doesn't have its default branch, whatever its name
+ *   (it is empty), or GitHub names none. Raised by the engine and the sync entry, not by `runGit`.
+ *   Terminal (§5.2).
  * - `non_utf8_path`: the handout diff names a path that is not valid UTF-8, which cannot pass
  *   through JS strings unchanged. Raised by the engine. Terminal (§5.3).
  * - `reset_check_mismatch`: the branch-safety check approved a different sync-branch head than
@@ -53,12 +56,13 @@
  *   would overwrite. Raised by the engine before any push. Retryable: the next attempt re-reads
  *   the head and re-runs the check.
  * - `branch_moved_before_pr`: GitHub refused the sync PR with "No commits between", but the commit
- *   this job pushed is not in `main`, so the branch was moved (typically reset to `main`) after the
- *   push. Raised by the sync entry, not by `runGit`. Retryable: the next attempt pushes again.
+ *   this job pushed is not in the default branch, so the sync branch was moved (typically reset to
+ *   the default branch) after the push. Or the PR merges into another branch than the default one. Raised by the sync entry, not by `runGit`. Retryable: the next attempt pushes again.
  */
 export type GitFailureKind =
   | "invalid_sync_input"
   | "file_too_large"
+  | "protected_branch"
   | "lease_rejected"
   | "unfetchable"
   | "network"

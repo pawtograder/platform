@@ -416,10 +416,12 @@ jobs:
   #
   # Included in `deploy-staging.needs` with a conditional gate in `deploy-staging`:
   # while `handoutSyncWorker.enabled` is false in values-staging.yaml, a flaky
-  # Alpine/Deno fetch here does NOT block staging deploys or chart releases. Once
+  # Alpine/Deno fetch here does NOT block staging deploys. Once
   # `handoutSyncWorker.enabled` is flipped to true in values-staging.yaml,
   # `deploy-staging` automatically refuses to roll out unless this job succeeded
-  # for the same tag. Not in `publish-chart`'s `needs`.
+  # for the same tag. `publish-chart` applies the same rule to the chart defaults
+  # and every shipped overlay; values-prod.yaml enables the worker, so a chart
+  # release needs this image.
   build-handout-sync-worker:
     needs: meta
     runs-on: pawtograder-ci
@@ -699,11 +701,35 @@ jobs:
     # by tag only, so it's fine to publish the chart without a same-tag
     # web image; consumers of the chart override web.image.tag to a
     # workflow_dispatch-built image keyed to their environment.
-    needs: [meta, build-edge-functions, build-migrations, build-backup, build-coder-workspace]
-    if: needs.meta.outputs.is_tag == 'true'
+    needs:
+      [meta, build-edge-functions, build-migrations, build-backup, build-coder-workspace, build-handout-sync-worker]
+    # always(): whether the worker's image is required is decided by the gate step.
+    if: >-
+      always() &&
+      needs.meta.result == 'success' &&
+      needs.meta.outputs.is_tag == 'true' &&
+      needs.build-edge-functions.result == 'success' &&
+      needs.build-migrations.result == 'success' &&
+      needs.build-backup.result == 'success' &&
+      needs.build-coder-workspace.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+
+      - name: Gate chart release on the handout-sync-worker image
+        env:
+          WORKER_BUILD_RESULT: ${{ needs.build-handout-sync-worker.result }}
+          WORKER_IMAGE_PUBLISHED: ${{ needs.build-handout-sync-worker.outputs.published }}
+        run: |
+          set -euo pipefail
+          enabled_in=$(awk 'FNR==1{s=0} /^[^ #]/{s=($1=="handoutSyncWorker:")} s && /^  enabled:/ && $2=="true"{print FILENAME}' \
+            charts/pawtograder/values.yaml charts/pawtograder/examples/*.yaml)
+          if [ -z "$enabled_in" ]; then
+            echo "No shipped values file enables handoutSyncWorker; its image is not required."
+          elif [ "$WORKER_BUILD_RESULT" != "success" ] || [ "$WORKER_IMAGE_PUBLISHED" != "true" ]; then
+            echo "::error::handoutSyncWorker is enabled in ${enabled_in//$'\n'/, }, but build-handout-sync-worker ended with result='$WORKER_BUILD_RESULT' published='$WORKER_IMAGE_PUBLISHED'; refusing to publish a chart whose worker image does not exist."
+            exit 1
+          fi
 
       - uses: azure/setup-helm@v4
         with:

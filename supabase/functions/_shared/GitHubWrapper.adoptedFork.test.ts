@@ -46,7 +46,7 @@ function gitHub(existing: Repo, source: Repo = {}) {
   return finalized;
 }
 
-const { createRepo, NonRetryableRepoError } = await import("./GitHubWrapper.ts");
+const { createRepo, createRepoWithProvenance, NonRetryableRepoError } = await import("./GitHubWrapper.ts");
 const forkB = () =>
   createRepo("org", "hw2-alice", "org/repo-B", {
     creation_method: "fork",
@@ -90,4 +90,76 @@ test("an answer that doesn't name the parent is an error to retry, and nothing i
       assertEquals(finalized, []);
     }
   }
+});
+
+/** Answers for GitHub: org/hw2-alice doesn't exist, and is made from org/handout. `trees` maps a commit to its tree. */
+function newRepository(trees: Record<string, string | undefined>) {
+  gitHub({}, {});
+  const existing = globalThis.fetch;
+  const commits: string[] = [];
+  const json = (data: unknown, status = 200) =>
+    Promise.resolve(new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } }));
+  globalThis.fetch = (input, init) => {
+    const { pathname } = new URL(input instanceof Request ? input.url : input);
+    if (pathname.endsWith("/generate") || pathname.endsWith("/forks")) return json({}, 201);
+    if (pathname === "/repos/org/hw2-alice") return json({ default_branch: "main", size: 1 });
+    if (pathname === "/repos/org/handout") return json({ default_branch: "main", allow_forking: true });
+    const commit = pathname.match(/^\/repos\/(.+)\/git\/commits\/(.+)$/);
+    if (commit) {
+      commits.push(`${commit[1]}@${commit[2]}`);
+      const tree = trees[commit[2]];
+      return tree ? json({ sha: commit[2], tree: { sha: tree } }) : json({ message: "Not Found" }, 404);
+    }
+    return existing(input, init);
+  };
+  return commits;
+}
+const create = (template: string, handout?: { repository: string | null; sha: string | null }) =>
+  createRepoWithProvenance("org", "hw2-alice", template, {
+    branch_protection: { blockForcePush: false, requirePullRequest: false, requiredReviewers: 0 },
+    handout
+  });
+const HANDOUT = { repository: "org/handout", sha: "handout-sha" };
+
+test("a new repository with the handout's tree is verified", async () => {
+  const commits = newRepository({ "existing-sha": "tree-1", "handout-sha": "tree-1" });
+  assertEquals(await create("org/handout", HANDOUT), {
+    headSha: "existing-sha",
+    freshlyCreated: true,
+    verifiedHandoutSha: "handout-sha"
+  });
+  assertEquals(commits.sort(), ["org/handout@handout-sha", "org/hw2-alice@existing-sha"]);
+});
+
+test("a new repository with another tree, or one that can't be compared, is not verified", async () => {
+  for (const trees of [
+    // The template changed while GitHub copied it.
+    { "existing-sha": "tree-2", "handout-sha": "tree-1" },
+    { "existing-sha": "tree-1" }
+  ]) {
+    newRepository(trees);
+    assertEquals(await create("org/handout", HANDOUT), {
+      headSha: "existing-sha",
+      freshlyCreated: true,
+      verifiedHandoutSha: null
+    });
+  }
+});
+
+test("a repository made from something other than the handout is not compared", async () => {
+  const commits = newRepository({ "existing-sha": "tree-1", "handout-sha": "tree-1" });
+  for (const handout of [{ ...HANDOUT, repository: "org/other" }, { ...HANDOUT, sha: null }, undefined]) {
+    assertEquals((await create("org/handout", handout)).verifiedHandoutSha, null);
+  }
+  assertEquals(commits, []);
+});
+
+test("an adopted repository is never verified, even with the handout's tree", async () => {
+  gitHub({ fork: true, parent: { full_name: "org/repo-B" } });
+  const adopted = await createRepoWithProvenance("org", "hw2-alice", "org/repo-B", {
+    creation_method: "fork",
+    branch_protection: { blockForcePush: false, requirePullRequest: false, requiredReviewers: 0 },
+    handout: { repository: "org/repo-B", sha: "existing-sha" }
+  });
+  assertEquals(adopted, { headSha: "existing-sha", freshlyCreated: false, verifiedHandoutSha: null });
 });

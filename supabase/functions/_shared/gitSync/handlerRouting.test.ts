@@ -31,10 +31,16 @@ type Query = { table: string; ops: Array<[string, unknown[]]> };
 type RpcCall = { name: string; args: Record<string, unknown> };
 
 interface FakeOptions {
-  /** What each named RPC answers. Unlisted RPCs answer `{ data: null, error: null }`. */
+  /** What each named RPC answers. Unlisted RPCs answer `{ data: null, error: null }`, and the lease is free. */
   rpcAnswers?: Record<string, { data: unknown; error: unknown }>;
   /** Whether a guarded `repositories` update matches its row. False makes the job lose the race. */
   updatesApply?: boolean;
+  /** Called when the job's in_progress marker is written. */
+  onMarker?: () => void;
+  args?: Record<string, unknown>;
+  retryCount?: number;
+  /** The `sync_data` of the repository's row when the job starts. */
+  syncData?: Record<string, unknown>;
 }
 
 const GIT_PATH_READ = "class_id";
@@ -64,12 +70,13 @@ function fakeSupabase(toSha: string, options: FakeOptions = {}) {
           synced_handout_sha: null,
           synced_repo_sha: null,
           desired_handout_sha: toSha,
-          sync_data: {},
+          sync_data: options.syncData ?? {},
           assignments: { latest_template_sha: toSha }
         },
         error: null
       };
     }
+    if (isUpdate) options.onMarker?.();
     if (isUpdate) return { data: options.updatesApply === false ? [] : [{ id: 1 }], error: null };
     return { data: null, error: null };
   };
@@ -94,7 +101,8 @@ function fakeSupabase(toSha: string, options: FakeOptions = {}) {
   };
   const rpc = (name: string, args: Record<string, unknown> = {}) => {
     rpcs.push({ name, args });
-    return Promise.resolve(options.rpcAnswers?.[name] ?? { data: null, error: null });
+    const leased = name === "acquire_repository_git_lease" ? true : null;
+    return Promise.resolve(options.rpcAnswers?.[name] ?? { data: leased, error: null });
   };
   const client = { from: builder, rpc, schema: () => ({ from: builder, rpc }) };
   return { client, queries, rpcs };
@@ -132,10 +140,11 @@ async function runWithQueue(
           template_repo: "org/handout",
           from_sha: null,
           to_sha: toSha,
-          assignment_title: "hw"
+          assignment_title: "hw",
+          ...options.args
         },
         class_id: 9,
-        retry_count: 0,
+        retry_count: options.retryCount ?? 0,
         ...(options.shadow ? { shadow: true } : {})
       },
       {
@@ -368,3 +377,319 @@ Deno.test({
     assertEquals(named(rpcs, "handout_worker_ack"), []);
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// The repository's git lease
+// ---------------------------------------------------------------------------------------------
+
+for (const queue of ["handout_sync", "async_calls"]) {
+  Deno.test({
+    name: `${queue}: a sync takes the lease before its first write and releases it, whatever happens`,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      const { rpcs, reachedEngine } = await runWithQueue(queue, { read_ct: READ_CT, max_read_ct: 5 });
+      assert(reachedEngine);
+      const [acquire] = named(rpcs, "acquire_repository_git_lease");
+      const [release] = named(rpcs, "release_repository_git_lease");
+      assertEquals([acquire.args.p_repository_id, acquire.args.p_operation], [1, "sync_repo_to_handout"]);
+      assertEquals(release.args, { p_repository_id: 1, p_owner_token: acquire.args.p_owner_token });
+    }
+  });
+
+  Deno.test({
+    name: `${queue}: a busy repository requeues soon, spends no retry, and writes nothing`,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      const { rpcs, queries, returned, fetched } = await runWithQueue(
+        queue,
+        { read_ct: READ_CT, max_read_ct: 5 },
+        { rpcAnswers: { acquire_repository_git_lease: { data: false, error: null } } }
+      );
+      const claimed = queue === "handout_sync";
+      const [requeue] = named(rpcs, claimed ? "handout_worker_requeue" : "send");
+      const delay = (claimed ? requeue.args.p_delay : requeue.args.sleep_seconds) as number;
+      assert(delay >= 10 && delay <= 30, `delay ${delay}`);
+      const message = (claimed ? requeue.args.p_message : requeue.args.message) as { retry_count?: number };
+      assertEquals(message.retry_count ?? 0, 0);
+      assertEquals(
+        queries.filter((q) => q.table === "repositories" && q.ops.some(([op]) => op === "update")),
+        []
+      );
+      assertEquals(
+        rpcs.filter((r) => /circuit/.test(r.name) && !r.name.startsWith("get_")),
+        [],
+        "a busy repository opens no circuit"
+      );
+      assertEquals([returned, fetched], [false, []]);
+    }
+  });
+}
+
+/** Runs any envelope against the fake client. `rows` answers `repositories` reads. */
+async function process(method: string, args: Record<string, unknown>, options: FakeOptions = {}, row: unknown = null) {
+  const { client, rpcs, queries } = fakeSupabase("1".repeat(40), options);
+  const from = client.from;
+  const query = (table: string): unknown => {
+    if (table !== "repositories" || row === null) return from(table);
+    const chain: Record<string, unknown> = {};
+    for (const op of ["select", "eq"]) chain[op] = () => chain;
+    chain.maybeSingle = () => Promise.resolve({ data: row, error: null });
+    return chain;
+  };
+  const returned = await processEnvelope(
+    { ...client, from: query } as unknown as Parameters<typeof processEnvelope>[0],
+    { method, args, class_id: 9, retry_count: 2 } as unknown as Parameters<typeof processEnvelope>[1],
+    { msg_id: 556, enqueued_at: new Date().toISOString(), read_ct: 1, queue_name: "async_calls" },
+    new Sentry.Scope()
+  );
+  return { rpcs, queries, returned };
+}
+
+Deno.test({
+  name: "async_calls: a repository seed is dead-lettered without running or checking a circuit",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const { rpcs, returned } = await process("seed_repo_from_source", { seed_job_id: 5 });
+    assertEquals(
+      named(rpcs, "send").map((r) => r.args.queue_name),
+      ["async_calls_dlq"]
+    );
+    assertEquals(named(rpcs, "archive").length, 1);
+    assertEquals([named(rpcs, "get_github_circuit"), named(rpcs, "acquire_repository_git_lease")], [[], []]);
+    assertEquals(returned, false);
+  }
+});
+
+Deno.test({
+  name: "async_calls: a permission sync waits for the job that holds the repository",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const { rpcs, returned } = await process(
+      "sync_repo_permissions",
+      { org: "org", repo: "student-a", courseSlug: "cs1", githubUsernames: ["former"] },
+      { rpcAnswers: { acquire_repository_git_lease: { data: false, error: null } } },
+      {
+        id: 7,
+        is_github_ready: true,
+        creation_error: null,
+        class_id: 9,
+        assignment_group_id: null,
+        profile_id: null,
+        assignment_groups: null
+      }
+    );
+    assertEquals(named(rpcs, "acquire_repository_git_lease")[0].args.p_repository_id, 7);
+    const [send] = named(rpcs, "send");
+    assertEquals(
+      [send.args.queue_name, (send.args.message as { retry_count: number }).retry_count],
+      ["async_calls", 2]
+    );
+    assertEquals(returned, false);
+  }
+});
+
+Deno.test({
+  name: "async_calls: a permission sync of a parked repository removes access before it is dead-lettered",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const env = {
+      PAWTOGRADER_GITHUB_STUB: "1",
+      SUPABASE_URL: "http://supabase.test",
+      SUPABASE_SERVICE_ROLE_KEY: "key"
+    };
+    const before = Object.keys(env).map((name) => [name, Deno.env.get(name)] as const);
+    for (const [name, value] of Object.entries(env)) Deno.env.set(name, value);
+    const realFetch = globalThis.fetch;
+    // The stub records each call to GitHub with an insert.
+    const calls: { fn: string; args: { options: { removalsOnly?: boolean } } }[] = [];
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      if (request.url.includes("e2e_github_calls")) calls.push(await request.json());
+      return new Response(null, { status: 201 });
+    };
+    try {
+      for (const [creation_error, synced_repo_sha] of [
+        ["alice can't be verified", "head"],
+        ["the name belongs to another repository", null],
+        [null, null]
+      ]) {
+        const { rpcs } = await process(
+          "sync_repo_permissions",
+          { org: "org", repo: "student-a", courseSlug: "cs1", githubUsernames: ["former"] },
+          {},
+          {
+            id: 7,
+            is_github_ready: false,
+            synced_repo_sha,
+            creation_error,
+            class_id: 9,
+            assignment_group_id: null,
+            profile_id: null,
+            assignment_groups: null
+          }
+        );
+        const synced = calls.splice(0).map((call) => [call.fn, call.args.options.removalsOnly]);
+        const [send] = named(rpcs, "send");
+        if (creation_error) {
+          // Only a repository that Pawtograder is known to have made or adopted.
+          const removed = synced_repo_sha ? [["syncRepoPermissions", true]] : [];
+          assertEquals([synced, send.args.queue_name], [removed, "async_calls_dlq"]);
+        } else {
+          assertEquals([synced, send.args.queue_name], [[], "async_calls"], "it waits for the creation");
+        }
+      }
+    } finally {
+      globalThis.fetch = realFetch;
+      for (const [name, value] of before) {
+        if (value === undefined) Deno.env.delete(name);
+        else Deno.env.set(name, value);
+      }
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Recording what a sync delivered
+// ---------------------------------------------------------------------------------------------
+
+/** A sync that finishes: GitHub's own fork merge, answered by the E2E stub. */
+async function runForkMerge(options: FakeOptions = {}) {
+  const before = Deno.env.get("PAWTOGRADER_GITHUB_STUB");
+  Deno.env.set("PAWTOGRADER_GITHUB_STUB", "1");
+  try {
+    return await runWithQueue(
+      "handout_sync",
+      { read_ct: READ_CT, max_read_ct: 5 },
+      {
+        ...options,
+        args: { sync_strategy: "fork_merge_upstream", upstream_repo_full_name: "org/handout" }
+      }
+    );
+  } finally {
+    if (before === undefined) Deno.env.delete("PAWTOGRADER_GITHUB_STUB");
+    else Deno.env.set("PAWTOGRADER_GITHUB_STUB", before);
+  }
+}
+const rowUpdates = (queries: Query[]) =>
+  queries.filter((q) => q.table === "repositories" && q.ops.some(([op]) => op === "update"));
+
+Deno.test({
+  name: "a finished sync is recorded in one lease-checked call, matched against the revision the job started from",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const { rpcs, queries, returned } = await runForkMerge({
+      rpcAnswers: { update_repository_metadata_with_lease: { data: true, error: null } }
+    });
+    assertEquals(returned, true);
+    const writes = named(rpcs, "update_repository_metadata_with_lease");
+    assertEquals(writes.length, 1);
+    const { args } = writes[0];
+    assertEquals(args.p_owner_token, named(rpcs, "acquire_repository_git_lease")[0].args.p_owner_token);
+    assertEquals(
+      [args.p_check_expected_synced_handout_sha, args.p_expected_synced_handout_sha, args.p_expected_sync_msg_id],
+      [true, null, 555],
+      "a repository that never had a handout is matched as null"
+    );
+    assertEquals([args.p_synced_handout_sha, args.p_desired_handout_sha], ["1".repeat(40), "1".repeat(40)]);
+    assert(typeof args.p_synced_repo_sha === "string");
+    assertEquals((args.p_sync_data as { status: string }).status, "merged_via_fork_sync");
+    assertEquals("p_verified_handout_sha" in args, false, "GitHub didn't say it merged this revision");
+    assertEquals(rowUpdates(queries).length, 1, "only the in_progress marker is written to the row directly");
+  }
+});
+
+Deno.test({
+  name: "a fork merge whose default branch moved records no delivery and leaves the message for redelivery",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    Deno.env.set("PAWTOGRADER_GITHUB_STUB_MERGE_RESULT", "default_branch_moved");
+    try {
+      const { rpcs, queries, returned, gitPathRead } = await runForkMerge();
+      assertEquals([returned, gitPathRead], [false, false], "no engine runs after it");
+      assertEquals(named(rpcs, "update_repository_metadata_with_lease"), [], "nothing is recorded as delivered");
+      const last = rowUpdates(queries)
+        .at(-1)!
+        .ops.find(([op]) => op === "update")![1][0] as Record<string, unknown>;
+      const { status, error_kind } = last.sync_data as Record<string, unknown>;
+      assertEquals([Object.keys(last), status, error_kind], [["sync_data"], "error", "branch_moved_before_pr"]);
+      for (const name of [...UNCLAIMED, "handout_worker_ack", "handout_worker_requeue", "handout_worker_dead_letter"]) {
+        assertEquals(named(rpcs, name), [], `no ${name}`);
+      }
+      assertEquals(
+        rpcs.filter((r) => /circuit/.test(r.name) && !r.name.startsWith("get_")),
+        [],
+        "GitHub is not at fault"
+      );
+    } finally {
+      Deno.env.delete("PAWTOGRADER_GITHUB_STUB_MERGE_RESULT");
+    }
+  }
+});
+
+Deno.test({
+  name: "a running sync keeps the branch that the recorded pull request was judged for",
+  sanitizeOps: false,
+  sanitizeResources: false,
+  fn: async () => {
+    const syncData = { pr_number: 7, pr_state: "open", branch_name: "sync-to-abc1234", base_branch: "main" };
+    for (const unresolved_paths of [undefined, ["Main.java"]]) {
+      const { queries } = await runWithQueue("async_calls", {}, { syncData: { ...syncData, unresolved_paths } });
+      const written = rowUpdates(queries).map((q) => {
+        const [update] = q.ops.find(([op]) => op === "update")![1] as [{ sync_data: Record<string, unknown> }];
+        return [update.sync_data.status, update.sync_data.pr_number, update.sync_data.base_branch];
+      });
+      // The marker, and the failure that this harness ends the sync with. A retry reads either.
+      assertEquals(written, [
+        ["in_progress", 7, "main"],
+        ["error", 7, "main"]
+      ]);
+    }
+  }
+});
+
+for (const [label, retryCount, retired] of [
+  ["requeues", 0, "handout_worker_requeue"],
+  ["is dead-lettered once its retries run out", 5, "handout_worker_dead_letter"]
+] as const) {
+  Deno.test({
+    name: `a sync that loses its lease on the way reports no success and ${label}`,
+    sanitizeOps: false,
+    sanitizeResources: false,
+    fn: async () => {
+      const realNow = Date.now;
+      try {
+        const { rpcs, returned } = await runForkMerge({
+          retryCount,
+          // The lease runs out while the job works.
+          onMarker: () => (Date.now = () => realNow() + 10 * 60_000),
+          rpcAnswers: {
+            handout_worker_requeue: { data: "requeued", error: null },
+            handout_worker_dead_letter: { data: "dead_lettered", error: null }
+          }
+        });
+        assertEquals(returned, false);
+        assertEquals(named(rpcs, "update_repository_metadata_with_lease"), [], "nothing is recorded as delivered");
+        assertEquals(named(rpcs, retired).length, 1);
+        assertEquals(named(rpcs, "handout_worker_ack"), []);
+        assertEquals(
+          rpcs.filter((r) => /circuit/.test(r.name) && !r.name.startsWith("get_")),
+          [],
+          "GitHub is not at fault"
+        );
+        if (retryCount === 0) {
+          const message = named(rpcs, retired)[0].args.p_message as { retry_count: number };
+          assertEquals(message.retry_count, 1, "it costs a retry");
+        }
+      } finally {
+        Date.now = realNow;
+      }
+    }
+  });
+}

@@ -967,7 +967,7 @@ else
 fi
 for want in "automountServiceAccountToken: false" "readOnlyRootFilesystem: true" \
             "allowPrivilegeEscalation: false" "runAsNonRoot: true" "runAsUser: 10001" \
-            "type: RuntimeDefault" 'drop: ["ALL"]' "sizeLimit: 20Gi" "enableServiceLinks: false" \
+            "type: RuntimeDefault" 'drop: ["ALL"]' "sizeLimit: 32Gi" "enableServiceLinks: false" \
             "terminationGracePeriodSeconds: 300" "path: /healthz"; do
   assert_rendered_contains "worker renders: $want" "$HSW_T" "$want" "${HSW[@]}"
 done
@@ -995,20 +995,26 @@ assert_refused "worker refuses a shutdown wait as long as a job" \
 assert_refused "worker refuses a heartbeat that cannot miss a beat" \
   "must be at least 5 and at most half of visibilityTimeoutSeconds" \
   "${HSW[@]}" --set handoutSyncWorker.heartbeatSeconds=90
-assert_refused "worker refuses a size ceiling /work cannot hold twice" \
+assert_refused "worker refuses a size ceiling /work cannot hold three times" \
   "does not fit in the 40% of workSizeLimit=10Gi" \
   "${HSW[@]}" --set handoutSyncWorker.workSizeLimit=10Gi
-# Codex R1 (PR #1181). The budget is per in-flight job: concurrency x (student
-# repo + template) x maxRepoKib. The pre-fix check counted one job, so 8 jobs
-# passed against the 6 GiB a 20Gi /work leaves above a 70% eviction mark.
+# Codex R1 (PR #1181). The budget is per in-flight job, and a repository seed is
+# the largest: source, target, and handout objects with pack scratch, so
+# concurrency x 3 x maxRepoKib. Counting one job, or 2 x, must not come back.
 assert_refused "worker disk budget scales with concurrency" \
-  "handoutSyncWorker.concurrency=8 x 2 x maxRepoKib=2097152 (32768 MiB) does not fit" \
+  "handoutSyncWorker.concurrency=8 x 3 x maxRepoKib=2097152 (49152 MiB) does not fit" \
   "${HSW[@]}" --set handoutSyncWorker.concurrency=8
 assert_refused "worker disk budget refuses the old 70% mark at the shipped concurrency" \
-  "(8192 MiB) does not fit in the 30% of workSizeLimit=20Gi (6144 MiB)" \
+  "(12288 MiB) does not fit in the 30% of workSizeLimit=32Gi (9830 MiB)" \
   "${HSW[@]}" --set handoutSyncWorker.workEvictPercent=70
 assert_renders "worker disk budget: 8 jobs fit once /work is sized for them" \
-  "${HSW[@]}" --set handoutSyncWorker.concurrency=8 --set handoutSyncWorker.workSizeLimit=80Gi
+  "${HSW[@]}" --set handoutSyncWorker.concurrency=8 --set handoutSyncWorker.workSizeLimit=128Gi
+# 29Gi leaves 11878 MiB, which held 2 x (8192 MiB) but not 3 x; 31Gi leaves 12697.
+assert_refused "worker disk budget is 3 x maxRepoKib, not 2 x" \
+  "concurrency=2 x 3 x maxRepoKib=2097152 (12288 MiB) does not fit in the 40% of workSizeLimit=29Gi (11878 MiB)" \
+  "${HSW[@]}" --set handoutSyncWorker.workSizeLimit=29Gi
+assert_renders "worker disk budget: a /work just above 3 x maxRepoKib is accepted" \
+  "${HSW[@]}" --set handoutSyncWorker.workSizeLimit=31Gi
 # (The shipped examples are checked against it after MAINT_PROD_PINS, below.)
 assert_refused "worker refuses a floating image tag in production" \
   "handoutSyncWorker.image.tag=\"main-latest\" is a floating tag" \
@@ -1193,14 +1199,14 @@ assert_refused "empty /work usage ratio is refused, not defaulted" \
   "${HSW[@]}" "${MON[@]}" --set-string 'monitoring.prometheusRules.handoutSyncWorkUsageRatio='
 assert_refused "null /work usage ratio applies 0.85 default before eviction-mark check" \
   "handoutSyncWorkUsageRatio=0.85 is not above handoutSyncWorker.workEvictPercent (90%)" \
-  "${HSW[@]}" "${MON[@]}" --set handoutSyncWorker.workSizeLimit=80Gi \
+  "${HSW[@]}" "${MON[@]}" --set handoutSyncWorker.workSizeLimit=128Gi \
   --set handoutSyncWorker.workEvictPercent=90 \
   --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=null
 assert_rendered_contains "null /work usage ratio defaults to 0.85 with default eviction mark" \
   templates/prometheus-rules.yaml '}) > 0.85' \
   "${HSW[@]}" "${MON[@]}" --set monitoring.prometheusRules.handoutSyncWorkUsageRatio=null
 assert_rendered_contains "worker ephemeral-storage request is derived from /work + /tmp" "$HSW_T" \
-  "ephemeral-storage: 20736Mi" "${HSW[@]}"
+  "ephemeral-storage: 33024Mi" "${HSW[@]}"
 assert_refused "a hand-set ephemeral-storage request is refused" \
   "resources.requests.ephemeral-storage is computed by the chart" \
   "${HSW[@]}" --set 'handoutSyncWorker.resources.requests.ephemeral-storage=5Gi'
@@ -3027,9 +3033,15 @@ fi
 
 # Codex R1 (PR #1181): the shipped overlays, with the worker on, must pass the
 # worker's concurrency-scaled disk budget (templates/handout-sync-worker.yaml).
-for vf in values-staging.yaml values-prod.yaml; do
-  pins=(); [ "$vf" = values-prod.yaml ] && pins=("${MAINT_PROD_PINS[@]}")
-  if helm template pawtograder "$CHART" -n pawtograder-prod -f "$CHART/examples/$vf" "${pins[@]}" \
+for vf in values-staging.yaml values-prod.yaml values-prod-noeso.yaml values-preview.yaml \
+          values-forgejo-coder.yaml values-tartangrader.yaml; do
+  pins=(); layers=(-f "$CHART/examples/$vf")
+  case "$vf" in
+    values-prod.yaml|values-prod-noeso.yaml) pins=("${MAINT_PROD_PINS[@]}") ;;
+    # A branding skin: it is only ever layered on an environment's overlay.
+    values-tartangrader.yaml) layers=(-f "$CHART/examples/values-staging.yaml" "${layers[@]}") ;;
+  esac
+  if helm template pawtograder "$CHART" -n pawtograder-prod "${layers[@]}" "${pins[@]}" \
       --set handoutSyncWorker.enabled=true --show-only "$HSW_T" >"$OUTFILE" 2>"$ERRFILE" \
      && grep -q 'name: HANDOUT_SYNC_CONCURRENCY' "$OUTFILE"; then
     echo "ok   [shipped examples/$vf passes the worker disk budget]"
@@ -3134,6 +3146,60 @@ WS_NS=(--set coderBootstrap.workspaceNamespace=pawtograder-ws
   --set 'coder.coder.serviceAccount.workspaceNamespaces[0].workspacePerms=true')
 
 apps_has "apps: the shipped overlay renders" yes "kind: Deployment"
+
+# The git worker on Forgejo (#1278). The forgejo-coder overlay is the one that enables Forgejo.
+# apps_block: like apps_has, but matches across lines, with every run of whitespace as one space.
+apps_block() {
+  local label="$1" expect="$2" want="$3" flat; shift 3
+  if ! apps "$@" >"$OUTFILE"; then
+    echo "FAIL [$label]: render was REFUSED but should have succeeded"
+    echo "       got: $(grep -oiE 'Error:.*' "$ERRFILE" | head -1)"; FAILED=1; return
+  fi
+  flat="$(tr -s ' \n' ' ' <"$OUTFILE")"
+  if [[ "$flat" == *"$want"* ]]; then
+    if [ "$expect" = yes ]; then echo "ok   [$label]"; else echo "FAIL [$label]: rendered, but contains: $want"; FAILED=1; fi
+  else
+    if [ "$expect" = no ]; then echo "ok   [$label]"; else echo "FAIL [$label]: rendered, but missing: $want"; FAILED=1; fi
+  fi
+}
+FJ_W=(--set handoutSyncWorker.enabled=true --show-only "$HSW_T")
+FJ_NP=(--set handoutSyncWorker.enabled=true --show-only "$HSW_NP")
+FJ_CNP=("${FJ_NP[@]}" --set handoutSyncWorker.networkPolicy.cilium.enabled=true)
+apps_block "forgejo on: the worker gets FORGEJO_INTERNAL_URL" yes \
+  '- name: FORGEJO_INTERNAL_URL value: "http://pawtograder-forgejo-http:3000"' "${FJ_W[@]}"
+apps_has "forgejo on: --allow-net adds exactly the Forgejo Service" yes \
+  '"--allow-net=pawtograder-kong:8000,api.github.com:443,0.0.0.0:9464,pawtograder-forgejo-http:3000"' \
+  "${FJ_W[@]}" --set redis.provider=none
+for key in FORGEJO_WORKER_USERNAME FORGEJO_WORKER_TOKEN; do
+  apps_block "forgejo on: $key is one allowlisted, optional Secret key" yes \
+    "- name: $key valueFrom: secretKeyRef: name: pawtograder-forgejo-git-worker key: $key optional: true" \
+    "${FJ_W[@]}" --set handoutSyncWorker.secretSources.forgejo=pawtograder-forgejo-git-worker
+done
+apps_has "forgejo on: the worker has no site-admin credentials by default" no "name: FORGEJO_ADMIN_" "${FJ_W[@]}"
+apps_has "forgejo on: the admin fallback is off by default" no "name: FORGEJO_WORKER_USE_ADMIN" "${FJ_W[@]}"
+apps_block "forgejo on: useAdmin opts in to the admin fallback" yes \
+  '- name: FORGEJO_WORKER_USE_ADMIN value: "true" - name: FORGEJO_ADMIN_USERNAME valueFrom:' \
+  "${FJ_W[@]}" --set handoutSyncWorker.forgejo.useAdmin=true
+apps_has "forgejo on: the edge functions never get the worker's token" no "name: FORGEJO_WORKER_TOKEN" \
+  --show-only templates/edge-functions.yaml
+apps_has "forgejo on: the edge functions get the worker's username" yes "name: FORGEJO_WORKER_USERNAME" \
+  --show-only templates/edge-functions.yaml
+apps_block "forgejo on: plain egress admits this release's Forgejo by name and instance" yes \
+  '- podSelector: matchLabels: app.kubernetes.io/instance: pawtograder app.kubernetes.io/name: forgejo ports: - { port: 3000, protocol: TCP }' \
+  "${FJ_NP[@]}"
+apps_block "forgejo on: cilium egress admits this release's Forgejo by name and instance" yes \
+  'app.kubernetes.io/instance: "pawtograder" app.kubernetes.io/name: "forgejo" toPorts: - ports: - { port: "3000", protocol: TCP }' \
+  "${FJ_CNP[@]}"
+apps_refused "forgejo on: extraEnv cannot replace a chart-managed FORGEJO_ variable" \
+  "FORGEJO_INTERNAL_URL" --set handoutSyncWorker.enabled=true \
+  --set 'handoutSyncWorker.extraEnv[0].name=FORGEJO_INTERNAL_URL' \
+  --set 'handoutSyncWorker.extraEnv[0].value=http://elsewhere.example'
+# Forgejo off (BASE), including with useAdmin left on: nothing may be left behind.
+assert_rendered_lacks "forgejo off: no FORGEJO_ env on the worker" "$HSW_T" "name: FORGEJO_" \
+  "${HSW[@]}" --set handoutSyncWorker.forgejo.useAdmin=true
+assert_rendered_lacks "forgejo off: no Forgejo host in --allow-net" "$HSW_T" "forgejo-http" "${HSW[@]}"
+assert_rendered_lacks "forgejo off: no Forgejo egress in the plain policy" "$HSW_NP" ": forgejo" "${HSW[@]}"
+assert_rendered_lacks "forgejo off: no Forgejo egress in the cilium policy" "$HSW_NP" ': "forgejo"' "${HSW_CILIUM[@]}"
 apps_refused "apps: Coder token rotation needs its Secret in envFromSecrets" \
   "pawtograder-coder-api in edgeFunctions.envFromSecrets" --set coderTokenRotation.enabled=true
 apps_has "apps: Coder token rotation may restart only the functions Deployments" yes \

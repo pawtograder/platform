@@ -17,7 +17,9 @@ const FUNCTIONS = [
   "workspace-status",
   "forgejo-repo-webhook",
   "autograder-create-submission",
-  "autograder-submit-feedback"
+  "autograder-submit-feedback",
+  // Last, so the ports above keep their numbers. It creates each class org's pawtograder-git-worker team.
+  "forgejo-reconciler"
 ];
 
 const root = Deno.env.get("FUNCTIONS_DIR") ?? "/supabase/functions";

@@ -153,9 +153,24 @@ function makeFunctionReturnColumnsNullable(content: string) {
 // Arguments of a function that callers may pass as NULL. The generator types every argument as non-null, and one
 // without a default as required, whatever the SQL accepts.
 const NULLABLE_FUNCTION_ARGS: Record<string, string[]> = {
+  acquire_repository_git_lease: ["p_seed_job_id"], // NULL when the lease is not for a seed job
   apply_autograder_solution_config: ["p_autograder_points"], // NULL leaves the points as they are
   commit_assignment_solution_repo: ["p_autograder_points", "p_config"], // NULL when the solution repo has no config
-  instructor_move_student_between_groups: ["p_old_group_id", "p_new_group_id"] // NULL is "in no group"
+  instructor_move_student_between_groups: ["p_old_group_id", "p_new_group_id"], // NULL is "in no group"
+  // NULL leaves the column as it is. For the p_expected_ shas it is a value to expect.
+  update_repository_metadata_with_lease: [
+    "p_desired_handout_sha",
+    "p_expected_desired_handout_sha",
+    "p_expected_sync_msg_id",
+    "p_expected_synced_handout_sha",
+    "p_expected_synced_repo_sha",
+    "p_sync_block_reason",
+    "p_sync_blocked_at",
+    "p_sync_data",
+    "p_synced_handout_sha",
+    "p_synced_repo_sha",
+    "p_verified_handout_sha"
+  ]
 };
 
 const FUNCTIONS_SECTION_PATTERN = /^\s{4}Functions:\s\{$/;

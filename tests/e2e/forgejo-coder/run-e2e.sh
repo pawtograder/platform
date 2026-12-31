@@ -12,6 +12,7 @@ export PAW_PORT="${PAW_PORT:-3300}"
 export FORGEJO_PORT="${FORGEJO_PORT:-3100}"
 export CODER_PORT="${CODER_PORT:-7080}"
 export FUNCTIONS_PORT="${FUNCTIONS_PORT:-3150}"
+export GIT_WORKER_PORT="${GIT_WORKER_PORT:-3190}"
 PAW_BASE_URL="http://127.0.0.1:${PAW_PORT}"
 FORGEJO_BASE_URL="http://127.0.0.1:${FORGEJO_PORT}"
 CODER_BASE_URL="http://127.0.0.1:${CODER_PORT}"
@@ -51,7 +52,7 @@ TOOL_PID=""
 cleanup() {
   if [ "${KEEP_UP:-}" != "1" ]; then
     [ -n "$TOOL_PID" ] && kill -- "-$TOOL_PID" 2>/dev/null || true
-    for s in forgejo coder functions workspace; do $COMPOSE logs --no-color "$s" >"$LOGS/$s.log" 2>&1 || true; done
+    for s in forgejo coder functions git-worker workspace; do $COMPOSE logs --no-color "$s" >"$LOGS/$s.log" 2>&1 || true; done
     rm -rf "$LOGS/agents"
     $COMPOSE cp workspace:/agents "$LOGS/agents" >/dev/null 2>&1 || true
     $COMPOSE down -v >/dev/null 2>&1 || true
@@ -186,10 +187,24 @@ export CODER_API_TOKEN="$(curl -fsS -X POST "$CODER_BASE_URL/api/v2/users/me/key
 log "Starting the edge functions the cloud workspaces journey reaches"
 export FORGEJO_ADMIN_USER FORGEJO_ADMIN_PASSWORD SOURCE_ID
 export FORGEJO_WEBHOOK_SECRET="forgejo-e2e-webhook-secret"
+export EDGE_FUNCTION_SECRET="${EDGE_FUNCTION_SECRET:-forgejo-e2e-edge-secret}"
+# The git worker's own account, not a site admin. Exported, so the specs' reconciler passes put it in each
+# class org's pawtograder-git-worker team.
+export FORGEJO_WORKER_USERNAME=pawtograder-git-worker
+$FJ user create --username "$FORGEJO_WORKER_USERNAME" --random-password \
+  --email git-worker@forgejo.e2e.test --must-change-password=false >/dev/null 2>&1 || true
+export FORGEJO_WORKER_TOKEN="$($FJ user generate-access-token --username "$FORGEJO_WORKER_USERNAME" \
+  --token-name "e2e-$(date +%s)" --scopes write:repository,read:organization --raw | tr -d '\r\n')"
+[ -n "$FORGEJO_WORKER_TOKEN" ] || { echo "ERROR: couldn't mint the git worker's Forgejo token"; exit 1; }
 E2E_KEY="$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null)"
 export E2E_GITHUB_PRIVATE_KEY_STRING="$(printf '%s\n' "$E2E_KEY" | awk 'BEGIN{ORS=""} {printf "%s\\n", $0}')"
 $COMPOSE up -d --force-recreate --no-deps functions
 wait_for "$FUNCTIONS_BASE_URL/health" 90 "Edge functions" || { $COMPOSE logs --no-color --tail 60 functions; exit 1; }
+
+log "Starting the git worker"
+$COMPOSE build git-worker >"$LOGS/git-worker-build.log" 2>&1 || { tail -40 "$LOGS/git-worker-build.log"; exit 1; }
+$COMPOSE up -d --force-recreate --no-deps git-worker
+wait_for "http://127.0.0.1:$GIT_WORKER_PORT/healthz" 30 "Git worker" || { $COMPOSE logs --no-color --tail 60 git-worker; exit 1; }
 
 if [ "${SKIP_TOOL:-}" != "1" ]; then
   if port_in_use "$PAW_PORT"; then

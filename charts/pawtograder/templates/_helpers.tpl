@@ -400,6 +400,16 @@ true
 {{- .Values.forgejo.gitea.admin.existingSecret | default (printf "%s-forgejo-admin" .Release.Name) -}}
 {{- end -}}
 
+{{/* Forgejo's Service as the release's own pods reach it. */}}
+{{- define "pawtograder.forgejo.internalHost" -}}
+{{- printf "%s:%v" (include "pawtograder.forgejo.http" .) (include "pawtograder.forgejo.servicePort" .) -}}
+{{- end -}}
+
+{{/* The Secret with the git worker's Forgejo account. The edge functions read its username too. */}}
+{{- define "pawtograder.forgejo.gitWorkerSecret" -}}
+{{- .Values.handoutSyncWorker.secretSources.forgejo | default .Values.secrets.names.edgeFunctions -}}
+{{- end -}}
+
 {{/* Not `default`: it would read 0 as unset. */}}
 {{- define "pawtograder.forgejo.authSourceId" -}}
 {{- $id := .Values.forgejo.authSourceId -}}

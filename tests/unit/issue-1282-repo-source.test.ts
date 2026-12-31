@@ -23,9 +23,8 @@ const {
   resolveGroupRepoStrategy,
   resolveStudentRepoStrategy
 } = jest.requireActual("@/supabase/functions/_shared/assignmentRepoSource");
-const { isReadyForPermissionSync, syncAuthoritativeGroupRepoPermissions } = jest.requireActual(
-  "@/supabase/functions/_shared/repoPermissionUsernames"
-);
+const { isReadyForPermissionSync, syncLeasedGroupRepoPermissions, syncLeasedIndividualRepoPermissions } =
+  jest.requireActual("@/supabase/functions/_shared/repoPermissionUsernames");
 const settledSummary = jest.requireActual("@/supabase/functions/_shared/settledSummary");
 
 /** Runs one top-level function of an edge function file, which Jest can't import because of its Deno imports. */
@@ -37,6 +36,9 @@ function load(path: string, name: string, context: object) {
     context
   );
 }
+
+/** What createRepoWithProvenance answers for a repository whose origin wasn't verified. */
+const CREATED = { headSha: "sha", freshlyCreated: true, verifiedHandoutSha: null };
 
 type Row = Record<string, unknown>;
 /** Answers a query with the rows that match its `eq` filters. Other filters are ignored. */
@@ -53,11 +55,22 @@ function query(rows: Row[], inserted: Row[]) {
       rows = [{ id: 1 }];
       return chain;
     },
-    single: async () => ({ data: rows[0], error: null })
+    single: async () => ({ data: rows[0], error: null }),
+    maybeSingle: async () => ({ data: rows[0] ?? null, error: null })
   };
   for (const method of ["select", "not", "is", "in", "lte", "limit", "update"]) chain[method] = () => chain;
   return chain;
 }
+
+/** The `user_roles` row that says whose individual repositories are "profile"'s, for the permission syncs. */
+const OWNER = {
+  class_id: 1,
+  private_profile_id: "profile",
+  role: "student",
+  disabled: false,
+  github_org_confirmed: true,
+  users: { github_username: "alice" }
+};
 
 describe("Fix GitHub (github-user-sync)", () => {
   const fork = {
@@ -81,9 +94,11 @@ describe("Fix GitHub (github-user-sync)", () => {
     group?: string;
     sourceRepositories: Row[];
     onSync?: (group: Row) => void;
+    /** Runs when a repository's lease is asked for, with the student's row. */
+    onLease?: (owner: Row) => void;
     expectedErrors?: string[];
   }) {
-    const { assignment, group, sourceRepositories, onSync, expectedErrors = [] } = options;
+    const { assignment, group, sourceRepositories, onSync, onLease, expectedErrors = [] } = options;
     const inserted: Row[] = [];
     const events: unknown[] = [];
     const student = {
@@ -97,7 +112,7 @@ describe("Fix GitHub (github-user-sync)", () => {
       const chain = query(sourceRepositories, inserted);
       chain.update = (row: Row) => {
         events.push(row);
-        return query([{ id: 1 }], []);
+        return query([{ id: 1, is_github_ready: false }], []);
       };
       return chain;
     };
@@ -113,9 +128,7 @@ describe("Fix GitHub (github-user-sync)", () => {
       }
     };
     const enrollment = {
-      class_id: 1,
-      role: "student",
-      disabled: false,
+      ...OWNER,
       user_id: "user",
       classes,
       profiles: { id: "profile", repositories: [], assignment_groups_members: group ? [membership] : [] }
@@ -133,13 +146,14 @@ describe("Fix GitHub (github-user-sync)", () => {
               []
             ),
       rpc: async (name: string) => {
+        if (name === "acquire_repository_git_lease") onLease?.(enrollment);
         if (name === "mark_repository_github_ready") events.push("ready");
         return { data: true, error: null };
       }
     };
     const createRepo = jest.fn(async (..._args: unknown[]) => {
       events.push("created");
-      return "sha";
+      return CREATED;
     });
     const syncRepoPermissions = async (_org: string, _repo: string, _course: string, usernames: string[]) => {
       events.push(["synced", ...usernames]);
@@ -148,9 +162,10 @@ describe("Fix GitHub (github-user-sync)", () => {
     };
     const invoke = load("supabase/functions/github-user-sync/index.ts", "ensureAllReposExist", {
       getAdminSupabase: () => client,
-      getGitProvider: () => ({ createRepo, syncRepoPermissions }),
+      getGitProvider: () => ({ createRepoWithProvenance: createRepo, syncRepoPermissions }),
       isReadyForPermissionSync,
-      syncAuthoritativeGroupRepoPermissions,
+      syncLeasedGroupRepoPermissions,
+      syncLeasedIndividualRepoPermissions,
       markRepositoryReady,
       recordCreatedRepo,
       reinviteToOrgTeam: async () => true,
@@ -170,10 +185,10 @@ describe("Fix GitHub (github-user-sync)", () => {
     expect(errorMessages).toEqual(expectedErrors);
     return { created: createRepo.mock.calls.map((call) => call.slice(1, 4)), inserted, events };
   }
-  const forkOptions = {
+  const forkOptions = expect.objectContaining({
     creation_method: "fork",
     branch_protection: { blockForcePush: true, requirePullRequest: true, requiredReviewers: 0 }
-  };
+  });
   const groupRow = { assignment_id: 1, repository: "org/hw1-blue", assignment_groups: { name: "blue" } };
   const studentRow = { assignment_id: 1, repository: "org/hw1-alice", profile_id: "profile" };
 
@@ -228,6 +243,15 @@ describe("Fix GitHub (github-user-sync)", () => {
     expect(events.slice(2)).toEqual([["synced", "alice"], ["synced"]]);
   });
 
+  it("gives the repository to the login the student has once the lease is held (#1278)", async () => {
+    const { events } = await sync({
+      assignment: fork,
+      sourceRepositories: [studentRow],
+      onLease: (owner) => (owner.users = { github_username: "alice-renamed" })
+    });
+    expect(events.slice(2)).toEqual([["synced", "alice-renamed"], "ready"]);
+  });
+
   it("creates nothing, and no repositories row, when there is nothing to fork", async () => {
     const failed = { is_github_ready: false, creation_error: "failed" };
     for (const [group, sourceRepositories] of [
@@ -264,9 +288,10 @@ describe.each([
   const unfinished = { is_github_ready: false, synced_repo_sha: null, creation_error: null };
 
   /** Runs the repair for a student with one existing repository, and returns the collaborators it granted. */
-  async function grants(kind: "individual" | "group", state: Row) {
+  async function grants(kind: "individual" | "group", state: Row, onLease?: (owner: Row) => void) {
     const repo = {
       id: 5,
+      profile_id: kind === "individual" ? "profile" : null,
       assignment_id: 2,
       class_id: 1,
       git_provider: "github",
@@ -291,9 +316,7 @@ describe.each([
       assignment_groups: { id: 7, name: "blue", repo_slug: "blue", archived_at: null, repositories: [repo] }
     };
     const enrollment = {
-      class_id: 1,
-      role: "student",
-      disabled: false,
+      ...OWNER,
       user_id: "user",
       classes,
       profiles: {
@@ -313,7 +336,10 @@ describe.each([
     };
     const client = {
       from: (table: string) => query(tables[table], []),
-      rpc: async () => ({ data: true, error: null })
+      rpc: async (name: string) => {
+        if (name === "acquire_repository_git_lease") onLease?.(enrollment);
+        return { data: true, error: null };
+      }
     };
     const createRepo = jest.fn();
     const syncRepoPermissions = jest.fn(async (..._args: unknown[]) => ({
@@ -325,9 +351,10 @@ describe.each([
       createClient: () => client,
       Deno: { env: { get: () => "" } },
       REQUEST_SCOPED_AUTH_OPTIONS: {},
-      getGitProvider: () => ({ createRepo, syncRepoPermissions }),
+      getGitProvider: () => ({ createRepoWithProvenance: createRepo, syncRepoPermissions }),
       isReadyForPermissionSync,
-      syncAuthoritativeGroupRepoPermissions,
+      syncLeasedGroupRepoPermissions,
+      syncLeasedIndividualRepoPermissions,
       isServiceRoleRequest: () => true,
       isUserInOrg: async () => true,
       reinviteToOrgTeam: async () => true,
@@ -366,6 +393,17 @@ describe.each([
       expect(new Set(granted.flat())).toEqual(new Set(["alice"]));
     }
   });
+
+  it("gives a repository to the login the student has once the lease is held", async () => {
+    const rename = (owner: Row) => (owner.users = { github_username: "alice-renamed" });
+    const granted = await grants("individual", { ...unfinished, is_github_ready: true }, rename);
+    expect(granted).toEqual([["alice-renamed"]]);
+  });
+
+  it("removes a student who was disabled while the sync waited for the lease", async () => {
+    const disable = (owner: Row) => (owner.disabled = true);
+    expect(await grants("individual", { ...unfinished, is_github_ready: true }, disable)).toEqual([[]]);
+  });
 });
 
 const CREATE_ALL_REPOS = "supabase/functions/assignment-create-all-repos/index.ts";
@@ -377,22 +415,34 @@ describe("creating an assignment's missing repositories (assignment-create-all-r
     ["creates one whose row is still there", [{ id: 5 }], 1],
     ["creates nothing when the row was removed after it was read", [], 0]
   ])("%s", async (_label, rows, created) => {
-    const createRepo = jest.fn(async () => "sha");
+    const createRepo = jest.fn(async () => CREATED);
     const syncRepoPermissions = jest.fn(async () => ({ madeChanges: true }));
     const ensure = load(CREATE_ALL_REPOS, "ensureExistingRepoCreated", {
       github: { getRepo: () => Promise.reject(new Error("Not Found")), NonRetryableRepoError },
-      getGitProvider: () => ({ createRepo, syncRepoPermissions }),
+      getGitProvider: () => ({ createRepoWithProvenance: createRepo, syncRepoPermissions }),
       resolveRepoCreationStrategy,
       markRepositoryReady,
       recordCreatedRepo,
+      syncLeasedIndividualRepoPermissions,
       shouldSkipRealGithubForE2eFixture: () => false,
       Error,
       console: { log: jest.fn(), error: jest.fn() }
     });
     await ensure({
-      repo: { id: 5, repository: "org/hw1-alice", profiles: { user_roles: { users: { github_username: "alice" } } } },
+      courseId: 1,
+      repo: {
+        id: 5,
+        repository: "org/hw1-alice",
+        profile_id: "profile",
+        profiles: { user_roles: { users: { github_username: "alice" } } }
+      },
       assignment: { classes: { slug: "course" } },
-      adminSupabase: { from: () => query(rows, []), rpc: async () => ({ data: true, error: null }) },
+      adminSupabase: {
+        // A new row, so the filters on its state match.
+        from: (table: string) =>
+          query(table === "user_roles" ? [OWNER] : rows.map((row) => ({ ...row, is_github_ready: false })), []),
+        rpc: async () => ({ data: true, error: null })
+      },
       assignmentForStrategy: { id: 1, repo_mode: "template_only_staff", template_repo: "org/handout" },
       sourceAssignmentRepos: []
     });
@@ -406,9 +456,9 @@ describe("creating an assignment's missing repositories (assignment-create-all-r
     const ensure = load(CREATE_ALL_REPOS, "ensureExistingRepoCreated", {
       github: { getRepo: () => Promise.reject(new Error("Not Found")), NonRetryableRepoError },
       getGitProvider: () => ({
-        createRepo: async () => {
+        createRepoWithProvenance: async () => {
           events.push("created");
-          return "sha";
+          return CREATED;
         },
         syncRepoPermissions: () => {
           events.push("synced");
@@ -418,13 +468,15 @@ describe("creating an assignment's missing repositories (assignment-create-all-r
       resolveRepoCreationStrategy,
       markRepositoryReady,
       recordCreatedRepo,
+      syncLeasedIndividualRepoPermissions,
       shouldSkipRealGithubForE2eFixture: () => false,
       Error,
       Date,
       console: { log: jest.fn(), error: jest.fn() }
     });
-    const table = () => {
-      const chain = query([{ id: 5 }], []);
+    const table = (name: string) => {
+      if (name === "user_roles") return query([OWNER], []);
+      const chain = query([{ id: 5, is_github_ready: false }], []);
       chain.update = (row: Row) => {
         events.push(row);
         return chain;
@@ -433,22 +485,23 @@ describe("creating an assignment's missing repositories (assignment-create-all-r
     };
     const run = () =>
       ensure({
+        courseId: 1,
         repo: {
           id: 5,
           repository: "org/hw2-alice",
-          profile_id: "p",
+          profile_id: "profile",
           profiles: { user_roles: { users: { github_username: "alice" } } }
         },
         assignment: { classes: { slug: "course" } },
         adminSupabase: {
           from: table,
           rpc: async (name: string) => {
-            events.push(name);
+            if (!name.endsWith("_git_lease")) events.push(name);
             return { data: true, error: null };
           }
         },
         assignmentForStrategy: { id: 2, repo_mode: "fork_from_prior_assignment", source_assignment_id: 1 },
-        sourceAssignmentRepos: [{ repository: "org/hw1-alice", profile_id: "p", is_github_ready: true }]
+        sourceAssignmentRepos: [{ repository: "org/hw1-alice", profile_id: "profile", is_github_ready: true }]
       });
     const untilSync = [
       // Nothing about the upstream yet: the repository could still turn out to be a fork of something else.
@@ -459,11 +512,87 @@ describe("creating an assignment's missing repositories (assignment-create-all-r
     ];
     permissionSync.mockRejectedValueOnce(new Error("GitHub is down"));
     await expect(run()).rejects.toThrow("GitHub is down");
-    expect(events).toEqual(untilSync);
+    // The sync may have changed some collaborators before it failed, so another one is queued.
+    expect(events).toEqual([...untilSync, "enqueue_sync_repo_permissions_for_repo"]);
 
     events.length = 0;
     await run();
     expect(events).toEqual([...untilSync, "mark_repository_github_ready"]);
+  });
+});
+
+describe("creating a repository again that GitHub no longer has (#1278)", () => {
+  /** Runs the repair for a row that has a commit, and returns the row. `onCreate` runs while GitHub creates it. */
+  async function recreate(onCreate = (_row: Row) => {}) {
+    const row: Row = {
+      id: 5,
+      repository: "org/hw1-alice",
+      profile_id: "profile",
+      is_github_ready: true,
+      synced_repo_sha: "dead",
+      provisioning_base_sha: "dead",
+      verified_handout_sha: "dead-handout"
+    };
+    const from = (name: string) => {
+      if (name === "user_roles") return query([OWNER], []);
+      const chain = query([row], []);
+      // The filters are applied before the update, as in Postgres.
+      let patch: Row | undefined;
+      const filters: [string, unknown][] = [];
+      const filter = (column: string, value: unknown) => {
+        filters.push([column, value]);
+        return chain;
+      };
+      return Object.assign(chain, {
+        update: (values: Row) => {
+          patch = values;
+          return chain;
+        },
+        eq: filter,
+        is: filter,
+        then: (done: (result: unknown) => void) => {
+          const matches = filters.every(([column, value]) => row[column] === value);
+          if (matches && patch) Object.assign(row, patch);
+          done({ data: matches ? [{ id: 5 }] : [], error: null });
+        }
+      });
+    };
+    const ensure = load(CREATE_ALL_REPOS, "ensureExistingRepoCreated", {
+      github: { getRepo: () => Promise.reject(new Error("Not Found")), NonRetryableRepoError },
+      getGitProvider: () => ({
+        createRepoWithProvenance: async () => {
+          onCreate(row);
+          return CREATED;
+        },
+        syncRepoPermissions: async () => ({ madeChanges: true, removalsSkipped: false })
+      }),
+      resolveRepoCreationStrategy,
+      markRepositoryReady,
+      recordCreatedRepo,
+      syncLeasedIndividualRepoPermissions,
+      shouldSkipRealGithubForE2eFixture: () => false,
+      Error,
+      Date,
+      console: { log: jest.fn(), error: jest.fn() }
+    });
+    await ensure({
+      courseId: 1,
+      repo: { ...row, profiles: { user_roles: { users: { github_username: "alice" } } } },
+      assignment: { classes: { slug: "course" } },
+      adminSupabase: { from, rpc: async () => ({ data: true, error: null }) },
+      assignmentForStrategy: { id: 1, repo_mode: "template_only_staff", template_repo: "org/handout" },
+      sourceAssignmentRepos: []
+    });
+    return row;
+  }
+
+  it("replaces the commits of the repository that is gone", async () => {
+    expect(await recreate()).toMatchObject({ synced_repo_sha: "sha", verified_handout_sha: null });
+  });
+
+  it("keeps a commit that another job recorded meanwhile", async () => {
+    const row = await recreate((r) => Object.assign(r, { synced_repo_sha: "seed", verified_handout_sha: "h2" }));
+    expect(row).toMatchObject({ synced_repo_sha: "seed", verified_handout_sha: "h2" });
   });
 });
 
@@ -482,8 +611,15 @@ describe("a bulk run over repositories that exist on GitHub (#1278)", () => {
   async function runAll(
     row: Row,
     onGitHub: Row,
-    { head = true, duringSync = (_group: Row) => {}, beforeReady = (_group: Row) => {} } = {}
+    {
+      head = true,
+      onLease = (_group: Row, _owner: Row, _repo: Row) => {},
+      duringSync = (_group: Row) => {},
+      beforeReady = (_group: Row) => {},
+      enrollment = OWNER as Row
+    } = {}
   ) {
+    const owner: Row = { ...enrollment };
     const group: Row = { ...GROUP };
     const repo: Row = {
       id: 5,
@@ -514,6 +650,7 @@ describe("a bulk run over repositories that exist on GitHub (#1278)", () => {
         }
       ],
       assignment_groups: [group],
+      user_roles: [owner],
       repositories: [repo, { id: 1, assignment_id: 1, repository: "org/hw1-B", is_github_ready: true }]
     };
     const client = {
@@ -533,6 +670,8 @@ describe("a bulk run over repositories that exist on GitHub (#1278)", () => {
           is: (column: string) => {
             // The query for individual repositories. The other `is` filters are on the archived groups.
             if (column === "assignment_group_id") rows = rows.filter((r) => r[column] == null);
+            if (table === "repositories" && column === "assignment_groups.archived_at")
+              rows = rows.filter((r) => r.assignment_group_id != null);
             return chain;
           },
           update: (row: Row) => {
@@ -546,14 +685,15 @@ describe("a bulk run over repositories that exist on GitHub (#1278)", () => {
         return chain;
       },
       rpc: async (name: string) => {
-        if (name !== "mark_repository_github_ready") return { error: null };
+        if (name === "acquire_repository_git_lease") onLease(group, owner, repo);
+        if (name !== "mark_repository_github_ready") return { data: true, error: null };
         beforeReady(group);
         const ready = Boolean(repo.synced_repo_sha) && !group.archived_at;
         if (ready) Object.assign(repo, { is_github_ready: true, creation_error: null });
         return { data: ready, error: null };
       }
     };
-    const createRepo = jest.fn(async () => "sha");
+    const createRepo = jest.fn(async () => CREATED);
     const syncRepoPermissions = jest.fn(async (..._args: unknown[]) => {
       duringSync(group);
       return { madeChanges: true, removalsSkipped: false };
@@ -580,13 +720,14 @@ describe("a bulk run over repositories that exist on GitHub (#1278)", () => {
         ),
         NonRetryableRepoError
       },
-      getGitProvider: () => ({ createRepo, syncRepoPermissions }),
+      getGitProvider: () => ({ createRepoWithProvenance: createRepo, syncRepoPermissions }),
       resolveRepoCreationStrategy,
       forkUpstreamColumn,
       isReadyForPermissionSync,
       markRepositoryReady,
       recordCreatedRepo,
-      syncAuthoritativeGroupRepoPermissions,
+      syncLeasedGroupRepoPermissions,
+      syncLeasedIndividualRepoPermissions,
       shouldSkipRealGithubForE2eFixture: () => false,
       UserVisibleError: Error,
       Error,
@@ -655,6 +796,40 @@ describe("a bulk run over repositories that exist on GitHub (#1278)", () => {
     }
   });
 
+  describe("when nobody was confirmed as the run began", () => {
+    const unconfirmed = { ...OWNER, github_org_confirmed: false };
+    const asOwner = { profile_id: "profile", assignment_group_id: null, assignment_groups: null };
+    const members = (confirmed: boolean) => [
+      { user_roles: { role: "student", disabled: false, github_org_confirmed: confirmed, users: ALICE } }
+    ];
+    const profiles = { user_roles: unconfirmed };
+    const cases: [string, Row][] = [
+      ["a group's", { assignment_groups: { ...GROUP, assignment_groups_members: members(false) } }],
+      ["a student's", { ...asOwner, profiles }]
+    ];
+
+    it.each(cases)(
+      "%s repository goes to the student who was confirmed before the lease was taken",
+      async (_l, row) => {
+        const { repo, granted, summary } = await runAll({ ...row, synced_repo_sha: "sha" }, forkOf("org/hw1-B"), {
+          enrollment: unconfirmed,
+          // Another job finishes the repository at the same time.
+          onLease: (_group, owner, leased) => {
+            owner.github_org_confirmed = true;
+            leased.is_github_ready = true;
+          }
+        });
+        expect([granted, repo.is_github_ready, summary.failed]).toEqual([[["alice"]], true, 0]);
+      }
+    );
+
+    it.each([true, false])("a repository that still has nobody keeps its readiness (%s)", async (ready) => {
+      const row = { ...asOwner, profiles, synced_repo_sha: "sha", is_github_ready: ready };
+      const { repo, granted } = await runAll(row, forkOf("org/hw1-B"), { enrollment: unconfirmed });
+      expect([granted, repo.is_github_ready]).toEqual([[[]], ready]);
+    });
+  });
+
   it("a group archived during the permission sync loses access again, and its repository is not ready", async () => {
     const duringSync = (group: Row) =>
       Object.assign(group, { archived_at: "2026-12-29", assignment_groups_members: [] });
@@ -671,13 +846,92 @@ describe("a bulk run over repositories that exist on GitHub (#1278)", () => {
   });
 });
 
+describe("recording what a creation made (#1278)", () => {
+  /** One `repositories` row, updated as Postgres would. */
+  function table(row: Row | null) {
+    const from = () => {
+      let patch: Row | undefined;
+      const filters: [string, unknown][] = [];
+      const run = () => {
+        const matches = row !== null && filters.every(([column, value]) => row[column] === value);
+        if (matches && patch) Object.assign(row, patch);
+        return matches ? [{ id: row.id }] : [];
+      };
+      const filter = (column: string, value: unknown) => {
+        filters.push([column, value]);
+        return chain;
+      };
+      const chain: Record<string, unknown> = {
+        update: (values: Row) => {
+          patch = values;
+          return chain;
+        },
+        select: () => chain,
+        eq: filter,
+        is: filter,
+        maybeSingle: async () => ({ data: run()[0] ?? null, error: null }),
+        then: (done: (result: unknown) => void) => done({ data: run(), error: null })
+      };
+      return chain;
+    };
+    return { from };
+  }
+  const created = { headSha: "first-head", verifiedHandoutSha: "first-handout" };
+  const strategy = { kind: "create", creationMethod: "template", sourceRepo: "org/handout" };
+  const fresh = {
+    id: 5,
+    is_github_ready: false,
+    synced_repo_sha: null,
+    provisioning_base_sha: null,
+    provisioning_handout_sha: null,
+    verified_handout_sha: null
+  };
+  const recorded = {
+    synced_repo_sha: "first-head",
+    provisioning_base_sha: "first-head",
+    provisioning_handout_sha: "first-handout",
+    verified_handout_sha: "first-handout"
+  };
+
+  it("writes the commit to a fresh row once", async () => {
+    const row: Row = { ...fresh };
+    expect(await recordCreatedRepo(table(row), 5, created, strategy)).toEqual({ recorded: true });
+    expect(row).toMatchObject(recorded);
+    const later = { headSha: "later-head", verifiedHandoutSha: null };
+    expect(await recordCreatedRepo(table(row), 5, later, strategy)).toEqual({ recorded: false });
+    expect(row).toMatchObject(recorded);
+  });
+
+  it.each([
+    ["seeded", { is_github_ready: true, synced_repo_sha: "seed" }],
+    ["seeded but not ready", { synced_repo_sha: "seed" }],
+    ["ready without a recorded commit", { is_github_ready: true }]
+  ])("a delayed write leaves a row that is %s as it is", async (_label, state) => {
+    const row: Row = {
+      ...fresh,
+      provisioning_base_sha: "base",
+      provisioning_handout_sha: "h1",
+      verified_handout_sha: "h2",
+      ...state
+    };
+    const before = { ...row };
+    const handout = { synced_handout_sha: "h1" };
+    expect(await recordCreatedRepo(table(row), 5, created, strategy, handout)).toEqual({ recorded: false });
+    expect(row).toEqual(before);
+  });
+
+  it("fails when the row is gone, so nobody gets access to an untracked repository", async () => {
+    await expect(recordCreatedRepo(table(null), 5, created, strategy)).rejects.toThrow("was deleted while");
+  });
+});
+
 describe("creating a missing fork again whose recorded upstream can't be used (#1278)", () => {
   it("parks the repository with the reason, and doesn't fork the group that has the name now", async () => {
     const createRepo = jest.fn();
     const updates: Row[] = [];
     const ensure = load(CREATE_ALL_REPOS, "ensureExistingRepoCreated", {
       github: { getRepo: () => Promise.reject(new Error("Not Found")), NonRetryableRepoError },
-      getGitProvider: () => ({ createRepo }),
+      getGitProvider: () => ({ createRepoWithProvenance: createRepo }),
       resolveRepoCreationStrategy,
       UserVisibleError: Error,
       Error,

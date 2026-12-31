@@ -8,6 +8,7 @@ import { assertEquals, assertRejects } from "jsr:@std/assert@^1";
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import { currentQueuedRepoSource } from "./assignmentRepoSource.ts";
 import { runQueuedRepoCreation } from "./queuedRepoCreation.ts";
+import { RepositoryLeaseBusyError } from "./repositoryGitLease.ts";
 import { syncQueuedRepoPermissions } from "./repoPermissionUsernames.ts";
 import type { Database } from "./SupabaseTypes.d.ts";
 
@@ -17,13 +18,15 @@ const ARCHIVED_AT = "2026-12-29T00:00:00Z";
 
 /** The tables, with the rows a select embeds nested in them. Updates change the rows; results are copies, as from PostgREST. */
 function database(
-  tables: { repositories: Row[]; assignment_groups?: Row[] },
+  tables: { repositories: Row[]; assignment_groups?: Row[]; user_roles?: Row[] },
   /** Runs right before the row is marked ready, after everything else. */
-  beforeReady: () => void = () => {}
+  beforeReady: () => void = () => {},
+  /** Whether another job holds every repository. */
+  busy = false
 ) {
   const updates: Row[] = [];
   const permissionSyncs: number[] = [];
-  const from = (table: "repositories" | "assignment_groups") => {
+  const from = (table: "repositories" | "assignment_groups" | "user_roles") => {
     const filters: ((row: Row) => boolean)[] = [];
     let patch: Row | undefined;
     const run = () => {
@@ -63,7 +66,12 @@ function database(
     };
     return query;
   };
-  const rpc = (name: string, args: { p_repo_id: number }) => {
+  const leases: string[] = [];
+  const rpc = (name: string, args: { p_repo_id: number; p_operation?: string }) => {
+    if (name.endsWith("_repository_git_lease")) {
+      leases.push(name.split("_")[0]);
+      return Promise.resolve({ data: !busy, error: null });
+    }
     if (name === "mark_repository_github_ready") {
       beforeReady();
       // What the SQL function does; tests/sql/assignment-group-archival-*.{sql,sh} test the function itself.
@@ -75,7 +83,7 @@ function database(
     permissionSyncs.push(args.p_repo_id);
     return Promise.resolve({ error: null });
   };
-  return { client: { from, rpc } as unknown as SupabaseClient<Database>, tables, updates, permissionSyncs };
+  return { client: { from, rpc } as unknown as SupabaseClient<Database>, tables, updates, permissionSyncs, leases };
 }
 
 const member = (github_username: string) => ({
@@ -132,7 +140,9 @@ async function run(
   db: ReturnType<typeof database>,
   options: {
     duringCreate?: () => void;
-    sync?: (usernames: string[]) => void;
+    verifiedHandoutSha?: string;
+    onHandout?: (handout: unknown) => void;
+    sync?: (usernames: string[], removalsOnly: boolean) => void;
     usernames?: string[];
     job?: Partial<Parameters<typeof runQueuedRepoCreation>[1]>;
   } = {}
@@ -150,14 +160,20 @@ async function run(
     },
     {
       schedule: (create) => create(),
-      create: (source) => {
+      create: (source, handout) => {
+        options.onHandout?.(handout);
         calls.push(["create", source.creationMethod, source.sourceRepo]);
         options.duringCreate?.();
-        return Promise.resolve("head-sha");
+        const verifiedHandoutSha = options.verifiedHandoutSha ?? null;
+        return Promise.resolve({
+          headSha: "head-sha",
+          freshlyCreated: verifiedHandoutSha !== null,
+          verifiedHandoutSha
+        });
       },
-      syncPermissions: (usernames) => {
-        calls.push(["sync", ...usernames]);
-        options.sync?.(usernames);
+      syncPermissions: (usernames, _lease, _accountIds, { removalsOnly = false } = {}) => {
+        calls.push([removalsOnly ? "revoke" : "sync", ...usernames]);
+        options.sync?.(usernames, removalsOnly);
         return Promise.resolve({ madeChanges: true, removalsSkipped: false });
       },
       archive: () => {
@@ -190,12 +206,40 @@ Deno.test("a creation creates the fork, syncs the current members and marks the 
   assertEquals(db.permissionSyncs, [10]);
 });
 
-Deno.test("an individual repository gets the queued owner and no second sync", async () => {
-  const { repo } = groupRepository({ assignment_group_id: null, assignment_groups: null, profile_id: "p" });
-  const db = database({ repositories: [repo, upstream("org/original-blue")] });
-  const { outcome, calls } = await run(db, { usernames: ["alice"] });
-  assertEquals([outcome, calls.at(-1), repo.is_github_ready], ["ready", ["sync", "alice"], true]);
-  assertEquals(db.permissionSyncs, []);
+/** The enrollment of an individual repository's owner. */
+const owner = (github_username: string, overrides: Row = {}): Row => ({
+  private_profile_id: "p",
+  class_id: 1,
+  role: "student",
+  disabled: false,
+  github_org_confirmed: true,
+  users: { github_username },
+  ...overrides
+});
+const individual = { assignment_group_id: null, assignment_groups: null, profile_id: "p" };
+
+Deno.test("an individual repository gets its current owner, not the queued one", async () => {
+  for (const [enrolled, expected] of [
+    [owner("alice"), ["alice"]],
+    [owner("alice-renamed"), ["alice-renamed"]],
+    [owner("alice", { disabled: true }), []],
+    [owner("alice", { github_org_confirmed: false }), []]
+  ] as [Row, string[]][]) {
+    const { repo } = groupRepository(individual);
+    const db = database({ repositories: [repo, upstream("org/original-blue")], user_roles: [enrolled] });
+    const { outcome, calls } = await run(db, { usernames: ["alice"] });
+    assertEquals([outcome, calls.at(-1), repo.is_github_ready], ["ready", ["sync", ...expected], true]);
+    // For an owner confirmed since the sync.
+    assertEquals(db.permissionSyncs, [10]);
+  }
+});
+
+Deno.test("an owner disabled during the permission sync loses access again", async () => {
+  const { repo } = groupRepository(individual);
+  const enrolled = owner("alice");
+  const db = database({ repositories: [repo, upstream("org/original-blue")], user_roles: [enrolled] });
+  const { calls } = await run(db, { usernames: ["alice"], sync: () => Object.assign(enrolled, { disabled: true }) });
+  assertEquals(calls.slice(1), [["sync", "alice"], ["sync"]]);
 });
 
 Deno.test("a creation delivered after its group dissolved does nothing", async () => {
@@ -381,8 +425,8 @@ async function deliverSync(repository: Row | null, error?: Error) {
     client,
     repository as Parameters<typeof syncQueuedRepoPermissions>[1],
     ["former"],
-    (usernames) => {
-      applied.push(usernames);
+    (usernames, _lease, _accountIds, options) => {
+      applied.push(options?.removalsOnly ? ["removals only", ...usernames] : usernames);
       return error ? Promise.reject(error) : Promise.resolve({ madeChanges: true, removalsSkipped: false });
     },
     (e) => e instanceof Missing
@@ -391,27 +435,174 @@ async function deliverSync(repository: Row | null, error?: Error) {
 }
 
 Deno.test("an archived group's unready repository loses its collaborators without waiting to be ready", async () => {
-  for (const creation_error of [null, "failed"]) {
-    const { group, repo } = groupRepository({ creation_error });
+  // The recorded commit says that Pawtograder made or adopted it.
+  for (const creation of [{ synced_repo_sha: "head" }, { creation_error: "failed", synced_repo_sha: "head" }]) {
+    const { group, repo } = groupRepository(creation);
     archive(group);
     assertEquals(await deliverSync(repo), { done: true, applied: [[]] });
   }
 });
 
-Deno.test("an archived group's repository that was never created is done; any other failure is retried", async () => {
-  const { group, repo } = groupRepository();
+Deno.test("a repository that its creation never made or adopted keeps its collaborators", async () => {
+  for (const isArchived of [false, true]) {
+    const { group, repo } = groupRepository({ creation_error: "already exists on GitHub and is not a fork" });
+    if (isArchived) archive(group);
+    assertEquals(await deliverSync(repo), { done: true, applied: [] });
+  }
+});
+
+Deno.test(
+  "an unrelated repository keeps its collaborators when the group is archived before its creation",
+  async () => {
+    const { group, repo } = groupRepository();
+    archive(group);
+    const db = database({ repositories: [repo], assignment_groups: [group] });
+    assertEquals(await run(db), { outcome: "group_archived", calls: [] });
+    assertEquals([repo.synced_repo_sha, repo.creation_error, repo.is_github_ready], [null, null, false]);
+    // The sync that this queued, or the archiving did, finds the repository that has the name on GitHub.
+    assertEquals(await deliverSync(repo), { done: true, applied: [] });
+  }
+);
+
+Deno.test("an archived group's repository that is gone from GitHub is done; any other failure is retried", async () => {
+  const { group, repo } = groupRepository({ synced_repo_sha: "head" });
   archive(group);
   assertEquals(await deliverSync(repo, new Missing()), { done: true, applied: [[]] });
   await assertRejects(() => deliverSync(repo, new Error("GitHub is down")), Error, "GitHub is down");
 });
 
 Deno.test("an active group's unready repository, and one without a row, still wait", async () => {
-  assertEquals(await deliverSync(groupRepository().repo), { done: false, applied: [] });
+  for (const synced_repo_sha of [null, "head"]) {
+    assertEquals(await deliverSync(groupRepository({ synced_repo_sha }).repo), { done: false, applied: [] });
+  }
   assertEquals(await deliverSync(null), { done: false, applied: [] });
+});
+
+Deno.test("an active group's repository whose creation failed only loses who isn't a member", async () => {
+  const { repo } = groupRepository({ creation_error: "failed", synced_repo_sha: "head" });
+  assertEquals(await deliverSync(repo), { done: true, applied: [["removals only", "alice"]] });
+  assertEquals((await deliverSync(repo, new Missing())).done, true, "it was never created");
+  await assertRejects(() => deliverSync(repo, new Error("GitHub is down")), Error, "GitHub is down");
+});
+
+Deno.test("a creation that fails after it gave access takes that access away", async () => {
+  for (const [isReady, isDown] of [
+    [false, false],
+    [false, true],
+    // Delivered again after the repository was finished.
+    [true, false]
+  ]) {
+    const { group, repo } = groupRepository({ is_github_ready: isReady });
+    const db = database({ repositories: [repo, upstream("org/original-blue")], assignment_groups: [group] });
+    const synced: string[][] = [];
+    const sync = (usernames: string[], removalsOnly: boolean) => {
+      synced.push([removalsOnly ? "revoke" : "sync", ...usernames]);
+      if (removalsOnly && isDown) throw new Error("GitHub is down");
+      if (synced.length === 2) throw new Error("bob can't be verified");
+      group.assignment_groups_members.push(member("bob"));
+    };
+    await assertRejects(() => run(db, { sync }), Error, "bob can't be verified");
+    const passes = [
+      ["sync", "alice"],
+      ["sync", "alice", "bob"]
+    ];
+    assertEquals(synced, isReady ? passes : [...passes, ["revoke"]]);
+    assertEquals([repo.is_github_ready, db.permissionSyncs], [isReady, isDown ? [10] : []]);
+  }
 });
 
 Deno.test("a ready repository gets its current members, and one missing on GitHub is an error", async () => {
   const { repo } = groupRepository({ is_github_ready: true });
   assertEquals(await deliverSync(repo), { done: true, applied: [["alice"]] });
   await assertRejects(() => deliverSync(repo, new Missing()), Missing);
+});
+
+Deno.test("a verified new repository records where it started; an unverified one records nothing", async () => {
+  const assignments = { ...forkAssignment, repo_mode: "template_only_staff", template_repo: "org/handout" };
+  for (const verifiedHandoutSha of ["old-handout-sha", undefined]) {
+    const { repo } = groupRepository({ fork_upstream_repository: null, assignments: { ...assignments } });
+    const db = database({ repositories: [repo], assignment_groups: [repo.assignment_groups] });
+    const handouts: unknown[] = [];
+    await run(db, { verifiedHandoutSha, onHandout: (h) => handouts.push(h) });
+    assertEquals(handouts, [{ repository: "org/handout", sha: "handout-sha" }]);
+    assertEquals(
+      [repo.provisioning_base_sha, repo.provisioning_handout_sha, repo.verified_handout_sha, repo.synced_handout_sha],
+      verifiedHandoutSha
+        ? ["head-sha", verifiedHandoutSha, verifiedHandoutSha, verifiedHandoutSha]
+        : [undefined, undefined, undefined, "handout-sha"]
+    );
+    assertEquals(db.leases, ["acquire", "release"]);
+  }
+});
+
+Deno.test("while another job holds the repository, nobody gets access and the row stays unready", async () => {
+  const { repo } = groupRepository();
+  const db = database(
+    { repositories: [repo, upstream("org/original-blue")], assignment_groups: [repo.assignment_groups] },
+    undefined,
+    true
+  );
+  const synced: string[][] = [];
+  await assertRejects(() => run(db, { sync: (usernames) => synced.push(usernames) }), RepositoryLeaseBusyError);
+  assertEquals([synced, repo.is_github_ready, repo.synced_repo_sha], [[], false, "head-sha"]);
+});
+
+const SEEDED = { synced_repo_sha: "seeded-sha", synced_handout_sha: "seeded-handout-sha" };
+const synced = (repo: Row) => [repo.synced_repo_sha, repo.synced_handout_sha, repo.is_github_ready];
+
+Deno.test("a creation delivered again after the repository was seeded keeps the seed's commits", async () => {
+  const provenance = {
+    provisioning_base_sha: "base-sha",
+    provisioning_handout_sha: "old-handout-sha",
+    verified_handout_sha: "seeded-handout-sha"
+  };
+  for (const verifiedHandoutSha of [undefined, "handout-sha"]) {
+    const { repo } = groupRepository({ is_github_ready: true, ...SEEDED, ...provenance });
+    const db = database({
+      repositories: [repo, upstream("org/original-blue")],
+      assignment_groups: [repo.assignment_groups]
+    });
+    const { outcome, calls } = await run(db, { verifiedHandoutSha });
+    // Access is still brought up to date.
+    assertEquals([outcome, calls.at(-1)], ["ready", ["sync", "alice"]]);
+    assertEquals(synced(repo), ["seeded-sha", "seeded-handout-sha", true]);
+    assertEquals(
+      [repo.provisioning_base_sha, repo.provisioning_handout_sha, repo.verified_handout_sha],
+      Object.values(provenance)
+    );
+  }
+});
+
+for (const when of ["the creation", "the permission sync"]) {
+  Deno.test(`a repository made ready and seeded during ${when} keeps the seed's commits`, async () => {
+    const { repo } = groupRepository();
+    const db = database({
+      repositories: [repo, upstream("org/original-blue")],
+      assignment_groups: [repo.assignment_groups]
+    });
+    const seed = () => Object.assign(repo, SEEDED, { is_github_ready: true });
+    const { outcome } = await run(db, when === "the creation" ? { duringCreate: seed } : { sync: seed });
+    assertEquals([outcome, ...synced(repo)], ["ready", "seeded-sha", "seeded-handout-sha", true]);
+  });
+}
+
+Deno.test("a retry finishes a repository whose commit is recorded but which isn't ready", async () => {
+  for (const [recordedSha, handoutSha] of [
+    ["head-sha", "verified-sha"],
+    // Its head moved since, so it is no longer known to hold the handout.
+    ["first-sha", "queued-handout-sha"]
+  ]) {
+    const { repo } = groupRepository({
+      synced_repo_sha: recordedSha,
+      synced_handout_sha: "queued-handout-sha",
+      verified_handout_sha: "verified-sha"
+    });
+    const db = database({
+      repositories: [repo, upstream("org/original-blue")],
+      assignment_groups: [repo.assignment_groups]
+    });
+    const { outcome, calls } = await run(db);
+    assertEquals([outcome, calls.at(-1)], ["ready", ["sync", "alice"]]);
+    assertEquals(synced(repo), [recordedSha, handoutSha, true]);
+  }
 });

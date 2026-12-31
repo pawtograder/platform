@@ -343,7 +343,8 @@ async function deleteAssignment(req: Request, scope: Sentry.Scope): Promise<Assi
 
   if (deleteError) {
     console.error("Failed to delete assignment data:", deleteError);
-    // 55006 object_in_use: a handout sync for one of the repositories is running.
+    // 55006 object_in_use: a handout sync or a repository seed for the assignment is running, or a job holds the
+    // git lease on one of its repositories.
     // 40001 serialization_failure: a repository was created after the Phase 1 checks.
     // Either way nothing was deleted or queued, and a retry succeeds (and re-checks).
     if (deleteError.code === "55006" || deleteError.code === "40001") {
