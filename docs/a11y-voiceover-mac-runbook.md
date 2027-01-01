@@ -39,7 +39,7 @@ VoiceOver only runs in a logged-in GUI (aqua) session — never headless/SSH.
 ```sh
 xcode-select --install
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-brew install node@22 openbao jq git
+brew install node@24 openbao jq git
 ```
 
 ## 3. VoiceOver AppleScript control + TCC grants
@@ -59,7 +59,9 @@ downloads the matching VoiceOver settings. Without them the doctor reports
 landmark commands need). Then, in System Settings ▸ Privacy & Security, grant:
 
 - **Accessibility**: Terminal (for manual runs) AND the runner's
-  `Runner.Listener` binary (after §5).
+  `Runner.Listener` binary (after §5) AND the workflow's `node` binary, at
+  `<runner folder>/_work/_tool/node/<version>/<arch>/bin/node`. Without the
+  last one, every VoiceOver keystroke fails with "Unable to send keys".
 - **Automation**: allow the same processes to control **Safari**,
   **System Events**, and **VoiceOver**.
 - **Full Disk Access**: the same processes. The runner's LaunchAgent starts
@@ -185,6 +187,11 @@ single read task before running the full suite. Promotion bar for enforcing
 
 - **After every macOS update**: re-run both §3 setup commands, re-grant the §3
   TCC entries, re-check §4's Safari settings, run the doctor.
+- **After changing the Node version** in `a11y-voiceover.yml`: let one run
+  install it, then grant Accessibility to the new `node` binary (§3) and restart
+  the runner between runs. Restarting it during a run kills that run.
+- **"right doesn't understand the move message" (-1708)**: the screen is probably
+  locked. Unlock it and re-check §1's Lock Screen settings.
 - **secret_id rotation** (quarterly, or on suspicion): admin mints a new
   secret-id (§6), replace `~/.config/pawtograder/bao/secret_id`.
 - **Stuck concurrency queue** (`a11y-voiceover-mac`): cancel the wedged run in

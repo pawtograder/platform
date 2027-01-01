@@ -34,6 +34,7 @@ import {
   type AtObservation,
   type AtStepRecord
 } from "../agent/atHarness";
+import { describeError } from "./describeError";
 
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 
@@ -248,7 +249,7 @@ export class VoHarness implements AtDriver {
       await this.withTimeout(
         "focusWebArea",
         this.vo.perform(this.vo.keyboardCommands.moveCursorToKeyboardFocus, { capture: "initial" })
-      ).catch((e) => this.debug("focusWebArea: moveCursorToKeyboardFocus failed", { error: String(e) }));
+      ).catch((e) => this.debug("focusWebArea: moveCursorToKeyboardFocus failed", { error: describeError(e) }));
       item = await this.itemTextSafe();
       this.debug("focusWebArea: after keystroke", { item });
     }
@@ -259,7 +260,7 @@ export class VoHarness implements AtDriver {
       // bare containers exactly, and web/HTML content by suffix.
       if (!/^\s*(scroll area|group|empty group)\s*$|(html|web) content\s*$/i.test(item)) break;
       await this.withTimeout(`focusWebArea:interact(${depth})`, this.vo.interact({ capture: "initial" })).catch((e) =>
-        this.debug("focusWebArea: interact failed", { depth, error: String(e) })
+        this.debug("focusWebArea: interact failed", { depth, error: describeError(e) })
       );
       item = await this.itemTextSafe();
       this.debug("focusWebArea: after interact", { depth, item });
@@ -269,7 +270,7 @@ export class VoHarness implements AtDriver {
     await this.withTimeout(
       "focusWebArea:jumpToLeftEdge",
       this.vo.perform(this.vo.keyboardCommands.jumpToLeftEdge, { capture: "initial" })
-    ).catch((e) => this.debug("focusWebArea: jumpToLeftEdge failed", { error: String(e) }));
+    ).catch((e) => this.debug("focusWebArea: jumpToLeftEdge failed", { error: describeError(e) }));
     this.debug("focusWebArea: done", { item: await this.itemTextSafe() });
   }
 
@@ -301,7 +302,7 @@ export class VoHarness implements AtDriver {
     await this.withTimeout(
       "moveKeyboardFocusToCursor",
       this.vo.perform(this.vo.keyboardCommands.moveKeyboardFocusToCursor, { capture: "initial" })
-    ).catch((e) => this.debug("ensureKeyboardFocusAtCursor failed", { error: String(e) }));
+    ).catch((e) => this.debug("ensureKeyboardFocusAtCursor failed", { error: describeError(e) }));
   }
 
   /**
@@ -400,7 +401,7 @@ export class VoHarness implements AtDriver {
       await this.withTimeout(command, this.execute(command, arg), budget);
     } catch (e) {
       if (e instanceof VoCommandTimeoutError || e instanceof VoUnsupportedCommandError) throw e;
-      error = e instanceof Error ? e.message : String(e);
+      error = describeError(e);
     }
     let { rawSpoken, currentItem } = await this.collect();
     // Self-heal a cursor escape: re-enter the web area and observe again.
@@ -435,7 +436,7 @@ export class VoHarness implements AtDriver {
           pop: this.trapPops
         });
         await this.withTimeout("trapPop:stopInteracting", this.vo.stopInteracting({ capture: "initial" })).catch((e) =>
-          this.debug("trapPop failed", { error: String(e) })
+          this.debug("trapPop failed", { error: describeError(e) })
         );
         const popped = await this.collect();
         rawSpoken = [...rawSpoken, ...popped.rawSpoken];
@@ -620,7 +621,7 @@ export class VoHarness implements AtDriver {
         currentItem = announced;
       }
     } catch (e) {
-      this.debug("collect: observation truncated", { error: String(e) });
+      this.debug("collect: observation truncated", { error: describeError(e) });
     }
     return { rawSpoken, currentItem };
   }

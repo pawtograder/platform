@@ -82,7 +82,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Install dependencies
         run: npm ci
@@ -91,6 +91,8 @@ jobs:
         run: npx playwright install chromium
 
       - name: Preflight (NVDA / Chromium / clipboard / OpenBao)
+        # Installs the screen reader files this checkout's Guidepup expects first,
+        # so a harness_ref with a different Guidepup version works.
         run: npm run a11y:nvda:doctor
 
       - name: Typing probe
