@@ -72,6 +72,9 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Ensure Guidepup VoiceOver preferences installed
+        run: npx --yes @guidepup/setup install voiceover
+
       - name: Preflight (VoiceOver / Safari / OpenBao permissions)
         run: npm run a11y:vo:doctor
 
