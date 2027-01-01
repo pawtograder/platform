@@ -237,6 +237,25 @@ const checks: Check[] = [
     }
   },
   {
+    name: "VoiceOver keyboard control",
+    hint:
+      `macOS refused keystrokes from this process. In System Settings ▸ Privacy & Security ▸ Accessibility, add and turn on ` +
+      `${fs.realpathSync(process.execPath)} (a new Node version needs its own entry), then restart the runner (runbook §3)`,
+    run: async () => {
+      // Cursor moves go through VoiceOver's own AppleScript; interact, jump and
+      // typing are real keystrokes, which need the Accessibility permission.
+      const { voiceOver } = await import("@guidepup/guidepup");
+      await safari.openUrl(DOCTOR_PAGE);
+      await sleep(1000);
+      await voiceOver.start({ capture: "initial" });
+      try {
+        await voiceOver.perform(voiceOver.keyboardCommands.moveCursorToKeyboardFocus, { capture: false });
+      } finally {
+        await voiceOver.stop().catch(() => {});
+      }
+    }
+  },
+  {
     name: "OpenBao client",
     hint: "brew install openbao; set BAO_ADDR and place AppRole creds at ~/.config/pawtograder/bao/ (runbook §6)",
     run: async () => {
