@@ -70,7 +70,8 @@ grade each student or subgroup independently. Six verified codebase constraints 
      `images/handout-sync-worker/Dockerfile` packages them cleanly.
 2. **Monotonic state machine on `repository_seed_jobs` (all transitions guarded by `WHERE id = p_job_id AND dispatch_generation = p_generation`):**
    ```text
-   not_requested / failed / dispatch_uncertain
+   failed / dispatch_uncertain ──retry_repository_seed_dispatch()──▶ not_requested
+   not_requested
         │  seed_reserve_grading_dispatch()  [bumps dispatch_generation, clears claimed_run_*]
         ▼
      reserved ────(HTTP 2xx)────▶ dispatched ────(claim)────▶ ingesting ────▶ completed | failed
@@ -79,6 +80,12 @@ grade each student or subgroup independently. Six verified codebase constraints 
         ├──(definite 4xx)──▶ failed    │
         └──(timeout / 5xx)─▶ dispatch_uncertain (acks pgmq msg; UI polls/retries via new generation)
    ```
+   - **Reservation only from `not_requested`:** A pgmq message can be delivered again after a failed or uncertain
+     dispatch. The worker acks such a message without sending anything. Only an instructor's
+     `retry_repository_seed_dispatch` makes the job reservable again.
+   - **Recording the outcome:** The worker retries the write that follows a dispatch. If it still fails, the message goes
+     back into the queue with only the outcome to record, and never dispatches again. A write that changes no row is
+     different: the run is already further, or belongs to an older generation.
    - **Pre-dispatch revalidation:** Before reserving/dispatching, verify `approved_recipient_profile_ids`
      still matches live target membership and `status IN ('completed', 'skipped_unchanged')`.
    - **Check-run linkage (preserving existing manual staff markers!):** Upsert a
@@ -150,6 +157,11 @@ grade each student or subgroup independently. Six verified codebase constraints 
           student submissions at `:2553-2589,2631-2651`!). If so, complete the seed submission as
           **inactive** (`activated = false, reason = 'superseded_by_newer_submission'`) and do
           **not** clear the student submission's `activate_on_ingestion_complete`!
+          A submission of **another seed job** supersedes this one only if that job was ordered later
+          and its submission is active. When the row was created does not matter, because an earlier
+          seed can be graded after a later one.
+          A choice of an existing submission since `seed_ordered_at` supersedes the seed too (see the
+          promotion-version fence in section 3).
        4. Update `repository_seed_jobs` (`resulting_submission_id`, `submission_dispatch_status = 'completed' | 'failed'`)
           strictly guarded by `dispatch_generation = p_generation AND claimed_run_id = p_run_id` so
           a stale generation can never overwrite a newer retry!
@@ -171,7 +183,7 @@ grade each student or subgroup independently. Six verified codebase constraints 
     inside `create_push_direct_submission_row` so `submissions_insert_hook_optimized`
     (`20261223200000:177-186,249-260`) leaves `is_active = false` and never prematurely demotes an
     existing submission before files are ingested and supersession is checked! After files are
-    ingested and validated, call `activate_seed_push_direct_submission(p_seed_job_id, p_generation, p_submission_id) RETURNS jsonb`
+    ingested and validated, call `activate_seed_push_direct_submission(p_seed_job_id, p_generation, p_submission_id, p_expected_promotion_version, p_claim_token) RETURNS jsonb`
     (a `service_role`-only RPC—never user-session-gated `submission_set_active` at
     `20261228120000:1564-1576`!) which checks `dispatch_generation`, `approved_recipient_profile_ids`,
     and `seed_ordered_at` newer-submission (pending + active) supersession under the submitter
@@ -180,6 +192,109 @@ grade each student or subgroup independently. Six verified codebase constraints 
     push-direct submission (e.g., `skipped_unchanged`), verify the existing row is eligible
     (`NOT is_not_graded`, `NOT is_staged`, `NOT ingestion_pending`, not rejected, has files) before
     routing it through the exact same `activate_seed_push_direct_submission` RPC!
+  - **Claim:** The request first calls `seed_claim_push_direct_ingestion(p_seed_job_id, p_generation, p_claim_token)`,
+    which moves the job to `ingesting`. Creating the row, activating it and removing it all need the same generation and
+    token. The row stays `ingestion_pending` until it is activated, so nothing else can choose it before. A claim counts
+    as live for 10 minutes: until then neither the sweep nor an instructor's retry takes the job over. That also holds
+    for `dispatch_uncertain`, which only says that the git worker stopped waiting for the request.
+  - **Same commit, unusable submission:** An ordinary push of `result_sha` may have left a submission that was rejected or
+    never finished. `seed_retire_stale_push_direct_submission` removes it. In one transaction, it checks the claim and the
+    recipients again, makes the submission that it displaced active again if none is active, and queues its files for
+    deletion. The caller removes files from storage only when it returns `ok`. An active submission is never removed: the
+    dispatch then fails, and staff can retry once another submission is active.
+  - **Cleanup:** `cleanup_failed_seed_push_direct_submission` removes the row of a failed request and records the error in
+    one transaction. It refuses a request that has lost its claim, because a retry may have made a new row for the same
+    commit. Claiming, creating and activating each check the recipients again.
+  - **Promotion-version fence:** A force push or `submission_set_active` can activate a submission that is older than the
+    seed, so `created_at` does not show it. Both record the choice in `push_direct_promotion_versions`
+    (`student_promotion_version`, `student_promoted_at`), also when the student pushes back to the commit of a seed that is
+    already active. Activating a seed increases only `version`, so an earlier seed
+    never counts as a choice of the target. A seed stays inactive (`superseded_by_newer_submission`) if
+    `student_promoted_at` is later than its `seed_ordered_at`, or if `student_promotion_version` has grown since the
+    caller read it. The caller reads it, then checks that the branch head is still `result_sha`, then activates. If the
+    head can't be read, the caller does not assume that it matches: the seed then replaces no submission of the target's.
+    A push counts from when it was made (`p_pushed_at`), not from when its webhook came, and only once
+    (`p_push_event_id`, kept in `student_push_event_ids`). A late second delivery must not look like a choice made after
+    a newer seed. Forgejo's payload has no push time, so there the first delivery counts from its arrival. If it also
+    lacks `repository.updated_at`, the id starts with `unstamped:` and a later push of the same commits has the same id.
+    Such an id is kept in `unstamped_push_events`, and only until the branch has left its commit, so that going from B to
+    A, to B and to A again makes A active. A push to a submission that is already active is recorded too, because staff can have
+    activated it by hand, and the push delivered again must not undo their next choice. A push that creates a
+    submission is recorded with it (`create_push_direct_submission_row`). This increases `version`, but does not change
+    `student_promotion_version` or `student_promoted_at`. Delivered again, it can't undo a later manual selection or a later seed. If no seed made
+    the active submission, a push to it is recorded with its id, but not as a choice: `student_promoted_at` stays the
+    same, because it may be a second delivery of the push that created a submission before these columns existed. Both
+    `version` and `student_promotion_version` increase. A seed that read `student_promotion_version` before the push and
+    found the branch at its own commit is then superseded. A seed that reads it after the push is not.
+    If the webhook finds the pushed submission active, it passes `p_record_only` on every attempt, and
+    `promote_push_direct_submission` normally only records the push. Another submission can become active while the
+    webhook runs. The webhook can't tell why without a race, so the function decides under the lock that every activation
+    takes. `submission_set_active` stores what it activated in `last_manually_selected_submission_id`.
+    `_activate_seed_submission`, a push that creates a graded submission, and a promotion that activates one set it to
+    null. If the active submission is the one in that column, it stays, also when it is a seed's that staff selected by
+    hand. The push is then recorded without a choice, so that its redelivery is a `duplicate`. Otherwise the branch head
+    is still the commit of the pushed submission, and no person selected what replaced it. The function activates the
+    pushed submission again and records a choice. This covers a seed's activation and pushes that arrive out of order:
+    the student pushes B and then goes back to A, but B's webhook creates its submission only after A's webhook found A
+    active. It also covers the case that no submission is active.
+    Two deliveries of one push can overlap. The first finds the pushed submission active, staff select another one, and
+    the second finds the pushed one inactive and reaches the function first, without `p_record_only`. The first delivery
+    therefore notes the push in the same transaction that finds its submission active:
+    `lookup_push_direct_submission_for_event` holds the lock that every activation takes, so nobody can select another
+    submission between the two. It stores the id in `record_only_push_events`, and the promotion function treats every
+    delivery of such a push as if it had `p_record_only`. It does the same for a push whose `p_pushed_at` is earlier than
+    `last_manually_selected_at`, if the submission selected then is still active. The lookup notes nothing if the push
+    would not be recorded: it is late, the submitter finalized early, the push is recorded already, or the submission is
+    inactive, staged, still being ingested or rejected.
+    A new note also increases `version`. A promotion that read the version earlier is then `superseded` and checks the
+    branch head again, because the branch may have moved to the noted push since. Noting the same push twice increases it
+    once.
+    `record_only_push_events` maps each noted id to the `version` that noting it produced, and keeps the 100 with the
+    highest version. Recording a push removes its own id. An id that starts with `unstamped:` must also go once the
+    branch has left that push, because a later push can have the same one. The version tells when that is. A webhook
+    reads `version` before it checks the branch head, and passes it as `p_expected_promotion_version` to
+    `promote_push_direct_submission` or `create_push_direct_submission_row`. Both remove the `unstamped:` ids of
+    pushes to other commits with a version up to that one: they were noted before the branch was seen at this commit. An
+    id with a higher version can belong to a push that came after the head check, so it stays. The id of another push to
+    the same commit (`split_part(key, ':', 3)`) also stays, whatever its version. Seeing the branch at A after B to A does
+    not show that it has left C to A, and a second delivery of C to A must still not undo a manual selection. It does not matter whether the function activates
+    anything, because staff may have selected the pushed submission before its webhook runs.
+    Both functions also refuse a push if `version` has changed since the webhook read it. `promote_push_direct_submission`
+    returns `superseded`, and `create_push_direct_submission_row` returns -1 before it writes anything. The webhook then
+    reads `version` and the branch head again, and tries again if the branch is still at the pushed commit. Creation is
+    tried four times. After that the webhook fails, and the host can deliver the push again. Creation needs this check because of
+    pushes that arrive out of order. Suppose that A is active, and that A to B, C to B and B to C all read version 0. A to B
+    inserts B with version 1. If B to C then inserted C with the version that it read, the record of A to B would stay. C to
+    B would lose its insert and be recorded beside it, and the student's next push from C to B would be a `duplicate`, with
+    C still active. Instead B to C is refused, reads version 1, inserts C and removes every `unstamped:` id of a push to B.
+    A seed and a NOT-GRADED push record nothing when they create a submission, so their version is not compared. Without a
+    version, `create_push_direct_submission_row` refuses nothing, and removes every `unstamped:` id of a push to another
+    commit.
+    Two deliveries can both find no submission of a commit, and both call `create_push_direct_submission_row`. The second
+    is refused if the first has raised `version` since it was read, and its next insert then fails on the unique index. The function does not raise this, except for a seed. It returns 0 and changes
+    no submission, `version`, `student_promotion_version`, `student_promoted_at` or manual selection. It still removes
+    ids by the rule above, because other pushes may have been recorded since the first delivery inserted. Suppose that
+    a second delivery of A to B waits while the first one inserts B, and B to A is recorded. The branch is at B again when
+    the second delivery tries again. It then knows that the branch has left A since. Without this, the next push from B to A
+    could be a `duplicate`, and B would stay active. The second delivery always adds its own id if it
+    is stamped, because no later push can have a stamped id. It adds an `unstamped:` id only while
+    `unstamped_push_events` still has an id of a push to B. The two deliveries can be of different pushes, A to B and C to
+    B. If the id of C to B were dropped, its redelivery would undo a manual selection of A. If no id of a push to B is
+    left, the student has pushed away from B since, and adding the id would make the next push from C to B a `duplicate`.
+    The id is stored with the highest `version` of those ids, or with the one that the delivery read if that is higher, so
+    the next push away from B removes them all. A note of that id stays as well. NULL still means that an early finalization
+    blocked the push.
+    `unstamped_push_events` works the same way for pushes that are recorded. It maps each `unstamped:` id to the
+    `version` that recording it produced (or the one above, after a lost insert), keeps the 100 with the highest version, and loses ids by the same rule
+    (`_prune_unstamped_push_events`). One last id would not be enough. B's webhook can insert its submission after the
+    push back to A was recorded, and B to A and C to A can both be recorded while the branch stays at A. In each case, a
+    second delivery of a push to A must not undo a manual selection.
+    A `duplicate` also removes the ids that its head check shows to be obsolete, from both columns, and changes nothing
+    else. Suppose that A to B was recorded, staff select A, and B to A is noted but not recorded before the branch is at B
+    again. That second move from A to B has the id of the first. It is a `duplicate`, and the note of B to A must still
+    go, or the next push back to A would not count.
+    A promotion of the submission that is active already leaves `last_manually_selected_submission_id` and its time, so a
+    late delivery can't make a manual selection look like something else.
   - **Head-advance fence:** If a student already pushed a newer commit onto the target default
     branch after `result_sha`, do not overwrite their newer submission; record
     `submission_dispatch_status = 'completed'` with `warning = 'superseded_by_newer_student_push'`
@@ -195,6 +310,54 @@ grade each student or subgroup independently. Six verified codebase constraints 
   (ADR 1), it updates `result_sha = merge_commit_sha`, sets `status = 'completed'`, and triggers the
   exact same `seed_reserve_grading_dispatch` flow (or push-direct ingestion for
   `has_autograder = false`).
+- A push to the default branch is classified as a seed's merge from GitHub's metadata of the pull request (repository, head
+  branch, merge commit), because students and whoever merges can edit the files and the message of the commit. A job
+  matches only its own `pr_number`. A job that has none yet matches by branch, also when
+  the number is in `pr_closed_numbers`: a merged one was reopened after the retry, and the worker takes it as well.
+  The commit is recorded with `created_by = 'manual trigger: group split merge'`, so deadline regrades skip it. The
+  classification runs before the push is graded or creates a submission. The commits of a push that the worker makes itself
+  are recorded with `created_by = 'manual trigger: group split'` for the same reason (`isDirectSeedPush`).
+- Where force pushes are allowed, a student can go back from the merge to its parent and then push the merge again.
+  That last push is a fast-forward, and GitHub names the same pull request for it, but it is the student's own push.
+  Only the time of the push (`repository.pushed_at`) tells it from the merge. GitHub moves the branch before it sets
+  the pull request's `merged_at`, usually by 0 to 2 seconds, so the merge's own push is in
+  `[merged_at - 15 s, merged_at]`. A push from a later second is the student's, in whatever order the deliveries arrive.
+  For a push in that window, two records decide:
+  - `pr_merge_pushed_at` is the time of the merge's own push, saved when it first arrives. A push with another time is not
+    the merge.
+  - `pr_merge_left_by_sha` maps each commit that a push moved the branch off to the earliest time of such a push. If it has
+    the merge commit, only a push from before that time is the merge. The commit did not exist before the merge, so this
+    also holds for a time before `merged_at`. A force push off any other commit is saved under that commit and says
+    nothing about the merge. A push without a time is the student's once the merge commit is in the map.
+- `record_seed_merge_branch_left` saves every force push, because one can arrive before the merge is recorded, and an
+  ordinary push only if it leaves the recorded merge or result. A job that has a `pr_number` gets them whatever its
+  status, because `findSeedMergePush` matches a failed job by its number too. It keeps the earliest time of each commit:
+  the merge's own push is older than the first push off the merge, and no push back is. With a later time, a second force
+  push off the merge would let an earlier push back pass for the merge. It keeps at most 20 commits, those with the
+  latest of these times, and never drops the recorded merge or result for a newer one.
+- `claim_seed_merge_push` saves the merge's commit and time, and checks `pr_merge_left_by_sha` in the same `UPDATE`, so a
+  force push that is recorded at the same time can't be missed. Both records are read after GitHub has named the pull
+  request, and `recordSeedMergePush` reads them again before and after the claim, because another delivery can write them
+  in between.
+- With a merge M, a force push D off it and a push back R, all no later than `merged_at`, every order of deliveries in
+  which M or D comes before R is classified correctly. A second force push off M changes nothing, whenever it arrives,
+  and neither does another delivery of R. If R comes before both, nothing that Pawtograder or GitHub has
+  recorded tells it from M: the commit, the pull request and the window are the same. R then counts as the merge, and M,
+  which has another time, as the student's push. This takes a force push and a push back between the merge and the second
+  of `merged_at`. The same limit applies to a push back without a time that comes before D.
+- GitHub's times are whole seconds. When M and D share a second, M counts as the student's push if it is delivered, or
+  delivered again, after D. An extra submission can be put right, and a missing one is not noticed.
+- The merge is reconciled under the repository's git lease. The default branch is read then, not taken from the webhook.
+  The pull request must have been merged into the branch the seed was planned for (`p_base_branch`), and the merge
+  commit must be in that branch's first-parent history. When GitHub's comparison leaves out the commits that would tell,
+  the job stays `pr_opened` and is tried again. If a handout sync has already moved the repository on, its
+  metadata stays.
+- A webhook that says the pull request closed without merging can arrive after someone reopened it. The pull request is
+  therefore read again under the lease: an open one leaves the job `pr_opened`, and a merged one is reconciled as merged.
+- `post_seed_handout_sync_pending` is set in the transaction that completes the job, and cleared in the one that queues
+  the handout sync. If the reconciler dies in between, `seed_repair_sweep` queues it.
+- A retry of a job whose pull request was closed opens another one. `pr_closed_numbers` keeps the old numbers, so that
+  the worker doesn't take the closed pull request for the current one.
 - If `tree(merge_commit_sha) !== planned_tree_sha`, status becomes `'pr_merged_modified'` and
   grading is **not** dispatched automatically—requiring explicit instructor review.
 

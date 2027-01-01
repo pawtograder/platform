@@ -10,6 +10,7 @@ import { assert, assertEquals, assertStringIncludes, assertThrows } from "jsr:@s
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import type { Database } from "../SupabaseTypes.d.ts";
+import type { SeedGradingOutcome } from "../gradingDispatch.ts";
 import { type FixtureRepo, GitFixture, shouldSkipRealGit, text } from "./testFixtures.ts";
 
 // GitHubWrapper builds a GitHub App at import time and needs a non-empty private key. A static import would hoist
@@ -74,6 +75,14 @@ interface Scenario {
   pulls?: Record<string, unknown>[];
   signal?: AbortSignal;
   run?: NonNullable<Parameters<typeof runSeedMessage>[1]["testOnly"]>["run"];
+  /** Stands in for `dispatchSeedJobGrading`. */
+  grade?: () => Promise<unknown>;
+  /** How many times putting the message back fails first. */
+  requeueFailures?: number;
+  /** Answers what records a dispatch's outcome. */
+  record?: () => { status?: number; body: unknown };
+  circuitOpen?: boolean;
+  readCt?: number;
 }
 
 interface Run {
@@ -88,6 +97,8 @@ interface Run {
   removed: string[];
   requests: string[];
   named: (rpc: string) => Record<string, unknown>[];
+  /** RPC names in order, with `grade` where the grading was started. */
+  order: string[];
 }
 
 /** Every ref of the target, or a commit of the source among its objects, would show a push. */
@@ -151,7 +162,9 @@ async function seedOnce(scenario: Scenario, check: (run: Run) => Promise<void>) 
         planned_tree_sha: null,
         backup_branch: null,
         pr_number: null,
+        pr_closed_numbers: [],
         trigger_submission: false,
+        submission_dispatch_status: "not_requested",
         ...scenario.job
       };
       const repository = (id: number, name: string, baseSha: string) => ({
@@ -171,16 +184,18 @@ async function seedOnce(scenario: Scenario, check: (run: Run) => Promise<void>) 
         new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
       let recipientReads = 0;
       let exemptionReads = 0;
+      let requeueFailures = scenario.requeueFailures ?? 0;
       const studentId = scenario.recordedStudentId === undefined ? 11 : scenario.recordedStudentId;
       const answers: Record<string, () => unknown> = {
         acquire_repository_git_lease: () => true,
         release_repository_git_lease: () => true,
         update_repository_metadata_with_lease: () => true,
         enqueue_post_seed_handout_sync: () => true,
-        get_github_circuit: () => [],
+        get_github_circuit: () => (scenario.circuitOpen ? [{ state: "open", open_until: null }] : []),
         seed_worker_ack: () => "acked",
         seed_worker_requeue: () => "requeued",
         seed_worker_dead_letter: () => "dead_lettered",
+        seed_mark_grading_dispatched: () => scenario.record?.().body ?? true,
         _seed_target_recipient_ids: () => scenario.recipients?.(recipientReads++) ?? [ALICE],
         forgejo_staff_teams: () => [{ class_id: 9, org: "org", team: "cs1-staff", logins: ["prof"], repositories: [] }]
       };
@@ -193,11 +208,17 @@ async function seedOnce(scenario: Scenario, check: (run: Run) => Promise<void>) 
         if (rpc) {
           calls.push({ rpc, body });
           assert(rpc in answers, `unexpected RPC ${rpc}`);
-          return json(answers[rpc]());
+          if (rpc === "seed_worker_requeue" && requeueFailures-- > 0) return json({ message: "down" }, 400);
+          const failure = rpc.startsWith("seed_mark_") ? scenario.record?.().status : undefined;
+          return json(answers[rpc](), failure);
         }
         switch (pathname.split("/").pop()) {
           case "repository_seed_jobs":
             if (request.method !== "PATCH") return json([job]);
+            // An update that names the status it is for changes no job in another one.
+            if (new URL(request.url).searchParams.get("status") === "eq.running" && job.status !== "running") {
+              return json([]);
+            }
             if ("status" in body) statuses.push(body.status);
             Object.assign(job, body);
             return json([{ id: JOB_ID }]);
@@ -317,6 +338,7 @@ async function seedOnce(scenario: Scenario, check: (run: Run) => Promise<void>) 
       const outcome = await runSeedMessage(
         {
           ...MSG,
+          read_ct: scenario.readCt ?? MSG.read_ct,
           enqueued_at: new Date().toISOString(),
           message: { method: "seed_repo_from_source", seed_job_id: JOB_ID, args: {}, ...scenario.message } as never
         },
@@ -338,6 +360,11 @@ async function seedOnce(scenario: Scenario, check: (run: Run) => Promise<void>) 
           log: () => {},
           testOnly: {
             run: scenario.run,
+            dispatchGrading: async (_client, graded) => {
+              assertEquals([graded.id, graded.assignment_id], [JOB_ID, 3]);
+              calls.push({ rpc: "grade", body: {} });
+              return ((await scenario.grade?.()) ?? { outcome: "dispatched" }) as SeedGradingOutcome;
+            },
             edges: {
               forgejoFetch,
               github: {
@@ -372,7 +399,8 @@ async function seedOnce(scenario: Scenario, check: (run: Run) => Promise<void>) 
         synced,
         removed,
         requests,
-        named: (rpc) => calls.filter((c) => c.rpc === rpc).map((c) => c.body)
+        named: (rpc) => calls.filter((c) => c.rpc === rpc).map((c) => c.body),
+        order: calls.map((c) => c.rpc)
       });
     }, "seed-entry-")
   ).finally(() => (globalThis.fetch = originalFetch));
@@ -648,6 +676,209 @@ for (const [label, desired, clears] of [
     );
   }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Grading the finished seed
+// ---------------------------------------------------------------------------------------------
+
+const ending = (status: string, more: Record<string, unknown> = {}) => ({
+  run: () => Promise.resolve({ status, needsHandoutSync: false, ...more } as never)
+});
+const graded = (r: Run) => r.named("grade").length;
+
+for (const status of ["completed", "skipped_unchanged"]) {
+  seedTest(
+    `grading: a seed that ends as ${status} is graded after its lease is released`,
+    { provider: "github", job: { trigger_submission: true }, ...ending(status, { needsHandoutSync: true }) },
+    (r) => {
+      assertEquals([r.outcome, r.job.status], [status, status]);
+      const after = r.order.slice(r.order.indexOf("release_repository_git_lease"));
+      assertEquals(after, [
+        "release_repository_git_lease",
+        "enqueue_post_seed_handout_sync",
+        "grade",
+        "seed_worker_ack"
+      ]);
+      return Promise.resolve();
+    }
+  );
+}
+
+for (const [label, scenario] of [
+  ["one that nobody asked to grade", { job: { trigger_submission: false }, ...ending("completed") }],
+  ["an import", { job: { trigger_submission: true, mode: "import_branch" }, ...ending("completed") }],
+  [
+    "one that waits for its pull request",
+    {
+      job: { trigger_submission: true },
+      ...ending("pr_opened", { pullRequest: { number: 5, url: "https://x.test/5" } })
+    }
+  ],
+  ["a cancelled one", { job: { trigger_submission: true }, ...ending("cancelled") }],
+  ["a failed one", { job: { trigger_submission: true }, ...ending("failed", { error: "broken" }) }]
+] as [string, Partial<Scenario>][]) {
+  seedTest(`grading: not started for ${label}`, { provider: "github", ...scenario }, (r) =>
+    Promise.resolve(assertEquals(graded(r), 0))
+  );
+}
+
+for (const status of ["completed", "skipped_unchanged"]) {
+  seedTest(
+    `grading: a message for a ${status} job that was never graded only starts the grading, without a lease`,
+    { provider: "github", job: { status, trigger_submission: true, submission_dispatch_status: "not_requested" } },
+    async (r) => {
+      await assertNothingPushed(r);
+      assertEquals([r.outcome, graded(r), r.job.status], [status, 1, status]);
+      assertEquals([r.named("acquire_repository_git_lease"), r.named("release_repository_git_lease")], [[], []]);
+      assertEquals(r.order.at(-1), "seed_worker_ack");
+    }
+  );
+}
+
+const UNRECORDED = {
+  kind: "record_dispatch_outcome",
+  seed_job_id: JOB_ID,
+  dispatch_generation: 4,
+  status: "dispatched",
+  error: null
+};
+
+for (const job of [{}, { status: "completed" }]) {
+  seedTest(
+    `grading: an outcome that can't be recorded goes back into the queue, ${JSON.stringify(job)}`,
+    {
+      provider: "github",
+      job: { trigger_submission: true, ...job },
+      ...ending("completed"),
+      grade: () => Promise.resolve({ outcome: "dispatched", unrecorded: UNRECORDED })
+    },
+    (r) => {
+      assertEquals([r.outcome, r.named("seed_worker_ack")], ["outcome_unrecorded", []]);
+      const [kept] = r.named("seed_worker_requeue").map((c) => c.p_message as Record<string, unknown>);
+      assertEquals([kept.dispatch_outcome, kept.seed_job_id, kept.retry_count], [UNRECORDED, JOB_ID, 0]);
+      return Promise.resolve();
+    }
+  );
+}
+
+for (const [label, answer, outcome] of [
+  ["recorded", true, "outcome_recorded"],
+  ["already past, in Postgres,", false, "outcome_recorded"]
+] as const) {
+  seedTest(
+    `grading: a kept outcome that is ${label} is acked without another dispatch`,
+    {
+      provider: "github",
+      // Even for a job that would be graded.
+      job: { status: "completed", trigger_submission: true },
+      message: { dispatch_outcome: UNRECORDED },
+      record: () => ({ body: answer })
+    },
+    (r) => {
+      assertEquals([r.outcome, graded(r)], [outcome, 0]);
+      assertEquals(r.named("seed_mark_grading_dispatched"), [{ p_seed_job_id: JOB_ID, p_generation: 4 }]);
+      assertEquals(r.order, ["seed_mark_grading_dispatched", "seed_worker_ack"]);
+      return Promise.resolve();
+    }
+  );
+}
+
+for (const [retries, outcome] of [
+  [1, "outcome_unrecorded"],
+  [5, "dead_lettered"]
+] as const) {
+  seedTest(
+    `grading: a kept outcome that still can't be recorded after ${retries} retries ends as ${outcome}`,
+    {
+      provider: "github",
+      job: { status: "completed", trigger_submission: true },
+      message: { dispatch_outcome: UNRECORDED, retry_count: retries },
+      record: () => ({ status: 500, body: { message: "down" } })
+    },
+    (r) => {
+      assertEquals([r.outcome, graded(r)], [outcome, 0]);
+      const [again] = r.named("seed_worker_requeue").map((c) => c.p_message as Record<string, unknown>);
+      if (retries === 1) assertEquals([again.dispatch_outcome, again.retry_count], [UNRECORDED, 2]);
+      return Promise.resolve();
+    }
+  );
+}
+
+for (const [label, scenario] of [
+  ["after the seed", { job: { trigger_submission: true } }],
+  // Neither the job's last retry nor its end may drop the outcome.
+  ["on the message's last retry", { job: { trigger_submission: true }, message: { retry_count: 5 } }],
+  ["for a finished job", { job: { status: "completed", trigger_submission: true } }]
+] as const) {
+  seedTest(
+    `grading: an unrecorded outcome survives a failure to put the message back, ${label}`,
+    {
+      provider: "github",
+      ...(label === "for a finished job" ? {} : ending("completed")),
+      ...scenario,
+      grade: () => Promise.resolve({ outcome: "dispatched", unrecorded: UNRECORDED }),
+      requeueFailures: 1
+    },
+    (r) => {
+      const messages = r.named("seed_worker_requeue").map((c) => c.p_message as Record<string, unknown>);
+      assertEquals(
+        messages.map((m) => m.dispatch_outcome),
+        [UNRECORDED, UNRECORDED]
+      );
+      assertEquals([r.outcome, graded(r), r.job.status], ["outcome_unrecorded", 1, "completed"]);
+      assertEquals([r.named("seed_worker_ack"), r.named("seed_worker_dead_letter")], [[], []]);
+      return Promise.resolve();
+    }
+  );
+}
+
+seedTest(
+  "grading: a kept outcome of another job is dead-lettered",
+  { provider: "github", message: { dispatch_outcome: { ...UNRECORDED, seed_job_id: 999 } } },
+  (r) => Promise.resolve(assertEquals([r.outcome, graded(r)], ["dead_lettered", 0]))
+);
+
+for (const job of [
+  ...["reserved", "dispatched", "ingesting", "completed", "failed", "dispatch_uncertain"].map((s) => ({
+    submission_dispatch_status: s
+  })),
+  { trigger_submission: false },
+  { mode: "import_branch" },
+  { status: "cancelled" }
+]) {
+  seedTest(
+    `grading: not started again by a message for a finished job with ${JSON.stringify(job)}`,
+    { provider: "github", job: { status: "completed", trigger_submission: true, ...job } },
+    (r) => Promise.resolve(assertEquals([graded(r), r.named("seed_worker_ack").length], [0, 1]))
+  );
+}
+
+seedTest(
+  "grading: an error before it started retries the message and leaves the job completed",
+  {
+    provider: "github",
+    job: { trigger_submission: true },
+    ...ending("completed"),
+    grade: () => Promise.reject({ message: "lock timeout" })
+  },
+  (r) => {
+    assertEquals([r.outcome, r.job.status], ["retry", "completed"]);
+    assertEquals([r.named("seed_worker_requeue").length, r.named("seed_worker_ack").length], [1, 0]);
+    return Promise.resolve();
+  }
+);
+
+seedTest(
+  "grading: waits while GitHub work for the organization is paused",
+  { provider: "github", circuitOpen: true, job: { status: "completed", trigger_submission: true } },
+  (r) => Promise.resolve(assertEquals([r.outcome, graded(r)], ["circuit_open", 0]))
+);
+
+seedTest(
+  "grading: a message read too often is dead-lettered, which leaves the job completed",
+  { provider: "github", readCt: 6, job: { status: "completed", trigger_submission: true } },
+  (r) => Promise.resolve(assertEquals([r.outcome, graded(r), r.job.status], ["dead_lettered", 0, "completed"]))
+);
 
 Deno.test("the lease guard follows renewals, and refuses a write at the margin or once aborted", () => {
   const lease = { repositoryId: 2, ownerToken: "o", expiresAt: Date.now() + 60_000 };

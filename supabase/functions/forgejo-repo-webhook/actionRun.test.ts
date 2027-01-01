@@ -1,4 +1,4 @@
-import { assert, assertEquals } from "jsr:@std/assert@^1";
+import { assert, assertEquals, assertRejects } from "jsr:@std/assert@^1";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
 import { fakeSupabase as baseFakeSupabase, repositoryRow } from "../_shared/RepoPushFakeClient.ts";
 import { attributeRunAttempt, compareWithRecordedRun, forgejoTime, handleForgejoActionRun } from "./actionRun.ts";
@@ -598,4 +598,62 @@ Deno.test("a re-run's outcome does replace the earlier run's", async () => {
   const checkRun = updates.find((u) => u.table === "repository_check_runs");
   assertEquals((checkRun?.values.status as Record<string, unknown>).conclusion, "success");
   assertEquals((checkRun?.values.status as Record<string, unknown>).workflow_run_id, 42);
+});
+
+const SEED_REF = `pawtograder-seed/12/3/${RUN_SHA}`;
+async function seedReports(run: Record<string, unknown>, data = tables()) {
+  const { client } = fakeSupabase(data);
+  const reports: unknown[] = [];
+  const withRpc = Object.assign(client, {
+    rpc: (name: string, args: unknown) => (reports.push([name, args]), Promise.resolve({ data: true, error: null }))
+  });
+  const base = actionRunPayload(FORGEJO_URL).run;
+  const seed = { ...base, prettyref: SEED_REF, event: "workflow_dispatch", ...run };
+  await handleForgejoActionRun(withRpc as unknown as typeof client, seed, new Sentry.Scope());
+  return reports;
+}
+
+Deno.test("a seed's grading run that failed before it made a submission is reported", async () => {
+  for (const status of ["failure", "cancelled"])
+    assertEquals(await seedReports({ status }), [
+      [
+        "seed_fail_workflow_run",
+        {
+          p_seed_job_id: 12,
+          p_generation: 3,
+          p_repository_id: 7,
+          p_sha: RUN_SHA,
+          p_error: `The grading workflow ended with "${status}" before it started a submission.`
+        }
+      ]
+    ]);
+});
+
+Deno.test("a seed's failed run is reported even when its event can't be logged, and the other way round", async () => {
+  const run = { ...actionRunPayload(FORGEJO_URL).run, prettyref: SEED_REF, event: "workflow_dispatch" };
+  const reports: string[] = [];
+  const rpc = (error: unknown) => (name: string) => (reports.push(name), Promise.resolve({ data: true, error }));
+  const unlogged = baseFakeSupabase(tables(), { insertError: { code: "57014", message: "statement timeout" } });
+  Object.assign(unlogged.client, { rpc: rpc(null) });
+  await assertRejects(() => handleForgejoActionRun(unlogged.client, run, new Sentry.Scope()));
+  assertEquals(reports, ["seed_fail_workflow_run"]);
+  const unreported = fakeSupabase(tables());
+  Object.assign(unreported.client, { rpc: rpc(new Error("deadlock")) });
+  await assertRejects(() => handleForgejoActionRun(unreported.client, run, new Sentry.Scope()), Error, "deadlock");
+  assertEquals(
+    unreported.inserts.map((i) => i.table),
+    ["workflow_events"]
+  );
+});
+
+Deno.test("no seed is reported for another run, or for a completion that fits no single attempt", async () => {
+  assertEquals(await seedReports({ status: "success" }), []);
+  assertEquals(await seedReports({ prettyref: "main" }), []);
+  assertEquals(await seedReports({ prettyref: `pawtograder-seed/12/3/${"0".repeat(40)}` }), []);
+  assertEquals(await seedReports({ workflow_id: "ci.yml" }), []);
+  assertEquals(await seedReports({ event: "push" }), []);
+  // Without start and stop times, a run that has a submission is ambiguous.
+  const unclear = { started: null, stopped: null, updated: null };
+  assertEquals(await seedReports(unclear, tables({ submissions: [submission()] })), []);
+  assertEquals((await seedReports({}, tables({ gitProvider: "github" }))).length, 0);
 });

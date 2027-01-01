@@ -815,7 +815,9 @@ async function runOneSeed(options: {
   retryCount?: number;
   readCt?: number;
   jobStatus?: string;
+  job?: Record<string, unknown>;
   fakeClock?: boolean;
+  dispatchGrading?: SeedHooks["dispatchGrading"];
 }) {
   const workDir = await Deno.makeTempDir({ prefix: "hsw-seed-" });
   const calls: Call[] = [];
@@ -833,7 +835,8 @@ async function runOneSeed(options: {
     approved_recipient_profile_ids: ["p"],
     mode: "seed_main",
     attempts: 0,
-    status: options.jobStatus ?? "pending"
+    status: options.jobStatus ?? "pending",
+    ...options.job
   };
   const repo = (id: number, repository: string) => ({
     id,
@@ -910,6 +913,7 @@ async function runOneSeed(options: {
     fetch: fetchStub,
     assertGitRuntime: STUB_GIT_RUNTIME,
     seed: {
+      dispatchGrading: options.dispatchGrading,
       run:
         options.run ??
         (() => Promise.resolve({ status: "completed", resultSha: "b".repeat(40), needsHandoutSync: false })),
@@ -1092,6 +1096,161 @@ Deno.test("seed: a redelivery of a job that already ended is acked without a lea
     assertEquals(named("enqueue_post_seed_handout_sync").length, jobStatus === "completed" ? 1 : 0);
     assertEquals(seedOutcome(metrics, jobStatus), 1);
   }
+});
+
+const GRADED = { trigger_submission: true, submission_dispatch_status: "not_requested" };
+
+Deno.test(
+  "seed: grading starts once the job is recorded and its lease released, then the message is acked",
+  async () => {
+    const seen: unknown[] = [];
+    const { order, metrics } = await runOneSeed({
+      job: GRADED,
+      dispatchGrading: async (client, job) => {
+        const { data } = await client.from("repository_seed_jobs").select("*").eq("id", job.id).maybeSingle();
+        seen.push(data!.status, data!.result_sha);
+        await client.rpc("seed_reserve_grading_dispatch", { p_seed_job_id: job.id });
+        return { outcome: "dispatched" };
+      }
+    });
+    assertEquals(seen, ["completed", "b".repeat(40)]);
+    const at = (name: string) => order.indexOf(name);
+    assert(at("release_repository_git_lease") < at("seed_reserve_grading_dispatch"));
+    assert(at("seed_reserve_grading_dispatch") < at("seed_worker_ack"));
+    assertEquals(seedOutcome(metrics, "completed"), 1);
+  }
+);
+
+Deno.test(
+  "seed: a message for a finished job runs the real dispatch without a lease, and a refusal is acked",
+  async () => {
+    const { named, metrics } = await runOneSeed({
+      jobStatus: "completed",
+      job: GRADED,
+      rpc: { seed_reserve_grading_dispatch: () => ({ ok: false, reason: "recipients_changed" }) }
+    });
+    assertEquals(named("seed_reserve_grading_dispatch"), [{ p_seed_job_id: SEED_JOB_ID }]);
+    assertEquals([named("acquire_repository_git_lease"), named("seed_worker_ack")], [[], [CLAIM]]);
+    assertEquals(seedOutcome(metrics, "completed"), 1);
+  }
+);
+
+Deno.test("seed: a reservation that Postgres can't make retries the message", async () => {
+  const { named } = await runOneSeed({
+    jobStatus: "completed",
+    job: GRADED,
+    rpc: { seed_reserve_grading_dispatch: failed }
+  });
+  assertEquals([named("seed_worker_requeue").length, named("seed_worker_ack").length], [1, 0]);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Open seed pull requests
+// ---------------------------------------------------------------------------------------------
+
+type SweepHooks = NonNullable<import("./main.ts").WorkerTestHooks["seedPullRequests"]>;
+
+/** Runs the worker over empty queues until `done`, with the pull request sweep every 10 ms. */
+async function sweepWith(hooks: SweepHooks, done: (calls: Call[]) => boolean, rpc: Record<string, () => unknown> = {}) {
+  const workDir = await Deno.makeTempDir({ prefix: "hsw-sweep-" });
+  const calls: Call[] = [];
+  const row = { id: SEED_JOB_ID, target_repository_id: 2, planned_tree_sha: "7".repeat(40), status: "pr_opened" };
+  const answers: Record<string, () => unknown> = {
+    list_open_seed_pull_requests_for_reconciliation: () => [
+      {
+        seed_job_id: SEED_JOB_ID,
+        target_repository_id: 2,
+        repository: "org/target",
+        pr_number: 5,
+        updated_at: "2026-12-01T00:00:00+00:00"
+      }
+    ],
+    acquire_repository_git_lease: () => true,
+    release_repository_git_lease: () => true,
+    reconcile_seed_pull_request_closed: () => ({ ok: true, status: "completed", should_enqueue_handout_sync: true }),
+    ...rpc
+  };
+  const worker = new HandoutSyncWorker(config(workDir), {
+    assertGitRuntime: STUB_GIT_RUNTIME,
+    fetch: async (input, init) => {
+      const request = new Request(input, init);
+      const text = request.method === "GET" ? "" : await request.text();
+      const path = new URL(request.url).pathname;
+      calls.push({ path: `${request.method} ${path}`, body: text ? JSON.parse(text) : null });
+      const answer = path.endsWith("/repository_seed_jobs") ? [row] : answers[path.split("/").pop()!]?.();
+      return answer instanceof Response ? answer : Response.json(answer ?? []);
+    },
+    seedPullRequests: { everyMs: 10, ...hooks }
+  });
+  try {
+    await worker.start();
+    const running = worker.run();
+    const deadline = Date.now() + 10_000;
+    while (!done(calls)) {
+      assert(Date.now() < deadline, "the sweep never got there");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const health = worker.healthy();
+    worker.stop();
+    await running;
+    return { calls, health };
+  } finally {
+    await Deno.remove(workDir, { recursive: true });
+  }
+}
+const called = (calls: Call[], name: string) => calls.filter((c) => c.path.endsWith(`/${name}`));
+const merged = {
+  number: 5,
+  state: "closed" as const,
+  merged: true,
+  mergeCommitSha: "9".repeat(40),
+  headRef: `import/split-job-${SEED_JOB_ID}`,
+  headRepoFullName: "org/target",
+  base: "main"
+};
+
+Deno.test("sweep: a merged seed pull request whose webhook was missed is recorded", async () => {
+  const { calls } = await sweepWith(
+    {
+      getPullRequest: () => Promise.resolve(merged),
+      getCommitTreeSha: () => Promise.resolve("7".repeat(40)),
+      getDefaultBranchHead: () => Promise.resolve({ branch: "main", sha: merged.mergeCommitSha }),
+      checkFirstParentAncestor: (_repository, base, head) =>
+        Promise.resolve(base === head ? "ancestor" : "not_ancestor")
+    },
+    (c) => called(c, "enqueue_post_seed_handout_sync").length > 0
+  );
+  const first = called(calls, "repository_seed_jobs")[0];
+  assert(
+    first.path.startsWith("PATCH") && "updated_at" in (first.body as object),
+    "its turn is over before it is read"
+  );
+  const [reconciled] = called(calls, "reconcile_seed_pull_request_closed").map(
+    (c) => c.body as Record<string, unknown>
+  );
+  assertEquals([reconciled.p_seed_job_id, reconciled.p_merged, reconciled.p_tree_matches], [SEED_JOB_ID, true, true]);
+});
+
+Deno.test("sweep: a failure, of GitHub or of the listing, neither stops the worker nor the next sweep", async () => {
+  let asked = 0;
+  const github = await sweepWith(
+    { getPullRequest: () => Promise.reject(new Error(`Bad Gateway ${++asked}`)) },
+    () => asked >= 2
+  );
+  assertEquals([github.health.ok, called(github.calls, "reconcile_seed_pull_request_closed")], [true, []]);
+  const listing = await sweepWith({}, (c) => called(c, "list_open_seed_pull_requests_for_reconciliation").length >= 2, {
+    list_open_seed_pull_requests_for_reconciliation: failed
+  });
+  assertEquals(listing.health.ok, true);
+});
+
+Deno.test("sweep: a request that hangs holds up neither the poll loop nor the shutdown", async () => {
+  let asked = false;
+  const { health } = await sweepWith(
+    { getPullRequest: () => ((asked = true), new Promise(() => {})) },
+    (c) => asked && called(c, "seed_worker_read").length >= 2
+  );
+  assertEquals(health.ok, true);
 });
 
 // ---------------------------------------------------------------------------------------------

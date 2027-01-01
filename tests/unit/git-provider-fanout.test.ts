@@ -248,7 +248,11 @@ test.each([
 const repoPush = Object.fromEntries(
   ["findStudentRepository", "fromGitHubPush", "isDefaultBranchPush"].map((name) => [
     name,
-    handler("_shared/RepoPush.ts", name, { console, Sentry: { captureException() {} } })
+    handler("_shared/RepoPush.ts", name, {
+      console,
+      Sentry: { captureException() {} },
+      parseGitHubPushedAt: handler("_shared/RepoPush.ts", "parseGitHubPushedAt", {})
+    })
   ])
 );
 

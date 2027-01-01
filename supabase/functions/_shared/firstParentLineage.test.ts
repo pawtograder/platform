@@ -1,6 +1,6 @@
 /** Run from supabase/functions: deno test --no-check _shared/firstParentLineage.test.ts */
 import { assertEquals, assertRejects } from "jsr:@std/assert@^1";
-import { isFirstParentAncestor } from "./firstParentLineage.ts";
+import { checkFirstParentAncestor, isFirstParentAncestor } from "./firstParentLineage.ts";
 
 /** An id made of one character. */
 const id = (char: string) => char.repeat(40);
@@ -34,7 +34,8 @@ for (const [what, data, expected] of [
   ],
   ["a history that diverged", { ...ahead(commit(HEAD, BASE)), status: "diverged" }, false],
   ["a head that is behind", { status: "behind", total_commits: 0, commits: [] }, false],
-  ["a comparison that lists only some commits", { ...ahead(commit(HEAD, BASE)), total_commits: 251 }, false],
+  ["a comparison that left out other commits", { ...ahead(commit(HEAD, BASE)), total_commits: 251 }, true],
+  ["a comparison that left out the ones between", { ...ahead(commit(HEAD, STUDENT)), total_commits: 251 }, false],
   ["commits without parents", { status: "ahead", total_commits: 1, commits: [{ sha: HEAD }] }, false],
   ["parents in a circle", ahead(commit(HEAD, STUDENT), commit(STUDENT, HEAD)), false]
 ] as [string, unknown, boolean][]) {
@@ -67,4 +68,24 @@ Deno.test("a commit that the repository doesn't have is no ancestor, and any oth
   const failing = (status: number) => comparing(Object.assign(new Error("GitHub"), { status })).octokit;
   assertEquals(await isFirstParentAncestor(failing(404), "org/repo", BASE, HEAD), false);
   await assertRejects(() => isFirstParentAncestor(failing(502), "org/repo", BASE, HEAD), Error, "GitHub");
+});
+
+/** 250 commits up to HEAD, each the first parent of the next, of a comparison that has more. */
+const recent = (oldestParent: string, total: number) => {
+  const shas = [...Array(249).keys()].map((n) => (n + 1).toString(16).padStart(40, "0"));
+  const chain = [...shas, HEAD].map((sha, n) => commit(sha, n === 0 ? oldestParent : shas[n - 1]));
+  return { ...ahead(...chain), total_commits: total };
+};
+
+Deno.test("a truncated comparison answers when its commits lead to the base, and else says it can't tell", async () => {
+  const check = (data: unknown) => checkFirstParentAncestor(comparing(data).octokit, "org/repo", BASE, HEAD);
+  // The 251st came in through some second parent.
+  assertEquals(await check(recent(BASE, 251)), "ancestor");
+  assertEquals(await check(recent(STUDENT, 251)), "indeterminate");
+  assertEquals(await check(recent(STUDENT, 250)), "not_ancestor");
+  // Nothing that was left out can change these.
+  assertEquals(await check({ ...recent(BASE, 251), status: "diverged" }), "not_ancestor");
+  assertEquals(await check({ ...ahead(commit(HEAD)), total_commits: 251 }), "not_ancestor");
+  // A caller of the boolean takes not knowing for no.
+  assertEquals(await isFirstParentAncestor(comparing(recent(STUDENT, 251)).octokit, "org/repo", BASE, HEAD), false);
 });

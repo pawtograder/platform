@@ -6,7 +6,7 @@ import { createClient, type SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import Bottleneck from "https://esm.sh/bottleneck?target=deno";
 import { App, Endpoints, Octokit, RequestError } from "npm:octokit";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
-import { gradingTagForSha, type GradingTagRef, markPreDispatchError } from "./GradingTag.ts";
+import { assertDispatchNotAborted, gradingTagForSha, type GradingTagRef, markPreDispatchError } from "./GradingTag.ts";
 import { JobTokenRejectedError, SecurityError } from "./HandlerUtils.ts";
 
 // Structured error used to signal Octokit secondary rate limit back to callers
@@ -381,12 +381,107 @@ const app = new App({
     secret: Deno.env.get("GITHUB_WEBHOOK_SECRET") || "secret"
   }
 });
-const installations: {
-  orgName: string;
-  id: number;
-  octokit: Octokit;
-}[] = [];
 const MyOctokit = Octokit.plugin(throttling);
+
+/**
+ * What `work` settles to, or an error as soon as `signal` aborts. `work` itself goes on, and its outcome is then ignored:
+ * a caller that must stop it passes the signal on, too.
+ */
+function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(new Error("The wait for GitHub was aborted", { cause: signal.reason }));
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) stop();
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+  });
+}
+
+/** How long an organization that has no installation is believed not to have one. */
+const INSTALLATION_REFRESH_COOLDOWN_MS = 60_000;
+
+/**
+ * The app's installations, by organization. A process can run for days, and an organization can install the app at any
+ * time, so one that isn't here is looked for again, at most once per cooldown. An installation that is still there keeps
+ * its client, and with it the client's token and throttle.
+ */
+export class InstallationCache<T> {
+  #entries: { orgName: string; id: number; octokit: T }[] = [];
+  #refreshedAt: number | null = null;
+  #refreshing: { done: Promise<void>; stop: AbortController; waiting: number } | null = null;
+
+  constructor(
+    /** Every installation, from all pages. The signal aborts once no caller waits for the answer any more. */
+    private readonly list: (signal: AbortSignal) => Promise<{ id: number; account?: { login?: string } | null }[]>,
+    private readonly connect: (installationId: number, scope?: Sentry.Scope) => T,
+    private readonly now: () => number = Date.now
+  ) {}
+
+  peek(org: string) {
+    return this.#entries.find((i) => i.orgName.toLowerCase() === org.toLowerCase());
+  }
+
+  /** Throws as soon as `signal` aborts. */
+  async find(org: string, scope?: Sentry.Scope, signal?: AbortSignal) {
+    const known = this.peek(org);
+    if (known) return known;
+    if (this.#refreshedAt === null || this.now() - this.#refreshedAt >= INSTALLATION_REFRESH_COOLDOWN_MS) {
+      await this.#awaitRefresh(scope, signal);
+    }
+    return this.peek(org);
+  }
+
+  /** One request for all the callers that miss at the same time. One of them giving up doesn't end it for the others. */
+  async #awaitRefresh(scope?: Sentry.Scope, signal?: AbortSignal): Promise<void> {
+    if (!this.#refreshing) {
+      const stop = new AbortController();
+      const started = { done: this.#refresh(stop.signal, scope), stop, waiting: 0 };
+      const clear = () => {
+        if (this.#refreshing === started) this.#refreshing = null;
+      };
+      started.done.then(clear, clear);
+      this.#refreshing = started;
+    }
+    const refresh = this.#refreshing;
+    refresh.waiting++;
+    try {
+      await untilAborted(refresh.done, signal);
+    } finally {
+      if (--refresh.waiting === 0 && signal?.aborted) {
+        // A caller that comes now starts its own.
+        if (this.#refreshing === refresh) this.#refreshing = null;
+        refresh.stop.abort();
+      }
+    }
+  }
+
+  /** A failure throws and starts no cooldown: it doesn't say that the organization has no installation. */
+  async #refresh(signal: AbortSignal, scope?: Sentry.Scope): Promise<void> {
+    const found = await this.list(signal);
+    const clients = new Map(this.#entries.map((i) => [i.id, i.octokit]));
+    this.#entries = found.map((i) => ({
+      orgName: i.account?.login || "",
+      id: i.id,
+      octokit: clients.get(i.id) ?? this.connect(i.id, scope)
+    }));
+    this.#refreshedAt = this.now();
+  }
+}
+
+/** `paginate` drops `request.signal` from its parameters. As a default of the request, every page gets it. */
+export async function listInstallationsUntilAborted(
+  appOctokit: Pick<Octokit, "paginate" | "request">,
+  signal: AbortSignal
+): Promise<{ id: number; account?: { login?: string } | null }[]> {
+  const list = appOctokit.request.defaults({ method: "GET", url: "/app/installations", request: { signal } });
+  // A request with defaults has the type of any route.
+  return await appOctokit.paginate(list as Octokit["rest"]["apps"]["listInstallations"], { per_page: 100 });
+}
+
+const installations = new InstallationCache<Octokit>(
+  (signal) => listInstallationsUntilAborted(app.octokit, signal),
+  connectInstallation
+);
 
 // The GitHub App's URL slug, used to build the install URL we hand instructors
 // when an upstream/handout repo lives in an org where the app isn't installed.
@@ -448,61 +543,49 @@ export function isValidRepoFullName(repo: unknown): repo is string {
 export async function getOctoKitAndInstallationID(repoOrOrgName: string, scope?: Sentry.Scope) {
   const org = repoOrOrgName.includes("/") ? repoOrOrgName.split("/")[0] : repoOrOrgName;
   const octokit = await getOctoKit(repoOrOrgName, scope);
-  const installationId = installations.find((i) => i.orgName.toLowerCase() === org.toLowerCase())?.id;
+  const installationId = installations.peek(org)?.id;
   return { octokit, installationId };
 }
-export async function getOctoKit(repoOrOrgName: string, scope?: Sentry.Scope) {
+export async function getOctoKit(repoOrOrgName: string, scope?: Sentry.Scope, signal?: AbortSignal) {
   const org = repoOrOrgName.includes("/") ? repoOrOrgName.split("/")[0] : repoOrOrgName;
   scope?.addBreadcrumb({
     message: `Getting Octokit for ${org}`,
     category: "github",
     level: "info"
   });
-  if (installations.length === 0) {
-    // Back the GitHub API throttle with the SAME shared Redis connection every
-    // limiter uses (getBottleneckConnection), so the throttle coordinates the
-    // GitHub rate limit across the 12-20 edge replicas and lands
-    // `b_pawtograder-production_*` state in Redis for the metrics function —
-    // without opening yet another connection pair. Undefined when no backend is
-    // configured (@octokit/plugin-throttling then falls back to a local limiter).
-    const connection: Bottleneck.IORedisConnection | undefined = getBottleneckConnection() ?? undefined;
-    const _installations = await app.octokit.request("GET /app/installations");
-    _installations.data.forEach((i) => {
-      const orgLogin = i.account?.login || "";
-      installations.push({
-        orgName: orgLogin,
-        id: i.id,
-        octokit: new MyOctokit({
-          authStrategy: createAppAuth,
-          auth: {
-            appId: Deno.env.get("GITHUB_APP_ID") || -1,
-            privateKey: Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "",
-            installationId: i.id
-          },
-          throttle: {
-            connection,
-            id: "pawtograder-production",
-            Bottleneck,
-            onRateLimit: (retryAfter: number) => {
-              Sentry.captureMessage("PrimaryRateLimit detected for request, not retrying (worker will backoff)", scope);
-              // Do not retry here; let the request fail with RequestError so worker can handle
-              return false;
-            },
-            onSecondaryRateLimit: (retryAfter: number) => {
-              Sentry.captureMessage("SecondaryRateLimit detected for request, not retrying", scope);
-              // Do not retry here; let the request fail with RequestError so worker can detect & requeue
-              return false;
-            }
-          }
-        })
-      });
-    });
-  }
-  const ret = installations.find((i) => i.orgName.toLowerCase() === org.toLowerCase())?.octokit;
-  if (ret) {
-    return ret;
-  }
-  return undefined;
+  return (await installations.find(org, scope, signal))?.octokit;
+}
+
+function connectInstallation(installationId: number, scope?: Sentry.Scope): Octokit {
+  return new MyOctokit({
+    authStrategy: createAppAuth,
+    auth: {
+      appId: Deno.env.get("GITHUB_APP_ID") || -1,
+      privateKey: Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "",
+      installationId
+    },
+    throttle: {
+      // Back the GitHub API throttle with the SAME shared Redis connection every
+      // limiter uses (getBottleneckConnection), so the throttle coordinates the
+      // GitHub rate limit across the 12-20 edge replicas and lands
+      // `b_pawtograder-production_*` state in Redis for the metrics function —
+      // without opening yet another connection pair. Undefined when no backend is
+      // configured (@octokit/plugin-throttling then falls back to a local limiter).
+      connection: getBottleneckConnection() ?? undefined,
+      id: "pawtograder-production",
+      Bottleneck,
+      onRateLimit: (_retryAfter: number) => {
+        Sentry.captureMessage("PrimaryRateLimit detected for request, not retrying (worker will backoff)", scope);
+        // Do not retry here; let the request fail with RequestError so worker can handle
+        return false;
+      },
+      onSecondaryRateLimit: (_retryAfter: number) => {
+        Sentry.captureMessage("SecondaryRateLimit detected for request, not retrying", scope);
+        // Do not retry here; let the request fail with RequestError so worker can detect & requeue
+        return false;
+      }
+    }
+  });
 }
 /** Permissions a scoped installation token may ask for, as `POST .../access_tokens` names them. */
 export type InstallationTokenPermissions = {
@@ -5813,7 +5896,8 @@ export async function triggerWorkflow(
   _scope?: Sentry.Scope,
   // The run's OIDC token carries this ref, so a preview tag binds the run
   // (and its reservation generation) to the deadline-regrade preview flow.
-  tagRef: GradingTagRef = { kind: "submit" }
+  tagRef: GradingTagRef = { kind: "submit" },
+  signal?: AbortSignal
 ) {
   const scope = _scope?.clone();
   scope?.setTag("github_operation", "trigger_workflow");
@@ -5822,21 +5906,23 @@ export async function triggerWorkflow(
   scope?.setTag("workflow_name", workflow_name);
 
   const [org, repo] = repo_full_name.split("/");
-  const octokit = await getOctoKit(org, scope).catch((err) => {
+  assertDispatchNotAborted(signal);
+  const octokit = await getOctoKit(org, scope, signal).catch((err) => {
     throw markPreDispatchError(err);
   });
   if (!octokit) {
     throw markPreDispatchError(new Error("No octokit found for organization " + org));
   }
-  await dispatchGradingWorkflow(octokit, org, repo, sha, workflow_name, tagRef);
+  await dispatchGradingWorkflow(octokit, org, repo, sha, workflow_name, tagRef, undefined, signal);
   console.log("Workflow triggered on ", repo_full_name);
   return "Workflow triggered";
 }
 
 /**
  * Tag `sha` for grading and dispatch `workflow_name` on that tag. An error thrown before the
- * dispatch request was sent is marked with markPreDispatchError. Exported for tests, which pass
- * an Octokit with a mocked transport and their own limiter.
+ * dispatch request was sent is marked with markPreDispatchError, and so is an abort of `signal` by
+ * then. An abort after that leaves it unknown whether GitHub took the dispatch. Exported for tests,
+ * which pass an Octokit with a mocked transport and their own limiter.
  */
 export async function dispatchGradingWorkflow(
   octokit: Octokit,
@@ -5845,20 +5931,32 @@ export async function dispatchGradingWorkflow(
   sha: string,
   workflow_name: string,
   tagRef: GradingTagRef,
-  getLimiter: (org: string) => Bottleneck = getCreateContentLimiter
+  getLimiter: (org: string) => Bottleneck = getCreateContentLimiter,
+  signal?: AbortSignal
 ): Promise<void> {
   const ref = gradingTagForSha(sha, tagRef);
+  assertDispatchNotAborted(signal);
+  const withSignal = signal ? { request: { signal: plainAbort(signal) } } : {};
   // A preview's three POSTs (tag, ref, dispatch) are content-creating requests, in the same
   // per-org secondary rate-limit bucket as repo creation and invitations. "Stage all" sends one
-  // preview per candidate, so previews wait their turn in that bucket's limiter.
+  // preview per candidate, and a course's group changes send one seed per new group, so both wait
+  // their turn in that bucket's limiter.
   let limiter: Bottleneck | null = null;
   try {
-    limiter = tagRef.kind === "preview" ? getLimiter(org) : null;
+    limiter = tagRef.kind === "submit" ? null : getLimiter(org);
   } catch (err) {
     // Nothing has been sent yet: the reservation can be released.
     throw markPreDispatchError(err);
   }
-  const createContent = <T>(request: () => Promise<T>): Promise<T> => (limiter ? limiter.schedule(request) : request());
+  // The wait for the limiter can be long, so an abort ends it. The limiter still runs `send` when its turn comes, which
+  // then sends nothing.
+  const createContent = <T>(request: () => Promise<T>): Promise<T> => {
+    const send = async () => {
+      assertDispatchNotAborted(signal);
+      return await request();
+    };
+    return untilAborted(limiter ? limiter.schedule(send) : send(), signal);
+  };
   //Create a tag for this sha to use to trigger the workflow
   try {
     // console.log("created ref", res.data);
@@ -5874,7 +5972,8 @@ export async function dispatchGradingWorkflow(
           name: "pawtograder",
           email: "khoury-pawtograder-app@ccs.neu.edu",
           date: new Date().toISOString()
-        }
+        },
+        ...withSignal
       })
     );
     await createContent(() =>
@@ -5882,13 +5981,19 @@ export async function dispatchGradingWorkflow(
         owner: org,
         repo,
         ref: `refs/tags/${ref}`,
-        sha
+        sha,
+        ...withSignal
       })
     );
   } catch (err) {
-    //If the ref already exists, don't worry about it
+    // An existing tag is reused, if it is at this commit. A student with write access can push the tag
+    // first, and a dispatch at it would then grade their commit.
     if (err instanceof RequestError && err.message.includes("Reference already exists")) {
-      console.log("Reference already exists, skipping");
+      try {
+        await assertTagAtCommit(octokit, org, repo, ref, sha, withSignal.request);
+      } catch (mismatch) {
+        throw markPreDispatchError(mismatch);
+      }
     } else {
       throw markPreDispatchError(err);
     }
@@ -5903,16 +6008,53 @@ export async function dispatchGradingWorkflow(
         repo,
         workflow_id: workflow_name,
         ref,
-        // A preview dispatch is never resent automatically (@octokit/plugin-retry retries a 5xx
-        // up to 3 times by default). GitHub may have accepted a dispatch whose response was lost,
-        // and a second dispatch would start a second run of the same preview generation. Other
-        // dispatches keep the default retries.
-        ...(tagRef.kind === "preview" ? { request: { retries: 0 } } : {})
+        // A preview or seed dispatch is never resent automatically (@octokit/plugin-retry retries a
+        // 5xx up to 3 times by default). GitHub may have accepted a dispatch whose response was lost,
+        // and a second dispatch would start a second run of the same generation. Other dispatches
+        // keep the default retries.
+        ...(tagRef.kind === "submit" ? withSignal : { request: { retries: 0, ...withSignal.request } })
       });
     });
   } catch (err) {
     // A limiter failure (queue timeout, Redis error) means the dispatch was never sent.
     throw dispatchSent ? err : markPreDispatchError(err);
+  }
+}
+
+/**
+ * The same signal, aborting with an AbortError. Octokit takes any other reason for a server error, which its retry
+ * plugin sends again after a wait.
+ */
+function plainAbort(signal: AbortSignal): AbortSignal {
+  const controller = new AbortController();
+  signal.addEventListener("abort", () => controller.abort(), { once: true });
+  if (signal.aborted) controller.abort();
+  return controller.signal;
+}
+
+/** Throws unless the tag, dereferenced when it is annotated, is at `sha`. */
+async function assertTagAtCommit(
+  octokit: Octokit,
+  owner: string,
+  repo: string,
+  tag: string,
+  sha: string,
+  request: { signal?: AbortSignal } = {}
+) {
+  // The ref goes into the path whole. Octokit would encode the slashes of a `{ref}` parameter.
+  const { data } = await octokit.request(`GET /repos/{owner}/{repo}/git/ref/tags/${tag}`, { owner, repo, request });
+  let target = (data as { object: { type: string; sha: string } }).object;
+  if (target.type === "tag") {
+    const annotated = await octokit.request("GET /repos/{owner}/{repo}/git/tags/{tag_sha}", {
+      owner,
+      repo,
+      tag_sha: target.sha,
+      request
+    });
+    target = annotated.data.object;
+  }
+  if (target.type !== "commit" || target.sha.toLowerCase() !== sha.toLowerCase()) {
+    throw new Error(`The grading tag ${tag} in ${owner}/${repo} points at ${target.sha}, not at ${sha}`);
   }
 }
 

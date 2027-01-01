@@ -1,12 +1,15 @@
-import { assertEquals } from "jsr:@std/assert";
+import { assertEquals, assertThrows } from "jsr:@std/assert";
 import {
   gradingTagForSha,
   isDefiniteDispatchRejection,
   isPreDispatchError,
+  isSeedTagRef,
   markPreDispatchError,
+  parseGradingTagRef,
   parsePreviewTagRef,
   previewFailureReason,
-  previewRunFailure
+  previewRunFailure,
+  seedRunFailure
 } from "./GradingTag.ts";
 
 Deno.test("gradingTagForSha formats submit and generation-scoped preview tags", () => {
@@ -98,4 +101,79 @@ Deno.test("previewRunFailure ignores another workflow, event or commit on the pr
   assertEquals(previewRunFailure({ ...run, head_branch: `pawtograder-preview/7/${sha.slice(0, 7)}` }), null);
   assertEquals(previewRunFailure({ ...run, head_branch: `pawtograder-preview/7/${sha}/extra` }), null);
   assertEquals(previewRunFailure({ ...run, head_branch: `pawtograder-preview/0/${sha}` }), null);
+});
+
+const SEED_SHA = "d9eb975102fb245857b4b4f7165062854958d9bf";
+
+Deno.test("seed tags: format and parse round-trip, as a full ref and as a bare tag name", () => {
+  const tag = gradingTagForSha(SEED_SHA, { kind: "seed", jobId: 12, generation: 3 });
+  assertEquals(tag, `pawtograder-seed/12/3/${SEED_SHA}`);
+  const parsed = { kind: "seed" as const, jobId: 12, generation: 3, sha: SEED_SHA };
+  assertEquals(parseGradingTagRef(`refs/tags/${tag}`), parsed);
+  assertEquals(parseGradingTagRef(tag), parsed);
+  assertEquals(parseGradingTagRef(`refs/tags/pawtograder-seed/12/3/${SEED_SHA.toUpperCase()}`), parsed);
+});
+
+Deno.test("seed tags: anything but positive safe integers and a full SHA is refused", () => {
+  for (const bad of [
+    `refs/tags/pawtograder-seed/0/1/${SEED_SHA}`,
+    `refs/tags/pawtograder-seed/1/0/${SEED_SHA}`,
+    `refs/tags/pawtograder-seed/01/1/${SEED_SHA}`,
+    `refs/tags/pawtograder-seed/-1/1/${SEED_SHA}`,
+    `refs/tags/pawtograder-seed/1.5/1/${SEED_SHA}`,
+    `refs/tags/pawtograder-seed/9007199254740992/1/${SEED_SHA}`,
+    `refs/tags/pawtograder-seed/1/${SEED_SHA}`,
+    `refs/tags/pawtograder-seed/1/1/${SEED_SHA.slice(1)}`,
+    `refs/tags/pawtograder-seed/1/1/${SEED_SHA}/x`,
+    `refs/tags/pawtograder-seed/1/1/${SEED_SHA}\n`,
+    `refs/tags/x/pawtograder-seed/1/1/${SEED_SHA}`
+  ]) {
+    assertEquals(parseGradingTagRef(bad), null, bad);
+  }
+  for (const other of [`refs/heads/pawtograder-seed/1/1/${SEED_SHA}`, `refs/tags/pawtograder-submit/${SEED_SHA}`, null])
+    assertEquals([parseGradingTagRef(other), isSeedTagRef(other)], [null, false]);
+  // Malformed, but still in the namespace, so a caller can refuse it instead of treating it as a student's ref.
+  assertEquals(isSeedTagRef("refs/tags/pawtograder-seed/1/abc"), true);
+  assertEquals(isSeedTagRef("refs/tags/pawtograder-seeds/1"), false);
+  assertThrows(() => gradingTagForSha("abc1234", { kind: "seed", jobId: 1, generation: 1 }));
+  assertThrows(() => gradingTagForSha(SEED_SHA, { kind: "seed", jobId: 0, generation: 1 }));
+  assertThrows(() => gradingTagForSha(SEED_SHA, { kind: "seed", jobId: 1, generation: NaN }));
+});
+
+Deno.test({
+  name: "seed tags: git accepts the ref name",
+  ignore: (await Deno.permissions.query({ name: "run", command: "git" })).state !== "granted",
+  fn: async () => {
+    const ref = `refs/tags/${gradingTagForSha(SEED_SHA, { kind: "seed", jobId: Number.MAX_SAFE_INTEGER, generation: 1 })}`;
+    const { success } = await new Deno.Command("git", { args: ["check-ref-format", ref] }).output();
+    assertEquals(success, true);
+  }
+});
+
+Deno.test("seedRunFailure reports only failed runs of the grading workflow on a seed tag at its commit", () => {
+  const run = {
+    head_branch: `pawtograder-seed/12/3/${SEED_SHA}`,
+    head_sha: SEED_SHA,
+    path: ".github/workflows/grade.yml",
+    event: "workflow_dispatch",
+    conclusion: "timed_out"
+  };
+  assertEquals(seedRunFailure(run), {
+    jobId: 12,
+    generation: 3,
+    sha: SEED_SHA,
+    reason: 'The grading workflow ended with "timed out" before it started a submission.'
+  });
+  for (const conclusion of ["failure", "cancelled"]) assertEquals(seedRunFailure({ ...run, conclusion })?.jobId, 12);
+  for (const change of [
+    { conclusion: "success" },
+    { conclusion: null },
+    { event: "push" },
+    { path: ".github/workflows/ci.yml" },
+    { head_sha: "0".repeat(40) },
+    { head_branch: `pawtograder-preview/3/${SEED_SHA}` },
+    { head_branch: "main" }
+  ])
+    assertEquals(seedRunFailure({ ...run, ...change }), null, JSON.stringify(change));
+  assertEquals(previewRunFailure(run), null);
 });

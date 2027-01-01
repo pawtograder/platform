@@ -129,6 +129,10 @@ export function fakeSupabase(
           query.filters.push([column, value]);
           return chain;
         },
+        is(column: string, value: unknown) {
+          query.filters.push([column, value]);
+          return chain;
+        },
         ilike(column: string, pattern: string) {
           query.filters.push([column, { ilike: pattern } satisfies IlikeFilter]);
           return chain;

@@ -12,11 +12,14 @@ import {
   acceptStudentRepoPush,
   assignmentHasRepository,
   findStudentRepository,
+  forgejoPushEventId,
   hasActiveRepositoryEnrollment,
   ilikeLiteral,
   isDefaultBranchPush,
   type PushAssignment,
+  isDirectSeedPush,
   recordCommitCheckRun,
+  SEED_PUSH_CREATED_BY,
   type RepoPush,
   type RepoPushCommit
 } from "../_shared/RepoPush.ts";
@@ -88,7 +91,13 @@ export type ForgejoPushPayload = {
   ref: string;
   before?: string | null;
   after: string;
-  repository: { full_name: string; html_url?: string; default_branch?: string | null; created_at?: string | null };
+  repository: {
+    full_name: string;
+    html_url?: string;
+    default_branch?: string | null;
+    created_at?: string | null;
+    updated_at?: string | null;
+  };
   head_commit?: ForgejoCommit | null;
   commits?: ForgejoCommit[] | null;
   /** The push's commit count. `commits` lists at most `webhook.PAYLOAD_COMMIT_LIMIT` of them. */
@@ -124,6 +133,7 @@ export function fromForgejoPush(payload: ForgejoPushPayload, receivedAt?: Date):
     pusherName: payload.pusher?.login || payload.pusher?.username || payload.sender?.login || "",
     ...(payload.before ? { before: payload.before } : {}),
     ...(payload.repository.created_at ? { repositoryCreatedAt: payload.repository.created_at } : {}),
+    ...(payload.repository.updated_at ? { repositoryUpdatedAt: payload.repository.updated_at } : {}),
     ...(receivedAt ? { receivedAt } : {})
   };
 }
@@ -248,8 +258,12 @@ async function recordCommits(
   if (push.totalCommits !== undefined && push.totalCommits > push.commits.length) {
     scope.setTag("commits_truncated", "true");
   }
+  // As on GitHub: a deadline regrade must not take a seed's commits for the students' own.
+  const createdBy = (await isDirectSeedPush(adminSupabase, push, studentRepo.id, scope))
+    ? SEED_PUSH_CREATED_BY
+    : undefined;
   for (const commit of commitsToRecord(push)) {
-    await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope);
+    await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope, createdBy);
   }
 }
 
@@ -601,6 +615,8 @@ async function handlePushDirect(
     // and head lookups above all run first, and a push that arrived on time must not turn late
     // because processing crossed the deadline.
     pushedAt: push.receivedAt ?? null,
+    // A redelivery arrives later but repeats the payload, so what the payload says tells it from another push.
+    eventId: forgejoPushEventId(push),
     getHeadSha: readHead
   };
   await (deps.createSubmission ?? createPushDirectSubmission)(adminSupabase, pushDirect, studentRepo, {

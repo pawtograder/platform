@@ -68,14 +68,28 @@ import {
   type RecordedSyncPullRequest,
   type SyncMergeEvidence
 } from "../_shared/syncPullRequestMerge.ts";
+import {
+  gitHubSeedPullRequests,
+  reconcileSeedPullRequest,
+  reportSeedRunFailure,
+  seedPullRequestState
+} from "../_shared/seedWebhookReconcile.ts";
 import { isActiveOrgMembershipOf, isSelfDeparture } from "../_shared/orgInviteWindow.ts";
 import {
   acceptStudentRepoPush,
   assignmentHasRepository,
   findStudentRepository,
+  findSeedMergePush,
   fromGitHubPush,
   isDefaultBranchPush,
-  recordCommitCheckRun
+  isDirectSeedPush,
+  pushEventId,
+  recordCommitCheckRun,
+  recordSeedMergeBranchLeft,
+  recordSeedMergePush,
+  SEED_MERGE_CREATED_BY,
+  SEED_PUSH_CREATED_BY,
+  seedJobOfBranch
 } from "../_shared/RepoPush.ts";
 const eventHandler = createEventHandler({
   secret: Deno.env.get("GITHUB_WEBHOOK_SECRET") || "secret"
@@ -325,6 +339,7 @@ function gitHubPushDirectPush(payload: PushEvent, scope: Sentry.Scope): PushDire
     sha: payload.head_commit!.id,
     headCommitMessage: payload.head_commit!.message,
     pushedAt,
+    eventId: pushEventId(payload, pushedAt && !Number.isNaN(pushedAt.getTime()) ? pushedAt.toISOString() : null),
     getHeadSha: () => getDefaultBranchHeadSha(payload.repository.full_name, scope)
   };
 }
@@ -346,6 +361,50 @@ async function handlePushToStudentRepo(
 
   //Get the repo name from the payload
   const repoName = payload.repository.full_name;
+
+  // The merge of a seed's pull request puts another group's work on this branch. Whoever merged it didn't submit it: the
+  // seed job grades it, if the instructor asked for that. Before both paths below, because a squash can carry the
+  // `#submit` of a commit it holds. The commits still go into the history.
+  if (payload.ref === `refs/heads/${payload.repository.default_branch || "main"}`) {
+    const seedMerge = await findSeedMergePush(
+      adminSupabase,
+      push,
+      studentRepo.id,
+      async (repository, sha) => {
+        const circuit = await checkCircuitBreakerOpen(adminSupabase, repository.split("/")[0], undefined, scope);
+        // Thrown, as below: the delivery comes again once the circuit closes.
+        if (circuit.isOpen) {
+          throw new Error(
+            `Circuit breaker open for org ${repository.split("/")[0]}: can't tell whether ${repository}@${sha} merged ` +
+              `a seed pull request. Reason: ${circuit.reason || "Rate limit or error threshold exceeded"}`
+          );
+        }
+        return await gitHubSeedPullRequests(scope).listCommitPullRequests(repository, sha);
+      },
+      scope
+    );
+    // Only recording it settles the answer: a push back to the merge can be handled at the same time as the merge.
+    const isOriginalMerge = seedMerge !== null && (await recordSeedMergePush(adminSupabase, push, seedMerge, scope));
+    if (isOriginalMerge) {
+      for (const commit of payload.commits) {
+        await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope, SEED_MERGE_CREATED_BY);
+      }
+      scope.setTag("skipped_reason", "seed_pull_request_merge");
+      scope.setTag("seed_job_id", seedMerge.jobId.toString());
+      console.log(
+        `Not submitting ${repoName}@${payload.after}: it merged the pull request of seed job ${seedMerge.jobId}`
+      );
+      return;
+    }
+    // If this push moves the branch off such a merge, a later push back to it is the student's own.
+    await recordSeedMergeBranchLeft(adminSupabase, push, studentRepo.id, scope);
+  }
+
+  // The worker's own push of a seed goes on like any other push of the app. Only its commits are not recorded as pushes
+  // of the students, or a deadline regrade could take one for their latest work.
+  const createdBy = (await isDirectSeedPush(adminSupabase, push, studentRepo.id, scope))
+    ? SEED_PUSH_CREATED_BY
+    : undefined;
 
   // Push-mode zero-runner path: when an assignment is push-mode AND has no
   // autograder, a push needs no GitHub Actions run to package the code — we
@@ -391,7 +450,7 @@ async function handlePushToStudentRepo(
       // from the history that an autograded one keeps. Only the submission is restricted to the
       // default branch; the history is not.
       for (const commit of payload.commits) {
-        await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope);
+        await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope, createdBy);
       }
       return;
     }
@@ -535,7 +594,7 @@ async function handlePushToStudentRepo(
     // the circuit-breaker check below) and it is idempotent per (repository, sha), so a redelivery
     // re-runs it harmlessly.
     for (const commit of payload.commits) {
-      await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope);
+      await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope, createdBy);
     }
     // BEFORE the first GitHub call on this path. This branch clones the repo zipball and now
     // also resolves the repo head below, so it must respect the same circuit breaker as the
@@ -690,7 +749,7 @@ async function handlePushToStudentRepo(
       );
     }
 
-    await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope);
+    await recordCommitCheckRun(adminSupabase, studentRepo, push, commit, scope, createdBy);
 
     // If the workflow file was deleted in this commit, skip triggering - the workflow would fail anyway
     const removedInCommit = commit.removed.includes(GRADER_WORKFLOW_PATH);
@@ -2127,6 +2186,8 @@ eventHandler.on("workflow_run", async ({ payload }: { payload: WorkflowRunEvent 
     { auth: REQUEST_SCOPED_AUTH_OPTIONS }
   );
 
+  // Thrown at the end, so that this delivery is repeated. Every other failure here is only reported.
+  let seedReportError: unknown = null;
   try {
     const workflowRun = payload.workflow_run as WorkflowRunEvent["workflow_run"];
     const repository = payload.repository as WorkflowRunEvent["repository"];
@@ -2171,6 +2232,17 @@ eventHandler.on("workflow_run", async ({ payload }: { payload: WorkflowRunEvent 
     } else {
       // We don't capture events for handout or solution repos, do we need to?
       // Sentry.captureMessage(`No matching repository found for ${repository.full_name}`, scope);
+    }
+
+    // A seeded repository's grading run that failed before it claimed its dispatch. First, because the job must hear of
+    // it even when the event can't be logged below. Postgres ignores it once the run has claimed the dispatch.
+    if (eventType === "completed") {
+      try {
+        await reportSeedRunFailure(adminSupabase, { id: repositoryId, lookupError: repoError }, workflowRun);
+      } catch (error) {
+        Sentry.captureException(error, scope);
+        seedReportError = error;
+      }
     }
 
     // Extract pull request information if available
@@ -2251,6 +2323,7 @@ eventHandler.on("workflow_run", async ({ payload }: { payload: WorkflowRunEvent 
     Sentry.captureException(error, scope);
     // Don't throw here to avoid breaking the webhook processing
   }
+  if (seedReportError) throw seedReportError;
 });
 
 // Handle deployment_status events. Records one github_deployments row per
@@ -2746,6 +2819,37 @@ async function handlePrSubmission(payload: PullRequestEvent, scope: Sentry.Scope
 const SYNC_MERGE_LEASE_ATTEMPTS = 4;
 const SYNC_MERGE_LEASE_WAIT_MS = 2000;
 
+/** Tells a repository seed that its `import/split-job-<id>` pull request was merged or closed. */
+async function handleSeedPullRequestClosed(payload: PullRequestEvent, scope: Sentry.Scope): Promise<void> {
+  const { pull_request: pr, repository } = payload;
+  if (payload.action !== "closed" || seedJobOfBranch(pr.head.ref) === null) return;
+  scope.setTag("seed_pull_request", "true");
+  scope.setTag("pr_number", pr.number.toString());
+
+  const adminSupabase = createClient<Database>(
+    Deno.env.get("SUPABASE_URL") || "",
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
+    { auth: REQUEST_SCOPED_AUTH_OPTIONS }
+  );
+  const { data: repo, error } = await adminSupabase
+    .from("repositories")
+    .select("id")
+    .eq("git_provider", "github")
+    .eq("repository", repository.full_name)
+    .maybeSingle();
+  if (error) throw error;
+  if (!repo) return;
+  scope.setTag("repository_id", repo.id.toString());
+
+  const result = await reconcileSeedPullRequest(
+    adminSupabase,
+    { repositoryId: repo.id, repository: repository.full_name },
+    seedPullRequestState(pr),
+    gitHubSeedPullRequests(scope)
+  );
+  console.log(`[PULL_REQUEST] Seed PR closed: ${repository.full_name} PR#${pr.number}, ${JSON.stringify(result)}`);
+}
+
 // Handle pull_request events (PR-mode submissions + tracking sync PR merges)
 eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent }) => {
   const scope = new Sentry.Scope();
@@ -2762,6 +2866,17 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
   } catch (error) {
     Sentry.captureException(error, scope);
     prIngestError = error;
+  }
+
+  // The pull request of a repository seed. Kept apart from the sync pull requests below, which only count once
+  // merged: closing this one without merging ends the seed. A failure is thrown at the end, like one above, so that the
+  // delivery is repeated.
+  let seedError: unknown = null;
+  try {
+    await handleSeedPullRequestClosed(payload, scope);
+  } catch (error) {
+    if (!(error instanceof ExpectedRetryError)) Sentry.captureException(error, scope);
+    seedError = error;
   }
 
   // Set when another job still held the repository, so the merge is not recorded yet.
@@ -2939,6 +3054,7 @@ eventHandler.on("pull_request", async ({ payload }: { payload: PullRequestEvent 
     throw prIngestError;
   }
   // The same for a merge that could not be recorded yet.
+  if (seedError) throw seedError;
   if (deferred) throw deferred;
 });
 

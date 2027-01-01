@@ -101,6 +101,7 @@ const NULLABLE_FUNCTION_RETURN_COLUMNS: Record<string, string[]> = {
     "staged_score"
   ],
   forgejo_group_repo_revocations_needed: ["repository_id"], // returns the nullable table column
+  lookup_push_direct_submission_for_event: ["seed_job_id"], // null unless a repository seed made the submission
   // NULL for an unreleased grading review (CASE ... END), and LEFT JOINed assignment / group columns
   get_student_submission_feedback: [
     "assignment_group_id",

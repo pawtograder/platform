@@ -23,6 +23,7 @@ import {
   type GitLogger,
   type GitTestHooks,
   isAncestor,
+  isFirstParentAncestor,
   lsRemote,
   lsRemoteDefaultBranch,
   mergeTreeWriteTree,
@@ -58,6 +59,8 @@ export interface SeedJob {
   backup_branch: string | null;
   /** The pull request an earlier attempt opened. */
   pr_number: number | null;
+  /** Pull requests that were closed without a merge before an instructor retried the job. */
+  pr_closed_numbers: number[];
   trigger_submission: boolean;
 }
 
@@ -413,8 +416,10 @@ class Seeder {
     const mismatch = pr && this.#prMismatch(pr, head.branch);
     if (mismatch) return mismatch;
     if (pr?.merged) return await this.#reconcileMergedPr(pr, head, saved);
-    if (await this.#contains(planned, head.sha)) return await this.#finishMain(planned, head.sha, saved);
+    // Nor does the planned commit count while the pull request is open or was closed: a person decides, as the webhook
+    // and the sweep see it too.
     if (pr) return this.#unmergedPr(pr);
+    if (await this.#wasAt(planned, head.sha)) return await this.#finishMain(planned, head.sha, saved);
     if (head.sha !== expected) {
       return stop("target_diverged", `${target.repository} moved from ${expected} to ${head.sha} during the seed`);
     }
@@ -592,7 +597,7 @@ class Seeder {
       await this.#git("target")
     );
     if (now?.branch === head.branch) await this.#fetch("target", now.sha);
-    if (now?.branch !== head.branch || !(await this.#contains(pr.mergeCommitSha, now.sha))) {
+    if (now?.branch !== head.branch || !(await this.#wasAt(pr.mergeCommitSha, now.sha))) {
       const where = now ? `${now.branch} at ${now.sha}` : "the default branch";
       return {
         ...stop("target_diverged", `the merge ${pr.mergeCommitSha} of pull request ${pr.number} is not on ${where}`),
@@ -604,7 +609,8 @@ class Seeder {
 
   /**
    * The pull request an earlier attempt recorded. Without one, an attempt may have opened it and died before that, so
-   * it is searched for: a merged one wins, then an open one, then the newest.
+   * it is searched for: a merged one wins, then an open one, then the newest. One that was closed before an
+   * instructor's retry is passed over, unless somebody opened or merged it since, so that the retry opens another.
    */
   async #findPr(base: string): Promise<SeedPullRequest | null> {
     const { job } = this.input;
@@ -612,7 +618,8 @@ class Seeder {
     if (job.pr_number !== null) return await this.deps.getPullRequest(job.pr_number);
     const rank = (pr: SeedPullRequest) => (pr.merged ? 2 : pr.state === "open" ? 1 : 0);
     const found = await this.deps.findPullRequests(seedPrBranch(job.id), base);
-    return [...found].sort((a, b) => rank(b) - rank(a) || b.number - a.number)[0] ?? null;
+    const closedBefore = (pr: SeedPullRequest) => rank(pr) === 0 && job.pr_closed_numbers.includes(pr.number);
+    return found.filter((pr) => !closedBefore(pr)).sort((a, b) => rank(b) - rank(a) || b.number - a.number)[0] ?? null;
   }
 
   // -- import_branch --------------------------------------------------------------------------
@@ -869,6 +876,18 @@ class Seeder {
       (await this.#has(ancestor)) &&
       (await this.#has(descendant)) &&
       (await isAncestor(this.gitDir, ancestor, descendant, this.local))
+    );
+  }
+
+  /**
+   * Whether a branch at `head` was once at `commit` itself. A merge that was reset away and came back through another
+   * commit's second parent is in the history, but the branch may not have its files.
+   */
+  async #wasAt(commit: string, head: string): Promise<boolean> {
+    return (
+      (await this.#has(commit)) &&
+      (await this.#has(head)) &&
+      (await isFirstParentAncestor(this.gitDir, commit, head, this.local))
     );
   }
 

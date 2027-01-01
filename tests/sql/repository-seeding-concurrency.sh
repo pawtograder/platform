@@ -96,6 +96,8 @@ SELECT 994600 + n, 994003, 994100 + n, 994100 + n, 'github', 994400 + n, 994500 
        pg_temp.u('9000', pg_temp.solo(n)), ARRAY[pg_temp.u('9000', coalesce(pg_temp.solo(n), CASE n WHEN 13 THEN 4 WHEN 14 THEN 5 ELSE 1 END))], 'seed_main',
        CASE WHEN n BETWEEN 18 AND 20 THEN 'cancelled' ELSE 'pending' END
 FROM generate_series(1, 21) n WHERE n <= 5 OR (n >= 13 AND n <> 17);
+-- As publishing does. seed_repair_sweep queues a pending job that has no message, and race 11 runs it meanwhile.
+SELECT public._enqueue_repository_seed_job(id) FROM public.repository_seed_jobs WHERE class_id = 994003 AND status = 'pending' ORDER BY id;
 COMMIT;
 SQL
 
@@ -254,10 +256,10 @@ for target in group solo; do
   n=1; [[ "$target" == group ]] || n=3
   eq "$target: the first worker gets the lease" "$(out "lease-$target.a")" "t committed"
   has "$target: a join after the lease is refused" '55P03' "lease-$target.b"
-  eq "$target: the job stays" "$(job $n)" "pending 0"
+  eq "$target: the job stays" "$(job $n)" "pending 1"
   eq "$target: a join before the lease commits" "$(out "join-$target.a")" "committed"
   eq "$target: the worker then gets no lease" "$(out "join-$target.b")" "f committed"
-  eq "$target: the job is cancelled" "$(job $((n + 1)))" "cancelled 0"
+  eq "$target: the job is cancelled" "$(job $((n + 1)))" "cancelled 1"
 done
 # 3.
 eq "of two workers one gets the lease" "$(out lease-lease.a) $(out lease-lease.b)" "t committed f committed"
@@ -277,14 +279,14 @@ for target in group solo; do
   n=13; [[ "$target" == group ]] || n=15
   eq "$target: the worker gets the lease before the enrollment change" "$(out "lease-disable-$target.a")" "t committed"
   has "$target: disabling the enrollment after the lease is refused" '55P03' "lease-disable-$target.b"
-  eq "$target: the job stays" "$(job $n)" "pending 0"
+  eq "$target: the job stays" "$(job $n)" "pending 1"
   eq "$target: disabling before the lease commits" "$(out "disable-lease-$target.a")" "committed"
   eq "$target: the worker then gets no lease" "$(out "disable-lease-$target.b")" "f committed"
-  eq "$target: the job is cancelled" "$(job $((n + 1)))" "cancelled 0"
+  eq "$target: the job is cancelled" "$(job $((n + 1)))" "cancelled 1"
 done
 # 9. The second session does not wait here.
-eq "enrolled while joining: no lease, and the job stays" "$(out enroll-join.a) $(out enroll-join.b) $(job 21)" "committed f committed pending 0"
-eq "once both are committed the job is cancelled" "$(sql "$(lease 21)") $(job 21)" "f cancelled 0"
+eq "enrolled while joining: no lease, and the job stays" "$(out enroll-join.a) $(out enroll-join.b) $(job 21)" "committed f committed pending 1"
+eq "once both are committed the job is cancelled" "$(sql "$(lease 21)") $(job 21)" "f cancelled 1"
 # 10.
 eq "the lease is renewed" "$(out renew-delete.lease) $(out renew-delete.a)" "t t committed"
 has "deleting its repository is then refused" '55006' renew-delete.b

@@ -3,7 +3,7 @@
 // Admin Basic auth, not an admin token: a token can't act on other users' behalf (Forgejo answers
 // 401 "auth method not allowed"), which repo provisioning (#1093) needs.
 
-import { gradingTagForSha, type GradingTagRef, markPreDispatchError } from "./GradingTag.ts";
+import { assertDispatchNotAborted, gradingTagForSha, type GradingTagRef, markPreDispatchError } from "./GradingTag.ts";
 import { cappedArchivedName } from "./repoNames.ts";
 import { impostors, readersWithoutId, type RepoReader } from "./repoReaders.ts";
 import type { LeaseGuard } from "./repositoryGitLease.ts";
@@ -21,6 +21,8 @@ export type ForgejoConfig = {
   fetch?: typeof fetch;
   /** The lease on the repository these calls are about. No call starts without it, and a write that outlived it throws. */
   lease?: LeaseGuard;
+  /** Stops these calls, along with their own timeout. */
+  signal?: AbortSignal;
 };
 export type ForgejoUser = { id: number; login: string; login_name: string; source_id: number };
 
@@ -129,7 +131,7 @@ export function pawtograderForgejoLogins(env: Env = Deno.env): string[] {
 }
 
 async function forgejo(config: ForgejoConfig, method: string, path: string, body?: unknown): Promise<Response> {
-  const { lease } = config;
+  const { lease, signal } = config;
   // A stalled call would hold up the rest of a sequential pass until the runtime limit.
   const timeout = AbortSignal.timeout(15_000);
   lease?.assertHeld();
@@ -137,7 +139,7 @@ async function forgejo(config: ForgejoConfig, method: string, path: string, body
     method,
     headers: { Authorization: config.authorization, "Content-Type": "application/json", Accept: "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: lease ? AbortSignal.any([timeout, lease.signal]) : timeout
+    signal: AbortSignal.any([timeout, ...(lease ? [lease.signal] : []), ...(signal ? [signal] : [])])
   });
   if (method !== "GET") lease?.assertHeld();
   return res;
@@ -666,8 +668,8 @@ export async function ensureRepoFromTemplate(
   if (!res.ok) throw await failure(res, "repo generate from template");
   await res.body?.cancel();
   try {
-    const head = await defaultBranchHead(config, `${owner}/${name}`);
-    const handout = await defaultBranchHead(config, template);
+    const head = await getDefaultBranchHeadSha(config, `${owner}/${name}`);
+    const handout = await getDefaultBranchHeadSha(config, template);
     if (head === null || handout === null) return { created: true, headSha: head, verifiedHandoutSha: null };
     const [made, wanted] = [
       await readTopLevelTree(config, `${owner}/${name}`, head),
@@ -682,7 +684,7 @@ export async function ensureRepoFromTemplate(
 }
 
 /** The default branch's head, or null for an empty repo. */
-async function defaultBranchHead(config: ForgejoConfig, repository: string): Promise<string | null> {
+export async function getDefaultBranchHeadSha(config: ForgejoConfig, repository: string): Promise<string | null> {
   const path = repoPath(repository);
   const repo = await forgejo(config, "GET", `/repos/${path}`);
   if (!repo.ok) throw await failure(repo, "repo lookup");
@@ -973,8 +975,9 @@ export async function writeRepoFile(
 }
 
 /**
- * Runs grade.yml at `sha`, as GitHub's triggerWorkflow does: tag the commit (pawtograder-submit/<sha>
- * or pawtograder-preview/<generation>/<sha>) and dispatch the workflow at that tag.
+ * Runs grade.yml at `sha`, as GitHub's triggerWorkflow does: tag the commit (`gradingTagForSha`) and dispatch the
+ * workflow at that tag. `config.signal` stops it. Before the dispatch is sent that is a pre-dispatch error, and after it
+ * nobody knows whether Forgejo took it.
  */
 export async function startGrading(
   config: ForgejoConfig,
@@ -983,11 +986,13 @@ export async function startGrading(
   tagRef: GradingTagRef = { kind: "submit" }
 ): Promise<void> {
   const tag = gradingTagForSha(sha, tagRef);
+  assertDispatchNotAborted(config.signal);
   try {
     await tagCommit(config, repository, tag, sha);
   } catch (err) {
     throw markPreDispatchError(err);
   }
+  assertDispatchNotAborted(config.signal);
   const res = await forgejo(config, "POST", `/repos/${repoPath(repository)}/actions/workflows/grade.yml/dispatches`, {
     ref: tag
   });
@@ -1271,6 +1276,7 @@ type ForgejoTeam = {
   permission: string;
   includes_all_repositories: boolean;
   can_create_org_repo?: boolean;
+  units_map?: Record<string, string>;
 };
 
 /**
@@ -1339,11 +1345,16 @@ export async function ensureStaffTeam(config: ForgejoConfig, org: string, name: 
 }
 
 export const GIT_WORKER_TEAM = "pawtograder-git-worker";
+const GIT_WORKER_TEAM_UNITS: Record<string, string> = {
+  "repo.code": "write",
+  "repo.pulls": "write",
+  "repo.actions": "write"
+};
 
 /**
  * The org team that lets the git worker read and write every repo in the org, whoever it belongs to.
  * It is separate from the staff team, whose members are exactly the class's staff, and its only
- * member is `workerUsername`.
+ * member is `workerUsername`. Dispatching grade.yml after a seed needs write on Actions.
  */
 export async function ensureGitWorkerTeam(config: ForgejoConfig, org: string, workerUsername: string): Promise<number> {
   const orgPath = `/orgs/${encodeURIComponent(org)}`;
@@ -1353,8 +1364,8 @@ export async function ensureGitWorkerTeam(config: ForgejoConfig, org: string, wo
     permission: "write",
     includes_all_repositories: true,
     can_create_org_repo: false,
-    units: ["repo.code", "repo.pulls"],
-    units_map: { "repo.code": "write", "repo.pulls": "write" }
+    units: Object.keys(GIT_WORKER_TEAM_UNITS),
+    units_map: GIT_WORKER_TEAM_UNITS
   };
   const teams = await listAll<ForgejoTeam>(config, `${orgPath}/teams`, "org teams read");
   const existing = teams.find((t) => t.name.toLowerCase() === GIT_WORKER_TEAM);
@@ -1366,7 +1377,13 @@ export async function ensureGitWorkerTeam(config: ForgejoConfig, org: string, wo
   } else {
     if (existing.permission === "owner") throw new Error("The Forgejo git worker team is the org's owners");
     id = existing.id;
-    if (existing.permission !== "write" || !existing.includes_all_repositories || existing.can_create_org_repo) {
+    const units = existing.units_map ?? {};
+    if (
+      existing.permission !== "write" ||
+      !existing.includes_all_repositories ||
+      existing.can_create_org_repo ||
+      Object.entries(GIT_WORKER_TEAM_UNITS).some(([unit, access]) => units[unit] !== access)
+    ) {
       const res = await forgejo(config, "PATCH", `/teams/${id}`, settings);
       if (!res.ok) throw await failure(res, "git worker team update");
       await res.body?.cancel();

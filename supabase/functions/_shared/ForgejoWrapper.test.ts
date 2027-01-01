@@ -1065,6 +1065,57 @@ Deno.test("startGrading: preview tag encodes generation and classifies dispatch 
   });
 });
 
+Deno.test("startGrading: a seed dispatches on its job's tag, and checks an existing one", async () => {
+  const sha = "27d062d99f8551af7be5e9ff7812241574198a0b";
+  const tag = `pawtograder-seed/12/3/${sha}`;
+  const seed = { kind: "seed", jobId: 12, generation: 3 } as const;
+  const done = () => new Response(null, { status: 204 });
+  await withForgejo([status(201), done()], async (calls) => {
+    await startGrading(config, "cs4535/hw1-alex.kim", sha, seed);
+    assertEquals(calls[0].body, { tag_name: tag, target: sha, message: "pawtograder submission" });
+    assertEquals(calls[1].body, { ref: tag });
+  });
+  await withForgejo([status(409), ok({ commit: { sha } }), done()], async (calls) => {
+    await startGrading(config, "cs4535/hw1-alex.kim", sha, seed);
+    assertEquals(calls[1].url, `https://git.example.edu/api/v1/repos/cs4535/hw1-alex.kim/tags/${tag}`);
+    assertEquals(calls[2].body, { ref: tag });
+  });
+  const other = () => ok({ commit: { sha: "1".repeat(40) } });
+  await withForgejo([status(409), other(), done(), status(409), other(), done()], async (calls) => {
+    const err = await assertRejects(() => startGrading(config, "cs4535/hw1-alex.kim", sha, seed));
+    assertEquals(isPreDispatchError(err), true);
+    assert(!calls.some((c) => c.url.endsWith("/dispatches")), "dispatched at the wrong commit");
+  });
+});
+
+Deno.test("startGrading: an abort before the dispatch is pre-dispatch, and one during it is uncertain", async () => {
+  const sha = "27d062d99f8551af7be5e9ff7812241574198a0b";
+  const seed = { kind: "seed", jobId: 12, generation: 3 } as const;
+  for (const [cutAt, sent, preDispatch] of [
+    [0, 0, true],
+    [1, 1, true],
+    [2, 2, false]
+  ] as const) {
+    const stop = new AbortController();
+    if (cutAt === 0) stop.abort(new Error("lease lost"));
+    let requests = 0;
+    const fetch = ((_input: unknown, init?: RequestInit) => {
+      if (++requests === cutAt) stop.abort(new Error("lease lost"));
+      // The tag's own answer arrives all the same.
+      return requests === 2 && init!.signal!.aborted
+        ? Promise.reject(init!.signal!.reason)
+        : Promise.resolve(status(201));
+    }) as typeof globalThis.fetch;
+    const err = await assertRejects(() =>
+      startGrading({ ...config, fetch, signal: stop.signal }, "cs4535/hw1-alex.kim", sha, seed)
+    );
+    assertEquals(
+      [requests, isPreDispatchError(err), isDefiniteDispatchRejection(err)],
+      [sent, preDispatch, preDispatch]
+    );
+  }
+});
+
 Deno.test("startGrading: reuses an existing tag at the commit, and replaces one at another commit", async () => {
   const sha = "27d062d99f8551af7be5e9ff7812241574198a0b";
   const tagUrl = `https://git.example.edu/api/v1/repos/cs4535/hw1-alex.kim/tags/pawtograder-submit/${sha}`;
@@ -1944,7 +1995,8 @@ const workerTeam = {
   name: "pawtograder-git-worker",
   permission: "write",
   includes_all_repositories: true,
-  can_create_org_repo: false
+  can_create_org_repo: false,
+  units_map: { "repo.code": "write", "repo.pulls": "write", "repo.actions": "write" }
 };
 
 Deno.test("ensureGitWorkerTeam: creates the team for every repo, with the worker as a member", async () => {
@@ -1958,6 +2010,7 @@ Deno.test("ensureGitWorkerTeam: creates the team for every repo, with the worker
         [body.name, body.permission, body.includes_all_repositories],
         ["pawtograder-git-worker", "write", true]
       );
+      assertEquals(body.units_map, workerTeam.units_map, "dispatching grade.yml needs repo.actions");
       assertEquals(
         calls.filter((c) => c.method !== "GET").map((c) => `${c.method} ${new URL(c.url).pathname}`),
         ["POST /api/v1/orgs/cs4535/teams", "PUT /api/v1/teams/12/members/git"]
@@ -1971,17 +2024,25 @@ Deno.test(
   async () => {
     const staff = { ...workerTeam, id: 7, name: "cs4535-staff" };
     const narrowed = { ...workerTeam, includes_all_repositories: false };
+    // Made before the worker dispatched grading.
+    const withoutActions = { ...workerTeam, units_map: { "repo.code": "write", "repo.pulls": "write" } };
     const member = [{ login: "git" }];
-    await withForgejo(
-      [...listed([staff, narrowed]), ok(workerTeam), ...listed(member), ...listed(member)],
-      async (calls) => {
-        await ensureGitWorkerTeam(config, "cs4535", "git");
-        assertEquals(
-          calls.filter((c) => c.method !== "GET").map((c) => `${c.method} ${new URL(c.url).pathname}`),
-          ["PATCH /api/v1/teams/12"]
-        );
-      }
-    );
+    for (const [team, writes] of [
+      [narrowed, ["PATCH /api/v1/teams/12"]],
+      [withoutActions, ["PATCH /api/v1/teams/12"]],
+      [workerTeam, []]
+    ] as const) {
+      await withForgejo(
+        [...listed([staff, team]), ...(writes.length ? [ok(workerTeam)] : []), ...listed(member), ...listed(member)],
+        async (calls) => {
+          await ensureGitWorkerTeam(config, "cs4535", "git");
+          assertEquals(
+            calls.filter((c) => c.method !== "GET").map((c) => `${c.method} ${new URL(c.url).pathname}`),
+            [...writes]
+          );
+        }
+      );
+    }
     await withForgejo(
       [...listed([workerTeam]), ...listed([]), new Response("{}", { status: 404 }), ...listed([])],
       async () => {

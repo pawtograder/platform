@@ -156,7 +156,8 @@ begin
     'source_repository_id', pg_temp.r(p_source), 'target_group_id', p_group, 'target_profile_id', pg_temp.priv(p_student),
     'approved_recipient_profile_ids', p_approved, 'mode', 'seed_main', 'import_mode', 'merge_base', 'status', p_status,
     'created_at', now(), 'updated_at', now(), 'attempts', 0, 'trigger_submission', false,
-    'submission_dispatch_status', 'not_requested', 'dispatch_generation', 0) || p_over);
+    'submission_dispatch_status', 'not_requested', 'dispatch_generation', 0,
+    'post_seed_handout_sync_pending', false, 'pr_closed_numbers', '[]'::jsonb, 'pr_merge_left_by_sha', '{}'::jsonb) || p_over);
   insert into public.repository_seed_jobs select v_row.* returning id into v_id;
   return v_id;
 end $$;

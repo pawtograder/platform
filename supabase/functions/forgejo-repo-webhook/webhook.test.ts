@@ -16,6 +16,8 @@ import { actionRunPayload } from "./actionRunFixture.ts";
 // webhook.ts reaches GitHubWrapper (through the push-direct submission code), which builds a GitHub
 // App at import time and needs a non-empty private key.
 Deno.env.set("GITHUB_PRIVATE_KEY_STRING", Deno.env.get("GITHUB_PRIVATE_KEY_STRING") || "test-placeholder-key");
+const { createPushDirectSubmission } = await import("../_shared/PushDirectSubmission.ts");
+const { END_TO_END_REPO_PREFIX } = await import("../_shared/GitHubWrapper.ts");
 const { fromForgejoPush, handleForgejoPush, handleForgejoWebhook, verifyForgejoSignature } = await import(
   "./webhook.ts"
 );
@@ -557,6 +559,383 @@ Deno.test("handleForgejoPush passes the webhook's receive time as the push time"
   await handleForgejoPush(client, fromForgejoPush(forgejoPayload(), receivedAt), new Sentry.Scope(), deps);
   assertEquals(submissions.length, 1);
   assertEquals(submissions[0].push.pushedAt, receivedAt);
+});
+
+Deno.test("handleForgejoPush names a push by its payload, so a redelivery is the same push", async () => {
+  const eventId = async (updatedAt: string | undefined, receivedAt: string) => {
+    const payload = forgejoPayload();
+    payload.repository.updated_at = updatedAt;
+    const { deps, submissions } = pushDirectDeps();
+    const push = fromForgejoPush(payload, new Date(receivedAt));
+    await handleForgejoPush(fakeSupabase(pushDirectTables()).client, push, new Sentry.Scope(), deps);
+    return submissions[0].push.eventId;
+  };
+  const first = await eventId("2026-11-20T10:00:00Z", "2026-11-20T10:00:05Z");
+  assert(first);
+  assertEquals(await eventId("2026-11-20T10:00:00Z", "2026-11-20T11:00:00Z"), first);
+  assert((await eventId("2026-11-20T10:30:00Z", "2026-11-20T10:30:05Z")) !== first);
+  const withoutTime = await eventId(undefined, "2026-11-20T10:00:05Z");
+  assert(withoutTime);
+  assertEquals(await eventId(undefined, "2026-11-20T11:00:00Z"), withoutTime);
+});
+
+/**
+ * Submissions of commits A and B, B active, and signed Forgejo pushes between them. Without `repository.updated_at`
+ * unless a push is given one. A push to another commit creates its submission, with the canned file of E2E repositories.
+ * `beforeCreate` runs before each call of create_push_direct_submission_row.
+ */
+function pushWorld(beforeCreate?: () => void) {
+  const repository = `${END_TO_END_REPO_PREFIX}-alex`;
+  const A = "a".repeat(40);
+  const B = "b".repeat(40);
+  const submission = (id: number, sha: string) => ({
+    id,
+    sha,
+    assignment_id: 100,
+    repository_id: 7,
+    repository,
+    profile_id: "student-profile",
+    assignment_group_id: null,
+    run_number: 0,
+    run_attempt: 0,
+    is_active: sha === B,
+    is_not_graded: false,
+    is_staged: false,
+    ingestion_pending: false,
+    seed_job_id: null,
+    created_at: "2026-11-09T10:00:00Z"
+  });
+  const submissions: Record<string, unknown>[] = [submission(1, A), submission(2, B)];
+  const choice = {
+    version: 0,
+    // Each recorded `unstamped:` push, and the version that recording it produced.
+    unstampedEvents: {} as Record<string, number>,
+    eventIds: [] as string[],
+    promotedAt: ""
+  };
+  const promotionVersions = [
+    {
+      assignment_id: 100,
+      submitter: "pstudent-profile",
+      get version() {
+        return choice.version;
+      }
+    }
+  ];
+  const { client } = fakeSupabase(
+    pushDirectTables({ repository }, {}, { submissions, push_direct_promotion_versions: promotionVersions })
+  );
+  let lastManuallySelected: unknown = null;
+  let lastManuallySelectedAt = "";
+  // Each noted push, and the version that noting it produced.
+  const recordOnlyEvents: Record<string, number> = {};
+  const isStamped = (id: string) => !id.startsWith("unstamped:");
+  const isRecorded = (id: string) => (isStamped(id) ? choice.eventIds.includes(id) : id in choice.unstampedEvents);
+  // The push's own note, and the unstamped notes and records of pushes to other commits that its webhook could know of
+  // when it checked the head.
+  const forgetLeft = (eventId: string | null, sha: unknown, readVersion: unknown) => {
+    for (const events of [recordOnlyEvents, choice.unstampedEvents]) {
+      for (const [id, version] of Object.entries(events)) {
+        const isLeft = !isStamped(id) && id.split(":")[2] !== sha && version <= Number(readVersion ?? Infinity);
+        if (isLeft || (id === eventId && events === recordOnlyEvents)) delete events[id];
+      }
+    }
+  };
+  const record = (eventId: string | null, sha: unknown, readVersion: unknown) => {
+    choice.version++;
+    forgetLeft(eventId, sha, readVersion);
+    if (eventId !== null && isStamped(eventId)) {
+      choice.eventIds = [...choice.eventIds.filter((id) => id !== eventId), eventId];
+    }
+    if (eventId !== null && !isStamped(eventId)) choice.unstampedEvents[eventId] = choice.version;
+  };
+  const answers: string[] = [];
+  // The version that each call of create_push_direct_submission_row passed.
+  const created: unknown[] = [];
+  // promote_push_direct_submission as in Postgres, where tests/sql/group-split-grading-continuity.sql checks it.
+  const promote = (args: Record<string, unknown>) => {
+    const eventId = (args.p_push_event_id as string | undefined) ?? null;
+    const pushed = submissions.find((row) => row.id === args.p_submission_id);
+    if (eventId !== null && isRecorded(eventId)) {
+      forgetLeft(eventId, pushed?.sha, args.p_expected_promotion_version);
+      return "duplicate";
+    }
+    const active = submissions.find((row) => row.is_active)?.id ?? null;
+    const isChosenByHand = active !== null && active === lastManuallySelected;
+    const isOlderThanChoice = args.p_pushed_at !== undefined && String(args.p_pushed_at) < lastManuallySelectedAt;
+    const isRecordOnly = args.p_record_only || (eventId !== null && eventId in recordOnlyEvents) || isOlderThanChoice;
+    const isActivated = active !== args.p_submission_id && !(isRecordOnly && isChosenByHand);
+    if (isActivated) {
+      for (const row of submissions) row.is_active = row.id === args.p_submission_id;
+      lastManuallySelected = null;
+    }
+    record(eventId, pushed?.sha, args.p_expected_promotion_version);
+    choice.promotedAt = args.p_pushed_at as string;
+    return "promoted";
+  };
+  // lookup_push_direct_submission_for_event, checked there too: it notes the push if its submission is active.
+  const lookup = (args: Record<string, unknown>) => {
+    const row = submissions.find((s) => s.sha === args.p_sha && s.repository_id === args.p_repository_id);
+    if (!row) return [];
+    const eventId = args.p_push_event_id as string | undefined;
+    const isNoted = eventId !== undefined && (isRecorded(eventId) || eventId in recordOnlyEvents);
+    if (args.p_record_intent && eventId && row.is_active && !row.ingestion_pending && !isNoted) {
+      recordOnlyEvents[eventId] = ++choice.version;
+    }
+    return [{ ...row }];
+  };
+  // create_push_direct_submission_row, checked there too: it records the push, but no choice. If the version has
+  // changed, it returns -1. If the submission exists, it returns 0 and leaves the version. It then records an unstamped push only if another one to this commit
+  // still is recorded.
+  const create = (args: Record<string, unknown>) => {
+    beforeCreate?.();
+    created.push(args.p_expected_promotion_version);
+    if (args.p_expected_promotion_version !== undefined && args.p_expected_promotion_version !== choice.version) {
+      return -1;
+    }
+    const eventId = (args.p_push_event_id as string | undefined) ?? null;
+    if (submissions.some((row) => row.sha === args.p_sha && row.repository_id === args.p_repository_id)) {
+      const stampedId = eventId !== null && isStamped(eventId) ? eventId : null;
+      forgetLeft(stampedId, args.p_sha, args.p_expected_promotion_version);
+      if (stampedId !== null) choice.eventIds = [...choice.eventIds.filter((id) => id !== stampedId), stampedId];
+      const current = Object.entries(choice.unstampedEvents).filter(([id]) => id.split(":")[2] === args.p_sha);
+      if (eventId !== null && stampedId === null && current.length > 0 && !isRecorded(eventId)) {
+        const versions = current.map(([, version]) => version);
+        choice.unstampedEvents[eventId] = Math.max(...versions, Number(args.p_expected_promotion_version ?? 0));
+      }
+      return 0;
+    }
+    for (const row of submissions) row.is_active = false;
+    const row = {
+      ...submission(submissions.length + 1, args.p_sha as string),
+      is_active: true,
+      ingestion_pending: true
+    };
+    submissions.push(row);
+    lastManuallySelected = null;
+    record(eventId, args.p_sha, args.p_expected_promotion_version);
+    return row.id;
+  };
+  Object.assign(client, {
+    rpc: (name: string, args: Record<string, unknown>) => {
+      let data: unknown = null;
+      if (name === "create_push_direct_submission_row") data = create(args);
+      if (name === "calculate_final_due_date") data = "2099-01-01T00:00:00Z";
+      if (name === "push_direct_promotion_version") data = choice.version;
+      if (name === "lookup_push_direct_submission_for_event") data = lookup(args);
+      if (name === "promote_push_direct_submission") answers.push((data = promote(args)) as string);
+      return Promise.resolve({ data, error: null });
+    }
+  });
+
+  // With two heads, the branch moves to the second once the webhook has read the first.
+  const pushTo = async (
+    before: string,
+    after: string,
+    branchHead: string | string[] = after,
+    updatedAt?: string,
+    expectedStatus = 200
+  ) => {
+    const heads = [branchHead].flat();
+    const payload = forgejoPayload();
+    const head = { ...payload.head_commit!, id: after, message: "back" };
+    const repo = { ...payload.repository, full_name: repository, updated_at: updatedAt };
+    const body = JSON.stringify({ ...payload, before, after, commits: [head], head_commit: head, repository: repo });
+    assertEquals("updated_at" in JSON.parse(body).repository, updatedAt !== undefined);
+    const { deps } = pushDirectDeps({
+      getHeadSha: () => Promise.resolve(heads.length > 1 ? heads.shift()! : heads[0]),
+      createSubmission: createPushDirectSubmission
+    });
+    // A redelivery from the hook's settings has a delivery id of its own.
+    const headers = { ...(await signedHeaders(body)), "X-Forgejo-Delivery": crypto.randomUUID() };
+    const { status } = await deliver(
+      { body, headers },
+      { handlePush: (push: RepoPush, scope: Sentry.Scope) => handleForgejoPush(client, push, scope, deps) }
+    );
+    assertEquals(status, expectedStatus);
+    return submissions.filter((row) => row.is_active).map((row) => row.sha);
+  };
+  // submission_set_active: the recorded push stays, because the branch does not move.
+  const selectByHand = (sha: string) => {
+    for (const row of submissions) row.is_active = row.sha === sha;
+    lastManuallySelected = submissions.find((row) => row.sha === sha)?.id ?? null;
+    lastManuallySelectedAt = new Date().toISOString();
+  };
+  return { A, B, pushTo, selectByHand, answers, created, choice };
+}
+
+Deno.test("handleForgejoWebhook follows the branch from B to A, to B and to A again without updated_at", async () => {
+  const { A, B, pushTo, selectByHand, answers, choice } = pushWorld();
+  assertEquals(await pushTo(B, A), [A]);
+  assertEquals(await pushTo(A, B), [B]);
+  assertEquals(await pushTo(B, A), [A]);
+  assertEquals(answers, ["promoted", "promoted", "promoted"]);
+
+  // Delivered again at once: A is active already, and Postgres knows the push.
+  const before = structuredClone(choice);
+  assertEquals(await pushTo(B, A), [A]);
+  assertEquals([answers.length, answers.at(-1), choice], [4, "duplicate", before]);
+
+  // Staff choose B by hand, so that the next redelivery finds A inactive.
+  selectByHand(B);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assertEquals(await pushTo(B, A), [B]);
+  assertEquals(answers.at(-1), "duplicate");
+  assertEquals(choice, before);
+});
+
+Deno.test(
+  "handleForgejoWebhook records a push to the submission that staff chose by hand, without updated_at",
+  async () => {
+    const { A, B, pushTo, selectByHand, answers, choice } = pushWorld();
+    assertEquals(await pushTo(B, A), [A]);
+    const unstamped = () => Object.keys(choice.unstampedEvents);
+    const firstPush = unstamped();
+    assertEquals(firstPush.length, 1);
+
+    // The branch stays at A, so that push delivered again does not undo what staff chose.
+    selectByHand(B);
+    assertEquals(await pushTo(B, A), [B]);
+    assertEquals([answers, unstamped()], [["promoted", "duplicate"], firstPush]);
+
+    // B is active already, but the branch moved.
+    assertEquals(await pushTo(A, B), [B]);
+    assertEquals(unstamped().length, 1);
+    assert(unstamped()[0] !== firstPush[0]);
+    assertEquals(await pushTo(A, B), [B]);
+    assertEquals(answers, ["promoted", "duplicate", "promoted", "duplicate"]);
+
+    // The same move as the first push, with the same id.
+    assertEquals(await pushTo(B, A), [A]);
+    assertEquals([answers.at(-1), unstamped()], ["promoted", firstPush]);
+
+    // The push to B delivered again while the branch is at A: the head check stops it before Postgres is asked.
+    const asked = answers.length;
+    assertEquals(await pushTo(A, B, A), [A]);
+    assertEquals(answers.length, asked);
+  }
+);
+
+Deno.test(
+  "handleForgejoWebhook: recording B to A leaves what staff chose when C to A is delivered again, without updated_at",
+  async () => {
+    const { A, B, pushTo, selectByHand, answers, choice } = pushWorld();
+    const C = "c".repeat(40);
+    selectByHand(A);
+    // The first delivery of each finds A active, and the branch moves before it is recorded.
+    assertEquals(await pushTo(B, A, [A, C]), [A]);
+    assertEquals(await pushTo(C, A, [A, B]), [A]);
+    assertEquals([answers, choice.version], [[], 2]);
+
+    assertEquals(await pushTo(B, A), [A]);
+    selectByHand(B);
+    assertEquals(await pushTo(C, A), [B]);
+    assertEquals(answers, ["promoted", "promoted"]);
+    assertEquals(await pushTo(C, A), [B]);
+    assertEquals(answers.at(-1), "duplicate");
+  }
+);
+
+Deno.test(
+  "handleForgejoWebhook: B to A and C to A delivered again leave what staff chose until the branch moves, without updated_at",
+  async () => {
+    const { A, B, pushTo, selectByHand, answers } = pushWorld();
+    const C = "c".repeat(40);
+    assertEquals(await pushTo(B, A), [A]);
+    assertEquals(await pushTo(C, A), [A]);
+    selectByHand(B);
+    assertEquals(await pushTo(B, A), [B]);
+    assertEquals(await pushTo(C, A), [B]);
+    assertEquals(answers, ["promoted", "promoted", "duplicate", "duplicate"]);
+
+    assertEquals(await pushTo(A, B), [B]);
+    assertEquals(await pushTo(B, A), [A]);
+    assertEquals(answers.slice(4), ["promoted", "promoted"]);
+  }
+);
+
+for (const [label, updatedAt] of [
+  ["without updated_at", undefined],
+  ["with updated_at", "2026-11-20T10:00:00Z"]
+] as const) {
+  Deno.test(
+    `handleForgejoWebhook: redelivering the push that created a submission leaves the one staff chose, ${label}`,
+    async () => {
+      const mock = Deno.env.get("E2E_MOCK_GITHUB");
+      Deno.env.set("E2E_MOCK_GITHUB", "true");
+      try {
+        const { B, pushTo, selectByHand, answers, choice } = pushWorld();
+        const C = "c".repeat(40);
+        assertEquals(await pushTo(B, C, C, updatedAt), [C]);
+        // Recorded, but the student chose no existing submission.
+        assertEquals([answers, choice.version, choice.promotedAt], [[], 1, ""]);
+        assertEquals(
+          [Object.values(choice.unstampedEvents), choice.eventIds.length],
+          updatedAt === undefined ? [[1], 0] : [[], 1]
+        );
+
+        selectByHand(B);
+        const before = structuredClone(choice);
+        assertEquals(await pushTo(B, C, C, updatedAt), [B]);
+        assertEquals(answers, ["duplicate"]);
+        assertEquals(choice, before);
+      } finally {
+        if (mock === undefined) Deno.env.delete("E2E_MOCK_GITHUB");
+        else Deno.env.set("E2E_MOCK_GITHUB", mock);
+      }
+    }
+  );
+}
+
+Deno.test("handleForgejoWebhook retries a push that creates a submission until the version stays", async () => {
+  const mock = Deno.env.get("E2E_MOCK_GITHUB");
+  Deno.env.set("E2E_MOCK_GITHUB", "true");
+  try {
+    // Each of the first `recorded` attempts is overtaken by another recorded push.
+    const overtaken = (recorded: number) => {
+      const world: ReturnType<typeof pushWorld> = pushWorld(() => {
+        if (world.created.length < recorded) world.choice.version++;
+      });
+      return world;
+    };
+    const C = "c".repeat(40);
+
+    const once = overtaken(1);
+    assertEquals(await once.pushTo(once.B, C), [C]);
+    assertEquals([once.created, once.choice.version], [[0, 1], 2]);
+
+    // The webhook finds the branch at C, and when it tries again, at A. pushTo's first head is the webhook's own check.
+    const moved = overtaken(1);
+    assertEquals(await moved.pushTo(moved.B, C, [C, C, moved.A]), [moved.B]);
+    assertEquals([moved.created, moved.choice.version], [[0], 1]);
+
+    // Forgejo is told to deliver it again, and then it works.
+    const never = overtaken(4);
+    assertEquals(await never.pushTo(never.B, C, C, undefined, 500), [never.B]);
+    assertEquals(never.created, [0, 1, 2, 3]);
+    assertEquals(await never.pushTo(never.B, C), [C]);
+  } finally {
+    if (mock === undefined) Deno.env.delete("E2E_MOCK_GITHUB");
+    else Deno.env.set("E2E_MOCK_GITHUB", mock);
+  }
+});
+
+Deno.test("handleForgejoPush records a seed's own push as Pawtograder's, and a student's as theirs", async () => {
+  const seedMessage = "Start from cs101/hw1-old [skip ci]\n\nPawtograder-Seed-Job-Id: 12\n";
+  for (const [login, message, createdBy] of [
+    ["pawtograder-git", seedMessage, "manual trigger: group split"],
+    ["alex", "Finish part 1", "forgejo push by alex"]
+  ]) {
+    const payload = forgejoPayload();
+    payload.head_commit!.message = message;
+    const jobs = [{ id: 12, target_repository_id: 7, mode: "seed_main", planned_result_sha: HEAD, result_sha: null }];
+    const { client, inserts } = fakeSupabase(pushDirectTables({}, {}, { repository_seed_jobs: jobs }));
+    await handleForgejoPush(client, pushBy(login, payload), new Sentry.Scope(), pushDirectDeps().deps);
+    assertEquals(
+      inserts.map((i) => (i.row.status as { created_by: string }).created_by),
+      [createdBy, createdBy]
+    );
+  }
 });
 
 Deno.test("handleForgejoPush creates a push-direct submission for the student's default-branch push", async () => {

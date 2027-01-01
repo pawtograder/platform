@@ -11,7 +11,7 @@
  */
 import { assertEquals, assertRejects, assertStringIncludes } from "jsr:@std/assert@^1";
 import { Octokit, RequestError } from "npm:octokit";
-import { isPreDispatchError } from "./GradingTag.ts";
+import { isDefiniteDispatchRejection, isPreDispatchError } from "./GradingTag.ts";
 
 // GitHubWrapper builds a GitHub App at import time, which requires a non-empty private key. The
 // helpers under test never authenticate, so set a placeholder before importing the module (dynamic
@@ -31,6 +31,8 @@ const {
   confirmRepoReaders,
   getOrgPermissionSyncExemptions,
   createRepo,
+  InstallationCache,
+  listInstallationsUntilAborted,
   filterToDirectCollaborators,
   findPendingOrgInvitation,
   getGitHubUserIfExists,
@@ -1413,6 +1415,290 @@ Deno.test("dispatchGradingWorkflow: a preview dispatches on its generation tag",
     ]
   );
 });
+
+const SEED_TAG = `pawtograder-seed/12/3/${PREVIEW_SHA}`;
+const dispatchSeed = (octokit: Octokit) =>
+  dispatchGradingWorkflow(
+    octokit,
+    "cs101",
+    "hw1-alex",
+    PREVIEW_SHA,
+    "grade.yml",
+    { kind: "seed", jobId: 12, generation: 3 },
+    immediateLimiter
+  );
+const tagExists = () => json(422, { message: "Reference already exists" });
+
+Deno.test("dispatchGradingWorkflow: a 502 on a seed's dispatch is not resent, and is not pre-dispatch", async () => {
+  const { octokit, sent } = octokitWithTransport((req) =>
+    req.path.endsWith("/dispatches") ? json(502, { message: "Bad Gateway" }) : json(201, {})
+  );
+  const err = await assertRejects(() => dispatchSeed(octokit));
+  assertEquals(sent.filter((r) => r.path.endsWith("/dispatches")).length, 1);
+  assertEquals(isPreDispatchError(err), false);
+});
+
+const lost = () => new Error("lease lost");
+const dispatchSeedUntil = (octokit: Octokit, signal: AbortSignal, limiter: () => never = immediateLimiter) =>
+  dispatchGradingWorkflow(
+    octokit,
+    "cs101",
+    "hw1-alex",
+    PREVIEW_SHA,
+    "grade.yml",
+    { kind: "seed", jobId: 12, generation: 3 },
+    limiter,
+    signal
+  );
+
+Deno.test("dispatchGradingWorkflow: an abort before the dispatch sends nothing more, and is pre-dispatch", async () => {
+  const before = octokitWithTransport(() => json(201, {}));
+  assertEquals(
+    isPreDispatchError(await assertRejects(() => dispatchSeedUntil(before.octokit, AbortSignal.abort(lost())))),
+    true
+  );
+  assertEquals(before.sent, []);
+
+  // While the first request waits for its turn.
+  const queued = new AbortController();
+  const waiting = octokitWithTransport(() => json(201, {}));
+  const limiter = () => ({ schedule: <T>(fn: () => Promise<T>) => (queued.abort(lost()), fn()) }) as never;
+  const err = await assertRejects(() => dispatchSeedUntil(waiting.octokit, queued.signal, limiter));
+  assertEquals([isPreDispatchError(err), waiting.sent], [true, []]);
+
+  // Between the tag and the dispatch.
+  const tagged = new AbortController();
+  const { octokit, sent } = octokitWithTransport((req) => {
+    if (req.path.endsWith("/git/refs")) tagged.abort(lost());
+    return json(201, {});
+  });
+  assertEquals(isPreDispatchError(await assertRejects(() => dispatchSeedUntil(octokit, tagged.signal))), true);
+  assertEquals(
+    sent.filter((r) => r.path.endsWith("/dispatches")),
+    []
+  );
+});
+
+Deno.test("dispatchGradingWorkflow: an abort cancels the request that is under way, once", async () => {
+  for (const [path, preDispatch] of [
+    ["/git/tags", true],
+    ["/dispatches", false]
+  ] as const) {
+    const stop = new AbortController();
+    let attempts = 0;
+    const octokit = new Octokit({
+      request: {
+        fetch: (input: string | URL | Request, init?: RequestInit) => {
+          if (!String(input).endsWith(path)) return Promise.resolve(json(201, {}));
+          attempts++;
+          return new Promise((_, reject) => {
+            const cancel = () => reject(init!.signal!.reason);
+            init!.signal!.addEventListener("abort", cancel);
+            if (init!.signal!.aborted) cancel();
+            stop.abort(lost());
+          });
+        }
+      },
+      throttle: { enabled: false },
+      retry: { retryAfterBaseValue: 1 }
+    });
+    const err = await assertRejects(() => dispatchSeedUntil(octokit, stop.signal));
+    assertEquals(
+      [attempts, isPreDispatchError(err), isDefiniteDispatchRejection(err)],
+      [1, preDispatch, preDispatch],
+      path
+    );
+  }
+});
+
+Deno.test("InstallationCache: a running worker finds an organization that installed the app since", async () => {
+  let now = 0;
+  let listings = 0;
+  const installed = [{ id: 1, account: { login: "CS101" } }];
+  const cache = new InstallationCache(
+    () => (listings++, Promise.resolve([...installed])),
+    (id) => ({ id }),
+    () => now
+  );
+  const first = (await cache.find("cs101"))!.octokit;
+  assertEquals([first.id, listings], [1, 1]);
+  installed.push({ id: 2, account: { login: "new-org" } });
+  // Bounded: a miss doesn't ask GitHub again right away.
+  now = 59_999;
+  assertEquals([await cache.find("new-org"), listings], [undefined, 1]);
+  now = 60_000;
+  const both = await Promise.all([cache.find("new-org"), cache.find("New-Org")]);
+  assertEquals([both.map((i) => i?.id), listings], [[2, 2], 2]);
+  assertEquals((await cache.find("cs101"))!.octokit === first, true, "a known client keeps its token and throttle");
+});
+
+Deno.test("InstallationCache: a failed listing is no answer, and the next call asks again", async () => {
+  let down = true;
+  const cache = new InstallationCache(
+    () => (down ? Promise.reject(new Error("Bad Gateway")) : Promise.resolve([{ id: 1, account: { login: "cs101" } }])),
+    (id) => ({ id })
+  );
+  await assertRejects(() => cache.find("cs101"), Error, "Bad Gateway");
+  down = false;
+  assertEquals((await cache.find("cs101"))?.id, 1);
+});
+
+Deno.test("listInstallationsUntilAborted: every page is requested with the signal and through the hooks", async () => {
+  const signal = new AbortController().signal;
+  const requests: unknown[] = [];
+  let hooked = 0;
+  const octokit = new Octokit({
+    request: {
+      fetch: (url: string, options: RequestInit) => {
+        requests.push([url, options.signal === signal]);
+        const next = '<https://api.github.com/app/installations?per_page=100&page=2>; rel="next"';
+        const last = url.includes("page=2");
+        return Promise.resolve(
+          new Response(JSON.stringify([{ id: last ? 2 : 1, account: { login: "cs101" } }]), {
+            headers: { "content-type": "application/json", ...(last ? {} : { link: next }) }
+          })
+        );
+      }
+    }
+  });
+  octokit.hook.before("request", () => void hooked++);
+  assertEquals(
+    (await listInstallationsUntilAborted(octokit, signal)).map((i) => i.id),
+    [1, 2]
+  );
+  assertEquals(requests, [
+    ["https://api.github.com/app/installations?per_page=100", true],
+    ["https://api.github.com/app/installations?per_page=100&page=2", true]
+  ]);
+  assertEquals(hooked, 2);
+});
+
+/** Rejects with "still waiting" unless `work` settles soon. */
+const promptly = <T>(work: Promise<T>): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("still waiting")), 500)));
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+};
+
+for (const [stalled, preDispatch, requests] of [
+  // The queue of the first request, and of the dispatch: neither was sent.
+  [0, true, 0],
+  [2, true, 2]
+] as const) {
+  Deno.test(`dispatchGradingWorkflow: an abort ends the wait for the limiter, at request ${stalled}`, async () => {
+    const stop = new AbortController();
+    const { octokit, sent } = octokitWithTransport(() => json(201, {}));
+    const queued: (() => Promise<unknown>)[] = [];
+    let scheduled = 0;
+    const limiter = () =>
+      ({
+        schedule: (fn: () => Promise<unknown>) => {
+          if (scheduled++ !== stalled) return fn();
+          setTimeout(() => stop.abort(lost()));
+          return new Promise((resolve, reject) => queued.push(() => fn().then(resolve, reject)));
+        }
+      }) as never;
+    const err = await assertRejects(() => promptly(dispatchSeedUntil(octokit, stop.signal, limiter)));
+    assertStringIncludes((err as Error).message, "aborted");
+    assertEquals([isPreDispatchError(err), sent.length], [preDispatch, requests]);
+    // Its turn comes after all: the job has been given up, so nothing is sent.
+    assertEquals(queued.length, 1);
+    await queued[0]();
+    assertEquals(sent.length, requests);
+  });
+}
+
+Deno.test("dispatchGradingWorkflow: an abort after the dispatch was sent leaves its outcome unknown", async () => {
+  const stop = new AbortController();
+  const { octokit } = octokitWithTransport(() => json(201, {}));
+  let scheduled = 0;
+  // The request has gone out, but the limiter doesn't report back.
+  const limiter = () =>
+    ({
+      schedule: async (fn: () => Promise<unknown>) => {
+        const answer = await fn();
+        if (scheduled++ < 2) return answer;
+        setTimeout(() => stop.abort(lost()));
+        return await new Promise(() => {});
+      }
+    }) as never;
+  const err = await assertRejects(() => promptly(dispatchSeedUntil(octokit, stop.signal, limiter)));
+  assertStringIncludes((err as Error).message, "aborted");
+  assertEquals([isPreDispatchError(err), isDefiniteDispatchRejection(err)], [false, false]);
+});
+
+Deno.test("InstallationCache: an abort ends one caller's wait, and the listing once nobody waits", async () => {
+  const listings: { signal: AbortSignal; answer: (orgs: { id: number; account: { login: string } }[]) => void }[] = [];
+  const cache = new InstallationCache(
+    (signal) =>
+      new Promise((resolve, reject) => {
+        listings.push({ signal, answer: resolve });
+        signal.addEventListener("abort", () => reject(signal.reason));
+      }),
+    (id) => ({ id })
+  );
+  const [first, second] = [new AbortController(), new AbortController()];
+  const gaveUp = cache.find("cs101", undefined, first.signal);
+  const stays = cache.find("cs101", undefined, second.signal);
+  first.abort(lost());
+  await assertRejects(() => promptly(gaveUp), Error, "aborted");
+  assertEquals([listings.length, listings[0].signal.aborted], [1, false]);
+  listings[0].answer([{ id: 1, account: { login: "cs101" } }]);
+  assertEquals((await promptly(stays))?.id, 1);
+
+  // With nobody left, the request is cancelled, and the next caller asks again.
+  const other = new InstallationCache(
+    (signal) =>
+      new Promise((resolve, reject) => {
+        listings.push({ signal, answer: resolve });
+        signal.addEventListener("abort", () => reject(signal.reason));
+      }),
+    (id) => ({ id })
+  );
+  const alone = new AbortController();
+  const only = other.find("cs101", undefined, alone.signal);
+  alone.abort(lost());
+  await assertRejects(() => promptly(only), Error, "aborted");
+  assertEquals(listings[1].signal.aborted, true);
+  const again = other.find("cs101");
+  listings[2].answer([{ id: 1, account: { login: "cs101" } }]);
+  assertEquals((await promptly(again))?.id, 1);
+});
+
+for (const annotated of [false, true]) {
+  Deno.test(`dispatchGradingWorkflow: an existing tag at the commit is reused, annotated: ${annotated}`, async () => {
+    const { octokit, sent } = octokitWithTransport((req) => {
+      if (req.path.endsWith("/git/refs")) return tagExists();
+      if (req.method === "GET" && req.path === `/repos/cs101/hw1-alex/git/ref/tags/${SEED_TAG}`)
+        return json(200, { object: annotated ? { type: "tag", sha: "f00" } : { type: "commit", sha: PREVIEW_SHA } });
+      if (req.method === "GET" && req.path.endsWith("/git/tags/f00"))
+        return json(200, { object: { type: "commit", sha: PREVIEW_SHA } });
+      return req.path.endsWith("/dispatches") ? json(204) : json(201, {});
+    });
+    await dispatchSeed(octokit);
+    assertEquals(sent.filter((r) => r.path.endsWith("/dispatches")).length, 1);
+  });
+}
+
+for (const kind of ["seed", "submit"] as const) {
+  Deno.test(`dispatchGradingWorkflow: a ${kind} tag at another commit stops the dispatch`, async () => {
+    const { octokit, sent } = octokitWithTransport((req) => {
+      if (req.path.endsWith("/git/refs")) return tagExists();
+      if (req.method === "GET") return json(200, { object: { type: "commit", sha: "0".repeat(40) } });
+      return json(201, {});
+    });
+    const err = await assertRejects(
+      () =>
+        kind === "seed"
+          ? dispatchSeed(octokit)
+          : dispatchGradingWorkflow(octokit, "cs101", "hw1-alex", PREVIEW_SHA, "grade.yml", { kind }),
+      Error,
+      "points at 0000"
+    );
+    assertEquals(isPreDispatchError(err), true);
+    assertEquals(sent.filter((r) => r.path.endsWith("/dispatches")).length, 0);
+  });
+}
 
 Deno.test("buildArchivedGitHubRepoName: preserves short names and caps >100-char names with FNV-1a hash", () => {
   const now = new Date("2026-12-24T19:55:13.123Z");

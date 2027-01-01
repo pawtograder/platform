@@ -778,6 +778,13 @@ verify_jwt = false
 import_map = "./functions/forgejo-reconciler/deno.json"
 entrypoint = "./functions/forgejo-reconciler/index.ts"
 
+# Called by the handout-sync worker. Checks the service role key or EDGE_FUNCTION_SECRET itself.
+[functions.seed-push-direct-submission]
+enabled = true
+verify_jwt = false
+import_map = "./functions/seed-push-direct-submission/deno.json"
+entrypoint = "./functions/seed-push-direct-submission/index.ts"
+
 [functions.gradebook-column-inserted]
 enabled = true
 verify_jwt = false

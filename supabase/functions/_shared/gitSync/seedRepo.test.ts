@@ -114,8 +114,8 @@ class Lab {
         openPullRequest: ({ head, base }) => {
           this.opened.push({ head, base });
           const pr: SeedPullRequest = {
-            number: 5,
-            url: "https://x/5",
+            number: 4 + this.opened.length,
+            url: `https://x/${4 + this.opened.length}`,
             base,
             headRef: head,
             headRepoFullName: TARGET,
@@ -231,6 +231,7 @@ async function lab(opts: Options, fn: (lab: Lab) => Promise<void>) {
         planned_tree_sha: null,
         backup_branch: null,
         pr_number: null,
+        pr_closed_numbers: [],
         trigger_submission: false,
         ...opts.job
       },
@@ -846,6 +847,54 @@ gitTest("protected: a merge that lands after the head was read completes the job
   assertEquals(l.metadata[0].syncedRepoSha, merge);
 });
 
+for (const [what, merged] of [
+  ["the merge", true],
+  ["the planned commit, without a pull request,", false]
+] as const) {
+  gitTest(`protected: ${what} that is on main only through a second parent is a divergence`, {}, async (l) => {
+    await l.protect();
+    await l.run();
+    const planned = l.job.planned_result_sha!;
+    const merge = await l.target.commit(WORK, { parents: [l.shas.T, planned] });
+    // main was reset to before the merge, and a later commit brought the old line back in from the side.
+    const other = await l.target.commit(V1, { parents: [l.shas.T], message: "after the reset\n" });
+    const side = await l.target.commit(V1, { parents: [other, merged ? merge : planned], message: "bring back\n" });
+    await l.target.setRef("refs/heads/main", side);
+    if (merged) {
+      l.job.pr_number = 5;
+      l.prs = [{ ...l.prs[0], state: "closed", merged: true, mergeCommitSha: merge }];
+    } else {
+      l.prs = [];
+    }
+    const out = await l.run();
+    assertEquals([out.status, out.resultSha, l.metadata], ["target_diverged", undefined, []]);
+  });
+}
+
+for (const [label, state, status] of [
+  ["open", {}, "pr_opened"],
+  ["closed", { state: "closed" as const }, "failed"]
+] as const) {
+  for (const recorded of [true, false]) {
+    gitTest(
+      `protected: ${recorded ? "a recorded" : "an unrecorded"} pull request that is ${label} decides, wherever its commit is`,
+      {},
+      async (l) => {
+        await l.protect();
+        await l.run();
+        const planned = l.job.planned_result_sha!;
+        l.job.pr_number = recorded ? 5 : null;
+        l.prs = [{ ...l.prs[0], ...state }];
+        for (const parents of [[l.shas.T, planned], [planned]]) {
+          await l.target.setRef("refs/heads/main", await l.target.commit(WORK, { parents }));
+          const out = await l.run();
+          assertEquals([out.status, l.metadata], [status, []]);
+        }
+      }
+    );
+  }
+}
+
 gitTest("protected: a pull request edited before its merge is reported, not completed", {}, async (l) => {
   await l.protect();
   await l.run();
@@ -863,6 +912,37 @@ gitTest("protected: a pull request closed without merging fails the job", {}, as
   const out = await l.run();
   assertEquals([out.status, out.error], ["failed", "Seed PR closed without merging"]);
   assertEquals(l.opened.length, 1);
+});
+
+gitTest("protected: an instructor's retry of a closed pull request opens another", {}, async (l) => {
+  await l.protect();
+  await l.run();
+  l.prs = [{ ...l.prs[0], state: "closed" }];
+  assertEquals((await l.run()).status, "failed");
+  // What retry_repository_seed_job does.
+  Object.assign(l.job, { pr_number: null, pr_closed_numbers: [5] });
+  const out = await l.run();
+  assertEquals([out.status, out.pullRequest?.number, l.opened.length], ["pr_opened", 6, 2]);
+  // Once it is recorded, or if that was lost, the next attempt finds the new one.
+  assertEquals((await l.run()).pullRequest?.number, 6);
+  l.job.pr_number = 6;
+  assertEquals([(await l.run()).status, l.opened.length], ["pr_opened", 2]);
+  // Closing that one is a decision of its own.
+  l.prs = l.prs.map((pr) => ({ ...pr, state: "closed" }));
+  assertEquals((await l.run()).status, "failed");
+  assertEquals(l.opened.length, 2);
+});
+
+gitTest("protected: a pull request that was reopened or merged after all still counts", {}, async (l) => {
+  await l.protect();
+  await l.run();
+  l.job.pr_closed_numbers = [5];
+  assertEquals([(await l.run()).pullRequest?.number, l.opened.length], [5, 1]);
+  const merge = await l.target.commit(WORK, { parents: [l.shas.T, l.job.planned_result_sha!] });
+  await l.target.setRef("refs/heads/main", merge);
+  l.prs = [{ ...l.prs[0], state: "closed", merged: true, mergeCommitSha: merge }];
+  const out = await l.run();
+  assertEquals([out.status, out.resultSha, l.opened.length], ["completed", merge, 1]);
 });
 
 gitTest("protected: Forgejo has no pull request fallback", { job: { git_provider: "forgejo" } }, async (l) => {

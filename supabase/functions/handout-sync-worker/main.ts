@@ -26,6 +26,8 @@
  *   `runSeedMessage`. The two queues take turns being read first, so neither can starve the other.
  *   The heartbeat also renews the seed's `repository_git_leases` row, and losing that row stops the
  *   job like a lost message: a roster change may have gone through since.
+ * - Seed pull requests: every SEED_PULL_REQUEST_SWEEP_MS, beside the poll loop, the open ones are
+ *   checked on GitHub, in case the webhook of a merged or closed one never arrived.
  * - Shadow copies (`envelope.shadow`) never reach `processEnvelope`. They run the
  *   plan only, with read-only tokens, and record the prediction in `handout_sync_shadow_results`.
  * - `/healthz` on `HANDOUT_SYNC_METRICS_PORT`: whether the poll loop is still turning, not whether
@@ -46,6 +48,7 @@ import type { Database } from "../_shared/SupabaseTypes.d.ts";
 import { REQUEST_SCOPED_AUTH_OPTIONS } from "../_shared/requestScopedAuthOptions.ts";
 import { sweepStaleJobDirs } from "../_shared/gitSync/engine.ts";
 import {
+  githubCircuitIsOpen,
   REPOSITORY_SEED_QUEUE,
   runSeedMessage,
   type SeedLease,
@@ -64,6 +67,11 @@ import {
 import { directorySizeBytes, TemplateCache } from "../_shared/gitSync/templateCache.ts";
 import { checkForgejoWorkerConfig } from "../_shared/ForgejoWrapper.ts";
 import { leaseSafetyMarginMs, renewRepositoryLease } from "../_shared/repositoryGitLease.ts";
+import {
+  gitHubSeedPullRequests,
+  type SeedPullRequestSweepDeps,
+  sweepSeedPullRequests
+} from "../_shared/seedWebhookReconcile.ts";
 import { ackHandoutMessage, processEnvelope } from "../github-async-worker/index.ts";
 import { WorkerMetrics } from "./metrics.ts";
 
@@ -141,6 +149,12 @@ export const SHUTDOWN_ABORT_SETTLE_MS = 15_000;
 
 /** How stale the `/work` size on `/metrics` may get. Two scrapes at the chart's 30 s interval. */
 const WORK_BYTES_REFRESH_MS = 60_000;
+
+/**
+ * How often open seed pull requests are looked at. Postgres lists only those not looked at for 5
+ * minutes, so more pods don't mean more requests to GitHub.
+ */
+const SEED_PULL_REQUEST_SWEEP_MS = 5 * 60_000;
 
 /** `/healthz` fails once the loop has not turned for this long. */
 const HEALTH_STALE_MS = 60_000;
@@ -249,6 +263,8 @@ export interface WorkerTestHooks {
   assertGitRuntime?: () => Promise<[number, number, number]>;
   /** Replaces the GitHub and Forgejo calls, or the git engine, of repository seeds. */
   seed?: SeedMessageContext["testOnly"];
+  /** Replaces the interval, or the GitHub calls, of the seed pull request sweep. */
+  seedPullRequests?: { everyMs?: number } & Partial<SeedPullRequestSweepDeps>;
 }
 
 class RunningJob {
@@ -463,6 +479,7 @@ export class HandoutSyncWorker {
 
   /** The poll loop, then the drain. Returns when every job has settled or been given up on. */
   async run(): Promise<void> {
+    const sweeping = this.#sweepSeedPullRequests();
     while (!this.#stop.signal.aborted) {
       this.#lastTickMs = Date.now();
       const free = this.#config.concurrency - this.#jobs.size;
@@ -487,6 +504,31 @@ export class HandoutSyncWorker {
       await sleep(this.#config.idlePollMs, AbortSignal.any([this.#wake.signal, this.#stop.signal]));
     }
     await this.#drain();
+    // At most one pull request is still being recorded. If that takes longer, the next sweep does it.
+    await Promise.race([sweeping, sleep(this.#config.rpcTimeoutMs)]);
+  }
+
+  /** Runs until SIGTERM. Never throws, and nothing in it can hold up the poll loop or `/healthz`. */
+  async #sweepSeedPullRequests(): Promise<void> {
+    const { everyMs = SEED_PULL_REQUEST_SWEEP_MS, ...overrides } = this.testOnly.seedPullRequests ?? {};
+    while (true) {
+      await sleep(everyMs, this.#stop.signal);
+      if (this.#stop.signal.aborted) return;
+      try {
+        const counts = await sweepSeedPullRequests(this.#admin, {
+          ...gitHubSeedPullRequests(this.#scope.clone()),
+          isPaused: (org) => githubCircuitIsOpen(this.#admin, org),
+          signal: this.#stop.signal,
+          log: (event) => this.#log(event),
+          onError: (e) => Sentry.captureException(e, this.#scope),
+          ...overrides
+        });
+        if (counts.checked > 0) this.#log({ msg: "seed pull requests checked", ...counts });
+      } catch (e) {
+        this.#log({ msg: "seed pull request sweep failed", error: describeError(e) });
+        Sentry.captureException(e, this.#scope);
+      }
+    }
   }
 
   async #readAndStart(queue: QueueName, free: number): Promise<number> {

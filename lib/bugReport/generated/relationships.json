@@ -3204,7 +3204,8 @@
         "columns": ["repository_check_run_id"],
         "ref": "repository_check_runs"
       },
-      { "name": "submissions_repository_id_fkey", "columns": ["repository_id"], "ref": "repositories" }
+      { "name": "submissions_repository_id_fkey", "columns": ["repository_id"], "ref": "repositories" },
+      { "name": "submissions_seed_job_id_fkey", "columns": ["seed_job_id"], "ref": "repository_seed_jobs" }
     ]
   },
   "submissions_agg": {

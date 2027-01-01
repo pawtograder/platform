@@ -329,11 +329,13 @@ export interface MergeBaseRequest extends RequestBase {
   descendant: string;
 }
 
-/** `rev-list --count`: the commits reachable from `include` and not from `exclude`. */
+/** `rev-list --count`: the commits reachable from `include` and not from `exclude`. With `firstParent`, a list. */
 export interface RevListRequest extends RequestBase {
   op: "rev-list";
   include: string;
   exclude?: string;
+  /** `rev-list --first-parent`: lists `include` and every commit its first parents lead to, instead of counting. */
+  firstParent?: boolean;
 }
 
 /** A three-way merge of whole trees that touches no index or working tree. All three are commits. */
@@ -957,7 +959,7 @@ function buildInvocation(req: AnyGitRequest, ctx: GitContext): Invocation {
     case "rev-list":
       args = inRepo(
         "rev-list",
-        "--count",
+        req.firstParent ? "--first-parent" : "--count",
         validateSha(req.include, "rev-list include"),
         ...(req.exclude === undefined ? [] : [`^${validateSha(req.exclude, "rev-list exclude")}`]),
         "--"
@@ -1118,6 +1120,20 @@ export async function revListCount(
   const count = new TextDecoder().decode(result.stdout).trim();
   if (!/^\d+$/.test(count)) throw new GitSyncError("rev-list printed no count", "git_failed", true);
   return Number(count);
+}
+
+/**
+ * Whether following only the first parent of each commit leads from `descendant` to `ancestor`: a branch at `descendant`
+ * was then once at `ancestor` itself. `../firstParentLineage.ts` asks GitHub the same. Both must exist locally.
+ */
+export async function isFirstParentAncestor(
+  gitDir: string,
+  ancestor: string,
+  descendant: string,
+  ctx: GitContext
+): Promise<boolean> {
+  const result = await runGitChecked({ op: "rev-list", gitDir, include: descendant, firstParent: true }, ctx);
+  return new TextDecoder().decode(result.stdout).split("\n").includes(ancestor.toLowerCase());
 }
 
 /** Merges `theirs` into `ours` relative to `mergeBase`. `null` means the merge has conflicts. */

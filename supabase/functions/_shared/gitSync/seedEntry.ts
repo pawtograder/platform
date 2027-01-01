@@ -10,6 +10,12 @@
  *   spending a retry.
  * - A failure that may pass: requeue with backoff, up to MAX_SEED_RETRIES times.
  * - A failure that won't pass, or no retries left: dead-letter, which also fails the job.
+ *
+ * A finished `seed_main` job whose instructor asked for a submission is then graded (`gradingDispatch.ts`), after the
+ * lease is released, because grading takes no part in the repository's git work. A message for a job that had already
+ * finished does only that, and only when no run was ever reserved: a message that is delivered again must not start a
+ * second one. When Postgres doesn't take a run's outcome, the message goes back with the outcome in it, and from then on
+ * does nothing but record it.
  */
 import type { SupabaseClient } from "jsr:@supabase/supabase-js@2";
 import * as Sentry from "npm:@sentry/deno@10.10.0";
@@ -22,6 +28,12 @@ import {
   repoSizeAndArchived
 } from "../ForgejoWrapper.ts";
 import type { GitHubAsyncEnvelope } from "../GitHubAsyncTypes.ts";
+import {
+  dispatchSeedJobGrading,
+  parseSeedDispatchRecord,
+  recordSeedDispatchOutcome,
+  type SeedDispatchRecord
+} from "../gradingDispatch.ts";
 import * as github from "../GitHubWrapper.ts";
 import {
   acquireRepositoryLease,
@@ -71,7 +83,7 @@ export interface SeedMessage {
   msg_id: number;
   read_ct: number;
   enqueued_at: string;
-  message: GitHubAsyncEnvelope & { original_enqueued_at?: string };
+  message: GitHubAsyncEnvelope & { original_enqueued_at?: string; dispatch_outcome?: SeedDispatchRecord };
 }
 
 export interface SeedRuntime {
@@ -135,6 +147,7 @@ export interface SeedMessageContext {
     edges?: SeedProviderEdges;
     run?: typeof seedRepo;
     seed?: SeedRepoContext["testOnly"];
+    dispatchGrading?: typeof dispatchSeedJobGrading;
   };
 }
 
@@ -149,6 +162,7 @@ export async function runSeedMessage(msg: SeedMessage, ctx: SeedMessageContext):
   }
   const jobId = seedJobId as number;
   scope.setTag("seed_job_id", String(jobId));
+  if (envelope.dispatch_outcome !== undefined) return await recordKeptOutcome(msg, ctx, jobId);
 
   let row: JobRow | null = null;
   try {
@@ -157,6 +171,16 @@ export async function runSeedMessage(msg: SeedMessage, ctx: SeedMessageContext):
     if (!RUNNABLE.includes(row.status)) {
       // Finished on an earlier delivery that died before its ack.
       if (row.status === "completed") await queueHandoutSync(client, row);
+      if (wantsGrading(row, row.status) && row.submission_dispatch_status === "not_requested") {
+        if (msg.read_ct > ctx.runtime.maxReadCount) {
+          return await giveUp(msg, ctx, row, `Read ${msg.read_ct} times without starting the grading`);
+        }
+        if (row.target_repository_id !== null && (await circuitIsOpen(client, row, row.target_repository_id))) {
+          return await requeue(msg, ctx, CIRCUIT_OPEN_DELAY_SECONDS, envelope.retry_count ?? 0, "circuit_open");
+        }
+        const unrecorded = await startGrading(ctx, row);
+        if (unrecorded) return await keepOutcome(msg, ctx, unrecorded, 0);
+      }
       return await ack(msg, ctx, row.status);
     }
     if (msg.read_ct > ctx.runtime.maxReadCount) {
@@ -173,6 +197,10 @@ export async function runSeedMessage(msg: SeedMessage, ctx: SeedMessageContext):
     const why = describe(e);
     ctx.log({ msg: "seed failed", msg_id: msg.msg_id, seed_job_id: jobId, error: why });
     if (ctx.signal.aborted) scope.setTag("seed_aborted", "true");
+    // The dispatch was made, and putting its outcome back failed. That is all that is left to do, so neither a retry of
+    // the job nor its end applies.
+    const kept = parseSeedDispatchRecord(msg.message.dispatch_outcome);
+    if (kept) return await keepOutcome(msg, ctx, kept, 0);
     const retries = envelope.retry_count ?? 0;
     // An archived target refuses every write for good, whether git or REST met the 403 (#1566).
     if (isFatalSeedError(e) || github.isGitHubArchivedRepoError(e) || retries >= MAX_SEED_RETRIES) {
@@ -185,9 +213,50 @@ export async function runSeedMessage(msg: SeedMessage, ctx: SeedMessageContext):
       .update({ status: "pending", error: why, updated_at: new Date().toISOString() })
       .eq("id", jobId)
       .eq("status", "running");
-    const delay = Math.min(900, 30 * 2 ** retries) + Math.floor(Math.random() * 15);
-    return await requeue(msg, ctx, delay, retries + 1, "retry");
+    return await requeue(msg, ctx, retryDelaySeconds(retries), retries + 1, "retry");
   }
+}
+
+/** An import never replaces the target's work, and a pull request that waits to be merged hasn't yet. */
+function wantsGrading(row: JobRow, status: string): boolean {
+  return row.mode === "seed_main" && row.trigger_submission && ["completed", "skipped_unchanged"].includes(status);
+}
+
+/**
+ * Throws only when nothing was started, so that the message can be tried again. Returns the outcome when it couldn't be
+ * recorded.
+ */
+async function startGrading(ctx: SeedMessageContext, row: JobRow): Promise<SeedDispatchRecord | undefined> {
+  const { unrecorded } = await (ctx.testOnly?.dispatchGrading ?? dispatchSeedJobGrading)(ctx.client, row, {
+    scope: ctx.scope,
+    signal: ctx.signal,
+    // An aborted dispatch is recorded too, and the write names its generation.
+    outcomeClient: ctx.admin,
+    log: ctx.log
+  });
+  return unrecorded;
+}
+
+const retryDelaySeconds = (retries: number) => Math.min(900, 30 * 2 ** retries) + Math.floor(Math.random() * 15);
+
+/**
+ * Puts the message back with nothing left to do but record `outcome`. The outcome goes into `msg` itself first: if this
+ * throws, whoever puts the message back instead must not lose it.
+ */
+async function keepOutcome(msg: SeedMessage, ctx: SeedMessageContext, outcome: SeedDispatchRecord, retries: number) {
+  msg.message = { ...msg.message, dispatch_outcome: outcome };
+  return await requeue(msg, ctx, retryDelaySeconds(retries), retries, "outcome_unrecorded");
+}
+
+/** Never dispatches. If the outcome can't be recorded in the end, `seed_repair_sweep` gives the run up. */
+async function recordKeptOutcome(msg: SeedMessage, ctx: SeedMessageContext, jobId: number): Promise<string> {
+  const record = parseSeedDispatchRecord(msg.message.dispatch_outcome);
+  if (record?.seed_job_id !== jobId) return await deadLetter(msg, ctx, "This message's dispatch outcome is malformed");
+  const result = await recordSeedDispatchOutcome(ctx.client, record, ctx);
+  if (result !== "unrecorded") return await ack(msg, ctx, "outcome_recorded");
+  const retries = msg.message.retry_count ?? 0;
+  if (retries >= MAX_SEED_RETRIES) return await deadLetter(msg, ctx, "The grading outcome could not be recorded");
+  return await keepOutcome(msg, ctx, record, retries + 1);
 }
 
 /**
@@ -208,7 +277,10 @@ async function circuitIsOpen(client: Admin, row: JobRow, targetRepositoryId: num
     .maybeSingle();
   if (error) throw error;
   const org = target && seedCircuitOrg(row.git_provider, target.repository);
-  if (!org) return false;
+  return org ? await githubCircuitIsOpen(client, org) : false;
+}
+
+export async function githubCircuitIsOpen(client: Admin, org: string): Promise<boolean> {
   // function-grants: service-role
   const { data, error: circuitError } = await client.rpc("get_github_circuit", { p_scope: "org", p_key: org });
   // As in github-async-worker: a breaker that can't be read doesn't stop the work.
@@ -256,7 +328,7 @@ async function runWithLease(msg: SeedMessage, ctx: SeedMessageContext, jobId: nu
     outcome = await seed(ctx, loaded, lease);
     // Dead-lettering fails the job and moves the message in one transaction. Failing it here first would leave a
     // failed job whose message still waits, if this process died in between.
-    if (!needsOperator(outcome)) await recordOutcome(client, jobId, outcome);
+    if (!needsOperator(outcome)) await recordOutcome(client, row, outcome);
   } finally {
     ctx.onLease(null);
     await releaseRepositoryLease(admin, repositoryId, ownerToken);
@@ -272,6 +344,11 @@ async function runWithLease(msg: SeedMessage, ctx: SeedMessageContext, jobId: nu
   if (outcome.needsHandoutSync) await queueHandoutSync(client, loaded.row);
   if (needsOperator(outcome)) {
     return await deadLetter(msg, ctx, outcome.error ?? "The seed failed");
+  }
+  // The job is finished in Postgres by now. If this throws, the message comes back and only starts the grading.
+  if (wantsGrading(loaded.row, outcome.status)) {
+    const unrecorded = await startGrading(ctx, loaded.row);
+    if (unrecorded) return await keepOutcome(msg, ctx, unrecorded, 0);
   }
   return await ack(msg, ctx, outcome.status);
 }
@@ -347,8 +424,9 @@ async function seed(ctx: SeedMessageContext, loaded: LoadedSeedJob, held: SeedLe
   );
 }
 
-async function recordOutcome(client: Admin, jobId: number, outcome: SeedOutcome): Promise<void> {
+async function recordOutcome(client: Admin, row: JobRow, outcome: SeedOutcome): Promise<void> {
   const now = new Date().toISOString();
+  const pr = outcome.pullRequest;
   const { error } = await client
     .from("repository_seed_jobs")
     .update({
@@ -360,9 +438,13 @@ async function recordOutcome(client: Admin, jobId: number, outcome: SeedOutcome)
       ...(outcome.plannedTreeSha ? { planned_tree_sha: outcome.plannedTreeSha } : {}),
       ...(outcome.targetBranch ? { target_branch: outcome.targetBranch } : {}),
       ...(outcome.seedOrderedAt ? { seed_ordered_at: outcome.seedOrderedAt } : {}),
-      ...(outcome.pullRequest ? { pr_number: outcome.pullRequest.number, pr_url: outcome.pullRequest.url } : {})
+      ...(pr ? { pr_number: pr.number, pr_url: pr.url } : {}),
+      // One that was reopened after a retry is the job's again. The list is of those that don't count any more.
+      ...(pr && row.pr_closed_numbers.includes(pr.number)
+        ? { pr_closed_numbers: row.pr_closed_numbers.filter((number) => number !== pr.number) }
+        : {})
     })
-    .eq("id", jobId)
+    .eq("id", row.id)
     .in("status", RUNNABLE);
   if (error) throw error;
 }
