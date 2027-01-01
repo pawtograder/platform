@@ -2,7 +2,9 @@
 -- auto-assignment, tombstones, late-token windows, triggers, RLS validation, and grading reminders
 -- (supabase/migrations/20261225110000_grading_automation_profiles_and_reminders.sql), and the
 -- review-assignment writes that follow manage_review_assignments
--- (supabase/migrations/20261226105000_review_assignment_writes_by_capability.sql, section 13).
+-- (supabase/migrations/20261226105000_review_assignment_writes_by_capability.sql, section 13), and
+-- bulk_assign_reviews' opt-in slot coverage for CSV imports
+-- (supabase/migrations/20261231120000_bulk_assign_reviews_exclusive_slot_check.sql, section 14).
 --
 -- Run against a disposable, fully migrated Supabase database (never production), e.g.
 --   docker exec -i <supabase_db_container> psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
@@ -2576,6 +2578,155 @@ BEGIN
     (SELECT due_date = now() - interval '1 hour' AND hard_deadline AND completed_by = pg_temp.p(11)
      FROM public.review_assignments WHERE id = v_self_ra),
     'the self-review kept its due date and hard deadline, and is complete'
+  );
+END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- 14. Slot coverage in bulk_assign_reviews is a CSV-only opt-in (#1205, 20261231120000). g_off,
+--    now disabled, still holds a review on s2's and s_tok's superseded submissions. Without
+--    p_skip_covered_slots (Bulk Assign, Reassign, CLI round-robin) a draft for s2's current
+--    submission is written, and the call leaves lock_timeout alone. With it (CSV import), the stale
+--    review does not count as coverage either: only reviews on the active submission do. A second
+--    CSV draft for the same slot is then skipped as already covered, and the CSV call bounds its
+--    lock waits with a 5s lock_timeout.
+-- ---------------------------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_srs bigint;
+  v_a bigint;
+  v_rubric_id bigint;
+  v_old_s2 bigint;
+  v_new_s2 bigint;
+  v_old_tok bigint;
+  v_new_tok bigint;
+  v_sr bigint;
+BEGIN
+  INSERT INTO public.assignment_self_review_settings (class_id) VALUES (991101) RETURNING id INTO v_srs;
+  INSERT INTO public.assignments (
+    class_id, title, slug, description, release_date, due_date, total_points, autograder_points,
+    group_config, self_review_setting_id, max_late_tokens, require_tokens_before_due_date, skip_repo_setup
+  ) VALUES (
+    991101, 'HW Slot Coverage', 'hw-slot-coverage-991101', 'desc',
+    now() - interval '5 days', now() - interval '1 day', 100, 0,
+    'individual', v_srs, 0, true, true
+  ) RETURNING id INTO v_a;
+  SELECT grading_rubric_id INTO v_rubric_id FROM public.assignments WHERE id = v_a;
+  IF v_rubric_id IS NULL THEN
+    INSERT INTO public.rubrics (assignment_id, class_id, name, review_round)
+    VALUES (v_a, 991101, 'Grading Rubric', 'grading-review')
+    RETURNING id INTO v_rubric_id;
+    UPDATE public.assignments SET grading_rubric_id = v_rubric_id WHERE id = v_a;
+  END IF;
+
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES (v_a, 991101, pg_temp.p(11), 'org/sc2', 'shasc2old', 1, 1, false, now() - interval '3 days')
+  RETURNING id INTO v_old_s2;
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES (v_a, 991101, pg_temp.p(11), 'org/sc2', 'shasc2new', 2, 1, true, now() - interval '2 days')
+  RETURNING id INTO v_new_s2;
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES (v_a, 991101, pg_temp.p(15), 'org/sctok', 'shasctokold', 1, 1, false, now() - interval '3 days')
+  RETURNING id INTO v_old_tok;
+  INSERT INTO public.submissions (assignment_id, class_id, profile_id, repository, sha, run_number, run_attempt, is_active, created_at)
+  VALUES (v_a, 991101, pg_temp.p(15), 'org/sctok', 'shasctoknew', 2, 1, true, now() - interval '2 days')
+  RETURNING id INTO v_new_tok;
+
+  -- The stale reviews, held by g_off (disabled). Written as postgres, which the assignee rule
+  -- on direct writes does not apply to.
+  INSERT INTO public.submission_reviews (submission_id, rubric_id, class_id, name, total_score, total_autograde_score, tweak)
+  VALUES (v_old_s2, v_rubric_id, 991101, 'Grading Rubric', 0, 0, 0)
+  ON CONFLICT (submission_id, rubric_id) DO NOTHING;
+  SELECT id INTO v_sr FROM public.submission_reviews WHERE submission_id = v_old_s2 AND rubric_id = v_rubric_id;
+  INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id, rubric_id, class_id, due_date)
+  VALUES (pg_temp.p(7), v_old_s2, v_sr, v_a, v_rubric_id, 991101, now() + interval '5 days');
+  INSERT INTO public.submission_reviews (submission_id, rubric_id, class_id, name, total_score, total_autograde_score, tweak)
+  VALUES (v_old_tok, v_rubric_id, 991101, 'Grading Rubric', 0, 0, 0)
+  ON CONFLICT (submission_id, rubric_id) DO NOTHING;
+  SELECT id INTO v_sr FROM public.submission_reviews WHERE submission_id = v_old_tok AND rubric_id = v_rubric_id;
+  INSERT INTO public.review_assignments (assignee_profile_id, submission_id, submission_review_id, assignment_id, rubric_id, class_id, due_date)
+  VALUES (pg_temp.p(7), v_old_tok, v_sr, v_a, v_rubric_id, 991101, now() + interval '5 days');
+
+  INSERT INTO fx (k, v_bigint) VALUES
+    ('sc_a', v_a), ('sc_rubric', v_rubric_id),
+    ('sc_old_s2', v_old_s2), ('sc_new_s2', v_new_s2), ('sc_old_tok', v_old_tok), ('sc_new_tok', v_new_tok);
+END $$;
+
+SET LOCAL ROLE authenticated;
+DO $$
+DECLARE
+  v_a bigint := (SELECT v_bigint FROM fx WHERE k = 'sc_a');
+  v_rubric_id bigint := (SELECT v_bigint FROM fx WHERE k = 'sc_rubric');
+  v_new_s2 bigint := (SELECT v_bigint FROM fx WHERE k = 'sc_new_s2');
+  v_new_tok bigint := (SELECT v_bigint FROM fx WHERE k = 'sc_new_tok');
+  v_lock_timeout_before text := current_setting('lock_timeout');
+  v_res jsonb;
+BEGIN
+  PERFORM pg_temp.as_user(pg_temp.u('inst'));
+
+  -- Round-robin, Bulk Assign and Reassign: five arguments, no coverage check.
+  v_res := public.bulk_assign_reviews(991101, v_a, v_rubric_id,
+    jsonb_build_array(jsonb_build_object('submission_id', v_new_s2, 'assignee_profile_id', pg_temp.p(3), 'rubric_part_id', NULL)),
+    now() + interval '3 days');
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean
+    AND (v_res->>'assignments_created')::integer = 1
+    AND coalesce((v_res->>'skipped_already_covered')::integer, 0) = 0,
+    'without p_skip_covered_slots, a stale review by a disabled grader does not stop the current submission being assigned: ' || v_res::text
+  );
+  PERFORM pg_temp.ok(
+    current_setting('lock_timeout') = v_lock_timeout_before,
+    'without p_skip_covered_slots, bulk_assign_reviews leaves lock_timeout alone: ' || current_setting('lock_timeout')
+  );
+
+  -- CSV import: the stale review on s_tok's old submission is not coverage of the active one.
+  v_res := public.bulk_assign_reviews(991101, v_a, v_rubric_id,
+    jsonb_build_array(jsonb_build_object('submission_id', v_new_tok, 'assignee_profile_id', pg_temp.p(3), 'rubric_part_id', NULL)),
+    now() + interval '3 days', NULL, true);
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean
+    AND (v_res->>'assignments_created')::integer = 1
+    AND (v_res->>'skipped_already_covered')::integer = 0,
+    'with p_skip_covered_slots, only reviews on the active submission count as coverage: ' || v_res::text
+  );
+  PERFORM pg_temp.ok(
+    current_setting('lock_timeout') = '5s',
+    'with p_skip_covered_slots, bulk_assign_reviews bounds its lock waits: ' || current_setting('lock_timeout')
+  );
+
+  -- A second CSV import naming another grader for the same slot is skipped.
+  v_res := public.bulk_assign_reviews(991101, v_a, v_rubric_id,
+    jsonb_build_array(jsonb_build_object('submission_id', v_new_tok, 'assignee_profile_id', pg_temp.p(1), 'rubric_part_id', NULL)),
+    now() + interval '3 days', NULL, true);
+  PERFORM pg_temp.ok(
+    (v_res->>'success')::boolean
+    AND (v_res->>'assignments_created')::integer = 0
+    AND (v_res->>'skipped_already_covered')::integer = 1
+    AND v_res->'skipped_already_covered_submission_ids' = jsonb_build_array(v_new_tok),
+    'with p_skip_covered_slots, a slot already covered on the active submission is skipped: ' || v_res::text
+  );
+END $$;
+RESET ROLE;
+DO $$ BEGIN PERFORM set_config('request.jwt.claims', '{"role":"service_role"}', true); END $$;
+
+DO $$
+DECLARE
+  v_rubric_id bigint := (SELECT v_bigint FROM fx WHERE k = 'sc_rubric');
+  v_old_s2 bigint := (SELECT v_bigint FROM fx WHERE k = 'sc_old_s2');
+  v_new_s2 bigint := (SELECT v_bigint FROM fx WHERE k = 'sc_new_s2');
+  v_old_tok bigint := (SELECT v_bigint FROM fx WHERE k = 'sc_old_tok');
+  v_new_tok bigint := (SELECT v_bigint FROM fx WHERE k = 'sc_new_tok');
+BEGIN
+  PERFORM pg_temp.ok(
+    (SELECT array_agg(ra.assignee_profile_id) FROM public.review_assignments ra
+     WHERE ra.submission_id = v_new_s2 AND ra.rubric_id = v_rubric_id) = ARRAY[pg_temp.p(3)]
+    AND (SELECT array_agg(ra.assignee_profile_id) FROM public.review_assignments ra
+         WHERE ra.submission_id = v_new_tok AND ra.rubric_id = v_rubric_id) = ARRAY[pg_temp.p(3)],
+    'both current submissions went to g1 only'
+  );
+  PERFORM pg_temp.ok(
+    (SELECT count(*) FROM public.review_assignments ra
+     WHERE ra.submission_id IN (v_old_s2, v_old_tok) AND ra.assignee_profile_id = pg_temp.p(7)) = 2,
+    'the stale reviews were left where they were'
   );
 END $$;
 
