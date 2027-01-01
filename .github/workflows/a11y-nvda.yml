@@ -66,7 +66,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Install dependencies
         run: npm ci
@@ -75,7 +75,7 @@ jobs:
         run: npx playwright install chromium
 
       - name: Ensure Guidepup NVDA installed
-        run: npx --yes @guidepup/setup install nvda
+        run: npx --no-install @guidepup/setup install nvda
 
       - name: Preflight (NVDA / Chromium / clipboard / OpenBao)
         run: npm run a11y:nvda:doctor

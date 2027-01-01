@@ -205,6 +205,7 @@
     "@faker-js/faker": "^9.9.0",
     "@guidepup/guidepup": "0.41.1",
     "@guidepup/record": "^0.1.0",
+    "@guidepup/setup": "0.30.0",
     "@guidepup/virtual-screen-reader": "^0.32.1",
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@openapi-codegen/cli": "^3.0.1",
