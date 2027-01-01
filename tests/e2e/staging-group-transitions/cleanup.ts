@@ -517,13 +517,17 @@ async function settleRemoteRepos(store: ManifestStore, deps: TeardownDeps, slugs
         // A student's repository is checked again when a resumed manifest says it is archived: nothing below does, and
         // it may have been unlocked since, or recorded too early. The others are checked before they are deleted.
         if (repo.state === "live" || repo.role === "student") {
+          let recordedState = repo.state;
           const state = await until(
             `${repo.full_name} to be archived`,
             async () => {
               const current = await read();
               if (current === null) return "deleted" as const;
               if (isArchived(current)) return "archived" as const;
-              if (repo.state === "archived") setState("live");
+              if (recordedState === "archived") {
+                setState("live");
+                recordedState = "live";
+              }
               if (host instanceof ForgejoAdmin) await deps.db.rpc("kick_forgejo_reconciler");
               return null;
             },

@@ -721,7 +721,9 @@ test.describe("Push-direct submission skips gracefully on the group-transition 2
   let individualRepoName: string;
 
   test.beforeAll(async () => {
-    const cls = await createClass({ name: `E2E Push Group-Transition ${RUN_PREFIX}` });
+    // Keep the course slug short enough that `<course>-<assignment>-group-<slug>` stays within
+    // GitHub/Forgejo's 100-character repository name limit (createClass appends `-<id>` for uniqueness).
+    const cls = await createClass({ name: "Push GT" });
     classId = cls.id;
 
     instructor = await createUserInClass({

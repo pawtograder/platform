@@ -1358,6 +1358,14 @@ $$;
 select pg_temp.check('12j when the recorded upstream failed, forced creation parks the fork with the reason',
   pg_temp.parked('could not be created') and pg_temp.upstream('f2-dst') = pg_temp.repo_name('fork-src-2', 'group-trio'),
   (select creation_error from public.repositories where assignment_group_id = pg_temp.l('f2-dst')));
+-- Drain the create_repo messages queued in 12i so Retry does not short-circuit on a still-queued job (20261225100000).
+delete from pgmq.q_async_calls
+  where message->>'method' = 'create_repo'
+    and message->>'repo_id' = (select id::text from public.repositories where assignment_group_id = pg_temp.l('f2-dst'));
+delete from pgmq.q_async_calls_low_priority
+  where message->>'method' = 'create_repo'
+    and message->>'repo_id' = (select id::text from public.repositories where assignment_group_id = pg_temp.l('f2-dst'));
+update fx_fork_jobs set n = pg_temp.fork_jobs();
 create temp table fx_retry as select pg_temp.try(format('select public.retry_repository_creation(%s)', id), 'instr') as result
   from public.repositories where assignment_group_id = pg_temp.l('f2-dst');
 select pg_temp.check('12k so does Retry', (select result = 'ok' from fx_retry) and pg_temp.parked('could not be created'),

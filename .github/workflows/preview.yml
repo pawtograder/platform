@@ -972,22 +972,20 @@ jobs:
       # PR-supplied code, so anything granted here is granted to that code.
       packages: write
     steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          # Fork code under pull_request_target is admitted by the trust gate
-          # (_trust-gate.yml: write access or a ci-approval reviewer), which every
-          # job doing this depends on. actions/checkout refuses it without this flag.
-          allow-unsafe-pr-checkout: true
-          persist-credentials: false
-      # Reads the PR's own overlay, the file `deploy` installs from. awk because
-      # the runner has no YAML tool this job could rely on.
+      # Reads the PR's own overlay via GitHub API before any checkout, so this
+      # pull_request_target job runs no shell step after checking out PR code.
+      # awk because the runner has no YAML tool this job could rely on.
       - name: Check whether the preview overlay enables the worker
         id: worker
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
-          enabled=$(awk '/^[^ #]/{s=($1=="handoutSyncWorker:")} s && /^  enabled:/{print $2}' \
-            charts/pawtograder/examples/values-preview.yaml)
+          enabled=$(gh api "repos/${REPO}/contents/charts/pawtograder/examples/values-preview.yaml?ref=${REF}" --jq '.content' \
+            | base64 -d \
+            | awk '/^[^ #]/{s=($1=="handoutSyncWorker:")} s && /^  enabled:/{print $2}')
           echo "handoutSyncWorker.enabled=${enabled:-<unset>}"
           if [ "$enabled" = "true" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
@@ -995,6 +993,15 @@ jobs:
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             echo "::notice::handoutSyncWorker is off in values-preview.yaml; skipping its image"
           fi
+      - uses: actions/checkout@v5
+        if: steps.worker.outputs.enabled == 'true'
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          # Fork code under pull_request_target is admitted by the trust gate
+          # (_trust-gate.yml: write access or a ci-approval reviewer), which every
+          # job doing this depends on. actions/checkout refuses it without this flag.
+          allow-unsafe-pr-checkout: true
+          persist-credentials: false
       - uses: docker/setup-buildx-action@v3
         if: steps.worker.outputs.enabled == 'true'
       - uses: docker/login-action@v3

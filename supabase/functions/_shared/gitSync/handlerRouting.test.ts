@@ -196,7 +196,7 @@ for (const queue of ["async_calls", undefined]) {
     fn: async () => {
       const { gitPathRead, reachedEngine, fetched } = await runWithQueue(queue);
       // Only the REST path's first call, the App's installation list, and only to the stub.
-      for (const url of fetched) assertEquals(url, "https://api.github.com/app/installations");
+      for (const url of fetched) assertEquals(url, "https://api.github.com/app/installations?per_page=100");
       assert(reachedEngine, "the handler reached the engine switch");
       assertEquals(gitPathRead, false, "the git path never ran");
     }

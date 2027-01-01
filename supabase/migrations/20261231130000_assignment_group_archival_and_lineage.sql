@@ -7069,8 +7069,8 @@ begin
 end;
 $function$;
 
--- retry_repository_creation: from 20261224150000_assignment_repo_source_guards.sql. Refuses an archived
--- group's repository.
+-- retry_repository_creation: from 20261225100000_review_followups.sql. Refuses an archived
+-- group's repository and preserves the queued-create guard so Retry doesn't queue a second job.
 CREATE OR REPLACE FUNCTION public.retry_repository_creation(p_repository_id bigint)
  RETURNS bigint
  LANGUAGE plpgsql
@@ -7116,6 +7116,13 @@ begin
     -- forgejo-reconciler retries every not-ready Forgejo repo on each pass; the kick starts one now
     -- rather than at the next hourly run. Nothing is queued here, so there is no message id.
     perform public.kick_forgejo_reconciler();
+    return null;
+  end if;
+
+  -- A create job for this row is still queued: the release or the new handout queued it while this waited for the
+  -- assignment, or an earlier Retry did. Clearing the error is enough. A second job could reach GitHub while the
+  -- first one's repository is still empty, and createRepo then deletes it and generates it again.
+  if p_repository_id::text = any (public.repo_ids_with_queued_create()) then
     return null;
   end if;
 
