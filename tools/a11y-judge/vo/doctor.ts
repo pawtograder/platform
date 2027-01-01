@@ -16,6 +16,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { waitForFirstMove } from "./firstMove";
 import { SafariHost } from "./safari";
 
 interface Check {
@@ -180,10 +181,14 @@ const checks: Check[] = [
       try {
         // Exercise the real command path (keystroke → capture polling); a
         // hang here would otherwise surface as a 30s timeout mid-login.
-        await Promise.race([
-          voiceOver.next({ capture: "initial" }),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("vo.next() hung for 15s")), 15_000))
-        ]);
+        const startedAt = Date.now();
+        const attempts = await waitForFirstMove(() =>
+          Promise.race([
+            voiceOver.next({ capture: "initial" }),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("vo.next() hung for 15s")), 15_000))
+          ])
+        );
+        console.log(`   (cursor moved on attempt ${attempts}, ${Date.now() - startedAt}ms after start)`);
         const item = await voiceOver.itemText();
         console.log(`   (cursor on: ${JSON.stringify(item.slice(0, 80))})`);
       } finally {
