@@ -20,6 +20,13 @@ on:
         description: substring filter on pageId__taskId (empty = all promoted tasks)
         required: false
         default: ""
+      harness_ref:
+        description: >-
+          branch, tag or SHA whose test harness to check out (empty = the dispatch ref).
+          Dispatch from staging and set this to test a branch: the a11y runner group
+          only allows this workflow at refs/heads/staging.
+        required: false
+        default: ""
       record:
         description: capture per-task screen recordings (.mov artifacts)
         type: boolean
@@ -51,6 +58,7 @@ jobs:
       BAO_ADDR: ${{ vars.BAO_ADDR }}
       PREVIEW_ID: ${{ inputs.preview_id }}
       TASK_FILTER: ${{ inputs.task_filter }}
+      HARNESS_REF: ${{ inputs.harness_ref }}
     steps:
       - name: Validate preview id
         # Same DNS-safe slug rule as preview.yml — the id flows into URLs,
@@ -61,8 +69,16 @@ jobs:
             echo "::error::invalid preview_id '$PREVIEW_ID'"
             exit 1
           fi
+          # harness_ref only feeds actions/checkout's `ref`, but keep it to a
+          # git-ref-safe charset anyway.
+          if [[ -n "$HARNESS_REF" && ! "$HARNESS_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]]; then
+            echo "::error::invalid harness_ref '$HARNESS_REF'"
+            exit 1
+          fi
 
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.harness_ref || github.sha }}
 
       - uses: actions/setup-node@v4
         with:
