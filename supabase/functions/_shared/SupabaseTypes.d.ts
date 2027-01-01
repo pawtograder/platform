@@ -15572,6 +15572,7 @@ export type Database = {
           p_due_date: string;
           p_replace_assignee_profile_id?: string;
           p_rubric_id: number;
+          p_skip_covered_slots?: boolean;
         };
         Returns: Json;
       };

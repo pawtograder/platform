@@ -265,6 +265,12 @@ const checks: Check[] = [
   }
 ];
 
+/** macOS privacy protection, not a missing install: say which switch to flip. */
+const FULL_DISK_ACCESS_HINT =
+  "macOS blocked writing to VoiceOver's settings folder. In System Settings ▸ Privacy & Security ▸ Full Disk Access, " +
+  "add /bin/bash, the runner's Runner.Listener and the node binary printed above, then restart the runner " +
+  "(`./svc.sh stop && ./svc.sh start`). For manual runs, add Terminal. See runbook §3";
+
 async function main(): Promise<void> {
   selfHeal();
   let failures = 0;
@@ -275,13 +281,17 @@ async function main(): Promise<void> {
     } catch (e) {
       failures++;
       console.error(`❌ ${check.name}: ${e instanceof Error ? e.message.split("\n")[0] : e}`);
+      let blockedByMacos = false;
       // Surface the underlying cause — guidepup wraps the real failure (e.g. an
       // AppleScript permission error or waitForRunning timeout) as `cause`.
       for (let c = e instanceof Error ? e.cause : undefined; c; c = c instanceof Error ? c.cause : undefined) {
-        console.error(`   cause: ${c instanceof Error ? c.message : String(c)}`);
+        const cause = c instanceof Error ? c.message : String(c);
+        console.error(`   cause: ${cause}`);
+        if (/EPERM/.test(cause) && /Group Containers/.test(cause)) blockedByMacos = true;
       }
       if (check.name === "VoiceOver AppleScript control") explainGuidepupMount();
-      console.error(`   → ${check.hint}`);
+      if (blockedByMacos) console.error(`   · node binary: ${fs.realpathSync(process.execPath)}`);
+      console.error(`   → ${blockedByMacos ? FULL_DISK_ACCESS_HINT : check.hint}`);
     }
   }
   await safari.closeAllWindows();

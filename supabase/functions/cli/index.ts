@@ -63,7 +63,7 @@
  *     - exams.scans.process
  *     - exams.scans.finalize
  *     - help_requests.close
- *     - reviews.assign
+ *     - reviews.assign / assign_csv
  *     - rubrics.import
  *     - submissions.comments.import
  *     - submissions.comments.sync

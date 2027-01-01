@@ -198,6 +198,10 @@ export interface ExistingCoverageRow {
   submission: { is_active: boolean; profile_id: string | null; assignment_group_id: number | null } | null;
   /** Empty for a whole-rubric assignment. */
   rubricPartIds: number[];
+  /** Existing due date on the review_assignment row, when loaded. */
+  dueDate?: string | null;
+  /** Existing completion timestamp on the review_assignment row, when loaded. */
+  completedAt?: string | null;
 }
 
 /**
@@ -217,7 +221,37 @@ export function flattenExistingCoverage(
   rows: ExistingCoverageRow[],
   activeByOwner: Map<string, number>
 ): DraftAssignment[] {
-  const out: DraftAssignment[] = [];
+  return flattenExistingCoverageWithStaleness(rows, activeByOwner).map(
+    ({ assignee_profile_id, submission_id, rubric_part_id }) => ({ assignee_profile_id, submission_id, rubric_part_id })
+  );
+}
+
+/** Coverage in active submission ids that still says which entries point at a superseded submission. */
+export interface StaleAwareCoverage extends DraftAssignment {
+  /**
+   * The superseded submission the review assignment still points at, when `submission_id` was
+   * remapped from it; null when the assignment is on `submission_id` itself.
+   */
+  stale_submission_id: number | null;
+  /** Current due date of the review_assignment row, when provided by the caller. */
+  due_date?: string | null;
+  /** Non-null when the review_assignment row is already completed, when provided by the caller. */
+  completed_at?: string | null;
+}
+
+/**
+ * {@link flattenExistingCoverage}, keeping the submission each assignment really points at.
+ *
+ * The CSV resolver needs the difference. A stale assignment counts as coverage for overlap checks,
+ * but it is not the grader holding the active submission: reporting it as `already_assigned` left
+ * the grader on the obsolete submission, and `bulk_assign_reviews` only repairs it when a draft
+ * names the superseded submission.
+ */
+export function flattenExistingCoverageWithStaleness(
+  rows: ExistingCoverageRow[],
+  activeByOwner: Map<string, number>
+): StaleAwareCoverage[] {
+  const out: StaleAwareCoverage[] = [];
   for (const row of rows) {
     const submissionId =
       row.submission && row.submission.is_active === false
@@ -227,12 +261,18 @@ export function flattenExistingCoverage(
             activeByOwner
           )
         : row.rawSubmissionId;
-    if (row.rubricPartIds.length === 0) {
-      out.push({ assignee_profile_id: row.assignee, submission_id: submissionId, rubric_part_id: null });
-    } else {
-      for (const partId of row.rubricPartIds) {
-        out.push({ assignee_profile_id: row.assignee, submission_id: submissionId, rubric_part_id: partId });
-      }
+    const staleSubmissionId = submissionId !== row.rawSubmissionId ? row.rawSubmissionId : null;
+    const partIds: Array<number | null> = row.rubricPartIds.length === 0 ? [null] : row.rubricPartIds;
+    for (const partId of partIds) {
+      const entry: StaleAwareCoverage = {
+        assignee_profile_id: row.assignee,
+        submission_id: submissionId,
+        rubric_part_id: partId,
+        stale_submission_id: staleSubmissionId
+      };
+      if (row.dueDate !== undefined) entry.due_date = row.dueDate;
+      if (row.completedAt !== undefined) entry.completed_at = row.completedAt;
+      out.push(entry);
     }
   }
   return out;
@@ -554,6 +594,7 @@ export function reconcileRetargetOutcome(
   skipped: {
     conflictSubmissionIds: Iterable<number>;
     autoAssignedSubmissionIds: Iterable<number>;
+    alreadyCoveredSubmissionIds?: Iterable<number>;
     retargetSkippedRowIds?: Iterable<number>;
     unreadySubmissionIds?: Iterable<number>;
   },
@@ -562,6 +603,7 @@ export function reconcileRetargetOutcome(
 ): RetargetOutcome {
   const conflicted = new Set(skipped.conflictSubmissionIds);
   const autoAssigned = new Set(skipped.autoAssignedSubmissionIds);
+  const alreadyCovered = new Set(skipped.alreadyCoveredSubmissionIds ?? []);
   const notMoved = new Set(skipped.retargetSkippedRowIds ?? []);
   const unready = new Set(skipped.unreadySubmissionIds ?? []);
   const seen = new Set<number>();
@@ -587,7 +629,8 @@ export function reconcileRetargetOutcome(
     }
     const inConflicts = conflicted.has(row.rawSubmissionId);
     const inAutoAssigned = autoAssigned.has(row.rawSubmissionId);
-    if (!inConflicts && !inAutoAssigned) {
+    const inAlreadyCovered = alreadyCovered.has(row.rawSubmissionId);
+    if (!inConflicts && !inAutoAssigned && !inAlreadyCovered) {
       outcome.retargetedCount++;
       continue;
     }
@@ -595,11 +638,28 @@ export function reconcileRetargetOutcome(
     if (current === undefined) {
       outcome.unverifiedRowIds.push(row.rowId);
     } else if (current === row.rawSubmissionId) {
-      const conflictApplies = inConflicts && (!inAutoAssigned || conflictedNow(row) !== false);
-      skip(row, conflictApplies ? "grading_conflict" : "auto_assigned");
+      const conflictApplies = inConflicts && ((!inAutoAssigned && !inAlreadyCovered) || conflictedNow(row) !== false);
+      skip(
+        row,
+        conflictApplies ? "grading_conflict" : inAutoAssigned ? "auto_assigned" : "current_submission_assigned"
+      );
     } else {
       outcome.retargetedCount++;
     }
   }
   return outcome;
+}
+
+/**
+ * The `p_skip_covered_slots` argument `reviews.assign` passes to `bulk_assign_reviews`.
+ *
+ * Only a CSV import (#1205) asks the RPC to take the exclusive per-rubric slot lock and skip a
+ * draft whose slot another review already covers on the student's active submission. Round-robin
+ * allocation and `--file` manifests omit the argument and keep the RPC's default behaviour: the
+ * allocator already decides coverage itself, and it treats a stale row whose reviewer may no
+ * longer have the work (a disabled reviewer, a grading conflict) as covering nothing, so a
+ * server-side coverage check would leave that student's current submission unassigned.
+ */
+export function bulkAssignSlotCoverageArgs(fromCsv: boolean): { p_skip_covered_slots?: true } {
+  return fromCsv ? { p_skip_covered_slots: true } : {};
 }
