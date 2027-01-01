@@ -66,7 +66,10 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "24"
+          # Exact on purpose: macOS grants Accessibility to one node binary, and
+          # the version is part of its path. After changing this, grant it again
+          # on every VoiceOver Mac (docs/a11y-voiceover-mac-runbook.md §8).
+          node-version: "24.24.0"
           cache: npm
 
       - name: Install dependencies
