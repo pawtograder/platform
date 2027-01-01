@@ -78,9 +78,10 @@ export const builder = (yargs: Argv) => {
           }
 
           printTable(
-            ["Student", "Group", "Submission", "SHA", "Autograder", "Total", "Released", "Grader", "Graded"],
+            ["Student", "Email", "Group", "Submission", "SHA", "Autograder", "Total", "Released", "Grader", "Graded"],
             submissions.map((s: Record<string, unknown>) => [
               s.name as string,
+              s.email as string | null,
               s.groupname as string | null,
               s.activesubmissionid as number | null,
               typeof s.sha === "string" ? s.sha.slice(0, 8) : null,

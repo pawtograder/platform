@@ -50,8 +50,9 @@ The web host serves the application; the CLI talks to the `cli` Edge Function be
 | Command                                                                                                 | Purpose                                                                                                     |
 | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `classes list` / `classes show <id>`                                                                    | Classes your token can see                                                                                  |
+| `classes roster -c <class> [--role grader\|instructor\|student]`                                        | Enrollments with private profile id, name, email, role, class section and lab section                       |
 | `assignments list` / `assignments show <id>`                                                            | Assignments in a class                                                                                      |
-| `submissions list -c <class> -a <assignment>`                                                           | Roster with active submission and scores                                                                    |
+| `submissions list -c <class> -a <assignment>`                                                           | Roster with email, SIS id, active submission and scores                                                     |
 | `reviews list -c <class> -a <assignment>`                                                               | Review assignments and completion state                                                                     |
 | `discussions list -c <class>`                                                                           | Discussion topics with thread and question counts                                                           |
 | `help-requests list -c <class>`                                                                         | Office-hours help queue                                                                                     |
@@ -123,6 +124,44 @@ Re-running is safe: existing assignments are reused rather than duplicated, and 
 A bare `--due-date` is the **end of that day in the class's time zone** — `2026-09-15` for a New York course means 23:59:59 Eastern, not midnight UTC. Append a time (`2026-09-15T17:00`) for something specific, or pass a timestamp with an offset to bypass the class zone entirely.
 
 Explicit manifests are held to the same rules as the round-robin: a `--file` entry that would assign someone their own submission, or a student they have a `grading_conflicts` entry for, is rejected rather than written.
+
+To build a manifest by hand, `classes roster` lists the `private_profile_id` of every grader and instructor, and `submissions list --json` gives each student's `email`, `sis_id` and `activesubmissionid`:
+
+```bash
+pawtograder classes roster -c cs3500-fall-2026 --role grader --json | jq '.roster[] | {email, private_profile_id}'
+```
+
+#### Assigning from a CSV of emails
+
+When the pairing comes from somewhere else, such as a spreadsheet of which TA grades which student, pass it as a CSV keyed on emails instead of profile and submission ids:
+
+```csv
+student_email,grader_email,rubric_part
+alice@example.edu,ta.one@example.edu,
+bob@example.edu,ta.two@example.edu,Design
+bob@example.edu,ta.one@example.edu,Testing
+```
+
+```bash
+# Check every row first; nothing is written
+pawtograder reviews assign -c cs3500-fall-2026 -a hw-1 --due-date 2026-09-15 --csv graders.csv --dry-run
+
+# Then assign
+pawtograder reviews assign -c cs3500-fall-2026 -a hw-1 --due-date 2026-09-15 --csv graders.csv
+```
+
+- The header row is required. Column names ignore case and surrounding spaces, and `Student Email`, `student-email` and `student_email` all name the same column. Other columns are ignored and listed in the output.
+- `rubric_part` is optional: a part name (case-insensitive), numeric id, or explicit `id:<number>` from the rubric chosen with `--rubric`. Leave it out, or leave a row's value empty, to assign the whole rubric. If a numeric value matches one part by id and another part by name, the row is rejected as ambiguous — use `id:<number>` or an unambiguous part name. A submission takes either one whole-rubric row or part rows, not both.
+- A student in a group resolves to the group's active submission. Several members of one group mapped to the same grader produce one assignment; members mapped to different graders for the same work are all reported as errors and none of them is assigned, even when one of those rows also has another error (including a disabled, ineligible, or unresolved grader).
+- Manual placeholder stubs ("Grade anyway" empty submissions for students who did not submit) are excluded by default, matching ordinary Bulk Assign. Pass `--include-non-submitters` (or toggle the switch in the Bulk Assign UI) to opt in to assigning them.
+- A submission that is not ready to grade is reported as an error, by the same rules `bulk_assign_reviews` applies: files still being ingested, an upload or pull request with no files, an exam scan that is not finalized, or a newer submission still syncing.
+- When a CSV row adds a new rubric part to a submission that the same grader already holds another part for, the preview warns that adding the part updates that existing review assignment's due date (and reopens it if it was already completed).
+- Each row is reported with its outcome: assigned, duplicate (same work as an earlier row), already assigned (the grader already holds it on the current submission), stale (a review of this work still points at a submission the student has since replaced; delete or reassign it on the assignment's Manage Review Assignments page, then run the file again), or error. An error row lists every problem found, for example an email that matches nobody in the class, a student with no active submission or a dropped enrollment, a grader who is disabled or whose role cannot grade, a `grading_conflicts` entry, a grader who would review their own or their group's submission, or work already held by another grader (use the Reassign page for that).
+- Valid rows are assigned atomically with exclusive per-rubric slot-coverage enforcement even when other rows have errors or are stale; the command exits with status 1 if any row failed or was skipped at write time (e.g. a concurrent assignment). Fix the reported rows and run the same file again: rows already assigned are left alone, so re-running never duplicates work.
+
+`--csv` needs a file path; a bare `--csv` is rejected. The CLI sends the file to the server's `reviews.assign_csv` command, so a server too old to support CSV assignment refuses it and nothing is assigned.
+
+The Bulk Assign Grading page has the same import under **Import from CSV**, with a row-by-row preview before anything is written. Both use the same resolver, so a file gives the same result in either place.
 
 ### Paper exams
 

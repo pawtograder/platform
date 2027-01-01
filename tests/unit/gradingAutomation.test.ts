@@ -286,6 +286,13 @@ describe("gradingAutomation helpers", () => {
       );
     });
 
+    it("explains drafts skipped because another staff member covered the slot concurrently", () => {
+      expect(describeBulkAssignSkips({ skipped_already_covered: 2 })).toBe(
+        "2 draft assignments were skipped because another staff member had already assigned that submission or rubric part concurrently. Review the updated assignments."
+      );
+      expect(describeBulkAssignSkips({ skipped_already_covered: 0 })).toBeNull();
+    });
+
     it("explains drafts skipped for grading conflicts", () => {
       expect(describeBulkAssignSkips({ skipped_conflicts: 2 })).toBe(
         "2 draft assignments were skipped because the grader has a grading conflict with the submission's student or a member of its group."

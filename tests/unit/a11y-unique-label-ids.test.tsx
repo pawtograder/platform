@@ -206,7 +206,14 @@ jest.mock("@/hooks/useSubmissionReview", () => ({
   useActiveRubricId: () => undefined,
   useActiveSubmissionReviewId: () => undefined,
   useIgnoreAssignedReview: () => false,
-  useScrollToExamQuestion: () => undefined
+  useScrollToExamQuestion: () => undefined,
+  useStaffSelfReviewEditLock: () => ({
+    isStaffOnSelfReview: false,
+    isLocked: false,
+    isUnlocked: false,
+    unlock: () => {},
+    lock: () => {}
+  })
 }));
 
 jest.mock("@/hooks/useStaffErrorRole", () => ({

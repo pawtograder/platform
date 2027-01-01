@@ -34,7 +34,7 @@ import {
   type ReplayResult
 } from "../agent/replay";
 import { getTask } from "../agent/tasks";
-import { loadPlans, type LoadedPlan } from "../vo/plans";
+import { loadPlans, tasksWithoutSpec, type LoadedPlan } from "../vo/plans";
 import { ChromeHost } from "./chromeHost";
 import { NvdaDebugLog } from "./debug";
 import { settlePage, waitForPageReady } from "./ready";
@@ -224,6 +224,9 @@ async function calibratePlan(
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const allPlans = loadPlans();
+  for (const id of tasksWithoutSpec(allPlans)) {
+    console.warn(`[a11y:nvda] ⚠️  ${id} has no replay spec, so this run does not test it`);
+  }
   const plans = allPlans.filter((p) => p.id.includes(args.filter));
   if (args.list) {
     for (const p of allPlans) {
@@ -262,7 +265,7 @@ async function main(): Promise<void> {
   const taskContext = makeTaskContext(seed.seedValues);
 
   const debug = new NvdaDebugLog(runId);
-  const chrome = new ChromeHost();
+  const chrome = new ChromeHost((failed) => debug.log("page request failed", { ...failed }));
   const harness = new NvdaHarness({
     commandTimeoutMs: PER_COMMAND_TIMEOUT_MS,
     fullCapture: process.env.A11Y_NVDA_CAPTURE === "full",

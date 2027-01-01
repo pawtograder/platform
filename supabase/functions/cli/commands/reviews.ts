@@ -1,5 +1,6 @@
 /**
- * reviews.* CLI commands — reviews.list (cli:read), reviews.assign (cli:write).
+ * reviews.* CLI commands — reviews.list (cli:read), reviews.assign and
+ * reviews.assign_csv (cli:write).
  */
 
 import { createAuthenticatedSupabaseClient, type MCPAuthContext } from "../../_shared/MCPAuth.ts";
@@ -25,16 +26,31 @@ import {
   activeSubmissionFor,
   allocateRoundRobin,
   buildActiveSubmissionIndex,
+  bulkAssignSlotCoverageArgs,
   findCoverageConflicts,
-  flattenExistingCoverage,
+  flattenExistingCoverageWithStaleness,
   planStaleRetargets,
   reconcileRetargetOutcome,
   summarizeLoad,
   type BlockedStaleRow,
   type DraftAssignment,
-  type ExistingAssignmentRow
+  type ExistingAssignmentRow,
+  type StaleAwareCoverage
 } from "../utils/reviewAllocation.ts";
 import { resolveDueDate } from "../utils/zonedDate.ts";
+import {
+  applyCsvWriteSkips,
+  parseAssignmentCsv,
+  resolveCsvAssignments,
+  type CsvResolution,
+  type CsvResolutionContext,
+  type CsvRosterEntry
+} from "../../_shared/csvReviewAssignment.ts";
+import {
+  findUnreadyActiveSubmissionIds,
+  SubmissionReadinessCheckError,
+  type ReadinessClient
+} from "../../_shared/submissionReadiness.ts";
 import { pageAll, UUID_IN_BATCH_SIZE } from "../utils/paging.ts";
 import { CLICommandError } from "../errors.ts";
 import type { AssignmentRow, CLIResponse } from "../types.ts";
@@ -69,6 +85,12 @@ interface ReviewsAssignParams {
   include_non_submitters?: boolean;
   /** Explicit assignment list, bypassing round-robin allocation. */
   drafts?: unknown;
+  /**
+   * CSV text with `student_email,grader_email[,rubric_part]` rows, resolved by the resolver the
+   * Bulk Assign Grading page uses (`_shared/csvReviewAssignment.ts`). Accepted only by
+   * `reviews.assign_csv`; `reviews.assign` refuses it (see {@link handleReviewsAssignCsv}).
+   */
+  csv?: unknown;
   dry_run?: boolean;
 }
 
@@ -410,6 +432,20 @@ async function loadExistingCoverage(
   assignmentId: number,
   rubricId: number
 ): Promise<DraftAssignment[]> {
+  return (await loadStaleAwareCoverage(supabase, assignmentId, rubricId)).map(
+    ({ assignee_profile_id, submission_id, rubric_part_id }) => ({ assignee_profile_id, submission_id, rubric_part_id })
+  );
+}
+
+/**
+ * {@link loadExistingCoverage}, keeping the superseded submission each stale entry still points at,
+ * so the CSV resolver reports it as `stale_assignment` instead of as the grader's active work.
+ */
+async function loadStaleAwareCoverage(
+  supabase: ReturnType<typeof getAdminClient>,
+  assignmentId: number,
+  rubricId: number
+): Promise<StaleAwareCoverage[]> {
   const rows = await fetchReviewAssignments(supabase, assignmentId, FETCH_ALL, { rubricId });
 
   // Only pay for the index when something is actually stale. `fetchReviewAssignments`
@@ -439,14 +475,16 @@ async function loadExistingCoverage(
     activeByOwner = buildActiveSubmissionIndex(active);
   }
 
-  return flattenExistingCoverage(
+  return flattenExistingCoverageWithStaleness(
     rows.map((row) => ({
       assignee: row.assignee_profile_id as string,
       rawSubmissionId: row.submission_id as number,
       submission: embeddedSubmission(row),
       rubricPartIds: ((row.review_assignment_rubric_parts ?? []) as Array<{ rubric_part_id: number }>).map(
         (part) => part.rubric_part_id
-      )
+      ),
+      dueDate: (row.due_date as string | null) ?? null,
+      completedAt: (row.completed_at as string | null) ?? null
     })),
     activeByOwner
   );
@@ -499,6 +537,40 @@ function describeDeadlineRestore(deadlines: ReadonlyMap<number, string>): string
 }
 
 async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
+  // A CSV goes to reviews.assign_csv. Ignoring it here would fall through to round-robin
+  // allocation across the whole class, which is what an older deployment of this function did
+  // with a `csv` it did not know; refusing it keeps a mismatched CLI from doing the same.
+  if (params.csv !== undefined && params.csv !== null) {
+    throw new CLICommandError(
+      "reviews.assign does not take csv; send the CSV to reviews.assign_csv (pawtograder reviews assign --csv)",
+      400
+    );
+  }
+  return runReviewsAssign(ctx, params, false);
+}
+
+/**
+ * reviews.assign_csv — `pawtograder reviews assign --csv`: assigns graders from a
+ * `student_email,grader_email[,rubric_part]` CSV through `bulk_assign_reviews`.
+ *
+ * A separate command rather than a `csv` parameter on reviews.assign: the CLI is published
+ * independently of this function, and a deployment that predates CSV support ignored the unknown
+ * parameter and ran round-robin allocation over the whole class. Such a deployment rejects this
+ * command name as unknown before anything is written.
+ */
+async function handleReviewsAssignCsv(ctx: MCPAuthContext, params: Record<string, unknown>): Promise<CLIResponse> {
+  if (typeof params.csv !== "string" || params.csv.trim() === "") {
+    throw new CLICommandError("csv is required: the text of a student_email,grader_email[,rubric_part] file", 400);
+  }
+  return runReviewsAssign(ctx, params, true);
+}
+
+async function runReviewsAssign(
+  ctx: MCPAuthContext,
+  params: Record<string, unknown>,
+  /** Resolve `params.csv` (reviews.assign_csv) instead of `drafts` or round-robin allocation. */
+  fromCsv: boolean
+): Promise<CLIResponse> {
   const p = params as unknown as ReviewsAssignParams;
   if (!p.class) throw new CLICommandError("class is required");
   if (!p.assignment) throw new CLICommandError("assignment is required");
@@ -574,7 +646,42 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   /** The planned submissions, to check grading conflicts again for a retarget the RPC skipped. */
   let plannedSubmissions: Array<{ id: number; profile_id: string | null; assignment_group_id: number | null }> = [];
 
-  if (p.drafts !== undefined && p.drafts !== null) {
+  /** Per-row resolution of a `csv` request, returned so the operator sees every row's outcome. */
+  let csvReport: (CsvResolution & { ignored_columns: string[] }) | null = null;
+
+  if (fromCsv) {
+    if (p.drafts !== undefined && p.drafts !== null) {
+      throw new CLICommandError("csv and drafts cannot be combined; pass one or the other", 400);
+    }
+    if ((p.graders && p.graders.length > 0) || p.by_part === true) {
+      throw new CLICommandError(
+        "csv supplies explicit assignments; it cannot be combined with graders or by_part",
+        400
+      );
+    }
+    if (typeof p.csv !== "string") throw new CLICommandError("csv must be the text of a CSV file", 400);
+
+    const parsed = parseAssignmentCsv(p.csv);
+    if (parsed.errors.length > 0) {
+      throw new CLICommandError(`The CSV could not be read:\n  ${parsed.errors.join("\n  ")}`, 400);
+    }
+    if (parsed.rows.length === 0) throw new CLICommandError("The CSV has a header but no rows", 400);
+
+    const context = await loadCsvResolutionContext(
+      supabase,
+      classData.id,
+      assignment.id,
+      rubricId,
+      gradingRoleIds,
+      assignment.repo_mode,
+      p.include_non_submitters === true,
+      dueDateIso
+    );
+    const resolution = resolveCsvAssignments(parsed.rows, context);
+    csvReport = { ...resolution, ignored_columns: parsed.ignored_columns };
+    drafts = resolution.drafts;
+    newDrafts = drafts;
+  } else if (p.drafts !== undefined && p.drafts !== null) {
     drafts = parseDraftManifest(p.drafts);
     newDrafts = drafts;
     if (drafts.length === 0) throw new CLICommandError("drafts is empty; nothing to assign", 400);
@@ -820,13 +927,17 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
 
     let rubricPartIds: number[] | null = null;
     if (p.by_part === true) {
-      const { data: parts, error: partError } = await supabase
-        .from("rubric_parts")
-        .select("id")
-        .eq("rubric_id", rubricId)
-        .order("ordinal", { ascending: true });
-      if (partError) throw new CLICommandError(`Failed to load rubric parts: ${partError.message}`, 500);
-      if (!parts || parts.length === 0) {
+      const parts = await pageAll<{ id: number }>(
+        () =>
+          supabase
+            .from("rubric_parts")
+            .select("id")
+            .eq("rubric_id", rubricId)
+            .order("ordinal", { ascending: true })
+            .order("id", { ascending: true }),
+        "Failed to load rubric parts"
+      );
+      if (parts.length === 0) {
         throw new CLICommandError(`Rubric ${rubricId} has no parts to fan out over`, 400);
       }
       rubricPartIds = parts.map((part) => part.id);
@@ -958,7 +1069,9 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
      * overlapping review, as when automation assigned it after the plan was built.
      */
     stale_skipped: staleBlocked,
-    unassignable: allocation?.unassignable ?? []
+    unassignable: allocation?.unassignable ?? [],
+    /** Present for a `csv` request: every row's outcome, and the counts. */
+    csv: csvReport
   };
 
   if (p.dry_run === true) {
@@ -968,6 +1081,20 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   if (drafts.length === 0) {
     // An empty plan has two very different causes, and reporting both as success made
     // automation treat a grading round that assigned nobody as a completed one.
+    if (csvReport) {
+      return {
+        success: true,
+        data: {
+          ...response,
+          dry_run: false,
+          result: null,
+          message:
+            csvReport.summary.error > 0 || csvReport.summary.stale_assignment > 0
+              ? "Nothing to assign: no CSV row resolved to new work. See the row errors."
+              : "Nothing to assign: every CSV row is already assigned to its grader."
+        }
+      };
+    }
     const blocked = allocation?.unassignable ?? [];
     if (blocked.length > 0) {
       throw new CLICommandError(
@@ -994,12 +1121,16 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   // at the write. Re-minting reuses the cache when it is still comfortably valid.
   const writeClient = await createAuthenticatedSupabaseClient(ctx.userId);
 
+  // Only a CSV import asks bulk_assign_reviews to enforce exclusive slot coverage, so two
+  // concurrent imports cannot both fill the same empty slot (#1205). Round-robin allocation and
+  // `--file` manifests keep the RPC's default behaviour (see bulkAssignSlotCoverageArgs).
   const { data: rpcResult, error: rpcError } = await writeClient.rpc("bulk_assign_reviews", {
     p_class_id: classData.id,
     p_assignment_id: assignment.id,
     p_rubric_id: rubricId,
     p_draft_assignments: drafts as unknown as Json,
-    p_due_date: dueDateIso
+    p_due_date: dueDateIso,
+    ...bulkAssignSlotCoverageArgs(fromCsv)
   });
 
   if (rpcError) {
@@ -1008,18 +1139,31 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
 
   // The RPC traps its own exceptions and reports them in the payload, so a
   // missing PostgREST error does not mean the work succeeded.
+  type RpcSkipSlot = {
+    submission_id: number;
+    rubric_part_id: number | null;
+    assignee_profile_id: string;
+  };
   const result = (rpcResult ?? {}) as {
     success?: boolean;
     error?: string;
     error_code?: string;
     skipped_conflicts?: number;
     skipped_conflict_submission_ids?: number[];
+    skipped_conflict_slots?: RpcSkipSlot[];
     skipped_auto_assigned?: number;
     skipped_auto_assigned_submission_ids?: number[];
+    skipped_auto_assigned_slots?: RpcSkipSlot[];
+    skipped_already_covered?: number;
+    skipped_already_covered_submission_ids?: number[];
+    skipped_already_covered_slots?: RpcSkipSlot[];
     skipped_retargets?: number;
     skipped_retarget_review_assignment_ids?: number[];
+    skipped_retarget_removed_submission_ids?: number[];
+    skipped_retarget_removed_slots?: RpcSkipSlot[];
     skipped_unready?: number;
     skipped_unready_submission_ids?: number[];
+    skipped_unready_slots?: RpcSkipSlot[];
   };
   if (result.success !== true) {
     throw new CLICommandError(
@@ -1043,6 +1187,7 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
   const rpcSkipped = {
     conflictSubmissionIds: new Set(result.skipped_conflict_submission_ids ?? []),
     autoAssignedSubmissionIds: new Set(result.skipped_auto_assigned_submission_ids ?? []),
+    alreadyCoveredSubmissionIds: new Set(result.skipped_already_covered_submission_ids ?? []),
     retargetSkippedRowIds: new Set(result.skipped_retarget_review_assignment_ids ?? []),
     unreadySubmissionIds: new Set(result.skipped_unready_submission_ids ?? [])
   };
@@ -1054,7 +1199,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
             !rpcSkipped.retargetSkippedRowIds.has(row.rowId) &&
             !rpcSkipped.unreadySubmissionIds.has(row.rawSubmissionId) &&
             (rpcSkipped.conflictSubmissionIds.has(row.rawSubmissionId) ||
-              rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId))
+              rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId) ||
+              rpcSkipped.alreadyCoveredSubmissionIds.has(row.rawSubmissionId))
         )
         .map((row) => row.rowId)
     )
@@ -1079,7 +1225,8 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
         (row) =>
           !rpcSkipped.retargetSkippedRowIds.has(row.rowId) &&
           rpcSkipped.conflictSubmissionIds.has(row.rawSubmissionId) &&
-          rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId)
+          (rpcSkipped.autoAssignedSubmissionIds.has(row.rawSubmissionId) ||
+            rpcSkipped.alreadyCoveredSubmissionIds.has(row.rawSubmissionId))
       )
       .map((row) => row.activeSubmissionId)
   );
@@ -1099,9 +1246,11 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     conflictsNow ? (conflictsNow.get(row.activeSubmissionId)?.has(row.assignee) ?? false) : undefined
   );
   for (const row of retargetOutcome.skippedRows) {
-    // A row the RPC declined to move had its deadline rewritten before that, so it is restored
-    // like a repaired one. The other skips happened before the RPC touched the row.
-    if (row.reason !== "current_submission_assigned") deadlinesToRestore.delete(row.review_assignment_id);
+    // Only rows that reached Phase 2 (retargetSkippedRowIds) had their deadline rewritten before
+    // Phase 2 declined to move them. Rows skipped earlier in the loop were untouched.
+    if (!rpcSkipped.retargetSkippedRowIds.has(row.review_assignment_id)) {
+      deadlinesToRestore.delete(row.review_assignment_id);
+    }
     staleBlocked.push(row);
   }
   const retargetedStale = retargetOutcome.retargetedCount;
@@ -1138,10 +1287,30 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
     deadlinesRestored = deadlinesToRestore.size;
   }
 
+  // Reflect write-time RPC skips back into `csv.rows` and `csv.summary` at the individual draft
+  // level so skipped drafts are reported as errors with their reason rather than still appearing
+  // as `ready`, without misreporting a sibling grader's succeeded part on the same submission.
+  if (csvReport) {
+    const updatedCsv = applyCsvWriteSkips(csvReport, {
+      unreadySlots: result.skipped_unready_slots,
+      unreadySubmissionIds: result.skipped_unready_submission_ids ?? [],
+      conflictSlots: result.skipped_conflict_slots,
+      conflictSubmissionIds: result.skipped_conflict_submission_ids ?? [],
+      autoAssignedSlots: result.skipped_auto_assigned_slots,
+      autoAssignedSubmissionIds: result.skipped_auto_assigned_submission_ids ?? [],
+      alreadyCoveredSlots: result.skipped_already_covered_slots,
+      alreadyCoveredSubmissionIds: result.skipped_already_covered_submission_ids ?? [],
+      retargetRemovedSlots: result.skipped_retarget_removed_slots,
+      retargetRemovedSubmissionIds: result.skipped_retarget_removed_submission_ids ?? []
+    });
+    csvReport = { ...updatedCsv, ignored_columns: csvReport.ignored_columns };
+  }
+
   return {
     success: true,
     data: {
       ...response,
+      csv: csvReport,
       dry_run: false,
       retargeted_stale: retargetedStale,
       stale_skipped: staleBlocked,
@@ -1159,6 +1328,13 @@ async function handleReviewsAssign(ctx: MCPAuthContext, params: Record<string, u
        */
       skipped_auto_assigned: result.skipped_auto_assigned ?? 0,
       skipped_auto_assigned_submission_ids: result.skipped_auto_assigned_submission_ids ?? [],
+      /**
+       * Drafts bulk_assign_reviews skipped under the exclusive per-rubric slot lock because
+       * another writer already covered the (submission, rubric part) slot concurrently.
+       */
+      skipped_already_covered: result.skipped_already_covered ?? 0,
+      skipped_already_covered_submission_ids: result.skipped_already_covered_submission_ids ?? [],
+      skipped_already_covered_slots: result.skipped_already_covered_slots ?? [],
       /**
        * Reviews bulk_assign_reviews did not move onto the student's current submission because it
        * already had an overlapping review. Repairs among them are listed in stale_skipped with
@@ -1201,10 +1377,148 @@ function statusForRpcErrorCode(errorCode: string | undefined): number {
     case "23503": // foreign_key_violation
     case "P0001": // raise_exception — the RPC's bare RAISE EXCEPTION validations
       return 400;
+    // Concurrent lock wait exceeded lock_timeout while serializing exclusive slot imports.
+    case "55P03": // lock_not_available
+      return 409;
     // Anything else is ours: statement timeout (57014), deadlock, a bug.
     default:
       return 500;
   }
+}
+
+/**
+ * Everything `resolveCsvAssignments` reads, loaded with the service-role client after the caller's
+ * `manage_review_assignments` capability has been checked. The Bulk Assign Grading page loads the
+ * same shape with the staff member's own client (`lib/csvReviewAssignmentContext.ts`).
+ */
+async function loadCsvResolutionContext(
+  supabase: ReturnType<typeof getAdminClient>,
+  classId: number,
+  assignmentId: number,
+  rubricId: number,
+  gradingRoleIds: Set<number>,
+  assignmentRepoMode: string | null | undefined,
+  includeManualPlaceholders: boolean,
+  dueDate: string
+): Promise<CsvResolutionContext> {
+  const roles = await pageAll<{
+    private_profile_id: string;
+    user_id: string;
+    role: string;
+    disabled: boolean;
+    class_role_id: number | null;
+  }>(
+    () =>
+      supabase
+        .from("user_roles")
+        .select("private_profile_id, user_id, role, disabled, class_role_id")
+        .eq("class_id", classId)
+        .order("id", { ascending: true }),
+    "Failed to load class roster"
+  );
+
+  const userIds = [...new Set(roles.map((r) => r.user_id).filter((id): id is string => !!id))];
+  const users = new Map<string, { email: string | null; name: string | null }>();
+  for (let i = 0; i < userIds.length; i += UUID_IN_BATCH_SIZE) {
+    const batch = userIds.slice(i, i + UUID_IN_BATCH_SIZE);
+    const rows = await pageAll<{ user_id: string; email: string | null; name: string | null }>(
+      () => supabase.from("users").select("user_id, email, name").in("user_id", batch).order("user_id"),
+      "Failed to load user emails"
+    );
+    for (const row of rows) users.set(row.user_id, { email: row.email, name: row.name });
+  }
+  const roster: CsvRosterEntry[] = roles.map((r) => ({
+    ...r,
+    email: users.get(r.user_id)?.email ?? null,
+    name: users.get(r.user_id)?.name ?? null
+  }));
+
+  const activeSubmissions = await pageAll<{
+    id: number;
+    profile_id: string | null;
+    assignment_group_id: number | null;
+    ingestion_pending: boolean | null;
+    submitted_via: string | null;
+    run_number: number | null;
+  }>(
+    () =>
+      supabase
+        .from("submissions")
+        .select("id, profile_id, assignment_group_id, ingestion_pending, submitted_via, run_number")
+        .eq("assignment_id", assignmentId)
+        .eq("is_active", true)
+        .order("id", { ascending: true }),
+    "Failed to load submissions"
+  );
+
+  // The readiness rules the page applies and bulk_assign_reviews enforces, not just
+  // ingestion_pending: an upload with no files or an unfinalized exam scan is skipped by the RPC
+  // too, and a preview that called it ready would disagree with the write.
+  let unready: Set<number>;
+  try {
+    unready = await findUnreadyActiveSubmissionIds(
+      supabase as unknown as ReadinessClient,
+      activeSubmissions,
+      assignmentId
+    );
+  } catch (err) {
+    if (err instanceof SubmissionReadinessCheckError) {
+      throw new CLICommandError(
+        `Could not check whether the submissions are ready to grade (${err.message}); try again`,
+        503
+      );
+    }
+    throw err;
+  }
+
+  const groupMembers = await pageAll<{ assignment_group_id: number; profile_id: string }>(
+    () =>
+      supabase
+        .from("assignment_groups_members")
+        .select("assignment_group_id, profile_id")
+        .eq("assignment_id", assignmentId)
+        .order("id", { ascending: true }),
+    "Failed to load group members"
+  );
+
+  const gradingConflicts = await pageAll<{ grader_profile_id: string; student_profile_id: string }>(
+    () =>
+      supabase
+        .from("grading_conflicts")
+        .select("grader_profile_id, student_profile_id")
+        .eq("class_id", classId)
+        .order("id", { ascending: true }),
+    "Failed to load grading conflicts"
+  );
+
+  const parts = await pageAll<{ id: number; name: string }>(
+    () =>
+      supabase
+        .from("rubric_parts")
+        .select("id, name")
+        .eq("rubric_id", rubricId)
+        .order("ordinal", { ascending: true })
+        .order("id", { ascending: true }),
+    "Failed to load rubric parts"
+  );
+
+  return {
+    roster,
+    gradingRoleIds,
+    activeSubmissions: activeSubmissions.map((s) => ({
+      id: s.id,
+      profile_id: s.profile_id,
+      assignment_group_id: s.assignment_group_id,
+      not_ready: s.ingestion_pending === true || unready.has(s.id),
+      is_manual_placeholder: s.submitted_via === "manual" && assignmentRepoMode !== "no_submission"
+    })),
+    groupMembers,
+    gradingConflicts,
+    rubricParts: parts,
+    existing: await loadStaleAwareCoverage(supabase, assignmentId, rubricId),
+    dueDate,
+    includeManualPlaceholders
+  };
 }
 
 /**
@@ -1347,4 +1661,10 @@ registerCommand({
   name: "reviews.assign",
   requiredScope: "cli:write",
   handler: handleReviewsAssign
+});
+
+registerCommand({
+  name: "reviews.assign_csv",
+  requiredScope: "cli:write",
+  handler: handleReviewsAssignCsv
 });

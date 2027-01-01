@@ -69,6 +69,7 @@ import ClearAssignmentsButton from "../ClearAssignmentsButton";
 import DragAndDropExample from "../dragAndDrop";
 import { DraftReviewAssignment, RubricWithParts, SubmissionWithGrading, UserRoleWithConflictsAndName } from "../page";
 import { compareAssigneeOptions, getAssigneeDisplayLabel } from "./assigneeOptions";
+import CsvAssignmentImport from "./CsvAssignmentImport";
 
 // Main Page Component
 export default function BulkAssignGradingPage() {
@@ -2106,6 +2107,16 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
   const invalidate = useInvalidate();
 
   /**
+   * After a CSV import writes assignments, drop any draft built before it, as confirming a draft
+   * does: the draft was planned without the CSV's assignments, and confirming it would create
+   * overlapping reviews.
+   */
+  const handleCsvAssigned = useCallback(() => {
+    setDraftReviews([]);
+    handleReviewAssignmentChange();
+  }, [handleReviewAssignmentChange]);
+
+  /**
    * Clear state data
    */
   const clearStateData = useCallback(() => {
@@ -2221,6 +2232,19 @@ function BulkAssignGradingForm({ handleReviewAssignmentChange }: { handleReviewA
           </VStack>
         </Fieldset.Content>
       </Fieldset.Root>
+
+      {/* Explicit grader-to-student assignments from a CSV, shared with `reviews assign --csv` */}
+      <CsvAssignmentImport
+        classId={Number(course_id)}
+        assignmentId={Number(assignment_id)}
+        assignmentRepoMode={assignment.repo_mode}
+        rubric={selectedRubric}
+        gradingRoleIds={gradingRoleIds}
+        rolesReady={roleCapabilitiesReady && !roleCapabilitiesFailed}
+        timeZone={course.time_zone ?? "America/New_York"}
+        defaultDueDate={addDays(assignment.due_date, 7).toISOString()}
+        onAssigned={handleCsvAssigned}
+      />
 
       {/* Submission Selection Section */}
       <Fieldset.Root borderColor="border.emphasized" borderWidth={1} borderRadius="md" p={2}>
